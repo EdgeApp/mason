@@ -1307,6 +1307,7 @@ export class Master {
         const facts = this.vmHosts.facts(fingerprint)
         return facts?.backend === 'proxmox' ? facts.arch : undefined
       },
+      hostAddresses: (): HostAddresses => this.hostAddresses,
       github: (): { repository: string; version: string } | undefined =>
         repository == null ? undefined : { repository, version },
       publicAddress: async (): Promise<string | undefined> => {

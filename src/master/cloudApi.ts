@@ -197,16 +197,7 @@ export function cloudApi(master: Master): Router {
     '/api/v2/cloud/pools',
     json((_req, res) => {
       allow(actorOf(res), 'settings.read')
-      return master.pools.pools().map((pool) => ({
-        ...pool,
-        machines: master.pools.machines(pool.name).map((machine) => ({
-          id: machine.id,
-          state: machine.state,
-          address: machine.address,
-          ...(machine.provider_id == null ? {} : { name: machine.provider_id }),
-          created: machine.created_at,
-        })),
-      }))
+      return master.pools.listing()
     }),
   )
   router.post(

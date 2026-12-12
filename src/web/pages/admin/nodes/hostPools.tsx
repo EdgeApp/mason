@@ -4,7 +4,7 @@
 // LocalMachineFields (vCPUs, memory, storage, base image, Add template on
 // Proxmox) sized to what the host has; and the Screen sharing sheet a pool
 // machine's row opens.
-import { useState, type JSX } from 'react'
+import { useState, type JSX, type KeyboardEvent } from 'react'
 import {
   HOST_ACCOUNT,
   MACOS_LEAST,
@@ -13,25 +13,32 @@ import {
   vmHostProxmoxPath,
   vmHostTartPath,
   vmHostTemplatesPath,
+  vmHostWanPath,
   type ProxmoxFacts,
+  type ProxmoxStepResult,
   type TartFacts,
+  type VmHostAddressHolder,
   type VmHostFacts,
   type VmHostView,
   type VmImageOffer,
 } from '../../../../shared/api/vmHosts.js'
 import type { Pool, PoolMachine } from '../../../../shared/api/nodes.js'
 import { useApi } from '../../../api/context.js'
+import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
+import { Chip } from '../../../ui/Chip.js'
 import { CopyField } from '../../../ui/CopyField.js'
 import {
   SelectInput,
   StepperInput,
+  TextInput,
   type SelectGroup,
   type SelectOption,
 } from '../../../ui/Field.js'
 import { FormSection } from '../../../ui/LargeSheet.js'
 import { Sheet } from '../../../ui/Sheet.js'
+import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import { SubmitError, useSubmit } from './parts.js'
 
@@ -149,7 +156,7 @@ export function fitsAtOnce(
   )
 }
 
-/** `linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · setup`. */
+/** `linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · public IP · setup`. */
 export function localPoolSummary(
   pool: Pool,
   host: VmHostView | undefined,
@@ -162,6 +169,7 @@ export function localPoolSummary(
     ...(pool.memoryGb == null ? [] : [`${pool.memoryGb} GB`]),
     ...(pool.diskGb == null ? [] : [`${pool.diskGb} GB`]),
     image?.label ?? pool.image,
+    ...(pool.publicIp === true ? ['public IP'] : []),
     pool.labels.join(', '),
   ]
     .filter((part) => part !== '')
@@ -716,7 +724,292 @@ export function HostSetup({
           nothing and count toward no budget.
         </p>
       )}
+      {facts.backend === 'proxmox' && facts.setUp && (
+        <PublicAddresses
+          host={host}
+          facts={facts}
+          canSetUp={canSetUp}
+          onFacts={onFacts}
+        />
+      )}
     </>
+  )
+}
+
+/** A dotted IPv4 address: four numbers from 0 to 255. */
+const IPV4 =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
+
+/** How a public address's holder shows in its row: a status and its label. */
+export function holderPill(holder: VmHostAddressHolder): {
+  status: string
+  label: string
+} {
+  switch (holder.kind) {
+    case 'free':
+      return { status: 'idle', label: 'Free' }
+    case 'test':
+      return { status: 'busy', label: `Test machine ${holder.id}` }
+    case 'pool':
+      return { status: 'busy', label: `${holder.pool} · ${holder.id}` }
+    case 'pair':
+      return { status: 'idle', label: `Pair ${holder.name}` }
+    case 'outside':
+      return {
+        status: 'offline',
+        label:
+          holder.vmid == null
+            ? 'A VM outside Mason'
+            : `VM ${holder.vmid} outside Mason`,
+      }
+  }
+}
+
+/**
+ * A set-up Proxmox node's public addresses: what it has, who holds each,
+ * and for a manager who can change nodes, Add address (an address and its
+ * virtual MAC) and each free address's Remove.
+ */
+function PublicAddresses({
+  host,
+  facts,
+  canSetUp,
+  onFacts,
+}: {
+  host: VmHostView
+  facts: ProxmoxFacts
+  canSetUp: boolean
+  onFacts: (facts: VmHostFacts) => void
+}): JSX.Element {
+  const client = useApi()
+  const toast = useToast()
+  const submit = useSubmit()
+  const [ip, setIp] = useState('')
+  const [mac, setMac] = useState('')
+  const [errors, setErrors] = useState<{ ip?: string; mac?: string }>({})
+  const [doing, setDoing] = useState<'add' | 'remove' | undefined>()
+  const [steps, setSteps] = useState<{ label: string; steps: string[] }>({
+    label: '',
+    steps: [],
+  })
+  const [removing, setRemoving] = useState<
+    { ip: string; holder: VmHostAddressHolder } | undefined
+  >()
+  const wan = facts.wan
+  // The facts a change answered come first; holders from the last listing.
+  const holders = new Map(
+    (host.addresses ?? []).map((entry) => [entry.ip, entry.holder]),
+  )
+  const addresses = (wan?.addresses ?? []).map((entry) => ({
+    ...entry,
+    holder: holders.get(entry.ip) ?? ({ kind: 'free' } as VmHostAddressHolder),
+  }))
+  const offline = host.online ? undefined : `${host.name} is offline`
+  /** One change: its steps shown, its facts redrawn, a refusal thrown. */
+  const change = async (
+    action: 'add' | 'remove',
+    request: () => Promise<ProxmoxStepResult>,
+  ): Promise<boolean> => {
+    setDoing(action)
+    setSteps({ label: '', steps: [] })
+    return await submit.run(async () => {
+      const result = await request()
+      setSteps({
+        label: action === 'add' ? 'What Add address did' : 'What Remove did',
+        steps: result.steps,
+      })
+      if (result.facts != null) onFacts(result.facts)
+      if (!result.ok)
+        throw new Error(
+          result.error ??
+            (action === 'add'
+              ? 'The address was not added'
+              : 'The address was not removed'),
+        )
+    })
+  }
+  const add = async (): Promise<void> => {
+    const address = ip.trim()
+    const virtual = mac.trim()
+    const wrong = {
+      ...(IPV4.test(address)
+        ? {}
+        : { ip: 'An IPv4 address, such as 203.0.113.10.' }),
+      ...(virtual === ''
+        ? { mac: 'The virtual MAC your provider assigned to this address.' }
+        : {}),
+    }
+    setErrors(wrong)
+    if (Object.keys(wrong).length > 0) return
+    if (
+      await change(
+        'add',
+        async () =>
+          await client.put(
+            vmHostWanPath(host.fingerprint, address),
+            asProxmoxStepResult,
+            { body: { mac: virtual } },
+          ),
+      )
+    ) {
+      setIp('')
+      setMac('')
+      toast({ text: `${address} added to ${host.name}`, icon: 'check_circle' })
+    }
+  }
+  const remove = async (address: string): Promise<void> => {
+    const done = await change(
+      'remove',
+      async () =>
+        await client.delete(
+          vmHostWanPath(host.fingerprint, address),
+          asProxmoxStepResult,
+        ),
+    )
+    setRemoving(undefined)
+    if (done)
+      toast({ text: `${address} removed from ${host.name}`, icon: 'delete' })
+  }
+  // Enter in either field adds the address; it never submits the pool.
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'Enter') return
+    event.preventDefault()
+    if (!submit.busy && offline == null) void add()
+  }
+  return (
+    <FormSection legend="Public addresses">
+      {wan != null && addresses.length > 0 && wan.gateway == null ? (
+        <div className="m-nodes__wide">
+          <Banner
+            tone="warning"
+            compact
+            title={
+              wan.refusal == null
+                ? `${wan.bridge} no longer holds ${host.name}’s default route, so no VM gets a public address.`
+                : `No VM on ${host.name} gets a public address.`
+            }
+          >
+            {wan.refusal}
+          </Banner>
+        </div>
+      ) : (
+        <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+          {wan != null && addresses.length > 0
+            ? `${addresses.length} public ${addresses.length === 1 ? 'address' : 'addresses'} on ${wan.bridge}, gateway ${wan.gateway}`
+            : canSetUp
+              ? `${host.name} has no public addresses: add each additional IPv4 address with its virtual MAC below.`
+              : `${host.name} has no public addresses. A manager who can change nodes adds them.`}
+        </p>
+      )}
+      {addresses.length > 0 && (
+        <ul
+          className="m-nodes__machines m-nodes__wide m-nodes__flush"
+          aria-label={`${host.name}’s public addresses`}
+        >
+          {addresses.map((entry) => {
+            const pill = holderPill(entry.holder)
+            const held =
+              entry.holder.kind !== 'free' && entry.holder.kind !== 'pair'
+                ? `${entry.ip} is held by ${pill.label}`
+                : undefined
+            return (
+              <li key={entry.ip} className="m-row" data-address={entry.ip}>
+                <Chip kind="mono">{entry.ip}</Chip>
+                <StatusPill status={pill.status} quiet label={pill.label} />
+                <span className="m-t-mono-sm m-tertiary">{entry.mac}</span>
+                {canSetUp && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    icon="delete"
+                    aria-haspopup="dialog"
+                    aria-label={`Remove ${entry.ip}`}
+                    disabled={held != null || offline != null}
+                    title={held ?? offline}
+                    onClick={() =>
+                      setRemoving({ ip: entry.ip, holder: entry.holder })
+                    }
+                  >
+                    Remove
+                  </Button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {canSetUp && (
+        <div
+          className="m-stack m-nodes__tight m-nodes__wide"
+          onKeyDown={onKeyDown}
+        >
+          <div className="m-formsection__grid">
+            <TextInput
+              label="Address"
+              value={ip}
+              onChange={setIp}
+              mono
+              verbatim
+              autoComplete="off"
+              placeholder="203.0.113.10"
+              error={errors.ip}
+            />
+            <TextInput
+              label="Virtual MAC"
+              value={mac}
+              onChange={setMac}
+              mono
+              verbatim
+              autoComplete="off"
+              placeholder="00:50:56:00:00:01"
+              help="The MAC your provider assigned to this address (Hetzner Robot: IPs → the address → virtual MAC)."
+              error={errors.mac}
+            />
+          </div>
+          <div>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="add"
+              busy={submit.busy && doing === 'add'}
+              disabled={offline != null}
+              title={offline}
+              onClick={() => void add()}
+            >
+              Add address
+            </Button>
+          </div>
+        </div>
+      )}
+      {(steps.steps.length > 0 || submit.failed != null) && (
+        <div className="m-stack m-nodes__wide">
+          <StepList steps={steps.steps} label={steps.label} />
+          <SubmitError submit={submit} />
+        </div>
+      )}
+      {canSetUp && (
+        <Alert
+          open={removing != null}
+          title={`Remove ${removing?.ip ?? ''} from ${host.name}?`}
+          message={
+            removing == null
+              ? undefined
+              : `No VM on ${host.name} gets ${removing.ip} any more.${
+                  removing.holder.kind === 'pair'
+                    ? ` The address pair ${removing.holder.name} turns invalid until ${removing.ip} is added back.`
+                    : ''
+                }`
+          }
+          confirm="Remove"
+          tone="danger"
+          busy={submit.busy && doing === 'remove'}
+          onCancel={() => setRemoving(undefined)}
+          onConfirm={() => {
+            if (removing != null) void remove(removing.ip)
+          }}
+        />
+      )}
+    </FormSection>
   )
 }
 

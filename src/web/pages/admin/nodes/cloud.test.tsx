@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
@@ -22,6 +22,10 @@ import {
   proxmoxPool,
   tartFacts,
 } from '../../../test/nodes.js'
+import type {
+  ProxmoxWanFacts,
+  VmHostView,
+} from '../../../../shared/api/vmHosts.js'
 import { fitsAtOnce, hostLimits, localPoolSummary } from './hostPools.js'
 import { poolSummary } from './pools.js'
 
@@ -1480,9 +1484,15 @@ describe('Pools on VM hosts', () => {
   it('U7.12 Screen sharing shows the command that opens a pool machine’s screen; only for managers who change nodes', async () => {
     openNodes({ ...hosts, [PATHS.pools]: [localPool()] })
     const card = await poolsCard()
-    fireEvent.click(
-      await within(card).findByRole('button', { name: 'Screen sharing 4' }),
-    )
+    const share = await within(card).findByRole('button', {
+      name: 'Screen sharing 4',
+    })
+    // Its icon alone, named and titled by the machine, as on a public
+    // pool's rows (U5.7), so every machine row has the same button.
+    assert(share.matches('.m-btn--icon'))
+    assert.equal(share.getAttribute('title'), 'Screen sharing 4')
+    assert(!share.textContent!.includes('Screen sharing'))
+    fireEvent.click(share)
     const sheet = await screen.findByRole('dialog', {
       name: 'Screen sharing 4',
     })
@@ -1569,6 +1579,658 @@ describe('Pools on VM hosts', () => {
         undefined,
       ),
       'linux-arm64 · host:fp-macmini · ubuntu',
+    )
+  })
+})
+
+describe('Public addresses on a Proxmox node', () => {
+  /** lanpve2's public bridge with these addresses. */
+  const wan = (
+    addresses: Array<{ ip: string; mac: string }>,
+    gateway: string | null = '198.51.100.129',
+  ): ProxmoxWanFacts => ({
+    bridge: 'vmbr0',
+    cidr: gateway == null ? null : '198.51.100.143/26',
+    gateway,
+    addresses,
+  })
+  const FREE = { ip: '198.51.100.135', mac: '02:50:56:01:0c:f3' }
+  const TEST = { ip: '198.51.100.136', mac: '02:50:56:01:0c:64' }
+  const POOL = { ip: '198.51.100.140', mac: '02:50:56:01:0c:70' }
+  const PAIR = { ip: '198.51.100.150', mac: '02:50:56:01:0c:80' }
+  const OUTSIDE = { ip: '198.51.100.173', mac: '02:50:56:01:0c:84' }
+  /** lanpve2 with five addresses, each held otherwise. */
+  const heldHost = (extra: Partial<VmHostView> = {}): VmHostView =>
+    proxmoxHost({
+      facts: proxmoxFacts({ wan: wan([FREE, TEST, POOL, PAIR, OUTSIDE]) }),
+      addresses: [
+        { ...FREE, holder: { kind: 'free' } },
+        { ...TEST, holder: { kind: 'test', id: 'tm-abc' } },
+        { ...POOL, holder: { kind: 'pool', pool: 'pve-public', id: '7' } },
+        {
+          ...PAIR,
+          holder: { kind: 'pair', name: 'sample1.example-ip.test' },
+        },
+        { ...OUTSIDE, holder: { kind: 'outside', vmid: 101 } },
+      ],
+      ...extra,
+    })
+  const putPath = (ip: string): string =>
+    `${PATHS.vmHosts}/fp-lanpve2/wan/${ip}`
+
+  const openSheet = async (name = 'lanpve2'): Promise<HTMLElement> => {
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: `Add a pool on ${name}`,
+      }),
+    )
+    return await screen.findByRole('dialog', { name: `Add a pool on ${name}` })
+  }
+  const section = (sheet: HTMLElement): HTMLElement =>
+    within(sheet).getByRole('group', { name: 'Public addresses' })
+  const field = (scope: HTMLElement, label: string): HTMLInputElement =>
+    within(scope).getByRole('textbox', { name: label }) as HTMLInputElement
+  const errorOf = (input: HTMLElement): string | undefined => {
+    const error = input.closest('.m-field')?.querySelector('.m-field__error')
+    return error == null ? undefined : text(error)
+  }
+  const helpOf = (input: HTMLElement): string =>
+    (input.getAttribute('aria-describedby') ?? '')
+      .split(' ')
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' ')
+      .trim()
+  const statusLine = (scope: HTMLElement): string | undefined => {
+    const line = scope.querySelector('p.m-t-subhead.m-secondary')
+    return line?.textContent ?? undefined
+  }
+  const rowOf = (scope: HTMLElement, ip: string): HTMLElement =>
+    scope.querySelector<HTMLElement>(`li[data-address="${ip}"]`)!
+  const sent = (app: ReturnType<typeof openNodes>, method: string): string[] =>
+    app.node.requests.filter((r) => r.startsWith(`${method} `))
+
+  it('U5.6 adds an address with its MAC, from the button or Enter, checking both fields first', async () => {
+    const put = held()
+    const app = openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [`PUT ${putPath(FREE.ip)}`]: put.reply,
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    assert.equal(
+      statusLine(part),
+      'lanpve2 has no public addresses: add each additional IPv4 address with its virtual MAC below.',
+    )
+    // The section follows the VM line and comes before Machine.
+    const legends = [...sheet.querySelectorAll('legend')].map(text)
+    assert(legends.indexOf('Public addresses') < legends.indexOf('Machine'))
+    const address = field(part, 'Address')
+    const mac = field(part, 'Virtual MAC')
+    assert.equal(address.placeholder, '203.0.113.10')
+    assert.equal(mac.placeholder, '00:50:56:00:00:01')
+    assert.equal(
+      helpOf(mac),
+      'The MAC your provider assigned to this address (Hetzner Robot: IPs → the address → virtual MAC).',
+    )
+    // Both fields are one grid's cells in the tight stack; the button
+    // follows the grid in its own bare div.
+    const grid = address.closest('.m-formsection__grid')!
+    assert.equal(mac.closest('.m-formsection__grid'), grid)
+    const stack = grid.parentElement!
+    assert(stack.matches('div.m-stack.m-nodes__tight.m-nodes__wide'))
+    const button = within(part).getByRole('button', { name: 'Add address' })
+    assert.equal(button.parentElement!.tagName, 'DIV')
+    assert.equal(button.parentElement!.className, '')
+    assert.equal(button.parentElement!.previousElementSibling, grid)
+    // Empty, then not an IPv4 address: each check is the field's own error.
+    fireEvent.click(button)
+    assert.equal(errorOf(address), 'An IPv4 address, such as 203.0.113.10.')
+    assert.equal(
+      errorOf(mac),
+      'The virtual MAC your provider assigned to this address.',
+    )
+    for (const bad of ['203.0.113', '203.0.113.256', '1.2.3.4.5']) {
+      fireEvent.change(address, { target: { value: bad } })
+      fireEvent.keyDown(address, { key: 'Enter' })
+      assert.equal(errorOf(address), 'An IPv4 address, such as 203.0.113.10.')
+    }
+    fireEvent.change(address, { target: { value: FREE.ip } })
+    fireEvent.keyDown(mac, { key: 'Enter' })
+    assert.equal(errorOf(address), undefined)
+    assert.equal(
+      errorOf(mac),
+      'The virtual MAC your provider assigned to this address.',
+    )
+    // A key other than Enter does nothing.
+    fireEvent.keyDown(mac, { key: 'a' })
+    assert.deepEqual(sent(app, 'PUT'), [])
+    assert.deepEqual(sent(app, 'POST'), [])
+    // Filled: Enter in the MAC field adds it, and never submits the pool.
+    fireEvent.change(mac, { target: { value: '02:50:56:01:0C:F3' } })
+    fireEvent.keyDown(mac, { key: 'Enter' })
+    await until(() => isBusy(button), 'the busy button')
+    assert.equal(errorOf(mac), undefined)
+    assert.deepEqual(put.body(), { mac: '02:50:56:01:0C:F3' })
+    put.answer(200, {
+      ok: true,
+      steps: [
+        `Added ${FREE.ip} with the virtual MAC ${FREE.mac}`,
+        'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+      ],
+      facts: proxmoxFacts({ wan: wan([FREE]) }),
+    })
+    await screen.findByText(`${FREE.ip} added to lanpve2`)
+    assert.deepEqual(sent(app, 'POST'), [])
+    assert.equal(address.value, '')
+    assert.equal(mac.value, '')
+    assert.deepEqual(
+      [...within(part).getByLabelText('What Add address did').children].map(
+        text,
+      ),
+      [
+        `Added ${FREE.ip} with the virtual MAC ${FREE.mac}`,
+        'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+      ],
+    )
+    // The facts it answered redraw the sheet: the address is listed, free.
+    assert.equal(
+      statusLine(part),
+      '1 public address on vmbr0, gateway 198.51.100.129',
+    )
+    const listed = rowOf(part, FREE.ip)
+    within(listed).getByText('Free')
+    within(listed).getByText(FREE.mac)
+    // The pool sheet's checkbox now offers it.
+    within(sheet).getByRole('checkbox', { name: 'Public address' })
+    // The add button sends the same request.
+    fireEvent.change(address, { target: { value: FREE.ip } })
+    fireEvent.change(mac, { target: { value: FREE.mac } })
+    fireEvent.click(button)
+    await until(() => sent(app, 'PUT').length === 2, 'the second PUT')
+    assert.deepEqual(put.body(), { mac: FREE.mac })
+  })
+
+  it('U5.6 an answer that comes after the sheet closed reloads the hosts, and the next opening shows theirs', async () => {
+    const put = held()
+    const app = openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [`PUT ${putPath(FREE.ip)}`]: put.reply,
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    fireEvent.change(field(part, 'Address'), { target: { value: FREE.ip } })
+    fireEvent.change(field(part, 'Virtual MAC'), {
+      target: { value: FREE.mac },
+    })
+    const button = within(part).getByRole('button', { name: 'Add address' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    // Nothing in the draft changed, so Cancel closes at once.
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(
+      () => screen.queryByRole('dialog') == null,
+      'the sheet to close',
+    )
+    const reads = (): number =>
+      sent(app, 'GET').filter((line) => line.includes(PATHS.vmHosts)).length
+    const before = reads()
+    // The answer, and the reload it starts, land outside the closed sheet.
+    await act(async () => {
+      put.answer(200, {
+        ok: true,
+        steps: [`Added ${FREE.ip} with the virtual MAC ${FREE.mac}`],
+        facts: proxmoxFacts({ wan: wan([FREE]) }),
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    await until(() => reads() > before, 'the hosts reloaded')
+    // The reloaded listing has no address: the answer is not shown.
+    const again = section(await openSheet())
+    assert.equal(
+      statusLine(again),
+      'lanpve2 has no public addresses: add each additional IPv4 address with its virtual MAC below.',
+    )
+    assert.equal(rowOf(again, FREE.ip), null)
+  })
+
+  it('U5.6 lists each address with its MAC and holder, and removes a free one or a pool pair’s after a confirm', async () => {
+    const remove = held()
+    const app = openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`DELETE ${putPath(FREE.ip)}`]: remove.reply,
+      [`DELETE ${putPath(PAIR.ip)}`]: {
+        ok: true,
+        steps: [`Removed ${PAIR.ip}`],
+        facts: proxmoxFacts({ wan: wan([TEST, POOL, OUTSIDE]) }),
+      },
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    assert.equal(
+      statusLine(part),
+      '5 public addresses on vmbr0, gateway 198.51.100.129',
+    )
+    const list = within(part).getByRole('list', {
+      name: 'lanpve2’s public addresses',
+    })
+    assert(list.matches('ul.m-nodes__machines.m-nodes__wide.m-nodes__flush'))
+    const expected = [
+      [FREE, 'Free', 'm-status--success'],
+      [TEST, 'Test machine tm-abc', 'm-status--running'],
+      [POOL, 'pve-public · 7', 'm-status--running'],
+      [PAIR, 'Pair sample1.example-ip.test', 'm-status--success'],
+      [OUTSIDE, 'VM 101 outside Mason', 'm-status--neutral'],
+    ] as const
+    for (const [entry, label, tone] of expected) {
+      const item = rowOf(list, entry.ip)
+      assert(item.matches('li.m-row'))
+      const [chip, pill, mac, button] = [...item.children] as HTMLElement[]
+      assert(chip!.matches('span.m-chip.m-chip--mono'))
+      assert.equal(text(chip!), entry.ip)
+      assert(pill!.matches(`.m-status.m-status--quiet.${tone}`))
+      assert.equal(text(pill!), label)
+      assert(mac!.matches('span.m-t-mono-sm.m-tertiary'))
+      assert.equal(text(mac!), entry.mac)
+      assert.equal(button!.getAttribute('aria-label'), `Remove ${entry.ip}`)
+      const held = !['Free', 'Pair'].some((word) => label.startsWith(word))
+      assert.equal((button as HTMLButtonElement).disabled, held)
+      assert.equal(button!.title, held ? `${entry.ip} is held by ${label}` : '')
+    }
+    // A free address: confirmed, removed, toasted.
+    fireEvent.click(
+      within(list).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    let alert = await screen.findByRole('alertdialog', {
+      name: `Remove ${FREE.ip} from lanpve2?`,
+    })
+    within(alert).getByText(`No VM on lanpve2 gets ${FREE.ip} any more.`)
+    const confirm = within(alert).getByRole('button', { name: 'Remove' })
+    fireEvent.click(confirm)
+    await until(() => isBusy(confirm), 'the busy confirm')
+    remove.answer(200, {
+      ok: true,
+      steps: [`Removed ${FREE.ip}`],
+      facts: proxmoxFacts({ wan: wan([TEST, POOL, PAIR, OUTSIDE]) }),
+    })
+    await screen.findByText(`${FREE.ip} removed from lanpve2`)
+    await until(
+      () => screen.queryByRole('alertdialog') == null,
+      'the alert closed',
+    )
+    assert.deepEqual(
+      [...within(part).getByLabelText('What Remove did').children].map(text),
+      [`Removed ${FREE.ip}`],
+    )
+    assert.equal(rowOf(part, FREE.ip), null)
+    assert.equal(
+      statusLine(part),
+      '4 public addresses on vmbr0, gateway 198.51.100.129',
+    )
+    // A pool pair's address: the confirm says the pair turns invalid.
+    fireEvent.click(
+      within(part).getByRole('button', { name: `Remove ${PAIR.ip}` }),
+    )
+    alert = await screen.findByRole('alertdialog', {
+      name: `Remove ${PAIR.ip} from lanpve2?`,
+    })
+    within(alert).getByText(
+      `No VM on lanpve2 gets ${PAIR.ip} any more. The address pair sample1.example-ip.test turns invalid until ${PAIR.ip} is added back.`,
+    )
+    fireEvent.click(within(alert).getByRole('button', { name: 'Remove' }))
+    await screen.findByText(`${PAIR.ip} removed from lanpve2`)
+    assert.deepEqual(sent(app, 'DELETE'), [
+      `DELETE ${putPath(FREE.ip)}`,
+      `DELETE ${putPath(PAIR.ip)}`,
+    ])
+    // Cancel backs out with no request.
+    cleanup()
+    const again = openNodes({ [PATHS.vmHosts]: [heldHost()] })
+    const other = section(await openSheet())
+    fireEvent.click(
+      within(other).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', {
+          name: `Remove ${FREE.ip} from lanpve2?`,
+        }),
+      ).getByRole('button', { name: 'Cancel' }),
+    )
+    await until(
+      () => screen.queryByRole('alertdialog') == null,
+      'the alert closed',
+    )
+    assert.deepEqual(sent(again, 'DELETE'), [])
+  })
+
+  it('U5.6 shows a node’s refusal with its facts, and a master’s 409', async () => {
+    const put = held()
+    openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`PUT ${putPath('203.0.113.5')}`]: put.reply,
+      [`DELETE ${putPath(FREE.ip)}`]: {
+        status: 409,
+        body: {
+          error: `${FREE.ip} of lanpve2 is leased to test machine tm-x`,
+        },
+      },
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    fireEvent.change(field(part, 'Address'), {
+      target: { value: '203.0.113.5' },
+    })
+    fireEvent.change(field(part, 'Virtual MAC'), {
+      target: { value: '02:50:56:00:00:09' },
+    })
+    fireEvent.click(within(part).getByRole('button', { name: 'Add address' }))
+    await until(() => put.body() != null, 'the PUT')
+    const refusal =
+      "203.0.113.5 is not an address for VMs in vmbr0's network 198.51.100.143/26"
+    put.answer(200, {
+      ok: false,
+      error: refusal,
+      steps: [],
+      // What the node reports now: one address fewer than the listing.
+      facts: proxmoxFacts({ wan: wan([TEST, POOL, PAIR, OUTSIDE]) }),
+    })
+    await within(part).findByText(refusal)
+    // Its facts still redraw the sheet; the fields keep what was typed.
+    assert.equal(rowOf(part, FREE.ip), null)
+    assert.equal(field(part, 'Address').value, '203.0.113.5')
+    assert.equal(within(part).queryByLabelText('What Add address did'), null)
+    // A master's 409 shows the same way.
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`DELETE ${putPath(FREE.ip)}`]: {
+        status: 409,
+        body: {
+          error: `${FREE.ip} of lanpve2 is leased to test machine tm-x`,
+        },
+      },
+    })
+    const next = section(await openSheet())
+    fireEvent.click(
+      within(next).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', {
+          name: `Remove ${FREE.ip} from lanpve2?`,
+        }),
+      ).getByRole('button', { name: 'Remove' }),
+    )
+    await within(next).findByText(
+      `${FREE.ip} of lanpve2 is leased to test machine tm-x`,
+    )
+    // A refusal with no sentence still says which change failed.
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`DELETE ${putPath(FREE.ip)}`]: { ok: false, steps: [] },
+      [`PUT ${putPath('203.0.113.5')}`]: { ok: false, steps: [] },
+    })
+    const last = section(await openSheet())
+    fireEvent.change(field(last, 'Address'), {
+      target: { value: '203.0.113.5' },
+    })
+    fireEvent.change(field(last, 'Virtual MAC'), {
+      target: { value: '02:50:56:00:00:09' },
+    })
+    fireEvent.click(within(last).getByRole('button', { name: 'Add address' }))
+    await within(last).findByText('The address was not added')
+    fireEvent.click(
+      within(last).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', {
+          name: `Remove ${FREE.ip} from lanpve2?`,
+        }),
+      ).getByRole('button', { name: 'Remove' }),
+    )
+    await within(last).findByText('The address was not removed')
+  })
+
+  it('U5.6 without nodes.change shows the list and no changes; offline disables them; a lost default route is a warning', async () => {
+    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [heldHost()] })
+    let part = section(await openSheet())
+    within(part).getByRole('list', { name: 'lanpve2’s public addresses' })
+    assert.equal(
+      within(part).queryByRole('button', { name: 'Add address' }),
+      null,
+    )
+    assert.equal(within(part).queryByRole('button', { name: /^Remove/ }), null)
+    assert.equal(within(part).queryByRole('textbox'), null)
+    cleanup()
+    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [proxmoxHost()] })
+    part = section(await openSheet())
+    assert.equal(
+      statusLine(part),
+      'lanpve2 has no public addresses. A manager who can change nodes adds them.',
+    )
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [heldHost({ online: false })] })
+    part = section(await openSheet())
+    const add = within(part).getByRole('button', {
+      name: 'Add address',
+    }) as HTMLButtonElement
+    assert.equal(add.disabled, true)
+    assert.equal(add.title, 'lanpve2 is offline')
+    const free = within(part).getByRole('button', {
+      name: `Remove ${FREE.ip}`,
+    }) as HTMLButtonElement
+    assert.equal(free.disabled, true)
+    assert.equal(free.title, 'lanpve2 is offline')
+    // Enter adds nothing while the node is offline.
+    fireEvent.change(field(part, 'Address'), { target: { value: FREE.ip } })
+    fireEvent.change(field(part, 'Virtual MAC'), {
+      target: { value: FREE.mac },
+    })
+    fireEvent.keyDown(field(part, 'Address'), { key: 'Enter' })
+    assert.equal(errorOf(field(part, 'Address')), undefined)
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [
+        proxmoxHost({
+          facts: proxmoxFacts({ wan: wan([FREE, TEST], null) }),
+          addresses: [
+            { ...FREE, holder: { kind: 'free' } },
+            { ...TEST, holder: { kind: 'outside' } },
+          ],
+        }),
+      ],
+    })
+    part = section(await openSheet())
+    const banner = within(part).getByText(
+      'vmbr0 no longer holds lanpve2’s default route, so no VM gets a public address.',
+    )
+    assert(banner.closest('.m-nodes__wide') != null)
+    assert.equal(statusLine(part), undefined)
+    within(rowOf(part, TEST.ip)).getByText('A VM outside Mason')
+    // The facts' own refusal, the firewall off, is named under the banner.
+    cleanup()
+    const off =
+      'The datacenter firewall is off, so lanpve2 cannot keep VMs to their own addresses.'
+    openNodes({
+      [PATHS.vmHosts]: [
+        proxmoxHost({
+          facts: proxmoxFacts({
+            wan: { ...wan([FREE], null), refusal: off },
+          }),
+          addresses: [{ ...FREE, holder: { kind: 'free' } }],
+        }),
+      ],
+    })
+    part = section(await openSheet())
+    const refused = within(part)
+      .getByText('No VM on lanpve2 gets a public address.')
+      .closest<HTMLElement>('.m-banner')!
+    assert(refused.closest('.m-nodes__wide') != null)
+    within(refused).getByText(off)
+    assert.equal(statusLine(part), undefined)
+    // Only a set-up Proxmox node has the section.
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [macHost()] })
+    assert.equal(
+      within(await openSheet('macmini')).queryByRole('group', {
+        name: 'Public addresses',
+      }),
+      null,
+    )
+  })
+
+  it('U5.7 the pool sheet’s Public address checkbox, the summary and the machine rows', async () => {
+    const add = held()
+    const withAddresses = proxmoxHost({
+      facts: proxmoxFacts({ wan: wan([FREE, TEST, OUTSIDE]) }),
+    })
+    openNodes({
+      [PATHS.vmHosts]: [macHost(), withAddresses],
+      [PATHS.pools]: [
+        proxmoxPool({
+          name: 'pve-public',
+          publicIp: true,
+          machines: [
+            {
+              id: 7,
+              state: 'ready',
+              address: 'vm:mason-pool-ab-pve-public-7',
+              name: 'mason-pool-ab-pve-public-7',
+              publicAddress: TEST.ip,
+            },
+            {
+              id: 8,
+              state: 'pairing',
+              address: 'vm:mason-pool-ab-pve-public-8',
+            },
+          ],
+        }),
+      ],
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    const card = await poolsCard()
+    await within(card).findByText('pve-public', { selector: '.m-nodes__name' })
+    const listed = row(card, 'pve-public')
+    within(listed).getByText(
+      'linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · public IP · setup',
+    )
+    within(listed).getByText(TEST.ip)
+    assert.equal(within(listed).queryByText(/^vm:/), null)
+    // Screen sharing is its icon alone beside the address, as on every
+    // pool's machine rows (U7.12), so the row keeps one line.
+    const share = within(listed).getByRole('button', {
+      name: 'Screen sharing 7',
+    })
+    assert(share.matches('.m-btn--icon'))
+    assert.equal(share.getAttribute('title'), 'Screen sharing 7')
+    assert(!share.textContent!.includes('Screen sharing'))
+    // The Mac's sheet has no checkbox.
+    let sheet = await openSheet('macmini')
+    assert.equal(
+      within(sheet).queryByRole('checkbox', { name: 'Public address' }),
+      null,
+    )
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [withAddresses],
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    sheet = await openSheet()
+    const box = within(sheet).getByRole('checkbox', {
+      name: 'Public address',
+    }) as HTMLInputElement
+    assert.equal(box.checked, false)
+    assert.equal(
+      helpOf(box),
+      'Each machine gets one of lanpve2’s 3 public addresses for its life.',
+    )
+    // The Machine section's last field, after Labels.
+    const machine = within(sheet).getByRole('group', { name: 'Machine' })
+    const grid = machine.querySelector('.m-formsection__grid')!
+    const last = grid.lastElementChild!
+    assert(last.contains(box))
+    assert(
+      last.previousElementSibling!.contains(
+        within(machine).getByRole('textbox', { name: /Labels/ }),
+      ),
+    )
+    fireEvent.click(box)
+    fireEvent.change(within(sheet).getByRole('textbox', { name: 'Name' }), {
+      target: { value: 'pve-public' },
+    })
+    fireEvent.change(
+      within(sheet).getByRole('textbox', { name: 'Node type' }),
+      { target: { value: 'linux-x64' } },
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.equal((add.body() as Record<string, unknown>).publicIp, true)
+    // A node without addresses offers none.
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [proxmoxHost()] })
+    sheet = await openSheet()
+    assert.equal(
+      within(sheet).queryByRole('checkbox', { name: 'Public address' }),
+      null,
+    )
+  })
+
+  it('U5.7 and U5.9 a stored public pool whose node lost its addresses opens checked, through the cleaners, and turns off', async () => {
+    const save = held()
+    openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [PATHS.pools]: [proxmoxPool({ name: 'pve-public', publicIp: true })],
+      [`PUT ${PATHS.pools}/pve-public`]: save.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit pve-public',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', { name: 'Edit pve-public' })
+    const box = within(sheet).getByRole('checkbox', {
+      name: 'Public address',
+    }) as HTMLInputElement
+    assert.equal(box.checked, true)
+    assert.equal(
+      helpOf(box),
+      'lanpve2 has no public addresses now: this pool makes no machines until this is off or an address is added.',
+    )
+    fireEvent.click(box)
+    assert.equal(box.checked, false)
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => save.body() != null, 'the request')
+    assert.equal('publicIp' in (save.body() as object), false)
+    save.answer(200, proxmoxPool({ name: 'pve-public' }))
+    await screen.findByText('pve-public saved')
+    // Kept on, it is sent on.
+    cleanup()
+    const keep = held()
+    openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [PATHS.pools]: [proxmoxPool({ name: 'pve-public', publicIp: true })],
+      [`PUT ${PATHS.pools}/pve-public`]: keep.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit pve-public',
+      }),
+    )
+    const again = await screen.findByRole('dialog', { name: 'Edit pve-public' })
+    fireEvent.click(within(again).getByRole('button', { name: 'Save' }))
+    await until(() => keep.body() != null, 'the request')
+    assert.equal((keep.body() as Record<string, unknown>).publicIp, true)
+  })
+
+  it('U5.7 the summary adds public IP after the image', () => {
+    assert.equal(
+      localPoolSummary(
+        proxmoxPool({ publicIp: true }),
+        proxmoxHost({ facts: proxmoxFacts({ wan: wan([FREE]) }) }),
+      ),
+      'linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · public IP · setup',
     )
   })
 })

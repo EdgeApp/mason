@@ -1602,7 +1602,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `created`).                                          | `settings.read`   |
+| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`).                 | `settings.read`   |
 | `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
@@ -1621,6 +1621,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
 | `maxHoursPerNode`         | 1–720 (default 24); NoMac 1–8 (default 8)                             |
+| `publicIp`                | a Proxmox pool's only: `true` gives each machine one of its node's public addresses (below); default off |
 
 Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
@@ -1631,6 +1632,78 @@ A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 its machines' `name` is the VM's name on the host, and their `address` is
 `vm:<name>`, the master's way to the VM through its host, which no client
 uses.
+
+**A pool with public addresses.** A Proxmox pool saved with `publicIp:
+true` gives each of its machines one of its node's public addresses (VM
+hosts, below) for the machine's whole life. The machine's only interface
+is on the node's public bridge with that address and its virtual MAC, so
+it is reachable from the internet and its traffic leaves from that
+address. Its inbound rules are a DigitalOcean pool machine's (TCP 9310,
+the link, from the node's own address, through which the master reaches
+it; TCP 9330, the mesh, from anywhere), plus inbound ICMP; everything else
+inbound is dropped. A pool without it, as before, gets a private address
+on the node's NAT bridge. The option is checked when the pool is saved:
+
+- a Tart pool is 400 `A Tart pool has no public addresses`;
+- a DigitalOcean or NoMac pool is 400 `DigitalOcean pool machines always
+  have their own address` (`NoMac …`);
+- a Proxmox node with no addresses is 400 `<node> has no public
+  addresses`;
+- anything but `true` or `false` is 400 `pool.publicIp is true or false`.
+
+Each refusal names its pool (`Pool <name>: …`). `maxNodes` is not capped
+by the node's address count, since test machines share the addresses. A
+stored pool that has the option keeps it when its node's addresses are
+removed, so it can still be saved and the option turned off; turning it
+off is always allowed, and turning it on is checked against the node's
+reported facts. Machines already running keep their address until they
+retire; the next machine follows the setting.
+
+The address is leased in the transaction that writes the machine's row.
+When none is free (each is leased, held by a VM outside Mason, kept for an
+address pair, or the bridge has lost the node's default route), the pool
+writes no machine and waits five minutes, its stages told `The cloud
+provider refused a new <pool> machine (capacity): No public address of
+<node> is free`. The lease is released once the machine's VM is gone: when
+its retirement or destroy has finished (a failed destroy keeps it until the
+stray sweep's destroy succeeds), when its create failed, or when a restart
+finds its VM gone. A machine made from the pool's snapshot takes its own
+lease; a snapshot holds no address. The listing answers each machine's
+leased address as `publicAddress`; `address` stays `vm:<name>`. The whole
+listing reads the open leases once, whatever the number of pools and
+machines.
+
+```ts
+import type { Pool } from "@mason/api";
+
+export const pool: Pool = {
+  name: "pve-public",
+  type: "linux-x64",
+  account: "host:3f2a9c1d",
+  provider: "proxmox",
+  region: "local",
+  size: "2c-4g-20d",
+  image: "9000",
+  labels: ["setup"],
+  maxNodes: 2,
+  slots: 1,
+  ttlMinutes: 60,
+  maxHoursPerNode: 24,
+  cpus: 2,
+  memoryGb: 4,
+  diskGb: 20,
+  publicIp: true,
+  machines: [
+    {
+      id: 41,
+      state: "ready",
+      address: "vm:mason-pool-ab12cd34ef-pve-public-41:9310",
+      name: "mason-pool-ab12cd34ef-pve-public-41",
+      publicAddress: "198.51.100.136",
+    },
+  ],
+};
+```
 
 ### VM hosts
 
@@ -1647,10 +1720,108 @@ is offline` or `… is not a Mac` / `… is not a Proxmox node` otherwise.
 | `POST /api/v2/cloud/vm-hosts/:fingerprint/tart`  | Installs Tart on a Mac, Homebrew first when missing. Answers `{ok, error?, log, facts?}`.         | `nodes.change` |
 | `POST /api/v2/cloud/vm-hosts/:fingerprint/proxmox` | Set up Proxmox: `{storage, bridge}`. Answers `{ok, error?, steps, facts?}`.                    | `nodes.change` |
 | `POST /api/v2/cloud/vm-hosts/:fingerprint/templates` | Add template: `{distro}` (`ubuntu-24.04` or `debian-13`). Answers `{ok, error?, steps, facts?}`. | `nodes.change` |
+| `PUT /api/v2/cloud/vm-hosts/:fingerprint/wan/:ip` | Adds one of a Proxmox node's public addresses with its virtual MAC, `{mac}`, or changes its MAC. The address must lie in the public bridge's subnet. Answers `{ok, error?, steps, facts?}`. | `nodes.change` |
+| `DELETE /api/v2/cloud/vm-hosts/:fingerprint/wan/:ip` | Removes the address. Answers `{ok, error?, steps, facts?}`.                                  | `nodes.change` |
 
 A step that fails answers 200 with `ok: false`, the `error`, and what was
 done (`log` or `steps`), since some of it may have been. `storage`,
 `bridge` and `distro` are Proxmox names; any other is 400.
+
+#### Public addresses
+
+A provider's additional IPv4 addresses, each routed to a virtual MAC of its
+own on the node's network (Hetzner's single additional IPs, for instance),
+can be given to the node's VMs. The README's Proxmox section has the
+node's side: its public interface bridged into a bridge that holds its main
+address, and the datacenter firewall on. The `wan` routes add, change and
+remove them, one at a time, in the token file the worker reads (`<data
+dir>/vmhost/proxmox-token`); nothing on the node's network changes, then or
+when an address moves from one VM to another. The first address grants
+Mason's user and the node's token `PVESDNUser` on
+`/sdn/zones/localnetwork/<bridge>`; removing the last revokes the token's
+entry. The steps read `Added <ip> with the virtual MAC <mac>`, `Changed
+<ip>'s virtual MAC to <mac>`, `Removed <ip>`, `Granted PVESDNUser on …`
+and `Revoked PVESDNUser on …`. The same address with the same MAC changes
+nothing; a MAC is stored in lower case.
+
+The master refuses before it asks the node: 403 for a caller without
+`nodes.change`; 409 for a Mac, a node not set up (`<node> is not set up for
+Mason yet: run Set up Proxmox first`) or offline; 409 `<ip> is a public
+address of <other node>` or `<mac> is the virtual MAC of <ip> on <other
+node>`, since an address belongs to one node; and, for a `PUT` with another
+MAC or a `DELETE`, 409 `<ip> of <node> is leased to <holder>` while a
+machine holds it (`test machine <id>` or `<pool> · <id>`). A body without a
+`mac` is 400. The node refuses with a 200 `{ok: false, error, steps: [],
+facts}`:
+
+- `<node>'s default route is not on a bridge: bridge its public interface
+  first (README, Proxmox)`;
+- `<node>'s public addresses are on <bridge>, which no longer holds its
+  default route: remove them first`, for an add or a change (the same MAC
+  included) after the route has moved to another bridge; a removal keeps
+  the rest on their bridge;
+- `VMs without a public address use <bridge>, the public bridge: choose a
+  private bridge in Set up Proxmox first`;
+- `<ip> is not an address for VMs in <bridge>'s network <cidr>`: an
+  address outside the bridge's network, its network or broadcast address,
+  the node's own address or its gateway, or not IPv4;
+- `<mac> is not a unicast MAC address`, `<mac> is already <iface>'s own
+  MAC` and `<mac> is already the virtual MAC of <ip>`;
+- `The datacenter firewall is off, so <node> cannot keep VMs to their own
+  addresses. …`, which names the accept rules to add first (TCP 9310 from
+  the Mason master, SSH and 8006 from where the nodes are managed), and
+  `The datacenter firewall's ebtables option is off, so VMs could answer
+  ARP for other addresses`;
+- `<ip> is being given to a VM on <node>` or `<ip> is held by VM <vmid> on
+  <node>`, for a change or removal of an address a VM has.
+
+A removal skips the firewall checks. A VM with an address gets the
+firewall's IP and MAC filters for that address and MAC alone, so it cannot
+send as a neighbour. The worker refuses (`capacity`) every create or
+restore with an address, and the start of a stopped VM that holds one,
+while the firewall or `ebtables` is off or the bridge has lost the node's
+default route: no VM runs on the public bridge with an address without
+its filters.
+
+```ts
+import type { ProxmoxStepResult, ProxmoxWanRequest } from "@mason/api";
+
+export const body: ProxmoxWanRequest = { mac: "02:50:56:01:0c:64" };
+
+export const added: ProxmoxStepResult = {
+  ok: true,
+  steps: [
+    "Added 198.51.100.136 with the virtual MAC 02:50:56:01:0c:64",
+    "Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0",
+  ],
+};
+```
+
+The listing answers a Proxmox node with addresses with `addresses`, each
+address's `ip`, `mac` and `holder`: `{kind: "free"}`, `{kind: "test",
+id}` (a test machine's lease), `{kind: "pool", pool, id}` (a pool
+machine's), `{kind: "pair", name}` (a free address pair's, kept for the
+requests that name it, section 21) or `{kind: "outside", vmid?}` (a VM that
+holds it without a lease, Mason's or not). It is read from the node's
+stored facts and the leases, never from the node.
+
+```ts
+import type { VmHostAddress } from "@mason/api";
+
+export const addresses: VmHostAddress[] = [
+  {
+    ip: "198.51.100.135",
+    mac: "02:50:56:01:0c:f3",
+    holder: { kind: "test", id: "tm-abcdefghij" },
+  },
+  {
+    ip: "198.51.100.136",
+    mac: "02:50:56:01:0c:64",
+    holder: { kind: "pool", pool: "pve-public", id: "41" },
+  },
+  { ip: "198.51.100.173", mac: "02:50:56:01:0c:84", holder: { kind: "free" } },
+];
+```
 
 `facts` is a Mac's or a Proxmox node's:
 
@@ -1667,9 +1838,16 @@ done (`log` or `steps`), since some of it may have been. `storage`,
 - **A Proxmox node**: `pveVersion`, `node`, `cluster` (null alone), `arch`,
   `setUp`, `storage` and `bridge` (null before setup), `storages` (`id`,
   `type`, `images`, `totalGb`, `freeGb`), `bridges`, `maxCpus` (the cores
-  its other VMs leave), `zfsCacheGb`, and `distros` (`distro`, `label`,
-  `made`). Its `images` are Mason's templates; `freeDiskGb` is the VM
-  storage's.
+  its other VMs leave), `zfsCacheGb`, `distros` (`distro`, `label`,
+  `made`) and `wan`: null without public addresses, else `{bridge, cidr,
+  gateway, addresses: [{ip, mac}], refusal}`, the addresses in numeric
+  order. `refusal` says why no VM gets an address now (the bridge no longer
+  holds the default route, or the datacenter firewall or its `ebtables`
+  option is off; the worker's own sentence) and is null otherwise; while it
+  stands, `cidr` (the node's own address and prefix) and `gateway` are
+  null, so the master offers and leases none of the addresses. Its
+  `images` are Mason's templates; `freeDiskGb` is the VM storage's. Each of
+  its `vms` also has `vmid` and `wanIps`, the public addresses it holds.
 
 A pool on a host is checked when it is saved: a Mac needs Tart (`<host>
 has no Tart yet: install it from Add a pool on <host>, on the Nodes page,
@@ -4891,10 +5069,29 @@ export const answer: TestMachinePlatforms = {
   its own architecture once set up (`ubuntu@24.04`, `debian@13`). A host's
   region is `local-<host name>`; its sizes double the vCPUs and memory up
   to what it has free, with disks in steps of 10 GB up to 200 GB, then
-  doubling, and its whole free disk last, all of class `regular` at $0. A host offers `snapshot` but neither `publicIp` nor
-  `addressPair`. Its machines are reached through the host's link (the
-  machine's view shows no address), and a macOS machine is reached as root
-  with an SSH key.
+  doubling, and its whole free disk last, all of class `regular` at $0. A
+  host offers `snapshot`. A Proxmox node with public addresses (section
+  9, Public addresses) whose bridge still holds its default route also
+  offers `publicIp`, and `addressPair` while the pool holds a pair of one
+  of its addresses that is not `invalid` (section 21); a Mac and a node
+  without addresses offer neither. Its machines are reached through the
+  host's link, and a macOS machine is reached as root with an SSH key.
+- **Public addresses on a VM host.** A request with `publicIp` and no pair
+  resolves to a Proxmox node with a free address, at $0, before any
+  DigitalOcean offer; a node whose addresses are all held is passed over
+  for DigitalOcean, and with neither the request is 422 `No free public
+  address in a region that offers <os> <version>`. The address is leased
+  in the machine's own create transaction, so a create that loses the last
+  address to another is the same 422 and writes nothing. The VM's only
+  interface carries that address and its virtual MAC on the node's public
+  bridge, its inbound traffic is open (as a droplet's is), and the address
+  stays with the machine until its VM is gone: a restore keeps it, a
+  machine made from its snapshot takes an address of its own, and once the
+  destroy has removed the VM the address is free again, the one released
+  longest ago given first. A machine on the same node without `publicIp` or
+  a pair takes no address and gets a private one behind the node's NAT;
+  its stored and answered `capabilities.publicIp` is `false`, and `true`
+  only for a machine that took one.
 - **A provider that fails** is left out of that request and listed in
   `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
   error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
@@ -5013,8 +5210,12 @@ background. No answer ever holds a key, a token or the script.
 is also the address its traffic leaves from) once the provider has given
 one; it is absent before that (a create's answer, which comes before the
 provider is asked, has none) and for a machine with outbound reach, which
-the master never dials. A held
-pair's reserved IP is `addressPair.ip`, not `address`.
+the master never dials. A VM host machine's `address` is the public address
+it leased, from its create's answer on, and absent without one. A held
+pair's reserved IP is `addressPair.ip`, not `address`. The init script of a
+machine with a leased address runs with `MASON_PUBLIC_IP=<address>` in its
+environment, beside a pair's `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP`
+(section 21).
 
 `size` is the size the machine was made in, the provider's slug (a fixture
 entry's name), and `cpuClass` that size's class: the slug's for
@@ -5499,9 +5700,11 @@ socket, and authenticate with the store's key offering that certificate.
 
 An address pair is a DNS name and an address that go together: a
 DigitalOcean reserved IP that already has an A record in one of the same
-account's domains. The master keeps a pool of them for test machines.
-Pairs are imported from DigitalOcean, never typed in, and Mason never
-creates, changes or deletes a reserved IP. The master answers these
+account's domains, or one of a Proxmox VM host's public addresses (section
+9, Public addresses) that an A record in one of a DigitalOcean account's
+domains points at (a host pair). The master keeps a pool of them for test
+machines. Pairs are imported from DigitalOcean, never typed in, and Mason
+never creates, changes or deletes a reserved IP. The master answers these
 routes; a host forwards them to its master as it forwards the rest of
 `/api/v2`.
 
@@ -5542,7 +5745,23 @@ export const answer: AddressPairs = {
 };
 ```
 
-A pair's `labels` are its own (see Labels), absent when it has none.
+A pair's `labels` are its own (see Labels), absent when it has none. A
+host pair also has `host`, the node's `fingerprint` and current `name`;
+its `account` is the DigitalOcean account whose domain holds the A record,
+and its `region` the node's, `local-<node>`.
+
+```ts
+import type { AddressPair } from "@mason/api";
+
+export const hostPair: AddressPair = {
+  name: "sample1.example-ip.test",
+  ip: "198.51.100.136",
+  account: "ts-test",
+  region: "local-vmh4",
+  host: { fingerprint: "3f2a9c1d", name: "vmh4" },
+  state: "free",
+};
+```
 
 A pair's `state` is one of:
 
@@ -5554,6 +5773,23 @@ A pair's `state` is one of:
   Mason test machine; Mason never claims or unassigns it;
 - `invalid`: the reserved IP is gone, or the name's A record could not be
   put back; `reason` says which. `invalid` wins over the other states.
+
+A host pair's state also follows the lease of its address: while a
+machine leases it, the pair is `assigned` to that machine, from its create
+until its VM is gone. A test machine is named in `machine`; a `publicIp`
+pool machine, whose ID is no test machine's, is named in `poolMachine` as
+`<pool> · <id>`, as the host listing names it, and `machine` is absent. It
+stays `assigned` even after the machine's teardown has started (a
+request that names it then is 422 `Address pair <name> is assigned`); it is
+`outside` while a VM holds the address with no lease; and it is `invalid`
+(`<ip> is no longer a public address of <node>`) while the address is not
+one of its node's, or the node has been removed. A node that reports no
+VM-host facts for a moment (its worker restarting) leaves its pairs as
+they are. A pair no lease or VM holds is also `invalid`, with the node's
+`wan.refusal` (`<bridge> no longer holds <node>'s default route`, or the
+datacenter firewall's sentence) while the node gives out no address. When
+the address is back on its node, or the route and the firewall are back,
+the pair returns to the state its claim and lease give.
 
 The master corrects these states from DigitalOcean at start and on the
 reaper's tick (see Reconciliation and the DNS fix).
@@ -5568,10 +5804,13 @@ and an unknown account, a NoMac one or one with no key is 404 `No
 DigitalOcean account named <id>`. A candidate is an A record whose address
 is one of the account's reserved IPs. A name with more than one A record
 cannot join the pool and is listed in `skipped`; an IP with several names
-lists each, and only one of them can join. `held` says who has the
-reserved IP now: nobody (`free`), a Mason test machine (`mason`), or a
-droplet outside Mason (`outside`). A DigitalOcean error is 502 with its
-sentence.
+lists each, and only one of them can join. An A record whose address is
+one of a VM host's public addresses, as the host last reported them, is a
+candidate too, with `host` and the host's region. `held` says who has the
+address now: nobody (`free`), a Mason test machine (`mason`: its droplet,
+or a lease of the host's address), or something outside Mason (`outside`: a
+droplet, or a VM that holds the host's address with no lease). A
+DigitalOcean error is 502 with its sentence.
 
 ```ts
 import type { AddressCandidates } from "@mason/api";
@@ -5678,10 +5917,12 @@ always read again for it.
 
 `publicIp` and `addressPair` are separate flags. `publicIp` means the
 machine is reachable from the internet at its own address: every
-DigitalOcean region has it. `addressPair` means the machine can be given a
+DigitalOcean region has it, and a Proxmox node with public addresses
+(section 20). `addressPair` means the machine can be given a
 pool pair: a DigitalOcean account's offer has it only in a region where the
 pool holds a pair of that account that is not `invalid` (free, held or
-outside). An account with no pool pair offers `publicIp` without
+outside), and a VM host's only while the pool holds a host pair of it that
+is not `invalid`. An account with no pool pair offers `publicIp` without
 `addressPair`, and the fixture provider's flags are its file's. `GET
 /api/v2/test-machines/platforms` and `mason machine platforms` show the
 flags so narrowed, and resolution reads them: `addressPair` with no such
@@ -5695,7 +5936,8 @@ region that offers <os> <version>` when there is none), and
 `addressPairName` names the pair, which pins its account and region and
 implies `addressPair` (`addressPair: false` with a name is 400
 `addressPairName needs addressPair`; an unknown name is 422 `No address pair
-<name>`, and one that is not free 422 `Address pair <name> is <state>`).
+<name>`, and one that is not free 422 `Address pair <name> is <state>`,
+followed by `: <reason>` for an `invalid` one).
 With `region`, a named pair must be in it: one in another region is 422
 `Address pair <name> is in <pair region>, not <region>`. Without a name,
 `region` and `addressPair` together resolve only to that region, and only
@@ -5724,6 +5966,16 @@ env MASON_ADDRESS_NAME='pair-1.example.com' MASON_ADDRESS_IP='203.0.113.10' bash
 A machine without a pair runs `bash -l -c '/root/.mason-init'` as before.
 The SSH relay keeps dialling the droplet's own address; the reserved IP
 does not change it.
+
+**A host pair** resolves to its own node only, at $0. Its address is leased in the
+machine's create transaction beside the `pending` claim (a refusal writes
+neither), and goes into the VM's network as it is made, so there is no
+assign step: once the VM is up, the claim is `assigned` with no provider
+call. The init script gets `MASON_ADDRESS_NAME`, `MASON_ADDRESS_IP` and
+`MASON_PUBLIC_IP`, the last two the same address. Its destroy closes the
+claim without asking DigitalOcean, and the lease is released once the VM
+is gone; the next request for the name then gets the same address on a new
+VM.
 
 ```ts
 import type { TestMachineRequest } from "@mason/api";
@@ -5783,6 +6035,9 @@ first `free` pair, by name, in the machine's account and region. Refusals:
 - 409 `No free address pair in <region>`;
 - 409 `Address pair <name> is assigned outside Mason`: DigitalOcean has the
   reserved IP on another droplet; the pair is marked `outside`;
+- 409 `Machine <id> is on a VM host: its address is set when it is made`:
+  a VM host machine's address, with or without a pair, is fixed for its
+  life (the same refusal for the release below);
 - 502 with DigitalOcean's sentence when the assign fails.
 
 ```ts
@@ -5849,6 +6104,8 @@ listing is never undone:
 - a reserved IP DigitalOcean no longer has is `invalid` (`the reserved IP
   <ip> is gone`) until a pass finds it again.
 
+A host pair is never looked up among reserved IPs: its state comes from
+its node's stored facts and the leases (The pool and its states, above).
 A failing listing is logged once and the states stand until a read works.
 On the same tick, a claim whose machine is destroyed or gone (a release a
 restart missed) is closed as `missed`, unassigning the IP only when
@@ -5863,13 +6120,16 @@ record Mason writes, so the account's token must be able to update and
 create records in the pair's domain. Several A records for the name are
 `invalid` (`<name> has <n> A records`), and a fix DigitalOcean refuses (no
 access, the zone gone) is `invalid` (`<name> could not be put back: <the
-sentence>`), until a check finds the record right again.
+sentence>`), until a check finds the record right again. A host pair's
+record is put back only while its address is still one of its node's, and
+without reading the account's reserved IPs.
 
 ### Spend
 
 A reserved IP on no droplet costs $5 a month, billed by the hour (672
 hours a month) up to $5; one on any droplet, or one that no longer exists,
-costs nothing. **`GET /api/v2/addresses/spend[?month=YYYY-MM]`**
+costs nothing. A host pair costs nothing and is left out of the spend, its
+listing and the budget's `addressPairs`. **`GET /api/v2/addresses/spend[?month=YYYY-MM]`**
 (`testMachines.lease`; this month by default, UTC; another month name is
 400 `month is YYYY-MM`) answers each pool pair's hours from when it joined
 the pool, by where it was, and what its unassigned hours cost:
@@ -5926,15 +6186,19 @@ mason machine address release <id>
 ```
 
 Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
-control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
-MACHINE LABELS REASON` (`--label` sends `label`; `LABELS` is the pair's
+control socket is refused. `list` prints `NAME IP ACCOUNT REGION HOST STATE
+MACHINE LABELS REASON` (`--label` sends `label`; `HOST` is a host pair's
+node, or `-`; `MACHINE` is `machine`, else `poolMachine`, or `-`; `LABELS`
+is the pair's
 labels joined by commas, or `-`), `label` sends the labels given (none
 clears them) and prints `<name> is labelled <labels>` or `<name> has no
-labels`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
+labels`, `candidates` prints `NAME IP REGION HOST DOMAIN IN POOL HELD`
 and a `Skipped <name>: <reason>` line for each skipped name, `import`
 prints `Added <name> (<ip>, <region>)` for each name, `remove` prints
 `Removed <name>`, and `spend` prints `NAME IP ACCOUNT UNASSIGNED ASSIGNED
-OUTSIDE GONE DOLLARS` and a `Total for <month>: $<total>` line. `mason machine create --address-pair-name <name>` sends
+OUTSIDE GONE DOLLARS` and a `Total for <month>: $<total>` line, or `No
+DigitalOcean address pairs in <month>` when it has none (host pairs cost
+nothing and are never listed). `mason machine create --address-pair-name <name>` sends
 `addressPair` and `addressPairName`, and `--address-pair-label <label>`
 `addressPair` and `addressPairLabel` (the two flags cannot both be given); `mason machine address claim` prints
 `Assigned <name> (<ip>) to <id>` and `release` prints `Released <name> from

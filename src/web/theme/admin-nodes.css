@@ -33,6 +33,10 @@
   flex-direction: column;
   gap: var(--m-space-2);
 }
+.m-nodes__machines.m-nodes__flush {
+  /* In a form section's grid, the grid's row gap spaces the list. */
+  margin: 0;
+}
 .m-nodes__wide {
   grid-column: 1 / -1;
 }

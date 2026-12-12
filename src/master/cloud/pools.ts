@@ -19,9 +19,16 @@ import {
   SNAPSHOT_GB_MONTH,
   type Catalog,
   type CloudProvider,
+  type MachineSpec,
   type ProviderMachine,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
+import {
+  NoFreeAddress,
+  type HostAddresses,
+  type LeaseHolder,
+  type LeaseReleaseVia,
+} from '../addresses/hostAddresses.js'
 import { asDeviceFarmSetting, type DeviceFarmSetting } from './deviceFarm.js'
 import { compareSemver } from '../../release/install.js'
 import {
@@ -56,6 +63,11 @@ export interface PoolSetting {
   cpus?: number
   memoryGb?: number
   diskGb?: number
+  /**
+   * A Proxmox pool's: each machine leases one of its node's public
+   * addresses for its life, behind the pool's inbound rules.
+   */
+  publicIp?: boolean
 }
 
 /** A VM host's name and last reported facts, by fingerprint. */
@@ -130,6 +142,46 @@ function proxmoxPool(
   }
 }
 
+/** The cloud providers' names, as a refusal names them. */
+const PROVIDER_NAMES: Record<string, string> = {
+  digitalocean: 'DigitalOcean',
+  nomac: 'NoMac',
+}
+
+/**
+ * A pool with its `publicIp` as asked: only a Proxmox pool takes it, on a
+ * node with public addresses. A stored pool that has it keeps it after
+ * its node's addresses are removed, so its edit saves; turning it off is
+ * always allowed.
+ */
+function withPublicIp(
+  pool: PoolSetting,
+  wanted: boolean,
+  stored: PoolSetting | undefined,
+  hosts: VmHostLookup | undefined,
+): PoolSetting {
+  const rest = { ...pool }
+  delete rest.publicIp
+  if (!wanted) return rest
+  if (pool.provider === 'tart')
+    throw new Error('A Tart pool has no public addresses')
+  if (pool.provider !== 'proxmox')
+    throw new Error(
+      `${PROVIDER_NAMES[pool.provider] ?? pool.provider} pool machines always have their own address`,
+    )
+  const kept = stored?.publicIp === true && stored.account === pool.account
+  if (!kept) {
+    const fingerprint = hostOf(pool.account)!
+    const host = hosts?.(fingerprint)
+    if (
+      host?.facts.backend !== 'proxmox' ||
+      (host.facts.wan?.addresses.length ?? 0) === 0
+    )
+      throw new Error(`${host?.name ?? fingerprint} has no public addresses`)
+  }
+  return { ...rest, publicIp: true }
+}
+
 /**
  * A host pool whose host and machine shape are as stored: it keeps its
  * shape, whatever its host now has free or reports, and only the fields
@@ -202,6 +254,9 @@ function asPool(
       throw new Error(`pool.${field} is a whole number from ${min} to ${max}`)
     return out
   }
+  const publicIp = input.publicIp ?? false
+  if (typeof publicIp !== 'boolean')
+    throw new Error('pool.publicIp is true or false')
   // A pool's machines run setup unless its labels leave the label out.
   const labels = input.labels ?? [SETUP_LABEL]
   if (
@@ -212,76 +267,21 @@ function asPool(
   const fingerprint = hostOf(
     typeof input.account === 'string' ? input.account : undefined,
   )
-  if (fingerprint != null) {
-    const kept = keptHostPool(input, stored, labels as string[], text, count)
-    if (kept != null) return kept
-    const host = hosts?.(fingerprint)
-    if (host == null) throw new Error(`pool.account: no VM host ${fingerprint}`)
-    const facts = host.facts
-    if (facts.backend === 'proxmox')
-      return proxmoxPool(
-        host.name,
-        facts,
+  if (fingerprint != null)
+    return withPublicIp(
+      hostPool(
+        input,
         fingerprint,
         labels as string[],
         text,
         count,
-      )
-    if (facts.tartVersion == null)
-      throw new Error(
-        `${host.name} has no Tart yet: install it from Add a pool on ${host.name}, on the Nodes page, first`,
-      )
-    const image = text('image', /^[a-z0-9][a-z0-9-]{0,59}$/)
-    const offer = facts.images.find((entry) => entry.id === image)
-    if (offer == null)
-      throw new Error(`pool.image: ${host.name} offers no image ${image}`)
-    const macos = offer.os === 'darwin'
-    // Tart runs a macOS VM with 2 vCPUs and 4 GB at the least.
-    const least = imageMinimums(image)
-    const minDisk = Math.ceil(offer.minDiskGb / 10) * 10
-    // A VM's whole disk must fit what the Mac has free when it is made.
-    const maxDisk = Math.floor(facts.freeDiskGb / 10) * 10
-    const size = {
-      cpus: count(
-        'cpus',
-        Math.max(least.cpus, Math.min(2, facts.cores)),
-        least.cpus,
-        facts.cores,
+        hosts,
+        stored,
       ),
-      memoryGb: count(
-        'memoryGb',
-        Math.max(least.memoryGb, Math.min(macos ? 4 : 2, facts.subscribableGb)),
-        least.memoryGb,
-        facts.subscribableGb,
-      ),
-      diskGb: count('diskGb', minDisk, minDisk, maxDisk),
-    }
-    if (size.diskGb % 10 !== 0)
-      throw new Error(
-        `pool.diskGb is a multiple of 10 from ${minDisk} to ${maxDisk}`,
-      )
-    return {
-      name: text('name', slug),
-      type: text('type', slug),
-      account: `${HOST_ACCOUNT}${fingerprint}`,
-      provider: 'tart',
-      region: 'local',
-      size: localSize(size),
-      image,
-      labels: labels as string[],
-      // A Mac runs at most two macOS VMs at once (Apple's licence).
-      maxNodes: count(
-        'maxNodes',
-        1,
-        1,
-        macos ? facts.maxMacosGuests : MAX_LOCAL_LINUX,
-      ),
-      slots: count('slots', 1, 1, 64),
-      ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
-      maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
-      ...size,
-    }
-  }
+      publicIp,
+      stored,
+      hosts,
+    )
   if (
     input.provider != null &&
     input.provider !== 'digitalocean' &&
@@ -299,6 +299,11 @@ function asPool(
   if (account.provider !== 'digitalocean' && account.provider !== 'nomac')
     throw new Error(
       `${typeof input.name === 'string' ? `pool ${input.name}` : 'pool'}: account ${account.id} is an AWS account; pools use DigitalOcean or NoMac accounts`,
+    )
+  // A droplet or a NoMac Mac has an address of its own.
+  if (publicIp)
+    throw new Error(
+      `${PROVIDER_NAMES[account.provider]} pool machines always have their own address`,
     )
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
@@ -324,11 +329,99 @@ function asPool(
   }
 }
 
+/** A pool on a VM host, kept as stored or checked against the host's facts. */
+function hostPool(
+  input: Record<string, unknown>,
+  fingerprint: string,
+  labels: string[],
+  text: (field: string, pattern?: RegExp) => string,
+  count: (field: string, fallback: number, min: number, max: number) => number,
+  hosts: VmHostLookup | undefined,
+  stored: PoolSetting | undefined,
+): PoolSetting {
+  const kept = keptHostPool(input, stored, labels, text, count)
+  if (kept != null) return kept
+  const host = hosts?.(fingerprint)
+  if (host == null) throw new Error(`pool.account: no VM host ${fingerprint}`)
+  const facts = host.facts
+  if (facts.backend === 'proxmox')
+    return proxmoxPool(host.name, facts, fingerprint, labels, text, count)
+  if (facts.tartVersion == null)
+    throw new Error(
+      `${host.name} has no Tart yet: install it from Add a pool on ${host.name}, on the Nodes page, first`,
+    )
+  const image = text('image', /^[a-z0-9][a-z0-9-]{0,59}$/)
+  const offer = facts.images.find((entry) => entry.id === image)
+  if (offer == null)
+    throw new Error(`pool.image: ${host.name} offers no image ${image}`)
+  const macos = offer.os === 'darwin'
+  // Tart runs a macOS VM with 2 vCPUs and 4 GB at the least: a Mac with
+  // less (an 8 GB Mac keeps 2 GB for VMs) runs none.
+  const least = imageMinimums(image)
+  if (facts.subscribableGb < least.memoryGb)
+    throw new Error(
+      `pool.image: ${host.name} has ${facts.subscribableGb} GB for VMs; ${offer.label} needs ${least.memoryGb}`,
+    )
+  if (facts.cores < least.cpus)
+    throw new Error(
+      `pool.image: ${host.name} has ${facts.cores} cores for VMs; ${offer.label} needs ${least.cpus}`,
+    )
+  const minDisk = Math.ceil(offer.minDiskGb / 10) * 10
+  // A VM's whole disk must fit what the Mac has free when it is made.
+  const maxDisk = Math.floor(facts.freeDiskGb / 10) * 10
+  const size = {
+    cpus: count(
+      'cpus',
+      Math.max(least.cpus, Math.min(2, facts.cores)),
+      least.cpus,
+      facts.cores,
+    ),
+    memoryGb: count(
+      'memoryGb',
+      Math.max(least.memoryGb, Math.min(macos ? 4 : 2, facts.subscribableGb)),
+      least.memoryGb,
+      facts.subscribableGb,
+    ),
+    diskGb: count('diskGb', minDisk, minDisk, maxDisk),
+  }
+  if (size.diskGb % 10 !== 0)
+    throw new Error(
+      `pool.diskGb is a multiple of 10 from ${minDisk} to ${maxDisk}`,
+    )
+  return {
+    name: text('name', slug),
+    type: text('type', slug),
+    account: `${HOST_ACCOUNT}${fingerprint}`,
+    provider: 'tart',
+    region: 'local',
+    size: localSize(size),
+    image,
+    labels,
+    // A Mac runs at most two macOS VMs at once (Apple's licence).
+    maxNodes: count(
+      'maxNodes',
+      1,
+      1,
+      macos ? facts.maxMacosGuests : MAX_LOCAL_LINUX,
+    ),
+    slots: count('slots', 1, 1, 64),
+    ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
+    maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
+    ...size,
+  }
+}
+
 /** How many first boots in a row a pool's snapshot may fail before it is dropped. */
 const SNAPSHOT_SETUP_FAILURES = 3
 
 /** A pool, or a machine in it, that is not there. */
 export class PoolMachineMissing extends Error {}
+
+/** A pool machine as a public address's lease names it: by its `cloud_machines` id. */
+const poolHolder = (id: number): LeaseHolder => ({
+  kind: 'pool',
+  id: String(id),
+})
 
 /**
  * How long a pool waits after the provider refused or failed a new machine:
@@ -445,6 +538,21 @@ interface MachineRow {
   /** The pool's base image when it was made; none for a machine from before. */
   image: string | null
   error: string | null
+  /** `create-failed` while a retiring row's VM may be one a failed create made. */
+  release_via: 'create-failed' | null
+}
+
+/** A pool machine, as `GET /api/v2/cloud/pools` lists it. */
+export interface PoolMachineAnswer {
+  id: number
+  state: MachineRow['state']
+  /** The link address; `vm:<name>` for a VM host's machine. */
+  address: string | null
+  /** The provider's name for it. */
+  name?: string
+  created: number
+  /** The public address it leased, in a `publicIp` pool. */
+  publicAddress?: string
 }
 
 /** Why a stage waits for a pool, and whether the pool is serving it or cannot now. */
@@ -475,6 +583,8 @@ export interface PoolsOptions {
   vmHostBackend?: (fingerprint: string) => string | undefined
   /** A Proxmox host's architecture, as it last reported it. */
   vmHostArch?: (fingerprint: string) => 'x64' | 'arm64' | undefined
+  /** The VM hosts' public addresses, which a `publicIp` pool's machines lease. */
+  hostAddresses?: () => HostAddresses | undefined
   /** Whether a worker is running or preparing a stage. */
   busy: (fingerprint: string) => boolean
   /** The master's own release on GitHub, which new machines install. */
@@ -620,6 +730,9 @@ const accountWide = (error: unknown): boolean =>
   (error instanceof LinkError &&
     (error.code === 'closed' || error.code === 'timeout'))
 
+/** The `lanes` key of a VM host account's pairing lane. */
+const pairLane = (account: string): string => `pair:${account}`
+
 /**
  * Cloud node pools: a node type backed by machines the master creates when
  * a stage needs one and none is free, reuses across stages up to `slots` at
@@ -647,7 +760,29 @@ export class Pools {
    */
   private readonly strays = new Map<
     string,
-    { account: string; row?: number; after?: number }
+    {
+      account: string
+      row?: number
+      after?: number
+      via?: LeaseReleaseVia
+      /** How many times in a row its VM host refused the destroy. */
+      refusals?: number
+      /** A snapshot the master has no record of, to delete; else a VM. */
+      snapshot?: true
+    }
+  >()
+  /**
+   * Each VM host's work a pass started, until it is done: its reconcile,
+   * sweeps and retires. A host's requests can take many minutes (a full
+   * copy for a snapshot, a refused destroy that runs to its timeout), so
+   * they run beside the pass, one lane a host, and no host holds up
+   * another's or a cloud machine's pairing.
+   */
+  private readonly lanes = new Map<string, Promise<void>>()
+  /** A VM host whose reconcile failed by its own answer: asked again after. */
+  private readonly reconcileWaits = new Map<
+    string,
+    { after: number; failures: number }
   >()
   /** Consecutive failed first boots of machines made from a snapshot, by snapshot. */
   private readonly snapshotFailures = new Map<number, number>()
@@ -777,6 +912,12 @@ export class Pools {
           )
           .all(pool)) as unknown as MachineRow[]
   }
+  /** A machine's row as it is now, destroyed or not. */
+  private machineRow(id: number): MachineRow | undefined {
+    return this.db
+      .prepare('SELECT * FROM cloud_machines WHERE id=?')
+      .get(id) as MachineRow | undefined
+  }
 
   /** The provider a pool machine was made with, by its node's fingerprint. */
   providerKindOf(fingerprint: string): string | undefined {
@@ -881,6 +1022,7 @@ export class Pools {
     this.stopped = true
     clearInterval(this.timer)
     await this.ticking
+    await this.settled()
   }
 
   /**
@@ -1291,14 +1433,39 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     const provider = this.providerOf(pool.account)
     if (provider == null) return
     const now = this.now()
-    const id = Number(
-      this.db
-        .prepare(
-          "INSERT INTO cloud_machines(pool,account,state,size,image,created_at) VALUES(?,?,'creating',?,?,?)",
+    let made: { id: number; wan?: MachineSpec['wan'] }
+    try {
+      // The row and its public address are written together, or neither.
+      made = this.options.master.transaction(() => {
+        const id = Number(
+          this.db
+            .prepare(
+              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at) VALUES(?,?,'creating',?,?,?)",
+            )
+            .run(pool.name, pool.account, pool.size, pool.image, now)
+            .lastInsertRowid,
         )
-        .run(pool.name, pool.account, pool.size, pool.image, now)
-        .lastInsertRowid,
-    )
+        return pool.publicIp === true
+          ? {
+              id,
+              wan: {
+                ip: this.lease(pool, id),
+                inbound: 'pool' as const,
+                // The VM's rules open the ports its machine and the mesh use.
+                ports: {
+                  link: this.options.linkPort ?? 9310,
+                  mesh: this.options.meshPort ?? 9330,
+                },
+              },
+            }
+          : { id }
+      })
+    } catch (error) {
+      if (!(error instanceof NoFreeAddress)) throw error
+      this.refused(pool, new ProviderError(error.message, 'capacity'))
+      return
+    }
+    const { id, wan } = made
     // A NoMac session's idempotency key is its name, and a VM host lists
     // this master's VMs by theirs: this master's own.
     const name =
@@ -1378,6 +1545,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
               ? this.macUserData(installer, pairing, pool.slots)
               : this.userData(installer, pairing, pool.slots),
         ...(pool.provider === 'nomac' ? { limits: nomacLimits(pool) } : {}),
+        ...(wan == null ? {} : { wan }),
       })
       this.db
         .prepare(
@@ -1392,28 +1560,101 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       )
     } catch (error) {
       this.pending.delete(id)
-      this.db
-        .prepare(
-          "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
-        )
-        .run(this.now(), (error as Error).message, id)
+      const message = (error as Error).message
       // A VM host goes on with a create whose link dropped mid-request; a
       // provider's own refusal (no room, or the host offline before the
       // request left) made nothing.
-      if (onVmHost(pool) && !(error instanceof ProviderError)) {
-        this.strays.set(name, { account: pool.account })
-        await this.sweepStrays()
+      const mayBeMade = onVmHost(pool) && !(error instanceof ProviderError)
+      if (mayBeMade && wan != null)
+        this.sweepMade(id, name, pool.account, message)
+      else this.destroyed(id, 'create-failed', message)
+      if (mayBeMade) {
+        if (wan == null) this.strays.set(name, { account: pool.account })
+        await this.sweepStrays((account) => account === pool.account)
       }
-      const reason =
-        error instanceof ProviderError
-          ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`
-          : `Could not create a ${pool.name} machine: ${(error as Error).message}`
-      this.backoff.set(pool.name, {
-        until: this.now() + refusalBackoff(error),
-        reason,
-      })
-      this.log(reason)
+      this.refused(pool, error)
     }
+  }
+
+  /**
+   * Leases a public address of the pool's host to a new machine, in the
+   * transaction that writes its row; throws `NoFreeAddress` when none is
+   * free.
+   */
+  private lease(pool: PoolSetting, id: number): string {
+    const host = hostOf(pool.account)
+    const addresses = this.options.hostAddresses?.()
+    if (host == null || addresses == null)
+      throw new NoFreeAddress(`${pool.name} has no VM host to lease from`)
+    try {
+      return addresses.lease(host, poolHolder(id))
+    } catch (error) {
+      if (!(error instanceof NoFreeAddress)) throw error
+      throw new NoFreeAddress(
+        `No public address of ${addresses.hostName(host) ?? host} is free`,
+      )
+    }
+  }
+
+  /** A pool waits after its provider refused or failed a new machine, saying why. */
+  private refused(pool: PoolSetting, error: unknown): void {
+    const reason =
+      error instanceof ProviderError
+        ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`
+        : `Could not create a ${pool.name} machine: ${(error as Error).message}`
+    this.backoff.set(pool.name, {
+      until: this.now() + refusalBackoff(error),
+      reason,
+    })
+    this.log(reason)
+  }
+
+  /**
+   * A machine is gone (or was never made): its row is `destroyed`, with
+   * why when given, and its public address, if it held one, is free again
+   * in the same transaction. Only a machine still `retiring` when `only`
+   * says so.
+   */
+  private destroyed(
+    id: number,
+    via: LeaseReleaseVia,
+    why?: string,
+    only?: 'retiring',
+  ): void {
+    this.options.master.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE cloud_machines SET state='destroyed',destroyed_at=?${why == null ? '' : ',error=?'} WHERE id=?${only == null ? '' : " AND state='retiring'"}`,
+        )
+        .run(this.now(), ...(why == null ? [] : [why]), id)
+      this.options.hostAddresses?.()?.release(poolHolder(id), via)
+    })
+  }
+
+  /**
+   * A VM host's machine whose create may have made its VM, or be making
+   * it still, with its public address's MAC: the row stays `retiring` under
+   * the VM's name, counted and holding the address, until the stray sweep
+   * has destroyed it; its lease is then released `create-failed`, which the
+   * row keeps across a restart.
+   */
+  private sweepMade(
+    id: number,
+    name: string,
+    account: string,
+    why: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE cloud_machines SET state='retiring',provider_id=?,error=?,release_via='create-failed' WHERE id=?",
+      )
+      .run(name, why, id)
+    this.strays.set(name, { account, row: id, via: 'create-failed' })
+  }
+
+  /** Whether a pool machine holds one of a VM host's public addresses. */
+  private leases(id: number): boolean {
+    return this.options.hostAddresses?.()?.addressOf(poolHolder(id)) != null
   }
 
   /**
@@ -1425,9 +1666,14 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
    * refuses for good (a revoked token) is asked again an hour later. A
    * master that restarted finds those rows still `retiring`. A cloud
    * account removed from the master has no provider to ask: its machines
-   * are written off, rows destroyed, and stay with the provider.
+   * are written off, rows destroyed, and stay with the provider. A VM
+   * host's reconcile leaves it the VMs and snapshots the master has no
+   * record of. `mine` picks the accounts this sweep asks: the pass's own,
+   * one VM host's in its lane, or by default every account.
    */
-  private async sweepStrays(): Promise<void> {
+  private async sweepStrays(
+    mine: (account: string) => boolean = () => true,
+  ): Promise<void> {
     for (const row of this.machines())
       if (
         row.state === 'retiring' &&
@@ -1436,24 +1682,37 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         !this.strays.has(row.provider_id)
       ) {
         const account = this.accountOf(row)
-        if (account != null)
-          this.strays.set(row.provider_id, { account, row: row.id })
+        if (account != null && mine(account))
+          this.strays.set(row.provider_id, {
+            account,
+            row: row.id,
+            ...(row.release_via == null ? {} : { via: row.release_via }),
+          })
       }
     // A provider that is offline, rate-limited or whose link dropped is
     // asked once a pass.
     const waiting = new Set<string>()
     for (const [name, stray] of this.strays) {
       const { account, row } = stray
-      if (waiting.has(account) || (stray.after ?? 0) > this.now()) continue
+      if (
+        !mine(account) ||
+        waiting.has(account) ||
+        (stray.after ?? 0) > this.now()
+      )
+        continue
       const provider = this.providerOf(account)
       // A VM host whose facts are not back yet still has its VMs.
       if (provider == null && this.hostRegistered(account)) {
         waiting.add(account)
         continue
       }
+      // A VM host not known now (its worker restarting) may still have the
+      // VM and its address's MAC: its row keeps the lease until it answers.
+      if (provider == null && row != null && this.leases(row)) continue
       if (provider != null)
         try {
-          await provider.destroy(name)
+          if (stray.snapshot === true) await provider.deleteSnapshot(name)
+          else await provider.destroy(name)
         } catch (error) {
           // Asked again on the next pass.
           if (accountWide(error)) {
@@ -1461,38 +1720,53 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
             continue
           }
           // A VM host's answer about this VM alone (still being made, or
-          // locked): asked again a minute later, behind the host's others.
+          // locked): asked again a minute later, then two, four, up to an
+          // hour, behind the host's others. The host's other strays wait
+          // for the next pass, so a host that answers slowly costs a pass
+          // one wait.
           if (error instanceof ProviderError && error.code === 'host') {
-            stray.after = this.now() + 60_000
+            const wait = Math.min(
+              60_000 * 2 ** (stray.refusals ?? 0),
+              3_600_000,
+            )
+            stray.refusals = (stray.refusals ?? 0) + 1
+            stray.after = this.now() + wait
             this.strays.delete(name)
             this.strays.set(name, stray)
+            waiting.add(account)
+            if (wait === 3_600_000)
+              if (row != null) this.notDestroyed(row, (error as Error).message)
+              else
+                this.log(
+                  `${stray.snapshot === true ? 'Snapshot' : 'VM'} ${name} was not deleted: ${(error as Error).message}; asking again in an hour`,
+                )
             continue
           }
           // Any other answer is final for a VM a failed create may have
           // left; a machine's row keeps it counted, and it is asked again
           // an hour later.
           if (row != null) {
-            const message = (error as Error).message
             stray.after = this.now() + 3_600_000
-            this.db
-              .prepare(
-                "UPDATE cloud_machines SET error=? WHERE id=? AND state='retiring'",
-              )
-              .run(message, row)
-            this.log(
-              `Machine ${row} was not destroyed: ${message}; asking again in an hour`,
-            )
+            this.notDestroyed(row, (error as Error).message)
             continue
           }
         }
       this.strays.delete(name)
       if (row != null)
-        this.db
-          .prepare(
-            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=? AND state='retiring'",
-          )
-          .run(this.now(), row)
+        this.destroyed(row, stray.via ?? 'destroy', undefined, 'retiring')
     }
+  }
+
+  /** Records on a retiring machine's row why its VM is still there. */
+  private notDestroyed(row: number, message: string): void {
+    this.db
+      .prepare(
+        "UPDATE cloud_machines SET error=? WHERE id=? AND state='retiring'",
+      )
+      .run(message, row)
+    this.log(
+      `Machine ${row} was not destroyed: ${message}; asking again in an hour`,
+    )
   }
 
   /**
@@ -1507,7 +1781,9 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
    * that dropped, a host away, a rate limit); any other failure is asked
    * again an hour later.
    */
-  private async dropGoneSnapshots(): Promise<void> {
+  private async dropGoneSnapshots(
+    mine: (account: string) => boolean = () => true,
+  ): Promise<void> {
     const pools = new Map(this.pools().map((pool) => [pool.name, pool]))
     const stored = this.db
       .prepare(
@@ -1563,7 +1839,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     const waiting = new Set<string>()
     for (const snapshot of gone) {
       if (this.stopped) return
-      if (snapshot.account == null || waiting.has(snapshot.account)) continue
+      if (
+        snapshot.account == null ||
+        !mine(snapshot.account) ||
+        waiting.has(snapshot.account)
+      )
+        continue
       if (snapshot.waits && live.has(`${snapshot.pool} ${snapshot.account}`))
         continue
       if ((this.goneSnapshots.get(snapshot.id) ?? 0) > this.now()) continue
@@ -1742,11 +2023,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       this.log(`Machine ${row.id} was not destroyed (${why}): ${failed}`)
       return
     }
-    this.db
-      .prepare(
-        "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
-      )
-      .run(this.now(), why, row.id)
+    this.destroyed(row.id, 'destroy', why)
     this.log(`Destroyed machine ${row.id}: ${why}`)
   }
 
@@ -1881,11 +2158,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       // the pass goes on, and the machine still counts until it is gone.
       try {
         await provider.destroy(row.provider_id)
-        this.db
-          .prepare(
-            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
-          )
-          .run(this.now(), row.id)
+        this.destroyed(row.id, 'destroy')
       } catch (error) {
         const failed = (error as Error).message
         this.db
@@ -1905,7 +2178,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   /** One pass: pair booting machines, track use, retire idle ones, keep the firewall and budget current. */
   tick(): Promise<void> {
-    return (this.ticking ??= this.pass()
+    const pass = (this.ticking ??= this.pass()
       .catch((error: unknown) =>
         this.log(`Cloud pass failed: ${(error as Error).message}`),
       )
@@ -1913,6 +2186,14 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         this.ticking = undefined
         if (!this.stopped) this.options.afterPass?.()
       }))
+    // The timer's next pass does not wait for the VM hosts' lanes; a
+    // caller of tick does.
+    return pass.then(async () => await this.settled())
+  }
+
+  /** Once every VM host's lane the passes started is done. */
+  async settled(): Promise<void> {
+    while (this.lanes.size > 0) await Promise.all(this.lanes.values())
   }
 
   /**
@@ -1937,10 +2218,16 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   private async pass(): Promise<void> {
     if (this.stopped) return
+    // A VM host's work goes to its lanes (`lanes`); the pass does the
+    // cloud accounts' own.
+    const cloud = (account: string): boolean => hostOf(account) == null
+    const retires = new Map<string, MachineRow[]>()
+    const pairs = new Map<string, MachineRow[]>()
     // Before the early return: the last pool's snapshots outlive its last
     // machine, and with them every account.
-    await this.dropGoneSnapshots()
+    await this.dropGoneSnapshots(cloud)
     if (this.accounts().length === 0) {
+      this.startLanes(retires, pairs)
       // No pool, but other spend (test machines and their snapshots, test
       // storage, Device Farm) still draws on the one budget: its warning
       // shows without a pool. Nothing spending this month is $0 spent, so an
@@ -1953,8 +2240,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       return
     }
     await this.measure()
-    await this.reconcileHosts()
-    await this.sweepStrays()
+    await this.sweepStrays(cloud)
     // Only a read spend past the budget retires machines; one that cannot be
     // read stops new machines (demand) and leaves the running ones alone.
     const overBudget = this.spendFailure == null && this.budgetReason() != null
@@ -1969,32 +2255,144 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       const provider = this.providerOf(this.accountOf(row))
       if (provider == null) continue
       if (row.state === 'pairing') {
+        const account = this.accountOf(row)
+        // A VM host's machine pairs in that host's pairing lane, so a host
+        // whose calls hang holds up neither the pass nor another host.
+        if (account != null && !cloud(account)) {
+          if (!this.lanes.has(pairLane(account)))
+            pairs.set(account, [...(pairs.get(account) ?? []), row])
+          continue
+        }
         await this.pair(row, provider)
         continue
       }
       if (row.state !== 'ready' || row.fingerprint == null) continue
-      const pool = this.pool(row.pool)
       if (this.options.busy(row.fingerprint)) {
         this.db
           .prepare('UPDATE cloud_machines SET last_used=? WHERE id=?')
           .run(this.now(), row.id)
         continue
       }
-      const idle =
-        this.now() - (row.last_used ?? row.ready_at ?? row.created_at)
-      const age = this.now() - (row.ready_at ?? row.created_at)
-      const outdated = this.outdated(row)
-      if (pool == null) await this.retire(row, 'Its pool is gone')
-      else if (overBudget && !onVmHost(pool))
-        await this.retire(row, 'The monthly budget is spent')
-      // A stage that needs the master's release gets a machine that has it.
-      else if (outdated?.replaceable === true)
-        await this.retire(row, outdated.reason)
-      else if (idle >= pool.ttlMinutes * 60_000)
-        await this.retire(row, `Idle for ${pool.ttlMinutes} minutes`)
-      else if (age >= pool.maxHoursPerNode * 3_600_000)
-        await this.retire(row, `Up for ${pool.maxHoursPerNode} hours`)
+      const why = this.retireReason(row, overBudget)
+      if (why == null) continue
+      const account = this.accountOf(row)
+      // A VM host's machine retires in its lane, once the lane is free.
+      if (account != null && !cloud(account)) {
+        if (!this.lanes.has(account))
+          retires.set(account, [...(retires.get(account) ?? []), row])
+        continue
+      }
+      await this.retire(row, why)
     }
+    this.startLanes(retires, pairs)
+  }
+
+  /** Why an idle ready machine retires now, if it does. */
+  private retireReason(
+    row: MachineRow,
+    overBudget: boolean,
+  ): string | undefined {
+    const pool = this.pool(row.pool)
+    if (pool == null) return 'Its pool is gone'
+    if (overBudget && !onVmHost(pool)) return 'The monthly budget is spent'
+    // A stage that needs the master's release gets a machine that has it.
+    const outdated = this.outdated(row)
+    if (outdated?.replaceable === true) return outdated.reason
+    const idle = this.now() - (row.last_used ?? row.ready_at ?? row.created_at)
+    if (idle >= pool.ttlMinutes * 60_000)
+      return `Idle for ${pool.ttlMinutes} minutes`
+    const age = this.now() - (row.ready_at ?? row.created_at)
+    if (age >= pool.maxHoursPerNode * 3_600_000)
+      return `Up for ${pool.maxHoursPerNode} hours`
+    return undefined
+  }
+
+  /**
+   * Starts a lane for each VM host with work and none running: its
+   * reconcile, its gone snapshots, its strays, then the retires the pass
+   * chose, in that order, as the pass ran them before. A host's pairing
+   * machines get a lane of their own, so a long retire does not hold up a
+   * new machine's pairing.
+   */
+  private startLanes(
+    retires: Map<string, MachineRow[]>,
+    pairs: Map<string, MachineRow[]>,
+  ): void {
+    if (this.stopped) return
+    const accounts = new Set<string>([
+      ...this.unreconciled,
+      ...[...this.strays.values()].map((stray) => stray.account),
+      ...this.pools().map((pool) => pool.account),
+      ...(
+        this.db
+          .prepare(
+            'SELECT DISTINCT account FROM cloud_snapshots WHERE deleted_at IS NULL AND account IS NOT NULL',
+          )
+          .all() as Array<{ account: string }>
+      ).map((row) => row.account),
+      ...retires.keys(),
+    ])
+    for (const account of accounts) {
+      if (hostOf(account) == null || this.lanes.has(account)) continue
+      const mine = (other: string): boolean => other === account
+      const lane = (async (): Promise<void> => {
+        await this.reconcileHost(account)
+        await this.dropGoneSnapshots(mine)
+        await this.sweepStrays(mine)
+        for (const chosen of retires.get(account) ?? []) {
+          if (this.stopped) return
+          await this.retireIfDue(chosen.id)
+        }
+      })()
+        .catch((error: unknown) =>
+          this.log(
+            `VM host ${hostOf(account)}'s pool work failed: ${(error as Error).message}`,
+          ),
+        )
+        .finally(() => this.lanes.delete(account))
+      this.lanes.set(account, lane)
+    }
+    for (const [account, rows] of pairs) {
+      const key = pairLane(account)
+      if (this.lanes.has(key)) continue
+      const lane = (async (): Promise<void> => {
+        for (const chosen of rows) {
+          if (this.stopped) return
+          // Read again: an earlier pair in this lane may have discarded it.
+          const row = this.machineRow(chosen.id)
+          if (row?.state !== 'pairing') continue
+          const provider = this.providerOf(account)
+          if (provider == null) return
+          await this.pair(row, provider)
+        }
+      })()
+        .catch((error: unknown) =>
+          this.log(
+            `VM host ${hostOf(account)}'s pairing failed: ${(error as Error).message}`,
+          ),
+        )
+        .finally(() => this.lanes.delete(key))
+      this.lanes.set(key, lane)
+    }
+  }
+
+  /**
+   * Retires a VM host's machine the pass chose, if it still should go: its
+   * lane may reach it minutes later, after the host's other retires, and a
+   * stage may have taken it meanwhile.
+   */
+  private async retireIfDue(id: number): Promise<void> {
+    const row = this.machineRow(id)
+    if (row?.state !== 'ready' || row.fingerprint == null) return
+    if (this.options.busy(row.fingerprint)) {
+      this.db
+        .prepare('UPDATE cloud_machines SET last_used=? WHERE id=?')
+        .run(this.now(), row.id)
+      return
+    }
+    // The budget retires no VM host's machine (`retireReason`).
+    const why = this.retireReason(row, false)
+    if (why != null) await this.retire(row, why)
   }
 
   /**
@@ -2065,9 +2463,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   /**
    * Leaves a VM host to a later pass. What it was making when the master
-   * stopped is dropped now: that create's link is gone, and its row would
-   * hold its pool waiting for it. A machine with a VM stays `retiring` for
-   * the stray sweep.
+   * stopped is dropped now (`restarted`): that create's link is gone, and
+   * its row would hold its pool waiting for it. A machine with a VM, or a
+   * create that leased a public address, stays `retiring` for the stray
+   * sweep.
    */
   private async reconcileLater(
     account: string,
@@ -2080,36 +2479,76 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         this.accountOf(row) === account &&
         (row.state === 'creating' || row.state === 'pairing')
       ) {
-        await this.discard(
-          row,
-          provider,
-          'The master restarted while it booted',
-        )
+        await this.restarted(row, account, provider)
         dropped++
       }
     return dropped
   }
 
-  /** Reconciles each VM host that did not answer at start, once it is linked. */
-  private async reconcileHosts(): Promise<void> {
-    for (const account of [...this.unreconciled]) {
-      const provider = this.providerOf(account)
-      const host = hostOf(account)!
-      if (provider == null) {
-        // Its facts are not back yet; a node that is gone is done with.
-        if (!this.hostRegistered(account)) this.unreconciled.delete(account)
-        continue
-      }
-      if (this.options.registry.link(host) == null) continue
-      try {
-        const found = await this.reconcileAccount(account, provider)
-        this.unreconciled.delete(account)
-        this.log(
-          `VM host ${host} was reconciled: ${found.machines} machines and ${found.snapshots} snapshots gone`,
-        )
-      } catch {
-        // Still not answering: the next pass asks again.
-      }
+  /**
+   * Drops a machine the master was making or pairing when it stopped. A VM
+   * host's create with a public address and no answer yet may still be
+   * making the VM with the address's MAC: it goes to the stray sweep by
+   * its VM's name, keeping the address until the VM is destroyed.
+   */
+  private async restarted(
+    row: MachineRow,
+    account: string,
+    provider: CloudProvider | undefined,
+  ): Promise<void> {
+    const why = 'The master restarted while it booted'
+    if (
+      row.state === 'creating' &&
+      row.provider_id == null &&
+      hostOf(account) != null &&
+      this.leases(row.id)
+    ) {
+      this.pending.delete(row.id)
+      this.sweepMade(
+        row.id,
+        `${this.tag()}-${row.pool}-${row.id}`,
+        account,
+        why,
+      )
+      this.log(`Machine ${row.id} goes once its VM is destroyed: ${why}`)
+      return
+    }
+    await this.discard(row, provider, why)
+  }
+
+  /**
+   * Reconciles a VM host that did not answer at start, once it is linked.
+   * One whose link drops or times out is asked again on the next pass; one
+   * that answers with a failure of its own, a minute later, then two, four,
+   * up to an hour, with why in the log.
+   */
+  private async reconcileHost(account: string): Promise<void> {
+    if (!this.unreconciled.has(account)) return
+    const provider = this.providerOf(account)
+    const host = hostOf(account)!
+    if (provider == null) {
+      // Its facts are not back yet; a node that is gone is done with.
+      if (!this.hostRegistered(account)) this.unreconciled.delete(account)
+      return
+    }
+    if (this.options.registry.link(host) == null) return
+    const waits = this.reconcileWaits.get(account)
+    if (waits != null && waits.after > this.now()) return
+    try {
+      const found = await this.reconcileAccount(account, provider)
+      this.unreconciled.delete(account)
+      this.reconcileWaits.delete(account)
+      this.log(
+        `VM host ${host} was reconciled: ${found.machines} machines and ${found.snapshots} snapshots it has no record of go`,
+      )
+    } catch (error) {
+      if (accountWide(error)) return
+      const failures = (waits?.failures ?? 0) + 1
+      const wait = Math.min(60_000 * 2 ** (failures - 1), 3_600_000)
+      this.reconcileWaits.set(account, { after: this.now() + wait, failures })
+      this.log(
+        `VM host ${host} was not reconciled: ${(error as Error).message}; asking again in ${wait / 60_000} minutes`,
+      )
     }
   }
 
@@ -2123,20 +2562,25 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       (row) => this.accountOf(row) === account,
     )
     const known = new Map(rows.map((row) => [row.provider_id, row]))
+    // A VM host's go to the stray sweep, in its lane, with its backoff for
+    // a VM the host will not delete yet.
+    const host = hostOf(account) != null
     for (const machine of await provider.list(this.tag())) {
       if (known.get(machine.id) == null) {
-        await provider.destroy(machine.id)
         machines++
+        if (host) {
+          if (!this.strays.has(machine.id))
+            this.strays.set(machine.id, { account })
+          this.log(`Destroying ${machine.name}: the master has no record of it`)
+          continue
+        }
+        await provider.destroy(machine.id)
         this.log(`Destroyed ${machine.name}: the master has no record of it`)
       }
     }
     for (const row of rows)
       if (row.state === 'creating' || row.state === 'pairing') {
-        await this.discard(
-          row,
-          provider,
-          'The master restarted while it booted',
-        )
+        await this.restarted(row, account, provider)
         machines++
       } else if (
         row.provider_id != null &&
@@ -2149,13 +2593,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
             return undefined
           throw error
         })) == null
-      ) {
-        this.db
-          .prepare(
-            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
-          )
-          .run(this.now(), row.id)
-      }
+      )
+        this.destroyed(row.id, 'reconcile')
     const recorded = new Set(
       (
         this.db
@@ -2170,13 +2609,52 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         snapshot.name.startsWith(`${this.tag()}-`) &&
         !recorded.has(snapshot.id)
       ) {
-        await provider.deleteSnapshot(snapshot.id)
         snapshots++
+        if (host) {
+          if (!this.strays.has(snapshot.id))
+            this.strays.set(snapshot.id, { account, snapshot: true })
+          this.log(
+            `Deleting snapshot ${snapshot.name}: the master has no record of it`,
+          )
+          continue
+        }
+        await provider.deleteSnapshot(snapshot.id)
         this.log(
           `Deleted snapshot ${snapshot.name}: the master has no record of it`,
         )
       }
     return { machines, snapshots }
+  }
+
+  /**
+   * Every pool with its live machines, as `GET /api/v2/cloud/pools`
+   * answers them: the machines read once and the open pool leases once,
+   * whatever the number of pools and machines. `address` stays the link
+   * address (`vm:<name>` on a VM host); `publicAddress` is the public
+   * address a machine holds.
+   */
+  listing(): Array<PoolSetting & { machines: PoolMachineAnswer[] }> {
+    const leases =
+      this.options.hostAddresses?.()?.openPool() ?? new Map<string, string>()
+    const machines = this.machines()
+    return this.pools().map((pool) => ({
+      ...pool,
+      machines: machines
+        .filter((machine) => machine.pool === pool.name)
+        .map((machine): PoolMachineAnswer => {
+          const publicAddress = leases.get(String(machine.id))
+          return {
+            id: machine.id,
+            state: machine.state,
+            address: machine.address,
+            ...(machine.provider_id == null
+              ? {}
+              : { name: machine.provider_id }),
+            created: machine.created_at,
+            ...(publicAddress == null ? {} : { publicAddress }),
+          }
+        }),
+    }))
   }
 
   /** Machines and snapshots, for the API and `mason status`. */

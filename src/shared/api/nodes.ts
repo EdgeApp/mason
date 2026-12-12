@@ -134,6 +134,8 @@ export interface PoolMachine {
   address?: string
   /** The provider's name for it: a VM host pool's VM, for Screen Sharing. */
   name?: string
+  /** The Proxmox node's public address it holds for its life, in a `publicIp` pool. */
+  publicAddress?: string
 }
 
 /** A pool, as `GET /api/v2/cloud/pools` lists it. */
@@ -154,6 +156,8 @@ export interface Pool {
   cpus?: number
   memoryGb?: number
   diskGb?: number
+  /** A Proxmox pool's: each machine gets one of its node's public addresses. */
+  publicIp?: boolean
   machines: PoolMachine[]
 }
 
@@ -233,6 +237,8 @@ export interface PoolRequest {
   cpus?: number
   memoryGb?: number
   diskGb?: number
+  /** A Proxmox pool's: each machine gets one of its node's public addresses. */
+  publicIp?: boolean
 }
 
 /** `POST …/hosts/:name/space`. */
@@ -319,6 +325,7 @@ export const asPoolMachine = asObject<PoolMachine>({
   state: asString,
   address: asOptional(asString),
   name: asOptional(asString),
+  publicAddress: asOptional(asString),
 })
 
 export const asPool = asObject<Pool>({
@@ -337,6 +344,7 @@ export const asPool = asObject<Pool>({
   cpus: asOptional(asNumber),
   memoryGb: asOptional(asNumber),
   diskGb: asOptional(asNumber),
+  publicIp: asOptional(asBoolean),
   machines: asOptional(asArray(asPoolMachine), () => []),
 })
 export const asPools = asArray(asPool)

@@ -322,6 +322,19 @@ export class HostAddresses {
     )
   }
 
+  /** Every open pool-machine lease's address, by `cloud_machines` id, in one query. */
+  openPool(): Map<string, string> {
+    return new Map(
+      (
+        this.db
+          .prepare(
+            "SELECT holder, ip FROM host_address_leases WHERE holder_kind='pool' AND released_at IS NULL",
+          )
+          .all() as Array<{ holder: string; ip: string }>
+      ).map((row) => [row.holder, row.ip]),
+    )
+  }
+
   private nameOf(host: string): string {
     return this.options.host(host)?.name ?? host
   }

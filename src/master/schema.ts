@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 54
+export const MASTER_SCHEMA = 55
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1057,6 +1057,17 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       ON host_address_leases(holder_kind, holder) WHERE released_at IS NULL;
     CREATE INDEX IF NOT EXISTS host_address_leases_latest
       ON host_address_leases(host, ip, released_at);`),
+  // 55: how a retiring pool machine's public address lease is released once
+  // the stray sweep has destroyed its VM: `create-failed` for a create that
+  // may have made it, so a restart keeps it; NULL for a destroy.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(cloud_machines)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'release_via'))
+      db.exec(
+        "ALTER TABLE cloud_machines ADD COLUMN release_via TEXT CHECK(release_via IN ('create-failed'))",
+      )
+  },
 ]
 
 /**

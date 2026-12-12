@@ -2054,6 +2054,7 @@ describe('A deleted pool', () => {
     destroyed: string[]
     clock: { now: number }
     hidden: { value: boolean }
+    busy: Set<string>
     machine: (
       pool: string,
       account?: string,
@@ -2067,6 +2068,9 @@ describe('A deleted pool', () => {
       image?: string,
     ) => number
     destroyFails: Map<string, Error>
+    readonly destroyCalls: number
+    logs: string[]
+    machineError: (id: number) => string | null
     live: () => Array<{ pool: string; provider_id: string }>
   } => {
     const clock = { now: Date.UTC(2026, 11, 12) }
@@ -2079,7 +2083,10 @@ describe('A deleted pool', () => {
     const deleted: string[] = []
     const destroyed: string[] = []
     const hidden = { value: false }
+    const busy = new Set<string>()
     const destroyFails = new Map<string, Error>()
+    const logs: string[] = []
+    let destroyCalls = 0
     const provider = {
       powerOff: async () => await Promise.resolve(),
       snapshot: async (id: string, name: string) => {
@@ -2092,6 +2099,7 @@ describe('A deleted pool', () => {
         deleted.push(id)
       },
       destroy: async (id: string) => {
+        destroyCalls++
         await Promise.resolve()
         const failure = destroyFails.get(id)
         if (failure != null) throw failure
@@ -2114,7 +2122,8 @@ describe('A deleted pool', () => {
       accountKey: (account: string) =>
         hidden.value ? undefined : `token-${account}`,
       provider: () => provider,
-      busy: () => false,
+      busy: (fingerprint: string) => busy.has(fingerprint),
+      log: (line: string) => logs.push(line),
     } as unknown as PoolsOptions)
     let machines = 0
     const machine = (
@@ -2173,10 +2182,21 @@ describe('A deleted pool', () => {
       destroyed,
       clock,
       hidden,
+      busy,
       machine,
       snapshot,
       live,
       destroyFails,
+      get destroyCalls(): number {
+        return destroyCalls
+      },
+      logs,
+      machineError: (id: number): string | null =>
+        (
+          master.db
+            .prepare('SELECT error FROM cloud_machines WHERE id=?')
+            .get(id) as { error: string | null } | undefined
+        )?.error ?? null,
     }
   }
 
@@ -2249,6 +2269,38 @@ describe('A deleted pool', () => {
     assert.equal(left.length, 2)
     assert.equal(left[0], 'snap-old')
     assert.match(left[1]!, /^snap-.*-kept-/)
+  })
+
+  it('keeps a replaced snapshot whose delete failed at retire live, and the sweep deletes it', async () => {
+    const answer: { error?: Error } = { error: new Error('Snapshot is locked') }
+    const r = rig(answer)
+    r.setting.pools.push({ ...kept, image: 'debian-13-x64' })
+    r.snapshot('kept', 'do', 'snap-old', 'debian-13-x64')
+    const id = r.machine('kept', 'do', 'ready', 'debian-13-x64')
+    await r.pools.retire(
+      r.pools.machines().find((m) => m.id === id)!,
+      'Idle for 10 minutes',
+    )
+    assert.deepEqual(r.deleted, [])
+    assert.deepEqual(r.live().map((m) => m.provider_id)[0], 'snap-old')
+    assert.equal(r.live().length, 2)
+    assert(
+      r.logs.includes(
+        'The kept snapshot snap-old was not deleted: Snapshot is locked',
+      ),
+    )
+    // The sweep asks again an hour later, and keeps the newer one.
+    delete answer.error
+    r.clock.now += 3_600_001
+    await r.pools.tick()
+    assert.deepEqual(r.deleted, ['snap-old'])
+    assert.equal(r.live().length, 1)
+    assert.match(r.live()[0]!.provider_id, /^snap-.*-kept-/)
+    assert(
+      r.logs.includes(
+        'Deleted the kept snapshot snap-old: a newer snapshot replaced it',
+      ),
+    )
   })
 
   it('asks again for an account not known now, at once after a transient failure, and an hour after any other', async () => {
@@ -2355,7 +2407,7 @@ describe('A deleted pool', () => {
     )
   })
 
-  it('a VM host’s refusal of one stray holds up none of its others, and is asked again a minute later', async () => {
+  it('a VM host’s refusal of one stray holds up its others for the pass only, and is asked again a minute later', async () => {
     const r = rig()
     r.setting.pools.push(kept)
     r.machine('kept', 'do', 'retiring')
@@ -2365,7 +2417,8 @@ describe('A deleted pool', () => {
       new ProviderError('vm-kept is still being made', 'unavailable', 'host'),
     )
     await r.pools.tick()
-    assert.deepEqual(r.destroyed, ['vm-kept-2'])
+    assert.deepEqual(r.destroyed, [])
+    assert.equal(r.destroyCalls, 1)
     r.destroyFails.delete('vm-kept')
     await r.pools.tick()
     assert.deepEqual(r.destroyed, ['vm-kept-2'])
@@ -2383,5 +2436,207 @@ describe('A deleted pool', () => {
     )
     await d.pools.tick()
     assert.deepEqual(d.destroyed, [])
+  })
+
+  it('asks a VM host that keeps refusing one stray after 1, 2, 4 … minutes, then hourly, and records why', async () => {
+    const r = rig()
+    r.setting.pools.push(kept)
+    const id = r.machine('kept', 'do', 'retiring')
+    r.destroyFails.set(
+      'vm-kept',
+      new ProviderError('vm-kept is locked', 'unavailable', 'host'),
+    )
+    const asked: number[] = []
+    const start = r.clock.now
+    for (let minute = 0; minute <= 200; minute++) {
+      r.clock.now = start + minute * 60_000 + 1
+      const before = r.destroyCalls
+      await r.pools.tick()
+      if (r.destroyCalls > before) asked.push(minute)
+    }
+    assert.deepEqual(asked, [0, 1, 3, 7, 15, 31, 63, 123, 183])
+    assert.equal(r.machineError(id), 'vm-kept is locked')
+    assert.ok(
+      r.logs.some((line) =>
+        line.includes(
+          `Machine ${id} was not destroyed: vm-kept is locked; asking again in an hour`,
+        ),
+      ),
+    )
+  })
+
+  it('a VM host whose requests do not answer holds up no pass: the pass does the cloud account’s work, and the host runs one lane at a time', async () => {
+    const r = rig()
+    r.snapshot('gone', 'do', 'snap-do')
+    r.snapshot('gone', 'host:fp', 'snap-host')
+    let release = (): void => undefined
+    const hung = new Promise<void>((resolve) => (release = resolve))
+    let asked = 0
+    const host = {
+      deleteSnapshot: async (): Promise<void> => {
+        asked++
+        await hung
+      },
+    } as unknown as CloudProvider
+    const providerOf = r.pools.providerOf.bind(r.pools)
+    r.pools.providerOf = (account): CloudProvider | undefined =>
+      account === 'host:fp' ? host : providerOf(account)
+    const pass = async (): Promise<void> => {
+      await (r.pools as unknown as { pass: () => Promise<void> }).pass()
+    }
+    await pass()
+    assert.deepEqual(r.deleted, ['snap-do'])
+    assert.equal(asked, 1)
+    // The host's lane is still out: the next pass starts no other.
+    await pass()
+    assert.equal(asked, 1)
+    release()
+    await r.pools.settled()
+    assert.deepEqual(r.live(), [])
+  })
+
+  it('pairs a VM host’s machines in the host’s own lane: a host whose calls hang holds up no pass and no other account’s pairing', async () => {
+    const r = rig()
+    // Both lost their pairing material (a restarted master), so each pass
+    // discards them: the cloud one in the pass, the host's in its lane.
+    const cloudId = r.machine('gone', 'do', 'pairing')
+    const hostId = r.machine('gone', 'host:fp', 'pairing')
+    let release = (): void => undefined
+    const hung = new Promise<void>((resolve) => (release = resolve))
+    const destroys: string[] = []
+    const host = {
+      destroy: async (id: string): Promise<void> => {
+        destroys.push(id)
+        await hung
+      },
+    } as unknown as CloudProvider
+    const providerOf = r.pools.providerOf.bind(r.pools)
+    r.pools.providerOf = (account): CloudProvider | undefined =>
+      account === 'host:fp' ? host : providerOf(account)
+    const pass = async (): Promise<void> => {
+      await (r.pools as unknown as { pass: () => Promise<void> }).pass()
+    }
+    await pass()
+    assert.deepEqual(r.destroyed, ['vm-gone'])
+    assert.equal(
+      r.pools.machines().find((row) => row.id === cloudId),
+      undefined,
+    )
+    assert.deepEqual(destroys, ['vm-gone-2'])
+    // The host's pairing lane is still out: the next pass starts no other.
+    await pass()
+    assert.deepEqual(destroys, ['vm-gone-2'])
+    release()
+    await r.pools.settled()
+    assert.equal(
+      r.pools.machines().find((row) => row.id === hostId),
+      undefined,
+    )
+  })
+
+  it('retires a VM host’s chosen machine only if it is still idle when its lane reaches it', async () => {
+    const r = rig()
+    const first = r.machine('gone', 'host:fp')
+    const second = r.machine('gone', 'host:fp')
+    const destroys: string[] = []
+    const host = {
+      powerOff: async (): Promise<void> => await Promise.resolve(),
+      destroy: async (id: string): Promise<void> => {
+        destroys.push(id)
+        // A stage takes the second machine while the first retires.
+        r.busy.add('fp-gone-2')
+        await Promise.resolve()
+      },
+    } as unknown as CloudProvider
+    const providerOf = r.pools.providerOf.bind(r.pools)
+    r.pools.providerOf = (account): CloudProvider | undefined =>
+      account === 'host:fp' ? host : providerOf(account)
+    await r.pools.tick()
+    assert.deepEqual(destroys, ['vm-gone'])
+    assert.deepEqual(
+      r.pools.machines().map((row) => [row.id, row.state]),
+      [[second, 'ready']],
+    )
+    assert.notEqual(first, second)
+    // Once the stage is done, the next pass retires it.
+    r.busy.delete('fp-gone-2')
+    await r.pools.tick()
+    assert.deepEqual(destroys, ['vm-gone', 'vm-gone-2'])
+    assert.deepEqual(r.pools.machines(), [])
+  })
+
+  it('hands a reconciled VM host’s unrecorded VMs and snapshots to the stray sweep, and backs off a host that refuses its reconcile', async () => {
+    const r = rig()
+    r.setting.pools.push({ ...kept, account: 'host:fp' })
+    let listing: Error | undefined = new ProviderError(
+      'The VM host could not list its VMs',
+      'unavailable',
+      'host',
+    )
+    let lists = 0
+    const destroys: string[] = []
+    const deletes: string[] = []
+    const host = {
+      list: async () => {
+        lists++
+        if (listing != null) throw listing
+        return await Promise.resolve([
+          { id: 'mason-pool-abc-x', name: 'mason-pool-abc-x' },
+        ])
+      },
+      snapshots: async () =>
+        await Promise.resolve([
+          { id: 'mason-pool-abc-s', name: 'mason-pool-abc-s' },
+        ]),
+      destroy: async (id: string) => {
+        destroys.push(id)
+        await Promise.resolve()
+        throw new ProviderError(`${id} is locked`, 'unavailable', 'host')
+      },
+      deleteSnapshot: async (id: string) => {
+        deletes.push(id)
+        await Promise.resolve()
+      },
+    } as unknown as CloudProvider
+    const providerOf = r.pools.providerOf.bind(r.pools)
+    r.pools.providerOf = (account): CloudProvider | undefined =>
+      account === 'host:fp' ? host : providerOf(account)
+    await r.pools.reconcile()
+    assert.equal(lists, 1)
+    // The host's own refusal: asked again a minute later, then two.
+    await r.pools.tick()
+    assert.equal(lists, 2)
+    await r.pools.tick()
+    assert.equal(lists, 2)
+    assert(
+      r.logs.includes(
+        'VM host fp was not reconciled: The VM host could not list its VMs; asking again in 1 minutes',
+      ),
+    )
+    r.clock.now += 60_001
+    await r.pools.tick()
+    assert.equal(lists, 3)
+    // Then it answers: its unrecorded VM and snapshot go to the sweep, and
+    // a VM it will not delete yet is asked after a minute, not every pass.
+    listing = undefined
+    r.clock.now += 120_001
+    await r.pools.tick()
+    assert.equal(lists, 4)
+    assert(
+      r.logs.includes(
+        'VM host fp was reconciled: 1 machines and 1 snapshots it has no record of go',
+      ),
+    )
+    // The VM's refusal holds the host's other strays to the next pass.
+    assert.deepEqual(destroys, ['mason-pool-abc-x'])
+    assert.deepEqual(deletes, [])
+    await r.pools.tick()
+    assert.deepEqual(deletes, ['mason-pool-abc-s'])
+    await r.pools.tick()
+    assert.equal(lists, 4)
+    assert.deepEqual(destroys, ['mason-pool-abc-x'])
+    r.clock.now += 60_001
+    await r.pools.tick()
+    assert.deepEqual(destroys, ['mason-pool-abc-x', 'mason-pool-abc-x'])
   })
 })

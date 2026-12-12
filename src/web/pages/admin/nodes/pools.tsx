@@ -5,7 +5,14 @@
 // region, size and image, a host's with its vCPUs, memory and storage
 // (hostPools.tsx); Remove is a tier-2 Alert. A VM host pool's machines
 // offer Screen sharing.
-import { useId, useMemo, useState, type FormEvent, type JSX } from 'react'
+import {
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type JSX,
+} from 'react'
 import { Link } from 'react-router'
 import { asUnknown } from 'cleaners'
 import type { CloudBudget } from '../../../../shared/api/admin.js'
@@ -31,7 +38,7 @@ import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
-import { StepperInput, TextInput } from '../../../ui/Field.js'
+import { CheckboxInput, StepperInput, TextInput } from '../../../ui/Field.js'
 import { Icon } from '../../../ui/Icon.js'
 import { FormSection, LargeSheet, useDraft } from '../../../ui/LargeSheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
@@ -104,6 +111,8 @@ interface PoolForm {
   cpus: number
   memoryGb: number
   diskGb: number
+  /** A Proxmox pool's: each machine gets a public address. */
+  publicIp: boolean
 }
 
 function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
@@ -123,6 +132,7 @@ function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
     cpus: pool?.cpus ?? local?.cpus ?? 2,
     memoryGb: pool?.memoryGb ?? local?.memoryGb ?? 2,
     diskGb: pool?.diskGb ?? local?.diskGb ?? 20,
+    publicIp: pool?.publicIp === true,
   }
 }
 
@@ -173,6 +183,9 @@ export function PoolSheet({
   // What a setup step answered, until the host's next read says the same.
   const [fresh, setFresh] = useState<VmHostFacts | undefined>()
   const facts = host == null ? undefined : (fresh ?? host.facts)
+  // Whether the sheet is open now: a step's answer can come after it closed.
+  const shown = useRef(open)
+  shown.current = open
   const ready = facts == null || hostReady(facts)
   // Taken when the sheet opens: useDraft adopts it as its key changes.
   const start = useMemo(() => poolStart(target, pool), [target, pool])
@@ -188,6 +201,15 @@ export function PoolSheet({
   const set = (fields: Partial<PoolForm>): void =>
     draft.set((was) => ({ ...was, ...fields }))
   const maxHours = mac ? 8 : 720
+  // A Proxmox node's public addresses; a stored pool that has the option
+  // keeps its checkbox after they are removed, so it can be turned off.
+  const publicAddresses =
+    facts?.backend === 'proxmox' ? (facts.wan?.addresses.length ?? 0) : 0
+  const offersPublicIp =
+    host != null &&
+    facts?.backend === 'proxmox' &&
+    ready &&
+    (publicAddresses > 0 || pool?.publicIp === true)
   const close = (): void => {
     draft.clear()
     setErrors({})
@@ -196,12 +218,16 @@ export function PoolSheet({
     onClose()
   }
   const onFacts = (next: VmHostFacts): void => {
-    setFresh(next)
-    // A host made ready (or given a template) offers its images now.
-    if (facts != null && !hostReady(facts) && hostReady(next))
-      set(localStart(next))
-    else if (form.image === '' && next.images.length > 0)
-      set({ image: next.images[0]!.id })
+    // An answer that comes after the sheet closed only reloads the hosts:
+    // kept, it would stand for them the next time the sheet opens.
+    if (shown.current) {
+      setFresh(next)
+      // A host made ready (or given a template) offers its images now.
+      if (facts != null && !hostReady(facts) && hostReady(next))
+        set(localStart(next))
+      else if (form.image === '' && next.images.length > 0)
+        set({ image: next.images[0]!.id })
+    }
     onHostChanged?.()
   }
   const save = async (event: FormEvent): Promise<void> => {
@@ -255,6 +281,7 @@ export function PoolSheet({
       slots: form.slots,
       ttlMinutes: Number(form.ttlMinutes),
       maxHoursPerNode: Number(form.maxHoursPerNode),
+      ...(offersPublicIp && form.publicIp ? { publicIp: true } : {}),
     }
     if (
       await submit.run(async () => {
@@ -408,6 +435,18 @@ export function PoolSheet({
             autoComplete="off"
             help={`Labels its machines carry, comma-separated, for stages that ask for them. Machines labelled ${SETUP_LABEL} run setup.`}
           />
+          {offersPublicIp && (
+            <CheckboxInput
+              label="Public address"
+              checked={form.publicIp}
+              onChange={(publicIp) => set({ publicIp })}
+              help={
+                publicAddresses > 0
+                  ? `Each machine gets one of ${host.name}’s ${publicAddresses} public ${publicAddresses === 1 ? 'address' : 'addresses'} for its life.`
+                  : `${host.name} has no public addresses now: this pool makes no machines until this is off or an address is added.`
+              }
+            />
+          )}
         </FormSection>
         <FormSection legend="Capacity and retirement">
           {host != null && facts != null ? (
@@ -536,22 +575,31 @@ function PoolRow({
               <li key={machine.id} className="m-row">
                 <span className="m-chip m-chip--mono">{machine.id}</span>
                 <StatusPill status={machine.state} quiet />
-                {machine.address != null && !local && (
+                {machine.publicAddress != null ? (
                   <span className="m-t-mono-sm m-tertiary">
-                    {machine.address}
+                    {machine.publicAddress}
                   </span>
+                ) : (
+                  // A VM host machine's vm:<name> address never shows.
+                  machine.address != null &&
+                  !local && (
+                    <span className="m-t-mono-sm m-tertiary">
+                      {machine.address}
+                    </span>
+                  )
                 )}
                 {canSetUp && canShareScreen(pool, machine) && (
+                  // Its icon alone on every row, so a row that also shows
+                  // a public address keeps one line like the rest.
                   <Button
                     variant="plain"
                     size="sm"
                     icon="desktop_mac"
+                    iconOnly
+                    label={`Screen sharing ${machine.id}`}
                     aria-haspopup="dialog"
-                    aria-label={`Screen sharing ${machine.id}`}
                     onClick={() => setSharing(machine)}
-                  >
-                    Screen sharing
-                  </Button>
+                  />
                 )}
               </li>
             ))}

@@ -188,6 +188,18 @@ describe('VM host pools', function () {
       () => validate({ account: 'host:other' }),
       /pool.account: no VM host other/,
     )
+    // An 8 GB Mac keeps 2 GB for VMs: it runs no macOS VM, and says so.
+    known = facts({ subscribableGb: 2 })
+    assert.throws(
+      () => validate({ image: 'macos-tahoe-base', memoryGb: 4 }),
+      /pool.image: macmini has 2 GB for VMs; macOS Tahoe needs 4/,
+    )
+    assert.equal(validate({ memoryGb: 2 }).pools[0]!.size, '2c-2g-20d')
+    known = facts({ cores: 1 })
+    assert.throws(
+      () => validate({ image: 'macos-tahoe-base' }),
+      /pool.image: macmini has 1 cores for VMs; macOS Tahoe needs 2/,
+    )
     known = facts({ tartVersion: null })
     assert.throws(
       () => validate({}),
@@ -1008,6 +1020,8 @@ export async function work(ctx: Stage) {
       const halfMade = `${tag}-linux-local-${id}`
       fake.add({ name: halfMade })
       fake.online = false
+      // Only what this restart logs.
+      const since = logs.length
       try {
         assert.deepEqual(await pools().reconcile(), {
           machines: 1,
@@ -1027,15 +1041,20 @@ export async function work(ctx: Stage) {
       }
       await c.until(
         () =>
-          logs.some((line) =>
-            line.startsWith(`VM host ${fp} was reconciled: 1 machines`),
-          )
+          logs
+            .slice(since)
+            .some((line) => line.startsWith(`VM host ${fp} was reconciled: `))
             ? true
             : undefined,
         20_000,
         'the host is reconciled',
       )
-      assert(!fake.vms.has(halfMade))
+      // The half-made VM goes through the stray sweep, in the host's lane.
+      await c.until(
+        () => (fake.vms.has(halfMade) ? undefined : true),
+        20_000,
+        'the half-made VM is destroyed',
+      )
       assert.equal((await finish(await run())).status, 'succeeded')
     })
 
@@ -1076,12 +1095,17 @@ export async function work(ctx: Stage) {
           ),
         ),
       )
-      // The host after it was reconciled: the row and the VM are gone.
+      // The host after it was reconciled: the row is gone, and the VM goes
+      // with the stray sweep in the host's lane.
       assert.equal(
         machines().find((row) => row.id === id),
         undefined,
       )
-      assert(!fake.vms.has(halfMade))
+      await c.until(
+        () => (fake.vms.has(halfMade) ? undefined : true),
+        20_000,
+        'the half-made VM is destroyed',
+      )
     })
 
     it('U4.29 a host that reconnects without its VM host facts keeps its VMs, strays and reconcile until they are back', async () => {
