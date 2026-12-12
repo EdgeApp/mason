@@ -311,10 +311,15 @@ describe('Proxmox VM host', () => {
       vm.config.cicustom,
       'user=mason-snippets:snippets/mason-pool-abc-linux-1.yaml',
     )
-    const snippet = readFileSync(
-      path.join(dir, 'snippets', 'snippets', 'mason-pool-abc-linux-1.yaml'),
-      'utf8',
+    const snippetFile = path.join(
+      dir,
+      'snippets',
+      'snippets',
+      'mason-pool-abc-linux-1.yaml',
     )
+    const snippet = readFileSync(snippetFile, 'utf8')
+    // It holds the VM's secrets: only its writer and root read it.
+    assert.equal(statSync(snippetFile).mode & 0o777, 0o600)
     assert.ok(snippet.startsWith('#!/bin/bash\n'))
     assert.ok(
       snippet.indexOf('qemu-guest-agent') < snippet.indexOf('echo pair'),

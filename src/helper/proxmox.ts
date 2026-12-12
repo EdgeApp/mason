@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   chownSync,
   createReadStream,
   createWriteStream,
@@ -292,9 +293,13 @@ export async function proxmoxSetup(
   }
   const snippetsDir = context.paths.snippets ?? SNIPPETS_DIR
   const snippetFiles = path.join(snippetsDir, 'snippets')
-  mkdirSync(snippetFiles, { recursive: true, mode: 0o755 })
-  for (const dirPath of [snippetsDir, snippetFiles])
+  // A VM's user data holds its pairing secret, TLS key or SSH host key:
+  // only Mason's user (which writes it) and root (Proxmox) may read it.
+  mkdirSync(snippetFiles, { recursive: true, mode: 0o700 })
+  for (const dirPath of [snippetsDir, snippetFiles]) {
     chownSync(dirPath, context.user.uid, context.user.gid)
+    chmodSync(dirPath, 0o700)
+  }
   if (!info.snippets) {
     // Storage is cluster-wide: a second node adds itself to the list.
     const existing = (

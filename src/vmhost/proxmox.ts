@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -662,8 +663,10 @@ export class ProxmoxHost {
       try {
         if (task != null) await api.task(task, 10 * 60_000)
         const file = this.snippet(name)
-        mkdirSync(path.dirname(file), { recursive: true })
-        writeFileSync(file, snippet, { mode: 0o644 })
+        // It holds the VM's secrets: Proxmox reads it as root.
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+        writeFileSync(file, snippet, { mode: 0o600 })
+        chmodSync(file, 0o600)
         await api.run('PUT', `${vm}/config`, {
           cores: spec.cpus,
           sockets: 1,

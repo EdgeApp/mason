@@ -378,6 +378,8 @@ describe('Proxmox helper operations', () => {
       'pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --users mason@pve --tokens mason@pve!espresso2',
     ])
     assert.ok(existsSync(path.join(node.root, 'snippets', 'snippets')))
+    for (const dir of ['snippets', path.join('snippets', 'snippets')])
+      assert.equal(statSync(path.join(node.root, dir)).mode & 0o777, 0o700)
     assert.deepEqual(node.tokenFile(), {
       node: 'espresso2',
       tokenId: 'mason@pve!espresso2',
