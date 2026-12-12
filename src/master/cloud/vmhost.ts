@@ -390,7 +390,9 @@ export class VmHostProvider implements CloudProvider {
   }
 
   async hasSnapshot(id: string): Promise<boolean> {
-    return await this.host.hasSnapshot(id)
+    return await this.host.hasSnapshot(id).catch((error: unknown) => {
+      throw providerError(error)
+    })
   }
 
   async deleteSnapshot(id: string): Promise<void> {

@@ -195,7 +195,9 @@ describe('VM host pools', function () {
           ? { name: 'kefir', facts: known }
           : undefined,
     )
-    const pool = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    const pool = (
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
       name: 'linux-local',
       type: 'linux-local',
       account: 'host:kefir-fp',
@@ -205,7 +207,9 @@ describe('VM host pools', function () {
       diskGb: 200,
       ...extra,
     })
-    const other = (extra: Record<string, unknown> = {}): Record<string, unknown> =>
+    const other = (
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> =>
       pool({ name: 'other', type: 'other', ...extra })
     const save = (
       pools: Array<Record<string, unknown>>,
@@ -674,9 +678,7 @@ export async function work(ctx: Stage) {
         await c.until(
           () =>
             clones() - before === failures &&
-            /failed its setup/.test(
-              pools().demand('linux-local')?.reason ?? '',
-            )
+            /failed its setup/.test(pools().demand('linux-local')?.reason ?? '')
               ? true
               : undefined,
           20_000,
@@ -775,6 +777,53 @@ export async function work(ctx: Stage) {
       assert(!logs.some((line) => /did not pair in time/.test(line)))
       offset += 2 * MINUTE
       await c.until(() => machines().length === 0, 20_000, 'it retires')
+    })
+
+    it('U4.22 an offline host makes no machine rows and no strays: its pool waits, and a refused create is not swept', async () => {
+      offset += 10 * MINUTE + 1000
+      const rows = (): number =>
+        (
+          pools()
+            .db.prepare('SELECT COUNT(*) AS n FROM cloud_machines')
+            .get() as {
+            n: number
+          }
+        ).n
+      const registry = c.master.master!.registry as Json
+      const link = registry.link
+      registry.link = (fingerprint: string): unknown =>
+        fingerprint === fp ? undefined : link.call(registry, fingerprint)
+      try {
+        const before = rows()
+        const answer = pools().demand('linux-local')
+        assert.equal(answer?.serving, false)
+        assert.equal(
+          answer?.reason,
+          "The linux-local pool's VM host kefir is offline",
+        )
+        assert.equal(rows(), before)
+      } finally {
+        registry.link = link
+      }
+      // The link is up but the host answers that it is offline: the create
+      // never left the master, so nothing is left to remove.
+      fake.online = false
+      try {
+        assert.equal(pools().demand('linux-local')?.serving, true)
+        await c.until(
+          () =>
+            /refused a new linux-local machine \(unavailable\)/.test(
+              pools().demand('linux-local')?.reason ?? '',
+            )
+              ? true
+              : undefined,
+          10_000,
+          'the refusal',
+        )
+        assert.equal(pools().strays.size, 0)
+      } finally {
+        fake.online = true
+      }
     })
 
     it('U4.9 a macOS pool makes Macs, and its first boot installs Mason for the user and the worker with sudo', async () => {

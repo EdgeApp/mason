@@ -969,6 +969,13 @@ export class Pools {
           : `The ${pool.name} pool's cloud account ${pool.account} is gone: add it on the Cloud page`,
         serving: false,
       }
+    // An offline host's pool waits for it: a create could not reach it.
+    const host = hostOf(pool.account)
+    if (host != null && this.options.registry.link(host) == null)
+      return {
+        reason: `The ${pool.name} pool's VM host ${this.options.registry.get(host)?.name ?? host} is offline`,
+        serving: false,
+      }
     const installer = this.installer(pool)
     if (typeof installer === 'string')
       return { reason: installer, serving: false }
@@ -1289,12 +1296,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
         )
         .run(this.now(), (error as Error).message, id)
-      // A VM host goes on with a create whose link dropped; a refusal for
-      // room made nothing.
-      if (
-        onVmHost(pool) &&
-        !(error instanceof ProviderError && error.kind === 'capacity')
-      ) {
+      // A VM host goes on with a create whose link dropped mid-request; a
+      // provider's own refusal (no room, or the host offline before the
+      // request left) made nothing.
+      if (onVmHost(pool) && !(error instanceof ProviderError)) {
         this.strays.set(name, pool.account)
         await this.sweepStrays()
       }
@@ -1312,7 +1317,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   /** Removes the VMs failed creates may have left, each once its host answers. */
   private async sweepStrays(): Promise<void> {
+    // A host that is offline, or whose link dropped, is asked once a pass.
+    const waiting = new Set<string>()
     for (const [name, account] of this.strays) {
+      if (waiting.has(account)) continue
       const provider = this.providerOf(account)
       if (provider == null) {
         this.strays.delete(name)
@@ -1328,7 +1336,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           (error instanceof ProviderError && error.kind === 'unavailable') ||
           (error instanceof LinkError &&
             (error.code === 'closed' || error.code === 'timeout'))
-        if (!transient) this.strays.delete(name)
+        if (transient) waiting.add(account)
+        else this.strays.delete(name)
       }
     }
   }
