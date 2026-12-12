@@ -219,9 +219,17 @@ export interface WorkerOptions {
   identityReset?: () => { ok: boolean; output: string } | undefined
 }
 
-/** Runs `LINUX_IDENTITY_RESET` as this process's user (a pool machine's worker is root). */
-function linuxIdentityReset(): { ok: boolean; output: string } | undefined {
-  if (process.platform !== 'linux') return undefined
+/**
+ * Runs `LINUX_IDENTITY_RESET` when this worker is root. A worker that runs
+ * as a service user (as Mason's service always does) cannot clear the
+ * machine ID, so it leaves the reset undone (undefined), and the master
+ * runs it as root through the VM's host before the snapshot.
+ */
+export function linuxIdentityReset(
+  platform: NodeJS.Platform = process.platform,
+  uid: number | undefined = process.getuid?.(),
+): { ok: boolean; output: string } | undefined {
+  if (platform !== 'linux' || uid !== 0) return undefined
   try {
     return {
       ok: true,

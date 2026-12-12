@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
-import { WorkerRuntime } from '../worker/stage.js'
+import { linuxIdentityReset, WorkerRuntime } from '../worker/stage.js'
 import {
   cloneIdentity,
   LINUX_IDENTITY_RESET,
@@ -137,6 +137,29 @@ describe('Clone identity', () => {
       remaining: [],
     })
     assert.equal(calls, 3)
+  })
+
+  it('U4.23 a worker that is not root leaves the machine ID to the master, so its scrub neither removes nor keeps it', () => {
+    // Mason's service runs as a service user: the reset is not tried.
+    assert.equal(linuxIdentityReset('linux', 1001), undefined)
+    assert.equal(linuxIdentityReset('darwin', 0), undefined)
+    const dir = root()
+    const runtime = new WorkerRuntime({
+      dir,
+      db: new DatabaseSync(path.join(dir, 'worker.sqlite')),
+      version: '2.5.0',
+      link: (): undefined => undefined,
+      assignment: (): undefined => undefined,
+      helperSocket: path.join(dir, 'helper.sock'),
+      helperWatchMs: 60_000,
+      vmHost: null,
+      identityReset: (): { ok: boolean; output: string } | undefined =>
+        linuxIdentityReset('linux', 1001),
+    })
+    assert.deepEqual(runtime.scrub({ clone: true }), {
+      removed: [],
+      remaining: [],
+    })
   })
 
   it('U4.17 gives a Linux clone a new machine ID and its name as host name, on /etc/hosts too', () => {
