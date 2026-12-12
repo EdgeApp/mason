@@ -863,6 +863,46 @@ export async function work(ctx: Stage) {
       assert.equal(failedPasses(), before)
     })
 
+    it('U4.25 a job’s setup goes to a Linux pool before a macOS pool listed first', async () => {
+      await c.master.master!.settings.set(admin, 'cloud', {
+        monthlyBudget: 0,
+        pools: [
+          {
+            name: 'mac-local',
+            type: 'mac-local',
+            account,
+            image: 'macos-tahoe-base',
+            cpus: 2,
+            memoryGb: 4,
+            diskGb: 50,
+          },
+          {
+            name: 'linux-local',
+            type: 'linux-local',
+            account,
+            image: 'ubuntu',
+            cpus: 2,
+            memoryGb: 2,
+            diskGb: 20,
+          },
+        ],
+      })
+      const p = pools()
+      const demand = p.demand
+      const asked: string[] = []
+      p.demand = (type: string): undefined => {
+        asked.push(type)
+        return undefined
+      }
+      try {
+        p.setupDemand()
+      } finally {
+        p.demand = demand
+      }
+      assert.deepEqual(asked, ['linux-local'])
+      await setPools()
+    })
+
     it('U4.9 a macOS pool makes Macs, and its first boot installs Mason for the user and the worker with sudo', async () => {
       await setPools({ image: 'macos-tahoe-base', memoryGb: 4, diskGb: 50 })
       assert.equal(pools().makesMacs('linux-local'), true)

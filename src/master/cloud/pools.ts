@@ -1013,8 +1013,10 @@ export class Pools {
     const pools = this.pools().filter((entry) =>
       entry.labels.includes(SETUP_LABEL),
     )
-    // A DigitalOcean pool's machine is cheaper and quicker for a setup than a Mac.
-    const pool = pools.find((entry) => entry.provider !== 'nomac') ?? pools[0]
+    // A Linux machine is cheaper and quicker for a setup than a Mac: a
+    // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
+    // its host's two macOS slots.
+    const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
     return pool == null ? undefined : this.demand(pool.type)?.reason
   }
 
