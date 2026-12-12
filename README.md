@@ -139,7 +139,12 @@ Cloud pools card offers **Add a pool on <host>** for each one.
 
 - **A Mac** runs its VMs with [Tart](https://tart.run), as the worker's
   user. Where Tart is missing, the sheet's **Install Tart** installs it from
-  Homebrew (and Homebrew first, below). An image is pulled the first time a
+  Homebrew (and Homebrew first, below). Each VM runs behind softnet, on its
+  own subnet: it reaches the internet and the Mac, never another VM. The
+  helper installs a pinned softnet release, checked by its SHA-256,
+  set-user-ID root in `/Library/Application Support/Mason/softnet`, and
+  until it is there the Mac offers no pool and shows **Install Tart**. An
+  image is pulled the first time a
   machine needs it. A pool's vCPUs may add up to the Mac's cores, and its
   memory to what macOS (4 GB), Mason (1 GB) and the VMs already running
   leave. A Mac runs at most two macOS VMs at once, Apple's licence. A macOS
