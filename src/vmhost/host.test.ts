@@ -390,6 +390,23 @@ describe('a Mac as a VM host', () => {
     assert.equal(tart.vms.has('mason-m0-tm-b'), false)
   })
 
+  it('U2.23 a VM that stopped itself starts with a new screen: one that never shows fails as not started', async () => {
+    const tart = new FakeTart()
+    const { host: vmhost } = host(tart, { vncWaitMs: 0 })
+    await vmhost.create({
+      name: 'mason-m0-tm-v',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    assert.ok(vmhost.vnc('mason-m0-tm-v').port > 0)
+    // Shut down from inside the guest: the host never stopped it.
+    tart.vms.get('mason-m0-tm-v')!.state = 'stopped'
+    tart.printsVnc = false
+    await assert.rejects(vmhost.start('mason-m0-tm-v'), /did not start/)
+  })
+
   it('U2.20 starts a stopped VM again if it fits, and restores one from its snapshot under its own name, size and key', async () => {
     const { tart, host: vmhost, dir } = host()
     await vmhost.create({

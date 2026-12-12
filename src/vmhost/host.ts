@@ -542,6 +542,8 @@ export class VmHost {
         this.resources(),
         await this.ledger(),
       )
+      // A VM that stopped itself left its last run's screen behind.
+      this.vncs.delete(name)
       rmSync(this.file(name, 'log'), { force: true })
       this.starting.set(name, {
         name,
