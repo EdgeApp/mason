@@ -349,6 +349,47 @@ describe('a Mac as a VM host', () => {
     assert.equal(await vmhost.hasSnapshot('dev'), false)
   })
 
+  it('U2.22 a restore holds the lock from its fit check to its clone, so a create meanwhile cannot take the room', async () => {
+    const tart = new FakeTart()
+    const cli = tart.cli()
+    const remove = cli.delete.bind(cli)
+    let racing: Promise<unknown> | undefined
+    // A create asked for just as the restore removes the VM: it would fit
+    // in the room the removed VM left, if it got the lock before the clone.
+    cli.delete = async (name: string): Promise<void> => {
+      await remove(name)
+      if (name === 'mason-m0-tm-a' && racing == null)
+        racing = vmhost
+          .create({
+            name: 'mason-m0-tm-b',
+            image: 'ubuntu',
+            cpus: 8,
+            memoryGb: 1,
+            diskGb: 20,
+          })
+          .then(
+            () => 'made',
+            (error: unknown) => error,
+          )
+      // Time for that create to ask for the lock before the restore goes on.
+      for (let turn = 0; turn < 20; turn++)
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    const { host: vmhost } = host(tart, { tart: cli })
+    await vmhost.create({
+      name: 'mason-m0-tm-a',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 3,
+      diskGb: 30,
+    })
+    await vmhost.snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    const restored = await vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1')
+    assert.equal(restored.state, 'running')
+    assert.ok((await racing) instanceof CapacityError)
+    assert.equal(tart.vms.has('mason-m0-tm-b'), false)
+  })
+
   it('U2.20 starts a stopped VM again if it fits, and restores one from its snapshot under its own name, size and key', async () => {
     const { tart, host: vmhost, dir } = host()
     await vmhost.create({

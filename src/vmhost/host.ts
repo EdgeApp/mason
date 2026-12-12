@@ -297,9 +297,19 @@ export class VmHost {
    * address, and a macOS one a new serial number. A VM that does not fit is
    * refused with `CapacityError`.
    */
-  async create(
+  async create(spec: VmCreate): Promise<VmState> {
+    return await this.make(spec)
+  }
+
+  /**
+   * `create`, or with `replaces` a restore's: the VM of that name is
+   * removed under the same hold of the lock, once the new one fits without
+   * it (its disk not counted again), so no other create takes its room
+   * between the check and the clone.
+   */
+  private async make(
     spec: VmCreate,
-    options: { keepsDisk?: boolean } = {},
+    options: { replaces?: boolean } = {},
   ): Promise<VmState> {
     if (!MASON_NAME.test(spec.name))
       throw new Error(`${spec.name} is not a Mason VM name`)
@@ -328,16 +338,19 @@ export class VmHost {
       memoryMb: spec.memoryGb * 1024,
       diskGb: spec.diskGb,
     }
+    const replaces = options.replaces === true
     await this.lock.run(async () => {
-      const ledger = await this.ledger()
-      if (ledger.some((vm) => vm.name === name))
+      let ledger = await this.ledger()
+      if (replaces) ledger = ledger.filter((vm) => vm.name !== name)
+      else if (ledger.some((vm) => vm.name === name))
         throw new Error(`${name} already exists`)
       // A restored VM keeps the disk it had, so it is not counted again.
       checkFits(
-        { ...shape, diskGb: options.keepsDisk === true ? 0 : shape.diskGb },
+        { ...shape, diskGb: replaces ? 0 : shape.diskGb },
         this.resources(),
         ledger,
       )
+      if (replaces) await this.remove(name)
       await this.options.tart.clone(source, name)
       try {
         const sourceDisk = (await this.options.tart.get(name)).Disk
@@ -553,7 +566,8 @@ export class VmHost {
    * Puts a VM back as one of its snapshots was: the VM is deleted and the
    * snapshot cloned under its name, with the VM's CPUs, memory and disk,
    * and started. The clone keeps the snapshot's key, the VM's own. One
-   * that would not fit without the VM is refused before it is deleted.
+   * that would not fit without the VM is refused before it is deleted, under
+   * the same hold of the host's lock as the clone.
    */
   async restore(name: string, snapshot: string): Promise<VmState> {
     const record = this.own(name)
@@ -561,28 +575,15 @@ export class VmHost {
     if (this.own(snapshot).snapshot !== true)
       throw new Error(`${snapshot} is not a snapshot`)
     const config = await this.options.tart.get(name)
-    const memoryGb = Math.max(1, Math.round(config.Memory / 1024))
-    // Refused while the VM is still there: it must fit once it is gone.
-    checkFits(
-      {
-        os: this.own(snapshot).os,
-        cpus: config.CPU,
-        memoryMb: memoryGb * 1024,
-        diskGb: 0,
-      },
-      this.resources(),
-      (await this.ledger()).filter((vm) => vm.name !== name),
-    )
-    await this.remove(name)
-    return await this.create(
+    return await this.make(
       {
         name,
         from: snapshot,
         cpus: config.CPU,
-        memoryGb,
+        memoryGb: Math.max(1, Math.round(config.Memory / 1024)),
         diskGb: config.Disk,
       },
-      { keepsDisk: true },
+      { replaces: true },
     )
   }
 

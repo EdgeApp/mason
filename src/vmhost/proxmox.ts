@@ -626,34 +626,44 @@ export class ProxmoxHost {
    * snippet's text) and started under the host's lock.
    */
   /**
-   * Clones, configures and starts a VM under the host's lock. A restored
-   * VM keeps the disk it already had, so its disk is not counted again.
+   * Clones, configures and starts a VM under the host's lock. With
+   * `replaces` (a restore), the VM of that name is removed under the same
+   * hold once its copy fits without it, its disk not counted again, so no
+   * other create takes its room in between.
    */
   private async make(
     source: ProxmoxVm,
     spec: Omit<VmCreate, 'image' | 'from' | 'userData'>,
     snippet: string,
-    options: { keepsDisk?: boolean } = {},
+    options: { replaces?: ProxmoxVm } = {},
   ): Promise<VmState> {
     const { config, api } = this.setUp()
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
+    const replaces = options.replaces
     await this.lock.run(async () => {
       const info = await this.capacityInfo(config.node)
-      if (info.vms.some((vm) => vm.name === name))
+      let ledger = this.ledgerOf(info)
+      if (replaces != null) ledger = ledger.filter((vm) => vm.name !== name)
+      else if (info.vms.some((vm) => vm.name === name))
         throw new Error(`${name} already exists`)
       checkFits(
         {
           os: 'linux',
           cpus: spec.cpus,
           memoryMb,
-          diskGb: options.keepsDisk === true ? 0 : spec.diskGb,
+          diskGb: replaces != null ? 0 : spec.diskGb,
         },
         this.resources(info, config.storage),
-        this.ledgerOf(info),
+        ledger,
         this.reserveMb(),
         this.overheadMb,
       )
+      // A restore's VM goes under the same hold, once its copy fits.
+      if (replaces != null) {
+        await this.remove(replaces.vmid, name, replaces.status === 'running')
+        rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
+      }
       const { vmid, task } = await this.startClone(api, config, source.vmid, {
         name,
         pool: PROXMOX_POOL,
@@ -879,23 +889,7 @@ export class ProxmoxHost {
       diskGb: Math.ceil(vm.maxdisk / GIB),
     }
     // Refused while the VM is still there: it must fit once it is gone.
-    const { config } = this.setUp()
-    const info = await this.capacityInfo(config.node)
-    checkFits(
-      {
-        os: 'linux',
-        cpus: spec.cpus,
-        memoryMb: spec.memoryGb * 1024,
-        diskGb: 0,
-      },
-      this.resources(info, config.storage),
-      this.ledgerOf(info).filter((entry) => entry.name !== name),
-      this.reserveMb(),
-      this.overheadMb,
-    )
-    await this.remove(vm.vmid, name, vm.status === 'running')
-    rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
-    return await this.make(source, spec, snippet, { keepsDisk: true })
+    return await this.make(source, spec, snippet, { replaces: vm })
   }
 
   async stop(name: string): Promise<void> {
