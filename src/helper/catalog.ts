@@ -261,8 +261,9 @@ export async function bootstrapHomebrew(
   if (readdirSync(prefix).length > 0)
     throw new Refused(`${prefix} holds files but no Homebrew; move them away`)
   const owner = `${context.user.name}:admin`
-  await context.run('chown', [owner, prefix])
-  await context.run('chmod', ['775', prefix])
+  // -h: a link is changed itself, never the file it points to.
+  await context.run('chown', ['-h', owner, prefix])
+  await context.run('chmod', ['-h', '775', prefix])
   const repository = 'https://github.com/Homebrew/brew'
   let tag: string | undefined
   try {
@@ -297,9 +298,17 @@ export async function bootstrapHomebrew(
   const directories = HOMEBREW_DIRECTORIES.map((name) =>
     path.join(prefix, name),
   )
-  for (const dir of directories) mkdirSync(dir, { recursive: true })
-  await context.run('chown', [owner, ...directories])
-  await context.run('chmod', ['775', ...directories])
+  // The prefix is the user's by now: anything in it that is not a real
+  // directory (a link to /opt/mason, say) is refused, and -h keeps a link
+  // made after this check from being followed.
+  for (const dir of directories) {
+    const stat = lstatSync(dir, { throwIfNoEntry: false })
+    if (stat == null) mkdirSync(dir)
+    else if (stat.isSymbolicLink() || !stat.isDirectory())
+      throw new Refused(`${dir} is not a directory`)
+  }
+  await context.run('chown', ['-h', owner, ...directories])
+  await context.run('chmod', ['-h', '775', ...directories])
   try {
     await context.run(brew, ['update', '--force', '--quiet'], user)
   } catch (error) {

@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
@@ -38,6 +39,8 @@ class BrewMac {
   readonly untrusted = new Set<string>()
   readonly trusted: string[] = []
   readonly installed: string[] = []
+  /** A link the clone leaves in the prefix, by name, to a path. */
+  planted: [string, string] | undefined
   tags =
     'aaaa\trefs/tags/7.0.20\nbbbb\trefs/tags/7.0.19\ncccc\trefs/tags/6.9.9\n'
 
@@ -108,6 +111,11 @@ class BrewMac {
             mkdirSync(path.join(this.prefix, 'bin'), { recursive: true })
             mkdirSync(path.join(this.prefix, 'Library'), { recursive: true })
             writeFileSync(path.join(this.prefix, 'bin', 'brew'), '')
+            if (this.planted != null)
+              symlinkSync(
+                this.planted[1],
+                path.join(this.prefix, this.planted[0]),
+              )
             return ok
           case 'brew': {
             if (args[0] === '--version')
@@ -160,10 +168,11 @@ describe('Homebrew through the helper', () => {
       ) > 0,
     )
     // The prefix is the user's, group admin, 0775, before anything goes in.
-    const chown = lines.indexOf('chown mason:admin $PREFIX')
+    // -h: a link is changed itself, never followed.
+    const chown = lines.indexOf('chown -h mason:admin $PREFIX')
     const clone = lines.findIndex((line) => line.startsWith('git clone'))
     assert(chown > 0 && chown < clone)
-    assert(lines.includes('chmod 775 $PREFIX'))
+    assert(lines.includes('chmod -h 775 $PREFIX'))
     // The newest tag, cloned shallow, as the user, from the user's home.
     assert.equal(
       lines[clone],
@@ -183,7 +192,7 @@ describe('Homebrew through the helper', () => {
     }
     // The standard directories, made and handed to the user after the clone.
     const dirs = lines.find((line) =>
-      line.startsWith('chown mason:admin $PREFIX/bin'),
+      line.startsWith('chown -h mason:admin $PREFIX/bin'),
     )!
     for (const name of [
       'etc',
@@ -198,10 +207,28 @@ describe('Homebrew through the helper', () => {
       'Frameworks',
     ])
       assert(dirs.includes(`$PREFIX/${name}`), name)
-    assert(lines.some((line) => line.startsWith('chmod 775 $PREFIX/bin')))
+    assert(lines.some((line) => line.startsWith('chmod -h 775 $PREFIX/bin')))
     assert(existsSync(path.join(mac.prefix, 'Cellar')))
     assert(lines.includes('$PREFIX/bin/brew update --force --quiet'))
     assert.equal(lines.at(-1), '$PREFIX/bin/brew --version')
+  })
+
+  it('U1.13 refuses a link planted in the prefix and hands nothing outside it to the user', async () => {
+    const mac = new BrewMac()
+    const helperOwn = path.join(mac.root, 'opt')
+    mkdirSync(helperOwn, { recursive: true })
+    mac.planted = ['etc', helperOwn]
+    await assert.rejects(
+      perform('brew.bootstrap', {}, mac.context()),
+      (error: Error) =>
+        error instanceof Refused &&
+        /etc is not a directory/.test(error.message),
+    )
+    assert(
+      !mac
+        .lines()
+        .some((line) => /^(chown|chmod) /.test(line) && line.includes('/bin')),
+    )
   })
 
   it('U1.2 leaves Homebrew that is there alone, and skips Command Line Tools that are', async () => {
