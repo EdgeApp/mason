@@ -13,9 +13,18 @@ import type {
   TestMachineSpend,
   TestMachineState,
 } from '../../shared/api/testMachines.js'
+import {
+  NoFreeAddress,
+  type HostAddresses,
+  type LeaseHolder,
+} from '../addresses/hostAddresses.js'
 import { PAIR_LABEL } from '../addresses/settings.js'
 import { Conflict, NotFound } from '../api.js'
-import { isTransient, type ProviderError } from '../cloud/digitalocean.js'
+import {
+  isTransient,
+  type MachineSpec,
+  type ProviderError,
+} from '../cloud/digitalocean.js'
 import { hostOf } from '../cloud/vmhost.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
@@ -484,7 +493,12 @@ export interface TestMachinesOptions {
   outboundStream?: (id: string) => Promise<Duplex>
   /** The address pool, when the master has one. */
   addresses?: () => MachineAddresses | undefined
+  /** VM hosts' public addresses, which a `publicIp` machine on a VM host leases. */
+  hostAddresses?: () => HostAddresses | undefined
 }
+
+/** A test machine as a lease's holder. */
+const testHolder = (id: string): LeaseHolder => ({ kind: 'test', id })
 
 /**
  * Test machines: records, states, create, destroy, access, and the init
@@ -606,6 +620,7 @@ export class TestMachines extends EventEmitter {
   view(
     row: MachineRow,
     restore: LatestRestore | null = this.latestRestore(row.id),
+    leased: string | null = this.leasedIp(row),
   ): TestMachine {
     return {
       id: row.id,
@@ -621,12 +636,15 @@ export class TestMachines extends EventEmitter {
         ...(row.account == null ? {} : { account: row.account }),
       }),
       capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
-      // A VM host's machine (`vm:<name>`) has no address of its own.
-      ...(row.reach === 'inbound' &&
-      row.address != null &&
-      !row.address.startsWith('vm:')
-        ? { address: row.address }
-        : {}),
+      // A VM host's machine (`vm:<name>`) has no address of its own, only
+      // the public address it leased.
+      ...(leased != null
+        ? { address: leased }
+        : row.reach === 'inbound' &&
+            row.address != null &&
+            !row.address.startsWith('vm:')
+          ? { address: row.address }
+          : {}),
       ...this.pairView(row.id),
       state: row.state,
       ...(row.reason == null ? {} : { reason: row.reason }),
@@ -642,6 +660,23 @@ export class TestMachines extends EventEmitter {
       ...(restore == null ? {} : { restore: restoreView(restore) }),
       ...(row.from_snapshot == null ? {} : { fromSnapshot: row.from_snapshot }),
     }
+  }
+
+  /** The public address a VM host's machine leased; null when it holds none. */
+  private leasedIp(row: MachineRow): string | null {
+    if (hostOf(row.account) == null) return null
+    return (
+      this.options.hostAddresses?.()?.addressOf(testHolder(row.id))?.ip ?? null
+    )
+  }
+
+  /**
+   * The public address a machine is made or restored with: its open lease
+   * on its VM host, with a test machine's open inbound rules.
+   */
+  wanOf(id: string): MachineSpec['wan'] {
+    const lease = this.options.hostAddresses?.()?.addressOf(testHolder(id))
+    return lease == null ? undefined : { ip: lease.ip, inbound: 'open' }
   }
 
   /** The pair a machine holds, as its answer carries it. */
@@ -702,7 +737,15 @@ export class TestMachines extends EventEmitter {
               .all(actor.label)) as unknown as LatestRestore[]
       ).map((restore) => [restore.machine, restore]),
     )
-    return rows.map((row) => this.view(row, restores.get(row.id) ?? null))
+    // Every open lease, in one query.
+    const leases = this.options.hostAddresses?.()?.openTest() ?? new Map()
+    return rows.map((row) =>
+      this.view(
+        row,
+        restores.get(row.id) ?? null,
+        hostOf(row.account) == null ? null : (leases.get(row.id) ?? null),
+      ),
+    )
   }
 
   /**
@@ -771,7 +814,10 @@ export class TestMachines extends EventEmitter {
     // that is unknown or not free is refused here, before any provider is
     // asked; it narrows either resolution to regions with a free pair.
     const addresses = this.options.addresses?.()
-    const accept = addresses?.filter(request)
+    const pairAccept = addresses?.filter(request)
+    // A `publicIp` request without a pair: a VM host resolves only while it
+    // has a free address.
+    const accept = pairAccept ?? this.options.hostAddresses?.()?.filter(request)
     let resolved: Resolved
     let snapshot: string | undefined
     try {
@@ -828,7 +874,7 @@ export class TestMachines extends EventEmitter {
         request,
         resolved,
         snapshot,
-        accept == null ? undefined : addresses,
+        pairAccept == null ? undefined : addresses,
       )
     } catch (error) {
       reservation?.release()
@@ -912,6 +958,19 @@ export class TestMachines extends EventEmitter {
       offer.reach === 'outbound'
         ? randomBytes(32).toString('base64url')
         : undefined
+    // A `publicIp` machine on a VM host leases one of the host's public
+    // addresses in its own transaction; it alone stores `publicIp` true
+    // there, so a NAT machine never claims an address of its own.
+    const host = hostOf(provider.account)
+    const leaseFrom =
+      host != null && request.publicIp === true && request.addressPair !== true
+        ? host
+        : undefined
+    const capabilities =
+      host == null
+        ? offer.capabilities
+        : { ...offer.capabilities, publicIp: leaseFrom != null }
+    let leased: string | undefined
     const now = this.now()
     this.options.database.transaction(() => {
       this.db
@@ -941,7 +1000,7 @@ export class TestMachines extends EventEmitter {
           size.memoryGb,
           size.diskGb,
           size.priceHourly,
-          JSON.stringify(offer.capabilities),
+          JSON.stringify(capabilities),
           offer.reach,
           hostKey.public,
           machineKey.private,
@@ -954,6 +1013,7 @@ export class TestMachines extends EventEmitter {
         )
       this.options.database.audit(actor, 'testMachine.create', id)
       if (addresses != null) addresses.hold(id, request, provider, offer, actor)
+      if (leaseFrom != null) leased = this.leaseFor(id, leaseFrom, offer)
       // Re-checked after the last await: a snapshot deleted meanwhile rolls this back.
       if (snapshot != null) this.snapshots!.use(actor, snapshot)
     })
@@ -981,12 +1041,34 @@ export class TestMachines extends EventEmitter {
             image: offer.image,
             tags: machineTags(this.options.masterId, request.labels),
             userData,
+            ...(leased == null
+              ? {}
+              : { wan: { ip: leased, inbound: 'open' as const } }),
           },
           offer,
         )
       }),
     )
     return this.view(this.row(id)!)
+  }
+
+  /**
+   * Leases a public address of a VM host to a machine being made, in its
+   * transaction: none free now (another create took the last) is a 422.
+   */
+  private leaseFor(id: string, host: string, offer: PlatformOffer): string {
+    const refusal = new MachineRefusal(
+      422,
+      `No free public address in a region that offers ${offer.os} ${offer.version}`,
+    )
+    const hostAddresses = this.options.hostAddresses?.()
+    if (hostAddresses == null) throw refusal
+    try {
+      return hostAddresses.lease(host, testHolder(id))
+    } catch (error) {
+      if (error instanceof NoFreeAddress) throw refusal
+      throw error
+    }
   }
 
   /** The provider a row names, whether or not the setting still names its account. */
@@ -1385,7 +1467,12 @@ export class TestMachines extends EventEmitter {
           ...(upload.exit == null ? {} : { exit: upload.exit }),
           reason: 'the init script could not be written to the machine',
         }
-      const env = this.options.addresses?.()?.initEnv(id)
+      const ip = this.options.hostAddresses?.()?.addressOf(testHolder(id))?.ip
+      const pairEnv = this.options.addresses?.()?.initEnv(id)
+      const env =
+        ip == null && pairEnv == null
+          ? undefined
+          : { ...pairEnv, ...(ip == null ? {} : { MASON_PUBLIC_IP: ip }) }
       const ran = await this.exec(
         client,
         `${
@@ -1523,14 +1610,40 @@ export class TestMachines extends EventEmitter {
           `${id}'s provider ${providerLabel({ name: row.provider, ...(row.account == null ? {} : { account: row.account }) })} is gone; destroy ${row.provider_id} by hand`,
         )
       await provider.destroy(row.provider_id)
+    } else if (
+      this.options.hostAddresses?.()?.addressOf(testHolder(id)) != null
+    ) {
+      // A VM host's machine with a public address and no VM id: whatever
+      // its create's error, before or after a restart, the node may still
+      // be making the VM with the address's MAC. It is destroyed by name
+      // (one never made answers at once) before the lease goes, and the
+      // teardown fails, for the reaper to run again, while its host is
+      // not known.
+      const provider = this.providerOf(row)
+      if (provider?.destroyNamed == null)
+        throw new Error(
+          `${id}'s VM host is not known now; its VM is destroyed before its public address is freed`,
+        )
+      await provider.destroyNamed(id)
     } else if (this.unanswered.has(id)) await this.destroyUnanswered(row)
     this.unanswered.delete(id)
     if (this.stopped) return
-    this.db
-      .prepare(
-        "UPDATE test_machines SET state='destroyed', destroyed_at=?, init_script=NULL WHERE id=? AND state='destroying'",
-      )
-      .run(this.now(), id)
+    // The VM is gone (or was never made): its public address is free again.
+    this.options.database.transaction(() => {
+      this.options
+        .hostAddresses?.()
+        ?.release(
+          testHolder(id),
+          row.reason?.startsWith('create-failed') === true
+            ? 'create-failed'
+            : 'destroy',
+        )
+      this.db
+        .prepare(
+          "UPDATE test_machines SET state='destroyed', destroyed_at=?, init_script=NULL WHERE id=? AND state='destroying'",
+        )
+        .run(this.now(), id)
+    })
     this.lastFailure.delete(id)
     this.outputBytes.delete(id)
   }
@@ -1543,6 +1656,14 @@ export class TestMachines extends EventEmitter {
   private async destroyUnanswered(row: MachineRow): Promise<void> {
     const provider = this.providerOf(row)
     if (provider == null) return
+    // A VM host may still be making the VM, with its public address's MAC:
+    // it is destroyed by name, and a failure (a create still under way, the
+    // host away) fails the teardown, which the reaper runs again. Its
+    // address stays leased until then.
+    if (provider.destroyNamed != null) {
+      await provider.destroyNamed(row.id)
+      return
+    }
     try {
       const found = await this.adopted(row.id, provider, false)
       if (found != null) await provider.destroy(found.id)

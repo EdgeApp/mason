@@ -84,6 +84,12 @@ export interface MachineProvider {
    * reaches (a VM host's, at `vm:<name>`, through the host's link).
    */
   tunnel?(id: string, port: number): Duplex
+  /**
+   * Destroys what a create for the machine `name` made, by its name and
+   * with no listing first; nothing made is destroyed already. A VM host's,
+   * which fails while the host is still making the VM.
+   */
+  destroyNamed?(name: string): Promise<void>
 }
 
 /** A cloud provider as test machines use it: every offer is inbound. */

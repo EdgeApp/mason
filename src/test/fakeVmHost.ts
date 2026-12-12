@@ -11,13 +11,14 @@ import type {
   VmCreate,
   VmSnapshot,
   VmState,
+  VmWan,
 } from '../vmhost/host.js'
 import {
   LINUX_IDENTITY_RESET,
   LINUX_MACHINE_ID_RESET,
   MACOS_BEFORE_COPY,
 } from '../vmhost/identity.js'
-import type { VmHostFacts } from '../shared/api/vmHosts.js'
+import type { VmHostFacts, VmLedgerEntry } from '../shared/api/vmHosts.js'
 import { imageById } from '../vmhost/images.js'
 import { FakeCloud } from './fakeCloud.js'
 import { quietMac } from './fakeMac.js'
@@ -32,6 +33,8 @@ export interface FakeVm {
   snapshot?: true
   mac: string
   ip: string
+  /** The node's public address it holds, with that address's MAC. */
+  wanIp?: string
   machineId: string
   /** The host name its clone identity gave it. */
   hostName?: string
@@ -73,6 +76,8 @@ export class FakeVmHost {
   /** Every VM started again, and every restore: VM and snapshot. */
   readonly started: string[] = []
   readonly restores: Array<[string, string]> = []
+  /** Each restore's `wan`, when it had one: VM and address. */
+  readonly restoredWan: Array<[string, VmWan]> = []
   private nextIp = 2
   private vncServer: Server | undefined
   private vncPort = 0
@@ -91,6 +96,40 @@ export class FakeVmHost {
     this.check()
     if (this.reported == null) throw new Error('The fake VM host has no facts')
     return this.reported
+  }
+
+  /**
+   * The VMs as a node's facts list them, snapshots left out, each with the
+   * public address it holds.
+   */
+  ledger(): VmLedgerEntry[] {
+    return [...this.vms.values()]
+      .filter((vm) => vm.snapshot !== true)
+      .map((vm, index) => ({
+        name: vm.name,
+        os: vm.os,
+        cpus: vm.cpus,
+        memoryMb: 1024,
+        running: vm.state === 'running',
+        mason: vm.name.startsWith('mason-'),
+        vmid: 200 + index,
+        wanIps: vm.wanIp == null ? [] : [vm.wanIp],
+      }))
+  }
+
+  /** Gives a VM a public address: its virtual MAC from the facts, and the address. */
+  private takeWan(vm: FakeVm, wan: VmWan | undefined): void {
+    if (wan == null) return
+    const facts = this.reported
+    const entry =
+      facts?.backend === 'proxmox'
+        ? facts.wan?.addresses.find((address) => address.ip === wan.ip)
+        : undefined
+    if (entry == null)
+      throw new Error(`${wan.ip} is not an address of this node`)
+    vm.wanIp = wan.ip
+    vm.ip = wan.ip
+    vm.mac = entry.mac
   }
 
   /** An error a call throws while set, as a host failing to answer. */
@@ -141,7 +180,9 @@ export class FakeVmHost {
         throw new Error(`${spec.from} is not a snapshot`)
       os = from.os
       machineId = from.machineId
-    } else os = imageById(spec.image!)!.os
+    } else
+      // A Proxmox template's id is no catalog image: a Linux one.
+      os = imageById(spec.image!)?.os ?? 'linux'
     this.created.push(spec)
     const vm: FakeVm = {
       name: spec.name,
@@ -153,6 +194,7 @@ export class FakeVmHost {
       ip: `192.168.64.${this.nextIp++}`,
       machineId,
     }
+    this.takeWan(vm, spec.wan)
     this.vms.set(spec.name, vm)
     this.afterCreate?.(spec)
     return { name: vm.name, state: 'running', os, ip: vm.ip }
@@ -258,18 +300,25 @@ export class FakeVmHost {
     return { name, state: 'running', os: vm.os, ip: vm.ip }
   }
 
-  async restore(name: string, snapshot: string): Promise<VmState> {
+  async restore(
+    name: string,
+    snapshot: string,
+    options: { wan?: VmWan } = {},
+  ): Promise<VmState> {
     this.check()
     const vm = this.own(name)
     const from = this.own(snapshot)
     if (from.snapshot !== true) throw new Error(`${snapshot} is not a snapshot`)
     this.restores.push([name, snapshot])
+    if (options.wan != null) this.restoredWan.push([name, options.wan])
     Object.assign(vm, {
       state: 'running',
       from: snapshot,
       mac: this.random(),
       machineId: from.machineId === '' ? this.random() : from.machineId,
     })
+    delete vm.wanIp
+    this.takeWan(vm, options.wan)
     return { name, state: 'running', os: vm.os, ip: vm.ip }
   }
 

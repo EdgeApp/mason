@@ -15,7 +15,12 @@ import { FakeTart } from '../test/fakeTart.js'
 import type { HostResources } from '../vmhost/capacity.js'
 import { VmHost } from '../vmhost/host.js'
 import { ProxmoxHost, type ProxmoxConfig } from '../vmhost/proxmox.js'
-import { vmHostWanPath, type ProxmoxFacts } from '../shared/api/vmHosts.js'
+import {
+  asVmHostViews,
+  VM_HOSTS_PATH,
+  vmHostWanPath,
+  type ProxmoxFacts,
+} from '../shared/api/vmHosts.js'
 
 const BRIDGE = {
   iface: 'vmbr0',
@@ -313,5 +318,252 @@ describe('/api/v2/cloud/vm-hosts/:fingerprint/wan/:ip', function () {
       ['198.51.100.135'],
     )
     assert.equal(helperCalls.length, calls)
+  })
+})
+
+describe('VM hosts’ public address leases on the master', function () {
+  this.timeout(60_000)
+  let c: Cluster
+  let vmh4Dir: string
+  const helperCalls: Array<Record<string, unknown>> = []
+  let manager: string
+
+  before(async () => {
+    const root = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'vmhosts-leases-'),
+    )
+    const fake = new FakeProxmox()
+    fake.firewall = { enable: true, ebtables: true }
+    // VM 150, made outside Mason, holds .135 by its virtual MAC.
+    fake.add({
+      vmid: 150,
+      name: 'outsider',
+      status: 'running',
+      config: { net0: 'virtio=02:50:56:01:0c:f3,bridge=vmbr0' },
+    })
+    vmh4Dir = path.join(root, 'vmh4')
+    mkdirSync(vmh4Dir, { recursive: true })
+    writeFileSync(
+      path.join(vmh4Dir, 'proxmox-token'),
+      JSON.stringify({
+        ...fake.config({ bridge: 'vmnet', storage: 'local' }),
+        node: 'vmh4',
+        tokenId: 'mason@pve!vmh4',
+        wan: {
+          bridge: 'vmbr0',
+          addresses: [
+            { ip: '198.51.100.135', mac: '02:50:56:01:0c:f3' },
+            { ip: '198.51.100.136', mac: '02:50:56:01:0c:64' },
+          ],
+        },
+      } satisfies ProxmoxConfig),
+      { mode: 0o600 },
+    )
+    const socket = path.join(vmh4Dir, 'helper.sock')
+    writeFileSync(socket, '')
+    c = await cluster(path.join(root, 'cluster'), {
+      workers: [
+        {
+          name: 'vmh4',
+          type: 'pve-linux',
+          vmHostOnly: true,
+          workerOptions: {
+            helperSocket: socket,
+            vmHost: new ProxmoxHost({
+              dir: vmh4Dir,
+              helper: async (): Promise<unknown> =>
+                fake.nodeInfo({ node: 'vmh4', publicBridge: BRIDGE }),
+              resources: (): { cores: number; memoryMb: number } => ({
+                cores: 12,
+                memoryMb: 62 * 1024,
+              }),
+              zfsCacheMb: (): number => 0,
+              arch: 'x64',
+            }),
+            helper: wanHelper(vmh4Dir, helperCalls),
+          },
+        },
+      ],
+    })
+    await c.until(
+      () => c.master.master!.vmHosts.facts(c.fingerprint('vmh4')) != null,
+      10_000,
+      'vmh4 reports its VM host',
+    )
+    manager = c.master.master!.keys.create(localOperator, {
+      role: 'manager',
+      name: 'mgr',
+    }).token
+  })
+  after(async () => {
+    await c?.close()
+  })
+
+  it('U3.16, U3.17, U3.12 lists each address’s holder, refuses to re-MAC or remove a leased one, and refuses to remove the node while a live machine leases one', async () => {
+    const master = c.master.master!
+    const fp = c.fingerprint('vmh4')
+    const db = master.database.db
+    const vm = (id: string): string => `mason-${master.masterId}-${id}`
+    db.prepare(
+      `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,state,created_at,expires_at)
+       VALUES(?,'key:k1','U3','[]','{}','ubuntu','24.04','x64','proxmox',?,'local-vmh4','1c-1g-10d',1,1,10,0,'{"publicIp":true,"addressPair":false,"snapshot":true}','inbound',?,?,22,'h','m','ready',1,?)`,
+    ).run(
+      'tm-pub0000001',
+      `host:${fp}`,
+      vm('tm-pub0000001'),
+      `vm:${vm('tm-pub0000001')}`,
+      Date.now() + 3_600_000,
+    )
+    // .135 is VM 150's: the lease takes .136.
+    assert.equal(
+      master.hostAddresses.lease(fp, { kind: 'test', id: 'tm-pub0000001' }),
+      '198.51.100.136',
+    )
+    const listed = await c.api('GET', VM_HOSTS_PATH, undefined, manager)
+    assert.equal(listed.status, 200, listed.text)
+    const view = asVmHostViews(listed.json).find(
+      (host) => host.fingerprint === fp,
+    )!
+    assert.deepEqual(view.addresses, [
+      {
+        ip: '198.51.100.135',
+        mac: '02:50:56:01:0c:f3',
+        holder: { kind: 'outside', vmid: 150 },
+      },
+      {
+        ip: '198.51.100.136',
+        mac: '02:50:56:01:0c:64',
+        holder: { kind: 'test', id: 'tm-pub0000001' },
+      },
+    ])
+    const facts = view.facts as ProxmoxFacts
+    assert.deepEqual(
+      facts.wan?.addresses.map((entry) => entry.ip),
+      ['198.51.100.135', '198.51.100.136'],
+    )
+    assert.deepEqual(
+      facts.vms.map((entry) => [entry.vmid, entry.wanIps]),
+      [[150, ['198.51.100.135']]],
+    )
+
+    // A leased address keeps its MAC and stays: the worker is not asked.
+    const calls = helperCalls.length
+    const remac = await c.api(
+      'PUT',
+      vmHostWanPath(fp, '198.51.100.136'),
+      { mac: '02:50:56:01:0c:99' },
+      manager,
+    )
+    assert.deepEqual(
+      [remac.status, remac.json.error],
+      [409, '198.51.100.136 of vmh4 is leased to test machine tm-pub0000001'],
+    )
+    const removed = await c.api(
+      'DELETE',
+      vmHostWanPath(fp, '198.51.100.136'),
+      undefined,
+      manager,
+    )
+    assert.deepEqual(
+      [removed.status, removed.json.error],
+      [409, '198.51.100.136 of vmh4 is leased to test machine tm-pub0000001'],
+    )
+    assert.equal(helperCalls.length, calls)
+    // The same MAC, in any case, changes nothing and passes; so does another address.
+    const same = await c.api(
+      'PUT',
+      vmHostWanPath(fp, '198.51.100.136'),
+      { mac: '02:50:56:01:0C:64' },
+      manager,
+    )
+    assert.equal(same.status, 200, same.text)
+    const added = await c.api(
+      'PUT',
+      vmHostWanPath(fp, '198.51.100.173'),
+      { mac: '02:50:56:01:0c:84' },
+      manager,
+    )
+    assert.deepEqual([added.status, added.json.ok], [200, true])
+    // Once released, the guard lets it go.
+    master.hostAddresses.lease(fp, { kind: 'test', id: 'tm-gone0000001' })
+    const leased = await c.api(
+      'DELETE',
+      vmHostWanPath(fp, '198.51.100.173'),
+      undefined,
+      manager,
+    )
+    assert.equal(leased.status, 409)
+    master.hostAddresses.release(
+      { kind: 'test', id: 'tm-gone0000001' },
+      'destroy',
+    )
+    const freed = await c.api(
+      'DELETE',
+      vmHostWanPath(fp, '198.51.100.173'),
+      undefined,
+      manager,
+    )
+    assert.deepEqual([freed.status, freed.json.ok], [200, true])
+    await c.api(
+      'PUT',
+      vmHostWanPath(fp, '198.51.100.173'),
+      { mac: '02:50:56:01:0c:84' },
+      manager,
+    )
+
+    // A pool machine leases .173; the node is not removed while either lives.
+    const pool = String(
+      db
+        .prepare(
+          "INSERT INTO cloud_machines(pool,provider_id,size,state,created_at,account) VALUES('ci',?,'2c-4g-20d','ready',1,?)",
+        )
+        .run(vm('ci-1'), `host:${fp}`).lastInsertRowid,
+    )
+    assert.equal(
+      master.hostAddresses.lease(fp, { kind: 'pool', id: pool }),
+      '198.51.100.173',
+    )
+    const refused = await c.api('DELETE', `/api/v2/nodes/${fp}`, undefined)
+    assert.deepEqual(
+      [refused.status, refused.json.error],
+      [
+        409,
+        `vmh4 leases public addresses to test machine tm-pub0000001, ci · ${pool}; destroy them first`,
+      ],
+    )
+    assert.notEqual(master.registry.get(fp), undefined)
+    const open = (): Array<[string, string | null]> =>
+      (
+        db
+          .prepare(
+            "SELECT holder, release_via FROM host_address_leases WHERE holder IN ('tm-pub0000001',?) ORDER BY id",
+          )
+          .all(pool) as Array<{ holder: string; release_via: string | null }>
+      ).map((row) => [row.holder, row.release_via])
+    assert.deepEqual(open(), [
+      ['tm-pub0000001', null],
+      [pool, null],
+    ])
+    // The node is gone for good: the machine's destroy fails unavailable,
+    // and its stored facts keep listing what they listed.
+    await c.stopWorker('vmh4')
+    await c.until(() => master.registry.link(fp) == null, 5000, 'vmh4 offline')
+    await master.testMachines.destroy(localOperator, 'tm-pub0000001')
+    await master.testMachines.settled('tm-pub0000001')
+    assert.equal(master.testMachines.row('tm-pub0000001')!.state, 'destroying')
+    db.prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?").run(
+      Number(pool),
+    )
+    assert.deepEqual(open(), [
+      ['tm-pub0000001', null],
+      [pool, null],
+    ])
+    const gone = await c.api('DELETE', `/api/v2/nodes/${fp}`, undefined)
+    assert.equal(gone.status, 200, gone.text)
+    assert.equal(master.registry.get(fp), undefined)
+    assert.deepEqual(open(), [
+      ['tm-pub0000001', 'host-removed'],
+      [pool, 'host-removed'],
+    ])
   })
 })

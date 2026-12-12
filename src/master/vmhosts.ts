@@ -3,6 +3,7 @@ import { LinkError, streamDuplex, type Link } from '../link/link.js'
 import type {
   ProxmoxStepResult,
   TartInstallResult,
+  VmHostAddress,
   VmHostFacts,
   VmHostView,
 } from '../shared/api/vmHosts.js'
@@ -37,8 +38,16 @@ export interface VmHostsOptions {
    * which their pool wipes and recycles.
    */
   excluded?: (fingerprint: string) => boolean
-  /** How long a listing waits for an online node's fresh facts. */
+  /**
+   * How long a listing waits for an online node's fresh facts before it
+   * shows the ones the node last reported; the request runs on, to
+   * `factsTimeoutMs`, shared by the listings that overlap it.
+   */
+  factsWaitMs?: number
+  /** How long a node's facts request may take. */
   factsTimeoutMs?: number
+  /** A Proxmox node's public addresses and their holders, for the listing. */
+  addresses?: (fingerprint: string) => VmHostAddress[] | undefined
 }
 
 const MINUTE = 60_000
@@ -195,6 +204,9 @@ export class RemoteVmHost {
  * online or not. An offline one keeps the facts it last reported.
  */
 export class VmHosts {
+  /** Each node's facts request still out, shared by the listings that wait on it. */
+  private readonly asking = new Map<string, Promise<VmHostFacts | undefined>>()
+
   constructor(private readonly options: VmHostsOptions) {}
 
   /** A node that hosts VMs, with its name and last reported facts. */
@@ -252,26 +264,58 @@ export class VmHosts {
     return node == null ? undefined : { name: node.name, facts: node.facts }
   }
 
-  /** Every VM host, each online one's facts asked afresh. */
+  /**
+   * A node's facts asked afresh, waiting at most `factsWaitMs`: a node
+   * whose facts are slow (a Proxmox node reads its ledger with one `pvesh`
+   * call after another) holds up no other node's listing. Past the wait,
+   * none: the listing shows the facts the node last reported, which its
+   * worker sends again after every change it makes.
+   */
+  private async freshFacts(
+    fingerprint: string,
+    link: { request: Link['request'] },
+  ): Promise<VmHostFacts | undefined> {
+    let asking = this.asking.get(fingerprint)
+    if (asking == null) {
+      asking = link
+        .request('vmhost.facts', {}, this.options.factsTimeoutMs ?? MINUTE)
+        .then((facts) => facts as VmHostFacts)
+        .catch(() => undefined)
+        .finally(() => this.asking.delete(fingerprint))
+      this.asking.set(fingerprint, asking)
+    }
+    let timer: NodeJS.Timeout | undefined
+    const waited = new Promise<undefined>((resolve) => {
+      const wait = setTimeout(() => {
+        resolve(undefined)
+      }, this.options.factsWaitMs ?? 2000)
+      wait.unref()
+      timer = wait
+    })
+    const facts = await Promise.race([asking, waited])
+    clearTimeout(timer)
+    return facts
+  }
+
+  /**
+   * Every VM host, each online one's facts asked afresh, and a Proxmox
+   * node's addresses with their holders.
+   */
   async list(): Promise<VmHostView[]> {
     return await Promise.all(
       this.hosting().map(async (node): Promise<VmHostView> => {
         const link = this.options.nodes.link(node.fingerprint)
-        let facts = node.facts
-        if (link != null)
-          facts =
-            ((await link
-              .request(
-                'vmhost.facts',
-                {},
-                this.options.factsTimeoutMs ?? 10_000,
-              )
-              .catch(() => undefined)) as VmHostFacts | undefined) ?? facts
+        const facts =
+          link == null
+            ? node.facts
+            : ((await this.freshFacts(node.fingerprint, link)) ?? node.facts)
+        const addresses = this.options.addresses?.(node.fingerprint)
         return {
           fingerprint: node.fingerprint,
           name: node.name,
           online: link != null,
           facts,
+          ...(addresses == null ? {} : { addresses }),
         }
       }),
     )

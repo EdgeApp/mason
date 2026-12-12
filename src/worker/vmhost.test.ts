@@ -249,7 +249,41 @@ describe('a worker as a VM host', () => {
     await mac.runtime.stop()
   })
 
-  it('U6.25 removes a VM whose destroy came, or whose link closed, while it was made', async () => {
+  it('U3.18 on a Mac, node.inventory drops a destroyed VM and a snapshot’s stopped VM after the answers', async () => {
+    const mac = worker()
+    mac.tart.installed = true
+    for (const name of ['mason-m0-tm-a', 'mason-m0-tm-b'])
+      await mac.master.request('vmhost.create', {
+        name,
+        image: 'ubuntu',
+        cpus: 2,
+        memoryGb: 2,
+        diskGb: 20,
+      })
+    const names = (): string[] =>
+      (mac.inventories.at(-1)?.vmHost?.vms ?? []).map((vm) => vm.name)
+    await until(() => names().includes('mason-m0-tm-b'))
+    // A Mac has no public addresses, so no answer waits for the facts
+    // (on a Proxmox node they do: "vmhost answers on a Proxmox node").
+    await mac.master.request('vmhost.destroy', { name: 'mason-m0-tm-a' })
+    await until(() => !names().includes('mason-m0-tm-a'))
+    assert.deepEqual(names(), ['mason-m0-tm-b'])
+    await mac.master.request('vmhost.stop', { name: 'mason-m0-tm-b' })
+    await mac.master.request('vmhost.snapshot', {
+      name: 'mason-m0-tm-b',
+      snapshot: 'mason-tm-m0-s1',
+    })
+    await until(
+      () =>
+        mac.inventories
+          .at(-1)
+          ?.vmHost?.vms.find((vm) => vm.name === 'mason-m0-tm-b')?.running ===
+        false,
+    )
+    await mac.runtime.stop()
+  })
+
+  it('U6.25 removes a VM whose destroy came, or whose link closed, while it was made, and answers that destroy only once it is gone', async () => {
     const mac = worker()
     mac.tart.installed = true
     const image = 'ubuntu'
@@ -270,11 +304,21 @@ describe('a worker as a VM host', () => {
     let release = slowPull()
     const made = create(mac.master, 'mason-m0-pool-a')
     await until(() => mac.tart.lines().some((line) => line.startsWith('pull')))
-    await mac.master.request('vmhost.destroy', { name: 'mason-m0-pool-a' })
+    // The destroy is not answered done while the VM is still being made:
+    // the master asks again, and only then frees its address.
+    await assert.rejects(
+      mac.master.request('vmhost.destroy', { name: 'mason-m0-pool-a' }),
+      /mason-m0-pool-a is still being made; it is removed once it is, so ask again/,
+    )
     release()
     await assert.rejects(made, /gave up on it/)
     assert(mac.tart.lines().includes('delete mason-m0-pool-a'))
     assert.equal(mac.tart.vms.has('mason-m0-pool-a'), false)
+    // Asked again, the host no longer has it, which the master reads as gone.
+    await assert.rejects(
+      mac.master.request('vmhost.destroy', { name: 'mason-m0-pool-a' }),
+      /did not make mason-m0-pool-a/,
+    )
     // The master's link drops mid-create: its VM goes too.
     mac.tart.pulledImages.delete(imageById(image)!.ref)
     release = slowPull()
@@ -675,5 +719,151 @@ describe('vmhost.create on a Proxmox node', () => {
       /link must be a whole number from 1 to 65535/,
     )
     assert.equal(asked.length, 2)
+  })
+})
+
+describe('vmhost answers on a Proxmox node', () => {
+  /** A Proxmox node whose VMs in `held` hold one of its public addresses. */
+  const node = (held: Set<string>): ProxmoxHost => {
+    const host = Object.create(ProxmoxHost.prototype) as ProxmoxHost
+    host.destroy = async (name): Promise<boolean> =>
+      await Promise.resolve(held.delete(name))
+    host.snapshot = async (
+      name,
+      snapshot,
+      options = {},
+    ): Promise<{ name: string; diskGb: number; released?: true }> =>
+      await Promise.resolve(
+        options.keep !== true && held.delete(name)
+          ? { name: snapshot, diskGb: 4, released: true }
+          : { name: snapshot, diskGb: 4 },
+      )
+    return host
+  }
+  const methods = (
+    host: ProxmoxHost,
+    changed: () => Promise<undefined>,
+  ): ReturnType<typeof vmHostMethods> =>
+    vmHostMethods({
+      host: () => host,
+      installTart: async () => await Promise.reject(new Error('no')),
+      proxmoxSetup: async () => await Promise.reject(new Error('no')),
+      proxmoxTemplate: async () => await Promise.reject(new Error('no')),
+      proxmoxWan: async () => await Promise.reject(new Error('no')),
+      changed,
+    })
+
+  it('U3.18 waits for the facts only when a VM gave up a public address: a destroy that removed one and a snapshot without keep', async () => {
+    const host = node(new Set(['mason-m0-tm-a', 'mason-pool-p-1']))
+    let reads = 0
+    let release = (): void => undefined
+    // A ledger read that takes as long as the test says.
+    const { requests } = methods(host, async () => {
+      reads++
+      await new Promise<void>((resolve) => (release = resolve))
+      return undefined
+    })
+    const link = { closed: false } as Link
+    const answered = async (
+      method: string,
+      params: Record<string, unknown>,
+    ): Promise<boolean> => {
+      let done = false
+      const answer = Promise.resolve(requests[method]!(params, link)).then(
+        () => (done = true),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const before = done
+      release()
+      await answer
+      return before
+    }
+    // No VM by that name (a pool machine's snapshot took it): no wait.
+    assert.equal(await answered('vmhost.destroy', { name: 'mason-m0-x' }), true)
+    // A test machine's snapshot keeps its VM: no wait.
+    assert.equal(
+      await answered('vmhost.snapshot', {
+        name: 'mason-m0-tm-a',
+        snapshot: 'mason-tm-m0-s1',
+        keep: true,
+      }),
+      true,
+    )
+    // A VM that gave up its address holds up the answer until the facts
+    // are read.
+    assert.equal(
+      await answered('vmhost.destroy', { name: 'mason-m0-tm-a' }),
+      false,
+    )
+    let done = false
+    const snapshotted = Promise.resolve(
+      requests['vmhost.snapshot']!(
+        { name: 'mason-pool-p-1', snapshot: 'mason-pool-p-s1' },
+        link,
+      ),
+    ).finally(() => (done = true))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(done, false)
+    release()
+    // The master gets the snapshot, not the node's own note.
+    assert.deepEqual(await snapshotted, { name: 'mason-pool-p-s1', diskGb: 4 })
+    assert.equal(reads, 4)
+  })
+
+  it('U3.18 a VM that held no public address never waits for the facts: a NAT test machine or a pool machine without publicIp', async () => {
+    const host = node(new Set())
+    let reads = 0
+    // A ledger read that never ends: an answer that waits for it hangs.
+    const { requests } = methods(host, async () => {
+      reads++
+      await new Promise<void>(() => undefined)
+      return undefined
+    })
+    const link = { closed: false } as Link
+    assert.equal(
+      await requests['vmhost.destroy']!({ name: 'mason-m0-tm-nat' }, link),
+      null,
+    )
+    assert.deepEqual(
+      await requests['vmhost.snapshot']!(
+        { name: 'mason-pool-q-1', snapshot: 'mason-pool-q-s1' },
+        link,
+      ),
+      { name: 'mason-pool-q-s1', diskGb: 4 },
+    )
+    assert.equal(reads, 2)
+  })
+})
+
+describe('vmhost answers on a Mac', () => {
+  it('U3.18 never waits for the facts: a Tart host has no public addresses', async () => {
+    const host = Object.create(VmHost.prototype) as VmHost
+    host.destroy = async (): Promise<void> => await Promise.resolve()
+    host.snapshot = async (
+      _name,
+      snapshot,
+    ): Promise<{ name: string; diskGb: number }> =>
+      await Promise.resolve({ name: snapshot, diskGb: 4 })
+    let reads = 0
+    const { requests } = vmHostMethods({
+      host: () => host,
+      installTart: async () => await Promise.reject(new Error('no')),
+      proxmoxSetup: async () => await Promise.reject(new Error('no')),
+      proxmoxTemplate: async () => await Promise.reject(new Error('no')),
+      proxmoxWan: async () => await Promise.reject(new Error('no')),
+      // A ledger read that never ends: an answer that waits for it hangs.
+      changed: async () => {
+        reads++
+        await new Promise<void>(() => undefined)
+        return undefined
+      },
+    })
+    const link = { closed: false } as Link
+    await requests['vmhost.destroy']!({ name: 'mason-m0-a' }, link)
+    await requests['vmhost.snapshot']!(
+      { name: 'mason-m0-a', snapshot: 'mason-m0-s1' },
+      link,
+    )
+    assert.equal(reads, 2)
   })
 })

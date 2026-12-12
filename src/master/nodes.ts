@@ -170,6 +170,12 @@ export interface NodeRegistryOptions {
   now?: () => number
   /** Where link closes and refused handshakes are logged. */
   log?: (line: string) => void
+  /**
+   * Runs first in a node's removal transaction, with its fingerprint and
+   * name: it may refuse the removal by throwing, or clear what the node
+   * held (its public address leases).
+   */
+  removing?: (fingerprint: string, name: string) => void
 }
 
 /** A node's name or type: letters, digits, dots, dashes and underscores; a type may be empty. */
@@ -543,7 +549,7 @@ export class NodeRegistry extends EventEmitter {
    * worker's row, which carries the master's fingerprint, revokes nothing.
    * Its `node_devices` and `node_engines` rows and its screen's entry in
    * the `testSecrets` area are deleted in the same transaction, except the
-   * master's own engine's.
+   * master's own engine's. `removing` runs first in it, and may refuse.
    */
   remove(fingerprint: string): void {
     const row = this.row(fingerprint)
@@ -552,6 +558,7 @@ export class NodeRegistry extends EventEmitter {
     const own = !this.db.isTransaction
     if (own) this.db.exec('BEGIN IMMEDIATE')
     try {
+      this.options.removing?.(fingerprint, row.name)
       this.db
         .prepare('UPDATE nodes SET removed=1 WHERE fingerprint=?')
         .run(fingerprint)

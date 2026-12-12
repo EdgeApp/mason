@@ -123,6 +123,14 @@ export function vmHostMethods(service: VmHostService): Required<
     void service.changed().catch(() => undefined)
   }
   /**
+   * Tells the master of a VM that went, before the answer: the master
+   * frees a gone VM's public address once the answer comes, so its stored
+   * facts must no longer list the VM by then.
+   */
+  const gone = async (): Promise<void> => {
+    await service.changed().catch(() => undefined)
+  }
+  /**
    * Creates still under way, by VM name. A create goes on when the link
    * that asked for it drops (an image pull can take an hour), and the master
    * then counts it failed: a VM whose destroy came meanwhile, or whose
@@ -243,14 +251,23 @@ export function vmHostMethods(service: VmHostService): Required<
       },
       'vmhost.destroy': async (params): Promise<null> => {
         const name = text(params, 'name')
-        // Still being made: it goes as soon as it is.
+        // Still being made: it goes as soon as it is, and the master asks
+        // again. Answering now would tell it the VM, and its public
+        // address's MAC, are gone while they are not.
         const making = creating.get(name)
         if (making != null) {
           making.destroy = true
-          return null
+          throw new Error(
+            `${name} is still being made; it is removed once it is, so ask again`,
+          )
         }
-        await host().destroy(name)
-        changed()
+        // A Proxmox node says whether the VM held one of its public
+        // addresses. Only such a VM holds up the answer, until the master
+        // can lease the address again: a Mac has none.
+        const found = host()
+        const released = await found.destroy(name)
+        if (found instanceof ProxmoxHost && released === true) await gone()
+        else changed()
         return null
       },
       'vmhost.start': async (params): Promise<unknown> => {
@@ -265,12 +282,21 @@ export function vmHostMethods(service: VmHostService): Required<
         }
       },
       'vmhost.snapshot': async (params): Promise<unknown> => {
-        const made = await host().snapshot(
-          text(params, 'name'),
-          text(params, 'snapshot'),
-          { keep: field(params, 'keep') === true },
-        )
-        changed()
+        const keep = field(params, 'keep') === true
+        const found = host()
+        const {
+          released,
+          ...made
+        }: { name: string; diskGb: number; released?: true } =
+          await found.snapshot(text(params, 'name'), text(params, 'snapshot'), {
+            keep,
+          })
+        // A pool machine's retirement on a Proxmox node gave up its VM's
+        // public address: the answer waits until the master can lease it
+        // again. A VM that held none, a test machine's VM that stays as it
+        // is, and a Mac's never hold it up.
+        if (released === true) await gone()
+        else changed()
         return made
       },
       'vmhost.restore': async (params): Promise<unknown> => {

@@ -81,7 +81,7 @@ import {
   type PoolsOptions,
 } from './cloud/pools.js'
 import { VmHosts, type RemoteVmHost } from './vmhosts.js'
-import type { VmHostFacts } from '../shared/api/vmHosts.js'
+import type { VmHostAddress, VmHostFacts } from '../shared/api/vmHosts.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
   fixtureProviderFrom,
@@ -93,6 +93,7 @@ import { vmHostMachineProvider } from './machines/vmHostProvider.js'
 import { HOST_ACCOUNT, VmHostProvider } from './cloud/vmhost.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
 import { AddressPairs } from './addresses/pairs.js'
+import { HostAddresses } from './addresses/hostAddresses.js'
 import { addressPairsArea } from './addresses/settings.js'
 import { withAddressPairs } from './addresses/capabilities.js'
 import { BudgetRefusal, CloudSpend } from './machines/spend.js'
@@ -417,6 +418,8 @@ export class Master {
   readonly machineProviders: MachineProviders
   /** The pool of DNS/IP address pairs test machines can be given. */
   readonly addressPairs: AddressPairs
+  /** Proxmox VM hosts' public addresses, leased to the machines made with them. */
+  readonly hostAddresses: HostAddresses
   /** Every source of cloud spend, under one monthly budget. */
   readonly cloudSpend: CloudSpend
   readonly testMachines: TestMachines
@@ -541,6 +544,10 @@ export class Master {
         : { redialBaseMs: options.redialBaseMs }),
       log: (line): void =>
         (this.options.linkLog ?? this.options.log ?? console.log)(line),
+      // A VM host whose addresses live machines lease is not removed.
+      removing: (fingerprint, name): void => {
+        this.hostAddresses.removing(fingerprint, name)
+      },
     })
     this.vmHosts = new VmHosts({
       nodes: this.registry,
@@ -556,6 +563,14 @@ export class Master {
           : (JSON.parse(row.facts) as VmHostFacts)
       },
       excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
+      addresses: (fingerprint): VmHostAddress[] | undefined =>
+        this.hostAddresses.view(fingerprint),
+    })
+    this.hostAddresses = new HostAddresses({
+      database: this.database,
+      host: (fingerprint): { name: string; facts: VmHostFacts } | undefined =>
+        this.vmHosts.named(fingerprint),
+      log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.logs = new LogService(
       options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),
@@ -1328,6 +1343,7 @@ export class Master {
       outboundStream: async (id): Promise<Duplex> =>
         await Promise.resolve(this.reaches.take(id)),
       addresses: (): AddressPairs => this.addressPairs,
+      hostAddresses: (): HostAddresses => this.hostAddresses,
       ...options.testMachines?.timings,
     })
     this.addressPairs.listen(this.testMachines)
@@ -1392,6 +1408,7 @@ export class Master {
       this.reaper.register(source)
     // After P10's sources, so a throwing address source never stops theirs.
     this.reaper.register(this.addressPairs.reapSource())
+    this.reaper.register(this.hostAddresses.reapSource())
     for (const source of this.testSnapshots.reapSources())
       this.reaper.register(source)
     this.deviceFarm = new DeviceFarm({

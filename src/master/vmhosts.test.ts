@@ -196,6 +196,43 @@ describe('VM hosts on the master', () => {
     assert.equal((await silent.list())[0]!.facts.freeCores, 9)
   })
 
+  it('waits a short while for a slow host’s facts, lists the ones it last reported meanwhile, and asks it once at a time', async () => {
+    let answer: (facts: VmHostFacts) => void = () => undefined
+    let asked = 0
+    const slow = {
+      request: async (): Promise<unknown> => {
+        asked++
+        return await new Promise((resolve) => (answer = resolve))
+      },
+    } as unknown as Link
+    const record = { fingerprint: 'fp-slow', name: 'slow', role: 'worker' }
+    let reported = facts({ freeCores: 9 })
+    const hosts = new VmHosts({
+      nodes: {
+        list: (): Array<typeof record> => [record],
+        get: (): typeof record => record,
+        link: (): Link => slow,
+      },
+      vmHost: (): VmHostFacts => reported,
+      factsWaitMs: 50,
+    })
+    const started = Date.now()
+    const [first, second] = await Promise.all([hosts.list(), hosts.list()])
+    assert(Date.now() - started < 1000)
+    assert.deepEqual(
+      [first[0]!.facts.freeCores, second[0]!.facts.freeCores],
+      [9, 9],
+    )
+    assert.equal(asked, 1)
+    answer(facts({ freeCores: 3 }))
+    await new Promise((resolve) => setImmediate(resolve))
+    // A late answer serves no later listing: the facts the worker reported
+    // since (after a setup or a new VM, say) may be newer.
+    reported = facts({ freeCores: 4 })
+    assert.equal((await hosts.list())[0]!.facts.freeCores, 4)
+    assert.equal(asked, 2)
+  })
+
   it('U3.2 makes, provisions, snapshots and destroys a VM through the worker, and reads a refusal as capacity', async () => {
     const { tart, master, changes, installs } = node()
     const remote = new RemoteVmHost('fp', () => master)

@@ -48,6 +48,7 @@ import {
   SNAPSHOT_TAG,
   SNIPPETS_STORAGE,
   SUPERSEDED_TAG,
+  netsOf,
   type ProxmoxFirewall,
   type ProxmoxNet,
 } from './proxmoxCatalog.js'
@@ -1264,41 +1265,55 @@ export class ProxmoxHost {
   /**
    * Stops and deletes a VM, its disks and its user data, and the snapshot
    * it was a linked clone of when that was superseded and this was its last
-   * clone.
+   * clone. Answers whether a VM went that held one of the node's public
+   * addresses.
    */
-  async destroy(name: string): Promise<void> {
+  async destroy(name: string): Promise<boolean> {
     const vm = await this.find(name)
-    if (vm != null) await this.remove(vm.vmid, name, vm.status === 'running')
+    let released = false
+    if (vm != null)
+      released = await this.remove(vm.vmid, name, vm.status === 'running')
     else await this.dropUserData(name).catch(() => undefined)
     // One a restore it did not live through left aside goes with it.
     const aside = name.startsWith('mason-')
       ? await this.find(asideName(name))
       : undefined
     if (aside != null)
-      await this.remove(aside.vmid, asideName(name), aside.status === 'running')
+      released =
+        (await this.remove(
+          aside.vmid,
+          asideName(name),
+          aside.status === 'running',
+        )) || released
     rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
+    return released
   }
 
   /**
    * Deletes a VM; then, when it was a linked clone of a superseded
-   * snapshot, that snapshot too if no other clone still uses it.
+   * snapshot, that snapshot too if no other clone still uses it. Answers
+   * whether it held one of the node's public addresses, or may have: its
+   * config could not be read.
    */
   private async remove(
     vmid: number,
     name: string,
     running = true,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { config, api } = this.setUp()
     const vm = `/nodes/${config.node}/qemu/${vmid}`
-    const parent = await api
+    const settings = await api
       .get<Record<string, unknown>>(`${vm}/config`)
-      .then(linkedParent)
       .catch(() => undefined)
+    const parent = settings == null ? undefined : linkedParent(settings)
     if (running)
       await api.run('POST', `${vm}/status/stop`).catch(() => undefined)
     await api.run('DELETE', vm, { purge: 1, 'destroy-unreferenced-disks': 1 })
     await this.dropUserData(name).catch(() => undefined)
     if (parent != null) await this.sweep(parent).catch(() => undefined)
+    return settings == null
+      ? (config.wan?.addresses.length ?? 0) > 0
+      : heldWan(settings, config.wan)
   }
 
   /**
@@ -1308,13 +1323,14 @@ export class ProxmoxHost {
    * of a linked clone would keep the earlier snapshot alive as long as
    * itself, and each retirement would lengthen the chain. With `keep` (a
    * test machine's snapshot) the VM stays as it was, and the snapshot is
-   * always a whole copy of it.
+   * always a whole copy of it. `released` says the VM gave up one of the
+   * node's public addresses.
    */
   async snapshot(
     name: string,
     snapshot: string,
     options: { keep?: boolean } = {},
-  ): Promise<{ name: string; diskGb: number }> {
+  ): Promise<{ name: string; diskGb: number; released?: true }> {
     if (!MASON_NAME.test(snapshot))
       throw new Error(`${snapshot} is not a Mason snapshot name`)
     const vm = await this.own(name)
@@ -1327,9 +1343,8 @@ export class ProxmoxHost {
       })
     const existing = await this.find(snapshot, true)
     if (existing != null) await this.deleteSnapshot(snapshot)
-    const parent = linkedParent(
-      await api.get<Record<string, unknown>>(`${route}/config`),
-    )
+    const settings = await api.get<Record<string, unknown>>(`${route}/config`)
+    const parent = linkedParent(settings)
     const fromSnapshot =
       parent != null &&
       (await this.vms()).some(
@@ -1382,7 +1397,10 @@ export class ProxmoxHost {
         await this.removeOwn(target, snapshot, false).catch(() => undefined)
       throw error
     }
-    return { name: snapshot, diskGb: Math.ceil(vm.maxdisk / GIB) }
+    const answer = { name: snapshot, diskGb: Math.ceil(vm.maxdisk / GIB) }
+    return !keep && heldWan(settings, config.wan)
+      ? { ...answer, released: true }
+      : answer
   }
 
   /**
@@ -1606,6 +1624,12 @@ export function wanIpsOf(
     )
     .map((address) => address.ip)
 }
+
+/** Whether a VM's config gives it one of the node's public addresses. */
+const heldWan = (
+  settings: Record<string, unknown>,
+  wan: ProxmoxWan | undefined,
+): boolean => wanIpsOf({ nets: netsOf(settings) }, wan).length > 0
 
 /**
  * Why no VM may run with a public address now, or none: the public bridge

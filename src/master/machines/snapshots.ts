@@ -1362,9 +1362,12 @@ export class TestSnapshots implements SnapshotUse {
     try {
       try {
         const cloud = this.providerFor(machine)
+        // A VM host's machine keeps the public address it leased.
+        const wan = this.options.machines.wanOf(machine.id)
         const action = await cloud.startRestore!(
           machine.provider_id!,
           snapshot.provider_id!,
+          wan == null ? {} : { wan },
         )
         // Saved even while the master stops, so the next start resumes it.
         this.db

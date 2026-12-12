@@ -495,9 +495,22 @@ export class VmHostProvider implements CloudProvider {
     return this.act(this.host.snapshot(id, name, { keep: true }))
   }
 
-  /** A test machine put back as one of its snapshots was, under its own name. */
-  async startRestore(id: string, snapshotId: string): Promise<ProviderAction> {
-    return this.act(this.host.restore(id, snapshotId))
+  /**
+   * A test machine put back as one of its snapshots was, under its own
+   * name; with `wan`, with the public address it leased.
+   */
+  async startRestore(
+    id: string,
+    snapshotId: string,
+    options: { wan?: MachineSpec['wan'] } = {},
+  ): Promise<ProviderAction> {
+    return this.act(
+      this.host.restore(
+        id,
+        snapshotId,
+        options.wan == null ? {} : { wan: options.wan },
+      ),
+    )
   }
 
   /**

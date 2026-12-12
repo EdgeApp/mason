@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 53
+export const MASTER_SCHEMA = 54
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1039,6 +1039,24 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       'CREATE INDEX IF NOT EXISTS cloud_snapshots_live ON cloud_snapshots(pool) WHERE deleted_at IS NULL;',
     )
   },
+  // 54: leases of VM hosts' public addresses to test and pool machines. At
+  // most one open lease per address; open leases by holder; and each
+  // address's latest release, for the lease choice. Released rows are kept.
+  (db): void =>
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS host_address_leases (
+      id INTEGER PRIMARY KEY, host TEXT NOT NULL, ip TEXT NOT NULL,
+      holder_kind TEXT NOT NULL CHECK(holder_kind IN ('test','pool')),
+      holder TEXT NOT NULL, pair TEXT,
+      held_at INTEGER NOT NULL, released_at INTEGER,
+      release_via TEXT CHECK(release_via IN ('destroy','create-failed','reconcile','host-removed'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS host_address_leases_open
+      ON host_address_leases(host, ip) WHERE released_at IS NULL;
+    CREATE INDEX IF NOT EXISTS host_address_leases_open_holder
+      ON host_address_leases(holder_kind, holder) WHERE released_at IS NULL;
+    CREATE INDEX IF NOT EXISTS host_address_leases_latest
+      ON host_address_leases(host, ip, released_at);`),
 ]
 
 /**

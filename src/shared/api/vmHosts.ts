@@ -195,6 +195,24 @@ export interface ProxmoxStepResult {
   facts?: VmHostFacts
 }
 
+/** Who holds one of a VM host's public addresses. */
+export type VmHostAddressHolder =
+  /** No one: a machine may lease it. */
+  | { kind: 'free' }
+  /** A test machine's lease. */
+  | { kind: 'test'; id: string }
+  /** A pool machine's lease: the pool's name and the machine's id. */
+  | { kind: 'pool'; pool: string; id: string }
+  /** A VM on the node that holds it with no lease, Mason's or not. */
+  | { kind: 'outside'; vmid?: number }
+
+/** One of a Proxmox node's public addresses, with its virtual MAC and holder. */
+export interface VmHostAddress {
+  ip: string
+  mac: string
+  holder: VmHostAddressHolder
+}
+
 /** A node that can host VMs, as `GET /api/v2/cloud/vm-hosts` lists it. */
 export interface VmHostView {
   fingerprint: string
@@ -202,6 +220,8 @@ export interface VmHostView {
   online: boolean
   /** Fresh from the node when it is online; its last report otherwise. */
   facts: VmHostFacts
+  /** A Proxmox node's public addresses and who holds each, from its stored facts and the leases. */
+  addresses?: VmHostAddress[]
 }
 
 /** `POST …/vm-hosts/:fingerprint/tart`'s answer. */
@@ -307,11 +327,25 @@ export const asVmHostFacts: Cleaner<VmHostFacts> = asEither(
   asProxmoxFacts,
 )
 
+export const asVmHostAddressHolder: Cleaner<VmHostAddressHolder> = asEither(
+  asObject({ kind: asValue('free') }),
+  asObject({ kind: asValue('test'), id: asString }),
+  asObject({ kind: asValue('pool'), pool: asString, id: asString }),
+  asObject({ kind: asValue('outside'), vmid: asOptional(asNumber) }),
+)
+
+export const asVmHostAddress = asObject<VmHostAddress>({
+  ip: asString,
+  mac: asString,
+  holder: asVmHostAddressHolder,
+})
+
 export const asVmHostView = asObject<VmHostView>({
   fingerprint: asString,
   name: asString,
   online: asBoolean,
   facts: asVmHostFacts,
+  addresses: asOptional(asArray(asVmHostAddress)),
 })
 export const asVmHostViews = asArray(asVmHostView)
 

@@ -21,12 +21,21 @@ import type {
   SizeOffer,
 } from './providers.js'
 
-/** A test machine on a VM host: no public address or pair; snapshots are the host's copies. */
+/**
+ * A test machine on a VM host: no pair; snapshots are the host's copies; a
+ * public address only on a Proxmox node with addresses and a gateway.
+ */
 const CAPABILITIES: Capabilities = {
   publicIp: false,
   addressPair: false,
   snapshot: true,
 }
+
+/** Whether a Proxmox node can give a machine one of its public addresses. */
+const givesPublicIp = (facts: ProxmoxFacts): boolean =>
+  facts.wan != null &&
+  facts.wan.gateway != null &&
+  facts.wan.addresses.length > 0
 
 /** `local-<host>`: a VM host's one region, from its node name. */
 export function hostRegion(name: string): string {
@@ -96,6 +105,7 @@ function offer(
   image: string,
   region: string,
   sizes: SizeOffer[],
+  publicIp = false,
 ): PlatformOffer[] {
   if (sizes.length === 0) return []
   return [
@@ -105,7 +115,7 @@ function offer(
       image,
       region,
       sizes,
-      capabilities: { ...CAPABILITIES },
+      capabilities: { ...CAPABILITIES, publicIp },
       reach: 'inbound',
     },
   ]
@@ -137,9 +147,14 @@ function tartOffers(facts: TartFacts, region: string): PlatformOffer[] {
   })
 }
 
-/** A Proxmox node's offers: one per Mason template, on the node's architecture. */
+/**
+ * A Proxmox node's offers: one per Mason template, on the node's
+ * architecture, with `publicIp` while it has addresses and a gateway (what
+ * it can give; a request resolves only where one is free).
+ */
 function proxmoxOffers(facts: ProxmoxFacts, region: string): PlatformOffer[] {
   if (!facts.setUp) return []
+  const publicIp = givesPublicIp(facts)
   const free = {
     cores: Math.min(facts.freeCores, facts.maxCpus),
     memoryGb: facts.freeMemoryGb,
@@ -153,6 +168,7 @@ function proxmoxOffers(facts: ProxmoxFacts, region: string): PlatformOffer[] {
       image.id,
       region,
       hostSizes(free, image.minDiskGb),
+      publicIp,
     )
   })
 }
@@ -208,6 +224,9 @@ export function vmHostMachineProvider(
     },
     destroy: async (id): Promise<void> => {
       await vms.destroy(id)
+    },
+    destroyNamed: async (name): Promise<void> => {
+      await vms.destroy(`${prefix}${name}`)
     },
     priceHourly: async (): Promise<number> => 0,
     // Listed by name: a VM's name is the master's prefix and the machine's id.

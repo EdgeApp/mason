@@ -225,8 +225,15 @@ export interface CloudProvider {
   aRecords?(domain: string): Promise<ARecord[]>
   /** Posts a snapshot action and answers its id without waiting for it. */
   startSnapshot?(id: string, name: string): Promise<ProviderAction>
-  /** Posts a restore of a machine from a snapshot of it, without waiting. */
-  startRestore?(id: string, snapshotId: string): Promise<ProviderAction>
+  /**
+   * Posts a restore of a machine from a snapshot of it, without waiting;
+   * on a VM host, `wan` is the public address the machine keeps.
+   */
+  startRestore?(
+    id: string,
+    snapshotId: string,
+    options?: { wan?: MachineSpec['wan'] },
+  ): Promise<ProviderAction>
   /** Posts a copy of a snapshot to another region, without waiting; `waitAction` waits for it. */
   startTransfer?(snapshotId: string, region: string): Promise<ProviderAction>
   /**

@@ -94,6 +94,15 @@ export function vmHostsApi(master: Master): Router {
       return await host.proxmoxTemplate(name(req.body, 'distro'))
     }),
   )
+  /**
+   * An address with an open lease keeps its MAC: the lease is written in the
+   * create's transaction, before the node sees the VM.
+   */
+  const notLeased = (fingerprint: string, name: string, ip: string): void => {
+    const holder = master.hostAddresses.leasedTo(fingerprint, ip)
+    if (holder != null)
+      throw new Conflict(`${ip} of ${name} is leased to ${holder}`)
+  }
   /** A set-up Proxmox node's VM host, with its name, for an address change. */
   const wanHost = (
     fingerprint: string,
@@ -111,12 +120,19 @@ export function vmHostsApi(master: Master): Router {
     json(async (req, res): Promise<ProxmoxStepResult> => {
       allow(actorOf(res), 'nodes.change')
       const fingerprint = String(req.params.fingerprint)
-      const { host } = wanHost(fingerprint)
+      const { host, name: node } = wanHost(fingerprint)
       const ip = String(req.params.ip)
       const mac = (req.body as Partial<ProxmoxWanRequest> | undefined)?.mac
       if (typeof mac !== 'string' || mac === '' || mac.length > 100)
         // A plain error is a 400.
         throw new Error('mac is the virtual MAC of the address')
+      const facts = master.vmHosts.facts(fingerprint)
+      const listed =
+        facts?.backend === 'proxmox'
+          ? facts.wan?.addresses.find((entry) => entry.ip === ip)
+          : undefined
+      if (listed != null && listed.mac !== mac.toLowerCase())
+        notLeased(fingerprint, node, ip)
       // The node sees only its own addresses: one address, and one MAC,
       // belongs to one VM host.
       for (const other of master.vmHosts.hosts()) {
@@ -139,8 +155,11 @@ export function vmHostsApi(master: Master): Router {
     `${VM_HOSTS_PATH}/:fingerprint/wan/:ip`,
     json(async (req, res): Promise<ProxmoxStepResult> => {
       allow(actorOf(res), 'nodes.change')
-      const { host } = wanHost(String(req.params.fingerprint))
-      return await host.setWan(String(req.params.ip), null)
+      const fingerprint = String(req.params.fingerprint)
+      const { host, name: node } = wanHost(fingerprint)
+      const ip = String(req.params.ip)
+      notLeased(fingerprint, node, ip)
+      return await host.setWan(ip, null)
     }),
   )
   router.use(VM_HOSTS_PATH, apiErrors)

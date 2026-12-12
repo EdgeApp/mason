@@ -1981,6 +1981,37 @@ describe('Proxmox VM host', () => {
     assert.ok(at(`PUT ${route}/config`) < at(`PUT ${route}/firewall/options`))
   })
 
+  it('U3.18 says whether a destroyed or snapshotted VM gave up a public address, and a NAT VM gave up none', async () => {
+    wanNode()
+    for (const name of ['mason-pool-p-1', 'mason-tm-a'])
+      await host().create({
+        name,
+        ...small,
+        wan: {
+          ip: name === 'mason-tm-a' ? '198.51.100.136' : '198.51.100.135',
+          inbound: name === 'mason-tm-a' ? 'open' : 'pool',
+        },
+      })
+    for (const name of ['mason-pool-q-1', 'mason-tm-nat'])
+      await host().create({ name, ...small })
+    assert.deepEqual(
+      await host().snapshot('mason-pool-p-1', 'mason-pool-p-s1'),
+      { name: 'mason-pool-p-s1', diskGb: 10, released: true },
+    )
+    assert.deepEqual(
+      await host().snapshot('mason-pool-q-1', 'mason-pool-q-s1'),
+      { name: 'mason-pool-q-s1', diskGb: 10 },
+    )
+    // A test machine's snapshot keeps its VM, and its address.
+    assert.deepEqual(
+      await host().snapshot('mason-tm-a', 'mason-tm-a-s1', { keep: true }),
+      { name: 'mason-tm-a-s1', diskGb: 10 },
+    )
+    assert.equal(await host().destroy('mason-tm-a'), true)
+    assert.equal(await host().destroy('mason-tm-nat'), false)
+    assert.equal(await host().destroy('mason-tm-gone'), false)
+  })
+
   it('U2.6 changes an address under the lock, refusing one a VM holds or a create gives out', async () => {
     wanNode()
     const proxmox = host()
