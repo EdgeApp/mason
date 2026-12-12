@@ -39,6 +39,7 @@ import {
   proxmoxSnippetRemove,
   proxmoxSnippetWrite,
   proxmoxTemplate,
+  proxmoxWan,
 } from './proxmox.js'
 
 /** What the helper needs from the computer; tests replace the commands. */
@@ -67,6 +68,10 @@ export interface HelperContext {
     pveCert?: string
     /** An uploaded or ACME API certificate: /etc/pve/local/pveproxy-ssl.pem. */
     pveProxyCert?: string
+    /** Proxmox's cluster file system: /etc/pve. */
+    pve?: string
+    /** The kernel's network interfaces: /sys/class/net. */
+    sysNet?: string
     /** The `mason-snippets` storage's directory: /var/lib/mason-snippets. */
     snippets?: string
     /** Softnet's directory: /Library/Application Support/Mason/softnet. */
@@ -721,12 +726,15 @@ export const operations: Record<string, Operation> = {
   /** A Proxmox node's VMs, storages and bridges, which Mason's token cannot read. */
   'proxmox.ledger': async (_args, context) =>
     await refusing(async () => await proxmoxLedger(context)),
-  /** A Proxmox node's VMs and storages only, for a fit checked under the worker's lock. */
+  /** A Proxmox node's VMs, storages, public bridge and firewall, for a create checked under the worker's lock. */
   'proxmox.capacity': async (args, context) =>
     await refusing(async () => await proxmoxCapacity(args, context)),
   /** Set up Proxmox: Mason's user, pool, token, grants and snippets storage. */
   'proxmox.setup': async (args, context) =>
     await refusing(async () => await proxmoxSetup(args, context)),
+  /** Adds, changes or removes one of the node's public addresses and its virtual MAC. */
+  'proxmox.wan': async (args, context) =>
+    await refusing(async () => await proxmoxWan(args, context)),
   /** A Mason VM's user data, as the snippet Proxmox reads as root. */
   'proxmox.snippet.write': async (args, context) =>
     await refusing(async () => proxmoxSnippetWrite(args, context)),

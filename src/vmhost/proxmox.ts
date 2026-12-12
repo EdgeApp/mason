@@ -4,7 +4,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -30,15 +29,27 @@ import {
   type HostResources,
   type LedgerVm,
 } from './capacity.js'
-import type { ProvisionResult, VmCreate, VmSnapshot, VmState } from './host.js'
+import type {
+  ProvisionResult,
+  VmCreate,
+  VmSnapshot,
+  VmState,
+  VmWan,
+} from './host.js'
 import {
   distroByTemplate,
+  firewallRefusal,
+  IPFILTER_SET,
+  LINK_PORT,
   MASON_TAG,
+  MESH_PORT,
   PROXMOX_DISTROS,
   PROXMOX_POOL,
   SNAPSHOT_TAG,
   SNIPPETS_STORAGE,
   SUPERSEDED_TAG,
+  type ProxmoxFirewall,
+  type ProxmoxNet,
 } from './proxmoxCatalog.js'
 import { bridgeVncAuth } from './rfb.js'
 
@@ -72,6 +83,26 @@ export interface ProxmoxConfig {
   pin: string
   storage: string
   bridge: string
+  /**
+   * The node's additional public addresses, each with the virtual MAC its
+   * provider routes it to, on the public bridge: in numeric order, MACs in
+   * lower case. Kept by `proxmox.wan`; absent without addresses.
+   */
+  wan?: ProxmoxWan
+}
+
+/** The public addresses `proxmox.wan` keeps in the token file. */
+export interface ProxmoxWan {
+  bridge: string
+  addresses: Array<{ ip: string; mac: string }>
+}
+
+/** The node's bridge that holds its default route and has a physical port. */
+export interface ProxmoxPublicBridge {
+  iface: string
+  /** The node's own address with its prefix: `198.51.100.143/26`. */
+  cidr: string
+  gateway: string
 }
 
 /** A VM as the node lists it to root (the helper's `proxmox.ledger`). */
@@ -86,6 +117,11 @@ export interface ProxmoxVm {
   maxdisk: number
   tags: string
   pool?: string
+  /**
+   * Its interfaces, from its config's current section; only root's reads
+   * (`proxmox.ledger` and `proxmox.capacity`) carry them.
+   */
+  nets?: ProxmoxNet[]
 }
 
 /** Everything about the node only root can read: the helper's `proxmox.ledger`. */
@@ -109,6 +145,10 @@ export interface ProxmoxNodeInfo {
   snippets: boolean
   /** The public-key pin of the certificate the node's API serves now. */
   pin?: string
+  /** The bridge that holds the default route; null when none does. A helper from before addresses leaves it out. */
+  publicBridge?: ProxmoxPublicBridge | null
+  /** The datacenter firewall's options. */
+  firewall?: ProxmoxFirewall
 }
 
 /** A failed API call or task; `capacity` when the node has no room. */
@@ -339,17 +379,22 @@ export class ProxmoxHost {
     return this.options.dir
   }
 
+  /** The API certificate's pin as root last read it, over the token file's. */
+  private pin: string | undefined
+
   private get tokenFile(): string {
     return path.join(this.options.dir, 'proxmox-token')
   }
 
   /** The token Set up Proxmox left, or none before. */
   config(): ProxmoxConfig | undefined {
+    let config: ProxmoxConfig
     try {
-      return JSON.parse(readFileSync(this.tokenFile, 'utf8')) as ProxmoxConfig
+      config = JSON.parse(readFileSync(this.tokenFile, 'utf8')) as ProxmoxConfig
     } catch {
       return undefined
     }
+    return this.pin == null ? config : { ...config, pin: this.pin }
   }
 
   private setUp(): { config: ProxmoxConfig; api: ProxmoxApiLike } {
@@ -419,17 +464,16 @@ export class ProxmoxHost {
   }
 
   /**
-   * Only the node's VMs and storages, read at once: what a fit is checked
-   * against while the host's lock is held, so creates on one node do not
-   * queue behind the whole ledger.
+   * Only the node's VMs with their networks, its storages, its public
+   * bridge and the datacenter firewall, read at once: what a fit and an
+   * address are checked against while the host's lock is held, so creates
+   * on one node do not queue behind the whole ledger.
    */
-  private async capacityInfo(
-    node: string,
-  ): Promise<Pick<ProxmoxNodeInfo, 'vms' | 'storages'>> {
+  private async capacityInfo(node: string): Promise<CapacityInfo> {
     try {
       return (await this.options.helper('proxmox.capacity', {
         node,
-      })) as Pick<ProxmoxNodeInfo, 'vms' | 'storages'>
+      })) as CapacityInfo
     } catch (error) {
       // A helper from before this operation still answers the full read.
       if (!/is not a helper operation/.test(String(error))) throw error
@@ -438,21 +482,18 @@ export class ProxmoxHost {
   }
 
   /**
-   * Keeps the token file's pin on the certificate the API serves, as root
-   * read it: a renewed or uploaded certificate is trusted from the next
-   * ledger read on, without Set up Proxmox again.
+   * Trusts the certificate the API serves, as root read it: a renewed or
+   * uploaded certificate is trusted from the next ledger read on, without
+   * Set up Proxmox again. The pin is kept here, over the token file's, so
+   * only the helper writes that file; a restarted worker reads the ledger
+   * for its facts before it calls the API.
    */
   private repin(pin: string | undefined): void {
-    const config = this.config()
-    if (pin == null || config == null || config.pin === pin) return
-    const temporary = `${this.tokenFile}.new`
-    writeFileSync(temporary, JSON.stringify({ ...config, pin }), {
-      mode: 0o600,
-    })
-    renameSync(temporary, this.tokenFile)
+    if (pin != null) this.pin = pin
   }
 
   private ledgerOf(info: Pick<ProxmoxNodeInfo, 'vms'>): LedgerVm[] {
+    const wan = this.config()?.wan
     const out: LedgerVm[] = info.vms
       .filter((vm) => !vm.template)
       .map((vm) => ({
@@ -463,6 +504,8 @@ export class ProxmoxHost {
           vm.status === 'running' ? Math.round(vm.maxmem / 1024 ** 2) : 0,
         running: vm.status === 'running',
         mason: tagsOf(vm).includes(MASON_TAG) && vm.pool === PROXMOX_POOL,
+        vmid: vm.vmid,
+        wanIps: wanIpsOf(vm, wan),
       }))
     // A VM still being copied or started counts at its size, once.
     for (const [name, vm] of this.starting) {
@@ -528,6 +571,10 @@ export class ProxmoxHost {
         totalGb: Math.floor(entry.total / GIB),
         freeGb: Math.floor(entry.avail / GIB),
       }))
+    const wan = config?.wan
+    const pub = info.publicBridge
+    // What refuses every VM an address now: then the master offers none.
+    const refusal = wan == null ? undefined : wanRefusal(wan, info, info.node)
     return {
       backend: 'proxmox',
       pveVersion: info.pveVersion,
@@ -560,6 +607,16 @@ export class ProxmoxHost {
         label: distro.label,
         made: templates.some((vm) => vm.name === distro.template),
       })),
+      wan:
+        wan == null || wan.addresses.length === 0
+          ? null
+          : {
+              bridge: wan.bridge,
+              cidr: refusal == null && pub != null ? pub.cidr : null,
+              gateway: refusal == null && pub != null ? pub.gateway : null,
+              addresses: wan.addresses.map(({ ip, mac }) => ({ ip, mac })),
+              refusal: refusal ?? null,
+            },
     }
   }
 
@@ -666,11 +723,13 @@ export class ProxmoxHost {
     snippet: string,
     options: { replaces?: ProxmoxVm } = {},
   ): Promise<VmState> {
-    const { config, api } = this.setUp()
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
     const replaces = options.replaces
-    const clone = await this.lock.run(async () => {
+    // The token file is read under the lock: an address change or Set up
+    // Proxmox ahead of this create rewrites it.
+    const { clone, config, api } = await this.lock.run(async () => {
+      const { config, api } = this.setUp()
       const info = await this.capacityInfo(config.node)
       let ledger = this.ledgerOf(info)
       // A restore leaves out its own VM, and one a restore it did not live
@@ -696,6 +755,9 @@ export class ProxmoxHost {
         this.reserveMb(),
         this.overheadMb,
       )
+      // Its address too, before a restore's VM goes aside: a refused
+      // restore keeps it.
+      const net = this.netFor(spec.wan, config, info, ledger)
       // A restore's VM goes aside under the same hold, once its copy fits.
       if (replaces != null) await this.setAside(replaces, name)
       const started = await this.startClone(api, config, source.vmid, {
@@ -710,6 +772,7 @@ export class ProxmoxHost {
           await this.putBack(replaces, name, snippet).catch(() => undefined)
         throw error
       })
+      // A create in flight holds its address before its network is written.
       this.starting.set(name, {
         name,
         os: 'linux',
@@ -717,8 +780,9 @@ export class ProxmoxHost {
         memoryMb,
         running: true,
         mason: true,
+        ...(spec.wan == null ? {} : { wanIps: [spec.wan.ip] }),
       })
-      return started
+      return { clone: { ...started, net }, config, api }
     })
     const vm = `/nodes/${config.node}/qemu/${clone.vmid}`
     try {
@@ -733,11 +797,15 @@ export class ProxmoxHost {
           name,
           data: snippet,
         })
+        // The network is never inherited from the template or snapshot,
+        // and its interface and address are written together, so no read
+        // sees the VM on the bridge without its address.
         await api.run('PUT', `${vm}/config`, {
           cores: spec.cpus,
           sockets: 1,
           memory: memoryMb,
-          ipconfig0: 'ip=dhcp',
+          net0: clone.net.net0,
+          ipconfig0: clone.net.ipconfig0,
           cicustom: `user=${SNIPPETS_STORAGE}:snippets/${name}.yaml`,
           tags: MASON_TAG,
         })
@@ -746,6 +814,7 @@ export class ProxmoxHost {
             disk: 'scsi0',
             size: `${spec.diskGb}G`,
           })
+        await this.setFirewall(api, vm, clone.net.firewall)
         await api.run('POST', `${vm}/status/start`).catch((error: unknown) => {
           // A hookscript's pre-start refusal or a short host is no room.
           if (
@@ -791,6 +860,29 @@ export class ProxmoxHost {
   }
 
   /**
+   * The VM of that name; one a restore set aside goes back under its name
+   * when the worker stopped before the copy was cloned under it (a crash,
+   * or the node's restart). Under the lock, which a restore holds from the
+   * set-aside until its clone has the name, so one in flight is never
+   * undone.
+   */
+  private async recover(name: string): Promise<ProxmoxVm | undefined> {
+    const vm = await this.find(name)
+    if (vm != null || !name.startsWith('mason-')) return vm
+    return await this.lock.run(async () => {
+      const found = await this.find(name)
+      if (found != null) return found
+      const aside = await this.find(asideName(name))
+      if (aside == null) return undefined
+      const { config, api } = this.setUp()
+      await api.run('PUT', `/nodes/${config.node}/qemu/${aside.vmid}/config`, {
+        name,
+      })
+      return { ...aside, name }
+    })
+  }
+
+  /**
    * A restore's VM back under its own name, stopped, after its copy failed,
    * with its user data written again: removing the copy took it.
    */
@@ -806,6 +898,145 @@ export class ProxmoxHost {
     writeFileSync(this.userData(name), snippet, { mode: 0o600 })
     chmodSync(this.userData(name), 0o600)
     await this.options.helper('proxmox.snippet.write', { name, data: snippet })
+  }
+
+  /**
+   * A new VM's interface and address: with `wan`, the address's virtual MAC
+   * on the public bridge, its address with the bridge's prefix and gateway,
+   * and the firewall that keeps it to them; without, the setup bridge with
+   * a MAC Proxmox gives and DHCP. Refused as `capacity` for an address the
+   * node does not have or another VM holds (`ledger`, which leaves out a
+   * restore's own VM and counts creates in flight), and for any address
+   * while the public bridge or the datacenter firewall cannot keep it.
+   */
+  private netFor(
+    wan: VmWan | undefined,
+    config: ProxmoxConfig,
+    info: CapacityInfo,
+    ledger: LedgerVm[],
+  ): VmNet {
+    if (wan == null)
+      return { net0: `virtio,bridge=${config.bridge}`, ipconfig0: 'ip=dhcp' }
+    const node = config.node
+    const address = config.wan?.addresses.find((entry) => entry.ip === wan.ip)
+    if (config.wan == null || address == null)
+      throw new CapacityError(
+        `${wan.ip} is not one of ${node}'s public addresses`,
+      )
+    const holder = ledger.find((vm) => vm.wanIps?.includes(wan.ip) === true)
+    if (holder != null)
+      throw new CapacityError(
+        this.starting.get(holder.name) === holder
+          ? `${wan.ip} is being given to a VM on ${node}`
+          : `${wan.ip} is held by VM ${holder.vmid} on ${node}`,
+      )
+    const refusal = wanRefusal(config.wan, info, node)
+    if (refusal != null) throw new CapacityError(refusal)
+    // wanRefusal has checked it holds the default route.
+    const pub = info.publicBridge!
+    const [own = '', prefix = '32'] = pub.cidr.split('/')
+    return {
+      net0: `virtio=${address.mac},bridge=${pub.iface},firewall=1`,
+      ipconfig0: `ip=${wan.ip}/${prefix},gw=${pub.gateway}`,
+      firewall: { ...wan, nodeAddress: own },
+    }
+  }
+
+  /**
+   * A VM's firewall, never inherited: with an address, on, with Proxmox's
+   * IP and MAC filters keeping the VM to its own, a test machine's open
+   * inbound policy or a pool's rules (the link from the node, the mesh and
+   * ICMP), and the IP set `ipfilter-net0` of exactly that address; without
+   * one, off, with no rules and no IP set.
+   */
+  private async setFirewall(
+    api: ProxmoxApiLike,
+    vm: string,
+    wan?: VmNet['firewall'],
+  ): Promise<void> {
+    const fw = `${vm}/firewall`
+    const rules = await api.get<Array<{ pos: number }>>(`${fw}/rules`)
+    for (const rule of [...rules].sort((a, b) => b.pos - a.pos))
+      await api.run('DELETE', `${fw}/rules/${rule.pos}`)
+    const sets = await api.get<Array<{ name: string }>>(`${fw}/ipset`)
+    if (sets.some((set) => set.name === IPFILTER_SET))
+      await api.run('DELETE', `${fw}/ipset/${IPFILTER_SET}`, { force: 1 })
+    if (wan == null) {
+      await api.run('PUT', `${fw}/options`, { enable: 0 })
+      return
+    }
+    await api.run('PUT', `${fw}/options`, {
+      enable: 1,
+      ipfilter: 1,
+      macfilter: 1,
+      policy_in: wan.inbound === 'open' ? 'ACCEPT' : 'DROP',
+      policy_out: 'ACCEPT',
+    })
+    if (wan.inbound === 'pool') {
+      // Each new rule goes on top: the last one posted is the first.
+      const pool: Form[] = [
+        {
+          proto: 'tcp',
+          dport: String(wan.ports?.link ?? LINK_PORT),
+          source: wan.nodeAddress,
+        },
+        { proto: 'tcp', dport: String(wan.ports?.mesh ?? MESH_PORT) },
+        { proto: 'icmp' },
+      ]
+      for (const rule of pool.reverse())
+        await api.run('POST', `${fw}/rules`, {
+          type: 'in',
+          action: 'ACCEPT',
+          enable: 1,
+          ...rule,
+        })
+    }
+    await api.run('POST', `${fw}/ipset`, { name: IPFILTER_SET })
+    await api.run('POST', `${fw}/ipset/${IPFILTER_SET}`, { cidr: wan.ip })
+  }
+
+  /**
+   * Runs `run` (the helper's `proxmox.setup`) under the host's lock, as
+   * `changeWan` runs its own: both rewrite the token file.
+   */
+  async settingUp<T>(run: () => Promise<T>): Promise<T> {
+    return await this.lock.run(run)
+  }
+
+  /**
+   * Adds, changes or removes one of the node's public addresses through
+   * `run` (the helper's `proxmox.wan`), under the host's lock, so no create
+   * is between its check and its config write meanwhile. A removal or a
+   * MAC change is refused while a VM holds the address, or a create in
+   * flight is giving it out.
+   */
+  async changeWan<T>(
+    ip: string,
+    mac: string | null,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    return await this.lock.run(async () => {
+      const config = this.config()
+      const listed = config?.wan?.addresses.find((entry) => entry.ip === ip)
+      if (
+        config != null &&
+        listed != null &&
+        (mac == null || mac.toLowerCase() !== listed.mac)
+      ) {
+        for (const vm of this.starting.values())
+          if (vm.wanIps?.includes(ip) === true)
+            throw new Error(`${ip} is being given to a VM on ${config.node}`)
+        const info = await this.capacityInfo(config.node)
+        const holder = info.vms.find(
+          (vm) => !vm.template && wanIpsOf(vm, config.wan).includes(ip),
+        )
+        if (holder != null)
+          throw new Error(
+            `${ip} is held by VM ${holder.vmid} on ${config.node}`,
+          )
+      }
+      return await run()
+    })
   }
 
   /**
@@ -889,7 +1120,7 @@ export class ProxmoxHost {
   }
 
   async get(name: string): Promise<VmState> {
-    const vm = await this.find(name)
+    const vm = await this.recover(name)
     if (vm == null) return { name, state: 'missing', os: 'linux' }
     if (vm.status !== 'running') return { name, state: 'stopped', os: 'linux' }
     const ip = await this.ip(vm.vmid)
@@ -945,12 +1176,15 @@ export class ProxmoxHost {
   /**
    * Starts a stopped VM again, under the host's lock, if it still fits:
    * a stopped VM holds no CPUs or memory, so another may have taken them.
+   * One that holds a public address starts only while the public bridge
+   * holds the default route and the datacenter firewall filters.
    */
   async start(name: string): Promise<VmState> {
     const vm = await this.own(name)
     if (vm.status === 'running') return { name, state: 'running', os: 'linux' }
-    const { config, api } = this.setUp()
     await this.lock.run(async () => {
+      // Read under the lock, as a create reads it.
+      const { config, api } = this.setUp()
       const info = await this.capacityInfo(config.node)
       checkFits(
         {
@@ -964,6 +1198,16 @@ export class ProxmoxHost {
         this.reserveMb(),
         this.overheadMb,
       )
+      // A VM with a public address starts only while its filters hold.
+      const listed = info.vms.find((entry) => entry.vmid === vm.vmid)
+      if (
+        config.wan != null &&
+        listed != null &&
+        wanIpsOf(listed, config.wan).length > 0
+      ) {
+        const refusal = wanRefusal(config.wan, info, config.node)
+        if (refusal != null) throw new CapacityError(refusal)
+      }
       await api.run(
         'POST',
         `/nodes/${config.node}/qemu/${vm.vmid}/status/start`,
@@ -977,9 +1221,17 @@ export class ProxmoxHost {
    * snapshot is made under its name, with the VM's vCPUs, memory and disk
    * and its own user data, and started, and the VM is deleted once the clone
    * starts. Its user data installs the same keys, if cloud-init runs it
-   * again. One that fails leaves the VM as it was, stopped.
+   * again. One that fails leaves the VM as it was, stopped, unless its
+   * copy cannot be deleted: then the copy keeps the name and the VM stays
+   * aside, and destroy removes both. With `wan`, the new VM takes that
+   * address, as a create does.
    */
-  async restore(name: string, snapshot: string): Promise<VmState> {
+  async restore(
+    name: string,
+    snapshot: string,
+    options: { wan?: VmWan } = {},
+  ): Promise<VmState> {
+    await this.recover(name)
     const vm = await this.own(name)
     const source = (await this.vms()).find(
       (entry) =>
@@ -996,6 +1248,7 @@ export class ProxmoxHost {
       cpus: vm.cpus,
       memoryGb: Math.max(1, Math.round(vm.maxmem / GIB)),
       diskGb: Math.ceil(vm.maxdisk / GIB),
+      ...(options.wan == null ? {} : { wan: options.wan }),
     }
     // Refused while the VM is still there: it must fit once it is gone.
     return await this.make(source, spec, snippet, { replaces: vm })
@@ -1109,13 +1362,26 @@ export class ProxmoxHost {
       if (!keep) await this.remove(vm.vmid, name, false)
     }
     const made = `/nodes/${config.node}/qemu/${target}`
-    await api.run('PUT', `${made}/config`, {
-      name: snapshot,
-      tags: `${MASON_TAG};${SNAPSHOT_TAG}`,
-      delete: 'cicustom',
-    })
-    if (!keep) await this.dropUserData(name).catch(() => undefined)
-    await api.run('POST', `${made}/template`)
+    try {
+      // A snapshot holds no address and no virtual MAC: a machine made from
+      // it takes its own, or none.
+      await api.run('PUT', `${made}/config`, {
+        name: snapshot,
+        tags: `${MASON_TAG};${SNAPSHOT_TAG}`,
+        net0: `virtio,bridge=${config.bridge}`,
+        ipconfig0: 'ip=dhcp',
+        delete: 'cicustom',
+      })
+      await this.setFirewall(api, made)
+      if (!keep) await this.dropUserData(name).catch(() => undefined)
+      await api.run('POST', `${made}/template`)
+    } catch (error) {
+      // A copy left half made may still carry the source's address and
+      // virtual MAC, one start away from sharing them: it goes.
+      if (target !== vm.vmid)
+        await this.removeOwn(target, snapshot, false).catch(() => undefined)
+      throw error
+    }
     return { name: snapshot, diskGb: Math.ceil(vm.maxdisk / GIB) }
   }
 
@@ -1308,6 +1574,52 @@ export function linkedParent(
     if (match != null) return Number(match[1])
   }
   return undefined
+}
+
+/** What `proxmox.capacity` reads for a create, a start or an address change. */
+type CapacityInfo = Pick<
+  ProxmoxNodeInfo,
+  'vms' | 'storages' | 'firewall' | 'publicBridge'
+>
+
+/** A new VM's `net0` and `ipconfig0`, and with an address its firewall's. */
+interface VmNet {
+  net0: string
+  ipconfig0: string
+  firewall?: VmWan & { nodeAddress: string }
+}
+
+/**
+ * The node's addresses a VM holds: those whose virtual MAC one of its
+ * interfaces on the public bridge carries, or that one names as its static
+ * address. The provider delivers an address only to its own MAC.
+ */
+export function wanIpsOf(
+  vm: Pick<ProxmoxVm, 'nets'>,
+  wan: ProxmoxWan | undefined,
+): string[] {
+  if (wan == null) return []
+  const nets = (vm.nets ?? []).filter((net) => net.bridge === wan.bridge)
+  return wan.addresses
+    .filter((address) =>
+      nets.some((net) => net.mac === address.mac || net.ip === address.ip),
+    )
+    .map((address) => address.ip)
+}
+
+/**
+ * Why no VM may run with a public address now, or none: the public bridge
+ * no longer holds the default route, or the datacenter firewall, whose
+ * filters keep each VM to its own address, is off.
+ */
+function wanRefusal(
+  wan: ProxmoxWan,
+  info: Pick<CapacityInfo, 'firewall' | 'publicBridge'>,
+  node: string,
+): string | undefined {
+  if (info.publicBridge?.iface !== wan.bridge)
+    return `${wan.bridge} no longer holds ${node}'s default route`
+  return firewallRefusal(info.firewall, node)
 }
 
 /** Whether a token file exists: Set up Proxmox has written one. */

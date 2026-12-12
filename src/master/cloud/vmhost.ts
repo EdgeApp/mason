@@ -234,6 +234,8 @@ export class VmHostProvider implements CloudProvider {
         ...(proxmox
           ? { userData: proxmoxFirstBoot(spec.name, spec.userData) }
           : {}),
+        // As the caller named it: no default.
+        ...(spec.wan == null ? {} : { wan: spec.wan }),
       })
       .catch((error: unknown) => {
         throw providerError(error)

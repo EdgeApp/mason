@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -53,7 +54,13 @@ class PveNode {
     { vmid: 301, name: 'other1', node: 'lanpve1', status: 'running' },
   ]
   /** The node's bridges, as `any_bridge` lists them. */
-  bridges: Array<{ iface: string; type: string }> = [
+  bridges: Array<{
+    iface: string
+    type: string
+    cidr?: string
+    gateway?: string
+    bridge_ports?: string
+  }> = [
     { iface: 'vmbr1', type: 'bridge' },
     { iface: 'vmbr0', type: 'bridge' },
   ]
@@ -90,6 +97,25 @@ class PveNode {
   constructor(readonly platform: 'darwin' | 'linux' = 'linux') {
     mkdirSync(this.dir, { recursive: true })
     writeFileSync(path.join(this.root, 'pve-ssl.pem'), this.cert)
+  }
+
+  /** The cluster file system's copy of a VM's config, as root reads it. */
+  conf(vmid: number, text: string, node = this.node): void {
+    const dir = path.join(this.root, 'pve', 'nodes', node, 'qemu-server')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(dir, `${vmid}.conf`), text)
+  }
+
+  /** The datacenter firewall's `cluster.fw`. */
+  firewall(text: string): void {
+    mkdirSync(path.join(this.root, 'pve', 'firewall'), { recursive: true })
+    writeFileSync(path.join(this.root, 'pve', 'firewall', 'cluster.fw'), text)
+  }
+
+  /** An interface's own MAC, as the kernel lists it. */
+  mac(iface: string, mac: string): void {
+    mkdirSync(path.join(this.root, 'sys', iface), { recursive: true })
+    writeFileSync(path.join(this.root, 'sys', iface, 'address'), `${mac}\n`)
   }
 
   writes(): string[] {
@@ -139,6 +165,8 @@ class PveNode {
         iso: path.join(this.root, 'iso'),
         pveCert: path.join(this.root, 'pve-ssl.pem'),
         snippets: path.join(this.root, 'snippets'),
+        pve: path.join(this.root, 'pve'),
+        sysNet: path.join(this.root, 'sys'),
       },
       fetch: async (url: string): Promise<Response> => {
         this.fetched.push(url)
@@ -244,7 +272,15 @@ class PveNode {
           else if (what === 'pool' && verb === 'add') this.pools.add(args[2]!)
           else if (what === 'user' && verb === 'token')
             this.tokens.delete(args[4]!)
-          else if (what === 'acl') {
+          else if (what === 'acl' && verb === 'delete') {
+            const at = args[2]!
+            const role = args[args.indexOf('--roles') + 1]!
+            const token = args[args.indexOf('--tokens') + 1]!
+            this.acls = this.acls.filter(
+              (acl) =>
+                !(acl.path === at && acl.roleid === role && acl.ugid === token),
+            )
+          } else if (what === 'acl') {
             const at = args[2]!
             const role = args[args.indexOf('--roles') + 1]!
             for (const [flag, type] of [
@@ -337,6 +373,7 @@ describe('Proxmox helper operations', () => {
       maxdisk: 3584 * 2 ** 20,
       tags: 'mason',
       pool: 'mason',
+      nets: [],
     })
     assert.deepEqual(info.vms[0], {
       vmid: 101,
@@ -347,6 +384,7 @@ describe('Proxmox helper operations', () => {
       maxmem: 0,
       maxdisk: 0,
       tags: '',
+      nets: [],
     })
     assert.deepEqual(info.bridges, ['vmbr0', 'vmbr1'])
     assert.deepEqual(info.storages, [
@@ -594,12 +632,14 @@ describe('Proxmox helper operations', () => {
     assert.equal(node.tokenFile().pin, publicKeyPin(acme))
   })
 
-  it('H5.14 reads only the qemu list and the storages for a fit, and refuses a bad node or a Mac', async () => {
+  it('H5.14 reads only the qemu list, the storages and the bridges for a fit, and refuses a bad node or a Mac', async () => {
     const node = new PveNode()
     node.pools.add('mason')
     const ledger = (await perform('proxmox.ledger', {}, node.context())) as {
       vms: unknown
       storages: unknown
+      firewall: unknown
+      publicBridge: unknown
     }
     node.calls.length = 0
     const capacity = (await perform(
@@ -610,8 +650,11 @@ describe('Proxmox helper operations', () => {
     assert.deepEqual(capacity, {
       vms: ledger.vms,
       storages: ledger.storages,
+      firewall: ledger.firewall,
+      publicBridge: ledger.publicBridge,
     })
     assert.deepEqual([...node.calls].sort(), [
+      'pvesh get /nodes/lanpve2/network --type any_bridge --output-format json',
       'pvesh get /nodes/lanpve2/qemu --output-format json',
       'pvesh get /nodes/lanpve2/storage --output-format json',
     ])
@@ -1055,5 +1098,720 @@ describe('Proxmox helper on SDN vnets and directory storage', () => {
       node.context(),
     )
     assert.equal(scsi0('local-zfs'), `import-from=${image}`)
+  })
+})
+
+describe('Proxmox helper: public addresses', () => {
+  const MAIN = '198.51.100.143/26'
+  const NIC = '02:a1:59:15:a5:88'
+  const BRIDGE_MAC = '02:a1:59:15:a5:89'
+
+  /**
+   * vmh4 as dclab has it: `vmbr0` holds the main address with the default
+   * route on the port `enp5s0`, and VMs without an address use the vnet
+   * `vmnet`. The datacenter firewall is on.
+   */
+  const vmh4 = async (): Promise<PveNode> => {
+    const node = new PveNode()
+    node.node = 'vmh4'
+    node.bridges = [
+      {
+        iface: 'vmbr0',
+        type: 'bridge',
+        cidr: MAIN,
+        gateway: '198.51.100.129',
+        bridge_ports: 'enp5s0',
+      },
+      { iface: 'vmnet', type: 'vnet' },
+    ]
+    node.vnets.set('vmnet', 'agents')
+    node.mac('vmbr0', BRIDGE_MAC)
+    node.mac('enp5s0', NIC)
+    node.firewall('[OPTIONS]\n\nenable: 1\n\n[RULES]\n\nIN SSH(ACCEPT)\n')
+    await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      node.context(),
+    )
+    node.calls.length = 0
+    return node
+  }
+  const wan = async (
+    node: PveNode,
+    ip: string,
+    mac: string | null,
+  ): Promise<string[]> =>
+    (
+      (await perform(
+        'proxmox.wan',
+        { dir: node.dir, ip, mac },
+        node.context(),
+      )) as { steps: string[] }
+    ).steps
+  const tokenFile = (node: PveNode): string =>
+    path.join(node.dir, 'proxmox-token')
+  const wanOf = (node: PveNode): unknown =>
+    (node.tokenFile() as unknown as { wan?: unknown }).wan
+
+  it('H2.1 adds an address with its virtual MAC for the public bridge, granting the bridge once, in numeric order and lower case', async () => {
+    const node = await vmh4()
+    assert.deepEqual(await wan(node, '198.51.100.136', '02:50:56:00:A1:36'), [
+      'Added 198.51.100.136 with the virtual MAC 02:50:56:00:a1:36',
+      'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+    ])
+    assert.deepEqual(node.writes(), [
+      'pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --users mason@pve --tokens mason@pve!vmh4',
+    ])
+    const file = node.tokenFile() as unknown as Record<string, unknown>
+    assert.deepEqual(
+      [file.bridge, file.storage, file.tokenId],
+      ['vmnet', 'local-zfs', 'mason@pve!vmh4'],
+    )
+    assert.deepEqual(file.wan, {
+      bridge: 'vmbr0',
+      addresses: [{ ip: '198.51.100.136', mac: '02:50:56:00:a1:36' }],
+    })
+    assert.equal(statSync(tokenFile(node)).mode & 0o777, 0o600)
+    // Written as the user, as Set up Proxmox writes it.
+    assert.ok(
+      node.calls.some((call) => call.startsWith('as mason: sh -c umask 077')),
+    )
+    node.calls.length = 0
+    assert.deepEqual(await wan(node, '198.51.100.173', '02:50:56:00:A1:73'), [
+      'Added 198.51.100.173 with the virtual MAC 02:50:56:00:a1:73',
+    ])
+    assert.deepEqual(await wan(node, '198.51.100.135', '02:50:56:00:a1:35'), [
+      'Added 198.51.100.135 with the virtual MAC 02:50:56:00:a1:35',
+    ])
+    assert.deepEqual(node.writes(), [])
+    assert.deepEqual(wanOf(node), {
+      bridge: 'vmbr0',
+      addresses: [
+        { ip: '198.51.100.135', mac: '02:50:56:00:a1:35' },
+        { ip: '198.51.100.136', mac: '02:50:56:00:a1:36' },
+        { ip: '198.51.100.173', mac: '02:50:56:00:a1:73' },
+      ],
+    })
+    // The same call again changes nothing, and the file is not rewritten.
+    const before = statSync(tokenFile(node)).mtimeMs
+    node.calls.length = 0
+    assert.deepEqual(await wan(node, '198.51.100.136', '02:50:56:00:A1:36'), [])
+    assert.deepEqual(node.writes(), [])
+    assert.equal(
+      node.calls.some((call) => call.startsWith('as mason: ')),
+      false,
+    )
+    assert.equal(statSync(tokenFile(node)).mtimeMs, before)
+  })
+
+  it('H2.2 refuses a bad address, MAC, bridge or firewall, each with its sentence, and writes nothing', async () => {
+    const node = await vmh4()
+    await wan(node, '198.51.100.136', '02:50:56:00:a1:36')
+    const kept = readFileSync(tokenFile(node), 'utf8')
+    node.calls.length = 0
+    const refused = async (
+      ip: string,
+      mac: string,
+      sentence: string,
+      on = node,
+    ): Promise<void> => {
+      await assert.rejects(
+        wan(on, ip, mac),
+        (error: Error) =>
+          error instanceof Refused && error.message === sentence,
+      )
+    }
+    const outside = (ip: string): string =>
+      `${ip} is not an address for VMs in vmbr0's network ${MAIN}`
+    for (const ip of [
+      '198.51.100.200',
+      '198.51.100.128',
+      '198.51.100.191',
+      '198.51.100.143',
+      '198.51.100.129',
+      '2a01:4f9:2a:2b3::2',
+      'sample1',
+    ])
+      await refused(ip, '02:50:56:00:a1:35', outside(ip))
+    for (const mac of ['02:50:56:00:a1', 'nonsense', '01:00:5e:00:00:01'])
+      await refused(
+        '198.51.100.135',
+        mac,
+        `${mac} is not a unicast MAC address`,
+      )
+    await refused(
+      '198.51.100.135',
+      BRIDGE_MAC.toUpperCase(),
+      `${BRIDGE_MAC} is already vmbr0's own MAC`,
+    )
+    await refused('198.51.100.135', NIC, `${NIC} is already enp5s0's own MAC`)
+    await refused(
+      '198.51.100.135',
+      '02:50:56:00:a1:36',
+      '02:50:56:00:a1:36 is already the virtual MAC of 198.51.100.136',
+    )
+    node.firewall('[OPTIONS]\nenable: 0\n')
+    const off =
+      'The datacenter firewall is off, so vmh4 cannot keep VMs to their own addresses. Turning it on applies its default input policy, DROP, to every node of the cluster: first add accept rules for TCP 9310 from the Mason master and for SSH and 8006 from where you manage the nodes, then turn it on (Datacenter → Firewall → Options)'
+    await refused('198.51.100.135', '02:50:56:00:a1:35', off)
+    rmSync(path.join(node.root, 'pve', 'firewall', 'cluster.fw'))
+    await refused('198.51.100.135', '02:50:56:00:a1:35', off)
+    node.firewall('[OPTIONS]\nenable: 1\nebtables: 0\n')
+    await refused(
+      '198.51.100.135',
+      '02:50:56:00:a1:35',
+      "The datacenter firewall's ebtables option is off, so VMs could answer ARP for other addresses",
+    )
+    const bridges = node.bridges
+    // The default route on the NIC itself: no public bridge.
+    node.bridges = [{ iface: 'vmnet', type: 'vnet' }]
+    await refused(
+      '198.51.100.135',
+      '02:50:56:00:a1:35',
+      "vmh4's default route is not on a bridge: bridge its public interface first (README, Proxmox)",
+    )
+    node.bridges = bridges
+    assert.deepEqual(node.writes(), [])
+    assert.equal(readFileSync(tokenFile(node), 'utf8'), kept)
+    // Unset ebtables is on; a removal skips the firewall.
+    node.firewall('[OPTIONS]\nenable: 1\n')
+    assert.equal(
+      (await wan(node, '198.51.100.135', '02:50:56:00:a1:35')).length,
+      1,
+    )
+    node.firewall('[OPTIONS]\nenable: 0\n')
+    assert.deepEqual(await wan(node, '198.51.100.135', null), [
+      'Removed 198.51.100.135',
+    ])
+
+    // A node whose VMs without an address use the public bridge.
+    const fresh = await vmh4()
+    await perform(
+      'proxmox.setup',
+      setUpArgs(fresh, { bridge: 'vmbr0' }),
+      fresh.context(),
+    )
+    fresh.calls.length = 0
+    await refused(
+      '198.51.100.135',
+      '02:50:56:00:a1:35',
+      'VMs without a public address use vmbr0, the public bridge: choose a private bridge in Set up Proxmox first',
+      fresh,
+    )
+    assert.deepEqual(fresh.writes(), [])
+    // And requests that are not the worker's.
+    for (const [args, message] of [
+      [{ dir: fresh.dir, ip: 7, mac: null }, /ip must be an address/],
+      [
+        { dir: fresh.dir, ip: '198.51.100.135', mac: 7 },
+        /mac must be a MAC address or null/,
+      ],
+      [{ dir: 'relative', ip: '198.51.100.135', mac: null }, /absolute path/],
+    ] as const)
+      await assert.rejects(
+        perform('proxmox.wan', args, fresh.context()),
+        message,
+      )
+    const bare = new PveNode()
+    await assert.rejects(
+      perform(
+        'proxmox.wan',
+        { dir: bare.dir, ip: '198.51.100.135', mac: null },
+        bare.context(),
+      ),
+      /Set up Proxmox first/,
+    )
+    await assert.rejects(
+      perform(
+        'proxmox.wan',
+        { dir: bare.dir, ip: '198.51.100.135', mac: null },
+        new PveNode('darwin').context(),
+      ),
+      /not a Proxmox node/,
+    )
+  })
+
+  it("H2.3 changes and removes addresses; the last one revokes only this node's token's grant", async () => {
+    const node = await vmh4()
+    // vmh3's token on its own vmbr0, which shares the path.
+    node.acls.push({
+      path: '/sdn/zones/localnetwork/vmbr0',
+      roleid: 'PVESDNUser',
+      ugid: 'mason@pve!vmh3',
+      type: 'token',
+    })
+    await wan(node, '198.51.100.136', '02:50:56:00:a1:36')
+    await wan(node, '198.51.100.135', '02:50:56:00:a1:35')
+    assert.deepEqual(await wan(node, '198.51.100.136', '02:50:56:00:B1:36'), [
+      "Changed 198.51.100.136's virtual MAC to 02:50:56:00:b1:36",
+    ])
+    assert.deepEqual(wanOf(node), {
+      bridge: 'vmbr0',
+      addresses: [
+        { ip: '198.51.100.135', mac: '02:50:56:00:a1:35' },
+        { ip: '198.51.100.136', mac: '02:50:56:00:b1:36' },
+      ],
+    })
+    // An address the node does not have is removed already.
+    node.calls.length = 0
+    assert.deepEqual(await wan(node, '198.51.100.140', null), [])
+    assert.deepEqual(node.writes(), [])
+    assert.deepEqual(await wan(node, '198.51.100.135', null), [
+      'Removed 198.51.100.135',
+    ])
+    assert.deepEqual(node.writes(), [])
+    assert.deepEqual(await wan(node, '198.51.100.136', null), [
+      'Removed 198.51.100.136',
+      'Revoked PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+    ])
+    assert.deepEqual(node.writes(), [
+      'pveum acl delete /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --tokens mason@pve!vmh4',
+    ])
+    assert.equal('wan' in node.tokenFile(), false)
+    assert.equal(node.tokenFile().bridge, 'vmnet')
+    assert.deepEqual(
+      node.acls
+        .filter((acl) => acl.path === '/sdn/zones/localnetwork/vmbr0')
+        .map((acl) => acl.ugid)
+        .sort(),
+      ['mason@pve', 'mason@pve!vmh3'],
+    )
+    // Adding again grants the token again.
+    assert.deepEqual(await wan(node, '198.51.100.136', '02:50:56:00:b1:36'), [
+      'Added 198.51.100.136 with the virtual MAC 02:50:56:00:b1:36',
+      'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+    ])
+  })
+
+  it("H2.6 grants and revokes only this node's own token on the public bridge, whatever the worker's token file names", async () => {
+    const node = await vmh4()
+    // The worker's user rewrites its own file: another node's token as a
+    // comma list, and a removal "on" another zone's path.
+    const forge = (wan?: unknown): void =>
+      writeFileSync(
+        tokenFile(node),
+        JSON.stringify({
+          ...node.tokenFile(),
+          tokenId: 'agent@pve!vmh1,agent@pve!vmh2',
+          ...(wan == null ? {} : { wan }),
+        }),
+      )
+    forge()
+    assert.deepEqual(await wan(node, '198.51.100.136', '02:50:56:00:a1:36'), [
+      'Added 198.51.100.136 with the virtual MAC 02:50:56:00:a1:36',
+      'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+    ])
+    assert.deepEqual(node.writes(), [
+      'pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --users mason@pve --tokens mason@pve!vmh4',
+    ])
+    node.acls.push({
+      path: '/sdn/zones/agents/vmnet',
+      roleid: 'PVESDNUser',
+      ugid: 'agent@pve!vmh1',
+      type: 'token',
+    })
+    forge({
+      bridge: '../agents/vmnet',
+      addresses: [{ ip: '198.51.100.136', mac: '02:50:56:00:a1:36' }],
+    })
+    node.calls.length = 0
+    assert.deepEqual(await wan(node, '198.51.100.136', null), [
+      'Removed 198.51.100.136',
+      'Revoked PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+    ])
+    assert.deepEqual(node.writes(), [
+      'pveum acl delete /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --tokens mason@pve!vmh4',
+    ])
+    assert.ok(
+      node.acls.some(
+        (acl) =>
+          acl.path === '/sdn/zones/agents/vmnet' &&
+          acl.ugid === 'agent@pve!vmh1',
+      ),
+    )
+  })
+
+  it('H2.7 keeps what another writer put in the token file while it ran, through a temporary name of its own', async () => {
+    const node = await vmh4()
+    // The worker repins while proxmox.wan is granting the bridge.
+    const during = (match: string, change: () => void): HelperContext => {
+      const context = node.context()
+      const run = context.run
+      return {
+        ...context,
+        run: async (
+          ...args: Parameters<HelperContext['run']>
+        ): ReturnType<HelperContext['run']> => {
+          const result = await run(...args)
+          if ([args[0], ...args[1]].join(' ').startsWith(match)) change()
+          return result
+        },
+      }
+    }
+    const rewrite = (fields: Record<string, unknown>): void =>
+      writeFileSync(
+        tokenFile(node),
+        JSON.stringify({ ...node.tokenFile(), ...fields }),
+      )
+    await perform(
+      'proxmox.wan',
+      { dir: node.dir, ip: '198.51.100.136', mac: '02:50:56:00:a1:36' },
+      during('pveum acl modify', () => rewrite({ pin: 'sha256//renewed' })),
+    )
+    assert.equal(node.tokenFile().pin, 'sha256//renewed')
+    assert.deepEqual(wanOf(node), {
+      bridge: 'vmbr0',
+      addresses: [{ ip: '198.51.100.136', mac: '02:50:56:00:a1:36' }],
+    })
+    // An address added while Set up Proxmox runs stays.
+    const added = {
+      bridge: 'vmbr0',
+      addresses: [
+        { ip: '198.51.100.136', mac: '02:50:56:00:a1:36' },
+        { ip: '198.51.100.173', mac: '02:50:56:00:a1:73' },
+      ],
+    }
+    node.calls.length = 0
+    await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      during('pvesh get /access/acl', () => rewrite({ wan: added })),
+    )
+    assert.deepEqual(wanOf(node), added)
+    assert.equal(node.tokenFile().pin, publicKeyPin(node.cert))
+    const writes = node.calls.filter((call) =>
+      call.startsWith('as mason: sh -c'),
+    )
+    assert.equal(writes.length, 1)
+    assert.match(writes[0]!, /proxmox-token\.[0-9a-f]{12}\.new$/)
+  })
+
+  it('H2.8 reads the token file only as a regular file of the user’s with one name, and writes back only its own fields', async () => {
+    const node = await vmh4()
+    const file = tokenFile(node)
+    const own = readFileSync(file, 'utf8')
+    // A JSON file only root may read, outside the worker's directory.
+    const secretDir = path.join(node.root, 'priv')
+    mkdirSync(secretDir)
+    const secret = path.join(secretDir, 'acme-account.json')
+    writeFileSync(
+      secret,
+      JSON.stringify({ ...node.tokenFile(), key: 'ROOT-ONLY-SECRET' }),
+    )
+    const notOwn = `${file} is not a file of mason's`
+    // A file of the worker's, other than the planted link itself, that holds
+    // the secret.
+    const leaked = (): boolean =>
+      readdirSync(node.dir).some((name) => {
+        const entry = lstatSync(path.join(node.dir, name))
+        return (
+          entry.isFile() &&
+          entry.ino !== statSync(secret).ino &&
+          readFileSync(path.join(node.dir, name), 'utf8').includes(
+            'ROOT-ONLY-SECRET',
+          )
+        )
+      })
+    // A link, and a hard link: each is refused, nothing is written, and
+    // none of the file's content reaches the worker's directory.
+    for (const plant of [
+      (): void => symlinkSync(secret, file),
+      (): void => linkSync(secret, file),
+    ]) {
+      rmSync(file)
+      plant()
+      node.calls.length = 0
+      await assert.rejects(
+        wan(node, '198.51.100.136', '02:50:56:00:a1:36'),
+        (error: Error) => error instanceof Refused && error.message === notOwn,
+      )
+      await assert.rejects(
+        perform(
+          'proxmox.setup',
+          setUpArgs(node, { bridge: 'vmnet' }),
+          node.context(),
+        ),
+        (error: Error) => error instanceof Refused && error.message === notOwn,
+      )
+      assert.deepEqual(node.writes(), [])
+      assert.equal(
+        node.calls.some((call) => call.startsWith('as mason: ')),
+        false,
+      )
+      assert.equal(leaked(), false)
+    }
+    // A link to nothing, and a FIFO, which would hold a blocking read.
+    rmSync(file)
+    symlinkSync(path.join(secretDir, 'missing'), file)
+    await assert.rejects(
+      wan(node, '198.51.100.136', '02:50:56:00:a1:36'),
+      (error: Error) => error instanceof Refused && error.message === notOwn,
+    )
+    rmSync(file)
+    assert.equal(spawnSync('mkfifo', [file]).status, 0)
+    await assert.rejects(
+      wan(node, '198.51.100.136', '02:50:56:00:a1:36'),
+      (error: Error) => error instanceof Refused && error.message === notOwn,
+    )
+    // The user's own file with fields of its own: only the token file's
+    // fields are written back.
+    rmSync(file)
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(own), extra: 'x' }), {
+      mode: 0o600,
+    })
+    await wan(node, '198.51.100.136', '02:50:56:00:a1:36')
+    assert.deepEqual(Object.keys(node.tokenFile()), [
+      'node',
+      'tokenId',
+      'secret',
+      'pin',
+      'storage',
+      'bridge',
+      'wan',
+    ])
+    assert(lstatSync(file).isFile())
+    assert.equal(lstatSync(file).nlink, 1)
+  })
+
+  it('H2.9 after the default route moves to another bridge, refuses an add or a change, the same MAC included, and still removes from the old bridge', async () => {
+    const node = await vmh4()
+    await wan(node, '198.51.100.135', '02:50:56:00:a1:35')
+    await wan(node, '198.51.100.136', '02:50:56:00:a1:36')
+    // The default route moves from vmbr0 to vmbr2.
+    node.bridges = [
+      { iface: 'vmbr0', type: 'bridge', bridge_ports: 'enp5s0' },
+      {
+        iface: 'vmbr2',
+        type: 'bridge',
+        cidr: MAIN,
+        gateway: '198.51.100.129',
+        bridge_ports: 'enp6s0',
+      },
+      { iface: 'vmnet', type: 'vnet' },
+    ]
+    const kept = readFileSync(tokenFile(node), 'utf8')
+    node.calls.length = 0
+    const moved =
+      "vmh4's public addresses are on vmbr0, which no longer holds its default route: remove them first"
+    for (const [ip, mac] of [
+      ['198.51.100.136', '02:50:56:00:a1:36'],
+      ['198.51.100.136', '02:50:56:00:b1:36'],
+      ['198.51.100.173', '02:50:56:00:a1:73'],
+    ] as const)
+      await assert.rejects(
+        wan(node, ip, mac),
+        (error: Error) => error instanceof Refused && error.message === moved,
+      )
+    assert.deepEqual(node.writes(), [])
+    assert.equal(readFileSync(tokenFile(node), 'utf8'), kept)
+    // A removal needs no public bridge: the rest stay on vmbr0, and nothing
+    // is granted on vmbr2 or revoked anywhere.
+    assert.deepEqual(await wan(node, '198.51.100.135', null), [
+      'Removed 198.51.100.135',
+    ])
+    assert.deepEqual(wanOf(node), {
+      bridge: 'vmbr0',
+      addresses: [{ ip: '198.51.100.136', mac: '02:50:56:00:a1:36' }],
+    })
+    assert.deepEqual(await wan(node, '198.51.100.136', null), [
+      'Removed 198.51.100.136',
+    ])
+    assert.deepEqual(node.writes(), [])
+    assert.equal('wan' in node.tokenFile(), false)
+    // With none left, an address goes on vmbr2.
+    assert.deepEqual(await wan(node, '198.51.100.136', '02:50:56:00:a1:36'), [
+      'Added 198.51.100.136 with the virtual MAC 02:50:56:00:a1:36',
+      'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr2',
+    ])
+    assert.equal((wanOf(node) as { bridge: string }).bridge, 'vmbr2')
+  })
+
+  it('H2.4 Set up Proxmox keeps the addresses, and refuses the public bridge while there are any', async () => {
+    const node = await vmh4()
+    await wan(node, '198.51.100.136', '02:50:56:00:a1:36')
+    const kept = wanOf(node)
+    node.calls.length = 0
+    const again = (await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      node.context(),
+    )) as { steps: string[] }
+    assert.deepEqual(again.steps, [])
+    assert.deepEqual(node.writes(), [])
+    // A file setup rewrites (here for a renewed certificate) keeps them.
+    writeFileSync(
+      tokenFile(node),
+      JSON.stringify({ ...node.tokenFile(), pin: 'sha256//old' }),
+    )
+    await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      node.context(),
+    )
+    assert.equal(node.tokenFile().pin, publicKeyPin(node.cert))
+    assert.deepEqual(wanOf(node), kept)
+    node.calls.length = 0
+    await assert.rejects(
+      perform(
+        'proxmox.setup',
+        setUpArgs(node, { bridge: 'vmbr0' }),
+        node.context(),
+      ),
+      (error: Error) =>
+        error instanceof Refused &&
+        error.message ===
+          "vmbr0 holds vmh4's public addresses; choose a private bridge",
+    )
+    assert.deepEqual(node.writes(), [])
+    assert.equal(node.tokenFile().bridge, 'vmnet')
+  })
+
+  it('H2.5 reads each VM’s networks from its current config, the public bridge and the firewall, with no process per VM', async () => {
+    const node = await vmh4()
+    node.pools.add('mason')
+    node.vms = [
+      { vmid: 101, name: 'refmanager', node: 'vmh4', status: 'running' },
+      {
+        vmid: 120,
+        name: 'mason-pool-a-1',
+        node: 'vmh4',
+        status: 'running',
+        tags: 'mason',
+        pool: 'mason',
+      },
+      {
+        vmid: 9000,
+        name: 'mason-ubuntu-2404',
+        node: 'vmh4',
+        status: 'stopped',
+        template: 1,
+        tags: 'mason',
+        pool: 'mason',
+      },
+    ]
+    node.conf(
+      101,
+      [
+        'boot: order=scsi0',
+        'ipconfig0: ip=198.51.100.136/26,gw=198.51.100.129',
+        'ipconfig1: ip=dhcp',
+        'name: refmanager',
+        'net0: virtio=02:50:56:00:A1:36,bridge=vmbr0,firewall=1',
+        'net1: e1000=BC:24:11:00:00:01,bridge=vmnet',
+        '',
+        '[PENDING]',
+        'ipconfig0: ip=198.51.100.135/26',
+        'net0: virtio=BC:24:11:AA:AA:AA,bridge=vmnet',
+        '',
+        '[snap1]',
+        'ipconfig0: ip=198.51.100.173/26,gw=198.51.100.129',
+        'net0: virtio=02:50:56:00:A1:73,bridge=vmbr0',
+        'net2: virtio=02:50:56:00:A1:35,bridge=vmbr0',
+        '',
+      ].join('\n'),
+    )
+    node.conf(
+      120,
+      'name: mason-pool-a-1\nnet0: virtio=BC:24:11:12:34:56,bridge=vmnet\n',
+    )
+    node.conf(9000, 'net0: virtio,bridge=vmnet\nmacaddr: x\ntemplate: 1\n')
+    const pub = {
+      iface: 'vmbr0',
+      cidr: MAIN,
+      gateway: '198.51.100.129',
+    }
+    const expected = [
+      [
+        { bridge: 'vmbr0', mac: '02:50:56:00:a1:36', ip: '198.51.100.136' },
+        { bridge: 'vmnet', mac: 'bc:24:11:00:00:01', ip: null },
+      ],
+      [{ bridge: 'vmnet', mac: 'bc:24:11:12:34:56', ip: null }],
+      [{ bridge: 'vmnet', mac: '', ip: null }],
+    ]
+    type Read = {
+      vms: Array<{ vmid: number; nets: unknown }>
+      publicBridge: unknown
+      firewall: unknown
+    }
+    const ledger = (await perform('proxmox.ledger', {}, node.context())) as Read
+    const capacity = (await perform(
+      'proxmox.capacity',
+      { node: 'vmh4' },
+      node.context(),
+    )) as Read
+    for (const read of [ledger, capacity]) {
+      assert.deepEqual(
+        read.vms.map((vm) => vm.nets),
+        expected,
+      )
+      assert.deepEqual(read.publicBridge, pub)
+      assert.deepEqual(read.firewall, { enable: true, ebtables: true })
+    }
+    node.firewall('[OPTIONS]\nebtables: 0\nenable: 1\n[group web]\nenable: 0\n')
+    assert.deepEqual(
+      (
+        (await perform(
+          'proxmox.capacity',
+          { node: 'vmh4' },
+          node.context(),
+        )) as Read
+      ).firewall,
+      { enable: true, ebtables: false },
+    )
+    rmSync(path.join(node.root, 'pve', 'firewall', 'cluster.fw'))
+    assert.deepEqual(
+      (
+        (await perform(
+          'proxmox.capacity',
+          { node: 'vmh4' },
+          node.context(),
+        )) as Read
+      ).firewall,
+      { enable: false, ebtables: true },
+    )
+
+    // The number of pvesh runs does not grow with the VMs.
+    const pveshRuns = async (
+      op: 'proxmox.ledger' | 'proxmox.capacity',
+    ): Promise<number> => {
+      node.calls.length = 0
+      await perform(op, { node: 'vmh4' }, node.context())
+      return node.calls.filter((call) => call.startsWith('pvesh')).length
+    }
+    node.vms = node.vms.slice(0, 1)
+    const one = [
+      await pveshRuns('proxmox.ledger'),
+      await pveshRuns('proxmox.capacity'),
+    ]
+    for (let vmid = 200; vmid < 229; vmid++) {
+      node.vms.push({
+        vmid,
+        name: `vm${vmid}`,
+        node: 'vmh4',
+        status: 'running',
+      })
+      node.conf(
+        vmid,
+        `net0: virtio=BC:24:11:00:01:${vmid - 190},bridge=vmnet\n`,
+      )
+    }
+    assert.equal(node.vms.length, 30)
+    assert.deepEqual(
+      [await pveshRuns('proxmox.ledger'), await pveshRuns('proxmox.capacity')],
+      one,
+    )
+    assert.equal(one[1], 3)
+
+    // A node whose default route is on a plain NIC has no public bridge.
+    node.bridges = [
+      { iface: 'vmbr1', type: 'bridge', cidr: '10.0.0.1/24' },
+      { iface: 'vmnet', type: 'vnet', gateway: '10.0.0.254' },
+    ]
+    for (const op of ['proxmox.ledger', 'proxmox.capacity'])
+      assert.equal(
+        ((await perform(op, { node: 'vmh4' }, node.context())) as Read)
+          .publicBridge,
+        null,
+      )
   })
 })

@@ -9,6 +9,7 @@ import {
 } from './api.js'
 import type {
   ProxmoxStepResult,
+  ProxmoxWanRequest,
   TartInstallResult,
   VmHostView,
 } from '../shared/api/vmHosts.js'
@@ -24,8 +25,10 @@ const PROXMOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
  * `/api/v2/cloud/vm-hosts`: the nodes that host VMs, with what each has
  * free (`nodes.read`); `POST …/:fingerprint/tart`, which installs Tart
  * there, Homebrew first; and on a Proxmox node `POST …/proxmox` (Set up
- * Proxmox) and `POST …/templates` (Add template), all `nodes.change`.
- * All are managers'.
+ * Proxmox), `POST …/templates` (Add template) and `PUT` and `DELETE
+ * …/wan/:ip` (its public addresses), all `nodes.change`. All are
+ * managers'. A refusal the node makes is its 200 answer with `ok: false`;
+ * only what the master refuses before asking it is an HTTP error.
  */
 export function vmHostsApi(master: Master): Router {
   const router = Router()
@@ -89,6 +92,55 @@ export function vmHostsApi(master: Master): Router {
       allow(actorOf(res), 'nodes.change')
       const host = proxmoxHost(String(req.params.fingerprint))
       return await host.proxmoxTemplate(name(req.body, 'distro'))
+    }),
+  )
+  /** A set-up Proxmox node's VM host, with its name, for an address change. */
+  const wanHost = (
+    fingerprint: string,
+  ): { host: RemoteVmHost; name: string } => {
+    const host = proxmoxHost(fingerprint)
+    const named = master.vmHosts.named(fingerprint)!
+    if (named.facts.backend !== 'proxmox' || !named.facts.setUp)
+      throw new Conflict(
+        `${named.name} is not set up for Mason yet: run Set up Proxmox first`,
+      )
+    return { host, name: named.name }
+  }
+  router.put(
+    `${VM_HOSTS_PATH}/:fingerprint/wan/:ip`,
+    json(async (req, res): Promise<ProxmoxStepResult> => {
+      allow(actorOf(res), 'nodes.change')
+      const fingerprint = String(req.params.fingerprint)
+      const { host } = wanHost(fingerprint)
+      const ip = String(req.params.ip)
+      const mac = (req.body as Partial<ProxmoxWanRequest> | undefined)?.mac
+      if (typeof mac !== 'string' || mac === '' || mac.length > 100)
+        // A plain error is a 400.
+        throw new Error('mac is the virtual MAC of the address')
+      // The node sees only its own addresses: one address, and one MAC,
+      // belongs to one VM host.
+      for (const other of master.vmHosts.hosts()) {
+        if (other.fingerprint === fingerprint) continue
+        const facts = master.vmHosts.facts(other.fingerprint)
+        const addresses =
+          facts?.backend === 'proxmox' ? (facts.wan?.addresses ?? []) : []
+        if (addresses.some((entry) => entry.ip === ip))
+          throw new Conflict(`${ip} is a public address of ${other.name}`)
+        const same = addresses.find((entry) => entry.mac === mac.toLowerCase())
+        if (same != null)
+          throw new Conflict(
+            `${mac} is the virtual MAC of ${same.ip} on ${other.name}`,
+          )
+      }
+      return await host.setWan(ip, mac)
+    }),
+  )
+  router.delete(
+    `${VM_HOSTS_PATH}/:fingerprint/wan/:ip`,
+    json(async (req, res): Promise<ProxmoxStepResult> => {
+      allow(actorOf(res), 'nodes.change')
+      const { host } = wanHost(String(req.params.fingerprint))
+      return await host.setWan(String(req.params.ip), null)
     }),
   )
   router.use(VM_HOSTS_PATH, apiErrors)

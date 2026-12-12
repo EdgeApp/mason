@@ -12,6 +12,7 @@ import { VmHost } from '../vmhost/host.js'
 import { imageById } from '../vmhost/images.js'
 import { ProxmoxHost } from '../vmhost/proxmox.js'
 import { WorkerRuntime } from './stage.js'
+import { vmHostMethods } from './vmhost.js'
 
 const root = (): string =>
   mkdtempSync(
@@ -74,6 +75,8 @@ function worker(
       helperArgs.push(args)
       if (options.helperFails != null) throw new Error(options.helperFails)
       if (op === 'proxmox.setup') return { steps: ['Added the user mason@pve'] }
+      if (op === 'proxmox.wan')
+        return { steps: [`Changed ${(args as { ip: string }).ip}`] }
       if (op !== 'tart.install') return null
       if (options.installFails != null) throw new Error(options.installFails)
       tart.installed = true
@@ -117,6 +120,73 @@ async function until(check: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
+
+describe('vmhost requests in flight', () => {
+  it('are counted once however often the worker hands out its methods', async () => {
+    // The node serves requests and streams from separate methods() calls;
+    // update.install's busy check must read the count the requests move.
+    const { runtime } = worker()
+    const requests = runtime.methods().requests
+    const streams = runtime.methods().streams
+    assert.equal(typeof requests?.['vmhost.create'], 'function')
+    assert.equal(
+      runtime.methods().requests?.['vmhost.create'],
+      requests?.['vmhost.create'],
+    )
+    assert.equal(
+      runtime.methods().streams?.['vmhost.tunnel'],
+      streams?.['vmhost.tunnel'],
+    )
+    await runtime.stop()
+  })
+
+  it('count as busy for an update while a VM is made, and reads do not', async () => {
+    let release = (): void => undefined
+    const made = new Promise<void>((resolve) => (release = resolve))
+    const host = Object.create(ProxmoxHost.prototype) as ProxmoxHost
+    host.create = async (spec): Promise<never> => {
+      await made
+      return { name: spec.name, state: 'running' } as never
+    }
+    let listed = (): void => undefined
+    const listing = new Promise<void>((resolve) => (listed = resolve))
+    host.list = async (): Promise<never> => {
+      await listing
+      return [] as never
+    }
+    const methods = vmHostMethods({
+      host: () => host,
+      installTart: async () => await Promise.reject(new Error('no')),
+      proxmoxSetup: async () => await Promise.reject(new Error('no')),
+      proxmoxTemplate: async () => await Promise.reject(new Error('no')),
+      proxmoxWan: async () => await Promise.reject(new Error('no')),
+      changed: async () => await Promise.resolve(undefined),
+    })
+    const link = { closed: false } as Link
+    const list = methods.requests['vmhost.list']!({ prefix: 'mason-' }, link)
+    assert.equal(methods.busy(), false)
+    const create = methods.requests['vmhost.create']!(
+      {
+        name: 'mason-pool-p-1',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      },
+      link,
+    )
+    assert.equal(methods.busy(), true)
+    release()
+    await create
+    assert.equal(methods.busy(), false)
+    // One that fails is done, too.
+    const failed = methods.requests['vmhost.destroy']!({ name: '' }, link)
+    await assert.rejects(Promise.resolve(failed))
+    assert.equal(methods.busy(), false)
+    listed()
+    await list
+  })
+})
 
 describe('a worker as a VM host', () => {
   it('U6.10 starts, copies and restores a test machine’s VM over the link; a start that does not fit is refused', async () => {
@@ -437,5 +507,173 @@ describe('a worker as a VM host', () => {
     )
     assert.deepEqual(bare.helperOps, [])
     await bare.runtime.stop()
+  })
+
+  it('U2.6 changes a public address through the helper under the host’s check, answering a refusal with ok: false', async () => {
+    const mac = worker()
+    await assert.rejects(
+      mac.master.request('vmhost.setWan', { ip: '198.51.100.136', mac: null }),
+      /This node is not a Proxmox node/,
+    )
+    await mac.runtime.stop()
+
+    let made: ProxmoxHost | undefined
+    const proxmox = (dir: string): ProxmoxHost => {
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        path.join(dir, 'proxmox-token'),
+        JSON.stringify({
+          node: 'vmh4',
+          tokenId: 'mason@pve!vmh4',
+          secret: 's',
+          pin: 'sha256//x',
+          storage: 'local',
+          bridge: 'vmnet',
+          wan: {
+            bridge: 'vmbr0',
+            addresses: [{ ip: '198.51.100.136', mac: '02:50:56:00:a1:36' }],
+          },
+        }),
+      )
+      made = new ProxmoxHost({
+        dir,
+        helper: async (op): Promise<unknown> => {
+          if (op !== 'proxmox.capacity') throw new Error('no node here')
+          // Another node's VM holds the address by its MAC.
+          return {
+            vms: [
+              {
+                vmid: 150,
+                name: 'outsider',
+                status: 'running',
+                template: false,
+                cpus: 1,
+                maxmem: 0,
+                maxdisk: 0,
+                tags: '',
+                nets: [{ bridge: 'vmbr0', mac: '02:50:56:00:a1:36', ip: null }],
+              },
+            ],
+            storages: [],
+          }
+        },
+      })
+      return made
+    }
+    const node = worker({ proxmox })
+    const added = (await node.master.request('vmhost.setWan', {
+      ip: '198.51.100.135',
+      mac: '02:50:56:00:a1:35',
+    })) as { ok: boolean; steps: string[] }
+    assert.deepEqual(
+      [added.ok, added.steps],
+      [true, ['Changed 198.51.100.135']],
+    )
+    assert.deepEqual(node.helperOps, ['proxmox.wan'])
+    assert.deepEqual(node.helperArgs[0], {
+      dir: made!.dir,
+      ip: '198.51.100.135',
+      mac: '02:50:56:00:a1:35',
+    })
+    for (const change of [null, '02:50:56:00:b1:36']) {
+      const held = (await node.master.request('vmhost.setWan', {
+        ip: '198.51.100.136',
+        mac: change,
+      })) as { ok: boolean; error: string; steps: string[] }
+      assert.deepEqual(
+        [held.ok, held.error, held.steps],
+        [false, '198.51.100.136 is held by VM 150 on vmh4', []],
+      )
+    }
+    assert.deepEqual(node.helperOps, ['proxmox.wan'])
+    await assert.rejects(
+      node.master.request('vmhost.setWan', { ip: '198.51.100.136', mac: 7 }),
+      /mac must be a string or null/,
+    )
+    await assert.rejects(
+      node.master.request('vmhost.setWan', { mac: null }),
+      /ip must be a string/,
+    )
+    await node.runtime.stop()
+
+    const failing = worker({
+      proxmox,
+      helperFails: '198.51.100.200 is not an address for VMs in vmbr0',
+    })
+    const refused = (await failing.master.request('vmhost.setWan', {
+      ip: '198.51.100.200',
+      mac: '02:50:56:00:a1:99',
+    })) as { ok: boolean; error: string }
+    assert.deepEqual(
+      [refused.ok, refused.error],
+      [false, '198.51.100.200 is not an address for VMs in vmbr0'],
+    )
+    await failing.runtime.stop()
+  })
+})
+
+describe('vmhost.create on a Proxmox node', () => {
+  it("U2.1 passes a pool's link and mesh ports to the host, and refuses them for a test machine or out of range", async () => {
+    const asked: unknown[] = []
+    const host = Object.create(ProxmoxHost.prototype) as ProxmoxHost
+    host.create = async (spec): Promise<never> => {
+      asked.push(spec.wan)
+      return await Promise.resolve({
+        name: spec.name,
+        state: 'running',
+      } as never)
+    }
+    const { requests } = vmHostMethods({
+      host: () => host,
+      installTart: async () => await Promise.reject(new Error('no')),
+      proxmoxSetup: async () => await Promise.reject(new Error('no')),
+      proxmoxTemplate: async () => await Promise.reject(new Error('no')),
+      proxmoxWan: async () => await Promise.reject(new Error('no')),
+      changed: async () => await Promise.resolve(undefined),
+    })
+    const link = { closed: false } as Link
+    const create = async (wan: unknown): Promise<unknown> =>
+      await requests['vmhost.create']!(
+        {
+          name: 'mason-pool-p-1',
+          image: '9000',
+          cpus: 2,
+          memoryGb: 4,
+          diskGb: 20,
+          wan,
+        },
+        link,
+      )
+    await create({
+      ip: '198.51.100.135',
+      inbound: 'pool',
+      ports: { link: 19310, mesh: 19330 },
+    })
+    await create({ ip: '198.51.100.135', inbound: 'pool' })
+    assert.deepEqual(asked, [
+      {
+        ip: '198.51.100.135',
+        inbound: 'pool',
+        ports: { link: 19310, mesh: 19330 },
+      },
+      { ip: '198.51.100.135', inbound: 'pool' },
+    ])
+    await assert.rejects(
+      create({
+        ip: '198.51.100.135',
+        inbound: 'open',
+        ports: { link: 19310, mesh: 19330 },
+      }),
+      /wan.ports are only a pool's/,
+    )
+    await assert.rejects(
+      create({
+        ip: '198.51.100.135',
+        inbound: 'pool',
+        ports: { link: 70_000, mesh: 19330 },
+      }),
+      /link must be a whole number from 1 to 65535/,
+    )
+    assert.equal(asked.length, 2)
   })
 })

@@ -347,6 +347,9 @@ export class WorkerRuntime {
   private refreshing: Promise<void> | undefined
   /** The VM host's facts, as last read. */
   private vmFacts: VmHostFacts | undefined
+  // One table for every methods() call: the node serves requests and streams
+  // from separate calls, and update.install must see this table's count.
+  private vmHostTable: ReturnType<typeof vmHostMethods> | undefined
   private vmFactsRead = 0
   private vmFactsKept = 0
   /** The node type's definition the master last sent. */
@@ -974,8 +977,7 @@ export class WorkerRuntime {
 
   /** A Proxmox step through the helper, answered with the facts after it. */
   private async proxmoxStep(
-    op: 'proxmox.setup' | 'proxmox.template',
-    args: (host: ProxmoxHost) => Record<string, unknown>,
+    step: (host: ProxmoxHost) => Promise<unknown>,
   ): Promise<ProxmoxStepResult> {
     const host = this.options.vmHost
     try {
@@ -985,7 +987,7 @@ export class WorkerRuntime {
         throw new Error(
           'The helper is not installed: run sudo mason worker --install',
         )
-      const result = (await this.helper(op, args(host))) as { steps?: string[] }
+      const result = (await step(host)) as { steps?: string[] } | null
       const facts = await this.vmHostChanged()
       return {
         ok: true,
@@ -1005,24 +1007,47 @@ export class WorkerRuntime {
 
   methods(): MethodTable {
     const install = this.options.install ?? runningInstall()
-    const vmHost = vmHostMethods({
+    const vmHost = (this.vmHostTable ??= vmHostMethods({
       host: () => this.options.vmHost ?? undefined,
       installTart: async () => await this.installTart(),
+      // Under the host's lock, as proxmox.wan is: both rewrite the token file.
       proxmoxSetup: async (storage, bridge) =>
-        await this.proxmoxStep('proxmox.setup', (host) => ({
-          storage,
-          bridge,
-          dir: host.dir,
-        })),
+        await this.proxmoxStep(
+          async (host) =>
+            await host.settingUp(
+              async () =>
+                await this.helper('proxmox.setup', {
+                  storage,
+                  bridge,
+                  dir: host.dir,
+                }),
+            ),
+        ),
       proxmoxTemplate: async (distro) =>
-        await this.proxmoxStep('proxmox.template', (host) => {
+        await this.proxmoxStep(async (host) => {
           const config = host.config()
           if (config == null)
             throw new Error('Set up Proxmox first: Mason has no token yet')
-          return { distro, storage: config.storage, bridge: config.bridge }
+          return await this.helper('proxmox.template', {
+            distro,
+            storage: config.storage,
+            bridge: config.bridge,
+          })
         }),
+      // Under the host's lock: no create is between its address check and
+      // its config write while the node's addresses change.
+      proxmoxWan: async (ip, mac) =>
+        await this.proxmoxStep(
+          async (host) =>
+            await host.changeWan(
+              ip,
+              mac,
+              async () =>
+                await this.helper('proxmox.wan', { dir: host.dir, ip, mac }),
+            ),
+        ),
       changed: async () => await this.vmHostChanged(),
-    })
+    }))
     return {
       streams: {
         ...vmHost.streams,

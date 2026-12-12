@@ -11,6 +11,7 @@ import type {
   VmCreate,
   VmSnapshot,
   VmState,
+  VmWan,
 } from '../vmhost/host.js'
 
 /** A node that hosts VMs is offline, or reports no VM host. */
@@ -133,9 +134,17 @@ export class RemoteVmHost {
       throw error
     }
   }
-  /** Puts a VM back as one of its snapshots was, under its own name. */
-  async restore(name: string, snapshot: string): Promise<VmState> {
-    return await this.request('vmhost.restore', { name, snapshot }, 60 * MINUTE)
+  /** Puts a VM back as one of its snapshots was, under its own name; with `wan`, with that address. */
+  async restore(
+    name: string,
+    snapshot: string,
+    options: { wan?: VmWan } = {},
+  ): Promise<VmState> {
+    return await this.request(
+      'vmhost.restore',
+      { name, snapshot, ...(options.wan == null ? {} : { wan: options.wan }) },
+      60 * MINUTE,
+    )
   }
   async deleteSnapshot(snapshot: string): Promise<void> {
     await this.request('vmhost.deleteSnapshot', { snapshot }, 15 * MINUTE)
@@ -166,6 +175,10 @@ export class RemoteVmHost {
   /** A cloud image is hundreds of MB. */
   async proxmoxTemplate(distro: string): Promise<ProxmoxStepResult> {
     return await this.request('vmhost.proxmoxTemplate', { distro }, 60 * MINUTE)
+  }
+  /** Adds or changes one of a Proxmox node's public addresses; `mac: null` removes it. */
+  async setWan(ip: string, mac: string | null): Promise<ProxmoxStepResult> {
+    return await this.request('vmhost.setWan', { ip, mac }, 5 * MINUTE)
   }
 
   /** A byte stream to a port of a VM, or to its VNC server. */
