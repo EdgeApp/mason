@@ -826,6 +826,43 @@ export async function work(ctx: Stage) {
       }
     })
 
+    it('U4.24 a host that fails to answer holds up no pass: a get waits for it, and a failed destroy is swept once it answers', async () => {
+      offset += 10 * MINUTE + 1000
+      const failedPasses = (): number =>
+        logs.filter((line) => /Cloud pass failed/.test(line)).length
+      const before = failedPasses()
+      // Its VM is asked about while the host's link times out: it waits.
+      fake.failing.get = new LinkError('The request timed out', 'timeout')
+      const id = await run()
+      await c.until(
+        () =>
+          machines().some((row) => row.state === 'pairing') ? true : undefined,
+        10_000,
+        'a machine pairing',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      delete fake.failing.get
+      assert.equal((await finish(id)).status, 'succeeded')
+      const name = machines()[0]!.provider_id as string
+      // Its destroy fails when it retires: the row goes, and the VM later.
+      fake.failing.destroy = new LinkError('The link closed', 'closed')
+      offset += 2 * MINUTE
+      await c.until(() => machines().length === 0, 20_000, 'it retires')
+      assert(fake.vms.has(name))
+      assert(
+        logs.some((line) =>
+          line.includes(`was not destroyed: The link closed`),
+        ),
+      )
+      delete fake.failing.destroy
+      await c.until(
+        () => (!fake.vms.has(name) ? true : undefined),
+        10_000,
+        'the VM is swept',
+      )
+      assert.equal(failedPasses(), before)
+    })
+
     it('U4.9 a macOS pool makes Macs, and its first boot installs Mason for the user and the worker with sudo', async () => {
       await setPools({ image: 'macos-tahoe-base', memoryGb: 4, diskGb: 50 })
       assert.equal(pools().makesMacs('linux-local'), true)

@@ -121,6 +121,18 @@ function providerError(error: unknown): unknown {
   return error
 }
 
+/**
+ * Any failure of a host that was asked about a VM it has (a link that
+ * dropped or timed out, Tart or Proxmox failing) is the host's to answer
+ * later: unavailable, which a pool tries again.
+ */
+function hostFailure(error: unknown): ProviderError {
+  const mapped = providerError(error)
+  return mapped instanceof ProviderError
+    ? mapped
+    : new ProviderError((error as Error).message, 'unavailable')
+}
+
 /** How long a VM host's facts serve every caller before they are asked again. */
 const FACTS_MAX_AGE_MS = 5000
 
@@ -294,10 +306,9 @@ export class VmHostProvider implements CloudProvider {
       state = await this.host.get(id)
     } catch (error) {
       if (unknownVm(error)) return undefined
-      // An offline host's VMs are unknown, not gone.
-      if (error instanceof VmHostUnavailable)
-        return { id, name: id, status: 'new', tags: [] }
-      throw error
+      // A host that is offline, or failed to answer, says nothing of its
+      // VMs: they are not gone, and a machine that never pairs times out.
+      return { id, name: id, status: 'new', tags: [] }
     }
     if (state.state === 'missing') return undefined
     const setup = this.setups.get(id)
@@ -376,7 +387,7 @@ export class VmHostProvider implements CloudProvider {
   async destroy(id: string): Promise<void> {
     this.setups.delete(id)
     await this.host.destroy(id).catch((error: unknown) => {
-      if (!unknownVm(error)) throw providerError(error)
+      if (!unknownVm(error)) throw hostFailure(error)
     })
   }
 

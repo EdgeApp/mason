@@ -93,8 +93,13 @@ export class FakeVmHost {
     return this.reported
   }
 
-  private check(): void {
+  /** An error `get` or `destroy` throws while set, as a host failing to answer. */
+  failing: Partial<Record<'get' | 'destroy', Error>> = {}
+
+  private check(call?: 'get' | 'destroy'): void {
     if (!this.online) throw new VmHostUnavailable('The fake VM host is offline')
+    const error = call == null ? undefined : this.failing[call]
+    if (error != null) throw error
   }
   private own(name: string): FakeVm {
     const vm = this.vms.get(name)
@@ -224,7 +229,7 @@ export class FakeVmHost {
   }
 
   async get(name: string): Promise<VmState> {
-    this.check()
+    this.check('get')
     const vm = this.own(name)
     return { name, state: vm.state, os: vm.os, ip: vm.ip }
   }
@@ -269,7 +274,7 @@ export class FakeVmHost {
   }
 
   async destroy(name: string): Promise<void> {
-    this.check()
+    this.check('destroy')
     await this.stop(name)
     this.vms.delete(name)
   }

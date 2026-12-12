@@ -1580,12 +1580,22 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           )
         }
       }
-      await provider.destroy(row.provider_id)
+      // A destroy that fails leaves the machine to the stray sweep, which
+      // asks again while the failure is transient: the pass goes on.
+      let failed: string | null = null
+      try {
+        await provider.destroy(row.provider_id)
+      } catch (error) {
+        failed = (error as Error).message
+        const account = this.accountOf(row)
+        if (account != null) this.strays.set(row.provider_id, account)
+        this.log(`Machine ${row.id} was not destroyed: ${failed}`)
+      }
       this.db
         .prepare(
-          "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
+          "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=COALESCE(?,error) WHERE id=?",
         )
-        .run(this.now(), row.id)
+        .run(this.now(), failed, row.id)
     } finally {
       this.retiring.delete(row.id)
     }
