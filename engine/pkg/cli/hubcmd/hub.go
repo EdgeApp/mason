@@ -17,10 +17,12 @@ import (
 
 	"github.com/urfave/cli/v2"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/browsers"
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm"
+	"github.com/devicelab-dev/maestro-runner/pkg/driver/browser/cdp"
 	"github.com/devicelab-dev/maestro-runner/pkg/fsage"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub/mdns"
@@ -483,6 +485,7 @@ func serveHub(o *daemonOpts, token, peerToken string) error {
 		return err
 	}
 	policy := &hubd.Server{}
+	deps = policy.UseBrowsers(browsers.New(browsers.Options{Home: daemon.Home(), Counts: policy.BrowserCounts, Probe: cdp.Probe}), deps)
 	mesh := newMesh(meshConfig(o, token, peerToken, pool, providerNames(deps), lead, policy))
 	leaseMax, leaseMaxDevices, err := parseLeaseMax(o.hub.leaseMax)
 	if err != nil {

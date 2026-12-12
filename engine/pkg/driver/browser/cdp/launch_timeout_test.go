@@ -228,3 +228,56 @@ func TestChromiumBinDownloadsABrokenBinaryAgain(t *testing.T) {
 		t.Error("validateChromium passed a missing binary")
 	}
 }
+
+// A browser that started on a caller's profile (a browser device's
+// per-lease one) is killed when New gives up on it after the launch, and
+// the profile is kept.
+func TestNewKillsTheBrowserOnACallersProfileWhenConnectFails(t *testing.T) {
+	shortLaunch(t)
+	launchTimeout = 5 * time.Second
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "profile")
+	bin := fakeBrowser(t, dir, 1, fakeDevTools(t))
+	d, err := New(Config{Headless: true, ChromeBin: bin, UserDataDir: profile})
+	if err == nil {
+		_ = d.Close()
+		t.Fatal("New connected to a fake browser")
+	}
+	if !strings.Contains(err.Error(), "connect") {
+		t.Fatalf("err = %v, want a connect error", err)
+	}
+	waitGone(t, fakePids(t, dir))
+	if _, err := os.Stat(profile); err != nil {
+		t.Errorf("the caller's profile was removed: %v", err)
+	}
+}
+
+// 6.harness-review.2: a pipe browser that exits before it answers puts the
+// tail of what it printed into the start error, so a remote attach that
+// fails says why.
+func TestStartPipeBrowser_FailedStartCarriesItsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake browser is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fake-chromium")
+	script := "#!/bin/sh\n" +
+		"i=0; while [ $i -lt 200 ]; do echo \"noise line $i\"; i=$((i+1)); done\n" +
+		"echo 'FATAL:zygote_host_impl_linux.cc No usable sandbox!' >&2\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := startPipeBrowser(ctx, launcher.New().Bin(bin).UserDataDir(filepath.Join(dir, "profile")))
+	if err == nil {
+		t.Fatal("a browser that exited started")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "before it answered") || !strings.Contains(msg, "No usable sandbox!") {
+		t.Fatalf("the error lost the browser's reason: %v", err)
+	}
+	if strings.Contains(msg, "noise line 0\n") || len(msg) > pipeOutputTail+200 {
+		t.Fatalf("the error kept more than the tail: %d bytes", len(msg))
+	}
+}

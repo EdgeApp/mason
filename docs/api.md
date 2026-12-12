@@ -2984,6 +2984,20 @@ request's own `holder` text is its `label` (Lease holders, below):
 }
 ```
 
+**Browsers.** A node's [browsers](#browsers) are listed as platform `web`,
+kind `browser`, each with its set's `features`. A lease takes one by id, or
+by `select` with `features`: of the free browsers that have every feature
+asked, the least capable is taken, first on the node asked and then across
+the mesh, so a `gpu` lease never gets a Generic browser and leaves the HEVC
+ones for the leases that need them. A lease whose matches are all held is
+`DEVICE_IN_USE`.
+
+```sh
+curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"select": {"platform": "web", "features": ["gpu"]}, "holder": "gpu check"}'
+```
+
 **Authentication.** The node's own:
 
 - On the master, an API key (`Authorization: Bearer`) or a master session,
@@ -4031,6 +4045,112 @@ shaping fails with `no address known`. A lease the engine restores after a
 restart keeps the address its phone was prepared with (the engine keeps
 each phone's last read in `prepared.json`), so shaping goes on working in
 it.
+
+### Browsers
+
+A node can offer headless Chrome browsers as test devices, by count, in
+four capability sets. Its engine probes the computer's browser (the
+installed Google Chrome, else a downloaded Chromium) for a GPU, hardware
+video decode and HEVC decode, launched as a lease would launch it, at its
+start, on Re-check, and when a lease sees another browser version or GPU
+driver than the probe did; never on a timer. A set is offered only while
+the probe detects each of its features:
+
+| Set           | Devices             | Features                     | What it is                |
+| ------------- | ------------------- | ---------------------------- | ------------------------- |
+| `generic`     | `browser-generic-N` | none                         | Generic (the GPU off)     |
+| `gpu`         | `browser-gpu-N`     | `gpu`                        | GPU                       |
+| `videoDecode` | `browser-video-N`   | `gpu`, `videoDecode`         | GPU + video decode        |
+| `hevc`        | `browser-hevc-N`    | `gpu`, `videoDecode`, `hevc` | GPU + video decode + HEVC |
+
+| Method and path                                  | What it does                                                          |
+| ------------------------------------------------ | --------------------------------------------------------------------- |
+| `GET /api/v2/nodes/:fingerprint/browsers`        | The node's sets, its last probe, what it supports and what it offers. |
+| `PUT /api/v2/nodes/:fingerprint/browsers`        | Sets the sets' counts: `{ "sets": { "<set>": <count> } }`.           |
+| `POST /api/v2/nodes/:fingerprint/browsers/check` | Re-check: the node's engine probes its browser again.                 |
+
+The routes take the same fingerprints (`master` included), need the same
+`testDevices.manage`, and answer the same 404 as the device routes above.
+A `PUT` writes one audit row (`testDevices.config`, target
+`<fingerprint>/browsers`) and is pushed within the debounce.
+
+**The body.** `sets` holds only `generic`, `gpu`, `videoDecode` and
+`hevc`, each a browser count: a whole number from 0 to 16, where 0 is off.
+There is no separate on/off flag. A set left out keeps its stored count
+(0 for a set never set). Anything else is a 400 naming the field
+(`sets.hevc is a whole number from 0 to 16; 0 is off`, `The browsers have
+no field <name>`). A set the node's last probe does not support may be
+saved only as it is stored, or 0; any other count is a 400: `<node> does
+not detect HEVC; Re-check if that has changed`. Before a node's first
+probe only `generic` may be raised above 0.
+
+```sh
+curl -sS -X PUT "$MASON/api/v2/nodes/master/browsers" \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"sets": {"generic": 2, "gpu": 1}}'
+curl -sS -X POST -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/nodes/master/browsers/check"
+```
+
+```ts
+import type { NodeBrowsersView } from "@mason/api";
+
+export const browsers: NodeBrowsersView = {
+  node: {
+    fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+    name: "bench-mac",
+    meshName: "bravo",
+    role: "worker",
+    connected: true,
+    version: "2.4.0",
+  },
+  probe: {
+    state: "ok",
+    source: "chrome",
+    browser: "Chrome/131.0.6778.86",
+    renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2)",
+    gpu: true,
+    videoDecode: true,
+    hevc: false,
+    checkedAt: "2026-12-10T12:00:00Z",
+  },
+  sets: { generic: 2, gpu: 1, videoDecode: 0, hevc: 1 },
+  supported: ["generic", "gpu", "videoDecode"],
+  withdrawn: [{ set: "hevc", count: 1, missing: ["hevc"] }],
+  total: 3,
+  applied: { revision: 5, at: 1793450000200 },
+  pending: false,
+};
+```
+
+**The view.** `probe` is the node's last probe from its reports (null
+before its first): `state` is `ok`, `noBrowser` (no Chrome installed and
+none could be downloaded), `failed` (with `error`), or `checking` while a
+probe runs, beside the last result's capabilities. `supported` is the sets
+it detects everything for; `total` is the browsers the node offers (the
+supported sets' counts).
+
+**Withdrawal.** When a capability stops being detected, the node's engine
+stops offering the sets that need it (a leased browser stays until its
+lease ends). The master keeps their counts and pushes them unchanged, so
+the sets come back by themselves when the capability does; `withdrawn`
+names each such set with its count and the features its probe `missing`.
+
+**Re-check.** `POST …/browsers/check` answers the view at once with the
+probe `checking`; the node's next report (within a few seconds of the
+probe's end, which takes up to a minute) carries the result. A node that is
+not connected is 409 `<node> is not connected, so its browser cannot be
+checked now`; one on an earlier Mason is 409 `This node runs Mason
+<version>; its browser can be checked after it is upgraded`.
+
+**What a node receives.** The push carries `browsers` (each set's count,
+0 for a set that is off) only while a count is above 0, and masond writes it as
+the `browsers` block of its engine's `config.json`; a node with no browser
+gets the push and the file it got before. Its browsers are listed by
+count, so they are not in the node's `discovered` devices. Each lease runs
+the browser with a fresh profile, deleted when the lease ends. A browser is
+leased like any device, by id or by `select.features` (Test devices,
+above).
 
 ### Engine settings
 

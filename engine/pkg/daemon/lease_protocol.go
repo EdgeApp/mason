@@ -92,6 +92,23 @@ type LeaseSelector struct {
 	// Boot makes shut-down simulators and AVDs candidates too: the hub
 	// boots the one it picks, and shuts it down when the lease ends.
 	Boot bool `json:"boot,omitempty"`
+	// Features picks a browser device that offers every one of them (gpu,
+	// videoDecode, hevc; browser.go). Only browsers carry features, so a
+	// selector naming any picks a browser, the least capable that matches.
+	Features []string `json:"features,omitempty"`
+}
+
+// IsZero reports whether the selector names nothing.
+func (sel LeaseSelector) IsZero() bool {
+	return sel.Platform == "" && sel.Kind == "" && sel.Name == "" && sel.OSVersion == "" && sel.Hub == "" &&
+		sel.Location == "" && sel.Provider == "" && sel.OSVersionMin == "" && sel.OSVersionMax == "" && !sel.Boot &&
+		len(sel.Features) == 0
+}
+
+// WithoutPlatform is the selector with Platform cleared.
+func (sel LeaseSelector) WithoutPlatform() LeaseSelector {
+	sel.Platform = ""
+	return sel
 }
 
 // LeaseRequest is the body of POST /v1/leases.
@@ -172,6 +189,9 @@ func (sel LeaseSelector) String() string {
 		if kv[1] != "" {
 			parts = append(parts, kv[0]+"="+kv[1])
 		}
+	}
+	if len(sel.Features) > 0 {
+		parts = append(parts, "features="+strings.Join(sel.Features, ","))
 	}
 	if sel.Boot {
 		parts = append(parts, "boot=true")

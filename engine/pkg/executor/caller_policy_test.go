@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,6 +57,7 @@ func TestPolicyFields_CoversEveryPathField(t *testing.T) {
 		"saveAuthState":    {"path"},
 		"takeScreenshot":   {"path"},
 		"uploadFile":       {"path", "paths"},
+		"waitForDownload":  {"saveTo"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("PolicyFields() = %v\nwant %v", got, want)
@@ -434,5 +436,83 @@ func TestSession_EnvImport(t *testing.T) {
 	}
 	if _, ok := s.Vars()["MAESTRO_D_POLICY_SECRET"]; ok {
 		t.Fatal("vars")
+	}
+}
+
+// A remote caller's waitForDownload saves under its outputs only: an
+// absolute saveTo elsewhere (the engine user's ~/.ssh) or one with ".." is
+// refused, a relative one is rewritten under outputs/, and none at all is
+// outputs/downloads, never the host's shared temporary directory. A local
+// caller's is left as it wrote it.
+func TestPolicy_WaitForDownloadConfined(t *testing.T) {
+	outputs := filepath.Join(t.TempDir(), "outputs")
+	home := t.TempDir()
+	expand := func(p *CallerPolicy, saveTo string) (*flow.WaitForDownloadStep, *CallerPolicy) {
+		se := NewScriptEngine()
+		t.Cleanup(se.Close)
+		se.policy = p.beginCall(t.TempDir(), func() {})
+		step := &flow.WaitForDownloadStep{SaveTo: saveTo}
+		se.ExpandStep(step)
+		return step, se.policy
+	}
+	remote := &CallerPolicy{Remote: true, OutputsDir: outputs}
+	for _, bad := range []string{filepath.Join(home, ".ssh"), "/tmp", "../up", "a/../../up", "blob:sha256:00/x"} {
+		step, p := expand(remote, bad)
+		d := p.Denial()
+		if d == nil || d.Command != "waitForDownload" || d.Field != "saveTo" {
+			t.Fatalf("saveTo %q: denial %+v", bad, d)
+		}
+		if PathUnder(step.SaveTo, home) || step.SaveTo == "/tmp" || !strings.Contains(step.SaveTo, string(filepath.Separator)+"denied") {
+			t.Fatalf("saveTo %q went to %q", bad, step.SaveTo)
+		}
+	}
+	for in, want := range map[string]string{
+		"":                                   filepath.Join(outputs, DownloadsOutput),
+		"files":                              filepath.Join(outputs, "files"),
+		"a/b":                                filepath.Join(outputs, "a", "b"),
+		filepath.Join(outputs, "already-in"): filepath.Join(outputs, "already-in"),
+	} {
+		step, p := expand(remote, in)
+		if p.Denial() != nil || step.SaveTo != want {
+			t.Fatalf("saveTo %q: %q, denial %+v; want %q", in, step.SaveTo, p.Denial(), want)
+		}
+	}
+	// The file a download saves is one of the call's outputs, so the
+	// client fetches it: outputs/<saveTo>/<name>, not the directory, and
+	// not a file that was there before the call and is unchanged.
+	step, _ := expand(remote, "files")
+	stale := filepath.Join(step.SaveTo, "stale.txt")
+	if err := os.MkdirAll(step.SaveTo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	step, p := expand(remote, "files")
+	def, _ := expand(remote, "")
+	p.recordOutput(def.SaveTo)
+	if err := os.WriteFile(filepath.Join(step.SaveTo, "report.pdf"), []byte("pdf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(def.SaveTo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(def.SaveTo, "export.csv"), []byte("a,b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := p.takeOutputs(filepath.Dir(outputs))
+	slices.Sort(got)
+	if want := []string{"outputs/downloads/export.csv", "outputs/files/report.pdf"}; !slices.Equal(got, want) {
+		t.Fatalf("outputs %v, want %v", got, want)
+	}
+	// No outputs directory: refused, not the temporary directory.
+	if _, p := expand(&CallerPolicy{Remote: true}, ""); p.Denial() == nil {
+		t.Fatal("a remote waitForDownload with no outputs directory was allowed")
+	}
+	local := filepath.Join(home, "downloads")
+	for _, in := range []string{"", local} {
+		if step, p := expand(&CallerPolicy{}, in); p.Denial() != nil || step.SaveTo != in {
+			t.Fatalf("local saveTo %q: %q, denial %+v", in, step.SaveTo, p.Denial())
+		}
 	}
 }

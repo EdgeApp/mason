@@ -480,6 +480,18 @@ func isCode(err error, code daemon.Code) bool {
 // ---------------------------------------------------------------------------
 // lease / release
 
+// featureFlag is lease's and reserve's --feature: a browser that offers
+// it (gpu, videoDecode, hevc); repeatable.
+var featureFlag = dflag{Name: "feature", Kind: common.Slice,
+	Usage: "Select a browser that offers this feature: gpu, videoDecode or hevc (repeatable); the least capable match is taken",
+	Apply: func(o *daemonOpts, v string) error {
+		if e := daemon.CheckFeatures("--feature", []string{v}); e != nil {
+			return e
+		}
+		o.lease.sel.Features = append(o.lease.sel.Features, v)
+		return nil
+	}}
+
 var leaseDescriptionFlag = common.StringFlag("description", "What the lease is for (up to 200 characters in listings)", nil,
 	func(o *daemonOpts, v string) { o.lease.description = v })
 
@@ -492,6 +504,7 @@ var leaseFlags = common.FlagSet(daemonSelectFlags, daemonSpawnFlags[:1], common.
 		func(o *daemonOpts, v string) { o.lease.sel.OSVersion = v }),
 	common.StringFlag("hub", "Select a device on this hub", nil,
 		func(o *daemonOpts, v string) { o.lease.sel.Hub = v }),
+	featureFlag,
 	common.BoolFlag("boot", "Let the selector pick a shut-down simulator or AVD, which the hub boots for the lease", nil,
 		func(o *daemonOpts, v bool) { o.lease.sel.Boot = v }),
 	common.StringFlag("location", "cloud: launch a cloud device for the lease, on the hub that holds the provider's credentials (--name is then the model)", nil,
@@ -536,16 +549,17 @@ that one; --json prints the lease id for REST.
 
 func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 	o.lease.sel.Platform = o.Attach.Platform
-	if o.Device != "" && (o.lease.sel != daemon.LeaseSelector{Platform: o.Attach.Platform}) {
-		return daemon.Errorf(daemon.CodeUsage, "lease: give --device or a selector (--kind, --name, --os, --hub, --boot), not both")
+	if o.Device != "" && !o.lease.sel.WithoutPlatform().IsZero() {
+		return daemon.Errorf(daemon.CodeUsage, "lease: give --device or a selector (--kind, --name, --os, --hub, --feature, --boot), not both")
 	}
-	if o.Device == "" && (o.lease.sel == daemon.LeaseSelector{}) {
-		return daemon.Errorf(daemon.CodeUsage, "lease: give --device ID, or a selector: --platform, --kind, --name, --os, --hub")
+	if o.Device == "" && o.lease.sel.IsZero() {
+		return daemon.Errorf(daemon.CodeUsage, "lease: give --device ID, or a selector: --platform, --kind, --name, --os, --hub, --feature")
 	}
 	if o.Device == "" {
 		if err := nodeSelector(o, &o.lease.sel); err != nil {
 			return err
 		}
+		featuresAreWeb(&o.lease.sel)
 	}
 	c, err := connectDaemon(ctx, o, false)
 	if err != nil {
@@ -629,6 +643,15 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		rememberAttach(key, l.ID, o.Attach)
 	}
 	return printLease(o, l, info)
+}
+
+// featuresAreWeb gives a --feature selector with no --platform platform
+// web: only browsers carry features, and a hub from before them, which
+// drops features, then answers not found rather than lease a phone.
+func featuresAreWeb(sel *daemon.LeaseSelector) {
+	if len(sel.Features) > 0 && sel.Platform == "" {
+		sel.Platform = "web"
+	}
 }
 
 // nodeSelector confines a lease's or reservation's selector to the node

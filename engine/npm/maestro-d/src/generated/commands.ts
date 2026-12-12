@@ -2070,7 +2070,7 @@ export const COMMANDS = {
   travel: { name: 'travel', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Simulates travel.' },
   uploadFile: { name: 'uploadFile', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets files on a file input element.', files: { path: { kind: 'path' }, paths: { kind: 'path' } } },
   waitForAnimationToEnd: { name: 'waitForAnimationToEnd', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Waits for animations.' },
-  waitForDownload: { name: 'waitForDownload', scalar: 'saveTo', bareField: 'saveTo', valueLess: false, compound: false, doc: 'Waits for a browser download to complete.' },
+  waitForDownload: { name: 'waitForDownload', scalar: 'saveTo', bareField: 'saveTo', valueLess: false, compound: false, doc: 'Waits for a browser download to complete.', files: { saveTo: { kind: 'output' } } },
   waitForRequest: { name: 'waitForRequest', scalar: 'url', bareField: 'url', valueLess: false, compound: false, doc: 'Waits for a specific network request to be made.' },
 } as const satisfies Record<string, CommandSpec>
 

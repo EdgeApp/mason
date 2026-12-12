@@ -17,10 +17,14 @@ import (
 // configCache publishes immutable snapshots. A broken edit leaves every consumer
 // (admission, listings and attached shapers) on the same last good snapshot.
 //
-// A change resets derived state under mu and takes a ticket, then runs its
-// callback with mu released once every earlier ticket's callback has run:
-// device discovery never blocks a reader, and transitions publish their
-// events in the order they took effect.
+// A change resets derived state under mu and takes a ticket; its callback
+// runs with mu released once every earlier ticket's callback has run, so
+// transitions publish their events in the order they took effect. A read
+// that finds a change hands its callback to a goroutine of its own and
+// returns: a reader may hold any hub lock (the lease table's, a browser
+// pool's), and the callback takes them, so no read ever runs a callback or
+// waits for a turn. Only edit, whose caller holds no hub lock, publishes
+// its own change before it returns.
 type configCache struct {
 	mu          sync.Mutex
 	publish     sync.Mutex // guards turn and its condition
@@ -61,7 +65,10 @@ func sameFile(a, b os.FileInfo) bool {
 func (c *configCache) snapshot(now time.Time, force bool) (*netshape.Config, error) {
 	c.mu.Lock()
 	cfg, t, err := c.snapshotLocked(now, force)
-	c.unlock(t, c.changed)
+	c.mu.Unlock()
+	if t != nil {
+		go c.publishInTurn(t, c.changed)
+	}
 	return cfg, err
 }
 
@@ -82,9 +89,13 @@ func (c *configCache) edit(write func() error, changed func(old, current *netsha
 // transition's callback has finished. No one waits for a turn holding mu.
 func (c *configCache) unlock(t *transition, changed func(old, current *netshape.Config)) {
 	c.mu.Unlock()
-	if t == nil {
-		return
+	if t != nil {
+		c.publishInTurn(t, changed)
 	}
+}
+
+// publishInTurn waits for t's turn, runs changed, and passes the turn on.
+func (c *configCache) publishInTurn(t *transition, changed func(old, current *netshape.Config)) {
 	c.publish.Lock()
 	if c.turnCond == nil {
 		c.turnCond = sync.NewCond(&c.publish)
@@ -160,6 +171,9 @@ func (s *Server) DeviceConfig() *netshape.Config {
 
 func (s *Server) configChanged(old, current *netshape.Config) {
 	s.publishConfigChange(old, current, s.Registry().List(""))
+	if old.Browsers != current.Browsers {
+		s.publishBrowsers()
+	}
 }
 
 // forgetShares drops every cached share answer when the config changes.
@@ -222,10 +236,15 @@ func (s *Server) publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo) bool 
 // config.json shares, or, with shareLocal (mason-engine serve
 // --share-local), any device. The computer device only under configured
 // sharing (Mason's engine), and only when config.json lists it.
+// A browser device always: config.json's browsers block made it.
 func publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo, shareLocal, configured bool) bool {
 	listed := slices.ContainsFunc(cfg.Shared, func(id string) bool { return daemon.ConfigNames(id, d) })
 	if daemon.IsComputer(d) {
 		return configured && listed
+	}
+	// A browser exists only because config.json asks for it.
+	if daemon.IsBrowser(d) {
+		return true
 	}
 	return d.Provider != "" || shareLocal || listed
 }

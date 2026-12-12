@@ -189,3 +189,49 @@ is plugged into: a hub routing the install on to it does not fetch.
   unknown key, a block with no host, or a host given with a scheme, port,
   path or wildcard is an error, as for `hubDevices`; a download while the
   file has one answers `INTERNAL`.
+
+## browsers
+
+The optional top-level `browsers` block is how many browser devices a hub
+offers in each capability set. Mason writes it from Settings → Test
+devices; the hub's probe ([`/v1/host/browsers`](rest.md#host-browsers))
+decides which sets this computer supports.
+
+```json
+{
+  "hubDevices": [],
+  "browsers": { "generic": 2, "gpu": 1, "videoDecode": 0, "hevc": 1 }
+}
+```
+
+| Key | Set | Features |
+| --- | --- | --- |
+| `generic` | Generic: the GPU off | none |
+| `gpu` | GPU | `gpu` |
+| `videoDecode` | GPU + video decode | `gpu`, `videoDecode` |
+| `hevc` | GPU + video decode + HEVC | `gpu`, `videoDecode`, `hevc` |
+
+- Each count is a whole number from 0 to 16; a missing key is 0. A count
+  out of range, a fraction or an unknown key is an error, as for
+  `hubDevices`.
+- The block is read live: a change needs no restart. An edit of
+  `hubDevices` through the config API keeps it as written.
+- `MAESTRO_D_BROWSER_START_PROBE=off` in the hub's environment is a test
+  switch: the hub loads its stored probe at start and probes nothing
+  then; Re-check and a lease's new browser version or GPU driver still
+  probe. The engine's Go tests run with it (`internal/testhome`), so no
+  hub a test starts launches Chrome. Nothing in Mason sets it.
+- `MAESTRO_D_BROWSER_ALLOW_HOST_PORTS` in the hub's environment is a
+  test switch, for an end-to-end test that serves its page from the hub's
+  own machine: a comma-separated list of `host:port` or `:port` entries,
+  `host` an address literal (`:61561`, `192.0.2.10:61561`). A remote
+  caller's browser device and session JavaScript `http` may then reach
+  loopback and the host's own interface addresses at exactly those ports
+  (and, for a `host:port` entry, only that address); every other port of
+  the host stays refused. It never exempts an unspecified, link-local,
+  cloud metadata or host service address (Tailscale's), nor a listed
+  device's address, whatever it lists. The hub reads it once, from its
+  own process environment, at the first check; no caller sets it (not
+  attach `env`, `--pass-env` or `config.json`), and a malformed entry is
+  logged and ignored. The hub logs that it is set. Operators do not set
+  it in production; nothing in Mason sets it.

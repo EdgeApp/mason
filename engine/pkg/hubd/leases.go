@@ -35,6 +35,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1004,6 +1005,11 @@ func (s *Server) shared(id string) bool {
 	if id == daemon.ComputerID {
 		return s.cfg.ConfiguredSharing && s.sharedInfo(macDeviceInfo)
 	}
+	// A browser is shared while the pool lists it: it exists only
+	// because config.json asks for it.
+	if s.browsers != nil && daemon.IsBrowserID(id) {
+		return s.browsers.Lookup(id)
+	}
 	if rec, ok := s.Registry().Record(id); ok && daemon.IsComputer(rec) {
 		return s.cfg.ConfiguredSharing && s.sharedInfo(rec)
 	}
@@ -1045,9 +1051,14 @@ func (s *Server) shared(id string) bool {
 // forgetShared drops the answers shared may not keep, when a device's
 // state changes here: a booted, stopped, created or deleted device, or an
 // ended lease (its device may be stopped, and another AVD boot on the
-// serial).
+// serial). A browser's events keep them: shared answers a browser from the
+// pool, never the cache, and its lease changes no other device's sharing.
 func (s *Server) OnEvent(ev daemon.Event) {
+	if ev.Type == "device.detached" {
+		s.browserDetached(ev.Device)
+	}
 	switch {
+	case daemon.IsBrowserID(ev.Device):
 	case ev.Type == "device.booted", ev.Type == "device.stopped", ev.Type == "device.created", ev.Type == "device.deleted",
 		strings.HasPrefix(ev.Type, "lease.") && ev.Type != "lease.granted":
 		s.shareMu.Lock()
@@ -1066,13 +1077,23 @@ func (s *Server) heldBy(r *http.Request, id string) bool {
 }
 
 func (t *leaseTable) holds(credential, device string) bool {
+	return t.holdsAs(credential, device, nil)
+}
+
+// holdsAs is holds for a caller that is principal p (nil for a unix or
+// TCP caller): a principal holds a lease another principal took only as
+// foreignLease allows, never by sending its id.
+func (t *leaseTable) holdsAs(credential, device string, p *daemon.Principal) bool {
 	if credential == "" {
 		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.byID[credential]
-	return e != nil && e.tableKey() == device && e.sharedAtGrant.Load() && (e.liveAt(t.now()) || e.pending())
+	if e == nil || e.tableKey() != device || !e.sharedAtGrant.Load() || !(e.liveAt(t.now()) || e.pending()) {
+		return false
+	}
+	return p == nil || !daemon.PrincipalHolder(e.holder) || e.holder == p.Sub
 }
 
 // sharedWith reports whether the request's caller may see device id: a
@@ -1105,6 +1126,11 @@ func (s *Server) remoteEvent(ev daemon.Event) (daemon.Event, bool) {
 		return ev, ev.Type == "daemon.shutdown"
 	case ev.Type == "device.unshared":
 		return daemon.Event{Type: ev.Type, Device: ev.Device, Seq: ev.Seq, Time: ev.Time}, ev.PreviouslyShared
+	case (ev.Type == "device.detached" || strings.HasPrefix(ev.Type, "lease.")) && s.browserAnnounced(ev.Device):
+		// A withdrawn browser leaves the listing as its lease ends, before
+		// the lease's end is published or delivered: a caller that saw it
+		// still hears how it ended.
+		return ev, true
 	case !s.shared(ev.Device):
 		return ev, false
 	case ev.Type == "device.attached":
@@ -1122,19 +1148,30 @@ func (s *Server) Visible(r *http.Request, devs []daemon.DeviceInfo) []daemon.Dev
 		// platform) also shows the ones that went.
 		s.prep.observe(devs, r.URL.Path == "/v1/devices" && r.URL.Query().Get("platform") == "")
 	}
-	return s.visible(devs, daemon.CallerFrom(r.Context()).Remote, r.Header.Get(daemon.HeaderLease))
+	c := daemon.CallerFrom(r.Context())
+	return s.visible(devs, c.Remote, r.Header.Get(daemon.HeaderLease), c.Principal)
 }
 
-func (s *Server) visible(devs []daemon.DeviceInfo, remote bool, credential string) []daemon.DeviceInfo {
+// visible is Visible for a caller that sends credential as its lease id
+// and is principal p (nil for a unix or TCP caller). Another principal's
+// lease id does not make p its holder: lease ids are listed to every
+// remote caller, so the appId and reportDir stay hidden from it.
+func (s *Server) visible(devs []daemon.DeviceInfo, remote bool, credential string, p *daemon.Principal) []daemon.DeviceInfo {
 	out := make([]daemon.DeviceInfo, 0, len(devs))
 	cfg := s.DeviceConfig()
 	for _, d := range devs {
-		if remote && !s.sharedInfo(d) && !s.leases.holds(credential, s.leases.deviceKey(d)) {
+		held := remote && s.leases.holdsAs(credential, s.leases.deviceKey(d), p)
+		if remote && !s.sharedInfo(d) && !held {
 			continue
 		}
 		// Remote callers and the mesh see the name config.json gives it.
 		if name := s.configuredName(cfg, d); remote && name != "" {
 			d.Name = name
+		}
+		if remote && !held {
+			// The attach's app id (a browser's start URL, which may carry
+			// a token) and report directory are the lease holder's alone.
+			d.AppID, d.ReportDir = "", ""
 		}
 		out = append(out, d)
 	}
@@ -1517,7 +1554,15 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		// it is shared). The other rules hold whatever the device, and
 		// refuse here, before any device is leased.
 		mayBeComputer := req.Select != nil || s.computerShared(req.Device)
-		if e := checkRemoteAttachTo(req.Attach, mayBeComputer); e != nil {
+		mayBeBrowser := selectsBrowser(req.Select) || s.browserShared(req.Device)
+		e := checkRemoteAttachTo(req.Attach, mayBeComputer, mayBeBrowser)
+		if e == nil && ((req.Device != "" && mayBeBrowser) || selectsOnlyBrowsers(req.Select)) {
+			// It can land on a browser device only: the browser rules
+			// (a web start URL, platform web, the cdp driver) refuse
+			// here too, not after the browser is leased.
+			_, e = checkBrowserAttach(req.Attach, s.cfg.PassEnv)
+		}
+		if e != nil {
 			s.LogForbidden(r, e)
 			daemon.WriteError(w, e)
 			return
@@ -1626,21 +1671,54 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 // new lease), and then detaches whatever the attach left attached. So a
 // late attach never touches a later holder's session.
 func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig) (*daemon.DeviceInfo, *daemon.Error) {
+	browser := s.browserShared(id)
 	if daemon.CallerFrom(ctx).Remote {
-		if err := checkRemoteAttachTo(cfg, s.computerShared(id)); err != nil {
+		if err := checkRemoteAttachTo(cfg, s.computerShared(id), browser); err != nil {
 			return nil, err
+		}
+		if browser {
+			// The driver gets the start URL the check expanded, with no
+			// `${` left to evaluate (StartURL); the record keeps the
+			// caller's template.
+			checked, err := checkBrowserAttach(cfg, s.cfg.PassEnv)
+			if err != nil {
+				return nil, err
+			}
+			cfg = checked
 		}
 	}
 	e := leaseFrom(ctx)
-	if e == nil {
-		return s.AttachDevice(ctx, id, cfg)
-	}
 	ended := func() *daemon.Error {
 		return daemon.Errorf(daemon.CodeLeaseExpired, "lease %s on device %s ended while the device attached; take a new one", e.id, e.device).
 			WithDetails("lease", e.id)
 	}
-	if !s.leases.startWork(e) {
+	// Under a lease the attach is counted before the browser's profile is
+	// made: an attach that arrives after the lease ended makes none, and
+	// the teardown, which waits for counted work, removes the one a live
+	// lease's attach made.
+	if e != nil && !s.leases.startWork(e) {
 		return nil, ended()
+	}
+	var browserDone func(attached bool)
+	if browser {
+		// Whoever the caller, a browser device runs as its pool says:
+		// the probed browser, headless, its set's GPU mode and the
+		// lease's own profile.
+		overlaid, done, err := s.browserAttach(id, e, cfg, daemon.CallerFrom(ctx).Remote)
+		if err != nil {
+			if e != nil {
+				e.doneWork()
+			}
+			return nil, err
+		}
+		cfg, browserDone = overlaid, done
+	}
+	if e == nil {
+		a, err := s.AttachDevice(ctx, id, cfg)
+		if browserDone != nil {
+			browserDone(err == nil)
+		}
+		return a, err
 	}
 	type result struct {
 		a   *daemon.DeviceInfo
@@ -1998,8 +2076,18 @@ func (s *Server) selectorMatches(r *http.Request, sel daemon.LeaseSelector) ([]d
 			return nil, daemon.Errorf(daemon.CodeUsage, "lease: select.%s %q is not a version", f, v).WithDetails("field", f)
 		}
 	}
+	if e := daemon.CheckFeatures("select.features", sel.Features); e != nil {
+		return nil, e
+	}
+	// Only browsers carry features: a features selector with no platform
+	// lists the web devices alone, not the adb, simctl and usbmuxd
+	// discovery whose devices it would throw away.
+	platform := strings.ToLower(sel.Platform)
+	if platform == "" && len(sel.Features) > 0 {
+		platform = "web"
+	}
 	var matches []daemon.DeviceInfo
-	for _, d := range s.Visible(r, s.Registry().List(strings.ToLower(sel.Platform))) {
+	for _, d := range s.Visible(r, s.Registry().List(platform)) {
 		if d.Provider != "" || (daemon.CallerFrom(r.Context()).Remote && !s.sharedInfo(d)) {
 			continue
 		}
@@ -2007,6 +2095,10 @@ func (s *Server) selectorMatches(r *http.Request, sel daemon.LeaseSelector) ([]d
 			matches = append(matches, d)
 		}
 	}
+	// The least capable match first: a browser's rank is its number of
+	// features, so a gpu selector takes a GPU browser before an HEVC one.
+	// Every other device ranks 0 and keeps the registry's order.
+	slices.SortStableFunc(matches, func(a, b daemon.DeviceInfo) int { return len(a.Features) - len(b.Features) })
 	return matches, nil
 }
 
@@ -2330,6 +2422,12 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 		}()
 		logger.Info("lease %s: %s %s (holder %s)", e.id, e.device, reason, daemon.HolderName(e.holder))
 		s.DetachLease(e.ended)
+		if s.browsers != nil && daemon.IsBrowserID(e.device) {
+			// The lease's browser profile goes with it, and a withdrawn
+			// browser with its lease.
+			s.browsers.EndLease(e.id)
+			s.publishBrowserChanges()
+		}
 		if e.releaseCloud != nil {
 			// The lease launched the device: it goes with the lease.
 			e.cloudMinutes = e.releaseCloud()
@@ -2485,7 +2583,7 @@ func (s *Server) sweepLeases() {
 	// Then the reservations whose start has come, now that the leases
 	// before them have ended: their teardowns may still run, and dev()
 	// holds the new lease's requests until they are done.
-	started, missed := s.leases.startDue(s.removing, s.reservationHold)
+	started, missed := s.leases.startDue(s.removing, s.reservationStart)
 	// A missed reservation that held the shutdown of a device an earlier
 	// lease booted passes it on, as a cancel does: to a lease that has
 	// started (one may have in this very sweep) or one starting soon, else

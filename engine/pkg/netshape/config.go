@@ -118,6 +118,9 @@ type Config struct {
 	// values of {{secret:NAME}} in shaping calls (secrets.go); "" without
 	// one.
 	SecretsFile string
+	// Browsers is config.json's browsers block (browsers.go): the browser
+	// devices the engine offers per capability set, all zero without one.
+	Browsers Browsers
 }
 
 // LoadConfig reads config.json. A missing file starts with an empty device list.
@@ -200,18 +203,19 @@ type hubDevice struct {
 // name, description, capabilities (any JSON value, a null one as if
 // absent), leaseMax (a duration of at least a minute) and trafficShaping
 // are optional, and trafficShaping needs both calls. The optional ai,
-// installApp and engine blocks and secretsFile are validated too (ai.go,
-// installapp.go, engine.go, secrets.go).
+// installApp, engine and browsers blocks and secretsFile are validated too
+// (ai.go, installapp.go, engine.go, browsers.go, secrets.go).
 func ParseConfig(data []byte) (*Config, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("device config must be valid UTF-8")
 	}
 	var file *struct {
-		HubDevices  []hubDevice  `json:"hubDevices"`
-		AI          *AI          `json:"ai"`
-		InstallApp  *InstallApp  `json:"installApp"`
-		Engine      *engineBlock `json:"engine"`
-		SecretsFile string       `json:"secretsFile"`
+		HubDevices  []hubDevice    `json:"hubDevices"`
+		AI          *AI            `json:"ai"`
+		InstallApp  *InstallApp    `json:"installApp"`
+		Engine      *engineBlock   `json:"engine"`
+		SecretsFile string         `json:"secretsFile"`
+		Browsers    *browsersBlock `json:"browsers"`
 	}
 	if err := decode(data, &file); err != nil {
 		return nil, err
@@ -236,6 +240,13 @@ func ParseConfig(data []byte) (*Config, error) {
 			return nil, fmt.Errorf("engine: %w", err)
 		}
 		cfg.Engine = engine
+	}
+	if file.Browsers != nil {
+		browsers, err := file.Browsers.parse()
+		if err != nil {
+			return nil, fmt.Errorf("browsers: %w", err)
+		}
+		cfg.Browsers = browsers
 	}
 	for i, e := range file.HubDevices {
 		id := strings.TrimSpace(e.ID)

@@ -102,6 +102,38 @@ func browserPermissionTypes(names []string) ([]proto.BrowserPermissionType, erro
 	return out, nil
 }
 
+// hostPermissions are the permissions a web-only browser (Config.WebOnly)
+// never grants: each reaches the host itself rather than the page's
+// sandbox (its screen, its installed fonts, its MIDI devices, whether its
+// user is idle, its displays' layout, its physical location: Chrome asks
+// the host's own location provider). Camera and microphone stay
+// grantable: a web-only browser's are synthetic (browserLauncher).
+// setLocation still sets a synthetic position on the page.
+var hostPermissions = map[proto.BrowserPermissionType]bool{
+	proto.BrowserPermissionTypeGeolocation:            true,
+	proto.BrowserPermissionTypeDisplayCapture:         true,
+	proto.BrowserPermissionTypeCapturedSurfaceControl: true,
+	proto.BrowserPermissionTypeLocalFonts:             true,
+	proto.BrowserPermissionTypeMidi:                   true,
+	proto.BrowserPermissionTypeMidiSysex:              true,
+	proto.BrowserPermissionTypeIdleDetection:          true,
+	proto.BrowserPermissionTypeWindowManagement:       true,
+}
+
+// checkHostPermissions refuses, on a web-only browser, a permission that
+// reaches the host (hostPermissions).
+func (d *Driver) checkHostPermissions(perms []proto.BrowserPermissionType) error {
+	if !d.config.WebOnly {
+		return nil
+	}
+	for _, t := range perms {
+		if hostPermissions[t] {
+			return fmt.Errorf("this browser does not grant %s: it would reach the host, not the page", t)
+		}
+	}
+	return nil
+}
+
 // grantsClipboard reports whether perms holds a clipboard type.
 func grantsClipboard(perms []proto.BrowserPermissionType) bool {
 	for _, t := range perms {
