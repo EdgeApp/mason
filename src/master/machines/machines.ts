@@ -2014,6 +2014,10 @@ export class TestMachines extends EventEmitter {
         )
         continue
       }
+      // The provider answered before the restart, at a time not kept: the
+      // stuck window runs from now, so a machine whose create took longer
+      // than the window (an image pull) is not reaped while it boots.
+      this.madeAt.set(row.id, this.now())
       this.track(this.bringUp(row.id, provider))
     }
   }

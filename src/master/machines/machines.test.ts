@@ -1238,6 +1238,30 @@ describe('Test machines', function () {
       assert.deepEqual(await stuck.due(answered + stuckMs), [id])
     })
 
+    it('U1.5c after a restart, counts the stuck window of a machine the provider made from the restart', async () => {
+      const r = await rig({ retryMs: 1000 })
+      r.provider.hold = true
+      const stuckMs = 15 * 60_000
+      // Asked for an hour ago; the provider answered just before the restart.
+      r.database.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,address,port,created_at,expires_at)
+           VALUES('tm-dddddddddd','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','nyc3','s',1,1,1,0,'{}','inbound','k','k','creating','p-1','127.0.0.1',?,?,?)`,
+        )
+        .run(
+          r.provider.port,
+          r.clock.now - 60 * 60_000,
+          r.clock.now + 3_600_000,
+        )
+      const restarted = r.clock.now
+      r.machines.start()
+      const stuck = r.machines
+        .reapSources()
+        .find((source) => source.kind === 'testMachines stuck')!
+      assert.deepEqual(await stuck.due(restarted + stuckMs - 1), [])
+      assert.deepEqual(await stuck.due(restarted + stuckMs), ['tm-dddddddddd'])
+    })
+
     it('U1.5 leaves a machine stuck creating to the reaper, which destroys it once', async () => {
       const r = await rig({ retryMs: 60_000 })
       r.provider.hold = true
