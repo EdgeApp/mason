@@ -12,6 +12,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { afterEach, beforeEach, describe, it } from 'mocha'
+import type { HelperContext } from '../helper/catalog.js'
+import { proxmoxSnippetRemove, proxmoxSnippetWrite } from '../helper/proxmox.js'
 import { createCertificate, publicKeyPin } from '../node/certificate.js'
 import { FakeProxmox } from '../test/fakeProxmox.js'
 import { CapacityError } from './capacity.js'
@@ -60,8 +62,14 @@ describe('Proxmox VM host', () => {
   ): ProxmoxHost =>
     new ProxmoxHost({
       dir: path.join(dir, 'vmhost'),
-      helper: async (op): Promise<unknown> => {
+      helper: async (op, args): Promise<unknown> => {
         helperCalls.push(op)
+        // The helper's own snippet operations, in a directory of the test's.
+        const snippets = { paths: { snippets: path.join(dir, 'snippets') } }
+        if (op === 'proxmox.snippet.write')
+          return proxmoxSnippetWrite(args, snippets as HelperContext)
+        if (op === 'proxmox.snippet.remove')
+          return proxmoxSnippetRemove(args, snippets as HelperContext)
         return fake.nodeInfo(info)
       },
       api: (config) =>
@@ -71,7 +79,6 @@ describe('Proxmox VM host', () => {
         }),
       resources: () => ({ cores: 12, memoryMb: 62 * 1024 }),
       zfsCacheMb: () => 6 * 1024,
-      snippetsDir: path.join(dir, 'snippets'),
       arch: 'x64',
       sleep: async () => undefined,
       ...extra,
@@ -318,8 +325,13 @@ describe('Proxmox VM host', () => {
       'mason-pool-abc-linux-1.yaml',
     )
     const snippet = readFileSync(snippetFile, 'utf8')
-    // It holds the VM's secrets: only its writer and root read it.
+    // It holds the VM's secrets: only its writer and root read it. The
+    // helper writes it in root's own directory; the worker keeps a copy.
     assert.equal(statSync(snippetFile).mode & 0o777, 0o600)
+    assert(helperCalls.includes('proxmox.snippet.write'))
+    const copy = path.join(dir, 'vmhost', 'mason-pool-abc-linux-1.user-data')
+    assert.equal(readFileSync(copy, 'utf8'), snippet)
+    assert.equal(statSync(copy).mode & 0o777, 0o600)
     assert.ok(snippet.startsWith('#!/bin/bash\n'))
     assert.ok(
       snippet.indexOf('qemu-guest-agent') < snippet.indexOf('echo pair'),

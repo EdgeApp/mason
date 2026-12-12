@@ -61,9 +61,13 @@ export function sumFor(sums: string, file: string): string | undefined {
   return undefined
 }
 
-/** The storage Mason keeps VM user data in, and its directory. */
+/**
+ * The storage Mason keeps VM user data in, and its directory: root's own,
+ * outside Mason's user's home, since Proxmox reads each snippet as root.
+ * The worker writes and removes snippets only through the helper.
+ */
 export const SNIPPETS_STORAGE = 'mason-snippets'
-export const SNIPPETS_DIR = '/var/lib/mason/snippets'
+export const SNIPPETS_DIR = '/var/lib/mason-snippets'
 /** Proxmox's user, pool and tag for Mason. */
 export const PROXMOX_USER = 'mason@pve'
 export const PROXMOX_POOL = 'mason'

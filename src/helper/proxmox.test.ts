@@ -6,7 +6,9 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -40,6 +42,8 @@ class PveNode {
     ['local', undefined],
     ['local-zfs', undefined],
   ])
+  /** A storage's directory, where it is not the snippets directory. */
+  storagePaths = new Map<string, string>()
   tokens = new Map<string, string>()
   acls: Array<{ path: string; roleid: string; ugid: string; type: string }> = []
   vms: Array<Record<string, unknown>> = [
@@ -194,6 +198,9 @@ class PveNode {
               [...this.configured].map(([storage, nodes]) => ({
                 storage,
                 ...(nodes == null ? {} : { nodes }),
+                path:
+                  this.storagePaths.get(storage) ??
+                  path.join(this.root, 'snippets'),
               })),
             )
           if (route === '/access/users/mason@pve/token')
@@ -234,8 +241,14 @@ class PveNode {
         }
         if (command === 'pvesm') {
           const nodes = args[args.indexOf('--nodes') + 1]
-          if (args[0] === 'add') this.configured.set(args[2]!, nodes)
-          else if (args[0] === 'set') this.configured.set(args[1]!, nodes)
+          if (args[0] === 'add') {
+            this.configured.set(args[2]!, nodes)
+            this.storagePaths.set(args[2]!, args[args.indexOf('--path') + 1]!)
+          } else if (args[0] === 'set') this.configured.set(args[1]!, nodes)
+          else if (args[0] === 'remove') {
+            this.configured.delete(args[1]!)
+            this.storagePaths.delete(args[1]!)
+          }
           return ok
         }
         if (command === 'qm') {
@@ -412,13 +425,14 @@ describe('Proxmox helper operations', () => {
     const file = path.join(node.dir, 'proxmox-token')
     assert.equal(statSync(file).mode & 0o777, 0o600)
     assert.equal(existsSync(`${file}.new`), false)
-    // Everything in the user's own directories is done as the user: no
-    // root write, chown or chmod there.
+    // The token file, in the user's own directory, is written as the user;
+    // the snippets directories are root's own, which no link of the
+    // user's can stand in.
     assert.deepEqual(
       node.calls
         .filter((call) => call.startsWith('as mason: '))
         .map((call) => call.split(' ').slice(2, 4).join(' ')),
-      ['mkdir -p', 'chmod 700', 'sh -c'],
+      ['sh -c'],
     )
     assert(!node.calls.some((call) => /^(chown|chmod|mkdir|sh) /.test(call)))
   })
@@ -477,6 +491,92 @@ describe('Proxmox helper operations', () => {
       node.calls.some((call) => call.startsWith('pvesm')),
       false,
     )
+  })
+
+  it('H5.17 moves a snippets storage in Mason’s user’s home to root’s own directory, for the nodes it had', async () => {
+    const node = new PveNode()
+    node.cluster = 'espresso'
+    node.users.add('mason@pve')
+    node.pools.add('mason')
+    node.configured.set('mason-snippets', 'espresso1,espresso2')
+    node.storagePaths.set('mason-snippets', '/var/lib/mason/snippets')
+    const ledger = async (): Promise<boolean> =>
+      (
+        (await perform('proxmox.ledger', {}, node.context())) as {
+          snippets: boolean
+        }
+      ).snippets
+    assert.equal(await ledger(), false)
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    const dir = path.join(node.root, 'snippets')
+    assert.deepEqual(result.steps.slice(0, 2), [
+      'Removed the storage mason-snippets at /var/lib/mason/snippets',
+      'Enabled the storage mason-snippets on espresso2',
+    ])
+    assert.deepEqual(
+      node.calls.filter((call) => call.startsWith('pvesm')),
+      [
+        'pvesm remove mason-snippets',
+        `pvesm add dir mason-snippets --path ${dir} --content snippets --nodes espresso1`,
+        'pvesm set mason-snippets --nodes espresso1,espresso2',
+      ],
+    )
+    assert.equal(await ledger(), true)
+    // Root's own, 0700, made by the helper itself.
+    for (const sub of [dir, path.join(dir, 'snippets')]) {
+      const stat = lstatSync(sub)
+      assert(stat.isDirectory() && !stat.isSymbolicLink())
+      assert.equal(stat.mode & 0o777, 0o700)
+    }
+  })
+
+  it('H5.18 writes and removes a VM’s snippet in root’s own directory, refusing other names and a link in its place', async () => {
+    const node = new PveNode()
+    const context = node.context()
+    const dir = path.join(node.root, 'snippets')
+    const file = path.join(dir, 'snippets', 'mason-pool-a-1.yaml')
+    await perform(
+      'proxmox.snippet.write',
+      { name: 'mason-pool-a-1', data: '#cloud-config\n' },
+      context,
+    )
+    assert.equal(readFileSync(file, 'utf8'), '#cloud-config\n')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    for (const name of ['../etc/passwd', 'other', 'mason-A', ''])
+      await assert.rejects(
+        perform('proxmox.snippet.write', { name, data: 'x' }, context),
+        (error: Error) =>
+          error instanceof Refused && /Mason VM name/.test(error.message),
+      )
+    await assert.rejects(
+      perform(
+        'proxmox.snippet.write',
+        { name: 'mason-pool-a-1', data: 'x'.repeat(1024 * 1024 + 1) },
+        context,
+      ),
+      /at most 1 MiB/,
+    )
+    await perform('proxmox.snippet.remove', { name: 'mason-pool-a-1' }, context)
+    assert.equal(existsSync(file), false)
+    await perform('proxmox.snippet.remove', { name: 'mason-pool-a-1' }, context)
+    // A link standing in for the directory is refused, never followed.
+    const elsewhere = path.join(node.root, 'elsewhere')
+    mkdirSync(elsewhere)
+    rmSync(path.join(dir, 'snippets'), { recursive: true })
+    symlinkSync(elsewhere, path.join(dir, 'snippets'))
+    await assert.rejects(
+      perform(
+        'proxmox.snippet.write',
+        { name: 'mason-pool-a-1', data: 'x' },
+        context,
+      ),
+      /is not root's own directory/,
+    )
+    assert.deepEqual(readdirSync(elsewhere), [])
   })
 
   it('H5.13 pins the uploaded or ACME certificate pveproxy serves when there is one, and the ledger reports the pin', async () => {

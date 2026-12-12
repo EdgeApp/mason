@@ -23,6 +23,8 @@ import {
   proxmoxLedger,
   proxmoxSetup,
   proxmoxCapacity,
+  proxmoxSnippetRemove,
+  proxmoxSnippetWrite,
   proxmoxTemplate,
 } from './proxmox.js'
 
@@ -641,6 +643,11 @@ export const operations: Record<string, Operation> = {
   /** Set up Proxmox: Mason's user, pool, token, grants and snippets storage. */
   'proxmox.setup': async (args, context) =>
     await refusing(async () => await proxmoxSetup(args, context)),
+  /** A Mason VM's user data, as the snippet Proxmox reads as root. */
+  'proxmox.snippet.write': async (args, context) =>
+    await refusing(async () => proxmoxSnippetWrite(args, context)),
+  'proxmox.snippet.remove': async (args, context) =>
+    await refusing(async () => proxmoxSnippetRemove(args, context)),
   /** Add template: a distribution's cloud image as Mason's template. */
   'proxmox.template': async (args, context) =>
     await refusing(async () => await proxmoxTemplate(args, context)),

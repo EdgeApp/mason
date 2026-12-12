@@ -37,7 +37,6 @@ import {
   PROXMOX_DISTROS,
   PROXMOX_POOL,
   SNAPSHOT_TAG,
-  SNIPPETS_DIR,
   SNIPPETS_STORAGE,
   SUPERSEDED_TAG,
 } from './proxmoxCatalog.js'
@@ -240,15 +239,21 @@ const isTask = (data: unknown): data is string =>
 export type ProxmoxApiLike = Pick<ProxmoxApi, 'get' | 'run' | 'start' | 'task'>
 
 export interface ProxmoxHostOptions {
-  /** `<data>/vmhost`: the token file and each VM's VNC password. */
+  /**
+   * `<data>/vmhost`: the token file, and each VM's VNC password and own
+   * copy of its user data.
+   */
   dir: string
-  /** The root helper: `proxmox.ledger`, for what Mason's token cannot see. */
+  /**
+   * The root helper: `proxmox.ledger`, for what Mason's token cannot see,
+   * and `proxmox.snippet.write` and `.remove`, for the snippets Proxmox
+   * reads as root in root's own directory.
+   */
   helper: (op: string, args: Record<string, unknown>) => Promise<unknown>
   api?: (config: ProxmoxConfig) => ProxmoxApiLike
   resources?: () => { cores: number; memoryMb: number }
   /** The ZFS cache limit in MB; 0 without ZFS. */
   zfsCacheMb?: () => number
-  snippetsDir?: string
   arch?: 'x64' | 'arm64'
   /** Connects to a VM's port or a VNC proxy port on the node. */
   dial?: (host: string, port: number) => Promise<Duplex>
@@ -589,12 +594,15 @@ export class ProxmoxHost {
     return vm
   }
 
-  private snippet(name: string): string {
-    return path.join(
-      this.options.snippetsDir ?? SNIPPETS_DIR,
-      'snippets',
-      `${name}.yaml`,
-    )
+  /** This worker's own copy of a VM's user data, which a restore reads. */
+  private userData(name: string): string {
+    return path.join(this.options.dir, `${name}.user-data`)
+  }
+
+  /** Removes a VM's snippet, through the helper, and this worker's copy. */
+  private async dropUserData(name: string): Promise<void> {
+    rmSync(this.userData(name), { force: true })
+    await this.options.helper('proxmox.snippet.remove', { name })
   }
 
   /**
@@ -698,11 +706,15 @@ export class ProxmoxHost {
     try {
       try {
         if (clone.task != null) await api.task(clone.task, 10 * 60_000)
-        const file = this.snippet(name)
-        // It holds the VM's secrets: Proxmox reads it as root.
-        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-        writeFileSync(file, snippet, { mode: 0o600 })
-        chmodSync(file, 0o600)
+        // It holds the VM's secrets: only this worker's user and root read
+        // it. Proxmox reads the snippet as root, so the helper writes it in
+        // root's own directory, where no link of this user's can stand.
+        writeFileSync(this.userData(name), snippet, { mode: 0o600 })
+        chmodSync(this.userData(name), 0o600)
+        await this.options.helper('proxmox.snippet.write', {
+          name,
+          data: snippet,
+        })
         await api.run('PUT', `${vm}/config`, {
           cores: spec.cpus,
           sockets: 1,
@@ -909,7 +921,7 @@ export class ProxmoxHost {
     )
     if (source == null)
       throw new Error(`${snapshot} is not a snapshot on this node`)
-    const snippet = readFileSync(this.snippet(name), 'utf8')
+    const snippet = readFileSync(this.userData(name), 'utf8')
     const spec = {
       name,
       cpus: vm.cpus,
@@ -935,7 +947,7 @@ export class ProxmoxHost {
   async destroy(name: string): Promise<void> {
     const vm = await this.find(name)
     if (vm != null) await this.remove(vm.vmid, name, vm.status === 'running')
-    rmSync(this.snippet(name), { force: true })
+    else await this.dropUserData(name).catch(() => undefined)
     rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
   }
 
@@ -957,7 +969,7 @@ export class ProxmoxHost {
     if (running)
       await api.run('POST', `${vm}/status/stop`).catch(() => undefined)
     await api.run('DELETE', vm, { purge: 1, 'destroy-unreferenced-disks': 1 })
-    rmSync(this.snippet(name), { force: true })
+    await this.dropUserData(name).catch(() => undefined)
     if (parent != null) await this.sweep(parent).catch(() => undefined)
   }
 
@@ -1027,7 +1039,7 @@ export class ProxmoxHost {
       tags: `${MASON_TAG};${SNAPSHOT_TAG}`,
       delete: 'cicustom',
     })
-    if (!keep) rmSync(this.snippet(name), { force: true })
+    if (!keep) await this.dropUserData(name).catch(() => undefined)
     await api.run('POST', `${made}/template`)
     return { name: snapshot, diskGb: Math.ceil(vm.maxdisk / GIB) }
   }
