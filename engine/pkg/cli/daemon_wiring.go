@@ -190,7 +190,42 @@ func attachToRunConfig(id string, cfg daemon.AttachConfig) *RunConfig {
 	if v, ok := cfg.Extra["stallTimeoutMs"].(float64); ok && v > 0 {
 		rc.StallTimeout = time.Duration(v) * time.Millisecond
 	}
+	// maestro-d: a browser device's GPU mode and backend, which its hub
+	// sets (daemon.BrowserAttach); a remote caller may not.
+	if v, ok := cfg.Extra["gpu"].(string); ok {
+		rc.GPU = v
+	}
+	rc.GPUBackend = stringList(cfg.Extra["gpuBackend"])
+	// maestro-d: a remote caller's browser device navigates to web
+	// addresses only; its hub sets this, and no caller may clear it.
+	if v, ok := cfg.Extra["webOnly"].(bool); ok {
+		rc.WebOnly = v
+	}
+	// maestro-d: the start URL's ${NAME} reads the daemon's environment
+	// only as its sessions do (a hub's: --pass-env names alone).
+	rc.NoSystemEnv, rc.PassEnv = !cfg.ImportEnv, cfg.PassEnv
+	// maestro-d: a remote caller's browser start URL, as its hub expanded
+	// and checked it; AppID keeps the caller's template.
+	rc.StartURL = cfg.StartURL
 	return rc
+}
+
+// stringList is a JSON array of strings ([]any once decoded, []string when
+// set in-process); the strings of anything else, none.
+func stringList(v any) []string {
+	switch l := v.(type) {
+	case []string:
+		return append([]string(nil), l...)
+	case []any:
+		var out []string
+		for _, e := range l {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // teamIDFromEnv returns the Apple team the daemon was started with:

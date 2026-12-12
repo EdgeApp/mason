@@ -37,6 +37,54 @@ type ScriptEngine struct {
 	conditionTimeoutMs int    // default timeout for when/while condition checks
 
 	policy *CallerPolicy // maestro-d: the current daemon call's caller policy (caller_policy.go)
+	// hostRestricted (maestro-d) is the session's own setting for its
+	// JavaScript http (SetHostRestricted), which applies when no call's
+	// policy is installed.
+	hostRestricted bool
+}
+
+// SetHostRestricted (maestro-d) sets whether the session's JavaScript
+// http refuses the host's own, link-local and metadata addresses outside
+// a call (jsengine.Engine.SetHostRestricted): a session a remote caller
+// without shell permission attached, as its attach's ${…} expansion runs.
+// A call's caller policy decides within the call (setPolicy).
+func (se *ScriptEngine) SetHostRestricted(on bool) {
+	se.hostRestricted = on
+	se.applyHostRestriction()
+}
+
+// setPolicy installs a call's caller policy (nil: none) and with it the
+// JavaScript http restriction: a remote caller without AllowShell reaches
+// none of the host's own, link-local or metadata addresses through
+// http.get and the like, in /eval, evalScript, runScript and ${…} alike;
+// a local caller, or one with AllowShell, keeps http as it was.
+func (se *ScriptEngine) setPolicy(p *CallerPolicy) {
+	se.policy = p
+	se.applyHostRestriction()
+}
+
+// hostRestrictedFor is whether a call under p restricts http: p's caller
+// decides, else the session's own setting.
+func (se *ScriptEngine) hostRestrictedFor(p *CallerPolicy) bool {
+	if p != nil {
+		return p.Remote && !p.AllowShell
+	}
+	return se.hostRestricted
+}
+
+func (se *ScriptEngine) applyHostRestriction() {
+	se.js.SetHostRestricted(se.hostRestrictedFor(se.policy))
+}
+
+// restrictFor sets the http restriction for one evaluation under p (a
+// call that installs no policy, as /eval), and returns what restores it.
+func (se *ScriptEngine) restrictFor(p *CallerPolicy) (restore func()) {
+	prev := se.js.HostRestricted()
+	if p == nil {
+		p = se.policy
+	}
+	se.js.SetHostRestricted(se.hostRestrictedFor(p))
+	return func() { se.js.SetHostRestricted(prev) }
 }
 
 // NewScriptEngine creates a new script engine.
@@ -91,6 +139,39 @@ func (se *ScriptEngine) SetVariables(vars map[string]string) {
 func (se *ScriptEngine) UnsetVariable(name string) {
 	delete(se.variables, name)
 	se.js.UnsetVariable(name)
+}
+
+// ImportHostEnv imports the daemon's own environment as a session sees
+// it: all of it (ImportSystemEnv) when importEnv is set, else only the
+// passEnv names that are set (a hub's --pass-env).
+func (se *ScriptEngine) ImportHostEnv(importEnv bool, passEnv []string) {
+	if importEnv {
+		se.ImportSystemEnv()
+		return
+	}
+	for _, name := range passEnv {
+		if v, ok := os.LookupEnv(name); ok {
+			se.SetVariable(name, v)
+		}
+	}
+}
+
+// ExpandHostVars resolves `${…}` in value as a session would before any
+// step runs: the daemon's environment as ImportHostEnv imports it, then
+// env over it. A value without `${` is returned as is. A hub's driver
+// expands a start URL with this (importEnv off), so ${NAME} never reads
+// the hub's own environment beyond its --pass-env names; a remote
+// caller's browser start URL reaches it already expanded, with no `${`
+// (hubd's checkBrowserAttach runs no JavaScript).
+func ExpandHostVars(value string, env map[string]string, importEnv bool, passEnv []string) string {
+	if value == "" || !strings.Contains(value, "${") {
+		return value
+	}
+	script := NewScriptEngine()
+	defer script.Close()
+	script.ImportHostEnv(importEnv, passEnv)
+	script.SetVariables(env)
+	return script.ExpandVariables(value)
 }
 
 // ImportSystemEnv imports system environment variables into the script engine.

@@ -85,6 +85,7 @@ func (e *hubEnv) rewrite(body string) {
 	if _, err := e.s.config.snapshot(time.Now(), true); err != nil {
 		e.t.Fatal(err)
 	}
+	e.s.config.waitPublished()
 }
 
 func deviceNames(devs []daemon.DeviceInfo) map[string]string {

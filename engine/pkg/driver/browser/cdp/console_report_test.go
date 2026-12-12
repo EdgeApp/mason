@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
@@ -199,4 +201,28 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// sec-data.2: the console buffer keeps the newest maxConsoleEntries
+// entries, the oldest dropped, and cuts each message to maxConsoleMessage
+// bytes, so a page that logs for a whole lease cannot grow the engine
+// without bound.
+func TestConsoleBufferIsBounded(t *testing.T) {
+	d := &Driver{}
+	total := maxConsoleEntries + 2500
+	for i := range total {
+		d.addConsoleEntry(ConsoleEntry{Level: "log", Message: fmt.Sprintf("line %d", i)})
+	}
+	got := d.ConsoleLogs()
+	if len(got) != maxConsoleEntries {
+		t.Fatalf("the buffer holds %d entries, want %d", len(got), maxConsoleEntries)
+	}
+	if got[0].Message != fmt.Sprintf("line %d", total-maxConsoleEntries) || got[len(got)-1].Message != fmt.Sprintf("line %d", total-1) {
+		t.Fatalf("the buffer runs from %q to %q", got[0].Message, got[len(got)-1].Message)
+	}
+	d.addConsoleEntry(ConsoleEntry{Level: "exception", Message: strings.Repeat("é", maxConsoleMessage)})
+	last := d.ConsoleLogs()[maxConsoleEntries-1]
+	if len(last.Message) > maxConsoleMessage+len("…(truncated)") || !strings.HasSuffix(last.Message, "…(truncated)") || !utf8.ValidString(last.Message) {
+		t.Fatalf("a long message is kept as %d bytes", len(last.Message))
+	}
 }

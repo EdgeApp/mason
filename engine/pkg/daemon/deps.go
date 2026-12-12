@@ -59,6 +59,10 @@ type Deps struct {
 	CapturePermission func(ctx context.Context) CapturePermission
 	PrimeCapture      func(ctx context.Context) CapturePermission
 
+	// Browsers is a hub's browser pool (browser.go, pkg/browsers); nil on
+	// a plain daemon, whose /v1/host/browsers answers UNSUPPORTED.
+	Browsers BrowserPool
+
 	// TVInfo reports whether id is a physical Apple TV this host has ever
 	// listed, and its name. It answers from memory, never running devicectl,
 	// and a TV once seen stays a TV, so the answer holds while devicectl

@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -100,5 +101,71 @@ func TestNewWithBadBinaryRemovesTheProfileWithoutHanging(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Join(tmp, "rod", "user-data")); len(entries) != 0 {
 		t.Errorf("failed launch left %d profile(s)", len(entries))
+	}
+}
+
+// pidLauncher is a fakeLauncher that names a process.
+type pidLauncher struct {
+	fakeLauncher
+	pid int
+}
+
+func (p *pidLauncher) PID() int { return p.pid }
+
+func TestCloseWaitsForTheBrowserOnACallersProfile(t *testing.T) {
+	cmd := exec.Command("sleep", "0.4")
+	if err := cmd.Start(); err != nil {
+		t.Skip("no sleep command:", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	l := &pidLauncher{fakeLauncher: fakeLauncher{dir: profileDir(t)}, pid: cmd.Process.Pid}
+	d := &Driver{stopCh: make(chan struct{}), launcher: l, ownsProfile: false}
+	start := time.Now()
+	_ = d.Close()
+	if took := time.Since(start); took < 300*time.Millisecond {
+		t.Errorf("Close returned after %s, before the browser exited", took)
+	}
+	if len(l.calls) != 0 {
+		t.Errorf("a caller's UserDataDir launcher got %v", l.calls)
+	}
+	if _, err := os.Stat(l.dir); err != nil {
+		t.Error("a caller's profile was removed")
+	}
+}
+
+func TestWaitExitedIsBounded(t *testing.T) {
+	cmd := exec.Command("sleep", "5")
+	if err := cmd.Start(); err != nil {
+		t.Skip("no sleep command:", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	start := time.Now()
+	waitExited(&pidLauncher{pid: cmd.Process.Pid}, 100*time.Millisecond)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("waitExited waited %s", took)
+	}
+	waitExited(&pidLauncher{}, time.Hour)  // no process: returns at once
+	waitExited(&fakeLauncher{}, time.Hour) // no PID at all
+}
+
+// A browser on a caller's profile that has not exited within cleanupWait
+// after its close is killed before Close returns.
+func TestCloseKillsABrowserThatOutlastsItsClose(t *testing.T) {
+	prev := cleanupWait
+	cleanupWait = 100 * time.Millisecond
+	t.Cleanup(func() { cleanupWait = prev })
+	cmd := exec.Command("sleep", "5")
+	if err := cmd.Start(); err != nil {
+		t.Skip("no sleep command:", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	l := &pidLauncher{fakeLauncher: fakeLauncher{dir: profileDir(t)}, pid: cmd.Process.Pid}
+	d := &Driver{stopCh: make(chan struct{}), launcher: l, ownsProfile: false}
+	_ = d.Close()
+	if len(l.calls) != 1 || l.calls[0] != "kill" {
+		t.Errorf("calls = %v, want [kill]", l.calls)
+	}
+	if _, err := os.Stat(l.dir); err != nil {
+		t.Error("a caller's profile was removed")
 	}
 }

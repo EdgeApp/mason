@@ -78,6 +78,7 @@ describe('Settings', () => {
         '#nodeTypes',
         '#logs',
         '#testDevices',
+        '#browsers',
         '#testSecrets',
       ],
     )
@@ -94,6 +95,7 @@ describe('Settings', () => {
       'nodeTypes',
       'logs',
       'testDevices',
+      'browsers',
       'testSecrets',
     ])
       assert.ok(document.getElementById(id), id)
@@ -104,14 +106,16 @@ describe('Settings', () => {
         .filter((id) => ['host', 'cluster', 'storage'].includes(id)),
       ['host', 'cluster', 'storage'],
     )
-    // Logs right after Node types, then Test devices and Test secrets last.
+    // Logs right after Node types, then Test devices, Browsers and Test
+    // secrets last.
     const cards = [...document.querySelectorAll('.m-settings__card[id]')].map(
       (section) => section.id,
     )
-    assert.deepEqual(cards.slice(-4), [
+    assert.deepEqual(cards.slice(-5), [
       'nodeTypes',
       'logs',
       'testDevices',
+      'browsers',
       'testSecrets',
     ])
     fireEvent.click(links[2]!)

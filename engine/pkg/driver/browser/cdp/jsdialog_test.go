@@ -465,3 +465,40 @@ func TestJavascriptDialogDescribe(t *testing.T) {
 		}
 	}
 }
+
+// sec-data.1: a navigation that fails or is refused names its URL
+// redacted, without userinfo, query or fragment, in the step's message and
+// so in the error a step event carries to every subscriber of a shared
+// browser device.
+func TestNavigationMessagesNameTheURLRedacted(t *testing.T) {
+	const secret = "pass-7f3a"
+	link := "https://tester:" + secret + "@nowhere.test/login?token=" + secret + "#" + secret
+	d, f := fakeDialogDriver(t)
+	f.onNavigate = func(context.Context) ([]byte, error) {
+		return []byte(`{"frameId":"fixture-frame","errorText":"net::ERR_NAME_NOT_RESOLVED"}`), nil
+	}
+	steps := map[string]flow.Step{
+		"openLink":    &flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: link},
+		"openBrowser": &flow.OpenBrowserStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenBrowser}, URL: link},
+		"launchApp":   &flow.LaunchAppStep{BaseStep: flow.BaseStep{StepType: flow.StepLaunchApp}, AppID: link},
+	}
+	for name, step := range steps {
+		r := d.Execute(step)
+		if r.Success || !strings.Contains(r.Message, "https://nowhere.test/login") || strings.Contains(r.Message+r.Error.Error(), secret) {
+			t.Errorf("%s failed with %q (cause %v)", name, r.Message, r.Error)
+		}
+	}
+	// A web-only browser refuses a loopback URL by the redacted URL too.
+	d.config.WebOnly = true
+	refused := "http://tester:" + secret + "@localhost:3000/app?t=" + secret + "#" + secret
+	for name, step := range map[string]flow.Step{
+		"openLink":  &flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: refused},
+		"launchApp": &flow.LaunchAppStep{BaseStep: flow.BaseStep{StepType: flow.StepLaunchApp}, AppID: refused},
+		"openTab":   &flow.OpenTabStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenTab}, URL: refused},
+	} {
+		r := d.Execute(step)
+		if r.Success || !strings.Contains(r.Message, "http://localhost:3000/app") || strings.Contains(r.Message+r.Error.Error(), secret) {
+			t.Errorf("%s refused with %q (cause %v)", name, r.Message, r.Error)
+		}
+	}
+}

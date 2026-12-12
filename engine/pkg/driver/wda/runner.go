@@ -669,8 +669,21 @@ func (r *Runner) startPortForward(logPath string) error {
 // in its EnvironmentVariables so the WDA test runner process starts on the
 // allocated port, and UPGRADE_TIMESTAMP, which its GET /status echoes, as
 // the start's ID. src is only read.
+//
+// maestro-d: a simulator's WDA also gets USE_IP=127.0.0.1. A simulator
+// shares the Mac's network stack, so without it WDA listens on every
+// interface of the Mac: its LAN, VPN and bridge addresses too, where
+// anything on the network, or a page in a browser on the same Mac, could
+// read and drive the simulator with no authentication. The engine reaches
+// a simulator's WDA at localhost (BaseURL) only. A physical device's WDA
+// keeps its default: usbmuxd, CoreDevice or the address WDA prints reach
+// it from outside the device.
 func (r *Runner) injectPort(src, dst string) error {
 	portStr := strconv.Itoa(int(r.port))
+	bindIP := ""
+	if r.isSimulatorCache {
+		bindIP = simulatorBindIP
+	}
 
 	// Convert plist to JSON for easy manipulation
 	jsonData, err := exec.Command("plutil", "-convert", "json", "-o", "-", src).Output()
@@ -692,7 +705,7 @@ func (r *Runner) injectPort(src, dst string) error {
 			}
 			targets, _ := cfgMap["TestTargets"].([]interface{})
 			for _, tgt := range targets {
-				setPortEnv(tgt, portStr, r.startID)
+				setPortEnv(tgt, portStr, r.startID, bindIP)
 			}
 		}
 	} else {
@@ -701,7 +714,7 @@ func (r *Runner) injectPort(src, dst string) error {
 			if key == "__xctestrun_metadata__" {
 				continue
 			}
-			setPortEnv(val, portStr, r.startID)
+			setPortEnv(val, portStr, r.startID, bindIP)
 		}
 	}
 
@@ -722,7 +735,12 @@ func (r *Runner) injectPort(src, dst string) error {
 	return nil
 }
 
-func setPortEnv(target interface{}, portStr, startID string) {
+// simulatorBindIP is the one address a simulator's WDA listens on.
+const simulatorBindIP = "127.0.0.1"
+
+// setPortEnv sets USE_PORT, UPGRADE_TIMESTAMP (startID, when set) and
+// USE_IP (bindIP, when set) in target's environment.
+func setPortEnv(target interface{}, portStr, startID, bindIP string) {
 	tgtMap, ok := target.(map[string]interface{})
 	if !ok {
 		return
@@ -733,6 +751,9 @@ func setPortEnv(target interface{}, portStr, startID string) {
 		tgtMap["EnvironmentVariables"] = env
 	}
 	env["USE_PORT"] = portStr
+	if bindIP != "" {
+		env["USE_IP"] = bindIP
+	}
 	if startID != "" {
 		env["UPGRADE_TIMESTAMP"] = startID
 	} else {

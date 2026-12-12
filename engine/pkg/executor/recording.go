@@ -6,8 +6,9 @@ package executor
 // session into the report itself, so every such driver records the same
 // way and the file lands where the report's other artifacts are. A driver
 // that records its own frames (core.FrameRecorder: the browser) records
-// into the same files. Other drivers without capture keep upstream's
-// behaviour (the step reaches the driver).
+// into the same files, even when it also has a capture session. Other
+// drivers without capture keep upstream's behaviour (the step reaches the
+// driver).
 // flow_runner.go reaches this through one case in each step dispatcher and
 // a deferred finishRecording; see docs/daemon/UPSTREAM.md.
 
@@ -117,8 +118,9 @@ func (fr *FlowRunner) recordingBase() (abs, rel string) {
 }
 
 // executeRecordingStep runs startRecording or stopRecording: through the
-// driver's capture session when it has one, else through the driver's
-// core.FrameRecorder when it is one, else on the driver. A
+// driver's core.FrameRecorder when it is one (whether or not it is also a
+// core.Capturer), else through the driver's capture session when it has
+// one, else on the driver. A
 // stopRecording while a recording runs always stops it, even when the
 // capture has since been lost (the file is saved with the
 // capture.ErrEndedEarly warning). A driver whose capture failed (not a
@@ -130,23 +132,26 @@ func (fr *FlowRunner) executeRecordingStep(step flow.Step) *core.CommandResult {
 	if isStart {
 		name = "startRecording"
 	}
-	s, err := captureSession(fr.driver)
 	var res *core.CommandResult
+	if frames, ok := core.Unwrap(fr.driver).(core.FrameRecorder); ok {
+		// A FrameRecorder records its own frames even when it is also a
+		// Capturer (the browser, whose capture session is its live stream).
+		if isStart {
+			res = fr.startFrameRecording(frames, st.Path)
+		} else {
+			res = fr.stopRecording()
+		}
+		res.Duration = time.Since(start)
+		return res
+	}
+	s, err := captureSession(fr.driver)
 	switch {
 	case !isStart && fr.rec.running():
 		res = fr.stopRecording()
 	case err != nil:
 		res = &core.CommandResult{Success: false, Error: err, Message: fmt.Sprintf("%s needs screen capture: %v", name, err)}
 	case s == nil:
-		fr2, ok := core.Unwrap(fr.driver).(core.FrameRecorder)
-		switch {
-		case !ok:
-			return fr.driver.Execute(step)
-		case isStart:
-			res = fr.startFrameRecording(fr2, st.Path)
-		default:
-			res = fr.stopRecording()
-		}
+		return fr.driver.Execute(step)
 	case isStart:
 		res = fr.startRecording(s, st.Path)
 	default:

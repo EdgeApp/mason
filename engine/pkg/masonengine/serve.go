@@ -35,9 +35,11 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/audit"
+	"github.com/devicelab-dev/maestro-runner/pkg/browsers"
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/driver/browser/cdp"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub"
 	"github.com/devicelab-dev/maestro-runner/pkg/hubd"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -73,6 +75,9 @@ type Options struct {
 	// (pkg/audit), read and acknowledged on the admin socket. Without it
 	// the engine records nothing.
 	AuditDir string
+	// Discovery is MASON_ENGINE_DISCOVERY (discovery.go): under mock the
+	// engine has no browser pool, so it never launches the host's Chrome.
+	Discovery string
 }
 
 // ExitError carries serve's exit status to main.
@@ -143,9 +148,10 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 				ReservationLead: c.String("reservation-lead"), PassEnv: c.StringSlice("pass-env"),
 				MeshListen: c.String("mesh-listen"), MasonVersion: c.String("mason-version"),
 				MeshRelaySocket: c.String("mesh-relay-socket"), AuditDir: c.String("audit-dir"),
+				Discovery: os.Getenv(EnvDiscovery),
 			}
 			return Serve(c.Context, o, os.Stdin, os.Stdout, func() daemon.Deps {
-				return discoveryDeps(os.Getenv(EnvDiscovery), full, plain)
+				return discoveryDeps(o.Discovery, full, plain)
 			})
 		},
 	}
@@ -245,6 +251,12 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 	// from this process's AWS credentials.
 	deps.Providers = nil
 	policy := &hubd.Server{}
+	// Browsers are configured by count, not discovered: the pool sits
+	// outside the discovery gate, except under mock, which reaches only
+	// mocks.
+	if o.Discovery != "mock" {
+		deps = policy.UseBrowsers(browsers.New(browsers.Options{Home: daemon.Home(), Counts: policy.BrowserCounts, Probe: cdp.Probe}), deps)
+	}
 	// Without --share-local the engine shares what masond's config.json
 	// lists, with its names, limits and WebDriverAgent team, read live.
 	configured := !o.ShareLocal

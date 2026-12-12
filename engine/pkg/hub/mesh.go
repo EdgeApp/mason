@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/netguard"
 )
 
 // Peer-link headers.
@@ -270,6 +271,9 @@ func New(cfg Config) *Mesh {
 		cdialers: map[string]*clusterDialer{}, transports: map[string]Transport{}, apiVersion: daemon.APIVersion}
 }
 
+// guardName names this mesh's netguard device-address source.
+func (m *Mesh) guardName() string { return fmt.Sprintf("mesh %p", m) }
+
 // mdns reports whether this mesh advertises and browses the LAN: it has a
 // Discoverer and no --no-mdns.
 func (m *Mesh) mdns() bool { return !m.cfg.NoMDNS && m.cfg.Discoverer != nil }
@@ -304,6 +308,9 @@ func (m *Mesh) signalLocked() {
 // In cluster mode it returns at once: it makes no listener and dials no
 // one until SetCluster.
 func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
+	// A peer's phones, as its cached listings show them, are refused to a
+	// remote caller's browser and session JavaScript on this hub.
+	netguard.SetDeviceAddrs(m.guardName(), m.cache.deviceAddrs)
 	port := 0
 	if _, p, err := net.SplitHostPort(self.HTTPAddr); err == nil {
 		port, _ = strconv.Atoi(p)
@@ -427,6 +434,7 @@ func (m *Mesh) isSelf(e *daemon.Error) bool {
 // under m.mu, so every link is either collected here or turned away there
 // with the same going-away close.
 func (m *Mesh) Close() {
+	netguard.SetDeviceAddrs(m.guardName(), nil)
 	m.cancel()
 	m.mu.Lock()
 	stopAd := m.stopAd

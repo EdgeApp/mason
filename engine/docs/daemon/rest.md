@@ -1535,6 +1535,82 @@ curl -s --unix-socket <admin.sock> -X POST http://x/v1/host/capture-permission
 | `app` | The app name the prompt shows |
 | `checkError` | Why the latest check got no answer (the helper did not build, launch or connect), until a check or request answers; `state` stays the last answer, or `unknown`. A read starts the next check 10 s after such a failure, twice as long after each further one in a row, up to 5 minutes |
 
+## Host browsers
+
+### `GET /v1/host/browsers`, `POST /v1/host/browsers/check`
+
+What a real Chrome on this computer can do for a browser device, and the
+browsers the hub offers. A hub (`maestro-d-hub`, Mason's engine) probes the
+browser a browser lease would launch (the installed Google Chrome stable,
+else the downloaded Chromium) headless, with the GPU on and the flags a GPU
+lease uses, for three capabilities:
+
+| Capability | Confirmed when |
+| --- | --- |
+| `gpu` | Chrome reports GPU compositing and WebGL enabled, and WebGL's renderer is not a software one (SwiftShader, llvmpipe, softpipe, …) |
+| `videoDecode` | `gpu`, Chrome reports video decode enabled, and WebCodecs has a hardware H.264 decoder at 1280×720 |
+| `hevc` | `videoDecode`, WebCodecs has a hardware HEVC decoder, and media capabilities decode an HEVC file power-efficiently |
+
+A capability the probe cannot confirm stays off. On a Mac the GPU runs ANGLE
+over Metal; on Linux the probe tries ANGLE over Vulkan, then EGL, and keeps
+the first that confirms the GPU. The probe runs when the hub starts, on
+`POST /v1/host/browsers/check` (Re-check), and when a browser lease's
+browser reports another browser version or GPU driver than the probe's
+`fingerprint` (a Generic browser, which runs with the GPU off, only another
+browser version); never on a timer. The last result is kept in
+`<home>/browser-probe.json` (mode 0600) and loaded at the next start, and
+the last one that found a browser in `<home>/browser-probe-ok.json`: a
+browser a lease holds attaches with it after a later probe failed, across a
+restart too. Each
+probe logs `browser probe started (trigger: start|recheck|fingerprint)` and
+`browser probe ended (…)` with what it found in `daemon.log`.
+
+`GET` answers at once on any listener, during a probe too. `POST` starts a
+probe unless one runs, and answers the state with `probe.state`
+`checking`; it is served on the admin socket only (the front socket, TCP
+and the mesh answer `403 FORBIDDEN`). A plain daemon, and Mason's engine
+under `MASON_ENGINE_DISCOVERY=mock`, have no browsers: both answer `501
+UNSUPPORTED`.
+
+```sh
+curl -s --unix-socket <admin.sock> http://x/v1/host/browsers
+curl -s --unix-socket <admin.sock> -X POST http://x/v1/host/browsers/check
+```
+
+```json
+{
+  "ok": true, "exitCode": 0,
+  "probe": {
+    "state": "ok", "source": "chrome", "browser": "Chrome/158.0.8127.108",
+    "binary": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "gpuBackend": ["--use-angle=metal"],
+    "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)",
+    "gpu": true, "videoDecode": true, "hevc": true,
+    "fingerprint": "Chrome/158.0.8127.108|106b:0000:26.0",
+    "checkedAt": "2026-12-10T15:32:27Z"
+  },
+  "supported": ["generic", "gpu", "videoDecode", "hevc"],
+  "counts": {"generic": 2, "gpu": 1, "videoDecode": 0, "hevc": 0},
+  "offered": 3
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `probe` | The last probe; `null` before the first one while none runs |
+| `probe.state` | `ok`, `noBrowser` (no Chrome installed and Chromium could not be downloaded), `failed` (no launch answered; `error` says why) or `checking` (a probe runs; the other fields are the last result's) |
+| `probe.source` | `chrome` (an installed Chrome) or `chromium` (the download, which usually has no hardware video decode) |
+| `probe.browser`, `probe.binary` | The browser's product and version, and its executable |
+| `probe.gpuBackend` | The backend flags that confirmed the GPU; absent when it was not confirmed |
+| `probe.renderer` | WebGL's unmasked renderer |
+| `probe.gpu`, `probe.videoDecode`, `probe.hevc` | The capabilities |
+| `probe.fingerprint` | The browser's version and each GPU's vendor, device and driver version |
+| `probe.checkedAt` | When the probe ended |
+| `probe.error` | Why the probe failed, or the probe page's error |
+| `supported` | The capability sets the probe supports: `generic` when it found a browser, then `gpu`, `videoDecode` and `hevc` when every capability of the set was detected |
+| `counts` | `config.json`'s [`browsers`](config.md#browsers) block |
+| `offered` | The browsers offered: the counts of the supported sets |
+
 ## Artifacts
 
 ### `GET /v1/devices/{id}/artifacts`

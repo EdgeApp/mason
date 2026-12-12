@@ -7,6 +7,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	cdpdriver "github.com/devicelab-dev/maestro-runner/pkg/driver/browser/cdp"
+	"github.com/devicelab-dev/maestro-runner/pkg/executor"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -36,19 +37,46 @@ func CreateWebDriver(cfg *RunConfig) (core.Driver, func(), error) {
 // before the CDP driver's initial navigation. Expansion also happens once
 // centrally when the header is resolved; repeating it here is idempotent and
 // keeps this entry point correct for library callers that build a RunConfig
-// themselves.
+// themselves. A hub's attach (NoSystemEnv) expands with the caller's env and
+// the --pass-env names only, as its sessions do: a remote caller's start URL
+// never reads the hub's own environment. A hub's StartURL (a remote
+// caller's browser start URL, already expanded and checked) is opened as
+// it is: nothing is evaluated.
 func buildWebDriverConfig(cfg *RunConfig) cdpdriver.Config {
 	w, h := parseWindowSize(cfg.WindowSize)
+	start := ""
+	if cfg.StartURL != nil {
+		start = *cfg.StartURL
+	} else {
+		start = executor.ExpandHostVars(cfg.AppID, cfg.Env, !cfg.NoSystemEnv, cfg.PassEnv)
+	}
 	return cdpdriver.Config{
 		Headless:    !cfg.Headed,
-		URL:         expandRunnerVars(cfg.AppID, cfg.Env),
+		URL:         start,
 		Browser:     cfg.Browser,
 		UserDataDir: cfg.UserDataDir,
 		ViewportW:   w,
 		ViewportH:   h,
 		// maestro-d: extra.stallTimeoutMs (attachToRunConfig)
 		StallTimeout: cfg.StallTimeout,
+		// maestro-d: extra.gpu and extra.gpuBackend (attachToRunConfig)
+		GPU:        webGPUMode(cfg.GPU),
+		GPUBackend: cfg.GPUBackend,
+		// maestro-d: extra.webOnly (attachToRunConfig)
+		WebOnly: cfg.WebOnly,
 	}
+}
+
+// webGPUMode is extra.gpu's mode (maestro-d): "off", "on", or anything
+// else the browser's own default.
+func webGPUMode(v string) cdpdriver.GPUMode {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off":
+		return cdpdriver.GPUOff
+	case "on":
+		return cdpdriver.GPUOn
+	}
+	return cdpdriver.GPUDefault
 }
 
 // parseWindowSize reads a WxH viewport string such as "390x844".

@@ -29,7 +29,11 @@ import {
 } from 'cleaners'
 import type { MethodTable } from '../link/link.js'
 import {
+  asBrowserProbe,
   asCapturePermissionView,
+  BROWSER_COUNT_MAX,
+  BROWSER_SETS,
+  type BrowserProbe,
   type CapturePermissionView,
   COMPUTER_DEVICE,
   isConditionerShaping,
@@ -38,6 +42,7 @@ import {
   type ConditionerShaping,
   type PushedConditioner,
   type DiscoveredDevice,
+  type PushedBrowsers,
   type PushedDevice,
   type PushedEngine,
   type SeedDevice,
@@ -75,12 +80,28 @@ export const CAPTURE_PERMISSION_PATH = '/v1/host/capture-permission'
 export const isPhysicalIos = (device: DiscoveredDevice): boolean =>
   device.platform === 'ios' && device.kind === 'device'
 
-/** A `testDevices.discovered` report's params: the devices, and the capture permission when there is one. */
+/** The engine admin route of the host's browser probe; a POST to `/check` probes again. */
+export const BROWSERS_PATH = '/v1/host/browsers'
+
+/**
+ * A `testDevices.discovered` report's params: the devices, the capture
+ * permission when there is one, and the browser probe when the engine has
+ * one.
+ */
 export function discoveredReport(
   devices: DiscoveredDevice[],
   capture: CapturePermissionView | undefined,
-): { devices: DiscoveredDevice[]; capture?: CapturePermissionView } {
-  return capture == null ? { devices } : { devices, capture }
+  browsers?: BrowserProbe,
+): {
+  devices: DiscoveredDevice[]
+  capture?: CapturePermissionView
+  browsers?: BrowserProbe
+} {
+  return {
+    devices,
+    ...(capture == null ? {} : { capture }),
+    ...(browsers == null ? {} : { browsers }),
+  }
 }
 
 /** How often the node reads its engine's devices for its discovery report. */
@@ -171,6 +192,22 @@ interface State {
   secretFiles: { shaping: boolean; jev: boolean; anthropic: boolean }
   /** The SHA-256 of the `computer.json` masond wrote, while it has one there. */
   computerSha256?: string
+  /** The browsers the engine lists, per set; absent when none is pushed. */
+  browsers?: PushedBrowsers
+}
+
+/**
+ * A set's browser count, as the engine's strict parse takes it: a whole
+ * number from 0 to 16. Any other would make the engine refuse the whole
+ * config.json and keep its last good one, so the push is refused here.
+ */
+function asBrowserCount(raw: unknown): number {
+  const count = asNumber(raw)
+  if (!Number.isInteger(count) || count < 0 || count > BROWSER_COUNT_MAX)
+    throw new TypeError(
+      `Expected a whole number from 0 to ${BROWSER_COUNT_MAX}, got ${count}`,
+    )
+  return count
 }
 
 const asConfig = asObject({
@@ -196,6 +233,14 @@ const asConfig = asObject({
     aiMaxBudgetUsdPerCall: asOptional(asNumber),
   }),
   adbPath: asOptional(asString),
+  browsers: asOptional(
+    asObject({
+      generic: asOptional(asBrowserCount, 0),
+      gpu: asOptional(asBrowserCount, 0),
+      videoDecode: asOptional(asBrowserCount, 0),
+      hevc: asOptional(asBrowserCount, 0),
+    }),
+  ),
   secrets: asOptional(
     asObject({
       screen: asOptional(
@@ -261,6 +306,11 @@ export class TestDevicesNode {
   private state: State | undefined
   private lastReport: string | undefined
   /**
+   * The engine's browser probe as last read: a failed read reports it
+   * again, so a moment's admin-socket error does not erase the master's.
+   */
+  private lastBrowsers: BrowserProbe | undefined
+  /**
    * The latest prime that has had no answer from macOS: its backoff delay,
    * when the next prime may go (unset while the prime's request is still
    * open: the backoff starts when the node sees it end), and whether a
@@ -300,6 +350,7 @@ export class TestDevicesNode {
       report: (
         devices: DiscoveredDevice[],
         capture: CapturePermissionView | undefined,
+        browsers?: BrowserProbe,
       ) => boolean
       log: (line: string) => void
       discoveryMs?: number
@@ -413,6 +464,7 @@ export class TestDevicesNode {
           ),
         'testDevices.seed': async () => await this.seedAnswer(),
         'testDevices.wdaBuild': async (params) => await this.wdaBuild(params),
+        'testDevices.browserCheck': async () => await this.browserCheck(),
       },
       events: {},
       streams: {},
@@ -540,6 +592,12 @@ export class TestDevicesNode {
         ...(state.engine.wda == null ? {} : { wda: state.engine.wda }),
       },
     }
+    // The block only with a browser in it: every other node's file is as before.
+    const browsers = state.browsers
+    if (browsers != null && BROWSER_SETS.some((set) => browsers[set] > 0))
+      config.browsers = Object.fromEntries(
+        BROWSER_SETS.map((set) => [set, browsers[set]]),
+      )
     if (state.secretFiles.shaping) config.secretsFile = shaping
     if (state.engine.installAppHosts.length > 0)
       config.installApp = { allowHosts: state.engine.installAppHosts }
@@ -670,6 +728,7 @@ export class TestDevicesNode {
       ...(config.adbPath == null ? {} : { adbPath: config.adbPath }),
       secretFiles,
       ...(computerSha256 == null ? {} : { computerSha256 }),
+      ...(config.browsers == null ? {} : { browsers: config.browsers }),
     }
     writeAtomic(this.statePath, JSON.stringify(state) + '\n')
     this.state = state
@@ -1198,19 +1257,82 @@ export class TestDevicesNode {
       const capture = devices.some(isPhysicalIos)
         ? await this.capturePermission()
         : undefined
+      const browsers = await this.browserProbe()
       // A changed address read time alone is not news (reportKey).
       const text = JSON.stringify({
         devices: reportKey(devices),
         capture,
         shapedOn: this.options.shapedOn?.(),
+        browsers,
       })
       if (!force && text === this.lastReport) return
-      if (this.options.report(devices, capture)) this.lastReport = text
+      if (this.options.report(devices, capture, browsers))
+        this.lastReport = text
     } catch (error) {
       this.options.log(
         `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
       )
     }
+  }
+
+  /**
+   * The engine's browser probe, as the master keeps it. These clear it:
+   * an engine without browsers (`UNSUPPORTED`, or an older one without
+   * the route), and a 200 whose body has no `probe` (or `probe: null`: the
+   * engine has not probed yet). These keep the last probe read, so the
+   * master keeps it too: no answer, another error, a body that is not a
+   * JSON object, and a `probe` that does not clean (an engine that adds a
+   * state or changes a field's type).
+   */
+  private async browserProbe(): Promise<BrowserProbe | undefined> {
+    const engine = this.options.engine()
+    if (engine == null) return (this.lastBrowsers = undefined)
+    try {
+      const answer = await engine.admin('GET', BROWSERS_PATH)
+      if (answer.status === 200) {
+        const body = asObject({ probe: asOptional(asUnknown) })(
+          JSON.parse(answer.body) as unknown,
+        )
+        if (body.probe == null) this.lastBrowsers = undefined
+        else
+          this.lastBrowsers =
+            asMaybe(asBrowserProbe)(body.probe) ?? this.lastBrowsers
+      } else if (answer.status === 404 || isUnsupported(answer.body))
+        this.lastBrowsers = undefined
+    } catch {
+      // A failed read: the last probe stands.
+    }
+    return this.lastBrowsers
+  }
+
+  /**
+   * `testDevices.browserCheck` (Re-check): the engine probes its browser
+   * again, and its answer (the probe `checking`) is the master's; the next
+   * report carries the result. That report always goes out, even when it
+   * reads as the last one did (a fast probe's result reached the master
+   * before its answer), so the master never stays on `checking`.
+   */
+  async browserCheck(): Promise<unknown> {
+    const engine = this.options.engine()
+    if (engine == null || engine.status().state !== 'running')
+      throw new Error('This node runs no device engine')
+    const answer = await engine.admin('POST', `${BROWSERS_PATH}/check`)
+    let body: unknown
+    try {
+      body = JSON.parse(answer.body) as unknown
+    } catch {
+      body = undefined
+    }
+    if (answer.status !== 200) {
+      const message = asMaybe(
+        asObject({ error: asObject({ message: asString }) }),
+      )(body)?.error.message
+      throw new Error(
+        `The engine did not check its browser: ${message ?? `status ${answer.status}`}`,
+      )
+    }
+    this.lastReport = undefined
+    return body
   }
 
   /**
@@ -1542,6 +1664,8 @@ export function ownDevices(
     const entry = raw as Record<string, unknown>
     if (typeof entry.id !== 'string' || entry.id === '') continue
     if (typeof entry.provider === 'string' && entry.provider !== '') continue
+    // Browsers are configured by count, never shared one by one.
+    if (entry.kind === 'browser') continue
     const id = entry.id.endsWith(suffix)
       ? entry.id.slice(0, -suffix.length)
       : entry.id
@@ -1865,5 +1989,18 @@ function readWdaRecord(scratch: string): { profiles: string[] } {
     }
   } catch {
     return { profiles: [] }
+  }
+}
+
+/** Whether an engine's error body is `UNSUPPORTED` (no browser pool). */
+function isUnsupported(body: string): boolean {
+  try {
+    return (
+      asMaybe(asObject({ error: asObject({ code: asString }) }))(
+        JSON.parse(body) as unknown,
+      )?.error.code === 'UNSUPPORTED'
+    )
+  } catch {
+    return false
   }
 }

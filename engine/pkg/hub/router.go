@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -654,7 +655,8 @@ func noRouteBody(body []byte, path string) bool {
 }
 
 // selectLease runs a selector on the mesh: this hub first, then the
-// peers by RTT, the first owner that grants it wins. For a lease, ready
+// peers by RTT (a browser selector, by rank: rank.go), the first owner
+// that grants it wins. For a lease, ready
 // devices are tried on every hub before any shut-down one is booted; a
 // reservation boots nothing and launches no cloud device (its owner
 // refuses select.boot and select.location naming the field).
@@ -666,6 +668,10 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 	}
 	selHub := hubName(rawString(sel["hub"]))
 	desc.Hub = selHub
+	if e := daemon.CheckFeatures("select.features", desc.Features); e != nil {
+		writeError(w, 0, e)
+		return
+	}
 	bodyFor := func(h string, boot *bool) []byte {
 		sel["hub"] = mustJSON(h)
 		if boot != nil {
@@ -675,6 +681,13 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 		return mustJSON(obj)
 	}
 	if !reserve && strings.EqualFold(rawString(sel["location"]), daemon.LocationCloud) {
+		// maestro-d: a cloud launch has no features; refused here too, so
+		// an owner on an older engine never launches one without them.
+		if len(desc.Features) > 0 {
+			writeError(w, 0, daemon.Errorf(daemon.CodeUsage, "lease: select.features applies only to a hub's browser devices, not with select.location cloud").
+				WithDetails("field", "features"))
+			return
+		}
 		// A cloud lease launches a device, once: it goes to the one hub
 		// the launch routing rule names, and that hub's answer, whatever
 		// it is, is the client's. A principal needs testDevices.cloud
@@ -708,6 +721,16 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 			}
 		}
 		hubs = only
+	}
+	if ranksBrowsers(desc) {
+		// maestro-d: the least capable matching browser in the mesh.
+		hubs = rt.rankFor(r, hubs, desc, reserve)
+	}
+	if len(desc.Features) > 0 && rawString(sel["platform"]) == "" {
+		// maestro-d: only browsers carry features, so a features selector
+		// is a web one. Saying so keeps an older owner, which ignores
+		// features, from taking it as "any device": it answers not found.
+		sel["platform"] = mustJSON("web")
 	}
 	passes := []bool{false}
 	if !reserve && rawBool(sel["boot"]) {
@@ -913,6 +936,9 @@ type fanoutResult struct {
 type fanoutEntry struct {
 	at  time.Time
 	res fanoutResult
+	// addrs are the device addresses a device listing's answer carries
+	// (listedAddrs).
+	addrs []net.IP
 }
 
 type fanoutCache struct {
@@ -931,9 +957,58 @@ func (c *fanoutCache) get(key string, ttl time.Duration) (fanoutResult, bool) {
 }
 
 func (c *fanoutCache) put(key string, res fanoutResult) {
+	addrs := listedAddrs(key, res.body)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = fanoutEntry{at: time.Now(), res: res}
+	c.entries[key] = fanoutEntry{at: time.Now(), res: res, addrs: addrs}
+}
+
+// deviceAddrs are the device addresses of every cached peer listing: a
+// peer's shared phones' Wi-Fi addresses, which netguard refuses to a
+// remote caller's browser and session JavaScript on this hub (Mesh.Start).
+// An answer stays until a newer one or a drop replaces it.
+func (c *fanoutCache) deviceAddrs() []net.IP {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []net.IP
+	for _, e := range c.entries {
+		out = append(out, e.addrs...)
+	}
+	return out
+}
+
+// listedAddrs is every DeviceInfo.Address.IPv4 in body when key asks a
+// peer for its device listing (GET /v1/devices) or one device's entry
+// (GET /v1/devices/{id}); nil otherwise.
+func listedAddrs(key string, body []byte) []net.IP {
+	path := key[strings.LastIndexByte(key, ' ')+1:]
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	rest, ok := strings.CutPrefix(path, "/v1/devices")
+	if !ok || (rest != "" && (rest[0] != '/' || strings.Contains(rest[1:], "/"))) {
+		return nil
+	}
+	var listing struct {
+		Devices []daemon.DeviceInfo `json:"devices"`
+		Device  *daemon.DeviceInfo  `json:"device"`
+	}
+	if json.Unmarshal(body, &listing) != nil {
+		return nil
+	}
+	if listing.Device != nil {
+		listing.Devices = append(listing.Devices, *listing.Device)
+	}
+	var out []net.IP
+	for _, d := range listing.Devices {
+		if d.Address == nil {
+			continue
+		}
+		if ip := net.ParseIP(d.Address.IPv4); ip != nil {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // dropAll forgets every cached answer.
@@ -960,9 +1035,24 @@ func (m *Mesh) fanout(ctx context.Context, path, query string) []fanoutResult {
 	return m.fanoutWithLease(ctx, path, query, "", "", m.cfg.CacheFor)
 }
 
+// fanoutTo is fanout to the linked peers named in peers only.
+func (m *Mesh) fanoutTo(ctx context.Context, path, query string, peers map[string]bool) []fanoutResult {
+	var links []*Link
+	for _, l := range m.linked() {
+		if peers[l.peer] {
+			links = append(links, l)
+		}
+	}
+	return m.fanoutLinks(ctx, links, path, query, "", "", m.cfg.CacheFor)
+}
+
 // An answer younger than maxAge is taken from the cache.
 func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner string, maxAge time.Duration) []fanoutResult {
-	links := m.linked()
+	return m.fanoutLinks(ctx, m.linked(), path, query, lease, owner, maxAge)
+}
+
+// fanoutLinks is fanoutWithLease over links.
+func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, lease, owner string, maxAge time.Duration) []fanoutResult {
 	out := make([]fanoutResult, len(links))
 	caller := m.callerOf(ctx)
 	sub := ""

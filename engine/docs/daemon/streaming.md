@@ -3,14 +3,16 @@
 maestro-d streams an attached device's screen as fragmented MP4 while the
 device stays fully controllable: steps, screenshots and flows run beside a
 stream. One per-device capture session fans out to every viewer and
-recorder. The host never decodes or re-encodes: the device's own H.264
-samples (and its audio) are re-wrapped by a pure-Go muxer.
+recorder. The host never decodes or re-encodes a device's video: the
+device's own H.264 samples (and its audio) are re-wrapped by a pure-Go
+muxer. The browser, which sends JPEG frames, is the one exception: FFmpeg
+encodes [its stream](#the-browsers-stream).
 
 - [The stream API](#the-stream-api): REST, CLI, JavaScript
 - [The viewer](#the-viewer): a page that plays a stream in Chrome
 - [Recording](#recording): `startRecording` / `stopRecording`, `--record`, and [the browser's](#recording-the-browser)
 - [Errors](#errors): `CAPTURE_UNAVAILABLE` and its reasons
-- [Platforms](#platforms)
+- [Platforms](#platforms), and [the browser's stream](#the-browsers-stream)
 - [Android](#android): scrcpy-server, audio, limits
 - [iPhones and iPads](#iphones-and-ipads): the capture helper, Camera
   approval, USB re-enumeration, one capture-enabled process per Mac
@@ -175,10 +177,11 @@ except the browser, below.
 
 ### Recording the browser
 
-The browser (`cdp`, `--platform web`) has no capture session, so it
-cannot stream, but it records: `startRecording` and `stopRecording` take
-the same `path`, follow the same name rules and write the same
-`recordings/<name>.mp4`, served by the same artifacts route.
+The browser (`cdp`, `--platform web`) records its own frames rather than
+its capture session (which is [its live stream](#the-browsers-stream)):
+`startRecording` and `stopRecording` take the same `path`, follow the
+same name rules and write the same `recordings/<name>.mp4`, served by the
+same artifacts route.
 
 - `startRecording` starts the page's DevTools screencast
   (`Page.startScreencast`) at the viewport's size, JPEG at quality 80,
@@ -197,8 +200,12 @@ the same `path`, follow the same name rules and write the same
   a short `PATH`). With none, `startRecording` fails before recording:
   "startRecording: recording the browser needs FFmpeg, which was not found
   on PATH or in …".
-- The screencast is of the tab that was current at `startRecording`; a
-  `switchTab` or `openTab` during a recording does not follow it.
+- The screencast is of the current tab: `openTab`, `switchTab` and
+  `closeTab` move it to the tab they leave current, during a recording
+  and a live stream alike.
+- The page runs one screencast, which the recording shares with a live
+  stream: either may start first, and stopping one leaves the other
+  running.
 - A recording left running is encoded when the flow or session ends;
   closing the web session without one discards its frames.
 - `--record` does not record the browser.
@@ -215,7 +222,7 @@ tells it from `DAEMON_UNAVAILABLE`'s 503.
   "exitCode": 4,
   "error": {
     "code": "CAPTURE_UNAVAILABLE",
-    "message": "screen capture unavailable (unsupported-platform): device web-viewer (cdp driver) has no screen capture",
+    "message": "screen capture unavailable (unsupported-platform): device cloud-pixel (appium driver) has no screen capture",
     "details": { "reason": "unsupported-platform" }
   }
 }
@@ -223,7 +230,7 @@ tells it from `DAEMON_UNAVAILABLE`'s 503.
 
 | `details.reason` | meaning | what to do |
 | --- | --- | --- |
-| `unsupported-platform` | the driver has no screen capture (web, tvOS, Appium) | — |
+| `unsupported-platform` | the driver has no screen capture (tvOS, Appium), or the browser's host has no FFmpeg | install FFmpeg on the browser's host |
 | `simulator` | an iOS simulator | — |
 | `not-macos` | iOS capture needs a macOS host | run the daemon on the Mac the device is plugged into |
 | `camera-permission` | macOS denied the capture helper Camera access, or nobody approved the prompt within 120 s | [Camera approval](#camera-approval) |
@@ -255,7 +262,7 @@ on-demand capture stopping because nobody watches is not published.
 | `wda`, a physical iPhone or iPad below iOS 27 (or whose CoreDevice route is not ready) on a macOS host, over USB | Apple's QuickTime screen-capture channel through the capture helper ([below](#iphones-and-ipads)): the device's own H.264 at about 60 fps (`X-Maestro-Fps: device`; `fps` is advisory) and LPCM audio as the device delivers it (48 kHz, 2 channels, 16-bit integer as `ipcm` or 32-bit float as `fpcm`). Always on while the device is attached |
 | `wda`, an iOS simulator | `CAPTURE_UNAVAILABLE` `simulator`; `--record` still records through `simctl io recordVideo`, and the recording steps stay unsupported |
 | `wda` on tvOS; `devicelab` (iOS simulators), `appium` | `CAPTURE_UNAVAILABLE` `unsupported-platform` |
-| `cdp` (web) | `CAPTURE_UNAVAILABLE` `unsupported-platform`; the recording steps record its screencast through FFmpeg ([Recording the browser](#recording-the-browser)) |
+| `cdp` (web) | the page's screencast encoded by FFmpeg, on demand: H.264 at the requested `fps`, no audio ([below](#the-browsers-stream)); `CAPTURE_UNAVAILABLE` `unsupported-platform` without FFmpeg. The recording steps record the screencast's frames themselves ([Recording the browser](#recording-the-browser)) |
 | `computer` (the Mac, [macos.md](../macos.md)) | `CAPTURE_UNAVAILABLE` `unsupported-platform`: Screen Sharing sends VNC clients pixels, never video |
 | every other driver | `CAPTURE_UNAVAILABLE` `unsupported-platform` for now |
 
@@ -271,6 +278,51 @@ screen changed all the time):
 | bitrate | about 3.2 (static screen) to 3.8 Mb/s (swiping) | video about 0.2 (mostly static screen) to 1.2 Mb/s (swiping) |
 | host CPU | the capture helper about 4.6% of one core, maestro-d about 1.0% (attached with no viewer: 4.9% and 0.6%) | maestro-d about 0.7% of one core (attached with no viewer: 0.1%); no helper |
 | device CPU | `airplayd` about 8% of one core (none without capture); Instruments' total load about 66% summed over the six cores, against 46% with no capture and WebDriverAgent stopped | the scrcpy server (`app_process`) about 30% of one core, the hardware encoder's service (`samsung.hardware.media.c2@1.2-service`) 11%, `media.swcodec` (AAC) 10%, `audioserver` 2%, `surfaceflinger` 42% against 32% without capture; `top`'s whole-device load 231% of 900% against 160% without capture |
+
+### The browser's stream
+
+The browser (`cdp`: a `--platform web` attach, and a hub's [browser
+devices](hub.md#browser-devices), local or across the mesh) streams
+through the same route, CLI and JavaScript call as a phone:
+
+- **The source.** The page's DevTools screencast (`Page.startScreencast`,
+  JPEG at quality 80, the viewport's size) is piped to FFmpeg, which
+  encodes H.264 (`libx264`, `ultrafast`, `zerolatency`, no B-frames, a
+  keyframe every two seconds) of the viewport's size, rounded down to
+  even. The H.264 is re-wrapped like any device's.
+- **The rate.** Chrome sends a frame only when the page changes, so the
+  newest frame is fed to FFmpeg at the requested `fps`: `X-Maestro-Fps`
+  is that rate, and a still page streams at it too. The first picture
+  follows the stream's start by a fraction of a second.
+- **No audio.** `audio=true` gets a stream without an audio track
+  (`X-Maestro-Audio: false`).
+- **One screencast.** The page runs one screencast, shared by the stream
+  and a [recording](#recording-the-browser); every viewer shares one
+  FFmpeg through the capture session, which the driver keeps until the
+  browser is detached. A stream that joins the screencast while a
+  recording runs (or a recording that joins a stream's) starts from its
+  last frame, so a still page does not leave it without frames.
+- **The tab.** The stream shows the current tab: `openTab`, `switchTab`
+  and `closeTab` move its screencast, and the recording's with it, to
+  the tab they leave current. `setOrientation` restarts it at the new
+  viewport's size, so a recording started after it is not scaled up from
+  the old one.
+- **Rotation.** A stream's FFmpeg keeps the size the stream started at.
+  Unlike a phone's, a running stream does not change size in-band: after
+  `setOrientation` it shows the rotated page fitted into the old frame,
+  between black bars. FFmpeg starts again at the new size once every
+  viewer has left and the capture session's 10 s linger has run out;
+  a viewer that joins after that sees the rotated page full-frame.
+- **FFmpeg.** It is found as the recording finds it (`PATH`, then
+  `/opt/homebrew/bin/ffmpeg`, `/usr/local/bin/ffmpeg`, `/usr/bin/ffmpeg`)
+  on the host the browser runs on. Without it the stream answers
+  `CAPTURE_UNAVAILABLE` `unsupported-platform`: "the browser's stream
+  needs FFmpeg on the device's host". An FFmpeg that exits mid-stream
+  ends it with `capture-lost`; the next stream starts a new one.
+
+```sh
+maestro-d stream --device browser-gpu-1@b --fps 15 --duration 8 -o web.mp4
+```
 
 ## Android
 

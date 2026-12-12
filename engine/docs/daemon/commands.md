@@ -2760,7 +2760,7 @@ await m.waitForDownload({ saveTo: '<saveTo>', … })
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
-| `saveTo` | `string` | Directory to save downloaded file |
+| `saveTo` | `string` | Directory to save downloaded file Written on the device's host: fetched back from a hub. |
 | `assertFilename` | `string` | Expected filename (optional) |
 
 ## `waitForRequest`

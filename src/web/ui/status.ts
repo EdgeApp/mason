@@ -67,6 +67,7 @@ export const STATUS = {
   ok: t('success', 'check_circle', 'OK'),
   refused: t('danger', 'error', 'Key refused'),
   unchecked: t('neutral', 'pending', 'Not checked yet'),
+  checking: t('running', 'sync', 'Checking'),
   never_built: t('neutral', 'circle', 'Never built'),
   not_confirmed: t('warning', 'warning', 'Not confirmed'),
   refused_audit: t('danger', 'error', 'Refused'),

@@ -24,6 +24,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/executor"
 )
 
 // hubFiles rewrites one command's file fields for a targeted daemon.
@@ -42,11 +43,15 @@ type hubFiles struct {
 	// fetch maps an outputs entry the result may list (outputs/<name>) to
 	// the caller's path it is written to.
 	fetch map[string]string
+	// dirs maps an output directory's prefix (outputs/<name>/) to the
+	// caller's directory: the files a command saved under it, such as
+	// waitForDownload's, are written there at the same relative paths.
+	dirs map[string]string
 }
 
 func newHubFiles(ctx context.Context, c *daemon.Client, device string, env map[string]string, quiet bool) *hubFiles {
 	cwd, _ := os.Getwd()
-	return &hubFiles{ctx: ctx, client: c, device: device, cwd: cwd, env: env, quiet: quiet, fetch: map[string]string{}}
+	return &hubFiles{ctx: ctx, client: c, device: device, cwd: cwd, env: env, quiet: quiet, fetch: map[string]string{}, dirs: map[string]string{}}
 }
 
 func (h *hubFiles) abs(p string) string {
@@ -76,6 +81,8 @@ func (h *hubFiles) output(v string) string {
 	target := h.abs(v)
 	name := hash8(target) + "/" + filepath.Base(target)
 	h.fetch["outputs/"+name] = target
+	// An output field may name a directory (waitForDownload's saveTo).
+	h.dirs["outputs/"+name+"/"] = target
 	if filepath.Ext(name) == "" {
 		// takeScreenshot and an assertScreenshot baseline add .png.
 		h.fetch["outputs/"+name+".png"] = target + ".png"
@@ -204,6 +211,12 @@ func (h *hubFiles) flows(spec daemon.CommandSpec, value any) (map[string]string,
 // bare value (a scalar, or a sequence) fills spec.BareField and gets that
 // field's mark.
 func (h *hubFiles) rewrite(spec daemon.CommandSpec, value any) (any, error) {
+	if spec.Name == "waitForDownload" && savesToDefault(value) {
+		// The hub saves a remote caller's download under outputs/downloads;
+		// it comes back to ./downloads, as a packed flow's comes back
+		// beside its bundle.
+		h.dirs["outputs/"+executor.DownloadsOutput+"/"] = h.abs(executor.DownloadsOutput)
+	}
 	fields := map[string]daemon.FieldSpec{}
 	for _, f := range spec.Fields {
 		if f.Path || f.Output {
@@ -251,12 +264,42 @@ func (h *hubFiles) rewrite(spec daemon.CommandSpec, value any) (any, error) {
 	return h.applyAny(spec.Name, f, value)
 }
 
+// savesToDefault reports whether a waitForDownload value names no saveTo.
+func savesToDefault(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return v == ""
+	case map[string]any:
+		s, _ := v["saveTo"].(string)
+		return s == ""
+	}
+	return false
+}
+
+// dirTarget is the caller's path for a file listed under an output
+// directory this command named, keeping its path below that directory.
+func (h *hubFiles) dirTarget(entry string) (string, bool) {
+	for prefix, dir := range h.dirs {
+		rel, ok := strings.CutPrefix(entry, prefix)
+		if ok && executor.ValidBundlePath(rel) == nil {
+			return filepath.Join(dir, filepath.FromSlash(rel)), true
+		}
+	}
+	return "", false
+}
+
 // fetchOutputs writes each listed output this command named to the
-// caller's path.
+// caller's path, and each file under an output directory it named into
+// the caller's directory.
 func (h *hubFiles) fetchOutputs(outputs []string) error {
 	var rest []string
 	for _, entry := range outputs {
 		target, ok := h.fetch[entry]
+		if !ok {
+			target, ok = h.dirTarget(entry)
+		}
 		if !ok {
 			rest = append(rest, entry)
 			continue

@@ -301,6 +301,163 @@ for 30 s, and one that resolved to a peer for 10 s (while that peer stays
 linked, and until a device is booted or created on this hub), so a run of
 steps by bare id does not repeat the lookup for every step.
 
+## Browser devices
+
+A hub offers headless Chrome browsers as devices, as many of each
+capability set as its `config.json`'s `browsers` block asks for
+([config.md](config.md#browsers)), of the sets its browser probe supports
+([rest.md](rest.md#host-browsers)):
+
+| Set | Ids | `features` |
+| --- | --- | --- |
+| `generic` | `browser-generic-1`… | none: the GPU is off (`--disable-gpu`) |
+| `gpu` | `browser-gpu-1`… | `gpu` |
+| `videoDecode` | `browser-video-1`… | `gpu`, `videoDecode` |
+| `hevc` | `browser-hevc-1`… | `gpu`, `videoDecode`, `hevc` |
+
+- They are listed with platform `web`, kind `browser`, the probed browser
+  as `model`, and exactly their set's `features`. They are shared: remote
+  callers and the mesh see them, and any client leases one like a phone,
+  by id or by selector.
+- **Selecting by features.** `select.features` (`--feature`, repeatable)
+  takes a browser that offers every one of them. Only browsers carry
+  features, so naming any picks a browser; a selector that names no
+  platform, kind, name or features never picks one. A selector that
+  matches several takes the **least capable** free one: `{features:
+  [gpu]}` takes a `gpu` browser before a `videoDecode` one, and never a
+  Generic browser. Leases and reservations alike. The names are `gpu`,
+  `videoDecode` and `hevc`, as spelled; any other is `USAGE` naming the
+  field (`select.features`, or the CLI's `--feature`). A features
+  selector with no platform lists only the web devices.
+- **Attaching.** A remote caller may attach a listed browser as platform
+  `web` with the `cdp` driver (or neither). Whoever the caller is, the hub
+  launches the probed browser headless with its set's GPU mode and backend
+  and a fresh profile of the lease's own, in
+  `$TMPDIR/mason-browsers-<hash of the hub's home>/<lease id>`, removed
+  when the lease ends (an attach outside a lease has one of its own,
+  removed at its detach). A remote caller's `extra.browser`,
+  `extra.userDataDir`, `extra.headed`, `extra.gpu` and `extra.gpuBackend`
+  are `FORBIDDEN`; any other web attach stays refused. The hub's start
+  removes the profiles an earlier run left. The hub uses that directory
+  only when it is a real directory, of the engine's own user, with mode
+  0700: one another account made first (a symlink, or a directory of its
+  own) is refused and logged, an attach to a browser fails, and nothing
+  in it is removed.
+- **Site isolation and the sandbox.** A remote caller's browser keeps
+  Chrome's site isolation on: the hub drops go-rod's
+  `--disable-site-isolation-trials` and `site-per-process` from
+  `--disable-features`. It may still run without Chrome's sandbox
+  (`--no-sandbox`) when the hub runs in a container (Docker, Podman,
+  Kubernetes) or with `CI` or `MAESTRO_NO_SANDBOX` set, and from the
+  pinned Chromium snapshot the hub downloads when Chrome stable is
+  missing, which is never updated. On an Intel Mac and on Linux arm64
+  without Chrome stable that snapshot is a 2024 Chromium build, older
+  than fixes for V8 bugs exploited in the wild. Both are accepted because
+  the lessees are trusted team members. The risk covers more than their
+  own pages: every third-party page, ad or embed a lessee's test opens
+  runs in the same browser and shares it. A hub offering browsers to
+  anyone else needs Chrome stable and a sandboxed host.
+- **Web addresses only, for a remote caller.** A remote caller's browser
+  opens `http`, `https` and `about:blank` only: a start URL (`appId`,
+  `url`) of any other scheme is `FORBIDDEN` at the attach, and a
+  `launchApp`, `openLink`, `openBrowser` or `openTab` to `file:`,
+  `chrome:`, `devtools:`, `view-source:`, `javascript:`, `data:` or the
+  like fails the step. So a flow never reads the host's files or the
+  browser's own pages. Its paths are the caller policy's: `uploadFile`,
+  `loadAuthState` and `runBrowserScript` read only files the caller
+  uploaded, and `takeScreenshot`, `saveAuthState` and
+  `waitForDownload.saveTo` write under the call's outputs
+  (`waitForDownload` with no `saveTo` saves into `outputs/downloads`).
+  The CLI and the JS client fetch a one-shot `waitForDownload`'s files
+  back into the caller's `saveTo`, or with none into `./downloads`.
+  The browser saves no other download, a download's suggested name never
+  leaves its directory, its camera and microphone are synthetic, and
+  `grantPermissions` refuses the permissions that reach the host itself
+  (display capture, local fonts, MIDI, idle detection, window
+  management, and geolocation, which would read the host's own location;
+  `setLocation` still gives the page a synthetic position).
+- **Download cap.** A lease's browser downloads at most 5 GB (5 × 1024³
+  bytes) in all, counted across every download of every `waitForDownload`
+  under the lease, re-attaches included. A download that would take the
+  total past the cap (by its stated size, or by what it has received when
+  it states none) is canceled and fails its `waitForDownload` step with
+  an error naming the cap; once the cap is reached, every later
+  `waitForDownload` of the lease fails at once. When a `waitForDownload`
+  ends (saved, failed or timed out), every download still in progress is
+  canceled, so none outlives its step. The cap applies to every browser
+  device, whoever the caller. The profile's own site storage is not
+  capped.
+- **Loopback and LAN reach.** A browser device reaches nothing on its
+  own host, its link-local network or a cloud metadata address. The hub
+  drives it over a CDP pipe, so it has no DevTools port, and every
+  connection its pages make (frames, workers, WebSockets, downloads) goes
+  through a guard on the hub that resolves the name itself and refuses
+  the address it would connect to when it is:
+  - loopback or unspecified (`127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`);
+  - any address of the host's own interfaces (its LAN, VPN and container
+    bridge addresses), read again every second, so an address the host
+    gains is refused too: a connection to one never leaves the host, and
+    reaches the same services loopback does;
+  - link-local (`169.254.0.0/16`, `fe80::/10`), which holds the usual
+    cloud metadata address `169.254.169.254`;
+  - the metadata addresses `fd00:ec2::254` (AWS), `fd20:ce::254` (Google
+    Compute Engine), `fd00:c1::a9fe:a9fe` (Oracle Cloud) and
+    `100.100.100.200` (Alibaba Cloud);
+  - the host-local service addresses that no interface holds but a
+    service on the host itself answers: Tailscale's `100.100.100.100`
+    and `fd7a:115c:a1e0::53`;
+  - every address a device listing carries (`address.ipv4`): this hub's
+    prepared phones and the phones in its peers' listings it has cached,
+    read again every second, so a phone that leaves the listings is
+    reachable again within a second.
+
+  `http://127.0.0.1:…`, `http://localhost:…`, the host's own LAN address,
+  `http://169.254.169.254/…` and a name that resolves to any of them all
+  fail, and a start URL or `openLink` naming one is refused outright. The
+  services there trust their own host or their network position: a
+  simulator's or phone's WebDriverAgent (a simulator's listens on
+  `127.0.0.1` only), a UIAutomator port, a daemon's tokenless loopback
+  listener, any browser's DevTools port, a cloud instance's credentials.
+  A physical iPhone's WebDriverAgent and runner also listen,
+  unauthenticated, on the phone's own Wi-Fi address: that address is
+  refused because the listing names it, not because the service is bound
+  to the USB tunnel. A phone the mesh does not list (unprepared, or on a
+  peer whose listing this hub has not cached yet) is not covered; binding
+  physical WebDriverAgent to the tunnel is a follow-up. The browser still
+  reaches every other address the host does, the rest of its LAN
+  included: a flow can open such a page and read it with a screenshot,
+  `copyTextFrom` or a script. Offer browsers (any count above 0) only on
+  a host whose LAN neighbours' services every mesh member may see, or
+  keep those services behind their own authentication or firewall. A
+  page served from the hub's own machine is out of reach of a remote
+  caller's browser: serve it from another machine (the test switch
+  `MAESTRO_D_BROWSER_ALLOW_HOST_PORTS`, under config.md's `browsers`, is
+  for end-to-end tests only). The same guard covers a remote caller's
+  session JavaScript `http`. A remote caller's
+  browser device runs on macOS and Linux hubs only: Windows passes no CDP
+  pipe.
+- **Withdrawal.** When the probe stops detecting a capability, the sets
+  that need it are no longer offered; a lowered count likewise. A browser
+  of such a set that is leased or attached stays listed with `state:
+  withdrawn`, not available, until its lease ends. Each change publishes
+  `device.shared` for a browser that joins the listing, `device.unshared`
+  for one that leaves it (also when a withdrawn browser's lease ends),
+  and `device.updated` for the others, so a remote caller's feed hears of
+  a browser that went. A withdrawn browser's `device.detached` and its
+  lease's end (`lease.expired` or `lease.released`) still reach a remote
+  feed after its `device.unshared`. A reservation on a browser withdrawn
+  before its start does not start: it is missed (`lease.expired`), and
+  the hub's log says why (`its set was withdrawn: gpu is no longer
+  detected`).
+- A launch whose browser version or GPU driver differs from the probe's
+  starts a new probe. A Generic browser runs with the GPU off, so only its
+  browser version is compared.
+- **Driving it.** A leased browser takes flows, steps, screenshots and
+  recordings like any web attach, and streams live through `GET
+  /v1/devices/{id}/stream` from any hub of the mesh: the page's screencast
+  encoded to H.264 by FFmpeg on the browser's hub
+  ([streaming.md](streaming.md#the-browsers-stream)).
+
 ## Routing
 
 - Any `/v1/devices/{id}/…` or `/v1/leases/{lid}/…` route goes to the hub its
@@ -326,6 +483,20 @@ steps by bare id does not repeat the lookup for every step.
   peer that predates reservations answers them "no route": by id that is
   `USAGE` "hub <hub> does not take reservations"
   (`reason: reservations-unsupported`), and a selector passes over that hub.
+- **A browser selector across the mesh.** A `select` that names `features`
+  or platform `web` asks the hubs by the rank (number of features) of their
+  least capable match, from the device listings the hub fans out (2 s
+  cache): for a lease, first the hubs with a free match, then those whose
+  matches are all held (so an owner's `DEVICE_IN_USE` is the answer when
+  every match is held); for a reservation, every match counts. Ties keep
+  the entry hub first, then RTT. A hub whose listing shows no match is not
+  asked; one whose listing failed is asked last, so a hub that does not
+  answer still gives `PEER_UNAVAILABLE`, not `DEVICE_NOT_FOUND`. Only the
+  hubs left after `select.hub` are listed, and none when one hub is left,
+  or when the entry hub holds a free match of the least rank any match can
+  have (as many features as the selector names). A features selector
+  reaches each owner as platform `web`, so an owner on an older engine,
+  which ignores `features`, answers not found rather than lease a phone.
 - `GET /v1/events?device=<id>` streams from the device's hub (an
   unqualified id resolves as on the device routes); without
   `device` the stream merges every hub's events, each naming its device by
@@ -389,9 +560,32 @@ steps by bare id does not repeat the lookup for every step.
   attaches (`driver: appium`, `appiumUrl`, `extra.capsFile`) are
   `FORBIDDEN`, and so is `POST /v1/shutdown`: a hub is stopped only from
   its own machine (`hub stop`). Only the hub's unix socket is local.
-- Sessions import none of the hub's environment except `--pass-env` names.
+- Sessions import none of the hub's environment except `--pass-env` names,
+  and neither does an attach's start URL: `${NAME}` in `appId` or `url`
+  reads the attach's `env` and the `--pass-env` names, and a name only the
+  hub's environment holds expands to nothing. A browser device's start URL
+  is checked as it expands, so `appId: ${BASE_URL}` with `env: {BASE_URL:
+  https://…}` attaches. A remote caller's browser start URL takes plain
+  `${NAME}` references only: the hub substitutes them without running any
+  JavaScript, hands the browser exactly the URL it checked, and refuses
+  (`FORBIDDEN`) any other `${…}`, such as `${BASE_URL || '…'}`, and a value
+  that holds a `${`.
   Targeted clients send their `-e`/`--env-file` values (CLI) and `env` (JS),
   but not their own shell environment — the one difference from local use.
+- A remote caller without shell permission (`--allow-remote-shell`, or
+  Mason's `testDevices.shell`) gets a session whose JavaScript `http`
+  (`http.get`, `http.post`, `http.request`…) refuses the addresses a
+  browser device refuses ([Loopback and LAN reach](#browser-devices)): the
+  hub's loopback, its own interface addresses, link-local, the cloud
+  metadata addresses and the listed phones' addresses. The check is on the address each connection dials,
+  so a name that resolves to one, and a redirect to one, fail too, and the
+  request goes to the site directly, through no proxy. It holds in
+  `/eval`, `evalScript`, `runScript`, `${…}` in any step field and the
+  attach's own `${…}`, on phones and browser devices alike. So a phone's
+  WebDriverAgent or UIAutomator port, a browser's DevTools port and an
+  instance's metadata credentials stay out of a lessee's reach. A local
+  caller, and a remote one allowed `runShell` (which reaches the host
+  anyway), keep `http` unrestricted.
 - Use `maestro-d-hub devices` on the owner to list or change its configured
   devices. The hub refuses config requests over TCP and peer links. Removing
   a device by hand makes it private while preserving access for its current

@@ -1,8 +1,10 @@
 package daemon
 
 import (
-	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
+	"slices"
 	"strings"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 )
 
 // IsEmulatorSerial reports whether id is an Android emulator's adb serial
@@ -63,6 +65,17 @@ func (sel LeaseSelector) Matches(d DeviceInfo) bool {
 	}
 	if sel.Kind == "" && sel.Name == "" && sel.Platform == "" && IsComputer(d) {
 		return false
+	}
+	// A browser likewise only for a selector that names its platform,
+	// kind, name or features. Only browsers carry features, so a selector
+	// that names any never lands on a phone or the computer.
+	if sel.Kind == "" && sel.Name == "" && sel.Platform == "" && len(sel.Features) == 0 && IsBrowser(d) {
+		return false
+	}
+	for _, f := range sel.Features {
+		if !slices.Contains(d.Features, f) {
+			return false
+		}
 	}
 	if sel.Name != "" && sel.Name != d.ID && !strings.EqualFold(sel.Name, d.Name) {
 		return false

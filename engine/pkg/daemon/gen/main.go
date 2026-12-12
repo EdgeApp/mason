@@ -150,6 +150,7 @@ var fileFields = map[string]map[string]fileMark{
 	"retry":            {"file": {Flow: true}},
 	"takeScreenshot":   {"path": {Output: true}},
 	"saveAuthState":    {"path": {Output: true}},
+	"waitForDownload":  {"saveTo": {Output: true}},
 }
 
 // bareFieldOverrides name the field a bare value fills for commands with

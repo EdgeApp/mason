@@ -3,12 +3,15 @@ package hubd
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/browsers"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/netguard"
 )
 
 type Server struct {
@@ -32,6 +35,10 @@ type Server struct {
 	// prep, with Config.PrepareDevices (Mason's engine), prepares the
 	// shared phones and reads their addresses (prepare.go); nil otherwise.
 	prep *preparer
+
+	// browsers is the hub's browser pool (browsers.go); nil without one.
+	browsers     *browsers.Pool
+	browserLocal browserState
 }
 
 func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) {
@@ -44,6 +51,7 @@ func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) 
 	s.shareSeen = make(map[string]shareAnswer)
 	if cfg.PrepareDevices {
 		s.prep = newPreparer(s)
+		s.guardDeviceAddrs(true)
 	}
 }
 
@@ -51,8 +59,24 @@ func (s *Server) Start(ctx context.Context) error {
 	if _, err := s.config.snapshot(time.Now(), true); err != nil {
 		return err
 	}
+	if s.browsers != nil {
+		// The stored probe is back; its probes end with the hub.
+		s.browsers.Start(ctx)
+	}
 	if err := s.loadLeases(); err != nil {
 		return err
+	}
+	if s.browsers != nil {
+		// The browsers listed at the start, the restored leases' held
+		// ones included, are the first publish's: listed once, here.
+		s.listBrowsersAtStart()
+		// No lease has a browser running yet: what an earlier run left
+		// goes, but for the profiles of the durable leases just restored,
+		// which last as long as their leases.
+		s.browsers.Sweep(func(lease string) bool {
+			_, ok := s.leases.get(lease)
+			return ok
+		})
 	}
 	share := s.shareList()
 	if share == "" {
@@ -65,6 +89,21 @@ func (s *Server) Start(ctx context.Context) error {
 		go s.prep.loop(ctx)
 	}
 	return nil
+}
+
+// guardDeviceAddrs registers (on) or removes the hub's prepared phones'
+// addresses as netguard device addresses: a phone's WebDriverAgent and
+// runner listen unauthenticated on its Wi-Fi address, which the listing
+// shows, so a remote caller's browser device or session JavaScript on
+// this hub never connects to it. A peer's phones come from the mesh's
+// cached listings (pkg/hub).
+func (s *Server) guardDeviceAddrs(on bool) {
+	name := fmt.Sprintf("hub %p", s)
+	if !on {
+		netguard.SetDeviceAddrs(name, nil)
+		return
+	}
+	netguard.SetDeviceAddrs(name, s.prep.addresses)
 }
 
 func (s *Server) Routes(mux *http.ServeMux) {
@@ -119,11 +158,16 @@ func (s *Server) PrepareStop(endLeases bool) error {
 	return s.flushLeases()
 }
 
-// Shutdown drains already-ending grants and suspends grants kept across restart.
+// Shutdown drains already-ending grants and suspends grants kept across
+// restart, after a running browser probe has been cancelled and has ended.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.prep != nil {
 		// A read in flight is cancelled, its hold ended unread.
 		s.prep.shutdown(leaseShutdownWait)
+		s.guardDeviceAddrs(false)
+	}
+	if s.browsers != nil {
+		s.browsers.Close()
 	}
 	return s.stopLeases(false)
 }

@@ -9,10 +9,12 @@
 // preparation. "Open node" opens a worker's own page through a device
 // ticket.
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   type JSX,
 } from 'react'
@@ -24,6 +26,7 @@ import {
   asEngineLeaseAnswer,
   asEngineLeases,
   asPrincipalNames,
+  BROWSER_FEATURE_LABELS,
   DEVICE_WORKERS_PATH,
   PRINCIPALS_PATH,
   TEST_DEVICES_API,
@@ -39,6 +42,7 @@ import { useShell } from '../../layout/ShellContext.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button, buttonClass } from '../../ui/Button.js'
 import { Card } from '../../ui/Card.js'
+import { Chip } from '../../ui/Chip.js'
 import { EmptyState } from '../../ui/EmptyState.js'
 import { TextInput } from '../../ui/Field.js'
 import { Icon } from '../../ui/Icon.js'
@@ -46,7 +50,7 @@ import type { IconName } from '../../ui/icons.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
-import { useDeviceFeed, type FeedEvent } from './live.js'
+import { changesTable, useDeviceFeed, type FeedEvent } from './live.js'
 import { Viewer } from './Viewer.js'
 
 /** The device's node: the part of its id after the last `@`. */
@@ -241,6 +245,9 @@ function Prep({
   )
 }
 
+/** A browser's feature as its chip says it; an unknown one as the engine names it. */
+const featureLabels: Record<string, string | undefined> = BROWSER_FEATURE_LABELS
+
 function DeviceName({ device }: { device: EngineDevice }): JSX.Element {
   const local = device.localId ?? device.id.replace(/@[^@]*$/, '')
   return (
@@ -252,6 +259,13 @@ function DeviceName({ device }: { device: EngineDevice }): JSX.Element {
         <strong>{device.name ?? local}</strong>
         {device.model != null && device.model !== device.name && (
           <span className="m-secondary">{device.model}</span>
+        )}
+        {device.features != null && device.features.length > 0 && (
+          <span className="m-row">
+            {device.features.map((feature) => (
+              <Chip key={feature}>{featureLabels[feature] ?? feature}</Chip>
+            ))}
+          </span>
         )}
         <code title={device.id}>{local}</code>
       </span>
@@ -415,6 +429,129 @@ function Actions({ row, acts }: { row: Row; acts: Acts }): JSX.Element {
   )
 }
 
+/** What one row or card shows: its device, lease and viewer, the names, the time, and the actions. */
+interface RowProps {
+  row: Row
+  names: Record<string, string>
+  now: Date
+  acts: Acts
+}
+
+/** A row's content as text: what it shows and what its actions act on. */
+const rowText = (row: Row): string =>
+  JSON.stringify([row.device, row.lease, row.own, row.worker])
+
+/** The holds a row shows: its lease, then its reservations. */
+const holdsOf = (row: Row): EngineHold[] =>
+  [row.device.lease, ...(row.device.reservations ?? [])].filter(
+    (hold): hold is EngineHold => hold != null,
+  )
+
+/**
+ * The times a row shows that depend on now, as it shows them: its lease's
+ * time left, its reservations' start days and its address's age. A row
+ * with none of them shows none.
+ */
+const shownTimes = (row: Row, now: Date): string =>
+  JSON.stringify([
+    prepChip(row.device, now)?.label ?? null,
+    row.device.lease == null
+      ? null
+      : duration(Date.parse(row.device.lease.expiresAt) - now.getTime()),
+    ...(row.device.reservations ?? []).map((hold) =>
+      hold.startsAt == null ? null : startsAt(hold.startsAt, now),
+    ),
+  ])
+
+/**
+ * Whether a row may skip a render: the same content and actions, the same
+ * names for the holders it shows, and the same times as it shows them. A
+ * refresh after one lease changes, a holder joining or leaving the names,
+ * or a new minute then re-renders only the rows whose text changed.
+ */
+export const sameRow = (a: RowProps, b: RowProps): boolean =>
+  a.acts === b.acts &&
+  rowText(a.row) === rowText(b.row) &&
+  holdsOf(a.row).every(
+    (hold) =>
+      hold.holder == null || a.names[hold.holder] === b.names[hold.holder],
+  ) &&
+  shownTimes(a.row, a.now) === shownTimes(b.row, b.now)
+
+const DeviceRow = memo(function DeviceRow({
+  row,
+  names,
+  now,
+  acts,
+}: RowProps): JSX.Element {
+  return (
+    <tr data-device={row.device.id}>
+      <td>
+        <DeviceName device={row.device} />
+        <Prep device={row.device} now={now} acts={acts} />
+      </td>
+      <td className="m-testdevices__fit">{typeOf(row.device)}</td>
+      <td className="m-testdevices__fit">{nodeOf(row.device)}</td>
+      <td>
+        <Current
+          hold={row.device.lease}
+          device={row.device}
+          names={names}
+          now={now}
+        />
+      </td>
+      <td>
+        <Upcoming
+          holds={row.device.reservations ?? []}
+          names={names}
+          now={now}
+        />
+      </td>
+      <td>
+        <Actions row={row} acts={acts} />
+      </td>
+    </tr>
+  )
+}, sameRow)
+
+const DeviceCard = memo(function DeviceCard({
+  row,
+  names,
+  now,
+  acts,
+}: RowProps): JSX.Element {
+  return (
+    <li className="m-testdevices__card" data-device={row.device.id}>
+      <DeviceName device={row.device} />
+      <Prep device={row.device} now={now} acts={acts} />
+      <dl className="m-kv m-kv--sm">
+        <dt>Type</dt>
+        <dd>{typeOf(row.device)}</dd>
+        <dt>Node</dt>
+        <dd>{nodeOf(row.device)}</dd>
+        <dt>Current lease</dt>
+        <dd>
+          <Current
+            hold={row.device.lease}
+            device={row.device}
+            names={names}
+            now={now}
+          />
+        </dd>
+        <dt>Upcoming</dt>
+        <dd>
+          <Upcoming
+            holds={row.device.reservations ?? []}
+            names={names}
+            now={now}
+          />
+        </dd>
+      </dl>
+      <Actions row={row} acts={acts} />
+    </li>
+  )
+}, sameRow)
+
 function DeviceTable({
   rows,
   names,
@@ -443,32 +580,13 @@ function DeviceTable({
         </thead>
         <tbody>
           {rows.map((row) => (
-            <tr key={row.device.id} data-device={row.device.id}>
-              <td>
-                <DeviceName device={row.device} />
-                <Prep device={row.device} now={now} acts={acts} />
-              </td>
-              <td className="m-testdevices__fit">{typeOf(row.device)}</td>
-              <td className="m-testdevices__fit">{nodeOf(row.device)}</td>
-              <td>
-                <Current
-                  hold={row.device.lease}
-                  device={row.device}
-                  names={names}
-                  now={now}
-                />
-              </td>
-              <td>
-                <Upcoming
-                  holds={row.device.reservations ?? []}
-                  names={names}
-                  now={now}
-                />
-              </td>
-              <td>
-                <Actions row={row} acts={acts} />
-              </td>
-            </tr>
+            <DeviceRow
+              key={row.device.id}
+              row={row}
+              names={names}
+              now={now}
+              acts={acts}
+            />
           ))}
         </tbody>
       </table>
@@ -490,38 +608,13 @@ function DeviceCards({
   return (
     <ul className="m-testdevices__cards" aria-label="Shared devices">
       {rows.map((row) => (
-        <li
+        <DeviceCard
           key={row.device.id}
-          className="m-testdevices__card"
-          data-device={row.device.id}
-        >
-          <DeviceName device={row.device} />
-          <Prep device={row.device} now={now} acts={acts} />
-          <dl className="m-kv m-kv--sm">
-            <dt>Type</dt>
-            <dd>{typeOf(row.device)}</dd>
-            <dt>Node</dt>
-            <dd>{nodeOf(row.device)}</dd>
-            <dt>Current lease</dt>
-            <dd>
-              <Current
-                hold={row.device.lease}
-                device={row.device}
-                names={names}
-                now={now}
-              />
-            </dd>
-            <dt>Upcoming</dt>
-            <dd>
-              <Upcoming
-                holds={row.device.reservations ?? []}
-                names={names}
-                now={now}
-              />
-            </dd>
-          </dl>
-          <Actions row={row} acts={acts} />
-        </li>
+          row={row}
+          names={names}
+          now={now}
+          acts={acts}
+        />
       ))}
     </ul>
   )
@@ -640,10 +733,16 @@ function LeaseSheet({
   )
 }
 
+/** No holder's name known yet: one object, so rows need not re-render for it. */
+const NO_NAMES: Record<string, string> = {}
+
 /** Devices sorted by node, then name. */
 const byNodeAndName = (a: EngineDevice, b: EngineDevice): number =>
   nodeOf(a).localeCompare(nodeOf(b)) ||
   (a.name ?? a.id).localeCompare(b.name ?? b.id)
+
+/** How long an unlisted node waits before its events read the workers again. */
+const ASK_AGAIN_MS = 30_000
 
 export function DevicesTab(): JSX.Element {
   const { session } = useShell()
@@ -671,13 +770,30 @@ export function DevicesTab(): JSX.Element {
     devices.reload()
     leases.reload()
   }, [devices.reload, leases.reload])
-  const knownMeshNames = new Set(workers.data?.map((w) => w.meshName))
+  const meshNames = workers.data?.map((w) => w.meshName) ?? []
+  const knownMeshNames = new Set(meshNames)
+  // When each node was last asked about since the workers' names last
+  // changed. The master's engine and hosts are never listed, so without this
+  // each of their devices' events would read the workers again. A node is
+  // asked about again after ASK_AGAIN_MS, since a worker whose link was down
+  // at the last read may be listed now (9.harness-review.2).
+  const asked = useRef({ names: '', nodes: new Map<string, number>() })
+  const meshKey = [...meshNames].sort().join('\n')
   const onEvent = (event: FeedEvent): void => {
     // A device on a node the list does not name yet: its worker may be new.
+    // Its devices first arrive as device or lease events.
+    if (!changesTable(event)) return
     const device = (event.data as { device?: unknown } | undefined)?.device
     if (typeof device !== 'string' || !device.includes('@')) return
     const node = device.slice(device.lastIndexOf('@') + 1)
-    if (workers.data != null && !knownMeshNames.has(node)) workers.reload()
+    if (workers.data == null || knownMeshNames.has(node)) return
+    if (asked.current.names !== meshKey)
+      asked.current = { names: meshKey, nodes: new Map() }
+    const now = Date.now()
+    const last = asked.current.nodes.get(node)
+    if (last != null && now - last < ASK_AGAIN_MS) return
+    asked.current.nodes.set(node, now)
+    workers.reload()
   }
   useDeviceFeed(refresh, onEvent)
   const pollMs = prepPollMs(list)
@@ -709,53 +825,67 @@ export function DevicesTab(): JSX.Element {
       ...(worker == null ? {} : { worker: worker.fingerprint }),
     }
   })
-  const end = async (row: Row, verb: string): Promise<void> => {
-    if (row.lease == null) return
-    setBusy(true)
-    try {
-      await client.delete(
-        `${TEST_DEVICES_API}/leases/${encodeURIComponent(row.lease.id)}`,
-        asNull,
-      )
-      toast({
-        text: `${verb} ${row.device.name ?? row.device.id}`,
-        icon: 'check_circle',
-      })
-      setEnding(undefined)
-      refresh()
-    } catch (failure) {
-      toast({ text: (failure as Error).message, icon: 'error' })
-    } finally {
-      setBusy(false)
-    }
-  }
-  const prepare = async (device: EngineDevice): Promise<void> => {
-    try {
-      await client.post(
-        `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}/prepare`,
-        asUnknown,
-      )
-      toast({
-        text: `Preparing ${device.name ?? device.id}`,
-        icon: 'check_circle',
-      })
-      refresh()
-    } catch (failure) {
-      toast({ text: (failure as Error).message, icon: 'error' })
-    }
-  }
-  const acts: Acts = {
-    lease: may('testDevices.lease'),
-    manage: may('testDevices.manage'),
-    commands: may('audit.read'),
-    onLease: setLeasing,
-    onRelease: (row) => void end(row, 'Released'),
-    onEnd: setEnding,
-    onView: setViewing,
-    onPrepare: (device) => void prepare(device),
-  }
+  const end = useCallback(
+    async (row: Row, verb: string): Promise<void> => {
+      if (row.lease == null) return
+      setBusy(true)
+      try {
+        await client.delete(
+          `${TEST_DEVICES_API}/leases/${encodeURIComponent(row.lease.id)}`,
+          asNull,
+        )
+        toast({
+          text: `${verb} ${row.device.name ?? row.device.id}`,
+          icon: 'check_circle',
+        })
+        setEnding(undefined)
+        refresh()
+      } catch (failure) {
+        toast({ text: (failure as Error).message, icon: 'error' })
+      } finally {
+        setBusy(false)
+      }
+    },
+    [client, toast, refresh],
+  )
+  const prepare = useCallback(
+    async (device: EngineDevice): Promise<void> => {
+      try {
+        await client.post(
+          `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}/prepare`,
+          asUnknown,
+        )
+        toast({
+          text: `Preparing ${device.name ?? device.id}`,
+          icon: 'check_circle',
+        })
+        refresh()
+      } catch (failure) {
+        toast({ text: (failure as Error).message, icon: 'error' })
+      }
+    },
+    [client, toast, refresh],
+  )
+  // Stable across renders, so a refresh re-renders only the rows whose
+  // content changed (sameRow).
+  const mayLease = may('testDevices.lease')
+  const mayManage = may('testDevices.manage')
+  const mayRead = may('audit.read')
+  const acts: Acts = useMemo(
+    () => ({
+      lease: mayLease,
+      manage: mayManage,
+      commands: mayRead,
+      onLease: setLeasing,
+      onRelease: (row) => void end(row, 'Released'),
+      onEnd: setEnding,
+      onView: setViewing,
+      onPrepare: (device) => void prepare(device),
+    }),
+    [mayLease, mayManage, mayRead, end, prepare],
+  )
   const now = new Date()
-  const nameMap = names.data ?? {}
+  const nameMap = names.data ?? NO_NAMES
   let body: JSX.Element
   if (devices.data == null && devices.error != null)
     body = (

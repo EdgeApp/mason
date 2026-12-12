@@ -657,6 +657,24 @@ func (p *preparer) teardownHold(id string) (read func()) {
 	}
 }
 
+// addresses are the Wi-Fi addresses the phones' records hold, as their
+// listings carry them: netguard refuses them to a remote caller's browser
+// and session JavaScript (Server.guardDeviceAddrs).
+func (p *preparer) addresses() []net.IP {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []net.IP
+	for _, rec := range p.recs {
+		if rec.address == nil {
+			continue
+		}
+		if ip := net.ParseIP(rec.address.IPv4); ip != nil {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
 // view is device id's prep and address for its listing, and whether
 // preparation lets it be leased; ok is false for a device with no record.
 func (p *preparer) view(id string) (prep *daemon.DevicePrep, addr *daemon.DeviceAddress, leasable, ok bool) {

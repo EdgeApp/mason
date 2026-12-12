@@ -62,6 +62,7 @@ var reserveFlags = common.FlagSet(daemonSelectFlags, common.One(deviceFlag), tar
 		func(o *daemonOpts, v string) { o.lease.sel.OSVersionMax = v }),
 	common.StringFlag("hub", "Select a device on this hub", nil,
 		func(o *daemonOpts, v string) { o.lease.sel.Hub = v }),
+	featureFlag,
 	common.StringFlag("start-at", "When the window starts: an RFC 3339 time, or a duration from now (90m, 2h); required", nil,
 		func(o *daemonOpts, v string) { o.lease.startAt = v }),
 	ttlFlag("The window: a duration (8h, 90m) or seconds (default the hub's, 8h or the device's maximum)"),
@@ -91,16 +92,17 @@ with `+"`maestro-d claim --lease <id>`"+`. Cancel it with `+"`maestro-d release 
 
 func runReserve(ctx context.Context, o *daemonOpts, args []string) error {
 	sel := o.lease.sel
-	if o.Device != "" && (sel != daemon.LeaseSelector{}) {
-		return daemon.Errorf(daemon.CodeUsage, "reserve: give --device or a selector (--platform, --kind, --name, --os, --hub), not both")
+	if o.Device != "" && !sel.IsZero() {
+		return daemon.Errorf(daemon.CodeUsage, "reserve: give --device or a selector (--platform, --kind, --name, --os, --hub, --feature), not both")
 	}
-	if o.Device == "" && (sel == daemon.LeaseSelector{}) {
-		return daemon.Errorf(daemon.CodeUsage, "reserve: give --device ID, or a selector: --platform, --kind, --name, --os, --hub")
+	if o.Device == "" && sel.IsZero() {
+		return daemon.Errorf(daemon.CodeUsage, "reserve: give --device ID, or a selector: --platform, --kind, --name, --os, --hub, --feature")
 	}
 	if o.Device == "" {
 		if err := nodeSelector(o, &sel); err != nil {
 			return err
 		}
+		featuresAreWeb(&sel)
 	}
 	if o.lease.startAt == "" {
 		return daemon.Errorf(daemon.CodeUsage, "reserve: --start-at is required (an RFC 3339 time, or a duration from now)")

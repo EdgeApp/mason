@@ -142,10 +142,21 @@ func TestCloudLease_CapTTLAndRefusals(t *testing.T) {
 		{"idle", daemon.LeaseRequest{Select: cloudSel(), Cloud: &cloudprov.CloudSpec{IdleReleaseSec: 99999}}},
 		{"provider", daemon.LeaseRequest{Select: cloudSel(func(s *daemon.LeaseSelector) { s.Provider = "browserstack" })}},
 		{"location", daemon.LeaseRequest{Select: cloudSel(func(s *daemon.LeaseSelector) { s.Location = "mesh" })}},
+		{"features", daemon.LeaseRequest{Select: cloudSel(func(s *daemon.LeaseSelector) { s.Features = []string{"gpu"} })}},
 	} {
+		h.f.Mu.Lock()
+		launched := len(h.f.Refs)
+		h.f.Mu.Unlock()
 		if _, err := h.remote.AcquireLease(ctx, c.req); codeOf(t, err) != daemon.CodeUsage {
 			t.Errorf("%s: %v", c.name, err)
+		} else if c.name == "features" && !strings.Contains(err.Error(), "select.features") {
+			t.Errorf("features: %v", err)
 		}
+		h.f.Mu.Lock()
+		if len(h.f.Refs) != launched {
+			t.Errorf("%s launched a cloud device", c.name)
+		}
+		h.f.Mu.Unlock()
 	}
 	// A launch that fails frees the cap.
 	h.f.AllocErr = cloudprov.Errorf(cloudprov.NoCapacity, "account full")

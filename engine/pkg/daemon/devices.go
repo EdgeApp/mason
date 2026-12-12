@@ -150,7 +150,13 @@ func (r *Registry) ListDiscovered(platform string, live []DeviceInfo) []DeviceIn
 
 // Lookup returns the merged info for one device.
 func (r *Registry) Lookup(id string) (DeviceInfo, bool) {
-	for _, d := range r.List("") {
+	// A browser device is web's: looking one up runs no adb, simctl or
+	// usbmuxd discovery.
+	platform := ""
+	if IsBrowserID(id) {
+		platform = "web"
+	}
+	for _, d := range r.List(platform) {
 		if d.ID == id {
 			return d, true
 		}

@@ -192,11 +192,16 @@ func TestSetup_UnsetsTargetsAndKeepsSwitches(t *testing.T) {
 		"MAESTRO_D_E2E_COVERDIR":    "/sentinel/cover",
 		"MAESTRO_NO_SANDBOX":        "1",
 		"MAESTRO_DISABLE_HIT_TEST":  "1",
+		browserStartProbe:           "on",
 	}
 	for k, v := range sentinels {
 		t.Setenv(k, v)
 	}
 	restore := mustSetup(t)
+	// U8: every hub a test starts holds off its start probe.
+	if got := os.Getenv(browserStartProbe); got != "off" {
+		t.Errorf("%s = %q, want off", browserStartProbe, got)
+	}
 	for _, k := range []string{"MAESTRO_D_HUB", "MAESTRO_D_TOKEN", "MAESTRO_D", "MAESTRO_DEVICE", "MASON_DAEMON_HOME", "MASON_URL", "MASOND_BIN", "MAESTRO_DISABLE_HIT_TEST"} {
 		if v, ok := os.LookupEnv(k); ok {
 			t.Errorf("%s = %q, want unset", k, v)

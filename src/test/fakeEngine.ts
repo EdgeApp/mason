@@ -149,6 +149,24 @@ export function setFakeCapturePermission(
   else writeFileSync(file, JSON.stringify(status))
 }
 
+/**
+ * Sets what the fake engine's admin socket answers at `GET
+ * /v1/host/browsers` (its fields beside `ok: true`: `probe`, `supported`,
+ * `counts`, `offered`); a `POST /v1/host/browsers/check` answers it with
+ * `probe.state` turned to `checking`, as the engine's Re-check does.
+ * Undefined makes both `UNSUPPORTED` (501), an engine without browsers;
+ * `{ fail: <status> }` answers that status, a read that failed.
+ */
+export function setFakeBrowsers(
+  home: string,
+  state: Record<string, unknown> | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-browsers.json')
+  if (state == null) rmSync(file, { force: true })
+  else writeFileSync(file, JSON.stringify(state))
+}
+
 /** The leases ended on a fake engine's admin socket (`DELETE /v1/leases/<id>`), in order. */
 export function fakeEndedLeases(home: string): string[] {
   const file = path.join(home, 'fake-engine-ended.jsonl')
@@ -1085,6 +1103,44 @@ async function serve(argv: string[]): Promise<void> {
         res
           .writeHead(200, { 'Content-Type': 'application/json' })
           .end(JSON.stringify({ ok: true, ...status }))
+        return
+      }
+      if (
+        (req.method === 'GET' && req.url === '/v1/host/browsers') ||
+        (req.method === 'POST' && req.url === '/v1/host/browsers/check')
+      ) {
+        const file = path.join(home, 'fake-engine-browsers.json')
+        if (!existsSync(file)) {
+          res.writeHead(501, { 'Content-Type': 'application/json' }).end(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: 'UNSUPPORTED',
+                message:
+                  'this daemon has no browser devices: only a hub probes its browser',
+              },
+            }),
+          )
+          return
+        }
+        const state = JSON.parse(readFileSync(file, 'utf8')) as {
+          probe?: Record<string, unknown> | null
+          fail?: number
+        }
+        if (state.fail != null) {
+          res.writeHead(state.fail, { 'Content-Type': 'application/json' }).end(
+            JSON.stringify({
+              ok: false,
+              error: { code: 'INTERNAL', message: 'the read failed' },
+            }),
+          )
+          return
+        }
+        if (req.method === 'POST')
+          state.probe = { ...(state.probe ?? {}), state: 'checking' }
+        res
+          .writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ ok: true, ...state }))
         return
       }
       // The admin listing a rename's preview reads: its one linked peer,

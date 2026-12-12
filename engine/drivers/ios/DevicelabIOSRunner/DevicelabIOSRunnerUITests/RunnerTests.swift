@@ -185,9 +185,13 @@ final class RunnerTests: XCTestCase {
     }
   }
 
+  // Local edit (maestro-d): a simulator shares the Mac's network stack, so
+  // its runner listens on 127.0.0.1 only, as the macOS runner does, and
+  // the Mac's LAN address never reaches it. The engine connects to a
+  // simulator's runner at 127.0.0.1 (devicelab_ios RunnerHandle.Host).
   private func makeRunnerListener(desiredPort: UInt16) throws -> NWListener {
     if desiredPort > 0, let port = NWEndpoint.Port(rawValue: desiredPort) {
-      #if os(macOS)
+      #if os(macOS) || targetEnvironment(simulator)
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
@@ -196,6 +200,12 @@ final class RunnerTests: XCTestCase {
         return try NWListener(using: .tcp, on: port)
       #endif
     }
-    return try NWListener(using: .tcp)
+    #if targetEnvironment(simulator)
+      let parameters = NWParameters.tcp
+      parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+      return try NWListener(using: parameters)
+    #else
+      return try NWListener(using: .tcp)
+    #endif
   }
 }

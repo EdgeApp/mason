@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/netguard"
 )
 
 // The phones a prepEnv lists: an iPhone and an Android phone.
@@ -1349,4 +1351,47 @@ func TestPrepare_TrafficShapingNeedsAddress(t *testing.T) {
 	if p, a := env.s.ShapingPrep("IPHONE-9"); p != nil || a != nil {
 		t.Errorf("ShapingPrep of a device without a record = %+v %+v", p, a)
 	}
+}
+
+// A prepared phone's Wi-Fi address, which its WebDriverAgent listens on,
+// is refused to a remote caller's browser and session JavaScript
+// (netguard) while the hub lists it, and allowed again once the phone
+// leaves the listing or the hub stops.
+func TestPrepare_ListedAddressIsGuarded(t *testing.T) {
+	const phoneIP = "192.0.2.61"
+	ip := net.ParseIP(phoneIP)
+	env := newPrepEnv(t)
+	env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		attached()
+		return statusWithIP(phoneIP), nil
+	})
+	if d := env.waitPrep("IPHONE-1", isState(daemon.PrepReady)); d.Address == nil || d.Address.IPv4 != phoneIP {
+		t.Fatalf("ready iPhone %+v", d.Address)
+	}
+	waitFor(t, func() bool { return netguard.Reason(ip) == "a listed device's address" })
+	if err := netguard.Control("tcp", net.JoinHostPort(phoneIP, "8100"), nil); !errors.Is(err, netguard.ErrRefused) {
+		t.Fatalf("the phone's WebDriverAgent port dialed: %v", err)
+	}
+	// The phone goes: a whole listing drops its record, and a refresh its
+	// address.
+	env.mu.Lock()
+	env.phones = []daemon.DeviceInfo{prepPixel}
+	env.mu.Unlock()
+	waitFor(t, func() bool {
+		if _, err := env.local.Devices(context.Background(), ""); err != nil {
+			t.Fatal(err)
+		}
+		return !netguard.Blocked(ip)
+	})
+	// Back, then the hub stops: its source goes with it.
+	env.mu.Lock()
+	env.phones = []daemon.DeviceInfo{prepIPhone, prepPixel}
+	env.mu.Unlock()
+	env.waitPrep("IPHONE-1", isState(daemon.PrepReady))
+	waitFor(t, func() bool { return netguard.Blocked(ip) })
+	env.settled()
+	if err := env.s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !netguard.Blocked(ip) })
 }

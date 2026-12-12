@@ -31,6 +31,7 @@ import { pinnedFetch } from '../node/pinnedFetch.js'
 import type { RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { fakeEngineBinary, setFakeBrowsers } from '../test/fakeEngine.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -132,6 +133,7 @@ export const PASSWORDS: Record<string, string> = {
   tess: 'Tess-Horse-9-long',
   nora: 'Nora-Horse-9-long',
   dev: 'Dev-Horse-9-long',
+  mona: 'Mona-Horse-9-long',
 }
 
 describe('Mason in a real browser: people, accounts, navigation', function () {
@@ -3042,6 +3044,205 @@ export async function page(ctx: Stage) {
       )
     } finally {
       for (const page of pages) await page.close()
+    }
+  })
+  it('N10 Settings → Browsers: a manager reads each node’s probe, offers GPU ×2 on the worker and it reaches its config.json; a lost GPU shows withdrawn with its count kept; a tester has no Browsers card', async () => {
+    const n10 = await cluster(path.join(root, 'n10'), {
+      engine: { binary: fakeEngineBinary(path.join(root, 'n10-bin')) },
+      workers: [{ name: 'studio' }],
+    })
+    const log = 'settings-browsers-n10.log'
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    const home = (name: string): string => path.join(n10.root, `${name}-daemon`)
+    const macProbe = {
+      state: 'ok',
+      source: 'chrome',
+      browser: 'Chrome/131.0.6778.86',
+      gpu: true,
+      videoDecode: true,
+      hevc: true,
+      checkedAt: new Date().toISOString(),
+    }
+    const counts = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+    try {
+      const linux = await n10.startHost('linux')
+      setFakeBrowsers(home('studio'), {
+        probe: macProbe,
+        supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+        counts,
+        offered: 0,
+      })
+      setFakeBrowsers(home('linux'), {
+        probe: {
+          ...macProbe,
+          source: 'chromium',
+          browser: 'Chrome/158.0.7300.0',
+          gpu: false,
+          videoDecode: false,
+          hevc: false,
+        },
+        supported: ['generic'],
+        counts,
+        offered: 0,
+      })
+      const master = n10.master.master!
+      const studio = n10.fingerprint('studio')
+      const host = n10.fingerprint('linux')
+      await n10.until(
+        () =>
+          master.nodeDevices.browsersView(studio).probe != null &&
+          master.nodeDevices.browsersView(host).probe != null,
+        30_000,
+        'both probes on the master',
+      )
+      note('studio (worker): fake probe gpu, videoDecode, hevc')
+      note('linux (host): fake probe without a GPU')
+      for (const [key, name, role] of [
+        ['mona', 'Mona Manager', 'manager'],
+        ['tess', 'Tess Tester', 'tester'],
+      ] as const) {
+        const p = clientParameters(
+          Buffer.from(`n10-${key}`.padEnd(16, '-'))
+            .toString('hex')
+            .slice(0, 32),
+          DEFAULT_PASSWORD_COSTS,
+        )
+        await master.people.create(localOperator, {
+          name,
+          username: key,
+          role,
+          emails: [`${key}@example.test`],
+          password: {
+            clientHash: await clientPasswordHash(PASSWORDS[key]!, p),
+            clientParameters: p,
+          },
+        })
+      }
+      trust(n10.master, linux)
+      const manager = await browser('mason-n10-mona', n10.master, '1440x1000')
+      pages.push(manager)
+      await masterSignIn(manager, 'mona', PASSWORDS.mona!)
+      await holds(manager, "location.pathname !== '/sign-in'", 'signed in')
+      await manager.open('/settings')
+      const block = (name: string): string =>
+        `document.querySelector('#browsers section[aria-label=${JSON.stringify(name)}]')`
+      const words = (css: string): string =>
+        `[...document.querySelectorAll(${JSON.stringify(css)})].map((e) => e.textContent.replace(/[-]/g, '').trim())`
+      await holds(
+        manager,
+        `${block('studio')}?.textContent.includes('This node offers 0 browsers') && ${block('linux')}?.textContent.includes('This node offers')`,
+        'the worker’s and the host’s blocks',
+      )
+      await holds(
+        manager,
+        `JSON.stringify(${words('#browsers section[aria-label="studio"] .m-chip:not(.m-chip--mono)')}) === '["GPU","Video decode","HEVC"]'`,
+        'the worker’s three capability chips',
+      )
+      await holds(
+        manager,
+        `JSON.stringify(${words('#browsers section[aria-label="linux"] .m-chip:not(.m-chip--mono)')}) === '["No GPU"]'`,
+        'the host’s No GPU chip',
+      )
+      await press(manager, 'Edit', '#browsers section[aria-label="linux"]')
+      await holds(
+        manager,
+        `JSON.stringify(${words('#browsers section[aria-label="linux"] .m-list__title')}) === '["Generic"]'`,
+        'only Generic offered on the host',
+      )
+      await press(manager, 'Cancel', '#browsers section[aria-label="linux"]')
+      note(
+        'the worker shows GPU, Video decode and HEVC; the host No GPU, only Generic offered',
+      )
+      // GPU ×2 on the worker.
+      await press(manager, 'Edit', '#browsers section[aria-label="studio"]')
+      // The GPU row (Generic is first): + twice from 0.
+      for (let i = 0; i < 2; i += 1)
+        await manager.script(
+          `document.querySelector('#browsers section[aria-label="studio"] li:nth-child(2) button[aria-label="More browsers"]').click()`,
+        )
+      await holds(
+        manager,
+        `${block('studio')}.textContent.includes('Total: 2 browsers')`,
+        'Total: 2 browsers',
+      )
+      await press(manager, 'Save', '#browsers section[aria-label="studio"]')
+      await manager.visible('Browsers saved')
+      const config = path.join(home('studio'), 'config.json')
+      const pushed = await n10.until(
+        () => {
+          if (!existsSync(config)) return undefined
+          const browsers = (
+            JSON.parse(readFileSync(config, 'utf8')) as {
+              browsers?: Record<string, number>
+            }
+          ).browsers
+          return browsers?.gpu === 2 ? browsers : undefined
+        },
+        20_000,
+        'GPU ×2 in the worker’s config.json',
+      )
+      note(`studio config.json browsers: ${JSON.stringify(pushed)}`)
+      await holds(
+        manager,
+        `${block('studio')}.textContent.includes('GPU: 2 browsers') && ${block('studio')}.textContent.includes('This node offers 2 browsers')`,
+        'the read view says GPU: 2 browsers',
+      )
+      // The worker's browser loses its GPU.
+      setFakeBrowsers(home('studio'), {
+        probe: {
+          ...macProbe,
+          renderer: 'SwiftShader',
+          gpu: false,
+          videoDecode: false,
+          hevc: false,
+        },
+        supported: ['generic'],
+        counts: { ...counts, gpu: 2 },
+        offered: 0,
+      })
+      await n10.until(
+        () =>
+          master.nodeDevices.browsersView(studio).withdrawn.length > 0
+            ? true
+            : undefined,
+        30_000,
+        'the GPU set withdrawn on the master',
+      )
+      await manager.open('/settings')
+      const notice =
+        'GPU: 2 browsers withdrawn — GPU is no longer detected. The count is kept.'
+      await holds(
+        manager,
+        `${block('studio')}?.querySelector('.m-settings__notice')?.textContent.includes(${JSON.stringify(notice)}) && ${block('studio')}.textContent.includes('This node offers 0 browsers')`,
+        'the withdrawn notice',
+      )
+      await manager.script(
+        "document.getElementById('browsers').scrollIntoView({ block: 'start' })",
+      )
+      await manager.shot('settings-browsers-withdrawn.png')
+      const stored = master.nodeDevices.browsersView(studio).sets.gpu
+      assert.equal(stored, 2)
+      note(
+        `withdrawn on the page: ${notice} (stored ${JSON.stringify(stored)})`,
+      )
+      // A tester has no Browsers card.
+      const tester = await browser('mason-n10-tess', n10.master, '1280x860')
+      pages.push(tester)
+      await masterSignIn(tester, 'tess', PASSWORDS.tess!)
+      await holds(tester, "location.pathname !== '/sign-in'", 'signed in')
+      await tester.open('/settings')
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await holds(
+        tester,
+        "document.getElementById('browsers') == null && ![...document.querySelectorAll('nav[aria-label=\"Settings sections\"] a')].some((a) => a.textContent === 'Browsers')",
+        'no Browsers card for a tester',
+      )
+      note('tester: no Browsers card')
+    } finally {
+      for (const page of pages) await page.close()
+      await n10.close()
     }
   })
 })

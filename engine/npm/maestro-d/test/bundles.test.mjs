@@ -220,3 +220,33 @@ test('detached output downloads propagate after a single command, flow or step e
     assert.deepEqual(calls, ['/v1/devices/phone/' + route])
   }
 })
+
+test('a one-shot waitForDownload on a hub fetches the saved files into saveTo, and with none into ./downloads', async () => {
+  const dir = path.join(work, 'downloads-one-shot')
+  const fetched = []
+  const transport = {
+    hub: true, leases: new Map(), retryDelays: [],
+    raw: async () => ({ status: 200 }),
+    json: async (_url, { body }) => {
+      const saveTo = typeof body === 'string' ? body : body?.saveTo
+      const under = saveTo ? `outputs/${saveTo}` : 'outputs/downloads'
+      return { ok: true, outputs: [`${under}/sub/report.pdf`, `${under}/../escape.pdf`] }
+    },
+    bytes: async (url) => (fetched.push(url), Buffer.from('pdf')),
+  }
+  const dev = new MaestroDevice(transport, { name: 'fixture' }, { id: 'browser-gpu-1', attached: true })
+  await dev.command('waitForDownload', { saveTo: './dl' }, { cwd: dir })
+  assert.equal(fs.readFileSync(path.join(dir, 'dl', 'sub', 'report.pdf'), 'utf8'), 'pdf')
+  for (const [value, opts] of [[undefined, {}], [null, {}], ['', {}], [{}, { timeout: 1000 }]]) {
+    fs.rmSync(path.join(dir, 'downloads'), { recursive: true, force: true })
+    await dev.command('waitForDownload', value, { ...opts, cwd: dir })
+    assert.ok(fs.existsSync(path.join(dir, 'downloads', 'sub', 'report.pdf')), `${JSON.stringify(value)}: fetched into ./downloads`)
+  }
+  assert.equal(fs.existsSync(path.join(dir, 'escape.pdf')), false, 'nothing fetched outside the directory')
+  assert.ok(fetched.every((url) => !url.includes('escape')))
+  // A takeScreenshot names no default directory.
+  const h = new HubFiles(transport, '/d', dir)
+  await h.rewrite('takeScreenshot', 'x')
+  await h.fetchOutputs(['outputs/downloads/a.png'])
+  assert.equal(fs.existsSync(path.join(dir, 'downloads', 'a.png')), false)
+})

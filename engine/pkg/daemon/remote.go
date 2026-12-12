@@ -1016,6 +1016,13 @@ func (s *Server) PrepareCloudLease(sel LeaseSelector, cloud *cloudprov.CloudSpec
 	if cloud != nil {
 		spec = *cloud
 	}
+	// Only a browser device has features, and a cloud launch is a phone:
+	// a features selector is refused, never launched (and billed) without
+	// them.
+	if len(sel.Features) > 0 {
+		return spec, Errorf(CodeUsage, "lease: select.features applies only to a hub's browser devices, not with select.location cloud").
+			WithDetails("field", "features")
+	}
 	if spec.App != "" || len(spec.AuxiliaryApps) > 0 {
 		return spec, Errorf(CodeUsage, "lease: a cloud lease takes no app; install it once the device is leased (install, POST /v1/devices/{id}/apps)").
 			WithDetails("field", "cloud.app")

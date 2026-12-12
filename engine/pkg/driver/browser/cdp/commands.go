@@ -1265,11 +1265,19 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("no URL specified"), "No URL specified for launchApp")
 	}
 
+	// Every message names the URL redacted: a step event carries it to
+	// every subscriber of a shared device, and the URL may hold a password
+	// or a token the step's env filled in.
+	shown := RedactedURL(url)
+	if err := d.checkNavigation(url); err != nil {
+		return errorResult(err, fmt.Sprintf("Refused to navigate to %s", shown))
+	}
+
 	if step.ClearState {
 		d.clearAllState()
 	}
 
-	return d.navigateHoldingDialogs(d.page, "the navigation to "+url, fmt.Sprintf("Navigated to %s", url), fmt.Sprintf("Failed to navigate to %s", url),
+	return d.navigateHoldingDialogs(d.page, "the navigation to "+shown, fmt.Sprintf("Navigated to %s", shown), fmt.Sprintf("Failed to navigate to %s", shown),
 		func(p *rod.Page) error { return p.Navigate(url) })
 }
 
@@ -1351,22 +1359,35 @@ func (d *Driver) setClipboard(step *flow.SetClipboardStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Set clipboard: %s", step.Text), nil)
 }
 
-// setOrientation changes viewport dimensions to simulate orientation.
-func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
-	switch strings.ToUpper(step.Orientation) {
+// orient swaps the viewport's sides for orientation when they do not fit
+// it, and returns them. maestro-d: both sides change at once, under
+// viewMu, for a stream's reader (capture.go), and a running screencast
+// restarts at the new size (screencast.go).
+func (d *Driver) orient(orientation string) (w, h int) {
+	w, h = d.viewportW, d.viewportH
+	switch strings.ToUpper(orientation) {
 	case "LANDSCAPE", "LANDSCAPE_LEFT", "LANDSCAPE_RIGHT":
-		if d.viewportW < d.viewportH {
-			d.viewportW, d.viewportH = d.viewportH, d.viewportW
+		if w < h {
+			w, h = h, w
 		}
 	default: // PORTRAIT
-		if d.viewportW > d.viewportH {
-			d.viewportW, d.viewportH = d.viewportH, d.viewportW
+		if w > h {
+			w, h = h, w
 		}
 	}
+	d.viewMu.Lock()
+	d.viewportW, d.viewportH = w, h
+	d.viewMu.Unlock()
+	d.resizeScreencast(w, h)
+	return w, h
+}
 
+// setOrientation changes viewport dimensions to simulate orientation.
+func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
+	w, h := d.orient(step.Orientation)
 	err := d.page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
-		Width:  d.viewportW,
-		Height: d.viewportH,
+		Width:  w,
+		Height: h,
 	})
 	if err != nil {
 		return errorResult(err, "Failed to set orientation")
@@ -1385,9 +1406,14 @@ func (d *Driver) openBrowser(step *flow.OpenBrowserStep) *core.CommandResult {
 	return d.navigateToURL(step.URL)
 }
 
-// navigateToURL navigates to a URL and waits for load (shared by openLink/openBrowser).
+// navigateToURL navigates to a URL and waits for load (shared by
+// openLink/openBrowser). Its messages name the URL redacted, as launchApp's.
 func (d *Driver) navigateToURL(url string) *core.CommandResult {
-	return d.navigateHoldingDialogs(d.page, "the navigation to "+url, fmt.Sprintf("Opened %s", url), fmt.Sprintf("Failed to open %s", url),
+	shown := RedactedURL(url)
+	if err := d.checkNavigation(url); err != nil {
+		return errorResult(err, fmt.Sprintf("Refused to open %s", shown))
+	}
+	return d.navigateHoldingDialogs(d.page, "the navigation to "+shown, fmt.Sprintf("Opened %s", shown), fmt.Sprintf("Failed to open %s", shown),
 		func(p *rod.Page) error { return p.Navigate(url) })
 }
 
@@ -2061,17 +2087,126 @@ func fileInputOf(elem *rod.Element) *rod.Element {
 }
 
 // waitForDownload waits for a browser download to complete.
+// maestro-d: the directory and the saved name follow downloads.go, and a
+// web-only browser denies downloads again once the wait ends. Every
+// download's bytes count against its lease's cap (DownloadCapBytes): one
+// that would take the total past it is canceled and fails the step, and
+// every download still in progress when the wait ends is canceled.
 func (d *Driver) waitForDownload(step *flow.WaitForDownloadStep) *core.CommandResult {
-	downloadDir := step.SaveTo
-	if downloadDir == "" {
-		downloadDir = os.TempDir()
+	downloadDir, err := d.downloadDir(step.SaveTo)
+	if err != nil {
+		return errorResult(err, "")
 	}
 	if err := os.MkdirAll(downloadDir, 0o750); err != nil {
 		return errorResult(fmt.Errorf("waitForDownload: failed to create directory: %w", err), "")
 	}
+	budget, limit := d.downloads(), downloadCap
+	if budget.total() >= limit {
+		return errorResult(fmt.Errorf("waitForDownload: this browser's lease has downloaded its %s cap (DownloadCapBytes); it downloads nothing more", capText(limit)), "")
+	}
+
+	timeoutMs := step.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+
+	// The downloads this wait has seen, by GUID: what each has received,
+	// what it expects, and whether it is still in progress. Only the
+	// event loop touches them until it has ended.
+	type download struct {
+		name            string
+		received, total int64
+		active          bool
+	}
+	seen := map[string]*download{}
+	get := func(guid string) *download {
+		dl := seen[guid]
+		if dl == nil {
+			dl = &download{active: true}
+			seen[guid] = dl
+		}
+		return dl
+	}
+	// projected is the lease's total once every active download has
+	// received what it expects.
+	projected := func() int64 {
+		n := budget.total()
+		for _, dl := range seen {
+			if dl.active && dl.total > dl.received {
+				n += dl.total - dl.received
+			}
+		}
+		return n
+	}
+
+	type finished struct {
+		name string
+		err  error
+	}
+	doneCh := make(chan finished, 1)
+	ctx, stop := context.WithCancel(context.Background())
+	wait := d.browser.Context(ctx).EachEvent(func(e *proto.BrowserDownloadWillBegin) {
+		get(e.GUID).name = e.SuggestedFilename
+	}, func(e *proto.BrowserDownloadProgress) bool {
+		dl := get(e.GUID)
+		if r := int64(e.ReceivedBytes); r > dl.received {
+			budget.add(r - dl.received)
+			dl.received = r
+		}
+		if e.TotalBytes > 0 {
+			dl.total = int64(e.TotalBytes)
+		}
+		switch e.State {
+		case proto.BrowserDownloadProgressStateCompleted:
+			dl.active = false
+			if budget.total() > limit {
+				// It finished past the cap before a progress event
+				// showed it: it is not kept.
+				_ = os.Remove(filepath.Join(downloadDir, e.GUID))
+				doneCh <- finished{err: capError(limit)}
+				return true
+			}
+			// Rename from GUID to the suggested name, inside downloadDir
+			// only (maestro-d: placeDownload).
+			name, err := placeDownload(downloadDir, e.GUID, dl.name)
+			doneCh <- finished{name, err}
+			return true // stop listening
+		case proto.BrowserDownloadProgressStateCanceled:
+			dl.active = false
+			doneCh <- finished{}
+			return true
+		}
+		if projected() > limit {
+			// The end of the wait cancels it, with every other
+			// download still in progress.
+			doneCh <- finished{err: capError(limit)}
+			return true
+		}
+		return false // keep listening
+	})
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		wait()
+	}()
+	defer func() {
+		stop()
+		<-waitDone
+		if err := d.denyDownloads(); err != nil {
+			log.Printf("[browser] waitForDownload: deny downloads again: %v", err)
+		}
+		for guid, dl := range seen {
+			if !dl.active {
+				continue
+			}
+			if err := (proto.BrowserCancelDownload{GUID: guid}).Call(d.browser); err != nil {
+				log.Printf("[browser] waitForDownload: cancel download %s: %v", guid, err)
+			}
+		}
+	}()
 
 	// Enable download behavior
-	err := proto.BrowserSetDownloadBehavior{
+	err = proto.BrowserSetDownloadBehavior{
 		Behavior:      "allowAndName",
 		DownloadPath:  downloadDir,
 		EventsEnabled: true,
@@ -2080,38 +2215,15 @@ func (d *Driver) waitForDownload(step *flow.WaitForDownloadStep) *core.CommandRe
 		return errorResult(fmt.Errorf("waitForDownload: failed to set download behavior: %w", err), "")
 	}
 
-	timeoutMs := step.TimeoutMs
-	if timeoutMs <= 0 {
-		timeoutMs = 30000
-	}
-
-	// Wait for download to complete
-	doneCh := make(chan string, 1)
-	var filename string
-
-	wait := d.browser.EachEvent(func(e *proto.BrowserDownloadWillBegin) {
-		filename = e.SuggestedFilename
-	}, func(e *proto.BrowserDownloadProgress) bool {
-		if e.State == proto.BrowserDownloadProgressStateCompleted {
-			// Rename from GUID to suggested filename
-			src := filepath.Join(downloadDir, e.GUID)
-			dst := filepath.Join(downloadDir, filename)
-			if filename != "" {
-				_ = os.Rename(src, dst)
-			}
-			doneCh <- filename
-			return true // stop listening
-		}
-		if e.State == proto.BrowserDownloadProgressStateCanceled {
-			doneCh <- ""
-			return true
-		}
-		return false // keep listening
-	})
-	go wait()
-
 	select {
-	case name := <-doneCh:
+	case got := <-doneCh:
+		name := got.name
+		if got.err != nil {
+			if strings.HasPrefix(got.err.Error(), "waitForDownload:") {
+				return errorResult(got.err, "")
+			}
+			return errorResult(fmt.Errorf("waitForDownload: %w", got.err), "")
+		}
 		if name == "" {
 			return errorResult(fmt.Errorf("waitForDownload: download was canceled"), "")
 		}
@@ -2137,6 +2249,9 @@ func (d *Driver) grantPermissions(step *flow.GrantPermissionsStep) *core.Command
 
 	perms, err := browserPermissionTypes(step.Permissions)
 	if err != nil {
+		return errorResult(fmt.Errorf("grantPermissions: %w", err), "")
+	}
+	if err := d.checkHostPermissions(perms); err != nil { // maestro-d
 		return errorResult(fmt.Errorf("grantPermissions: %w", err), "")
 	}
 	origin, err := d.permissionOrigin(step.Origin)
@@ -2187,6 +2302,11 @@ func (d *Driver) initPage(page *rod.Page) error {
 
 // openTab opens a new browser tab.
 func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
+	if step.URL != "" {
+		if err := d.checkNavigation(step.URL); err != nil {
+			return errorResult(err, fmt.Sprintf("Refused to open a tab on %s", RedactedURL(step.URL)))
+		}
+	}
 	page, err := d.browser.Page(proto.TargetCreateTarget{URL: step.URL})
 	if err != nil {
 		return errorResult(fmt.Errorf("openTab: %w", err), "")
@@ -2206,7 +2326,7 @@ func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 		d.tabLabels[step.TabLabel] = page
 	}
 
-	d.page = page
+	d.setPage(page)
 	return successResult(fmt.Sprintf("Opened new tab%s", labelSuffix(step.TabLabel)), nil)
 }
 
@@ -2218,7 +2338,7 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 		if !ok {
 			return errorResult(fmt.Errorf("switchTab: no tab with label %q", step.TabLabel), "")
 		}
-		d.page = page
+		d.setPage(page)
 		d.watchDialogs(d.page)
 		return successResult(fmt.Sprintf("Switched to tab %q", step.TabLabel), nil)
 	}
@@ -2234,7 +2354,7 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 		if step.Index < 0 || step.Index >= len(pages) {
 			return errorResult(fmt.Errorf("switchTab: index %d out of range (have %d tabs)", step.Index, len(pages)), "")
 		}
-		d.page = pages[step.Index]
+		d.setPage(pages[step.Index])
 		d.watchDialogs(d.page)
 		return successResult(fmt.Sprintf("Switched to tab index %d", step.Index), nil)
 	}
@@ -2246,7 +2366,7 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 			continue
 		}
 		if matchURLPattern(info.URL, step.URL) {
-			d.page = p
+			d.setPage(p)
 			d.watchDialogs(d.page)
 			return successResult(fmt.Sprintf("Switched to tab matching %q", step.URL), nil)
 		}
@@ -2278,7 +2398,7 @@ func (d *Driver) closeTab() *core.CommandResult {
 	// Find another page to switch to
 	for _, p := range pages {
 		if p != current {
-			d.page = p
+			d.setPage(p)
 			d.watchDialogs(p)
 			break
 		}

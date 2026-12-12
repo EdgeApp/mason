@@ -954,6 +954,27 @@ func TestChromiumRevision(t *testing.T) {
 	if want := chromiumRevision(runtime.GOOS, runtime.GOARCH); b.Revision != want {
 		t.Errorf("download revision %d, want %d", b.Revision, want)
 	}
+	// The download comes from one first-party host, never the npm mirror.
+	if len(b.Hosts) != 1 {
+		t.Fatalf("download hosts: %d, want 1", len(b.Hosts))
+	}
+	want := "https://storage.googleapis.com/chromium-browser-snapshots/"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" {
+		want = "https://playwright.azureedge.net/"
+	}
+	if u := b.Hosts[0](b.Revision); !strings.HasPrefix(u, want) {
+		t.Errorf("download URL %q, want one under %s", u, want)
+	}
+	for _, p := range [][2]string{{"darwin", "arm64"}, {"darwin", "amd64"}, {"linux", "amd64"}, {"linux", "arm64"}} {
+		hosts := chromiumHosts(p[0], p[1])
+		if len(hosts) != 1 {
+			t.Errorf("%s/%s: %d hosts", p[0], p[1], len(hosts))
+			continue
+		}
+		if u := hosts[0](1); strings.Contains(u, "npmmirror") {
+			t.Errorf("%s/%s downloads from %s", p[0], p[1], u)
+		}
+	}
 }
 
 func TestEvalBrowserScriptAsync(t *testing.T) {

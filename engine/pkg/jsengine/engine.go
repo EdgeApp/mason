@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -20,7 +21,22 @@ type Engine struct {
 	platform   string
 	timers     *timerRegistry
 	mu         sync.Mutex
+	// hostRestricted (maestro-d) makes http refuse the host's own
+	// addresses (SetHostRestricted).
+	hostRestricted atomic.Bool
 }
+
+// SetHostRestricted (maestro-d) sets whether http refuses the addresses a
+// remote caller may not reach: loopback, unspecified, the host's own
+// interface addresses, link-local and cloud metadata addresses
+// (netguard). The check is on the address each connection dials, so a
+// name that resolves to one, and a redirect to one, are refused too. A
+// daemon sets it for a remote caller without shell permission; it can be
+// changed between evaluations.
+func (e *Engine) SetHostRestricted(on bool) { e.hostRestricted.Store(on) }
+
+// HostRestricted reports SetHostRestricted's setting.
+func (e *Engine) HostRestricted() bool { return e.hostRestricted.Load() }
 
 // timerRegistry manages setTimeout/setInterval timers
 type timerRegistry struct {

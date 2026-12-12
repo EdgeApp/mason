@@ -8,8 +8,24 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/netguard"
 	"github.com/dop251/goja"
 )
+
+// restrictedTransport (maestro-d) is http's transport for a host-restricted
+// engine (SetHostRestricted): every connection, a redirect's included,
+// dials through netguard.Control, which refuses the host's own, link-local
+// and metadata addresses after name resolution. It uses no proxy: a proxy
+// would make the connection for it, past the check.
+var restrictedTransport = &http.Transport{
+	Proxy:                 nil,
+	DialContext:           netguard.Dialer(30 * time.Second).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          16,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}
 
 // httpModule returns the http object with get, post, put, delete methods
 func (e *Engine) httpModule() *goja.Object {
@@ -137,6 +153,9 @@ func (e *Engine) doHTTPRequest(method string, call goja.FunctionCall) goja.Value
 	// Create client with timeout
 	client := &http.Client{
 		Timeout: timeout,
+	}
+	if e.hostRestricted.Load() { // maestro-d
+		client.Transport = restrictedTransport
 	}
 
 	// Execute request

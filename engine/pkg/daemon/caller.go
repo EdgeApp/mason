@@ -98,6 +98,12 @@ func (s *Server) callerPolicy(ctx context.Context, a *attached) *executor.Caller
 	return p
 }
 
+// hostRestricted is whether c's session JavaScript http refuses the
+// host's own, link-local and metadata addresses (netguard): a remote
+// caller without shell permission. A local caller, and one allowed
+// runShell, which reaches the host anyway, keep it as it was.
+func hostRestricted(c Caller) bool { return c.Remote && !c.AllowShell }
+
 // Forbidden builds a FORBIDDEN error for a remote request.
 func Forbidden(format string, args ...any) *Error {
 	return Errorf(CodeForbidden, format, args...)

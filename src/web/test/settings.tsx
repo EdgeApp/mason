@@ -2,7 +2,11 @@
 // /settings on the master for a role, with helpers to hold a reply (to see a
 // busy state), record what was sent, and wait for a request.
 import { screen } from '@testing-library/react'
-import type { AppleSigning, CloudBudget } from '../../shared/api/admin.js'
+import type {
+  AppleSigning,
+  CloudBudget,
+  NodeView,
+} from '../../shared/api/admin.js'
 import type {
   CloudAccountView,
   DeviceFarmCatalog,
@@ -22,6 +26,11 @@ import type {
   SignInMethod,
   StorageLocation,
 } from '../../shared/api/settings.js'
+import {
+  nodeBrowsersPath,
+  type BrowserProbe,
+  type NodeBrowsersView,
+} from '../../shared/api/testDevices.js'
 import {
   permissionAreas,
   roles,
@@ -60,6 +69,13 @@ export const LOG_SHIPPING = '/api/v2/settings/logShipping'
 export const LOGS_STATUS = '/api/v2/logs/opensearch'
 export const TEST_DEVICES = '/api/v2/settings/testDevices'
 export const TEST_SECRETS = '/api/v2/settings/testSecrets'
+export const NODES = '/api/v2/nodes'
+export const MASTER_DEVICES = '/api/v2/nodes/master/devices'
+/** The master's own browsers, by the `master` alias. */
+export const MASTER_BROWSERS = nodeBrowsersPath('master')
+/** The paired worker's and host's browsers. */
+export const WORKER_BROWSERS = nodeBrowsersPath('fp-studio')
+export const HOST_BROWSERS = nodeBrowsersPath('fp-linux')
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (
@@ -428,6 +444,130 @@ export const provisionedCluster = (
   ...fields,
 })
 
+/** A paired node as `/api/v2/nodes` lists it. */
+const pairedNode = (fields: Partial<NodeView>): NodeView => ({
+  id: 1,
+  fingerprint: 'fp-studio',
+  role: 'worker',
+  host: '127.0.0.1',
+  port: 9411,
+  name: 'studio',
+  type: 'macos-arm64',
+  labels: [],
+  slots: 1,
+  workspaceRoots: [],
+  version: '2.3.2',
+  addedAt: NOW - DAY,
+  connected: true,
+  status: 'idle',
+  checklist: [],
+  ...fields,
+})
+
+/**
+ * The cluster the Browsers card lists: the master's in-process co-worker
+ * (the master's own fingerprint, left out), a Mac worker and a Linux host.
+ */
+export const browserNodes = (): NodeView[] => [
+  pairedNode({ id: 3, fingerprint: 'fp-linux', role: 'host', name: 'linux' }),
+  pairedNode({
+    id: 1,
+    fingerprint: 'fp-master',
+    name: 'mini',
+    host: 'in-process',
+  }),
+  pairedNode({ id: 2 }),
+]
+
+/** A Mac's probe: Chrome stable with all three capabilities. */
+export const macProbe = (fields: Partial<BrowserProbe> = {}): BrowserProbe => ({
+  state: 'ok',
+  source: 'chrome',
+  browser: 'Chrome/131.0.6778.86',
+  renderer:
+    'ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)',
+  gpu: true,
+  videoDecode: true,
+  hevc: true,
+  checkedAt: new Date(NOW - 5 * 60_000).toISOString(),
+  ...fields,
+})
+
+/** A Linux node without a GPU: the downloaded Chromium, SwiftShader, nothing detected. */
+export const linuxProbe = (fields: Partial<BrowserProbe> = {}): BrowserProbe =>
+  macProbe({
+    source: 'chromium',
+    browser: 'Chrome/158.0.7300.0',
+    renderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device), SwiftShader)',
+    gpu: false,
+    videoDecode: false,
+    hevc: false,
+    ...fields,
+  })
+
+/** A node's browsers view: the Mac worker's, every set at 0 (off), unless fields say otherwise. */
+export const browsersView = (
+  fields: Partial<NodeBrowsersView> = {},
+): NodeBrowsersView => ({
+  node: {
+    fingerprint: 'fp-studio',
+    name: 'studio',
+    meshName: 'studio',
+    role: 'worker',
+    connected: true,
+  },
+  probe: macProbe(),
+  sets: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+  supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+  withdrawn: [],
+  total: 0,
+  applied: { revision: 1, at: NOW - 60_000 },
+  pending: false,
+  ...fields,
+})
+
+/** The Browsers card's answers: the node list, the master's name, each node's view. */
+export const browsersReplies = (): Record<string, Reply> => ({
+  [NODES]: browserNodes(),
+  [MASTER_DEVICES]: {
+    node: {
+      fingerprint: 'fp-master',
+      name: 'mini',
+      role: 'master',
+      connected: true,
+    },
+    shared: [],
+    discovered: [],
+    engine: {},
+    applied: null,
+    pending: false,
+  },
+  [MASTER_BROWSERS]: browsersView({
+    node: {
+      fingerprint: 'fp-master',
+      name: 'mini',
+      role: 'master',
+      connected: true,
+    },
+    sets: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+    total: 2,
+  }),
+  [WORKER_BROWSERS]: browsersView({
+    sets: { generic: 0, gpu: 2, videoDecode: 1, hevc: 1 },
+    total: 4,
+  }),
+  [HOST_BROWSERS]: browsersView({
+    node: {
+      fingerprint: 'fp-linux',
+      name: 'linux',
+      role: 'host',
+      connected: true,
+    },
+    probe: linuxProbe(),
+    supported: ['generic'],
+  }),
+})
+
 /** Every area's answer. */
 export const settingsReplies = (): Record<string, Reply> => ({
   [SIGNING]: signingFixture(),
@@ -460,6 +600,7 @@ export const settingsReplies = (): Record<string, Reply> => ({
     installAppHosts: [],
   },
   [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
+  ...browsersReplies(),
 })
 
 /** A role's session without some of its permissions. */
