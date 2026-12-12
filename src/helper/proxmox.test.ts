@@ -45,6 +45,8 @@ class PveNode {
     { vmid: 301, name: 'jack3', node: 'espresso1', status: 'running' },
   ]
   nextid = 400
+  /** IDs `nextid` answers first, as for a caller that asked at the same time. */
+  nextids: number[] = []
   failTemplate = false
   files: Record<string, string | null> = {}
   served = new Map<string, Buffer>()
@@ -176,7 +178,8 @@ class PveNode {
           if (route === '/access/users/mason@pve/token')
             return json([...this.tokens.keys()].map((tokenid) => ({ tokenid })))
           if (route === '/access/acl') return json(this.acls)
-          if (route === '/cluster/nextid') return json(String(this.nextid))
+          if (route === '/cluster/nextid')
+            return json(String(this.nextids.shift() ?? this.nextid))
           return fail(`no such route ${route}`)
         }
         if (command === 'pvesh' && args[0] === 'create') {
@@ -215,6 +218,11 @@ class PveNode {
           return ok
         }
         if (command === 'qm') {
+          if (
+            args[0] === 'create' &&
+            this.vms.some((vm) => vm.vmid === Number(args[1]))
+          )
+            fail(`unable to create VM ${args[1]}: config file already exists`)
           if (args[0] === 'template' && this.failTemplate)
             fail('unable to create template')
           return ok
@@ -581,6 +589,20 @@ describe('Proxmox helper operations', () => {
       `qm create 400 --name mason-ubuntu-2404 --pool mason --tags mason --ostype l26 --scsihw virtio-scsi-pci --scsi0 local-zfs:0,import-from=${image} --ide2 local-zfs:cloudinit --agent enabled=1 --vga std --net0 virtio,bridge=vmbr0 --boot order=scsi0`,
       'qm template 400',
     ])
+  })
+
+  it('H5.15 asks again for an ID another caller took, and leaves that caller’s VM', async () => {
+    const node = new PveNode()
+    node.serve('ubuntu-24.04', Buffer.from('ubuntu image'))
+    node.nextids.push(101)
+    const result = (await perform(
+      'proxmox.template',
+      { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+      node.context(),
+    )) as { vmid: number }
+    assert.equal(result.vmid, 400)
+    assert.ok(!node.calls.some((call) => call.startsWith('qm destroy')))
+    assert.ok(node.calls.includes('qm template 400'))
   })
 
   it('H5.9 keeps an image that matches its sums, and a template the node has', async () => {

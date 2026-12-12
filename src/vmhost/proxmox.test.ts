@@ -837,6 +837,34 @@ describe('Proxmox VM host', () => {
     assert.ok(fake.calls.some((call) => call.includes('/status/start')))
   })
 
+  it('U5.31 asks again for an ID another caller took, and never removes that caller’s VM', async () => {
+    host()
+    setUp()
+    const shape = {
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    }
+    await host().create({ name: 'mason-m0-id-a', ...shape })
+    const first = [...fake.vms.values()].find(
+      (vm) => vm.name === 'mason-m0-id-a',
+    )!
+    // Proxmox answers the ID it just gave mason-m0-id-a, as it does for two
+    // callers that ask together: the clone is refused, and asked again.
+    fake.takenIds.push(first.vmid)
+    await host().create({ name: 'mason-m0-id-b', ...shape })
+    assert.equal(fake.vms.get(first.vmid)?.name, 'mason-m0-id-a')
+    assert.ok([...fake.vms.values()].some((vm) => vm.name === 'mason-m0-id-b'))
+    // A test machine's snapshot copy too.
+    await host().stop('mason-m0-id-b')
+    fake.takenIds.push(first.vmid)
+    await host().snapshot('mason-m0-id-b', 'mason-tm-m0-id', { keep: true })
+    assert.equal(fake.vms.get(first.vmid)?.name, 'mason-m0-id-a')
+    assert.ok([...fake.vms.values()].some((vm) => vm.name === 'mason-tm-m0-id'))
+  })
+
   it('U5.28 restores a VM from its snapshot under its own name, size and user data', async () => {
     host()
     setUp()

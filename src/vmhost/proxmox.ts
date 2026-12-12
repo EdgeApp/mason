@@ -191,10 +191,18 @@ export class ProxmoxApi {
     form?: Form,
     timeoutMs = 10 * 60_000,
   ): Promise<T> {
-    const data = await this.call(method, route, form)
-    if (typeof data === 'string' && data.startsWith('UPID:'))
-      await this.task(data, timeoutMs)
+    const data = await this.start(method, route, form)
+    if (isTask(data)) await this.task(data, timeoutMs)
     return data as T
+  }
+
+  /** A POST, PUT or DELETE whose task, if it starts one, is not waited for. */
+  async start(
+    method: 'POST' | 'PUT' | 'DELETE',
+    route: string,
+    form?: Form,
+  ): Promise<unknown> {
+    return await this.call(method, route, form)
   }
 
   /** Waits for a task to end; one that ends other than `OK` throws. */
@@ -223,8 +231,12 @@ export class ProxmoxApi {
   }
 }
 
+/** An API answer that is a task's ID. */
+const isTask = (data: unknown): data is string =>
+  typeof data === 'string' && data.startsWith('UPID:')
+
 /** The API calls the host makes, for tests to answer. */
-export type ProxmoxApiLike = Pick<ProxmoxApi, 'get' | 'run'>
+export type ProxmoxApiLike = Pick<ProxmoxApi, 'get' | 'run' | 'start' | 'task'>
 
 export interface ProxmoxHostOptions {
   /** `<data>/vmhost`: the token file and each VM's VNC password. */
@@ -641,14 +653,14 @@ export class ProxmoxHost {
         this.reserveMb(),
         this.overheadMb,
       )
-      const vmid = Number(await api.get<string | number>('/cluster/nextid'))
+      const { vmid, task } = await this.startClone(api, config, source.vmid, {
+        name,
+        pool: PROXMOX_POOL,
+        full: 0,
+      })
       const vm = `/nodes/${config.node}/qemu/${vmid}`
       try {
-        await api.run(
-          'POST',
-          `/nodes/${config.node}/qemu/${source.vmid}/clone`,
-          { newid: vmid, name, pool: PROXMOX_POOL, full: 0 },
-        )
+        if (task != null) await api.task(task, 10 * 60_000)
         const file = this.snippet(name)
         mkdirSync(path.dirname(file), { recursive: true })
         writeFileSync(file, snippet, { mode: 0o644 })
@@ -676,11 +688,57 @@ export class ProxmoxHost {
           throw error
         })
       } catch (error) {
-        await this.remove(vmid, name).catch(() => undefined)
+        await this.removeOwn(vmid, name).catch(() => undefined)
         throw error
       }
     })
     return { name, state: 'running', os: 'linux' }
+  }
+
+  /**
+   * Takes a free VM ID and starts a clone to it. Proxmox gives the same next
+   * ID to callers that ask together (another node's Mason, Add template),
+   * so an ID taken meanwhile is asked for again; a clone that did not start
+   * made nothing, so nothing is removed for it. Called under the host's lock,
+   * so this worker's own clones never share an ID.
+   */
+  private async startClone(
+    api: ProxmoxApiLike,
+    config: ProxmoxConfig,
+    from: number,
+    form: Record<string, string | number | undefined>,
+  ): Promise<{ vmid: number; task?: string }> {
+    for (let attempt = 1; ; attempt++) {
+      const vmid = Number(await api.get<string | number>('/cluster/nextid'))
+      try {
+        const data = await api.start(
+          'POST',
+          `/nodes/${config.node}/qemu/${from}/clone`,
+          { newid: vmid, ...form },
+        )
+        return { vmid, ...(isTask(data) ? { task: data } : {}) }
+      } catch (error) {
+        if (attempt >= 3 || !/already exists/i.test(String(error))) throw error
+      }
+    }
+  }
+
+  /**
+   * Removes a VM this host's failed call made: only one at that ID under
+   * the name it was given, since a clone whose ID another caller took
+   * fails with that caller's VM there.
+   */
+  private async removeOwn(
+    vmid: number,
+    name: string,
+    running = true,
+  ): Promise<void> {
+    const { config, api } = this.setUp()
+    const settings = await api
+      .get<{ name?: string }>(`/nodes/${config.node}/qemu/${vmid}/config`)
+      .catch(() => undefined)
+    if (settings?.name !== name) return
+    await this.remove(vmid, name, running)
   }
 
   /** A VM's IPv4 address from its guest agent; none until the agent runs. */
@@ -906,22 +964,22 @@ export class ProxmoxHost {
       rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
     let target = vm.vmid
     if (fromSnapshot || keep) {
-      target = Number(await api.get<string | number>('/cluster/nextid'))
-      try {
-        await api.run(
-          'POST',
-          `${route}/clone`,
-          {
-            newid: target,
+      // The ID is taken and the copy started under the lock; the copy
+      // itself, which can take an hour, runs outside it.
+      const started = await this.lock.run(
+        async () =>
+          await this.startClone(api, config, vm.vmid, {
             name: snapshot,
             pool: PROXMOX_POOL,
             full: 1,
             storage: config.storage,
-          },
-          60 * 60_000,
-        )
+          }),
+      )
+      target = started.vmid
+      try {
+        if (started.task != null) await api.task(started.task, 60 * 60_000)
       } catch (error) {
-        await this.remove(target, snapshot, false).catch(() => undefined)
+        await this.removeOwn(target, snapshot, false).catch(() => undefined)
         throw error
       }
       if (!keep) await this.remove(vm.vmid, name, false)

@@ -482,35 +482,50 @@ export async function proxmoxTemplate(
     steps.push(
       `${file} is already in ${path.dirname(image)} and matches ${distro.sums.file}`,
     )
-  const vmid = Number(
-    await pvesh<string | number>(context, ['get', '/cluster/nextid']),
-  )
-  await context.run('qm', [
-    'create',
-    String(vmid),
-    '--name',
-    distro.template,
-    '--pool',
-    PROXMOX_POOL,
-    '--tags',
-    MASON_TAG,
-    '--ostype',
-    'l26',
-    '--scsihw',
-    'virtio-scsi-pci',
-    '--scsi0',
-    `${storage}:0,import-from=${image}`,
-    '--ide2',
-    `${storage}:cloudinit`,
-    '--agent',
-    'enabled=1',
-    '--vga',
-    'std',
-    '--net0',
-    `virtio,bridge=${bridge}`,
-    '--boot',
-    'order=scsi0',
-  ])
+  const qmCreate = async (vmid: number): Promise<void> => {
+    await context.run('qm', [
+      'create',
+      String(vmid),
+      '--name',
+      distro.template,
+      '--pool',
+      PROXMOX_POOL,
+      '--tags',
+      MASON_TAG,
+      '--ostype',
+      'l26',
+      '--scsihw',
+      'virtio-scsi-pci',
+      '--scsi0',
+      `${storage}:0,import-from=${image}`,
+      '--ide2',
+      `${storage}:cloudinit`,
+      '--agent',
+      'enabled=1',
+      '--vga',
+      'std',
+      '--net0',
+      `virtio,bridge=${bridge}`,
+      '--boot',
+      'order=scsi0',
+    ])
+  }
+  // Proxmox gives the same next ID to callers that ask together (the
+  // worker's own clones): an ID taken meanwhile is asked for again, and a
+  // create that failed made nothing to remove.
+  let vmid = 0
+  for (let attempt = 1; ; attempt++) {
+    vmid = Number(
+      await pvesh<string | number>(context, ['get', '/cluster/nextid']),
+    )
+    try {
+      await qmCreate(vmid)
+      break
+    } catch (error) {
+      const said = `${(error as { stderr?: string }).stderr ?? ''} ${(error as Error).message}`
+      if (attempt >= 3 || !/already exists/i.test(said)) throw error
+    }
+  }
   try {
     await context.run('qm', ['template', String(vmid)])
   } catch (error) {
