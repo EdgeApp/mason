@@ -974,8 +974,7 @@ export class WorkerRuntime {
 
   /** A Proxmox step through the helper, answered with the facts after it. */
   private async proxmoxStep(
-    op: 'proxmox.setup' | 'proxmox.template',
-    args: (host: ProxmoxHost) => Record<string, unknown>,
+    step: (host: ProxmoxHost) => Promise<unknown>,
   ): Promise<ProxmoxStepResult> {
     const host = this.options.vmHost
     try {
@@ -985,7 +984,7 @@ export class WorkerRuntime {
         throw new Error(
           'The helper is not installed: run sudo mason worker --install',
         )
-      const result = (await this.helper(op, args(host))) as { steps?: string[] }
+      const result = (await step(host)) as { steps?: string[] } | null
       const facts = await this.vmHostChanged()
       return {
         ok: true,
@@ -1009,18 +1008,37 @@ export class WorkerRuntime {
       host: () => this.options.vmHost ?? undefined,
       installTart: async () => await this.installTart(),
       proxmoxSetup: async (storage, bridge) =>
-        await this.proxmoxStep('proxmox.setup', (host) => ({
-          storage,
-          bridge,
-          dir: host.dir,
-        })),
+        await this.proxmoxStep(
+          async (host) =>
+            await this.helper('proxmox.setup', {
+              storage,
+              bridge,
+              dir: host.dir,
+            }),
+        ),
       proxmoxTemplate: async (distro) =>
-        await this.proxmoxStep('proxmox.template', (host) => {
+        await this.proxmoxStep(async (host) => {
           const config = host.config()
           if (config == null)
             throw new Error('Set up Proxmox first: Mason has no token yet')
-          return { distro, storage: config.storage, bridge: config.bridge }
+          return await this.helper('proxmox.template', {
+            distro,
+            storage: config.storage,
+            bridge: config.bridge,
+          })
         }),
+      // Under the host's lock: no create is between its address check and
+      // its config write while the node's addresses change.
+      proxmoxWan: async (ip, mac) =>
+        await this.proxmoxStep(
+          async (host) =>
+            await host.changeWan(
+              ip,
+              mac,
+              async () =>
+                await this.helper('proxmox.wan', { dir: host.dir, ip, mac }),
+            ),
+        ),
       changed: async () => await this.vmHostChanged(),
     })
     return {

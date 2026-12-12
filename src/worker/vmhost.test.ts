@@ -74,6 +74,8 @@ function worker(
       helperArgs.push(args)
       if (options.helperFails != null) throw new Error(options.helperFails)
       if (op === 'proxmox.setup') return { steps: ['Added the user mason@pve'] }
+      if (op === 'proxmox.wan')
+        return { steps: [`Changed ${(args as { ip: string }).ip}`] }
       if (op !== 'tart.install') return null
       if (options.installFails != null) throw new Error(options.installFails)
       tart.installed = true
@@ -437,5 +439,107 @@ describe('a worker as a VM host', () => {
     )
     assert.deepEqual(bare.helperOps, [])
     await bare.runtime.stop()
+  })
+
+  it('U2.6 changes a public address through the helper under the host’s check, answering a refusal with ok: false', async () => {
+    const mac = worker()
+    await assert.rejects(
+      mac.master.request('vmhost.setWan', { ip: '95.217.229.136', mac: null }),
+      /This node is not a Proxmox node/,
+    )
+    await mac.runtime.stop()
+
+    let made: ProxmoxHost | undefined
+    const proxmox = (dir: string): ProxmoxHost => {
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        path.join(dir, 'proxmox-token'),
+        JSON.stringify({
+          node: 'pve4',
+          tokenId: 'mason@pve!pve4',
+          secret: 's',
+          pin: 'sha256//x',
+          storage: 'local',
+          bridge: 'vmnet',
+          wan: {
+            bridge: 'vmbr0',
+            addresses: [{ ip: '95.217.229.136', mac: '00:50:56:00:a1:36' }],
+          },
+        }),
+      )
+      made = new ProxmoxHost({
+        dir,
+        helper: async (op): Promise<unknown> => {
+          if (op !== 'proxmox.capacity') throw new Error('no node here')
+          // Another node's VM holds the address by its MAC.
+          return {
+            vms: [
+              {
+                vmid: 150,
+                name: 'outsider',
+                status: 'running',
+                template: false,
+                cpus: 1,
+                maxmem: 0,
+                maxdisk: 0,
+                tags: '',
+                nets: [{ bridge: 'vmbr0', mac: '00:50:56:00:a1:36', ip: null }],
+              },
+            ],
+            storages: [],
+          }
+        },
+      })
+      return made
+    }
+    const node = worker({ proxmox })
+    const added = (await node.master.request('vmhost.setWan', {
+      ip: '95.217.229.135',
+      mac: '00:50:56:00:a1:35',
+    })) as { ok: boolean; steps: string[] }
+    assert.deepEqual(
+      [added.ok, added.steps],
+      [true, ['Changed 95.217.229.135']],
+    )
+    assert.deepEqual(node.helperOps, ['proxmox.wan'])
+    assert.deepEqual(node.helperArgs[0], {
+      dir: made!.dir,
+      ip: '95.217.229.135',
+      mac: '00:50:56:00:a1:35',
+    })
+    for (const change of [null, '00:50:56:00:b1:36']) {
+      const held = (await node.master.request('vmhost.setWan', {
+        ip: '95.217.229.136',
+        mac: change,
+      })) as { ok: boolean; error: string; steps: string[] }
+      assert.deepEqual(
+        [held.ok, held.error, held.steps],
+        [false, '95.217.229.136 is held by VM 150 on pve4', []],
+      )
+    }
+    assert.deepEqual(node.helperOps, ['proxmox.wan'])
+    await assert.rejects(
+      node.master.request('vmhost.setWan', { ip: '95.217.229.136', mac: 7 }),
+      /mac must be a string or null/,
+    )
+    await assert.rejects(
+      node.master.request('vmhost.setWan', { mac: null }),
+      /ip must be a string/,
+    )
+    await node.runtime.stop()
+
+    const failing = worker({
+      proxmox,
+      helperFails: '95.217.229.200 is not an address for VMs in vmbr0',
+    })
+    const refused = (await failing.master.request('vmhost.setWan', {
+      ip: '95.217.229.200',
+      mac: '00:50:56:00:a1:99',
+    })) as { ok: boolean; error: string }
+    assert.deepEqual(
+      [refused.ok, refused.error],
+      [false, '95.217.229.200 is not an address for VMs in vmbr0'],
+    )
+    await failing.runtime.stop()
   })
 })

@@ -21,6 +21,12 @@ export interface MachineSpec {
   userData: string
   /** Limits a provider enforces itself (NoMac): longest life and idle time. */
   limits?: { maxSeconds?: number; idleSeconds?: number }
+  /**
+   * A VM host's public address for the machine, and whose inbound rules it
+   * gets: `open` for a test machine, `pool` for a pool's. Always named, so a
+   * pool machine never falls back on the open rules.
+   */
+  wan?: { ip: string; inbound: 'open' | 'pool' }
 }
 
 export interface ProviderMachine {

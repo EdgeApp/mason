@@ -8,7 +8,8 @@ import { Link, type MethodTable } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
 import type { TartFacts, VmHostFacts } from '../shared/api/vmHosts.js'
 import { FakeTart } from '../test/fakeTart.js'
-import { VmHost } from '../vmhost/host.js'
+import { VmHost, type VmCreate, type VmState } from '../vmhost/host.js'
+import { ProxmoxHost } from '../vmhost/proxmox.js'
 import { vmHostMethods } from '../worker/vmhost.js'
 import {
   RemoteVmHost,
@@ -68,6 +69,7 @@ function node(options: { hosts?: boolean } = {}): {
       host: () => (options.hosts === false ? undefined : host),
       proxmoxSetup: async () => ({ ok: false, steps: [] }),
       proxmoxTemplate: async () => ({ ok: false, steps: [] }),
+      proxmoxWan: async () => ({ ok: false, steps: [] }),
       installTart: async () => {
         installs.push(1)
         return {
@@ -296,6 +298,120 @@ describe('VM hosts on the master', () => {
       /script must be a string/,
     )
     await assert.rejects(remote.get(''), /name must be a string/)
+  })
+
+  it('U2.7 passes a create’s and a restore’s public address to a Proxmox host, refusing a bad one first and never taking a MAC', async () => {
+    const made: VmCreate[] = []
+    const restored: unknown[][] = []
+    const proxmox = new ProxmoxHost({
+      dir: mkdtempSync(
+        path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'vmhosts-pve-'),
+      ),
+      helper: async (): Promise<never> => {
+        throw new Error('no node here')
+      },
+    })
+    proxmox.create = async (spec): Promise<VmState> => {
+      made.push(spec)
+      return { name: spec.name, state: 'running', os: 'linux' }
+    }
+    proxmox.restore = async (...args): Promise<VmState> => {
+      restored.push(args)
+      return { name: args[0], state: 'running', os: 'linux' }
+    }
+    const tart = node()
+    const [master] = linkPair(
+      vmHostMethods({
+        host: () => proxmox,
+        proxmoxSetup: async () => ({ ok: false, steps: [] }),
+        proxmoxTemplate: async () => ({ ok: false, steps: [] }),
+        proxmoxWan: async () => ({ ok: false, steps: [] }),
+        installTart: async () => ({ ok: false, log: '' }),
+        changed: async () => undefined,
+      }),
+    )
+    const spec = {
+      name: 'mason-tm-a',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    }
+    await master.request('vmhost.create', {
+      ...spec,
+      wan: { ip: '95.217.229.136', inbound: 'pool', mac: '02:00:00:00:00:01' },
+    })
+    assert.deepEqual(made, [
+      { ...spec, wan: { ip: '95.217.229.136', inbound: 'pool' } },
+    ])
+    await new RemoteVmHost('fp', () => master).restore(
+      'mason-tm-a',
+      'mason-tm-a-s1',
+      { wan: { ip: '95.217.229.135', inbound: 'open' } },
+    )
+    await master.request('vmhost.restore', {
+      name: 'mason-tm-a',
+      snapshot: 'mason-tm-a-s1',
+    })
+    assert.deepEqual(restored, [
+      [
+        'mason-tm-a',
+        'mason-tm-a-s1',
+        { wan: { ip: '95.217.229.135', inbound: 'open' } },
+      ],
+      ['mason-tm-a', 'mason-tm-a-s1', {}],
+    ])
+    for (const [wan, message] of [
+      [
+        { ip: '2a01:4f9::2', inbound: 'open' },
+        /wan.ip must be an IPv4 address/,
+      ],
+      [{ ip: '95.217.229.300', inbound: 'open' }, /wan.ip must be an IPv4/],
+      [{ inbound: 'open' }, /wan.ip must be an IPv4 address/],
+      [
+        { ip: '95.217.229.136', inbound: 'all' },
+        /wan.inbound must be open or pool/,
+      ],
+      [{ ip: '95.217.229.136' }, /wan.inbound must be open or pool/],
+      ['95.217.229.136', /wan must be an object/],
+    ] as const) {
+      await assert.rejects(
+        master.request('vmhost.create', { ...spec, wan }),
+        message,
+      )
+      await assert.rejects(
+        master.request('vmhost.restore', {
+          name: 'mason-tm-a',
+          snapshot: 'mason-tm-a-s1',
+          wan,
+        }),
+        message,
+      )
+    }
+    assert.equal(made.length, 1)
+    assert.equal(restored.length, 2)
+    // A Mac has no public addresses to give.
+    const wan = { ip: '95.217.229.136', inbound: 'open' }
+    await assert.rejects(
+      tart.master.request('vmhost.create', {
+        name: 'mason-a-1',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+        wan,
+      }),
+      /not a Proxmox node/,
+    )
+    await assert.rejects(
+      tart.master.request('vmhost.restore', {
+        name: 'mason-a-1',
+        snapshot: 'mason-a-s1',
+        wan,
+      }),
+      /not a Proxmox node/,
+    )
   })
 
   it('U3.3 a node that hosts no VMs refuses every request', async () => {

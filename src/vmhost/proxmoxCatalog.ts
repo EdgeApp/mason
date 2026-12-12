@@ -78,3 +78,78 @@ export const SNAPSHOT_TAG = 'mason-snapshot'
 export const SUPERSEDED_TAG = 'mason-superseded'
 /** Where downloaded images go. */
 export const ISO_DIR = '/var/lib/vz/template/iso'
+
+/** The IP set Proxmox's `ipfilter` reads for a VM's `net0`. */
+export const IPFILTER_SET = 'ipfilter-net0'
+/** The link's port, which the master reaches a pool VM on through its node. */
+export const LINK_PORT = 9310
+/** The mesh's port. */
+export const MESH_PORT = 9330
+
+/**
+ * Why a node cannot give out public addresses while the datacenter
+ * firewall is off: its IP and MAC filters are what keep each VM to its own.
+ */
+export const firewallOff = (node: string): string =>
+  `The datacenter firewall is off, so ${node} cannot keep VMs to their own addresses. Turning it on applies its default input policy, DROP, to every node of the cluster: first add accept rules for TCP ${LINK_PORT} from the Mason master and for SSH and 8006 from where you manage the nodes, then turn it on (Datacenter → Firewall → Options)`
+export const EBTABLES_OFF =
+  "The datacenter firewall's ebtables option is off, so VMs could answer ARP for other addresses"
+
+/** The datacenter firewall's options, as a public address needs them. */
+export interface ProxmoxFirewall {
+  enable: boolean
+  ebtables: boolean
+}
+
+/** The refusal a firewall gives a VM with a public address, or none. */
+export const firewallRefusal = (
+  firewall: ProxmoxFirewall | undefined,
+  node: string,
+): string | undefined =>
+  firewall?.enable !== true
+    ? firewallOff(node)
+    : !firewall.ebtables
+      ? EBTABLES_OFF
+      : undefined
+
+/** One of a VM's network interfaces, from its config's `netN` and `ipconfigN`. */
+export interface ProxmoxNet {
+  bridge: string
+  /** Lower case. */
+  mac: string
+  /** The static address `ipconfigN` gives it; null for DHCP or none. */
+  ip: string | null
+}
+
+const MAC = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i
+
+/**
+ * A VM's interfaces from the keys of its config: each `netN` as
+ * `<model>=<mac>,bridge=<bridge>,…` (or `macaddr=`), with the static
+ * address of the same `ipconfigN`.
+ */
+export function netsOf(config: Record<string, unknown>): ProxmoxNet[] {
+  return Object.keys(config)
+    .filter((key) => /^net\d+$/.test(key))
+    .sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)))
+    .flatMap((key) => {
+      const value = config[key]
+      if (typeof value !== 'string') return []
+      let bridge = ''
+      let mac = ''
+      for (const field of value.split(',')) {
+        const [name = '', given = ''] = field.trim().split('=')
+        if (name === 'bridge') bridge = given
+        else if (name === 'macaddr' || (mac === '' && MAC.test(given)))
+          mac = given
+      }
+      const ipconfig = config[`ipconfig${key.slice(3)}`]
+      const ip =
+        typeof ipconfig === 'string'
+          ? (/(?:^|,)\s*ip=(\d+\.\d+\.\d+\.\d+)(?:\/\d+)?\s*(?:,|$)/.exec(
+              ipconfig,
+            )?.[1] ?? null)
+          : null
+      return [{ bridge, mac: mac.toLowerCase(), ip }]
+    })
+}

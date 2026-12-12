@@ -89,6 +89,17 @@ export interface VmCreate {
    * VM ignores it and is provisioned over SSH instead.
    */
   userData?: string
+  /** One of a Proxmox node's public addresses, for the VM's only interface. */
+  wan?: VmWan
+}
+
+/**
+ * A public address a VM is made with, and whose inbound rules it gets: a
+ * test machine's open ones, or a pool's. The MAC is the node's own.
+ */
+export interface VmWan {
+  ip: string
+  inbound: 'open' | 'pool'
 }
 
 export interface VmState {

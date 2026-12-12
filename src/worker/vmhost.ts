@@ -1,3 +1,4 @@
+import { isIPv4 } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { LinkError, streamDuplex, type MethodTable } from '../link/link.js'
 import type {
@@ -6,7 +7,7 @@ import type {
   VmHostFacts,
 } from '../shared/api/vmHosts.js'
 import { CapacityError } from '../vmhost/capacity.js'
-import type { VmHost } from '../vmhost/host.js'
+import type { VmHost, VmWan } from '../vmhost/host.js'
 import { ProxmoxHost } from '../vmhost/proxmox.js'
 
 /** A node's VMs: Tart on a Mac, or a Proxmox VE node's. */
@@ -22,6 +23,8 @@ export interface VmHostService {
   proxmoxSetup: (storage: string, bridge: string) => Promise<ProxmoxStepResult>
   /** Makes Mason's template of a distribution through the helper (Add template). */
   proxmoxTemplate: (distro: string) => Promise<ProxmoxStepResult>
+  /** Adds or changes one of the node's public addresses, or with `mac: null` removes it. */
+  proxmoxWan: (ip: string, mac: string | null) => Promise<ProxmoxStepResult>
   /** After a VM came or went: the node reads its facts again and tells the master. */
   changed: () => Promise<VmHostFacts | undefined>
 }
@@ -48,6 +51,24 @@ function whole(params: unknown, key: string, min: number, max: number): number {
   )
     throw new Error(`${key} must be a whole number from ${min} to ${max}`)
   return value as number
+}
+
+/**
+ * A create's or restore's public address: an IPv4 address and whose
+ * inbound rules it gets. A MAC is never taken from the request: the node
+ * keeps its own for each address.
+ */
+function wanOf(params: unknown): VmWan | undefined {
+  const value = field(params, 'wan')
+  if (value == null) return undefined
+  if (typeof value !== 'object') throw new Error('wan must be an object')
+  const ip = field(value, 'ip')
+  if (typeof ip !== 'string' || !isIPv4(ip))
+    throw new Error('wan.ip must be an IPv4 address')
+  const inbound = field(value, 'inbound')
+  if (inbound !== 'open' && inbound !== 'pool')
+    throw new Error('wan.inbound must be open or pool')
+  return { ip, inbound }
 }
 
 /**
@@ -99,6 +120,16 @@ export function vmHostMethods(
         proxmox()
         return await service.proxmoxTemplate(text(params, 'distro', 100))
       },
+      'vmhost.setWan': async (params): Promise<unknown> => {
+        proxmox()
+        const mac = field(params, 'mac')
+        if (mac !== null && typeof mac !== 'string')
+          throw new Error('mac must be a string or null')
+        return await service.proxmoxWan(
+          text(params, 'ip', 100),
+          mac === null ? null : text(params, 'mac', 100),
+        )
+      },
       'vmhost.pull': async (params): Promise<unknown> => {
         await host().pull(text(params, 'image'))
         return await service.changed()
@@ -108,6 +139,8 @@ export function vmHostMethods(
         const from = field(params, 'from')
         const userData = field(params, 'userData')
         const name = text(params, 'name')
+        const wan = wanOf(params)
+        if (wan != null) proxmox()
         const entry = { destroy: false }
         creating.set(name, entry)
         let made: unknown
@@ -122,6 +155,7 @@ export function vmHostMethods(
             cpus: whole(params, 'cpus', 1, 1024),
             memoryGb: whole(params, 'memoryGb', 1, 4096),
             diskGb: whole(params, 'diskGb', 1, 100_000),
+            ...(wan == null ? {} : { wan }),
           })
         } catch (error) {
           if (error instanceof CapacityError)
@@ -190,13 +224,22 @@ export function vmHostMethods(
         return made
       },
       'vmhost.restore': async (params): Promise<unknown> => {
+        const name = text(params, 'name')
+        const snapshot = text(params, 'snapshot')
+        const wan = wanOf(params)
+        const found = host()
         // The VM is gone when its new clone fails, but not when it is
-        // refused for room beforehand.
+        // refused for room or its address beforehand.
         try {
-          return await host().restore(
-            text(params, 'name'),
-            text(params, 'snapshot'),
-          )
+          if (found instanceof ProxmoxHost)
+            return await found.restore(
+              name,
+              snapshot,
+              wan == null ? {} : { wan },
+            )
+          if (wan != null)
+            throw new LinkError('This node is not a Proxmox node', 'refused')
+          return await found.restore(name, snapshot)
         } catch (error) {
           if (error instanceof CapacityError)
             throw new LinkError(error.message, 'capacity')

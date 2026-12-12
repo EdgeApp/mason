@@ -26,7 +26,7 @@ import {
   withGuestAgent,
   zfsCacheLimitMb,
 } from './proxmox.js'
-import { sumFor } from './proxmoxCatalog.js'
+import { EBTABLES_OFF, firewallOff, sumFor } from './proxmoxCatalog.js'
 import { vncResponse } from './rfb.js'
 
 const GIB = 1024 ** 3
@@ -291,6 +291,7 @@ describe('Proxmox VM host', () => {
         'POST /nodes/espresso2/qemu/9000/clone',
         'PUT /nodes/espresso2/qemu/200/config',
         'PUT /nodes/espresso2/qemu/200/resize',
+        'PUT /nodes/espresso2/qemu/200/firewall/options',
         'POST /nodes/espresso2/qemu/200/status/start',
       ],
     )
@@ -307,7 +308,7 @@ describe('Proxmox VM host', () => {
     )
     assert.equal(
       body('/config'),
-      'cores=2&sockets=1&memory=2048&ipconfig0=ip%3Ddhcp&cicustom=user%3Dmason-snippets%3Asnippets%2Fmason-pool-abc-linux-1.yaml&tags=mason',
+      'cores=2&sockets=1&memory=2048&net0=virtio%2Cbridge%3Dvmbr0&ipconfig0=ip%3Ddhcp&cicustom=user%3Dmason-snippets%3Asnippets%2Fmason-pool-abc-linux-1.yaml&tags=mason',
     )
     assert.equal(body('/resize'), 'disk=scsi0&size=20G')
     const vm = fake.vms.get(200)!
@@ -1355,5 +1356,504 @@ describe('Proxmox VM host', () => {
       'b'.repeat(128),
     )
     assert.equal(sumFor(sums, 'other.img'), undefined)
+  })
+
+  /**
+   * pve4 as hzlab has it: `vmbr0` holds the default route, VMs without an
+   * address use the vnet `vmnet`, the datacenter firewall is on, and the
+   * node has two addresses.
+   */
+  const wanNode = (): void => {
+    host()
+    fake.publicBridge = {
+      iface: 'vmbr0',
+      cidr: '95.217.229.143/26',
+      gateway: '95.217.229.129',
+    }
+    fake.firewall = { enable: true, ebtables: true }
+    setUp({
+      bridge: 'vmnet',
+      wan: {
+        bridge: 'vmbr0',
+        addresses: [
+          { ip: '95.217.229.135', mac: '00:50:56:00:a1:35' },
+          { ip: '95.217.229.136', mac: '00:50:56:00:a1:36' },
+        ],
+      },
+    })
+  }
+  const small = {
+    image: '9000',
+    cpus: 1,
+    memoryGb: 1,
+    diskGb: 10,
+    userData: 'x',
+  }
+  const byName = (name: string): ReturnType<FakeProxmox['add']> =>
+    [...fake.vms.values()].find((vm) => vm.name === name)!
+  const until = async (check: () => boolean): Promise<void> => {
+    for (let tries = 0; !check(); tries++) {
+      if (tries > 500) throw new Error('Timed out')
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+  }
+  const POOL_RULES: Array<Record<string, string>> = [
+    {
+      type: 'in',
+      action: 'ACCEPT',
+      enable: '1',
+      proto: 'tcp',
+      dport: '9310',
+      source: '95.217.229.143',
+    },
+    { type: 'in', action: 'ACCEPT', enable: '1', proto: 'tcp', dport: '9330' },
+    { type: 'in', action: 'ACCEPT', enable: '1', proto: 'icmp' },
+  ]
+
+  it('U2.1 creates a VM with a public address: its MAC and address in the one config write, then its firewall, then the start', async () => {
+    wanNode()
+    // The address's prefix and gateway are the capacity read's, under the lock.
+    const proxmox = host({
+      helper: async (op, args): Promise<unknown> => {
+        helperCalls.push(op)
+        const snippets = { paths: { snippets: path.join(dir, 'snippets') } }
+        if (op === 'proxmox.snippet.write')
+          return proxmoxSnippetWrite(args, snippets as HelperContext)
+        return fake.nodeInfo(
+          op === 'proxmox.capacity'
+            ? {
+                publicBridge: {
+                  iface: 'vmbr0',
+                  cidr: '95.217.229.143/26',
+                  gateway: '95.217.229.130',
+                },
+              }
+            : {},
+        )
+      },
+    })
+    helperCalls.length = 0
+    await proxmox.create({
+      name: 'mason-tm-a',
+      ...small,
+      wan: { ip: '95.217.229.136', inbound: 'open' },
+    })
+    assert.deepEqual(helperCalls, ['proxmox.capacity', 'proxmox.snippet.write'])
+    assert.deepEqual(
+      fake.calls
+        .filter((call) => !call.startsWith('GET'))
+        .map((call) => call.split(' ').slice(0, 2).join(' ')),
+      [
+        'POST /nodes/espresso2/qemu/9000/clone',
+        'PUT /nodes/espresso2/qemu/200/config',
+        'PUT /nodes/espresso2/qemu/200/resize',
+        'PUT /nodes/espresso2/qemu/200/firewall/options',
+        'POST /nodes/espresso2/qemu/200/firewall/ipset',
+        'POST /nodes/espresso2/qemu/200/firewall/ipset/ipfilter-net0',
+        'POST /nodes/espresso2/qemu/200/status/start',
+      ],
+    )
+    const config = Object.fromEntries(
+      new URLSearchParams(
+        fake.bodies.find((entry) => entry.path.endsWith('/200/config'))!.body,
+      ),
+    )
+    assert.deepEqual(config, {
+      cores: '1',
+      sockets: '1',
+      memory: '1024',
+      net0: 'virtio=00:50:56:00:a1:36,bridge=vmbr0,firewall=1',
+      ipconfig0: 'ip=95.217.229.136/26,gw=95.217.229.130',
+      cicustom: 'user=mason-snippets:snippets/mason-tm-a.yaml',
+      tags: 'mason',
+    })
+    const vm = fake.vms.get(200)!
+    assert.deepEqual(vm.firewall.options, {
+      enable: '1',
+      ipfilter: '1',
+      macfilter: '1',
+      policy_in: 'ACCEPT',
+      policy_out: 'ACCEPT',
+    })
+    assert.deepEqual(vm.firewall.rules, [])
+    assert.deepEqual(
+      [...vm.firewall.ipsets],
+      [['ipfilter-net0', ['95.217.229.136']]],
+    )
+    assert.equal(vm.status, 'running')
+
+    // A pool machine gets the pool's rules: the link from the node, the
+    // mesh and ICMP, everything else dropped.
+    wanNode()
+    await host().create({
+      name: 'mason-pool-p-1',
+      ...small,
+      wan: { ip: '95.217.229.135', inbound: 'pool' },
+    })
+    const pooled = byName('mason-pool-p-1')
+    assert.equal(
+      pooled.config.ipconfig0,
+      'ip=95.217.229.135/26,gw=95.217.229.129',
+    )
+    assert.deepEqual(pooled.firewall.options, {
+      enable: '1',
+      ipfilter: '1',
+      macfilter: '1',
+      policy_in: 'DROP',
+      policy_out: 'ACCEPT',
+    })
+    assert.deepEqual(pooled.firewall.rules, POOL_RULES)
+    assert.deepEqual(pooled.firewall.ipsets.get('ipfilter-net0'), [
+      '95.217.229.135',
+    ])
+  })
+
+  it('U2.2 a VM without an address from a snapshot that had one goes back on the setup bridge with DHCP and no firewall', async () => {
+    wanNode()
+    fake.add({
+      vmid: 500,
+      name: 'mason-pool-p-s1',
+      template: true,
+      tags: 'mason;mason-snapshot',
+      pool: 'mason',
+      config: {
+        net0: 'virtio=00:50:56:00:a1:35,bridge=vmbr0,firewall=1',
+        ipconfig0: 'ip=95.217.229.135/26,gw=95.217.229.129',
+      },
+      firewall: {
+        options: { enable: '1', ipfilter: '1', macfilter: '1' },
+        rules: POOL_RULES.map((rule) => ({ ...rule })),
+        ipsets: new Map([['ipfilter-net0', ['95.217.229.135']]]),
+      },
+    })
+    await host().create({
+      name: 'mason-pool-p-2',
+      from: 'mason-pool-p-s1',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 3,
+      userData: 'x',
+    })
+    const vm = byName('mason-pool-p-2')
+    assert.equal(vm.config.net0, 'virtio,bridge=vmnet')
+    assert.equal(vm.config.ipconfig0, 'ip=dhcp')
+    assert.equal(vm.firewall.options.enable, '0')
+    assert.deepEqual(vm.firewall.rules, [])
+    assert.equal(vm.firewall.ipsets.size, 0)
+    assert.equal(vm.ip, `10.10.8.${vm.vmid % 250}`)
+  })
+
+  it('U2.3 refuses an address the node lacks, another VM holds or a create gives out, and any while the bridge or firewall cannot keep it', async () => {
+    wanNode()
+    const proxmox = host()
+    helperCalls.length = 0
+    const refused = async (
+      call: Promise<unknown>,
+      sentence: string,
+    ): Promise<void> => {
+      await assert.rejects(
+        call,
+        (error: Error) =>
+          error instanceof CapacityError && error.message === sentence,
+      )
+    }
+    const create = (
+      name: string,
+      ip: string,
+      inbound: 'open' | 'pool' = 'open',
+    ): Promise<unknown> =>
+      proxmox.create({ name, ...small, wan: { ip, inbound } })
+    await refused(
+      create('mason-tm-x', '95.217.229.140'),
+      "95.217.229.140 is not one of espresso2's public addresses",
+    )
+    // Another node's VM on the public bridge holds an address by its MAC,
+    // another by its static address; one with any other MAC holds none.
+    fake.add({
+      vmid: 150,
+      name: 'outsider',
+      status: 'running',
+      config: { net0: 'virtio=00:50:56:00:A1:36,bridge=vmbr0' },
+    })
+    fake.add({
+      vmid: 151,
+      name: 'static',
+      status: 'stopped',
+      config: {
+        net0: 'virtio=BC:24:11:00:00:09,bridge=vmbr0',
+        ipconfig0: 'ip=95.217.229.135/26,gw=95.217.229.129',
+      },
+    })
+    fake.add({
+      vmid: 152,
+      name: 'stray',
+      status: 'running',
+      config: { net0: 'virtio=BC:24:11:00:00:0A,bridge=vmbr0' },
+    })
+    await refused(
+      create('mason-tm-x', '95.217.229.136'),
+      '95.217.229.136 is held by VM 150 on espresso2',
+    )
+    await refused(
+      create('mason-tm-x', '95.217.229.135'),
+      '95.217.229.135 is held by VM 151 on espresso2',
+    )
+    fake.vms.delete(150)
+    fake.vms.delete(151)
+    // A create in flight holds its address before its network is written.
+    let release!: () => void
+    fake.holdTasks = new Promise((resolve) => (release = resolve))
+    const first = create('mason-tm-a', '95.217.229.136')
+    await until(() => fake.calls.some((call) => call.includes('/clone')))
+    assert.equal(fake.vms.get(200)!.config.net0, undefined)
+    await refused(
+      create('mason-tm-b', '95.217.229.136'),
+      '95.217.229.136 is being given to a VM on espresso2',
+    )
+    release()
+    await first
+    fake.holdTasks = undefined
+    // Mason's own VM holds it once made.
+    await refused(
+      create('mason-tm-b', '95.217.229.136'),
+      `95.217.229.136 is held by VM 200 on espresso2`,
+    )
+    // The bridge and the firewall.
+    const bridge = fake.publicBridge
+    fake.publicBridge = null
+    const lost = "vmbr0 no longer holds espresso2's default route"
+    await refused(create('mason-tm-b', '95.217.229.135'), lost)
+    fake.publicBridge = { ...bridge!, iface: 'vmbr1' }
+    await refused(create('mason-tm-b', '95.217.229.135'), lost)
+    fake.publicBridge = bridge
+    fake.firewall = { enable: false, ebtables: true }
+    await refused(
+      create('mason-tm-b', '95.217.229.135'),
+      firewallOff('espresso2'),
+    )
+    // Without an address, a create passes.
+    await proxmox.create({ name: 'mason-tm-nat', ...small })
+    fake.firewall = { enable: true, ebtables: false }
+    await refused(create('mason-tm-b', '95.217.229.135'), EBTABLES_OFF)
+    fake.firewall = { enable: true, ebtables: true }
+    // Beside the stray VM on the bridge, the address is free.
+    await create('mason-tm-b', '95.217.229.135', 'pool')
+
+    // A restore gives a VM its own address back; the VM it replaces is
+    // removed before the clone starts.
+    await proxmox.stop('mason-tm-a')
+    await proxmox.snapshot('mason-tm-a', 'mason-tm-a-s1', { keep: true })
+    const old = byName('mason-tm-a').vmid
+    fake.calls.length = 0
+    await proxmox.restore('mason-tm-a', 'mason-tm-a-s1', {
+      wan: { ip: '95.217.229.136', inbound: 'open' },
+    })
+    const removed = fake.calls.indexOf(
+      `DELETE /nodes/espresso2/qemu/${old} purge=1 destroy-unreferenced-disks=1`,
+    )
+    const cloned = fake.calls.findIndex((call) => call.includes('/clone'))
+    assert.ok(removed >= 0 && removed < cloned)
+    const restored = byName('mason-tm-a')
+    assert.notEqual(restored.vmid, old)
+    assert.equal(
+      restored.config.net0,
+      'virtio=00:50:56:00:a1:36,bridge=vmbr0,firewall=1',
+    )
+    // A restore the address check refuses keeps its VM.
+    await proxmox.stop('mason-tm-a')
+    for (const [state, sentence] of [
+      [
+        { firewall: { enable: false, ebtables: true } },
+        firewallOff('espresso2'),
+      ],
+      [{ firewall: { enable: true, ebtables: false } }, EBTABLES_OFF],
+      [{ publicBridge: null }, lost],
+    ] as const) {
+      fake.firewall = { enable: true, ebtables: true }
+      fake.publicBridge = bridge
+      Object.assign(fake, state)
+      fake.calls.length = 0
+      await refused(
+        proxmox.restore('mason-tm-a', 'mason-tm-a-s1', {
+          wan: { ip: '95.217.229.136', inbound: 'open' },
+        }),
+        sentence,
+      )
+      assert.equal(byName('mason-tm-a').vmid, restored.vmid)
+      assert.equal(
+        fake.calls.some((call) => call.startsWith('DELETE')),
+        false,
+      )
+      // Nor does a stopped VM that holds an address start.
+      await refused(proxmox.start('mason-tm-a'), sentence)
+      assert.equal(
+        fake.calls.some((call) => call.includes('/status/start')),
+        false,
+      )
+      assert.equal(byName('mason-tm-a').status, 'stopped')
+    }
+    // A stopped VM on the setup bridge starts with the firewall off.
+    await proxmox.stop('mason-tm-nat')
+    await proxmox.start('mason-tm-nat')
+    assert.equal(byName('mason-tm-nat').status, 'running')
+    fake.firewall = { enable: true, ebtables: true }
+    fake.publicBridge = bridge
+    await proxmox.start('mason-tm-a')
+    assert.equal(byName('mason-tm-a').status, 'running')
+    // None of these lock holds read the whole ledger.
+    assert.equal(helperCalls.includes('proxmox.ledger'), false)
+  })
+
+  it('U2.4 restores a VM with its address, its virtual MAC and its firewall', async () => {
+    wanNode()
+    await host().create({
+      name: 'mason-pool-p-1',
+      ...small,
+      wan: { ip: '95.217.229.135', inbound: 'pool' },
+    })
+    await host().stop('mason-pool-p-1')
+    await host().snapshot('mason-pool-p-1', 'mason-pool-p-s1', { keep: true })
+    await host().restore('mason-pool-p-1', 'mason-pool-p-s1', {
+      wan: { ip: '95.217.229.135', inbound: 'pool' },
+    })
+    const vm = byName('mason-pool-p-1')
+    assert.equal(vm.parent, byName('mason-pool-p-s1').vmid)
+    assert.deepEqual(
+      [vm.config.net0, vm.config.ipconfig0, vm.status, vm.ip],
+      [
+        'virtio=00:50:56:00:a1:35,bridge=vmbr0,firewall=1',
+        'ip=95.217.229.135/26,gw=95.217.229.129',
+        'running',
+        '95.217.229.135',
+      ],
+    )
+    assert.equal(vm.firewall.options.policy_in, 'DROP')
+    assert.deepEqual(vm.firewall.rules, POOL_RULES)
+    assert.deepEqual(vm.firewall.ipsets.get('ipfilter-net0'), [
+      '95.217.229.135',
+    ])
+  })
+
+  it('U2.5 a snapshot holds no address: its network goes back on the setup bridge before it becomes a template', async () => {
+    wanNode()
+    await host().create({
+      name: 'mason-pool-p-1',
+      ...small,
+      wan: { ip: '95.217.229.135', inbound: 'pool' },
+    })
+    fake.calls.length = 0
+    await host().snapshot('mason-pool-p-1', 'mason-pool-p-s1')
+    const template = byName('mason-pool-p-s1')
+    assert.equal(template.template, true)
+    assert.deepEqual(
+      [template.config.net0, template.config.ipconfig0],
+      ['virtio,bridge=vmnet', 'ip=dhcp'],
+    )
+    assert.equal(template.firewall.options.enable, '0')
+    assert.deepEqual(template.firewall.rules, [])
+    assert.equal(template.firewall.ipsets.size, 0)
+    const at = (prefix: string): number =>
+      fake.calls.findIndex((call) => call.startsWith(prefix))
+    const route = `/nodes/espresso2/qemu/${template.vmid}`
+    assert.ok(
+      at(`PUT ${route}/firewall/options`) < at(`POST ${route}/template`),
+    )
+    assert.ok(at(`PUT ${route}/config`) < at(`PUT ${route}/firewall/options`))
+  })
+
+  it('U2.6 changes an address under the lock, refusing one a VM holds or a create gives out', async () => {
+    wanNode()
+    const proxmox = host()
+    const runs: string[] = []
+    const change = (ip: string, mac: string | null): Promise<string> =>
+      proxmox.changeWan(ip, mac, async () => {
+        runs.push(`${ip} ${mac}`)
+        return 'done'
+      })
+    let release!: () => void
+    fake.holdTasks = new Promise((resolve) => (release = resolve))
+    const made = proxmox.create({
+      name: 'mason-tm-a',
+      ...small,
+      wan: { ip: '95.217.229.136', inbound: 'open' },
+    })
+    await until(() => fake.calls.some((call) => call.includes('/clone')))
+    await assert.rejects(
+      change('95.217.229.136', null),
+      /^Error: 95.217.229.136 is being given to a VM on espresso2$/,
+    )
+    release()
+    await made
+    fake.holdTasks = undefined
+    for (const mac of [null, '00:50:56:00:b1:36'])
+      await assert.rejects(
+        change('95.217.229.136', mac),
+        /^Error: 95.217.229.136 is held by VM 200 on espresso2$/,
+      )
+    assert.deepEqual(runs, [])
+    // The same MAC, another address, and an address no VM holds pass.
+    assert.equal(await change('95.217.229.136', '00:50:56:00:A1:36'), 'done')
+    await change('95.217.229.173', '00:50:56:00:a1:73')
+    await change('95.217.229.135', null)
+    assert.equal(runs.length, 3)
+    // A create started meanwhile waits for the change to finish.
+    let finish!: () => void
+    const held = proxmox.changeWan('95.217.229.173', null, async () => {
+      await new Promise<void>((resolve) => (finish = resolve))
+    })
+    await until(() => finish != null)
+    const clones = fake.calls.filter((call) => call.includes('/clone')).length
+    const waiting = proxmox.create({ name: 'mason-tm-b', ...small })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(
+      fake.calls.filter((call) => call.includes('/clone')).length,
+      clones,
+    )
+    finish()
+    await held
+    await waiting
+    assert.equal(
+      fake.calls.filter((call) => call.includes('/clone')).length,
+      clones + 1,
+    )
+  })
+
+  it('U2.8 reports the addresses with the bridge’s network, and each VM’s id and addresses', async () => {
+    host()
+    setUp()
+    assert.equal((await host().facts()).wan, null)
+    wanNode()
+    await host().create({
+      name: 'mason-tm-a',
+      ...small,
+      wan: { ip: '95.217.229.136', inbound: 'open' },
+    })
+    const facts = await host().facts()
+    assert.deepEqual(facts.wan, {
+      bridge: 'vmbr0',
+      cidr: '95.217.229.143/26',
+      gateway: '95.217.229.129',
+      addresses: [
+        { ip: '95.217.229.135', mac: '00:50:56:00:a1:35' },
+        { ip: '95.217.229.136', mac: '00:50:56:00:a1:36' },
+      ],
+    })
+    assert.deepEqual(
+      facts.vms.map((vm) => [vm.name, vm.vmid, vm.wanIps]),
+      [
+        ['refmanager', 101, []],
+        ['autobot', 102, []],
+        ['relay', 103, []],
+        ['edge-internal-tools', 107, []],
+        ['mason-tm-a', 200, ['95.217.229.136']],
+      ],
+    )
+    fake.publicBridge = { ...fake.publicBridge!, iface: 'vmbr1' }
+    assert.deepEqual(
+      [(await host().facts()).wan?.cidr, (await host().facts()).wan?.gateway],
+      [null, null],
+    )
+    fake.publicBridge = null
+    assert.equal((await host().facts()).wan?.gateway, null)
   })
 })

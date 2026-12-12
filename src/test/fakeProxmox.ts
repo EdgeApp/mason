@@ -6,7 +6,12 @@ import {
   type Server,
 } from 'node:net'
 import { createCertificate, publicKeyPin } from '../node/certificate.js'
-import type { ProxmoxConfig, ProxmoxNodeInfo } from '../vmhost/proxmox.js'
+import type {
+  ProxmoxConfig,
+  ProxmoxNodeInfo,
+  ProxmoxPublicBridge,
+} from '../vmhost/proxmox.js'
+import { netsOf, type ProxmoxFirewall } from '../vmhost/proxmoxCatalog.js'
 import { vncResponse } from '../vmhost/rfb.js'
 
 const GIB = 1024 ** 3
@@ -30,7 +35,23 @@ export interface FakeProxmoxVm {
   ctime: number
   ip?: string
   agent: boolean
+  /** Its own firewall: options, rules in order, and IP sets by name. */
+  firewall: FakeVmFirewall
 }
+
+export interface FakeVmFirewall {
+  options: Record<string, string>
+  rules: Array<Record<string, string>>
+  ipsets: Map<string, string[]>
+}
+
+const copyFirewall = (firewall: FakeVmFirewall): FakeVmFirewall => ({
+  options: { ...firewall.options },
+  rules: firewall.rules.map((rule) => ({ ...rule })),
+  ipsets: new Map(
+    [...firewall.ipsets].map(([name, entries]) => [name, [...entries]]),
+  ),
+})
 
 /**
  * A Proxmox VE node's API over HTTPS with a self-signed certificate, for
@@ -68,6 +89,10 @@ export class FakeProxmox {
    * directory storage `local`, whose linked clones name their base file.
    */
   disks: 'zfs' | 'dir' = 'zfs'
+  /** The bridge with the default route that root's reads report; none at first. */
+  publicBridge: ProxmoxPublicBridge | null = null
+  /** The datacenter firewall's options, as root's reads report them. */
+  firewall: ProxmoxFirewall = { enable: false, ebtables: true }
   /** Connections each `vncproxy` port took. */
   vncConnections = 0
   private readonly server: https.Server
@@ -165,13 +190,18 @@ export class FakeProxmox {
       config: {},
       ctime: 1_796_900_000,
       agent: false,
+      firewall: { options: {}, rules: [], ipsets: new Map() },
       ...vm,
     }
     this.vms.set(made.vmid, made)
     return made
   }
 
-  /** What the helper's `proxmox.ledger` reads as root. */
+  /**
+   * What the helper's `proxmox.ledger` reads as root, and its
+   * `proxmox.capacity` a part of: each VM's networks from its config, the
+   * public bridge and the datacenter firewall included.
+   */
   nodeInfo(extra: Partial<ProxmoxNodeInfo> = {}): ProxmoxNodeInfo {
     return {
       pveVersion: '8.4.0',
@@ -187,6 +217,7 @@ export class FakeProxmox {
         maxdisk: vm.disk,
         tags: vm.tags,
         ...(vm.pool == null ? {} : { pool: vm.pool }),
+        nets: netsOf(vm.config),
       })),
       storages: [
         {
@@ -210,6 +241,8 @@ export class FakeProxmox {
       user: true,
       pool: true,
       snippets: true,
+      publicBridge: this.publicBridge,
+      firewall: { ...this.firewall },
       ...extra,
     }
   }
@@ -313,6 +346,7 @@ export class FakeProxmox {
         ...(form.get('full') === '1' ? {} : { parent: Number(id) }),
         config: { ...source.config },
         ctime: 1_797_000_000 + newid,
+        firewall: copyFirewall(source.firewall),
       })
       return { status: 200, data: this.newTask('qmclone') }
     }
@@ -355,7 +389,8 @@ export class FakeProxmox {
       if (this.tasks.get(upid) === 'OK') {
         const vm = this.vm(id)
         vm.status = 'running'
-        vm.ip = `10.10.8.${vm.vmid % 250}`
+        // Its static address, or one from the NAT bridge's DHCP.
+        vm.ip = netsOf(vm.config)[0]?.ip ?? `10.10.8.${vm.vmid % 250}`
       }
       return { status: 200, data: upid }
     }
@@ -389,6 +424,8 @@ export class FakeProxmox {
       this.vms.delete(Number(id))
       return { status: 200, data: this.newTask('qmdestroy') }
     }
+    if (rest.startsWith('/firewall/'))
+      return this.vmFirewall(this.vm(id).firewall, method, rest, form)
     if (method === 'GET' && rest === '/agent/network-get-interfaces') {
       const vm = this.vm(id)
       if (!vm.agent || vm.ip == null)
@@ -452,6 +489,69 @@ export class FakeProxmox {
       }
     }
     return { status: 501, errors: { path: `no route ${method} ${route}` } }
+  }
+
+  /** A VM's firewall: its options, its rules and its IP sets. */
+  private vmFirewall(
+    firewall: FakeVmFirewall,
+    method: string,
+    rest: string,
+    form: URLSearchParams,
+  ): { status: number; data?: unknown; errors?: Record<string, string> } {
+    const fields = (): Record<string, string> =>
+      Object.fromEntries([...form].filter(([key]) => key !== 'pos'))
+    if (rest === '/firewall/options') {
+      if (method === 'GET') return { status: 200, data: firewall.options }
+      Object.assign(firewall.options, fields())
+      return { status: 200, data: null }
+    }
+    if (rest === '/firewall/rules') {
+      if (method === 'GET')
+        return {
+          status: 200,
+          data: firewall.rules.map((rule, pos) => ({ pos, ...rule })),
+        }
+      // A new rule goes on top unless a position is given.
+      firewall.rules.splice(Number(form.get('pos') ?? 0), 0, fields())
+      return { status: 200, data: null }
+    }
+    let match = /^\/firewall\/rules\/(\d+)$/.exec(rest)
+    if (match != null && method === 'DELETE') {
+      firewall.rules.splice(Number(match[1]), 1)
+      return { status: 200, data: null }
+    }
+    if (rest === '/firewall/ipset') {
+      if (method === 'GET')
+        return {
+          status: 200,
+          data: [...firewall.ipsets.keys()].map((name) => ({ name })),
+        }
+      const name = form.get('name') ?? ''
+      if (firewall.ipsets.has(name))
+        return {
+          status: 500,
+          errors: { name: `IPSet '${name}' already exists` },
+        }
+      firewall.ipsets.set(name, [])
+      return { status: 200, data: null }
+    }
+    match = /^\/firewall\/ipset\/([^/]+)$/.exec(rest)
+    const set = match == null ? undefined : firewall.ipsets.get(match[1]!)
+    if (match != null && set != null) {
+      if (method === 'GET')
+        return { status: 200, data: set.map((cidr) => ({ cidr })) }
+      if (method === 'POST') {
+        set.push(form.get('cidr') ?? '')
+        return { status: 200, data: null }
+      }
+      if (method === 'DELETE') {
+        if (set.length > 0 && form.get('force') !== '1')
+          return { status: 500, errors: { name: 'IPSet is not empty' } }
+        firewall.ipsets.delete(match[1]!)
+        return { status: 200, data: null }
+      }
+    }
+    return { status: 501, errors: { path: `no route ${method} ${rest}` } }
   }
 
   /** A one-connection RFB 3.8 port with VNC authentication, as `qm vncproxy` gives. */

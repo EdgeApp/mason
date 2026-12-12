@@ -33,6 +33,13 @@ export const vmHostProxmoxPath = (fingerprint: string): string =>
 /** `POST /api/v2/cloud/vm-hosts/:fingerprint/templates`: makes a Proxmox template. */
 export const vmHostTemplatesPath = (fingerprint: string): string =>
   `${VM_HOSTS_PATH}/${encodeURIComponent(fingerprint)}/templates`
+/**
+ * `PUT /api/v2/cloud/vm-hosts/:fingerprint/wan/:ip` with `{ mac }` adds one
+ * of a Proxmox node's public addresses or changes its virtual MAC; `DELETE`
+ * removes it.
+ */
+export const vmHostWanPath = (fingerprint: string, ip: string): string =>
+  `${VM_HOSTS_PATH}/${encodeURIComponent(fingerprint)}/wan/${encodeURIComponent(ip)}`
 
 /** A VM on a host, Mason's or not, as the host counts it. */
 export interface VmLedgerEntry {
@@ -44,6 +51,10 @@ export interface VmLedgerEntry {
   running: boolean
   /** Whether Mason made it. */
   mason: boolean
+  /** A Proxmox VM's id. */
+  vmid?: number
+  /** The node's public addresses a Proxmox VM holds. */
+  wanIps?: string[]
 }
 
 /** An image a pool or test machine on a VM host may start from. */
@@ -140,6 +151,17 @@ export interface ProxmoxFacts {
   images: VmImageOffer[]
   /** The distributions Add template offers. */
   distros: ProxmoxDistroOffer[]
+  /** The node's public addresses; null without any (and absent from a node before them). */
+  wan?: ProxmoxWanFacts | null
+}
+
+/** A Proxmox node's public addresses, each with its virtual MAC, on its public bridge. */
+export interface ProxmoxWanFacts {
+  bridge: string
+  /** The node's own address and prefix on the bridge; null when the bridge no longer holds the default route. */
+  cidr: string | null
+  gateway: string | null
+  addresses: Array<{ ip: string; mac: string }>
 }
 
 export type VmHostFacts = TartFacts | ProxmoxFacts
@@ -150,7 +172,12 @@ export interface ProxmoxSetupRequest {
   bridge: string
 }
 
-/** `POST …/vm-hosts/:fingerprint/proxmox` and `…/templates`' answer. */
+/** `PUT …/vm-hosts/:fingerprint/wan/:ip`'s body. */
+export interface ProxmoxWanRequest {
+  mac: string
+}
+
+/** `POST …/vm-hosts/:fingerprint/proxmox`, `…/templates` and `…/wan/:ip`'s answer. */
 export interface ProxmoxStepResult {
   ok: boolean
   error?: string
@@ -185,6 +212,8 @@ export const asVmLedgerEntry = asObject<VmLedgerEntry>({
   memoryMb: asNumber,
   running: asBoolean,
   mason: asBoolean,
+  vmid: asOptional(asNumber),
+  wanIps: asOptional(asArray(asString)),
 })
 
 export const asVmImageOffer = asObject<VmImageOffer>({
@@ -228,6 +257,13 @@ export const asProxmoxDistroOffer = asObject<ProxmoxDistroOffer>({
   made: asBoolean,
 })
 
+export const asProxmoxWanFacts = asObject<ProxmoxWanFacts>({
+  bridge: asString,
+  cidr: asNullableString,
+  gateway: asNullableString,
+  addresses: asArray(asObject({ ip: asString, mac: asString })),
+})
+
 export const asProxmoxFacts = asObject<ProxmoxFacts>({
   backend: asValue('proxmox'),
   pveVersion: asString,
@@ -252,6 +288,8 @@ export const asProxmoxFacts = asObject<ProxmoxFacts>({
   vms: asArray(asVmLedgerEntry),
   images: asArray(asVmImageOffer),
   distros: asArray(asProxmoxDistroOffer),
+  // A node from before addresses reports none.
+  wan: asOptional<ProxmoxWanFacts | null>(asProxmoxWanFacts, null),
 })
 
 export const asVmHostFacts: Cleaner<VmHostFacts> = asEither(
