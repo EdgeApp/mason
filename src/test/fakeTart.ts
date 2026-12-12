@@ -26,10 +26,7 @@ export class FakeTart {
     string,
     { os: 'linux' | 'darwin'; diskGb: number; sizeGb: number }
   >([
-    [
-      'ghcr.io/cirruslabs/ubuntu:latest',
-      { os: 'linux', diskGb: 20, sizeGb: 5 },
-    ],
+    ['ghcr.io/cirruslabs/ubuntu:24.04', { os: 'linux', diskGb: 20, sizeGb: 5 }],
     [
       'ghcr.io/cirruslabs/debian:latest',
       { os: 'linux', diskGb: 20, sizeGb: 4 },

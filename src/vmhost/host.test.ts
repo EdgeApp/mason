@@ -155,7 +155,7 @@ describe('a Mac as a VM host', () => {
   it('U2.11 reports its facts with and without Tart and Homebrew', async () => {
     const { tart, host: vmhost } = host()
     tart.foreign('dev', { os: 'darwin', cpus: 4, memoryMb: 8192 })
-    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:latest')
+    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:24.04')
     const facts = await vmhost.facts()
     assert.equal(facts.backend, 'tart')
     assert.equal(facts.tartVersion, '2.43.0')
@@ -226,8 +226,8 @@ describe('a Mac as a VM host', () => {
         .lines()
         .filter((line) => !line.startsWith('list') && !line.startsWith('get')),
       [
-        'pull ghcr.io/cirruslabs/ubuntu:latest',
-        'clone ghcr.io/cirruslabs/ubuntu:latest mason-pool-m1-linux-1',
+        'pull ghcr.io/cirruslabs/ubuntu:24.04',
+        'clone ghcr.io/cirruslabs/ubuntu:24.04 mason-pool-m1-linux-1',
         'set mason-pool-m1-linux-1 --cpu 2 --memory 2048 --disk-size 30 --random-mac',
         'run mason-pool-m1-linux-1 --no-graphics --vnc-experimental',
         'ip mason-pool-m1-linux-1 --wait 180',

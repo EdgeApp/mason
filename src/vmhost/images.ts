@@ -12,9 +12,9 @@ interface CatalogEntry {
   /** The disk before the image is pulled; the pulled image's own after. */
   minDiskGb: number
   /**
-   * The release `latest` is, which a test machine is offered as: only for
-   * the images whose release is known (Ubuntu's read from a pulled image's
-   * /etc/os-release, macOS's from sw_vers). Others serve pools only.
+   * The release a test machine is offered as, only for images fixed to
+   * one: Ubuntu by its tag, macOS by its name (Tahoe is 26, Sequoia 15).
+   * Others serve pools only.
    */
   version?: string
 }
@@ -25,7 +25,7 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     id: 'ubuntu',
     label: 'Ubuntu',
     os: 'linux',
-    ref: 'ghcr.io/cirruslabs/ubuntu:latest',
+    ref: 'ghcr.io/cirruslabs/ubuntu:24.04',
     minDiskGb: 20,
     version: '24.04',
   },
