@@ -2,14 +2,15 @@ import type { MachineProvider, PlatformCatalog } from '../machines/providers.js'
 
 /** What the wrapper asks the pool: where an account has a usable pair. */
 export interface PairRegions {
-  /** The regions where the pool has a pair that is not `invalid` in this account. */
+  /** The regions where the pool has a pair that is not `invalid` in this account (or on this VM host). */
   usableRegions(account: string): Set<string>
 }
 
 /**
- * A DigitalOcean account's provider whose offers carry `addressPair` from
- * the pool: true in a region where the account has a pool pair that is not
- * `invalid`, false everywhere else. `publicIp` and `snapshot` pass through,
+ * A DigitalOcean account's provider, or a VM host's (`host:<fingerprint>`),
+ * whose offers carry `addressPair` from the pool: true in a region where
+ * the account (or the host) has a pool pair that is not `invalid`, false
+ * everywhere else. `publicIp` and `snapshot` pass through,
  * and everything but `platforms()` is the inner provider's.
  */
 export function withAddressPairs(

@@ -399,7 +399,7 @@ describe('VM hosts’ public address leases on the master', function () {
     await c?.close()
   })
 
-  it('U3.16, U3.17, U3.12 lists each address’s holder, refuses to re-MAC or remove a leased one, and refuses to remove the node while a live machine leases one', async () => {
+  it('U3.16, U3.17, U3.12, U4.15 lists each address’s holder (a pool pair’s too), refuses to re-MAC or remove a leased one, and refuses to remove the node while a live machine leases one', async () => {
     const master = c.master.master!
     const fp = c.fingerprint('vmh4')
     const db = master.database.db
@@ -510,6 +510,45 @@ describe('VM hosts’ public address leases on the master', function () {
       { mac: '02:50:56:01:0c:84' },
       manager,
     )
+
+    // U4.15: while sample2 is a pool pair on .173, the listing names it, and
+    // no publicIp lease takes it.
+    db.prepare(
+      "INSERT INTO settings(area,value,updated_at,updated_by) VALUES('addressPairs',?,1,'test')",
+    ).run(
+      JSON.stringify({
+        pairs: [
+          {
+            name: 'sample2.example-ip.test',
+            ip: '198.51.100.173',
+            account: 'do-a',
+            region: 'local-vmh4',
+            domain: 'example-ip.test',
+            label: 'sample2',
+            recordId: '3',
+            addedAt: 1,
+            addedBy: 'test',
+            host: fp,
+          },
+        ],
+      }),
+    )
+    const paired = asVmHostViews(
+      (await c.api('GET', VM_HOSTS_PATH, undefined, manager)).json,
+    ).find((host) => host.fingerprint === fp)!
+    assert.deepEqual(paired.addresses![2], {
+      ip: '198.51.100.173',
+      mac: '02:50:56:01:0c:84',
+      holder: { kind: 'pair', name: 'sample2.example-ip.test' },
+    })
+    assert.deepEqual(master.hostAddresses.free(fp), [])
+    assert.deepEqual(
+      master.addressPairs
+        .list(false)
+        .pairs.map((pair) => [pair.state, pair.host]),
+      [['free', { fingerprint: fp, name: 'vmh4' }]],
+    )
+    db.prepare("DELETE FROM settings WHERE area='addressPairs'").run()
 
     // A pool machine leases .173; the node is not removed while either lives.
     const pool = String(

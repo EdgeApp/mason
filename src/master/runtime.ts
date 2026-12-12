@@ -570,6 +570,12 @@ export class Master {
       database: this.database,
       host: (fingerprint): { name: string; facts: VmHostFacts } | undefined =>
         this.vmHosts.named(fingerprint),
+      hosts: (): string[] =>
+        this.vmHosts.hosts().map((host) => host.fingerprint),
+      // The address-pair pool's addresses, kept for requests that name them.
+      pairs: (fingerprint): Map<string, string> =>
+        this.addressPairs.hostIps(fingerprint),
+      node: (fingerprint): boolean => this.registry.get(fingerprint) != null,
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.logs = new LogService(
@@ -908,7 +914,12 @@ export class Master {
         this.vmHosts.hosts().flatMap(({ fingerprint, name }) => {
           const cloud = this.pools.providerOf(`${HOST_ACCOUNT}${fingerprint}`)
           return cloud instanceof VmHostProvider
-            ? [vmHostMachineProvider(cloud, name, this.masterId)]
+            ? [
+                withAddressPairs(
+                  vmHostMachineProvider(cloud, name, this.masterId),
+                  this.addressPairs,
+                ),
+              ]
             : []
         }),
     })
@@ -919,6 +930,7 @@ export class Master {
       accounts: (): CloudAccount[] => this.cloudAccounts.all(),
       providerOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
+      hostAddresses: (): HostAddresses => this.hostAddresses,
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.storageLocations = new StorageLocations(this.database, this.settings)

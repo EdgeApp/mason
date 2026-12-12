@@ -159,7 +159,10 @@ export interface MachineProvidersOptions {
    * offers' `addressPair`); the fixture provider is never wrapped.
    */
   wrap?: (provider: MachineProvider) => MachineProvider
-  /** The VM hosts' providers (`host:<fingerprint>`), in node order. */
+  /**
+   * The VM hosts' providers (`host:<fingerprint>`), in node order, each
+   * already wrapped as it needs (the address pool's, for host pairs).
+   */
   vmHosts?: () => MachineProvider[]
 }
 

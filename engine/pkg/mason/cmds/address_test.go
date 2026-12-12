@@ -45,15 +45,15 @@ func TestAddressList(t *testing.T) {
 	rec := loadAddresses(t)
 	m := newMachinesAPI(t, rec.ListHeld, rec.ListAvailable)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "list"}, m.args()...)...)
-	want := "NAME                IP            ACCOUNT  REGION  STATE     MACHINE        LABELS  REASON\n" +
-		"pair-1.example.com  203.0.113.10  do-test  nyc3    assigned  tm-abcdefghij  -       -\n" +
-		"pair-2.example.com  203.0.113.11  do-test  sfo3    outside   -              -       -\n"
+	want := "NAME                IP            ACCOUNT  REGION  HOST  STATE     MACHINE        LABELS  REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    -     assigned  tm-abcdefghij  -       -\n" +
+		"pair-2.example.com  203.0.113.11  do-test  sfo3    -     outside   -              -       -\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("list = %q, %q, %v", out, errOut, err)
 	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--available"}, m.args()...)...)
-	want = "NAME                IP            ACCOUNT  REGION  STATE  MACHINE  LABELS  REASON\n" +
-		"pair-1.example.com  203.0.113.10  do-test  nyc3    free   -        -       -\n"
+	want = "NAME                IP            ACCOUNT  REGION  HOST  STATE  MACHINE  LABELS  REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    -     free   -        -       -\n"
 	if err != nil || out != want {
 		t.Errorf("list --available = %q, %v", out, err)
 	}
@@ -69,6 +69,18 @@ func TestAddressList(t *testing.T) {
 	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list"}, invalid.args()...)...)
 	if err != nil || !strings.Contains(out, "invalid  -        -       the reserved IP 203.0.113.12 is gone\n") {
 		t.Errorf("invalid = %q, %v", out, err)
+	}
+	// A host pair's HOST is its node's name; a reserved IP's is empty. A
+	// pool machine's lease shows its poolMachine under MACHINE.
+	hosts := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses", Status: 200,
+		Answer: json.RawMessage(`{"pairs":[{"name":"do-1.example-ip.test","ip":"203.0.113.10","account":"do-a","region":"nyc3","state":"free"},{"name":"sample1.example-ip.test","ip":"198.51.100.136","account":"do-a","region":"local-vmh4","host":{"fingerprint":"fp-vmh4","name":"vmh4"},"state":"assigned","machine":"tm-abcdefghij"},{"name":"sample2.example-ip.test","ip":"198.51.100.140","account":"do-a","region":"local-vmh4","host":{"fingerprint":"fp-vmh4","name":"vmh4"},"state":"assigned","poolMachine":"pve-public · 7"}]}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list"}, hosts.args()...)...)
+	want = "NAME                     IP              ACCOUNT  REGION      HOST  STATE     MACHINE         LABELS  REASON\n" +
+		"do-1.example-ip.test     203.0.113.10    do-a     nyc3        -     free      -               -       -\n" +
+		"sample1.example-ip.test  198.51.100.136  do-a     local-vmh4  vmh4  assigned  tm-abcdefghij   -       -\n" +
+		"sample2.example-ip.test  198.51.100.140  do-a     local-vmh4  vmh4  assigned  pve-public · 7  -       -\n"
+	if err != nil || out != want {
+		t.Errorf("host pairs = %q, %v", out, err)
 	}
 	empty := newMachinesAPI(t, rec.ListEmpty, exchange{Method: "GET", Path: "/api/v2/addresses?available=1", Status: 200, Answer: json.RawMessage(`{"pairs":[]}`)})
 	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "list"}, empty.args()...)...); err != nil || out != "No address pairs\n" {
@@ -92,9 +104,9 @@ func TestAddressCandidates(t *testing.T) {
 	rec := loadAddresses(t)
 	m := newMachinesAPI(t, rec.Candidates, rec.CandidatesAccount)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "candidates"}, m.args()...)...)
-	want := "NAME                IP            REGION  DOMAIN       IN POOL  HELD\n" +
-		"pair-1.example.com  203.0.113.10  nyc3    example.com  no       free\n" +
-		"pair-2.example.com  203.0.113.11  sfo3    example.com  no       outside\n" +
+	want := "NAME                IP            REGION  HOST  DOMAIN       IN POOL  HELD\n" +
+		"pair-1.example.com  203.0.113.10  nyc3    -     example.com  no       free\n" +
+		"pair-2.example.com  203.0.113.11  sfo3    -     example.com  no       outside\n" +
 		"Skipped twice.example.com: twice.example.com has 2 A records\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("candidates = %q, %q, %v", out, errOut, err)
@@ -105,6 +117,15 @@ func TestAddressCandidates(t *testing.T) {
 	}
 	if got := m.seen(); strings.Join(got, " ") != "GET /api/v2/addresses/candidates GET /api/v2/addresses/candidates?account=do-test" {
 		t.Errorf("requests = %v", got)
+	}
+	hosts := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/candidates", Status: 200,
+		Answer: json.RawMessage(`{"account":"do-a","candidates":[{"name":"do-1.example-ip.test","ip":"203.0.113.10","region":"nyc3","domain":"example-ip.test","inPool":false,"held":"free"},{"name":"sample2.example-ip.test","ip":"198.51.100.173","region":"local-vmh4","domain":"example-ip.test","inPool":true,"held":"mason","host":{"fingerprint":"fp-vmh4","name":"vmh4"}}],"skipped":[]}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "candidates"}, hosts.args()...)...)
+	want = "NAME                     IP              REGION      HOST  DOMAIN           IN POOL  HELD\n" +
+		"do-1.example-ip.test     203.0.113.10    nyc3        -     example-ip.test  no       free\n" +
+		"sample2.example-ip.test  198.51.100.173  local-vmh4  vmh4  example-ip.test  yes      mason\n"
+	if err != nil || out != want {
+		t.Errorf("host candidates = %q, %v", out, err)
 	}
 	none := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/candidates", Status: 200,
 		Answer: json.RawMessage(`{"account":"do-test","candidates":[],"skipped":[]}`)})
@@ -234,6 +255,9 @@ func TestAddressHelp(t *testing.T) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
 	}
+	if !strings.Contains(out, "An address pair is a DNS name with a DigitalOcean reserved IP or a Proxmox\n   host's public address") {
+		t.Errorf("help does not say what a pair is: %q", out)
+	}
 }
 
 func TestAddressSpend(t *testing.T) {
@@ -265,7 +289,7 @@ func TestAddressSpend(t *testing.T) {
 	}
 	empty := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/spend", Status: 200,
 		Answer: json.RawMessage(`{"month":"2026-12","pairs":[],"total":0}`)})
-	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "spend"}, empty.args()...)...); err != nil || out != "No address pairs in 2026-12\n" {
+	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "spend"}, empty.args()...)...); err != nil || out != "No DigitalOcean address pairs in 2026-12\n" {
 		t.Errorf("empty = %q, %v", out, err)
 	}
 	bad := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/spend", Status: 200, Answer: json.RawMessage(`[]`)})
@@ -309,8 +333,8 @@ func TestAddressLabel(t *testing.T) {
 	listed := newMachinesAPI(t, rec.ListLabel,
 		exchange{Method: "GET", Path: "/api/v2/addresses?available=1&label=slice-a", Status: 200, Answer: json.RawMessage(`{"pairs":[]}`)})
 	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--label", "slice-a"}, listed.args()...)...)
-	want := "NAME                IP            ACCOUNT  REGION  STATE  MACHINE  LABELS      REASON\n" +
-		"pair-1.example.com  203.0.113.10  do-test  nyc3    free   -        slice-a,ci  -\n"
+	want := "NAME                IP            ACCOUNT  REGION  HOST  STATE  MACHINE  LABELS      REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    -     free   -        slice-a,ci  -\n"
 	if err != nil || out != want {
 		t.Errorf("list --label = %q, %v", out, err)
 	}

@@ -433,7 +433,11 @@ export interface MachineAddresses {
    * unknown or not free is a 422 `MachineRefusal`.
    */
   filter(request: MachineRequest): OfferFilter | undefined
-  /** Holds the pair for a machine being made, in its transaction; a 422 `MachineRefusal` when none is free now. */
+  /**
+   * Holds the pair for a machine being made, in its transaction (a host
+   * pair's address leased with it); a 422 `MachineRefusal` when none is
+   * free now.
+   */
   hold(
     id: string,
     request: MachineRequest,
@@ -441,7 +445,10 @@ export interface MachineAddresses {
     offer: PlatformOffer,
     actor: Actor,
   ): void
-  /** Assigns a held pair once the machine's address is known; throws why it could not. */
+  /**
+   * Assigns a held pair once the machine's address is known (a host pair's
+   * is on its VM already); throws why it could not.
+   */
   attach(id: string): Promise<void>
   /** `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP` for the init script, when the machine holds a pair. */
   initEnv(id: string): Record<string, string> | undefined
@@ -959,17 +966,19 @@ export class TestMachines extends EventEmitter {
         ? randomBytes(32).toString('base64url')
         : undefined
     // A `publicIp` machine on a VM host leases one of the host's public
-    // addresses in its own transaction; it alone stores `publicIp` true
+    // addresses in its own transaction, and a pair's machine its pair's
+    // address (the pool's hold leases it); they alone store `publicIp` true
     // there, so a NAT machine never claims an address of its own.
     const host = hostOf(provider.account)
     const leaseFrom =
       host != null && request.publicIp === true && request.addressPair !== true
         ? host
         : undefined
+    const pairLease = host != null && addresses != null
     const capabilities =
       host == null
         ? offer.capabilities
-        : { ...offer.capabilities, publicIp: leaseFrom != null }
+        : { ...offer.capabilities, publicIp: leaseFrom != null || pairLease }
     let leased: string | undefined
     const now = this.now()
     this.options.database.transaction(() => {
@@ -1014,6 +1023,8 @@ export class TestMachines extends EventEmitter {
       this.options.database.audit(actor, 'testMachine.create', id)
       if (addresses != null) addresses.hold(id, request, provider, offer, actor)
       if (leaseFrom != null) leased = this.leaseFor(id, leaseFrom, offer)
+      else if (pairLease)
+        leased = this.options.hostAddresses?.()?.addressOf(testHolder(id))?.ip
       // Re-checked after the last await: a snapshot deleted meanwhile rolls this back.
       if (snapshot != null) this.snapshots!.use(actor, snapshot)
     })

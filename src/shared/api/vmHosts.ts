@@ -203,6 +203,8 @@ export type VmHostAddressHolder =
   | { kind: 'test'; id: string }
   /** A pool machine's lease: the pool's name and the machine's id. */
   | { kind: 'pool'; pool: string; id: string }
+  /** A pool address pair's, kept for the requests that name or label it. */
+  | { kind: 'pair'; name: string }
   /** A VM on the node that holds it with no lease, Mason's or not. */
   | { kind: 'outside'; vmid?: number }
 
@@ -331,6 +333,7 @@ export const asVmHostAddressHolder: Cleaner<VmHostAddressHolder> = asEither(
   asObject({ kind: asValue('free') }),
   asObject({ kind: asValue('test'), id: asString }),
   asObject({ kind: asValue('pool'), pool: asString, id: asString }),
+  asObject({ kind: asValue('pair'), name: asString }),
   asObject({ kind: asValue('outside'), vmid: asOptional(asNumber) }),
 )
 

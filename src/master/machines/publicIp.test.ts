@@ -9,9 +9,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, it } from 'mocha'
 import { LinkError } from '../../link/link.js'
 import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
+import { FakeCloud } from '../../test/fakeCloud.js'
 import { FakeMachine } from '../../test/fakeMachine.js'
 import { FakeVmHost } from '../../test/fakeVmHost.js'
 import { firewallOff } from '../../vmhost/proxmoxCatalog.js'
+import { withAddressPairs } from '../addresses/capabilities.js'
+import { AddressPairs } from '../addresses/pairs.js'
+import { addressPairsArea } from '../addresses/settings.js'
 import {
   HostAddresses,
   type LeaseHolder,
@@ -19,11 +23,16 @@ import {
   type LeaseRow,
 } from '../addresses/hostAddresses.js'
 import type { CloudAccount } from '../cloud/accounts.js'
-import { ProviderError, type MachineSpec } from '../cloud/digitalocean.js'
+import {
+  ProviderError,
+  type CloudProvider,
+  type MachineSpec,
+} from '../cloud/digitalocean.js'
 import { VmHostProvider } from '../cloud/vmhost.js'
 import { MasterDatabase } from '../database.js'
 import { OnwardConnections } from '../relay/onward.js'
-import type { Actor } from '../roles.js'
+import { localOperator, type Actor } from '../roles.js'
+import { Settings } from '../settings.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import { resolve, type Resolved } from './catalog.js'
 import { MachineRefusal, TestMachines, type SnapshotUse } from './machines.js'
@@ -126,6 +135,10 @@ interface Rig {
   prepared: string[]
   /** vmh4's provider, as the test machines list it. */
   host: MachineProvider
+  /** The address pool, when the rig has one: example-ip.test's names on vmh4's addresses. */
+  pairs?: AddressPairs
+  /** The pool's DigitalOcean account, whose domain holds the A records. */
+  cloud?: FakeCloud
 }
 
 const stops: Array<() => Promise<void>> = []
@@ -138,7 +151,7 @@ afterEach(async () => {
  * pools' provider, each reached through the host's link at one fake machine,
  * and its addresses leased through HostAddresses over its live facts.
  */
-async function rig(): Promise<Rig> {
+async function rig(options: { pairs?: boolean } = {}): Promise<Rig> {
   const machine = new FakeMachine()
   await machine.start()
   const fake = new FakeVmHost(root())
@@ -191,13 +204,38 @@ async function rig(): Promise<Rig> {
   }) as typeof db.prepare
   const database = new MasterDatabase(db, () => clock.now)
   const releases: Rig['releases'] = []
+  let pairs: AddressPairs | undefined
   const addresses = new HostAddresses({
     database,
     host: (fingerprint): { name: string; facts: VmHostFacts } | undefined =>
       fingerprint === HOST
         ? { name: 'vmh4', facts: { ...fake.reported!, vms: fake.ledger() } }
         : undefined,
+    hosts: (): string[] => [HOST],
+    pairs: (fingerprint): Map<string, string> =>
+      pairs?.hostIps(fingerprint) ?? new Map(),
   })
+  let cloud: FakeCloud | undefined
+  if (options.pairs === true) {
+    const settings = new Settings(database)
+    settings.register('addressPairs', addressPairsArea)
+    const account = new FakeCloud(root())
+    account.domains_.add('example-ip.test')
+    account.addRecord('example-ip.test', 'sample1', '198.51.100.136')
+    account.addRecord('example-ip.test', 'sample2', '198.51.100.173')
+    account.addRecord('example-ip.test', 'sample3', '198.51.100.135')
+    cloud = account
+    pairs = new AddressPairs({
+      database,
+      settings,
+      accounts: (): CloudAccount[] => [
+        { id: 'do-a', name: 'do-a', provider: 'digitalocean', key: 'k' },
+      ],
+      providerOf: (id): CloudProvider | undefined =>
+        id === 'do-a' ? account : undefined,
+      hostAddresses: (): HostAddresses => addresses,
+    })
+  }
   const release = addresses.release.bind(addresses)
   addresses.release = (
     holder: LeaseHolder,
@@ -214,7 +252,9 @@ async function rig(): Promise<Rig> {
       accounts: (): CloudAccount[] => [],
       setting: (): undefined => undefined,
       providerOf: (): undefined => undefined,
-      vmHosts: (): MachineProvider[] => [provider],
+      vmHosts: (): MachineProvider[] => [
+        pairs == null ? provider : withAddressPairs(provider, pairs),
+      ],
     }),
     setting: (): undefined => undefined,
     budget: (): number => 100,
@@ -226,9 +266,12 @@ async function rig(): Promise<Rig> {
       await delay(1)
     },
     hostAddresses: (): HostAddresses => addresses,
+    addresses: (): AddressPairs | undefined => pairs,
   })
+  pairs?.listen(machines)
   stops.push(async () => {
     await machines.stop()
+    await pairs?.stop()
     await machine.close()
   })
   return {
@@ -243,6 +286,8 @@ async function rig(): Promise<Rig> {
     droplet,
     prepared,
     host: provider,
+    ...(pairs == null ? {} : { pairs }),
+    ...(cloud == null ? {} : { cloud }),
   }
 }
 
@@ -658,5 +703,159 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
         ['tm-list00007', '198.51.100.135'],
       ],
     )
+  })
+
+  it('U4.5, U4.14, U3.9 a request naming or labelling a host pair is made on its host with the pair’s address; publicIp never takes a pool pair’s', async () => {
+    const r = await rig({ pairs: true })
+    const pairs = r.pairs!
+    await pairs.import(localOperator, {
+      names: ['sample1.example-ip.test', 'sample3.example-ip.test'],
+    })
+    pairs.setLabels(localOperator, 'sample3.example-ip.test', {
+      labels: ['ci'],
+    })
+    // publicIp takes the one address no pair keeps, then none is left.
+    const open = await r.machines.create(lease, ubuntu({ publicIp: true }))
+    assert.equal(open.address, '198.51.100.173')
+    await assert.rejects(
+      r.machines.create(lease, ubuntu({ publicIp: true })),
+      (error: unknown) =>
+        error instanceof MachineRefusal &&
+        error.status === 422 &&
+        error.message ===
+          'No free public address in a region that offers ubuntu 24.04',
+    )
+    // By name: the pair's address, its MAC, and the pair's environment.
+    const named = await r.machines.create(
+      lease,
+      ubuntu({
+        addressPair: true,
+        addressPairName: 'sample1.example-ip.test',
+        initScript: '#!/bin/bash\necho "$MASON_ADDRESS_NAME"\n',
+      }),
+    )
+    assert.deepEqual(
+      [
+        named.provider,
+        named.address,
+        named.capabilities.publicIp,
+        named.addressPair,
+      ],
+      [
+        'proxmox host:fake-vm-host',
+        '198.51.100.136',
+        true,
+        { name: 'sample1.example-ip.test', ip: '198.51.100.136' },
+      ],
+    )
+    assert.equal(stored(r, named.id).publicIp, true)
+    await ready(r, named.id)
+    const made = r.fake.created.find(
+      (vm) => vm.name === `mason-m0-${named.id}`,
+    )!
+    assert.deepEqual(made.wan, { ip: '198.51.100.136', inbound: 'open' })
+    assert.deepEqual(
+      r.fake.vms.get(`mason-m0-${named.id}`)!.wanIp,
+      '198.51.100.136',
+    )
+    assert(
+      r.machine.commands.includes(
+        "env MASON_ADDRESS_NAME='sample1.example-ip.test' MASON_ADDRESS_IP='198.51.100.136' MASON_PUBLIC_IP='198.51.100.136' bash -l -c '/root/.mason-init'",
+      ),
+      r.machine.commands.join('\n'),
+    )
+    // Attached on the VM, asking DigitalOcean nothing.
+    assert.deepEqual(
+      [pairs.claimOf(named.id)?.state, pairs.claimOf(named.id)?.droplet],
+      ['assigned', `mason-m0-${named.id}`],
+    )
+    assert.deepEqual(r.cloud!.ipCalls, [])
+    // Taken: by name it is 422; by label, the labelled one.
+    await assert.rejects(
+      r.machines.create(
+        lease,
+        ubuntu({
+          addressPair: true,
+          addressPairName: 'sample1.example-ip.test',
+        }),
+      ),
+      /Address pair sample1.example-ip.test is assigned/,
+    )
+    const labelled = await r.machines.create(
+      lease,
+      ubuntu({ addressPair: true, addressPairLabel: 'ci' }),
+    )
+    assert.equal(labelled.address, '198.51.100.135')
+    await assert.rejects(
+      r.machines.create(lease, ubuntu({ addressPair: true })),
+      /No free address pair in a region that offers ubuntu 24.04/,
+    )
+    assert.deepEqual(
+      leasesOf(r).map((row) => [row.ip, row.holder, row.pair]),
+      [
+        ['198.51.100.173', open.id, null],
+        ['198.51.100.136', named.id, 'sample1.example-ip.test'],
+        ['198.51.100.135', labelled.id, 'sample3.example-ip.test'],
+      ],
+    )
+    // The claim and release routes refuse it.
+    await assert.rejects(
+      pairs.release(lease, named.id),
+      new RegExp(
+        `Machine ${named.id} is on a VM host: its address is set when it is made`,
+      ),
+    )
+    // The same for a machine with a public address and no pair.
+    await assert.rejects(
+      pairs.claim(lease, open.id, undefined),
+      new RegExp(
+        `Machine ${open.id} is on a VM host: its address is set when it is made`,
+      ),
+    )
+  })
+
+  it('U4.8 a host pair stays assigned from its teardown until its VM is gone, then the next request for it gets the same address', async () => {
+    const r = await rig({ pairs: true })
+    const pairs = r.pairs!
+    await pairs.import(localOperator, { names: ['sample1.example-ip.test'] })
+    const request = ubuntu({
+      addressPair: true,
+      addressPairName: 'sample1.example-ip.test',
+    })
+    const first = await r.machines.create(lease, request)
+    await ready(r, first.id)
+    // The node does not answer the destroy: the claim closes, the lease stays.
+    r.fake.failing.destroy = new Error('pvesh timed out')
+    await r.machines.destroy(lease, first.id)
+    await r.machines.settled(first.id)
+    await until(() => pairs.claimOf(first.id) == null, 'the claim closed')
+    const state = (): [string, string | undefined] => {
+      const pair = pairs.list(false).pairs[0]!
+      return [pair.state, pair.machine]
+    }
+    assert.deepEqual(state(), ['assigned', first.id])
+    await assert.rejects(
+      r.machines.create(lease, request),
+      (error: unknown) =>
+        error instanceof MachineRefusal &&
+        error.status === 422 &&
+        error.message === 'Address pair sample1.example-ip.test is assigned',
+    )
+    // The teardown's retry destroys the VM: the pair is free again.
+    delete r.fake.failing.destroy
+    const teardown = r.machines
+      .reapSources()
+      .find((source) => source.kind === 'testMachines teardown')!
+    for (const id of await teardown.due(0)) await teardown.reap(id)
+    assert.equal(r.machines.row(first.id)!.state, 'destroyed')
+    assert.deepEqual(state(), ['free', undefined])
+    const second = await r.machines.create(lease, request)
+    assert.equal(second.address, '198.51.100.136')
+    await ready(r, second.id)
+    assert.deepEqual(
+      r.fake.vms.get(`mason-m0-${second.id}`)!.wanIp,
+      '198.51.100.136',
+    )
+    assert.deepEqual(r.cloud!.ipCalls, [])
   })
 })

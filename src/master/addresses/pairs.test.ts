@@ -310,14 +310,14 @@ describe('The address pool', function () {
         }),
         refused(
           422,
-          'www.example.com is not an A record of a reserved IP in do-a',
+          "www.example.com is not an A record of a reserved IP or of a Proxmox host's public address in do-a",
         ),
       )
       await assert.rejects(
         pairs.import(manager, { names: ['twice.example.com'] }),
         refused(
           422,
-          'twice.example.com is not an A record of a reserved IP in do-a',
+          "twice.example.com is not an A record of a reserved IP or of a Proxmox host's public address in do-a",
         ),
       )
       assert.deepEqual(pairs.pool(), [])
@@ -357,7 +357,7 @@ describe('The address pool', function () {
         pairs.import(manager, { names: ['pair-2.example.com'] }),
         refused(
           422,
-          'pair-2.example.com is not an A record of a reserved IP in do-a',
+          "pair-2.example.com is not an A record of a reserved IP or of a Proxmox host's public address in do-a",
         ),
       )
       // Someone imports the same name while DigitalOcean answers.

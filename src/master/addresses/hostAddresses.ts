@@ -1,3 +1,4 @@
+import type { AddressHeld } from '../../shared/api/addresses.js'
 import {
   hostOf,
   type ProxmoxWanFacts,
@@ -45,7 +46,26 @@ export interface HostAddressesOptions {
   host: (
     fingerprint: string,
   ) => { name: string; facts: VmHostFacts } | undefined
+  /** Every VM host's fingerprint, for finding the host of an address. */
+  hosts?: () => string[]
+  /**
+   * The address-pair pool's addresses on a host, each with its pair's
+   * name: kept out of `free()` for the requests that name or label them.
+   */
+  pairs?: (host: string) => Map<string, string>
+  /**
+   * Whether a fingerprint is still one of the master's nodes: one that is
+   * but reports no VM-host facts for now (its worker restarting before its
+   * helper answers) has not lost its addresses.
+   */
+  node?: (fingerprint: string) => boolean
   log?: (line: string) => void
+}
+
+/** A host address's open lease, as a pair's state reads it. */
+export interface OpenLease {
+  holder: LeaseHolder
+  heldAt: number
 }
 
 /** How often `reconcile` runs at most, on the reaper's tick. */
@@ -100,17 +120,34 @@ export class HostAddresses {
     )
   }
 
+  /** The addresses a VM holds with no lease, Mason's or not. */
+  private heldByVms(host: string): Set<string> {
+    return new Set(this.vms(host).flatMap((vm) => vm.wanIps ?? []))
+  }
+
+  /** The address-pair pool's addresses on a host, by address. */
+  private pairsOn(host: string): Map<string, string> {
+    return this.options.pairs?.(host) ?? new Map()
+  }
+
   /**
    * The addresses a machine may lease now, in the facts' order: none while
    * the bridge has no gateway; never one with an open lease, nor one a VM
    * holds with none (a VM Mason did not make, or one the stray sweep has
-   * yet to remove).
+   * yet to remove), nor an address pair's, kept for the requests that name
+   * or label it.
    */
   free(host: string): string[] {
+    const pairs = this.pairsOn(host)
+    return this.unheld(host).filter((ip) => !pairs.has(ip))
+  }
+
+  /** The addresses no lease and no VM holds, in the facts' order; none without a gateway. */
+  private unheld(host: string): string[] {
     const wan = this.wan(host)
     if (wan?.gateway == null) return []
     const open = this.openOn(host)
-    const held = new Set(this.vms(host).flatMap((vm) => vm.wanIps ?? []))
+    const held = this.heldByVms(host)
     return wan.addresses
       .map((entry) => entry.ip)
       .filter((ip) => !open.has(ip) && !held.has(ip))
@@ -120,10 +157,16 @@ export class HostAddresses {
    * Leases a free address of the host to a holder, inside the caller's
    * create transaction: a never-used address first, in the facts' order,
    * else the one released longest ago, so a released address waits as long
-   * as it can before it is given again. Throws `NoFreeAddress`, writing
-   * nothing, when none is free.
+   * as it can before it is given again. With `pair`, the pool pair's own
+   * address, recorded with its name. Throws `NoFreeAddress`, writing
+   * nothing, when none is free (or the pair's is not).
    */
-  lease(host: string, holder: LeaseHolder): string {
+  lease(
+    host: string,
+    holder: LeaseHolder,
+    options: { pair?: string } = {},
+  ): string {
+    if (options.pair != null) return this.leasePair(host, holder, options.pair)
     const free = this.free(host)
     if (free.length === 0)
       throw new NoFreeAddress(`No public address of ${host} is free`)
@@ -149,6 +192,94 @@ export class HostAddresses {
       )
       .run(host, chosen, holder.kind, holder.id, this.options.database.now())
     return chosen
+  }
+
+  /** Leases a pool pair's own address, while no lease and no VM holds it. */
+  private leasePair(host: string, holder: LeaseHolder, pair: string): string {
+    const ip = [...this.pairsOn(host)].find(([, name]) => name === pair)?.[0]
+    if (ip == null || !this.unheld(host).includes(ip))
+      throw new NoFreeAddress(`Address pair ${pair} is not free on ${host}`)
+    this.db
+      .prepare(
+        'INSERT INTO host_address_leases(host,ip,holder_kind,holder,pair,held_at) VALUES(?,?,?,?,?,?)',
+      )
+      .run(host, ip, holder.kind, holder.id, pair, this.options.database.now())
+    return ip
+  }
+
+  /** A VM host's current node name; undefined once it is no VM host. */
+  hostName(host: string): string | undefined {
+    return this.options.host(host)?.name
+  }
+
+  /** Whether an address is one of a host's, as its stored facts list them. */
+  hasAddress(host: string, ip: string): boolean {
+    return this.wan(host)?.addresses.some((entry) => entry.ip === ip) === true
+  }
+
+  /**
+   * Why a host gives out no address now, as its facts say (its public
+   * bridge no longer holds its default route, or its datacenter firewall is
+   * off); undefined while it gives them out.
+   */
+  routeLost(host: string): string | undefined {
+    const wan = this.wan(host)
+    if (wan == null || wan.gateway != null) return undefined
+    return (
+      wan.refusal ??
+      `${wan.bridge} no longer holds ${this.hostName(host) ?? host}'s default route`
+    )
+  }
+
+  /**
+   * Whether a host still lists an address: undefined while the host, still
+   * a node, reports no VM-host facts, so nothing is known either way.
+   */
+  listsAddress(host: string, ip: string): boolean | undefined {
+    if (this.options.host(host) == null && this.options.node?.(host) === true)
+      return undefined
+    return this.hasAddress(host, ip)
+  }
+
+  /**
+   * Every VM host's addresses, each with its host's fingerprint and node
+   * name: each host's stored facts read once.
+   */
+  owners(): Map<string, { fingerprint: string; name: string }> {
+    const out = new Map<string, { fingerprint: string; name: string }>()
+    for (const fingerprint of this.options.hosts?.() ?? []) {
+      const host = this.options.host(fingerprint)
+      if (host?.facts.backend !== 'proxmox') continue
+      for (const entry of host.facts.wan?.addresses ?? [])
+        out.set(entry.ip, { fingerprint, name: host.name })
+    }
+    return out
+  }
+
+  /** An address's open lease. */
+  leaseOn(host: string, ip: string): OpenLease | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT holder_kind, holder, held_at FROM host_address_leases INDEXED BY host_address_leases_open WHERE host=? AND ip=? AND released_at IS NULL',
+      )
+      .get(host, ip) as
+      | { holder_kind: LeaseHolder['kind']; holder: string; held_at: number }
+      | undefined
+    return row == null
+      ? undefined
+      : {
+          holder: { kind: row.holder_kind, id: row.holder },
+          heldAt: row.held_at,
+        }
+  }
+
+  /**
+   * Who holds a host address now: a Mason machine by an open lease, a VM
+   * with none (`outside`), or nobody.
+   */
+  held(host: string, ip: string): AddressHeld {
+    if (this.leaseOn(host, ip) != null) return 'mason'
+    return this.heldByVms(host).has(ip) ? 'outside' : 'free'
   }
 
   /**
@@ -196,7 +327,7 @@ export class HostAddresses {
   }
 
   /** `test machine <id>`, or `<pool> · <id>` for a pool machine. */
-  private label(holder: LeaseHolder): string {
+  label(holder: LeaseHolder): string {
     if (holder.kind === 'test') return `test machine ${holder.id}`
     return `${this.poolOf(holder.id) ?? 'pool'} · ${holder.id}`
   }
@@ -232,6 +363,7 @@ export class HostAddresses {
     if (wan == null || wan.addresses.length === 0) return undefined
     const open = this.openOn(host)
     const vms = this.vms(host)
+    const pairs = this.pairsOn(host)
     return wan.addresses.map(({ ip, mac }): VmHostAddress => {
       const lease = open.get(ip)
       if (lease != null)
@@ -257,6 +389,8 @@ export class HostAddresses {
             ...(vm.vmid == null ? {} : { vmid: vm.vmid }),
           },
         }
+      const pair = pairs.get(ip)
+      if (pair != null) return { ip, mac, holder: { kind: 'pair', name: pair } }
       return { ip, mac, holder: { kind: 'free' } }
     })
   }

@@ -5599,8 +5599,8 @@ export const candidates: AddressCandidates = {
 **`POST /api/v2/addresses`** (`testMachines.manage`) with `{account?,
 names: [...]}` adds the named candidates, all or none, and answers 201 with
 the listing. Each name is read again from DigitalOcean: one that is not a
-candidate now is 422 `<name> is not an A record of a reserved IP in
-<account>`; a name already in the pool is 409 `<name> is already in the
+candidate now is 422 `<name> is not an A record of a reserved IP or of a
+Proxmox host's public address in <account>`; a name already in the pool is 409 `<name> is already in the
 pool`, and an IP already there under another name is 409 `<ip> is already
 in the pool as <other>`. Each name imported is one `addressPair.import`
 audit row, and the pool is backed up within the debounce like every
