@@ -224,6 +224,37 @@ describe('a worker as a VM host', () => {
     await runtime.stop()
   })
 
+  it('U3.7 reads a Proxmox host’s facts again on the helper watch until one read succeeds', async () => {
+    let reads = 0
+    let helperUp = false
+    const proxmox = {
+      facts: async (): Promise<unknown> => {
+        reads++
+        if (!helperUp)
+          throw new Error('The helper is restarting into a new release')
+        return { backend: 'proxmox', cores: 32 }
+      },
+    } as unknown as ProxmoxHost
+    const { runtime, inventories } = worker({ proxmox: () => proxmox })
+    await runtime.refreshSystem()
+    // The first watch notes the helper it finds; its reads fail too.
+    runtime.watchHelper()
+    await runtime.refreshSystem()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(runtime.inventory().vmHost, undefined)
+    // The helper is back, its socket unchanged: the next watch reads again.
+    helperUp = true
+    runtime.watchHelper()
+    await until(() => inventories.at(-1)?.vmHost != null)
+    assert.equal(runtime.inventory().vmHost?.backend, 'proxmox')
+    // Once read, the watch reads no more.
+    const settled = reads
+    runtime.watchHelper()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(reads, settled)
+    await runtime.stop()
+  })
+
   it('U3.6 refuses to install Tart without the helper, reports a failed install, and a worker that hosts no VMs reports none', async () => {
     const bare = worker({ helper: false })
     const refused = (await bare.master.request('vmhost.installTart', {})) as {

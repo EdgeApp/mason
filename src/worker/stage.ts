@@ -410,8 +410,14 @@ export class WorkerRuntime {
    * master, so the node's checklist and placement follow at once.
    */
   watchHelper(): void {
+    if (this.stopped) return
+    // A Proxmox node's facts come through the helper, which restarts just
+    // after the worker on an update: until a read succeeds the master does
+    // not list this host, and sends nothing that would read them again.
+    if (this.options.vmHost != null && this.vmFacts == null)
+      void this.vmHostChanged()
     const ready = this.helperReady()
-    if (ready === this.helperSeen || this.stopped) return
+    if (ready === this.helperSeen) return
     this.helperSeen = ready
     if (ready) this.trustMaster()
     void this.refreshSystem()
