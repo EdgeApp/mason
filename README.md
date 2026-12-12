@@ -157,8 +157,10 @@ Cloud pools card offers **Add a pool on <host>** for each one.
   worker's data directory; `PVEVMAdmin` on `/pool/mason`,
   `PVEDatastoreUser` on the VM storage and on `mason-snippets`, and
   `PVESDNUser` on the bridge, each for the user and the token; and the
-  `mason-snippets` storage (snippets only) at `/var/lib/mason/snippets`.
-  Running it again changes only what is missing. Mason changes no VM outside
+  `mason-snippets` storage (snippets only) at `/var/lib/mason-snippets`,
+  root's own and 0700, since Proxmox reads each VM's snippet as root: the
+  worker writes them through the helper. Running it again changes only
+  what is missing, and moves a `mason-snippets` storage at an earlier path. Mason changes no VM outside
   the `mason` pool and never the cluster's firewall. **Add template**
   downloads a distribution's cloud image (Ubuntu 24.04 or Debian 13),
   checks it against the distribution's sums, and makes a template of it in
