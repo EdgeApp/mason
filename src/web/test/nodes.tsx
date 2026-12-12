@@ -215,7 +215,7 @@ export const tartFacts = (fields: Partial<TartFacts> = {}): TartFacts => ({
       id: 'ubuntu',
       label: 'Ubuntu',
       os: 'linux',
-      ref: 'ghcr.io/cirruslabs/ubuntu:latest',
+      ref: 'ghcr.io/cirruslabs/ubuntu:24.04',
       minDiskGb: 20,
       pulled: true,
     },
