@@ -1,7 +1,5 @@
 import { createHash } from 'node:crypto'
 import {
-  chmodSync,
-  chownSync,
   createReadStream,
   createWriteStream,
   existsSync,
@@ -10,7 +8,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -233,6 +230,9 @@ export async function proxmoxLedger(
 }
 
 /** The worker's `vmhost` directory: a real directory its user owns. */
+/** A command run as the service's user, with only that user's rights. */
+const AS_USER = { asUser: true } as const
+
 function workerDir(context: HelperContext, value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -295,11 +295,10 @@ export async function proxmoxSetup(
   const snippetFiles = path.join(snippetsDir, 'snippets')
   // A VM's user data holds its pairing secret, TLS key or SSH host key:
   // only Mason's user (which writes it) and root (Proxmox) may read it.
-  mkdirSync(snippetFiles, { recursive: true, mode: 0o700 })
-  for (const dirPath of [snippetsDir, snippetFiles]) {
-    chownSync(dirPath, context.user.uid, context.user.gid)
-    chmodSync(dirPath, 0o700)
-  }
+  // The directories are in that user's home, so they are made as the
+  // user: a link planted there reaches nothing the user could not.
+  await context.run('mkdir', ['-p', '-m', '700', snippetFiles], AS_USER)
+  await context.run('chmod', ['700', snippetsDir, snippetFiles], AS_USER)
   if (!info.snippets) {
     // Storage is cluster-wide: a second node adds itself to the list.
     const existing = (
@@ -410,10 +409,18 @@ export async function proxmoxSetup(
   if (JSON.stringify(config) !== JSON.stringify(kept)) {
     if (kept != null && (kept.storage !== storage || kept.bridge !== bridge))
       steps.push(`Chose the storage ${storage} and the bridge ${bridge}`)
-    const temporary = `${tokenFile}.new`
-    writeFileSync(temporary, JSON.stringify(config), { mode: 0o600 })
-    chownSync(temporary, context.user.uid, context.user.gid)
-    renameSync(temporary, tokenFile)
+    // Written as the user, into the user's own directory: as root, a link
+    // planted there would hand its target to the user.
+    await context.run(
+      'sh',
+      [
+        '-c',
+        'umask 077 && rm -f "$1.new" && cat > "$1.new" && mv -f "$1.new" "$1"',
+        'sh',
+        tokenFile,
+      ],
+      { ...AS_USER, input: JSON.stringify(config) },
+    )
   }
   return { steps }
 }

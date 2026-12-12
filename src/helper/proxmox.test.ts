@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -59,7 +61,11 @@ class PveNode {
 
   writes(): string[] {
     return this.calls.filter(
-      (call) => !call.startsWith('pvesh get') && !call.startsWith('pveversion'),
+      (call) =>
+        !call.startsWith('pvesh get') &&
+        !call.startsWith('pveversion') &&
+        // The user's own directories and token file, made as the user.
+        !call.startsWith('as mason: '),
     )
   }
 
@@ -110,8 +116,23 @@ class PveNode {
       },
       restartService: async () => undefined,
       restartHelper: async () => undefined,
-      run: async (command, args): ReturnType<HelperContext['run']> => {
-        this.calls.push([command, ...args].join(' '))
+      run: async (
+        command,
+        args,
+        options = {},
+      ): ReturnType<HelperContext['run']> => {
+        this.calls.push(
+          `${options.asUser === true ? 'as mason: ' : ''}${[command, ...args].join(' ')}`,
+        )
+        // What runs as the service's user runs for real, as this test's.
+        if (options.asUser === true) {
+          const done = spawnSync(command, args, {
+            encoding: 'utf8',
+            ...(options.input == null ? {} : { input: options.input }),
+          })
+          if (done.status !== 0) fail(done.stderr)
+          return { stdout: done.stdout, stderr: done.stderr }
+        }
         const json = (value: unknown): { stdout: string; stderr: string } => ({
           stdout: JSON.stringify(value),
           stderr: '',
@@ -391,6 +412,28 @@ describe('Proxmox helper operations', () => {
     const file = path.join(node.dir, 'proxmox-token')
     assert.equal(statSync(file).mode & 0o777, 0o600)
     assert.equal(existsSync(`${file}.new`), false)
+    // Everything in the user's own directories is done as the user: no
+    // root write, chown or chmod there.
+    assert.deepEqual(
+      node.calls
+        .filter((call) => call.startsWith('as mason: '))
+        .map((call) => call.split(' ').slice(2, 4).join(' ')),
+      ['mkdir -p', 'chmod 700', 'sh -c'],
+    )
+    assert(!node.calls.some((call) => /^(chown|chmod|mkdir|sh) /.test(call)))
+  })
+
+  it('H5.16 writes the token file past a link planted at its temporary name, never through it', async () => {
+    const node = new PveNode()
+    mkdirSync(node.dir, { recursive: true })
+    const decoy = path.join(node.root, 'decoy')
+    writeFileSync(decoy, 'untouched\n')
+    symlinkSync(decoy, path.join(node.dir, 'proxmox-token.new'))
+    await perform('proxmox.setup', setUpArgs(node), node.context())
+    assert.equal(readFileSync(decoy, 'utf8'), 'untouched\n')
+    const file = path.join(node.dir, 'proxmox-token')
+    assert(lstatSync(file).isFile())
+    assert.equal(node.tokenFile().tokenId, 'mason@pve!espresso2')
   })
 
   it('H5.12 on a second node of a cluster, adds the node to the snippets storage the first made', async () => {
