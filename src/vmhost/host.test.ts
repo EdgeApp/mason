@@ -206,6 +206,44 @@ describe('a Mac as a VM host', () => {
     assert.equal((await plain.facts()).brew, false)
   })
 
+  it("U2.24 reports no Tart, and makes or starts no VM, until the helper's softnet is in place", async () => {
+    const { tart, host: vmhost } = host()
+    await vmhost.create({
+      name: 'mason-s1',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await vmhost.stop('mason-s1')
+    tart.softnet = false
+    const facts = await vmhost.facts()
+    // Its VMs are still listed, for the pools that hold them.
+    assert.deepEqual(
+      [facts.tartVersion, facts.vms.map((vm) => vm.name)],
+      [null, ['mason-s1']],
+    )
+    const runs = (): number =>
+      tart.lines().filter((line) => line.startsWith('run ')).length
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-s2',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /softnet is not installed: install Tart again/,
+    )
+    await assert.rejects(vmhost.start('mason-s1'), /softnet is not installed/)
+    assert.equal(runs(), 1)
+    assert(!tart.vms.has('mason-s2'))
+    tart.softnet = true
+    assert.equal((await vmhost.facts()).tartVersion, '2.43.0')
+    assert.equal((await vmhost.start('mason-s1')).state, 'running')
+    assert.equal(runs(), 2)
+  })
+
   it('U2.12 creates a VM from an image, pulling it first, with a new MAC address, and reads its VNC server', async () => {
     const { tart, host: vmhost, dir } = host()
     const made = await vmhost.create({
@@ -229,7 +267,7 @@ describe('a Mac as a VM host', () => {
         'pull ghcr.io/cirruslabs/ubuntu:24.04',
         'clone ghcr.io/cirruslabs/ubuntu:24.04 mason-pool-m1-linux-1',
         'set mason-pool-m1-linux-1 --cpu 2 --memory 2048 --disk-size 30 --random-mac',
-        'run mason-pool-m1-linux-1 --no-graphics --vnc-experimental',
+        'run mason-pool-m1-linux-1 --no-graphics --vnc-experimental --net-softnet',
         'ip mason-pool-m1-linux-1 --wait 180',
       ],
     )

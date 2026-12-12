@@ -31,7 +31,10 @@ import { parseVnc, TartError, type TartCli } from './tart.js'
 /** What a Mac reports as a VM host. */
 export interface TartFacts {
   backend: 'tart'
-  /** Undefined until Tart is installed. */
+  /**
+   * Null until Tart and the helper's softnet are installed; Install Tart
+   * installs both.
+   */
   tartVersion: string | null
   /** Whether Homebrew is installed (Tart's installer needs it, and installs it first). */
   brew: boolean
@@ -263,7 +266,8 @@ export class VmHost {
     const freeGb = wholeGb(freeMemoryMb(resources, ledger))
     return {
       backend: 'tart',
-      tartVersion: version ?? null,
+      tartVersion:
+        version != null && this.options.tart.softnet() ? version : null,
       brew: (this.options.brew ?? ((): boolean => false))(),
       cores: resources.cores,
       freeCores: freeCores(resources, ledger),
@@ -315,6 +319,7 @@ export class VmHost {
       throw new Error(`${spec.name} is not a Mason VM name`)
     if ((spec.image == null) === (spec.from == null))
       throw new Error('A VM starts from an image or a snapshot')
+    this.needSoftnet()
     let source: string
     let vmOs: 'linux' | 'darwin'
     if (spec.image != null) {
@@ -518,6 +523,14 @@ export class VmHost {
     rmSync(this.file(name, 'log'), { force: true })
   }
 
+  /** Refuses to run a VM that softnet would not keep from the others. */
+  private needSoftnet(): void {
+    if (!this.options.tart.softnet())
+      throw new Error(
+        "Tart's softnet is not installed: install Tart again from Add a pool, on the Nodes page",
+      )
+  }
+
   /**
    * Starts a stopped VM again, under the host's lock, if it still fits:
    * a stopped VM holds no CPUs or memory, so another may have taken them.
@@ -530,6 +543,7 @@ export class VmHost {
     )
     if (entry == null) throw new Error(`${name} is missing`)
     if (entry.State === 'running') return await this.get(name)
+    this.needSoftnet()
     const config = await this.options.tart.get(name)
     await this.lock.run(async () => {
       checkFits(

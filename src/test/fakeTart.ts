@@ -40,6 +40,8 @@ export class FakeTart {
   readonly vms = new Map<string, FakeVm>()
   installed = true
   version = '2.43.0'
+  /** Whether the helper's softnet is in place. */
+  softnet = true
   /** Pull failures to answer before a pull succeeds, by stderr. */
   readonly pullFailures: string[] = []
   /** A pull waits for this before it ends: a slow pull. */
@@ -235,6 +237,7 @@ export class FakeTart {
       program: () => 'tart',
       spawn: this.spawn,
       sleep: async () => undefined,
+      softnet: () => this.softnet,
     })
   }
 

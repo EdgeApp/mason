@@ -510,7 +510,8 @@ export async function proxmoxSetup(
   return { steps }
 }
 
-async function hashOf(
+/** A file's digest, in hex. */
+export async function hashOf(
   file: string,
   hash: 'sha256' | 'sha512',
 ): Promise<string> {

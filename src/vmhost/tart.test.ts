@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'mocha'
 import { FakeTart } from '../test/fakeTart.js'
 import { IMAGE_CATALOG, imageOffers } from './images.js'
+import { SOFTNET_DIR, softnetReady } from './softnet.js'
 import { parseVnc, TartCli, TartError, tartProgram } from './tart.js'
 
 describe('the tart command line', () => {
@@ -33,14 +41,57 @@ describe('the tart command line', () => {
       'clone ghcr.io/cirruslabs/ubuntu:24.04 mason-a',
       'set mason-a --cpu 2 --memory 2048 --disk-size 30 --random-mac',
       'set mason-a --cpu 1 --memory 1024 --random-mac',
-      'run mason-a --no-graphics --vnc-experimental',
+      'run mason-a --no-graphics --vnc-experimental --net-softnet',
       'ip mason-a --wait 5',
       'stop mason-a',
       'delete mason-a',
     ])
-    for (const call of tart.calls)
+    for (const call of tart.calls) {
       assert.equal(call.env.TART_NO_AUTO_PRUNE, '1')
+      // Tart finds the helper's softnet before Homebrew's.
+      assert(call.env.PATH?.startsWith(`${SOFTNET_DIR}:`))
+    }
     assert.match(readFileSync(path.join(dir, 'a.log'), 'utf8'), /VNC server/)
+  })
+
+  it("U2.25 finds the helper's softnet in its own directory only, root's and set-user-ID", () => {
+    const dir = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'softnet-'),
+    )
+    const softnetDir = path.join(dir, 'softnet')
+    const cli = new TartCli({
+      run: async (): Promise<{
+        code: number
+        stdout: string
+        stderr: string
+      }> => ({ code: 0, stdout: '', stderr: '' }),
+      softnetDir,
+    })
+    assert.equal(cli.env().PATH?.split(':')[0], softnetDir)
+    assert.equal(cli.softnet(), false)
+    mkdirSync(softnetDir, { mode: 0o755 })
+    writeFileSync(path.join(softnetDir, 'softnet'), '', { mode: 0o755 })
+    const owner = process.getuid?.() ?? 0
+    // Not set-user-ID; then another account's (not root's: the tests' own).
+    assert.equal(softnetReady(softnetDir, owner), false)
+    chmodSync(path.join(softnetDir, 'softnet'), 0o4755)
+    assert.equal(softnetReady(softnetDir, owner), true)
+    assert.equal(cli.softnet(), owner === 0)
+    // A program others can change, or in a directory they can, is not ready.
+    chmodSync(path.join(softnetDir, 'softnet'), 0o4775)
+    assert.equal(softnetReady(softnetDir, owner), false)
+    chmodSync(path.join(softnetDir, 'softnet'), 0o4755)
+    chmodSync(softnetDir, 0o777)
+    assert.equal(softnetReady(softnetDir, owner), false)
+    chmodSync(softnetDir, 0o755)
+    chmodSync(dir, 0o777)
+    assert.equal(softnetReady(softnetDir, owner), false)
+    chmodSync(dir, 0o755)
+    // A link to a directory is not one.
+    const linked = path.join(dir, 'linked')
+    symlinkSync(softnetDir, linked)
+    assert.equal(softnetReady(linked, owner), false)
+    assert.equal(softnetReady(softnetDir, owner), true)
   })
 
   it('U2.6 gives a macOS clone a new serial number as well as a MAC address', async () => {
