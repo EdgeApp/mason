@@ -33,6 +33,7 @@ import {
   type CloudSetting,
 } from './pools.js'
 import { parseLocalSize } from './vmhost.js'
+import { ProviderError } from './digitalocean.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -849,21 +850,53 @@ export async function work(ctx: Stage) {
       delete fake.failing.get
       assert.equal((await finish(id)).status, 'succeeded')
       const name = machines()[0]!.provider_id as string
-      // Its destroy fails when it retires: the row goes, and the VM later.
-      fake.failing.destroy = new LinkError('The link closed', 'closed')
+      // Its destroy is rate-limited when it retires: the row stays
+      // retiring, and counts, until the sweep destroys the VM.
+      fake.failing.destroy = new ProviderError('Too many requests', 'rate')
       offset += 2 * MINUTE
-      await c.until(() => machines().length === 0, 20_000, 'it retires')
-      assert(fake.vms.has(name))
-      assert(
-        logs.some((line) =>
-          line.includes(`was not destroyed: The link closed`),
-        ),
+      await c.until(
+        () =>
+          logs.some((line) =>
+            line.includes(`was not destroyed: Too many requests`),
+          )
+            ? true
+            : undefined,
+        20_000,
+        'it retires',
       )
+      // So is the sweep: asked again, not given up.
+      const sweeps = fake.destroys
+      await c.until(
+        () => (fake.destroys > sweeps + 2 ? true : undefined),
+        20_000,
+        'the sweep asks again',
+      )
+      assert(fake.vms.has(name))
+      const [retiring] = machines()
+      assert.deepEqual(
+        [retiring!.state, retiring!.provider_id, retiring!.destroyed_at],
+        ['retiring', name, null],
+      )
+      assert.match(retiring!.error as string, /Too many requests/)
+      // A link that drops is asked again too.
+      fake.failing.destroy = new LinkError('The link closed', 'closed')
+      const closed = fake.destroys
+      await c.until(
+        () => (fake.destroys > closed + 1 ? true : undefined),
+        20_000,
+        'the sweep asks again',
+      )
+      assert.equal(machines()[0]!.state, 'retiring')
       delete fake.failing.destroy
       await c.until(
         () => (!fake.vms.has(name) ? true : undefined),
         10_000,
         'the VM is swept',
+      )
+      await c.until(
+        () => (machines().length === 0 ? true : undefined),
+        10_000,
+        'its row is destroyed',
       )
       assert.equal(failedPasses(), before)
     })

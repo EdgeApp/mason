@@ -14,6 +14,7 @@ import { imageById } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
   DigitalOcean,
+  isTransient,
   ProviderError,
   SNAPSHOT_GB_MONTH,
   type Catalog,
@@ -604,11 +605,13 @@ export class Pools {
     { certificateHash: string; secret: string; since?: number }
   >()
   /**
-   * VMs whose create failed after the host may have made them (the link
-   * dropped mid-create), by name with their account: removed on the next
-   * passes, while the host is offline too.
+   * Machines still to destroy, by provider ID with their account: VMs whose
+   * create failed after the host may have made them (the link dropped
+   * mid-create), and retired machines whose destroy failed, with their row,
+   * which counts until the destroy is done. Asked again on the next passes,
+   * while the provider is offline or rate-limited too.
    */
-  private readonly strays = new Map<string, string>()
+  private readonly strays = new Map<string, { account: string; row?: number }>()
   /** Consecutive failed first boots of machines made from a snapshot, by snapshot. */
   private readonly snapshotFailures = new Map<number, number>()
   /** Pools waiting after a provider failure, until a time, with the reason. */
@@ -998,7 +1001,11 @@ export class Pools {
     if (
       machines.filter(
         (machine) =>
-          machine.state !== 'retiring' && machine.state !== 'snapshotting',
+          // One retiring now goes soon; one whose destroy failed counts.
+          !(
+            (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
+            machine.state === 'snapshotting'
+          ),
       ).length >= pool.maxNodes
     )
       return {
@@ -1311,7 +1318,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       // provider's own refusal (no room, or the host offline before the
       // request left) made nothing.
       if (onVmHost(pool) && !(error instanceof ProviderError)) {
-        this.strays.set(name, pool.account)
+        this.strays.set(name, { account: pool.account })
         await this.sweepStrays()
       }
       const reason =
@@ -1326,30 +1333,54 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     }
   }
 
-  /** Removes the VMs failed creates may have left, each once its host answers. */
+  /**
+   * Destroys the machines failed creates may have left and those whose
+   * destroy failed when they retired, each once its provider answers. A
+   * retired machine's row is destroyed with it; until then it counts
+   * toward the pool's Max machines and the month's spend. A master that
+   * restarted finds those rows still `retiring`.
+   */
   private async sweepStrays(): Promise<void> {
-    // A host that is offline, or whose link dropped, is asked once a pass.
+    for (const row of this.machines())
+      if (
+        row.state === 'retiring' &&
+        row.provider_id != null &&
+        !this.retiring.has(row.id) &&
+        !this.strays.has(row.provider_id)
+      ) {
+        const account = this.accountOf(row)
+        if (account != null)
+          this.strays.set(row.provider_id, { account, row: row.id })
+      }
+    // A provider that is offline, rate-limited or whose link dropped is
+    // asked once a pass.
     const waiting = new Set<string>()
-    for (const [name, account] of this.strays) {
+    for (const [name, { account, row }] of this.strays) {
       if (waiting.has(account)) continue
       const provider = this.providerOf(account)
-      if (provider == null) {
-        this.strays.delete(name)
-        continue
-      }
-      try {
-        await provider.destroy(name)
-        this.strays.delete(name)
-      } catch (error) {
-        // An offline host, or a link that dropped, is tried on the next
-        // pass; any other answer is final.
-        const transient =
-          (error instanceof ProviderError && error.kind === 'unavailable') ||
-          (error instanceof LinkError &&
-            (error.code === 'closed' || error.code === 'timeout'))
-        if (transient) waiting.add(account)
-        else this.strays.delete(name)
-      }
+      let error: unknown
+      if (provider != null)
+        try {
+          await provider.destroy(name)
+        } catch (caught) {
+          error = caught
+          // Asked again on the next pass; any other answer is final.
+          const transient =
+            isTransient(caught) ||
+            (caught instanceof LinkError &&
+              (caught.code === 'closed' || caught.code === 'timeout'))
+          if (transient) {
+            waiting.add(account)
+            continue
+          }
+        }
+      this.strays.delete(name)
+      if (row != null)
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=COALESCE(?,error) WHERE id=? AND state='retiring'",
+          )
+          .run(this.now(), error == null ? null : (error as Error).message, row)
     }
   }
 
@@ -1591,22 +1622,28 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           )
         }
       }
-      // A destroy that fails leaves the machine to the stray sweep, which
-      // asks again while the failure is transient: the pass goes on.
-      let failed: string | null = null
+      // A destroy that fails leaves the machine `retiring`, with why, to
+      // the stray sweep, which asks again while the failure is transient:
+      // the pass goes on, and the machine still counts until it is gone.
       try {
         await provider.destroy(row.provider_id)
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
+          )
+          .run(this.now(), row.id)
       } catch (error) {
-        failed = (error as Error).message
+        const failed = (error as Error).message
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='retiring',error=? WHERE id=?",
+          )
+          .run(failed, row.id)
         const account = this.accountOf(row)
-        if (account != null) this.strays.set(row.provider_id, account)
+        if (account != null)
+          this.strays.set(row.provider_id, { account, row: row.id })
         this.log(`Machine ${row.id} was not destroyed: ${failed}`)
       }
-      this.db
-        .prepare(
-          "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=COALESCE(?,error) WHERE id=?",
-        )
-        .run(this.now(), failed, row.id)
     } finally {
       this.retiring.delete(row.id)
     }

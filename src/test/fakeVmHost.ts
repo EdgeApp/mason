@@ -273,7 +273,10 @@ export class FakeVmHost {
     return { name, state: 'running', os: vm.os, ip: vm.ip }
   }
 
+  /** Destroys asked for, failed ones included. */
+  destroys = 0
   async destroy(name: string): Promise<void> {
+    this.destroys++
     this.check('destroy')
     await this.stop(name)
     this.vms.delete(name)
