@@ -1004,7 +1004,16 @@ export class TestMachines extends EventEmitter {
             `the VM host of machine ${row.id} is not known`,
             'unreachable',
           )
-        return provider.tunnel(address.slice('vm:'.length), port)
+        // A host whose link is down (its worker restarting) is tried
+        // again, as a machine that does not answer yet.
+        try {
+          return await provider.tunnel(address.slice('vm:'.length), port)
+        } catch (error) {
+          throw new OnwardError(
+            `the VM host of machine ${row.id} did not open a stream: ${(error as Error).message}`,
+            'unreachable',
+          )
+        }
       },
     }
   }

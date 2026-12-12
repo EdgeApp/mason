@@ -43,7 +43,7 @@ import {
 import { MasterDatabase } from '../database.js'
 import { OnwardConnections } from '../relay/onward.js'
 import type { Actor } from '../roles.js'
-import type { RemoteVmHost } from '../vmhosts.js'
+import { VmHostUnavailable, type RemoteVmHost } from '../vmhosts.js'
 import { resolve } from './catalog.js'
 import { TestMachines } from './machines.js'
 import {
@@ -830,7 +830,10 @@ describe('Test machines on VM hosts', () => {
     })
 
     /** A Mac's provider whose VMs are one fake machine, reached only through its tunnel. */
-    async function rig(budget = 0): Promise<{
+    async function rig(
+      budget = 0,
+      tunnelFailures = 0,
+    ): Promise<{
       machines: TestMachines
       machine: FakeMachine
       creates: MachineSpec[]
@@ -864,6 +867,9 @@ describe('Test machines on VM hosts', () => {
         list: async () => await Promise.resolve([]),
         tunnel: (id: string, port: number): Duplex => {
           tunnels.push([id, port])
+          // The host's worker restarting: its link is down for a moment.
+          if (tunnels.length <= tunnelFailures)
+            throw new VmHostUnavailable('kefir is not connected')
           return connect({ host: '127.0.0.1', port: machine.port })
         },
       }
@@ -939,6 +945,20 @@ describe('Test machines on VM hosts', () => {
         userData,
         /launchctl kickstart -k system\/com\.openssh\.sshd/,
       )
+    })
+
+    it('U6.15 a host whose link is down when the machine is first reached is tried again, and the machine comes up', async () => {
+      const r = await rig(0, 2)
+      const made = await r.machines.create(lease, {
+        platform: { os: 'ubuntu', arch: 'arm64' },
+        ttlMinutes: 30,
+        purpose: 'E9',
+      })
+      await until(
+        () => r.machines.row(made.id)?.state === 'ready',
+        'the machine ready',
+      )
+      assert.ok(r.tunnels.length > 2)
     })
 
     it('U6.14 a spend that cannot be read holds back no VM host’s machine', async () => {
