@@ -611,7 +611,10 @@ export class Pools {
    * which counts until the destroy is done. Asked again on the next passes,
    * while the provider is offline or rate-limited too.
    */
-  private readonly strays = new Map<string, { account: string; row?: number }>()
+  private readonly strays = new Map<
+    string,
+    { account: string; row?: number; after?: number }
+  >()
   /** Consecutive failed first boots of machines made from a snapshot, by snapshot. */
   private readonly snapshotFailures = new Map<number, number>()
   /** Pools waiting after a provider failure, until a time, with the reason. */
@@ -1336,9 +1339,11 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
   /**
    * Destroys the machines failed creates may have left and those whose
    * destroy failed when they retired, each once its provider answers. A
-   * retired machine's row is destroyed with it; until then it counts
-   * toward the pool's Max machines and the month's spend. A master that
-   * restarted finds those rows still `retiring`.
+   * retired machine's row is destroyed with it, only once the destroy
+   * succeeds (a machine already gone is a success); until then it counts
+   * toward the pool's Max machines and the month's spend. A provider that
+   * refuses for good (a revoked token) is asked again an hour later. A
+   * master that restarted finds those rows still `retiring`.
    */
   private async sweepStrays(): Promise<void> {
     for (const row of this.machines())
@@ -1355,22 +1360,37 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     // A provider that is offline, rate-limited or whose link dropped is
     // asked once a pass.
     const waiting = new Set<string>()
-    for (const [name, { account, row }] of this.strays) {
-      if (waiting.has(account)) continue
+    for (const [name, stray] of this.strays) {
+      const { account, row } = stray
+      if (waiting.has(account) || (stray.after ?? 0) > this.now()) continue
       const provider = this.providerOf(account)
-      let error: unknown
       if (provider != null)
         try {
           await provider.destroy(name)
-        } catch (caught) {
-          error = caught
-          // Asked again on the next pass; any other answer is final.
+        } catch (error) {
+          // Asked again on the next pass.
           const transient =
-            isTransient(caught) ||
-            (caught instanceof LinkError &&
-              (caught.code === 'closed' || caught.code === 'timeout'))
+            isTransient(error) ||
+            (error instanceof LinkError &&
+              (error.code === 'closed' || error.code === 'timeout'))
           if (transient) {
             waiting.add(account)
+            continue
+          }
+          // Any other answer is final for a VM a failed create may have
+          // left; a machine's row keeps it counted, and it is asked again
+          // an hour later.
+          if (row != null) {
+            const message = (error as Error).message
+            stray.after = this.now() + 3_600_000
+            this.db
+              .prepare(
+                "UPDATE cloud_machines SET error=? WHERE id=? AND state='retiring'",
+              )
+              .run(message, row)
+            this.log(
+              `Machine ${row} was not destroyed: ${message}; asking again in an hour`,
+            )
             continue
           }
         }
@@ -1378,9 +1398,9 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       if (row != null)
         this.db
           .prepare(
-            "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=COALESCE(?,error) WHERE id=? AND state='retiring'",
+            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=? AND state='retiring'",
           )
-          .run(this.now(), error == null ? null : (error as Error).message, row)
+          .run(this.now(), row)
     }
   }
 
@@ -1504,14 +1524,30 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     why: string,
   ): Promise<void> {
     this.pending.delete(row.id)
+    let failed: string | undefined
     if (row.provider_id != null)
-      await provider.destroy(row.provider_id).catch(() => undefined)
+      await provider.destroy(row.provider_id).catch((error: unknown) => {
+        failed = (error as Error).message
+      })
     // A node a person already removed stays removed.
     if (
       row.fingerprint != null &&
       this.options.registry.get(row.fingerprint) != null
     )
       this.options.registry.remove(row.fingerprint)
+    // A destroy that failed (a VM host offline, say) leaves the machine
+    // `retiring`, still counted, to the stray sweep.
+    const account = this.accountOf(row)
+    if (failed != null && row.provider_id != null && account != null) {
+      this.db
+        .prepare(
+          "UPDATE cloud_machines SET state='retiring',error=? WHERE id=?",
+        )
+        .run(`${why}; it was not destroyed: ${failed}`, row.id)
+      this.strays.set(row.provider_id, { account, row: row.id })
+      this.log(`Machine ${row.id} was not destroyed (${why}): ${failed}`)
+      return
+    }
     this.db
       .prepare(
         "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",

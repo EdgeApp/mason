@@ -901,6 +901,78 @@ export async function work(ctx: Stage) {
       assert.equal(failedPasses(), before)
     })
 
+    it('U4.26 a machine whose destroy is refused for good, or that is discarded while its host is offline, stays counted until it is gone', async () => {
+      offset += 10 * MINUTE + 1000
+      const ready = async (): Promise<Json> => {
+        assert.equal((await finish(await run())).status, 'succeeded')
+        return machines().find((row) => row.state === 'ready')!
+      }
+      // A refusal that is not transient (a revoked token): the row stays
+      // retiring with why, and the destroy is asked again an hour later.
+      const first = await ready()
+      fake.failing.destroy = new ProviderError(
+        'Unable to authenticate you',
+        'auth',
+      )
+      offset += 2 * MINUTE
+      await c.until(
+        () =>
+          logs.some((line) =>
+            line.includes(
+              `Machine ${first.id} was not destroyed: Unable to authenticate you; asking again in an hour`,
+            ),
+          )
+            ? true
+            : undefined,
+        20_000,
+        'the refusal',
+      )
+      const asked = fake.destroys
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.equal(fake.destroys, asked)
+      const refused = machines().find((row) => row.id === first.id)!
+      assert.deepEqual(
+        [refused.state, refused.destroyed_at, refused.error],
+        ['retiring', null, 'Unable to authenticate you'],
+      )
+      delete fake.failing.destroy
+      offset += 61 * MINUTE
+      await c.until(
+        () => (machines().length === 0 ? true : undefined),
+        20_000,
+        'it is destroyed an hour later',
+      )
+      assert(!fake.vms.has(first.provider_id as string))
+      // A discard while the host is offline leaves its VM to the sweep.
+      offset += 10 * MINUTE + 1000
+      const second = await ready()
+      fake.online = false
+      try {
+        await pools().discard(
+          second,
+          pools().providerOf(account),
+          'Pairing timed out',
+        )
+        const left = machines().find((row) => row.id === second.id)!
+        assert.equal(left.state, 'retiring')
+        assert.match(
+          left.error as string,
+          /^Pairing timed out; it was not destroyed: /,
+        )
+        assert(fake.vms.has(second.provider_id as string))
+      } finally {
+        fake.online = true
+      }
+      await c.until(
+        () =>
+          machines().length === 0 && !fake.vms.has(second.provider_id as string)
+            ? true
+            : undefined,
+        20_000,
+        'the VM is swept once the host answers',
+      )
+    })
+
     it('U4.25 a job’s setup goes to a Linux pool before a macOS pool listed first', async () => {
       await c.master.master!.settings.set(admin, 'cloud', {
         monthlyBudget: 0,
