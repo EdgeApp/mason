@@ -497,6 +497,12 @@ export class TestMachines extends EventEmitter {
   private readonly destroys = new Map<string, Promise<void>>()
   /** Machines the provider is making, until its answer is recorded. */
   private readonly making = new Map<string, Promise<void>>()
+  /**
+   * When the provider's answer came, by machine still creating: the stuck
+   * window runs from then, so an hour's image pull on a VM host is not
+   * counted against the machine's time to answer.
+   */
+  private readonly madeAt = new Map<string, number>()
   /** Why the latest attempt to reach a creating machine failed. */
   private readonly lastFailure = new Map<string, string>()
   /** Output bytes kept, by machine. */
@@ -1071,6 +1077,7 @@ export class TestMachines extends EventEmitter {
           'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
         )
         .run(made.id, made.address ?? null, made.port ?? null, id)
+      this.madeAt.set(id, this.now())
       made.recorded()
     }
     for (;;) {
@@ -1643,14 +1650,25 @@ export class TestMachines extends EventEmitter {
       },
       {
         kind: 'testMachines stuck',
-        due: (now): string[] =>
-          (
+        // Past the window since it was asked for and since the provider
+        // answered; never while the provider is still making it.
+        due: (now): string[] => {
+          for (const id of this.madeAt.keys())
+            if (this.creating(id) == null) this.madeAt.delete(id)
+          return (
             this.db
               .prepare(
                 "SELECT id FROM test_machines WHERE state='creating' AND created_at<=?",
               )
               .all(now - stuckMs) as Array<{ id: string }>
-          ).map((row) => row.id),
+          )
+            .map((row) => row.id)
+            .filter(
+              (id) =>
+                !this.making.has(id) &&
+                (this.madeAt.get(id) ?? 0) <= now - stuckMs,
+            )
+        },
         reap: async (id): Promise<void> => {
           await this.destroy(
             masterActor('reaper stuck'),
