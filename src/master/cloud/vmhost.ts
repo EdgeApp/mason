@@ -146,6 +146,12 @@ export class IdentityResetFailed extends Error {}
 const unknownVm = (error: unknown): boolean =>
   /did not make|is not a Mason VM/.test((error as Error).message)
 
+/** A Proxmox VM's guest agent did not answer, or a script in it did not end, within the host's wait. */
+const agentGaveUp = (error: unknown): boolean =>
+  /guest agent did not answer|did not end in time/.test(
+    (error as Error).message,
+  )
+
 /**
  * A VM host as a pool's cloud provider. A machine is a VM made from the
  * pool's image or its snapshot, then its first-boot script run over SSH
@@ -257,7 +263,9 @@ export class VmHostProvider implements CloudProvider {
   /**
    * Follows a Proxmox VM's first boot through its guest agent, which the
    * boot installs first: the VM is `active` once it succeeded, and its
-   * pool hears at once why it failed, or that no agent answered.
+   * pool hears at once why it failed, or that no agent answered. Only that
+   * ends the watch, or the VM gone: a host that fails to answer is asked
+   * again.
    */
   private async watchFirstBoot(
     name: string,
@@ -277,10 +285,14 @@ export class VmHostProvider implements CloudProvider {
           this.setups.delete(name)
           return
         }
-        if (!(error instanceof VmHostUnavailable)) {
+        // The VM's own failure: its guest agent never answered, or the
+        // status read never ended.
+        if (agentGaveUp(error)) {
           setup.error = `Its first-boot script did not report: ${(error as Error).message}`
           return
         }
+        // A link that dropped or timed out, or the host or its API failing,
+        // says nothing of the VM: it is asked again.
         output = 'running'
       }
       if (this.setups.get(name) !== setup) return

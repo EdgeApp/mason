@@ -93,10 +93,10 @@ export class FakeVmHost {
     return this.reported
   }
 
-  /** An error `get` or `destroy` throws while set, as a host failing to answer. */
-  failing: Partial<Record<'get' | 'destroy', Error>> = {}
+  /** An error a call throws while set, as a host failing to answer. */
+  failing: Partial<Record<'get' | 'destroy' | 'provision', Error>> = {}
 
-  private check(call?: 'get' | 'destroy'): void {
+  private check(call?: 'get' | 'destroy' | 'provision'): void {
     if (!this.online) throw new VmHostUnavailable('The fake VM host is offline')
     const error = call == null ? undefined : this.failing[call]
     if (error != null) throw error
@@ -163,7 +163,7 @@ export class FakeVmHost {
     script: string,
     options: { asRoot?: boolean } = {},
   ): Promise<ProvisionResult> {
-    this.check()
+    this.check('provision')
     const vm = this.own(name)
     this.scripts.push({ name, script, asRoot: options.asRoot === true })
     // How a Proxmox VM's first boot ended, read through its guest agent.

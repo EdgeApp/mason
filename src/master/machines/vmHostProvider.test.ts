@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Duplex } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, it } from 'mocha'
+import { LinkError } from '../../link/link.js'
 import type {
   ProxmoxFacts,
   TartFacts,
@@ -767,6 +768,36 @@ describe('Test machines on VM hosts', () => {
       ((await settle('mason-pool-t-3')) as Error).message,
       'Its identity could not be set (1): mv: cannot move: Read-only file system',
     )
+    // A link that drops or a host that fails to answer ends nothing: the
+    // watch asks again; an agent that never answered ends it.
+    fake.firstBoot = 'running\n'
+    await cloud.create(spec('mason-pool-t-5'))
+    for (const failure of [
+      new LinkError('Link closed', 'closed'),
+      new LinkError('vmhost.provision timed out', 'timeout'),
+      new Error('Proxmox answered 500: got timeout'),
+    ]) {
+      fake.failing.provision = failure
+      await delay(30)
+    }
+    delete fake.failing.provision
+    assert.equal((await cloud.get('mason-pool-t-5'))!.status, 'new')
+    fake.firstBoot = 'first-boot 0\n'
+    assert.equal(
+      ((await settle('mason-pool-t-5')) as ProviderMachine).status,
+      'active',
+    )
+    fake.firstBoot = 'running\n'
+    await cloud.create(spec('mason-pool-t-6'))
+    fake.failing.provision = new LinkError(
+      "mason-pool-t-6's guest agent did not answer: 500 QEMU guest agent is not running",
+    )
+    const silent = await settle('mason-pool-t-6')
+    delete fake.failing.provision
+    assert(silent instanceof ProviderError, String(silent))
+    assert.match(silent.message, /did not report: .*guest agent did not answer/)
+    await cloud.destroy('mason-pool-t-5')
+    await cloud.destroy('mason-pool-t-6')
     // A destroyed VM is no longer followed.
     fake.firstBoot = 'running\n'
     await cloud.create(spec('mason-pool-t-4'))
