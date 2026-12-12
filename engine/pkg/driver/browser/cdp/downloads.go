@@ -25,10 +25,12 @@ package cdp
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-rod/rod/lib/proto"
 )
@@ -176,4 +178,34 @@ func placeDownload(dir, guid, suggested string) (string, error) {
 		return "", fmt.Errorf("save the download as %s: %w", name, err)
 	}
 	return name, nil
+}
+
+// partialSettle bounds how long removePartialDownloads waits for Chrome to
+// stop writing a canceled download.
+var partialSettle = 2 * time.Second
+
+// removePartialDownloads removes the files canceled downloads leave in dir
+// under their GUIDs. Chrome does not always remove a canceled download's
+// partial file, and may write it once more after the cancel, so the
+// removal is repeated until a pass finds none of them, for up to
+// partialSettle.
+func removePartialDownloads(dir string, guids []string) {
+	if len(guids) == 0 {
+		return
+	}
+	deadline := time.Now().Add(partialSettle)
+	for first := true; ; first = false {
+		found := false
+		for _, guid := range guids {
+			if err := os.Remove(filepath.Join(dir, guid)); err == nil {
+				found = true
+			} else if !os.IsNotExist(err) {
+				log.Printf("[browser] waitForDownload: remove canceled download %s: %v", guid, err)
+			}
+		}
+		if (!found && !first) || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }

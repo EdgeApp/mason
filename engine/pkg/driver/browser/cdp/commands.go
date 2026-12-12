@@ -2195,6 +2195,7 @@ func (d *Driver) waitForDownload(step *flow.WaitForDownloadStep) *core.CommandRe
 		if err := d.denyDownloads(); err != nil {
 			log.Printf("[browser] waitForDownload: deny downloads again: %v", err)
 		}
+		var canceled []string
 		for guid, dl := range seen {
 			if !dl.active {
 				continue
@@ -2202,7 +2203,9 @@ func (d *Driver) waitForDownload(step *flow.WaitForDownloadStep) *core.CommandRe
 			if err := (proto.BrowserCancelDownload{GUID: guid}).Call(d.browser); err != nil {
 				log.Printf("[browser] waitForDownload: cancel download %s: %v", guid, err)
 			}
+			canceled = append(canceled, guid)
 		}
+		removePartialDownloads(downloadDir, canceled)
 	}()
 
 	// Enable download behavior

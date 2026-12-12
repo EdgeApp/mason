@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.7.0 (2026-12-12)
+
 - added: Nodes share headless Chrome browsers as test devices, by capability. Each node's engine probes its installed Chrome stable (else the downloaded Chromium) with a lease's own flags for `gpu`, `videoDecode` and `hevc` at its start, on Re-check and when the browser or GPU driver changes. Settings → Browsers has a block per node with the detected capabilities, when they were checked, Re-check, and a count of 0–16 (0 is off) for each set it supports (Generic with the GPU off, GPU, GPU + video decode, GPU + video decode + HEVC); `GET`/`PUT /api/v2/nodes/:fingerprint/browsers` and `POST …/browsers/check` take the same for scripts. A browser is leased like a phone, `select: {platform: "web", features: [...]}` or `mason lease --platform web --feature gpu`, which takes the least capable match on the owner and then across the mesh, and is driven with flows, screenshots, recordings and a live stream. Each lease gets a fresh profile, deleted when it ends. A capability that is no longer detected withdraws its sets, keeps their counts and says so on the page. The Devices tab shows a browser's features (EdgeApp/mason#30).
 
 ## 2.6.0 (2026-12-11)
