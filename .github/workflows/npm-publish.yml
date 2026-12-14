@@ -1,0 +1,86 @@
+# Publishes Mason's npm packages, which Mason built and attached to the
+# GitHub release, through npm trusted publishing (OIDC): no npm token exists.
+# Mason's npm-publish stage (src/release/npmPublish.ts) dispatches this with
+# the SHA-256 of each tarball it built; this job builds nothing and never
+# checks out the repository. It downloads the two files from the public
+# release, refuses any whose hash differs, and publishes exactly those bytes,
+# types first. docs/npm-publishing.md is the runbook.
+name: npm publish
+run-name: npm publish ${{ inputs.version }} (${{ inputs.request }})
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      dist-tag:
+        required: true
+        type: choice
+        options: [latest, next]
+      release:
+        required: true
+        type: string
+      request:
+        required: true
+        type: string
+      mason-types-sha256:
+        required: true
+        type: string
+      mason-sha256:
+        required: true
+        type: string
+      dry-run:
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - name: npm 11.5.1 or later, for trusted publishing
+        run: npm install -g npm@11.17.0 && npm --version
+      - name: Download Mason's tarballs and check them against the hashes Mason sent
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE: ${{ inputs.release }}
+          TYPES_SHA256: ${{ inputs.mason-types-sha256 }}
+          MASON_SHA256: ${{ inputs.mason-sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          [[ "$RELEASE" == "v$VERSION" ]]
+          [[ "$TYPES_SHA256" =~ ^[0-9a-f]{64}$ && "$MASON_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          mkdir packs && cd packs
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE"
+          for file in "edge.app-mason-types-$VERSION.tgz" "edge.app-mason-$VERSION.tgz"; do
+            curl -fsSL --retry 3 -o "$file" "$base/$file"
+          done
+          printf '%s  %s\n' "$TYPES_SHA256" "edge.app-mason-types-$VERSION.tgz" \
+                            "$MASON_SHA256" "edge.app-mason-$VERSION.tgz" | sha256sum -c -
+      - name: Publish, types first
+        env:
+          VERSION: ${{ inputs.version }}
+          DIST_TAG: ${{ inputs.dist-tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          for name in mason-types mason; do
+            tgz="packs/edge.app-$name-$VERSION.tgz"
+            if npm view "@edge.app/$name@$VERSION" version >/dev/null 2>&1; then
+              echo "@edge.app/$name@$VERSION is already published"; continue
+            fi
+            npm publish "$tgz" --access public --tag "$DIST_TAG" \
+              $([ "$DRY_RUN" = true ] && echo --dry-run)
+          done
