@@ -3,6 +3,7 @@
 ## Unreleased
 
 - changed: The `mason` command and its JavaScript client are the npm package `@edge.app/mason` (formerly `@edge.app/mason-cli`), with the Go `mason` for macOS on Apple silicon and Linux x86_64 bundled as `bin/mason-<platform>-<arch>` and the engine drivers in `drivers/`: `npm install -D @edge.app/mason` needs nothing compiled or downloaded at install, and `npx --no-install mason` runs it. On another platform the package still installs and the client still connects to a target; `MASON_CLI_BIN` (or `mason` on `PATH`) supplies the binary. `@edge.app/mason-types` is published beside it at the same version. `npm run pack:npm` packs exactly these two tarballs and `SHA256SUMS.npm`, and refuses a tarball over 70 MiB. The release's Go binaries are built with `-s -w`, as `.goreleaser.yml` builds them.
+- added: Mason's `build` workflow has an `npm` stage, beside `mason` and `mason-cli`, that packs `@edge.app/mason-types` and `@edge.app/mason` at the run's version into the run's `npm` artifact with `SHA256SUMS.npm`. With `publish` on, the `github` stage waits for it and uploads the two npm tarballs and `SHA256SUMS.npm` to the release beside the install tarballs. `docs/npm-publishing.md` describes the artifact.
 - removed: The npm service package (the old `@edge.app/mason`, with `masond`), and the per-platform packages `@edge.app/mason-cli-<platform>` and `@edge.app/mason-<platform>`. The service installs from the GitHub release through `install.sh`, as before, and no longer looks for `mason-engine` in an npm package.
 
 ## 2.8.0 (2026-12-13)
