@@ -77,6 +77,12 @@ function Facts({ stage, now }: { stage: StageView; now: number }): JSX.Element {
           <dd className="m-t-mono">{stage.node}</dd>
         </>
       )}
+      {stage.status === 'queued' && stage.reason != null && (
+        <>
+          <dt>Waiting</dt>
+          <dd>{stage.reason}</dd>
+        </>
+      )}
       {stage.attempt > 1 && (
         <>
           <dt>Attempt</dt>
