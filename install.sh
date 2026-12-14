@@ -220,8 +220,11 @@ fetch "$(asset install.sh)" "$work/install.sh" "${auth[@]}" -H 'Accept: applicat
 
 # The tarball must match the release's $sums.
 expected=$(awk -v f="$tarball" '$2 == f {print $1}' "$work/$sums")
-if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$work/$tarball" | awk '{print $1}')
-else actual=$(shasum -a 256 "$work/$tarball" | awk '{print $1}'); fi
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+actual=$(sha256_of "$work/$tarball")
 [[ -n $expected && $expected == "$actual" ]] || fail "checksum mismatch for $tarball: refusing to install it"
 
 # The conditioner keeps its releases beside its certificate, state and env.
@@ -239,6 +242,25 @@ else
   # The release stays beside the install, so a master here can serve and push it.
   ${as_root[@]+"${as_root[@]}"} mkdir -p "$dest.partial/release"
   ${as_root[@]+"${as_root[@]}"} cp "$work/$sums" "$work/$tarball" "$work/install.sh" "$dest.partial/release/"
+  # Releases that ship the same Node.js share $prefix/node/<its version>, so
+  # its path, and a macOS Local Network grant to it, outlasts updates. A
+  # different runtime of that version stays where it is, and the release
+  # keeps and runs its own node/.
+  node_version=$(cat "$dest.partial/node-version" 2>/dev/null || true)
+  if [[ $node_version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -e $dest.partial/node/bin/node && ! -L $dest.partial/node ]]; then
+    shared=$prefix/node/$node_version
+    if [[ ! -e $shared/bin/node ]]; then
+      ${as_root[@]+"${as_root[@]}"} rm -rf "$shared"
+      ${as_root[@]+"${as_root[@]}"} mkdir -p "$prefix/node"
+      ${as_root[@]+"${as_root[@]}"} mv "$dest.partial/node" "$shared"
+      ${as_root[@]+"${as_root[@]}"} ln -s "../node/$node_version" "$dest.partial/node"
+    elif [[ $(sha256_of "$shared/bin/node") == "$(sha256_of "$dest.partial/node/bin/node")" ]]; then
+      ${as_root[@]+"${as_root[@]}"} rm -rf "$dest.partial/node"
+      ${as_root[@]+"${as_root[@]}"} ln -s "../node/$node_version" "$dest.partial/node"
+    else
+      echo "Node $node_version in $prefix/node differs from this release's: the release runs its own"
+    fi
+  fi
   echo "$actual" | ${as_root[@]+"${as_root[@]}"} tee "$dest.partial/.sha256" >/dev/null
   ${as_root[@]+"${as_root[@]}"} rm -rf "$dest"
   ${as_root[@]+"${as_root[@]}"} mv "$dest.partial" "$dest"
