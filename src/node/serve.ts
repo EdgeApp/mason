@@ -925,6 +925,11 @@ export async function startNode(
       tail: systemLogTail,
       ...(localTail == null ? {} : { localTail }),
     })
+    // What the master assigned, until pairing knows it. Declared before the
+    // worker starts: its first system scan reads it.
+    let localAssignment:
+      | { name: string; type: string; labels: string[] }
+      | undefined
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined
     const workerDb = databases.get('worker.sqlite')
@@ -1043,9 +1048,6 @@ export async function startNode(
         log(webNotice)
       }
     }
-    let localAssignment:
-      | { name: string; type: string; labels: string[] }
-      | undefined
     const workerMethods = (): MethodTable => ({
       requests: {
         ...worker?.methods().requests,
@@ -1098,6 +1100,7 @@ export async function startNode(
         onLink: (opened) => {
           testDevicesNode.linkUp()
           worker?.flushSoon()
+          worker?.linkOpened()
           logForwarder?.connected()
           replicaLink?.connected(opened)
           void hostRuntime

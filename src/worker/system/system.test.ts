@@ -38,7 +38,12 @@ import { FakeApple } from '../../test/fakeApple.js'
 import { FakeMac, fakeXcode } from '../../test/fakeMac.js'
 import type { FullInventory } from '../inventory.js'
 import { scanXcodes } from '../inventory.js'
-import { systemInventory, xcodeLaunches } from './index.js'
+import {
+  systemInventory,
+  systemRun,
+  xcodeLaunches,
+  type SystemRun,
+} from './index.js'
 import {
   checklist,
   performItem,
@@ -515,6 +520,47 @@ describe('Node software', () => {
         itemContext(macs[0]!, xips.url, new Map()),
       ),
       /downloadPlatform failed/,
+    )
+  })
+
+  it('a scan aborted while its command runs kills the command and rejects', async () => {
+    const controller = new AbortController()
+    const started = Date.now()
+    const sleeping = systemRun('sleep', ['30'], { signal: controller.signal })
+    setTimeout(() => controller.abort(new Error('stopping')), 50)
+    const result = await sleeping
+    assert.notEqual(result.code, 0)
+    assert(Date.now() - started < 10_000)
+    // systemInventory runs nothing more once aborted.
+    const ran: string[] = []
+    await assert.rejects(
+      systemInventory({
+        os: 'linux',
+        arch: 'x64',
+        xcodes: [],
+        signal: controller.signal,
+        run: async (command): ReturnType<SystemRun> => {
+          ran.push(command)
+          return await Promise.resolve({ code: 0, stdout: '', stderr: '' })
+        },
+      }),
+      /stopping/,
+    )
+    assert.deepEqual(ran, [])
+    // A run that ends after the abort rejects instead of returning facts.
+    const late = new AbortController()
+    await assert.rejects(
+      systemInventory({
+        os: 'linux',
+        arch: 'x64',
+        xcodes: [],
+        signal: late.signal,
+        run: async (): ReturnType<SystemRun> => {
+          late.abort(new Error('stopped meanwhile'))
+          return await Promise.resolve({ code: 0, stdout: '', stderr: '' })
+        },
+      }),
+      /stopped meanwhile/,
     )
   })
 
@@ -1793,5 +1839,55 @@ export async function use(ctx: Stage) {
         )
       },
     )
+  })
+})
+
+describe('A Linux worker started through serve', function () {
+  this.timeout(60_000)
+  it('U1.2 answers worker.state with its apt packages on its first link', async () => {
+    // The worker reads its OS from the platform: this one is Linux.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    let c: Cluster | undefined
+    try {
+      const calls: string[] = []
+      c = await cluster(path.join(root(), 'cluster'), {
+        workers: [
+          {
+            // No node type: nothing the master sends scans its system again.
+            name: 'linux-dev',
+            workerOptions: {
+              systemRun: async (command): ReturnType<SystemRun> => {
+                calls.push(command)
+                return await Promise.resolve(
+                  command === 'dpkg-query'
+                    ? { code: 0, stdout: 'git\ncurl\n', stderr: '' }
+                    : { code: 1, stdout: '', stderr: 'not here' },
+                )
+              },
+            },
+          },
+        ],
+      })
+      const master = c.master.master!
+      const fingerprint = c.fingerprint('linux-dev')
+      await c.until(
+        () => master.scheduler.inventoryOf(fingerprint)?.system?.apt,
+        20000,
+        'the worker’s apt packages',
+      )
+      const link = master.registry.link(fingerprint)!
+      const state = (await link.request('worker.state')) as {
+        inventory: FullInventory
+      }
+      assert.equal(state.inventory.os, 'linux')
+      assert.deepEqual(state.inventory.system?.apt, ['git', 'curl'])
+      // Its first link is still the one it answers on.
+      assert.equal(master.registry.link(fingerprint), link)
+      assert.equal(calls.filter((call) => call === 'dpkg-query').length, 1)
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+      await c?.close()
+    }
   })
 })
