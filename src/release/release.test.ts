@@ -3,6 +3,8 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import {
   chmodSync,
+  constants,
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -50,6 +52,7 @@ import { releasesRepository, repository, repositoryName } from '../version.js'
 import {
   buildRelease,
   cliArchiveName,
+  launcherScript,
   normalizeProducts,
   releaseCreateArgs,
   releaseMain,
@@ -67,6 +70,7 @@ import { EventEmitter } from 'node:events'
 import { createConnection, createServer as createSocketServer } from 'node:net'
 import {
   compareSemver,
+  installTarball,
   releasePlatform,
   runningInstall,
   serviceProgram,
@@ -802,6 +806,344 @@ describe('Releases, install.sh and updates', function () {
     )
   })
 
+  describe('the shared Node runtime', () => {
+    const runtime = 'v24.22.0'
+    /** A fixture prefix: a `mktemp -d` path resolved with `pwd -P`. */
+    const fixturePrefix = (): string =>
+      execFileSync(
+        'sh',
+        ['-c', 'cd "$(mktemp -d "$1/prefix.XXXXXX")" && pwd -P', 'sh', root()],
+        {
+          encoding: 'utf8',
+        },
+      ).trim()
+    /** A runtime's `node` that prints the exact path it was run as. */
+    const printing = (file: string, extra = ''): void => {
+      mkdirSync(path.dirname(file), { recursive: true })
+      writeFileSync(file, `#!/bin/sh\necho "$0"\n${extra}`, { mode: 0o755 })
+    }
+    /**
+     * Release 2.99.1 of this platform in `<prefix>/2.99.1`, from the built
+     * tarball: its launcher, node-version and node/, with a `node` that
+     * prints its path; `current` points at it.
+     */
+    const unpack = (prefix: string): string => {
+      const dest = path.join(prefix, '2.99.1')
+      mkdirSync(dest)
+      execFileSync('tar', [
+        '-xzf',
+        path.join(releases['2.99.1']!, tarballName('2.99.1', here as never)),
+        '-C',
+        dest,
+        '--strip-components=1',
+        'mason-2.99.1/bin/masond',
+        'mason-2.99.1/node-version',
+        'mason-2.99.1/node',
+      ])
+      mkdirSync(path.join(dest, 'lib'))
+      writeFileSync(path.join(dest, 'lib', 'cli.js'), 'process.exit(0)\n')
+      printing(path.join(dest, 'node', 'bin', 'node'))
+      symlinkSync('2.99.1', path.join(prefix, 'current'))
+      return dest
+    }
+    /** Runs a release's launcher with sh, through `current`; what its `node` printed. */
+    /** sh, and dash where the computer has it, as Debian's sh is. */
+    const shells = ['sh', ...(existsSync('/bin/dash') ? ['/bin/dash'] : [])]
+    const launch = (prefix: string, shell = 'sh'): string =>
+      execFileSync(
+        shell,
+        [path.join(prefix, 'current', 'bin', 'masond'), 'help'],
+        { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } },
+      ).trim()
+
+    it('U7.1 ships node-version and node/, and the launcher adopts and chooses the runtime in each state', () => {
+      const list = execFileSync(
+        'tar',
+        [
+          '-tzf',
+          path.join(releases['2.99.1']!, tarballName('2.99.1', here as never)),
+        ],
+        { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+      )
+      for (const entry of [
+        'mason-2.99.1/node-version',
+        'mason-2.99.1/node/bin/node',
+      ])
+        assert(list.includes(entry + '\n'), entry)
+
+      for (const shell of shells) {
+        // adopt: the release's real node/ goes to <prefix>/node/<v>.
+        let prefix = fixturePrefix()
+        let dest = unpack(prefix)
+        assert.equal(
+          readFileSync(path.join(dest, 'node-version'), 'utf8'),
+          `${runtime}\n`,
+        )
+        assert.equal(
+          launch(prefix, shell),
+          `${prefix}/node/${runtime}/bin/node`,
+        )
+        assert.equal(
+          readlinkSync(path.join(dest, 'node')),
+          `../node/${runtime}`,
+        )
+        assert(
+          statSync(path.join(prefix, 'node', runtime, 'bin', 'node')).isFile(),
+        )
+        // Adopted once: the next start runs the same shared path.
+        assert.equal(
+          launch(prefix, shell),
+          `${prefix}/node/${runtime}/bin/node`,
+        )
+
+        // own-present: the shared one exists, so nothing moves.
+        prefix = fixturePrefix()
+        dest = unpack(prefix)
+        printing(path.join(prefix, 'node', runtime, 'bin', 'node'))
+        assert.equal(launch(prefix, shell), `${prefix}/2.99.1/node/bin/node`)
+        assert(!lstatSync(path.join(dest, 'node')).isSymbolicLink())
+
+        // symlinked: the release's node is the link to the shared one.
+        prefix = fixturePrefix()
+        dest = unpack(prefix)
+        cpSync(path.join(dest, 'node'), path.join(prefix, 'node', runtime), {
+          recursive: true,
+        })
+        rmSync(path.join(dest, 'node'), { recursive: true })
+        symlinkSync(`../node/${runtime}`, path.join(dest, 'node'))
+        assert.equal(
+          launch(prefix, shell),
+          `${prefix}/node/${runtime}/bin/node`,
+        )
+
+        // shared-only: the release has no node/.
+        rmSync(path.join(dest, 'node'))
+        assert.equal(
+          launch(prefix, shell),
+          `${prefix}/node/${runtime}/bin/node`,
+        )
+      }
+    })
+
+    it('U7.1 a launcher that cannot write the prefix runs the release’s own node/ and moves nothing', function () {
+      if (process.getuid?.() === 0) this.skip()
+      const prefix = fixturePrefix()
+      const dest = unpack(prefix)
+      chmodSync(prefix, 0o555)
+      try {
+        for (const shell of shells)
+          assert.equal(launch(prefix, shell), `${prefix}/2.99.1/node/bin/node`)
+      } finally {
+        chmodSync(prefix, 0o755)
+      }
+      assert(!lstatSync(path.join(dest, 'node')).isSymbolicLink())
+      assert.equal(existsSync(path.join(prefix, 'node')), false)
+    })
+
+    it('U7.9 a process running the release’s own node keeps spawning process.execPath after the launcher adopts', async () => {
+      const prefix = fixturePrefix()
+      const dest = unpack(prefix)
+      const own = path.join(dest, 'node', 'bin', 'node')
+      rmSync(own)
+      copyFileSync(process.execPath, own, constants.COPYFILE_FICLONE)
+      chmodSync(own, 0o755)
+      // A Node built against a shared libnode (Homebrew's) finds it in ../lib.
+      const libs = path.join(
+        path.dirname(path.dirname(realpathSync(process.execPath))),
+        'lib',
+      )
+      for (const name of existsSync(libs) ? readdirSync(libs) : [])
+        if (name.startsWith('libnode')) {
+          mkdirSync(path.join(dest, 'node', 'lib'), { recursive: true })
+          copyFileSync(
+            path.join(libs, name),
+            path.join(dest, 'node', 'lib', name),
+            constants.COPYFILE_FICLONE,
+          )
+        }
+      // Waits for a line, then spawns its own process.execPath.
+      const child = spawn(
+        own,
+        [
+          '-e',
+          `process.stdin.once('data', () => {
+            const r = require('node:child_process').spawnSync(process.execPath, ['-e', 'process.exit(0)'])
+            console.log(JSON.stringify({ execPath: process.execPath, status: r.status, error: r.error?.message }))
+            process.exit(0)
+          })
+          console.log('ready')`,
+        ],
+        { stdio: ['pipe', 'pipe', 'inherit'] },
+      )
+      let out = ''
+      const ready = new Promise<void>((resolve, reject) => {
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString()
+          if (out.includes('ready\n')) resolve()
+        })
+        // Once ready, this changes nothing.
+        child.once('close', (code) => {
+          reject(new Error(`The child exited ${code}`))
+        })
+      })
+      const closed = new Promise<void>((resolve) =>
+        child.on('close', () => resolve()),
+      )
+      await ready
+      // The launcher adopts the runtime the child runs, and runs it from there.
+      execFileSync('sh', [path.join(prefix, 'current', 'bin', 'masond')], {
+        env: { PATH: '/usr/bin:/bin' },
+      })
+      assert.equal(readlinkSync(path.join(dest, 'node')), `../node/${runtime}`)
+      child.stdin.write('go\n')
+      await closed
+      const answer = JSON.parse(out.split('\n')[1]!) as {
+        execPath: string
+        status: number | null
+        error?: string
+      }
+      assert.equal(answer.execPath, own)
+      assert.equal(answer.error, undefined)
+      assert.equal(answer.status, 0)
+    })
+
+    /** A small release tarball: entry points, the launcher of `runtime`, a node printing its path, and `node-version` when `named`. */
+    const tarball = async (
+      version: string,
+      options: {
+        node?: string
+        named?: boolean
+        body?: string
+        linked?: boolean
+      } = {},
+    ): Promise<{
+      file: string
+      manifest: { version: string; platform: string; sha256: string }
+    }> => {
+      const node = options.node ?? runtime
+      const source = root()
+      const top = path.join(source, `mason-${version}`)
+      for (const entry of ['bin/mason', 'bin/mason-engine', 'lib/cli.js']) {
+        mkdirSync(path.dirname(path.join(top, entry)), { recursive: true })
+        writeFileSync(path.join(top, entry), '#!/bin/sh\n', { mode: 0o755 })
+      }
+      writeFileSync(path.join(top, 'bin', 'masond'), launcherScript(node), {
+        mode: 0o755,
+      })
+      if (options.linked === true) {
+        printing(path.join(top, 'runtime', 'bin', 'node'), options.body)
+        symlinkSync('runtime', path.join(top, 'node'))
+      } else printing(path.join(top, 'node', 'bin', 'node'), options.body)
+      if (options.named !== false)
+        writeFileSync(path.join(top, 'node-version'), `${node}\n`)
+      const file = path.join(source, `mason-${version}.tar.gz`)
+      execFileSync('tar', ['-czf', file, '-C', source, `mason-${version}`])
+      return {
+        file,
+        manifest: { version, platform: here, sha256: sha256(file) },
+      }
+    }
+    const install = async (
+      prefix: string,
+      release: Awaited<ReturnType<typeof tarball>>,
+      lines: string[] = [],
+    ): Promise<void> => {
+      await installTarball(
+        release.file,
+        { prefix, bindir: path.join(prefix, 'bin') },
+        release.manifest,
+        { log: (line) => lines.push(line) },
+      )
+    }
+
+    it('U7.2–U7.5 installTarball moves the runtime to node/<v>, links releases with the same one, leaves a different one, and adds a new version beside', async () => {
+      const prefix = fixturePrefix()
+      // A broken runtime of that version (no bin/node) is replaced.
+      mkdirSync(path.join(prefix, 'node', runtime), { recursive: true })
+      const lines: string[] = []
+      // U7.2: the first install moves node/ to <prefix>/node/<v>.
+      await install(prefix, await tarball('2.99.1'), lines)
+      const shared = path.join(prefix, 'node', runtime)
+      assert(statSync(path.join(shared, 'bin', 'node')).isFile())
+      assert.equal(
+        readlinkSync(path.join(prefix, '2.99.1', 'node')),
+        `../node/${runtime}`,
+      )
+      assert.equal(launch(prefix), `${shared}/bin/node`)
+      const inode = statSync(shared).ino
+      const nodeInode = statSync(path.join(shared, 'bin', 'node')).ino
+
+      // U7.3: a second release with the same runtime links to it.
+      await install(prefix, await tarball('2.99.2'), lines)
+      assert.equal(
+        readlinkSync(path.join(prefix, '2.99.2', 'node')),
+        `../node/${runtime}`,
+      )
+      assert.equal(statSync(shared).ino, inode)
+      assert.equal(statSync(path.join(shared, 'bin', 'node')).ino, nodeInode)
+      assert.equal(launch(prefix), `${shared}/bin/node`)
+      assert.deepEqual(lines, [])
+
+      // U7.4: a different runtime of the same version stays in its release.
+      await install(
+        prefix,
+        await tarball('2.99.3', { body: '# another build\n' }),
+        lines,
+      )
+      assert.deepEqual(lines, [
+        `Node ${runtime} in ${prefix}/node differs from this release's: the release runs its own`,
+      ])
+      assert(!lstatSync(path.join(prefix, '2.99.3', 'node')).isSymbolicLink())
+      assert.equal(statSync(path.join(shared, 'bin', 'node')).ino, nodeInode)
+      assert.equal(launch(prefix), `${prefix}/2.99.3/node/bin/node`)
+
+      // U7.5: a new Node version goes beside; v24.22.0 stays, as 2.99.3 names it.
+      await install(
+        prefix,
+        await tarball('2.99.4', { node: 'v24.23.0' }),
+        lines,
+      )
+      assert.deepEqual(readdirSync(path.join(prefix, 'node')).sort(), [
+        runtime,
+        'v24.23.0',
+      ])
+      assert.equal(
+        readlinkSync(path.join(prefix, '2.99.4', 'node')),
+        '../node/v24.23.0',
+      )
+      assert.equal(launch(prefix), `${prefix}/node/v24.23.0/bin/node`)
+      assert.equal(statSync(shared).ino, inode)
+    })
+
+    it('U7.7 installTarball never moves the runtime of a release without node-version, nor one whose node/ is a link', async () => {
+      const prefix = fixturePrefix()
+      await install(prefix, await tarball('2.98.0', { named: false }))
+      assert(!lstatSync(path.join(prefix, '2.98.0', 'node')).isSymbolicLink())
+      assert.equal(existsSync(path.join(prefix, 'node')), false)
+      await install(prefix, await tarball('2.98.1', { linked: true }))
+      assert.equal(readlinkSync(path.join(prefix, '2.98.1', 'node')), 'runtime')
+      assert.equal(existsSync(path.join(prefix, 'node')), false)
+      // The default log is the console's.
+      const logged: string[] = []
+      const log = console.log
+      console.log = (line: string): void => {
+        logged.push(line)
+      }
+      try {
+        printing(path.join(prefix, 'node', runtime, 'bin', 'node'), '# other\n')
+        const release = await tarball('2.98.2')
+        await installTarball(
+          release.file,
+          { prefix, bindir: path.join(prefix, 'bin') },
+          release.manifest,
+        )
+      } finally {
+        console.log = log
+      }
+      assert.match(logged.join('\n'), /differs from this release's/)
+    })
+  })
+
   describe('install.sh', () => {
     let github: { server: Server; base: string }
     const tampered = new Set<string>()
@@ -902,6 +1244,67 @@ describe('Releases, install.sh and updates', function () {
         readlinkSync(path.join(home, '.mason', 'app', 'current')),
         '2.99.2',
       )
+    })
+
+    it('U7.8 lays out the shared node/<v>/, keeps its path on a reinstall, and leaves a different runtime in the release', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const bin = path.join(home, 'bin')
+      const env = { MASON_PREFIX: prefix, MASON_BIN: bin }
+      const first = await bash(['--version', '2.99.1'], env, home)
+      assert.equal(first.status, 0, first.out)
+      const shared = path.join(prefix, 'node', 'v24.22.0')
+      assert(statSync(path.join(shared, 'bin', 'node')).isFile())
+      assert.equal(
+        readlinkSync(path.join(prefix, '2.99.1', 'node')),
+        '../node/v24.22.0',
+      )
+      const inode = statSync(path.join(shared, 'bin', 'node')).ino
+      // The next release ships the same runtime: the same path and inode.
+      const second = await bash(['--version', '2.99.2'], env, home)
+      assert.equal(second.status, 0, second.out)
+      assert.equal(
+        readlinkSync(path.join(prefix, '2.99.2', 'node')),
+        '../node/v24.22.0',
+      )
+      assert.equal(statSync(path.join(shared, 'bin', 'node')).ino, inode)
+      assert.deepEqual(readdirSync(path.join(prefix, 'node')), ['v24.22.0'])
+      // masond runs on the shared runtime.
+      const help = await run(path.join(bin, 'masond'), ['help'], {
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+      })
+      assert.equal(help.status, 0, help.out)
+      assert.match(help.stdout, /masond worker \[options\]/)
+      // A reinstall of the same release changes nothing.
+      const again = await bash(['--version', '2.99.2'], env, home)
+      assert.match(again.out, /already installed/)
+      assert.equal(statSync(path.join(shared, 'bin', 'node')).ino, inode)
+
+      // A different runtime of that version already in the prefix stays,
+      // and the release keeps its own.
+      const other = path.join(root(), 'opt')
+      mkdirSync(path.join(other, 'node', 'v24.22.0', 'bin'), {
+        recursive: true,
+      })
+      writeFileSync(
+        path.join(other, 'node', 'v24.22.0', 'bin', 'node'),
+        '#!/bin/sh\n',
+      )
+      const differs = await bash(
+        ['--version', '2.99.1'],
+        { MASON_PREFIX: other, MASON_BIN: path.join(home, 'bin2') },
+        home,
+      )
+      assert.equal(differs.status, 0, differs.out)
+      assert.match(
+        differs.out,
+        new RegExp(
+          `Node v24\\.22\\.0 in ${other}/node differs from this release's: the release runs its own\n`,
+        ),
+      )
+      assert(!lstatSync(path.join(other, '2.99.1', 'node')).isSymbolicLink())
     })
 
     it('U9.1 installs from the public releases with no token, needs one for a private repository, refuses a mismatch, and has no host install', async () => {
@@ -1645,11 +2048,13 @@ describe('Releases, install.sh and updates', function () {
         })
         assert.equal(await nodeMain(['update'], out), 0, out.errors.join('\n'))
         assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.2')
-        // Only the new release and the one that ran before it stay.
+        // Only the new release and the one that ran before it stay, beside
+        // the Node runtime they share.
         assert.deepEqual(readdirSync(prefix).sort(), [
           '2.99.1',
           '2.99.2',
           'current',
+          'node',
         ])
         assert.match(
           out.lines.join('\n'),
