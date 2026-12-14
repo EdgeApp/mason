@@ -3,6 +3,7 @@ import { createHash, sign, verify, type KeyObject } from 'node:crypto'
 import {
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -191,7 +192,9 @@ export function processCommands(): string[] | undefined {
  * when the processes cannot be listed. Failed installs (`.partial`) go once
  * they are an hour old. Only directories holding a release's `mason` and
  * `.sha256` are touched. It never throws: what it cannot remove is listed
- * as failed. Removed names are oldest first.
+ * as failed. Removed names are oldest first, then each shared Node runtime
+ * (`node/<version>`) that no release left names in its `node-version` and
+ * no process runs.
  */
 export function pruneReleases(
   prefix: string,
@@ -258,7 +261,96 @@ export function pruneReleases(
     } catch {
       failed.push(name)
     }
+  // The shared runtimes no release left names and no process runs.
+  const named = new Set(
+    entries
+      .filter(
+        (entry) =>
+          entry.isDirectory() &&
+          releaseDirectory.test(entry.name) &&
+          !removed.includes(entry.name),
+      )
+      .map((entry) => releaseNodeVersion(path.join(prefix, entry.name))),
+  )
+  const runtimes = path.join(prefix, 'node')
+  let shared: string[] = []
+  try {
+    shared = readdirSync(runtimes, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && nodeVersion.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+  } catch {}
+  for (const version of shared) {
+    if (named.has(version) || running(path.join('node', version))) continue
+    try {
+      rmSync(path.join(runtimes, version), { recursive: true, force: true })
+      removed.push(`node/${version}`)
+    } catch {
+      failed.push(`node/${version}`)
+    }
+  }
   return { removed, failed }
+}
+
+/** A Node.js runtime's version as a release names it, and its shared directory. */
+const nodeVersion = /^v\d+\.\d+\.\d+$/
+
+/**
+ * The Node.js version a release's `node-version` names, or none: a release
+ * before the shared runtime (2.8.0) has no such file.
+ */
+function releaseNodeVersion(release: string): string | undefined {
+  try {
+    const version = readFileSync(
+      path.join(release, 'node-version'),
+      'utf8',
+    ).trim()
+    return nodeVersion.test(version) ? version : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Gives an extracted release's runtime to the prefix's shared
+ * `node/<version>/`, as the launcher does for a release an older installer
+ * put in place: the runtime moves there when the prefix has none of that
+ * version, and the release keeps the link `node -> ../node/<version>`; the
+ * same runtime already there replaces the release's copy with that link; a
+ * different one is left alone, and the release keeps and runs its own.
+ */
+async function shareRuntime(
+  release: string,
+  prefix: string,
+  log: (line: string) => void,
+): Promise<void> {
+  const version = releaseNodeVersion(release)
+  const own = path.join(release, 'node')
+  if (version == null || !existsSync(path.join(own, 'bin', 'node'))) return
+  if (lstatSync(own).isSymbolicLink()) return
+  const shared = path.join(prefix, 'node', version)
+  const link = (): void => {
+    symlinkSync(path.join('..', 'node', version), own)
+  }
+  if (!existsSync(path.join(shared, 'bin', 'node'))) {
+    // Nothing runs a runtime without its node, so a broken one can go.
+    rmSync(shared, { recursive: true, force: true })
+    mkdirSync(path.dirname(shared), { recursive: true })
+    renameSync(own, shared)
+    link()
+    return
+  }
+  if (
+    (await fileSha256(path.join(shared, 'bin', 'node'))) ===
+    (await fileSha256(path.join(own, 'bin', 'node')))
+  ) {
+    rmSync(own, { recursive: true, force: true })
+    link()
+    return
+  }
+  log(
+    `Node ${version} in ${path.join(prefix, 'node')} differs from this release's: the release runs its own`,
+  )
 }
 
 /** The release `<prefix>/current` points at, if any. */
@@ -282,13 +374,20 @@ const tarballEntries = [
  * Installs a verified release tarball beside the running version in
  * `<prefix>/<version>` and repoints `<prefix>/current` and the `mason` and
  * `masond` links. A version already installed with the same digest is left
- * as is.
+ * as is. The release's Node.js runtime goes to the prefix's shared
+ * `node/<version>/` (see `shareRuntime`).
  */
 export async function installTarball(
   tarball: string,
   layout: { prefix: string; bindir: string },
   manifest: ReleaseManifest,
+  options: { log?: (line: string) => void } = {},
 ): Promise<string> {
+  const log =
+    options.log ??
+    ((line: string): void => {
+      console.log(line)
+    })
   const digest = await fileSha256(tarball)
   if (digest !== manifest.sha256)
     throw new Error('The release tarball does not match its signed digest')
@@ -312,6 +411,7 @@ export async function installTarball(
         `The tarball is not a Mason release: it has no ${missing.join(', ')}`,
       )
     }
+    await shareRuntime(partial, layout.prefix, log)
     writeFileSync(path.join(partial, '.sha256'), digest + '\n')
     rmSync(dest, { recursive: true, force: true })
     renameSync(partial, dest)
