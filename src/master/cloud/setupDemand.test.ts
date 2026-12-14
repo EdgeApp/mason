@@ -8,6 +8,7 @@ import { cluster, type Cluster } from '../../test/cluster.js'
 import { walkOn } from '../scheduler.js'
 import type { PoolAnswer } from './pools.js'
 import type { GraphStage } from '../../pipeline/graph.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 
 // Runs are read field by field.
@@ -175,8 +176,8 @@ export async function hello(ctx: Stage) {
     // With no free node, the walk asks each entry's pool in turn.
     const poolReason = (
       on: GraphStage,
-      demand: (type: string) => PoolAnswer | undefined,
-      makesMacs?: (type: string) => boolean | undefined,
+      demand: (entry: NodeSelector) => PoolAnswer | undefined,
+      makesMacs?: (entry: NodeSelector) => boolean | undefined,
     ): string | undefined =>
       walkOn(on, {
         free: () => undefined,
@@ -186,14 +187,14 @@ export async function hello(ctx: Stage) {
     const full = master.pools.demand('linux')
     assert.equal(full?.serving, true, full?.reason)
     assert.equal(
-      poolReason(stage, (type) => master.pools.demand(type)),
+      poolReason(stage, (entry) => master.pools.demand(entry)),
       'The linux pool is at its 1-machine limit',
     )
     assert.equal(cloud.created.length, created)
     // A type no pool backs is passed over; the spare pool starts its machine.
     assert.equal(
-      poolReason({ ...stage, on: ['nope', 'spare'] } as typeof stage, (type) =>
-        master.pools.demand(type),
+      poolReason({ ...stage, on: ['nope', 'spare'] } as typeof stage, (entry) =>
+        master.pools.demand(entry),
       ),
       'Starting a spare machine',
     )
@@ -208,8 +209,8 @@ export async function hello(ctx: Stage) {
     assert.equal(
       poolReason(
         { ...stage, tools: { cocoapods: '1.16.2' } } as typeof stage,
-        (type) => master.pools.demand(type),
-        (type) => master.pools.makesMacs(type),
+        (entry) => master.pools.demand(entry),
+        (entry) => master.pools.makesMacs(entry),
       ),
       undefined,
     )

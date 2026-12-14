@@ -148,10 +148,13 @@ selectors (up to 8), tried in order, entry by entry:
 
 - The stage takes the free node of the earliest entry that has one: among
   that entry's free nodes, the least loaded, then the first by name.
-- Otherwise it takes that entry's cloud pool, which starts one machine (or
-  is already starting, waiting for or full of them), and only then the next
-  entry. A pool that cannot start one now (its account gone, backing off
-  after errors, the budget spent) passes to the next entry.
+- Otherwise it takes a pool matching that entry, which starts one machine
+  (or is already starting, waiting for or full of them), and only then the
+  next entry. The entry's pools are those of its type whose machines have
+  its `os`, `arch` and every one of its `labels`, tried in the order they
+  are configured. A pool that cannot start one now (its account gone,
+  backing off after errors, the budget spent) passes to the entry's next
+  pool, then to the next entry.
 - So list the cheaper or faster choice first.
 
 A list asks for Xcode only when every entry asks for macOS, and a stage that

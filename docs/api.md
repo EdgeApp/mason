@@ -1627,6 +1627,15 @@ Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
 answers `null`.
 
+A type may have several pools. A stage's entry that finds no free node asks
+the pools matching it, in the order they are listed: the same `type`, the
+entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
+`macos` `arm64`, a Tart Linux image's `linux` `arm64`, a DigitalOcean
+droplet `linux` `x64`, and a Proxmox VM its node's architecture, `x64` until
+the node reports), and every one of the entry's `labels`. The first pool
+that starts, is starting, or is full of machines serves the stage; one that
+cannot start one now is passed over for the next.
+
 A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 `size` `<cpus>c-<memory>g-<disk>d` and its `cpus`, `memoryGb` and `diskGb`;
 its machines' `name` is the VM's name on the host, and their `address` is
