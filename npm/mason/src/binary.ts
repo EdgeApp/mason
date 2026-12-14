@@ -1,8 +1,8 @@
 // Locating the mason Go binary.
 //
-// Order: $MASON_CLI_BIN → the per-platform npm package installed as an
-// optional dependency → `mason` on $PATH. Nothing is downloaded at
-// install time; npm picks the platform package from the lockfile.
+// Order: $MASON_CLI_BIN → the binary bundled in this package,
+// bin/mason-<platform>-<arch> → `mason` on $PATH. Nothing is downloaded at
+// install time.
 
 import * as fs from 'node:fs'
 import { createRequire } from 'node:module'
@@ -11,13 +11,15 @@ import * as path from 'node:path'
 import { MasonError } from './errors.js'
 import { ENV_BIN } from './runfiles.js'
 
-/** npm uses Node's process.arch names, so x64 rather than Go's amd64. */
-export const PACKAGE_BY_TARGET: Record<string, string> = {
-  'darwin-arm64': '@edge.app/mason-cli-darwin-arm64',
-  'darwin-x64': '@edge.app/mason-cli-darwin-x64',
-  'linux-arm64': '@edge.app/mason-cli-linux-arm64',
-  'linux-x64': '@edge.app/mason-cli-linux-x64',
-}
+/** This package's own name, resolved to find its bundled binaries. */
+export const PACKAGE_NAME = '@edge.app/mason'
+
+/**
+ * The platforms whose mason this package bundles, as
+ * bin/mason-<platform>-<arch>. Node's process.arch names, so x64 rather
+ * than Go's amd64.
+ */
+export const BUNDLED_TARGETS = ['darwin-arm64', 'linux-x64'] as const
 
 export function target(): string {
   return `${process.platform}-${process.arch}`
@@ -41,19 +43,21 @@ function isExecutable(p: string): boolean {
   }
 }
 
-/** The bundled platform package's binary, or undefined when not installed. */
+/** The binary bundled for this platform, or undefined when there is none. */
 export function bundledBinary(name = 'mason'): string | undefined {
-  const pkg = PACKAGE_BY_TARGET[target()]
-  if (!pkg) return undefined
-  // Resolve the package's manifest rather than a main entry (it has none).
-  // A registry install puts it beside @edge.app/mason-cli in the consumer's
-  // node_modules, which is reachable from the cwd and from the entry script;
-  // both are searched so `npm link` and monorepos work too.
+  if (!(BUNDLED_TARGETS as readonly string[]).includes(target()))
+    return undefined
+  const pkg = PACKAGE_NAME
+  // Resolve the package's own manifest (its exports list ./package.json).
+  // A registry install puts it in the consumer's node_modules, reachable
+  // from the cwd and from the entry script; both are searched so `npm link`
+  // and monorepos work too, and inside the package Node's self-reference
+  // finds it.
   //
   // The entry has to be the real path: `npm i -g` and `npx` run bin/ through
   // a symlink outside the package (…/bin/mason → …/lib/node_modules/
-  // @edge.app/mason-cli/bin/mason.js), and resolving from the link's own
-  // directory never reaches the package's node_modules.
+  // @edge.app/mason/bin/mason.js), and resolving from the link's own
+  // directory never reaches the package.
   const entry = process.argv[1]
   const roots = [process.cwd()]
   if (entry != null) {
@@ -64,7 +68,11 @@ export function bundledBinary(name = 'mason'): string | undefined {
     try {
       const resolver = createRequire(path.join(from, 'noop.js'))
       const manifest = resolver.resolve(`${pkg}/package.json`)
-      const bin = path.join(path.dirname(manifest), 'bin', name)
+      const bin = path.join(
+        path.dirname(manifest),
+        'bin',
+        `${name}-${target()}`,
+      )
       if (isExecutable(bin)) return bin
     } catch {
       // not here
@@ -114,13 +122,13 @@ function resolveBinary(
   if (bundled) return bundled
   const onPath = pathBinary(name)
   if (onPath) return onPath
-  const pkg = PACKAGE_BY_TARGET[target()]
+  const bundles = (BUNDLED_TARGETS as readonly string[]).includes(target())
   throw MasonError.of(
     'DAEMON_UNAVAILABLE',
-    pkg
-      ? `${name} binary not found: install ${pkg} (it is an optional dependency of @edge.app/mason-cli; ` +
-          `installs with --no-optional skip it), put ${name} on PATH, or set ${envName}`
-      : `${name} has no prebuilt binary for ${target()}; build it from source ` +
-          `(go build -o ${name} ./cmd/${name}) and set ${envName} or put it on PATH`,
+    bundles
+      ? `${name} binary not found: ${PACKAGE_NAME}'s bin/${name}-${target()} is missing or not executable; ` +
+          `reinstall ${PACKAGE_NAME}, put ${name} on PATH, or set ${envName}`
+      : `${PACKAGE_NAME} bundles ${name} for ${BUNDLED_TARGETS.join(' and ')} only, not ${target()}; ` +
+          `build it from source (go build -o ${name} ./cmd/${name}) and set ${envName} or put it on PATH`,
   )
 }

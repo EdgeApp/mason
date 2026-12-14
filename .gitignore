@@ -12,7 +12,6 @@ masonConfig.json
 *.key
 .env
 .DS_Store
-npm/mason-cli/dist/
 npm/mason/dist/
 types/mason/dist/
 # The UDM conditioner's coverage venv and Python caches

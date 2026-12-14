@@ -1,7 +1,7 @@
-// @edge.app/mason-cli: run Maestro YAML commands one at a time from
+// @edge.app/mason: run Maestro YAML commands one at a time from
 // JavaScript, through mason's local daemon.
 //
-//   import { Mason } from '@edge.app/mason-cli'
+//   import { Mason } from '@edge.app/mason'
 //   const m = await Mason.attach({ device: 'FAKEPIXEL0002', appId: 'co.edgesecure.app' })
 //   await m.launchApp({ clearState: true })
 //   await m.tapOn('Login')
@@ -43,7 +43,7 @@ export {
   EXIT_CODES,
   HTTP_STATUS,
 } from './errors.js'
-export { binaryPath, PACKAGE_BY_TARGET } from './binary.js'
+export { binaryPath, BUNDLED_TARGETS, PACKAGE_NAME } from './binary.js'
 export {
   fetchBundleOutputs,
   pack,

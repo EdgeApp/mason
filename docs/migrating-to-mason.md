@@ -26,32 +26,25 @@ environment variables.
 ## 2. Install
 
 ```sh
-npm install @edge.app/mason-cli
+npm install -D @edge.app/mason
 ```
 
-`@edge.app/mason-cli` holds the `mason` command and the JavaScript client.
-The `mason` binary itself comes from the platform package npm picks for the
-computer, `@edge.app/mason-cli-<os>-<arch>`. The command and event types are
-in `@edge.app/mason-types/testing`. maestro-d's npm package and
-`~/.maestro-d/bin` are not used.
+`@edge.app/mason` holds the `mason` command, the JavaScript client and its
+types, and the Go `mason` binary for macOS on Apple silicon (`darwin-arm64`)
+and Linux x86_64 (`linux-x64`). Nothing is compiled or downloaded at install
+time. Run the command with `npx --no-install mason …` (plain `npx mason`
+fetches an unrelated public package named `mason` when this one is not
+installed), and import the client with
+`import { Mason } from '@edge.app/mason'`.
 
-Until 2.0.0 is on npm, pack the packages from a Mason checkout and install
-the three files into your own project, as CI's `packages` job does. The two
-steps run in different directories, so the packs go to one absolute
-directory, new and empty so no pack from an earlier run is picked up.
-`<os>-<arch>` is this computer's platform (`darwin-arm64`, `darwin-x64`,
-`linux-x64` or `linux-arm64`): npm refuses another platform's package. The
-`[0-9]*` globs keep `edge.app-mason-cli-[0-9]*` from also matching the
-platform package:
+On any other platform the package installs, and the client still connects
+to a remote target, but `mason` itself is not bundled: build it from a Mason
+checkout (`cd engine && go build -o mason ./cmd/mason`) and set
+`MASON_CLI_BIN` to it, or put it on `PATH`. `MASON_CLI_BIN`, when set, wins
+on every platform.
 
-```sh
-PACKS=$(mktemp -d)
-cd <Mason checkout>
-npm ci
-npm run pack:npm -- --out "$PACKS" --platform <os>-<arch>
-cd <your project>
-npm install "$PACKS"/npm/edge.app-mason-types-[0-9]*.tgz "$PACKS"/npm/edge.app-mason-cli-[0-9]*.tgz "$PACKS"/npm/edge.app-mason-cli-<os>-<arch>-[0-9]*.tgz
-```
+The command and event types are in `@edge.app/mason-types/testing`.
+maestro-d's npm package and `~/.maestro-d/bin` are not used.
 
 ## 3. Sign in and choose a target
 
@@ -166,7 +159,7 @@ did, under new names:
 | `MAESTRO_DEVICE` | `MASON_DEVICE` |
 | `MAESTRO_D_BIN` | `MASON_CLI_BIN` |
 
-`mason` and `@edge.app/mason-cli` no longer read the old names. A client
+`mason` and `@edge.app/mason` no longer read the old names. A client
 that keeps `MAESTRO_D_HOME` set gets `~/.mason/daemon` with no warning, so
 set the new name and remove the old one: the old one is never read, so
 keeping it beside the new one only hides which value is in use. The
@@ -185,7 +178,7 @@ master's test secrets, not a local file.
 
 ## 6. The JavaScript client
 
-- `import { MaestroD } from 'maestro-d'` → `import { Mason } from '@edge.app/mason-cli'`
+- `import { MaestroD } from 'maestro-d'` → `import { Mason } from '@edge.app/mason'`
 - `MaestroD.connect(…)` → `Mason.connect(…)`
 - `MaestroDevice` → `MasonDevice`
 - `MaestroError` → `MasonError`
@@ -197,7 +190,7 @@ Every method keeps its name and options. Connecting to the local daemon,
 attaching a device, and driving it:
 
 ```js
-import { Mason } from '@edge.app/mason-cli'
+import { Mason } from '@edge.app/mason'
 
 const mason = await Mason.connect({ name: 'my-tests' })
 const device = await mason.attach({ device: '<udid>', appId: 'com.example.app' })
@@ -219,7 +212,7 @@ The client reaches a Mason target: give it the target's
 certificate pin, which `masond status` prints on that node:
 
 ```js
-import { Mason } from '@edge.app/mason-cli'
+import { Mason } from '@edge.app/mason'
 
 const mason = await Mason.connect({
   url: 'https://mason.example.com/api/v2/test-devices',
@@ -292,8 +285,8 @@ Linux, `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on a
 Mac (quote it, for the spaces). A path that does not exist fails the attach
 with a spawn error that does not name the variable.
 `MASON_TEST_ROOT` must be a directory only its owner can enter (mode 700):
-the test's master refuses a data directory others can reach. Pointing the root at `npm/mason-cli` fails: that package exports `Mason`,
-not `MaestroD`. At cut-over the tests load `Mason` from `npm/mason-cli` and
+the test's master refuses a data directory others can reach. Pointing the root at `npm/mason` fails: that package exports `Mason`,
+not `MaestroD`. At cut-over the tests load `Mason` from `npm/mason` and
 the variable goes.
 
 **The engine's end-to-end scripts** (`engine/e2e/*.e2e.ts`) take the same
@@ -310,7 +303,7 @@ same binaries in `dist/engine/bin` instead and installs nothing.
 setting pointing at a maestro-d checkout's `npm/maestro-d`, a hub address
 and a hub token) moves like this:
 
-- The client root becomes a dependency on `@edge.app/mason-cli`
+- The client root becomes a dependency on `@edge.app/mason`
   (section 2).
 - The hub address becomes a target, and the hub token a Mason API key with
   `testDevices.read` and `testDevices.lease` (section 3).
@@ -465,5 +458,5 @@ These happen with Mason 2.0's cut-over, not before:
   here.
 - The standalone maestro-d hubs are retired: their devices are shared by
   masond nodes.
-- Mason's own web end-to-end tests load `Mason` from `npm/mason-cli`, and
+- Mason's own web end-to-end tests load `Mason` from `npm/mason`, and
   `MAESTRO_D_CLIENT_ROOT` goes (section 8).

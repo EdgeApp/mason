@@ -13,10 +13,10 @@ import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  BUNDLED_TARGETS,
   COMMANDS,
   Mason,
   MasonError,
-  PACKAGE_BY_TARGET,
   buildValue,
   isMasonError,
   liveInfo,
@@ -1337,9 +1337,12 @@ describe('detach and shutdown', () => {
 describe('binary resolution', () => {
   // `npm i -g` (and `npx`) put the bin on PATH as a symlink that lives
   // outside the package — <prefix>/bin/mason → <prefix>/lib/
-  // node_modules/@edge.app/mason-cli/bin/mason.js — so the platform
-  // package can only be found by resolving from the link's target.
-  test('the wrapper finds the bundled binary through a global-install symlink', () => {
+  // node_modules/@edge.app/mason/bin/mason.js — so the bundled binary can
+  // only be found by resolving from the link's target.
+  test('the wrapper finds the bundled binary through a global-install symlink', (t) => {
+    const target = `${process.platform}-${process.arch}`
+    if (!BUNDLED_TARGETS.includes(target))
+      return t.skip(`nothing is bundled for ${target}`)
     const pkgRoot = path.resolve(here, '..')
     const prefix = fs.mkdtempSync(path.join(os.tmpdir(), 'mason-global-'))
     const installed = path.join(
@@ -1347,7 +1350,7 @@ describe('binary resolution', () => {
       'lib',
       'node_modules',
       '@edge.app',
-      'mason-cli',
+      'mason',
     )
     fs.mkdirSync(installed, { recursive: true })
     fs.cpSync(path.join(pkgRoot, 'dist'), path.join(installed, 'dist'), {
@@ -1356,23 +1359,13 @@ describe('binary resolution', () => {
     fs.cpSync(path.join(pkgRoot, 'bin'), path.join(installed, 'bin'), {
       recursive: true,
     })
+    fs.copyFileSync(
+      path.join(pkgRoot, 'package.json'),
+      path.join(installed, 'package.json'),
+    )
 
-    // A stub standing in for the platform package's Go binary.
-    const platform = path.join(
-      installed,
-      'node_modules',
-      PACKAGE_BY_TARGET[`${process.platform}-${process.arch}`],
-      'bin',
-    )
-    fs.mkdirSync(platform, { recursive: true })
-    fs.writeFileSync(
-      path.join(platform, '..', 'package.json'),
-      JSON.stringify({
-        name: PACKAGE_BY_TARGET[`${process.platform}-${process.arch}`],
-        version: '0.0.0',
-      }),
-    )
-    const stub = path.join(platform, 'mason')
+    // A stub standing in for the bundled Go binary.
+    const stub = path.join(installed, 'bin', `mason-${target}`)
     fs.writeFileSync(stub, '#!/bin/sh\necho BUNDLED-STUB "$@"\n')
     fs.chmodSync(stub, 0o755)
 

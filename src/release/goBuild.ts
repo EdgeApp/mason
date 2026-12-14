@@ -22,6 +22,8 @@ export interface GoBuildOptions {
   /** Where the binaries go: `<out>/<platform>/<command>`, and `<out>/drivers`. */
   out: string
   platforms: readonly ReleasePlatform[]
+  /** The programs to build; `goCommands` by default. */
+  commands?: readonly (typeof goCommands)[number][]
   log?: (text: string) => void
   execFile?: ExecFile
   /** The build date stamped into the binaries. */
@@ -76,6 +78,9 @@ export async function goBuild(options: GoBuildOptions): Promise<string> {
     .toISOString()
     .replace(/\.\d+Z$/, 'Z')
   const ldflags = [
+    // No symbol table or DWARF, as .goreleaser.yml builds: panics still
+    // print their stacks, and the binaries are a third smaller.
+    '-s -w',
     `-X ${goPackage}/version.Version=${engineVersion(options.repo)}`,
     `-X ${goPackage}/version.Commit=${commit}`,
     `-X ${goPackage}/version.BuildDate=${date}`,
@@ -85,7 +90,7 @@ export async function goBuild(options: GoBuildOptions): Promise<string> {
   for (const platform of options.platforms) {
     const dir = path.join(options.out, platform)
     mkdirSync(dir, { recursive: true })
-    for (const command of goCommands) {
+    for (const command of options.commands ?? goCommands) {
       log(`$ go build ${command} for ${platform}\n`)
       try {
         await exec(

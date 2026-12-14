@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url'
 
 import * as client from '../dist/esm/index.js'
 
-const { binaryPath, isMasonError, Mason, PACKAGE_BY_TARGET } = client
+const { binaryPath, BUNDLED_TARGETS, isMasonError, Mason, PACKAGE_NAME } =
+  client
 const target = `${process.platform}-${process.arch}`
-const pkg = PACKAGE_BY_TARGET[target]
+const bundles = BUNDLED_TARGETS.includes(target)
 const launcher = fileURLToPath(new URL('../bin/mason.js', import.meta.url))
 
 /** A scratch directory, the cwd and argv[1] inside it, PATH only it, and no MASON_CLI_BIN, all restored after. */
@@ -43,44 +44,56 @@ function scratch(t, prefix) {
   return tmp
 }
 
-/** Installs a fake platform package under <dir>/node_modules with this script as bin/mason. */
-function platformPackage(dir, script) {
-  const root = path.join(dir, 'node_modules', pkg)
+/**
+ * Installs a fake @edge.app/mason under <dir>/node_modules, its manifest
+ * exporting ./package.json as the real one does, with this script as
+ * bin/mason-<target>. Returns the binary's path.
+ */
+function installed(dir, script, mode = 0o755) {
+  const root = path.join(dir, 'node_modules', PACKAGE_NAME)
   fs.mkdirSync(path.join(root, 'bin'), { recursive: true })
   fs.writeFileSync(
     path.join(root, 'package.json'),
-    JSON.stringify({ name: pkg }),
+    JSON.stringify({
+      name: PACKAGE_NAME,
+      exports: { './package.json': './package.json' },
+    }),
   )
-  const bin = path.join(root, 'bin', 'mason')
-  fs.writeFileSync(bin, script, { mode: 0o755 })
+  const bin = path.join(root, 'bin', `mason-${target}`)
+  fs.writeFileSync(bin, script, { mode })
   return bin
 }
 
-test('the platform packages are @edge.app/mason-cli-<os>-<arch>, and there is no hubBinary', () => {
-  assert.deepEqual(PACKAGE_BY_TARGET, {
-    'darwin-arm64': '@edge.app/mason-cli-darwin-arm64',
-    'darwin-x64': '@edge.app/mason-cli-darwin-x64',
-    'linux-arm64': '@edge.app/mason-cli-linux-arm64',
-    'linux-x64': '@edge.app/mason-cli-linux-x64',
-  })
+/** Pretends to run on another architecture until the test ends. */
+function onArch(t, arch) {
+  const real = Object.getOwnPropertyDescriptor(process, 'arch')
+  Object.defineProperty(process, 'arch', { ...real, value: arch })
+  t.after(() => Object.defineProperty(process, 'arch', real))
+}
+
+test('the package bundles mason for darwin-arm64 and linux-x64 only, and exports no per-platform package map', () => {
+  assert.deepEqual([...BUNDLED_TARGETS], ['darwin-arm64', 'linux-x64'])
+  assert.equal(PACKAGE_NAME, '@edge.app/mason')
+  assert.equal('PACKAGE_BY_TARGET' in client, false)
   assert.equal('hubBinary' in client, false)
 })
 
-test('binaryPath resolves MASON_CLI_BIN, the platform package and PATH in order', (t) => {
+test('binaryPath resolves MASON_CLI_BIN, the bundled binary and PATH in order', (t) => {
+  if (!bundles) return t.skip(`nothing is bundled for ${target}`)
   const tmp = scratch(t, 'mason-binary-')
   const bin = path.join(tmp, 'mason')
   const override = path.join(tmp, 'override')
   assert.throws(
     () => binaryPath(),
     (e) =>
-      isMasonError(e, 'DAEMON_UNAVAILABLE') && /MASON_CLI_BIN/.test(e.message),
+      isMasonError(e, 'DAEMON_UNAVAILABLE') &&
+      e.message.includes(`bin/mason-${target} is missing`) &&
+      /MASON_CLI_BIN/.test(e.message),
   )
   fs.writeFileSync(bin, '', { mode: 0o755 })
   assert.equal(binaryPath(), bin)
-  if (pkg) {
-    const bundled = platformPackage(tmp, '')
-    assert.equal(binaryPath(), bundled)
-  }
+  const bundled = installed(tmp, '')
+  assert.equal(binaryPath(), bundled)
   process.env.MASON_CLI_BIN = override
   assert.throws(() => binaryPath(), /MASON_CLI_BIN/)
   fs.writeFileSync(override, '', { mode: 0o755 })
@@ -88,12 +101,57 @@ test('binaryPath resolves MASON_CLI_BIN, the platform package and PATH in order'
   assert.equal(binaryPath(bin), bin)
 })
 
-test('Mason.connect() spawns the platform package mason as `mason daemon serve` in MASON_DAEMON_HOME', async (t) => {
-  if (!pkg) return t.skip(`no platform package for ${target}`)
+test('binaryPath passes over a bundled file that is not executable', (t) => {
+  if (!bundles) return t.skip(`nothing is bundled for ${target}`)
+  const tmp = scratch(t, 'mason-noexec-')
+  installed(tmp, '', 0o644)
+  const bin = path.join(tmp, 'mason')
+  fs.writeFileSync(bin, '', { mode: 0o755 })
+  assert.equal(binaryPath(), bin)
+})
+
+test('binaryPath finds the bundled binary from a symlinked argv[1] when the cwd has none', (t) => {
+  if (!bundles) return t.skip(`nothing is bundled for ${target}`)
+  const tmp = scratch(t, 'mason-global-')
+  // <prefix>/bin/mason → <prefix>/lib/node_modules/@edge.app/mason/bin/mason.js
+  const lib = path.join(tmp, 'lib')
+  const bundled = installed(lib, '')
+  const entry = path.join(lib, 'node_modules', PACKAGE_NAME, 'bin', 'mason.js')
+  fs.writeFileSync(entry, '')
+  fs.mkdirSync(path.join(tmp, 'bin'))
+  fs.symlinkSync(entry, path.join(tmp, 'bin', 'mason'))
+  const elsewhere = path.join(tmp, 'elsewhere')
+  fs.mkdirSync(elsewhere)
+  process.chdir(elsewhere)
+  process.argv[1] = path.join(tmp, 'bin', 'mason')
+  assert.equal(binaryPath(), bundled)
+})
+
+test('on a platform with no bundled binary and nothing on PATH, binaryPath names both platforms and MASON_CLI_BIN', (t) => {
+  const tmp = scratch(t, 'mason-ia32-')
+  onArch(t, 'ia32')
+  // Even a bundled file of that name is not looked for.
+  installed(tmp, '')
+  assert.throws(
+    () => binaryPath(),
+    (e) =>
+      isMasonError(e, 'DAEMON_UNAVAILABLE') &&
+      e.message.includes('darwin-arm64 and linux-x64 only') &&
+      e.message.includes(`not ${process.platform}-ia32`) &&
+      e.message.includes('go build -o mason ./cmd/mason') &&
+      /MASON_CLI_BIN/.test(e.message),
+  )
+  const bin = path.join(tmp, 'mason')
+  fs.writeFileSync(bin, '', { mode: 0o755 })
+  assert.equal(binaryPath(), bin)
+})
+
+test('Mason.connect() spawns the bundled mason as `mason daemon serve` in MASON_DAEMON_HOME', async (t) => {
+  if (!bundles) return t.skip(`nothing is bundled for ${target}`)
   const tmp = scratch(t, 'mason-spawn-')
   const record = path.join(tmp, 'spawned.txt')
   // The fake daemon records its argv and home, then exits without serving.
-  platformPackage(
+  installed(
     tmp,
     `#!/bin/sh\nprintf '%s\\n' "$*" "$MASON_DAEMON_HOME" > '${record}'\nexit 1\n`,
   )
@@ -111,7 +169,7 @@ test('Mason.connect() spawns the platform package mason as `mason daemon serve` 
   assert.ok(fs.existsSync(path.join(home, 'run', 'spawned', 'startup.log')))
 })
 
-test('Mason.connect() with no platform package and no mason on PATH throws DAEMON_UNAVAILABLE', async (t) => {
+test('Mason.connect() with no bundled binary and no mason on PATH throws DAEMON_UNAVAILABLE', async (t) => {
   const tmp = scratch(t, 'mason-none-')
   process.env.MASON_DAEMON_HOME = path.join(tmp, 'home')
   await assert.rejects(
@@ -121,7 +179,7 @@ test('Mason.connect() with no platform package and no mason on PATH throws DAEMO
   )
 })
 
-test('bin/mason.js runs MASON_CLI_BIN, then the platform package, then PATH, passing the exit code and signal through', (t) => {
+test('bin/mason.js runs MASON_CLI_BIN, then the bundled binary, then PATH, passing the exit code and signal through', (t) => {
   const tmp = scratch(t, 'mason-launcher-')
   const run = (env, args = []) =>
     spawnSync(process.execPath, [launcher, ...args], {
@@ -149,8 +207,8 @@ test('bin/mason.js runs MASON_CLI_BIN, then the platform package, then PATH, pas
     run({ MASON_BIN: path.join(tmp, 'linkdir') }, ['x']).stdout,
     'path x\n',
   )
-  if (pkg) {
-    platformPackage(
+  if (bundles) {
+    installed(
       tmp,
       fs.readFileSync(path.join(tmp, 'mason'), 'utf8').replace('path', 'pkg'),
     )
@@ -165,4 +223,20 @@ test('bin/mason.js runs MASON_CLI_BIN, then the platform package, then PATH, pas
   const broken = run({ MASON_CLI_BIN: path.join(tmp, 'missing') })
   assert.equal(broken.status, 3)
   assert.match(broken.stderr, /MASON_CLI_BIN .*missing is not an executable/)
+})
+
+test('bin/mason.js runs the binary with argv0 mason', (t) => {
+  const tmp = scratch(t, 'mason-argv0-')
+  // sh -c reports its own argv[0] as $0, so it shows what the child saw.
+  const result = spawnSync(
+    process.execPath,
+    [launcher, '-c', 'printf "%s\\n" "$0"'],
+    {
+      cwd: tmp,
+      env: { PATH: tmp, MASON_CLI_BIN: '/bin/sh' },
+      encoding: 'utf8',
+    },
+  )
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, 'mason\n')
 })
