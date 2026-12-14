@@ -10,6 +10,8 @@ import {
 } from '../cloud/digitalocean.js'
 import type { MasterDatabase } from '../database.js'
 import type { OfferFilter } from '../machines/catalog.js'
+import { hostRegion } from '../machines/vmHostProvider.js'
+import { hostOf } from '../../shared/api/vmHosts.js'
 import {
   HELD,
   MachineRefusal,
@@ -28,6 +30,7 @@ import {
 } from '../machines/spend.js'
 import type { Actor } from '../roles.js'
 import type { Settings } from '../settings.js'
+import { NoFreeAddress, type HostAddresses } from './hostAddresses.js'
 import { PAIR_LABEL, storedPairs, type StoredAddressPair } from './settings.js'
 import type {
   AddressCandidate,
@@ -35,6 +38,7 @@ import type {
   AddressClaim,
   AddressHeld,
   AddressPair,
+  AddressPairHost,
   AddressPairSpend,
   AddressPairs as AddressPairsAnswer,
   AddressReleased,
@@ -90,6 +94,8 @@ export interface AddressPairsOptions {
   accounts: () => CloudAccount[]
   /** An account's provider; undefined for an account with no key. */
   providerOf: (account: string) => CloudProvider | undefined
+  /** The VM hosts' public addresses, which host pairs are and are leased from. */
+  hostAddresses?: () => HostAddresses | undefined
   log?: (line: string) => void
 }
 
@@ -180,20 +186,29 @@ export function releaseVia(reason: string | null): ReleaseVia {
   return 'destroy'
 }
 
-/** What a live read of an account found: the candidates, and each one's record. */
+/** What a live read of an account found: the candidates, and each one's record (and host, for a host address). */
 interface LiveRead extends AddressCandidates {
   found: Map<
     string,
-    { ip: string; region: string; domain: string; record: ARecord }
+    {
+      ip: string
+      region: string
+      domain: string
+      record: ARecord
+      host?: string
+    }
   >
 }
 
 const OPEN = "state IN ('pending','assigned','outside','gone')"
 
 /**
- * The pool of DNS/IP address pairs: reserved IPs of a DigitalOcean account
- * that already have an A record in one of its domains, imported by an
- * administrator. The pool is the `addressPairs` setting, written here only;
+ * The pool of DNS/IP address pairs: reserved IPs of a DigitalOcean account,
+ * or public addresses of a Proxmox VM host (host pairs), that already have
+ * an A record in one of the account's domains, imported by an
+ * administrator. A host pair costs nothing, is never looked up among
+ * reserved IPs, and takes its address through a host lease when its
+ * machine is made. The pool is the `addressPairs` setting, written here only;
  * where each pair is lives in `address_assignments`, and what makes a pair
  * unusable (`invalid`) is a finding kept in memory.
  */
@@ -400,6 +415,9 @@ export class AddressPairs implements MachineAddresses {
       throw error
     }
     const reserved = new Map(ips.map((ip) => [ip.ip, ip]))
+    const hosts = this.options.hostAddresses?.()
+    // Every VM host's addresses, each host's facts read once.
+    const owners = hosts?.owners() ?? new Map<string, AddressPairHost>()
     const pool = this.pool()
     const out: LiveRead = {
       account,
@@ -408,7 +426,12 @@ export class AddressPairs implements MachineAddresses {
       found: new Map(),
     }
     for (const [name, { domain, records }] of names) {
-      if (!records.some((record) => reserved.has(record.data))) continue
+      if (
+        !records.some(
+          (record) => reserved.has(record.data) || owners.has(record.data),
+        )
+      )
+        continue
       if (records.length > 1) {
         out.skipped.push({
           name,
@@ -417,13 +440,36 @@ export class AddressPairs implements MachineAddresses {
         continue
       }
       const record = records[0]!
-      const ip = reserved.get(record.data)!
+      const ip = reserved.get(record.data)
+      const inPool = pool.some((pair) => pair.name === name)
+      if (ip == null) {
+        // One of a VM host's public addresses.
+        const host = owners.get(record.data)!
+        const region = hostRegion(host.name)
+        out.candidates.push({
+          name,
+          ip: record.data,
+          region,
+          domain,
+          inPool,
+          held: hosts!.held(host.fingerprint, record.data),
+          host: { ...host },
+        })
+        out.found.set(name, {
+          ip: record.data,
+          region,
+          domain,
+          record,
+          host: host.fingerprint,
+        })
+        continue
+      }
       const candidate: AddressCandidate = {
         name,
         ip: ip.ip,
         region: ip.region,
         domain,
-        inPool: pool.some((pair) => pair.name === name),
+        inPool,
         held: this.heldBy(account, ip.dropletId),
       }
       out.candidates.push(candidate)
@@ -478,7 +524,7 @@ export class AddressPairs implements MachineAddresses {
         if (found == null)
           throw new AddressRefusal(
             422,
-            `${name} is not an A record of a reserved IP in ${chosen.id}`,
+            `${name} is not an A record of a reserved IP or of a Proxmox host's public address in ${chosen.id}`,
           )
         const other = [...pool, ...out].find((pair) => pair.ip === found.ip)
         if (other != null)
@@ -496,6 +542,7 @@ export class AddressPairs implements MachineAddresses {
           recordId: found.record.id,
           addedAt: this.options.database.now(),
           addedBy: actor.label,
+          ...(found.host == null ? {} : { host: found.host }),
         })
       }
       return out
@@ -543,13 +590,32 @@ export class AddressPairs implements MachineAddresses {
     return { removed: name }
   }
 
+  /** A host pair's host, by its node's current name (its fingerprint once it is no VM host). */
+  private hostView(host: string): AddressPairHost {
+    return {
+      fingerprint: host,
+      name: this.options.hostAddresses?.()?.hostName(host) ?? host,
+    }
+  }
+
+  /**
+   * Why a pair is `invalid` while its address is gone: the reserved IP
+   * deleted, or the address no longer one of its host's.
+   */
+  private goneReason(pair: StoredAddressPair): string {
+    return pair.host == null
+      ? `the reserved IP ${pair.ip} is gone`
+      : `${pair.ip} is no longer a public address of ${this.hostView(pair.host).name}`
+  }
+
   /** One pool pair, as the listing answers it. */
   private view(pair: StoredAddressPair): AddressPair {
     const out: AddressPair = {
       name: pair.name,
       ip: pair.ip,
       account: pair.account,
-      region: pair.region,
+      region: this.regionOf(pair),
+      ...(pair.host == null ? {} : { host: this.hostView(pair.host) }),
       state: 'free',
     }
     const row = this.openRow(pair.name)
@@ -560,7 +626,30 @@ export class AddressPairs implements MachineAddresses {
     } else if (row?.state === 'outside') out.state = 'outside'
     else if (row?.state === 'gone') {
       out.state = 'invalid'
-      out.reason = `the reserved IP ${pair.ip} is gone`
+      out.reason = this.goneReason(pair)
+    } else if (pair.host != null) {
+      // A host pair is assigned while an open lease holds its address, even
+      // once its machine's claim closed at the start of its teardown, until
+      // the VM is gone; outside while a VM holds it with no lease.
+      const hosts = this.options.hostAddresses?.()
+      const lease = hosts?.leaseOn(pair.host, pair.ip)
+      if (lease != null) {
+        out.state = 'assigned'
+        // A pool machine's id is no test machine's: it is named apart.
+        if (lease.holder.kind === 'test') out.machine = lease.holder.id
+        else out.poolMachine = hosts!.label(lease.holder)
+        out.assignedAt = lease.heldAt
+      } else if (hosts?.held(pair.host, pair.ip) === 'outside')
+        out.state = 'outside'
+      else {
+        // No VM gets the address while the host has no default route on
+        // its public bridge.
+        const lost = hosts?.routeLost(pair.host)
+        if (lost != null) {
+          out.state = 'invalid'
+          out.reason = lost
+        }
+      }
     }
     const finding =
       this.findings.get(pair.name) ?? this.dnsFindings.get(pair.name)
@@ -659,9 +748,43 @@ export class AddressPairs implements MachineAddresses {
     return this.view(pair).state
   }
 
-  /** The regions where the pool has a pair that is not `invalid` in an account. */
+  /**
+   * The regions where the pool has a pair that is not `invalid` for a
+   * provider's account: a DigitalOcean account's reserved IPs, or a VM
+   * host's (`host:<fingerprint>`) addresses.
+   */
   usableRegions(account: string): Set<string> {
     return this.regionsWhere(account, (state) => state !== 'invalid')
+  }
+
+  /**
+   * Whether a pool pair is a provider's: a host pair its VM host's
+   * (`host:<fingerprint>`), any other its DigitalOcean account's.
+   */
+  private forAccount(
+    pair: StoredAddressPair,
+    account: string | undefined,
+  ): boolean {
+    const host = hostOf(account)
+    return host != null
+      ? pair.host === host
+      : pair.host == null && pair.account === account
+  }
+
+  /** A pair's region: a host pair's is its host's, from the node's current name. */
+  private regionOf(pair: StoredAddressPair): string {
+    if (pair.host == null) return pair.region
+    const name = this.options.hostAddresses?.()?.hostName(pair.host)
+    return name == null ? pair.region : hostRegion(name)
+  }
+
+  /** The address-pair pool's addresses on a VM host, each with its pair's name. */
+  hostIps(host: string): Map<string, string> {
+    return new Map(
+      this.pool()
+        .filter((pair) => pair.host === host)
+        .map((pair) => [pair.ip, pair.name]),
+    )
   }
 
   /** The regions of an account's pool pairs (carrying `label` when given) whose state passes `test`. */
@@ -674,11 +797,11 @@ export class AddressPairs implements MachineAddresses {
       this.pool()
         .filter(
           (pair) =>
-            pair.account === account &&
+            this.forAccount(pair, account) &&
             (label == null || hasLabel(pair, label)) &&
             test(this.stateOf(pair)),
         )
-        .map((pair) => pair.region),
+        .map((pair) => this.regionOf(pair)),
     )
   }
 
@@ -690,10 +813,19 @@ export class AddressPairs implements MachineAddresses {
   ): StoredAddressPair | undefined {
     return this.pool().find(
       (pair) =>
-        pair.account === account &&
-        pair.region === region &&
+        this.forAccount(pair, account) &&
+        this.regionOf(pair) === region &&
         (label == null || hasLabel(pair, label)) &&
         this.stateOf(pair) === 'free',
+    )
+  }
+
+  /** Whether a claim is a host pair's: its pair's, or its machine on a VM host. */
+  private onHost(row: AssignmentRow): boolean {
+    return (
+      this.pair(row.name)?.host != null ||
+      (row.machine != null &&
+        hostOf(this.machineRow(row.machine)?.account) != null)
     )
   }
 
@@ -781,6 +913,11 @@ export class AddressPairs implements MachineAddresses {
       }
     }
     if (elsewhere !== droplet) await cloud.assignReservedIp(row.ip, droplet)
+    return this.assigned(row, droplet, actor)
+  }
+
+  /** Records a claim `assigned` to a droplet (or a VM, by its name) and audits it. */
+  private assigned(row: AssignmentRow, droplet: string, actor: Actor): number {
     const at = this.now()
     this.options.database.transaction(() => {
       this.db
@@ -806,6 +943,11 @@ export class AddressPairs implements MachineAddresses {
     name: string | undefined,
   ): StoredAddressPair {
     const id = machine.id
+    if (hostOf(machine.account) != null)
+      throw new AddressRefusal(
+        409,
+        `Machine ${id} is on a VM host: its address is set when it is made`,
+      )
     if (!CLAIMABLE.includes(machine.state))
       throw new AddressRefusal(409, `Machine ${id} is ${machine.state}`)
     const account = machine.account
@@ -814,7 +956,10 @@ export class AddressPairs implements MachineAddresses {
       account == null ||
       machine.provider_id == null ||
       !this.pool().some(
-        (pair) => pair.account === account && pair.region === machine.region,
+        (pair) =>
+          pair.host == null &&
+          pair.account === account &&
+          pair.region === machine.region,
       )
     )
       throw new AddressRefusal(409, `Machine ${id} cannot take an address pair`)
@@ -832,6 +977,11 @@ export class AddressPairs implements MachineAddresses {
     }
     const pair = this.pair(name)
     if (pair == null) throw new AddressRefusal(404, `No address pair ${name}`)
+    if (pair.host != null)
+      throw new AddressRefusal(
+        409,
+        `Address pair ${name} is a public address of ${this.hostView(pair.host).name}; machine ${id} is in ${machine.region}`,
+      )
     if (pair.account !== account)
       throw new AddressRefusal(
         409,
@@ -911,6 +1061,12 @@ export class AddressPairs implements MachineAddresses {
    */
   async release(actor: Actor, id: string): Promise<AddressReleased> {
     return await this.track(async () => {
+      // A VM host's machine keeps its address for its life: destroy releases it.
+      if (hostOf(this.machineRow(id)?.account) != null)
+        throw new AddressRefusal(
+          409,
+          `Machine ${id} is on a VM host: its address is set when it is made`,
+        )
       const open = this.claimOf(id)
       if (open == null)
         throw new AddressRefusal(404, `Machine ${id} has no address pair`)
@@ -984,7 +1140,9 @@ export class AddressPairs implements MachineAddresses {
       const row = this.claimOf(id)
       if (row == null) return
       const via = releaseVia(this.machineRow(id)?.reason ?? null)
-      if (row.state === 'assigned')
+      // A host pair's address goes with its VM: its lease is released once
+      // the VM is gone, and DigitalOcean is never asked.
+      if (row.state === 'assigned' && !this.onHost(row))
         try {
           await this.unassignFromDroplet(row)
         } catch (error) {
@@ -1033,8 +1191,9 @@ export class AddressPairs implements MachineAddresses {
       }
       return {
         holds: (provider, offer): boolean =>
-          provider.name === 'digitalocean' &&
           provider.account != null &&
+          (provider.name === 'digitalocean' ||
+            hostOf(provider.account) != null) &&
           freeIn(provider.account).has(offer.region),
         refusal,
       }
@@ -1044,16 +1203,20 @@ export class AddressPairs implements MachineAddresses {
     const state = this.stateOf(pair)
     if (state !== 'free')
       throw new MachineRefusal(422, `Address pair ${name} is ${state}`)
-    if (request.region != null && request.region !== pair.region)
+    const region = this.regionOf(pair)
+    if (request.region != null && request.region !== region)
       throw new MachineRefusal(
         422,
-        `Address pair ${name} is in ${pair.region}, not ${request.region}`,
+        `Address pair ${name} is in ${region}, not ${request.region}`,
       )
     return {
+      // A host pair's machine is on its host only.
       holds: (provider, offer): boolean =>
-        provider.name === 'digitalocean' &&
-        provider.account === pair.account &&
-        offer.region === pair.region,
+        pair.host != null
+          ? hostOf(provider.account) === pair.host
+          : provider.name === 'digitalocean' &&
+            provider.account === pair.account &&
+            offer.region === pair.region,
       refusal,
     }
   }
@@ -1080,23 +1243,39 @@ export class AddressPairs implements MachineAddresses {
           ? undefined
           : this.firstFree(account, offer.region, request.addressPairLabel)
     if (name != null) {
-      const state = pair == null ? undefined : this.stateOf(pair)
       if (pair == null) throw new MachineRefusal(422, `No address pair ${name}`)
+      const { state, reason } = this.view(pair)
       if (state !== 'free')
-        throw new MachineRefusal(422, `Address pair ${name} is ${state}`)
+        throw new MachineRefusal(
+          422,
+          `Address pair ${name} is ${state}${reason == null ? '' : `: ${reason}`}`,
+        )
     }
+    const none = new MachineRefusal(
+      422,
+      request.addressPairLabel == null
+        ? `No free address pair in a region that offers ${offer.os} ${offer.version}`
+        : `No free address pair labelled ${request.addressPairLabel} in a region that offers ${offer.os} ${offer.version}`,
+    )
     if (
       pair == null ||
-      pair.account !== account ||
-      pair.region !== offer.region
+      !this.forAccount(pair, account) ||
+      (pair.host == null && pair.region !== offer.region)
     )
-      throw new MachineRefusal(
-        422,
-        request.addressPairLabel == null
-          ? `No free address pair in a region that offers ${offer.os} ${offer.version}`
-          : `No free address pair labelled ${request.addressPairLabel} in a region that offers ${offer.os} ${offer.version}`,
-      )
+      throw none
     this.pending(pair, id, actor, 'create')
+    // A host pair's address is leased with it, in the same transaction: the
+    // VM is made with it.
+    if (pair.host != null) {
+      const hosts = this.options.hostAddresses?.()
+      if (hosts == null) throw none
+      try {
+        hosts.lease(pair.host, { kind: 'test', id }, { pair: pair.name })
+      } catch (error) {
+        if (error instanceof NoFreeAddress) throw none
+        throw error
+      }
+    }
   }
 
   /**
@@ -1116,7 +1295,10 @@ export class AddressPairs implements MachineAddresses {
           throw new Error(
             `test machine ${id} has no droplet to assign ${row.name} to`,
           )
-        await this.assign(row, droplet, masterActor('master create'))
+        // A host pair's address went into the VM's network at create.
+        if (this.onHost(row))
+          this.assigned(row, droplet, masterActor('master create'))
+        else await this.assign(row, droplet, masterActor('master create'))
       })
     })
   }
@@ -1136,14 +1318,15 @@ export class AddressPairs implements MachineAddresses {
   }
 
   /**
-   * Records that DigitalOcean no longer has a pair's reserved IP: the pair
+   * Records that a pair's address is gone (DigitalOcean no longer has its
+   * reserved IP, or its host no longer lists it): the pair
    * is `invalid`, with an open `gone` row from now (an open one is kept;
    * an open `outside` row is closed with `reconcile` first).
    */
   markGone(name: string): void {
     const pair = this.pair(name)
     if (pair == null) throw new Error(`No address pair ${name}`)
-    this.markInvalid(name, `the reserved IP ${pair.ip} is gone`)
+    this.markInvalid(name, this.goneReason(pair))
     this.options.database.transaction(() => {
       const open = this.openRow(name)
       if (open?.state === 'gone') return
@@ -1215,7 +1398,25 @@ export class AddressPairs implements MachineAddresses {
     this.lastReconcile = now
     const dns = this.lastDns == null || now - this.lastDns >= DNS_CHECK_MS
     const pool = this.pool()
-    const accounts = [...new Set(pool.map((pair) => pair.account))]
+    // Host pairs from their hosts' stored facts: never among reserved IPs.
+    for (const pair of pool.filter((entry) => entry.host != null)) {
+      if (this.lockHeld(pair.name)) continue
+      try {
+        await this.locked(pair.name, async () => {
+          this.settleHost(pair)
+          await Promise.resolve()
+        })
+        this.failingPairs.delete(pair.name)
+      } catch (error) {
+        if (!this.failingPairs.has(pair.name))
+          this.log(
+            `Address pair ${pair.name} could not be reconciled; it keeps its state: ${(error as Error).message}`,
+          )
+        this.failingPairs.add(pair.name)
+      }
+    }
+    const reserved = pool.filter((pair) => pair.host == null)
+    const accounts = [...new Set(reserved.map((pair) => pair.account))]
     for (const account of accounts) {
       const provider = this.options.providerOf(account)
       if (provider?.reservedIps == null) continue
@@ -1233,7 +1434,9 @@ export class AddressPairs implements MachineAddresses {
         this.failing.add(account)
         continue
       }
-      for (const pair of pool.filter((entry) => entry.account === account)) {
+      for (const pair of reserved.filter(
+        (entry) => entry.account === account,
+      )) {
         if (this.lockHeld(pair.name)) continue
         try {
           await this.locked(pair.name, async () => {
@@ -1252,10 +1455,14 @@ export class AddressPairs implements MachineAddresses {
     settled?.()
     if (!dns) return
     let checked = true
-    for (const account of accounts) {
+    for (const account of new Set(pool.map((pair) => pair.account))) {
       const provider = this.options.providerOf(account)
-      if (provider?.reservedIps == null) continue
-      for (const pair of pool.filter((entry) => entry.account === account)) {
+      if (provider == null) continue
+      for (const pair of pool.filter(
+        (entry) =>
+          entry.account === account &&
+          (entry.host != null || provider.reservedIps != null),
+      )) {
         if (this.lockHeld(pair.name)) {
           checked = false
           continue
@@ -1276,6 +1483,56 @@ export class AddressPairs implements MachineAddresses {
       }
     }
     if (checked) this.lastDns = now
+  }
+
+  /**
+   * Settles one host pair, under its lock, from its host's stored facts: a
+   * `pending` claim of a machine that is up is `assigned` (its address went
+   * into the VM at create); an address its host no longer lists (or a host
+   * removed) makes the pair `invalid`, with an open `gone` row; and one
+   * listed again closes that row and drops the finding. A host still a
+   * node that reports no VM-host facts for now changes nothing. Its lease
+   * and an outside VM are read by `view` as they are.
+   */
+  private settleHost(stored: StoredAddressPair): void {
+    const pair = this.pair(stored.name)
+    if (pair?.ip !== stored.ip || pair.host == null) return
+    const name = pair.name
+    const addresses = this.options.hostAddresses?.()
+    const listed =
+      addresses == null ? false : addresses.listsAddress(pair.host, pair.ip)
+    this.options.database.transaction(() => {
+      const open = this.openRow(name)
+      if (open?.state === 'pending' || open?.state === 'assigned') {
+        const machine = this.machineRow(open.machine!)
+        // A machine torn down is the destroy listener's or the reaper
+        // item's; a pending row of a machine still creating, attach's.
+        if (
+          open.state === 'pending' &&
+          machine != null &&
+          CLAIMABLE.includes(machine.state) &&
+          machine.provider_id != null
+        )
+          this.assigned(
+            open,
+            machine.provider_id,
+            masterActor('master reconcile'),
+          )
+        return
+      }
+      // A host that reports no facts for now keeps its pairs as they are.
+      if (listed === undefined) return
+      if (!listed) {
+        if (open?.state === 'gone')
+          this.markInvalid(name, this.goneReason(pair))
+        else this.markGone(name)
+        return
+      }
+      if (open?.state === 'gone') {
+        this.close(open.id, 'reconcile')
+        this.findings.delete(name)
+      }
+    })
   }
 
   /**
@@ -1510,10 +1767,18 @@ export class AddressPairs implements MachineAddresses {
     }
     // This pass may not have read the IP (its account's read failed, its
     // settle threw, or its lock was held): a name is written only for an
-    // address the account still owns.
-    if (provider.reservedIp == null) return
-    if ((await provider.reservedIp(pair.ip)) == null) return
-    if (this.pair(name)?.ip !== pair.ip) return
+    // address the pool still owns, a reserved IP of the account or one of
+    // a host pair's host's addresses (never looked up among reserved IPs).
+    if (pair.host != null) {
+      if (
+        this.options.hostAddresses?.()?.hasAddress(pair.host, pair.ip) !== true
+      )
+        return
+    } else {
+      if (provider.reservedIp == null) return
+      if ((await provider.reservedIp(pair.ip)) == null) return
+      if (this.pair(name)?.ip !== pair.ip) return
+    }
     const actor = masterActor('master reconcile')
     try {
       if (record != null) {
@@ -1587,7 +1852,7 @@ export class AddressPairs implements MachineAddresses {
         )
         .get(id) as AssignmentRow | undefined
       if (row == null) return
-      if (row.state === 'assigned')
+      if (row.state === 'assigned' && !this.onHost(row))
         try {
           await this.unassignFromDroplet(row)
         } catch (error) {
@@ -1684,6 +1949,8 @@ export class AddressPairs implements MachineAddresses {
   private spendOf(start: number, end: number): AddressPairSpend[] {
     const out: AddressPairSpend[] = []
     for (const pair of this.pool()) {
+      // A host pair's address is the host's, at no charge.
+      if (pair.host != null) continue
       const from = Math.max(pair.addedAt, start)
       if (from >= end) continue
       let assigned = 0

@@ -130,6 +130,136 @@ give each masond node on this computer its own --mesh-port`. A service
 installed by a release without the mesh carries no `--mesh-port`: install the
 second node's service again with one.
 
+### Macs and Proxmox nodes as VM hosts
+
+A worker on an Apple silicon Mac, the master's own `--worker` included, and
+a worker installed on a Proxmox VE node can host VMs: pool machines and test
+machines that cost nothing and count toward no budget. The Nodes page's
+Cloud pools card offers **Add a pool on <host>** for each one.
+
+- **A Mac** runs its VMs with [Tart](https://tart.run), as the worker's
+  user. Where Tart is missing, the sheet's **Install Tart** installs it from
+  Homebrew (and Homebrew first, below). Each VM runs behind softnet, on its
+  own subnet: it reaches the internet and the Mac, never another VM. The
+  helper installs a pinned softnet release, checked by its SHA-256,
+  set-user-ID root in `/Library/Application Support/Mason/softnet`, and
+  until it is there the Mac offers no pool and shows **Install Tart**. An
+  image is pulled the first time a
+  machine needs it. A pool's vCPUs may add up to the Mac's cores, and its
+  memory to what macOS (4 GB), Mason (1 GB) and the VMs already running
+  leave. A Mac runs at most two macOS VMs at once, Apple's licence. A macOS
+  test machine is reached as root with an SSH key, root's password locked.
+- **A Proxmox node** runs a worker that hosts VMs and runs no stages:
+
+  ```sh
+  curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- worker --vm-host
+  ```
+
+  run as root on the node, then pair it like any worker. The sheet's
+  **Set up Proxmox** asks for the VM storage and bridge, and makes on the
+  cluster: the user `mason@pve`; the pool `mason`; the node's API token
+  `mason@pve!<node>`, privilege-separated, whose secret stays in the
+  worker's data directory; `PVEVMAdmin` on `/pool/mason`,
+  `PVEDatastoreUser` on the VM storage and on `mason-snippets`, and
+  `PVESDNUser` on the bridge, each for the user and the token; and the
+  `mason-snippets` storage (snippets only) at `/var/lib/mason-snippets`,
+  root's own and 0700, since Proxmox reads each VM's snippet as root: the
+  worker writes them through the helper. Running it again changes only
+  what is missing, and moves a `mason-snippets` storage at an earlier path. Mason changes no VM outside
+  the `mason` pool and never the cluster's firewall. **Add template**
+  downloads a distribution's cloud image (Ubuntu 24.04 or Debian 13),
+  checks it against the distribution's sums, and makes a template of it in
+  the pool. A pool's machines are linked clones of a template, each with
+  its own cloud-init snippet. Its vCPUs and memory may be what the node's
+  other VMs leave, and its storage what the VM storage has free.
+
+A pool's machine that sits idle past its TTL is stopped and kept as the
+next one's starting point, so its caches survive; each clone of it gets a
+machine ID of its own. Each machine's screen is
+shared with `mason pools vnc <pool> <machine>` (the **Screen sharing**
+button on its row shows the command). It listens on 127.0.0.1, prints the
+`vnc://` address that opens Screen Sharing, and carries the connection
+through the master and the host, so neither needs to be reachable.
+Test machines on a VM host cost $0, so `mason machine create` resolves to
+one whenever it offers the platform. A request for `publicIp` or
+`addressPair` goes to a Proxmox node only when it has public addresses
+(below), and otherwise to a cloud.
+
+#### Public addresses on a Proxmox node
+
+A Proxmox node can give its VMs the additional IPv4 addresses its provider
+routes to it, each to a virtual MAC of its own: Hetzner's single additional
+IPs, each with a separate MAC requested in Robot (IPs → the address →
+virtual MAC). A VM with one is reachable from the internet at it, and its
+traffic leaves from it. The node is prepared once, as root, in this order:
+
+1. **Bridge the public interface.** The interface that holds the main
+   address and the default route becomes the port of a bridge that holds
+   them instead, sending with the interface's own MAC, the one the provider
+   knows. Keep a copy of `/etc/network/interfaces` and arm a revert first,
+   so a mistake that cuts the node off undoes itself:
+
+   ```sh
+   cp -a /etc/network/interfaces /root/interfaces.pre-vmbr0
+   systemd-run --unit=mason-vmbr0-revert --on-active=10min /bin/sh -c \
+     'cp -a /root/interfaces.pre-vmbr0 /etc/network/interfaces && ifreload -a && pvesh set /cluster/sdn'
+   ```
+
+   Then move the interface's addresses, gateway and IPv6 stanza to the
+   bridge (here the interface is `enp5s0`):
+
+   ```
+   iface enp5s0 inet manual
+
+   auto vmbr0
+   iface vmbr0 inet static
+       address 198.51.100.143/26
+       gateway 198.51.100.129
+       bridge-ports enp5s0
+       bridge-stp off
+       bridge-fd 0
+       hwaddress <enp5s0's MAC>
+   ```
+
+   A NAT or firewall rule that names the interface is changed to name
+   `vmbr0` (one in the shared `cluster.fw` is copied into the node's own
+   `host.fw` instead). Run `ifreload -a`, and `pvesh set /cluster/sdn` when
+   an SDN subnet's SNAT follows the default route. From a new SSH session,
+   check that the node answers on its address and port 8006 and reaches
+   the internet, then `systemctl stop mason-vmbr0-revert.timer`. Otherwise
+   the timer restores the old file within 10 minutes.
+2. **Keep private VMs on a private bridge.** VMs without a public address
+   would send with MACs the provider does not know, so Set up Proxmox's
+   bridge must be another one: a bridge or SDN vnet behind the node's NAT.
+   Mason refuses to add an address while the setup bridge is the public
+   one, and to choose the public bridge while the node has addresses.
+3. **Turn on the datacenter firewall.** Its IP and MAC filters are what
+   keep each VM to its own address and MAC. Turning it on applies its
+   default input policy, DROP, to every node of the cluster, so first add
+   accept rules (Datacenter → Firewall) for TCP 9310 from the Mason master
+   and for SSH and 8006 from where you manage the nodes. Then turn it on
+   (Datacenter → Firewall → Options), leaving `ebtables` on. Mason refuses
+   to add an address while either is off, and makes, restores or starts no
+   VM with an address then.
+4. **Add each address with its MAC.** In **Add a pool on <node>**, the
+   Public addresses section takes an address and its virtual MAC (**Add
+   address**) and lists who holds each; `PUT
+   /api/v2/cloud/vm-hosts/<fingerprint>/wan/<ip>` with `{"mac": "…"}` does
+   the same. Each address must lie in the public bridge's own subnet (for
+   example, the main address's /26), since a VM takes that prefix and gateway; a
+   node on a /32 with a point-to-point gateway, or an address from another
+   subnet, is refused. Nothing on the node's network changes, then or when an
+   address moves from one VM to another.
+
+Then `mason machine create ubuntu@24.04 --public-ip --ttl 30m` makes a VM
+with any free address at $0; a pool saved with **Public address** gives
+each of its machines one, behind a DigitalOcean pool machine's inbound
+rules plus ICMP; and an A record in a DigitalOcean account's domain that
+points at one of the addresses is imported with `mason address import`, so
+`--address-pair-name <name>` makes the VM with that address. An address
+stays with its VM until the VM is destroyed, then goes back to the node's
+free list. See [docs/api.md](docs/api.md#public-addresses).
+
 Nodes need no device configuration of their own. Which test devices a node
 shares, their names and limits, and the cluster's engine settings live on
 the master (`PUT /api/v2/nodes/<fingerprint>/devices`, see
@@ -236,6 +366,11 @@ keystore only the signing stage declares reaches only the signing node.
 Node types (`mason settings set nodeTypes`) list the software every node of
 that type keeps: Xcode versions, Node, Java, the Android SDK packages (their
 licences accepted by an administrator per type) and Homebrew or apt packages.
+On a macOS node whose type lists `brew` packages, or where Install Tart
+runs, and that has no Homebrew, the node's privileged helper installs
+Homebrew in `/opt/homebrew`, owned by the worker's user, with no password
+asked: Command Line Tools first when missing, then Homebrew's latest release
+and `brew update`. A Homebrew already there is left as it is.
 Each node's page lists what still needs a person, such as a macOS permission.
 
 `mason cluster check` reports every node: linked or not, its Mason version

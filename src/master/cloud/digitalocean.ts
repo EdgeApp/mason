@@ -21,6 +21,17 @@ export interface MachineSpec {
   userData: string
   /** Limits a provider enforces itself (NoMac): longest life and idle time. */
   limits?: { maxSeconds?: number; idleSeconds?: number }
+  /**
+   * A VM host's public address for the machine, and whose inbound rules it
+   * gets: `open` for a test machine, `pool` for a pool's. Always named, so a
+   * pool machine never falls back on the open rules. A pool's carries the
+   * master's link and mesh ports, which its rules open.
+   */
+  wan?: {
+    ip: string
+    inbound: 'open' | 'pool'
+    ports?: { link: number; mesh: number }
+  }
 }
 
 export interface ProviderMachine {
@@ -150,6 +161,13 @@ export interface Catalog {
 export interface CloudProvider {
   /** False for a provider that keeps no snapshots; machines are then simply destroyed. */
   readonly supportsSnapshots?: boolean
+  /** How long a machine may take to boot and pair, when longer than usual. */
+  readonly pairTimeoutMs?: number
+  /**
+   * Clears a machine's guest identity before its snapshot, when its own
+   * scrub did not: a VM host's clones are the same disk again.
+   */
+  resetIdentity?(id: string): Promise<void>
   /** Regions, sizes and base images a pool may use. */
   catalog?(): Promise<Catalog>
   create(spec: MachineSpec): Promise<ProviderMachine>
@@ -207,8 +225,15 @@ export interface CloudProvider {
   aRecords?(domain: string): Promise<ARecord[]>
   /** Posts a snapshot action and answers its id without waiting for it. */
   startSnapshot?(id: string, name: string): Promise<ProviderAction>
-  /** Posts a restore of a machine from a snapshot of it, without waiting. */
-  startRestore?(id: string, snapshotId: string): Promise<ProviderAction>
+  /**
+   * Posts a restore of a machine from a snapshot of it, without waiting;
+   * on a VM host, `wan` is the public address the machine keeps.
+   */
+  startRestore?(
+    id: string,
+    snapshotId: string,
+    options?: { wan?: MachineSpec['wan'] },
+  ): Promise<ProviderAction>
   /** Posts a copy of a snapshot to another region, without waiting; `waitAction` waits for it. */
   startTransfer?(snapshotId: string, region: string): Promise<ProviderAction>
   /**

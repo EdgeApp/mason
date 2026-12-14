@@ -59,7 +59,7 @@ export function checkOffer(
     )
   if (context.busy())
     throw new Error(
-      'A stage or a WebDriverAgent build is running; the update waits until the worker is idle',
+      'A stage, a WebDriverAgent build or work on its VMs is running; the update waits until the worker is idle',
     )
 }
 

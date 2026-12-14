@@ -132,6 +132,10 @@ export interface PoolMachine {
   /** `creating`, `pairing`, `ready`, `retiring`, `snapshotting`, `destroyed`. */
   state: string
   address?: string
+  /** The provider's name for it: a VM host pool's VM, for Screen Sharing. */
+  name?: string
+  /** The Proxmox node's public address it holds for its life, in a `publicIp` pool. */
+  publicAddress?: string
 }
 
 /** A pool, as `GET /api/v2/cloud/pools` lists it. */
@@ -148,6 +152,12 @@ export interface Pool {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** A VM host pool's vCPUs, memory and disk (`account` is `host:<fingerprint>`). */
+  cpus?: number
+  memoryGb?: number
+  diskGb?: number
+  /** A Proxmox pool's: each machine gets one of its node's public addresses. */
+  publicIp?: boolean
   machines: PoolMachine[]
 }
 
@@ -210,7 +220,7 @@ export interface CloudNodeRequest {
   image: string
 }
 
-/** `POST /api/v2/cloud/pools`, `PUT …/:name` (NoMac pools leave region, size and image out). */
+/** `POST /api/v2/cloud/pools`, `PUT …/:name` (NoMac and VM host pools leave region and size out). */
 export interface PoolRequest {
   account: string
   name: string
@@ -223,6 +233,12 @@ export interface PoolRequest {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** A VM host pool's (`account` is `host:<fingerprint>`): its VMs' vCPUs, memory and disk. */
+  cpus?: number
+  memoryGb?: number
+  diskGb?: number
+  /** A Proxmox pool's: each machine gets one of its node's public addresses. */
+  publicIp?: boolean
 }
 
 /** `POST …/hosts/:name/space`. */
@@ -308,6 +324,8 @@ export const asPoolMachine = asObject<PoolMachine>({
   id: asNumber,
   state: asString,
   address: asOptional(asString),
+  name: asOptional(asString),
+  publicAddress: asOptional(asString),
 })
 
 export const asPool = asObject<Pool>({
@@ -323,6 +341,10 @@ export const asPool = asObject<Pool>({
   slots: asNumber,
   ttlMinutes: asNumber,
   maxHoursPerNode: asNumber,
+  cpus: asOptional(asNumber),
+  memoryGb: asOptional(asNumber),
+  diskGb: asOptional(asNumber),
+  publicIp: asOptional(asBoolean),
   machines: asOptional(asArray(asPoolMachine), () => []),
 })
 export const asPools = asArray(asPool)

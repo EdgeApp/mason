@@ -150,6 +150,7 @@ const HOURLY = [
   'test_machines',
   'test_machine_output',
   'address_assignments',
+  'host_address_leases',
   'test_snapshots',
   'test_restores',
   'test_snapshot_transfers',

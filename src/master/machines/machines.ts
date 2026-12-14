@@ -13,14 +13,29 @@ import type {
   TestMachineSpend,
   TestMachineState,
 } from '../../shared/api/testMachines.js'
+import {
+  NoFreeAddress,
+  type HostAddresses,
+  type LeaseHolder,
+} from '../addresses/hostAddresses.js'
 import { PAIR_LABEL } from '../addresses/settings.js'
 import { Conflict, NotFound } from '../api.js'
-import { isTransient, type ProviderError } from '../cloud/digitalocean.js'
+import {
+  isTransient,
+  type MachineSpec,
+  type ProviderError,
+} from '../cloud/digitalocean.js'
+import { hostOf } from '../cloud/vmhost.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import { can } from '../permissions.js'
 import type { Actor } from '../roles.js'
-import { asLabels, bootstrapScript, machineTags } from './bootstrap.js'
+import {
+  asLabels,
+  bootstrapScript,
+  machineTags,
+  macosBootstrapScript,
+} from './bootstrap.js'
 import {
   cpuClassFrom,
   noneAnswered,
@@ -43,6 +58,7 @@ import {
 } from './settings.js'
 import type { ReapSource } from './reaper.js'
 import {
+  BudgetRefusal,
   hoursWithin,
   monthEnd,
   monthOf,
@@ -196,6 +212,8 @@ export interface SnapshotUse {
    * `testSnapshot.use` audit row.
    */
   use(actor: Actor, snapshot: string): void
+  /** A snapshot by id or name, whatever its state. */
+  find(key: string): { account: string | null } | undefined
 }
 
 /** A machine's latest `test_restores` row, as its answer's `restore` reads it. */
@@ -415,7 +433,11 @@ export interface MachineAddresses {
    * unknown or not free is a 422 `MachineRefusal`.
    */
   filter(request: MachineRequest): OfferFilter | undefined
-  /** Holds the pair for a machine being made, in its transaction; a 422 `MachineRefusal` when none is free now. */
+  /**
+   * Holds the pair for a machine being made, in its transaction (a host
+   * pair's address leased with it); a 422 `MachineRefusal` when none is
+   * free now.
+   */
   hold(
     id: string,
     request: MachineRequest,
@@ -423,7 +445,10 @@ export interface MachineAddresses {
     offer: PlatformOffer,
     actor: Actor,
   ): void
-  /** Assigns a held pair once the machine's address is known; throws why it could not. */
+  /**
+   * Assigns a held pair once the machine's address is known (a host pair's
+   * is on its VM already); throws why it could not.
+   */
   attach(id: string): Promise<void>
   /** `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP` for the init script, when the machine holds a pair. */
   initEnv(id: string): Record<string, string> | undefined
@@ -475,7 +500,12 @@ export interface TestMachinesOptions {
   outboundStream?: (id: string) => Promise<Duplex>
   /** The address pool, when the master has one. */
   addresses?: () => MachineAddresses | undefined
+  /** VM hosts' public addresses, which a `publicIp` machine on a VM host leases. */
+  hostAddresses?: () => HostAddresses | undefined
 }
+
+/** A test machine as a lease's holder. */
+const testHolder = (id: string): LeaseHolder => ({ kind: 'test', id })
 
 /**
  * Test machines: records, states, create, destroy, access, and the init
@@ -488,6 +518,12 @@ export class TestMachines extends EventEmitter {
   private readonly destroys = new Map<string, Promise<void>>()
   /** Machines the provider is making, until its answer is recorded. */
   private readonly making = new Map<string, Promise<void>>()
+  /**
+   * When the provider's answer came, by machine still creating: the stuck
+   * window runs from then, so an hour's image pull on a VM host is not
+   * counted against the machine's time to answer.
+   */
+  private readonly madeAt = new Map<string, number>()
   /** Why the latest attempt to reach a creating machine failed. */
   private readonly lastFailure = new Map<string, string>()
   /** Output bytes kept, by machine. */
@@ -591,6 +627,7 @@ export class TestMachines extends EventEmitter {
   view(
     row: MachineRow,
     restore: LatestRestore | null = this.latestRestore(row.id),
+    leased: string | null = this.leasedIp(row),
   ): TestMachine {
     return {
       id: row.id,
@@ -606,9 +643,15 @@ export class TestMachines extends EventEmitter {
         ...(row.account == null ? {} : { account: row.account }),
       }),
       capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
-      ...(row.reach === 'inbound' && row.address != null
-        ? { address: row.address }
-        : {}),
+      // A VM host's machine (`vm:<name>`) has no address of its own, only
+      // the public address it leased.
+      ...(leased != null
+        ? { address: leased }
+        : row.reach === 'inbound' &&
+            row.address != null &&
+            !row.address.startsWith('vm:')
+          ? { address: row.address }
+          : {}),
       ...this.pairView(row.id),
       state: row.state,
       ...(row.reason == null ? {} : { reason: row.reason }),
@@ -624,6 +667,23 @@ export class TestMachines extends EventEmitter {
       ...(restore == null ? {} : { restore: restoreView(restore) }),
       ...(row.from_snapshot == null ? {} : { fromSnapshot: row.from_snapshot }),
     }
+  }
+
+  /** The public address a VM host's machine leased; null when it holds none. */
+  private leasedIp(row: MachineRow): string | null {
+    if (hostOf(row.account) == null) return null
+    return (
+      this.options.hostAddresses?.()?.addressOf(testHolder(row.id))?.ip ?? null
+    )
+  }
+
+  /**
+   * The public address a machine is made or restored with: its open lease
+   * on its VM host, with a test machine's open inbound rules.
+   */
+  wanOf(id: string): MachineSpec['wan'] {
+    const lease = this.options.hostAddresses?.()?.addressOf(testHolder(id))
+    return lease == null ? undefined : { ip: lease.ip, inbound: 'open' }
   }
 
   /** The pair a machine holds, as its answer carries it. */
@@ -684,7 +744,15 @@ export class TestMachines extends EventEmitter {
               .all(actor.label)) as unknown as LatestRestore[]
       ).map((restore) => [restore.machine, restore]),
     )
-    return rows.map((row) => this.view(row, restores.get(row.id) ?? null))
+    // Every open lease, in one query.
+    const leases = this.options.hostAddresses?.()?.openTest() ?? new Map()
+    return rows.map((row) =>
+      this.view(
+        row,
+        restores.get(row.id) ?? null,
+        hostOf(row.account) == null ? null : (leases.get(row.id) ?? null),
+      ),
+    )
   }
 
   /**
@@ -734,34 +802,73 @@ export class TestMachines extends EventEmitter {
       setting?.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES,
     )
     const budget = this.options.budget()
-    // Before any provider is asked: a spent or unreadable budget refuses.
-    await this.options.spend.checkBudget(budget, 'testMachines', 0)
+    // Before any provider is asked: a spent or unreadable budget refuses,
+    // unless the request resolves to a VM host, whose machines cost
+    // nothing: then only the VM hosts are asked.
+    let spent: BudgetRefusal | undefined
+    try {
+      await this.options.spend.checkBudget(budget, 'testMachines', 0)
+    } catch (error) {
+      // 409 spent, 503 unreadable: both are held until the resolution.
+      if (
+        !(error instanceof BudgetRefusal) ||
+        (error.status !== 409 && error.status !== 503)
+      )
+        throw error
+      spent = error
+    }
     // The address pool's filter, for a request with a pair: a named pair
     // that is unknown or not free is refused here, before any provider is
     // asked; it narrows either resolution to regions with a free pair.
     const addresses = this.options.addresses?.()
-    const accept = addresses?.filter(request)
+    const pairAccept = addresses?.filter(request)
+    // A `publicIp` request without a pair: a VM host resolves only while it
+    // has a free address.
+    const accept = pairAccept ?? this.options.hostAddresses?.()?.filter(request)
     let resolved: Resolved
     let snapshot: string | undefined
-    if (request.fromSnapshot != null) {
-      if (this.snapshots == null)
-        throw new NotFound(`No snapshot ${request.fromSnapshot}`)
-      ;({ snapshot, resolved } = await this.snapshots.resolveFrom(
-        request.fromSnapshot,
-        request,
-        accept,
-      ))
-    } else resolved = await this.resolveRequest(request, accept)
+    try {
+      if (request.fromSnapshot != null) {
+        if (
+          spent != null &&
+          hostOf(this.snapshots?.find(request.fromSnapshot)?.account) == null
+        )
+          throw spent
+        if (this.snapshots == null)
+          throw new NotFound(`No snapshot ${request.fromSnapshot}`)
+        ;({ snapshot, resolved } = await this.snapshots.resolveFrom(
+          request.fromSnapshot,
+          request,
+          accept,
+        ))
+      } else
+        resolved = await this.resolveRequest(request, accept, spent != null)
+    } catch (error) {
+      // A VM host's snapshot passed the budget, so its own refusal (a
+      // snapshot that does not fit the request, or is not available, or a
+      // host that is away) is the answer.
+      if (
+        request.fromSnapshot != null &&
+        hostOf(this.snapshots?.find(request.fromSnapshot)?.account) != null
+      )
+        throw error
+      throw spent ?? error
+    }
+    const onVmHost = hostOf(resolved.provider.account) != null
+    if (spent != null && !onVmHost) throw spent
     // The first hour at the resolved size's price, held for a fixed two
     // minutes: concurrent creates are checked one at a time, so the ones
     // past the budget are refused. The hold is no hand-off to the row's
     // own spend, which prorates its minutes: while it lasts the full hour
-    // is counted on top of them, an over-count that fails closed.
-    const reservation = await this.options.spend.checkBudget(
-      budget,
-      'testMachines',
-      resolved.size.priceHourly,
-    )
+    // is counted on top of them, an over-count that fails closed. A VM
+    // host's machine, at $0, holds nothing.
+    const reservation = !onVmHost
+      ? await this.options.spend.checkBudget(
+          budget,
+          'testMachines',
+          resolved.size.priceHourly,
+        )
+      : undefined
     try {
       // Re-checked after the last await, with nothing awaited before the
       // insert: a create that ran across stop() writes no row.
@@ -774,10 +881,10 @@ export class TestMachines extends EventEmitter {
         request,
         resolved,
         snapshot,
-        accept == null ? undefined : addresses,
+        pairAccept == null ? undefined : addresses,
       )
     } catch (error) {
-      reservation.release()
+      reservation?.release()
       throw error
     }
   }
@@ -786,9 +893,10 @@ export class TestMachines extends EventEmitter {
   private async resolveRequest(
     request: MachineRequest,
     accept: OfferFilter | undefined,
+    vmHostsOnly = false,
   ): Promise<Resolved> {
     const setting = this.options.setting()
-    const gathered = await this.options.providers.gather()
+    const gathered = await this.options.providers.gather({ vmHostsOnly })
     if (gathered.asked > 0 && gathered.answered.length === 0)
       throw new MachineRefusal(
         502,
@@ -857,6 +965,21 @@ export class TestMachines extends EventEmitter {
       offer.reach === 'outbound'
         ? randomBytes(32).toString('base64url')
         : undefined
+    // A `publicIp` machine on a VM host leases one of the host's public
+    // addresses in its own transaction, and a pair's machine its pair's
+    // address (the pool's hold leases it); they alone store `publicIp` true
+    // there, so a NAT machine never claims an address of its own.
+    const host = hostOf(provider.account)
+    const leaseFrom =
+      host != null && request.publicIp === true && request.addressPair !== true
+        ? host
+        : undefined
+    const pairLease = host != null && addresses != null
+    const capabilities =
+      host == null
+        ? offer.capabilities
+        : { ...offer.capabilities, publicIp: leaseFrom != null || pairLease }
+    let leased: string | undefined
     const now = this.now()
     this.options.database.transaction(() => {
       this.db
@@ -886,7 +1009,7 @@ export class TestMachines extends EventEmitter {
           size.memoryGb,
           size.diskGb,
           size.priceHourly,
-          JSON.stringify(offer.capabilities),
+          JSON.stringify(capabilities),
           offer.reach,
           hostKey.public,
           machineKey.private,
@@ -899,10 +1022,16 @@ export class TestMachines extends EventEmitter {
         )
       this.options.database.audit(actor, 'testMachine.create', id)
       if (addresses != null) addresses.hold(id, request, provider, offer, actor)
+      if (leaseFrom != null) leased = this.leaseFor(id, leaseFrom, offer)
+      else if (pairLease)
+        leased = this.options.hostAddresses?.()?.addressOf(testHolder(id))?.ip
       // Re-checked after the last await: a snapshot deleted meanwhile rolls this back.
       if (snapshot != null) this.snapshots!.use(actor, snapshot)
     })
-    const userData = bootstrapScript({
+    // A macOS VM's script runs as its admin account, with sudo.
+    const userData = (
+      offer.os === 'macos' ? macosBootstrapScript : bootstrapScript
+    )({
       id,
       machinePublicKey: machineKey.public,
       hostPrivateKey: hostKey.private,
@@ -923,12 +1052,34 @@ export class TestMachines extends EventEmitter {
             image: offer.image,
             tags: machineTags(this.options.masterId, request.labels),
             userData,
+            ...(leased == null
+              ? {}
+              : { wan: { ip: leased, inbound: 'open' as const } }),
           },
           offer,
         )
       }),
     )
     return this.view(this.row(id)!)
+  }
+
+  /**
+   * Leases a public address of a VM host to a machine being made, in its
+   * transaction: none free now (another create took the last) is a 422.
+   */
+  private leaseFor(id: string, host: string, offer: PlatformOffer): string {
+    const refusal = new MachineRefusal(
+      422,
+      `No free public address in a region that offers ${offer.os} ${offer.version}`,
+    )
+    const hostAddresses = this.options.hostAddresses?.()
+    if (hostAddresses == null) throw refusal
+    try {
+      return hostAddresses.lease(host, testHolder(id))
+    } catch (error) {
+      if (error instanceof NoFreeAddress) throw refusal
+      throw error
+    }
   }
 
   /** The provider a row names, whether or not the setting still names its account. */
@@ -940,6 +1091,38 @@ export class TestMachines extends EventEmitter {
           provider.name === row.provider &&
           (provider.account ?? null) === row.account,
       )
+  }
+
+  /**
+   * An inbound machine's reach: its address, or for a VM host's machine
+   * (`vm:<name>`) a stream through the host's link.
+   */
+  private inbound(row: MachineRow): MachineReach {
+    const address = row.address!
+    const port = row.port ?? 22
+    if (!address.startsWith('vm:'))
+      return { kind: 'inbound', host: address, port }
+    return {
+      kind: 'tunnel',
+      stream: async (): Promise<Duplex> => {
+        const provider = this.providerOf(row)
+        if (provider?.tunnel == null)
+          throw new OnwardError(
+            `the VM host of machine ${row.id} is not known`,
+            'unreachable',
+          )
+        // A host whose link is down (its worker restarting) is tried
+        // again, as a machine that does not answer yet.
+        try {
+          return await provider.tunnel(address.slice('vm:'.length), port)
+        } catch (error) {
+          throw new OnwardError(
+            `the VM host of machine ${row.id} did not open a stream: ${(error as Error).message}`,
+            'unreachable',
+          )
+        }
+      },
+    }
   }
 
   /** How the onward connection reaches a row's machine. */
@@ -957,7 +1140,7 @@ export class TestMachines extends EventEmitter {
               return await this.options.outboundStream(row.id)
             },
           }
-        : { kind: 'inbound', host: row.address!, port: row.port ?? 22 }
+        : this.inbound(row)
     return {
       id: row.id,
       reach,
@@ -995,6 +1178,7 @@ export class TestMachines extends EventEmitter {
           'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
         )
         .run(made.id, made.address ?? null, made.port ?? null, id)
+      this.madeAt.set(id, this.now())
       made.recorded()
     }
     for (;;) {
@@ -1003,12 +1187,24 @@ export class TestMachines extends EventEmitter {
       const row = this.creating(id)
       if (row == null) return
       if (row.reach === 'inbound' && row.address == null) {
+        let setupFailed: string | undefined
         const machine = await provider
           .get(row.provider_id!)
           .catch((error: unknown) => {
+            // A first-boot script that failed fails the same way again.
+            if ((error as ProviderError).kind === 'setup')
+              setupFailed = (error as Error).message
             this.lastFailure.set(id, (error as Error).message)
             return undefined
           })
+        if (setupFailed != null) {
+          await this.destroy(
+            masterActor('master create-failed'),
+            id,
+            `create-failed: ${setupFailed}`,
+          )
+          return
+        }
         if (machine?.status === 'active' && machine.address != null)
           this.db
             .prepare('UPDATE test_machines SET address=?, port=? WHERE id=?')
@@ -1282,7 +1478,12 @@ export class TestMachines extends EventEmitter {
           ...(upload.exit == null ? {} : { exit: upload.exit }),
           reason: 'the init script could not be written to the machine',
         }
-      const env = this.options.addresses?.()?.initEnv(id)
+      const ip = this.options.hostAddresses?.()?.addressOf(testHolder(id))?.ip
+      const pairEnv = this.options.addresses?.()?.initEnv(id)
+      const env =
+        ip == null && pairEnv == null
+          ? undefined
+          : { ...pairEnv, ...(ip == null ? {} : { MASON_PUBLIC_IP: ip }) }
       const ran = await this.exec(
         client,
         `${
@@ -1420,14 +1621,40 @@ export class TestMachines extends EventEmitter {
           `${id}'s provider ${providerLabel({ name: row.provider, ...(row.account == null ? {} : { account: row.account }) })} is gone; destroy ${row.provider_id} by hand`,
         )
       await provider.destroy(row.provider_id)
+    } else if (
+      this.options.hostAddresses?.()?.addressOf(testHolder(id)) != null
+    ) {
+      // A VM host's machine with a public address and no VM id: whatever
+      // its create's error, before or after a restart, the node may still
+      // be making the VM with the address's MAC. It is destroyed by name
+      // (one never made answers at once) before the lease goes, and the
+      // teardown fails, for the reaper to run again, while its host is
+      // not known.
+      const provider = this.providerOf(row)
+      if (provider?.destroyNamed == null)
+        throw new Error(
+          `${id}'s VM host is not known now; its VM is destroyed before its public address is freed`,
+        )
+      await provider.destroyNamed(id)
     } else if (this.unanswered.has(id)) await this.destroyUnanswered(row)
     this.unanswered.delete(id)
     if (this.stopped) return
-    this.db
-      .prepare(
-        "UPDATE test_machines SET state='destroyed', destroyed_at=?, init_script=NULL WHERE id=? AND state='destroying'",
-      )
-      .run(this.now(), id)
+    // The VM is gone (or was never made): its public address is free again.
+    this.options.database.transaction(() => {
+      this.options
+        .hostAddresses?.()
+        ?.release(
+          testHolder(id),
+          row.reason?.startsWith('create-failed') === true
+            ? 'create-failed'
+            : 'destroy',
+        )
+      this.db
+        .prepare(
+          "UPDATE test_machines SET state='destroyed', destroyed_at=?, init_script=NULL WHERE id=? AND state='destroying'",
+        )
+        .run(this.now(), id)
+    })
     this.lastFailure.delete(id)
     this.outputBytes.delete(id)
   }
@@ -1440,6 +1667,14 @@ export class TestMachines extends EventEmitter {
   private async destroyUnanswered(row: MachineRow): Promise<void> {
     const provider = this.providerOf(row)
     if (provider == null) return
+    // A VM host may still be making the VM, with its public address's MAC:
+    // it is destroyed by name, and a failure (a create still under way, the
+    // host away) fails the teardown, which the reaper runs again. Its
+    // address stays leased until then.
+    if (provider.destroyNamed != null) {
+      await provider.destroyNamed(row.id)
+      return
+    }
     try {
       const found = await this.adopted(row.id, provider, false)
       if (found != null) await provider.destroy(found.id)
@@ -1567,14 +1802,25 @@ export class TestMachines extends EventEmitter {
       },
       {
         kind: 'testMachines stuck',
-        due: (now): string[] =>
-          (
+        // Past the window since it was asked for and since the provider
+        // answered; never while the provider is still making it.
+        due: (now): string[] => {
+          for (const id of this.madeAt.keys())
+            if (this.creating(id) == null) this.madeAt.delete(id)
+          return (
             this.db
               .prepare(
                 "SELECT id FROM test_machines WHERE state='creating' AND created_at<=?",
               )
               .all(now - stuckMs) as Array<{ id: string }>
-          ).map((row) => row.id),
+          )
+            .map((row) => row.id)
+            .filter(
+              (id) =>
+                !this.making.has(id) &&
+                (this.madeAt.get(id) ?? 0) <= now - stuckMs,
+            )
+        },
         reap: async (id): Promise<void> => {
           await this.destroy(
             masterActor('reaper stuck'),
@@ -1654,8 +1900,21 @@ export class TestMachines extends EventEmitter {
             name: string
           }
         >()
+        // An account that does not answer (a VM host that is away) is
+        // left out of this pass, as one not due is, so the others are
+        // still reaped. When none answers, the reaper logs why.
+        const listed = new Set<string>()
+        let failure: unknown
         for (const provider of providers) {
-          for (const machine of await provider.list(tag)) {
+          let machines
+          try {
+            machines = await provider.list(tag)
+          } catch (error) {
+            failure ??= error
+            continue
+          }
+          listed.add(provider.account!)
+          for (const machine of machines) {
             const row = this.row(machine.name)
             // A droplet named for a live, held or destroying machine is
             // that machine's, unless the machine already has another: a
@@ -1677,12 +1936,12 @@ export class TestMachines extends EventEmitter {
             })
           }
         }
+        if (listed.size === 0 && failure != null) throw failure
         const due = [...found.entries()]
           .filter(([key]) => this.previousOrphans.has(key))
           .map(([, item]) => item)
         // An account this pass did not list keeps what its last listing
         // found, so an hourly account's orphan is reaped at its next sweep.
-        const listed = new Set(providers.map((provider) => provider.account))
         const kept = [...this.previousOrphans].filter(
           ([, account]) => !listed.has(account),
         )
@@ -1920,6 +2179,10 @@ export class TestMachines extends EventEmitter {
         )
         continue
       }
+      // The provider answered before the restart, at a time not kept: the
+      // stuck window runs from now, so a machine whose create took longer
+      // than the window (an image pull) is not reaped while it boots.
+      this.madeAt.set(row.id, this.now())
       this.track(this.bringUp(row.id, provider))
     }
   }

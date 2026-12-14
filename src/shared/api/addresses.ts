@@ -54,17 +54,33 @@ export type AddressPairState =
   | 'outside'
   | 'invalid'
 
+/** The Proxmox VM host whose public address a pair is: its fingerprint and its node's current name. */
+export interface AddressPairHost {
+  fingerprint: string
+  name: string
+}
+
 /** One pool pair, as the listing answers it. */
 export interface AddressPair {
   /** The full DNS name. */
   name: string
   ip: string
-  /** The DigitalOcean cloud account the reserved IP is in. */
+  /**
+   * The DigitalOcean cloud account whose domain holds the A record, and
+   * the reserved IP's when the pair is one.
+   */
   account: string
   region: string
+  /** A pair on a VM host's public address: the host; absent for a reserved IP. */
+  host?: AddressPairHost
   state: AddressPairState
   /** The test machine holding it (`pending` and `assigned`). */
   machine?: string
+  /**
+   * A host pair whose address a pool machine's lease holds (`assigned`):
+   * that machine, as `<pool> · <id>`. Never with `machine`.
+   */
+  poolMachine?: string
   /** When it was assigned to that machine. */
   assignedAt?: number
   /** Why it is `invalid`. */
@@ -78,10 +94,17 @@ export interface AddressPairs {
   pairs: AddressPair[]
 }
 
-/** Who holds a candidate's reserved IP now: nobody, a Mason test machine, or a droplet outside Mason. */
+/**
+ * Who holds a candidate's address now: nobody, a Mason machine (its
+ * droplet, or a host address's open lease), or something outside Mason (a
+ * droplet, or a VM holding a host address with no lease).
+ */
 export type AddressHeld = 'free' | 'mason' | 'outside'
 
-/** An A record of one of the account's domains whose address is one of its reserved IPs. */
+/**
+ * An A record of one of the account's domains whose address is one of its
+ * reserved IPs, or one of a VM host's public addresses.
+ */
 export interface AddressCandidate {
   name: string
   ip: string
@@ -90,6 +113,8 @@ export interface AddressCandidate {
   /** The name is in the pool. */
   inPool: boolean
   held: AddressHeld
+  /** The VM host whose public address it is; absent for a reserved IP. */
+  host?: AddressPairHost
 }
 
 /** What `GET /api/v2/addresses/candidates` answers. */
@@ -120,13 +145,20 @@ export const asAddressPairState = asValue(
   'invalid',
 )
 
+export const asAddressPairHost = asObject<AddressPairHost>({
+  fingerprint: asString,
+  name: asString,
+})
+
 export const asAddressPair = asObject<AddressPair>({
   name: asString,
   ip: asString,
   account: asString,
   region: asString,
+  host: asOptional(asAddressPairHost),
   state: asAddressPairState,
   machine: asOptional(asString),
+  poolMachine: asOptional(asString),
   assignedAt: asOptional(asNumber),
   reason: asOptional(asString),
   labels: asOptional(asArray(asString)),
@@ -146,6 +178,7 @@ export const asAddressCandidates = asObject<AddressCandidates>({
       domain: asString,
       inPool: asBoolean,
       held: asValue('free', 'mason', 'outside'),
+      host: asOptional(asAddressPairHost),
     }),
   ),
   skipped: asArray(asObject({ name: asString, reason: asString })),

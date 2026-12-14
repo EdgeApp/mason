@@ -6,12 +6,19 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, it } from 'mocha'
 import { FakeCloud } from '../../test/fakeCloud.js'
+import { FakeVmHost } from '../../test/fakeVmHost.js'
+import { LINUX_MACHINE_ID_RESET } from '../../vmhost/identity.js'
+import { VmHostProvider } from '../cloud/vmhost.js'
+import { HostAddresses } from '../addresses/hostAddresses.js'
+import type { VmHostFacts } from '../../shared/api/vmHosts.js'
+import type { RemoteVmHost } from '../vmhosts.js'
 import { FakeMachines, RelayRig, type RigKey } from '../../test/relayRig.js'
 import { run } from '../../test/ssh2ProxyClient.js'
 import { Conflict, NotFound } from '../api.js'
 import {
   isPendingEvent,
   ProviderError,
+  type CloudProvider,
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
@@ -148,6 +155,8 @@ interface Rig {
   providers: MachineProvider[]
   /** Another TestSnapshots on the same database and cloud, as after a restart. */
   restart(): TestSnapshots
+  /** The VM hosts' providers, by `host:<fingerprint>` account. */
+  hosts: Map<string, CloudProvider>
 }
 
 const rigs: Rig[] = []
@@ -177,6 +186,7 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
   const budget = { dollars: 200 }
   const doTest = new DoTest(relay.provider)
   const providers: MachineProvider[] = [doTest]
+  const hosts = new Map<string, CloudProvider>()
   const make = (): TestSnapshots =>
     new TestSnapshots({
       database: relay.database,
@@ -185,7 +195,8 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
         list: (): MachineProvider[] => providers,
         cpuClass: (_provider: string, size: string) => cpuClassOf(size),
       },
-      cloudOf: (account) => (account === 'do-test' ? cloud : undefined),
+      cloudOf: (account) =>
+        account === 'do-test' ? cloud : hosts.get(account),
       setting: () => setting,
       budget: () => budget.dollars,
       spend,
@@ -207,6 +218,7 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
     dev: relay.key('developer'),
     doTest,
     providers,
+    hosts,
     restart: () => {
       const made = make()
       extra.push(made)
@@ -1215,6 +1227,189 @@ describe('Snapshots of test machines', function () {
     cloud.release(stuck.actionId, 'errored')
     cloud.release(stuck.actionId)
     assert.equal(cloud.actions.get(stuck.actionId)!.status, 'errored')
+  })
+
+  it('U3.14 a public-address machine on a Proxmox host is restored with its leased address, its MAC and its address kept', async () => {
+    const box: { addresses?: HostAddresses } = {}
+    const r = rig({ hostAddresses: () => box.addresses })
+    const account = 'host:fake-vm-host'
+    const id = await machine(r, r.lease, { provider: 'proxmox', account })
+    const vm = `mason-m0-${id}`
+    r.relay.database.db
+      .prepare('UPDATE test_machines SET provider_id=? WHERE id=?')
+      .run(vm, id)
+    const fake = new FakeVmHost(root())
+    fake.kind = 'proxmox'
+    fake.reported = {
+      backend: 'proxmox',
+      pveVersion: '9.1.1',
+      node: 'vmh4',
+      cluster: 'dclab',
+      arch: 'x64',
+      setUp: true,
+      storage: 'local',
+      bridge: 'vmnet',
+      storages: [],
+      bridges: ['vmbr0', 'vmnet'],
+      cores: 16,
+      freeCores: 16,
+      maxCpus: 8,
+      memoryGb: 128,
+      subscribableGb: 100,
+      freeMemoryGb: 100,
+      keptGb: 28,
+      zfsCacheGb: 0,
+      diskGb: 900,
+      freeDiskGb: 600,
+      vms: [],
+      images: [],
+      distros: [],
+      wan: {
+        bridge: 'vmbr0',
+        cidr: '198.51.100.143/26',
+        gateway: '198.51.100.129',
+        addresses: [
+          { ip: '198.51.100.135', mac: '02:50:56:01:0c:f3' },
+          { ip: '198.51.100.136', mac: '02:50:56:01:0c:64' },
+        ],
+      },
+    }
+    // Made with .136, as its create leased it.
+    fake.add({
+      name: vm,
+      machineId: 'id-a',
+      ip: '198.51.100.136',
+      mac: '02:50:56:01:0c:64',
+      wanIp: '198.51.100.136',
+    })
+    r.hosts.set(account, new VmHostProvider(fake as unknown as RemoteVmHost))
+    box.addresses = new HostAddresses({
+      database: r.relay.database,
+      host: (fingerprint): { name: string; facts: VmHostFacts } | undefined =>
+        fingerprint === 'fake-vm-host'
+          ? { name: 'vmh4', facts: { ...fake.reported!, vms: fake.ledger() } }
+          : undefined,
+    })
+    r.relay.database.db
+      .prepare(
+        "INSERT INTO host_address_leases(host,ip,holder_kind,holder,held_at) VALUES('fake-vm-host','198.51.100.136','test',?,1)",
+      )
+      .run(id)
+    const taken = await r.snapshots.take(r.lease.actor, id, { mode: 'stop' })
+    await settled(r, taken.id, 'available')
+    await r.relay.until(() => machineState(r, id) === 'ready', 'ready again')
+    // The template holds no address of its own.
+    assert.equal(fake.vms.get(row(r, taken.id).provider_name)!.wanIp, undefined)
+    r.snapshots.restore(r.lease.actor, id, { snapshot: taken.id })
+    await restored(r, id, 'done')
+    assert.deepEqual(fake.restoredWan, [
+      [vm, { ip: '198.51.100.136', inbound: 'open' }],
+    ])
+    const back = fake.vms.get(vm)!
+    assert.deepEqual(
+      [back.wanIp, back.ip, back.mac],
+      ['198.51.100.136', '198.51.100.136', '02:50:56:01:0c:64'],
+    )
+    assert.equal(
+      r.relay.machines.get(r.lease.actor, id).address,
+      '198.51.100.136',
+    )
+    assert.deepEqual(box.addresses.free('fake-vm-host'), ['198.51.100.135'])
+  })
+
+  it('U6.8 a VM host’s machine: stop snapshots only, its machine ID cleared and the VM kept; restored in place; no budget, no spend', async () => {
+    const machineBudget = { dollars: 200 }
+    const r = rig({ budget: () => machineBudget.dollars })
+    const account = 'host:fake-vm-host'
+    const id = await machine(r, r.lease, { provider: 'tart', account })
+    const vm = `mason-m0-${id}`
+    r.relay.database.db
+      .prepare('UPDATE test_machines SET provider_id=? WHERE id=?')
+      .run(vm, id)
+    const fake = new FakeVmHost(root())
+    fake.add({ name: vm, machineId: 'id-a' })
+    r.hosts.set(account, new VmHostProvider(fake as unknown as RemoteVmHost))
+    // A spent budget holds back no VM host's copy: it costs nothing.
+    r.budget.dollars = 0
+    try {
+      await rejects(
+        r.snapshots.take(r.lease.actor, id, {}),
+        MachineRefusal,
+        `Test machine ${id} is a VM, which is copied stopped: ask for mode stop`,
+      )
+      const taken = await r.snapshots.take(r.lease.actor, id, { mode: 'stop' })
+      await settled(r, taken.id, 'available')
+      await r.relay.until(() => machineState(r, id) === 'ready', 'ready again')
+      const name = row(r, taken.id).provider_name
+      assert.equal(row(r, taken.id).provider_id, name)
+      assert.equal(fake.vms.get(name)!.snapshot, true)
+      assert.deepEqual(
+        fake.scripts.map((entry) => [entry.name, entry.script, entry.asRoot]),
+        [[vm, LINUX_MACHINE_ID_RESET, true]],
+      )
+      assert.deepEqual(fake.started, [vm])
+      assert.equal(fake.vms.get(vm)!.state, 'running')
+      const now = r.clock.now()
+      assert.deepEqual(
+        await r.snapshots.spendSource().rows(now - 3_600_000, now + 3_600_000),
+        [],
+      )
+      assert.equal(r.snapshots.storedSince(now - 3_600_000), false)
+      // Restored in place, under the VM's own name.
+      r.snapshots.restore(r.lease.actor, id, { snapshot: taken.id })
+      await restored(r, id, 'done')
+      assert.deepEqual(fake.restores, [[vm, name]])
+      assert.equal(machineState(r, id), 'ready')
+      // The budget lets a machine from it through, so its own refusal is
+      // the answer, not the spent budget.
+      machineBudget.dollars = 0
+      await rejects(
+        r.relay.machines.create(
+          r.other.actor,
+          from(taken.id, { platform: { os: 'macos', version: '26' } }),
+        ),
+        MachineRefusal,
+        new RegExp(
+          `^Snapshot ${taken.id} is ubuntu .* which does not satisfy macos@26`,
+        ),
+      )
+      machineBudget.dollars = 200
+      // A machine ID that stays set refuses the copy: no power-off, no
+      // snapshot, and the machine back as it was.
+      fake.failReset = true
+      const refused = await r.snapshots.take(r.lease.actor, id, {
+        mode: 'stop',
+      })
+      await settled(r, refused.id, 'failed')
+      assert.match(
+        row(r, refused.id).reason ?? '',
+        /The machine ID reset exited 1: read-only file system/,
+      )
+      assert.equal(fake.vms.has(row(r, refused.id).provider_name), false)
+      await r.relay.until(
+        () => machineState(r, id) === 'ready',
+        'ready after the refusal',
+      )
+      assert.equal(fake.vms.get(vm)!.state, 'running')
+      fake.failReset = false
+      // A copy the master started and did not save before a restart has no
+      // action a VM host could list: it fails as cut off by the restart.
+      const sid = 'ts-unsavedvm'
+      r.relay.database.db
+        .prepare(
+          `INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_name,os,version,arch,size,region,mode,state,created_at,expires_at)
+           VALUES(?,'unsaved',?,'key:x','tart',?,?,'ubuntu','24.04','arm64','2c-2g-20d','local','stop','creating',?,?)`,
+        )
+        .run(sid, id, account, `mason-tm-m0-${sid}`, now, now + 3_600_000)
+      await r.restart().recover()
+      await settled(r, sid, 'failed')
+      assert.equal(
+        row(r, sid).reason,
+        'The master restarted before the action was sent',
+      )
+    } finally {
+      await fake.close()
+    }
   })
 
   describe('after a master restart', () => {
@@ -3320,6 +3515,35 @@ describe('Snapshot expiry, the reaper and spend', function () {
       ),
     )
     r.cloud.release(row(r, creating.id).action_id!)
+  })
+
+  it('deletes an account’s orphan while a VM host that named a snapshot does not answer', async () => {
+    const r = rig()
+    const a = await machine(r)
+    await snapshotOf(r, a, 'live')
+    const away = await snapshotOf(r, a, 'away')
+    r.relay.database.db
+      .prepare(
+        "UPDATE test_snapshots SET account='host:away',state='deleted' WHERE id=?",
+      )
+      .run(away)
+    // Its disk is the host's now, not DigitalOcean's.
+    r.cloud.snapshotList.delete(row(r, away).provider_id!)
+    r.hosts.set('host:away', {
+      snapshots: async (): Promise<never> => {
+        await Promise.resolve()
+        throw new ProviderError('host:away is offline', 'unavailable')
+      },
+    } as unknown as CloudProvider)
+    providerSnapshot(r, '9001', 'mason-tm-m0-ts-orphanaaaa')
+    const reaper = snapshotReaper(r)
+    await reaper.tick()
+    await reaper.tick()
+    assert.deepEqual(r.cloud.deletedSnapshots, ['9001'])
+    assert(
+      !r.relay.logs.some((line) => line.includes('could not list')),
+      r.relay.logs.join('\n'),
+    )
   })
 
   it('skips a snapshot in use, and goes on past a throwing provider to the next source', async () => {

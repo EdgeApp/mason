@@ -80,6 +80,8 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
+import { VmHosts, type RemoteVmHost } from './vmhosts.js'
+import type { VmHostAddress, VmHostFacts } from '../shared/api/vmHosts.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
   fixtureProviderFrom,
@@ -87,8 +89,11 @@ import {
 } from './machines/fixtureProvider.js'
 import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
 import { TestSnapshots } from './machines/snapshots.js'
+import { vmHostMachineProvider } from './machines/vmHostProvider.js'
+import { HOST_ACCOUNT, VmHostProvider } from './cloud/vmhost.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
 import { AddressPairs } from './addresses/pairs.js'
+import { HostAddresses } from './addresses/hostAddresses.js'
 import { addressPairsArea } from './addresses/settings.js'
 import { withAddressPairs } from './addresses/capabilities.js'
 import { BudgetRefusal, CloudSpend } from './machines/spend.js'
@@ -256,6 +261,7 @@ export interface MasterOptions {
     | 'github'
     | 'releaseAssets'
     | 'nomac'
+    | 'vmHost'
   >
   /** Cloud host internals for tests: the provider, the master's address, timings. */
   cloudHosts?: Pick<
@@ -378,6 +384,8 @@ export class Master {
   readonly forwarder = new Forwarder()
   readonly settings: Settings
   readonly registry: NodeRegistry
+  /** The workers that host VMs: Macs with Tart. */
+  readonly vmHosts: VmHosts
   /** The UDM conditioners this master paired. */
   readonly conditioners: ConditionerRegistry
   readonly projects: Projects
@@ -410,6 +418,8 @@ export class Master {
   readonly machineProviders: MachineProviders
   /** The pool of DNS/IP address pairs test machines can be given. */
   readonly addressPairs: AddressPairs
+  /** Proxmox VM hosts' public addresses, leased to the machines made with them. */
+  readonly hostAddresses: HostAddresses
   /** Every source of cloud spend, under one monthly budget. */
   readonly cloudSpend: CloudSpend
   readonly testMachines: TestMachines
@@ -496,10 +506,10 @@ export class Master {
         : { transport: options.providerFetch }),
     })
     this.registry = new NodeRegistry(db, identity, {
-      // A NoMac Mac is reached through NoMac's SSH gateway, a test machine
-      // no peer can dial through the SSH relay.
+      // A NoMac Mac is reached through NoMac's SSH gateway, a VM through its
+      // host's link, a test machine no peer can dial through the SSH relay.
       transport: (host, port): (() => Promise<Duplex>) | undefined => {
-        if (host.startsWith('nomac:'))
+        if (host.startsWith('nomac:') || host.startsWith('vm:'))
           return async (): Promise<Duplex> =>
             await this.pools.tunnel(host, port)
         const machine = relayed({ host })
@@ -534,6 +544,39 @@ export class Master {
         : { redialBaseMs: options.redialBaseMs }),
       log: (line): void =>
         (this.options.linkLog ?? this.options.log ?? console.log)(line),
+      // A VM host whose addresses live machines lease is not removed.
+      removing: (fingerprint, name): void => {
+        this.hostAddresses.removing(fingerprint, name)
+      },
+    })
+    this.vmHosts = new VmHosts({
+      nodes: this.registry,
+      // Only the VM host's part of the inventory, not its package lists.
+      vmHost: (fingerprint): VmHostFacts | undefined => {
+        const row = db
+          .prepare(
+            "SELECT json_extract(inventory,'$.vmHost') AS facts FROM worker_inventory WHERE fingerprint=?",
+          )
+          .get(fingerprint) as { facts: string | null } | undefined
+        return row?.facts == null
+          ? undefined
+          : (JSON.parse(row.facts) as VmHostFacts)
+      },
+      excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
+      addresses: (fingerprint): VmHostAddress[] | undefined =>
+        this.hostAddresses.view(fingerprint),
+    })
+    this.hostAddresses = new HostAddresses({
+      database: this.database,
+      host: (fingerprint): { name: string; facts: VmHostFacts } | undefined =>
+        this.vmHosts.named(fingerprint),
+      hosts: (): string[] =>
+        this.vmHosts.hosts().map((host) => host.fingerprint),
+      // The address-pair pool's addresses, kept for requests that name them.
+      pairs: (fingerprint): Map<string, string> =>
+        this.addressPairs.hostIps(fingerprint),
+      node: (fingerprint): boolean => this.registry.get(fingerprint) != null,
+      log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.logs = new LogService(
       options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),
@@ -826,7 +869,10 @@ export class Master {
       changed: (): void => this.deviceFarm.changed(),
     })
     this.settings.register('cloud', {
-      ...cloudArea(() => this.cloudAccounts.all()),
+      ...cloudArea(
+        () => this.cloudAccounts.all(),
+        (fingerprint) => this.vmHosts.named(fingerprint),
+      ),
       changed: (): void => this.deviceFarm.changed(),
     })
     this.settings.register(
@@ -835,7 +881,10 @@ export class Master {
     )
     this.settings.register(
       'testMachines',
-      testMachinesArea(() => this.cloudAccounts.all()),
+      testMachinesArea(
+        () => this.cloudAccounts.all(),
+        (fingerprint) => this.vmHosts.named(fingerprint) != null,
+      ),
     )
     this.fixtureProvider =
       options.testMachines?.fixture ??
@@ -860,6 +909,19 @@ export class Master {
         this.pools.providerOf(account),
       wrap: (provider): MachineProvider =>
         withAddressPairs(provider, this.addressPairs),
+      // Each over the pools' provider for the host, shared with its pools.
+      vmHosts: (): MachineProvider[] =>
+        this.vmHosts.hosts().flatMap(({ fingerprint, name }) => {
+          const cloud = this.pools.providerOf(`${HOST_ACCOUNT}${fingerprint}`)
+          return cloud instanceof VmHostProvider
+            ? [
+                withAddressPairs(
+                  vmHostMachineProvider(cloud, name, this.masterId),
+                  this.addressPairs,
+                ),
+              ]
+            : []
+        }),
     })
     this.settings.register('addressPairs', addressPairsArea)
     this.addressPairs = new AddressPairs({
@@ -868,6 +930,7 @@ export class Master {
       accounts: (): CloudAccount[] => this.cloudAccounts.all(),
       providerOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
+      hostAddresses: (): HostAddresses => this.hostAddresses,
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.storageLocations = new StorageLocations(this.database, this.settings)
@@ -1236,6 +1299,15 @@ export class Master {
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
       busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
+      vmHost: (fingerprint): RemoteVmHost | undefined =>
+        this.vmHosts.get(fingerprint),
+      vmHostBackend: (fingerprint): string | undefined =>
+        this.vmHosts.facts(fingerprint)?.backend,
+      vmHostArch: (fingerprint): 'x64' | 'arm64' | undefined => {
+        const facts = this.vmHosts.facts(fingerprint)
+        return facts?.backend === 'proxmox' ? facts.arch : undefined
+      },
+      hostAddresses: (): HostAddresses => this.hostAddresses,
       github: (): { repository: string; version: string } | undefined =>
         repository == null ? undefined : { repository, version },
       publicAddress: async (): Promise<string | undefined> => {
@@ -1284,6 +1356,7 @@ export class Master {
       outboundStream: async (id): Promise<Duplex> =>
         await Promise.resolve(this.reaches.take(id)),
       addresses: (): AddressPairs => this.addressPairs,
+      hostAddresses: (): HostAddresses => this.hostAddresses,
       ...options.testMachines?.timings,
     })
     this.addressPairs.listen(this.testMachines)
@@ -1348,6 +1421,7 @@ export class Master {
       this.reaper.register(source)
     // After P10's sources, so a throwing address source never stops theirs.
     this.reaper.register(this.addressPairs.reapSource())
+    this.reaper.register(this.hostAddresses.reapSource())
     for (const source of this.testSnapshots.reapSources())
       this.reaper.register(source)
     this.deviceFarm = new DeviceFarm({

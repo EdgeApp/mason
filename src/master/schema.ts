@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 51
+export const MASTER_SCHEMA = 55
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1002,6 +1002,72 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       last_error TEXT,
       removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1))
     ) STRICT;`),
+  // 52: pool machines by node, for the lookups every VM host, scheduler
+  // pick and pool pass make by fingerprint (destroyed rows are never deleted).
+  (db): void =>
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS cloud_machines_fingerprint ON cloud_machines(fingerprint);',
+    ),
+  // 53: the base image a pool machine was made from, and so its snapshot's,
+  // so a pool whose image changes does not clone a snapshot of the old one.
+  // Rows from before take their pool's image now, the one they were most
+  // likely made from; those of a pool that is gone keep none. The live
+  // snapshots by pool, for every create and the pass's sweep (deleted rows
+  // are never removed).
+  (db): void => {
+    for (const table of ['cloud_machines', 'cloud_snapshots']) {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all()
+      // Replaying an older schema number keeps the column in place.
+      if (!columns.some((column) => column.name === 'image'))
+        db.exec(`ALTER TABLE ${table} ADD COLUMN image TEXT`)
+    }
+    const row = db
+      .prepare("SELECT value FROM settings WHERE area='cloud'")
+      .get() as { value: string } | undefined
+    const pools = (
+      row == null
+        ? []
+        : ((JSON.parse(row.value) as { pools?: unknown }).pools ?? [])
+    ) as Array<{ name?: unknown; image?: unknown }>
+    for (const pool of Array.isArray(pools) ? pools : [])
+      if (typeof pool.name === 'string' && typeof pool.image === 'string')
+        for (const table of ['cloud_machines', 'cloud_snapshots'])
+          db.prepare(
+            `UPDATE ${table} SET image=? WHERE pool=? AND image IS NULL`,
+          ).run(pool.image, pool.name)
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS cloud_snapshots_live ON cloud_snapshots(pool) WHERE deleted_at IS NULL;',
+    )
+  },
+  // 54: leases of VM hosts' public addresses to test and pool machines. At
+  // most one open lease per address; open leases by holder; and each
+  // address's latest release, for the lease choice. Released rows are kept.
+  (db): void =>
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS host_address_leases (
+      id INTEGER PRIMARY KEY, host TEXT NOT NULL, ip TEXT NOT NULL,
+      holder_kind TEXT NOT NULL CHECK(holder_kind IN ('test','pool')),
+      holder TEXT NOT NULL, pair TEXT,
+      held_at INTEGER NOT NULL, released_at INTEGER,
+      release_via TEXT CHECK(release_via IN ('destroy','create-failed','reconcile','host-removed'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS host_address_leases_open
+      ON host_address_leases(host, ip) WHERE released_at IS NULL;
+    CREATE INDEX IF NOT EXISTS host_address_leases_open_holder
+      ON host_address_leases(holder_kind, holder) WHERE released_at IS NULL;
+    CREATE INDEX IF NOT EXISTS host_address_leases_latest
+      ON host_address_leases(host, ip, released_at);`),
+  // 55: how a retiring pool machine's public address lease is released once
+  // the stray sweep has destroyed its VM: `create-failed` for a create that
+  // may have made it, so a restart keeps it; NULL for a destroy.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(cloud_machines)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'release_via'))
+      db.exec(
+        "ALTER TABLE cloud_machines ADD COLUMN release_via TEXT CHECK(release_via IN ('create-failed'))",
+      )
+  },
 ]
 
 /**

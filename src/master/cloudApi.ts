@@ -24,7 +24,15 @@ import type { Master } from './runtime.js'
  */
 export function poolInput(body: unknown): Record<string, unknown> {
   const input = { ...((body ?? {}) as Record<string, unknown>) }
-  for (const field of ['maxNodes', 'slots', 'ttlMinutes', 'maxHoursPerNode'])
+  for (const field of [
+    'maxNodes',
+    'slots',
+    'ttlMinutes',
+    'maxHoursPerNode',
+    'cpus',
+    'memoryGb',
+    'diskGb',
+  ])
     if (typeof input[field] === 'string')
       input[field] =
         input[field] === '' ? undefined : Number(input[field] as string)
@@ -189,15 +197,7 @@ export function cloudApi(master: Master): Router {
     '/api/v2/cloud/pools',
     json((_req, res) => {
       allow(actorOf(res), 'settings.read')
-      return master.pools.pools().map((pool) => ({
-        ...pool,
-        machines: master.pools.machines(pool.name).map((machine) => ({
-          id: machine.id,
-          state: machine.state,
-          address: machine.address,
-          created: machine.created_at,
-        })),
-      }))
+      return master.pools.listing()
     }),
   )
   router.post(

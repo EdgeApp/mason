@@ -79,9 +79,40 @@ export function systemContext(
       options = {},
     ): Promise<{ stdout: string; stderr: string }> {
       const env = { ...baseEnvironment(), ...options.env }
-      const [file, argv] = options.asUser
-        ? ['sudo', ['-u', user.name, '-H', '--', command, ...args]]
-        : [command, args]
+      // sudo resets the environment, so the user's command gets its own
+      // variables through env(1), after sudo. Linux uses util-linux's
+      // runuser instead, since Proxmox VE and other servers have no sudo.
+      const assigned = Object.entries(options.env ?? {}).map(
+        ([name, value]) => `${name}=${value}`,
+      )
+      const [file, argv] = !options.asUser
+        ? [command, args]
+        : platform === 'linux'
+          ? [
+              'runuser',
+              [
+                '-u',
+                user.name,
+                '--',
+                'env',
+                `HOME=${user.home}`,
+                ...assigned,
+                command,
+                ...args,
+              ],
+            ]
+          : [
+              'sudo',
+              [
+                '-u',
+                user.name,
+                '-H',
+                '--',
+                ...(assigned.length > 0 ? ['env', ...assigned] : []),
+                command,
+                ...args,
+              ],
+            ]
       return await program(file, argv, {
         env,
         ...(options.cwd == null ? {} : { cwd: options.cwd }),

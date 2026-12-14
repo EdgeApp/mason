@@ -31,6 +31,8 @@ export type ReconcileItem =
   | { id: string; kind: 'runtime'; name: string }
   | { id: string; kind: 'commandLineTools' }
   | { id: string; kind: 'rosetta' }
+  | { id: string; kind: 'brewBootstrap' }
+  | { id: string; kind: 'tart' }
   | { id: string; kind: 'brew'; formula?: string; cask?: string }
   | { id: string; kind: 'apt' | 'dnf'; package: string }
   | { id: string; kind: 'docker' }
@@ -59,7 +61,18 @@ export interface NodeState {
   inventory: FullInventory & { system?: SystemInventory }
   /** Xcode bundles in use by running stages: never removed. */
   inUse: string[]
+  /** Why the last Homebrew bootstrap failed, while Homebrew is still missing. */
+  brewError?: string
 }
+
+/** The reconcile item that installs Homebrew before any formula or cask. */
+export const BREW_BOOTSTRAP: ReconcileItem = {
+  id: 'brew-bootstrap',
+  kind: 'brewBootstrap',
+}
+
+/** The item that installs Tart, Homebrew first, for a Mac to host VMs. */
+export const TART_ITEM: ReconcileItem = { id: 'tart', kind: 'tart' }
 
 /** A Mason-installed Xcode: `Xcode-<version>.app`; `/Applications/Xcode.app` is the owner's. */
 const masonVersion = (install: XcodeInstall): string | undefined =>
@@ -100,12 +113,18 @@ export function reconcilePlan(
       system?.rosetta !== true
     )
       out.push({ id: 'rosetta', kind: 'rosetta' })
+    const brewItems = out.length
+    // `brew list` names a tap's formula without its tap.
+    const short = (name: string): string => name.split('/').pop()!
     for (const formula of software.brew.formulae)
-      if (!(system?.brew?.formulae ?? []).includes(formula))
+      if (!(system?.brew?.formulae ?? []).includes(short(formula)))
         out.push({ id: `brew:${formula}`, kind: 'brew', formula })
     for (const cask of software.brew.casks)
-      if (!(system?.brew?.casks ?? []).includes(cask))
+      if (!(system?.brew?.casks ?? []).includes(short(cask)))
         out.push({ id: `brew-cask:${cask}`, kind: 'brew', cask })
+    // Mason installs Homebrew itself, before any formula or cask.
+    if (out.length > brewItems && system != null && system.brew == null)
+      out.splice(brewItems, 0, BREW_BOOTSTRAP)
     for (const name of [
       'noSleep',
       'devToolsSecurity',
@@ -206,7 +225,10 @@ export function checklist(
         blocks: [`xcode:${install.version}`],
       })
   }
+  // Mason installs Homebrew itself; only a bootstrap that failed needs a person.
   if (
+    helper &&
+    state.brewError != null &&
     state.inventory.os === 'macos' &&
     system != null &&
     system.brew == null &&
@@ -216,8 +238,7 @@ export function checklist(
   )
     out.push({
       id: 'brew',
-      title:
-        'Install Homebrew (https://brew.sh) as this computer’s administrator',
+      title: `Mason could not install Homebrew: ${state.brewError}. Fix that, or install Homebrew (https://brew.sh) as this computer’s administrator`,
       blocks: ['brew'],
     })
   return out
@@ -365,6 +386,28 @@ export async function performItem(
     case 'rosetta':
       await context.helper('rosetta.install', {})
       return
+    case 'brewBootstrap': {
+      const result = (await context.helper('brew.bootstrap', {})) as {
+        installed?: boolean
+        version?: string
+      } | null
+      if (result?.installed === true)
+        context.log(`Installed Homebrew ${result.version ?? ''}\n`)
+      return
+    }
+    case 'tart': {
+      const result = (await context.helper('tart.install', {})) as {
+        tartVersion?: string
+        homebrew?: string
+        homebrewInstalled?: boolean
+        steps?: string[]
+      } | null
+      if (result?.homebrewInstalled === true)
+        context.log(`Installed Homebrew ${result.homebrew ?? ''}\n`)
+      for (const step of result?.steps ?? []) context.log(`${step}\n`)
+      context.log(`Installed Tart ${result?.tartVersion ?? ''}\n`)
+      return
+    }
     case 'brew':
       await context.helper(
         'brew.install',
@@ -375,7 +418,9 @@ export async function performItem(
       return
     case 'apt':
     case 'dnf':
-      await context.helper(`${item.kind}.install`, { packages: [item.package] })
+      await context.helper(`${item.kind}.install`, {
+        packages: [item.package],
+      })
       return
     case 'docker':
       await context.helper('docker.install', {})
@@ -421,7 +466,13 @@ export async function reconcile(
     context.progress(progress)
     if (progress.state !== 'running') results.push(progress)
   }
+  let noBrew: string | undefined
   for (const item of plan) {
+    // Without Homebrew no formula or cask can install.
+    if (item.kind === 'brew' && noBrew != null) {
+      report({ item: item.id, state: 'blocked', error: noBrew })
+      continue
+    }
     if (
       (item.kind === 'removeXcode' || item.kind === 'removeRuntime') &&
       context.freeDisk != null &&
@@ -450,6 +501,8 @@ export async function reconcile(
         state: 'failed',
         error: (error as Error).message,
       })
+      if (item.kind === 'brewBootstrap')
+        noBrew = `Homebrew is not installed: ${(error as Error).message}`
     }
   }
   return results

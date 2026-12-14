@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
@@ -8,6 +8,8 @@ import {
   doAccount,
   held,
   isBusy,
+  localPool,
+  macHost,
   macPool,
   nomacAccount,
   openNodes,
@@ -15,7 +17,16 @@ import {
   PATHS,
   pending,
   pool,
+  proxmoxFacts,
+  proxmoxHost,
+  proxmoxPool,
+  tartFacts,
 } from '../../../test/nodes.js'
+import type {
+  ProxmoxWanFacts,
+  VmHostView,
+} from '../../../../shared/api/vmHosts.js'
+import { fitsAtOnce, hostLimits, localPoolSummary } from './hostPools.js'
 import { poolSummary } from './pools.js'
 
 afterEach(() => {
@@ -794,5 +805,1432 @@ describe('Cloud pools', () => {
     assert.equal(size.options[0]!.text, 's-old')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Close' }))
     await until(() => screen.queryByRole('dialog') == null, 'closed')
+  })
+})
+
+describe('Pools on VM hosts', () => {
+  const hosts = { [PATHS.vmHosts]: [macHost(), proxmoxHost()] }
+
+  /** The sheet Add a pool on a host opens. */
+  const openSheet = async (name: string): Promise<HTMLElement> => {
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: `Add a pool on ${name}`,
+      }),
+    )
+    return await screen.findByRole('dialog', { name: `Add a pool on ${name}` })
+  }
+
+  const field = (sheet: HTMLElement, label: string): HTMLInputElement =>
+    within(sheet).getByRole('textbox', { name: label }) as HTMLInputElement
+
+  const helpOf = (input: HTMLElement): string =>
+    (input.getAttribute('aria-describedby') ?? '')
+      .split(' ')
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' ')
+      .trim()
+
+  it('U7.1 offers Add a pool on each Mac and Proxmox node after the accounts, and summarizes their pools', async () => {
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [pool(), localPool(), proxmoxPool()],
+    })
+    const card = await poolsCard()
+    await within(card).findByRole('button', { name: 'Add a pool on macmini' })
+    assert.deepEqual(
+      within(card)
+        .getAllByRole('button', { name: /^Add a pool on / })
+        .map(text),
+      [
+        'Add a pool on DigitalOcean',
+        'Add a pool on NoMac',
+        'Add a pool on macmini',
+        'Add a pool on lanpve2',
+      ],
+    )
+    const local = row(card, 'linux-local')
+    within(local).getByText(
+      'linux-arm64 · macmini · 2 vCPU · 2 GB · 20 GB · Ubuntu · setup',
+    )
+    // A VM's address is the master's way to it, not an address to use.
+    assert.equal(within(local).queryByText(/^vm:/), null)
+    within(local).getByRole('button', { name: 'Screen sharing 4' })
+    // A machine still being made has no screen to share yet.
+    assert.equal(
+      within(local).queryByRole('button', { name: 'Screen sharing 5' }),
+      null,
+    )
+    within(row(card, 'pve-local')).getByText(
+      'linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · setup',
+    )
+    // A cloud pool's machines show their addresses and offer no Screen sharing.
+    const cloud = row(card, 'linux-cloud')
+    within(cloud).getByText('164.92.1.18')
+    assert.equal(
+      within(cloud).queryByRole('button', { name: /Screen sharing/ }),
+      null,
+    )
+  })
+
+  it('U7.2 marks a pool whose host is offline, and one whose host is gone cannot be edited', async () => {
+    openNodes({
+      [PATHS.vmHosts]: [macHost({ online: false })],
+      [PATHS.pools]: [localPool(), proxmoxPool()],
+    })
+    const card = await poolsCard()
+    await within(card).findByText('macmini offline')
+    const gone = row(card, 'pve-local')
+    within(gone).getByText(
+      'linux-x64 · host:fp-lanpve2 · 2 vCPU · 4 GB · 30 GB · 109 · setup',
+    )
+    const edit = within(gone).getByRole('button', {
+      name: 'Edit pve-local',
+    }) as HTMLButtonElement
+    assert.equal(edit.disabled, true)
+    assert.equal(edit.title, 'Its VM host is gone')
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Edit linux-local' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-local',
+    })
+    within(sheet).getByText(
+      'macmini is offline: this is what it last reported, and its pools make no machines until it is back.',
+    )
+  })
+
+  it('U7.3 adds a Linux pool on a Mac: no region, steppers to its cores and memory, storage in tens', async () => {
+    const add = held()
+    const app = openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await openSheet('macmini')
+    within(sheet).getByText(
+      'Machines in this pool are VMs on this Mac: they cost nothing and count toward no budget.',
+    )
+    assert.equal(within(sheet).queryByText(/Monthly budget/), null)
+    assert.equal(within(sheet).queryByLabelText('Region'), null)
+    assert.equal(within(sheet).queryByLabelText('Size'), null)
+    assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
+      'Machine',
+      'Capacity and retirement',
+    ])
+    const image = within(sheet).getByRole('combobox', {
+      name: 'Base image',
+    }) as HTMLSelectElement
+    assert.equal(image.value, 'ubuntu')
+    assert.deepEqual(
+      [...image.querySelectorAll('optgroup')].map((group) => [
+        group.label,
+        [...group.querySelectorAll('option')].map(text),
+      ]),
+      [
+        ['Linux ARM64', ['Ubuntu']],
+        ['macOS', ['macOS Tahoe', 'macOS Sequoia (downloads when first used)']],
+      ],
+    )
+    const cpus = field(sheet, 'vCPUs')
+    assert.equal(cpus.value, '2')
+    assert.equal(helpOf(cpus), '1–10, the Mac’s cores.')
+    fireEvent.change(cpus, { target: { value: '99' } })
+    fireEvent.blur(cpus)
+    assert.equal(cpus.value, '10')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'More vCPUs',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    fireEvent.change(cpus, { target: { value: '4' } })
+    fireEvent.blur(cpus)
+    const memory = field(sheet, 'Memory (GB)')
+    assert.equal(memory.value, '2')
+    assert.equal(
+      helpOf(memory),
+      'Up to 58 GB: 6 GB is kept for the host, Mason and the VMs already running.',
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More GB of memory' }),
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More GB of memory' }),
+    )
+    assert.equal(memory.value, '4')
+    const disk = field(sheet, 'Storage (GB)')
+    assert.equal(disk.value, '20')
+    assert.equal(helpOf(disk), '20–210, in tens: 212 GB is free.')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Fewer GB of storage',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More GB of storage' }),
+    )
+    assert.equal(disk.value, '30')
+    fireEvent.change(disk, { target: { value: '35' } })
+    fireEvent.blur(disk)
+    assert.equal(disk.value, '40')
+    const max = field(sheet, 'Max machines')
+    assert.equal(helpOf(max), '1–50. This host runs 2 of these at once.')
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More machines' }),
+    )
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'linux-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'linux-arm64' },
+    })
+    const button = within(sheet).getByRole('button', { name: 'Add pool' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(add.body(), {
+      account: 'host:fp-macmini',
+      name: 'linux-local',
+      type: 'linux-arm64',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 4,
+      diskGb: 40,
+      labels: ['setup'],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+    const before = reads(app, PATHS.pools)
+    add.answer(201, localPool())
+    await screen.findByText('linux-local added')
+    await until(() => reads(app, PATHS.pools) > before, 'read again')
+  })
+
+  it('U7.4 a macOS image raises storage to its own, vCPUs and memory to the 2 and 4 GB Tart runs it with, and caps Max machines at two', async () => {
+    const add = held()
+    openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await openSheet('macmini')
+    for (let n = 0; n < 4; n++)
+      fireEvent.click(
+        within(sheet).getByRole('button', { name: 'More machines' }),
+      )
+    assert.equal(field(sheet, 'Max machines').value, '5')
+    fireEvent.change(
+      within(sheet).getByRole('combobox', { name: 'Base image' }),
+      {
+        target: { value: 'macos-tahoe-base' },
+      },
+    )
+    const disk = field(sheet, 'Storage (GB)')
+    assert.equal(disk.value, '50')
+    assert.equal(helpOf(disk), '50–210, in tens: 212 GB is free.')
+    const memory = field(sheet, 'Memory (GB)')
+    assert.equal(memory.value, '4')
+    assert.match(helpOf(memory), /^4–\d+ GB, macOS needing 4 at the least: /)
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Fewer GB of memory',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    const cpus = field(sheet, 'vCPUs')
+    assert.equal(cpus.value, '2')
+    assert.match(
+      helpOf(cpus),
+      /^2–\d+, the Mac’s cores; macOS runs on 2 at the least\.$/,
+    )
+    const max = field(sheet, 'Max machines')
+    assert.equal(max.value, '2')
+    assert.equal(
+      helpOf(max),
+      '1–2. This host runs 2 of these at once; a Mac runs at most two macOS VMs.',
+    )
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'More machines',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'mac-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'macos-arm64' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual(add.body(), {
+      account: 'host:fp-macmini',
+      name: 'mac-local',
+      type: 'macos-arm64',
+      image: 'macos-tahoe-base',
+      cpus: 2,
+      memoryGb: 4,
+      diskGb: 50,
+      labels: ['setup'],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+    add.answer(201, localPool({ name: 'mac-local' }))
+    await screen.findByText('mac-local added')
+  })
+
+  it('U7.4b an 8 GB Mac offers no macOS image, and says why', async () => {
+    openNodes({
+      [PATHS.vmHosts]: [macHost({ facts: tartFacts({ subscribableGb: 2 }) })],
+    })
+    const sheet = await openSheet('macmini')
+    const picker = within(sheet).getByRole('combobox', {
+      name: 'Base image',
+    }) as HTMLSelectElement
+    assert.equal(picker.value, 'ubuntu')
+    const macos = [...picker.options].filter(
+      (option) => option.parentElement?.getAttribute('label') === 'macOS',
+    )
+    assert.ok(macos.length > 0)
+    for (const option of macos) {
+      assert.equal(option.disabled, true)
+      assert.match(
+        option.textContent ?? '',
+        / \(this Mac has 2 GB for VMs; macOS needs 4\)$/,
+      )
+    }
+    const memory = field(sheet, 'Memory (GB)')
+    assert.match(helpOf(memory), /^Up to 2 GB: /)
+  })
+
+  it('U7.5 installs Tart, Homebrew first, from the banner, then offers the Mac’s images', async () => {
+    const install = held()
+    const bare = macHost({
+      facts: tartFacts({ tartVersion: null, brew: false, images: [] }),
+    })
+    const app = openNodes({
+      [PATHS.vmHosts]: [bare],
+      [`POST ${PATHS.vmHosts}/fp-macmini/tart`]: install.reply,
+    })
+    const sheet = await openSheet('macmini')
+    within(sheet).getByText('Install Tart on macmini')
+    within(sheet).getByText(
+      'Pools on this Mac run as Tart VMs. Mason installs Homebrew first, then Tart; it takes a few minutes.',
+    )
+    within(sheet).getByText(
+      'Install Tart above to choose this pool’s image and size.',
+    )
+    assert.equal(within(sheet).queryByLabelText('Base image'), null)
+    assert.equal(within(sheet).queryByLabelText('vCPUs'), null)
+    assert.equal(within(sheet).queryByLabelText('Max machines'), null)
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Add pool',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    const button = within(sheet).getByRole('button', { name: 'Install Tart' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    const before = reads(app, PATHS.vmHosts)
+    install.answer(200, {
+      ok: true,
+      log: '==> Installing tart',
+      facts: tartFacts(),
+    })
+    await screen.findByText('Tart installed on macmini')
+    await until(() => reads(app, PATHS.vmHosts) > before, 'read again')
+    assert.equal(within(sheet).queryByText('Install Tart on macmini'), null)
+    assert.equal(
+      (
+        within(sheet).getByRole('combobox', {
+          name: 'Base image',
+        }) as HTMLSelectElement
+      ).value,
+      'ubuntu',
+    )
+    assert.equal(field(sheet, 'Storage (GB)').value, '20')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Add pool',
+        }) as HTMLButtonElement
+      ).disabled,
+      false,
+    )
+  })
+
+  it('U7.6 keeps a failed Tart install’s error and log, and offers no install offline or without nodes.change', async () => {
+    const bare = macHost({ facts: tartFacts({ tartVersion: null }) })
+    openNodes({
+      [PATHS.vmHosts]: [bare],
+      [`POST ${PATHS.vmHosts}/fp-macmini/tart`]: {
+        ok: false,
+        error: 'brew install tart failed (exit 1)',
+        log: '==> Fetching tart\nError: no network',
+      },
+    })
+    let sheet = await openSheet('macmini')
+    within(sheet).getByText(
+      'Pools on this Mac run as Tart VMs. Mason installs Tart with Homebrew; it takes a minute or two.',
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Install Tart' }))
+    await within(sheet).findByText('brew install tart failed (exit 1)')
+    assert.match(
+      text(within(sheet).getByLabelText('The install log')),
+      /Error: no network/,
+    )
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [{ ...bare, online: false }] })
+    sheet = await openSheet('macmini')
+    const install = within(sheet).getByRole('button', {
+      name: 'Install Tart',
+    }) as HTMLButtonElement
+    assert.equal(install.disabled, true)
+    assert.equal(install.title, 'macmini is offline')
+    cleanup()
+    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [bare] })
+    sheet = await openSheet('macmini')
+    within(sheet).getByText(/A manager who can change nodes installs it\./)
+    assert.equal(
+      within(sheet).queryByRole('button', { name: 'Install Tart' }),
+      null,
+    )
+  })
+
+  it('U7.7 sets up Proxmox on the storage and bridge chosen, and shows what it did', async () => {
+    const setUp = held()
+    const fresh = proxmoxHost({
+      facts: proxmoxFacts({
+        setUp: false,
+        storage: null,
+        bridge: null,
+        images: [],
+      }),
+    })
+    openNodes({
+      [PATHS.vmHosts]: [fresh],
+      [`POST ${PATHS.vmHosts}/fp-lanpve2/proxmox`]: setUp.reply,
+    })
+    const sheet = await openSheet('lanpve2')
+    within(sheet).getByText('Set up Proxmox on lanpve2')
+    within(sheet).getByText(
+      'Set up Proxmox above to choose this pool’s template and size.',
+    )
+    // Its fields are a section of the sheet's grid, like Machine's.
+    const setup = within(sheet).getByRole('group', { name: 'Proxmox setup' })
+    assert(setup.querySelector('.m-formsection__grid') != null)
+    const storage = within(setup).getByRole('combobox', {
+      name: 'VM storage',
+    }) as HTMLSelectElement
+    // Only storages that hold VM disks.
+    assert.deepEqual([...storage.options].map(text), [
+      'local-zfs (zfspool, 512 GB free)',
+      'tank (zfspool, 3000 GB free)',
+    ])
+    const bridge = within(sheet).getByRole('combobox', {
+      name: 'Network bridge',
+    }) as HTMLSelectElement
+    assert.deepEqual([...bridge.options].map(text), ['vmbr0', 'vmbr1'])
+    fireEvent.change(storage, { target: { value: 'tank' } })
+    fireEvent.change(bridge, { target: { value: 'vmbr1' } })
+    const button = within(sheet).getByRole('button', {
+      name: 'Set up Proxmox',
+    })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(setUp.body(), { storage: 'tank', bridge: 'vmbr1' })
+    setUp.answer(200, {
+      ok: true,
+      steps: ['Made the user mason@pve', 'Made the pool mason'],
+      facts: proxmoxFacts({ storage: 'tank', bridge: 'vmbr1', images: [] }),
+    })
+    await screen.findByText('lanpve2 is set up')
+    assert.deepEqual(
+      [
+        ...within(sheet)
+          .getByLabelText('What setup did')
+          .querySelectorAll('li'),
+      ].map(text),
+      ['Made the user mason@pve', 'Made the pool mason'],
+    )
+    within(sheet).getByText('lanpve2 has no Mason template yet: add one below.')
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'pve-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'linux-x64' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await within(sheet).findByText('Choose a base image.')
+  })
+
+  it('U7.8 keeps a failed setup’s steps and error', async () => {
+    openNodes({
+      [PATHS.vmHosts]: [
+        proxmoxHost({ facts: proxmoxFacts({ setUp: false, images: [] }) }),
+      ],
+      [`POST ${PATHS.vmHosts}/fp-lanpve2/proxmox`]: {
+        ok: false,
+        error: 'The token was refused',
+        steps: ['Made the user mason@pve'],
+      },
+    })
+    const sheet = await openSheet('lanpve2')
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Set up Proxmox' }),
+    )
+    await within(sheet).findByText('The token was refused')
+    within(sheet).getByText('Made the user mason@pve')
+    within(sheet).getByText('Set up Proxmox on lanpve2')
+  })
+
+  it('U7.9 a Proxmox node’s sheet: templates, Add template with its progress, steppers to its free capacity', async () => {
+    const make = held()
+    const add = held()
+    openNodes({
+      ...hosts,
+      [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: make.reply,
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    const sheet = await openSheet('lanpve2')
+    assert.equal(within(sheet).queryByText(/Set up Proxmox/), null)
+    const image = within(sheet).getByRole('combobox', {
+      name: 'Base image',
+    }) as HTMLSelectElement
+    assert.deepEqual([...image.options].map(text), ['Ubuntu 24.04'])
+    assert.equal(image.querySelector('optgroup'), null)
+    const cpus = field(sheet, 'vCPUs')
+    assert.equal(
+      helpOf(cpus),
+      '1–10: the node’s 16 cores less what its other VMs hold.',
+    )
+    fireEvent.change(cpus, { target: { value: '12' } })
+    fireEvent.blur(cpus)
+    assert.equal(cpus.value, '10')
+    assert.equal(
+      helpOf(field(sheet, 'Memory (GB)')),
+      'Up to 30 GB: 34 GB is kept for the host, Mason, the ZFS cache and the VMs already running.',
+    )
+    const disk = field(sheet, 'Storage (GB)')
+    assert.equal(disk.value, '10')
+    assert.equal(helpOf(disk), '10–510, in tens: 512 GB is free on local-zfs.')
+    fireEvent.change(disk, { target: { value: '999' } })
+    fireEvent.blur(disk)
+    assert.equal(disk.value, '510')
+    assert.equal(
+      helpOf(field(sheet, 'Max machines')),
+      '1–50. This host runs 1 of these at once.',
+    )
+    const distro = within(sheet).getByRole('combobox', {
+      name: 'Add template',
+    }) as HTMLSelectElement
+    // Only what the node lacks.
+    assert.deepEqual([...distro.options].map(text), ['Debian 13'])
+    const button = within(sheet).getByRole('button', { name: 'Add template' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(make.body(), { distro: 'debian-13' })
+    within(sheet).getByText(
+      'Making the Debian 13 template on lanpve2: downloading its cloud image can take a few minutes.',
+    )
+    const made = proxmoxFacts()
+    make.answer(200, {
+      ok: true,
+      steps: ['Downloaded trixie', 'Made template 110'],
+      facts: proxmoxFacts({
+        images: [
+          ...made.images,
+          {
+            id: '110',
+            label: 'Debian 13',
+            os: 'linux',
+            ref: 'mason-debian-13',
+            minDiskGb: 3,
+            pulled: true,
+          },
+        ],
+        distros: made.distros.map((entry) => ({ ...entry, made: true })),
+      }),
+    })
+    await screen.findByText('Debian 13 template made on lanpve2')
+    assert.deepEqual([...image.options].map(text), [
+      'Ubuntu 24.04',
+      'Debian 13',
+    ])
+    within(sheet).getByText('Made template 110')
+    assert.equal(
+      within(sheet).queryByRole('combobox', { name: 'Add template' }),
+      null,
+    )
+    fireEvent.change(image, { target: { value: '110' } })
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'pve-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'linux-x64' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual(add.body(), {
+      account: 'host:fp-lanpve2',
+      name: 'pve-local',
+      type: 'linux-x64',
+      image: '110',
+      cpus: 10,
+      memoryGb: 2,
+      diskGb: 510,
+      labels: ['setup'],
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+  })
+
+  it('U7.10 a failed Add template keeps its error; without nodes.change there is none', async () => {
+    openNodes({
+      ...hosts,
+      [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: {
+        ok: false,
+        error: 'The download failed',
+        steps: [],
+      },
+    })
+    let sheet = await openSheet('lanpve2')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add template' }))
+    await within(sheet).findByText('The download failed')
+    cleanup()
+    openNodesWithout(['nodes.change'], hosts)
+    sheet = await openSheet('lanpve2')
+    assert.equal(
+      within(sheet).queryByRole('button', { name: 'Add template' }),
+      null,
+    )
+  })
+
+  it('U7.11 edits a host pool with its size, which keeps its name', async () => {
+    const save = held()
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [localPool()],
+      [`PUT ${PATHS.pools}/linux-local`]: save.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit linux-local',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-local',
+    })
+    assert.equal(within(sheet).queryByLabelText('Name'), null)
+    assert.equal(field(sheet, 'Max machines').value, '2')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'More vCPUs' }))
+    const button = within(sheet).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(save.body(), {
+      account: 'host:fp-macmini',
+      name: 'linux-local',
+      type: 'linux-arm64',
+      image: 'ubuntu',
+      cpus: 3,
+      memoryGb: 2,
+      diskGb: 20,
+      labels: ['setup'],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+    save.answer(200, localPool({ cpus: 3 }))
+    await screen.findByText('linux-local saved')
+  })
+
+  it('U7.15 saves a host pool bigger than its host now has free with the size it has', async () => {
+    const save = held()
+    const big = localPool({ cpus: 12, memoryGb: 4, diskGb: 300 })
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [big],
+      [`PUT ${PATHS.pools}/linux-local`]: save.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit linux-local',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-local',
+    })
+    // macmini has 10 cores and 212 GB free; the pool keeps its 12 and 300.
+    assert.equal(field(sheet, 'vCPUs').value, '12')
+    assert.equal(field(sheet, 'Storage (GB)').value, '300')
+    fireEvent.change(field(sheet, 'Retire after idle minutes'), {
+      target: { value: '30' },
+    })
+    const button = within(sheet).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    const body = save.body() as Record<string, unknown>
+    assert.deepEqual(
+      [body.cpus, body.memoryGb, body.diskGb, body.ttlMinutes],
+      [12, 4, 300, 30],
+    )
+    save.answer(200, big)
+    await screen.findByText('linux-local saved')
+  })
+
+  it('U7.12 Screen sharing shows the command that opens a pool machine’s screen; only for managers who change nodes', async () => {
+    openNodes({ ...hosts, [PATHS.pools]: [localPool()] })
+    const card = await poolsCard()
+    const share = await within(card).findByRole('button', {
+      name: 'Screen sharing 4',
+    })
+    // Its icon alone, named and titled by the machine, as on a public
+    // pool's rows (U5.7), so every machine row has the same button.
+    assert(share.matches('.m-btn--icon'))
+    assert.equal(share.getAttribute('title'), 'Screen sharing 4')
+    assert(!share.textContent!.includes('Screen sharing'))
+    fireEvent.click(share)
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Screen sharing 4',
+    })
+    within(sheet).getByText('mason pools vnc linux-local 4')
+    within(sheet).getByRole('button', {
+      name: 'Copy: the Screen sharing command',
+    })
+    within(sheet).getByText(
+      /Screen Sharing shows the mason-pool-ab-linux-local-4 screen/,
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Done' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    cleanup()
+    openNodesWithout(['nodes.change'], {
+      ...hosts,
+      [PATHS.pools]: [localPool()],
+    })
+    const without = await poolsCard()
+    await within(without).findByText('linux-local')
+    assert.equal(
+      within(without).queryByRole('button', { name: /Screen sharing/ }),
+      null,
+    )
+  })
+
+  it('U7.13 says when the VM hosts cannot be read, with Retry, and offers no host then', async () => {
+    openNodes({
+      [PATHS.vmHosts]: { status: 500, body: { error: 'The master failed' } },
+    })
+    const card = await poolsCard()
+    await within(card).findByText(/The VM hosts/)
+    assert.equal(
+      within(card).queryByRole('button', { name: 'Add a pool on macmini' }),
+      null,
+    )
+    within(card).getByRole('button', { name: /Retry/ })
+  })
+
+  it('U7.14 counts what fits at once and the limits as the master does', () => {
+    const facts = tartFacts()
+    assert.equal(fitsAtOnce(facts, 2, 2, false), 5)
+    assert.equal(fitsAtOnce(facts, 1, 8, false), 7)
+    assert.equal(fitsAtOnce(facts, 2, 4, true), 2)
+    assert.equal(fitsAtOnce(tartFacts({ subscribableGb: 0 }), 1, 1, false), 0)
+    // A VM's whole disk must fit the Mac's free disk (212.4 GB).
+    assert.deepEqual(hostLimits(facts, undefined), {
+      minCpus: 1,
+      cpus: 10,
+      minMemoryGb: 1,
+      memoryGb: 58,
+      minDiskGb: 10,
+      maxDiskGb: 210,
+      maxNodes: 50,
+    })
+    // A macOS image runs on 2 vCPUs and 4 GB at the least.
+    const macos = facts.images.find((image) => image.os === 'darwin')!
+    assert.deepEqual(
+      [hostLimits(facts, macos).minCpus, hostLimits(facts, macos).minMemoryGb],
+      [2, 4],
+    )
+    // A stored pool of the same image keeps its own shape on a fuller host.
+    const ubuntu = facts.images.find((image) => image.os === 'linux')!
+    const stored = { image: ubuntu.id, cpus: 12, memoryGb: 4, diskGb: 300 }
+    assert.deepEqual(
+      [
+        hostLimits(facts, ubuntu, stored).cpus,
+        hostLimits(facts, ubuntu, stored).memoryGb,
+        hostLimits(facts, ubuntu, stored).maxDiskGb,
+      ],
+      [12, 58, 300],
+    )
+    assert.equal(
+      hostLimits(facts, ubuntu, { ...stored, image: 'other' }).maxDiskGb,
+      210,
+    )
+    assert.equal(
+      localPoolSummary(
+        localPool({
+          cpus: undefined,
+          memoryGb: undefined,
+          diskGb: undefined,
+          labels: [],
+        }),
+        undefined,
+      ),
+      'linux-arm64 · host:fp-macmini · ubuntu',
+    )
+  })
+})
+
+describe('Public addresses on a Proxmox node', () => {
+  /** lanpve2's public bridge with these addresses. */
+  const wan = (
+    addresses: Array<{ ip: string; mac: string }>,
+    gateway: string | null = '198.51.100.129',
+  ): ProxmoxWanFacts => ({
+    bridge: 'vmbr0',
+    cidr: gateway == null ? null : '198.51.100.143/26',
+    gateway,
+    addresses,
+  })
+  const FREE = { ip: '198.51.100.135', mac: '02:50:56:01:0c:f3' }
+  const TEST = { ip: '198.51.100.136', mac: '02:50:56:01:0c:64' }
+  const POOL = { ip: '198.51.100.140', mac: '02:50:56:01:0c:70' }
+  const PAIR = { ip: '198.51.100.150', mac: '02:50:56:01:0c:80' }
+  const OUTSIDE = { ip: '198.51.100.173', mac: '02:50:56:01:0c:84' }
+  /** lanpve2 with five addresses, each held otherwise. */
+  const heldHost = (extra: Partial<VmHostView> = {}): VmHostView =>
+    proxmoxHost({
+      facts: proxmoxFacts({ wan: wan([FREE, TEST, POOL, PAIR, OUTSIDE]) }),
+      addresses: [
+        { ...FREE, holder: { kind: 'free' } },
+        { ...TEST, holder: { kind: 'test', id: 'tm-abc' } },
+        { ...POOL, holder: { kind: 'pool', pool: 'pve-public', id: '7' } },
+        {
+          ...PAIR,
+          holder: { kind: 'pair', name: 'sample1.example-ip.test' },
+        },
+        { ...OUTSIDE, holder: { kind: 'outside', vmid: 101 } },
+      ],
+      ...extra,
+    })
+  const putPath = (ip: string): string =>
+    `${PATHS.vmHosts}/fp-lanpve2/wan/${ip}`
+
+  const openSheet = async (name = 'lanpve2'): Promise<HTMLElement> => {
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: `Add a pool on ${name}`,
+      }),
+    )
+    return await screen.findByRole('dialog', { name: `Add a pool on ${name}` })
+  }
+  const section = (sheet: HTMLElement): HTMLElement =>
+    within(sheet).getByRole('group', { name: 'Public addresses' })
+  const field = (scope: HTMLElement, label: string): HTMLInputElement =>
+    within(scope).getByRole('textbox', { name: label }) as HTMLInputElement
+  const errorOf = (input: HTMLElement): string | undefined => {
+    const error = input.closest('.m-field')?.querySelector('.m-field__error')
+    return error == null ? undefined : text(error)
+  }
+  const helpOf = (input: HTMLElement): string =>
+    (input.getAttribute('aria-describedby') ?? '')
+      .split(' ')
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' ')
+      .trim()
+  const statusLine = (scope: HTMLElement): string | undefined => {
+    const line = scope.querySelector('p.m-t-subhead.m-secondary')
+    return line?.textContent ?? undefined
+  }
+  const rowOf = (scope: HTMLElement, ip: string): HTMLElement =>
+    scope.querySelector<HTMLElement>(`li[data-address="${ip}"]`)!
+  const sent = (app: ReturnType<typeof openNodes>, method: string): string[] =>
+    app.node.requests.filter((r) => r.startsWith(`${method} `))
+
+  it('U5.6 adds an address with its MAC, from the button or Enter, checking both fields first', async () => {
+    const put = held()
+    const app = openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [`PUT ${putPath(FREE.ip)}`]: put.reply,
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    assert.equal(
+      statusLine(part),
+      'lanpve2 has no public addresses: add each additional IPv4 address with its virtual MAC below.',
+    )
+    // The section follows the VM line and comes before Machine.
+    const legends = [...sheet.querySelectorAll('legend')].map(text)
+    assert(legends.indexOf('Public addresses') < legends.indexOf('Machine'))
+    const address = field(part, 'Address')
+    const mac = field(part, 'Virtual MAC')
+    assert.equal(address.placeholder, '203.0.113.10')
+    assert.equal(mac.placeholder, '00:50:56:00:00:01')
+    assert.equal(
+      helpOf(mac),
+      'The MAC your provider assigned to this address (Hetzner Robot: IPs → the address → virtual MAC).',
+    )
+    // Both fields are one grid's cells in the tight stack; the button
+    // follows the grid in its own bare div.
+    const grid = address.closest('.m-formsection__grid')!
+    assert.equal(mac.closest('.m-formsection__grid'), grid)
+    const stack = grid.parentElement!
+    assert(stack.matches('div.m-stack.m-nodes__tight.m-nodes__wide'))
+    const button = within(part).getByRole('button', { name: 'Add address' })
+    assert.equal(button.parentElement!.tagName, 'DIV')
+    assert.equal(button.parentElement!.className, '')
+    assert.equal(button.parentElement!.previousElementSibling, grid)
+    // Empty, then not an IPv4 address: each check is the field's own error.
+    fireEvent.click(button)
+    assert.equal(errorOf(address), 'An IPv4 address, such as 203.0.113.10.')
+    assert.equal(
+      errorOf(mac),
+      'The virtual MAC your provider assigned to this address.',
+    )
+    for (const bad of ['203.0.113', '203.0.113.256', '1.2.3.4.5']) {
+      fireEvent.change(address, { target: { value: bad } })
+      fireEvent.keyDown(address, { key: 'Enter' })
+      assert.equal(errorOf(address), 'An IPv4 address, such as 203.0.113.10.')
+    }
+    fireEvent.change(address, { target: { value: FREE.ip } })
+    fireEvent.keyDown(mac, { key: 'Enter' })
+    assert.equal(errorOf(address), undefined)
+    assert.equal(
+      errorOf(mac),
+      'The virtual MAC your provider assigned to this address.',
+    )
+    // A key other than Enter does nothing.
+    fireEvent.keyDown(mac, { key: 'a' })
+    assert.deepEqual(sent(app, 'PUT'), [])
+    assert.deepEqual(sent(app, 'POST'), [])
+    // Filled: Enter in the MAC field adds it, and never submits the pool.
+    fireEvent.change(mac, { target: { value: '02:50:56:01:0C:F3' } })
+    fireEvent.keyDown(mac, { key: 'Enter' })
+    await until(() => isBusy(button), 'the busy button')
+    assert.equal(errorOf(mac), undefined)
+    assert.deepEqual(put.body(), { mac: '02:50:56:01:0C:F3' })
+    put.answer(200, {
+      ok: true,
+      steps: [
+        `Added ${FREE.ip} with the virtual MAC ${FREE.mac}`,
+        'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+      ],
+      facts: proxmoxFacts({ wan: wan([FREE]) }),
+    })
+    await screen.findByText(`${FREE.ip} added to lanpve2`)
+    assert.deepEqual(sent(app, 'POST'), [])
+    assert.equal(address.value, '')
+    assert.equal(mac.value, '')
+    assert.deepEqual(
+      [...within(part).getByLabelText('What Add address did').children].map(
+        text,
+      ),
+      [
+        `Added ${FREE.ip} with the virtual MAC ${FREE.mac}`,
+        'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+      ],
+    )
+    // The facts it answered redraw the sheet: the address is listed, free.
+    assert.equal(
+      statusLine(part),
+      '1 public address on vmbr0, gateway 198.51.100.129',
+    )
+    const listed = rowOf(part, FREE.ip)
+    within(listed).getByText('Free')
+    within(listed).getByText(FREE.mac)
+    // The pool sheet's checkbox now offers it.
+    within(sheet).getByRole('checkbox', { name: 'Public address' })
+    // The add button sends the same request.
+    fireEvent.change(address, { target: { value: FREE.ip } })
+    fireEvent.change(mac, { target: { value: FREE.mac } })
+    fireEvent.click(button)
+    await until(() => sent(app, 'PUT').length === 2, 'the second PUT')
+    assert.deepEqual(put.body(), { mac: FREE.mac })
+  })
+
+  it('U5.6 an answer that comes after the sheet closed reloads the hosts, and the next opening shows theirs', async () => {
+    const put = held()
+    const app = openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [`PUT ${putPath(FREE.ip)}`]: put.reply,
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    fireEvent.change(field(part, 'Address'), { target: { value: FREE.ip } })
+    fireEvent.change(field(part, 'Virtual MAC'), {
+      target: { value: FREE.mac },
+    })
+    const button = within(part).getByRole('button', { name: 'Add address' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    // Nothing in the draft changed, so Cancel closes at once.
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(
+      () => screen.queryByRole('dialog') == null,
+      'the sheet to close',
+    )
+    const reads = (): number =>
+      sent(app, 'GET').filter((line) => line.includes(PATHS.vmHosts)).length
+    const before = reads()
+    // The answer, and the reload it starts, land outside the closed sheet.
+    await act(async () => {
+      put.answer(200, {
+        ok: true,
+        steps: [`Added ${FREE.ip} with the virtual MAC ${FREE.mac}`],
+        facts: proxmoxFacts({ wan: wan([FREE]) }),
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    await until(() => reads() > before, 'the hosts reloaded')
+    // The reloaded listing has no address: the answer is not shown.
+    const again = section(await openSheet())
+    assert.equal(
+      statusLine(again),
+      'lanpve2 has no public addresses: add each additional IPv4 address with its virtual MAC below.',
+    )
+    assert.equal(rowOf(again, FREE.ip), null)
+  })
+
+  it('U5.6 lists each address with its MAC and holder, and removes a free one or a pool pair’s after a confirm', async () => {
+    const remove = held()
+    const app = openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`DELETE ${putPath(FREE.ip)}`]: remove.reply,
+      [`DELETE ${putPath(PAIR.ip)}`]: {
+        ok: true,
+        steps: [`Removed ${PAIR.ip}`],
+        facts: proxmoxFacts({ wan: wan([TEST, POOL, OUTSIDE]) }),
+      },
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    assert.equal(
+      statusLine(part),
+      '5 public addresses on vmbr0, gateway 198.51.100.129',
+    )
+    const list = within(part).getByRole('list', {
+      name: 'lanpve2’s public addresses',
+    })
+    assert(list.matches('ul.m-nodes__machines.m-nodes__wide.m-nodes__flush'))
+    const expected = [
+      [FREE, 'Free', 'm-status--success'],
+      [TEST, 'Test machine tm-abc', 'm-status--running'],
+      [POOL, 'pve-public · 7', 'm-status--running'],
+      [PAIR, 'Pair sample1.example-ip.test', 'm-status--success'],
+      [OUTSIDE, 'VM 101 outside Mason', 'm-status--neutral'],
+    ] as const
+    for (const [entry, label, tone] of expected) {
+      const item = rowOf(list, entry.ip)
+      assert(item.matches('li.m-row'))
+      const [chip, pill, mac, button] = [...item.children] as HTMLElement[]
+      assert(chip!.matches('span.m-chip.m-chip--mono'))
+      assert.equal(text(chip!), entry.ip)
+      assert(pill!.matches(`.m-status.m-status--quiet.${tone}`))
+      assert.equal(text(pill!), label)
+      assert(mac!.matches('span.m-t-mono-sm.m-tertiary'))
+      assert.equal(text(mac!), entry.mac)
+      assert.equal(button!.getAttribute('aria-label'), `Remove ${entry.ip}`)
+      const held = !['Free', 'Pair'].some((word) => label.startsWith(word))
+      assert.equal((button as HTMLButtonElement).disabled, held)
+      assert.equal(button!.title, held ? `${entry.ip} is held by ${label}` : '')
+    }
+    // A free address: confirmed, removed, toasted.
+    fireEvent.click(
+      within(list).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    let alert = await screen.findByRole('alertdialog', {
+      name: `Remove ${FREE.ip} from lanpve2?`,
+    })
+    within(alert).getByText(`No VM on lanpve2 gets ${FREE.ip} any more.`)
+    const confirm = within(alert).getByRole('button', { name: 'Remove' })
+    fireEvent.click(confirm)
+    await until(() => isBusy(confirm), 'the busy confirm')
+    remove.answer(200, {
+      ok: true,
+      steps: [`Removed ${FREE.ip}`],
+      facts: proxmoxFacts({ wan: wan([TEST, POOL, PAIR, OUTSIDE]) }),
+    })
+    await screen.findByText(`${FREE.ip} removed from lanpve2`)
+    await until(
+      () => screen.queryByRole('alertdialog') == null,
+      'the alert closed',
+    )
+    assert.deepEqual(
+      [...within(part).getByLabelText('What Remove did').children].map(text),
+      [`Removed ${FREE.ip}`],
+    )
+    assert.equal(rowOf(part, FREE.ip), null)
+    assert.equal(
+      statusLine(part),
+      '4 public addresses on vmbr0, gateway 198.51.100.129',
+    )
+    // A pool pair's address: the confirm says the pair turns invalid.
+    fireEvent.click(
+      within(part).getByRole('button', { name: `Remove ${PAIR.ip}` }),
+    )
+    alert = await screen.findByRole('alertdialog', {
+      name: `Remove ${PAIR.ip} from lanpve2?`,
+    })
+    within(alert).getByText(
+      `No VM on lanpve2 gets ${PAIR.ip} any more. The address pair sample1.example-ip.test turns invalid until ${PAIR.ip} is added back.`,
+    )
+    fireEvent.click(within(alert).getByRole('button', { name: 'Remove' }))
+    await screen.findByText(`${PAIR.ip} removed from lanpve2`)
+    assert.deepEqual(sent(app, 'DELETE'), [
+      `DELETE ${putPath(FREE.ip)}`,
+      `DELETE ${putPath(PAIR.ip)}`,
+    ])
+    // Cancel backs out with no request.
+    cleanup()
+    const again = openNodes({ [PATHS.vmHosts]: [heldHost()] })
+    const other = section(await openSheet())
+    fireEvent.click(
+      within(other).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', {
+          name: `Remove ${FREE.ip} from lanpve2?`,
+        }),
+      ).getByRole('button', { name: 'Cancel' }),
+    )
+    await until(
+      () => screen.queryByRole('alertdialog') == null,
+      'the alert closed',
+    )
+    assert.deepEqual(sent(again, 'DELETE'), [])
+  })
+
+  it('U5.6 shows a node’s refusal with its facts, and a master’s 409', async () => {
+    const put = held()
+    openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`PUT ${putPath('203.0.113.5')}`]: put.reply,
+      [`DELETE ${putPath(FREE.ip)}`]: {
+        status: 409,
+        body: {
+          error: `${FREE.ip} of lanpve2 is leased to test machine tm-x`,
+        },
+      },
+    })
+    const sheet = await openSheet()
+    const part = section(sheet)
+    fireEvent.change(field(part, 'Address'), {
+      target: { value: '203.0.113.5' },
+    })
+    fireEvent.change(field(part, 'Virtual MAC'), {
+      target: { value: '02:50:56:00:00:09' },
+    })
+    fireEvent.click(within(part).getByRole('button', { name: 'Add address' }))
+    await until(() => put.body() != null, 'the PUT')
+    const refusal =
+      "203.0.113.5 is not an address for VMs in vmbr0's network 198.51.100.143/26"
+    put.answer(200, {
+      ok: false,
+      error: refusal,
+      steps: [],
+      // What the node reports now: one address fewer than the listing.
+      facts: proxmoxFacts({ wan: wan([TEST, POOL, PAIR, OUTSIDE]) }),
+    })
+    await within(part).findByText(refusal)
+    // Its facts still redraw the sheet; the fields keep what was typed.
+    assert.equal(rowOf(part, FREE.ip), null)
+    assert.equal(field(part, 'Address').value, '203.0.113.5')
+    assert.equal(within(part).queryByLabelText('What Add address did'), null)
+    // A master's 409 shows the same way.
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`DELETE ${putPath(FREE.ip)}`]: {
+        status: 409,
+        body: {
+          error: `${FREE.ip} of lanpve2 is leased to test machine tm-x`,
+        },
+      },
+    })
+    const next = section(await openSheet())
+    fireEvent.click(
+      within(next).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', {
+          name: `Remove ${FREE.ip} from lanpve2?`,
+        }),
+      ).getByRole('button', { name: 'Remove' }),
+    )
+    await within(next).findByText(
+      `${FREE.ip} of lanpve2 is leased to test machine tm-x`,
+    )
+    // A refusal with no sentence still says which change failed.
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [heldHost()],
+      [`DELETE ${putPath(FREE.ip)}`]: { ok: false, steps: [] },
+      [`PUT ${putPath('203.0.113.5')}`]: { ok: false, steps: [] },
+    })
+    const last = section(await openSheet())
+    fireEvent.change(field(last, 'Address'), {
+      target: { value: '203.0.113.5' },
+    })
+    fireEvent.change(field(last, 'Virtual MAC'), {
+      target: { value: '02:50:56:00:00:09' },
+    })
+    fireEvent.click(within(last).getByRole('button', { name: 'Add address' }))
+    await within(last).findByText('The address was not added')
+    fireEvent.click(
+      within(last).getByRole('button', { name: `Remove ${FREE.ip}` }),
+    )
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', {
+          name: `Remove ${FREE.ip} from lanpve2?`,
+        }),
+      ).getByRole('button', { name: 'Remove' }),
+    )
+    await within(last).findByText('The address was not removed')
+  })
+
+  it('U5.6 without nodes.change shows the list and no changes; offline disables them; a lost default route is a warning', async () => {
+    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [heldHost()] })
+    let part = section(await openSheet())
+    within(part).getByRole('list', { name: 'lanpve2’s public addresses' })
+    assert.equal(
+      within(part).queryByRole('button', { name: 'Add address' }),
+      null,
+    )
+    assert.equal(within(part).queryByRole('button', { name: /^Remove/ }), null)
+    assert.equal(within(part).queryByRole('textbox'), null)
+    cleanup()
+    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [proxmoxHost()] })
+    part = section(await openSheet())
+    assert.equal(
+      statusLine(part),
+      'lanpve2 has no public addresses. A manager who can change nodes adds them.',
+    )
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [heldHost({ online: false })] })
+    part = section(await openSheet())
+    const add = within(part).getByRole('button', {
+      name: 'Add address',
+    }) as HTMLButtonElement
+    assert.equal(add.disabled, true)
+    assert.equal(add.title, 'lanpve2 is offline')
+    const free = within(part).getByRole('button', {
+      name: `Remove ${FREE.ip}`,
+    }) as HTMLButtonElement
+    assert.equal(free.disabled, true)
+    assert.equal(free.title, 'lanpve2 is offline')
+    // Enter adds nothing while the node is offline.
+    fireEvent.change(field(part, 'Address'), { target: { value: FREE.ip } })
+    fireEvent.change(field(part, 'Virtual MAC'), {
+      target: { value: FREE.mac },
+    })
+    fireEvent.keyDown(field(part, 'Address'), { key: 'Enter' })
+    assert.equal(errorOf(field(part, 'Address')), undefined)
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [
+        proxmoxHost({
+          facts: proxmoxFacts({ wan: wan([FREE, TEST], null) }),
+          addresses: [
+            { ...FREE, holder: { kind: 'free' } },
+            { ...TEST, holder: { kind: 'outside' } },
+          ],
+        }),
+      ],
+    })
+    part = section(await openSheet())
+    const banner = within(part).getByText(
+      'vmbr0 no longer holds lanpve2’s default route, so no VM gets a public address.',
+    )
+    assert(banner.closest('.m-nodes__wide') != null)
+    assert.equal(statusLine(part), undefined)
+    within(rowOf(part, TEST.ip)).getByText('A VM outside Mason')
+    // The facts' own refusal, the firewall off, is named under the banner.
+    cleanup()
+    const off =
+      'The datacenter firewall is off, so lanpve2 cannot keep VMs to their own addresses.'
+    openNodes({
+      [PATHS.vmHosts]: [
+        proxmoxHost({
+          facts: proxmoxFacts({
+            wan: { ...wan([FREE], null), refusal: off },
+          }),
+          addresses: [{ ...FREE, holder: { kind: 'free' } }],
+        }),
+      ],
+    })
+    part = section(await openSheet())
+    const refused = within(part)
+      .getByText('No VM on lanpve2 gets a public address.')
+      .closest<HTMLElement>('.m-banner')!
+    assert(refused.closest('.m-nodes__wide') != null)
+    within(refused).getByText(off)
+    assert.equal(statusLine(part), undefined)
+    // Only a set-up Proxmox node has the section.
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [macHost()] })
+    assert.equal(
+      within(await openSheet('macmini')).queryByRole('group', {
+        name: 'Public addresses',
+      }),
+      null,
+    )
+  })
+
+  it('U5.7 the pool sheet’s Public address checkbox, the summary and the machine rows', async () => {
+    const add = held()
+    const withAddresses = proxmoxHost({
+      facts: proxmoxFacts({ wan: wan([FREE, TEST, OUTSIDE]) }),
+    })
+    openNodes({
+      [PATHS.vmHosts]: [macHost(), withAddresses],
+      [PATHS.pools]: [
+        proxmoxPool({
+          name: 'pve-public',
+          publicIp: true,
+          machines: [
+            {
+              id: 7,
+              state: 'ready',
+              address: 'vm:mason-pool-ab-pve-public-7',
+              name: 'mason-pool-ab-pve-public-7',
+              publicAddress: TEST.ip,
+            },
+            {
+              id: 8,
+              state: 'pairing',
+              address: 'vm:mason-pool-ab-pve-public-8',
+            },
+          ],
+        }),
+      ],
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    const card = await poolsCard()
+    await within(card).findByText('pve-public', { selector: '.m-nodes__name' })
+    const listed = row(card, 'pve-public')
+    within(listed).getByText(
+      'linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · public IP · setup',
+    )
+    within(listed).getByText(TEST.ip)
+    assert.equal(within(listed).queryByText(/^vm:/), null)
+    // Screen sharing is its icon alone beside the address, as on every
+    // pool's machine rows (U7.12), so the row keeps one line.
+    const share = within(listed).getByRole('button', {
+      name: 'Screen sharing 7',
+    })
+    assert(share.matches('.m-btn--icon'))
+    assert.equal(share.getAttribute('title'), 'Screen sharing 7')
+    assert(!share.textContent!.includes('Screen sharing'))
+    // The Mac's sheet has no checkbox.
+    let sheet = await openSheet('macmini')
+    assert.equal(
+      within(sheet).queryByRole('checkbox', { name: 'Public address' }),
+      null,
+    )
+    cleanup()
+    openNodes({
+      [PATHS.vmHosts]: [withAddresses],
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    sheet = await openSheet()
+    const box = within(sheet).getByRole('checkbox', {
+      name: 'Public address',
+    }) as HTMLInputElement
+    assert.equal(box.checked, false)
+    assert.equal(
+      helpOf(box),
+      'Each machine gets one of lanpve2’s 3 public addresses for its life.',
+    )
+    // The Machine section's last field, after Labels.
+    const machine = within(sheet).getByRole('group', { name: 'Machine' })
+    const grid = machine.querySelector('.m-formsection__grid')!
+    const last = grid.lastElementChild!
+    assert(last.contains(box))
+    assert(
+      last.previousElementSibling!.contains(
+        within(machine).getByRole('textbox', { name: /Labels/ }),
+      ),
+    )
+    fireEvent.click(box)
+    fireEvent.change(within(sheet).getByRole('textbox', { name: 'Name' }), {
+      target: { value: 'pve-public' },
+    })
+    fireEvent.change(
+      within(sheet).getByRole('textbox', { name: 'Node type' }),
+      { target: { value: 'linux-x64' } },
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.equal((add.body() as Record<string, unknown>).publicIp, true)
+    // A node without addresses offers none.
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [proxmoxHost()] })
+    sheet = await openSheet()
+    assert.equal(
+      within(sheet).queryByRole('checkbox', { name: 'Public address' }),
+      null,
+    )
+  })
+
+  it('U5.7 and U5.9 a stored public pool whose node lost its addresses opens checked, through the cleaners, and turns off', async () => {
+    const save = held()
+    openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [PATHS.pools]: [proxmoxPool({ name: 'pve-public', publicIp: true })],
+      [`PUT ${PATHS.pools}/pve-public`]: save.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit pve-public',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', { name: 'Edit pve-public' })
+    const box = within(sheet).getByRole('checkbox', {
+      name: 'Public address',
+    }) as HTMLInputElement
+    assert.equal(box.checked, true)
+    assert.equal(
+      helpOf(box),
+      'lanpve2 has no public addresses now: this pool makes no machines until this is off or an address is added.',
+    )
+    fireEvent.click(box)
+    assert.equal(box.checked, false)
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => save.body() != null, 'the request')
+    assert.equal('publicIp' in (save.body() as object), false)
+    save.answer(200, proxmoxPool({ name: 'pve-public' }))
+    await screen.findByText('pve-public saved')
+    // Kept on, it is sent on.
+    cleanup()
+    const keep = held()
+    openNodes({
+      [PATHS.vmHosts]: [proxmoxHost()],
+      [PATHS.pools]: [proxmoxPool({ name: 'pve-public', publicIp: true })],
+      [`PUT ${PATHS.pools}/pve-public`]: keep.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit pve-public',
+      }),
+    )
+    const again = await screen.findByRole('dialog', { name: 'Edit pve-public' })
+    fireEvent.click(within(again).getByRole('button', { name: 'Save' }))
+    await until(() => keep.body() != null, 'the request')
+    assert.equal((keep.body() as Record<string, unknown>).publicIp, true)
+  })
+
+  it('U5.7 the summary adds public IP after the image', () => {
+    assert.equal(
+      localPoolSummary(
+        proxmoxPool({ publicIp: true }),
+        proxmoxHost({ facts: proxmoxFacts({ wan: wan([FREE]) }) }),
+      ),
+      'linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · public IP · setup',
+    )
   })
 })

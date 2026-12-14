@@ -412,7 +412,7 @@ describe('The address routes', function () {
     assert.equal(missing.status, 422)
     assert.equal(
       missing.json.error,
-      'www.example.com is not an A record of a reserved IP in do-test',
+      "www.example.com is not an A record of a reserved IP or of a Proxmox host's public address in do-test",
     )
     // A provider that refuses is 502 with its sentence.
     const reservedIps = cloud.reservedIps.bind(cloud)

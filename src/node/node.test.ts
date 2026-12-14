@@ -209,9 +209,13 @@ describe('Configuration-free nodes', function () {
     assert.equal(worker.options.webCert, 'c')
     assert.equal(worker.install, true)
     assert.equal(worker.user, 'paul')
+    const vmHost = parseRoleCommand('worker', ['--vm-host', '--install'])
+    assert.equal(vmHost.options.vmHostOnly, true)
+    assert.deepEqual(vmHost.serviceArgs, ['--vm-host'])
     assert.equal(parseRoleCommand('host', []).dataFlag, undefined)
     for (const [role, argv, message] of [
       ['worker', ['--worker'], /only for a master/],
+      ['master', ['--vm-host'], /--vm-host is for a worker/],
       ['master', ['--install', '--uninstall'], /Choose/],
       ['master', ['--user', 'paul'], /only for --install/],
       ['master', ['extra'], /Unexpected argument/],

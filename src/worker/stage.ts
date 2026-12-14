@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   copyFileSync,
@@ -81,12 +81,15 @@ import {
   type SystemRun,
 } from './system/index.js'
 import {
+  BREW_BOOTSTRAP,
+  TART_ITEM,
   checklist,
   freeBytes,
   performItem,
   reconcile,
   reconcilePlan,
   type ItemContext,
+  type Progress,
   type ReconcileItem,
 } from './system/reconcile.js'
 import {
@@ -95,6 +98,14 @@ import {
   simulatorSet,
 } from './system/xcode.js'
 import { xcodeLaunches } from './system/index.js'
+import type {
+  ProxmoxStepResult,
+  TartInstallResult,
+  VmHostFacts,
+} from '../shared/api/vmHosts.js'
+import { ProxmoxHost } from '../vmhost/proxmox.js'
+import { LINUX_IDENTITY_RESET } from '../vmhost/identity.js'
+import { vmHostMethods, type AnyVmHost } from './vmhost.js'
 import { checkout } from './checkout.js'
 import { localImports } from '../pipeline/localImports.js'
 import { duration } from '../shared/format.js'
@@ -193,6 +204,45 @@ export interface WorkerOptions {
    * the link to come back after it dropped; then the stage fails. Two minutes.
    */
   reconnectGraceMs?: number
+  /** This node's VM host: a Mac's Tart or a Proxmox node's; none by default. */
+  vmHost?: AnyVmHost | null
+  /**
+   * `--vm-host`: the node hosts VMs and runs no stages. The scheduler
+   * skips it, and reconcile installs nothing for its node type.
+   */
+  vmHostOnly?: boolean
+  /**
+   * Clears a Linux guest's machine identity before its snapshot is cloned
+   * (`node.scrub` with `clone`): `LINUX_IDENTITY_RESET` on Linux, and
+   * nothing (undefined) on macOS, whose clones get a new serial number.
+   */
+  identityReset?: () => { ok: boolean; output: string } | undefined
+}
+
+/**
+ * Runs `LINUX_IDENTITY_RESET` when this worker is root. A worker that runs
+ * as a service user (as Mason's service always does) cannot clear the
+ * machine ID, so it leaves the reset undone (undefined), and the master
+ * runs it as root through the VM's host before the snapshot.
+ */
+export function linuxIdentityReset(
+  platform: NodeJS.Platform = process.platform,
+  uid: number | undefined = process.getuid?.(),
+): { ok: boolean; output: string } | undefined {
+  if (platform !== 'linux' || uid !== 0) return undefined
+  try {
+    return {
+      ok: true,
+      output: execFileSync('bash', ['-c', LINUX_IDENTITY_RESET], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+      }),
+    }
+  } catch (error) {
+    const failed = error as { stderr?: string; message: string }
+    return { ok: false, output: failed.stderr ?? failed.message }
+  }
 }
 
 /** How long a stage's transfer from the master waits for a dropped link to come back. */
@@ -292,7 +342,16 @@ export class WorkerRuntime {
   private stopped = false
   /** System software and settings, refreshed in the background. */
   private system: SystemInventory | undefined
+  /** Why the last Homebrew bootstrap failed; cleared once Homebrew is there. */
+  private brewError: string | undefined
   private refreshing: Promise<void> | undefined
+  /** The VM host's facts, as last read. */
+  private vmFacts: VmHostFacts | undefined
+  // One table for every methods() call: the node serves requests and streams
+  // from separate calls, and update.install must see this table's count.
+  private vmHostTable: ReturnType<typeof vmHostMethods> | undefined
+  private vmFactsRead = 0
+  private vmFactsKept = 0
   /** The node type's definition the master last sent. */
   private nodeType: NodeType | undefined
   private reconciling: Promise<void> | undefined
@@ -333,6 +392,8 @@ export class WorkerRuntime {
       } satisfies RunReport)
     this.journal.prune()
     this.trustMaster()
+    // The VM host's facts on their own: a slow system scan does not hold them.
+    void this.vmHostChanged()
     void this.refreshSystem()
     await this.bridge.listen()
     this.timer = setInterval(() => {
@@ -352,8 +413,14 @@ export class WorkerRuntime {
    * master, so the node's checklist and placement follow at once.
    */
   watchHelper(): void {
+    if (this.stopped) return
+    // A Proxmox node's facts come through the helper, which restarts just
+    // after the worker on an update: until a read succeeds the master does
+    // not list this host, and sends nothing that would read them again.
+    if (this.options.vmHost != null && this.vmFacts == null)
+      void this.vmHostChanged()
     const ready = this.helperReady()
-    if (ready === this.helperSeen || this.stopped) return
+    if (ready === this.helperSeen) return
     this.helperSeen = ready
     if (ready) this.trustMaster()
     void this.refreshSystem()
@@ -395,6 +462,7 @@ export class WorkerRuntime {
     if (this.refreshing != null) return await this.refreshing
     this.refreshing = (async (): Promise<void> => {
       if (this.stopped) return
+      await this.readVmHost()
       const base = this.inventory()
       const system = await systemInventory({
         os: base.os,
@@ -420,6 +488,72 @@ export class WorkerRuntime {
     return await this.refreshing
   }
 
+  /** Reads the VM host's facts; a host that cannot answer keeps its last ones. */
+  private async readVmHost(): Promise<VmHostFacts | undefined> {
+    const host = this.options.vmHost
+    if (host == null) return undefined
+    // Reads overlap: a slower one begun earlier must not undo a newer one.
+    const read = ++this.vmFactsRead
+    const facts = await host.facts().catch(() => undefined)
+    if (facts != null && read > this.vmFactsKept) {
+      this.vmFactsKept = read
+      this.vmFacts = facts
+    }
+    return this.vmFacts
+  }
+
+  /** After a VM came or went: reads the facts again and tells the master. */
+  private async vmHostChanged(): Promise<VmHostFacts | undefined> {
+    const facts = await this.readVmHost()
+    const link = this.options.link()
+    if (link != null && !link.closed && !this.stopped)
+      try {
+        link.event('node.inventory', { inventory: this.inventory() })
+      } catch {
+        // The next connection sends it.
+      }
+    return facts
+  }
+
+  /**
+   * Installs Tart, Homebrew first, through the helper: the reconcile `tart`
+   * item, one install at a time like any other.
+   */
+  private async installTart(): Promise<TartInstallResult> {
+    let log = ''
+    const previous = this.installing
+    let done!: () => void
+    this.installing = new Promise<void>((resolve) => {
+      done = resolve
+    })
+    await previous
+    try {
+      if (!this.helperReady())
+        throw new Error(
+          'The helper is not installed: run sudo mason worker --install',
+        )
+      await performItem(
+        TART_ITEM,
+        this.itemContext((text) => {
+          log += text
+        }),
+      )
+      await this.refreshSystem()
+      const facts = await this.vmHostChanged()
+      return { ok: true, log, ...(facts == null ? {} : { facts }) }
+    } catch (error) {
+      const facts = await this.readVmHost()
+      return {
+        ok: false,
+        error: (error as Error).message,
+        log,
+        ...(facts == null ? {} : { facts }),
+      }
+    } finally {
+      done()
+    }
+  }
+
   inventory(): FullInventory {
     const assigned = this.options.assignment()
     const quarantine = this.journal.quarantine()
@@ -438,9 +572,14 @@ export class WorkerRuntime {
     const state = {
       inventory: { ...full, xcodes, ...(system == null ? {} : { system }) },
       inUse: [...this.inUse.values()],
+      ...(this.brewError == null || system?.brew != null
+        ? {}
+        : { brewError: this.brewError }),
     }
     return {
       ...state.inventory,
+      ...(this.vmFacts == null ? {} : { vmHost: this.vmFacts }),
+      ...(this.options.vmHostOnly === true ? { stages: false as const } : {}),
       checklist: checklist(this.nodeType, state, full.helper === 'ready'),
     }
   }
@@ -516,7 +655,9 @@ export class WorkerRuntime {
       do {
         this.reconcileAgain = false
         const current = this.nodeType
-        if (current == null || this.stopped) return
+        // A `--vm-host` node runs no stages, so it needs none of its type's software.
+        if (current == null || this.stopped || this.options.vmHostOnly === true)
+          return
         await this.refreshSystem()
         const plan = reconcilePlan(current, {
           inventory: this.inventory(),
@@ -535,6 +676,7 @@ export class WorkerRuntime {
           freeDisk: () => freeBytes(this.options.dir),
           thresholdBytes: current.diskThresholdGb * 1024 ** 3,
         })
+        this.noteBrew(results)
         await this.refreshSystem()
         this.options.link()?.event('node.reconciled', {
           results,
@@ -626,6 +768,13 @@ export class WorkerRuntime {
     await done
   }
 
+  /** Keeps a failed Homebrew bootstrap's error for the checklist; a success clears it. */
+  private noteBrew(results: Progress[]): void {
+    const bootstrap = results.find((entry) => entry.item === BREW_BOOTSTRAP.id)
+    if (bootstrap?.state === 'done') this.brewError = undefined
+    else if (bootstrap?.state === 'failed') this.brewError = bootstrap.error
+  }
+
   /** A stage's system tools as reconciliation items: an Xcode, runtimes, packages. */
   private systemItems(request: {
     tool: string
@@ -649,11 +798,19 @@ export class WorkerRuntime {
           name,
         }))
       case 'brew':
-        return packages.map((formula) => ({
-          id: `brew:${formula}`,
-          kind: 'brew',
-          formula,
-        }))
+        return [
+          // Homebrew first, when the node has none.
+          ...(this.system != null && this.system.brew == null
+            ? [BREW_BOOTSTRAP]
+            : []),
+          ...packages.map(
+            (formula): ReconcileItem => ({
+              id: `brew:${formula}`,
+              kind: 'brew',
+              formula,
+            }),
+          ),
+        ]
       default:
         return packages.map((name) => ({
           id: `${request.tool}:${name}`,
@@ -742,7 +899,10 @@ export class WorkerRuntime {
    * stage directories and Mason keychains, keeps its tools and caches, takes
    * no further stage, and reports anything that would not go.
    */
-  scrub(): { removed: string[]; remaining: string[] } {
+  scrub(options: { clone?: boolean } = {}): {
+    removed: string[]
+    remaining: string[]
+  } {
     this.stopped = true
     for (const controller of this.controllers.values())
       controller.abort(new Error('The machine is retiring'))
@@ -776,12 +936,17 @@ export class WorkerRuntime {
       rmSync(target, { recursive: true, force: true })
       removed.push(path.basename(target))
     }
-    return {
-      removed,
-      remaining: targets
-        .filter((target) => existsSync(target))
-        .map((target) => path.basename(target)),
-    }
+    const remaining = targets
+      .filter((target) => existsSync(target))
+      .map((target) => path.basename(target))
+    // A clone of a Linux guest needs a machine ID of its own.
+    const reset =
+      options.clone === true
+        ? (this.options.identityReset ?? linuxIdentityReset)()
+        : undefined
+    if (reset?.ok === true) removed.push('machine-id')
+    else if (reset != null) remaining.push('machine-id')
+    return { removed, remaining }
   }
 
   /** Clears the quarantine after an operator checked the node (`mason recover`). */
@@ -810,16 +975,90 @@ export class WorkerRuntime {
     }).catch(() => undefined)
   }
 
+  /** A Proxmox step through the helper, answered with the facts after it. */
+  private async proxmoxStep(
+    step: (host: ProxmoxHost) => Promise<unknown>,
+  ): Promise<ProxmoxStepResult> {
+    const host = this.options.vmHost
+    try {
+      if (!(host instanceof ProxmoxHost))
+        throw new Error('This node is not a Proxmox node')
+      if (!this.helperReady())
+        throw new Error(
+          'The helper is not installed: run sudo mason worker --install',
+        )
+      const result = (await step(host)) as { steps?: string[] } | null
+      const facts = await this.vmHostChanged()
+      return {
+        ok: true,
+        steps: result?.steps ?? [],
+        ...(facts == null ? {} : { facts }),
+      }
+    } catch (error) {
+      const facts = await this.readVmHost()
+      return {
+        ok: false,
+        error: (error as Error).message,
+        steps: [],
+        ...(facts == null ? {} : { facts }),
+      }
+    }
+  }
+
   methods(): MethodTable {
     const install = this.options.install ?? runningInstall()
+    const vmHost = (this.vmHostTable ??= vmHostMethods({
+      host: () => this.options.vmHost ?? undefined,
+      installTart: async () => await this.installTart(),
+      // Under the host's lock, as proxmox.wan is: both rewrite the token file.
+      proxmoxSetup: async (storage, bridge) =>
+        await this.proxmoxStep(
+          async (host) =>
+            await host.settingUp(
+              async () =>
+                await this.helper('proxmox.setup', {
+                  storage,
+                  bridge,
+                  dir: host.dir,
+                }),
+            ),
+        ),
+      proxmoxTemplate: async (distro) =>
+        await this.proxmoxStep(async (host) => {
+          const config = host.config()
+          if (config == null)
+            throw new Error('Set up Proxmox first: Mason has no token yet')
+          return await this.helper('proxmox.template', {
+            distro,
+            storage: config.storage,
+            bridge: config.bridge,
+          })
+        }),
+      // Under the host's lock: no create is between its address check and
+      // its config write while the node's addresses change.
+      proxmoxWan: async (ip, mac) =>
+        await this.proxmoxStep(
+          async (host) =>
+            await host.changeWan(
+              ip,
+              mac,
+              async () =>
+                await this.helper('proxmox.wan', { dir: host.dir, ip, mac }),
+            ),
+        ),
+      changed: async () => await this.vmHostChanged(),
+    }))
     return {
       streams: {
+        ...vmHost.streams,
         'update.install': async (stream, params): Promise<void> => {
           await receiveUpdate(stream, params, {
             masterKey: () => this.options.masterKey?.(),
             version: this.options.version,
             busy: () =>
-              this.executions.size > 0 || this.options.wdaBusy?.() === true,
+              this.executions.size > 0 ||
+              this.options.wdaBusy?.() === true ||
+              vmHost.busy(),
             install,
             scratch: this.path('tmp', 'updates'),
             helperSocket: this.helperSocket,
@@ -830,6 +1069,7 @@ export class WorkerRuntime {
         },
       },
       requests: {
+        ...vmHost.requests,
         'worker.state': () => ({
           inventory: this.inventory(),
           runs: this.journal
@@ -839,8 +1079,10 @@ export class WorkerRuntime {
         'setup.run': (params) => this.accept(params as SetupAssignment),
         'stage.run': (params) => this.accept(params as StageAssignment),
         'tools.install': async (params) => await this.installTool(params),
-        'node.scrub': (): { removed: string[]; remaining: string[] } =>
-          this.scrub(),
+        'node.scrub': (params): { removed: string[]; remaining: string[] } =>
+          this.scrub({
+            clone: (params as { clone?: unknown } | null)?.clone === true,
+          }),
         'node.reconcile': (params): { started: true } => {
           const type = (params as { type?: NodeType }).type
           void this.reconcileType(type)

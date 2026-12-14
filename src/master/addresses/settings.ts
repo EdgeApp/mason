@@ -10,9 +10,18 @@ export interface StoredAddressPair {
   name: string
   /** The reserved IP; unique in the pool. */
   ip: string
-  /** The DigitalOcean cloud account the reserved IP and the domain are in. */
+  /**
+   * The DigitalOcean cloud account the domain is in, and the reserved IP
+   * when the pair is one.
+   */
   account: string
+  /** The reserved IP's region, or a host pair's `local-<node>`. */
   region: string
+  /**
+   * A pair on a Proxmox VM host's public address: the host's fingerprint.
+   * Absent for a DigitalOcean reserved IP.
+   */
+  host?: string
   /** The account's domain the A record is in, and the record's relative name and id. */
   domain: string
   label: string

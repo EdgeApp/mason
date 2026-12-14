@@ -23,6 +23,9 @@ export const CLOSE = {
   heartbeat: 4004,
 }
 
+/** Timed-out request ids a link remembers, to drop their late answers. */
+const MAX_EXPIRED = 1024
+
 /** Beats with nothing at all heard from the peer before the heartbeat closes a link. */
 export const HEARTBEAT_MISSES = 3
 
@@ -58,7 +61,9 @@ export class LinkError extends Error {
       | 'failed'
       | 'closed'
       | 'timeout'
-      | 'refused' = 'failed',
+      | 'refused'
+      /** A VM host has no room for the VM: a kind of refusal. */
+      | 'capacity' = 'failed',
   ) {
     super(message)
   }
@@ -364,6 +369,11 @@ export class Link extends EventEmitter {
     }
   >()
   private seen = new Set<number>()
+  /**
+   * Requests of this side that timed out, newest last: the peer's late
+   * answer to one is dropped, not a violation.
+   */
+  private expired = new Set<number>()
   private streams = new Map<number, Stream>()
   private heartbeat: NodeJS.Timeout | undefined
   /** Whether anything arrived since the last beat. */
@@ -430,6 +440,10 @@ export class Link extends EventEmitter {
       const timer = setTimeout(
         () => {
           this.pending.delete(id)
+          this.expired.add(id)
+          // A peer that never answers leaves only the newest few.
+          if (this.expired.size > MAX_EXPIRED)
+            this.expired.delete(this.expired.values().next().value!)
           reject(new LinkError(`${method} timed out`, 'timeout'))
         },
         timeoutMs ?? this.options.requestTimeoutMs ?? 60000,
@@ -575,8 +589,9 @@ export class Link extends EventEmitter {
           kind: 'response',
           id,
           error: error instanceof Error ? error.message : 'Request failed',
-          ...(error instanceof LinkError && error.code === 'refused'
-            ? { code: 'refused' }
+          ...(error instanceof LinkError &&
+          (error.code === 'refused' || error.code === 'capacity')
+            ? { code: error.code }
             : {}),
         })
       }
@@ -587,14 +602,19 @@ export class Link extends EventEmitter {
     message: Extract<Message, { kind: 'response' }>,
   ): void {
     const pending = this.pending.get(message.id)
-    if (pending == null) return this.violation()
+    if (pending == null) {
+      if (this.expired.delete(message.id)) return
+      return this.violation()
+    }
     this.pending.delete(message.id)
     clearTimeout(pending.timer)
     if (message.error != null)
       pending.reject(
         new LinkError(
           message.error,
-          message.code === 'not_allowed' || message.code === 'refused'
+          message.code === 'not_allowed' ||
+          message.code === 'refused' ||
+          message.code === 'capacity'
             ? message.code
             : 'failed',
         ),

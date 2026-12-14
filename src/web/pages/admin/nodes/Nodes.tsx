@@ -46,6 +46,7 @@ import { EditNodeSheet, NodeList, PairNodeSheet } from './nodeCards.js'
 import { NodeTypesCard } from './nodeTypes.js'
 import type { Allowed } from './parts.js'
 import { PoolsCard } from './pools.js'
+import { asVmHostViews, VM_HOSTS_PATH } from '../../../../shared/api/vmHosts.js'
 
 /** `/nodes`, the master only. */
 export function NodesPage(): JSX.Element {
@@ -66,6 +67,7 @@ export function NodesPage(): JSX.Element {
   const pools = useResource(CLOUD_POOLS_PATH, asPools)
   const budget = useResource(CLOUD_BUDGET_PATH, asCloudBudget)
   const accounts = useResource(CLOUD_ACCOUNTS_PATH, asCloudAccountViews)
+  const vmHosts = useResource(VM_HOSTS_PATH, asVmHostViews)
   const types = useResource(NODE_TYPES_PATH, asNodeTypes)
   const origin = useResource(HOST_SETTINGS_PATH, asHostSettings)
   const node = useResource(NODE_PATH, asNodeInfo)
@@ -123,11 +125,14 @@ export function NodesPage(): JSX.Element {
             read={pools}
             budget={budget}
             accounts={accounts}
+            vmHosts={vmHosts}
             canChange={allowed.settings}
+            canSetUp={allowed.nodes}
             onChanged={() => {
               pools.reload()
               budget.reload()
             }}
+            onHostsChanged={vmHosts.reload}
           />
         </div>
         <aside className="m-stack" aria-label="Host and node types">

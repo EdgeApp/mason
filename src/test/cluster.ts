@@ -111,6 +111,8 @@ export interface WorkerSpec {
   labels?: string[]
   /** Whether it runs setup, as a node does by default (the setup label). */
   setup?: boolean
+  /** `--vm-host`: it hosts VMs and runs no stages. */
+  vmHostOnly?: boolean
   slots?: number
   workspaceRoots?: string[]
   /** The public origin it reports for device tickets (`--web-origin`). */
@@ -211,7 +213,10 @@ export async function cluster(
     redialBaseMs: 50,
     pollMs: 3600000,
     ...(options.coWorker
-      ? { coWorker: true, workerOptions: { systemRun: quietMac() } }
+      ? {
+          coWorker: true,
+          workerOptions: { systemRun: quietMac(), vmHost: null },
+        }
       : {}),
     ...engineFor('master'),
     ...options.master,
@@ -271,11 +276,14 @@ export async function cluster(
         heartbeatMs: 0,
         ...engineFor(spec.name),
         ...(spec.slots == null ? {} : { slots: spec.slots }),
+        ...(spec.vmHostOnly === true ? { vmHostOnly: true } : {}),
         ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {
           flushMs: 50,
           systemRun: quietMac(),
+          // Tests host no VMs on the computer running them.
+          vmHost: null,
           ...spec.workerOptions,
         },
       },
