@@ -1,9 +1,10 @@
 // Every Mason screen in a real browser, captured at three widths: Chrome
-// driven by maestro-d's web driver, as src/master/uiAcceptance.test.ts is.
+// driven by Mason's web driver, as src/master/uiAcceptance.test.ts is.
 // Skipped unless MASON_WEB_E2E=1; it needs MASON_TEST_ROOT, MASON_ARTIFACTS,
-// MASON_BROWSER_BIN, MAESTRO_D and MAESTRO_D_CLIENT_ROOT. Run it compiled,
-// from lib/. Each screen is saved as `<screen>-<width>-<MASON_SCREENS>.png`
-// in MASON_ARTIFACTS (MASON_SCREENS is `after` unless set); `light` sets
+// MASON_BROWSER_BIN, MASON_DAEMON and MASON_CLIENT_ROOT (MASON_BIN when the
+// daemon's binary is not the client's own). Run it compiled, from lib/.
+// Each screen is saved as `<screen>-<width>-<MASON_SCREENS>.png` in
+// MASON_ARTIFACTS (MASON_SCREENS is `after` unless set); `light` sets
 // Appearance to Light in local storage before each capture. Every request a
 // page made must be to its own origin, and no page may scroll sideways.
 // MASON_SCREENS_PREFIX (`/_web`) opens each screen under the React app's
@@ -20,7 +21,6 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
@@ -41,20 +41,16 @@ import {
 } from '../test/fakeConditioner.js'
 import { FakeDeviceFarm } from '../test/fakeDeviceFarm.js'
 import { fakeEngineBinary, setFakeFrontListing } from '../test/fakeEngine.js'
+import {
+  connectMason,
+  type MasonDaemon as Daemon,
+} from '../test/masonBrowser.js'
 import { seedSecret } from '../test/secrets.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
-interface Device {
-  command: (name: string, value?: unknown) => Promise<unknown>
-  screenshot: () => Promise<Buffer>
-}
-interface Daemon {
-  attach: (options: object) => Promise<Device>
-  detach: (id: string) => Promise<void>
-}
 
 /** Who looks at a screen: a role signed in, or nobody. */
 export type Viewer = 'admin' | 'developer' | 'tester' | 'none'
@@ -516,8 +512,8 @@ describe('Every Mason screen at three widths', function () {
     MASON_TEST_ROOT: parent,
     MASON_ARTIFACTS: artifacts,
     MASON_BROWSER_BIN: browserBin,
-    MAESTRO_D: daemonName,
-    MAESTRO_D_CLIENT_ROOT: clientRoot,
+    MASON_DAEMON: daemonName,
+    MASON_CLIENT_ROOT: clientRoot,
   } = process.env
   let c: Cluster
   let host: RunningNode
@@ -941,17 +937,11 @@ describe('Every Mason screen at three widths', function () {
       `#!/bin/sh\nexec ${quote(browserBin)} --ignore-certificate-errors-spki-list=${quote(pins)} "$@"\n`,
       { mode: 0o700 },
     )
-    const require = createRequire(import.meta.url)
-    // The client root is the npm package, or the maestro-d checkout holding it.
-    const client = [
-      path.join(clientRoot, 'dist/cjs/index.js'),
-      path.join(clientRoot, 'npm/maestro-d/dist/cjs/index.js'),
-    ].find((file) => existsSync(file))
-    assert(client, `No maestro-d client under ${clientRoot}`)
-    const { MaestroD } = require(client) as {
-      MaestroD: { connect: (options: object) => Promise<Daemon> }
-    }
-    daemon = await MaestroD.connect({ name: daemonName })
+    daemon = await connectMason({
+      root: clientRoot,
+      name: daemonName,
+      bin: process.env.MASON_BIN,
+    })
   })
   after(async () => {
     if (gate != null) writeFileSync(gate, '')
@@ -999,8 +989,8 @@ describe('Every Mason screen at three widths', function () {
       extra: { browser: wrapper, windowSize: `${width}x${height}` },
       artifacts: 'none',
       commandTimeout: 30000,
-      // maestro-d writes reports here; the artifacts directory holds only proof.
-      outputDir: path.join(realpathSync(parent!), 'maestro-output'),
+      // Mason writes reports here; the artifacts directory holds only proof.
+      outputDir: path.join(realpathSync(parent!), 'mason-output'),
     })
     /** A navigation can land mid-command; the page is asked once more. */
     const retry = async <T>(step: () => Promise<T>): Promise<T> => {
@@ -1980,7 +1970,7 @@ describe('Every Mason screen at three widths', function () {
 
       // A switch too narrow for whole labels scrolls; an option chosen out
       // of view is scrolled into it. Choices are clicked by the page, since
-      // maestro-d's tap scrolls its target into view itself.
+      // Mason's tap scrolls its target into view itself.
       const narrow = await browser('screens-sliders-host-320', 320, 700)
       try {
         await signIn(narrow, 'tester', host)

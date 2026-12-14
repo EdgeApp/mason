@@ -1,9 +1,11 @@
-// The master and the host in a real browser: Chrome driven by maestro-d's
+// The master and the host in a real browser: Chrome driven by Mason's
 // web driver, as src/master/browser.test.ts is. Skipped unless
 // MASON_WEB_E2E=1; it needs MASON_TEST_ROOT, MASON_ARTIFACTS,
-// MASON_BROWSER_BIN, MAESTRO_D and MAESTRO_D_CLIENT_ROOT. Run it compiled,
-// from lib/: a real checkout needs lib/worker/gitProxy.js. Each scenario
-// writes the screenshots and logs that prove it into MASON_ARTIFACTS.
+// MASON_BROWSER_BIN, MASON_DAEMON and MASON_CLIENT_ROOT (the built
+// npm/mason-cli package or a Mason checkout holding it), and MASON_BIN when
+// the daemon's binary is not the client's own. Run it compiled, from lib/:
+// a real checkout needs lib/worker/gitProxy.js. Each scenario writes the
+// screenshots and logs that prove it into MASON_ARTIFACTS.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
@@ -16,7 +18,6 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,19 +33,15 @@ import type { RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { fakeEngineBinary, setFakeBrowsers } from '../test/fakeEngine.js'
+import {
+  connectMason,
+  type MasonDaemon as Daemon,
+} from '../test/masonBrowser.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
-interface Device {
-  command: (name: string, value?: unknown) => Promise<unknown>
-  screenshot: () => Promise<Buffer>
-}
-interface Daemon {
-  attach: (options: object) => Promise<Device>
-  detach: (id: string) => Promise<void>
-}
 const sha = (data: Buffer): string =>
   createHash('sha256').update(data).digest('hex')
 const quote = (value: string): string =>
@@ -143,8 +140,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     MASON_TEST_ROOT: parent,
     MASON_ARTIFACTS: artifacts,
     MASON_BROWSER_BIN: browserBin,
-    MAESTRO_D: daemonName,
-    MAESTRO_D_CLIENT_ROOT: clientRoot,
+    MASON_DAEMON: daemonName,
+    MASON_CLIENT_ROOT: clientRoot,
   } = process.env
   let c: Cluster
   let host: RunningNode
@@ -290,17 +287,11 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     )
     wrapper = path.join(root, 'browser')
     trust()
-    const require = createRequire(import.meta.url)
-    // The client root is the npm package, or the maestro-d checkout holding it.
-    const client = [
-      path.join(clientRoot, 'dist/cjs/index.js'),
-      path.join(clientRoot, 'npm/maestro-d/dist/cjs/index.js'),
-    ].find((file) => existsSync(file))
-    assert(client, `No maestro-d client under ${clientRoot}`)
-    const { MaestroD } = require(client) as {
-      MaestroD: { connect: (options: object) => Promise<Daemon> }
-    }
-    daemon = await MaestroD.connect({ name: daemonName })
+    daemon = await connectMason({
+      root: clientRoot,
+      name: daemonName,
+      bin: process.env.MASON_BIN,
+    })
   })
   after(async () => {
     await c?.close()
@@ -351,8 +342,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       extra: { browser: wrapper, windowSize },
       artifacts: 'none',
       commandTimeout: 30000,
-      // maestro-d writes reports here; the artifacts directory holds only proof.
-      outputDir: path.join(realpathSync(parent!), 'maestro-output'),
+      // Mason writes reports here; the artifacts directory holds only proof.
+      outputDir: path.join(realpathSync(parent!), 'mason-output'),
     })
     const retry = async (step: () => Promise<unknown>): Promise<void> => {
       try {
@@ -1492,7 +1483,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.open('/projects/fixture')
       await b.visible('App IDs')
       await b.visible(`^${BETA.replaceAll('.', '\\.')}$`)
-      // maestro-d's evalBrowserScript answers with the script's return value as a string.
+      // Mason's evalBrowserScript answers with the script's return value as a string.
       const reply = (await b.script(measure)) as { data?: unknown }
       assert.equal(typeof reply.data, 'string', JSON.stringify(reply))
       const measured = JSON.parse(reply.data as string) as {
