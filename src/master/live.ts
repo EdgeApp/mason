@@ -1041,10 +1041,11 @@ export function masterLiveSource(
       if (job == null) return undefined
       const optional = <T>(name: string, value: T | null): Record<string, T> =>
         value == null ? {} : { [name]: value }
+      // Setup's row first, then the stages': the run page draws setup as its first bubble.
       const stages = (
         db
           .prepare(
-            "SELECT name,kind,status,attempt,worker,started,finished,reason,disconnected FROM job_stages WHERE job_id=? AND name NOT LIKE '@%' ORDER BY position",
+            "SELECT name,kind,status,attempt,worker,started,finished,reason,disconnected FROM job_stages WHERE job_id=? AND (name NOT LIKE '@%' OR name='@setup') ORDER BY name<>'@setup',position",
           )
           .all(id) as Array<Record<string, string | number | null>>
       ).map((row): LiveStage => {

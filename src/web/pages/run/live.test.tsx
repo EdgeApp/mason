@@ -13,6 +13,7 @@ import {
   RUN_PATH,
   runFixture,
   text,
+  withSetup,
 } from '../../test/runs.js'
 
 afterEach(() => cleanup())
@@ -316,6 +317,91 @@ describe('Run page, live', () => {
     ])
   })
 
+  it('U6.4 takes setup out of the live stages into its bubble, which moves from queued to running to succeeded', async () => {
+    const queued = {
+      ...running({
+        stages: running().stages.map((stage) => ({
+          ...stage,
+          status: 'queued',
+          started: null,
+          finished: null,
+          node: undefined,
+        })),
+      }),
+    }
+    const app = open('/runs/r1', {
+      [RUN_PATH]: withSetup(queued, {
+        status: 'queued',
+        started: null,
+        finished: null,
+        node: undefined,
+      }),
+      '/api/v2/runs/r1/logs': logOf(5),
+    })
+    await heading('Build 26110902')
+    await act(async () => app.live.socket.accept())
+    const reads = (): number =>
+      app.node.requests.filter((request) => request.endsWith(RUN_PATH)).length
+    const setupStatus = (): string | null =>
+      document
+        .querySelector('.m-gbubble[data-stage="@setup"]')!
+        .getAttribute('data-status')
+    const stages = async (setup: Record<string, unknown>): Promise<void> =>
+      await frame(app, {
+        event: 'stages',
+        data: [
+          { name: '@setup', kind: 'setup', attempt: 1, ...setup },
+          ...queued.stages.map((stage) => ({
+            name: stage.name,
+            kind: stage.kind,
+            status: stage.status,
+            attempt: stage.attempt,
+          })),
+        ],
+      })
+    assert.equal(setupStatus(), 'queued')
+    await stages({ status: 'queued', reason: 'Waiting for a setup node' })
+    // Known: setup is no stage the page does not know.
+    assert.equal(reads(), 1)
+    await stages({ status: 'running', node: 'zzz-dev', started: NOW })
+    assert.equal(setupStatus(), 'running')
+    await until(() => reads() === 2, 'the run read for setup’s move')
+    // The whole-run view follows setup while it runs: its log, no steps.
+    await frame(app, { event: 'steps', data: { stage: '@setup', steps: [] } })
+    await screen.findByRole('region', {
+      name: '● Setup following the running stage',
+    })
+    assert.equal(document.querySelector('.m-stagepanel__steps'), null)
+    assert.match(
+      text(document.querySelector('#stage-title')!),
+      /^Setupfollowing the running stage$/,
+    )
+    await stages({
+      status: 'succeeded',
+      node: 'zzz-dev',
+      started: NOW,
+      finished: NOW + 9_000,
+    })
+    assert.equal(setupStatus(), 'succeeded')
+    assert.equal(
+      document
+        .querySelector('.m-gbubble[data-stage="@setup"]')!
+        .getAttribute('aria-label'),
+      'Setup · succeeded · on zzz-dev · 9s',
+    )
+    // The stage list heads with Setup, as the graph does, then the stages.
+    const listed = [
+      ...document.querySelectorAll('.m-stagelist__tree .m-stage__name'),
+    ].map((name) => text(name))
+    assert.deepEqual(listed, [
+      'Whole run',
+      'Setup, Succeeded',
+      'checkout, Queued',
+      'ios, Queued',
+      'publish, Queued',
+    ])
+  })
+
   it('counts a running stage’s time up each second', async () => {
     // Started a minute ago now, not when the fixtures loaded: past an hour
     // the time reads in minutes and would not move each second.
@@ -385,5 +471,44 @@ describe('Run page, live', () => {
     ])
     assert.equal(state!.following, 'b')
     assert.equal(state!.ended, true)
+    // U6.4: setup arrives first in the stages frame and is kept apart.
+    const moves: string[] = []
+    const machine = new RunLive(
+      'r1',
+      new Set(['@setup', 'a']),
+      undefined,
+      undefined,
+      {
+        log: (): number => 0,
+        follow: (): number => 0,
+        stale: (): number => moves.push('stale'),
+      },
+      (next) => {
+        state = next
+      },
+    )
+    const setupFrame = (status: string): void =>
+      machine.apply({
+        event: 'stages',
+        data: [
+          { name: '@setup', kind: 'setup', status, attempt: 1 },
+          { name: 'a', kind: 'stage', status: 'queued', attempt: 0 },
+        ],
+      })
+    setupFrame('queued')
+    assert.equal(state!.setup!.status, 'queued')
+    assert.deepEqual(
+      state!.stages!.map((stage) => stage.name),
+      ['a'],
+    )
+    assert.deepEqual(moves, [])
+    setupFrame('running')
+    assert.equal(state!.setup!.status, 'running')
+    assert.deepEqual(moves, ['stale'])
+    machine.apply({
+      event: 'stages',
+      data: [{ name: 'a', kind: 'stage', status: 'queued', attempt: 0 }],
+    })
+    assert.equal(state!.setup, undefined)
   })
 })
