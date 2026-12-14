@@ -84,6 +84,12 @@ export interface GraphStage {
   continueOnError: boolean
   requireSuccess: boolean
   failFast: boolean
+  /**
+   * Placement order within a run, from -100 to 100: ready stages are placed
+   * highest first, then by position. Missing in graphs stored before it, which
+   * means 0.
+   */
+  priority?: number
   matrix: Record<string, string | number | boolean>
   approval?: {
     roles: Role[]
@@ -1026,6 +1032,14 @@ export class Recorder {
       !['ios', 'macos', 'tvos'].includes(apple.platform as string)
     )
       throw new GraphError(`${what}: apple.platform is ios, macos or tvos`)
+    const priority: unknown = options.priority ?? 0
+    if (
+      typeof priority !== 'number' ||
+      !Number.isSafeInteger(priority) ||
+      priority < -100 ||
+      priority > 100
+    )
+      throw new GraphError(`${what}: priority is an integer from -100 to 100`)
     return {
       ...defaults(stageName, extra.failFast ?? workflow.failFast),
       ...(extra.group == null ? {} : { group: extra.group }),
@@ -1062,6 +1076,7 @@ export class Recorder {
       })),
       continueOnError: options.continueOnError === true,
       requireSuccess: options.requireSuccess === true,
+      priority,
       matrix: extra.matrix ?? {},
     }
   }
@@ -1086,6 +1101,7 @@ function defaults(name: string, failFast: boolean): GraphStage {
     continueOnError: false,
     requireSuccess: false,
     failFast,
+    priority: 0,
     matrix: {},
   }
 }
