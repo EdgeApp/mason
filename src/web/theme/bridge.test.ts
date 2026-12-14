@@ -1,28 +1,26 @@
 // The iOS 27 bridge in tokens.css must win over the library's own variables
 // in both themes, both OS colour schemes and both load orders: Chrome, driven
-// by maestro-d's web driver as src/master/screens.test.ts is, loads the
+// by Mason's web driver as src/master/screens.test.ts is, loads the
 // library's styles.css and tokens.css (and the bundled app-[hash].css) and
 // compares each bridged variable's computed value with the Mason role it
 // names. Ported from the design language's tools/bridge-check.mjs. Skipped unless MASON_WEB_E2E=1; it needs
-// MASON_TEST_ROOT, MASON_BROWSER_BIN, MAESTRO_D and MAESTRO_D_CLIENT_ROOT.
+// MASON_TEST_ROOT, MASON_BROWSER_BIN, MASON_DAEMON and MASON_CLIENT_ROOT
+// (MASON_BIN when the daemon's binary is not the client's own).
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
-import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
 import { webBundlesDir } from '../../node/webRoutes.js'
+import {
+  connectMason,
+  type MasonDaemon as Daemon,
+  type MasonDevice as Device,
+} from '../../test/masonBrowser.js'
 
-interface Device {
-  command: (name: string, value?: unknown) => Promise<unknown>
-}
-interface Daemon {
-  attach: (options: object) => Promise<Device>
-  detach: (id: string) => Promise<void>
-}
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url))
 const tokensFile = path.join(repo, 'src', 'web', 'theme', 'tokens.css')
@@ -86,8 +84,8 @@ describe('The iOS 27 bridge in a real browser', function () {
   const {
     MASON_TEST_ROOT: parent,
     MASON_BROWSER_BIN: browserBin,
-    MAESTRO_D: daemonName,
-    MAESTRO_D_CLIENT_ROOT: clientRoot,
+    MASON_DAEMON: daemonName,
+    MASON_CLIENT_ROOT: clientRoot,
   } = process.env
   let server: Server
   let origin: string
@@ -132,17 +130,11 @@ describe('The iOS 27 bridge in a real browser', function () {
     }).listen(0, '127.0.0.1')
     await once(server, 'listening')
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-    const require = createRequire(import.meta.url)
-    // The client root is the npm package, or the maestro-d checkout holding it.
-    const client = [
-      path.join(clientRoot, 'dist/cjs/index.js'),
-      path.join(clientRoot, 'npm/maestro-d/dist/cjs/index.js'),
-    ].find((file) => existsSync(file))
-    assert(client, `No maestro-d client under ${clientRoot}`)
-    const { MaestroD } = require(client) as {
-      MaestroD: { connect: (options: object) => Promise<Daemon> }
-    }
-    daemon = await MaestroD.connect({ name: daemonName })
+    daemon = await connectMason({
+      root: clientRoot,
+      name: daemonName,
+      bin: process.env.MASON_BIN,
+    })
     device = await daemon.attach({
       device: id,
       platform: 'web',
@@ -150,7 +142,7 @@ describe('The iOS 27 bridge in a real browser', function () {
       extra: { browser: browserBin, windowSize: '1024x768' },
       artifacts: 'none',
       commandTimeout: 30000,
-      outputDir: path.join(realpathSync(parent), 'maestro-output'),
+      outputDir: path.join(realpathSync(parent), 'mason-output'),
     })
   })
   after(async () => {
