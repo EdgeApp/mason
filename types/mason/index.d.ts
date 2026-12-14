@@ -225,6 +225,12 @@ export interface StageOptions {
   continueOnError?: boolean
   /** Skip this stage if a dependency was `unstable`. */
   requireSuccess?: boolean
+  /**
+   * Placement order within a run: an integer from -100 to 100, default 0.
+   * Ready stages are placed highest first, then in Masonfile order, so a
+   * stage that must win a scarce node (the one Mac) can claim it first.
+   */
+  priority?: number
 }
 
 /** One stage of a sequence inside a parallel group. */
