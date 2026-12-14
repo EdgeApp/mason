@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
@@ -8,15 +9,22 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { libFilter, platforms, type ReleasePlatform } from './build.js'
-import { copyDrivers, goBuild, goTarget, type ExecFile } from './goBuild.js'
+import type { ReleasePlatform } from './build.js'
+import { copyDrivers, goBuild, type ExecFile } from './goBuild.js'
 
 /** The npm scope every Mason package is published under. */
 export const npmScope = '@edge.app'
+
+/** The platforms whose mason `@edge.app/mason` bundles. */
+export const npmPlatforms = ['darwin-arm64', 'linux-x64'] as const satisfies readonly ReleasePlatform[]
+
+/** The largest tarball packed: the registry takes it base64 in one request. */
+export const npmTarballLimit = 70 * 1024 * 1024
 
 export interface NpmPackOptions {
   /** The Mason repository. */
@@ -25,7 +33,7 @@ export interface NpmPackOptions {
   out: string
   /** The version stamped into every package; the root package.json's by default. */
   version?: string
-  /** The platform packages to make; all four by default. */
+  /** The platforms whose mason is bundled; `npmPlatforms` by default. */
   platforms?: readonly ReleasePlatform[]
   /**
    * The Go binaries, laid out as `goBuild` writes them; built from `engine/`
@@ -155,7 +163,7 @@ export async function npmPack(options: NpmPackOptions): Promise<string[]> {
   const version = options.version ?? root.version
   if (!semver.test(version))
     throw new Error(`${version} is not a semver version`)
-  const chosen = options.platforms ?? platforms
+  const chosen = options.platforms ?? npmPlatforms
   const out = path.resolve(options.out)
   const stage = path.join(out, 'stage')
   const packs = path.join(out, 'npm')
@@ -187,8 +195,8 @@ export async function npmPack(options: NpmPackOptions): Promise<string[]> {
 
   // 1. Build in place, dependencies first.
   const types = path.join(repo, 'types', 'mason')
-  const cli = path.join(repo, 'npm', 'mason-cli')
-  for (const dir of [types, cli, repo]) {
+  const client = path.join(repo, 'npm', 'mason')
+  for (const dir of [types, client]) {
     await npm(dir, ['ci', '--no-audit', '--no-fund'])
     await npm(dir, ['run', 'build'])
   }
@@ -199,6 +207,7 @@ export async function npmPack(options: NpmPackOptions): Promise<string[]> {
       version,
       out: path.join(out, 'go'),
       platforms: chosen,
+      commands: ['mason'],
       log,
       ...(options.execFile == null ? {} : { execFile: options.execFile }),
     }))
@@ -209,99 +218,28 @@ export async function npmPack(options: NpmPackOptions): Promise<string[]> {
       copyFileSync(path.join(repo, name), path.join(dir, name))
   }
   const staged: { dir: string; manifest: Manifest }[] = []
-  const main = (
-    name: string,
-    from: string,
-    manifest: Manifest,
-    filter?: (entry: string, source: string) => boolean,
-  ): Manifest => {
+  const main = (name: string, from: string, manifest: Manifest): string => {
     const dir = path.join(stage, name)
     mkdirSync(dir, { recursive: true })
-    copyFiles(from, dir, manifest.files ?? [], filter)
+    copyFiles(from, dir, manifest.files ?? [])
     legal(dir)
     staged.push({ dir, manifest })
-    return manifest
+    return dir
   }
   main('mason-types', types, readManifest(path.join(types, 'package.json')))
-  const cliManifest = main(
-    'mason-cli',
-    cli,
-    readManifest(path.join(cli, 'package.json')),
-  )
-  const lib = path.join(repo, 'lib')
-  const keepLib = libFilter(lib)
-  const serviceManifest = main(
-    'mason',
-    repo,
-    readManifest(path.join(repo, 'npm', 'mason', 'package.json')),
-    (entry, source) => entry !== 'lib' || keepLib(source),
-  )
-  // Its own launchers sit beside its manifest: npm links only an installed
-  // package's own bins, so its mason runs mason-cli's.
-  cpSync(
-    path.join(repo, 'npm', 'mason', 'bin'),
-    path.join(stage, 'mason', 'bin'),
-    { recursive: true },
-  )
-  serviceManifest.files = [...(serviceManifest.files ?? []), 'bin/']
-  // The service runs on the root's runtime dependencies.
-  serviceManifest.dependencies = {
-    ...root.dependencies,
-    ...serviceManifest.dependencies,
-  }
-  const platform = (
-    name: string,
-    target: ReleasePlatform,
-    command: string,
-    description: string,
-  ): string => {
-    const dir = path.join(stage, `${name}-${target}`)
-    mkdirSync(path.join(dir, 'bin'), { recursive: true })
-    const from = path.join(binaries, target, command)
-    if (!existsSync(from))
-      throw new Error(`${binaries} has no ${target} ${command}`)
-    copyFileSync(from, path.join(dir, 'bin', command))
-    chmodSync(path.join(dir, 'bin', command), 0o755)
-    copyDrivers(path.join(binaries, 'drivers'), path.join(dir, 'drivers'))
-    legal(dir)
-    const packageName = `${npmScope}/${name}-${target}`
-    staged.push({
-      dir,
-      manifest: {
-        name: packageName,
-        version,
-        description,
-        license: root.license,
-        repository: root.repository,
-        os: [npmTarget(target).os],
-        cpu: [npmTarget(target).cpu],
-        preferUnplugged: true,
-        files: ['bin/', 'drivers/', 'LICENSE', 'NOTICE'],
-      },
-    })
-    return packageName
-  }
-  cliManifest.optionalDependencies = {}
-  serviceManifest.optionalDependencies = {}
+  const clientManifest = readManifest(path.join(client, 'package.json'))
+  const clientDir = main('mason', client, clientManifest)
+  // The Go mason for each platform, as bin/mason-<platform>, and the
+  // drivers once: a binary in <package>/bin finds <package>/drivers.
   for (const target of chosen) {
-    const { GOOS, GOARCH } = goTarget(target)
-    cliManifest.optionalDependencies[
-      platform(
-        'mason-cli',
-        target,
-        'mason',
-        `The mason command line for ${GOOS}/${GOARCH}`,
-      )
-    ] = version
-    serviceManifest.optionalDependencies[
-      platform(
-        'mason',
-        target,
-        'mason-engine',
-        `Mason's device engine, mason-engine, for ${GOOS}/${GOARCH}`,
-      )
-    ] = version
+    const from = path.join(binaries, target, 'mason')
+    if (!existsSync(from)) throw new Error(`${binaries} has no ${target} mason`)
+    const to = path.join(clientDir, 'bin', `mason-${target}`)
+    copyFileSync(from, to)
+    chmodSync(to, 0o755)
   }
+  copyDrivers(path.join(binaries, 'drivers'), path.join(clientDir, 'drivers'))
+  clientManifest.files = [...(clientManifest.files ?? []), 'drivers/', 'LICENSE', 'NOTICE']
 
   // 3. Stamp, and 4. pack.
   const tarballs: string[] = []
@@ -315,9 +253,24 @@ export async function npmPack(options: NpmPackOptions): Promise<string[]> {
       packs,
     ])
     const [result] = JSON.parse(printed) as { filename: string }[]
-    tarballs.push(path.join(packs, result!.filename))
-    log(`Packed ${result!.filename}\n`)
+    const tarball = path.join(packs, result!.filename)
+    const size = statSync(tarball).size
+    if (size > npmTarballLimit)
+      throw new Error(
+        `${result!.filename} is ${(size / 1048576).toFixed(1)} MiB: over the ${npmTarballLimit / 1048576} MiB npm limit`,
+      )
+    tarballs.push(tarball)
+    log(`Packed ${result!.filename} (${(size / 1048576).toFixed(1)} MiB)\n`)
   }
+  writeFileSync(
+    path.join(packs, 'SHA256SUMS.npm'),
+    tarballs
+      .map(
+        (file) =>
+          `${createHash('sha256').update(readFileSync(file)).digest('hex')}  ${path.basename(file)}\n`,
+      )
+      .join(''),
+  )
   return tarballs
 }
 
@@ -343,7 +296,8 @@ export async function npmPackMain(
     .flatMap((list) => list.split(','))
     .filter((name) => name !== '') as ReleasePlatform[]
   for (const name of chosen)
-    if (!platforms.includes(name)) throw new Error(`Unknown platform ${name}`)
+    if (!(npmPlatforms as readonly string[]).includes(name))
+      throw new Error(`${name} is not one of ${npmPlatforms.join(", ")}`)
   const version = value('--version')
   const binaries = value('--binaries')
   const tarballs = await pack({

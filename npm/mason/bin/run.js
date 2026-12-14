@@ -10,7 +10,11 @@ module.exports = function run(name, locate) {
     process.exit(3)
   }
 
-  const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' })
+  const result = spawnSync(bin, process.argv.slice(2), {
+    stdio: 'inherit',
+    // The bundled file is mason-<platform>-<arch>; help and errors say mason.
+    argv0: name,
+  })
 
   if (result.error) {
     console.error(`${name}: ${result.error.message}`)
