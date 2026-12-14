@@ -165,9 +165,10 @@ export interface SchedulerOptions {
   }
   /** Cloud pools: a machine for a type no free node serves, and machines that are retiring. */
   cloud?: {
-    demand(type: string): PoolAnswer | undefined
-    /** Whether a type's pool makes Macs; undefined when no pool backs it. */
-    makesMacs?(type: string): boolean | undefined
+    /** The pools matching a stage's entry, asked in order for a machine. */
+    demand(entry: NodeSelector): PoolAnswer | undefined
+    /** Whether the pools matching an entry make Macs; undefined when none does. */
+    makesMacs?(entry: NodeSelector): boolean | undefined
     draining(fingerprint: string): boolean
     /** A setup with no connected worker asks a pool for a machine. */
     setupDemand?(): string | undefined
@@ -387,8 +388,8 @@ export type Placement<W> =
 /**
  * Places a stage by walking its `on` list in order; a stage with no `on` is
  * one entry that matches any node. For each entry, a free worker that
- * matches it (`free`) takes the stage. Else that entry's type's pool is
- * asked: one serving it (starting, waiting for or full of machines) keeps
+ * matches it (`free`) takes the stage. Else the pools matching that entry
+ * (its type, system, architecture and labels) are asked: one serving it (starting, waiting for or full of machines) keeps
  * the stage waiting on it, so one machine, never one per selector. A pool
  * that cannot serve it now (its account gone, no installer, backing off,
  * the budget spent), or no pool, passes to the next entry. A stage that
@@ -400,8 +401,8 @@ export function walkOn<W>(
   stage: GraphStage,
   options: {
     free: (entry: NodeSelector | undefined, index: number) => W | undefined
-    demand?: (type: string) => PoolAnswer | undefined
-    makesMacs?: (type: string) => boolean | undefined
+    demand?: (entry: NodeSelector) => PoolAnswer | undefined
+    makesMacs?: (entry: NodeSelector) => boolean | undefined
   },
 ): Placement<W> {
   const xcode = needsXcode(stage)
@@ -412,15 +413,18 @@ export function walkOn<W>(
     const worker = options.free(on, index)
     if (worker != null) return { worker, entry: index }
     if (on == null || options.demand == null) continue
-    const type = typeof on === 'string' ? on : on.type
-    if (type == null || type === 'master') continue
+    const selector = typeof on === 'string' ? { type: on } : on
+    if (selector.type == null || selector.type === 'master') continue
     if (
       xcode &&
-      ((typeof on === 'object' && on.os != null && on.os !== 'macos') ||
-        options.makesMacs?.(type) === false)
+      ((selector.os != null && selector.os !== 'macos') ||
+        options.makesMacs?.(selector) === false)
     )
       continue
-    const answer = options.demand(type)
+    // A stage that needs Xcode asks only the entry's pools that make Macs.
+    const answer = options.demand(
+      xcode ? { ...selector, os: 'macos' } : selector,
+    )
     if (answer == null) continue
     if (answer.serving) return { reason: answer.reason }
     first ??= answer.reason
@@ -2076,13 +2080,13 @@ export class Scheduler {
       ...(cloud == null
         ? {}
         : {
-            demand: (type: string): PoolAnswer | undefined =>
-              cloud.demand(type),
+            demand: (entry: NodeSelector): PoolAnswer | undefined =>
+              cloud.demand(entry),
             ...(cloud.makesMacs == null
               ? {}
               : {
-                  makesMacs: (type: string): boolean | undefined =>
-                    cloud.makesMacs!(type),
+                  makesMacs: (entry: NodeSelector): boolean | undefined =>
+                    cloud.makesMacs!(entry),
                 }),
           }),
     })

@@ -27,6 +27,7 @@ import type { RemoteVmHost } from '../vmhosts.js'
 import {
   cloudArea,
   installRelease,
+  poolMachineFacts,
   poolMakesMacs,
   poolPlatform,
   providerLabel,
@@ -271,6 +272,36 @@ describe('VM host pools', function () {
       () => save([pool(), other(), pool({ name: 'new', type: 'new' })], stored),
       /Pool new: pool.diskGb is a whole number from 20 to 50/,
     )
+  })
+
+  it('U3.1 a pool’s machines have the system and architecture its platform names', () => {
+    assert.deepEqual(poolMachineFacts({ provider: 'nomac', image: 'macos' }), {
+      os: 'macos',
+      arch: 'arm64',
+    })
+    assert.deepEqual(
+      poolMachineFacts({ provider: 'digitalocean', image: 'ubuntu-24-04-x64' }),
+      { os: 'linux', arch: 'x64' },
+    )
+    assert.deepEqual(poolMachineFacts({ provider: 'tart', image: 'ubuntu' }), {
+      os: 'linux',
+      arch: 'arm64',
+    })
+    assert.deepEqual(
+      poolMachineFacts({ provider: 'tart', image: 'macos-tahoe-base' }),
+      { os: 'macos', arch: 'arm64' },
+    )
+    const proxmox = { provider: 'proxmox', image: '9000' } as const
+    assert.deepEqual(poolMachineFacts(proxmox, 'x64'), {
+      os: 'linux',
+      arch: 'x64',
+    })
+    assert.deepEqual(poolMachineFacts(proxmox, 'arm64'), {
+      os: 'linux',
+      arch: 'arm64',
+    })
+    // Until the host reports, as poolPlatform says.
+    assert.deepEqual(poolMachineFacts(proxmox), { os: 'linux', arch: 'x64' })
   })
 
   it('U4.10 a pool’s machines are Macs for NoMac and macOS images, and install the release for their platform', () => {
@@ -1031,6 +1062,8 @@ export async function work(ctx: Stage) {
         assert.equal(dropped, undefined)
         // Its pool makes nothing until the host is reconciled.
         assert.deepEqual(pools().demand('linux-local'), {
+          pool: 'linux-local',
+          skipped: [],
           reason: `Waiting to reconcile the linux-local pool's VM host ${c.master.master!.registry.get(fp)?.name ?? fp}`,
           serving: true,
         })
@@ -1231,17 +1264,21 @@ export async function work(ctx: Stage) {
           },
         ],
       })
-      const p = pools()
-      const demand = p.demand
+      // U3.6: it asks that one pool, not every pool of its type.
+      const p = pools() as unknown as {
+        demandPool: (pool: { name: string }) => unknown
+        setupDemand: () => string | undefined
+      }
+      const demandPool = p.demandPool
       const asked: string[] = []
-      p.demand = (type: string): undefined => {
-        asked.push(type)
-        return undefined
+      p.demandPool = (pool: { name: string }): unknown => {
+        asked.push(pool.name)
+        return { reason: 'Asked', serving: true }
       }
       try {
-        p.setupDemand()
+        assert.equal(p.setupDemand(), 'Asked')
       } finally {
-        p.demand = demand
+        p.demandPool = demandPool
       }
       assert.deepEqual(asked, ['linux-local'])
       await setPools()
