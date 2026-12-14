@@ -937,6 +937,42 @@ describe('pipeline graph', () => {
     bad([], /must be an object/)
     assert.deepEqual(validateParams({}, undefined), {})
   })
+
+  it('U4.1 records a stage priority, 0 when missing, and refuses anything but an integer from -100 to 100', () => {
+    const fn = (): void => {}
+    const graph = record(
+      (m) => {
+        m.apiVersion(1)
+        m.stage('first', { on: 'linux', run: fn, priority: 5 })
+        m.stage('second', { on: 'linux', run: fn })
+        m.stage('low', { on: 'linux', run: fn, priority: -100 })
+      },
+      { fn },
+    )
+    const stages = graph.workflows[0]!.stages
+    assert.deepEqual(
+      stages.map((stage) => [stage.name, stage.priority]),
+      [
+        ['first', 5],
+        ['second', 0],
+        ['low', -100],
+      ],
+    )
+    for (const priority of [1.5, 101, -101, 'high', Number.NaN])
+      assert.throws(
+        () =>
+          record(
+            (m) => {
+              m.apiVersion(1)
+              m.stage('x', { on: 'linux', run: fn, priority: priority as 1 })
+            },
+            { fn },
+          ),
+        (error: Error) =>
+          error instanceof GraphError &&
+          error.message === 'Stage x: priority is an integer from -100 to 100',
+      )
+  })
 })
 
 describe('pipeline setup run', function () {
