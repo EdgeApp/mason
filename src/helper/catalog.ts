@@ -155,15 +155,25 @@ const brewProgram = (context: HelperContext): string =>
 /**
  * How every command runs as the service's user: from its home, since `git`
  * and `brew` fail in root's home ("Unable to read current working
- * directory"), and without Homebrew's analytics.
+ * directory"), without Homebrew's analytics, and with git reading neither
+ * the system's nor the user's git config (as `checkoutEnvironment` does).
+ * The user's `~/.gitconfig` may rewrite `https://github.com/` to SSH
+ * (`url.git@github.com:.insteadOf`), and the helper runs with no SSH agent
+ * for a key that may have a passphrase, so a public clone would fail with
+ * `Permission denied (publickey)`. The user's file is left unchanged.
  */
-const asServiceUser = (
+export const asServiceUser = (
   context: HelperContext,
   env: Record<string, string> = {},
 ): { asUser: true; cwd: string; env: Record<string, string> } => ({
   asUser: true,
   cwd: context.user.home,
-  env: { HOMEBREW_NO_ANALYTICS: '1', ...env },
+  env: {
+    HOMEBREW_NO_ANALYTICS: '1',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    ...env,
+  },
 })
 /** A failed command's message with what it printed. */
 const failureText = (error: unknown): string =>
@@ -206,20 +216,78 @@ const TART_SOFTNET = 'openai/tools/softnet'
 const MAX_TRUSTS = 10
 
 /**
+ * Clones each tap the request names that Homebrew does not have yet, as
+ * the service's user, into `$(brew --repository)/Library/Taps/<owner>/
+ * homebrew-<repo>`, so `brew install` finds it and does not clone it.
+ * Brew's own clone cannot ignore the user's git config: `bin/brew` re-execs
+ * itself through `env -i`, which drops `GIT_CONFIG_NOSYSTEM` and
+ * `GIT_CONFIG_GLOBAL`, so a user whose `~/.gitconfig` rewrites GitHub to SSH
+ * could not tap a public repository. A clone that fails (a private tap that
+ * needs the user's credential helper, a proxy in the user's git config)
+ * falls back to `brew tap`, which reads that config. Returns a log line for
+ * each tap.
+ */
+async function cloneTaps(
+  context: HelperContext,
+  brew: string,
+  taps: Set<string>,
+): Promise<string[]> {
+  const cloned: string[] = []
+  if (taps.size === 0) return cloned
+  const { stdout } = await context.run(
+    brew,
+    ['--repository'],
+    asServiceUser(context),
+  )
+  const repository = stdout.trim() || homebrewPrefix(context)
+  for (const tap of taps) {
+    const [owner, name] = tap.split('/') as [string, string]
+    const repo = `homebrew-${name.replace(/^homebrew-/, '')}`
+    const dir = path.join(repository, 'Library', 'Taps', owner, repo)
+    if (existsSync(dir)) continue
+    const url = `https://github.com/${owner}/${repo}`
+    try {
+      await context.run('git', ['clone', url, dir], asServiceUser(context))
+    } catch (error) {
+      // A private tap, or a proxy set in the user's git config: brew's own
+      // tap reads that config, as it did before the helper cloned taps.
+      const cloneError = lastLine(error)
+      try {
+        await context.run(brew, ['tap', tap], asServiceUser(context))
+      } catch (tapError) {
+        throw new Refused(
+          `Could not tap ${tap}: ${cloneError}; brew tap ${tap}: ${lastLine(tapError)}`,
+        )
+      }
+      cloned.push(
+        `Tapped ${tap} with brew tap: git clone ${url} failed: ${cloneError}`,
+      )
+      continue
+    }
+    cloned.push(`Tapped ${tap}: git clone ${url} ${dir}`)
+  }
+  return cloned
+}
+
+/**
  * `brew install`, trusting a same-tap dependency Homebrew refuses to load.
  * Since Homebrew 6 installing `owner/tap/formula` trusts that formula only;
  * a dependency from the same tap is refused ("Refusing to load formula
  * owner/tap/dep from untrusted tap owner/tap"). Each such dependency of a
  * tap the request named is trusted by itself and the install retried. A
  * whole tap, or a formula of a tap the request did not name, never is.
+ * A named tap Homebrew lacks is cloned first by the helper (`cloneTaps`),
+ * since brew's own clone would follow the user's git config.
  */
 async function brewInstall(
   context: HelperContext,
   args: string[],
   requested: string[],
+  steps: string[] = [],
 ): Promise<string[]> {
   const brew = brewProgram(context)
   const taps = new Set(requested.map(tapOf).filter((tap) => tap != null))
+  steps.push(...(await cloneTaps(context, brew, taps)))
   const trustedFormulae: string[] = []
   for (let trusted = 0; ; trusted++) {
     try {
@@ -700,7 +768,12 @@ export const operations: Record<string, Operation> = {
             `Could not trust ${TART_SOFTNET} yet: ${lastLine(error)}`,
         ),
     )
-    const trusted = await brewInstall(context, [TART_FORMULA], [TART_FORMULA])
+    const trusted = await brewInstall(
+      context,
+      [TART_FORMULA],
+      [TART_FORMULA],
+      steps,
+    )
     for (const formula of trusted)
       steps.push(`Trusted ${formula}, which Homebrew refused untrusted`)
     steps.push(`Installed ${TART_FORMULA}`)
