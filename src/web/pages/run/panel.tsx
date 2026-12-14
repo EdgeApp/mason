@@ -18,7 +18,8 @@ import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { statusOf } from '../../ui/status.js'
 import { ApprovalBox, RestartAction, type Unavailable } from './actions.js'
-import type { StageView, StepView } from './model.js'
+import { stageTitle, type StageView, type StepView } from './model.js'
+import { SETUP } from './runLive.js'
 import { StageGlyph } from './stages.js'
 
 export interface StagePanelProps {
@@ -173,9 +174,9 @@ export function StagePanel(props: StagePanelProps): JSX.Element {
     step != null
       ? 'Lines of this step'
       : stage != null
-        ? `Log of ${stage.name}`
+        ? `Log of ${stageTitle(stage.name)}`
         : following && shown != null
-          ? `● ${shown.name} following the running stage`
+          ? `● ${stageTitle(shown.name)} following the running stage`
           : 'Whole run log'
   const log = (tall: boolean): ReactNode =>
     store == null ? (
@@ -255,19 +256,20 @@ export function StagePanel(props: StagePanelProps): JSX.Element {
               {stage != null ? (
                 <>
                   <StageGlyph status={stage.status} />
-                  {stage.name}
+                  {stageTitle(stage.name)}
                 </>
               ) : following && shown != null ? (
                 <>
                   <StageGlyph status={shown.status} />
-                  {shown.name}
+                  {stageTitle(shown.name)}
                   <span className="m-t-subhead m-secondary">
                     following the running stage
                   </span>
                 </>
               ) : null}
             </h2>
-            {stage != null && canRestart && (
+            {/* Setup is no workflow stage a run restarts from. */}
+            {stage != null && stage.name !== SETUP && canRestart && (
               <RestartAction
                 run={run}
                 stage={stage.name}
@@ -288,7 +290,8 @@ export function StagePanel(props: StagePanelProps): JSX.Element {
             />
           )}
         </div>
-        {shown != null && (
+        {/* Setup has no steps: its whole log is below. */}
+        {shown != null && shown.name !== SETUP && (
           <details className="m-disclosure m-stagepanel__steps" open>
             <summary className="m-t-headline">
               <span className="m-stagepanel__grow">Steps</span>

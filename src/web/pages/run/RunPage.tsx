@@ -59,7 +59,7 @@ import {
   type RunView,
 } from './model.js'
 import { StagePanel } from './panel.js'
-import { useRunLive } from './runLive.js'
+import { SETUP, useRunLive } from './runLive.js'
 import { StageList, StagePicker } from './stages.js'
 
 const PROJECTS: Crumb = { label: 'Projects & apps', to: '/projects' }
@@ -171,9 +171,12 @@ function useSelection(data: RunData): {
 } {
   const [params] = useSearchParams()
   const asked = params.get('stage') ?? undefined
-  const stage = data.stages.some((entry) => entry.name === asked)
-    ? asked
-    : undefined
+  // A stage the run has, or its setup.
+  const stage =
+    data.stages.some((entry) => entry.name === asked) ||
+    (asked === SETUP && data.setup != null)
+      ? asked
+      : undefined
   const stepText = params.get('step')
   const step =
     stage != null && stepText != null && /^\d+$/.test(stepText)
@@ -280,7 +283,10 @@ function RunScreen({
     {
       id: data.id,
       live: unfinished,
-      stages: data.stages.map((stage) => stage.name),
+      stages: [
+        ...(data.setup == null ? [] : [SETUP]),
+        ...data.stages.map((stage) => stage.name),
+      ],
     },
     chosen,
     step,
@@ -298,10 +304,12 @@ function RunScreen({
   )
   const now = useNow(unfinished && !live.ended)
   const run: RunView = runView(data, live, now)
-  const stage = run.stages.find((entry) => entry.name === chosen)
+  // Setup is chosen, and followed while it runs, as a stage is.
+  const choosable = run.setup == null ? run.stages : [run.setup, ...run.stages]
+  const stage = choosable.find((entry) => entry.name === chosen)
   const following = chosen == null && run.live ? live.following : undefined
   const shownName = chosen ?? following
-  const shown = run.stages.find((entry) => entry.name === shownName)
+  const shown = choosable.find((entry) => entry.name === shownName)
   const steps = stageSteps(data, live, shown, shownName)
 
   // The log shown: a stage's (live ones open at their end), a step's, or the
@@ -345,7 +353,8 @@ function RunScreen({
   const wholeClock =
     run.started == null ? '—' : clock((run.finished ?? now) - run.started)
   const listProps = {
-    stages: run.stages,
+    // Setup heads the list as it heads the graph, so choosing it shows there.
+    stages: choosable,
     selected: chosen,
     href: (name: string | undefined): string => href({ stage: name }),
     wholeClock,
