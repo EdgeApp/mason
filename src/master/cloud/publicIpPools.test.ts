@@ -453,6 +453,8 @@ describe('Proxmox pools with public addresses', () => {
       rows.n,
     )
     assert.deepEqual(r.pools.demand('linux-x64'), {
+      pool: 'pve-public',
+      skipped: [],
       reason:
         'The cloud provider refused a new pve-public machine (capacity): No public address of vmh4 is free',
       serving: false,

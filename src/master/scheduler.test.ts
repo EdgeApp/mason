@@ -32,6 +32,8 @@ import { removePrivateDir, secretFilesPaths } from '../pipeline/stage.js'
 import type { LegacySecrets } from './secrets.js'
 import { BUSY_STAGES_SQL, stageConfigs, walkOn } from './scheduler.js'
 import { SchedulerHarness } from '../test/schedulerHarness.js'
+import { unitPools, type UnitPools } from '../test/unitPools.js'
+import type { PoolAnswer } from './cloud/pools.js'
 import { IN_PROCESS } from './nodes.js'
 import type { GraphStage } from '../pipeline/graph.js'
 
@@ -3459,6 +3461,73 @@ describe('Placement walks the on list, entry by entry', () => {
       setup.sent.map((entry) => [entry.worker, entry.method]),
       [['ccc', 'setup.run']],
     )
+  })
+
+  it('U3.8 with two pools of one type, the entry waits on the one that serves and passes to the next entry when neither can', async () => {
+    const onPrem = (): UnitPools =>
+      unitPools([
+        {
+          name: 'tart-mac',
+          type: 'on-prem',
+          provider: 'tart',
+          image: 'macos-tahoe-base',
+        },
+        { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+        { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+      ])
+    const harness = (u: UnitPools): SchedulerHarness => {
+      const h = new SchedulerHarness({
+        cloud: {
+          demand: (entry): PoolAnswer | undefined => u.pools.demand(entry),
+          makesMacs: (entry): boolean | undefined => u.pools.makesMacs(entry),
+          draining: (): boolean => false,
+        },
+      })
+      h.worker({ name: 'pve1', os: 'linux', type: 'on-prem' })
+      h.worker({ name: 'bern', os: 'linux', type: 'cloud' })
+      h.occupy('pve1')
+      return h
+    }
+    const on = [
+      { type: 'on-prem', os: 'linux' as const, arch: 'x64' as const },
+      { type: 'cloud' },
+    ]
+    // U2.3: pve-a backs off, pve-b starts one, and the stage waits on it
+    // though the next entry has a free node.
+    const serving = onPrem()
+    serving.backOff('pve-a', 'Backing off pve-a')
+    const h = harness(serving)
+    const id = h.run([{ name: 'build', on }])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Starting a pve-b machine',
+    })
+    assert.deepEqual(serving.created, ['pve-b'])
+    // U2.4: neither can serve now, so the next entry's free node takes it.
+    const neither = onPrem()
+    neither.backOff('pve-a', 'Backing off pve-a')
+    neither.backOff('pve-b', 'Backing off pve-b')
+    const passed = harness(neither)
+    const other = passed.run([{ name: 'build', on }])
+    await passed.pass()
+    assert.deepEqual(passed.row(other, 'build'), {
+      status: 'running',
+      worker: 'bern',
+    })
+    assert.deepEqual(neither.created, [])
+    // A stage needing Xcode asks only the type's Mac pool.
+    const mac = onPrem()
+    const xcode = harness(mac)
+    const signed = xcode.run([
+      { name: 'pods', on: 'on-prem', tools: { cocoapods: '1.16.2' } },
+    ])
+    await xcode.pass()
+    assert.equal(
+      xcode.row(signed, 'pods').reason,
+      'Starting a tart-mac machine',
+    )
+    assert.deepEqual(mac.created, ['tart-mac'])
   })
 
   it('U2.9 one pass reads each connected worker’s inventory once and the busy stages once, however many stages wait', async () => {
