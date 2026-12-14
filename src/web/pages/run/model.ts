@@ -142,6 +142,8 @@ export function runView(
             started: update.started ?? stage.started,
             finished: update.finished ?? stage.finished,
             ...(update.node == null ? {} : { node: update.node }),
+            // The live word on why it waits replaces the page's.
+            reason: update.reason,
           }),
       label: stageLabel(stage.name),
       depth: stage.name.split('/').length - 1,

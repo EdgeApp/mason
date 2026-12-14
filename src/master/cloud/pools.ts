@@ -569,6 +569,16 @@ export interface PoolAnswer {
   serving: boolean
   /** The matching pools before it that cannot serve now, in order. */
   skipped: Array<{ pool: string; reason: string }>
+  /** When it starts a machine for the stage: `<provider> on <host>, <image>, <size>`. */
+  starting?: string
+}
+
+/** Something that happened to a pool's machine, for the stages waiting on the pool. */
+export interface PoolEvent {
+  pool: string
+  /** The machine's ID. */
+  machine: number
+  text: string
 }
 
 export interface PoolsOptions {
@@ -826,8 +836,43 @@ export class Pools {
   /** The address each account's firewall admits, by account. */
   private readonly firewallFor = new Map<string, string>()
   private providers = new Map<string, CloudProvider>()
+  /** The pool and machine ID of each VM host machine being made, by its VM name. */
+  private readonly named = new Map<string, { pool: string; machine: number }>()
+  /** Hears each pool machine's events: created, first boot, paired, destroyed, backoff. */
+  readonly events = new Set<(event: PoolEvent) => void>()
 
   constructor(private readonly options: PoolsOptions) {}
+
+  private emit(pool: string, machine: number, text: string): void {
+    for (const listener of this.events) listener({ pool, machine, text })
+  }
+
+  /** A VM's first boot started, finished or failed, from its host's provider. */
+  private setupEvent(name: string, text: string): void {
+    const made = this.named.get(name)
+    if (made != null) this.emit(made.pool, made.machine, text)
+  }
+
+  /** Stops relaying a machine's first-boot events: it paired or is gone. */
+  private forget(machine: number): void {
+    for (const [name, made] of this.named)
+      if (made.machine === machine) this.named.delete(name)
+  }
+
+  /** A pool waits until a time, saying why; its waiting stages hear it. */
+  private backOff(
+    pool: string,
+    machine: number,
+    ms: number,
+    reason: string,
+  ): void {
+    this.backoff.set(pool, { until: this.now() + ms, reason })
+    this.emit(
+      pool,
+      machine,
+      `backing off ${Math.round(ms / 60_000)} min: ${reason}`,
+    )
+  }
 
   private get db(): MasterDatabase['db'] {
     return this.options.master.db
@@ -863,6 +908,9 @@ export class Pools {
         provider = new VmHostProvider(host, {
           linkPort: this.options.linkPort ?? 9310,
           now: (): number => this.now(),
+          onSetup: (name: string, text: string): void => {
+            this.setupEvent(name, text)
+          },
         })
         this.providers.set(account, provider)
       }
@@ -1196,7 +1244,11 @@ export class Pools {
    * when no pool matches; else the last pool's answer when none serves.
    */
   demand(entry: NodeSelector): PoolAnswer | undefined {
-    const pools = this.poolsFor(entry)
+    return this.ask(this.poolsFor(entry))
+  }
+
+  /** Asks pools in order, as `demand` does. */
+  private ask(pools: PoolSetting[]): PoolAnswer | undefined {
     const skipped: PoolAnswer['skipped'] = []
     for (const [index, pool] of pools.entries()) {
       const answer = this.demandPool(pool)
@@ -1207,11 +1259,25 @@ export class Pools {
     return undefined
   }
 
+  /** What a pool's new machine is: `<provider> on <host>, <image>, <size>`. */
+  private machineText(pool: PoolSetting): string {
+    const host = hostOf(pool.account)
+    const where =
+      host == null
+        ? pool.region
+        : (this.options.registry.get(host)?.name ?? host)
+    return `${pool.provider} on ${where}, ${pool.image}, ${pool.size}`
+  }
+
   /**
    * One pool asked for a machine: starts one when it has room; answers why
    * the stage waits, and whether the pool serves it or cannot now.
    */
-  private demandPool(pool: PoolSetting): { reason: string; serving: boolean } {
+  private demandPool(pool: PoolSetting): {
+    reason: string
+    serving: boolean
+    starting?: string
+  } {
     const backoff = this.backoff.get(pool.name)
     if (backoff != null && backoff.until > this.now())
       return { reason: backoff.reason, serving: false }
@@ -1270,7 +1336,11 @@ export class Pools {
         serving: true,
       }
     void this.create(pool, installer)
-    return { reason: `Starting a ${pool.name} machine`, serving: true }
+    return {
+      reason: `Starting a ${pool.name} machine`,
+      serving: true,
+      starting: this.machineText(pool),
+    }
   }
 
   /**
@@ -1279,6 +1349,11 @@ export class Pools {
    * machines are labelled for setup.
    */
   setupDemand(): string | undefined {
+    return this.setupAnswer()?.reason
+  }
+
+  /** `setupDemand`'s pool and its whole answer, for setup's placement log. */
+  setupAnswer(): PoolAnswer | undefined {
     const pools = this.pools().filter((entry) =>
       entry.labels.includes(SETUP_LABEL),
     )
@@ -1286,7 +1361,7 @@ export class Pools {
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
     // its host's two macOS slots.
     const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
-    return pool == null ? undefined : this.demandPool(pool).reason
+    return pool == null ? undefined : this.ask([pool])
   }
 
   /**
@@ -1540,7 +1615,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       })
     } catch (error) {
       if (!(error instanceof NoFreeAddress)) throw error
-      this.refused(pool, new ProviderError(error.message, 'capacity'))
+      this.refused(pool, new ProviderError(error.message, 'capacity'), 0)
       return
     }
     const { id, wan } = made
@@ -1550,6 +1625,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       pool.provider === 'nomac' || onVmHost(pool)
         ? `${this.tag()}-${pool.name}-${id}`
         : `mason-${pool.name}-${id}`
+    if (onVmHost(pool)) this.named.set(name, { pool: pool.name, machine: id })
     const certificate = createCertificate([name])
     const secret = randomBytes(32).toString('base64url')
     this.pending.set(id, {
@@ -1633,9 +1709,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       // Pairing is timed from here: a VM host's create can pull an image for hours.
       const material = this.pending.get(id)
       if (material != null) material.since = this.now()
-      this.log(
-        `Created ${name} from ${snapshot == null ? pool.image : `snapshot ${snapshot.provider_id}`}`,
-      )
+      const from =
+        snapshot == null ? pool.image : `snapshot ${snapshot.provider_id}`
+      this.log(`Created ${name} from ${from}`)
+      this.emit(pool.name, id, `created ${name} from ${from}`)
     } catch (error) {
       this.pending.delete(id)
       const message = (error as Error).message
@@ -1650,7 +1727,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         if (wan == null) this.strays.set(name, { account: pool.account })
         await this.sweepStrays((account) => account === pool.account)
       }
-      this.refused(pool, error)
+      this.refused(pool, error, id)
     }
   }
 
@@ -1675,15 +1752,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
   }
 
   /** A pool waits after its provider refused or failed a new machine, saying why. */
-  private refused(pool: PoolSetting, error: unknown): void {
+  private refused(pool: PoolSetting, error: unknown, machine: number): void {
     const reason =
       error instanceof ProviderError
         ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`
         : `Could not create a ${pool.name} machine: ${(error as Error).message}`
-    this.backoff.set(pool.name, {
-      until: this.now() + refusalBackoff(error),
-      reason,
-    })
+    this.backOff(pool.name, machine, refusalBackoff(error), reason)
     this.log(reason)
   }
 
@@ -1699,6 +1773,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     why?: string,
     only?: 'retiring',
   ): void {
+    this.forget(id)
     this.options.master.transaction(() => {
       this.db
         .prepare(
@@ -2002,10 +2077,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         // The provider gave up on the machine after accepting it (a NoMac
         // session that failed): drop it, and wait as for a refused start.
         await this.discard(row, provider, error.message)
-        this.backoff.set(row.pool, {
-          until: this.now() + refusalBackoff(error),
-          reason: `The last ${row.pool} machine failed to start: ${error.message}`,
-        })
+        this.backOff(
+          row.pool,
+          row.id,
+          refusalBackoff(error),
+          `The last ${row.pool} machine failed to start: ${error.message}`,
+        )
         return
       }
       if (error.kind !== 'setup') throw error
@@ -2023,10 +2100,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       }
       // The same setup would fail again on a new machine: wait before the next.
       await this.discard(row, provider, error.message)
-      this.backoff.set(row.pool, {
-        until: this.now() + 10 * 60_000,
-        reason: `The last ${row.pool} machine failed its setup, so the next starts in 10 minutes: ${error.message}`,
-      })
+      this.backOff(
+        row.pool,
+        row.id,
+        10 * 60_000,
+        `The last ${row.pool} machine failed its setup, so the next starts in 10 minutes: ${error.message}`,
+      )
       return
     }
     if (machine == null) {
@@ -2055,9 +2134,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           "UPDATE cloud_machines SET state='ready',fingerprint=?,address=?,ready_at=?,last_used=? WHERE id=?",
         )
         .run(node.fingerprint, address, this.now(), this.now(), row.id)
-      this.log(
-        `${machine.name} paired as ${node.fingerprint} in ${Math.round((this.now() - row.created_at) / 1000)} s`,
-      )
+      this.forget(row.id)
+      const took = Math.round((this.now() - row.created_at) / 1000)
+      this.log(`${machine.name} paired as ${node.fingerprint} in ${took} s`)
+      this.emit(row.pool, row.id, `paired as ${machine.name} in ${took} s`)
     } catch (error) {
       // Still booting or installing; the next pass tries again.
       this.log(`${machine.name} is not paired yet: ${(error as Error).message}`)
@@ -2099,10 +2179,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         .run(`${why}; it was not destroyed: ${failed}`, row.id)
       this.strays.set(row.provider_id, { account, row: row.id })
       this.log(`Machine ${row.id} was not destroyed (${why}): ${failed}`)
+      this.emit(row.pool, row.id, `not destroyed (${why}): ${failed}`)
       return
     }
     this.destroyed(row.id, 'destroy', why)
     this.log(`Destroyed machine ${row.id}: ${why}`)
+    this.emit(row.pool, row.id, `destroyed: ${why}`)
   }
 
   /**
@@ -2126,6 +2208,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
         .run(row.id)
       this.log(`Retiring ${row.pool} machine ${row.id}: ${why}`)
+      this.emit(row.pool, row.id, `retiring: ${why}`)
       let clean = false
       const link =
         row.fingerprint == null
@@ -2237,6 +2320,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       try {
         await provider.destroy(row.provider_id)
         this.destroyed(row.id, 'destroy')
+        this.emit(row.pool, row.id, `destroyed: ${why}`)
       } catch (error) {
         const failed = (error as Error).message
         this.db

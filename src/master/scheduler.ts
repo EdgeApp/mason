@@ -1,5 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import type { PoolAnswer } from './cloud/pools.js'
+import type { PoolAnswer, PoolEvent } from './cloud/pools.js'
+import {
+  PlacementTracker,
+  type EntryStep,
+  type NodeState,
+} from './placement.js'
 import {
   appendFileSync,
   existsSync,
@@ -171,7 +176,7 @@ export interface SchedulerOptions {
     makesMacs?(entry: NodeSelector): boolean | undefined
     draining(fingerprint: string): boolean
     /** A setup with no connected worker asks a pool for a machine. */
-    setupDemand?(): string | undefined
+    setupDemand?(): PoolAnswer | undefined
   }
 }
 
@@ -418,33 +423,46 @@ export function walkOn<W>(
     free: (entry: NodeSelector | undefined, index: number) => W | undefined
     demand?: (entry: NodeSelector) => PoolAnswer | undefined
     makesMacs?: (entry: NodeSelector) => boolean | undefined
+    /** Each entry passed with no free worker, and what its pools answered. */
+    passed?: (
+      index: number,
+      entry: NodeSelector | undefined,
+      answer: PoolAnswer | undefined,
+    ) => void
   },
 ): Placement<W> {
   const xcode = needsXcode(stage)
-  const entries: Array<NodeSelector | undefined> = [...alternatives(stage.on)]
-  if (entries.length === 0) entries.push(undefined)
-  let first: string | undefined
-  for (const [index, on] of entries.entries()) {
-    const worker = options.free(on, index)
-    if (worker != null) return { worker, entry: index }
-    if (on == null || options.demand == null) continue
+  const ask = (on: NodeSelector | undefined): PoolAnswer | undefined => {
+    if (on == null || options.demand == null) return undefined
     const selector = typeof on === 'string' ? { type: on } : on
-    if (selector.type == null || selector.type === 'master') continue
+    if (selector.type == null || selector.type === 'master') return undefined
     if (
       xcode &&
       ((selector.os != null && selector.os !== 'macos') ||
         options.makesMacs?.(selector) === false)
     )
-      continue
+      return undefined
     // A stage that needs Xcode asks only the entry's pools that make Macs.
-    const answer = options.demand(
-      xcode ? { ...selector, os: 'macos' } : selector,
-    )
+    return options.demand(xcode ? { ...selector, os: 'macos' } : selector)
+  }
+  let first: string | undefined
+  for (const [index, on] of onEntries(stage).entries()) {
+    const worker = options.free(on, index)
+    if (worker != null) return { worker, entry: index }
+    const answer = ask(on)
+    options.passed?.(index, on, answer)
     if (answer == null) continue
     if (answer.serving) return { reason: answer.reason }
     first ??= answer.reason
   }
   return first == null ? {} : { reason: first }
+}
+
+/** A stage's `on` list as the walk takes it: one entry for any node when it has none. */
+export function onEntries(stage: GraphStage): Array<NodeSelector | undefined> {
+  const entries: Array<NodeSelector | undefined> = [...alternatives(stage.on)]
+  if (entries.length === 0) entries.push(undefined)
+  return entries
 }
 
 /**
@@ -544,6 +562,10 @@ export class Scheduler {
   /** The current scheduling pass's view of the workers, once a stage needs it. */
   private passView: PassView | undefined
   private inPass = false
+  /** Writes each waiting stage's placement steps, and setup's, to its log. */
+  readonly placement = new PlacementTracker((job, stage, text) => {
+    this.appendLog(job, stage, text)
+  })
 
   constructor(readonly options: SchedulerOptions) {
     options.registry.on('connected', (fingerprint: string, link: Link) => {
@@ -562,7 +584,11 @@ export class Scheduler {
           "UPDATE job_stages SET disconnected=1 WHERE worker=? AND status='running'",
         )
         .run(fingerprint)
-      this.holds.delete(fingerprint)
+      const held = this.holds.get(fingerprint)
+      if (held != null) {
+        this.holds.delete(fingerprint)
+        this.releasedLine(fingerprint, held, 'its link closed')
+      }
       this.poke()
     })
   }
@@ -891,7 +917,15 @@ export class Scheduler {
       return
     }
     const project = this.project(job)
-    const worker = this.free(undefined, undefined)
+    const worker = this.free(undefined, undefined, { job: id, stage: SETUP })
+    const entry = { labels: [SETUP_LABEL] }
+    const report = {
+      entries: [entry],
+      steps:
+        worker == null
+          ? [{ index: 0, entry, nodes: this.entryStates(undefined, entry) }]
+          : [],
+    }
     if (worker == null) {
       // With no node for setup connected, only a cloud machine can run it.
       const labelled = this.options.registry
@@ -907,14 +941,24 @@ export class Scheduler {
       const able = labelled.filter(
         (node) => view.inventory(node.fingerprint)?.stages !== false,
       )
+      const answer = able.some((node) => node.slots > 0)
+        ? undefined
+        : this.options.cloud?.setupDemand?.()
       const reason = able.some((node) => node.slots > 0)
         ? undefined
-        : (this.options.cloud?.setupDemand?.() ??
+        : (answer?.reason ??
           (able.length > 0
             ? `Every connected node labelled ${SETUP_LABEL} is disabled (0 slots): give one a slot to run setup`
             : labelled.length > 0
               ? `Every connected node labelled ${SETUP_LABEL} only hosts VMs (--vm-host): label another node ${SETUP_LABEL} to run setup`
               : `No connected node is labelled ${SETUP_LABEL}, and no cloud pool's machines are: label a node or pool ${SETUP_LABEL} to run setup`))
+      this.placement.walked(id, SETUP, {
+        entries: report.entries,
+        steps: report.steps.map((step) =>
+          answer == null ? step : { ...step, answer },
+        ),
+        ...(answer == null && reason != null ? { reason } : {}),
+      })
       if (reason != null && this.stage(id, SETUP)?.reason !== reason) {
         this.db
           .prepare(
@@ -948,6 +992,10 @@ export class Scheduler {
       },
       timeout: 300,
     }
+    this.placement.walked(id, SETUP, {
+      ...report,
+      placed: this.placedOn(worker, 0),
+    })
     this.startStage(job, SETUP, attempt, token, worker, 300)
     this.send(worker, 'setup.run', assignment, id, SETUP)
   }
@@ -977,6 +1025,7 @@ export class Scheduler {
         name,
       )
     this.release(id, name)
+    this.placement.drop(id, name)
     this.occupy(worker, id, name)
     this.appendLog(
       id,
@@ -1572,9 +1621,20 @@ export class Scheduler {
     const held = this.holds.get(fingerprint)
     if (held != null && held.until <= this.now()) {
       this.holds.delete(fingerprint)
+      this.releasedLine(fingerprint, held, 'the 10-minute hold passed')
       return undefined
     }
     return held
+  }
+
+  /** Logs a hold released, to its stage's log. */
+  private releasedLine(fingerprint: string, held: Hold, why: string): void {
+    this.placement.released(
+      held.job,
+      held.stage,
+      this.options.registry.get(fingerprint)?.name ?? fingerprint,
+      why,
+    )
   }
 
   /**
@@ -1586,15 +1646,120 @@ export class Scheduler {
     const fingerprint = worker.node.fingerprint
     const held = this.heldFor(fingerprint)
     if (held?.job === job && held.stage === stage) return
-    this.release(job, stage)
+    this.release(job, stage, `${stage} now waits for ${worker.node.name}`)
     this.holds.set(fingerprint, { job, stage, until: this.now() + HOLD_MS })
+    this.placement.holding(job, stage, worker.node.name)
   }
 
-  /** Releases the holds of a run's stage, or of every stage of the run. */
-  private release(job: string, stage?: string): void {
+  /**
+   * Releases the holds of a run's stage, or of every stage of the run;
+   * with why, logs each to its stage's log (a stage placed needs no line).
+   */
+  private release(job: string, stage?: string, why?: string): void {
     for (const [fingerprint, held] of this.holds)
-      if (held.job === job && (stage == null || held.stage === stage))
+      if (held.job === job && (stage == null || held.stage === stage)) {
         this.holds.delete(fingerprint)
+        if (why != null) this.releasedLine(fingerprint, held, why)
+      }
+  }
+
+  /** A worker a stage or setup goes to, for its placement log. */
+  private placedOn(
+    worker: WorkerSlot,
+    entry: number,
+  ): {
+    node: string
+    type: string
+    os: string
+    arch: string
+    entry: number
+  } {
+    return {
+      node: worker.node.name,
+      type: worker.node.type,
+      os: worker.inventory.os,
+      arch: worker.inventory.arch,
+      entry,
+    }
+  }
+
+  /**
+   * Why each node that matches an entry (or, for setup, is labelled for
+   * it) did not take the stage: busy, held, disabled, quarantined,
+   * draining, offline, or unable to run it. From the pass view: a
+   * disconnected node matches by its type and labels, and only an entry
+   * that names no system or architecture.
+   */
+  private entryStates(
+    stage: GraphStage | undefined,
+    entry: NodeSelector | undefined,
+    owner?: { job: string; stage: string },
+  ): NodeState[] {
+    const view = this.view()
+    const states: NodeState[] = []
+    const seen = new Set<string>()
+    for (const { node, inventory, draining, load } of view.workers) {
+      seen.add(node.fingerprint)
+      if (inventory.stages === false) continue
+      if (
+        stage == null
+          ? !node.labels.includes(SETUP_LABEL)
+          : !this.selectorMatches(entry, node, inventory)
+      )
+        continue
+      const name = node.name
+      const held = this.heldFor(node.fingerprint)
+      if (node.slots === 0 || inventory.slots === 0)
+        states.push({ name, state: 'disabled' })
+      else if (inventory.quarantine != null)
+        states.push({ name, state: 'quarantined', why: inventory.quarantine })
+      else if (draining) states.push({ name, state: 'draining' })
+      else if (
+        held != null &&
+        (held.job !== owner?.job || held.stage !== owner.stage)
+      )
+        states.push({ name, state: 'held', stage: held.stage })
+      else if (load >= Math.min(node.slots, inventory.slots))
+        states.push({
+          name,
+          state: 'busy',
+          with: view.busy
+            .filter((busy) => busy.worker === node.fingerprint)
+            .map((busy) => ({
+              project: busy.project,
+              number: busy.number,
+              stage: busy.stage,
+            })),
+        })
+      else {
+        const fit = stage == null ? undefined : this.fit(stage, node, inventory)
+        states.push(
+          fit == null
+            ? { name, state: 'unfit' }
+            : {
+                name,
+                state: 'unfit',
+                ...(fit.blocked == null ? {} : { blocked: true as const }),
+              },
+        )
+      }
+    }
+    for (const node of this.options.registry.list()) {
+      if (node.role !== 'worker' || seen.has(node.fingerprint)) continue
+      if (this.options.registry.link(node.fingerprint) != null) continue
+      const on = typeof entry === 'string' ? { type: entry } : entry
+      const matches =
+        stage == null
+          ? node.labels.includes(SETUP_LABEL)
+          : on == null ||
+            (on.type !== 'master' &&
+              (on.type == null || node.type === on.type) &&
+              on.os == null &&
+              on.arch == null &&
+              (on.labels ?? []).every((label) => node.labels.includes(label)))
+      if (matches) states.push({ name: node.name, state: 'offline' })
+    }
+    return states
   }
 
   /**
@@ -1812,7 +1977,7 @@ export class Scheduler {
             state: 'failed',
             error: (error as Error).message,
           })
-          this.release(id, stage.name)
+          this.release(id, stage.name, 'Apple signing failed')
         },
       )
       .finally(() => {
@@ -1835,6 +2000,7 @@ export class Scheduler {
       )
       .run(worker.node.fingerprint, this.now(), job, stage.name)
     this.release(job, stage.name)
+    this.placement.drop(job, stage.name)
     this.occupy(worker, job, stage.name)
     this.appendLog(
       job,
@@ -1977,6 +2143,15 @@ export class Scheduler {
     // A worker with no slots is disabled, and a `--vm-host` node runs no
     // stages: neither matches any.
     if (node.slots === 0 || inventory.stages === false) return false
+    return this.selectorMatches(on, node, inventory)
+  }
+
+  /** Whether a worker's type, system, architecture and labels match an entry, whatever its slots. */
+  private selectorMatches(
+    on: NodeSelector | undefined,
+    node: NodeRecord,
+    inventory: FullInventory,
+  ): boolean {
     if (on == null) return true
     if (typeof on === 'string')
       return on === 'master' ? node.host === IN_PROCESS : node.type === on
@@ -2157,8 +2332,18 @@ export class Scheduler {
     }
     // Entry by entry: a free node, else that entry's pool, else the next.
     const cloud = this.options.cloud
+    const owner = { job: id, stage: stage.name }
+    const steps: EntryStep[] = []
     const placement = walkOn(stage, {
-      free: (entry) => this.free(stage, entry, { job: id, stage: stage.name }),
+      free: (entry) => this.free(stage, entry, owner),
+      passed: (index, entry, answer) => {
+        steps.push({
+          index,
+          entry,
+          nodes: this.entryStates(stage, entry, owner),
+          ...(answer == null ? {} : { answer }),
+        })
+      },
       ...(cloud == null
         ? {}
         : {
@@ -2173,7 +2358,9 @@ export class Scheduler {
           }),
     })
     const worker = placement.worker
+    const entries = onEntries(stage)
     if (worker == null) {
+      this.placement.walked(id, stage.name, { entries, steps })
       // A pool starting or holding a machine for it: the stage shows why it waits.
       const reason = placement.reason
       if (reason != null && this.stage(id, stage.name)?.reason !== reason) {
@@ -2192,6 +2379,7 @@ export class Scheduler {
       const key = `${id}/${stage.name}`
       const prepared = this.signing.get(key)
       if (prepared == null || prepared.state === 'pending') {
+        this.placement.walked(id, stage.name, { entries, steps })
         // The picked worker waits for it: no other stage takes it meanwhile.
         this.hold(worker, id, stage.name)
         if (prepared == null) this.prepareSigning(job, stage, key)
@@ -2205,9 +2393,18 @@ export class Scheduler {
       }
       signing = prepared.signing
     }
-    if (!this.locks(job, stage)) return
+    if (!this.locks(job, stage)) {
+      this.placement.walked(id, stage.name, {
+        entries,
+        steps,
+        reason: `Waiting for its locks: ${stage.lock.join(', ')}`,
+      })
+      return
+    }
+    const placed = this.placedOn(worker, placement.entry)
     if (worker.missing.length > 0) {
       this.unlock(id, stage.name)
+      this.placement.walked(id, stage.name, { entries, steps, placed })
       this.prepareTools(id, stage, worker)
       return
     }
@@ -2347,6 +2544,7 @@ export class Scheduler {
       ...(upload == null ? {} : { uploads: { ...upload, reservations } }),
       ...(signing == null ? {} : { apple: signing }),
     }
+    this.placement.walked(id, stage.name, { entries, steps, placed })
     this.startStage(job, stage.name, attempt, token, worker, stage.timeout)
     this.send(worker, 'stage.run', assignment, id, stage.name)
   }
@@ -2364,7 +2562,8 @@ export class Scheduler {
       )
       .run(status, reason ?? null, this.now(), job, name)
     this.unlock(job, name)
-    this.release(job, name)
+    this.release(job, name, `the stage ${status}`)
+    this.placement.drop(job, name)
     this.options.master.change('job', job)
   }
 
@@ -2497,7 +2696,8 @@ export class Scheduler {
       )
       .run(status, this.now(), reason ?? null, id)
     this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(id)
-    this.release(id)
+    this.release(id, undefined, `the run ${status}`)
+    this.placement.drop(id)
     this.options.artifacts?.release(id)
     for (const row of this.stages(id))
       if (row.status === 'queued' || row.status === 'awaiting_approval')
@@ -2901,6 +3101,11 @@ export class Scheduler {
           })),
       }
     })
+  }
+
+  /** A pool machine's event, for the stages and setup waiting on its pool. */
+  poolEvent(event: PoolEvent): void {
+    this.placement.event(event)
   }
 
   /** Hears each append to a stage's log, as it is written. */
