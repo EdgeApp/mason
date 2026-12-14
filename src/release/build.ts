@@ -106,11 +106,35 @@ export const udmTarballName = (version: string): string =>
 
 const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
-/** `bin/masond`: the release's own Node runs Mason's service (lib/cli.js). */
-const launcher = `#!/bin/sh
-# Runs masond, Mason's service, with the Node.js runtime that ships in this release.
+/**
+ * `bin/masond`, with the release's Node.js version (`v24.24.0`) baked in.
+ * Releases that ship the same Node share one runtime at
+ * `<prefix>/node/<version>/`, so its path, and with it a macOS Local Network
+ * grant to that `node`, outlasts updates. A release whose `node/` is still a
+ * real directory (installed by an older installer) gives it to the prefix
+ * when it can write there and the prefix has no runtime of that version,
+ * leaving the link `node -> ../node/<version>`, which keeps the path of a
+ * process already running from the release valid. A release that keeps a
+ * real `node/` (a different runtime of the same version, or a prefix this
+ * launcher may not write) runs it; any other runs the shared one.
+ */
+export const launcherScript = (nodeVersion: string): string => `#!/bin/sh
+# Runs masond, Mason's service, with the Node.js runtime this release ships:
+# its own node/, or the prefix's shared node/${nodeVersion}/.
 dir=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")/.." && pwd)
-exec "$dir/node/bin/node" "$dir/lib/cli.js" "$@"
+prefix=$(CDPATH= cd -- "$dir/.." && pwd)
+node=${nodeVersion}
+shared=$prefix/node/$node
+if [ -d "$dir/node" ] && [ ! -L "$dir/node" ] && [ -x "$dir/node/bin/node" ] &&
+  [ ! -e "$shared" ] && [ ! -L "$shared" ] && [ -w "$prefix" ]; then
+  mkdir -p "$prefix/node" 2>/dev/null &&
+    mv "$dir/node" "$shared" 2>/dev/null &&
+    ln -s "../node/$node" "$dir/node" 2>/dev/null
+fi
+if [ -d "$dir/node" ] && [ ! -L "$dir/node" ]; then
+  exec "$dir/node/bin/node" "$dir/lib/cli.js" "$@"
+fi
+exec "$shared/bin/node" "$dir/lib/cli.js" "$@"
 `
 
 async function sha256(file: string): Promise<string> {
@@ -493,7 +517,13 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
       for (const name of legal)
         copyFileSync(path.join(options.repo, name), path.join(root, name))
       placeBinaries(binaries, platform, root, goCommands)
-      writeFileSync(path.join(root, 'bin', 'masond'), launcher, { mode: 0o755 })
+      // The runtime's own version, which names its shared directory.
+      writeFileSync(path.join(root, 'node-version'), `v${nodeVersion}\n`)
+      writeFileSync(
+        path.join(root, 'bin', 'masond'),
+        launcherScript(`v${nodeVersion}`),
+        { mode: 0o755 },
+      )
       // Whatever the builder's umask, everyone may run it, as a root install needs.
       chmodSync(path.join(root, 'bin', 'masond'), 0o755)
       // 1.x links and service units run <release>/mason.
