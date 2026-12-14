@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- changed: The `mason` command and its JavaScript client are the npm package `@edge.app/mason` (formerly `@edge.app/mason-cli`), with the Go `mason` for macOS on Apple silicon and Linux x86_64 bundled as `bin/mason-<platform>-<arch>` and the engine drivers in `drivers/`: `npm install -D @edge.app/mason` needs nothing compiled or downloaded at install, and `npx --no-install mason` runs it. On another platform the package still installs and the client still connects to a target; `MASON_CLI_BIN` (or `mason` on `PATH`) supplies the binary. `@edge.app/mason-types` is published beside it at the same version. `npm run pack:npm` packs exactly these two tarballs and `SHA256SUMS.npm`, and refuses a tarball over 70 MiB. The release's Go binaries are built with `-s -w`, as `.goreleaser.yml` builds them.
+- removed: The npm service package (the old `@edge.app/mason`, with `masond`), and the per-platform packages `@edge.app/mason-cli-<platform>` and `@edge.app/mason-<platform>`. The service installs from the GitHub release through `install.sh`, as before, and no longer looks for `mason-engine` in an npm package.
+
 ## 2.9.0 (2026-12-15)
 
 - added: A stage's `priority` option, an integer from -100 to 100 (default 0). Each scheduling pass places a run's ready stages highest priority first, then in Masonfile order; runs are still taken oldest first. Graphs stored before it read as 0.

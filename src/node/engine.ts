@@ -15,7 +15,6 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { request, type ClientRequest } from 'node:http'
-import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
@@ -222,27 +221,14 @@ function executable(file: string): boolean {
   }
 }
 
-/** The npm platform package's engine, resolved from the application root. */
-function npmEngine(appRoot: string): string | undefined {
-  const name = `@edge.app/mason-${process.platform}-${process.arch}`
-  try {
-    const manifest = createRequire(path.join(appRoot, 'package.json')).resolve(
-      `${name}/package.json`,
-    )
-    return path.join(path.dirname(manifest), 'bin', 'mason-engine')
-  } catch {
-    return undefined
-  }
-}
-
 export type EngineLookup =
   | { found: true; binary: string }
   | { found: false; message: string }
 
 /**
  * Finds `mason-engine`. A set `MASON_ENGINE_BIN` is the only place looked;
- * otherwise the release's `bin/`, the npm platform package, then a
- * checkout's `dist/engine/bin`, first found wins.
+ * otherwise the release's `bin/`, then a checkout's `dist/engine/bin`,
+ * first found wins.
  */
 export function findEngine(
   env: NodeJS.ProcessEnv,
@@ -258,11 +244,9 @@ export function findEngine(
         }
   for (const candidate of [
     path.join(appRoot, 'bin', 'mason-engine'),
-    npmEngine(appRoot),
     path.join(appRoot, 'dist', 'engine', 'bin', 'mason-engine'),
   ])
-    if (candidate != null && executable(candidate))
-      return { found: true, binary: candidate }
+    if (executable(candidate)) return { found: true, binary: candidate }
   return {
     found: false,
     message:

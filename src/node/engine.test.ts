@@ -256,7 +256,7 @@ describe('mason-engine supervision', function () {
       return file
     }
 
-    it('takes MASON_ENGINE_BIN, then the release, the npm package and the checkout', () => {
+    it('takes MASON_ENGINE_BIN, then the release, then the checkout, and never an npm package', () => {
       const app = path.join(root, 'app')
       mkdirSync(app, { recursive: true })
       writeFileSync(path.join(app, 'package.json'), '{"name":"app"}\n')
@@ -265,10 +265,7 @@ describe('mason-engine supervision', function () {
         message:
           'mason-engine not found (set MASON_ENGINE_BIN, or run make engine-build)',
       })
-      const checkout = exe(
-        path.join(app, 'dist', 'engine', 'bin', 'mason-engine'),
-      )
-      assert.deepEqual(findEngine({}, app), { found: true, binary: checkout })
+      // The retired npm platform package is not consulted, even with its binary.
       const pkg = path.join(
         app,
         'node_modules',
@@ -280,13 +277,12 @@ describe('mason-engine supervision', function () {
         path.join(pkg, 'package.json'),
         JSON.stringify({ name: `@edge.app/mason-${process.platform}` }),
       )
-      // A package without its binary is passed over.
-      assert.deepEqual(findEngine({}, app), { found: true, binary: checkout })
-      const npm = exe(path.join(pkg, 'bin', 'mason-engine'))
-      assert.equal(
-        realpathSync((findEngine({}, app) as { binary: string }).binary),
-        realpathSync(npm),
+      exe(path.join(pkg, 'bin', 'mason-engine'))
+      assert.equal(findEngine({}, app).found, false)
+      const checkout = exe(
+        path.join(app, 'dist', 'engine', 'bin', 'mason-engine'),
       )
+      assert.deepEqual(findEngine({}, app), { found: true, binary: checkout })
       const release = exe(path.join(app, 'bin', 'mason-engine'))
       assert.deepEqual(findEngine({}, app), { found: true, binary: release })
       const set = exe(path.join(root, 'elsewhere', 'mason-engine'))
