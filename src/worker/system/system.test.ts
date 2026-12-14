@@ -38,7 +38,7 @@ import { FakeApple } from '../../test/fakeApple.js'
 import { FakeMac, fakeXcode } from '../../test/fakeMac.js'
 import type { FullInventory } from '../inventory.js'
 import { scanXcodes } from '../inventory.js'
-import { systemInventory, xcodeLaunches } from './index.js'
+import { systemInventory, xcodeLaunches, type SystemRun } from './index.js'
 import {
   checklist,
   performItem,
@@ -1793,5 +1793,55 @@ export async function use(ctx: Stage) {
         )
       },
     )
+  })
+})
+
+describe('A Linux worker started through serve', function () {
+  this.timeout(60_000)
+  it('U1.2 answers worker.state with its apt packages on its first link', async () => {
+    // The worker reads its OS from the platform: this one is Linux.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    let c: Cluster | undefined
+    try {
+      const calls: string[] = []
+      c = await cluster(path.join(root(), 'cluster'), {
+        workers: [
+          {
+            // No node type: nothing the master sends scans its system again.
+            name: 'linux-dev',
+            workerOptions: {
+              systemRun: async (command): ReturnType<SystemRun> => {
+                calls.push(command)
+                return await Promise.resolve(
+                  command === 'dpkg-query'
+                    ? { code: 0, stdout: 'git\ncurl\n', stderr: '' }
+                    : { code: 1, stdout: '', stderr: 'not here' },
+                )
+              },
+            },
+          },
+        ],
+      })
+      const master = c.master.master!
+      const fingerprint = c.fingerprint('linux-dev')
+      await c.until(
+        () => master.scheduler.inventoryOf(fingerprint)?.system?.apt,
+        20000,
+        'the worker’s apt packages',
+      )
+      const link = master.registry.link(fingerprint)!
+      const state = (await link.request('worker.state')) as {
+        inventory: FullInventory
+      }
+      assert.equal(state.inventory.os, 'linux')
+      assert.deepEqual(state.inventory.system?.apt, ['git', 'curl'])
+      // Its first link is still the one it answers on.
+      assert.equal(master.registry.link(fingerprint), link)
+      assert.equal(calls.filter((call) => call === 'dpkg-query').length, 1)
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+      await c?.close()
+    }
   })
 })

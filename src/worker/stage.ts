@@ -354,6 +354,8 @@ export class WorkerRuntime {
   /** Why the last Homebrew bootstrap failed; cleared once Homebrew is there. */
   private brewError: string | undefined
   private refreshing: Promise<void> | undefined
+  /** Whether the last system scan failed; a link that opens tries again. */
+  private systemFailed = false
   /** The VM host's facts, as last read. */
   private vmFacts: VmHostFacts | undefined
   // One table for every methods() call: the node serves requests and streams
@@ -484,6 +486,7 @@ export class WorkerRuntime {
       // A worker that stopped meanwhile has closed its journal.
       if (this.stopped) return
       this.system = system
+      this.systemFailed = false
       const link = this.options.link()
       if (link != null && !link.closed && !this.stopped)
         try {
@@ -492,11 +495,27 @@ export class WorkerRuntime {
           // The next connection sends it.
         }
     })()
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        this.systemFailed = true
+        this.options.log?.(
+          `System scan failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      })
       .finally(() => {
         this.refreshing = undefined
       })
     return await this.refreshing
+  }
+
+  /**
+   * When a link to the master opens: a node with no system facts yet, or
+   * whose last scan failed, scans again, so the master learns them on this
+   * link. Once per link open, never from the flush timer, so a scan that
+   * keeps failing is not retried in a loop.
+   */
+  linkOpened(): void {
+    if (this.stopped || (this.system != null && !this.systemFailed)) return
+    void this.refreshSystem()
   }
 
   /** Reads the VM host's facts; a host that cannot answer keeps its last ones. */
