@@ -1,7 +1,11 @@
 // A run as the node answers it for the run page, its log by number, and
 // the page opened with them: the run page's web tests share these.
 import { screen } from '@testing-library/react'
-import type { RunLogPage, RunPage } from '../../shared/api/index.js'
+import type {
+  RunLogPage,
+  RunPage,
+  RunPageStage,
+} from '../../shared/api/index.js'
 import { nodeInfo, renderApp, shellReplies, type Reply } from './render.js'
 
 const NOW = Date.now()
@@ -219,6 +223,55 @@ export const runFixture = (fields: Partial<RunPage> = {}): RunPage => ({
   },
   ...fields,
 })
+
+/**
+ * A run with its setup: `setup` (on zzz-dev) beside the stages, and its
+ * bubble first in the layout, the rails starting from it.
+ */
+export const withSetup = (
+  run: RunPage,
+  setup: Partial<RunPageStage> = {},
+): RunPage => {
+  const row: RunPageStage = {
+    name: '@setup',
+    kind: 'setup',
+    status: 'succeeded',
+    attempt: 1,
+    started: START - 10_000,
+    finished: START - 1_000,
+    node: 'zzz-dev',
+    ...setup,
+  }
+  const layout = run.layout!
+  return {
+    ...run,
+    setup: row,
+    layout: {
+      ...layout,
+      bubbles: [
+        {
+          name: '@setup',
+          label: 'Setup',
+          kind: 'setup',
+          col: 0,
+          row: 0,
+          status: row.status,
+          waitingFor: [],
+          needs: [],
+          dependents: ['checkout'],
+          ...(row.node == null ? {} : { node: row.node }),
+          ...(row.started == null || row.finished == null
+            ? {}
+            : { took: row.finished - row.started }),
+        },
+        ...layout.bubbles.filter((bubble) => bubble.kind !== 'start'),
+      ],
+      rails: layout.rails.map((rail) =>
+        rail.from === '@start' ? { ...rail, from: '@setup' } : rail,
+      ),
+    },
+  }
+}
 
 /** A log of `lines` lines, answering pages by number as the node does. */
 export const logOf =
