@@ -239,6 +239,59 @@ describe('Run page', () => {
     screen.getByRole('link', { name: 'The whole log of build/ios' })
   })
 
+  it('U5.9 shows why a queued stage waits, as it changes live, and not once it runs', async () => {
+    const base = runFixture()
+    const waiting = 'Waiting for a corona machine to start'
+    const app = open('/runs/r1?stage=publish', {
+      [RUN_PATH]: runFixture({
+        status: 'running',
+        finished: null,
+        stages: [
+          base.stages[0]!,
+          base.stages[1]!,
+          {
+            ...base.stages[2]!,
+            status: 'queued',
+            started: null,
+            finished: null,
+            reason: waiting,
+          },
+        ],
+      }),
+    })
+    await heading('Build 26110902')
+    const facts = (): string =>
+      text(document.querySelector('.m-stagepanel .m-kv')!)
+    await until(() => facts().includes('Waiting'), 'the reason')
+    assert.match(facts(), new RegExp(`Waiting${waiting}`))
+    await act(async () => app.live.socket.accept())
+    const stages = async (publish: Record<string, unknown>): Promise<void> => {
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'run:r1',
+          event: 'stages',
+          data: [
+            ...base.stages.slice(0, 2).map((stage) => ({
+              name: stage.name,
+              kind: stage.kind,
+              status: stage.status,
+              attempt: stage.attempt,
+            })),
+            { name: 'publish', kind: 'stage', attempt: 0, ...publish },
+          ],
+        }),
+      )
+    }
+    await stages({ status: 'queued', reason: 'Falling back to modelo' })
+    await until(
+      () => facts().includes('WaitingFalling back to modelo'),
+      'the live reason',
+    )
+    await stages({ status: 'running', attempt: 1, node: 'beer1' })
+    await until(() => facts().includes('Nodebeer1'), 'the node')
+    assert(!facts().includes('Waiting'), facts())
+  })
+
   it('says when a step does not exist, a run has no log, and retries a log that failed', async () => {
     const app = open('/runs/r1?stage=publish&step=9', {
       [RUN_PATH]: runFixture(),

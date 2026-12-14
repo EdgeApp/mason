@@ -36,6 +36,8 @@ export interface UnitPools {
   unreconcile(account: string): void
   /** Adds a ready machine to a pool. */
   machine(pool: string): void
+  /** Adds a machine being made to a pool, started for a stage (`<job>/<stage>`) or none. */
+  starting(pool: string, owner?: string): void
   /** Makes the master's release unready: still checked (`pending`) or refused; none restores it. */
   release(answer?: { reason: string; pending: boolean }): void
 }
@@ -102,6 +104,7 @@ export function unitPools(
     create: (pool: PoolSetting) => Promise<void>
     backoff: Map<string, { until: number; reason: string }>
     unreconciled: Set<string>
+    startedFor: Map<number, string>
   }
   let release: { reason: string; pending: boolean } | undefined
   inner.installer = (): Release =>
@@ -127,6 +130,16 @@ export function unitPools(
           "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES(?,'ready','s-1vcpu-1gb',0)",
         )
         .run(pool),
+    starting: (pool, owner): void => {
+      const id = Number(
+        master.db
+          .prepare(
+            "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES(?,'creating','s-1vcpu-1gb',0)",
+          )
+          .run(pool).lastInsertRowid,
+      )
+      if (owner != null) inner.startedFor.set(id, owner)
+    },
     release: (answer): void => {
       release = answer
     },

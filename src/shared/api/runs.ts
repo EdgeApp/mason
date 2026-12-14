@@ -123,6 +123,8 @@ export interface RunPageStage {
   finished: number | null
   /** The node it ran on, by name. */
   node?: string
+  /** Why it waits for a node, or why it ended as it did. */
+  reason?: string
 }
 
 /** A run of the same branch and workflow, newest first. */
@@ -298,6 +300,7 @@ export const asRunPage = asObject<RunPage>({
       started: asNullable(asNumber),
       finished: asNullable(asNumber),
       node: asOptional(asString),
+      reason: asOptional(asString),
     }),
   ),
   artifacts: asArray(
