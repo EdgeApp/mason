@@ -11,6 +11,8 @@ import {
 } from './graph.js'
 import { lineAt, plainLog } from '../logText.js'
 import { graphFromJson, runData } from './run.js'
+import { asRunPage } from '../../shared/api/runs.js'
+import { runPageData, type NodeReader } from '../../node/readApi.js'
 
 const at = (layout: Layout, name: string): [number, number] => {
   const bubble = layout.bubbles.find((entry) => entry.name === name)
@@ -398,5 +400,58 @@ describe('Run page data', () => {
     )
     assert.equal(runData(db, 'r1', () => graph)!.buildNumber, '26110202')
     assert.equal(runData(db, 'r0', () => graph)!.buildNumber, null)
+  })
+  it('U5.8 gives a stage why it waits, and the page payload keeps it', () => {
+    const db = new MasterDatabase(new DatabaseSync(':memory:'), () => 0).db
+    db.prepare(
+      "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'phones','Phones','git@github.com:example/phones.git','pipeline',3600,0)",
+    ).run()
+    db.prepare(
+      "INSERT INTO jobs(id,project_id,workflow,number,branch,commit_sha,trigger,status,created,request) VALUES('r1',1,'build',7,'main',?,'push','running',1000,'{}')",
+    ).run('a'.repeat(40))
+    const add = db.prepare(
+      'INSERT INTO job_stages(job_id,name,position,kind,status,worker,started,attempt,reason) VALUES(?,?,?,?,?,?,?,?,?)',
+    )
+    add.run('r1', 'test', 0, 'stage', 'running', 'abc', 2000, 1, null)
+    add.run(
+      'r1',
+      'build/android',
+      1,
+      'stage',
+      'queued',
+      null,
+      null,
+      0,
+      'Waiting for a corona machine to start',
+    )
+    const run = runData(db, 'r1', () => undefined)!
+    assert.deepEqual(
+      run.stages.map((entry) => [entry.name, entry.reason]),
+      [
+        ['test', undefined],
+        ['build/android', 'Waiting for a corona machine to start'],
+      ],
+    )
+    const page = runPageData(
+      {
+        db,
+        graphOf: () => undefined,
+        runOptions: () => ({}),
+        artifactBase: () => '',
+        now: () => 0,
+      } as unknown as NodeReader,
+      'r1',
+      new Set(),
+    )!
+    assert.equal(
+      page.stages[1]!.reason,
+      'Waiting for a corona machine to start',
+    )
+    assert.equal('reason' in page.stages[0]!, false)
+    const cleaned = asRunPage(JSON.parse(JSON.stringify(page)))
+    assert.equal(
+      cleaned.stages[1]!.reason,
+      'Waiting for a corona machine to start',
+    )
   })
 })
