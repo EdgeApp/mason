@@ -65,7 +65,7 @@ describe('The Masonfile for Mason itself', () => {
     const publishing = graphOf({ publish: true, version: '' }).workflows[0]!
     assert.deepEqual(
       publishing.stages.map((stage) => stage.name),
-      ['mason', 'mason-cli', 'npm', 'github'],
+      ['mason', 'mason-cli', 'npm', 'github', 'npm-publish'],
     )
     const github = publishing.stages[3]!
     assert.equal(github.run, 'publishGitHub')
@@ -74,6 +74,11 @@ describe('The Masonfile for Mason itself', () => {
     assert.equal(github.tools?.brew, undefined)
     assert.equal(github.tools?.node, '24')
     assert.ok(source.includes("'src/release/githubPublish.ts'"))
+    const npmPublish = publishing.stages[4]!
+    assert.equal(npmPublish.run, 'publishNpm')
+    assert.deepEqual(npmPublish.needs, ['github'])
+    assert.deepEqual(npmPublish.secrets, ['GITHUB_TOKEN'])
+    assert.equal(npmPublish.tools?.node, '24')
     assert.equal(graphOf({}).workflows[0]!.stages.length, 3)
   })
 
@@ -152,6 +157,76 @@ describe('The Masonfile for Mason itself', () => {
     await assert.rejects(
       publishWith([...files, 'dist/npm/edge.app-mason-2.4.0.tgz']),
       /unexpected dist\/npm\/edge\.app-mason-2\.4\.0\.tgz/,
+    )
+  })
+
+  it('publishes to npm from the release through npmPublish.ts, under latest or next', async () => {
+    const mod = (await import(sourcePath)) as {
+      publishNpm: (ctx: Stage) => Promise<void>
+    }
+    const run = async (
+      version: string,
+      present: (v: string) => string[] = (v) => [
+        `dist/npm/edge.app-mason-types-${v}.tgz`,
+        `dist/npm/edge.app-mason-${v}.tgz`,
+        'dist/npm/SHA256SUMS.npm',
+      ],
+      manifest: Record<string, string> = {
+        version: '2.5.0',
+        masonReleases: 'EdgeApp/mason',
+      },
+    ): Promise<{ execs: [string[], unknown][]; unstashed: string[] }> => {
+      const execs: [string[], unknown][] = []
+      const unstashed: string[] = []
+      const ctx = {
+        run: { commit: 'b'.repeat(40), params: { publish: true, version } },
+        unstash: async (name: string) => {
+          unstashed.push(name)
+        },
+        secret: (name: string) => `secret:${name}`,
+        exec: async (command: string, args: string[], options: unknown) => {
+          execs.push([[command, ...args], options])
+        },
+        fs: {
+          glob: async () => present(version || '2.5.0'),
+          read: async () => JSON.stringify(manifest),
+        },
+      } as unknown as Stage
+      await mod.publishNpm(ctx)
+      return { execs, unstashed }
+    }
+    const release = await run('')
+    assert.deepEqual(release.unstashed, ['npm'])
+    assert.deepEqual(release.execs, [
+      [
+        [
+          'node',
+          'src/release/npmPublish.ts',
+          '--repo',
+          'EdgeApp/mason',
+          '--release',
+          'v2.5.0',
+          '--version',
+          '2.5.0',
+          '--dist-tag',
+          'latest',
+          'dist/npm/edge.app-mason-types-2.5.0.tgz',
+          'dist/npm/edge.app-mason-2.5.0.tgz',
+        ],
+        { env: { GH_TOKEN: 'secret:GITHUB_TOKEN' } },
+      ],
+    ])
+    const dev = await run('2.5.0-dev.1')
+    const args = dev.execs[0]![0]
+    assert.equal(args[args.indexOf('--dist-tag') + 1], 'next')
+    assert.equal(args[args.indexOf('--release') + 1], 'v2.5.0-dev.1')
+    await assert.rejects(
+      run('', (v) => [`dist/npm/edge.app-mason-${v}.tgz`]),
+      /missing dist\/npm\/edge\.app-mason-types-2\.5\.0\.tgz/,
+    )
+    await assert.rejects(
+      run('', undefined, { version: '2.5.0' }),
+      /package\.json names no masonReleases repository/,
     )
   })
 

@@ -208,6 +208,46 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
   )
 }
 
+/**
+ * Publishes the two npm tarballs, already on the GitHub release, through
+ * the repository's `npm-publish.yml` workflow and npm trusted publishing:
+ * `src/release/npmPublish.ts` checks them and the registry, checks the
+ * release serves the same bytes, dispatches the workflow with each
+ * tarball's SHA-256, follows it, and confirms both versions on the registry
+ * with provenance. A release publishes under `latest`, a prerelease under
+ * `next`. `GH_TOKEN` is the project's `GITHUB_TOKEN`, which must be able to
+ * dispatch workflows; no npm token is used.
+ */
+export async function publishNpm(ctx: Stage): Promise<void> {
+  await ctx.unstash('npm')
+  const pkg = JSON.parse(await ctx.fs.read('package.json')) as {
+    version: string
+    masonReleases?: string
+  }
+  if (typeof pkg.masonReleases !== 'string')
+    throw new Error('package.json names no masonReleases repository')
+  const { version, prerelease } = askedVersion(pkg.version, ctx.run.params)
+  const tarballs = (await npmFiles(ctx, version)).filter((file) =>
+    file.endsWith('.tgz'),
+  )
+  await ctx.exec(
+    'node',
+    [
+      'src/release/npmPublish.ts',
+      '--repo',
+      pkg.masonReleases,
+      '--release',
+      `v${version}`,
+      '--version',
+      version,
+      '--dist-tag',
+      prerelease ? 'next' : 'latest',
+      ...tarballs,
+    ],
+    { env: { GH_TOKEN: ctx.secret('GITHUB_TOKEN') } },
+  )
+}
+
 export function setup(m: Setup): void {
   m.apiVersion(1)
   m.workflow(
@@ -219,7 +259,7 @@ export function setup(m: Setup): void {
           type: 'boolean',
           default: false,
           description:
-            'Upload the tarballs, the npm ones included, to the GitHub release for this version.',
+            'Upload the tarballs to the GitHub release for this version, then publish the npm packages from it.',
         },
         version: {
           type: 'string',
@@ -254,8 +294,8 @@ export function setup(m: Setup): void {
         timeout: '3h',
         run: buildNpm,
       })
-      if (m.params.publish === true)
-        w.stage('github', {
+      if (m.params.publish === true) {
+        const github = w.stage('github', {
           needs: [mason, cli, npm],
           on: onMac,
           tools: { node: tools.node },
@@ -263,6 +303,15 @@ export function setup(m: Setup): void {
           timeout: '1h',
           run: publishGitHub,
         })
+        w.stage('npm-publish', {
+          needs: [github],
+          on: onMac,
+          tools: { node: tools.node },
+          secrets: ['GITHUB_TOKEN'],
+          timeout: '1h',
+          run: publishNpm,
+        })
+      }
     },
   )
 }
