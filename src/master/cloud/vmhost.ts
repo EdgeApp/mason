@@ -188,11 +188,28 @@ export class VmHostProvider implements CloudProvider {
       now?: () => number
       /** How often a Proxmox VM's first boot is checked; 15 s. */
       firstBootPollMs?: number
+      /** Hears a VM's first boot start, finish and fail, by its name. */
+      onSetup?: (name: string, text: string) => void
     } = {},
   ) {}
 
   private now(): number {
     return this.options.now?.() ?? Date.now()
+  }
+
+  /** Tells the pool how a VM's first boot goes. */
+  private setupEvent(name: string, text: string): void {
+    this.options.onSetup?.(name, text)
+  }
+
+  /** A VM's first boot failed, with why, for its pool to read and hear. */
+  private setupFailed(
+    name: string,
+    setup: { error?: string },
+    error: string,
+  ): void {
+    setup.error = error
+    this.setupEvent(name, `first boot failed: ${error}`)
   }
 
   /**
@@ -242,6 +259,7 @@ export class VmHostProvider implements CloudProvider {
       })
     const setup: { error?: string } = {}
     this.setups.set(spec.name, setup)
+    this.setupEvent(spec.name, 'first boot started')
     if (proxmox) {
       void this.watchFirstBoot(spec.name, setup)
       return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
@@ -256,17 +274,31 @@ export class VmHostProvider implements CloudProvider {
     void (async (): Promise<void> => {
       const named = await this.host.provision(spec.name, prelude, { asRoot })
       if (named.code !== 0) {
-        setup.error = `Its identity could not be set (${named.code}): ${lastLine(named.output)}`
+        this.setupFailed(
+          spec.name,
+          setup,
+          `Its identity could not be set (${named.code}): ${lastLine(named.output)}`,
+        )
         return
       }
       const result = await this.host.provision(spec.name, spec.userData, {
         asRoot,
       })
-      if (result.code === 0) this.setups.delete(spec.name)
-      else
-        setup.error = `Its first-boot script exited ${result.code}: ${lastLine(result.output)}`
+      if (result.code === 0) {
+        this.setups.delete(spec.name)
+        this.setupEvent(spec.name, 'first boot finished')
+      } else
+        this.setupFailed(
+          spec.name,
+          setup,
+          `Its first-boot script exited ${result.code}: ${lastLine(result.output)}`,
+        )
     })().catch((error: unknown) => {
-      setup.error = `Its first-boot script did not run: ${(error as Error).message}`
+      this.setupFailed(
+        spec.name,
+        setup,
+        `Its first-boot script did not run: ${(error as Error).message}`,
+      )
     })
     return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
   }
@@ -299,7 +331,11 @@ export class VmHostProvider implements CloudProvider {
         // The VM's own failure: its guest agent never answered, or the
         // status read never ended.
         if (agentGaveUp(error)) {
-          setup.error = `Its first-boot script did not report: ${(error as Error).message}`
+          this.setupFailed(
+            name,
+            setup,
+            `Its first-boot script did not report: ${(error as Error).message}`,
+          )
           return
         }
         // A link that dropped or timed out, or the host or its API failing,
@@ -310,10 +346,11 @@ export class VmHostProvider implements CloudProvider {
       const ended = firstBootError(output)
       if (ended === 'done') {
         this.setups.delete(name)
+        this.setupEvent(name, 'first boot finished')
         return
       }
       if (ended != null) {
-        setup.error = ended
+        this.setupFailed(name, setup, ended)
         return
       }
       await new Promise((resolve) =>
