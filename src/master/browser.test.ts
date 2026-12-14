@@ -1,18 +1,15 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, it } from 'mocha'
 import { startNode } from '../node/serve.js'
+import { connectMason } from '../test/masonBrowser.js'
 
-interface Device {
-  command: (name: string, value?: unknown) => Promise<unknown>
-  screenshot: () => Promise<Buffer>
-}
-interface Daemon {
-  attach: (options: object) => Promise<Device>
-  shutdown: (options: object) => Promise<void>
-}
+// Master sign-in in Chrome, driven by Mason's web driver. Skipped unless
+// MASON_WEB_E2E=1; it needs MASON_TEST_ROOT, MASON_ARTIFACTS,
+// MASON_BROWSER_BIN, MASON_DAEMON and MASON_CLIENT_ROOT (the built
+// npm/mason-cli package or a Mason checkout holding it), and MASON_BIN when
+// the daemon's binary is not the client's own. Run it compiled, from lib/.
 const quote = (value: string): string =>
   "'" + value.replaceAll("'", "'\\''") + "'"
 
@@ -26,8 +23,8 @@ describe('Master sign-in in a real browser', () => {
         MASON_TEST_ROOT: parent,
         MASON_ARTIFACTS: artifacts,
         MASON_BROWSER_BIN: browserBin,
-        MAESTRO_D: daemonName,
-        MAESTRO_D_CLIENT_ROOT: clientRoot,
+        MASON_DAEMON: daemonName,
+        MASON_CLIENT_ROOT: clientRoot,
       } = process.env
       assert(parent && artifacts && browserBin && daemonName && clientRoot)
       const root = mkdtempSync(path.join(parent, 'master-browser-'))
@@ -44,17 +41,11 @@ describe('Master sign-in in a real browser', () => {
         `#!/bin/sh\nexec ${quote(browserBin)} --ignore-certificate-errors-spki-list=${quote(pin)} "$@"\n`,
         { mode: 0o700 },
       )
-      const require = createRequire(import.meta.url)
-      // The client root is the npm package, or the maestro-d checkout holding it.
-      const client = [
-        path.join(clientRoot, 'dist/cjs/index.js'),
-        path.join(clientRoot, 'npm/maestro-d/dist/cjs/index.js'),
-      ].find((file) => existsSync(file))
-      assert(client, `No maestro-d client under ${clientRoot}`)
-      const { MaestroD } = require(client) as {
-        MaestroD: { connect: (options: object) => Promise<Daemon> }
-      }
-      const daemon = await MaestroD.connect({ name: daemonName })
+      const daemon = await connectMason({
+        root: clientRoot,
+        name: daemonName,
+        bin: process.env.MASON_BIN,
+      })
       try {
         const device = await daemon.attach({
           device: 'web-mason-master',
@@ -128,9 +119,8 @@ describe('Master sign-in in a real browser', () => {
         })
         await screenshot('master-signed-in.png')
       } finally {
-        await daemon
-          .shutdown({ device: 'web-mason-master' })
-          .catch(() => undefined)
+        // Detach only: the daemon may be shared with other suites.
+        await daemon.detach('web-mason-master').catch(() => undefined)
         await node.close()
       }
     },
