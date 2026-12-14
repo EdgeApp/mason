@@ -17,7 +17,9 @@ import {
   RUN_PATH,
   runFixture,
   text,
+  withSetup,
 } from '../../test/runs.js'
+import { chainLayout } from './model.js'
 import { HOST_WHOLE_RUN } from './RunPage.js'
 
 afterEach(() => cleanup())
@@ -520,6 +522,82 @@ describe('Run page', () => {
       'publish>@end',
     ])
     assert.equal(screen.queryByRole('combobox', { name: 'Workflow' }), null)
+  })
+
+  it('U6.3 opens Setup from its bubble: the head reads Setup, its node and log, no restart and no steps', async () => {
+    const app = open('/runs/r1', { [RUN_PATH]: withSetup(runFixture()) })
+    await heading('Build 26110902')
+    const bubble = document.querySelector<SVGElement>(
+      '.m-gbubble[data-stage="@setup"]',
+    )!
+    assert.equal(
+      bubble.getAttribute('aria-label'),
+      'Setup · succeeded · on zzz-dev · 9s',
+    )
+    assert.equal(text(bubble.querySelector('.m-glabel-box')!), 'Setup')
+    await act(async () => fireEvent.click(bubble))
+    assert.equal(where.path, '/runs/r1?stage=%40setup')
+    const panel = document.querySelector<HTMLElement>('.m-stagepanel')!
+    await until(() => text(panel).includes('Node'), 'the facts')
+    assert.equal(text(panel.querySelector('#stage-title')!), 'Setup')
+    assert.match(text(panel.querySelector('.m-kv')!), /Took9s/)
+    assert.match(text(panel.querySelector('.m-kv')!), /Nodezzz-dev/)
+    await until(
+      () =>
+        app.node.requests.includes(
+          'GET /api/v2/runs/r1/logs?stage=%40setup&from=0&count=500',
+        ),
+      'setup’s log',
+    )
+    screen.getByRole('region', { name: 'Log of Setup' })
+    // An administrator may restart, but not from setup; setup has no steps.
+    assert.equal(screen.queryByRole('button', { name: /Restart/ }), null)
+    assert.equal(panel.querySelector('.m-stagepanel__steps'), null)
+    // A stage still offers both.
+    await act(async () =>
+      fireEvent.click(
+        document.querySelector('.m-gbubble[data-stage="publish"]')!,
+      ),
+    )
+    await screen.findByRole('button', { name: /Restart from publish/ })
+    assert(panel.querySelector('.m-stagepanel__steps') != null)
+  })
+
+  it('U6.5 keeps the Start circle for a run with no setup; a run whose graph is gone starts its chain from setup', async () => {
+    open('/runs/r1?stage=%40setup', { [RUN_PATH]: runFixture() })
+    await heading('Build 26110902')
+    const ends = (): string[] =>
+      [...document.querySelectorAll('.m-gend')].map((end) => text(end))
+    assert.deepEqual(ends(), ['Start', 'End'])
+    assert.equal(document.querySelector('[data-stage="@setup"]'), null)
+    // No setup to choose: the whole run shows.
+    await screen.findByRole('heading', { level: 2, name: /Whole run/ })
+    cleanup()
+    open('/runs/r1', {
+      [RUN_PATH]: {
+        ...withSetup(runFixture(), { status: 'failed', node: undefined }),
+        graph: undefined,
+        layout: undefined,
+      },
+    })
+    await heading('Build 26110902')
+    const rails = [
+      ...document.querySelectorAll<SVGPathElement>('.m-grail'),
+    ].map((rail) => `${rail.dataset.from}>${rail.dataset.to}`)
+    assert.deepEqual(rails, [
+      '@setup>checkout',
+      'checkout>build/ios',
+      'build/ios>publish',
+      'publish>@end',
+    ])
+    assert.deepEqual(ends(), ['End'])
+    const setup = document.querySelector('[data-stage="@setup"]')!
+    assert.equal(setup.getAttribute('data-status'), 'failed')
+    assert.equal(setup.getAttribute('aria-label'), 'Setup · failed · 9s')
+    // Setup alone runs straight to End.
+    const alone = chainLayout([], withSetup(runFixture()).setup)
+    assert.deepEqual(alone.rails, [{ from: '@setup', to: '@end' }])
+    assert.deepEqual(alone.bubbles[0]!.dependents, [])
   })
 
   it('on the host, waits for the end of a live run to show its whole log, and disables what needs the master while it is unreachable', async () => {
