@@ -11,6 +11,10 @@ import type { Graph, GraphStage } from '../pipeline/graph.js'
 import type { FullInventory } from '../worker/inventory.js'
 import type { Link } from '../link/link.js'
 
+/** A selector's type: a string names one. */
+const typeOf = (entry: NodeSelector): string =>
+  typeof entry === 'string' ? entry : (entry.type ?? '')
+
 /** A worker for the harness: its node record and the inventory it reports. */
 export interface HarnessWorker {
   name: string
@@ -54,7 +58,10 @@ export class SchedulerHarness {
   /** What each worker was sent, by name. */
   readonly sent: Array<{ worker: string; method: string; params: unknown }> = []
   /** The pool answers by type; a type missing has no pool. */
-  readonly pools: Record<string, PoolAnswer | undefined> = {}
+  readonly pools: Record<
+    string,
+    Pick<PoolAnswer, 'reason' | 'serving'> | undefined
+  > = {}
   /** Types that make Macs, or not; a type missing is unknown. */
   readonly macs: Record<string, boolean> = {}
   /** The types each pool was asked for, in order. */
@@ -63,7 +70,10 @@ export class SchedulerHarness {
   private runs = 0
 
   constructor(
-    options: Partial<Omit<SchedulerOptions, 'cloud'>> & { cloud?: false } = {},
+    options: Partial<Omit<SchedulerOptions, 'cloud'>> & {
+      /** No cloud, or a cloud of its own instead of the fake by type. */
+      cloud?: false | SchedulerOptions['cloud']
+    } = {},
   ) {
     this.master = new MasterDatabase(this.db, () => 1_000_000)
     this.db
@@ -118,12 +128,17 @@ export class SchedulerHarness {
       ...(cloud === false
         ? {}
         : {
-            cloud: {
-              demand: (type: string): PoolAnswer | undefined => {
+            cloud: cloud ?? {
+              demand: (entry: NodeSelector): PoolAnswer | undefined => {
+                const type = typeOf(entry)
                 this.asked.push(type)
-                return this.pools[type]
+                const answer = this.pools[type]
+                return answer == null
+                  ? undefined
+                  : { pool: type, skipped: [], ...answer }
               },
-              makesMacs: (type: string): boolean | undefined => this.macs[type],
+              makesMacs: (entry: NodeSelector): boolean | undefined =>
+                this.macs[typeOf(entry)],
               draining: (): boolean => false,
             },
           }),

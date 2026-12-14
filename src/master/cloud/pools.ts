@@ -23,6 +23,7 @@ import {
   type ProviderMachine,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
 import {
   NoFreeAddress,
   type HostAddresses,
@@ -555,11 +556,19 @@ export interface PoolMachineAnswer {
   publicAddress?: string
 }
 
-/** Why a stage waits for a pool, and whether the pool is serving it or cannot now. */
+/**
+ * Why a stage waits for a pool, and whether the pool is serving it or
+ * cannot now: the first pool matching its entry that serves it, else the
+ * last one asked, with the pools passed over before it and why.
+ */
 export interface PoolAnswer {
+  /** The pool's name. */
+  pool: string
   reason: string
   /** Starting, waiting for or full of machines: the stage waits on this pool. */
   serving: boolean
+  /** The matching pools before it that cannot serve now, in order. */
+  skipped: Array<{ pool: string; reason: string }>
 }
 
 export interface PoolsOptions {
@@ -720,6 +729,20 @@ export function poolPlatform(
 }
 
 /**
+ * The system and architecture of a pool's machines, as a node selector
+ * names them: from `poolMakesMacs` and `poolPlatform`, so they agree.
+ */
+export function poolMachineFacts(
+  pool: Pick<PoolSetting, 'provider' | 'image'>,
+  hostArch?: 'x64' | 'arm64',
+): { os: 'macos' | 'linux'; arch: 'x64' | 'arm64' } {
+  return {
+    os: poolMakesMacs(pool) ? 'macos' : 'linux',
+    arch: poolPlatform(pool, hostArch).split('-')[1] as 'x64' | 'arm64',
+  }
+}
+
+/**
  * A failure the account's other machines meet too: a link that dropped or
  * timed out, a VM host that is away, a provider's rate limit or outage. A
  * VM host's own answer about one VM (code `host`) is not.
@@ -794,6 +817,11 @@ export class Pools {
     { until: number; reason: string }
   >()
   private readonly retiring = new Set<number>()
+  /** Each Proxmox host's architecture, as last read, and when. */
+  private readonly hostArchs = new Map<
+    string,
+    { arch: 'x64' | 'arm64'; at: number }
+  >()
   /**
    * VM-host accounts whose host did not answer when the master started: each
    * pass reconciles them once their link is up, and their pools make no
@@ -889,14 +917,52 @@ export class Pools {
   pool(name: string): PoolSetting | undefined {
     return this.pools().find((pool) => pool.name === name)
   }
-  forType(type: string): PoolSetting | undefined {
-    return this.pools().find((pool) => pool.type === type)
+
+  /**
+   * The pools whose machines match a node selector, in settings order: the
+   * same type, the system and architecture it names, and every label it
+   * names. A string names a type; `master`, or no type, matches no pool.
+   */
+  poolsFor(entry: NodeSelector): PoolSetting[] {
+    const on = typeof entry === 'string' ? { type: entry } : entry
+    if (on.type == null || on.type === 'master') return []
+    return this.pools().filter((pool) => {
+      if (pool.type !== on.type) return false
+      if (on.os != null || on.arch != null) {
+        const facts = poolMachineFacts(pool, this.hostArch(pool))
+        if (on.os != null && on.os !== facts.os) return false
+        if (on.arch != null && on.arch !== facts.arch) return false
+      }
+      return (on.labels ?? []).every((label) => pool.labels.includes(label))
+    })
   }
 
-  /** Whether the pool for a type makes Macs (NoMac's, or macOS VMs) rather than Linux machines. */
-  makesMacs(type: string): boolean | undefined {
-    const pool = this.forType(type)
-    return pool == null ? undefined : poolMakesMacs(pool)
+  /**
+   * The architecture of a Proxmox pool's host, which its machines share;
+   * no other pool's machines take their host's. Read at most once a
+   * minute per host, since each scheduling pass asks for every waiting
+   * stage's entries and a host's facts come from its stored inventory.
+   * An architecture not yet reported is read again on the next call.
+   */
+  private hostArch(pool: PoolSetting): 'x64' | 'arm64' | undefined {
+    if (pool.provider !== 'proxmox') return undefined
+    const host = hostOf(pool.account)
+    if (host == null) return undefined
+    const known = this.hostArchs.get(host)
+    if (known != null && this.now() - known.at < 60_000) return known.arch
+    const arch = this.options.vmHostArch?.(host)
+    if (arch == null) this.hostArchs.delete(host)
+    else this.hostArchs.set(host, { arch, at: this.now() })
+    return arch
+  }
+
+  /**
+   * Whether the pools matching a selector make Macs (NoMac's, or macOS VMs):
+   * true when any does; undefined when no pool matches.
+   */
+  makesMacs(entry: NodeSelector): boolean | undefined {
+    const pools = this.poolsFor(entry)
+    return pools.length === 0 ? undefined : pools.some(poolMakesMacs)
   }
 
   machines(pool?: string): MachineRow[] {
@@ -996,7 +1062,7 @@ export class Pools {
     )
       return undefined
     const reason = `It runs Mason ${node.version}; the master runs ${github.version}`
-    if (typeof this.installer(pool) !== 'string')
+    if (!('reason' in this.installer(pool)))
       return { reason, replaceable: true }
     // No answer from GitHub yet: hold the machine until there is one.
     return this.assets.has(`${github.repository}@${github.version}`)
@@ -1144,13 +1210,28 @@ export class Pools {
   }
 
   /**
-   * A stage of `type` found no free node. Starts a machine when the type has
-   * a pool with room; answers why the stage waits, and whether the pool is
-   * serving it (starting, waiting for or full of machines) or cannot now.
+   * A stage's entry found no free node. Asks the pools matching it in order:
+   * the first serving it (starting, waiting for or full of machines) wins,
+   * and one that cannot now is passed over, named in `skipped`. Undefined
+   * when no pool matches; else the last pool's answer when none serves.
    */
-  demand(type: string): PoolAnswer | undefined {
-    const pool = this.forType(type)
-    if (pool == null) return undefined
+  demand(entry: NodeSelector): PoolAnswer | undefined {
+    const pools = this.poolsFor(entry)
+    const skipped: PoolAnswer['skipped'] = []
+    for (const [index, pool] of pools.entries()) {
+      const answer = this.demandPool(pool)
+      if (answer.serving || index === pools.length - 1)
+        return { pool: pool.name, ...answer, skipped }
+      skipped.push({ pool: pool.name, reason: answer.reason })
+    }
+    return undefined
+  }
+
+  /**
+   * One pool asked for a machine: starts one when it has room; answers why
+   * the stage waits, and whether the pool serves it or cannot now.
+   */
+  private demandPool(pool: PoolSetting): { reason: string; serving: boolean } {
     const backoff = this.backoff.get(pool.name)
     if (backoff != null && backoff.until > this.now())
       return { reason: backoff.reason, serving: false }
@@ -1180,8 +1261,9 @@ export class Pools {
         serving: true,
       }
     const installer = this.installer(pool)
-    if (typeof installer === 'string')
-      return { reason: installer, serving: false }
+    // A release still being checked serves once GitHub answers: wait for it.
+    if ('reason' in installer)
+      return { reason: installer.reason, serving: installer.pending }
     const machines = this.machines(pool.name)
     if (
       machines.some(
@@ -1224,7 +1306,7 @@ export class Pools {
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
     // its host's two macOS slots.
     const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
-    return pool == null ? undefined : this.demand(pool.type)?.reason
+    return pool == null ? undefined : this.demandPool(pool).reason
   }
 
   /**
@@ -1293,17 +1375,20 @@ export class Pools {
 
   /**
    * The master's own release on GitHub, which a new machine installs as the
-   * public install command does, or why it cannot yet.
+   * public install command does, or why it cannot: `pending` while GitHub
+   * has not answered yet, which a later pass sees.
    */
-  private installer(pool: PoolSetting): Installer | string {
-    const host = hostOf(pool.account)
-    const platform = poolPlatform(
-      pool,
-      host == null ? undefined : this.options.vmHostArch?.(host),
-    )
+  private installer(
+    pool: PoolSetting,
+  ): Installer | { reason: string; pending: boolean } {
+    const platform = poolPlatform(pool, this.hostArch(pool))
     const github = this.options.github?.()
     if (github == null)
-      return 'This master runs no GitHub release of Mason, so cloud machines have none to install'
+      return {
+        reason:
+          'This master runs no GitHub release of Mason, so cloud machines have none to install',
+        pending: false,
+      }
     const key = `${github.repository}@${github.version}`
     const known = this.assets.get(key)
     const stale =
@@ -1326,11 +1411,20 @@ export class Pools {
         .finally(() => this.fetching.delete(key))
     }
     if (known == null)
-      return `Checking release v${github.version} on GitHub for ${pool.name} machines`
+      return {
+        reason: `Checking release v${github.version} on GitHub for ${pool.name} machines`,
+        pending: true,
+      }
     if (known.names == null)
-      return `Cannot read release v${github.version} of ${github.repository} on GitHub: ${known.error}`
+      return {
+        reason: `Cannot read release v${github.version} of ${github.repository} on GitHub for ${pool.name} machines: ${known.error}`,
+        pending: false,
+      }
     if (!known.names.includes(`mason-${github.version}-${platform}.tar.gz`))
-      return `Release v${github.version} of ${github.repository} has no ${platform} tarball for ${pool.name} machines`
+      return {
+        reason: `Release v${github.version} of ${github.repository} has no ${platform} tarball for ${pool.name} machines`,
+        pending: false,
+      }
     return github
   }
 
