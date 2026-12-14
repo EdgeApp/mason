@@ -25,6 +25,9 @@ const finished = new Set([
   'interrupted',
 ])
 
+/** Setup's row in `job_stages`, and its bubble's name. */
+export const SETUP = '@setup'
+
 /** The part of a stage's name shown under its bubble. */
 export function stageLabel(name: string): string {
   return name.split('/').pop() ?? name
@@ -37,7 +40,8 @@ export function stageLabel(name: string): string {
  * exits of one parallel group joins on the group's top row (the full fork
  * and join); any other stage that needs several sits between their rows,
  * so only the rails it needs converge on it. Post stages stack after the
- * main stages, before End.
+ * main stages, before End. With a state for `@setup`, setup's bubble takes
+ * Start's place, and the rails start from it.
  */
 export function layoutGraph(
   stages: LayoutStage[],
@@ -162,18 +166,31 @@ export function layoutGraph(
       ...(took == null ? {} : { took }),
     }
   }
+  const roots = order
+    .filter(
+      (stage) => stage.needs.filter((need) => byName.has(need)).length === 0,
+    )
+    .map((stage) => stage.name)
+  // The first bubble is setup's when the run has a setup row, else Start.
+  const first = states.has(SETUP) ? SETUP : '@start'
   const bubbles: Bubble[] = [
-    {
-      name: '@start',
-      label: 'Start',
-      kind: 'start',
-      col: 0,
-      row: 0,
-      status: 'start',
-      waitingFor: [],
-      needs: [],
-      dependents: [],
-    },
+    first === SETUP
+      ? {
+          ...bubble({ name: SETUP, kind: 'stage', needs: [] }, 'setup', 0, 0),
+          label: 'Setup',
+          dependents: roots,
+        }
+      : {
+          name: '@start',
+          label: 'Start',
+          kind: 'start',
+          col: 0,
+          row: 0,
+          status: 'start',
+          waitingFor: [],
+          needs: [],
+          dependents: [],
+        },
   ]
   const labelled = new Set<string>()
   for (const stage of order) {
@@ -210,11 +227,7 @@ export function layoutGraph(
     dependents: [],
   })
   const rails: Rail[] = [
-    ...order
-      .filter(
-        (stage) => stage.needs.filter((need) => byName.has(need)).length === 0,
-      )
-      .map((stage) => ({ from: '@start', to: stage.name })),
+    ...roots.map((root) => ({ from: first, to: root })),
     ...stages.flatMap((stage) =>
       stage.needs
         .filter((need) => byName.has(need))
@@ -229,7 +242,7 @@ export function layoutGraph(
           ...post.map((stage) => ({ from: stage.name, to: '@end' })),
         ]),
   ]
-  if (stages.length === 0) rails.push({ from: '@start', to: '@end' })
+  if (stages.length === 0) rails.push({ from: first, to: '@end' })
   return {
     bubbles,
     rails,
