@@ -551,7 +551,11 @@ describe('Run page', () => {
       listed,
     )
     assert.match(text(listed), /^Setup/)
-    assert.equal(listed.querySelector('a')!.getAttribute('aria-current'), 'true')
+    assert.equal(
+      listed.querySelector('a')!.getAttribute('aria-current'),
+      'true',
+    )
+    assert.equal(listed.querySelector('a')!.getAttribute('title'), 'Setup')
     await until(
       () =>
         app.node.requests.includes(
