@@ -1,8 +1,9 @@
-// S1: Mason in iOS Safari, on an iPhone simulator driven by maestro-d's
-// JavaScript library (app com.apple.mobilesafari). Skipped unless
+// S1: Mason in iOS Safari, on an iPhone simulator driven by Mason's
+// JavaScript client (app com.apple.mobilesafari). Skipped unless
 // MASON_SAFARI_E2E=1; it needs MASON_SIMULATOR_UDID (a booted simulator),
-// MASON_TEST_ROOT, MASON_ARTIFACTS, MAESTRO_D and MAESTRO_D_CLIENT_ROOT
-// (MAESTRO_D_BIN when maestro-d is not on PATH). Run it compiled, from lib/.
+// MASON_TEST_ROOT, MASON_ARTIFACTS, MASON_DAEMON and MASON_CLIENT_ROOT
+// (MASON_BIN when the daemon's binary is not the client's own). Run it
+// compiled, from lib/.
 //
 // The master and the host serve a leaf certificate for `localhost` (397
 // days, serverAuth, as Safari requires) from a test CA the simulator
@@ -16,31 +17,20 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { branchKey } from '../catalog/platform.js'
 import type { RunningNode } from '../node/serve.js'
 import { insertBuild } from '../store.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import {
+  connectMason,
+  type MasonDaemon as Daemon,
+  type MasonDevice as Device,
+  type MasonNode as Node,
+} from '../test/masonBrowser.js'
 import { localOperator } from './roles.js'
-
-interface Node {
-  type?: string
-  text?: string
-  bounds?: { x: number; y: number; width: number; height: number }
-  children?: Node[]
-}
-interface Device {
-  command: (name: string, value?: unknown) => Promise<unknown>
-  screenshot: () => Promise<Buffer>
-  hierarchy: () => Promise<Node>
-}
-interface Daemon {
-  attach: (options: object) => Promise<Device>
-  detach: (id: string) => Promise<void>
-}
 
 /** A test CA, and a leaf for `localhost` it signed, in `dir`. */
 export function testCertificates(dir: string): {
@@ -120,8 +110,8 @@ describe('Mason in iOS Safari (S1)', function () {
     MASON_SIMULATOR_UDID: udid,
     MASON_TEST_ROOT: parent,
     MASON_ARTIFACTS: artifacts,
-    MAESTRO_D: daemonName,
-    MAESTRO_D_CLIENT_ROOT: clientRoot,
+    MASON_DAEMON: daemonName,
+    MASON_CLIENT_ROOT: clientRoot,
   } = process.env
   let c: Cluster
   let host: RunningNode
@@ -228,23 +218,18 @@ describe('Mason in iOS Safari (S1)', function () {
       30_000,
       'the build, Tess and her group on the host',
     )
-    const require = createRequire(import.meta.url)
-    const client = [
-      path.join(clientRoot, 'dist/cjs/index.js'),
-      path.join(clientRoot, 'npm/maestro-d/dist/cjs/index.js'),
-    ].find((entry) => existsSync(entry))
-    assert(client, `No maestro-d client under ${clientRoot}`)
-    const { MaestroD } = require(client) as {
-      MaestroD: { connect: (options: object) => Promise<Daemon> }
-    }
-    daemon = await MaestroD.connect({ name: daemonName })
+    daemon = await connectMason({
+      root: clientRoot,
+      name: daemonName,
+      bin: process.env.MASON_BIN,
+    })
     device = await daemon.attach({
       device: udid,
       platform: 'ios',
       appId: 'com.apple.mobilesafari',
       artifacts: 'none',
       commandTimeout: 120_000,
-      outputDir: path.join(realpathSync(parent), 'maestro-output'),
+      outputDir: path.join(realpathSync(parent), 'mason-output'),
     })
     // Safari's first launch on a new simulator can drop the link and stay
     // on its start page: open the master until its page shows.
