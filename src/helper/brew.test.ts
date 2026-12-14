@@ -17,6 +17,7 @@ import path from 'node:path'
 import { describe, it } from 'mocha'
 import { softnetReady } from '../vmhost/softnet.js'
 import {
+  asServiceUser,
   installSoftnet,
   newestCommandLineTools,
   perform,
@@ -98,6 +99,8 @@ class BrewMac {
   }
 
   arch = 'arm64'
+  /** What `brew --repository` prints: the prefix, as on Apple silicon. */
+  repository = this.prefix
 
   context(): HelperContext {
     return {
@@ -157,6 +160,11 @@ class BrewMac {
               fail('fatal: unable to access: Could not resolve host')
             if (args[0] === 'ls-remote')
               return { stdout: this.tags, stderr: '' }
+            // A tap the helper clones: the directory is made, nothing more.
+            if (args[0] === 'clone' && args[2]?.includes('/Library/Taps/')) {
+              mkdirSync(args[2], { recursive: true })
+              return ok
+            }
             mkdirSync(path.join(this.prefix, 'bin'), { recursive: true })
             mkdirSync(path.join(this.prefix, 'Library'), { recursive: true })
             writeFileSync(path.join(this.prefix, 'bin', 'brew'), '')
@@ -170,6 +178,8 @@ class BrewMac {
             if (args[0] === '--version')
               return { stdout: 'Homebrew 7.0.20\n', stderr: '' }
             if (args[0] === 'update') return ok
+            if (args[0] === '--repository')
+              return { stdout: `${this.repository}\n`, stderr: '' }
             if (args[0] === 'trust') {
               this.trusted.push(args[2]!)
               this.untrusted.delete(args[2]!)
@@ -542,7 +552,11 @@ describe('Homebrew through the helper', () => {
       mac.context(),
     )
     assert.deepEqual(mac.lines(), [
+      'brew --repository',
+      'git clone https://github.com/openai/homebrew-tools $PREFIX/Library/Taps/openai/homebrew-tools',
       'brew install jq openai/tools/tart',
+      'brew --repository',
+      'git clone https://github.com/owner/homebrew-tap $PREFIX/Library/Taps/owner/homebrew-tap',
       'brew install --cask owner/tap/app',
     ])
     for (const bad of ['a/b/c/d', 'a//b', '/jq', 'jq/', 'Owner/tap/x'])
@@ -658,7 +672,13 @@ describe('Homebrew through the helper', () => {
         `Installed softnet 0.26.0 in ${mac.softnetDir}, set-user-ID root`,
       ],
     })
-    assert(!mac.lines().some((line) => line.startsWith('git ')))
+    // The only git command is the helper's clone of the missing tap.
+    assert.deepEqual(
+      mac.lines().filter((line) => line.startsWith('git ')),
+      [
+        'git clone https://github.com/openai/homebrew-tools $PREFIX/Library/Taps/openai/homebrew-tools',
+      ],
+    )
     // Off macOS there is no Tart.
     await assert.rejects(
       perform('tart.install', {}, new BrewMac('linux').context()),
@@ -781,5 +801,176 @@ describe('Homebrew through the helper', () => {
     )
     assert(!existsSync(writable.softnetDir))
     assert.equal(linked.softnetFetches + writable.softnetFetches, 0)
+  })
+})
+
+describe('Helper commands ignore the service user’s git config', () => {
+  const PAIR = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+  const TAP_CLONE =
+    'git clone https://github.com/openai/homebrew-tools $PREFIX/Library/Taps/openai/homebrew-tools'
+
+  it('U8.1 every command as the service user reads no git config and sends no analytics; a caller’s env adds its keys', async () => {
+    const mac = new BrewMac()
+    mac.untrusted.add('openai/tools/softnet')
+    await perform('tart.install', {}, mac.context())
+    const lines = mac.lines()
+    // Homebrew's ls-remote and clone, the tap clone, brew install, the softnet trust.
+    for (const pattern of [
+      /^git ls-remote /,
+      /^git clone .*Homebrew\/brew/,
+      /^git clone https:\/\/github\.com\/openai\/homebrew-tools /,
+      /^\$PREFIX\/bin\/brew install /,
+      /^\$PREFIX\/bin\/brew trust --formula openai\/tools\/softnet$/,
+    ])
+      assert(
+        lines.some((line) => pattern.test(line)),
+        String(pattern),
+      )
+    const asUser = mac.calls.filter((call) => call.asUser)
+    assert(asUser.length > 0)
+    for (const call of asUser)
+      assert.deepEqual(
+        call.env,
+        { HOMEBREW_NO_ANALYTICS: '1', ...PAIR },
+        [call.command, ...call.args].join(' '),
+      )
+    assert.deepEqual(asServiceUser(mac.context(), { LANG: 'C' }), {
+      asUser: true,
+      cwd: mac.home,
+      env: { HOMEBREW_NO_ANALYTICS: '1', ...PAIR, LANG: 'C' },
+    })
+  })
+
+  it('U8.4 clones a missing tap itself before brew install, once per tap, and none for a core formula or a tap that is there', async () => {
+    const mac = new BrewMac()
+    // A fixture `brew --repository` apart from the prefix.
+    mac.repository = path.join(mac.root, 'repository')
+    await perform(
+      'brew.install',
+      { formulae: ['openai/tools/tart', 'openai/tools/softnet', 'jq'] },
+      mac.context(),
+    )
+    const tapDir = path.join(
+      mac.repository,
+      'Library',
+      'Taps',
+      'openai',
+      'homebrew-tools',
+    )
+    assert.deepEqual(mac.lines(), [
+      'brew --repository',
+      `git clone https://github.com/openai/homebrew-tools ${tapDir}`,
+      'brew install openai/tools/tart openai/tools/softnet jq',
+    ])
+    const clone = mac.calls[1]!
+    assert.equal(clone.asUser, true)
+    assert.equal(clone.cwd, mac.home)
+    assert.equal(clone.env?.GIT_CONFIG_NOSYSTEM, '1')
+    assert.equal(clone.env?.GIT_CONFIG_GLOBAL, '/dev/null')
+    assert(existsSync(tapDir))
+
+    // The tap is there now: no clone the second time.
+    mac.calls.length = 0
+    await perform(
+      'brew.install',
+      { formulae: ['openai/tools/tart'] },
+      mac.context(),
+    )
+    assert.deepEqual(mac.lines(), [
+      'brew --repository',
+      'brew install openai/tools/tart',
+    ])
+
+    // A core formula names no tap: no brew --repository, no clone.
+    const core = new BrewMac()
+    await perform('brew.install', { formulae: ['jq'] }, core.context())
+    assert.deepEqual(core.lines(), ['brew install jq'])
+
+    // Two taps are each cloned once, `homebrew-` named or not; an empty
+    // `brew --repository` falls back to the prefix.
+    const two = new BrewMac()
+    two.repository = ''
+    await perform(
+      'brew.install',
+      {
+        formulae: [
+          'openai/tools/tart',
+          'owner/homebrew-extra/one',
+          'owner/homebrew-extra/two',
+        ],
+      },
+      two.context(),
+    )
+    assert.deepEqual(
+      two.lines().filter((line) => line.startsWith('git ')),
+      [
+        TAP_CLONE,
+        'git clone https://github.com/owner/homebrew-extra $PREFIX/Library/Taps/owner/homebrew-extra',
+      ],
+    )
+  })
+
+  it('refuses an install whose tap cannot be cloned, before brew install', async () => {
+    const mac = new BrewMac()
+    const context = mac.context()
+    const run = context.run
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
+      if (command === 'git' && args[0] === 'clone')
+        throw Object.assign(new Error('Command failed'), {
+          stderr: 'fatal: repository not found\n',
+        })
+      return await run(command, args, options)
+    }
+    await assert.rejects(
+      perform('brew.install', { formulae: ['openai/tools/tart'] }, context),
+      (error: Error) =>
+        error instanceof Refused &&
+        /Could not tap openai\/tools: fatal: repository not found/.test(
+          error.message,
+        ),
+    )
+    assert(!mac.lines().some((line) => line.includes(' install ')))
+  })
+
+  it('U8.2 U8.3 a real git with that environment keeps a public GitHub URL the user’s insteadOf rewrites, and leaves the user’s file as it was', async () => {
+    const mac = new BrewMac()
+    await perform(
+      'brew.install',
+      { formulae: ['openai/tools/tart'] },
+      mac.context(),
+    )
+    const clone = mac.calls.find((call) => call.args[0] === 'clone')!
+    const env = clone.env!
+    const gitconfig = path.join(mac.home, '.gitconfig')
+    writeFileSync(
+      gitconfig,
+      '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n',
+    )
+    const before = readFileSync(gitconfig)
+    const url = 'https://github.com/openai/homebrew-tools'
+    const getUrl = (extra: Record<string, string>): string =>
+      execFileSync('git', ['ls-remote', '--get-url', url], {
+        cwd: mac.home,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: mac.home,
+          XDG_CONFIG_HOME: path.join(mac.home, '.config'),
+          ...extra,
+        },
+        encoding: 'utf8',
+      }).trim()
+    assert.equal(getUrl(env), url)
+    // Without the pair the user's rewrite applies.
+    const { GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL, ...rest } = env
+    assert.deepEqual(
+      [GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL],
+      ['1', '/dev/null'],
+    )
+    assert.equal(getUrl(rest), 'git@github.com:openai/homebrew-tools')
+    assert(readFileSync(gitconfig).equals(before))
   })
 })
