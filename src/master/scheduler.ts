@@ -322,6 +322,21 @@ export const BUSY_STAGES_SQL = `SELECT s.worker worker, s.job_id job, s.name sta
     AND s.status IN ('running','preparing') AND s.worker IS NOT NULL
     AND p.id=j.project_id`
 
+/** How long a worker stays held while its stage's Apple signing is prepared. */
+export const HOLD_MS = 10 * 60_000
+
+/** A worker held for one stage of one run, until a time. */
+export interface Hold {
+  job: string
+  stage: string
+  until: number
+}
+
+/** A stage's placement priority; graphs recorded before stages had one mean 0. */
+export function stagePriority(stage: GraphStage): number {
+  return stage.priority ?? 0
+}
+
 /** A stage's build configs; graphs recorded before stages had them have none. */
 export function stageConfigs(stage: GraphStage): string[] {
   return (stage as { configs?: string[] }).configs ?? []
@@ -520,6 +535,12 @@ export class Scheduler {
   private readonly waiters = new Set<() => void>()
   /** System installs preparing stages asked each worker for: `xcode:<version>`, `simulators:<name>`. */
   private readonly requestedInstalls = new Map<string, Map<string, number>>()
+  /**
+   * Workers held for a stage whose Apple signing is being prepared, by
+   * fingerprint: no other stage or setup takes them until the hold is
+   * released or its time passes.
+   */
+  readonly holds = new Map<string, Hold>()
   /** The current scheduling pass's view of the workers, once a stage needs it. */
   private passView: PassView | undefined
   private inPass = false
@@ -541,6 +562,7 @@ export class Scheduler {
           "UPDATE job_stages SET disconnected=1 WHERE worker=? AND status='running'",
         )
         .run(fingerprint)
+      this.holds.delete(fingerprint)
       this.poke()
     })
   }
@@ -954,6 +976,7 @@ export class Scheduler {
         id,
         name,
       )
+    this.release(id, name)
     this.occupy(worker, id, name)
     this.appendLog(
       id,
@@ -1281,59 +1304,36 @@ export class Scheduler {
       params: this.params(job),
     }
     let states = this.states(id)
-    for (const stage of workflow.stages) {
-      const state = states[stage.name]
-      const row = this.stage(id, stage.name)!
-      if (state === 'running') {
-        this.checkDeadline(fresh, row)
-        continue
-      }
-      if (state === 'awaiting_approval') {
-        if (row.deadline != null && this.now() > Number(row.deadline)) {
-          this.finishStage(
-            id,
-            stage.name,
-            'cancelled',
-            'The approval timed out',
-          )
-          this.cancel(id, `Approval ${stage.name} timed out`)
-        }
-        continue
-      }
-      if (state !== 'queued' || fresh.cancel === 1) continue
-      const decision = decide(stage, states, facts)
-      if (decision === 'wait') continue
-      if (decision === 'skip') {
-        this.finishStage(
-          id,
-          stage.name,
-          'skipped',
-          evaluateWhen(stage.when, facts)
-            ? 'A dependency did not succeed'
-            : 'Its when condition is false',
+    // Stages tried for placement this pass: each is tried at most once.
+    const tried = new Set<string>()
+    for (let more = true; more; ) {
+      const ready: Array<{ stage: GraphStage; position: number }> = []
+      workflow.stages.forEach((stage, position) => {
+        if (tried.has(stage.name)) return
+        const next = this.passStage(fresh, stage, states, facts)
+        if (next === 'place') ready.push({ stage, position })
+        if (next === 'changed') states = this.states(id)
+      })
+      // The highest priority is placed first, then the earliest position.
+      ready.sort(
+        (a, b) =>
+          stagePriority(b.stage) - stagePriority(a.stage) ||
+          a.position - b.position,
+      )
+      for (const { stage } of ready) {
+        tried.add(stage.name)
+        // A stage gathered above that this pass cancelled since (an approval
+        // that timed out cancels the run) is not placed.
+        if (
+          this.stage(id, stage.name)?.status !== 'queued' ||
+          this.job(id)?.cancel === 1
         )
-        states = this.states(id)
-        continue
+          continue
+        this.assign(fresh, stage, workflow)
       }
-      if (stage.kind === 'approval') {
-        this.db
-          .prepare(
-            "UPDATE job_stages SET status='awaiting_approval',started=?,deadline=? WHERE job_id=? AND name=?",
-          )
-          .run(
-            this.now(),
-            stage.approval?.timeout == null
-              ? null
-              : this.now() + stage.approval.timeout * 1000,
-            id,
-            stage.name,
-          )
-        this.options.master.change('job', id)
-        states = this.states(id)
-        continue
-      }
-      this.assign(fresh, stage, workflow)
       states = this.states(id)
+      // A stage that failed at once may settle its dependents in this pass.
+      more = ready.some(({ stage }) => isTerminal(states[stage.name]))
     }
     if (workflow.stages.some((stage) => !isTerminal(states[stage.name]))) return
     // Post stages run one after another once everything else has finished.
@@ -1370,6 +1370,64 @@ export class Scheduler {
         ? 'failed'
         : main,
     )
+  }
+
+  /**
+   * One stage's part of a run's pass: its deadline while running, its
+   * approval's timeout, and a queued stage's skip or approval. `place` when
+   * it is ready for a node; `changed` when its state changed.
+   */
+  private passStage(
+    job: Row,
+    stage: GraphStage,
+    states: Record<string, StageState>,
+    facts: Parameters<typeof decide>[2],
+  ): 'place' | 'changed' | undefined {
+    const id = String(job.id)
+    const state = states[stage.name]
+    const row = this.stage(id, stage.name)!
+    if (state === 'running') {
+      this.checkDeadline(job, row)
+      return undefined
+    }
+    if (state === 'awaiting_approval') {
+      if (row.deadline != null && this.now() > Number(row.deadline)) {
+        this.finishStage(id, stage.name, 'cancelled', 'The approval timed out')
+        this.cancel(id, `Approval ${stage.name} timed out`)
+      }
+      return undefined
+    }
+    if (state !== 'queued' || job.cancel === 1) return undefined
+    const decision = decide(stage, states, facts)
+    if (decision === 'wait') return undefined
+    if (decision === 'skip') {
+      this.finishStage(
+        id,
+        stage.name,
+        'skipped',
+        evaluateWhen(stage.when, facts)
+          ? 'A dependency did not succeed'
+          : 'Its when condition is false',
+      )
+      return 'changed'
+    }
+    if (stage.kind === 'approval') {
+      this.db
+        .prepare(
+          "UPDATE job_stages SET status='awaiting_approval',started=?,deadline=? WHERE job_id=? AND name=?",
+        )
+        .run(
+          this.now(),
+          stage.approval?.timeout == null
+            ? null
+            : this.now() + stage.approval.timeout * 1000,
+          id,
+          stage.name,
+        )
+      this.options.master.change('job', id)
+      return 'changed'
+    }
+    return 'place'
   }
 
   private mainStatus(
@@ -1516,6 +1574,36 @@ export class Scheduler {
     })
   }
 
+  /** The hold on a worker, while its time has not passed. */
+  private heldFor(fingerprint: string): Hold | undefined {
+    const held = this.holds.get(fingerprint)
+    if (held != null && held.until <= this.now()) {
+      this.holds.delete(fingerprint)
+      return undefined
+    }
+    return held
+  }
+
+  /**
+   * Holds a worker for a stage whose signing is being prepared, for
+   * `HOLD_MS` from its first pick. A stage holds one worker: when its walk
+   * picks another, the hold moves.
+   */
+  private hold(worker: WorkerSlot, job: string, stage: string): void {
+    const fingerprint = worker.node.fingerprint
+    const held = this.heldFor(fingerprint)
+    if (held?.job === job && held.stage === stage) return
+    this.release(job, stage)
+    this.holds.set(fingerprint, { job, stage, until: this.now() + HOLD_MS })
+  }
+
+  /** Releases the holds of a run's stage, or of every stage of the run. */
+  private release(job: string, stage?: string): void {
+    for (const [fingerprint, held] of this.holds)
+      if (held.job === job && (stage == null || held.stage === stage))
+        this.holds.delete(fingerprint)
+  }
+
   /**
    * The free worker for one entry of a stage's `on` list (any node for
    * `undefined`), or for setup when there is no stage: connected,
@@ -1526,11 +1614,19 @@ export class Scheduler {
   private free(
     stage: GraphStage | undefined,
     entry: NodeSelector | undefined,
+    owner?: { job: string; stage: string },
   ): WorkerSlot | undefined {
     let best: WorkerSlot | undefined
     let bestLoad = 0
     for (const { node, inventory, draining, load } of this.view().workers) {
       if (inventory.quarantine != null || draining) continue
+      // A worker held for another stage while its signing is prepared.
+      const held = this.heldFor(node.fingerprint)
+      if (
+        held != null &&
+        (held.job !== owner?.job || held.stage !== owner.stage)
+      )
+        continue
       // A `--vm-host` node hosts VMs and runs no stages.
       if (inventory.stages === false) continue
       if (load >= Math.min(node.slots, inventory.slots)) continue
@@ -1723,6 +1819,7 @@ export class Scheduler {
             state: 'failed',
             error: (error as Error).message,
           })
+          this.release(id, stage.name)
         },
       )
       .finally(() => {
@@ -1744,6 +1841,7 @@ export class Scheduler {
         "UPDATE job_stages SET status='preparing',worker=?,started=? WHERE job_id=? AND name=?",
       )
       .run(worker.node.fingerprint, this.now(), job, stage.name)
+    this.release(job, stage.name)
     this.occupy(worker, job, stage.name)
     this.appendLog(
       job,
@@ -2067,7 +2165,7 @@ export class Scheduler {
     // Entry by entry: a free node, else that entry's pool, else the next.
     const cloud = this.options.cloud
     const placement = walkOn(stage, {
-      free: (entry) => this.free(stage, entry),
+      free: (entry) => this.free(stage, entry, { job: id, stage: stage.name }),
       ...(cloud == null
         ? {}
         : {
@@ -2100,11 +2198,12 @@ export class Scheduler {
     if (stage.apple != null) {
       const key = `${id}/${stage.name}`
       const prepared = this.signing.get(key)
-      if (prepared == null) {
-        this.prepareSigning(job, stage, key)
+      if (prepared == null || prepared.state === 'pending') {
+        // The picked worker waits for it: no other stage takes it meanwhile.
+        this.hold(worker, id, stage.name)
+        if (prepared == null) this.prepareSigning(job, stage, key)
         return
       }
-      if (prepared.state === 'pending') return
       this.signing.delete(key)
       if (prepared.state === 'failed') {
         this.appendLog(id, stage.name, `Apple signing: ${prepared.error}\n`)
@@ -2272,6 +2371,7 @@ export class Scheduler {
       )
       .run(status, reason ?? null, this.now(), job, name)
     this.unlock(job, name)
+    this.release(job, name)
     this.options.master.change('job', job)
   }
 
@@ -2404,6 +2504,7 @@ export class Scheduler {
       )
       .run(status, this.now(), reason ?? null, id)
     this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(id)
+    this.release(id)
     this.options.artifacts?.release(id)
     for (const row of this.stages(id))
       if (row.status === 'queued' || row.status === 'awaiting_approval')
