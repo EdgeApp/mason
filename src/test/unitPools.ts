@@ -14,6 +14,10 @@ export type UnitPool = Partial<PoolSetting> &
   Pick<PoolSetting, 'name' | 'type' | 'provider'>
 
 /** In-memory pools whose machines are never made, only counted. */
+type Release =
+  | { repository: string; version: string }
+  | { reason: string; pending: boolean }
+
 export interface UnitPools {
   pools: Pools
   master: MasterDatabase
@@ -88,15 +92,13 @@ export function unitPools(
   } as unknown as PoolsOptions)
   const created: string[] = []
   const inner = made as unknown as {
-    installer: () =>
-      | { repository: string; version: string }
-      | { reason: string; pending: boolean }
+    installer: () => Release
     create: (pool: PoolSetting) => Promise<void>
     backoff: Map<string, { until: number; reason: string }>
     unreconciled: Set<string>
   }
   let release: { reason: string; pending: boolean } | undefined
-  inner.installer = () =>
+  inner.installer = (): Release =>
     release ?? { repository: 'EdgeApp/mason', version: '2.8.0' }
   inner.create = async (pool): Promise<void> => {
     created.push(pool.name)
@@ -118,7 +120,7 @@ export function unitPools(
           "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES(?,'ready','s-1vcpu-1gb',0)",
         )
         .run(pool),
-    release: (answer) => {
+    release: (answer): void => {
       release = answer
     },
   }
