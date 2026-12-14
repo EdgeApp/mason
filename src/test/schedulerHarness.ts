@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { NodeSelector } from '../../types/mason/index.js'
@@ -57,10 +57,12 @@ export class SchedulerHarness {
   readonly links = new Map<string, Link>()
   /** What each worker was sent, by name. */
   readonly sent: Array<{ worker: string; method: string; params: unknown }> = []
-  /** The pool answers by type; a type missing has no pool. */
+  /** The pool answers by type (the pool named for it unless `pool` says); a type missing has no pool. */
   readonly pools: Record<
     string,
-    Pick<PoolAnswer, 'reason' | 'serving'> | undefined
+    | (Omit<PoolAnswer, 'pool' | 'skipped'> &
+        Partial<Pick<PoolAnswer, 'pool' | 'skipped'>>)
+    | undefined
   > = {}
   /** Types that make Macs, or not; a type missing is unknown. */
   readonly macs: Record<string, boolean> = {}
@@ -337,6 +339,22 @@ export class SchedulerHarness {
       ...(worker == null ? {} : { worker: worker.name }),
       ...(row.reason == null ? {} : { reason: String(row.reason) }),
     }
+  }
+
+  /** A stage's log, line by line. */
+  log(job: string, name: string): string[] {
+    return existsSync(this.scheduler.logFile(job, name))
+      ? readFileSync(this.scheduler.logFile(job, name), 'utf8')
+          .split('\n')
+          .slice(0, -1)
+      : []
+  }
+
+  /** A stage's placement lines, without their prefix. */
+  placement(job: string, name: string): string[] {
+    return this.log(job, name)
+      .filter((line) => line.startsWith('Placement: '))
+      .map((line) => line.slice('Placement: '.length))
   }
 
   /** A worker's link closes, and a new one is up at once. */
