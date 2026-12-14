@@ -5,6 +5,15 @@ import type { RunGraph, RunStep, WorkflowSpec } from '../../shared/api/runs.js'
 
 export type { RunGraph, RunStep }
 
+/** One stage of a run as its page reads it. */
+export type RunStageData = StageState & {
+  name: string
+  kind: string
+  attempt: number
+  node?: string
+  reason?: string
+}
+
 export interface RunData {
   id: string
   number: number
@@ -25,15 +34,9 @@ export interface RunData {
   reason: string | null
   params: Record<string, unknown>
   project: { id: number; slug: string; name: string; repository?: string }
-  stages: Array<
-    StageState & {
-      name: string
-      kind: string
-      attempt: number
-      node?: string
-      reason?: string
-    }
-  >
+  stages: RunStageData[]
+  /** The run's setup (`@setup`), when it has one. */
+  setup?: RunStageData
   steps: RunStep[]
   graph?: RunGraph
   artifacts: Array<{ stage: string; name: string; kind: string; size: number }>
@@ -66,10 +69,11 @@ export function runData(
     )
     .get(id) as Record<string, unknown> | undefined
   if (job == null) return undefined
-  const stages = (
+  // Setup's row and the stages', setup first.
+  const rows = (
     db
       .prepare(
-        "SELECT name,kind,status,attempt,worker,started,finished,reason FROM job_stages WHERE job_id=? AND name NOT LIKE '@%' ORDER BY position",
+        "SELECT name,kind,status,attempt,worker,started,finished,reason FROM job_stages WHERE job_id=? AND (name NOT LIKE '@%' OR name='@setup') ORDER BY name<>'@setup',position",
       )
       .all(id) as Array<{
       name: string
@@ -81,7 +85,7 @@ export function runData(
       finished: number | null
       reason: string | null
     }>
-  ).map((row) => {
+  ).map((row): RunStageData => {
     // A node is shown by its name, never its fingerprint: one with none is left out.
     const node =
       row.worker == null
@@ -102,6 +106,8 @@ export function runData(
       ...(row.reason == null ? {} : { reason: row.reason }),
     }
   })
+  const setup = rows[0]?.name === '@setup' ? rows[0] : undefined
+  const stages = setup == null ? rows : rows.slice(1)
   const steps = (
     db
       .prepare(
@@ -184,6 +190,7 @@ export function runData(
       ...(repository == null ? {} : { repository }),
     },
     stages,
+    ...(setup == null ? {} : { setup }),
     steps,
     ...(graph == null ? {} : { graph }),
     artifacts: db
