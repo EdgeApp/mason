@@ -25,7 +25,7 @@ import {
   applyXcodeVersion,
   needsXcode,
   orderInstalls,
-  stageDemand,
+  walkOn,
   withSigningLabel,
   xcodeSpec,
 } from '../../master/scheduler.js'
@@ -879,9 +879,20 @@ describe('Node software', () => {
     assert.deepEqual(log, [])
   })
 
-  it('U7.28 a stage listing node selectors asks one pool for one machine, and signs on each with the label', () => {
+  it('U7.28/U2.7 a stage listing node selectors asks one pool for one machine, and signs on each with the label', () => {
     const stage = (extra: Partial<GraphStage>): GraphStage =>
       ({ name: 's', ...extra }) as GraphStage
+    // With no free node, the walk asks each entry's pool in turn.
+    const poolReason = (
+      on: GraphStage,
+      demand: (type: string) => PoolAnswer | undefined,
+      makesMacs?: (type: string) => boolean | undefined,
+    ): string | undefined =>
+      walkOn(on, {
+        free: () => undefined,
+        demand,
+        ...(makesMacs == null ? {} : { makesMacs }),
+      }).reason
     const asked: string[] = []
     // A pool answers with its reason; a pool that cannot serve says so.
     const cannot = (reason: string): PoolAnswer => ({ reason, serving: false })
@@ -896,7 +907,7 @@ describe('Node software', () => {
       }
     // The first type a pool backs starts the machine; the rest are not asked.
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({
           on: ['master', { os: 'linux' }, 'mac', { type: 'linux-x86' }],
         }),
@@ -910,7 +921,7 @@ describe('Node software', () => {
     assert.deepEqual(asked, ['mac'])
     asked.length = 0
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({ on: [{ type: 'none' }, 'linux'] }),
         demand({ linux: 'Starting a linux machine' }),
       ),
@@ -921,7 +932,7 @@ describe('Node software', () => {
     // full one serves the stage; with none able, the first reason stands.
     asked.length = 0
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({ on: ['linux-x86', 'macos-arm64'] }),
         demand({
           'linux-x86': cannot(
@@ -939,7 +950,7 @@ describe('Node software', () => {
       'The linux pool is at its 2-machine limit',
     ]) {
       assert.equal(
-        stageDemand(
+        poolReason(
           stage({ on: ['linux-x86', 'macos-arm64'] }),
           demand({
             'linux-x86': serving,
@@ -951,7 +962,7 @@ describe('Node software', () => {
     }
     assert.deepEqual(asked, ['linux-x86', 'linux-x86'])
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({ on: ['linux-x86', 'macos-arm64'] }),
         demand({
           'linux-x86': cannot('Backing off after provider errors'),
@@ -964,7 +975,7 @@ describe('Node software', () => {
     // Macs, skipping a Linux pool and an entry naming Linux.
     asked.length = 0
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({
           on: ['linux-x86', { os: 'linux', type: 'other' }, 'macos-arm64'],
           tools: { cocoapods: '1.16.2' },
@@ -979,8 +990,8 @@ describe('Node software', () => {
       'Starting a mac machine',
     )
     assert.deepEqual(asked, ['macos-arm64'])
-    assert.equal(stageDemand(stage({}), demand({})), undefined)
-    assert.equal(stageDemand(stage({ on: 'gone' }), demand({})), undefined)
+    assert.equal(poolReason(stage({}), demand({})), undefined)
+    assert.equal(poolReason(stage({ on: 'gone' }), demand({})), undefined)
     // A signing stage's label goes on every selector of a list.
     const project = { signingLabel: 'signer' } as never
     assert.deepEqual(

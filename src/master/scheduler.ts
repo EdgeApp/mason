@@ -280,6 +280,47 @@ interface Fit {
   blocked?: string
 }
 
+/** A stage or setup in progress on a worker, from the active runs. */
+export interface BusyStage {
+  worker: string
+  job: string
+  stage: string
+  number: number
+  project: string
+}
+
+/** A connected worker as one scheduling pass sees it. */
+interface ViewWorker {
+  node: NodeRecord
+  inventory: FullInventory
+  draining: boolean
+  /** Its stages and setups in progress. */
+  load: number
+}
+
+/**
+ * What one scheduling pass reads of the workers, once: each connected
+ * worker's node, parsed inventory, draining state and load, and the stages
+ * in progress. Every stage placed in the pass filters this view.
+ */
+interface PassView {
+  workers: ViewWorker[]
+  busy: BusyStage[]
+  /** Any worker's inventory, a disconnected one's read once when asked. */
+  inventory(fingerprint: string): FullInventory | undefined
+}
+
+/**
+ * The stages and setups in progress, from the active runs: their jobs found
+ * through `jobs_queue`, then each one's stages by `job_stages`' primary key,
+ * so it never scans `job_stages`.
+ */
+export const BUSY_STAGES_SQL = `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project
+  FROM jobs j CROSS JOIN job_stages s CROSS JOIN projects p
+  WHERE j.status IN ('queued','running') AND s.job_id=j.id
+    AND s.status IN ('running','preparing') AND s.worker IS NOT NULL
+    AND p.id=j.project_id`
+
 /** A stage's build configs; graphs recorded before stages had them have none. */
 export function stageConfigs(stage: GraphStage): string[] {
   return (stage as { configs?: string[] }).configs ?? []
@@ -338,38 +379,53 @@ export function acceptsAndroidLicences(
   return byNodeType || stage.tools?.androidLicenses === 'accept'
 }
 
+/** Where a walk of a stage's `on` list put it: a free worker, or why it waits. */
+export type Placement<W> =
+  | { worker: W; entry: number; reason?: undefined }
+  | { worker?: undefined; reason?: string }
+
 /**
- * Asks the cloud pools for a machine for a stage no free node took: its node
- * types in order, stopping at the first pool that is serving it (starting,
- * waiting for or full of machines), so one machine, never one per selector.
- * A pool that cannot serve it now (its account gone, no installer, backing
- * off, the budget spent) passes to the next type. Answers why the stage
- * waits, or nothing when no pool backs it.
+ * Places a stage by walking its `on` list in order; a stage with no `on` is
+ * one entry that matches any node. For each entry, a free worker that
+ * matches it (`free`) takes the stage. Else that entry's type's pool is
+ * asked: one serving it (starting, waiting for or full of machines) keeps
+ * the stage waiting on it, so one machine, never one per selector. A pool
+ * that cannot serve it now (its account gone, no installer, backing off,
+ * the budget spent), or no pool, passes to the next entry. A stage that
+ * needs Xcode never asks a pool for an entry, or a pool, that can only give
+ * it another system. With no entry placing it, the stage waits with the
+ * first pool reason seen, or none.
  */
-export function stageDemand(
+export function walkOn<W>(
   stage: GraphStage,
-  demand: (type: string) => PoolAnswer | undefined,
-  makesMacs?: (type: string) => boolean | undefined,
-): string | undefined {
+  options: {
+    free: (entry: NodeSelector | undefined, index: number) => W | undefined
+    demand?: (type: string) => PoolAnswer | undefined
+    makesMacs?: (type: string) => boolean | undefined
+  },
+): Placement<W> {
   const xcode = needsXcode(stage)
+  const entries: Array<NodeSelector | undefined> = [...alternatives(stage.on)]
+  if (entries.length === 0) entries.push(undefined)
   let first: string | undefined
-  for (const on of alternatives(stage.on)) {
+  for (const [index, on] of entries.entries()) {
+    const worker = options.free(on, index)
+    if (worker != null) return { worker, entry: index }
+    if (on == null || options.demand == null) continue
     const type = typeof on === 'string' ? on : on.type
     if (type == null || type === 'master') continue
-    // A stage that needs Xcode asks only for Macs: never a pool, or an
-    // entry, that can only give it another system.
     if (
       xcode &&
       ((typeof on === 'object' && on.os != null && on.os !== 'macos') ||
-        makesMacs?.(type) === false)
+        options.makesMacs?.(type) === false)
     )
       continue
-    const answer = demand(type)
+    const answer = options.demand(type)
     if (answer == null) continue
-    if (answer.serving) return answer.reason
+    if (answer.serving) return { reason: answer.reason }
     first ??= answer.reason
   }
-  return first
+  return first == null ? {} : { reason: first }
 }
 
 /**
@@ -460,6 +516,9 @@ export class Scheduler {
   private readonly waiters = new Set<() => void>()
   /** System installs preparing stages asked each worker for: `xcode:<version>`, `simulators:<name>`. */
   private readonly requestedInstalls = new Map<string, Map<string, number>>()
+  /** The current scheduling pass's view of the workers, once a stage needs it. */
+  private passView: PassView | undefined
+  private inPass = false
 
   constructor(readonly options: SchedulerOptions) {
     options.registry.on('connected', (fingerprint: string, link: Link) => {
@@ -553,16 +612,23 @@ export class Scheduler {
         "SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY created, id",
       )
       .all()
-    for (const job of jobs) {
-      try {
-        await this.advance(job)
-      } catch (error) {
-        this.finishJob(
-          String(job.id),
-          'failed',
-          error instanceof Error ? error.message : String(error),
-        )
+    this.inPass = true
+    this.passView = undefined
+    try {
+      for (const job of jobs) {
+        try {
+          await this.advance(job)
+        } catch (error) {
+          this.finishJob(
+            String(job.id),
+            'failed',
+            error instanceof Error ? error.message : String(error),
+          )
+        }
       }
+    } finally {
+      this.inPass = false
+      this.passView = undefined
     }
   }
 
@@ -799,7 +865,7 @@ export class Scheduler {
       return
     }
     const project = this.project(job)
-    const worker = this.pick(undefined, id)
+    const worker = this.free(undefined, undefined)
     if (worker == null) {
       // With no node for setup connected, only a cloud machine can run it.
       const labelled = this.options.registry
@@ -811,8 +877,9 @@ export class Scheduler {
             node.labels.includes(SETUP_LABEL),
         )
       // A `--vm-host` node runs no setup, whatever its labels.
+      const view = this.view()
       const able = labelled.filter(
-        (node) => this.inventory(node.fingerprint)?.stages !== false,
+        (node) => view.inventory(node.fingerprint)?.stages !== false,
       )
       const reason = able.some((node) => node.slots > 0)
         ? undefined
@@ -883,6 +950,7 @@ export class Scheduler {
         id,
         name,
       )
+    this.occupy(worker, id, name)
     this.appendLog(
       id,
       name,
@@ -1376,43 +1444,110 @@ export class Scheduler {
       : (JSON.parse(String(row.inventory)) as FullInventory)
   }
 
-  /** Connected, unquarantined workers matching a selector, least busy first. */
-  private candidates(stage: GraphStage | undefined): WorkerSlot[] {
-    const out: Array<WorkerSlot & { load: number }> = []
+  /**
+   * The current pass's view of the workers, built when a stage first needs
+   * it; outside a pass, a view read now and not kept.
+   */
+  private view(): PassView {
+    if (this.passView != null) return this.passView
+    const workers: ViewWorker[] = []
+    const inventories = new Map<string, FullInventory | undefined>()
+    const busy = (this.db.prepare(BUSY_STAGES_SQL).all() as Row[]).map(
+      (row): BusyStage => ({
+        worker: String(row.worker),
+        job: String(row.job),
+        stage: String(row.stage),
+        number: Number(row.number),
+        project: String(row.project),
+      }),
+    )
+    const loads = new Map<string, number>()
+    for (const entry of busy)
+      loads.set(entry.worker, (loads.get(entry.worker) ?? 0) + 1)
     for (const node of this.options.registry.list()) {
       if (node.role !== 'worker') continue
-      const link = this.options.registry.link(node.fingerprint)
+      if (this.options.registry.link(node.fingerprint) == null) continue
       const inventory = this.inventory(node.fingerprint)
-      if (link == null || inventory == null || inventory.quarantine != null)
-        continue
+      inventories.set(node.fingerprint, inventory)
+      if (inventory == null) continue
+      workers.push({
+        node,
+        inventory,
+        draining: this.options.cloud?.draining(node.fingerprint) === true,
+        load: loads.get(node.fingerprint) ?? 0,
+      })
+    }
+    const view: PassView = {
+      workers,
+      busy,
+      inventory: (fingerprint) => {
+        if (!inventories.has(fingerprint))
+          inventories.set(fingerprint, this.inventory(fingerprint))
+        return inventories.get(fingerprint)
+      },
+    }
+    if (this.inPass) this.passView = view
+    return view
+  }
+
+  /** Counts a stage or setup started or preparing on a worker in the current pass's view. */
+  private occupy(worker: WorkerSlot, job: string, stage: string): void {
+    const view = this.passView
+    if (view == null) return
+    const found = view.workers.find(
+      (entry) => entry.node.fingerprint === worker.node.fingerprint,
+    )
+    if (found != null) found.load += 1
+    const run = this.db
+      .prepare(
+        'SELECT j.number number, p.name project FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id=?',
+      )
+      .get(job)
+    view.busy.push({
+      worker: worker.node.fingerprint,
+      job,
+      stage,
+      number: Number(run?.number ?? 0),
+      project: String(run?.project ?? ''),
+    })
+  }
+
+  /**
+   * The free worker for one entry of a stage's `on` list (any node for
+   * `undefined`), or for setup when there is no stage: connected,
+   * unquarantined, not draining, with a free slot, matching the entry and
+   * able to run the stage, or to install what it lacks first. The least
+   * loaded wins, then the first by name; tools already installed do not rank.
+   */
+  private free(
+    stage: GraphStage | undefined,
+    entry: NodeSelector | undefined,
+  ): WorkerSlot | undefined {
+    let best: WorkerSlot | undefined
+    let bestLoad = 0
+    for (const { node, inventory, draining, load } of this.view().workers) {
+      if (inventory.quarantine != null || draining) continue
       // A `--vm-host` node hosts VMs and runs no stages.
       if (inventory.stages === false) continue
-      if (this.options.cloud?.draining(node.fingerprint) === true) continue
-      const load = Number(
-        (
-          this.db
-            .prepare(
-              "SELECT COUNT(*) n FROM job_stages WHERE worker=? AND status IN ('running','preparing')",
-            )
-            .get(node.fingerprint) as { n: number }
-        ).n,
-      )
       if (load >= Math.min(node.slots, inventory.slots)) continue
+      if (
+        best != null &&
+        (load > bestLoad ||
+          (load === bestLoad && node.name.localeCompare(best.node.name) >= 0))
+      )
+        continue
       // Setup runs the branch's Masonfile: only on nodes labelled for it.
       if (stage == null && !node.labels.includes(SETUP_LABEL)) continue
-      if (stage != null && !this.matches(stage, node, inventory)) continue
+      if (stage != null && !this.matchesEntry(entry, node, inventory)) continue
+      const link = this.options.registry.link(node.fingerprint)
+      if (link == null) continue
       const fit: Fit | undefined =
         stage == null ? { missing: [] } : this.fit(stage, node, inventory)
       if (fit == null || fit.blocked != null) continue
-      out.push({ node, inventory, link, load, ...fit })
+      best = { node, inventory, link, ...fit }
+      bestLoad = load
     }
-    // Workers that already have the stage's tools come before ones that must install them.
-    return out.sort(
-      (a, b) =>
-        Number(a.missing.length > 0) - Number(b.missing.length > 0) ||
-        a.load - b.load ||
-        a.node.name.localeCompare(b.node.name),
-    )
+    return best
   }
 
   /**
@@ -1515,12 +1650,12 @@ export class Scheduler {
 
   /** Why an Xcode a stage asks for runs on no connected node, when every match fails to launch. */
   private neverLaunches(stage: GraphStage): string | undefined {
+    const view = this.view()
     return xcodeNeverLaunches(
       this.options.registry.list().flatMap((node) => {
-        const inventory = this.inventory(node.fingerprint)
-        return node.role !== 'worker' ||
-          inventory == null ||
-          !this.matches(stage, node, inventory)
+        const inventory =
+          node.role === 'worker' ? view.inventory(node.fingerprint) : undefined
+        return inventory == null || !this.matches(stage, node, inventory)
           ? []
           : [
               {
@@ -1535,30 +1670,20 @@ export class Scheduler {
 
   /** Connected workers whose selector and Xcode fit a stage, whatever their load. */
   private candidatesIgnoringLoad(stage: GraphStage): number {
-    return this.options.registry.list().filter((node) => {
-      const inventory = this.inventory(node.fingerprint)
-      return (
-        node.role === 'worker' &&
-        inventory != null &&
-        this.options.registry.link(node.fingerprint) != null &&
+    return this.view().workers.filter(
+      ({ node, inventory }) =>
         this.matches(stage, node, inventory) &&
-        this.fit(stage, node, inventory) != null
-      )
-    }).length
+        this.fit(stage, node, inventory) != null,
+    ).length
   }
 
   /** Connected workers a stage's selector matches, whatever their tools and load; only those on `os` when given. */
   private selectable(stage: GraphStage, os?: string): number {
-    return this.options.registry.list().filter((node) => {
-      const inventory = this.inventory(node.fingerprint)
-      return (
-        node.role === 'worker' &&
-        inventory != null &&
+    return this.view().workers.filter(
+      ({ node, inventory }) =>
         (os == null || inventory.os === os) &&
-        this.options.registry.link(node.fingerprint) != null &&
-        this.matches(stage, node, inventory)
-      )
-    }).length
+        this.matches(stage, node, inventory),
+    ).length
   }
 
   /**
@@ -1615,6 +1740,7 @@ export class Scheduler {
         "UPDATE job_stages SET status='preparing',worker=?,started=? WHERE job_id=? AND name=?",
       )
       .run(worker.node.fingerprint, this.now(), job, stage.name)
+    this.occupy(worker, job, stage.name)
     this.appendLog(
       job,
       stage.name,
@@ -1735,33 +1861,34 @@ export class Scheduler {
       )
   }
 
+  /** Whether a worker matches any entry of a stage's `on` list (any worker, with none). */
   private matches(
     stage: GraphStage,
+    node: NodeRecord,
+    inventory: FullInventory,
+  ): boolean {
+    const choices = alternatives(stage.on)
+    return choices.length === 0
+      ? this.matchesEntry(undefined, node, inventory)
+      : choices.some((on) => this.matchesEntry(on, node, inventory))
+  }
+
+  /** Whether a worker matches one entry of an `on` list; `undefined` matches any. */
+  matchesEntry(
+    on: NodeSelector | undefined,
     node: NodeRecord,
     inventory: FullInventory,
   ): boolean {
     // A worker with no slots is disabled, and a `--vm-host` node runs no
     // stages: neither matches any.
     if (node.slots === 0 || inventory.stages === false) return false
-    const choices = alternatives(stage.on)
-    return (
-      choices.length === 0 ||
-      choices.some((on) => {
-        if (typeof on === 'string')
-          return on === 'master' ? node.host === IN_PROCESS : node.type === on
-        if (on.type != null && node.type !== on.type) return false
-        if (on.os != null && inventory.os !== on.os) return false
-        if (on.arch != null && inventory.arch !== on.arch) return false
-        return (on.labels ?? []).every((label) => node.labels.includes(label))
-      })
-    )
-  }
-
-  private pick(
-    stage: GraphStage | undefined,
-    _job: string,
-  ): WorkerSlot | undefined {
-    return this.candidates(stage)[0]
+    if (on == null) return true
+    if (typeof on === 'string')
+      return on === 'master' ? node.host === IN_PROCESS : node.type === on
+    if (on.type != null && node.type !== on.type) return false
+    if (on.os != null && inventory.os !== on.os) return false
+    if (on.arch != null && inventory.arch !== on.arch) return false
+    return (on.labels ?? []).every((label) => node.labels.includes(label))
   }
 
   /** Called when a worker's link opens: stores its inventory and reconciles what each side thinks runs. */
@@ -1916,41 +2043,51 @@ export class Scheduler {
   ): void {
     const id = String(job.id)
     const stage = withSigningLabel(graphStage, this.project(job))
-    const worker = this.pick(stage, id)
-    if (worker == null) {
+    // Macs match its selectors, yet none has or can install its Xcode: it fails now.
+    if (needsXcode(stage)) {
       const unplaceable = xcodeUnplaceable(
         stage,
         this.selectable(stage, 'macos'),
         this.candidatesIgnoringLoad(stage),
       )
-      if (unplaceable != null)
+      if (unplaceable != null) {
         this.finishStage(
           id,
           stage.name,
           'failed',
           this.neverLaunches(stage) ?? unplaceable,
         )
-      else {
-        // A type backed by a cloud pool starts a machine; the stage shows why it waits.
-        const cloud = this.options.cloud
-        const reason =
-          cloud == null
-            ? undefined
-            : stageDemand(
-                stage,
-                (type) => cloud.demand(type),
-                cloud.makesMacs == null
-                  ? undefined
-                  : (type): boolean | undefined => cloud.makesMacs!(type),
-              )
-        if (reason != null && this.stage(id, stage.name)?.reason !== reason) {
-          this.db
-            .prepare(
-              "UPDATE job_stages SET reason=? WHERE job_id=? AND name=? AND status='queued'",
-            )
-            .run(reason, id, stage.name)
-          this.options.master.change('job', id)
-        }
+        return
+      }
+    }
+    // Entry by entry: a free node, else that entry's pool, else the next.
+    const cloud = this.options.cloud
+    const placement = walkOn(stage, {
+      free: (entry) => this.free(stage, entry),
+      ...(cloud == null
+        ? {}
+        : {
+            demand: (type: string): PoolAnswer | undefined =>
+              cloud.demand(type),
+            ...(cloud.makesMacs == null
+              ? {}
+              : {
+                  makesMacs: (type: string): boolean | undefined =>
+                    cloud.makesMacs!(type),
+                }),
+          }),
+    })
+    const worker = placement.worker
+    if (worker == null) {
+      // A pool starting or holding a machine for it: the stage shows why it waits.
+      const reason = placement.reason
+      if (reason != null && this.stage(id, stage.name)?.reason !== reason) {
+        this.db
+          .prepare(
+            "UPDATE job_stages SET reason=? WHERE job_id=? AND name=? AND status='queued'",
+          )
+          .run(reason, id, stage.name)
+        this.options.master.change('job', id)
       }
       return
     }
