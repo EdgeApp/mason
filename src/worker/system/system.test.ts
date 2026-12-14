@@ -30,6 +30,7 @@ import {
   xcodeSpec,
 } from '../../master/scheduler.js'
 import type { PoolAnswer } from '../../master/cloud/pools.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { RuntimeStore } from '../../master/runtimes.js'
 import { NOMAC_HELPER } from '../../master/runtime.js'
@@ -885,8 +886,8 @@ describe('Node software', () => {
     // With no free node, the walk asks each entry's pool in turn.
     const poolReason = (
       on: GraphStage,
-      demand: (type: string) => PoolAnswer | undefined,
-      makesMacs?: (type: string) => boolean | undefined,
+      demand: (entry: NodeSelector) => PoolAnswer | undefined,
+      makesMacs?: (entry: NodeSelector) => boolean | undefined,
     ): string | undefined =>
       walkOn(on, {
         free: () => undefined,
@@ -895,15 +896,20 @@ describe('Node software', () => {
       }).reason
     const asked: string[] = []
     // A pool answers with its reason; a pool that cannot serve says so.
-    const cannot = (reason: string): PoolAnswer => ({ reason, serving: false })
+    type Answer = Pick<PoolAnswer, 'reason' | 'serving'>
+    const cannot = (reason: string): Answer => ({ reason, serving: false })
+    const typeOf = (entry: NodeSelector): string =>
+      typeof entry === 'string' ? entry : entry.type!
     const demand =
-      (pools: Record<string, string | PoolAnswer>) =>
-      (type: string): PoolAnswer | undefined => {
+      (pools: Record<string, string | Answer>) =>
+      (entry: NodeSelector): PoolAnswer | undefined => {
+        const type = typeOf(entry)
         asked.push(type)
         const answer = pools[type]
+        if (answer == null) return undefined
         return typeof answer === 'string'
-          ? { reason: answer, serving: true }
-          : answer
+          ? { pool: type, reason: answer, serving: true, skipped: [] }
+          : { pool: type, ...answer, skipped: [] }
       }
     // The first type a pool backs starts the machine; the rest are not asked.
     assert.equal(
@@ -985,7 +991,7 @@ describe('Node software', () => {
           other: 'Starting another machine',
           'macos-arm64': 'Starting a mac machine',
         }),
-        (type) => type === 'macos-arm64',
+        (entry) => typeOf(entry) === 'macos-arm64',
       ),
       'Starting a mac machine',
     )

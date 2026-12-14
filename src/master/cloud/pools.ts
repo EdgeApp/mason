@@ -23,6 +23,7 @@ import {
   type ProviderMachine,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
 import {
   NoFreeAddress,
   type HostAddresses,
@@ -555,11 +556,19 @@ export interface PoolMachineAnswer {
   publicAddress?: string
 }
 
-/** Why a stage waits for a pool, and whether the pool is serving it or cannot now. */
+/**
+ * Why a stage waits for a pool, and whether the pool is serving it or
+ * cannot now: the first pool matching its entry that serves it, else the
+ * last one asked, with the pools passed over before it and why.
+ */
 export interface PoolAnswer {
+  /** The pool's name. */
+  pool: string
   reason: string
   /** Starting, waiting for or full of machines: the stage waits on this pool. */
   serving: boolean
+  /** The matching pools before it that cannot serve now, in order. */
+  skipped: Array<{ pool: string; reason: string }>
 }
 
 export interface PoolsOptions {
@@ -717,6 +726,20 @@ export function poolPlatform(
   if (pool.provider === 'tart') return 'linux-arm64'
   if (pool.provider === 'proxmox') return `linux-${hostArch ?? 'x64'}`
   return machinePlatform
+}
+
+/**
+ * The system and architecture of a pool's machines, as a node selector
+ * names them: from `poolMakesMacs` and `poolPlatform`, so they agree.
+ */
+export function poolMachineFacts(
+  pool: Pick<PoolSetting, 'provider' | 'image'>,
+  hostArch?: 'x64' | 'arm64',
+): { os: 'macos' | 'linux'; arch: 'x64' | 'arm64' } {
+  return {
+    os: poolMakesMacs(pool) ? 'macos' : 'linux',
+    arch: poolPlatform(pool, hostArch).split('-')[1] as 'x64' | 'arm64',
+  }
 }
 
 /**
@@ -889,14 +912,37 @@ export class Pools {
   pool(name: string): PoolSetting | undefined {
     return this.pools().find((pool) => pool.name === name)
   }
-  forType(type: string): PoolSetting | undefined {
-    return this.pools().find((pool) => pool.type === type)
+
+  /**
+   * The pools whose machines match a node selector, in settings order: the
+   * same type, the system and architecture it names, and every label it
+   * names. A string names a type; `master`, or no type, matches no pool.
+   */
+  poolsFor(entry: NodeSelector): PoolSetting[] {
+    const on = typeof entry === 'string' ? { type: entry } : entry
+    if (on.type == null || on.type === 'master') return []
+    return this.pools().filter((pool) => {
+      if (pool.type !== on.type) return false
+      if (on.os != null || on.arch != null) {
+        const host = hostOf(pool.account)
+        const facts = poolMachineFacts(
+          pool,
+          host == null ? undefined : this.options.vmHostArch?.(host),
+        )
+        if (on.os != null && on.os !== facts.os) return false
+        if (on.arch != null && on.arch !== facts.arch) return false
+      }
+      return (on.labels ?? []).every((label) => pool.labels.includes(label))
+    })
   }
 
-  /** Whether the pool for a type makes Macs (NoMac's, or macOS VMs) rather than Linux machines. */
-  makesMacs(type: string): boolean | undefined {
-    const pool = this.forType(type)
-    return pool == null ? undefined : poolMakesMacs(pool)
+  /**
+   * Whether the pools matching a selector make Macs (NoMac's, or macOS VMs):
+   * true when any does; undefined when no pool matches.
+   */
+  makesMacs(entry: NodeSelector): boolean | undefined {
+    const pools = this.poolsFor(entry)
+    return pools.length === 0 ? undefined : pools.some(poolMakesMacs)
   }
 
   machines(pool?: string): MachineRow[] {
@@ -1144,13 +1190,28 @@ export class Pools {
   }
 
   /**
-   * A stage of `type` found no free node. Starts a machine when the type has
-   * a pool with room; answers why the stage waits, and whether the pool is
-   * serving it (starting, waiting for or full of machines) or cannot now.
+   * A stage's entry found no free node. Asks the pools matching it in order:
+   * the first serving it (starting, waiting for or full of machines) wins,
+   * and one that cannot now is passed over, named in `skipped`. Undefined
+   * when no pool matches; else the last pool's answer when none serves.
    */
-  demand(type: string): PoolAnswer | undefined {
-    const pool = this.forType(type)
-    if (pool == null) return undefined
+  demand(entry: NodeSelector): PoolAnswer | undefined {
+    const pools = this.poolsFor(entry)
+    const skipped: PoolAnswer['skipped'] = []
+    for (const [index, pool] of pools.entries()) {
+      const answer = this.demandPool(pool)
+      if (answer.serving || index === pools.length - 1)
+        return { pool: pool.name, ...answer, skipped }
+      skipped.push({ pool: pool.name, reason: answer.reason })
+    }
+    return undefined
+  }
+
+  /**
+   * One pool asked for a machine: starts one when it has room; answers why
+   * the stage waits, and whether the pool serves it or cannot now.
+   */
+  private demandPool(pool: PoolSetting): { reason: string; serving: boolean } {
     const backoff = this.backoff.get(pool.name)
     if (backoff != null && backoff.until > this.now())
       return { reason: backoff.reason, serving: false }
@@ -1224,7 +1285,7 @@ export class Pools {
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
     // its host's two macOS slots.
     const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
-    return pool == null ? undefined : this.demand(pool.type)?.reason
+    return pool == null ? undefined : this.demandPool(pool).reason
   }
 
   /**
