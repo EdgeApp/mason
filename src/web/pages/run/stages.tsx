@@ -8,7 +8,7 @@ import { clock } from '../../../shared/format.js'
 import { Icon } from '../../ui/Icon.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { statusOf } from '../../ui/status.js'
-import { STAGE_STATUSES, type StageView } from './model.js'
+import { STAGE_STATUSES, stageTitle, type StageView } from './model.js'
 
 /** The stage-list glyph classes by tone. */
 const GLYPH_TONE: Record<string, string> = {
@@ -119,7 +119,7 @@ function StageTree({
               style={{
                 paddingLeft: `calc(${stage.depth}rem + var(--m-space-4))`,
               }}
-              title={stage.name}
+              title={stageTitle(stage.name)}
               onClick={onChoose}
             >
               <StageGlyph status={stage.status} />

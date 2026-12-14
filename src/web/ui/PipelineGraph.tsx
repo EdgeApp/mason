@@ -130,11 +130,15 @@ export function railPath(
 const statusText = (status: string): string =>
   statusOf(status).word.toLowerCase()
 
-/** A bubble's accessible name and tooltip: name · status · on node · took · waiting for. */
+/**
+ * A bubble's accessible name and tooltip: name · status · on node · took ·
+ * waiting for. Setup's bubble, drawn as a stage's, is named the same way.
+ */
 export function bubbleName(bubble: Bubble): string {
   if (bubble.kind === 'start' || bubble.kind === 'end') return bubble.label
   return [
-    bubble.name,
+    // Setup is named by its label, not its row's name `@setup`.
+    bubble.kind === 'setup' ? bubble.label : bubble.name,
     statusText(bubble.status),
     bubble.node == null ? undefined : `on ${bubble.node}`,
     bubble.took == null ? undefined : duration(bubble.took),
