@@ -168,6 +168,81 @@ describe('Pruning installed releases', () => {
     assert.deepEqual(listed(prefix), ['2.0.1', '2.1.0', 'current'])
   })
 
+  it('U7.6 removes a shared Node runtime only when no kept release names it and no process runs it', function () {
+    const prefix = prefixWith(['0.1.0', '0.2.0', '0.3.0', '0.4.0'], '0.4.0')
+    const names: Record<string, string> = {
+      '0.1.0': 'v24.1.0',
+      '0.2.0': 'v24.1.0',
+      '0.3.0': 'v24.2.0',
+      '0.4.0': 'garbage',
+    }
+    for (const [release, version] of Object.entries(names)) {
+      writeFileSync(path.join(prefix, release, 'node-version'), `${version}\n`)
+      // Writing the file must not reorder the releases.
+      const at = new Date(
+        Date.UTC(2026, 0, 1 + Object.keys(names).indexOf(release)),
+      )
+      utimesSync(path.join(prefix, release), at, at)
+    }
+    for (const version of ['v24.0.0', 'v24.1.0', 'v24.2.0', 'v24.3.0'])
+      mkdirSync(path.join(prefix, 'node', version, 'bin'), { recursive: true })
+    // Not a runtime's name: never touched.
+    mkdirSync(path.join(prefix, 'node', 'notes'))
+    const runtimes = (): string[] =>
+      readdirSync(path.join(prefix, 'node')).sort()
+    // When the processes cannot be listed, every runtime stays.
+    assert.deepEqual(
+      pruneReleases(prefix, ['0.4.0', '0.3.0'], {
+        ...idle,
+        commands: undefined,
+      }).removed,
+      [],
+    )
+    const real = realpathSync(prefix)
+    const commands = [`${real}/node/v24.3.0/bin/node ${real}/0.4.0/lib/cli.js`]
+    // 0.1.0 and 0.2.0 go, and with them v24.1.0, which only they named;
+    // v24.2.0 stays for 0.3.0, v24.3.0 for the process running it.
+    assert.deepEqual(
+      pruneReleases(prefix, ['0.4.0', '0.3.0'], { ...idle, commands }),
+      {
+        removed: ['0.1.0', '0.2.0', 'node/v24.0.0', 'node/v24.1.0'],
+        failed: [],
+      },
+    )
+    assert.deepEqual(runtimes(), ['notes', 'v24.2.0', 'v24.3.0'])
+    // Once nothing runs it, it goes too.
+    assert.deepEqual(pruneReleases(prefix, ['0.4.0', '0.3.0'], idle).removed, [
+      'node/v24.3.0',
+    ])
+    assert.deepEqual(runtimes(), ['notes', 'v24.2.0'])
+    if (process.getuid?.() === 0) this.skip()
+    // One it cannot remove is listed as failed.
+    mkdirSync(path.join(prefix, 'node', 'v24.4.0', 'bin'), { recursive: true })
+    chmodSync(path.join(prefix, 'node'), 0o555)
+    try {
+      assert.deepEqual(pruneReleases(prefix, ['0.4.0', '0.3.0'], idle), {
+        removed: [],
+        failed: ['node/v24.4.0'],
+      })
+    } finally {
+      chmodSync(path.join(prefix, 'node'), 0o755)
+    }
+  })
+
+  it('U7.7 leaves the own node/ of a release without node-version (2.8.0)', () => {
+    const prefix = prefixWith(['2.8.0', '2.9.0'], '2.9.0')
+    mkdirSync(path.join(prefix, '2.8.0', 'node', 'bin'), { recursive: true })
+    writeFileSync(path.join(prefix, '2.8.0', 'node', 'bin', 'node'), '')
+    writeFileSync(path.join(prefix, '2.9.0', 'node-version'), 'v24.24.0\n')
+    mkdirSync(path.join(prefix, 'node', 'v24.24.0', 'bin'), { recursive: true })
+    assert.deepEqual(
+      pruneReleases(prefix, ['2.9.0', '2.8.0'], idle).removed,
+      [],
+    )
+    assert(existsSync(path.join(prefix, '2.8.0', 'node', 'bin', 'node')))
+    assert.deepEqual(readdirSync(path.join(prefix, 'node')), ['v24.24.0'])
+  })
+
   /** A release tarball holding these entries, each a small file. */
   function tarballWith(version: string, entries: string[]): string {
     const source = scratch()
