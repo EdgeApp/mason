@@ -66,7 +66,13 @@ export class SchedulerHarness {
   readonly macs: Record<string, boolean> = {}
   /** The types each pool was asked for, in order. */
   readonly asked: string[] = []
+  /** The master's clock, in ms; tests move it. */
+  clock = 1_000_000
   private readonly project: Project
+  private readonly listeners = new Map<
+    string,
+    Array<(...args: unknown[]) => void>
+  >()
   private runs = 0
 
   constructor(
@@ -75,7 +81,7 @@ export class SchedulerHarness {
       cloud?: false | SchedulerOptions['cloud']
     } = {},
   ) {
-    this.master = new MasterDatabase(this.db, () => 1_000_000)
+    this.master = new MasterDatabase(this.db, () => this.clock)
     this.db
       .prepare(
         "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'app','App','https://example.test/app.git','pipeline',3600,0)",
@@ -104,7 +110,12 @@ export class SchedulerHarness {
       get: (fingerprint: string) =>
         this.nodes.find((node) => node.fingerprint === fingerprint),
       link: (fingerprint: string) => this.links.get(fingerprint),
-      on: () => undefined,
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        this.listeners.set(event, [
+          ...(this.listeners.get(event) ?? []),
+          listener,
+        ])
+      },
     } as unknown as NodeRegistry
     const { cloud, ...rest } = options
     this.scheduler = new Scheduler({
@@ -326,6 +337,12 @@ export class SchedulerHarness {
       ...(worker == null ? {} : { worker: worker.name }),
       ...(row.reason == null ? {} : { reason: String(row.reason) }),
     }
+  }
+
+  /** A worker's link closes, and a new one is up at once. */
+  linkClosed(name: string): void {
+    for (const listener of this.listeners.get('disconnected') ?? [])
+      listener(`fp-${name}`)
   }
 
   /** One scheduling pass. */
