@@ -67,6 +67,16 @@ this same release on them.
 - `… | bash -s -- uninstall worker` stops the service and removes the programs
   (`/opt/mason`, `/usr/local/bin/mason` and `/usr/local/bin/masond`); the data
   directory is kept.
+- The install directory (`/opt/mason`, or `~/.mason/app` with `--user`) holds
+  each release in `<version>/`, the `current` link, and the Node.js runtime
+  the releases run in `node/<node version>/` (`node/v24.24.0/`). Releases
+  that ship the same Node share that one runtime, so its path stays the same
+  across Mason updates and macOS keeps its Local Network approval for it,
+  which it ties to the program's path. A release whose Node of that version
+  is a different build keeps and runs its own `node/`. A release installed by
+  an installer from before this layout moves its runtime there the first time
+  `masond` starts as an account that can write the install directory (root,
+  for `/opt/mason`).
 - `… | bash -s -- --cli` installs only `mason`, from the release's CLI archive
   (checked against `SHA256SUMS.cli`), in `/opt/mason-cli`, or `~/.mason/cli`
   and `~/.local/bin/mason` with `--user`. It takes no role, and `mason update`
@@ -298,7 +308,8 @@ restart into it once the requests it is serving are done; a helper that does
 not answer is restarted by its service manager as root, and the update says
 when it could not be. It keeps the new release and the one that ran before
 it, and removes older releases and failed installs from the install directory
-(`/opt/mason`, or `~/.mason/app` for a user install). Worker updates the
+(`/opt/mason`, or `~/.mason/app` for a user install), and the Node runtimes in
+its `node/` that no remaining release names and no process runs. Worker updates the
 master pushes do the same: the helper answers the push, restarts the worker,
 and restarts itself once no other request is in progress, taking no new one
 meanwhile.
