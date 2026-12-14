@@ -783,7 +783,7 @@ export class Master {
         demand: (entry): PoolAnswer | undefined => this.pools.demand(entry),
         makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
         draining: (fingerprint): boolean => this.pools.draining(fingerprint),
-        setupDemand: (): string | undefined => this.pools.setupDemand(),
+        setupDemand: (): PoolAnswer | undefined => this.pools.setupAnswer(),
       },
     })
     this.feed = new RunFeed(this.database, this.scheduler.logged)
@@ -1298,7 +1298,9 @@ export class Master {
         this.cloudAccounts.get(account)?.key,
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
-      busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
+      // A machine held for a stage's Apple signing is in use, too.
+      busy: (fingerprint): boolean =>
+        this.scheduler.busy(fingerprint) || this.scheduler.held(fingerprint),
       vmHost: (fingerprint): RemoteVmHost | undefined =>
         this.vmHosts.get(fingerprint),
       vmHostBackend: (fingerprint): string | undefined =>
@@ -1329,6 +1331,10 @@ export class Master {
       },
     })
     this.cloudSpend.register(this.pools.spendSource())
+    // A pool machine's events reach the stages and setups waiting on its pool.
+    this.pools.events.add((event) => {
+      this.scheduler.poolEvent(event)
+    })
     this.onward = new OnwardConnections()
     this.testMachines = new TestMachines({
       database: this.database,
