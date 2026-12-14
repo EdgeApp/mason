@@ -13,10 +13,12 @@ import { ProxmoxHost } from '../vmhost/proxmox.js'
 import { vmHostMethods } from '../worker/vmhost.js'
 import {
   RemoteVmHost,
+  StoredVmHostFacts,
   VmHostCapacity,
   VmHosts,
   VmHostUnavailable,
 } from './vmhosts.js'
+import { SchedulerHarness } from '../test/schedulerHarness.js'
 
 const resources = {
   cores: 10,
@@ -104,6 +106,36 @@ const facts = (extra: Partial<TartFacts> = {}): TartFacts => ({
   vms: [],
   images: [],
   ...extra,
+})
+
+describe('Stored VM host facts', () => {
+  it('reads a node’s facts once, and again only after its inventory is stored', () => {
+    const facts = new Map<string, VmHostFacts>()
+    const reads: string[] = []
+    const stored = new StoredVmHostFacts((fingerprint) => {
+      reads.push(fingerprint)
+      return facts.get(fingerprint)
+    })
+    const h = new SchedulerHarness({
+      inventoryStored: (fingerprint): void => {
+        stored.forget(fingerprint)
+      },
+    })
+    // A host that has reported none is not read again on each lookup.
+    for (let i = 0; i < 5; i++) assert.equal(stored.get('fp-pve'), undefined)
+    assert.deepEqual(reads, ['fp-pve'])
+    const proxmox = {
+      backend: 'proxmox',
+      arch: 'arm64',
+    } as unknown as VmHostFacts
+    facts.set('fp-pve', proxmox)
+    assert.equal(stored.get('fp-pve'), undefined)
+    // Storing the node's inventory makes the next lookup read it.
+    h.worker({ name: 'pve' })
+    assert.equal(stored.get('fp-pve'), proxmox)
+    assert.equal(stored.get('fp-pve'), proxmox)
+    assert.deepEqual(reads, ['fp-pve', 'fp-pve'])
+  })
 })
 
 describe('VM hosts on the master', () => {
