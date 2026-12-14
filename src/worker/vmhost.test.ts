@@ -3,10 +3,12 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { mock } from 'node:test'
 import { describe, it } from 'mocha'
 import { Link, LinkError } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
 import type { TartFacts } from '../shared/api/vmHosts.js'
+import type { SystemRun } from './system/index.js'
 import { FakeTart } from '../test/fakeTart.js'
 import { VmHost } from '../vmhost/host.js'
 import { imageById } from '../vmhost/images.js'
@@ -865,5 +867,166 @@ describe('vmhost answers on a Mac', () => {
       link,
     )
     assert.equal(reads, 2)
+  })
+})
+
+/**
+ * A worker with no VM host, its system scan run by `run`, and its link to a
+ * master made only when the test opens it, as `serve` does.
+ */
+function scanner(options: {
+  run: SystemRun
+  assignment?: () =>
+    | { name: string; type: string; labels: string[] }
+    | undefined
+}): {
+  runtime: WorkerRuntime
+  logs: string[]
+  inventories: Array<{ system?: unknown }>
+  open: () => void
+} {
+  const dir = root()
+  const applications = path.join(dir, 'Applications')
+  mkdirSync(applications)
+  const logs: string[] = []
+  const inventories: Array<{ system?: unknown }> = []
+  const held: { link?: Link } = {}
+  const runtime: WorkerRuntime = new WorkerRuntime({
+    dir,
+    db: new DatabaseSync(path.join(dir, 'worker.sqlite')),
+    version: '2.8.0',
+    link: () => held.link,
+    assignment: options.assignment ?? ((): undefined => undefined),
+    applications,
+    helperSocket: path.join(dir, 'helper.sock'),
+    helperWatchMs: 3_600_000,
+    systemRun: options.run,
+    helper: async (): Promise<unknown> => await Promise.resolve(null),
+    log: (line) => logs.push(line),
+  })
+  const open = (): void => {
+    const [a, b] = memoryPair()
+    // The master's end of the link.
+    void new Link(a, {
+      localRole: 'master',
+      peerRole: 'worker',
+      dialer: true,
+      methods: {
+        events: {
+          'node.inventory': (params): void => {
+            inventories.push(
+              (params as { inventory: { system?: unknown } }).inventory,
+            )
+          },
+        },
+      },
+    })
+    held.link = new Link(b, {
+      localRole: 'worker',
+      peerRole: 'master',
+      dialer: false,
+      methods: runtime.methods(),
+    })
+  }
+  return { runtime, logs, inventories, open }
+}
+
+/** A Linux node's answers: dpkg lists two packages, nothing else is there. */
+function linuxRun(calls: string[]): SystemRun {
+  return async (command) => {
+    calls.push(command)
+    return await Promise.resolve(
+      command === 'dpkg-query'
+        ? { code: 0, stdout: 'git\ncurl\n', stderr: '' }
+        : { code: 1, stdout: '', stderr: 'not here' },
+    )
+  }
+}
+
+describe('a worker’s system scan', () => {
+  it('U1.1 a scan that fails at start is logged, and runs again when the link opens', async () => {
+    const calls: string[] = []
+    let asked = 0
+    const node = scanner({
+      run: linuxRun(calls),
+      // Like serve's assignment before its variable was declared.
+      assignment: () => {
+        if (asked++ === 0)
+          throw new ReferenceError(
+            "Cannot access 'localAssignment' before initialization",
+          )
+        return undefined
+      },
+    })
+    await node.runtime.start()
+    await until(() => node.logs.length > 0)
+    assert.deepEqual(node.logs, [
+      "System scan failed: Cannot access 'localAssignment' before initialization",
+    ])
+    assert.equal(calls.length, 0)
+    assert.equal(node.runtime.inventory().system, undefined)
+    node.open()
+    node.runtime.linkOpened()
+    await until(() => node.inventories.length > 0)
+    assert.notEqual(node.inventories[0]!.system, undefined)
+    assert.notEqual(node.runtime.inventory().system, undefined)
+    assert.equal(node.logs.length, 1)
+    await node.runtime.stop()
+  })
+
+  it('U1.3 a scan that succeeded at start is not repeated when the link opens', async () => {
+    const calls: string[] = []
+    const node = scanner({ run: linuxRun(calls) })
+    await node.runtime.start()
+    await until(() => node.runtime.inventory().system != null)
+    const scanned = calls.length
+    assert(scanned > 0)
+    node.open()
+    node.runtime.linkOpened()
+    node.runtime.linkOpened()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(calls.length, scanned)
+    assert.equal(node.inventories.length, 0)
+    // A refresh asked for directly still scans and sends.
+    await node.runtime.refreshSystem()
+    await until(() => node.inventories.length === 1)
+    assert.equal(calls.length, scanned * 2)
+    assert.deepEqual(node.logs, [])
+    await node.runtime.stop()
+  })
+
+  it('U1.4 a scan that keeps failing is retried and logged once per link open, never by the flush timer', async () => {
+    mock.timers.enable({ apis: ['setInterval'] })
+    try {
+      let scans = 0
+      const node = scanner({
+        run: async (): Promise<never> => {
+          scans++
+          return await Promise.reject(new Error('dpkg-query hung up'))
+        },
+      })
+      await node.runtime.start()
+      await until(() => node.logs.length === 1)
+      node.open()
+      node.runtime.linkOpened()
+      await until(() => node.logs.length === 2)
+      assert.deepEqual(node.logs, [
+        'System scan failed: dpkg-query hung up',
+        'System scan failed: dpkg-query hung up',
+      ])
+      const tried = scans
+      assert(tried > 0)
+      assert.equal(node.runtime.inventory().system, undefined)
+      // Many flush ticks, and a flush asked for directly.
+      mock.timers.tick(250 * 40)
+      node.runtime.flushSoon()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(node.logs.length, 2)
+      assert.equal(scans, tried)
+      assert.equal(node.inventories.length, 0)
+      await node.runtime.stop()
+    } finally {
+      mock.timers.reset()
+    }
   })
 })
