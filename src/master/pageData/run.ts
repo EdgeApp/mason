@@ -26,7 +26,13 @@ export interface RunData {
   params: Record<string, unknown>
   project: { id: number; slug: string; name: string; repository?: string }
   stages: Array<
-    StageState & { name: string; kind: string; attempt: number; node?: string }
+    StageState & {
+      name: string
+      kind: string
+      attempt: number
+      node?: string
+      reason?: string
+    }
   >
   steps: RunStep[]
   graph?: RunGraph
@@ -63,7 +69,7 @@ export function runData(
   const stages = (
     db
       .prepare(
-        "SELECT name,kind,status,attempt,worker,started,finished FROM job_stages WHERE job_id=? AND name NOT LIKE '@%' ORDER BY position",
+        "SELECT name,kind,status,attempt,worker,started,finished,reason FROM job_stages WHERE job_id=? AND name NOT LIKE '@%' ORDER BY position",
       )
       .all(id) as Array<{
       name: string
@@ -73,6 +79,7 @@ export function runData(
       worker: string | null
       started: number | null
       finished: number | null
+      reason: string | null
     }>
   ).map((row) => {
     // A node is shown by its name, never its fingerprint: one with none is left out.
@@ -91,6 +98,8 @@ export function runData(
       finished: row.finished,
       worker: node ?? null,
       ...(node == null ? {} : { node }),
+      // Why it waits, or why it ended so.
+      ...(row.reason == null ? {} : { reason: row.reason }),
     }
   })
   const steps = (

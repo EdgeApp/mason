@@ -536,7 +536,7 @@ other nodes; this keeps every stage able to finish without the master.
 | `cache` | `[{ key: string, paths: string[] }]` restored before and saved after, per node. |
 | `continueOnError` | A failure marks the stage and run `unstable` instead of failed. |
 | `requireSuccess` | Skip this stage if a dependency was `unstable`. |
-| `priority` | An integer from -100 to 100, default 0. When several of a run's stages are ready at once, the highest priority is placed first, then the earliest in the Masonfile. Placement happens before a stage's function runs, so a `sleep` in `run` cannot reserve a machine; `priority` does. A node picked for a stage whose Apple signing is still being prepared is held for it, up to 10 minutes. |
+| `priority` | An integer from -100 to 100, default 0. When several of a run's stages are ready at once, the highest priority is placed first, then the earliest in the Masonfile. Placement happens before a stage's function runs, so a `sleep` in `run` cannot reserve a machine; `priority` does. A node picked for a stage whose Apple signing is still being prepared keeps one of its slots for it, up to 10 minutes from the first pick. |
 
 ### Custom workspace paths
 
