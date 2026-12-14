@@ -11,10 +11,15 @@ import type { LiveRun, LiveStage, LiveStep } from '../../../shared/live.js'
 import type { LiveFrame, LiveSubscribe } from '../../live/LiveClient.js'
 import { useLiveClient } from '../../live/LiveProvider.js'
 
+/** Setup's name in the `stages` frame. */
+export const SETUP = '@setup'
+
 /** What /live said about the run since the page read it. */
 export interface LiveRunState {
   summary: LiveRun['summary'] | undefined
   stages: LiveStage[] | undefined
+  /** The run's setup (`@setup`), which the `stages` frame sends first. */
+  setup: LiveStage | undefined
   /** The shown (or followed) stage's steps. */
   steps: { stage: string; steps: LiveStep[] } | undefined
   /** The running stage the whole-run view follows. */
@@ -26,6 +31,7 @@ export interface LiveRunState {
 export const NOTHING_LIVE: LiveRunState = {
   summary: undefined,
   stages: undefined,
+  setup: undefined,
   steps: undefined,
   following: undefined,
   ended: false,
@@ -116,14 +122,18 @@ export class RunLive {
         return
       }
       case 'stages': {
-        const stages = frame.data as LiveStage[]
-        const statuses = stages
+        const all = frame.data as LiveStage[]
+        const statuses = all
           .map((stage) => `${stage.name}:${stage.status}`)
           .join('\n')
-        const unknown = stages.some((stage) => !this.known.has(stage.name))
+        const unknown = all.some((stage) => !this.known.has(stage.name))
         const moved = this.statuses !== '' && statuses !== this.statuses
         this.statuses = statuses
-        this.set({ stages })
+        // Setup is drawn as the first bubble, not as one of the stages.
+        this.set({
+          stages: all.filter((stage) => stage.name !== SETUP),
+          setup: all.find((stage) => stage.name === SETUP),
+        })
         if (unknown || moved) this.handlers.stale()
         return
       }

@@ -665,9 +665,12 @@ describe('Master and host pages for runs, projects, nodes, settings and people',
       watching.frames[1].data.map(
         (stage: Json) => `${stage.name} ${stage.status}`,
       ),
-      ['test succeeded', 'android queued'],
+      ['@setup succeeded', 'test succeeded', 'android queued'],
     )
+    // U6.4: setup's row comes first, with the node that ran it.
+    assert.equal(watching.frames[1].data[0].kind, 'setup')
     assert.equal(watching.frames[1].data[0].node, 'w')
+    assert.equal(watching.frames[1].data[1].node, 'w')
     assert(watching.frames[2].data.steps.length > 0)
     watching.send({ subscribe: 'queue' })
     const queued = await watching.next((frame) => frame.event === 'queue')

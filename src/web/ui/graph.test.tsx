@@ -262,6 +262,67 @@ describe('Pipeline graph and timeline', () => {
     delete (document as unknown as Record<string, unknown>).fullscreenElement
   })
 
+  it('U6.2 draws setup as the first bubble, a stage’s: its label Setup alone, its node and took in its name, the rails from it, chosen by click', async () => {
+    const withSetup: Layout = {
+      ...layout,
+      bubbles: [
+        bubble('@setup', 0, 0, {
+          label: 'Setup',
+          kind: 'setup',
+          node: 'zzz-dev',
+          took: 12_000,
+          dependents: ['checkout'],
+        }),
+        ...layout.bubbles.slice(1),
+      ],
+      rails: [{ from: '@setup', to: 'checkout' }, ...layout.rails.slice(1)],
+    }
+    assert.equal(
+      bubbleName(withSetup.bubbles[0]!),
+      'Setup · succeeded · on zzz-dev · 12s',
+    )
+    // A stage's radius and column, not Start's.
+    const geometry = graphGeometry(withSetup)
+    assert.equal(geometry.columns[0], COLUMN_MIN)
+    assert.equal(geometry.at.get('@setup')!.r, 14)
+    const chosen: string[] = []
+    render(
+      <PipelineGraph
+        layout={withSetup}
+        href={(stage) => `?stage=${stage}`}
+        onSelect={(stage) => chosen.push(stage)}
+        label="Pipeline of Run 7"
+      />,
+    )
+    const svg = screen.getByRole('group', { name: 'Pipeline of Run 7' })
+    // Only End is a plain circle.
+    assert.deepEqual(
+      [...svg.querySelectorAll('.m-gend')].map((end) => end.textContent),
+      ['End'],
+    )
+    const setup = svg.querySelector<SVGElement>('[data-stage="@setup"]')!
+    assert.equal(setup.getAttribute('href'), '?stage=@setup')
+    assert.equal(
+      setup.getAttribute('aria-label'),
+      'Setup · succeeded · on zzz-dev · 12s',
+    )
+    assert.equal(setup.querySelector('.m-glabel-box')!.textContent, 'Setup')
+    assert.equal(
+      setup.querySelector('.m-gbubble__glyph')!.textContent,
+      svg.querySelector('[data-stage="checkout"] .m-gbubble__glyph')!
+        .textContent,
+    )
+    const first = svg.querySelector<SVGPathElement>('.m-grail')!
+    assert.equal(`${first.dataset.from}>${first.dataset.to}`, '@setup>checkout')
+    fireEvent.mouseEnter(setup)
+    assert.equal(
+      svg.querySelector('[data-stage="checkout"]')!.hasAttribute('data-dim'),
+      false,
+    )
+    await act(async () => fireEvent.click(setup))
+    assert.deepEqual(chosen, ['@setup'])
+  })
+
   it('places timeline bars by real time with the critical path, and says when nothing started', () => {
     const stages = [
       {
