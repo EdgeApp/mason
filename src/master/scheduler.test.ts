@@ -4345,6 +4345,20 @@ describe('Placement log', () => {
     ])
   })
 
+  it('a queued stage shows only why it waits now: an attempt’s end or a pool it left is cleared', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    h.occupy('linux1')
+    const id = h.run([{ name: 'build', on: 'linux' }])
+    h.db
+      .prepare(
+        "UPDATE job_stages SET reason='exit 1' WHERE job_id=? AND name='build'",
+      )
+      .run(id)
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), { status: 'queued' })
+  })
+
   it('U5.1 names a free node that cannot run the stage, or waits for a checklist item', async () => {
     const h = new SchedulerHarness({
       masterChecklist: (): never[] => [

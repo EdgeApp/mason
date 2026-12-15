@@ -975,14 +975,7 @@ export class Scheduler {
         ),
         ...(answer == null && reason != null ? { reason } : {}),
       })
-      if (reason != null && this.stage(id, SETUP)?.reason !== reason) {
-        this.db
-          .prepare(
-            "UPDATE job_stages SET reason=? WHERE job_id=? AND name=? AND status='queued'",
-          )
-          .run(reason, id, SETUP)
-        this.options.master.change('job', id)
-      }
+      this.waitReason(id, SETUP, reason)
       return
     }
     const attempt = Number(this.stage(id, SETUP)!.attempt) + 1
@@ -1706,6 +1699,26 @@ export class Scheduler {
         this.holds.delete(fingerprint)
         if (why != null) this.releasedLine(fingerprint, held, why)
       }
+  }
+
+  /**
+   * Why a queued stage waits, as this pass found it, or none: the run's
+   * page shows only the current reason, never an attempt's end or a pool
+   * it no longer waits on.
+   */
+  private waitReason(
+    job: string,
+    stage: string,
+    reason: string | undefined,
+  ): void {
+    const stored = this.stage(job, stage)?.reason
+    if ((stored == null ? undefined : String(stored)) === reason) return
+    this.db
+      .prepare(
+        "UPDATE job_stages SET reason=? WHERE job_id=? AND name=? AND status='queued'",
+      )
+      .run(reason ?? null, job, stage)
+    this.options.master.change('job', job)
   }
 
   /** Forgets when a run's stage, or each of its stages, first held a worker. */
@@ -2436,15 +2449,7 @@ export class Scheduler {
     if (worker == null) {
       this.placement.walked(id, stage.name, { entries, steps })
       // A pool starting or holding a machine for it: the stage shows why it waits.
-      const reason = placement.reason
-      if (reason != null && this.stage(id, stage.name)?.reason !== reason) {
-        this.db
-          .prepare(
-            "UPDATE job_stages SET reason=? WHERE job_id=? AND name=? AND status='queued'",
-          )
-          .run(reason, id, stage.name)
-        this.options.master.change('job', id)
-      }
+      this.waitReason(id, stage.name, placement.reason)
       return
     }
     // A signing stage waits for its identity and profiles before it is placed.
@@ -2454,6 +2459,7 @@ export class Scheduler {
       const prepared = this.signing.get(key)
       if (prepared == null || prepared.state === 'pending') {
         this.placement.walked(id, stage.name, { entries, steps })
+        this.waitReason(id, stage.name, undefined)
         // The picked worker waits for it: no other stage takes it meanwhile.
         this.hold(worker, owner)
         if (prepared == null) this.prepareSigning(job, stage, key)
@@ -2471,6 +2477,7 @@ export class Scheduler {
       // Its signing, when ready, is kept for when the locks are free; no
       // node is held meanwhile, since it waits for its locks, not for signing.
       this.release(id, stage.name, 'waiting for its locks')
+      this.waitReason(id, stage.name, undefined)
       this.placement.walked(id, stage.name, {
         entries,
         steps,
@@ -2721,9 +2728,9 @@ export class Scheduler {
       )
       this.db
         .prepare(
-          "UPDATE job_stages SET status='queued',worker=NULL,token=NULL,reason=? WHERE job_id=? AND name=?",
+          "UPDATE job_stages SET status='queued',worker=NULL,token=NULL,reason=NULL WHERE job_id=? AND name=?",
         )
-        .run(report.reason ?? report.status, job, name)
+        .run(job, name)
       this.unlock(job, name)
       this.poke()
       return
