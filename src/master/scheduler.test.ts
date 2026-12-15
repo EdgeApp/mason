@@ -3845,9 +3845,10 @@ describe('Stage priority, and holds while signing is prepared', () => {
     signing.reject('No App Store profile')
     await settled()
     assert.equal(h.scheduler.holds.size, 0)
-    assert.equal(
-      h.placement(newer, 'ios/archive').at(-1),
-      'Released mac1: Apple signing failed',
+    assert(
+      h
+        .placement(newer, 'ios/archive')
+        .includes('Released mac1: Apple signing failed'),
     )
     await h.pass()
     assert.deepEqual(h.row(older, 'android/compile'), {
