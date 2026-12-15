@@ -565,6 +565,11 @@ export class Scheduler {
    * released or its time passes.
    */
   readonly holds = new Map<string, Hold>()
+  /**
+   * When each stage first held a worker, by `<job>/<stage>`: a stage holds
+   * for `HOLD_MS` from then, however often its hold expires or moves.
+   */
+  private readonly firstHeld = new Map<string, number>()
   /** The current scheduling pass's view of the workers, once a stage needs it. */
   private passView: PassView | undefined
   private inPass = false
@@ -1037,6 +1042,7 @@ export class Scheduler {
       )
     this.release(id, name)
     this.placement.drop(id, name)
+    this.forgetHeld(id, name)
     this.occupy(worker, id, name)
     this.appendLog(
       id,
@@ -1675,12 +1681,17 @@ export class Scheduler {
     const fingerprint = worker.node.fingerprint
     const held = this.heldFor(fingerprint)
     if (held?.job === job && held.stage === stage) return
+    const key = `${job}/${stage}`
+    const first = this.firstHeld.get(key) ?? this.now()
+    // Its ten minutes are used up: it waits for signing without a node.
+    if (this.now() - first >= HOLD_MS) return
+    this.firstHeld.set(key, first)
     this.release(job, stage, `${stage} now waits for ${worker.node.name}`)
     this.holds.set(fingerprint, {
       job,
       stage,
       project,
-      until: this.now() + HOLD_MS,
+      until: first + HOLD_MS,
     })
     this.placement.holding(job, stage, worker.node.name)
   }
@@ -1695,6 +1706,14 @@ export class Scheduler {
         this.holds.delete(fingerprint)
         if (why != null) this.releasedLine(fingerprint, held, why)
       }
+  }
+
+  /** Forgets when a run's stage, or each of its stages, first held a worker. */
+  private forgetHeld(job: string, stage?: string): void {
+    if (stage != null) this.firstHeld.delete(`${job}/${stage}`)
+    else
+      for (const key of this.firstHeld.keys())
+        if (key.startsWith(`${job}/`)) this.firstHeld.delete(key)
   }
 
   /** A worker a stage or setup goes to, for its placement log. */
@@ -2047,6 +2066,7 @@ export class Scheduler {
       .run(worker.node.fingerprint, this.now(), job, stage.name)
     this.release(job, stage.name)
     this.placement.drop(job, stage.name)
+    this.forgetHeld(job, stage.name)
     this.occupy(worker, job, stage.name)
     this.appendLog(
       job,
@@ -2618,6 +2638,7 @@ export class Scheduler {
     this.unlock(job, name)
     this.release(job, name, `the stage ${status}`)
     this.placement.drop(job, name)
+    this.forgetHeld(job, name)
     this.options.master.change('job', job)
   }
 
@@ -2752,6 +2773,7 @@ export class Scheduler {
     this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(id)
     this.release(id, undefined, `the run ${status}`)
     this.placement.drop(id)
+    this.forgetHeld(id)
     this.options.artifacts?.release(id)
     for (const row of this.stages(id))
       if (row.status === 'queued' || row.status === 'awaiting_approval')

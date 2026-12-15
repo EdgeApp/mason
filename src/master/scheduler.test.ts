@@ -3811,10 +3811,14 @@ describe('Stage priority, and holds while signing is prepared', () => {
   }
 
   it('U4.5 the hold is released when signing fails, and the Mac is free', async () => {
-    const { h, signing, older } = await held()
+    const { h, signing, older, newer } = await held()
     signing.reject('No App Store profile')
     await settled()
     assert.equal(h.scheduler.holds.size, 0)
+    assert.equal(
+      h.placement(newer, 'ios/archive').at(-1),
+      'Released mac1: Apple signing failed',
+    )
     await h.pass()
     assert.deepEqual(h.row(older, 'android/compile'), {
       status: 'running',
@@ -3886,7 +3890,8 @@ describe('Stage priority, and holds while signing is prepared', () => {
     const id = h.run([archive(signed)])
     await h.pass()
     assert.deepEqual([...h.scheduler.holds.keys()], ['fp-mac1'])
-    // mac1 takes other work: the walk now picks mac2, and the hold follows.
+    // mac1 takes other work: the walk now picks mac2, and the hold follows,
+    // ending ten minutes from the first.
     h.occupy('mac1')
     h.clock += 1000
     await h.pass()
@@ -3895,7 +3900,7 @@ describe('Stage priority, and holds while signing is prepared', () => {
         job: id,
         stage: 'ios/archive',
         project: 1,
-        until: h.clock + HOLD_MS,
+        until: h.clock - 1000 + HOLD_MS,
       },
     })
     assert.equal(signing.calls, 1)
@@ -3924,6 +3929,29 @@ describe('Stage priority, and holds while signing is prepared', () => {
       worker: 'zzz',
     })
     assert.equal(h.scheduler.holds.get('fp-mac1')?.job, first)
+  })
+
+  it('a stage holds a worker ten minutes from its first hold, however often the hold expires', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const id = h.run([archive(signed)])
+    await h.pass()
+    assert.equal(h.scheduler.holds.get('fp-mac1')?.job, id)
+    const newer = h.run([compile()])
+    await h.pass()
+    assert.deepEqual(h.row(newer, 'android/compile'), { status: 'queued' })
+    // Ten minutes on, signing still pending: the hold ends and is not
+    // taken again, so the newer run's compile takes the Mac.
+    h.clock += HOLD_MS
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert.deepEqual(h.row(newer, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    assert.deepEqual(h.row(id, 'ios/archive'), { status: 'queued' })
+    assert.equal(signing.calls, 1)
   })
 
   it('a signed stage waiting for its locks keeps its signing and holds no Mac', async () => {
@@ -4242,14 +4270,10 @@ describe('Placement log', () => {
         .placement(id, 'ios/archive')
         .includes('Released mac2: the 10-minute hold passed'),
     )
-    // Signing fails: released, then the stage fails and is forgotten.
+    // Signing fails: the stage fails and is forgotten.
     assert.equal(calls, 1)
     reject(new Error('No App Store profile'))
     await settled()
-    assert.equal(
-      h.placement(id, 'ios/archive').at(-1),
-      'Released mac2: Apple signing failed',
-    )
     await h.pass()
     assert.equal(h.row(id, 'ios/archive').status, 'failed')
     assert.deepEqual(h.scheduler.placement.keys(), [])
