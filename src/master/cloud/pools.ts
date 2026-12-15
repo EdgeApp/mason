@@ -2268,6 +2268,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       this.pending.delete(row.id)
       if (row.from_snapshot != null)
         this.snapshotFailures.delete(row.from_snapshot)
+      // Before assign gives the node its type: once it has one, the stage
+      // waiting on this pool is placed on it and stops listening.
+      const took = Math.round((this.now() - row.created_at) / 1000)
+      this.emit(row.pool, row.id, `paired as ${machine.name} in ${took} s`)
       await this.options.registry.assign(node.fingerprint, {
         name: machine.name,
         type: pool.type,
@@ -2280,9 +2284,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         )
         .run(node.fingerprint, address, this.now(), this.now(), row.id)
       this.forget(row.id)
-      const took = Math.round((this.now() - row.created_at) / 1000)
       this.log(`${machine.name} paired as ${node.fingerprint} in ${took} s`)
-      this.emit(row.pool, row.id, `paired as ${machine.name} in ${took} s`)
     } catch (error) {
       // Still booting or installing; the next pass tries again.
       this.log(`${machine.name} is not paired yet: ${(error as Error).message}`)

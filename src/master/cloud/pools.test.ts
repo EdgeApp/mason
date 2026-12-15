@@ -2683,6 +2683,7 @@ describe('Pool machine events', () => {
       ],
     }
     let paired = 0
+    let atAssign: string[] = []
     const pools = new Pools({
       master,
       registry: {
@@ -2690,7 +2691,9 @@ describe('Pool machine events', () => {
         link: (fingerprint: string) =>
           fingerprint === 'pve-host' ? {} : undefined,
         addMachine: async () => ({ fingerprint: `fp-vm-${++paired}` }),
-        assign: async () => undefined,
+        assign: async () => {
+          atAssign = events.map((event) => event.text)
+        },
         remove: () => undefined,
       },
       setting: () => setting,
@@ -2740,6 +2743,9 @@ describe('Pool machine events', () => {
       'pve first boot finished',
       `pve paired as ${name} in 0 s`,
     ])
+    // Paired before assign gives the node its type, so the waiting stage,
+    // placed on it at once, still hears it.
+    assert(atAssign.includes(`paired as ${name} in 0 s`), atAssign.join('\n'))
     // Retired: retiring, then destroyed.
     await pools.retire(row(1), 'It was idle for 10 minutes')
     assert.deepEqual(texts(1).slice(4), [
