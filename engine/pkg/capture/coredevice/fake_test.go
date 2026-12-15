@@ -206,9 +206,11 @@ func answerWith(body map[string]any) func(xpcMessage) []xpcMessage {
 }
 
 // waitFor polls cond for up to a second.
+// waitFor polls cond for up to 5 s: CI runs every package's tests at once
+// under -race, and a replay that takes 0.1 s alone can take over a second.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
