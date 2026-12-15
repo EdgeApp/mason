@@ -2733,10 +2733,11 @@ describe('Pool machine events', () => {
     await settle(1, /created/)
     const name = row(1).provider_id as string
     await inner.pair(row(1), provider)
-    assert.deepEqual(texts(1).sort(), [
+    // Created first, then its first boot, whichever the provider said first.
+    assert.deepEqual(texts(1), [
       `pve created ${name} from 9000`,
-      'pve first boot finished',
       'pve first boot started',
+      'pve first boot finished',
       `pve paired as ${name} in 0 s`,
     ])
     // Retired: retiring, then destroyed.

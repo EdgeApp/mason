@@ -576,8 +576,8 @@ export interface PoolAnswer {
 /** Something that happened to a pool's machine, for the stages waiting on the pool. */
 export interface PoolEvent {
   pool: string
-  /** The machine's ID. */
-  machine: number
+  /** The machine's ID; none for the pool's own event, such as no free address. */
+  machine?: number
   text: string
 }
 
@@ -841,21 +841,42 @@ export class Pools {
   /** The address each account's firewall admits, by account. */
   private readonly firewallFor = new Map<string, string>()
   private providers = new Map<string, CloudProvider>()
-  /** The pool and machine ID of each VM host machine being made, by its VM name. */
-  private readonly named = new Map<string, { pool: string; machine: number }>()
+  /**
+   * The pool and machine ID of each VM host machine being made, by its VM
+   * name, and its first-boot events held back until its pool has said it
+   * was created.
+   */
+  private readonly named = new Map<
+    string,
+    { pool: string; machine: number; held?: string[] }
+  >()
   /** Hears each pool machine's events: created, first boot, paired, destroyed, backoff. */
   readonly events = new Set<(event: PoolEvent) => void>()
 
   constructor(private readonly options: PoolsOptions) {}
 
-  private emit(pool: string, machine: number, text: string): void {
-    for (const listener of this.events) listener({ pool, machine, text })
+  /**
+   * Tells each listener, best effort: a listener that throws (a stage log
+   * that cannot be written) changes no machine's lifecycle.
+   */
+  private emit(pool: string, machine: number | undefined, text: string): void {
+    for (const listener of this.events)
+      try {
+        listener({ pool, text, ...(machine == null ? {} : { machine }) })
+      } catch {
+        // The event is dropped for that listener.
+      }
   }
 
-  /** A VM's first boot started, finished or failed, from its host's provider. */
+  /**
+   * A VM's first boot started, finished or failed, from its host's
+   * provider; held back until the machine's `created` event.
+   */
   private setupEvent(name: string, text: string): void {
     const made = this.named.get(name)
-    if (made != null) this.emit(made.pool, made.machine, text)
+    if (made == null) return
+    if (made.held != null) made.held.push(text)
+    else this.emit(made.pool, made.machine, text)
   }
 
   /** Stops relaying a machine's first-boot events: it paired or is gone. */
@@ -867,7 +888,7 @@ export class Pools {
   /** A pool waits until a time, saying why; its waiting stages hear it. */
   private backOff(
     pool: string,
-    machine: number,
+    machine: number | undefined,
     ms: number,
     reason: string,
   ): void {
@@ -1629,7 +1650,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       })
     } catch (error) {
       if (!(error instanceof NoFreeAddress)) throw error
-      this.refused(pool, new ProviderError(error.message, 'capacity'), 0)
+      this.refused(pool, new ProviderError(error.message, 'capacity'))
       return
     }
     const { id, wan } = made
@@ -1639,7 +1660,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       pool.provider === 'nomac' || onVmHost(pool)
         ? `${this.tag()}-${pool.name}-${id}`
         : `mason-${pool.name}-${id}`
-    if (onVmHost(pool)) this.named.set(name, { pool: pool.name, machine: id })
+    if (onVmHost(pool))
+      this.named.set(name, { pool: pool.name, machine: id, held: [] })
     const certificate = createCertificate([name])
     const secret = randomBytes(32).toString('base64url')
     this.pending.set(id, {
@@ -1727,6 +1749,13 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         snapshot == null ? pool.image : `snapshot ${snapshot.provider_id}`
       this.log(`Created ${name} from ${from}`)
       this.emit(pool.name, id, `created ${name} from ${from}`)
+      // Its first boot's events, which its provider may have sent first.
+      const made = this.named.get(name)
+      if (made?.held != null) {
+        const held = made.held
+        delete made.held
+        for (const text of held) this.emit(pool.name, id, text)
+      }
     } catch (error) {
       this.pending.delete(id)
       const message = (error as Error).message
@@ -1766,7 +1795,11 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
   }
 
   /** A pool waits after its provider refused or failed a new machine, saying why. */
-  private refused(pool: PoolSetting, error: unknown, machine: number): void {
+  private refused(
+    pool: PoolSetting,
+    error: unknown,
+    machine?: number,
+  ): void {
     const reason =
       error instanceof ProviderError
         ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`

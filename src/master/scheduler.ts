@@ -293,6 +293,8 @@ export interface BusyStage {
   stage: string
   number: number
   project: string
+  /** The run's project's ID. */
+  projectId: number
 }
 
 /** A connected worker as one scheduling pass sees it. */
@@ -312,6 +314,8 @@ interface ViewWorker {
 interface PassView {
   workers: ViewWorker[]
   busy: BusyStage[]
+  /** The workers whose link is down, as the node records read once. */
+  offline: NodeRecord[]
   /** Any worker's inventory, a disconnected one's read once when asked. */
   inventory(fingerprint: string): FullInventory | undefined
 }
@@ -321,7 +325,7 @@ interface PassView {
  * through `jobs_queue`, then each one's stages by `job_stages`' primary key,
  * so it never scans `job_stages`.
  */
-export const BUSY_STAGES_SQL = `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project
+export const BUSY_STAGES_SQL = `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project, j.project_id projectId
   FROM jobs j CROSS JOIN job_stages s CROSS JOIN projects p
   WHERE j.status IN ('queued','running') AND s.job_id=j.id
     AND s.status IN ('running','preparing') AND s.worker IS NOT NULL
@@ -334,6 +338,8 @@ export const HOLD_MS = 10 * 60_000
 export interface Hold {
   job: string
   stage: string
+  /** The run's project's ID: another project's stage is not named. */
+  project: number
   until: number
 }
 
@@ -917,13 +923,18 @@ export class Scheduler {
       return
     }
     const project = this.project(job)
-    const worker = this.free(undefined, undefined, { job: id, stage: SETUP })
+    const owner = {
+      job: id,
+      stage: SETUP,
+      project: Number(job.project_id),
+    }
+    const worker = this.free(undefined, undefined, owner)
     const entry = { labels: [SETUP_LABEL] }
     const report = {
       entries: [entry],
       steps:
         worker == null
-          ? [{ index: 0, entry, nodes: this.entryStates(undefined, entry) }]
+          ? [{ index: 0, entry, nodes: this.entryStates(undefined, entry, owner) }]
           : [],
     }
     if (worker == null) {
@@ -1563,14 +1574,19 @@ export class Scheduler {
         stage: String(row.stage),
         number: Number(row.number),
         project: String(row.project),
+        projectId: Number(row.projectId),
       }),
     )
     const loads = new Map<string, number>()
     for (const entry of busy)
       loads.set(entry.worker, (loads.get(entry.worker) ?? 0) + 1)
+    const offline: NodeRecord[] = []
     for (const node of this.options.registry.list()) {
       if (node.role !== 'worker') continue
-      if (this.options.registry.link(node.fingerprint) == null) continue
+      if (this.options.registry.link(node.fingerprint) == null) {
+        offline.push(node)
+        continue
+      }
       const inventory = this.inventory(node.fingerprint)
       inventories.set(node.fingerprint, inventory)
       if (inventory == null) continue
@@ -1584,6 +1600,7 @@ export class Scheduler {
     const view: PassView = {
       workers,
       busy,
+      offline,
       inventory: (fingerprint) => {
         if (!inventories.has(fingerprint))
           inventories.set(fingerprint, this.inventory(fingerprint))
@@ -1604,7 +1621,7 @@ export class Scheduler {
     if (found != null) found.load += 1
     const run = this.db
       .prepare(
-        'SELECT j.number number, p.name project FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id=?',
+        'SELECT j.number number, p.name project, j.project_id projectId FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id=?',
       )
       .get(job)
     view.busy.push({
@@ -1613,6 +1630,7 @@ export class Scheduler {
       stage,
       number: Number(run?.number ?? 0),
       project: String(run?.project ?? ''),
+      projectId: Number(run?.projectId ?? 0),
     })
   }
 
@@ -1642,12 +1660,21 @@ export class Scheduler {
    * `HOLD_MS` from its first pick. A stage holds one worker: when its walk
    * picks another, the hold moves.
    */
-  private hold(worker: WorkerSlot, job: string, stage: string): void {
+  private hold(
+    worker: WorkerSlot,
+    owner: { job: string; stage: string; project: number },
+  ): void {
+    const { job, stage, project } = owner
     const fingerprint = worker.node.fingerprint
     const held = this.heldFor(fingerprint)
     if (held?.job === job && held.stage === stage) return
     this.release(job, stage, `${stage} now waits for ${worker.node.name}`)
-    this.holds.set(fingerprint, { job, stage, until: this.now() + HOLD_MS })
+    this.holds.set(fingerprint, {
+      job,
+      stage,
+      project,
+      until: this.now() + HOLD_MS,
+    })
     this.placement.holding(job, stage, worker.node.name)
   }
 
@@ -1693,7 +1720,7 @@ export class Scheduler {
   private entryStates(
     stage: GraphStage | undefined,
     entry: NodeSelector | undefined,
-    owner?: { job: string; stage: string },
+    owner: { job: string; stage: string; project: number },
   ): NodeState[] {
     const view = this.view()
     const states: NodeState[] = []
@@ -1716,21 +1743,34 @@ export class Scheduler {
       else if (draining) states.push({ name, state: 'draining' })
       else if (
         held != null &&
-        (held.job !== owner?.job || held.stage !== owner.stage)
+        (held.job !== owner.job || held.stage !== owner.stage)
       )
-        states.push({ name, state: 'held', stage: held.stage })
-      else if (load >= Math.min(node.slots, inventory.slots))
+        // Another project's stage is not named: its readers may not see it.
+        states.push(
+          held.project === owner.project
+            ? { name, state: 'held', stage: held.stage }
+            : { name, state: 'held' },
+        )
+      else if (load >= Math.min(node.slots, inventory.slots)) {
+        const runs = view.busy.filter(
+          (busy) => busy.worker === node.fingerprint,
+        )
+        const others = runs.filter(
+          (busy) => busy.projectId !== owner.project,
+        ).length
         states.push({
           name,
           state: 'busy',
-          with: view.busy
-            .filter((busy) => busy.worker === node.fingerprint)
+          with: runs
+            .filter((busy) => busy.projectId === owner.project)
             .map((busy) => ({
               project: busy.project,
               number: busy.number,
               stage: busy.stage,
             })),
+          ...(others === 0 ? {} : { others }),
         })
+      }
       else {
         const fit = stage == null ? undefined : this.fit(stage, node, inventory)
         states.push(
@@ -1744,9 +1784,8 @@ export class Scheduler {
         )
       }
     }
-    for (const node of this.options.registry.list()) {
-      if (node.role !== 'worker' || seen.has(node.fingerprint)) continue
-      if (this.options.registry.link(node.fingerprint) != null) continue
+    for (const node of view.offline) {
+      if (seen.has(node.fingerprint)) continue
       const on = typeof entry === 'string' ? { type: entry } : entry
       const matches =
         stage == null
@@ -2332,7 +2371,11 @@ export class Scheduler {
     }
     // Entry by entry: a free node, else that entry's pool, else the next.
     const cloud = this.options.cloud
-    const owner = { job: id, stage: stage.name }
+    const owner = {
+      job: id,
+      stage: stage.name,
+      project: Number(job.project_id),
+    }
     const steps: EntryStep[] = []
     const placement = walkOn(stage, {
       free: (entry) => this.free(stage, entry, owner),
@@ -2381,7 +2424,7 @@ export class Scheduler {
       if (prepared == null || prepared.state === 'pending') {
         this.placement.walked(id, stage.name, { entries, steps })
         // The picked worker waits for it: no other stage takes it meanwhile.
-        this.hold(worker, id, stage.name)
+        this.hold(worker, owner)
         if (prepared == null) this.prepareSigning(job, stage, key)
         return
       }

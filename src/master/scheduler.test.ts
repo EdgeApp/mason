@@ -3718,7 +3718,12 @@ describe('Stage priority, and holds while signing is prepared', () => {
     assert.deepEqual(h.row(id, 'ios/archive'), { status: 'queued' })
     assert.deepEqual(h.row(id, 'android/compile'), { status: 'queued' })
     assert.deepEqual(Object.fromEntries(h.scheduler.holds), {
-      'fp-mac1': { job: id, stage: 'ios/archive', until: h.clock + HOLD_MS },
+      'fp-mac1': {
+        job: id,
+        stage: 'ios/archive',
+        project: 1,
+        until: h.clock + HOLD_MS,
+      },
     })
     // Another pass while it is still pending: the hold keeps its first time.
     h.clock += 1000
@@ -3773,6 +3778,7 @@ describe('Stage priority, and holds while signing is prepared', () => {
     assert.deepEqual(h.scheduler.holds.get('fp-mac1'), {
       job: newer,
       stage: 'ios/archive',
+      project: 1,
       until: h.clock + HOLD_MS,
     })
     h.db
@@ -3866,7 +3872,12 @@ describe('Stage priority, and holds while signing is prepared', () => {
     h.clock += 1000
     await h.pass()
     assert.deepEqual(Object.fromEntries(h.scheduler.holds), {
-      'fp-mac2': { job: id, stage: 'ios/archive', until: h.clock + HOLD_MS },
+      'fp-mac2': {
+        job: id,
+        stage: 'ios/archive',
+        project: 1,
+        until: h.clock + HOLD_MS,
+      },
     })
     assert.equal(signing.calls, 1)
   })
@@ -3921,6 +3932,7 @@ describe('Placement log', () => {
     h.scheduler.holds.set('fp-beer2', {
       job: 'run-0',
       stage: 'build/ios',
+      project: 1,
       until: h.clock + HOLD_MS,
     })
     const id = h.run([
@@ -3945,6 +3957,34 @@ describe('Placement log', () => {
       'Placed on beer1 (linux linux x64), entry 1 of 2',
     ])
     assert.deepEqual(h.scheduler.placement.keys(), [])
+  })
+
+  it('U5.1 names another project’s runs on a busy or held node only as another project’s', async () => {
+    const h = new SchedulerHarness()
+    h.db
+      .prepare(
+        "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(2,'secret','SecretClient','https://example.test/secret.git','pipeline',3600,0)",
+      )
+      .run()
+    h.worker({ name: 'beer1' })
+    h.worker({ name: 'beer2' })
+    h.worker({ name: 'beer3' })
+    h.occupy('beer1')
+    h.occupy('beer2')
+    h.db.prepare("UPDATE jobs SET project_id=2 WHERE id='run-1'").run()
+    h.scheduler.holds.set('fp-beer3', {
+      job: 'run-9',
+      stage: 'deploy-prod',
+      project: 2,
+      until: h.clock + HOLD_MS,
+    })
+    const id = h.run([{ name: 'build', on: 'linux' }])
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build'), [
+      'Looking for a node: linux',
+      'Entry 1 (linux): no free node — beer1 busy (1 stage of another project); beer2 busy with App #2 busy-2; beer3 held for another run',
+    ])
+    assert(!h.log(id, 'build').join('\n').includes('SecretClient'))
   })
 
   it('U5.1 forgets a waiting stage that is cancelled, and every stage of a run that ends', async () => {

@@ -69,6 +69,24 @@ describe('Placement log', () => {
       nodeText({ name: 'bern', state: 'held', stage: 'build/ios' }),
       'bern held for build/ios',
     )
+    // Another project's stages are counted, not named.
+    assert.equal(
+      nodeText({
+        name: 'mac1',
+        state: 'busy',
+        with: [{ project: 'app', number: 4, stage: 'test' }],
+        others: 1,
+      }),
+      'mac1 busy with app #4 test, and 1 stage of another project',
+    )
+    assert.equal(
+      nodeText({ name: 'mac1', state: 'busy', with: [], others: 2 }),
+      'mac1 busy (2 stages of other projects)',
+    )
+    assert.equal(
+      nodeText({ name: 'mac1', state: 'held' }),
+      'mac1 held for another run',
+    )
     assert.equal(nodeText({ name: 'x', state: 'disabled' }), 'x disabled')
     assert.equal(
       nodeText({ name: 'x', state: 'quarantined', why: 'disk full' }),
@@ -267,6 +285,89 @@ describe('Placement log', () => {
       'r1/build Placement: corona machine 4: first boot started',
       'r1/@setup Placement: corona machine 4: first boot started',
     ])
+  })
+
+  it('rewrites a summary when a node changes state, not when a busy node’s stages or a hold’s stage change', () => {
+    const t = tracker()
+    const walk = (nodes: EntryStep['nodes']): void => {
+      t.tracker.walked('r1', 'build', {
+        entries: [linux],
+        steps: [{ index: 0, entry: linux, nodes }],
+      })
+    }
+    const busy = (stage: string): EntryStep['nodes'][number] => ({
+      name: 'beer1',
+      state: 'busy',
+      with: [{ project: 'TeamStation', number: 7, stage }],
+    })
+    walk([busy('test'), { name: 'beer2', state: 'held', stage: 'a' }])
+    const written = t.log('r1/build').length
+    walk([busy('lint'), { name: 'beer2', state: 'held', stage: 'b' }])
+    walk([busy('build'), { name: 'beer2', state: 'held' }])
+    assert.equal(t.log('r1/build').length, written)
+    walk([busy('build'), { name: 'beer2', state: 'offline' }])
+    assert.equal(
+      t.log('r1/build').at(-1),
+      'Placement: Entry 1 (on-prem linux x64): no free node — beer1 busy with TeamStation #7 build; beer2 offline',
+    )
+  })
+
+  it('stops relaying a pool’s events to a stage no longer waiting on it, and still falls back from it', () => {
+    const t = tracker()
+    const walk = (pool?: PoolAnswer): void => {
+      t.tracker.walked('r1', 'build', {
+        entries: [linux],
+        steps: [
+          {
+            index: 0,
+            entry: linux,
+            nodes: [],
+            ...(pool == null ? {} : { answer: pool }),
+          },
+        ],
+      })
+    }
+    walk(answer({ pool: 'corona', reason: 'Starting a corona machine' }))
+    walk()
+    const before = t.all().length
+    t.tracker.event({ pool: 'corona', machine: 4, text: 'first boot started' })
+    assert.equal(t.all().length, before)
+    walk(answer({ pool: 'modelo' }))
+    assert.equal(
+      t.log('r1/build').at(-1),
+      'Placement: Falling back from corona to modelo: Starting a corona machine',
+    )
+    // A pool's own event names no machine.
+    t.tracker.event({
+      pool: 'modelo',
+      text: 'backing off 5 min: No public address is free',
+    })
+    assert.equal(
+      t.log('r1/build').at(-1),
+      'Placement: modelo: backing off 5 min: No public address is free',
+    )
+  })
+
+  it('says a wait for locks once, and a log that cannot be written changes nothing', () => {
+    const t = tracker()
+    t.tracker.walked('r1', 'deploy', {
+      entries: [linux],
+      steps: [],
+      reason: 'Waiting for its locks: store',
+    })
+    assert.equal(
+      t.log('r1/deploy').at(-1),
+      'Placement: Waiting for its locks: store',
+    )
+    const failing = new PlacementTracker(() => {
+      throw Object.assign(new Error('ENOSPC: no space left on device'), {
+        code: 'ENOSPC',
+      })
+    })
+    failing.walked('r1', 'build', { entries: [linux], steps: [] })
+    failing.holding('r1', 'build', 'bern')
+    failing.event({ pool: 'corona', machine: 1, text: 'created' })
+    assert.deepEqual(failing.keys(), ['r1/build'])
   })
 
   it('U5.7 writes holds and their release', () => {

@@ -8,10 +8,19 @@ import type { PoolAnswer, PoolEvent } from './cloud/pools.js'
 export type NodeState = { name: string } & (
   | {
       state: 'busy'
-      /** The stages it runs: `<project> #<number> <stage>`. */
+      /**
+       * The stages it runs of the waiting stage's own project:
+       * `<project> #<number> <stage>`.
+       */
       with: Array<{ project: string; number: number; stage: string }>
+      /**
+       * How many stages of other projects it runs, not named: a stage's
+       * readers may not see those projects.
+       */
+      others?: number
     }
-  | { state: 'held'; stage: string }
+  /** Held for a stage of the same project, named; for another project's, not. */
+  | { state: 'held'; stage?: string }
   | { state: 'disabled' }
   | { state: 'quarantined'; why: string }
   | { state: 'draining' }
@@ -72,12 +81,23 @@ export function entryText(entry: NodeSelector | undefined): string {
 /** A node that did not take the stage, and why. */
 export function nodeText(node: NodeState): string {
   switch (node.state) {
-    case 'busy':
-      return `${node.name} busy with ${node.with
-        .map((run) => `${run.project} #${run.number} ${run.stage}`)
-        .join(', ')}`
+    case 'busy': {
+      const named = node.with.map(
+        (run) => `${run.project} #${run.number} ${run.stage}`,
+      )
+      const others = node.others ?? 0
+      const other =
+        others === 0
+          ? undefined
+          : others === 1
+            ? '1 stage of another project'
+            : `${others} stages of other projects`
+      if (named.length === 0)
+        return `${node.name} busy${other == null ? '' : ` (${other})`}`
+      return `${node.name} busy with ${named.join(', ')}${other == null ? '' : `, and ${other}`}`
+    }
     case 'held':
-      return `${node.name} held for ${node.stage}`
+      return `${node.name} held for ${node.stage ?? 'another run'}`
     case 'quarantined':
       return `${node.name} quarantined: ${node.why}`
     case 'unfit':
@@ -87,6 +107,17 @@ export function nodeText(node: NodeState): string {
     default:
       return `${node.name} ${node.state}`
   }
+}
+
+/**
+ * A node's state as a pass compares it: its category only, so a busy
+ * node's changing stages, or a hold moving between stages, rewrite no
+ * waiting stage's summary.
+ */
+function nodeKey(node: NodeState): string {
+  return node.state === 'busy' || node.state === 'held'
+    ? `${node.name} ${node.state}`
+    : nodeText(node)
 }
 
 /** A pool's answer as lines: those passed over, then the one waited on. */
@@ -106,10 +137,12 @@ function answerLines(answer: PoolAnswer): string[] {
 interface Waiting {
   job: string
   stage: string
-  /** The last lines written for its walk. */
+  /** The last walk written, by each node's state category. */
   summary: string
-  /** The pool it waits on, and that pool's last reason. */
+  /** The pool it waits on now, whose machines' events it hears. */
   pool?: string
+  /** The last pool it waited on, and that pool's last reason. */
+  last?: string
   reason?: string
 }
 
@@ -132,13 +165,21 @@ export class PlacementTracker {
     return [...this.waiting.keys()]
   }
 
+  /**
+   * Best effort: a log that cannot be written (a full disk, a permission)
+   * changes no placement.
+   */
   private write(job: string, stage: string, lines: string[]): void {
     if (lines.length === 0) return
-    this.append(
-      job,
-      stage,
-      lines.map((line) => `Placement: ${line}\n`).join(''),
-    )
+    try {
+      this.append(
+        job,
+        stage,
+        lines.map((line) => `Placement: ${line}\n`).join(''),
+      )
+    } catch {
+      // The line is dropped.
+    }
   }
 
   /**
@@ -158,36 +199,50 @@ export class PlacementTracker {
       )
     }
     const summary: string[] = []
+    // The same lines with each node's state category only, compared.
+    const keys: string[] = []
     let pool: PoolAnswer | undefined
     const reasons = new Map<string, string>()
     for (const step of report.steps) {
-      summary.push(
-        step.nodes.length === 0
-          ? `Entry ${step.index + 1}: no node matches`
-          : `Entry ${step.index + 1} (${entryText(step.entry)}): no free node — ${step.nodes.map(nodeText).join('; ')}`,
-      )
+      const entry = `Entry ${step.index + 1} (${entryText(step.entry)}): no free node — `
+      if (step.nodes.length === 0) {
+        summary.push(`Entry ${step.index + 1}: no node matches`)
+        keys.push(summary.at(-1)!)
+      } else {
+        summary.push(entry + step.nodes.map(nodeText).join('; '))
+        keys.push(entry + step.nodes.map(nodeKey).join('; '))
+      }
       if (step.answer == null) continue
-      summary.push(...answerLines(step.answer))
+      const answer = answerLines(step.answer)
+      summary.push(...answer)
+      keys.push(...answer)
       for (const skipped of step.answer.skipped)
         reasons.set(skipped.pool, skipped.reason)
       reasons.set(step.answer.pool, step.answer.reason)
       if (step.answer.serving) pool = step.answer
     }
-    if (report.placed == null && pool == null && report.reason != null)
-      summary.push(`Waiting: ${report.reason}`)
-    const text = summary.join('\n')
+    if (report.placed == null && pool == null && report.reason != null) {
+      // `Waiting for its locks: …` says it already.
+      summary.push(
+        /^Waiting\b/.test(report.reason)
+          ? report.reason
+          : `Waiting: ${report.reason}`,
+      )
+      keys.push(summary.at(-1)!)
+    }
+    const text = keys.join('\n')
     if (text !== waiting.summary) {
       lines.push(...summary)
       waiting.summary = text
     }
     if (pool != null) {
-      if (waiting.pool != null && waiting.pool !== pool.pool)
+      if (waiting.last != null && waiting.last !== pool.pool)
         lines.push(
-          `Falling back from ${waiting.pool} to ${pool.pool}: ${reasons.get(waiting.pool) ?? waiting.reason}`,
+          `Falling back from ${waiting.last} to ${pool.pool}: ${reasons.get(waiting.last) ?? waiting.reason}`,
         )
-      waiting.pool = pool.pool
+      waiting.pool = waiting.last = pool.pool
       waiting.reason = pool.reason
-    }
+    } else delete waiting.pool
     const placed = report.placed
     if (placed != null) {
       lines.push(
@@ -220,7 +275,7 @@ export class PlacementTracker {
     for (const waiting of this.waiting.values())
       if (waiting.pool === event.pool)
         this.write(waiting.job, waiting.stage, [
-          `${event.pool} machine ${event.machine}: ${event.text}`,
+          `${event.pool}${event.machine == null ? '' : ` machine ${event.machine}`}: ${event.text}`,
         ])
   }
 }
