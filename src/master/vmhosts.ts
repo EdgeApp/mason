@@ -200,6 +200,35 @@ export class RemoteVmHost {
 }
 
 /**
+ * The VM host facts in each node's stored inventory, read once and kept
+ * until the master stores that node's inventory again (`forget`). Placement
+ * reads a host's facts for each pool of each waiting stage on every pass,
+ * and each read would parse the host's whole inventory; a host that has
+ * reported none is read again only once it reports.
+ */
+export class StoredVmHostFacts {
+  private readonly known = new Map<string, VmHostFacts | null>()
+
+  constructor(
+    private readonly read: (fingerprint: string) => VmHostFacts | undefined,
+  ) {}
+
+  get(fingerprint: string): VmHostFacts | undefined {
+    let facts = this.known.get(fingerprint)
+    if (facts === undefined) {
+      facts = this.read(fingerprint) ?? null
+      this.known.set(fingerprint, facts)
+    }
+    return facts ?? undefined
+  }
+
+  /** The node's inventory was stored: its facts are read again when next asked. */
+  forget(fingerprint: string): void {
+    this.known.delete(fingerprint)
+  }
+}
+
+/**
  * The nodes that host VMs: every worker whose inventory reports a VM host,
  * online or not. An offline one keeps the facts it last reported.
  */

@@ -997,12 +997,15 @@ export class Pools {
     if (on.type == null || on.type === 'master') return []
     return this.pools().filter((pool) => {
       if (pool.type !== on.type) return false
-      if (on.os != null || on.arch != null) {
-        const facts = poolMachineFacts(pool, this.hostArch(pool))
-        if (on.os != null && on.os !== facts.os) return false
-        if (on.arch != null && on.arch !== facts.arch) return false
-      }
-      return (on.labels ?? []).every((label) => pool.labels.includes(label))
+      if (!(on.labels ?? []).every((label) => pool.labels.includes(label)))
+        return false
+      // The system comes from the pool alone; only an architecture asked
+      // for reads its host's facts.
+      if (on.os != null && on.os !== poolMachineFacts(pool).os) return false
+      return (
+        on.arch == null ||
+        on.arch === poolMachineFacts(pool, this.hostArch(pool)).arch
+      )
     })
   }
 

@@ -2875,7 +2875,7 @@ describe('Pools matched to an entry by selector', () => {
     // Only the Proxmox pools' hosts are read, once a minute each, however
     // many entries ask.
     for (let i = 0; i < 10; i++)
-      u.pools.poolsFor({ type: 'on-prem', os: 'linux' })
+      u.pools.poolsFor({ type: 'on-prem', os: 'linux', arch: 'x64' })
     assert.deepEqual(u.archReads, ['proxmox-a-host', 'proxmox-b-host'])
     // A Proxmox node that reports ARM64 makes ARM64 machines.
     const v = onPrem()
@@ -3098,5 +3098,14 @@ describe('Pools matched to an entry by selector', () => {
       skipped: [],
     })
     assert.deepEqual([...reconcile.created, ...full.created], [])
+  })
+
+  it('U3.2 reads a host only for an architecture asked, after the type, labels and system match', () => {
+    const u = onPrem()
+    u.pools.poolsFor({ type: 'on-prem', os: 'linux' })
+    u.pools.poolsFor({ type: 'on-prem', os: 'macos', labels: ['big'] })
+    assert.deepEqual(u.archReads, [])
+    u.pools.poolsFor({ type: 'on-prem', os: 'linux', arch: 'x64' })
+    assert.deepEqual(u.archReads, ['proxmox-a-host', 'proxmox-b-host'])
   })
 })

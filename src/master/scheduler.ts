@@ -168,6 +168,8 @@ export interface SchedulerOptions {
     signing(project: Project, stage: GraphStage): Promise<StageSigning>
     service: AppleService
   }
+  /** A node's inventory was stored, for what the master keeps of it. */
+  inventoryStored?: (fingerprint: string) => void
   /** Cloud pools: a machine for a type no free node serves, and machines that are retiring. */
   cloud?: {
     /** The pools matching a stage's entry, asked in order for a machine. */
@@ -2276,6 +2278,7 @@ export class Scheduler {
         inventory.quarantine ?? null,
         this.now(),
       )
+    this.options.inventoryStored?.(fingerprint)
   }
 
   /** Whether a worker matches any entry of a stage's `on` list (any worker, with none). */

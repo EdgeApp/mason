@@ -80,7 +80,7 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
-import { VmHosts, type RemoteVmHost } from './vmhosts.js'
+import { StoredVmHostFacts, VmHosts, type RemoteVmHost } from './vmhosts.js'
 import type { VmHostAddress, VmHostFacts } from '../shared/api/vmHosts.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
@@ -549,10 +549,10 @@ export class Master {
         this.hostAddresses.removing(fingerprint, name)
       },
     })
-    this.vmHosts = new VmHosts({
-      nodes: this.registry,
-      // Only the VM host's part of the inventory, not its package lists.
-      vmHost: (fingerprint): VmHostFacts | undefined => {
+    // Only the VM host's part of the inventory, not its package lists,
+    // kept until the scheduler stores the node's inventory again.
+    const storedFacts = new StoredVmHostFacts(
+      (fingerprint): VmHostFacts | undefined => {
         const row = db
           .prepare(
             "SELECT json_extract(inventory,'$.vmHost') AS facts FROM worker_inventory WHERE fingerprint=?",
@@ -562,6 +562,11 @@ export class Master {
           ? undefined
           : (JSON.parse(row.facts) as VmHostFacts)
       },
+    )
+    this.vmHosts = new VmHosts({
+      nodes: this.registry,
+      vmHost: (fingerprint): VmHostFacts | undefined =>
+        storedFacts.get(fingerprint),
       excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
       addresses: (fingerprint): VmHostAddress[] | undefined =>
         this.hostAddresses.view(fingerprint),
@@ -779,6 +784,9 @@ export class Master {
       appleXcodes: (): AppleXcode[] => this.apple.cachedXcodes(),
       masterChecklist: (): ChecklistItem[] =>
         masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
+      inventoryStored: (fingerprint): void => {
+        storedFacts.forget(fingerprint)
+      },
       cloud: {
         demand: (entry): PoolAnswer | undefined => this.pools.demand(entry),
         makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
