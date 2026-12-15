@@ -3299,7 +3299,9 @@ describe('Worker journal and cron schedules', () => {
     })
     // The worker's own steps, as a stage's requests reach them.
     const worker = runtime as unknown as {
-      appleExec(assignment: unknown): (
+      appleExec(
+        assignment: unknown,
+      ): (
         file: string,
         args: string[],
         options: { cwd: string },
