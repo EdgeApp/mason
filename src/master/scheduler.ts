@@ -313,7 +313,10 @@ interface ViewWorker {
  */
 interface PassView {
   workers: ViewWorker[]
-  busy: BusyStage[]
+  /** The connected workers, by fingerprint. */
+  byFingerprint: Map<string, ViewWorker>
+  /** The stages in progress, by their worker's fingerprint. */
+  busy: Map<string, BusyStage[]>
   /** The workers whose link is down, as the node records read once. */
   offline: NodeRecord[]
   /** Any worker's inventory, a disconnected one's read once when asked. */
@@ -1596,19 +1599,20 @@ export class Scheduler {
         : (this.db
             .prepare(busyStagesSql(fingerprints.length))
             .all(...fingerprints) as Row[])
-    const busy = rows.map(
-      (row): BusyStage => ({
+    const busy = new Map<string, BusyStage[]>()
+    for (const row of rows) {
+      const entry: BusyStage = {
         worker: String(row.worker),
         job: String(row.job),
         stage: String(row.stage),
         number: Number(row.number),
         project: String(row.project),
         projectId: Number(row.projectId),
-      }),
-    )
-    const loads = new Map<string, number>()
-    for (const entry of busy)
-      loads.set(entry.worker, (loads.get(entry.worker) ?? 0) + 1)
+      }
+      const on = busy.get(entry.worker)
+      if (on == null) busy.set(entry.worker, [entry])
+      else on.push(entry)
+    }
     for (const node of connected) {
       const inventory = this.inventory(node.fingerprint)
       inventories.set(node.fingerprint, inventory)
@@ -1617,11 +1621,14 @@ export class Scheduler {
         node,
         inventory,
         draining: this.options.cloud?.draining(node.fingerprint) === true,
-        load: loads.get(node.fingerprint) ?? 0,
+        load: busy.get(node.fingerprint)?.length ?? 0,
       })
     }
     const view: PassView = {
       workers,
+      byFingerprint: new Map(
+        workers.map((worker) => [worker.node.fingerprint, worker]),
+      ),
       busy,
       offline,
       inventory: (fingerprint) => {
@@ -1638,23 +1645,25 @@ export class Scheduler {
   private occupy(worker: WorkerSlot, job: string, stage: string): void {
     const view = this.passView
     if (view == null) return
-    const found = view.workers.find(
-      (entry) => entry.node.fingerprint === worker.node.fingerprint,
-    )
+    const fingerprint = worker.node.fingerprint
+    const found = view.byFingerprint.get(fingerprint)
     if (found != null) found.load += 1
     const run = this.db
       .prepare(
         'SELECT j.number number, p.name project, j.project_id projectId FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id=?',
       )
       .get(job)
-    view.busy.push({
-      worker: worker.node.fingerprint,
+    const entry: BusyStage = {
+      worker: fingerprint,
       job,
       stage,
       number: Number(run?.number ?? 0),
       project: String(run?.project ?? ''),
       projectId: Number(run?.projectId ?? 0),
-    })
+    }
+    const on = view.busy.get(fingerprint)
+    if (on == null) view.busy.set(fingerprint, [entry])
+    else on.push(entry)
   }
 
   /** The hold on a worker, while its time has not passed. */
@@ -1809,9 +1818,7 @@ export class Scheduler {
             : { name, state: 'held' },
         )
       else if (load >= capacity) {
-        const runs = view.busy.filter(
-          (busy) => busy.worker === node.fingerprint,
-        )
+        const runs = view.busy.get(node.fingerprint) ?? []
         const others = runs.filter(
           (busy) => busy.projectId !== owner.project,
         ).length
