@@ -222,7 +222,10 @@ const MAX_TRUSTS = 10
  * Brew's own clone cannot ignore the user's git config: `bin/brew` re-execs
  * itself through `env -i`, which drops `GIT_CONFIG_NOSYSTEM` and
  * `GIT_CONFIG_GLOBAL`, so a user whose `~/.gitconfig` rewrites GitHub to SSH
- * could not tap a public repository. Returns a log line for each clone.
+ * could not tap a public repository. A clone that fails (a private tap that
+ * needs the user's credential helper, a proxy in the user's git config)
+ * falls back to `brew tap`, which reads that config. Returns a log line for
+ * each tap.
  */
 async function cloneTaps(
   context: HelperContext,
@@ -246,7 +249,20 @@ async function cloneTaps(
     try {
       await context.run('git', ['clone', url, dir], asServiceUser(context))
     } catch (error) {
-      throw new Refused(`Could not tap ${tap}: ${lastLine(error)}`)
+      // A private tap, or a proxy set in the user's git config: brew's own
+      // tap reads that config, as it did before the helper cloned taps.
+      const cloneError = lastLine(error)
+      try {
+        await context.run(brew, ['tap', tap], asServiceUser(context))
+      } catch (tapError) {
+        throw new Refused(
+          `Could not tap ${tap}: ${cloneError}; brew tap ${tap}: ${lastLine(tapError)}`,
+        )
+      }
+      cloned.push(
+        `Tapped ${tap} with brew tap: git clone ${url} failed: ${cloneError}`,
+      )
+      continue
     }
     cloned.push(`Tapped ${tap}: git clone ${url} ${dir}`)
   }

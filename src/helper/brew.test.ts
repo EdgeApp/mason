@@ -912,10 +912,11 @@ describe('Helper commands ignore the service user’s git config', () => {
     )
   })
 
-  it('refuses an install whose tap cannot be cloned, before brew install', async () => {
+  it('falls back to brew tap when its clone fails, and refuses an install whose tap neither can make, before brew install', async () => {
     const mac = new BrewMac()
     const context = mac.context()
     const run = context.run
+    let brewTap: string | undefined
     context.run = async (
       command,
       args,
@@ -923,17 +924,41 @@ describe('Helper commands ignore the service user’s git config', () => {
     ): ReturnType<HelperContext['run']> => {
       if (command === 'git' && args[0] === 'clone')
         throw Object.assign(new Error('Command failed'), {
-          stderr: 'fatal: repository not found\n',
+          stderr: 'fatal: could not read Username for https://github.com\n',
         })
+      if (path.basename(command) === 'brew' && args[0] === 'tap') {
+        mac.calls.push({
+          command: 'brew',
+          args,
+          asUser: options?.asUser === true,
+        })
+        if (brewTap != null)
+          throw Object.assign(new Error('Command failed'), { stderr: brewTap })
+        return { stdout: '', stderr: '' }
+      }
       return await run(command, args, options)
     }
+    // A private tap: brew's own tap reads the user's credential helper.
+    await perform(
+      'brew.install',
+      { formulae: ['owner/private/tool'] },
+      context,
+    )
+    assert.deepEqual(mac.lines(), [
+      'brew --repository',
+      'brew tap owner/private',
+      'brew install owner/private/tool',
+    ])
+    assert.equal(mac.calls[1]!.asUser, true)
+    // Neither: refused, naming both, and nothing installed.
+    mac.calls.length = 0
+    brewTap = 'Error: Failure while executing; git clone exited 128\n'
     await assert.rejects(
       perform('brew.install', { formulae: ['openai/tools/tart'] }, context),
       (error: Error) =>
         error instanceof Refused &&
-        /Could not tap openai\/tools: fatal: repository not found/.test(
-          error.message,
-        ),
+        error.message ===
+          'Could not tap openai/tools: fatal: could not read Username for https://github.com; brew tap openai/tools: Error: Failure while executing; git clone exited 128',
     )
     assert(!mac.lines().some((line) => line.includes(' install ')))
   })
