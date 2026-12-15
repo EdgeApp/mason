@@ -2947,6 +2947,36 @@ describe('Pools matched to an entry by selector', () => {
     assert.deepEqual(u.created, ['proxmox-b'])
   })
 
+  it('U3.3 a pool whose machine is starting serves before an earlier pool that can serve again starts another', () => {
+    const u = onPrem()
+    const entry = { type: 'on-prem', os: 'linux' as const }
+    u.backOff('proxmox-a', 'The cloud provider refused a new proxmox-a machine')
+    assert.equal(u.pools.demand(entry)?.pool, 'proxmox-b')
+    assert.deepEqual(u.created, ['proxmox-b'])
+    // proxmox-b's machine is still being made when proxmox-a's backoff ends.
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('proxmox-b','creating','s-1vcpu-1gb',0)",
+      )
+      .run()
+    ;(u.pools as unknown as { backoff: Map<string, unknown> }).backoff.delete(
+      'proxmox-a',
+    )
+    assert.deepEqual(u.pools.demand(entry), {
+      pool: 'proxmox-b',
+      reason: 'Waiting for a proxmox-b machine to start',
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual(u.created, ['proxmox-b'])
+    // An earlier pool that cannot serve is still named.
+    u.backOff('proxmox-a', 'Backing off a')
+    assert.deepEqual(u.pools.demand(entry)?.skipped, [
+      { pool: 'proxmox-a', reason: 'Backing off a' },
+    ])
+    assert.deepEqual(u.created, ['proxmox-b'])
+  })
+
   it('U3.4 an entry whose labels no pool has matches no pool', () => {
     const u = unitPools([
       {

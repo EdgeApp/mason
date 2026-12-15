@@ -141,9 +141,8 @@ interface Waiting {
   summary: string
   /** The pool it waits on now, whose machines' events it hears. */
   pool?: string
-  /** The last pool it waited on, and that pool's last reason. */
+  /** The last pool it waited on. */
   last?: string
-  reason?: string
 }
 
 /**
@@ -185,7 +184,8 @@ export class PlacementTracker {
   /**
    * One pass's walk for a stage: `Looking for a node` when it became
    * ready, the entries passed and the pools asked when they changed, a
-   * fallback from one pool to another, and where it went.
+   * fallback from a pool that refused to another (or a move back to one
+   * that serves again), and where it went.
    */
   walked(job: string, stage: string, report: WalkReport): void {
     const key = `${job}/${stage}`
@@ -236,12 +236,18 @@ export class PlacementTracker {
       waiting.summary = text
     }
     if (pool != null) {
-      if (waiting.last != null && waiting.last !== pool.pool)
+      const left = waiting.last
+      // A fallback only from a pool that refused this pass; a pool not
+      // asked was passed over for an earlier one that serves again.
+      if (left != null && left !== pool.pool) {
+        const why = reasons.get(left)
         lines.push(
-          `Falling back from ${waiting.last} to ${pool.pool}: ${reasons.get(waiting.last) ?? waiting.reason}`,
+          why == null
+            ? `Now waiting for ${pool.pool}, not ${left}`
+            : `Falling back from ${left} to ${pool.pool}: ${why}`,
         )
+      }
       waiting.pool = waiting.last = pool.pool
-      waiting.reason = pool.reason
     } else delete waiting.pool
     const placed = report.placed
     if (placed != null) {

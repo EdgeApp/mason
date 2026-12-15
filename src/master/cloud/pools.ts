@@ -1281,7 +1281,9 @@ export class Pools {
   /**
    * A stage's entry found no free node. Asks the pools matching it in order:
    * the first serving it (starting, waiting for or full of machines) wins,
-   * and one that cannot now is passed over, named in `skipped`. Undefined
+   * and one that cannot now is passed over, named in `skipped`. A pool with
+   * a machine already starting serves before any earlier pool starts
+   * another, so one stage never starts machines in two pools. Undefined
    * when no pool matches; else the last pool's answer when none serves.
    */
   demand(entry: NodeSelector): PoolAnswer | undefined {
@@ -1291,8 +1293,17 @@ export class Pools {
   /** Asks pools in order, as `demand` does. */
   private ask(pools: PoolSetting[]): PoolAnswer | undefined {
     const skipped: PoolAnswer['skipped'] = []
+    const starting = pools.findIndex((pool) =>
+      this.machines(pool.name).some(
+        (machine) =>
+          machine.state === 'creating' || machine.state === 'pairing',
+      ),
+    )
     for (const [index, pool] of pools.entries()) {
-      const answer = this.demandPool(pool)
+      // Before the pool with a machine starting, a pool that could serve
+      // starts nothing: the stage waits for that machine instead.
+      const answer = this.demandPool(pool, starting < 0 || index >= starting)
+      if (answer == null) continue
       if (answer.serving || index === pools.length - 1)
         return { pool: pool.name, ...answer, skipped }
       skipped.push({ pool: pool.name, reason: answer.reason })
@@ -1312,13 +1323,19 @@ export class Pools {
 
   /**
    * One pool asked for a machine: starts one when it has room; answers why
-   * the stage waits, and whether the pool serves it or cannot now.
+   * the stage waits, and whether the pool serves it or cannot now. Not
+   * allowed to start one, a pool that could serve answers nothing.
    */
-  private demandPool(pool: PoolSetting): {
-    reason: string
-    serving: boolean
-    starting?: string
-  } {
+  private demandPool(
+    pool: PoolSetting,
+    start = true,
+  ):
+    | {
+        reason: string
+        serving: boolean
+        starting?: string
+      }
+    | undefined {
     const backoff = this.backoff.get(pool.name)
     if (backoff != null && backoff.until > this.now())
       return { reason: backoff.reason, serving: false }
@@ -1347,6 +1364,7 @@ export class Pools {
         reason: `Waiting to reconcile the ${pool.name} pool's VM host ${this.options.registry.get(host!)?.name ?? host!}`,
         serving: true,
       }
+    if (!start) return undefined
     const installer = this.installer(pool)
     // A release still being checked serves once GitHub answers: wait for it.
     if ('reason' in installer)

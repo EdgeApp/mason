@@ -254,11 +254,11 @@ describe('Placement log', () => {
       t.log('r1/build').at(-1),
       'Placement: Falling back from corona to modelo: The last corona machine failed its setup: connect EHOSTUNREACH',
     )
-    // With the pool it left not asked this pass, its last reason seen.
+    // A pool it left that was not asked this pass did not refuse: no fallback.
     walk(answer({ pool: 'corona' }))
     assert.equal(
       t.log('r1/build').at(-1),
-      'Placement: Falling back from modelo to corona: Starting a modelo machine',
+      'Placement: Now waiting for corona, not modelo',
     )
   })
 
@@ -312,7 +312,7 @@ describe('Placement log', () => {
     )
   })
 
-  it('stops relaying a pool’s events to a stage no longer waiting on it, and still falls back from it', () => {
+  it('stops relaying a pool’s events to a stage no longer waiting on it, and still says it moved from it', () => {
     const t = tracker()
     const walk = (pool?: PoolAnswer): void => {
       t.tracker.walked('r1', 'build', {
@@ -335,7 +335,7 @@ describe('Placement log', () => {
     walk(answer({ pool: 'modelo' }))
     assert.equal(
       t.log('r1/build').at(-1),
-      'Placement: Falling back from corona to modelo: Starting a corona machine',
+      'Placement: Now waiting for modelo, not corona',
     )
     // A pool's own event names no machine.
     t.tracker.event({
