@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import type { Json, StageStatus } from '../../types/mason/index.js'
 import {
@@ -145,6 +146,33 @@ export interface StageOptions {
   inspect?: () => ProcessIdentity[]
   /** How long the runner has to exit once it reported its result; `RUNNER_EXIT_GRACE_MS` by default. */
   exitGraceMs?: number
+  /**
+   * Ends what the stage's requests started outside the runner (the worker's
+   * `xcodebuild`, say) once the runner has stopped, before the private
+   * directory those tools write into is removed.
+   */
+  release?: () => Promise<void>
+}
+
+/** Removes a stage's private directory, retrying while a tool that is stopping still writes into it. */
+export async function removePrivateDir(
+  dir: string,
+  log: (text: string) => void,
+): Promise<boolean> {
+  try {
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
+    return true
+  } catch (error) {
+    log(
+      `Could not remove ${dir}: ${error instanceof Error ? error.message : String(error)}\n`,
+    )
+    return false
+  }
 }
 
 /** One file a stage wrote, and what was at its path before, to put back. */
@@ -489,8 +517,13 @@ export async function runStage(options: StageOptions): Promise<StageResult> {
     options.signal?.removeEventListener('abort', cancel)
     channel?.close()
     await (stopping ?? execution.stop())
+    await options.release?.().catch(() => undefined)
     secretFiles.clean()
-    rmSync(snapshot.privateDir, { recursive: true, force: true })
+    // A directory that will not go is no reason to fail the stage: the
+    // worker sweeps what is left once no stage of that key runs.
+    await removePrivateDir(snapshot.privateDir, (text) =>
+      options.log.write(text),
+    )
   }
   const status: StageResult['status'] =
     stopped ??

@@ -40,6 +40,8 @@ export type Exec = (
     cwd: string
     env?: NodeJS.ProcessEnv
     onLine?: (line: string) => void
+    /** Stops the tool and every process it started; the call settles once they are gone. */
+    signal?: AbortSignal
   },
 ) => Promise<{ code: number; output: string }>
 
