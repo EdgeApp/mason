@@ -1382,6 +1382,13 @@ export class Scheduler {
       )
       for (const { stage } of ready) {
         tried.add(stage.name)
+        // A stage gathered above that this pass cancelled since (an approval
+        // that timed out cancels the run) is not placed.
+        if (
+          this.stage(id, stage.name)?.status !== 'queued' ||
+          this.job(id)?.cancel === 1
+        )
+          continue
         this.assign(fresh, stage, workflow)
       }
       states = this.states(id)

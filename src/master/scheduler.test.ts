@@ -3684,6 +3684,25 @@ describe('Stage priority, and holds while signing is prepared', () => {
     assert.deepEqual(h.row(id, 'android/compile'), { status: 'queued' })
   })
 
+  it('does not place a stage gathered in a pass that an approval timing out later in that pass cancelled', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    const id = h.run(
+      [
+        { name: 'build', on: 'linux' },
+        { name: 'gate', kind: 'approval' },
+        { name: 'test', on: 'linux' },
+      ],
+      { states: { gate: 'awaiting_approval' } },
+    )
+    h.db
+      .prepare("UPDATE job_stages SET deadline=1 WHERE job_id=? AND name='gate'")
+      .run(id)
+    await h.pass()
+    assert.equal(h.row(id, 'build').status, 'cancelled')
+    assert(!h.sent.some((entry) => entry.method === 'stage.run'))
+  })
+
   it('U4.3 equal priorities keep position order, and a graph without priorities is 0', async () => {
     for (const priority of [0, undefined, 7]) {
       const h = new SchedulerHarness()
