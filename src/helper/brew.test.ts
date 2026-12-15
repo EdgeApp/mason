@@ -843,7 +843,7 @@ describe('Helper commands ignore the service user’s git config', () => {
     })
   })
 
-  it('U8.4 clones a missing tap itself before brew install, once per tap, and none for a core formula or a tap that is there', async () => {
+  it('U8.4 clones a missing tap itself before brew install, once per tap, and none for a core formula, an API tap or a tap that is there', async () => {
     const mac = new BrewMac()
     // A fixture `brew --repository` apart from the prefix.
     mac.repository = path.join(mac.root, 'repository')
@@ -887,6 +887,21 @@ describe('Helper commands ignore the service user’s git config', () => {
     const core = new BrewMac()
     await perform('brew.install', { formulae: ['jq'] }, core.context())
     assert.deepEqual(core.lines(), ['brew install jq'])
+
+    // Homebrew's API taps are never cloned: brew install resolves them.
+    const api = new BrewMac()
+    await perform(
+      'brew.install',
+      {
+        formulae: ['homebrew/core/wget', 'homebrew/homebrew-core/jq'],
+        casks: ['homebrew/cask/firefox'],
+      },
+      api.context(),
+    )
+    assert.deepEqual(api.lines(), [
+      'brew install homebrew/core/wget homebrew/homebrew-core/jq',
+      'brew install --cask homebrew/cask/firefox',
+    ])
 
     // Two taps are each cloned once, `homebrew-` named or not; an empty
     // `brew --repository` falls back to the prefix.

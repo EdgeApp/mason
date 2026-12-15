@@ -216,9 +216,17 @@ const TART_SOFTNET = 'openai/tools/softnet'
 const MAX_TRUSTS = 10
 
 /**
+ * Homebrew's official core and cask taps: since Homebrew 4 it installs
+ * their formulae and casks from its API and no longer clones them.
+ */
+const API_TAPS = new Set(['homebrew/core', 'homebrew/cask'])
+
+/**
  * Clones each tap the request names that Homebrew does not have yet, as
  * the service's user, into `$(brew --repository)/Library/Taps/<owner>/
  * homebrew-<repo>`, so `brew install` finds it and does not clone it.
+ * Homebrew's API taps are left to `brew install`, which resolves their
+ * names without a clone.
  * Brew's own clone cannot ignore the user's git config: `bin/brew` re-execs
  * itself through `env -i`, which drops `GIT_CONFIG_NOSYSTEM` and
  * `GIT_CONFIG_GLOBAL`, so a user whose `~/.gitconfig` rewrites GitHub to SSH
@@ -233,14 +241,17 @@ async function cloneTaps(
   taps: Set<string>,
 ): Promise<string[]> {
   const cloned: string[] = []
-  if (taps.size === 0) return cloned
+  const wanted = [...taps].filter(
+    (tap) => !API_TAPS.has(tap.replace(/\/homebrew-/, '/')),
+  )
+  if (wanted.length === 0) return cloned
   const { stdout } = await context.run(
     brew,
     ['--repository'],
     asServiceUser(context),
   )
   const repository = stdout.trim() || homebrewPrefix(context)
-  for (const tap of taps) {
+  for (const tap of wanted) {
     const [owner, name] = tap.split('/') as [string, string]
     const repo = `homebrew-${name.replace(/^homebrew-/, '')}`
     const dir = path.join(repository, 'Library', 'Taps', owner, repo)
