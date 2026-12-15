@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.8.1 (2026-12-15)
+
 - fixed: A stage's private directory (its `ctx.apple.archive` DerivedData, `ExportOptions.plist` and simulator set) no longer stays on the worker. The Apple steps' `xcodebuild` runs in a process group of its own that the stage's end stops (SIGTERM, then SIGKILL after 10 s) and waits for before the directory is removed, so a cancelled or timed-out archive no longer builds into a directory being deleted. The removal retries while a tool is still writing; one that fails anyway is logged instead of failing the stage, which no longer reports `ENOTEMPTY` for an archive that succeeded. The worker removes every other stage's leftover directory at its start and at each stage's end, including a stage that stopped before its function ran.
 
 ## 2.8.0 (2026-12-13)
