@@ -160,7 +160,8 @@ selectors (up to 8), tried in order, entry by entry:
 A list asks for Xcode only when every entry asks for macOS, and a stage that
 needs Xcode never asks a pool for an entry that is not macOS. `tools`
 (section 7) also constrain placement: a node qualifies only if it has the
-tools or can install them; whether it already has them does not rank it.
+tools or can install them, and within an entry a free node that already
+has them comes before one that must install them.
 
 ### Node types carry their software
 

@@ -3204,7 +3204,7 @@ describe('Placement walks the on list, entry by entry', () => {
     )
   })
 
-  it('U2.2 within one entry the lower load wins, then the first name; tools that can be installed do not rank', async () => {
+  it('U2.2 within one entry a node with nothing to install wins, then the lower load, then the first name', async () => {
     const jq = { system: { apt: ['jq'], runtimes: [] } as never }
     const h = new SchedulerHarness()
     h.worker({ name: 'aaa', slots: 2, inventory: jq })
@@ -3225,18 +3225,38 @@ describe('Placement walks the on list, entry by entry', () => {
       status: 'running',
       worker: 'aaa',
     })
-    // A node that must install jq ties with one that has it: the name decides.
-    const tie = new SchedulerHarness()
-    tie.worker({ name: 'ccc', inventory: jq })
-    tie.worker({ name: 'abc' })
-    const id = tie.run([{ name: 'build', on: 'linux', tools: { apt: ['jq'] } }])
-    await tie.pass()
-    assert.deepEqual(tie.row(id, 'build'), {
+    // A node that has jq comes before one that must install it, whatever
+    // their names and loads.
+    const ready = new SchedulerHarness()
+    ready.worker({ name: 'ccc', slots: 2, inventory: jq })
+    ready.worker({ name: 'abc', slots: 2 })
+    ready.occupy('ccc')
+    const id = ready.run([
+      { name: 'build', on: 'linux', tools: { apt: ['jq'] } },
+    ])
+    await ready.pass()
+    assert.deepEqual(ready.row(id, 'build'), {
+      status: 'running',
+      worker: 'ccc',
+    })
+    assert.deepEqual(
+      ready.sent.map((entry) => [entry.worker, entry.method]),
+      [['ccc', 'stage.run']],
+    )
+    // With none that has it, one that must install it takes the stage.
+    const install = new SchedulerHarness()
+    install.worker({ name: 'ccc' })
+    install.worker({ name: 'abc' })
+    const other = install.run([
+      { name: 'build', on: 'linux', tools: { apt: ['jq'] } },
+    ])
+    await install.pass()
+    assert.deepEqual(install.row(other, 'build'), {
       status: 'preparing',
       worker: 'abc',
     })
     assert.deepEqual(
-      tie.sent.map((entry) => [entry.worker, entry.method, entry.params]),
+      install.sent.map((entry) => [entry.worker, entry.method, entry.params]),
       [['abc', 'tools.install', { tool: 'apt', packages: ['jq'] }]],
     )
   })

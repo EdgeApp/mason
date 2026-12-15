@@ -1901,8 +1901,10 @@ export class Scheduler {
    * The free worker for one entry of a stage's `on` list (any node for
    * `undefined`), or for setup when there is no stage: connected,
    * unquarantined, not draining, with a free slot, matching the entry and
-   * able to run the stage, or to install what it lacks first. The least
-   * loaded wins, then the first by name; tools already installed do not rank.
+   * able to run the stage, or to install what it lacks first. One with
+   * nothing to install comes before one that must install, as an install
+   * (Xcode's takes hours) holds the stage and may fail it; then the least
+   * loaded wins, then the first by name.
    */
   private free(
     stage: GraphStage | undefined,
@@ -1911,6 +1913,9 @@ export class Scheduler {
   ): WorkerSlot | undefined {
     let best: WorkerSlot | undefined
     let bestLoad = 0
+    /** Whether a worker must install tools first. */
+    const installs = (slot: WorkerSlot | undefined): boolean =>
+      slot != null && slot.missing.length > 0
     for (const view of this.view().workers) {
       const { node, inventory, draining } = view
       if (inventory.quarantine != null || draining) continue
@@ -1920,12 +1925,13 @@ export class Scheduler {
       // A `--vm-host` node hosts VMs and runs no stages.
       if (inventory.stages === false) continue
       if (load >= Math.min(node.slots, inventory.slots)) continue
-      if (
+      const behind =
         best != null &&
         (load > bestLoad ||
           (load === bestLoad && node.name.localeCompare(best.node.name) >= 0))
-      )
-        continue
+      // A node behind a best with nothing to install cannot overtake it:
+      // its fit is not worked out.
+      if (behind && !installs(best)) continue
       // Setup runs the branch's Masonfile: only on nodes labelled for it.
       if (stage == null && !node.labels.includes(SETUP_LABEL)) continue
       if (stage != null && !this.matchesEntry(entry, node, inventory)) continue
@@ -1934,6 +1940,9 @@ export class Scheduler {
       const fit: Fit | undefined =
         stage == null ? { missing: [] } : this.fit(stage, node, inventory)
       if (fit == null || fit.blocked != null) continue
+      const ready = fit.missing.length === 0
+      if (behind && !ready) continue
+      if (!behind && !ready && best != null && !installs(best)) continue
       best = { node, inventory, link, ...fit }
       bestLoad = load
     }
