@@ -3261,6 +3261,47 @@ describe('Placement walks the on list, entry by entry', () => {
     )
   })
 
+  it('U2.10 a stage with a later entry’s machine starting starts none for an earlier entry', async () => {
+    const u = unitPools([
+      { name: 'one', type: 'one', provider: 'proxmox' },
+      { name: 'two', type: 'two', provider: 'proxmox' },
+    ])
+    const h = new SchedulerHarness({
+      cloud: {
+        demand: (entry, start): PoolAnswer | undefined =>
+          u.pools.demand(entry, start),
+        starting: (entry): boolean => u.pools.starting(entry),
+        makesMacs: (entry): boolean | undefined => u.pools.makesMacs(entry),
+        draining: (): boolean => false,
+      },
+    })
+    u.backOff('one', 'Backing off one')
+    const id = h.run([{ name: 'build', on: ['one', 'two'] }])
+    await h.pass()
+    assert.deepEqual(u.created, ['two'])
+    // two's machine is still being made when one's backoff ends.
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('two','creating','s-1vcpu-1gb',0)",
+      )
+      .run()
+    ;(u.pools as unknown as { backoff: Map<string, unknown> }).backoff.delete(
+      'one',
+    )
+    await h.pass()
+    assert.deepEqual(u.created, ['two'])
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Waiting for a two machine to start',
+    })
+    // Once it is made, one's pool may start a machine again.
+    u.master.db
+      .prepare("UPDATE cloud_machines SET state='ready' WHERE pool='two'")
+      .run()
+    await h.pass()
+    assert.deepEqual(u.created, ['two', 'one'])
+  })
+
   it('U2.3 waits on the first entry’s serving pool though a later entry has a free node', async () => {
     const h = new SchedulerHarness()
     h.worker({ name: 'mac1', os: 'macos', type: 'mac' })

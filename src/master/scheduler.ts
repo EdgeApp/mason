@@ -172,8 +172,13 @@ export interface SchedulerOptions {
   inventoryStored?: (fingerprint: string) => void
   /** Cloud pools: a machine for a type no free node serves, and machines that are retiring. */
   cloud?: {
-    /** The pools matching a stage's entry, asked in order for a machine. */
-    demand(entry: NodeSelector): PoolAnswer | undefined
+    /**
+     * The pools matching a stage's entry, asked in order for a machine;
+     * with `start` false, none starts one.
+     */
+    demand(entry: NodeSelector, start?: boolean): PoolAnswer | undefined
+    /** Whether a pool matching an entry has a machine creating or pairing. */
+    starting?(entry: NodeSelector): boolean
     /** Whether the pools matching an entry make Macs; undefined when none does. */
     makesMacs?(entry: NodeSelector): boolean | undefined
     draining(fingerprint: string): boolean
@@ -429,15 +434,19 @@ export type Placement<W> =
  * that cannot serve it now (its account gone, no installer, backing off,
  * the budget spent), or no pool, passes to the next entry. A stage that
  * needs Xcode never asks a pool for an entry, or a pool, that can only give
- * it another system. With no entry placing it, the stage waits with the
- * first pool reason seen, or none.
+ * it another system. While a later entry's pool has a machine starting,
+ * the earlier entries' pools start none: they serve only with what they
+ * have, so one stage never starts machines for two entries. With no entry
+ * placing it, the stage waits with the first pool reason seen, or none.
  */
 export function walkOn<W>(
   stage: GraphStage,
   options: {
     free: (entry: NodeSelector | undefined, index: number) => W | undefined
-    demand?: (entry: NodeSelector) => PoolAnswer | undefined
+    demand?: (entry: NodeSelector, start: boolean) => PoolAnswer | undefined
     makesMacs?: (entry: NodeSelector) => boolean | undefined
+    /** Whether a pool matching an entry has a machine creating or pairing. */
+    starting?: (entry: NodeSelector) => boolean
     /** Each entry passed with no free worker, and what its pools answered. */
     passed?: (
       index: number,
@@ -447,7 +456,9 @@ export function walkOn<W>(
   },
 ): Placement<W> {
   const xcode = needsXcode(stage)
-  const ask = (on: NodeSelector | undefined): PoolAnswer | undefined => {
+  const entries = onEntries(stage)
+  /** The selector an entry's pools are asked with, or none to ask. */
+  const asking = (on: NodeSelector | undefined): NodeSelector | undefined => {
     if (on == null || options.demand == null) return undefined
     const selector = typeof on === 'string' ? { type: on } : on
     if (selector.type == null || selector.type === 'master') return undefined
@@ -458,13 +469,32 @@ export function walkOn<W>(
     )
       return undefined
     // A stage that needs Xcode asks only the entry's pools that make Macs.
-    return options.demand(xcode ? { ...selector, os: 'macos' } : selector)
+    return xcode ? { ...selector, os: 'macos' } : selector
+  }
+  // The first entry whose pools have a machine starting, read once a walk
+  // asks a pool: the entries before it start none.
+  let startingAt: number | undefined
+  const ask = (
+    on: NodeSelector | undefined,
+    index: number,
+  ): PoolAnswer | undefined => {
+    const selector = asking(on)
+    if (selector == null) return undefined
+    startingAt ??=
+      options.starting == null
+        ? -1
+        : entries.findIndex((entry, at) => {
+            if (at < index) return false
+            const later = asking(entry)
+            return later != null && options.starting!(later)
+          })
+    return options.demand!(selector, startingAt < 0 || index >= startingAt)
   }
   let first: string | undefined
-  for (const [index, on] of onEntries(stage).entries()) {
+  for (const [index, on] of entries.entries()) {
     const worker = options.free(on, index)
     if (worker != null) return { worker, entry: index }
-    const answer = ask(on)
+    const answer = ask(on, index)
     options.passed?.(index, on, answer)
     if (answer == null) continue
     if (answer.serving) return { reason: answer.reason }
@@ -2510,8 +2540,16 @@ export class Scheduler {
       ...(cloud == null
         ? {}
         : {
-            demand: (entry: NodeSelector): PoolAnswer | undefined =>
-              cloud.demand(entry),
+            demand: (
+              entry: NodeSelector,
+              start: boolean,
+            ): PoolAnswer | undefined => cloud.demand(entry, start),
+            ...(cloud.starting == null
+              ? {}
+              : {
+                  starting: (entry: NodeSelector): boolean =>
+                    cloud.starting!(entry),
+                }),
             ...(cloud.makesMacs == null
               ? {}
               : {

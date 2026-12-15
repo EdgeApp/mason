@@ -788,7 +788,9 @@ export class Master {
         storedFacts.forget(fingerprint)
       },
       cloud: {
-        demand: (entry): PoolAnswer | undefined => this.pools.demand(entry),
+        demand: (entry, start): PoolAnswer | undefined =>
+          this.pools.demand(entry, start),
+        starting: (entry): boolean => this.pools.starting(entry),
         makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
         draining: (fingerprint): boolean => this.pools.draining(fingerprint),
         setupDemand: (): PoolAnswer | undefined => this.pools.setupAnswer(),

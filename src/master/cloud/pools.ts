@@ -690,6 +690,8 @@ async function gitHubReleaseAssets(
 }
 
 const TAG = 'mason-pool'
+/** Every machine state but `destroyed`, for reads the state index serves. */
+const LIVE_STATES = "'creating','pairing','ready','retiring','snapshotting'"
 
 /** NoMac's largest session limits: eight hours, and an hour idle. */
 const NOMAC_MAX_SECONDS = 8 * 3600
@@ -1037,18 +1039,43 @@ export class Pools {
     return pools.length === 0 ? undefined : pools.some(poolMakesMacs)
   }
 
+  /**
+   * The machines not destroyed, of one pool or all. Destroyed rows are kept,
+   * so the states are named: the state index reads only live machines.
+   */
   machines(pool?: string): MachineRow[] {
     return (pool == null
       ? this.db
           .prepare(
-            "SELECT * FROM cloud_machines WHERE state<>'destroyed' ORDER BY id",
+            `SELECT * FROM cloud_machines WHERE state IN (${LIVE_STATES}) ORDER BY id`,
           )
           .all()
       : this.db
           .prepare(
-            "SELECT * FROM cloud_machines WHERE pool=? AND state<>'destroyed' ORDER BY id",
+            `SELECT * FROM cloud_machines WHERE pool=? AND state IN (${LIVE_STATES}) ORDER BY id`,
           )
           .all(pool)) as unknown as MachineRow[]
+  }
+
+  /** The pools with a machine creating or pairing, in one read of the state index. */
+  private startingPools(): Set<string> {
+    return new Set(
+      (
+        this.db
+          .prepare(
+            "SELECT DISTINCT pool FROM cloud_machines WHERE state IN ('creating','pairing')",
+          )
+          .all() as Array<{ pool: string }>
+      ).map((row) => row.pool),
+    )
+  }
+
+  /** Whether a pool matching a selector has a machine creating or pairing. */
+  starting(entry: NodeSelector): boolean {
+    const live = this.startingPools()
+    return (
+      live.size > 0 && this.poolsFor(entry).some((pool) => live.has(pool.name))
+    )
   }
   /** A machine's row as it is now, destroyed or not. */
   private machineRow(id: number): MachineRow | undefined {
@@ -1283,35 +1310,48 @@ export class Pools {
 
   /**
    * A stage's entry found no free node. Asks the pools matching it in order:
-   * the first serving it (starting, waiting for or full of machines) wins,
-   * and one that cannot now is passed over, named in `skipped`. A pool with
-   * a machine already starting serves before any earlier pool starts
-   * another, so one stage never starts machines in two pools. Undefined
-   * when no pool matches; else the last pool's answer when none serves.
+   * the first serving it (starting or waiting for a machine) wins, and one
+   * that cannot now is passed over, named in `skipped`. A full pool is
+   * passed over too while a later one can start or is starting a machine,
+   * and serves only when none can. A pool with a machine already starting
+   * serves before any earlier pool starts another. With `start` false (a
+   * later entry of the stage has a machine starting) no pool starts one,
+   * and a pool that could serve answers nothing; so one stage never starts
+   * machines in two pools. Undefined when no pool matches or answers; else
+   * the first full pool's answer, or the last pool's, when none serves.
    */
-  demand(entry: NodeSelector): PoolAnswer | undefined {
-    return this.ask(this.poolsFor(entry))
+  demand(entry: NodeSelector, start = true): PoolAnswer | undefined {
+    return this.ask(this.poolsFor(entry), start)
   }
 
   /** Asks pools in order, as `demand` does. */
-  private ask(pools: PoolSetting[]): PoolAnswer | undefined {
+  private ask(pools: PoolSetting[], start = true): PoolAnswer | undefined {
     const skipped: PoolAnswer['skipped'] = []
-    const starting = pools.findIndex((pool) =>
-      this.machines(pool.name).some(
-        (machine) =>
-          machine.state === 'creating' || machine.state === 'pairing',
-      ),
-    )
+    const live = this.startingPools()
+    const starting = pools.findIndex((pool) => live.has(pool.name))
+    let full: PoolAnswer | undefined
     for (const [index, pool] of pools.entries()) {
       // Before the pool with a machine starting, a pool that could serve
       // starts nothing: the stage waits for that machine instead.
-      const answer = this.demandPool(pool, starting < 0 || index >= starting)
+      const answer = this.demandPool(
+        pool,
+        start && (starting < 0 || index >= starting),
+      )
       if (answer == null) continue
-      if (answer.serving || index === pools.length - 1)
-        return { pool: pool.name, ...answer, skipped }
-      skipped.push({ pool: pool.name, reason: answer.reason })
+      const { full: atLimit, ...rest } = answer
+      const last = index === pools.length - 1
+      if (atLimit === true) {
+        full ??= { pool: pool.name, ...rest, skipped: [...skipped] }
+        if (last) return full
+        // A later pool of the entry may have room: the stage overflows to it.
+        skipped.push({ pool: pool.name, reason: rest.reason })
+        continue
+      }
+      if (rest.serving) return { pool: pool.name, ...rest, skipped }
+      if (last) return full ?? { pool: pool.name, ...rest, skipped }
+      skipped.push({ pool: pool.name, reason: rest.reason })
     }
-    return undefined
+    return full
   }
 
   /** What a pool's new machine is: `<provider> on <host>, <image>, <size>`. */
@@ -1337,6 +1377,8 @@ export class Pools {
         reason: string
         serving: boolean
         starting?: string
+        /** At its machine limit, all of them busy or starting. */
+        full?: true
       }
     | undefined {
     const backoff = this.backoff.get(pool.name)
@@ -1396,6 +1438,7 @@ export class Pools {
       return {
         reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
         serving: true,
+        full: true,
       }
     void this.create(pool, installer)
     return {

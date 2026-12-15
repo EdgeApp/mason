@@ -3076,7 +3076,7 @@ describe('Pools matched to an entry by selector', () => {
         reason: "The pve-a pool's VM host pve-a-host is offline",
       },
     ])
-    // Reconciling and full pools serve the stage: it waits on them.
+    // A reconciling pool serves the stage: it waits on it.
     const reconcile = two({
       name: 'pve-a',
       type: 'on-prem',
@@ -3089,15 +3089,66 @@ describe('Pools matched to an entry by selector', () => {
       serving: true,
       skipped: [],
     })
-    const full = two({ name: 'pve-a', type: 'on-prem', provider: 'proxmox' })
-    full.machine('pve-a')
-    assert.deepEqual(full.pools.demand('on-prem'), {
+    assert.deepEqual(reconcile.created, [])
+  })
+
+  it('U3.7 a full pool passes the stage to a later pool of its entry with room, and serves when none has', () => {
+    const u = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    u.machine('pve-a')
+    assert.deepEqual(u.pools.demand('on-prem'), {
+      pool: 'pve-b',
+      reason: 'Starting a pve-b machine',
+      serving: true,
+      skipped: [
+        { pool: 'pve-a', reason: 'The pve-a pool is at its 1-machine limit' },
+      ],
+      starting: 'proxmox on pve-b-host, ubuntu-24-04-x64, s-1vcpu-1gb',
+    })
+    assert.deepEqual(u.created, ['pve-b'])
+    // Both full: the stage waits on the first.
+    u.machine('pve-b')
+    assert.deepEqual(u.pools.demand('on-prem'), {
       pool: 'pve-a',
       reason: 'The pve-a pool is at its 1-machine limit',
       serving: true,
       skipped: [],
     })
-    assert.deepEqual([...reconcile.created, ...full.created], [])
+    // The later pool cannot start one now: the stage waits on the full one.
+    const backing = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    backing.machine('pve-a')
+    backing.backOff('pve-b', 'Backing off b')
+    assert.deepEqual(backing.pools.demand('on-prem'), {
+      pool: 'pve-a',
+      reason: 'The pve-a pool is at its 1-machine limit',
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual([...u.created, ...backing.created], ['pve-b'])
+  })
+
+  it('U3.3 with start false no pool starts a machine, and one that could answers nothing', () => {
+    const u = onPrem()
+    const entry = { type: 'on-prem', os: 'linux' as const }
+    assert.equal(u.pools.starting(entry), false)
+    assert.equal(u.pools.demand(entry, false), undefined)
+    assert.deepEqual(u.created, [])
+    // A pool that cannot serve still says why.
+    u.backOff('proxmox-a', 'Backing off a')
+    u.backOff('proxmox-b', 'Backing off b')
+    assert.equal(u.pools.demand(entry, false)?.reason, 'Backing off b')
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('proxmox-b','pairing','s-1vcpu-1gb',0)",
+      )
+      .run()
+    assert.equal(u.pools.starting(entry), true)
+    assert.equal(u.pools.starting({ type: 'on-prem', os: 'macos' }), false)
   })
 
   it('U3.2 reads a host only for an architecture asked, after the type, labels and system match', () => {
@@ -3107,5 +3158,39 @@ describe('Pools matched to an entry by selector', () => {
     assert.deepEqual(u.archReads, [])
     u.pools.poolsFor({ type: 'on-prem', os: 'linux', arch: 'x64' })
     assert.deepEqual(u.archReads, ['proxmox-a-host', 'proxmox-b-host'])
+  })
+
+  it('a pool’s live machines and the pools starting one are read through the state index', () => {
+    const u = onPrem()
+    const plan = (sql: string): string =>
+      (
+        u.master.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{
+          detail: string
+        }>
+      )
+        .map((row) => row.detail)
+        .join('; ')
+    assert.match(
+      plan(
+        "SELECT DISTINCT pool FROM cloud_machines WHERE state IN ('creating','pairing')",
+      ),
+      /cloud_machines_state/,
+    )
+    assert.match(
+      plan(
+        "SELECT * FROM cloud_machines WHERE pool='x' AND state IN ('creating','pairing','ready','retiring','snapshotting') ORDER BY id",
+      ),
+      /cloud_machines_state/,
+    )
+    u.machine('proxmox-a')
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('proxmox-a','destroyed','s-1vcpu-1gb',0)",
+      )
+      .run()
+    assert.deepEqual(
+      u.pools.machines('proxmox-a').map((row) => row.state),
+      ['ready'],
+    )
   })
 })
