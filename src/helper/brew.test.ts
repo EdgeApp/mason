@@ -916,7 +916,8 @@ describe('Helper commands ignore the service user’s git config', () => {
     const mac = new BrewMac()
     const context = mac.context()
     const run = context.run
-    let brewTap: string | undefined
+    // What brew tap fails with, when it does.
+    const brewTap: { error?: string } = {}
     context.run = async (
       command,
       args,
@@ -932,18 +933,16 @@ describe('Helper commands ignore the service user’s git config', () => {
           args,
           asUser: options?.asUser === true,
         })
-        if (brewTap != null)
-          throw Object.assign(new Error('Command failed'), { stderr: brewTap })
+        if (brewTap.error != null)
+          throw Object.assign(new Error('Command failed'), {
+            stderr: brewTap.error,
+          })
         return { stdout: '', stderr: '' }
       }
       return await run(command, args, options)
     }
     // A private tap: brew's own tap reads the user's credential helper.
-    await perform(
-      'brew.install',
-      { formulae: ['owner/private/tool'] },
-      context,
-    )
+    await perform('brew.install', { formulae: ['owner/private/tool'] }, context)
     assert.deepEqual(mac.lines(), [
       'brew --repository',
       'brew tap owner/private',
@@ -952,7 +951,7 @@ describe('Helper commands ignore the service user’s git config', () => {
     assert.equal(mac.calls[1]!.asUser, true)
     // Neither: refused, naming both, and nothing installed.
     mac.calls.length = 0
-    brewTap = 'Error: Failure while executing; git clone exited 128\n'
+    brewTap.error = 'Error: Failure while executing; git clone exited 128\n'
     await assert.rejects(
       perform('brew.install', { formulae: ['openai/tools/tart'] }, context),
       (error: Error) =>
