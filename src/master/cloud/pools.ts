@@ -1795,11 +1795,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
   }
 
   /** A pool waits after its provider refused or failed a new machine, saying why. */
-  private refused(
-    pool: PoolSetting,
-    error: unknown,
-    machine?: number,
-  ): void {
+  private refused(pool: PoolSetting, error: unknown, machine?: number): void {
     const reason =
       error instanceof ProviderError
         ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`

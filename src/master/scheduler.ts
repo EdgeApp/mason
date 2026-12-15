@@ -941,7 +941,13 @@ export class Scheduler {
       entries: [entry],
       steps:
         worker == null
-          ? [{ index: 0, entry, nodes: this.entryStates(undefined, entry, owner) }]
+          ? [
+              {
+                index: 0,
+                entry,
+                nodes: this.entryStates(undefined, entry, owner),
+              },
+            ]
           : [],
     }
     if (worker == null) {
@@ -1821,8 +1827,7 @@ export class Scheduler {
             })),
           ...(others === 0 ? {} : { others }),
         })
-      }
-      else {
+      } else {
         const fit = stage == null ? undefined : this.fit(stage, node, inventory)
         states.push(
           fit == null
@@ -1874,8 +1879,7 @@ export class Scheduler {
       const held = this.heldFor(node.fingerprint)
       const load =
         view.load +
-        (held != null &&
-        (held.job !== owner?.job || held.stage !== owner.stage)
+        (held != null && (held.job !== owner?.job || held.stage !== owner.stage)
           ? 1
           : 0)
       // A `--vm-host` node hosts VMs and runs no stages.
@@ -2797,9 +2801,9 @@ export class Scheduler {
     this.placement.drop(id)
     this.forgetHeld(id)
     this.options.artifacts?.release(id)
+    // A stage still running when its run fails (its pass threw) is asked
+    // to stop; it keeps its slot until its worker reports.
     for (const row of this.stages(id))
-      // A stage still running when its run fails (its pass threw) is asked
-      // to stop; it keeps its slot until its worker reports.
       if (row.status === 'running' || row.status === 'preparing')
         this.cancelStage(id, String(row.name))
       else if (row.status === 'queued' || row.status === 'awaiting_approval')

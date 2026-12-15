@@ -3692,7 +3692,9 @@ describe('Stage priority, and holds while signing is prepared', () => {
       { states: { gate: 'awaiting_approval' } },
     )
     h.db
-      .prepare("UPDATE job_stages SET deadline=1 WHERE job_id=? AND name='gate'")
+      .prepare(
+        "UPDATE job_stages SET deadline=1 WHERE job_id=? AND name='gate'",
+      )
       .run(id)
     await h.pass()
     assert.equal(h.row(id, 'build').status, 'cancelled')
@@ -3713,7 +3715,9 @@ describe('Stage priority, and holds while signing is prepared', () => {
     ).finishJob(failed, 'failed', 'The run has no graph')
     assert.equal(
       h.db
-        .prepare("SELECT cancel FROM job_stages WHERE job_id=? AND name='build'")
+        .prepare(
+          "SELECT cancel FROM job_stages WHERE job_id=? AND name='build'",
+        )
         .get(failed)?.cancel,
       1,
     )
