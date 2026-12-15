@@ -830,7 +830,7 @@ export class Pools {
   /** Each Proxmox host's architecture, as last read, and when. */
   private readonly hostArchs = new Map<
     string,
-    { arch: 'x64' | 'arm64' | undefined; at: number }
+    { arch: 'x64' | 'arm64'; at: number }
   >()
   /**
    * VM-host accounts whose host did not answer when the master started: each
@@ -1011,6 +1011,7 @@ export class Pools {
    * no other pool's machines take their host's. Read at most once a
    * minute per host, since each scheduling pass asks for every waiting
    * stage's entries and a host's facts come from its stored inventory.
+   * An architecture not yet reported is read again on the next call.
    */
   private hostArch(pool: PoolSetting): 'x64' | 'arm64' | undefined {
     if (pool.provider !== 'proxmox') return undefined
@@ -1019,7 +1020,8 @@ export class Pools {
     const known = this.hostArchs.get(host)
     if (known != null && this.now() - known.at < 60_000) return known.arch
     const arch = this.options.vmHostArch?.(host)
-    this.hostArchs.set(host, { arch, at: this.now() })
+    if (arch == null) this.hostArchs.delete(host)
+    else this.hostArchs.set(host, { arch, at: this.now() })
     return arch
   }
 

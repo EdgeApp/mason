@@ -2847,6 +2847,8 @@ describe('Pools matched to an entry by selector', () => {
 
   it('U3.2 starts the first pool of the type whose machines have the entry’s system and architecture', () => {
     const u = onPrem()
+    u.arch.set('proxmox-a-host', 'x64')
+    u.arch.set('proxmox-b-host', 'x64')
     assert.deepEqual(
       u.pools.poolsFor({ type: 'on-prem' }).map((pool) => pool.name),
       ['tart-mac', 'proxmox-a', 'proxmox-b'],
@@ -2883,6 +2885,28 @@ describe('Pools matched to an entry by selector', () => {
         .poolsFor({ type: 'on-prem', arch: 'arm64' })
         .map((pool) => pool.name),
       ['tart-mac', 'proxmox-b'],
+    )
+    // A host not yet reported is read again on the next lookup: once it
+    // reports ARM64, an ARM64 entry takes its pool at once.
+    const w = onPrem()
+    assert.deepEqual(
+      w.pools
+        .poolsFor({ type: 'on-prem', arch: 'arm64' })
+        .map((pool) => pool.name),
+      ['tart-mac'],
+    )
+    w.arch.set('proxmox-b-host', 'arm64')
+    assert.deepEqual(
+      w.pools
+        .poolsFor({ type: 'on-prem', arch: 'arm64' })
+        .map((pool) => pool.name),
+      ['tart-mac', 'proxmox-b'],
+    )
+    assert.deepEqual(
+      w.pools
+        .poolsFor({ type: 'on-prem', arch: 'x64' })
+        .map((pool) => pool.name),
+      ['proxmox-a'],
     )
     // A string names a type; master, another type or no type match none.
     assert.equal(u.pools.poolsFor('on-prem').length, 3)
