@@ -29,7 +29,7 @@ import { seedLegacySecrets, seedSecret } from '../test/secrets.js'
 import { resolveSecrets } from '../pipeline/variants.js'
 import { secretFilesPaths } from '../pipeline/stage.js'
 import type { LegacySecrets } from './secrets.js'
-import { BUSY_STAGES_SQL, HOLD_MS, stageConfigs, walkOn } from './scheduler.js'
+import { busyStagesSql, HOLD_MS, stageConfigs, walkOn } from './scheduler.js'
 import {
   SchedulerHarness,
   type HarnessStage,
@@ -3584,22 +3584,18 @@ describe('Placement walks the on list, entry by entry', () => {
       .map((row) => [row.status, row.n])
     assert.deepEqual(waiting, [['queued', 50]])
     assert.deepEqual(await count(harness(100)), { inventories: 20, busy: 1 })
-    // The busy query finds the active runs by jobs_queue and their stages by key.
+    // The busy query finds the connected workers' stages by job_stages_worker.
     const plan = fifty.db
-      .prepare(`EXPLAIN QUERY PLAN ${BUSY_STAGES_SQL}`)
-      .all()
+      .prepare(`EXPLAIN QUERY PLAN ${busyStagesSql(20)}`)
+      .all(...Array.from({ length: 20 }, (_, i) => `fp-w${i}`))
       .map((row) => String(row.detail))
     assert.ok(
-      plan.every((detail) => !/SCAN (s|job_stages)\b/.test(detail)),
-      plan.join('\n'),
-    )
-    assert.ok(
-      plan.some((detail) => /jobs_queue/.test(detail)),
+      plan.every((detail) => !/SCAN (s|j|job_stages|jobs)\b/.test(detail)),
       plan.join('\n'),
     )
     assert.ok(
       plan.some((detail) =>
-        /SEARCH s USING INDEX sqlite_autoindex_job_stages_1 \(job_id=\?\)/.test(
+        /SEARCH s USING INDEX job_stages_worker \(worker=\? AND status=\?\)/.test(
           detail,
         ),
       ),
@@ -3701,6 +3697,40 @@ describe('Stage priority, and holds while signing is prepared', () => {
     await h.pass()
     assert.equal(h.row(id, 'build').status, 'cancelled')
     assert(!h.sent.some((entry) => entry.method === 'stage.run'))
+  })
+
+  it('a stage still running when its run fails is asked to stop and keeps its slot until it reports', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    const failed = h.run([{ name: 'build', on: 'linux' }], {
+      states: { build: 'running' },
+      workers: { build: 'linux1' },
+    })
+    ;(
+      h.scheduler as unknown as {
+        finishJob: (id: string, status: string, reason?: string) => void
+      }
+    ).finishJob(failed, 'failed', 'The run has no graph')
+    assert.equal(
+      h.db
+        .prepare("SELECT cancel FROM job_stages WHERE job_id=? AND name='build'")
+        .get(failed)?.cancel,
+      1,
+    )
+    const next = h.run([{ name: 'test', on: 'linux' }])
+    await h.pass()
+    assert.deepEqual(h.row(next, 'test'), { status: 'queued' })
+    // The stage reports: its slot is free.
+    h.db
+      .prepare(
+        "UPDATE job_stages SET status='cancelled' WHERE job_id=? AND name='build'",
+      )
+      .run(failed)
+    await h.pass()
+    assert.deepEqual(h.row(next, 'test'), {
+      status: 'running',
+      worker: 'linux1',
+    })
   })
 
   it('U4.3 equal priorities keep position order, and a graph without priorities is 0', async () => {

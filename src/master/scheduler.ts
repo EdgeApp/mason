@@ -321,15 +321,17 @@ interface PassView {
 }
 
 /**
- * The stages and setups in progress, from the active runs: their jobs found
- * through `jobs_queue`, then each one's stages by `job_stages`' primary key,
- * so it never scans `job_stages`.
+ * The stages and setups in progress on the given connected workers, found
+ * by `job_stages_worker`, so it never scans `job_stages`. Whatever their
+ * run's state: a stage still running for a run that failed (its pass threw)
+ * keeps its slot until its worker reports, as `busy()` counts it.
  */
-export const BUSY_STAGES_SQL = `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project, j.project_id projectId
-  FROM jobs j CROSS JOIN job_stages s CROSS JOIN projects p
-  WHERE j.status IN ('queued','running') AND s.job_id=j.id
-    AND s.status IN ('running','preparing') AND s.worker IS NOT NULL
-    AND p.id=j.project_id`
+export const busyStagesSql = (workers: number): string =>
+  `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project, j.project_id projectId
+  FROM job_stages s CROSS JOIN jobs j CROSS JOIN projects p
+  WHERE s.worker IN (${Array.from({ length: workers }, () => '?').join(',')})
+    AND s.status IN ('running','preparing')
+    AND j.id=s.job_id AND p.id=j.project_id`
 
 /** How long a worker stays held while its stage's Apple signing is prepared. */
 export const HOLD_MS = 10 * 60_000
@@ -1573,7 +1575,22 @@ export class Scheduler {
     if (this.passView != null) return this.passView
     const workers: ViewWorker[] = []
     const inventories = new Map<string, FullInventory | undefined>()
-    const busy = (this.db.prepare(BUSY_STAGES_SQL).all() as Row[]).map(
+    const offline: NodeRecord[] = []
+    const connected: NodeRecord[] = []
+    for (const node of this.options.registry.list()) {
+      if (node.role !== 'worker') continue
+      if (this.options.registry.link(node.fingerprint) == null)
+        offline.push(node)
+      else connected.push(node)
+    }
+    const fingerprints = connected.map((node) => node.fingerprint)
+    const rows =
+      fingerprints.length === 0
+        ? []
+        : (this.db
+            .prepare(busyStagesSql(fingerprints.length))
+            .all(...fingerprints) as Row[])
+    const busy = rows.map(
       (row): BusyStage => ({
         worker: String(row.worker),
         job: String(row.job),
@@ -1586,13 +1603,7 @@ export class Scheduler {
     const loads = new Map<string, number>()
     for (const entry of busy)
       loads.set(entry.worker, (loads.get(entry.worker) ?? 0) + 1)
-    const offline: NodeRecord[] = []
-    for (const node of this.options.registry.list()) {
-      if (node.role !== 'worker') continue
-      if (this.options.registry.link(node.fingerprint) == null) {
-        offline.push(node)
-        continue
-      }
+    for (const node of connected) {
       const inventory = this.inventory(node.fingerprint)
       inventories.set(node.fingerprint, inventory)
       if (inventory == null) continue
@@ -2787,7 +2798,11 @@ export class Scheduler {
     this.forgetHeld(id)
     this.options.artifacts?.release(id)
     for (const row of this.stages(id))
-      if (row.status === 'queued' || row.status === 'awaiting_approval')
+      // A stage still running when its run fails (its pass threw) is asked
+      // to stop; it keeps its slot until its worker reports.
+      if (row.status === 'running' || row.status === 'preparing')
+        this.cancelStage(id, String(row.name))
+      else if (row.status === 'queued' || row.status === 'awaiting_approval')
         this.db
           .prepare(
             'UPDATE job_stages SET status=?,finished=? WHERE job_id=? AND name=?',
