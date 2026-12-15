@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: A stage's private directory (its `ctx.apple.archive` DerivedData, `ExportOptions.plist` and simulator set) no longer stays on the worker. The Apple steps' `xcodebuild` runs in a process group of its own that the stage's end stops (SIGTERM, then SIGKILL after 10 s) and waits for before the directory is removed, so a cancelled or timed-out archive no longer builds into a directory being deleted. The removal retries while a tool is still writing; one that fails anyway is logged instead of failing the stage, which no longer reports `ENOTEMPTY` for an archive that succeeded. The worker removes every other stage's leftover directory at its start and at each stage's end, including a stage that stopped before its function ran.
+
 ## 2.8.0 (2026-12-13)
 
 - added: Workers on Apple silicon Macs, the master's own `--worker` included, host VMs with Tart, and `mason worker --vm-host` on a Proxmox VE node hosts VMs and runs no stages. The Nodes page offers **Add a pool on <host>** for each: a pool of VMs sized in vCPUs, memory and storage to what the host has free, which cost nothing and count toward no budget. A Mac's sheet installs Tart (and Homebrew first) with **Install Tart**; a Proxmox node's makes Mason's user, pool `mason`, token and snippets storage with **Set up Proxmox**, and a template of Ubuntu 24.04 or Debian 13 with **Add template**. `GET /api/v2/cloud/vm-hosts` and its `tart`, `proxmox` and `templates` routes are the API.

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -27,7 +28,7 @@ import { cronMatches, parseCron } from './triggers.js'
 import { localOperator } from './roles.js'
 import { seedLegacySecrets, seedSecret } from '../test/secrets.js'
 import { resolveSecrets } from '../pipeline/variants.js'
-import { secretFilesPaths } from '../pipeline/stage.js'
+import { removePrivateDir, secretFilesPaths } from '../pipeline/stage.js'
 import type { LegacySecrets } from './secrets.js'
 import { stageConfigs } from './scheduler.js'
 import type { GraphStage } from '../pipeline/graph.js'
@@ -3242,6 +3243,113 @@ describe('Worker journal and cron schedules', () => {
         ).append('x', 'log', ''),
       /Unknown run/,
     )
+  })
+
+  it('U7.30 a restarted worker removes the private directories its stages left, and nothing else in tmp', async () => {
+    const dir = root()
+    const tmp = path.join(dir, 'tmp')
+    const left = path.join(tmp, 'stage-run_2fbuild_2fios_2farchive_2f1')
+    mkdirSync(path.join(left, 'apple', 'DerivedData', 'Build'), {
+      recursive: true,
+    })
+    writeFileSync(path.join(left, 'ExportOptions.plist'), '<plist/>')
+    mkdirSync(path.join(tmp, 'secret-files-0123456789abcdef'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(tmp, 'artifacts'), { recursive: true })
+    const db = new DatabaseSync(path.join(dir, 'worker.sqlite'))
+    const runtime = new WorkerRuntime({
+      dir,
+      db,
+      version: '1.0.0',
+      link: (): undefined => undefined,
+      assignment: (): undefined => undefined,
+    })
+    await runtime.start()
+    assert.deepEqual(readdirSync(tmp).sort(), [
+      'artifacts',
+      'secret-files-0123456789abcdef',
+    ])
+    await runtime.stop()
+    db.close()
+  })
+
+  it('U7.31 a stage’s end stops the tools its requests run in the worker, waits for them, and removes its directory', async () => {
+    const dir = root()
+    const db = new DatabaseSync(path.join(dir, 'worker.sqlite'))
+    const signals: AbortSignal[] = []
+    const runtime = new WorkerRuntime({
+      dir,
+      db,
+      version: '1.0.0',
+      link: (): undefined => undefined,
+      assignment: (): undefined => undefined,
+      // A tool that runs until the stage ends, writing into the stage's directory.
+      appleExec: async (
+        _file,
+        _args,
+        options,
+      ): Promise<{ code: number; output: string }> =>
+        await new Promise((resolve) => {
+          signals.push(options.signal!)
+          options.signal!.addEventListener('abort', () => {
+            setTimeout(() => resolve({ code: 143, output: '' }), 50)
+          })
+        }),
+    })
+    // The worker's own steps, as a stage's requests reach them.
+    const worker = runtime as unknown as {
+      appleExec(assignment: unknown): (
+        file: string,
+        args: string[],
+        options: { cwd: string },
+      ) => Promise<{ code: number }>
+      releaseStage(key: string): Promise<void>
+      stageDir(key: string): string
+    }
+    const key = 'run/build/ios/archive/1'
+    const stageDir = worker.stageDir(key)
+    mkdirSync(path.join(stageDir, 'apple'), { recursive: true })
+    const exec = worker.appleExec({ key, env: {} })
+    let settled = false
+    const running = exec('/usr/bin/xcrun', ['xcodebuild'], { cwd: dir }).then(
+      (result) => {
+        settled = true
+        return result
+      },
+    )
+    assert.equal(signals.length, 1)
+    assert.equal(signals[0]!.aborted, false)
+    await worker.releaseStage(key)
+    assert.equal(signals[0]!.aborted, true)
+    assert.equal(settled, true, 'the stage waited for its tool')
+    assert.equal((await running).code, 143)
+    assert.equal(existsSync(stageDir), false)
+    // Releasing again finds nothing left to stop.
+    await worker.releaseStage(key)
+    await runtime.stop()
+    db.close()
+  })
+
+  it('U7.32 a private directory that will not go is logged, not thrown', async function () {
+    if (process.getuid?.() === 0) this.skip()
+    const dir = path.join(root(), 'stage-locked')
+    const locked = path.join(dir, 'locked')
+    mkdirSync(locked, { recursive: true })
+    writeFileSync(path.join(locked, 'file'), 'x')
+    chmodSync(locked, 0o500)
+    const lines: string[] = []
+    try {
+      assert.equal(
+        await removePrivateDir(dir, (text) => lines.push(text)),
+        false,
+      )
+      assert.match(lines.join(''), /^Could not remove .*stage-locked: /)
+    } finally {
+      chmodSync(locked, 0o700)
+    }
+    assert.equal(await removePrivateDir(dir, (text) => lines.push(text)), true)
+    assert.equal(existsSync(dir), false)
   })
 
   it('names the operating system of each platform', () => {

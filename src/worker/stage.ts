@@ -49,6 +49,7 @@ import { runSetup, SetupFailed } from '../pipeline/setup.js'
 import {
   forgetSecretFiles,
   recoverSecretFiles,
+  removePrivateDir,
   runStage,
   secretForms,
   type StepRecord,
@@ -328,6 +329,14 @@ export class WorkerRuntime {
   readonly journal: Journal
   readonly bridge: GitBridge
   private readonly controllers = new Map<string, AbortController>()
+  /**
+   * The tools each stage's requests run in the worker itself (the Apple
+   * steps' `xcodebuild`), by run key: the stage's end aborts them and waits.
+   */
+  private readonly tools = new Map<
+    string,
+    { controller: AbortController; running: Set<Promise<unknown>> }
+  >()
   /** Stashes being fetched, by their file: one transfer however many stages ask. */
   private readonly downloads = new Map<string, Promise<void>>()
   private readonly executions = new Set<Promise<void>>()
@@ -391,6 +400,8 @@ export class WorkerRuntime {
         reason: 'The worker restarted while this ran',
       } satisfies RunReport)
     this.journal.prune()
+    // Nothing runs yet: every stage directory is a dead stage's.
+    await this.sweepStageDirs()
     this.trustMaster()
     // The VM host's facts on their own: a slow system scan does not hold them.
     void this.vmHostChanged()
@@ -1505,11 +1516,17 @@ export class WorkerRuntime {
     this.journal.clearSigning(key)
   }
 
-  /** Removes a stage's simulators and, when disk is short, lets reconciliation clean up. */
+  /**
+   * Ends a stage's tools, signing and simulators, removes its private
+   * directory with any a failed removal left, and, when disk is short, lets
+   * reconciliation clean up.
+   */
   private async releaseStage(key: string): Promise<void> {
     const prepared = this.prepared.get(key)
     this.prepared.delete(key)
     this.inUse.delete(key)
+    await this.endTools(key)
+    this.tools.delete(key)
     for (const held of this.journal.signing())
       if (held.key === key)
         await this.releaseSigning(held.key, held.keychain, held.profiles)
@@ -1527,6 +1544,7 @@ export class WorkerRuntime {
               ),
             },
       ).catch(() => undefined)
+    await this.sweepStageDirs(key)
     const type = this.nodeType
     if (
       type != null &&
@@ -1682,6 +1700,7 @@ export class WorkerRuntime {
         : { activityTimeout: assignment.activityTimeout }),
       continueOnError: assignment.continueOnError,
       signal,
+      release: async () => await this.endTools(assignment.key),
       steps: async (method, args) =>
         await this.service(
           assignment,
@@ -2116,11 +2135,56 @@ export class WorkerRuntime {
    */
   private appleExec(assignment: StageAssignment): Exec {
     const exec = this.options.appleExec ?? spawnExec
-    return async (file, args, options) =>
-      await exec(file, args, {
+    return async (file, args, options) => {
+      let tools = this.tools.get(assignment.key)
+      if (tools == null) {
+        tools = { controller: new AbortController(), running: new Set() }
+        this.tools.set(assignment.key, tools)
+      }
+      const running = exec(file, args, {
         ...options,
         env: { ...this.stageEnvironment(assignment), ...options.env },
+        signal: tools.controller.signal,
       })
+      tools.running.add(running)
+      try {
+        return await running
+      } finally {
+        tools.running.delete(running)
+      }
+    }
+  }
+
+  /**
+   * Stops the tools a stage's requests started and waits until they are
+   * gone. The aborted entry stays until `releaseStage`, so a request still
+   * finishing cannot start another.
+   */
+  private async endTools(key: string): Promise<void> {
+    const tools = this.tools.get(key)
+    if (tools == null) return
+    tools.controller.abort(new Error('The stage has ended'))
+    await Promise.allSettled([...tools.running])
+  }
+
+  /**
+   * Removes the private directory of every stage this worker is not running,
+   * `ending` included: what a failed removal, a stage that stopped before
+   * its function ran, or a restart left behind.
+   */
+  private async sweepStageDirs(ending?: string): Promise<void> {
+    const tmp = this.path('tmp')
+    if (!existsSync(tmp)) return
+    const live = new Set(
+      [...this.controllers.keys()]
+        .filter((key) => key !== ending)
+        .map((key) => path.basename(this.stageDir(key))),
+    )
+    for (const name of readdirSync(tmp))
+      if (name.startsWith('stage-') && !live.has(name))
+        await removePrivateDir(path.join(tmp, name), (text) =>
+          this.options.log?.(text.trimEnd()),
+        )
   }
 
   private distributeContext(
