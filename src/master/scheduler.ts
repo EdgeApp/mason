@@ -1762,22 +1762,23 @@ export class Scheduler {
         continue
       const name = node.name
       const held = this.heldFor(node.fingerprint)
+      const heldByOther =
+        held != null && (held.job !== owner.job || held.stage !== owner.stage)
+      const capacity = Math.min(node.slots, inventory.slots)
       if (node.slots === 0 || inventory.slots === 0)
         states.push({ name, state: 'disabled' })
       else if (inventory.quarantine != null)
         states.push({ name, state: 'quarantined', why: inventory.quarantine })
       else if (draining) states.push({ name, state: 'draining' })
-      else if (
-        held != null &&
-        (held.job !== owner.job || held.stage !== owner.stage)
-      )
+      // A hold takes one slot: held when it takes the last free one.
+      else if (heldByOther && load + 1 >= capacity)
         // Another project's stage is not named: its readers may not see it.
         states.push(
           held.project === owner.project
             ? { name, state: 'held', stage: held.stage }
             : { name, state: 'held' },
         )
-      else if (load >= Math.min(node.slots, inventory.slots)) {
+      else if (load >= capacity) {
         const runs = view.busy.filter(
           (busy) => busy.worker === node.fingerprint,
         )
@@ -1841,15 +1842,18 @@ export class Scheduler {
   ): WorkerSlot | undefined {
     let best: WorkerSlot | undefined
     let bestLoad = 0
-    for (const { node, inventory, draining, load } of this.view().workers) {
+    for (const view of this.view().workers) {
+      const { node, inventory, draining } = view
       if (inventory.quarantine != null || draining) continue
-      // A worker held for another stage while its signing is prepared.
+      // A worker held for another stage while its signing is prepared: the
+      // hold takes one of its slots.
       const held = this.heldFor(node.fingerprint)
-      if (
-        held != null &&
+      const load =
+        view.load +
+        (held != null &&
         (held.job !== owner?.job || held.stage !== owner.stage)
-      )
-        continue
+          ? 1
+          : 0)
       // A `--vm-host` node hosts VMs and runs no stages.
       if (inventory.stages === false) continue
       if (load >= Math.min(node.slots, inventory.slots)) continue

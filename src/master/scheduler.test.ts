@@ -3954,6 +3954,32 @@ describe('Stage priority, and holds while signing is prepared', () => {
     assert.equal(signing.calls, 1)
   })
 
+  it('a hold takes one slot of a worker with two: another run’s stage takes the other', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({
+      name: 'mac1',
+      os: 'macos',
+      slots: 2,
+      inventory: { xcodes: [xcode] },
+    })
+    const id = h.run([archive(signed)])
+    await h.pass()
+    assert.equal(h.scheduler.holds.get('fp-mac1')?.job, id)
+    const newer = h.run([compile(), compile({ name: 'android/lint' })])
+    await h.pass()
+    assert.deepEqual(h.row(newer, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    // The hold keeps the last slot: the second stage waits, saying why.
+    assert.deepEqual(h.row(newer, 'android/lint'), { status: 'queued' })
+    assert.match(
+      h.placement(newer, 'android/lint').join('\n'),
+      /mac1 held for ios\/archive/,
+    )
+  })
+
   it('a signed stage waiting for its locks keeps its signing and holds no Mac', async () => {
     const signing = apple()
     const h = new SchedulerHarness({ apple: signing.options })
