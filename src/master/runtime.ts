@@ -1298,7 +1298,9 @@ export class Master {
         this.cloudAccounts.get(account)?.key,
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
-      busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
+      // A machine held for a stage's Apple signing is in use, too.
+      busy: (fingerprint): boolean =>
+        this.scheduler.busy(fingerprint) || this.scheduler.held(fingerprint),
       vmHost: (fingerprint): RemoteVmHost | undefined =>
         this.vmHosts.get(fingerprint),
       vmHostBackend: (fingerprint): string | undefined =>

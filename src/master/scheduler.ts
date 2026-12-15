@@ -341,6 +341,8 @@ export const HOLD_MS = 10 * 60_000
 
 /** A worker held for one stage of one run, until a time. */
 export interface Hold {
+  /** The held worker's fingerprint. */
+  worker: string
   job: string
   stage: string
   /** The run's project's ID: another project's stage is not named. */
@@ -464,7 +466,8 @@ export function walkOn<W>(
     options.passed?.(index, on, answer)
     if (answer == null) continue
     if (answer.serving) return { reason: answer.reason }
-    first ??= answer.reason
+    // Pools are listed by preference: the first one's refusal is the one to fix.
+    first ??= answer.skipped[0]?.reason ?? answer.reason
   }
   return first == null ? {} : { reason: first }
 }
@@ -565,9 +568,10 @@ export class Scheduler {
   /** System installs preparing stages asked each worker for: `xcode:<version>`, `simulators:<name>`. */
   private readonly requestedInstalls = new Map<string, Map<string, number>>()
   /**
-   * Workers held for a stage whose Apple signing is being prepared, by
-   * fingerprint: no other stage or setup takes them until the hold is
-   * released or its time passes.
+   * Workers held for stages whose Apple signing is being prepared, by
+   * `<job>/<stage>`: each hold takes one slot of its worker from every
+   * other stage and setup until it is released or its time passes. A stage
+   * holds one worker; a worker with several slots can carry several holds.
    */
   readonly holds = new Map<string, Hold>()
   /**
@@ -600,11 +604,11 @@ export class Scheduler {
           "UPDATE job_stages SET disconnected=1 WHERE worker=? AND status='running'",
         )
         .run(fingerprint)
-      const held = this.holds.get(fingerprint)
-      if (held != null) {
-        this.holds.delete(fingerprint)
-        this.releasedLine(fingerprint, held, 'its link closed')
-      }
+      for (const [key, held] of this.holds)
+        if (held.worker === fingerprint) {
+          this.holds.delete(key)
+          this.releasedLine(held, 'its link closed')
+        }
       this.poke()
     })
   }
@@ -1556,6 +1560,14 @@ export class Scheduler {
     return this.inventory(fingerprint)
   }
 
+  /**
+   * Whether a worker is held for a stage whose Apple signing is being
+   * prepared: a pool keeps such a machine as in use.
+   */
+  held(fingerprint: string): boolean {
+    return this.heldFor(fingerprint).length > 0
+  }
+
   /** Whether a worker has a stage or setup run in progress. */
   busy(fingerprint: string): boolean {
     return (
@@ -1666,23 +1678,34 @@ export class Scheduler {
     else on.push(entry)
   }
 
-  /** The hold on a worker, while its time has not passed. */
-  private heldFor(fingerprint: string): Hold | undefined {
-    const held = this.holds.get(fingerprint)
-    if (held != null && held.until <= this.now()) {
-      this.holds.delete(fingerprint)
-      this.releasedLine(fingerprint, held, 'the 10-minute hold passed')
-      return undefined
+  /**
+   * The holds on a worker whose time has not passed, but the given stage's
+   * own; a hold whose time passed is released.
+   */
+  private heldFor(
+    fingerprint: string,
+    owner?: { job: string; stage: string },
+  ): Hold[] {
+    const holds: Hold[] = []
+    for (const [key, held] of this.holds) {
+      if (held.worker !== fingerprint) continue
+      if (held.until <= this.now()) {
+        this.holds.delete(key)
+        this.releasedLine(held, 'the 10-minute hold passed')
+        continue
+      }
+      if (held.job === owner?.job && held.stage === owner.stage) continue
+      holds.push(held)
     }
-    return held
+    return holds
   }
 
   /** Logs a hold released, to its stage's log. */
-  private releasedLine(fingerprint: string, held: Hold, why: string): void {
+  private releasedLine(held: Hold, why: string): void {
     this.placement.released(
       held.job,
       held.stage,
-      this.options.registry.get(fingerprint)?.name ?? fingerprint,
+      this.options.registry.get(held.worker)?.name ?? held.worker,
       why,
     )
   }
@@ -1690,7 +1713,8 @@ export class Scheduler {
   /**
    * Holds a worker for a stage whose signing is being prepared, for
    * `HOLD_MS` from its first pick. A stage holds one worker: when its walk
-   * picks another, the hold moves.
+   * picks another, the hold moves. Another stage's hold on the same worker
+   * stays: the walk picked the worker only with a slot free beside it.
    */
   private hold(
     worker: WorkerSlot,
@@ -1698,15 +1722,16 @@ export class Scheduler {
   ): void {
     const { job, stage, project } = owner
     const fingerprint = worker.node.fingerprint
-    const held = this.heldFor(fingerprint)
-    if (held?.job === job && held.stage === stage) return
     const key = `${job}/${stage}`
+    const own = this.holds.get(key)
+    if (own?.worker === fingerprint && own.until > this.now()) return
     const first = this.firstHeld.get(key) ?? this.now()
     // Its ten minutes are used up: it waits for signing without a node.
     if (this.now() - first >= HOLD_MS) return
     this.firstHeld.set(key, first)
     this.release(job, stage, `${stage} now waits for ${worker.node.name}`)
-    this.holds.set(fingerprint, {
+    this.holds.set(key, {
+      worker: fingerprint,
       job,
       stage,
       project,
@@ -1720,10 +1745,10 @@ export class Scheduler {
    * with why, logs each to its stage's log (a stage placed needs no line).
    */
   private release(job: string, stage?: string, why?: string): void {
-    for (const [fingerprint, held] of this.holds)
+    for (const [key, held] of this.holds)
       if (held.job === job && (stage == null || held.stage === stage)) {
-        this.holds.delete(fingerprint)
-        if (why != null) this.releasedLine(fingerprint, held, why)
+        this.holds.delete(key)
+        if (why != null) this.releasedLine(held, why)
       }
   }
 
@@ -1753,6 +1778,14 @@ export class Scheduler {
     else
       for (const key of this.firstHeld.keys())
         if (key.startsWith(`${job}/`)) this.firstHeld.delete(key)
+  }
+
+  /** Forgets the signing prepared for a run's stage, or for each of its stages. */
+  private forgetSigning(job: string, stage?: string): void {
+    if (stage != null) this.signing.delete(`${job}/${stage}`)
+    else
+      for (const key of this.signing.keys())
+        if (key.startsWith(`${job}/`)) this.signing.delete(key)
   }
 
   /** A worker a stage or setup goes to, for its placement log. */
@@ -1800,24 +1833,24 @@ export class Scheduler {
       )
         continue
       const name = node.name
-      const held = this.heldFor(node.fingerprint)
-      const heldByOther =
-        held != null && (held.job !== owner.job || held.stage !== owner.stage)
+      // Other stages' holds each take one slot.
+      const held = this.heldFor(node.fingerprint, owner)
       const capacity = Math.min(node.slots, inventory.slots)
       if (node.slots === 0 || inventory.slots === 0)
         states.push({ name, state: 'disabled' })
       else if (inventory.quarantine != null)
         states.push({ name, state: 'quarantined', why: inventory.quarantine })
       else if (draining) states.push({ name, state: 'draining' })
-      // A hold takes one slot: held when it takes the last free one.
-      else if (heldByOther && load + 1 >= capacity)
+      // Held when the holds take the last free slots.
+      else if (held.length > 0 && load + held.length >= capacity) {
         // Another project's stage is not named: its readers may not see it.
+        const named = held.find((hold) => hold.project === owner.project)
         states.push(
-          held.project === owner.project
-            ? { name, state: 'held', stage: held.stage }
-            : { name, state: 'held' },
+          named == null
+            ? { name, state: 'held' }
+            : { name, state: 'held', stage: named.stage },
         )
-      else if (load >= capacity) {
+      } else if (load >= capacity) {
         const runs = view.busy.get(node.fingerprint) ?? []
         const others = runs.filter(
           (busy) => busy.projectId !== owner.project,
@@ -1881,14 +1914,9 @@ export class Scheduler {
     for (const view of this.view().workers) {
       const { node, inventory, draining } = view
       if (inventory.quarantine != null || draining) continue
-      // A worker held for another stage while its signing is prepared: the
-      // hold takes one of its slots.
-      const held = this.heldFor(node.fingerprint)
-      const load =
-        view.load +
-        (held != null && (held.job !== owner?.job || held.stage !== owner.stage)
-          ? 1
-          : 0)
+      // Each hold for another stage while its signing is prepared takes
+      // one of the worker's slots.
+      const load = view.load + this.heldFor(node.fingerprint, owner).length
       // A `--vm-host` node hosts VMs and runs no stages.
       if (inventory.stages === false) continue
       if (load >= Math.min(node.slots, inventory.slots)) continue
@@ -2065,10 +2093,20 @@ export class Scheduler {
       return
     }
     this.signing.set(key, { state: 'pending' })
+    const pending = this.signing.get(key)
+    // A stage that ended, or was forgotten, while its signing was prepared
+    // keeps nothing of it.
+    const waiting = (): boolean =>
+      this.signing.get(key) === pending &&
+      this.stage(id, stage.name)?.status === 'queued'
     void apple
       .signing(this.project(job), stage)
       .then(
         (signing) => {
+          if (!waiting()) {
+            this.signing.delete(key)
+            return
+          }
           this.appendLog(
             id,
             stage.name,
@@ -2077,6 +2115,10 @@ export class Scheduler {
           this.signing.set(key, { state: 'ready', signing })
         },
         (error: unknown) => {
+          if (!waiting()) {
+            this.signing.delete(key)
+            return
+          }
           this.signing.set(key, {
             state: 'failed',
             error: (error as Error).message,
@@ -2481,7 +2523,7 @@ export class Scheduler {
       const prepared = this.signing.get(key)
       if (prepared == null || prepared.state === 'pending') {
         this.placement.walked(id, stage.name, { entries, steps })
-        this.waitReason(id, stage.name, undefined)
+        this.waitReason(id, stage.name, 'Waiting for its Apple signing')
         // The picked worker waits for it: no other stage takes it meanwhile.
         this.hold(worker, owner)
         if (prepared == null) this.prepareSigning(job, stage, key)
@@ -2499,12 +2541,9 @@ export class Scheduler {
       // Its signing, when ready, is kept for when the locks are free; no
       // node is held meanwhile, since it waits for its locks, not for signing.
       this.release(id, stage.name, 'waiting for its locks')
-      this.waitReason(id, stage.name, undefined)
-      this.placement.walked(id, stage.name, {
-        entries,
-        steps,
-        reason: `Waiting for its locks: ${stage.lock.join(', ')}`,
-      })
+      const reason = `Waiting for its locks: ${stage.lock.join(', ')}`
+      this.waitReason(id, stage.name, reason)
+      this.placement.walked(id, stage.name, { entries, steps, reason })
       return
     }
     if (stage.apple != null) this.signing.delete(`${id}/${stage.name}`)
@@ -2672,6 +2711,7 @@ export class Scheduler {
     this.release(job, name, `the stage ${status}`)
     this.placement.drop(job, name)
     this.forgetHeld(job, name)
+    this.forgetSigning(job, name)
     this.options.master.change('job', job)
   }
 
@@ -2807,6 +2847,7 @@ export class Scheduler {
     this.release(id, undefined, `the run ${status}`)
     this.placement.drop(id)
     this.forgetHeld(id)
+    this.forgetSigning(id)
     this.options.artifacts?.release(id)
     // A stage still running when its run fails (its pass threw) is asked
     // to stop; it keeps its slot until its worker reports.
