@@ -827,6 +827,11 @@ export class Pools {
     { until: number; reason: string }
   >()
   private readonly retiring = new Set<number>()
+  /** Each Proxmox host's architecture, as last read, and when. */
+  private readonly hostArchs = new Map<
+    string,
+    { arch: 'x64' | 'arm64' | undefined; at: number }
+  >()
   /**
    * VM-host accounts whose host did not answer when the master started: each
    * pass reconciles them once their link is up, and their pools make no
@@ -972,16 +977,29 @@ export class Pools {
     return this.pools().filter((pool) => {
       if (pool.type !== on.type) return false
       if (on.os != null || on.arch != null) {
-        const host = hostOf(pool.account)
-        const facts = poolMachineFacts(
-          pool,
-          host == null ? undefined : this.options.vmHostArch?.(host),
-        )
+        const facts = poolMachineFacts(pool, this.hostArch(pool))
         if (on.os != null && on.os !== facts.os) return false
         if (on.arch != null && on.arch !== facts.arch) return false
       }
       return (on.labels ?? []).every((label) => pool.labels.includes(label))
     })
+  }
+
+  /**
+   * The architecture of a Proxmox pool's host, which its machines share;
+   * no other pool's machines take their host's. Read at most once a
+   * minute per host, since each scheduling pass asks for every waiting
+   * stage's entries and a host's facts come from its stored inventory.
+   */
+  private hostArch(pool: PoolSetting): 'x64' | 'arm64' | undefined {
+    if (pool.provider !== 'proxmox') return undefined
+    const host = hostOf(pool.account)
+    if (host == null) return undefined
+    const known = this.hostArchs.get(host)
+    if (known != null && this.now() - known.at < 60_000) return known.arch
+    const arch = this.options.vmHostArch?.(host)
+    this.hostArchs.set(host, { arch, at: this.now() })
+    return arch
   }
 
   /**
@@ -1436,11 +1454,7 @@ export class Pools {
   private installer(
     pool: PoolSetting,
   ): Installer | { reason: string; pending: boolean } {
-    const host = hostOf(pool.account)
-    const platform = poolPlatform(
-      pool,
-      host == null ? undefined : this.options.vmHostArch?.(host),
-    )
+    const platform = poolPlatform(pool, this.hostArch(pool))
     const github = this.options.github?.()
     if (github == null)
       return {

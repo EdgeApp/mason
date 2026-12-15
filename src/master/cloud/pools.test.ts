@@ -2869,10 +2869,16 @@ describe('Pools matched to an entry by selector', () => {
       starting: 'tart on tart-mac-host, macos-tahoe-base, s-1vcpu-1gb',
     })
     assert.deepEqual(u.created, ['proxmox-a', 'tart-mac'])
+    // Only the Proxmox pools' hosts are read, once a minute each, however
+    // many entries ask.
+    for (let i = 0; i < 10; i++)
+      u.pools.poolsFor({ type: 'on-prem', os: 'linux' })
+    assert.deepEqual(u.archReads, ['proxmox-a-host', 'proxmox-b-host'])
     // A Proxmox node that reports ARM64 makes ARM64 machines.
-    u.arch.set('proxmox-b-host', 'arm64')
+    const v = onPrem()
+    v.arch.set('proxmox-b-host', 'arm64')
     assert.deepEqual(
-      u.pools
+      v.pools
         .poolsFor({ type: 'on-prem', arch: 'arm64' })
         .map((pool) => pool.name),
       ['tart-mac', 'proxmox-b'],

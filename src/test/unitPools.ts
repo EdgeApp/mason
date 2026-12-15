@@ -27,6 +27,8 @@ export interface UnitPools {
   offline: Set<string>
   /** The architecture each Proxmox host reports, by fingerprint. */
   arch: Map<string, 'x64' | 'arm64'>
+  /** The VM hosts whose architecture was read, in order. */
+  archReads: string[]
   setting: CloudSetting
   /** Backs a pool off with a reason, as a provider's refusal would. */
   backOff(pool: string, reason: string): void
@@ -75,6 +77,7 @@ export function unitPools(
   }
   const offline = new Set<string>()
   const arch = new Map<string, 'x64' | 'arm64'>()
+  const archReads: string[] = []
   const made = new Pools({
     master,
     registry: {
@@ -86,7 +89,10 @@ export function unitPools(
     accountKey: (account: string) => (account === 'do' ? 'key' : undefined),
     provider: () => ({}) as CloudProvider,
     vmHost: () => ({}) as RemoteVmHost,
-    vmHostArch: (fingerprint: string) => arch.get(fingerprint),
+    vmHostArch: (fingerprint: string) => {
+      archReads.push(fingerprint)
+      return arch.get(fingerprint)
+    },
     busy: () => false,
     masterId: 'abc',
   } as unknown as PoolsOptions)
@@ -110,6 +116,7 @@ export function unitPools(
     created,
     offline,
     arch,
+    archReads,
     setting,
     backOff: (pool, reason) =>
       inner.backoff.set(pool, { until: now + 60_000, reason }),
