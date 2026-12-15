@@ -174,11 +174,19 @@ export interface SchedulerOptions {
   cloud?: {
     /**
      * The pools matching a stage's entry, asked in order for a machine;
-     * with `start` false, none starts one.
+     * with `start` false, none starts one. `owner` is the stage asking,
+     * `<job>/<stage>`: a machine started is started for it.
      */
-    demand(entry: NodeSelector, start?: boolean): PoolAnswer | undefined
-    /** Whether a pool matching an entry has a machine creating or pairing. */
-    starting?(entry: NodeSelector): boolean
+    demand(
+      entry: NodeSelector,
+      start?: boolean,
+      owner?: string,
+    ): PoolAnswer | undefined
+    /**
+     * Whether a pool matching an entry has a machine creating or pairing
+     * for the stage `owner` (`<job>/<stage>`).
+     */
+    starting?(entry: NodeSelector, owner?: string): boolean
     /** Whether the pools matching an entry make Macs; undefined when none does. */
     makesMacs?(entry: NodeSelector): boolean | undefined
     draining(fingerprint: string): boolean
@@ -445,7 +453,7 @@ export function walkOn<W>(
     free: (entry: NodeSelector | undefined, index: number) => W | undefined
     demand?: (entry: NodeSelector, start: boolean) => PoolAnswer | undefined
     makesMacs?: (entry: NodeSelector) => boolean | undefined
-    /** Whether a pool matching an entry has a machine creating or pairing. */
+    /** Whether a pool matching an entry has a machine creating or pairing for this stage. */
     starting?: (entry: NodeSelector) => boolean
     /** Each entry passed with no free worker, and what its pools answered. */
     passed?: (
@@ -2526,6 +2534,7 @@ export class Scheduler {
       stage: stage.name,
       project: Number(job.project_id),
     }
+    const key = `${id}/${stage.name}`
     const steps: EntryStep[] = []
     const placement = walkOn(stage, {
       free: (entry) => this.free(stage, entry, owner),
@@ -2543,12 +2552,14 @@ export class Scheduler {
             demand: (
               entry: NodeSelector,
               start: boolean,
-            ): PoolAnswer | undefined => cloud.demand(entry, start),
+            ): PoolAnswer | undefined => cloud.demand(entry, start, key),
             ...(cloud.starting == null
               ? {}
               : {
+                  // Only a machine starting for this stage: one another
+                  // stage's is no reason to start none in an earlier pool.
                   starting: (entry: NodeSelector): boolean =>
-                    cloud.starting!(entry),
+                    cloud.starting!(entry, key),
                 }),
             ...(cloud.makesMacs == null
               ? {}
@@ -2569,7 +2580,6 @@ export class Scheduler {
     // A signing stage waits for its identity and profiles before it is placed.
     let signing: StageSigning | undefined
     if (stage.apple != null) {
-      const key = `${id}/${stage.name}`
       const prepared = this.signing.get(key)
       if (prepared == null || prepared.state === 'pending') {
         this.placement.walked(id, stage.name, { entries, steps })

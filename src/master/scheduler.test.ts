@@ -3261,30 +3261,34 @@ describe('Placement walks the on list, entry by entry', () => {
     )
   })
 
-  it('U2.10 a stage with a later entry’s machine starting starts none for an earlier entry', async () => {
+  const twoPools = (): {
+    u: UnitPools
+    h: SchedulerHarness
+  } => {
     const u = unitPools([
       { name: 'one', type: 'one', provider: 'proxmox' },
       { name: 'two', type: 'two', provider: 'proxmox' },
     ])
     const h = new SchedulerHarness({
       cloud: {
-        demand: (entry, start): PoolAnswer | undefined =>
-          u.pools.demand(entry, start),
-        starting: (entry): boolean => u.pools.starting(entry),
+        demand: (entry, start, owner): PoolAnswer | undefined =>
+          u.pools.demand(entry, start, owner),
+        starting: (entry, owner): boolean => u.pools.starting(entry, owner),
         makesMacs: (entry): boolean | undefined => u.pools.makesMacs(entry),
         draining: (): boolean => false,
       },
     })
+    return { u, h }
+  }
+
+  it('U2.10 a stage with a later entry’s machine starting starts none for an earlier entry', async () => {
+    const { u, h } = twoPools()
     u.backOff('one', 'Backing off one')
     const id = h.run([{ name: 'build', on: ['one', 'two'] }])
     await h.pass()
     assert.deepEqual(u.created, ['two'])
     // two's machine is still being made when one's backoff ends.
-    u.master.db
-      .prepare(
-        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('two','creating','s-1vcpu-1gb',0)",
-      )
-      .run()
+    u.starting('two', `${id}/build`)
     ;(u.pools as unknown as { backoff: Map<string, unknown> }).backoff.delete(
       'one',
     )
@@ -3300,6 +3304,43 @@ describe('Placement walks the on list, entry by entry', () => {
       .run()
     await h.pass()
     assert.deepEqual(u.created, ['two', 'one'])
+  })
+
+  it('U2.10 a later entry’s machine starting for another stage does not stop an earlier entry starting one', async () => {
+    const { u, h } = twoPools()
+    // Another run's stage is having a two machine made.
+    u.starting('two', '999/other')
+    const id = h.run([{ name: 'build', on: ['one', 'two'] }])
+    await h.pass()
+    assert.deepEqual(u.created, ['one'])
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Starting a one machine',
+    })
+    // So within one entry: a later pool making one for another stage.
+    const within = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    within.starting('pve-b', '999/other')
+    assert.equal(within.pools.starting('on-prem', '1/build'), false)
+    assert.equal(within.pools.starting('on-prem', '999/other'), true)
+    const answer = within.pools.demand('on-prem', true, '1/build')
+    assert.equal(answer?.pool, 'pve-a')
+    assert.deepEqual(within.created, ['pve-a'])
+    // Its own machine starting in pve-b: pve-a starts none.
+    const own = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    own.starting('pve-b', '1/build')
+    assert.deepEqual(own.pools.demand('on-prem', true, '1/build'), {
+      pool: 'pve-b',
+      reason: 'Waiting for a pve-b machine to start',
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual(own.created, [])
   })
 
   it('U2.3 waits on the first entry’s serving pool though a later entry has a free node', async () => {

@@ -829,6 +829,12 @@ export class Pools {
     { until: number; reason: string }
   >()
   private readonly retiring = new Set<number>()
+  /**
+   * The stage (`<job>/<stage>`) each machine was started for, by machine,
+   * while it is made. Kept in memory: after a restart a machine still
+   * starting was started for no stage.
+   */
+  private readonly startedFor = new Map<number, string>()
   /** Each Proxmox host's architecture, as last read, and when. */
   private readonly hostArchs = new Map<
     string,
@@ -1057,22 +1063,35 @@ export class Pools {
           .all(pool)) as unknown as MachineRow[]
   }
 
-  /** The pools with a machine creating or pairing, in one read of the state index. */
-  private startingPools(): Set<string> {
+  /**
+   * The pools with a machine creating or pairing, in one read of the state
+   * index; with an owner, only machines started for that stage.
+   */
+  private startingPools(owner?: string): Set<string> {
+    const rows = this.db
+      .prepare(
+        "SELECT id,pool FROM cloud_machines WHERE state IN ('creating','pairing')",
+      )
+      .all() as Array<{ id: number; pool: string }>
+    // A machine made (or gone) is no longer started for a stage.
+    if (this.startedFor.size > 0) {
+      const live = new Set(rows.map((row) => row.id))
+      for (const id of this.startedFor.keys())
+        if (!live.has(id)) this.startedFor.delete(id)
+    }
     return new Set(
-      (
-        this.db
-          .prepare(
-            "SELECT DISTINCT pool FROM cloud_machines WHERE state IN ('creating','pairing')",
-          )
-          .all() as Array<{ pool: string }>
-      ).map((row) => row.pool),
+      rows
+        .filter((row) => owner == null || this.startedFor.get(row.id) === owner)
+        .map((row) => row.pool),
     )
   }
 
-  /** Whether a pool matching a selector has a machine creating or pairing. */
-  starting(entry: NodeSelector): boolean {
-    const live = this.startingPools()
+  /**
+   * Whether a pool matching a selector has a machine creating or pairing;
+   * with an owner (`<job>/<stage>`), one started for that stage.
+   */
+  starting(entry: NodeSelector, owner?: string): boolean {
+    const live = this.startingPools(owner)
     return (
       live.size > 0 && this.poolsFor(entry).some((pool) => live.has(pool.name))
     )
@@ -1314,20 +1333,30 @@ export class Pools {
    * that cannot now is passed over, named in `skipped`. A full pool is
    * passed over too while a later one can start or is starting a machine,
    * and serves only when none can. A pool with a machine already starting
-   * serves before any earlier pool starts another. With `start` false (a
+   * serves before any earlier pool starts another; with an owner
+   * (`<job>/<stage>`), only a machine started for that stage counts, and a
+   * machine this call starts is recorded as started for it. With `start` false (a
    * later entry of the stage has a machine starting) no pool starts one,
    * and a pool that could serve answers nothing; so one stage never starts
    * machines in two pools. Undefined when no pool matches or answers; else
    * the first full pool's answer, or the last pool's, when none serves.
    */
-  demand(entry: NodeSelector, start = true): PoolAnswer | undefined {
-    return this.ask(this.poolsFor(entry), start)
+  demand(
+    entry: NodeSelector,
+    start = true,
+    owner?: string,
+  ): PoolAnswer | undefined {
+    return this.ask(this.poolsFor(entry), start, owner)
   }
 
   /** Asks pools in order, as `demand` does. */
-  private ask(pools: PoolSetting[], start = true): PoolAnswer | undefined {
+  private ask(
+    pools: PoolSetting[],
+    start = true,
+    owner?: string,
+  ): PoolAnswer | undefined {
     const skipped: PoolAnswer['skipped'] = []
-    const live = this.startingPools()
+    const live = this.startingPools(owner)
     const starting = pools.findIndex((pool) => live.has(pool.name))
     let full: PoolAnswer | undefined
     for (const [index, pool] of pools.entries()) {
@@ -1336,6 +1365,7 @@ export class Pools {
       const answer = this.demandPool(
         pool,
         start && (starting < 0 || index >= starting),
+        owner,
       )
       if (answer == null) continue
       const { full: atLimit, ...rest } = answer
@@ -1372,6 +1402,7 @@ export class Pools {
   private demandPool(
     pool: PoolSetting,
     start = true,
+    owner?: string,
   ):
     | {
         reason: string
@@ -1440,7 +1471,7 @@ export class Pools {
         serving: true,
         full: true,
       }
-    void this.create(pool, installer)
+    void this.create(pool, installer, owner)
     return {
       reason: `Starting a ${pool.name} machine`,
       serving: true,
@@ -1683,7 +1714,11 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 `
   }
 
-  private async create(pool: PoolSetting, installer: Installer): Promise<void> {
+  private async create(
+    pool: PoolSetting,
+    installer: Installer,
+    owner?: string,
+  ): Promise<void> {
     const provider = this.providerOf(pool.account)
     if (provider == null) return
     const now = this.now()
@@ -1720,6 +1755,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       return
     }
     const { id, wan } = made
+    if (owner != null) this.startedFor.set(id, owner)
     // A NoMac session's idempotency key is its name, and a VM host lists
     // this master's VMs by theirs: this master's own.
     const name =
