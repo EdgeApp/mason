@@ -1032,14 +1032,7 @@ export class Recorder {
       !['ios', 'macos', 'tvos'].includes(apple.platform as string)
     )
       throw new GraphError(`${what}: apple.platform is ios, macos or tvos`)
-    const priority: unknown = options.priority ?? 0
-    if (
-      typeof priority !== 'number' ||
-      !Number.isSafeInteger(priority) ||
-      priority < -100 ||
-      priority > 100
-    )
-      throw new GraphError(`${what}: priority is an integer from -100 to 100`)
+    const priority = checkPriority(options.priority, what)
     return {
       ...defaults(stageName, extra.failFast ?? workflow.failFast),
       ...(extra.group == null ? {} : { group: extra.group }),
@@ -1104,6 +1097,23 @@ function defaults(name: string, failFast: boolean): GraphStage {
     priority: 0,
     matrix: {},
   }
+}
+
+/**
+ * A stage's placement priority: an integer from -100 to 100, 0 when not
+ * given. Checked where a stage is recorded and again in the graph the
+ * master receives, since placement sorts by it.
+ */
+function checkPriority(value: unknown, what: string): number {
+  const priority = value ?? 0
+  if (
+    typeof priority !== 'number' ||
+    !Number.isSafeInteger(priority) ||
+    priority < -100 ||
+    priority > 100
+  )
+    throw new GraphError(`${what}: priority is an integer from -100 to 100`)
+  return priority
 }
 
 /** Rejects cycles and oversize graphs; run on recorded and received graphs alike. */
@@ -1178,6 +1188,7 @@ export function validateGraph(value: unknown, project: ProjectFacts): Graph {
         (stage as { configs?: unknown }).configs,
         `${what} configs`,
       )
+      checkPriority((stage as { priority?: unknown }).priority, what)
       if (stage.kind === 'approval') continue
       nodeChoice(stage.on, what)
       tools(stage.tools, what)

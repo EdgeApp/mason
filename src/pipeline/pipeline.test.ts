@@ -972,6 +972,24 @@ describe('pipeline graph', () => {
           error instanceof GraphError &&
           error.message === 'Stage x: priority is an integer from -100 to 100',
       )
+    // The master checks a received graph's priorities the same way.
+    assert.equal(
+      validateGraph(JSON.parse(JSON.stringify(graph)), project).workflows[0]!
+        .stages[0]!.priority,
+      5,
+    )
+    for (const priority of [1.5, 101, -101, 'high', 'NaN']) {
+      const sent = JSON.parse(JSON.stringify(graph)) as typeof graph
+      ;(sent.workflows[0]!.stages[0] as { priority?: unknown }).priority =
+        priority === 'NaN' ? Number.NaN : priority
+      assert.throws(
+        () => validateGraph(sent, project),
+        (error: Error) =>
+          error instanceof GraphError &&
+          error.message ===
+            'Stage first: priority is an integer from -100 to 100',
+      )
+    }
   })
 })
 
