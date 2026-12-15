@@ -34,6 +34,20 @@ function alive(pid: number): boolean {
   }
 }
 
+/**
+ * Whether a killed process is gone within `ms`. A process closes its files
+ * while it exits, before it is a zombie, so the call can settle on the closed
+ * output a moment before the process is gone.
+ */
+async function gone(pid: number, ms = 2_000): Promise<boolean> {
+  const until = Date.now() + ms
+  while (alive(pid)) {
+    if (Date.now() >= until) return false
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  return true
+}
+
 /** Runs `script` under `sh`; resolves with the call and the PID of the background `sleep` it starts. */
 async function started(
   exec: ReturnType<typeof groupExec>,
@@ -72,7 +86,7 @@ describe('Apple tool exec', () => {
     const result = await done
     assert.notEqual(result.code, 0)
     assert.ok(Date.now() - at < 4_000, 'SIGTERM was enough')
-    assert.equal(alive(sleeper), false)
+    assert.equal(await gone(sleeper), true)
   })
 
   it('U14.16 a tool that ignores SIGTERM is killed after the grace period; an aborted signal starts nothing', async () => {
@@ -86,7 +100,7 @@ describe('Apple tool exec', () => {
     controller.abort()
     await done
     assert.ok(Date.now() - at >= 250, 'waited for the grace period')
-    assert.equal(alive(sleeper), false)
+    assert.equal(await gone(sleeper), true)
     await assert.rejects(
       groupExec()('/bin/sh', ['-c', 'exit 0'], {
         cwd: root(),
