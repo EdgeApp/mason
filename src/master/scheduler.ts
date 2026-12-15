@@ -2435,8 +2435,8 @@ export class Scheduler {
         if (prepared == null) this.prepareSigning(job, stage, key)
         return
       }
-      this.signing.delete(key)
       if (prepared.state === 'failed') {
+        this.signing.delete(key)
         this.appendLog(id, stage.name, `Apple signing: ${prepared.error}\n`)
         this.finishStage(id, stage.name, 'failed', prepared.error)
         return
@@ -2444,6 +2444,9 @@ export class Scheduler {
       signing = prepared.signing
     }
     if (!this.locks(job, stage)) {
+      // Its signing, when ready, is kept for when the locks are free; no
+      // node is held meanwhile, since it waits for its locks, not for signing.
+      this.release(id, stage.name, 'waiting for its locks')
       this.placement.walked(id, stage.name, {
         entries,
         steps,
@@ -2451,6 +2454,7 @@ export class Scheduler {
       })
       return
     }
+    if (stage.apple != null) this.signing.delete(`${id}/${stage.name}`)
     const placed = this.placedOn(worker, placement.entry)
     if (worker.missing.length > 0) {
       this.unlock(id, stage.name)

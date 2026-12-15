@@ -3925,6 +3925,50 @@ describe('Stage priority, and holds while signing is prepared', () => {
     })
     assert.equal(h.scheduler.holds.get('fp-mac1')?.job, first)
   })
+
+  it('a signed stage waiting for its locks keeps its signing and holds no Mac', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    h.db
+      .prepare(
+        "INSERT INTO resource_locks(project_id,name,job_id,stage) VALUES(1,'store','other','x')",
+      )
+      .run()
+    const id = h.run([archive({ ...signed, lock: ['store'] })])
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 1)
+    signing.resolve()
+    await settled()
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert.equal(
+      h.placement(id, 'ios/archive').at(-1),
+      'Waiting for its locks: store',
+    )
+    assert(
+      h
+        .placement(id, 'ios/archive')
+        .includes('Released mac1: waiting for its locks'),
+    )
+    // Later passes neither hold the Mac nor prepare signing again.
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert.equal(signing.calls, 1)
+    // The lock is free: it is placed with the signing it kept.
+    h.db.prepare("DELETE FROM resource_locks WHERE job_id='other'").run()
+    await h.pass()
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    const run = h.sent.find((entry) => entry.method === 'stage.run')!
+    assert.equal(
+      (run.params as { apple?: { identity: { name: string } } }).apple?.identity
+        .name,
+      'Apple Distribution: Test',
+    )
+  })
 })
 
 describe('Placement log', () => {
@@ -4247,7 +4291,7 @@ describe('Placement log', () => {
     await h2.pass()
     assert.deepEqual(h2.placement(locked, 'one'), [
       'Looking for a node: linux',
-      'Waiting: Waiting for its locks: seat',
+      'Waiting for its locks: seat',
     ])
   })
 
