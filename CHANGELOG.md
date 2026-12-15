@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.9.0 (2026-12-15)
+
 - added: A stage's `priority` option, an integer from -100 to 100 (default 0). Each scheduling pass places a run's ready stages highest priority first, then in Masonfile order; runs are still taken oldest first. Graphs stored before it read as 0.
 - added: A waiting stage's log has `Placement:` lines, and setup's are in the `@setup` log: the on list it walks, each entry's matching nodes and why each is not free (busy with a named stage, held, disabled, quarantined, draining, offline or unable to run it), the pools skipped and why, the machine a pool starts (provider, host, image and size) and its events (created, first boot, paired, retiring, backing off), a fallback from one pool to the next, and where the stage was placed, entry n of m. A line is written only when the summary changes. The run page's stage panel shows a queued stage as Waiting with its reason, kept current by the live updates.
 - added: The run page's graph starts with a Setup bubble when the run has a setup row, drawn as a stage with its status, node and time. Choosing it shows setup's status, times, node, why it waits and the `@setup` log. The run page payload carries the row as `setup`, and the live stages frame sends `@setup` first.
