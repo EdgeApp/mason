@@ -110,9 +110,14 @@ const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
  * `bin/masond`, with the release's Node.js version (`v24.24.0`) baked in.
  * Releases that ship the same Node share one runtime at
  * `<prefix>/node/<version>/`, so its path, and with it a macOS Local Network
- * grant to that `node`, outlasts updates. A release whose `node/` is still a
- * real directory (installed by an older installer) gives it to the prefix
- * when it can write there and the prefix has no runtime of that version,
+ * grant to that `node`, outlasts updates. Only an installed release shares
+ * it: one in an install prefix, which holds the `current` link, in a
+ * directory named for its version (`/opt/mason/2.9.0`). A release run from
+ * anywhere else (a tarball extracted to `~/Downloads/mason-2.9.0`) runs its
+ * own `node/` and moves nothing, so its folder's parent gains no `node/` and
+ * the release still runs once moved. An installed release whose `node/` is
+ * still a real directory (installed by an older installer) gives it to the
+ * prefix when it can write there and the prefix has no runtime of that version,
  * leaving the link `node -> ../node/<version>`, which keeps the path of a
  * process already running from the release valid. A release that keeps a
  * real `node/` (a different runtime of the same version, or a prefix this
@@ -125,7 +130,13 @@ dir=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0
 prefix=$(CDPATH= cd -- "$dir/.." && pwd)
 node=${nodeVersion}
 shared=$prefix/node/$node
-if [ -d "$dir/node" ] && [ ! -L "$dir/node" ] && [ -x "$dir/node/bin/node" ] &&
+# Only a release in an install prefix (the current link beside it, its
+# directory named for its version) gives its node/ to the prefix.
+installed=
+if [ -e "$prefix/current" ] || [ -L "$prefix/current" ]; then
+  case \${dir##*/} in [0-9]*.[0-9]*.[0-9]*) installed=1 ;; esac
+fi
+if [ -n "$installed" ] && [ -d "$dir/node" ] && [ ! -L "$dir/node" ] && [ -x "$dir/node/bin/node" ] &&
   [ ! -e "$shared" ] && [ ! -L "$shared" ] && [ -w "$prefix" ]; then
   mkdir -p "$prefix/node" 2>/dev/null &&
     mv "$dir/node" "$shared" 2>/dev/null &&

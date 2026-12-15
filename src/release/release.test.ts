@@ -14,6 +14,7 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -938,6 +939,32 @@ describe('Releases, install.sh and updates', function () {
       }
       assert(!lstatSync(path.join(dest, 'node')).isSymbolicLink())
       assert.equal(existsSync(path.join(prefix, 'node')), false)
+    })
+
+    it('U7.1 a release outside an install prefix runs its own node/ and moves nothing', () => {
+      for (const shell of shells) {
+        // A tarball extracted to a folder with no current link beside it.
+        let parent = fixturePrefix()
+        let dest = unpack(parent)
+        rmSync(path.join(parent, 'current'))
+        const extracted = path.join(parent, 'mason-2.99.1')
+        renameSync(dest, extracted)
+        const run = (release: string): string =>
+          execFileSync(shell, [path.join(release, 'bin', 'masond'), 'help'], {
+            encoding: 'utf8',
+            env: { PATH: '/usr/bin:/bin' },
+          }).trim()
+        assert.equal(run(extracted), `${extracted}/node/bin/node`)
+        assert(!lstatSync(path.join(extracted, 'node')).isSymbolicLink())
+        assert.equal(existsSync(path.join(parent, 'node')), false)
+        // Beside a current link, but in a folder not named for its version.
+        parent = fixturePrefix()
+        dest = unpack(parent)
+        const named = path.join(parent, 'mason-2.99.1')
+        renameSync(dest, named)
+        assert.equal(run(named), `${named}/node/bin/node`)
+        assert.equal(existsSync(path.join(parent, 'node')), false)
+      }
     })
 
     it('U7.9 a process running the release’s own node keeps spawning process.execPath after the launcher adopts', async () => {
