@@ -1633,8 +1633,14 @@ entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
 `macos` `arm64`, a Tart Linux image's `linux` `arm64`, a DigitalOcean
 droplet `linux` `x64`, and a Proxmox VM its node's architecture, `x64` until
 the node reports), and every one of the entry's `labels`. The first pool
-that starts, is starting, or is full of machines serves the stage; one that
-cannot start one now is passed over for the next.
+that starts or is starting a machine serves the stage; one that cannot
+start one now is passed over for the next. A pool at its `maxNodes` limit
+is passed over too, for a later pool of the entry that can start a
+machine, and serves the stage only when none can: list a paid pool after a
+free one and the stage overflows to it whenever the free one is full. A
+later pool already starting a machine for this stage serves it before an
+earlier pool starts another, so one stage never starts machines in two
+pools; a machine starting for another stage holds no earlier pool back.
 
 A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 `size` `<cpus>c-<memory>g-<disk>d` and its `cpus`, `memoryGb` and `diskGb`;
