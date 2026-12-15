@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'mocha'
@@ -10,13 +10,27 @@ const root = (): string =>
     path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'apple-exec-'),
   )
 
-/** Whether a process is still there. */
+/**
+ * Whether a process is still running. A killed process whose parent has not
+ * reaped it yet is a zombie, which `kill(pid, 0)` still finds; on Linux, where
+ * an orphan can wait on a subreaper that never reaps (as on CI), its state in
+ * /proc says so.
+ */
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0)
-    return true
   } catch {
     return false
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const state = stat.slice(
+      stat.lastIndexOf(')') + 2,
+      stat.lastIndexOf(')') + 3,
+    )
+    return state !== 'Z' && state !== 'X'
+  } catch {
+    return true
   }
 }
 
