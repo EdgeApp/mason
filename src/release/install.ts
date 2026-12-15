@@ -262,16 +262,6 @@ export function pruneReleases(
       failed.push(name)
     }
   // The shared runtimes no release left names and no process runs.
-  const named = new Set(
-    entries
-      .filter(
-        (entry) =>
-          entry.isDirectory() &&
-          releaseDirectory.test(entry.name) &&
-          !removed.includes(entry.name),
-      )
-      .map((entry) => releaseNodeVersion(path.join(prefix, entry.name))),
-  )
   const runtimes = path.join(prefix, 'node')
   let shared: string[] = []
   try {
@@ -280,6 +270,19 @@ export function pruneReleases(
       .map((entry) => entry.name)
       .sort()
   } catch {}
+  // The releases, `.partial` ones too, read again after the runtimes: an
+  // install that shared a runtime since prune began names it by now.
+  let releases = entries.filter((entry) => !removed.includes(entry.name))
+  try {
+    releases = readdirSync(prefix, { withFileTypes: true })
+  } catch {}
+  const named = new Set(
+    releases
+      .filter(
+        (entry) => entry.isDirectory() && releaseDirectory.test(entry.name),
+      )
+      .map((entry) => releaseNodeVersion(path.join(prefix, entry.name))),
+  )
   for (const version of shared) {
     if (named.has(version) || running(path.join('node', version))) continue
     try {

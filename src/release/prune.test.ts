@@ -229,6 +229,31 @@ describe('Pruning installed releases', () => {
     }
   })
 
+  it('U7.6 keeps a runtime an install shared while prune ran, though prune began before it', () => {
+    const prefix = prefixWith(['0.1.0', '0.2.0', '0.3.0'], '0.3.0')
+    // The processes are listed after prune read the releases: an install
+    // meanwhile extracts 0.4.0 and moves its Node to node/v24.5.0.
+    const options = {
+      now: idle.now,
+      get commands(): string[] {
+        mkdirSync(path.join(prefix, '0.4.0.partial'))
+        writeFileSync(
+          path.join(prefix, '0.4.0.partial', 'node-version'),
+          'v24.5.0\n',
+        )
+        mkdirSync(path.join(prefix, 'node', 'v24.5.0', 'bin'), {
+          recursive: true,
+        })
+        return []
+      },
+    }
+    assert.deepEqual(pruneReleases(prefix, ['0.3.0', '0.2.0'], options), {
+      removed: ['0.1.0'],
+      failed: [],
+    })
+    assert.deepEqual(readdirSync(path.join(prefix, 'node')), ['v24.5.0'])
+  })
+
   it('U7.7 leaves the own node/ of a release without node-version (2.8.0)', () => {
     const prefix = prefixWith(['2.8.0', '2.9.0'], '2.9.0')
     mkdirSync(path.join(prefix, '2.8.0', 'node', 'bin'), { recursive: true })
