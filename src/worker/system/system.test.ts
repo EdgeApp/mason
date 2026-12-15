@@ -25,11 +25,12 @@ import {
   applyXcodeVersion,
   needsXcode,
   orderInstalls,
-  stageDemand,
+  walkOn,
   withSigningLabel,
   xcodeSpec,
 } from '../../master/scheduler.js'
 import type { PoolAnswer } from '../../master/cloud/pools.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { RuntimeStore } from '../../master/runtimes.js'
 import { NOMAC_HELPER } from '../../master/runtime.js'
@@ -38,7 +39,12 @@ import { FakeApple } from '../../test/fakeApple.js'
 import { FakeMac, fakeXcode } from '../../test/fakeMac.js'
 import type { FullInventory } from '../inventory.js'
 import { scanXcodes } from '../inventory.js'
-import { systemInventory, xcodeLaunches } from './index.js'
+import {
+  systemInventory,
+  systemRun,
+  xcodeLaunches,
+  type SystemRun,
+} from './index.js'
 import {
   checklist,
   performItem,
@@ -518,6 +524,47 @@ describe('Node software', () => {
     )
   })
 
+  it('a scan aborted while its command runs kills the command and rejects', async () => {
+    const controller = new AbortController()
+    const started = Date.now()
+    const sleeping = systemRun('sleep', ['30'], { signal: controller.signal })
+    setTimeout(() => controller.abort(new Error('stopping')), 50)
+    const result = await sleeping
+    assert.notEqual(result.code, 0)
+    assert(Date.now() - started < 10_000)
+    // systemInventory runs nothing more once aborted.
+    const ran: string[] = []
+    await assert.rejects(
+      systemInventory({
+        os: 'linux',
+        arch: 'x64',
+        xcodes: [],
+        signal: controller.signal,
+        run: async (command): ReturnType<SystemRun> => {
+          ran.push(command)
+          return await Promise.resolve({ code: 0, stdout: '', stderr: '' })
+        },
+      }),
+      /stopping/,
+    )
+    assert.deepEqual(ran, [])
+    // A run that ends after the abort rejects instead of returning facts.
+    const late = new AbortController()
+    await assert.rejects(
+      systemInventory({
+        os: 'linux',
+        arch: 'x64',
+        xcodes: [],
+        signal: late.signal,
+        run: async (): ReturnType<SystemRun> => {
+          late.abort(new Error('stopped meanwhile'))
+          return await Promise.resolve({ code: 0, stdout: '', stderr: '' })
+        },
+      }),
+      /stopped meanwhile/,
+    )
+  })
+
   it('U9.7 installs apt and dnf packages and Docker through the helper on Linux', async () => {
     const ops: Array<[string, Record<string, unknown>]> = []
     const context = {
@@ -879,24 +926,40 @@ describe('Node software', () => {
     assert.deepEqual(log, [])
   })
 
-  it('U7.28 a stage listing node selectors asks one pool for one machine, and signs on each with the label', () => {
+  it('U7.28/U2.7 a stage listing node selectors asks one pool for one machine, and signs on each with the label', () => {
     const stage = (extra: Partial<GraphStage>): GraphStage =>
       ({ name: 's', ...extra }) as GraphStage
+    // With no free node, the walk asks each entry's pool in turn.
+    const poolReason = (
+      on: GraphStage,
+      demand: (entry: NodeSelector) => PoolAnswer | undefined,
+      makesMacs?: (entry: NodeSelector) => boolean | undefined,
+    ): string | undefined =>
+      walkOn(on, {
+        free: () => undefined,
+        demand,
+        ...(makesMacs == null ? {} : { makesMacs }),
+      }).reason
     const asked: string[] = []
     // A pool answers with its reason; a pool that cannot serve says so.
-    const cannot = (reason: string): PoolAnswer => ({ reason, serving: false })
+    type Answer = Pick<PoolAnswer, 'reason' | 'serving'>
+    const cannot = (reason: string): Answer => ({ reason, serving: false })
+    const typeOf = (entry: NodeSelector): string =>
+      typeof entry === 'string' ? entry : entry.type!
     const demand =
-      (pools: Record<string, string | PoolAnswer>) =>
-      (type: string): PoolAnswer | undefined => {
+      (pools: Record<string, string | Answer>) =>
+      (entry: NodeSelector): PoolAnswer | undefined => {
+        const type = typeOf(entry)
         asked.push(type)
         const answer = pools[type]
+        if (answer == null) return undefined
         return typeof answer === 'string'
-          ? { reason: answer, serving: true }
-          : answer
+          ? { pool: type, reason: answer, serving: true, skipped: [] }
+          : { pool: type, ...answer, skipped: [] }
       }
     // The first type a pool backs starts the machine; the rest are not asked.
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({
           on: ['master', { os: 'linux' }, 'mac', { type: 'linux-x86' }],
         }),
@@ -910,7 +973,7 @@ describe('Node software', () => {
     assert.deepEqual(asked, ['mac'])
     asked.length = 0
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({ on: [{ type: 'none' }, 'linux'] }),
         demand({ linux: 'Starting a linux machine' }),
       ),
@@ -921,7 +984,7 @@ describe('Node software', () => {
     // full one serves the stage; with none able, the first reason stands.
     asked.length = 0
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({ on: ['linux-x86', 'macos-arm64'] }),
         demand({
           'linux-x86': cannot(
@@ -939,7 +1002,7 @@ describe('Node software', () => {
       'The linux pool is at its 2-machine limit',
     ]) {
       assert.equal(
-        stageDemand(
+        poolReason(
           stage({ on: ['linux-x86', 'macos-arm64'] }),
           demand({
             'linux-x86': serving,
@@ -951,7 +1014,7 @@ describe('Node software', () => {
     }
     assert.deepEqual(asked, ['linux-x86', 'linux-x86'])
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({ on: ['linux-x86', 'macos-arm64'] }),
         demand({
           'linux-x86': cannot('Backing off after provider errors'),
@@ -964,7 +1027,7 @@ describe('Node software', () => {
     // Macs, skipping a Linux pool and an entry naming Linux.
     asked.length = 0
     assert.equal(
-      stageDemand(
+      poolReason(
         stage({
           on: ['linux-x86', { os: 'linux', type: 'other' }, 'macos-arm64'],
           tools: { cocoapods: '1.16.2' },
@@ -974,13 +1037,13 @@ describe('Node software', () => {
           other: 'Starting another machine',
           'macos-arm64': 'Starting a mac machine',
         }),
-        (type) => type === 'macos-arm64',
+        (entry) => typeOf(entry) === 'macos-arm64',
       ),
       'Starting a mac machine',
     )
     assert.deepEqual(asked, ['macos-arm64'])
-    assert.equal(stageDemand(stage({}), demand({})), undefined)
-    assert.equal(stageDemand(stage({ on: 'gone' }), demand({})), undefined)
+    assert.equal(poolReason(stage({}), demand({})), undefined)
+    assert.equal(poolReason(stage({ on: 'gone' }), demand({})), undefined)
     // A signing stage's label goes on every selector of a list.
     const project = { signingLabel: 'signer' } as never
     assert.deepEqual(
@@ -1793,5 +1856,55 @@ export async function use(ctx: Stage) {
         )
       },
     )
+  })
+})
+
+describe('A Linux worker started through serve', function () {
+  this.timeout(60_000)
+  it('U1.2 answers worker.state with its apt packages on its first link', async () => {
+    // The worker reads its OS from the platform: this one is Linux.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    let c: Cluster | undefined
+    try {
+      const calls: string[] = []
+      c = await cluster(path.join(root(), 'cluster'), {
+        workers: [
+          {
+            // No node type: nothing the master sends scans its system again.
+            name: 'linux-dev',
+            workerOptions: {
+              systemRun: async (command): ReturnType<SystemRun> => {
+                calls.push(command)
+                return await Promise.resolve(
+                  command === 'dpkg-query'
+                    ? { code: 0, stdout: 'git\ncurl\n', stderr: '' }
+                    : { code: 1, stdout: '', stderr: 'not here' },
+                )
+              },
+            },
+          },
+        ],
+      })
+      const master = c.master.master!
+      const fingerprint = c.fingerprint('linux-dev')
+      await c.until(
+        () => master.scheduler.inventoryOf(fingerprint)?.system?.apt,
+        20000,
+        'the worker’s apt packages',
+      )
+      const link = master.registry.link(fingerprint)!
+      const state = (await link.request('worker.state')) as {
+        inventory: FullInventory
+      }
+      assert.equal(state.inventory.os, 'linux')
+      assert.deepEqual(state.inventory.system?.apt, ['git', 'curl'])
+      // Its first link is still the one it answers on.
+      assert.equal(master.registry.link(fingerprint), link)
+      assert.equal(calls.filter((call) => call === 'dpkg-query').length, 1)
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+      await c?.close()
+    }
   })
 })

@@ -30,8 +30,17 @@ import {
   providerLabel,
   refusalBackoff,
   type CloudSetting,
+  type PoolAnswer,
+  type PoolEvent,
   type PoolsOptions,
 } from './pools.js'
+import { FakeVmHost } from '../../test/fakeVmHost.js'
+import type { RemoteVmHost } from '../vmhosts.js'
+import {
+  unitPools,
+  type UnitPool,
+  type UnitPools,
+} from '../../test/unitPools.js'
 import { DatabaseSync } from 'node:sqlite'
 import { LinkError } from '../../link/link.js'
 import { MasterDatabase } from '../database.js'
@@ -949,7 +958,7 @@ export async function work(ctx: Stage) {
           label,
         )
       await reason(
-        /Cannot read release v.* on GitHub: GitHub answered 503/,
+        /Cannot read release v.* on GitHub for \S+ machines: GitHub answered 503/,
         'the GitHub failure',
       )
       assert(asked >= 1)
@@ -1809,6 +1818,8 @@ describe('Pools and test machines share one budget', () => {
     const { pools } = make({ monthlyBudget: 50, pools: [pool] }, 50, true)
     await pools.tick()
     assert.deepEqual(pools.demand('linux-cloud'), {
+      pool: 'linux-cloud',
+      skipped: [],
       reason: 'The monthly cloud budget of $50 is spent',
       serving: false,
     })
@@ -1830,6 +1841,8 @@ describe('Pools and test machines share one budget', () => {
     const closed =
       'The monthly cloud budget cannot be checked: The cloud spend of pools (DigitalOcean has no size s-retired) could not be read'
     assert.deepEqual(pools.demand('linux-cloud'), {
+      pool: 'linux-cloud',
+      skipped: [],
       reason: closed,
       serving: false,
     })
@@ -1837,6 +1850,8 @@ describe('Pools and test machines share one budget', () => {
     delete broken.error
     await pools.tick()
     assert.deepEqual(pools.demand('linux-cloud'), {
+      pool: 'linux-cloud',
+      skipped: [],
       reason: 'The monthly cloud budget of $50 is spent',
       serving: false,
     })
@@ -2638,5 +2653,550 @@ describe('A deleted pool', () => {
     r.clock.now += 60_001
     await r.pools.tick()
     assert.deepEqual(destroys, ['mason-pool-abc-x', 'mason-pool-abc-x'])
+  })
+})
+
+describe('Pool machine events', () => {
+  it('U5.4 a pool tells its listeners each machine created, its first boot, paired, destroyed, retired, and each backoff', async () => {
+    const fake = new FakeVmHost(root())
+    fake.kind = 'proxmox'
+    fake.firstBoot = 'first-boot 0\nok\n'
+    const now = Date.UTC(2026, 11, 14)
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    const setting: CloudSetting = {
+      monthlyBudget: 100,
+      pools: [
+        {
+          name: 'pve',
+          type: 'on-prem',
+          account: 'host:pve-host',
+          provider: 'proxmox',
+          region: 'local',
+          size: '2c-2g-20d',
+          image: '9000',
+          labels: [],
+          maxNodes: 2,
+          slots: 1,
+          ttlMinutes: 10,
+          maxHoursPerNode: 4,
+        },
+      ],
+    }
+    let paired = 0
+    let atAssign: string[] = []
+    const pools = new Pools({
+      master,
+      registry: {
+        get: (fingerprint: string) => ({ name: fingerprint }),
+        link: (fingerprint: string) =>
+          fingerprint === 'pve-host' ? {} : undefined,
+        addMachine: async () => ({ fingerprint: `fp-vm-${++paired}` }),
+        assign: async () => {
+          atAssign = events.map((event) => event.text)
+        },
+        remove: () => undefined,
+      },
+      setting: () => setting,
+      accountKey: () => undefined,
+      vmHost: () => fake as unknown as RemoteVmHost,
+      busy: () => false,
+      masterId: 'abc',
+    } as unknown as PoolsOptions)
+    const events: PoolEvent[] = []
+    pools.events.add((event) => events.push(event))
+    const inner = pools as unknown as {
+      installer: () => { repository: string; version: string }
+      create: (
+        pool: CloudSetting['pools'][number],
+        installer: { repository: string; version: string },
+      ) => Promise<void>
+      pair: (row: unknown, provider: unknown) => Promise<void>
+      discard: (row: unknown, provider: unknown, why: string) => Promise<void>
+    }
+    const installer = { repository: 'EdgeApp/mason', version: '2.8.0' }
+    inner.installer = (): typeof installer => installer
+    const provider = pools.providerOf('host:pve-host')
+    const texts = (machine: number): string[] =>
+      events
+        .filter((event) => event.machine === machine)
+        .map((event) => `${event.pool} ${event.text}`)
+    const settle = async (machine: number, text: RegExp): Promise<void> => {
+      for (let i = 0; i < 200; i++) {
+        if (texts(machine).some((line) => text.test(line))) return
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      assert.fail(`${text} never came: ${texts(machine).join('\n')}`)
+    }
+    const row = (id: number): Json =>
+      pools.machines('pve').find((entry) => entry.id === id)
+
+    // Made, its first boot, then paired.
+    await inner.create(setting.pools[0]!, installer)
+    await settle(1, /first boot finished/)
+    await settle(1, /created/)
+    const name = row(1).provider_id as string
+    await inner.pair(row(1), provider)
+    // Created first, then its first boot, whichever the provider said first.
+    assert.deepEqual(texts(1), [
+      `pve created ${name} from 9000`,
+      'pve first boot started',
+      'pve first boot finished',
+      `pve paired as ${name} in 0 s`,
+    ])
+    // Paired before assign gives the node its type, so the waiting stage,
+    // placed on it at once, still hears it.
+    assert(atAssign.includes(`paired as ${name} in 0 s`), atAssign.join('\n'))
+    // Retired: retiring, then destroyed.
+    await pools.retire(row(1), 'It was idle for 10 minutes')
+    assert.deepEqual(texts(1).slice(4), [
+      'pve retiring: It was idle for 10 minutes',
+      'pve destroyed: It was idle for 10 minutes',
+    ])
+    // A first boot that fails: its error, then discarded, and the pool waits ten minutes.
+    fake.firstBoot = 'first-boot 1\ncurl: connect EHOSTUNREACH\n'
+    await inner.create(setting.pools[0]!, installer)
+    await settle(2, /first boot failed/)
+    await settle(2, /created/)
+    const row2 = row(2).provider_id as string
+    await inner.pair(row(2), provider)
+    // The first boot's events and the create's race each other.
+    assert.deepEqual(texts(2).sort(), [
+      'pve backing off 10 min: The last pve machine failed its setup, so the next starts in 10 minutes: Its first-boot script exited 1: curl: connect EHOSTUNREACH',
+      `pve created ${row2} from 9000`,
+      'pve destroyed: Its first-boot script exited 1: curl: connect EHOSTUNREACH',
+      'pve first boot failed: Its first-boot script exited 1: curl: connect EHOSTUNREACH',
+      'pve first boot started',
+    ])
+    assert.match(texts(2).at(-1)!, /^pve backing off 10 min/)
+    // No room on the host: backing off five minutes.
+    fake.cores = 1
+    await inner.create(setting.pools[0]!, installer)
+    assert.match(
+      texts(3).at(-1)!,
+      /^pve backing off 5 min: The cloud provider refused a new pve machine \(capacity\): .* needs 2 vCPUs; 1 are free$/,
+    )
+    // A machine that never paired is destroyed with why.
+    fake.cores = 10
+    fake.firstBoot = 'running\n'
+    await inner.create(setting.pools[0]!, installer)
+    await inner.discard(row(4), provider, 'It did not pair in time')
+    assert.equal(texts(4).at(-1), 'pve destroyed: It did not pair in time')
+    // A destroy that fails says so.
+    fake.firstBoot = 'first-boot 0\nok\n'
+    await inner.create(setting.pools[0]!, installer)
+    fake.failing.destroy = new Error('The host is busy')
+    await inner.discard(row(5), provider, 'It did not pair in time')
+    assert.equal(
+      texts(5).at(-1),
+      'pve not destroyed (It did not pair in time): The host is busy',
+    )
+  })
+})
+
+describe('Pools matched to an entry by selector', () => {
+  const onPrem = (): UnitPools =>
+    unitPools([
+      {
+        name: 'tart-mac',
+        type: 'on-prem',
+        provider: 'tart',
+        image: 'macos-tahoe-base',
+      },
+      {
+        name: 'proxmox-a',
+        type: 'on-prem',
+        provider: 'proxmox',
+        image: '9000',
+      },
+      {
+        name: 'proxmox-b',
+        type: 'on-prem',
+        provider: 'proxmox',
+        image: '9000',
+      },
+    ])
+
+  it('U2.3 a pool whose release GitHub has not answered for yet serves: the stage waits on it; a refused release does not', () => {
+    const u = onPrem()
+    u.release({
+      reason: 'Checking release v2.8.0 on GitHub for proxmox-a machines',
+      pending: true,
+    })
+    assert.deepEqual(
+      u.pools.demand({ type: 'on-prem', os: 'linux', arch: 'x64' }),
+      {
+        pool: 'proxmox-a',
+        reason: 'Checking release v2.8.0 on GitHub for proxmox-a machines',
+        serving: true,
+        skipped: [],
+      },
+    )
+    u.release({
+      reason:
+        'Cannot read release v2.8.0 of EdgeApp/mason on GitHub for proxmox-a machines: GitHub answered 404',
+      pending: false,
+    })
+    const refused = u.pools.demand({
+      type: 'on-prem',
+      os: 'linux',
+      arch: 'x64',
+    })
+    assert.equal(refused?.serving, false)
+    assert.deepEqual(u.created, [])
+    u.release()
+    assert.equal(
+      u.pools.demand({ type: 'on-prem', os: 'linux', arch: 'x64' })?.pool,
+      'proxmox-a',
+    )
+    assert.deepEqual(u.created, ['proxmox-a'])
+  })
+
+  it('U3.2 starts the first pool of the type whose machines have the entry’s system and architecture', () => {
+    const u = onPrem()
+    u.arch.set('proxmox-a-host', 'x64')
+    u.arch.set('proxmox-b-host', 'x64')
+    assert.deepEqual(
+      u.pools.poolsFor({ type: 'on-prem' }).map((pool) => pool.name),
+      ['tart-mac', 'proxmox-a', 'proxmox-b'],
+    )
+    assert.deepEqual(
+      u.pools.demand({ type: 'on-prem', os: 'linux', arch: 'x64' }),
+      {
+        pool: 'proxmox-a',
+        reason: 'Starting a proxmox-a machine',
+        serving: true,
+        skipped: [],
+        starting: 'proxmox on proxmox-a-host, 9000, s-1vcpu-1gb',
+      },
+    )
+    assert.deepEqual(u.created, ['proxmox-a'])
+    assert.deepEqual(u.pools.demand({ type: 'on-prem', os: 'macos' }), {
+      pool: 'tart-mac',
+      reason: 'Starting a tart-mac machine',
+      serving: true,
+      skipped: [],
+      starting: 'tart on tart-mac-host, macos-tahoe-base, s-1vcpu-1gb',
+    })
+    assert.deepEqual(u.created, ['proxmox-a', 'tart-mac'])
+    // Only the Proxmox pools' hosts are read, once a minute each, however
+    // many entries ask.
+    for (let i = 0; i < 10; i++)
+      u.pools.poolsFor({ type: 'on-prem', os: 'linux', arch: 'x64' })
+    assert.deepEqual(u.archReads, ['proxmox-a-host', 'proxmox-b-host'])
+    // A Proxmox node that reports ARM64 makes ARM64 machines.
+    const v = onPrem()
+    v.arch.set('proxmox-b-host', 'arm64')
+    assert.deepEqual(
+      v.pools
+        .poolsFor({ type: 'on-prem', arch: 'arm64' })
+        .map((pool) => pool.name),
+      ['tart-mac', 'proxmox-b'],
+    )
+    // A host not yet reported is read again on the next lookup: once it
+    // reports ARM64, an ARM64 entry takes its pool at once.
+    const w = onPrem()
+    assert.deepEqual(
+      w.pools
+        .poolsFor({ type: 'on-prem', arch: 'arm64' })
+        .map((pool) => pool.name),
+      ['tart-mac'],
+    )
+    w.arch.set('proxmox-b-host', 'arm64')
+    assert.deepEqual(
+      w.pools
+        .poolsFor({ type: 'on-prem', arch: 'arm64' })
+        .map((pool) => pool.name),
+      ['tart-mac', 'proxmox-b'],
+    )
+    assert.deepEqual(
+      w.pools
+        .poolsFor({ type: 'on-prem', arch: 'x64' })
+        .map((pool) => pool.name),
+      ['proxmox-a'],
+    )
+    // A string names a type; master, another type or no type match none.
+    assert.equal(u.pools.poolsFor('on-prem').length, 3)
+    assert.deepEqual(u.pools.poolsFor('master'), [])
+    assert.deepEqual(u.pools.poolsFor('cloud'), [])
+    assert.deepEqual(u.pools.poolsFor({ os: 'linux' }), [])
+  })
+
+  it('U3.3 passes a pool backing off to the next of its type, naming it in skipped', () => {
+    const u = onPrem()
+    u.backOff('proxmox-a', 'The cloud provider refused a new proxmox-a machine')
+    assert.deepEqual(u.pools.demand({ type: 'on-prem', os: 'linux' }), {
+      pool: 'proxmox-b',
+      reason: 'Starting a proxmox-b machine',
+      serving: true,
+      skipped: [
+        {
+          pool: 'proxmox-a',
+          reason: 'The cloud provider refused a new proxmox-a machine',
+        },
+      ],
+      starting: 'proxmox on proxmox-b-host, 9000, s-1vcpu-1gb',
+    })
+    assert.deepEqual(u.created, ['proxmox-b'])
+    // With none able, the last pool answers and the others are skipped.
+    u.backOff('proxmox-b', 'Backing off b')
+    assert.deepEqual(u.pools.demand({ type: 'on-prem', os: 'linux' }), {
+      pool: 'proxmox-b',
+      reason: 'Backing off b',
+      serving: false,
+      skipped: [
+        {
+          pool: 'proxmox-a',
+          reason: 'The cloud provider refused a new proxmox-a machine',
+        },
+      ],
+    })
+    assert.deepEqual(u.created, ['proxmox-b'])
+  })
+
+  it('U3.3 a pool whose machine is starting serves before an earlier pool that can serve again starts another', () => {
+    const u = onPrem()
+    const entry = { type: 'on-prem', os: 'linux' as const }
+    u.backOff('proxmox-a', 'The cloud provider refused a new proxmox-a machine')
+    assert.equal(u.pools.demand(entry)?.pool, 'proxmox-b')
+    assert.deepEqual(u.created, ['proxmox-b'])
+    // proxmox-b's machine is still being made when proxmox-a's backoff ends.
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('proxmox-b','creating','s-1vcpu-1gb',0)",
+      )
+      .run()
+    ;(u.pools as unknown as { backoff: Map<string, unknown> }).backoff.delete(
+      'proxmox-a',
+    )
+    assert.deepEqual(u.pools.demand(entry), {
+      pool: 'proxmox-b',
+      reason: 'Waiting for a proxmox-b machine to start',
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual(u.created, ['proxmox-b'])
+    // An earlier pool that cannot serve is still named.
+    u.backOff('proxmox-a', 'Backing off a')
+    assert.deepEqual(u.pools.demand(entry)?.skipped, [
+      { pool: 'proxmox-a', reason: 'Backing off a' },
+    ])
+    assert.deepEqual(u.created, ['proxmox-b'])
+  })
+
+  it('U3.4 an entry whose labels no pool has matches no pool', () => {
+    const u = unitPools([
+      {
+        name: 'pve',
+        type: 'on-prem',
+        provider: 'proxmox',
+        labels: ['setup', 'big'],
+      },
+    ])
+    assert.equal(
+      u.pools.demand({ type: 'on-prem', labels: ['signer'] }),
+      undefined,
+    )
+    assert.equal(
+      u.pools.demand({ type: 'on-prem', labels: ['big', 'signer'] }),
+      undefined,
+    )
+    assert.equal(
+      u.pools.demand({ type: 'on-prem', labels: ['big'] })?.pool,
+      'pve',
+    )
+    assert.deepEqual(u.created, ['pve'])
+  })
+
+  it('U3.5 makesMacs answers over the pools an entry matches', () => {
+    const u = onPrem()
+    assert.equal(u.pools.makesMacs('on-prem'), true)
+    assert.equal(u.pools.makesMacs({ type: 'on-prem', os: 'linux' }), false)
+    assert.equal(u.pools.makesMacs({ type: 'on-prem', os: 'macos' }), true)
+    assert.equal(u.pools.makesMacs({ type: 'on-prem', arch: 'x64' }), false)
+    assert.equal(u.pools.makesMacs('cloud'), undefined)
+    assert.deepEqual(u.created, [])
+  })
+
+  it('U3.6 setupDemand asks the non-Mac pool labelled setup, not the first of its type', () => {
+    const u = unitPools([
+      { name: 'mac', type: 'build', provider: 'nomac', labels: ['setup'] },
+      { name: 'pve-plain', type: 'linux', provider: 'proxmox' },
+      {
+        name: 'pve-setup',
+        type: 'linux',
+        provider: 'proxmox',
+        labels: ['setup'],
+      },
+    ])
+    assert.equal(u.pools.setupDemand(), 'Starting a pve-setup machine')
+    assert.deepEqual(u.created, ['pve-setup'])
+    // With only a Mac labelled setup, the Mac's pool is asked.
+    const mac = unitPools([
+      { name: 'mac', type: 'build', provider: 'nomac', labels: ['setup'] },
+    ])
+    assert.equal(mac.pools.setupDemand(), 'Starting a mac machine')
+    assert.equal(unitPools([]).pools.setupDemand(), undefined)
+  })
+
+  it('U3.7 each pool keeps its own budget, account, host, reconcile and limit reasons', () => {
+    const two = (
+      first: UnitPool,
+      extra: { monthlyBudget?: number } = {},
+    ): UnitPools =>
+      unitPools(
+        [first, { name: 'pve-b', type: 'on-prem', provider: 'proxmox' }],
+        extra,
+      )
+    const skippedFor = (u: UnitPools): PoolAnswer => {
+      const answer = u.pools.demand('on-prem')!
+      assert.equal(answer.pool, 'pve-b')
+      assert.deepEqual(u.created, ['pve-b'])
+      return answer
+    }
+    // A spent budget holds a cloud pool back, never a VM host's.
+    const budget = two(
+      { name: 'do-a', type: 'on-prem', provider: 'digitalocean' },
+      { monthlyBudget: 0 },
+    )
+    assert.deepEqual(skippedFor(budget).skipped, [
+      { pool: 'do-a', reason: 'The monthly cloud budget of $0 is spent' },
+    ])
+    const gone = two({
+      name: 'do-a',
+      type: 'on-prem',
+      provider: 'digitalocean',
+      account: 'gone',
+    })
+    assert.deepEqual(skippedFor(gone).skipped, [
+      {
+        pool: 'do-a',
+        reason:
+          "The do-a pool's cloud account gone is gone: add it on the Cloud page",
+      },
+    ])
+    const offline = two({ name: 'pve-a', type: 'on-prem', provider: 'proxmox' })
+    offline.offline.add('pve-a-host')
+    assert.deepEqual(skippedFor(offline).skipped, [
+      {
+        pool: 'pve-a',
+        reason: "The pve-a pool's VM host pve-a-host is offline",
+      },
+    ])
+    // A reconciling pool serves the stage: it waits on it.
+    const reconcile = two({
+      name: 'pve-a',
+      type: 'on-prem',
+      provider: 'proxmox',
+    })
+    reconcile.unreconcile('host:pve-a-host')
+    assert.deepEqual(reconcile.pools.demand('on-prem'), {
+      pool: 'pve-a',
+      reason: "Waiting to reconcile the pve-a pool's VM host pve-a-host",
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual(reconcile.created, [])
+  })
+
+  it('U3.7 a full pool passes the stage to a later pool of its entry with room, and serves when none has', () => {
+    const u = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    u.machine('pve-a')
+    assert.deepEqual(u.pools.demand('on-prem'), {
+      pool: 'pve-b',
+      reason: 'Starting a pve-b machine',
+      serving: true,
+      skipped: [
+        { pool: 'pve-a', reason: 'The pve-a pool is at its 1-machine limit' },
+      ],
+      starting: 'proxmox on pve-b-host, ubuntu-24-04-x64, s-1vcpu-1gb',
+    })
+    assert.deepEqual(u.created, ['pve-b'])
+    // Both full: the stage waits on the first.
+    u.machine('pve-b')
+    assert.deepEqual(u.pools.demand('on-prem'), {
+      pool: 'pve-a',
+      reason: 'The pve-a pool is at its 1-machine limit',
+      serving: true,
+      skipped: [],
+    })
+    // The later pool cannot start one now: the stage waits on the full one.
+    const backing = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    backing.machine('pve-a')
+    backing.backOff('pve-b', 'Backing off b')
+    assert.deepEqual(backing.pools.demand('on-prem'), {
+      pool: 'pve-a',
+      reason: 'The pve-a pool is at its 1-machine limit',
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual([...u.created, ...backing.created], ['pve-b'])
+  })
+
+  it('U3.3 with start false no pool starts a machine, and one that could answers nothing', () => {
+    const u = onPrem()
+    const entry = { type: 'on-prem', os: 'linux' as const }
+    assert.equal(u.pools.starting(entry), false)
+    assert.equal(u.pools.demand(entry, false), undefined)
+    assert.deepEqual(u.created, [])
+    // A pool that cannot serve still says why.
+    u.backOff('proxmox-a', 'Backing off a')
+    u.backOff('proxmox-b', 'Backing off b')
+    assert.equal(u.pools.demand(entry, false)?.reason, 'Backing off b')
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('proxmox-b','pairing','s-1vcpu-1gb',0)",
+      )
+      .run()
+    assert.equal(u.pools.starting(entry), true)
+    assert.equal(u.pools.starting({ type: 'on-prem', os: 'macos' }), false)
+  })
+
+  it('U3.2 reads a host only for an architecture asked, after the type, labels and system match', () => {
+    const u = onPrem()
+    u.pools.poolsFor({ type: 'on-prem', os: 'linux' })
+    u.pools.poolsFor({ type: 'on-prem', os: 'macos', labels: ['big'] })
+    assert.deepEqual(u.archReads, [])
+    u.pools.poolsFor({ type: 'on-prem', os: 'linux', arch: 'x64' })
+    assert.deepEqual(u.archReads, ['proxmox-a-host', 'proxmox-b-host'])
+  })
+
+  it('a pool’s live machines and the pools starting one are read through the state index', () => {
+    const u = onPrem()
+    const plan = (sql: string): string =>
+      (
+        u.master.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{
+          detail: string
+        }>
+      )
+        .map((row) => row.detail)
+        .join('; ')
+    assert.match(
+      plan(
+        "SELECT DISTINCT pool FROM cloud_machines WHERE state IN ('creating','pairing')",
+      ),
+      /cloud_machines_state/,
+    )
+    assert.match(
+      plan(
+        "SELECT * FROM cloud_machines WHERE pool='x' AND state IN ('creating','pairing','ready','retiring','snapshotting') ORDER BY id",
+      ),
+      /cloud_machines_state/,
+    )
+    u.machine('proxmox-a')
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('proxmox-a','destroyed','s-1vcpu-1gb',0)",
+      )
+      .run()
+    assert.deepEqual(
+      u.pools.machines('proxmox-a').map((row) => row.state),
+      ['ready'],
+    )
   })
 })

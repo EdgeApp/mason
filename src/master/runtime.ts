@@ -80,7 +80,7 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
-import { VmHosts, type RemoteVmHost } from './vmhosts.js'
+import { StoredVmHostFacts, VmHosts, type RemoteVmHost } from './vmhosts.js'
 import type { VmHostAddress, VmHostFacts } from '../shared/api/vmHosts.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
@@ -549,10 +549,10 @@ export class Master {
         this.hostAddresses.removing(fingerprint, name)
       },
     })
-    this.vmHosts = new VmHosts({
-      nodes: this.registry,
-      // Only the VM host's part of the inventory, not its package lists.
-      vmHost: (fingerprint): VmHostFacts | undefined => {
+    // Only the VM host's part of the inventory, not its package lists,
+    // kept until the scheduler stores the node's inventory again.
+    const storedFacts = new StoredVmHostFacts(
+      (fingerprint): VmHostFacts | undefined => {
         const row = db
           .prepare(
             "SELECT json_extract(inventory,'$.vmHost') AS facts FROM worker_inventory WHERE fingerprint=?",
@@ -562,6 +562,11 @@ export class Master {
           ? undefined
           : (JSON.parse(row.facts) as VmHostFacts)
       },
+    )
+    this.vmHosts = new VmHosts({
+      nodes: this.registry,
+      vmHost: (fingerprint): VmHostFacts | undefined =>
+        storedFacts.get(fingerprint),
       excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
       addresses: (fingerprint): VmHostAddress[] | undefined =>
         this.hostAddresses.view(fingerprint),
@@ -779,11 +784,16 @@ export class Master {
       appleXcodes: (): AppleXcode[] => this.apple.cachedXcodes(),
       masterChecklist: (): ChecklistItem[] =>
         masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
+      inventoryStored: (fingerprint): void => {
+        storedFacts.forget(fingerprint)
+      },
       cloud: {
-        demand: (type): PoolAnswer | undefined => this.pools.demand(type),
-        makesMacs: (type): boolean | undefined => this.pools.makesMacs(type),
+        demand: (entry, start, owner): PoolAnswer | undefined =>
+          this.pools.demand(entry, start, owner),
+        starting: (entry, owner): boolean => this.pools.starting(entry, owner),
+        makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
         draining: (fingerprint): boolean => this.pools.draining(fingerprint),
-        setupDemand: (): string | undefined => this.pools.setupDemand(),
+        setupDemand: (): PoolAnswer | undefined => this.pools.setupAnswer(),
       },
     })
     this.feed = new RunFeed(this.database, this.scheduler.logged)
@@ -1298,7 +1308,9 @@ export class Master {
         this.cloudAccounts.get(account)?.key,
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
-      busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
+      // A machine held for a stage's Apple signing is in use, too.
+      busy: (fingerprint): boolean =>
+        this.scheduler.busy(fingerprint) || this.scheduler.held(fingerprint),
       vmHost: (fingerprint): RemoteVmHost | undefined =>
         this.vmHosts.get(fingerprint),
       vmHostBackend: (fingerprint): string | undefined =>
@@ -1329,6 +1341,10 @@ export class Master {
       },
     })
     this.cloudSpend.register(this.pools.spendSource())
+    // A pool machine's events reach the stages and setups waiting on its pool.
+    this.pools.events.add((event) => {
+      this.scheduler.poolEvent(event)
+    })
     this.onward = new OnwardConnections()
     this.testMachines = new TestMachines({
       database: this.database,

@@ -144,13 +144,30 @@ on: [{ os: 'linux' }, { os: 'macos' }]            // any of these: Linux or macO
 ```
 
 All given fields of a selector must match. A list means any of its
-selectors (up to 8): the stage takes whichever free node matches one. When
-none is free, the first entry whose cloud pool can serve it starts one
-machine (or is already starting or waiting for one), so put the cheaper or
-faster type first; a pool that cannot start one now (its account gone,
-backing off after errors, the budget spent) passes to the next entry. A list asks for Xcode only
-when every entry asks for macOS. `tools` (section 7) also constrain
-placement: a node qualifies only if it has the tools or can install them.
+selectors (up to 8), tried in order, entry by entry:
+
+- The stage takes the free node of the earliest entry that has one: among
+  that entry's free nodes, the least loaded, then the first by name.
+- Otherwise it takes a pool matching that entry, which starts one machine
+  (or is already starting or waiting for one), and only then the next
+  entry. The entry's pools are those of its type whose machines have its
+  `os`, `arch` and every one of its `labels`, tried in the order they are
+  configured. A pool that cannot start one now (its account gone, backing
+  off after errors, the budget spent) passes to the entry's next pool, then
+  to the next entry. A pool full of machines passes to a later pool of the
+  entry that can start one, and the stage waits on the full pool only when
+  none can.
+- A pool (of this entry or a later one) already starting a machine for
+  this stage serves it before an earlier pool starts another, so a stage
+  never starts machines in two pools. A machine another stage is starting
+  holds no earlier pool back.
+- So list the cheaper or faster choice first.
+
+A list asks for Xcode only when every entry asks for macOS, and a stage that
+needs Xcode never asks a pool for an entry that is not macOS. `tools`
+(section 7) also constrain placement: a node qualifies only if it has the
+tools or can install them, and within an entry a free node that already
+has them comes before one that must install them.
 
 ### Node types carry their software
 
@@ -526,6 +543,7 @@ other nodes; this keeps every stage able to finish without the master.
 | `cache` | `[{ key: string, paths: string[] }]` restored before and saved after, per node. |
 | `continueOnError` | A failure marks the stage and run `unstable` instead of failed. |
 | `requireSuccess` | Skip this stage if a dependency was `unstable`. |
+| `priority` | An integer from -100 to 100, default 0. When several of a run's stages are ready at once, the highest priority is placed first, then the earliest in the Masonfile. Placement happens before a stage's function runs, so a `sleep` in `run` cannot reserve a machine; `priority` does. A node picked for a stage whose Apple signing is still being prepared keeps one of its slots for it, up to 10 minutes from the first pick. |
 
 ### Custom workspace paths
 

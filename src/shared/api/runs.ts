@@ -68,10 +68,10 @@ export interface RunGraph {
 
 /** One bubble of the drawn pipeline graph. */
 export interface Bubble {
-  /** The stage's full name; `@start` and `@end` for the ends. */
+  /** The stage's full name; `@start` and `@end` for the ends, `@setup` for setup. */
   name: string
   label: string
-  kind: 'start' | 'end' | 'stage' | 'approval' | 'post'
+  kind: 'start' | 'setup' | 'end' | 'stage' | 'approval' | 'post'
   col: number
   row: number
   status: string
@@ -123,6 +123,8 @@ export interface RunPageStage {
   finished: number | null
   /** The node it ran on, by name. */
   node?: string
+  /** Why it waits for a node, or why it ended as it did. */
+  reason?: string
 }
 
 /** A run of the same branch and workflow, newest first. */
@@ -172,6 +174,8 @@ export interface RunPage {
   reason: string | null
   project: { slug: string; name: string }
   stages: RunPageStage[]
+  /** The run's setup (`@setup`): where it ran, how it went and why it waits. */
+  setup?: RunPageStage
   /** Saved artifacts, each with where it downloads (the host's origin, on the master). */
   artifacts: RunArtifact[]
   /** `include=graph`: the recorded graph and its layout with the stages' states. */
@@ -246,7 +250,7 @@ export const asLayout = asObject<Layout>({
     asObject<Bubble>({
       name: asString,
       label: asString,
-      kind: asValue('start', 'end', 'stage', 'approval', 'post'),
+      kind: asValue('start', 'setup', 'end', 'stage', 'approval', 'post'),
       col: asNumber,
       row: asNumber,
       status: asString,
@@ -276,6 +280,17 @@ export const asRunStep = asObject<RunStep>({
   parent: asNullable(asNumber),
 })
 
+export const asRunPageStage = asObject<RunPageStage>({
+  name: asString,
+  kind: asString,
+  status: asString,
+  attempt: asNumber,
+  started: asNullable(asNumber),
+  finished: asNullable(asNumber),
+  node: asOptional(asString),
+  reason: asOptional(asString),
+})
+
 export const asRunPage = asObject<RunPage>({
   id: asString,
   number: asNumber,
@@ -289,17 +304,8 @@ export const asRunPage = asObject<RunPage>({
   description: asNullable(asString),
   reason: asNullable(asString),
   project: asObject({ slug: asString, name: asString }),
-  stages: asArray(
-    asObject<RunPageStage>({
-      name: asString,
-      kind: asString,
-      status: asString,
-      attempt: asNumber,
-      started: asNullable(asNumber),
-      finished: asNullable(asNumber),
-      node: asOptional(asString),
-    }),
-  ),
+  stages: asArray(asRunPageStage),
+  setup: asOptional(asRunPageStage),
   artifacts: asArray(
     asObject<RunArtifact>({
       stage: asString,

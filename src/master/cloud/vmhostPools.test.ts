@@ -27,12 +27,14 @@ import type { RemoteVmHost } from '../vmhosts.js'
 import {
   cloudArea,
   installRelease,
+  poolMachineFacts,
   poolMakesMacs,
   poolPlatform,
   providerLabel,
   type CloudSetting,
 } from './pools.js'
-import { parseLocalSize } from './vmhost.js'
+import { parseLocalSize, VmHostProvider } from './vmhost.js'
+import type { MachineSpec } from './digitalocean.js'
 import { ProviderError } from './digitalocean.js'
 
 // API responses are read field by field in assertions.
@@ -273,6 +275,36 @@ describe('VM host pools', function () {
     )
   })
 
+  it('U3.1 a pool’s machines have the system and architecture its platform names', () => {
+    assert.deepEqual(poolMachineFacts({ provider: 'nomac', image: 'macos' }), {
+      os: 'macos',
+      arch: 'arm64',
+    })
+    assert.deepEqual(
+      poolMachineFacts({ provider: 'digitalocean', image: 'ubuntu-24-04-x64' }),
+      { os: 'linux', arch: 'x64' },
+    )
+    assert.deepEqual(poolMachineFacts({ provider: 'tart', image: 'ubuntu' }), {
+      os: 'linux',
+      arch: 'arm64',
+    })
+    assert.deepEqual(
+      poolMachineFacts({ provider: 'tart', image: 'macos-tahoe-base' }),
+      { os: 'macos', arch: 'arm64' },
+    )
+    const proxmox = { provider: 'proxmox', image: '9000' } as const
+    assert.deepEqual(poolMachineFacts(proxmox, 'x64'), {
+      os: 'linux',
+      arch: 'x64',
+    })
+    assert.deepEqual(poolMachineFacts(proxmox, 'arm64'), {
+      os: 'linux',
+      arch: 'arm64',
+    })
+    // Until the host reports, as poolPlatform says.
+    assert.deepEqual(poolMachineFacts(proxmox), { os: 'linux', arch: 'x64' })
+  })
+
   it('U4.10 a pool’s machines are Macs for NoMac and macOS images, and install the release for their platform', () => {
     const tart = (image: string): { provider: 'tart'; image: string } => ({
       provider: 'tart',
@@ -353,6 +385,77 @@ describe('VM host pools', function () {
     assert.match(
       other,
       /\n {2}bash \/root\/mason-install\.sh --version 2\.6\.0\n/,
+    )
+  })
+
+  it('U5.5 a VM host provider tells its pool each first boot started, finished and failed, with the provider’s error', async () => {
+    const fake = new FakeVmHost(
+      mkdtempSync(
+        path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'boots-'),
+      ),
+    )
+    fake.cores = 100
+    const events: string[] = []
+    const provider = new VmHostProvider(fake as unknown as RemoteVmHost, {
+      firstBootPollMs: 5,
+      onSetup: (name, text): void => {
+        events.push(`${name}: ${text}`)
+      },
+    })
+    const spec = (name: string, userData: string): MachineSpec => ({
+      name,
+      region: 'local',
+      size: '2c-2g-20d',
+      image: 'ubuntu',
+      tags: [],
+      userData,
+    })
+    const said = async (line: string): Promise<void> => {
+      for (let i = 0; i < 400 && !events.includes(line); i++)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      assert(events.includes(line), `${line}\n${events.join('\n')}`)
+    }
+    // Tart: over SSH, once it is up.
+    const ok = '#!/bin/bash\n# /etc/mason-machine\n'
+    await provider.create(spec('vm-1', ok))
+    await said('vm-1: first boot finished')
+    fake.failing.provision = new Error('connect EHOSTUNREACH 192.168.64.9:22')
+    await provider.create(spec('vm-2', ok))
+    await said(
+      'vm-2: first boot failed: Its first-boot script did not run: connect EHOSTUNREACH 192.168.64.9:22',
+    )
+    delete fake.failing.provision
+    fake.failSetup = 'curl: (6) Could not resolve host: github.com'
+    await provider.create(spec('vm-3', '#!/bin/bash\necho hi\n'))
+    await said(
+      'vm-3: first boot failed: Its first-boot script exited 1: curl: (6) Could not resolve host: github.com',
+    )
+    fake.failIdentity = 'read-only file system'
+    await provider.create(spec('vm-4', ok))
+    await said(
+      'vm-4: first boot failed: Its identity could not be set (1): read-only file system',
+    )
+    // Proxmox: through cloud-init, as its guest agent reports.
+    fake.kind = 'proxmox'
+    fake.firstBoot = 'first-boot 0\nok\n'
+    await provider.create(spec('vm-5', ok))
+    await said('vm-5: first boot finished')
+    fake.firstBoot = 'first-boot 2\ncurl: connect EHOSTUNREACH\n'
+    await provider.create(spec('vm-6', ok))
+    await said(
+      'vm-6: first boot failed: Its first-boot script exited 2: curl: connect EHOSTUNREACH',
+    )
+    fake.failing.provision = new Error('The guest agent did not answer')
+    await provider.create(spec('vm-7', ok))
+    await said(
+      'vm-7: first boot failed: Its first-boot script did not report: The guest agent did not answer',
+    )
+    for (const vm of [1, 2, 3, 4, 5, 6, 7])
+      assert.equal(events.indexOf(`vm-${vm}: first boot started`) >= 0, true)
+    // Each started before it ended.
+    assert(
+      events.indexOf('vm-1: first boot started') <
+        events.indexOf('vm-1: first boot finished'),
     )
   })
 
@@ -1031,6 +1134,8 @@ export async function work(ctx: Stage) {
         assert.equal(dropped, undefined)
         // Its pool makes nothing until the host is reconciled.
         assert.deepEqual(pools().demand('linux-local'), {
+          pool: 'linux-local',
+          skipped: [],
           reason: `Waiting to reconcile the linux-local pool's VM host ${c.master.master!.registry.get(fp)?.name ?? fp}`,
           serving: true,
         })
@@ -1231,17 +1336,21 @@ export async function work(ctx: Stage) {
           },
         ],
       })
-      const p = pools()
-      const demand = p.demand
+      // U3.6: it asks that one pool, not every pool of its type.
+      const p = pools() as unknown as {
+        demandPool: (pool: { name: string }) => unknown
+        setupDemand: () => string | undefined
+      }
+      const demandPool = p.demandPool
       const asked: string[] = []
-      p.demand = (type: string): undefined => {
-        asked.push(type)
-        return undefined
+      p.demandPool = (pool: { name: string }): unknown => {
+        asked.push(pool.name)
+        return { reason: 'Asked', serving: true }
       }
       try {
-        p.setupDemand()
+        assert.equal(p.setupDemand(), 'Asked')
       } finally {
-        p.demand = demand
+        p.demandPool = demandPool
       }
       assert.deepEqual(asked, ['linux-local'])
       await setPools()

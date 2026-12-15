@@ -9,7 +9,13 @@ import type { XcodeInstall } from '../tools/versions.js'
 export type SystemRun = (
   command: string,
   args: string[],
-  options?: { env?: Record<string, string>; timeoutMs?: number; cwd?: string },
+  options?: {
+    env?: Record<string, string>
+    timeoutMs?: number
+    cwd?: string
+    /** Kills the command when aborted: a stopping worker's scan. */
+    signal?: AbortSignal
+  },
 ) => Promise<{ code: number; stdout: string; stderr: string }>
 
 export const systemRun: SystemRun = async (command, args, options = {}) =>
@@ -22,6 +28,7 @@ export const systemRun: SystemRun = async (command, args, options = {}) =>
         timeout: options.timeoutMs ?? 120_000,
         maxBuffer: 32 * 1024 * 1024,
         ...(options.cwd == null ? {} : { cwd: options.cwd }),
+        ...(options.signal == null ? {} : { signal: options.signal }),
       },
       (error, stdout, stderr) => {
         const code =
@@ -191,8 +198,24 @@ export async function systemInventory(options: {
   arch: string
   xcodes: XcodeInstall[]
   run?: SystemRun
+  /**
+   * Stops the scan: its running command is killed and it rejects, so a
+   * stopping worker leaves no child process keeping the node alive.
+   */
+  signal?: AbortSignal
 }): Promise<SystemInventory> {
-  const run = options.run ?? systemRun
+  const { signal } = options
+  const given = options.run ?? systemRun
+  const run: SystemRun = async (command, args, runOptions = {}) => {
+    signal?.throwIfAborted()
+    const result = await given(
+      command,
+      args,
+      signal == null ? runOptions : { ...runOptions, signal },
+    )
+    signal?.throwIfAborted()
+    return result
+  }
   const launches: SystemInventory['launches'] = {}
   for (const install of options.xcodes)
     launches[install.path] = await xcodeLaunches(install, run)

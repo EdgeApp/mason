@@ -30,7 +30,14 @@ import { seedLegacySecrets, seedSecret } from '../test/secrets.js'
 import { resolveSecrets } from '../pipeline/variants.js'
 import { removePrivateDir, secretFilesPaths } from '../pipeline/stage.js'
 import type { LegacySecrets } from './secrets.js'
-import { stageConfigs } from './scheduler.js'
+import { busyStagesSql, HOLD_MS, stageConfigs, walkOn } from './scheduler.js'
+import {
+  SchedulerHarness,
+  type HarnessStage,
+} from '../test/schedulerHarness.js'
+import { unitPools, type UnitPools } from '../test/unitPools.js'
+import type { PoolAnswer } from './cloud/pools.js'
+import { IN_PROCESS } from './nodes.js'
 import type { GraphStage } from '../pipeline/graph.js'
 
 // API responses are read field by field in assertions.
@@ -3174,6 +3181,1469 @@ export async function make(ctx: Stage) { await ctx.fs.write('a.txt', 'a'); await
     } finally {
       await c.close()
     }
+  })
+})
+
+describe('Placement walks the on list, entry by entry', () => {
+  const serving = (reason: string): { reason: string; serving: true } => ({
+    reason,
+    serving: true,
+  })
+
+  it('U2.1 takes the free node of the earliest entry, not the first by name', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'aaa', os: 'macos' })
+    h.worker({ name: 'zzz', os: 'linux' })
+    const id = h.run([
+      { name: 'build', on: [{ os: 'linux' }, { os: 'macos' }] },
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), { status: 'running', worker: 'zzz' })
+    assert.deepEqual(
+      h.sent.map((entry) => [entry.worker, entry.method]),
+      [['zzz', 'stage.run']],
+    )
+  })
+
+  it('U2.2 within one entry a node with nothing to install wins, then the lower load, then the first name', async () => {
+    const jq = { system: { apt: ['jq'], runtimes: [] } as never }
+    const h = new SchedulerHarness()
+    h.worker({ name: 'aaa', slots: 2, inventory: jq })
+    h.worker({ name: 'bbb', slots: 2, inventory: jq })
+    h.occupy('aaa')
+    const first = h.run([
+      { name: 'build', on: 'linux', tools: { apt: ['jq'] } },
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(first, 'build'), {
+      status: 'running',
+      worker: 'bbb',
+    })
+    // Both now carry one stage: the first by name takes the next.
+    const second = h.run([{ name: 'build', on: 'linux' }])
+    await h.pass()
+    assert.deepEqual(h.row(second, 'build'), {
+      status: 'running',
+      worker: 'aaa',
+    })
+    // A node that has jq comes before one that must install it, whatever
+    // their names and loads.
+    const ready = new SchedulerHarness()
+    ready.worker({ name: 'ccc', slots: 2, inventory: jq })
+    ready.worker({ name: 'abc', slots: 2 })
+    ready.occupy('ccc')
+    const id = ready.run([
+      { name: 'build', on: 'linux', tools: { apt: ['jq'] } },
+    ])
+    await ready.pass()
+    assert.deepEqual(ready.row(id, 'build'), {
+      status: 'running',
+      worker: 'ccc',
+    })
+    assert.deepEqual(
+      ready.sent.map((entry) => [entry.worker, entry.method]),
+      [['ccc', 'stage.run']],
+    )
+    // With none that has it, one that must install it takes the stage.
+    const install = new SchedulerHarness()
+    install.worker({ name: 'ccc' })
+    install.worker({ name: 'abc' })
+    const other = install.run([
+      { name: 'build', on: 'linux', tools: { apt: ['jq'] } },
+    ])
+    await install.pass()
+    assert.deepEqual(install.row(other, 'build'), {
+      status: 'preparing',
+      worker: 'abc',
+    })
+    assert.deepEqual(
+      install.sent.map((entry) => [entry.worker, entry.method, entry.params]),
+      [['abc', 'tools.install', { tool: 'apt', packages: ['jq'] }]],
+    )
+  })
+
+  const twoPools = (): {
+    u: UnitPools
+    h: SchedulerHarness
+  } => {
+    const u = unitPools([
+      { name: 'one', type: 'one', provider: 'proxmox' },
+      { name: 'two', type: 'two', provider: 'proxmox' },
+    ])
+    const h = new SchedulerHarness({
+      cloud: {
+        demand: (entry, start, owner): PoolAnswer | undefined =>
+          u.pools.demand(entry, start, owner),
+        starting: (entry, owner): boolean => u.pools.starting(entry, owner),
+        makesMacs: (entry): boolean | undefined => u.pools.makesMacs(entry),
+        draining: (): boolean => false,
+      },
+    })
+    return { u, h }
+  }
+
+  it('U2.10 a stage with a later entry’s machine starting starts none for an earlier entry', async () => {
+    const { u, h } = twoPools()
+    u.backOff('one', 'Backing off one')
+    const id = h.run([{ name: 'build', on: ['one', 'two'] }])
+    await h.pass()
+    assert.deepEqual(u.created, ['two'])
+    // two's machine is still being made when one's backoff ends.
+    u.starting('two', `${id}/build`)
+    ;(u.pools as unknown as { backoff: Map<string, unknown> }).backoff.delete(
+      'one',
+    )
+    await h.pass()
+    assert.deepEqual(u.created, ['two'])
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Waiting for a two machine to start',
+    })
+    // Once it is made, one's pool may start a machine again.
+    u.master.db
+      .prepare("UPDATE cloud_machines SET state='ready' WHERE pool='two'")
+      .run()
+    await h.pass()
+    assert.deepEqual(u.created, ['two', 'one'])
+  })
+
+  it('U2.10 a later entry’s machine starting for another stage does not stop an earlier entry starting one', async () => {
+    const { u, h } = twoPools()
+    // Another run's stage is having a two machine made.
+    u.starting('two', '999/other')
+    const id = h.run([{ name: 'build', on: ['one', 'two'] }])
+    await h.pass()
+    assert.deepEqual(u.created, ['one'])
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Starting a one machine',
+    })
+    // So within one entry: a later pool making one for another stage.
+    const within = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    within.starting('pve-b', '999/other')
+    assert.equal(within.pools.starting('on-prem', '1/build'), false)
+    assert.equal(within.pools.starting('on-prem', '999/other'), true)
+    const answer = within.pools.demand('on-prem', true, '1/build')
+    assert.equal(answer?.pool, 'pve-a')
+    assert.deepEqual(within.created, ['pve-a'])
+    // Its own machine starting in pve-b: pve-a starts none.
+    const own = unitPools([
+      { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+      { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+    ])
+    own.starting('pve-b', '1/build')
+    assert.deepEqual(own.pools.demand('on-prem', true, '1/build'), {
+      pool: 'pve-b',
+      reason: 'Waiting for a pve-b machine to start',
+      serving: true,
+      skipped: [],
+    })
+    assert.deepEqual(own.created, [])
+  })
+
+  it('U2.3 waits on the first entry’s serving pool though a later entry has a free node', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'mac1', os: 'macos', type: 'mac' })
+    h.worker({ name: 'linux1', os: 'linux', type: 'linux' })
+    h.occupy('mac1')
+    h.pools.mac = serving('Starting a mac machine')
+    const id = h.run([
+      { name: 'build', on: [{ type: 'mac' }, { type: 'linux' }] },
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Starting a mac machine',
+    })
+    assert.deepEqual(h.asked, ['mac'])
+    // An unchanged reason is not written again.
+    await h.pass()
+    assert.deepEqual(h.asked, ['mac', 'mac'])
+    assert.equal(h.row(id, 'build').reason, 'Starting a mac machine')
+  })
+
+  it('U2.4 passes a pool that cannot serve now to the next entry’s free node', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'mac1', os: 'macos', type: 'mac' })
+    h.worker({ name: 'linux1', os: 'linux', type: 'linux' })
+    h.occupy('mac1')
+    h.pools.mac = {
+      reason: 'The mac pool is backing off after provider errors',
+      serving: false,
+    }
+    const id = h.run([
+      { name: 'build', on: [{ type: 'mac' }, { type: 'linux' }] },
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'running',
+      worker: 'linux1',
+    })
+    assert.deepEqual(h.asked, ['mac'])
+    // With no entry placing it, the first pool reason stands.
+    const waiting = new SchedulerHarness()
+    waiting.pools.mac = { reason: 'Backing off', serving: false }
+    waiting.pools.linux = { reason: 'No installer', serving: false }
+    const other = waiting.run([{ name: 'build', on: ['mac', 'linux'] }])
+    await waiting.pass()
+    assert.deepEqual(waiting.row(other, 'build'), {
+      status: 'queued',
+      reason: 'Backing off',
+    })
+    // An entry whose two pools refuse: the first pool's refusal, not the last's.
+    const two = new SchedulerHarness()
+    two.pools['on-prem'] = {
+      pool: 'modelo',
+      reason: 'The modelo pool is backing off',
+      serving: false,
+      skipped: [
+        {
+          pool: 'corona',
+          reason: "The corona pool's VM host corona is offline",
+        },
+      ],
+    }
+    const refused = two.run([{ name: 'build', on: 'on-prem' }])
+    await two.pass()
+    assert.deepEqual(two.row(refused, 'build'), {
+      status: 'queued',
+      reason: "The corona pool's VM host corona is offline",
+    })
+  })
+
+  it('U2.5 a node matching entries 0 and 2 is taken at entry 0', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'aaa', os: 'linux' })
+    h.worker({ name: 'zzz', os: 'linux', labels: ['setup', 'fast'] })
+    const on = [
+      { labels: ['fast'] },
+      { type: 'other' },
+      { os: 'linux' as const },
+    ]
+    const id = h.run([{ name: 'build', on }])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), { status: 'running', worker: 'zzz' })
+    assert.deepEqual(h.asked, [])
+    assert.ok(h.matches(on[0], 'zzz') && h.matches(on[2], 'zzz'))
+    // The walk says which entry placed it.
+    const free = (entry: unknown): string | undefined =>
+      entry === on[0] || entry === on[2] ? 'zzz' : undefined
+    assert.deepEqual(walkOn(h.stage({ name: 'build', on }), { free }), {
+      worker: 'zzz',
+      entry: 0,
+    })
+  })
+
+  it('U2.6 string entries, master and no on behave as before', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'bbb', os: 'linux', type: 'linux' })
+    h.worker({ name: 'aaa', os: 'linux', type: 'builder', slots: 2 })
+    h.worker({ name: 'own', os: 'linux', type: 'linux', host: IN_PROCESS })
+    const id = h.run([
+      { name: 'typed', on: 'builder' },
+      { name: 'listed', on: ['gone', 'linux'] },
+      { name: 'master', on: 'master' },
+      { name: 'any' },
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'typed'), { status: 'running', worker: 'aaa' })
+    // `gone` has no node and no pool: the next entry's first free node by name.
+    assert.deepEqual(h.row(id, 'listed'), { status: 'running', worker: 'bbb' })
+    assert.deepEqual(h.row(id, 'master'), { status: 'running', worker: 'own' })
+    // No `on`: the least loaded of any node, then by name; aaa has a slot left.
+    assert.deepEqual(h.row(id, 'any'), { status: 'running', worker: 'aaa' })
+    assert.deepEqual(h.asked, ['gone'])
+    assert.equal(h.matches(undefined, 'bbb'), true)
+    assert.equal(h.matches('master', 'bbb'), false)
+    // A disabled worker and a VM host match no entry, not even none.
+    const off = new SchedulerHarness()
+    off.worker({ name: 'zero', slots: 0 })
+    off.worker({ name: 'host', inventory: { stages: false } })
+    assert.equal(off.matches(undefined, 'zero'), false)
+    assert.equal(off.matches('linux', 'host'), false)
+    // With no cloud, nothing is asked and the stage waits without a reason.
+    const none = new SchedulerHarness({ cloud: false })
+    const waiting = none.run([{ name: 'build', on: 'linux' }])
+    await none.pass()
+    assert.deepEqual(none.row(waiting, 'build'), { status: 'queued' })
+  })
+
+  it('U2.7 a stage needing Xcode never asks a pool for a non-macOS entry', async () => {
+    const h = new SchedulerHarness()
+    h.pools['linux-x86'] = serving('Starting a linux machine')
+    h.pools.other = serving('Starting another machine')
+    h.pools['macos-arm64'] = serving('Starting a mac machine')
+    h.macs['linux-x86'] = false
+    h.macs['macos-arm64'] = true
+    const id = h.run([
+      {
+        name: 'pods',
+        on: ['linux-x86', { os: 'linux', type: 'other' }, 'macos-arm64'],
+        tools: { cocoapods: '1.16.2' },
+      },
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'pods'), {
+      status: 'queued',
+      reason: 'Starting a mac machine',
+    })
+    assert.deepEqual(h.asked, ['macos-arm64'])
+  })
+
+  it('U2.8 xcodeUnplaceable and neverLaunches answer as before for a mixed list; setup picks as before', async () => {
+    const on = [{ os: 'linux' as const }, { os: 'macos' as const }]
+    const xcode = {
+      version: '16.0',
+      build: '16A242d',
+      path: '/Applications/Xcode-16.0.app',
+      beta: false,
+    }
+    // Every matching Mac has the Xcode, but it does not launch there.
+    const broken = new SchedulerHarness()
+    broken.worker({ name: 'linux1' })
+    broken.worker({
+      name: 'mac1',
+      os: 'macos',
+      inventory: {
+        xcodes: [{ ...xcode, launches: false, launchError: 'it crashed' }],
+      },
+    })
+    const a = broken.run([{ name: 'ios', on, tools: { xcode: '16.0' } }])
+    await broken.pass()
+    assert.deepEqual(broken.row(a, 'ios'), {
+      status: 'failed',
+      reason: 'Xcode 16.0 does not launch on mac1 (macOS 15.5): it crashed',
+    })
+    assert.deepEqual(broken.asked, [])
+    // A Mac without it, and none to install: it fails, naming the spec.
+    const missing = new SchedulerHarness()
+    missing.worker({ name: 'linux1' })
+    missing.worker({ name: 'mac1', os: 'macos' })
+    const b = missing.run([{ name: 'ios', on, tools: { xcode: '16.0' } }])
+    await missing.pass()
+    assert.deepEqual(missing.row(b, 'ios'), {
+      status: 'failed',
+      reason:
+        'No connected macOS node for this stage has or can install an Xcode matching 16.0',
+    })
+    // No Mac connected: it waits for one.
+    const waiting = new SchedulerHarness()
+    waiting.worker({ name: 'linux1' })
+    const c = waiting.run([{ name: 'ios', on, tools: { xcode: '16.0' } }])
+    await waiting.pass()
+    assert.deepEqual(waiting.row(c, 'ios'), { status: 'queued' })
+    // A busy Mac that has it: it waits for that Mac, which then takes it.
+    const busy = new SchedulerHarness()
+    busy.worker({ name: 'linux1' })
+    busy.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    busy.occupy('mac1')
+    const d = busy.run([{ name: 'ios', on, tools: { xcode: '16.0' } }])
+    await busy.pass()
+    assert.deepEqual(busy.row(d, 'ios'), { status: 'queued' })
+    busy.db
+      .prepare("UPDATE job_stages SET status='succeeded' WHERE job_id='run-1'")
+      .run()
+    await busy.pass()
+    assert.deepEqual(busy.row(d, 'ios'), { status: 'running', worker: 'mac1' })
+    // Setup: the least loaded node labelled setup, then by name.
+    const setup = new SchedulerHarness()
+    setup.worker({ name: 'aaa', labels: [] })
+    setup.worker({ name: 'bbb', slots: 2 })
+    setup.worker({ name: 'ccc', slots: 2 })
+    setup.occupy('bbb')
+    const e = setup.setupRun()
+    for (let i = 0; i < 5 && setup.sent.length === 0; i++)
+      await setup.scheduler.settle()
+    assert.deepEqual(setup.row(e, '@setup'), {
+      status: 'running',
+      worker: 'ccc',
+    })
+    assert.deepEqual(
+      setup.sent.map((entry) => [entry.worker, entry.method]),
+      [['ccc', 'setup.run']],
+    )
+  })
+
+  it('U3.8 with two pools of one type, the entry waits on the one that serves and passes to the next entry when neither can', async () => {
+    const onPrem = (): UnitPools =>
+      unitPools([
+        {
+          name: 'tart-mac',
+          type: 'on-prem',
+          provider: 'tart',
+          image: 'macos-tahoe-base',
+        },
+        { name: 'pve-a', type: 'on-prem', provider: 'proxmox' },
+        { name: 'pve-b', type: 'on-prem', provider: 'proxmox' },
+      ])
+    const harness = (u: UnitPools): SchedulerHarness => {
+      const h = new SchedulerHarness({
+        cloud: {
+          demand: (entry): PoolAnswer | undefined => u.pools.demand(entry),
+          makesMacs: (entry): boolean | undefined => u.pools.makesMacs(entry),
+          draining: (): boolean => false,
+        },
+      })
+      h.worker({ name: 'pve1', os: 'linux', type: 'on-prem' })
+      h.worker({ name: 'bern', os: 'linux', type: 'cloud' })
+      h.occupy('pve1')
+      return h
+    }
+    const on = [
+      { type: 'on-prem', os: 'linux' as const, arch: 'x64' as const },
+      { type: 'cloud' },
+    ]
+    // U2.3: pve-a backs off, pve-b starts one, and the stage waits on it
+    // though the next entry has a free node.
+    const serving = onPrem()
+    serving.backOff('pve-a', 'Backing off pve-a')
+    const h = harness(serving)
+    const id = h.run([{ name: 'build', on }])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), {
+      status: 'queued',
+      reason: 'Starting a pve-b machine',
+    })
+    assert.deepEqual(serving.created, ['pve-b'])
+    // U2.4: neither can serve now, so the next entry's free node takes it.
+    const neither = onPrem()
+    neither.backOff('pve-a', 'Backing off pve-a')
+    neither.backOff('pve-b', 'Backing off pve-b')
+    const passed = harness(neither)
+    const other = passed.run([{ name: 'build', on }])
+    await passed.pass()
+    assert.deepEqual(passed.row(other, 'build'), {
+      status: 'running',
+      worker: 'bern',
+    })
+    assert.deepEqual(neither.created, [])
+    // A stage needing Xcode asks only the type's Mac pool.
+    const mac = onPrem()
+    const xcode = harness(mac)
+    const signed = xcode.run([
+      { name: 'pods', on: 'on-prem', tools: { cocoapods: '1.16.2' } },
+    ])
+    await xcode.pass()
+    assert.equal(
+      xcode.row(signed, 'pods').reason,
+      'Starting a tart-mac machine',
+    )
+    assert.deepEqual(mac.created, ['tart-mac'])
+  })
+
+  it('U2.9 one pass reads each connected worker’s inventory once and the busy stages once, however many stages wait', async () => {
+    const apt = Array.from({ length: 1500 }, (_, i) => `package-${i}`)
+    const harness = (stages: number): SchedulerHarness => {
+      const h = new SchedulerHarness()
+      for (let i = 0; i < 12; i++)
+        h.worker({
+          name: `linux${i}`,
+          inventory: { system: { apt, runtimes: [] } as never },
+        })
+      for (let i = 0; i < 6; i++)
+        h.worker({
+          name: `mac${i}`,
+          os: 'macos',
+          type: 'mac',
+          inventory: {
+            xcodes: [
+              {
+                version: '16.0',
+                build: '16A242d',
+                path: '/Applications/Xcode-16.0.app',
+                beta: false,
+              },
+            ],
+          },
+        })
+      h.worker({ name: 'win0', os: 'windows' })
+      h.worker({ name: 'win1', os: 'windows' })
+      // A disconnected worker's inventory is not read.
+      h.worker({ name: 'gone', connected: false })
+      for (const node of h.nodes) if (node.name !== 'gone') h.occupy(node.name)
+      const lists = [
+        [{ os: 'linux' as const }, 'mac'],
+        ['linux', { type: 'gpu' }, { os: 'macos' as const }],
+        [{ os: 'macos' as const, labels: ['signing'] }, 'linux'],
+        [{ type: 'windows' }, { arch: 'arm64' as const }],
+      ]
+      for (let run = 0; run < stages / 10; run++)
+        h.run(
+          Array.from({ length: 10 }, (_, i) =>
+            i === 0
+              ? { name: 'ios', on: ['mac', 'linux'], tools: { xcode: '16.0' } }
+              : { name: `s${i}`, on: lists[i % lists.length] },
+          ),
+        )
+      h.pools.gpu = { reason: 'Backing off', serving: false }
+      return h
+    }
+    const count = async (
+      h: SchedulerHarness,
+    ): Promise<{ inventories: number; busy: number }> => {
+      const counts = { inventories: 0, busy: 0 }
+      const prepare = h.db.prepare.bind(h.db)
+      h.db.prepare = ((sql: string) => {
+        if (/FROM worker_inventory/.test(sql)) counts.inventories += 1
+        if (/job_stages/.test(sql) && /'running','preparing'/.test(sql))
+          counts.busy += 1
+        return prepare(sql)
+      }) as typeof h.db.prepare
+      await h.pass()
+      h.db.prepare = prepare
+      return counts
+    }
+    const fifty = harness(50)
+    assert.deepEqual(await count(fifty), { inventories: 20, busy: 1 })
+    const waiting = fifty.db
+      .prepare(
+        "SELECT status, COUNT(*) n FROM job_stages WHERE name NOT LIKE 'busy-%' GROUP BY status",
+      )
+      .all()
+      .map((row) => [row.status, row.n])
+    assert.deepEqual(waiting, [['queued', 50]])
+    assert.deepEqual(await count(harness(100)), { inventories: 20, busy: 1 })
+    // The busy query finds the connected workers' stages by job_stages_worker.
+    const plan = fifty.db
+      .prepare(`EXPLAIN QUERY PLAN ${busyStagesSql(20)}`)
+      .all(...Array.from({ length: 20 }, (_, i) => `fp-w${i}`))
+      .map((row) => String(row.detail))
+    assert.ok(
+      plan.every((detail) => !/SCAN (s|j|job_stages|jobs)\b/.test(detail)),
+      plan.join('\n'),
+    )
+    assert.ok(
+      plan.some((detail) =>
+        /SEARCH s USING INDEX job_stages_worker \(worker=\? AND status=\?\)/.test(
+          detail,
+        ),
+      ),
+      plan.join('\n'),
+    )
+    // Every stage running: no inventory read and no busy query.
+    const running = new SchedulerHarness()
+    for (let i = 0; i < 5; i++) running.worker({ name: `w${i}` })
+    for (let i = 0; i < 5; i++) running.occupy(`w${i}`)
+    assert.deepEqual(await count(running), { inventories: 0, busy: 0 })
+  })
+})
+
+describe('Stage priority, and holds while signing is prepared', () => {
+  const xcode = {
+    version: '16.0',
+    build: '16A242d',
+    path: '/Applications/Xcode-16.0.app',
+    beta: false,
+  }
+  /** A stage that can use the one Mac, though it does not need Xcode. */
+  const compile = (extra: Partial<GraphStage> = {}): HarnessStage => ({
+    name: 'android/compile',
+    on: [{ os: 'linux', labels: ['android'] }, { os: 'macos' }],
+    ...extra,
+  })
+  const archive = (extra: Partial<GraphStage> = {}): HarnessStage => ({
+    name: 'ios/archive',
+    on: { os: 'macos' },
+    tools: { xcode: '16.0' },
+    ...extra,
+  })
+  const signed = { apple: { distribution: 'appStore' as const } }
+
+  /** Apple signing whose calls wait until the test settles them. */
+  function apple(): {
+    options: { signing: () => Promise<never>; service: never }
+    calls: number
+    resolve: () => void
+    reject: (message: string) => void
+  } {
+    let settle: { resolve: (value: never) => void; reject: (e: Error) => void }
+    const fake = {
+      calls: 0,
+      options: {
+        signing: async (): Promise<never> =>
+          await new Promise<never>((resolve, reject) => {
+            fake.calls += 1
+            settle = { resolve, reject }
+          }),
+        service: {} as never,
+      },
+      resolve: (): void => {
+        settle.resolve({
+          identity: { name: 'Apple Distribution: Test' },
+          profiles: [],
+        } as never)
+      },
+      reject: (message: string): void => {
+        settle.reject(new Error(message))
+      },
+    }
+    return fake
+  }
+  const settled = async (): Promise<void> => {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  it('U4.2 places the higher priority first, though its position is later', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const id = h.run([
+      compile(),
+      { name: 'lint', on: 'other' },
+      archive({ priority: 10 }),
+    ])
+    await h.pass()
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    assert.deepEqual(h.row(id, 'android/compile'), { status: 'queued' })
+  })
+
+  it('does not place a stage gathered in a pass that an approval timing out later in that pass cancelled', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    const id = h.run(
+      [
+        { name: 'build', on: 'linux' },
+        { name: 'gate', kind: 'approval' },
+        { name: 'test', on: 'linux' },
+      ],
+      { states: { gate: 'awaiting_approval' } },
+    )
+    h.db
+      .prepare(
+        "UPDATE job_stages SET deadline=1 WHERE job_id=? AND name='gate'",
+      )
+      .run(id)
+    await h.pass()
+    assert.equal(h.row(id, 'build').status, 'cancelled')
+    assert(!h.sent.some((entry) => entry.method === 'stage.run'))
+  })
+
+  it('a stage still running when its run fails is asked to stop and keeps its slot until it reports', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    const failed = h.run([{ name: 'build', on: 'linux' }], {
+      states: { build: 'running' },
+      workers: { build: 'linux1' },
+    })
+    ;(
+      h.scheduler as unknown as {
+        finishJob: (id: string, status: string, reason?: string) => void
+      }
+    ).finishJob(failed, 'failed', 'The run has no graph')
+    assert.equal(
+      h.db
+        .prepare(
+          "SELECT cancel FROM job_stages WHERE job_id=? AND name='build'",
+        )
+        .get(failed)?.cancel,
+      1,
+    )
+    const next = h.run([{ name: 'test', on: 'linux' }])
+    await h.pass()
+    assert.deepEqual(h.row(next, 'test'), { status: 'queued' })
+    // The stage reports: its slot is free.
+    h.db
+      .prepare(
+        "UPDATE job_stages SET status='cancelled' WHERE job_id=? AND name='build'",
+      )
+      .run(failed)
+    await h.pass()
+    assert.deepEqual(h.row(next, 'test'), {
+      status: 'running',
+      worker: 'linux1',
+    })
+  })
+
+  it('U4.3 equal priorities keep position order, and a graph without priorities is 0', async () => {
+    for (const priority of [0, undefined, 7]) {
+      const h = new SchedulerHarness()
+      h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+      const id = h.run([
+        compile(priority == null ? {} : { priority }),
+        { name: 'lint', on: 'other' },
+        archive(priority == null ? {} : { priority }),
+      ])
+      await h.pass()
+      assert.deepEqual(h.row(id, 'android/compile'), {
+        status: 'running',
+        worker: 'mac1',
+      })
+      assert.deepEqual(h.row(id, 'ios/archive'), { status: 'queued' })
+    }
+    // A negative priority goes after the default.
+    const h = new SchedulerHarness()
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const id = h.run([compile({ priority: -1 }), archive()])
+    await h.pass()
+    assert.equal(h.row(id, 'ios/archive').worker, 'mac1')
+  })
+
+  it('U4.4 a stage whose signing is pending holds its Mac: the compile in the same pass does not take it', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const id = h.run([compile(), archive({ priority: 10, ...signed })])
+    await h.pass()
+    assert.equal(signing.calls, 1)
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'queued',
+      reason: 'Waiting for its Apple signing',
+    })
+    assert.deepEqual(h.row(id, 'android/compile'), { status: 'queued' })
+    assert.deepEqual(Object.fromEntries(h.scheduler.holds), {
+      [`${id}/ios/archive`]: {
+        worker: 'fp-mac1',
+        job: id,
+        stage: 'ios/archive',
+        project: 1,
+        until: h.clock + HOLD_MS,
+      },
+    })
+    // Another pass while it is still pending: the hold keeps its first time.
+    h.clock += 1000
+    await h.pass()
+    assert.equal(signing.calls, 1)
+    assert.equal(
+      h.scheduler.holds.get(`${id}/ios/archive`)!.until,
+      h.clock - 1000 + HOLD_MS,
+    )
+    assert.deepEqual(h.row(id, 'android/compile'), { status: 'queued' })
+    // Signed: the archive is placed on its Mac and the hold is gone.
+    signing.resolve()
+    await settled()
+    await h.pass()
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    assert.equal(h.scheduler.holds.size, 0)
+    const run = h.sent.find((entry) => entry.method === 'stage.run')!
+    assert.equal(
+      (run.params as { apple?: { identity: { name: string } } }).apple?.identity
+        .name,
+      'Apple Distribution: Test',
+    )
+  })
+
+  /**
+   * An older run whose compile waits on a gate, and a newer one whose
+   * archive holds the one Mac while its signing is pending; then the gate
+   * passes and the compile finds the Mac held.
+   */
+  async function held(): Promise<{
+    h: SchedulerHarness
+    signing: ReturnType<typeof apple>
+    older: string
+    newer: string
+  }> {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'linux1', labels: ['setup', 'gate'] })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const older = h.run(
+      [
+        { name: 'gate', on: { labels: ['gate'] } },
+        compile({ needs: ['gate'] }),
+      ],
+      { states: { gate: 'running' }, workers: { gate: 'linux1' } },
+    )
+    const newer = h.run([archive(signed)])
+    await h.pass()
+    assert.deepEqual(h.scheduler.holds.get(`${newer}/ios/archive`), {
+      worker: 'fp-mac1',
+      job: newer,
+      stage: 'ios/archive',
+      project: 1,
+      until: h.clock + HOLD_MS,
+    })
+    h.db
+      .prepare(
+        "UPDATE job_stages SET status='succeeded',finished=1 WHERE job_id=? AND name='gate'",
+      )
+      .run(older)
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), { status: 'queued' })
+    return { h, signing, older, newer }
+  }
+
+  it('U4.5 the hold is released when signing fails, and the Mac is free', async () => {
+    const { h, signing, older, newer } = await held()
+    signing.reject('No App Store profile')
+    await settled()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert(
+      h
+        .placement(newer, 'ios/archive')
+        .includes('Released mac1: Apple signing failed'),
+    )
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+  })
+
+  it('U4.5 the hold is released when its run is cancelled, and the Mac is free', async () => {
+    const { h, older, newer } = await held()
+    assert.equal(h.scheduler.cancel(newer), true)
+    assert.equal(h.row(newer, 'ios/archive').status, 'cancelled')
+    assert.equal(h.scheduler.holds.size, 0)
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+  })
+
+  it('U4.5 the hold is released when the worker’s link closes, and the Mac is free', async () => {
+    const { h, older } = await held()
+    h.linkClosed('linux1')
+    assert.equal(h.scheduler.holds.size, 1)
+    h.linkClosed('mac1')
+    assert.equal(h.scheduler.holds.size, 0)
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+  })
+
+  it('U4.5 the hold is released after 10 minutes, and the Mac is free', async () => {
+    const { h, older, newer } = await held()
+    h.clock += HOLD_MS - 1
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), { status: 'queued' })
+    // Held, the Mac counts as in use for its pool (which refreshes its
+    // last use), though no stage runs on it.
+    assert.equal(h.scheduler.busy('fp-mac1'), false)
+    assert.equal(h.scheduler.held('fp-mac1'), true)
+    h.clock += 1
+    assert.equal(h.scheduler.held('fp-mac1'), false)
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    // The archive, still waiting for its signing, holds nothing busy.
+    assert.deepEqual(h.row(newer, 'ios/archive'), { status: 'queued' })
+    assert.equal(h.scheduler.holds.size, 0)
+  })
+
+  it('U4.5 the hold is released when its run times out, and the Mac is free', async () => {
+    const { h, older, newer } = await held()
+    h.db
+      .prepare('UPDATE jobs SET deadline=? WHERE id=?')
+      .run(h.clock - 1, newer)
+    await h.pass()
+    assert.equal(h.row(newer, 'ios/archive').status, 'cancelled')
+    assert.equal(h.scheduler.holds.size, 0)
+    await h.pass()
+    assert.deepEqual(h.row(older, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+  })
+
+  it('U4.6 a held stage whose walk now picks another worker moves its hold', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    h.worker({ name: 'mac2', os: 'macos', inventory: { xcodes: [xcode] } })
+    const id = h.run([archive(signed)])
+    await h.pass()
+    assert.deepEqual(
+      [...h.scheduler.holds.values()].map((held) => held.worker),
+      ['fp-mac1'],
+    )
+    // mac1 takes other work: the walk now picks mac2, and the hold follows,
+    // ending ten minutes from the first.
+    h.occupy('mac1')
+    h.clock += 1000
+    await h.pass()
+    assert.deepEqual(Object.fromEntries(h.scheduler.holds), {
+      [`${id}/ios/archive`]: {
+        worker: 'fp-mac2',
+        job: id,
+        stage: 'ios/archive',
+        project: 1,
+        until: h.clock - 1000 + HOLD_MS,
+      },
+    })
+    assert.equal(signing.calls, 1)
+  })
+
+  it('U4.7 a second run’s stage cannot take a worker held for the first', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const first = h.run([archive(signed)])
+    const second = h.run([compile({ priority: 100 })])
+    await h.pass()
+    assert.equal(
+      h.scheduler.holds.get(`${first}/ios/archive`)?.worker,
+      'fp-mac1',
+    )
+    assert.deepEqual(h.row(second, 'android/compile'), { status: 'queued' })
+    // Setup, too, leaves a held worker alone: it takes zzz, though mac1 is first by name.
+    h.worker({ name: 'zzz' })
+    const setup = h.setupRun()
+    for (
+      let i = 0;
+      i < 5 && !h.sent.some((entry) => entry.method === 'setup.run');
+      i++
+    )
+      await h.scheduler.settle()
+    assert.deepEqual(h.row(setup, '@setup'), {
+      status: 'running',
+      worker: 'zzz',
+    })
+    assert.equal(
+      h.scheduler.holds.get(`${first}/ios/archive`)?.worker,
+      'fp-mac1',
+    )
+  })
+
+  it('a stage holds a worker ten minutes from its first hold, however often the hold expires', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    const id = h.run([archive(signed)])
+    await h.pass()
+    assert.equal(h.scheduler.holds.get(`${id}/ios/archive`)?.worker, 'fp-mac1')
+    const newer = h.run([compile()])
+    await h.pass()
+    assert.deepEqual(h.row(newer, 'android/compile'), { status: 'queued' })
+    // Ten minutes on, signing still pending: the hold ends and is not
+    // taken again, so the newer run's compile takes the Mac.
+    h.clock += HOLD_MS
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert.deepEqual(h.row(newer, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'queued',
+      reason: 'Waiting for its Apple signing',
+    })
+    assert.equal(signing.calls, 1)
+  })
+
+  it('a hold takes one slot of a worker with two: another run’s stage takes the other', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({
+      name: 'mac1',
+      os: 'macos',
+      slots: 2,
+      inventory: { xcodes: [xcode] },
+    })
+    const id = h.run([archive(signed)])
+    await h.pass()
+    assert.equal(h.scheduler.holds.get(`${id}/ios/archive`)?.worker, 'fp-mac1')
+    const newer = h.run([compile(), compile({ name: 'android/lint' })])
+    await h.pass()
+    assert.deepEqual(h.row(newer, 'android/compile'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    // The hold keeps the last slot: the second stage waits, saying why.
+    assert.deepEqual(h.row(newer, 'android/lint'), { status: 'queued' })
+    assert.match(
+      h.placement(newer, 'android/lint').join('\n'),
+      /mac1 held for ios\/archive/,
+    )
+  })
+
+  it('two signing stages each hold a slot of a worker with two, and neither takes the other’s hold', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({
+      name: 'mac1',
+      os: 'macos',
+      slots: 2,
+      inventory: { xcodes: [xcode] },
+    })
+    const id = h.run([
+      archive(signed),
+      archive({ ...signed, name: 'ios/archive2' }),
+    ])
+    await h.pass()
+    const holds = (): Record<string, string> =>
+      Object.fromEntries(
+        [...h.scheduler.holds].map(([key, held]) => [key, held.worker]),
+      )
+    assert.deepEqual(holds(), {
+      [`${id}/ios/archive`]: 'fp-mac1',
+      [`${id}/ios/archive2`]: 'fp-mac1',
+    })
+    // Later passes keep both holds, with no new line in either log.
+    for (let i = 0; i < 3; i++) {
+      h.clock += 1000
+      await h.pass()
+    }
+    assert.deepEqual(holds(), {
+      [`${id}/ios/archive`]: 'fp-mac1',
+      [`${id}/ios/archive2`]: 'fp-mac1',
+    })
+    for (const name of ['ios/archive', 'ios/archive2'])
+      assert.deepEqual(h.placement(id, name), [
+        'Looking for a node: macos',
+        'Holding mac1 while Apple signing is prepared',
+      ])
+    // The two holds take both slots: a third stage waits.
+    const newer = h.run([compile()])
+    await h.pass()
+    assert.deepEqual(h.row(newer, 'android/compile'), { status: 'queued' })
+  })
+
+  it('a signed stage waiting for its locks keeps its signing and holds no Mac', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    h.db
+      .prepare(
+        "INSERT INTO resource_locks(project_id,name,job_id,stage) VALUES(1,'store','other','x')",
+      )
+      .run()
+    const id = h.run([archive({ ...signed, lock: ['store'] })])
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 1)
+    signing.resolve()
+    await settled()
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert.equal(
+      h.placement(id, 'ios/archive').at(-1),
+      'Waiting for its locks: store',
+    )
+    // The run page's Waiting row says so too.
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'queued',
+      reason: 'Waiting for its locks: store',
+    })
+    assert(
+      h
+        .placement(id, 'ios/archive')
+        .includes('Released mac1: waiting for its locks'),
+    )
+    // Later passes neither hold the Mac nor prepare signing again.
+    await h.pass()
+    assert.equal(h.scheduler.holds.size, 0)
+    assert.equal(signing.calls, 1)
+    // The lock is free: it is placed with the signing it kept.
+    h.db.prepare("DELETE FROM resource_locks WHERE job_id='other'").run()
+    await h.pass()
+    assert.deepEqual(h.row(id, 'ios/archive'), {
+      status: 'running',
+      worker: 'mac1',
+    })
+    const run = h.sent.find((entry) => entry.method === 'stage.run')!
+    assert.equal(
+      (run.params as { apple?: { identity: { name: string } } }).apple?.identity
+        .name,
+      'Apple Distribution: Test',
+    )
+  })
+
+  it('a cancelled stage keeps no signing: neither one ready nor one prepared after it ended', async () => {
+    const signing = apple()
+    const h = new SchedulerHarness({ apple: signing.options })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    h.db
+      .prepare(
+        "INSERT INTO resource_locks(project_id,name,job_id,stage) VALUES(1,'store','other','x')",
+      )
+      .run()
+    const prepared = (): string[] => [
+      ...(
+        h.scheduler as unknown as { signing: Map<string, unknown> }
+      ).signing.keys(),
+    ]
+    // Ready, and waiting for its locks: cancelling the run forgets it.
+    const ready = h.run([archive({ ...signed, lock: ['store'] })])
+    await h.pass()
+    signing.resolve()
+    await settled()
+    await h.pass()
+    assert.deepEqual(prepared(), [`${ready}/ios/archive`])
+    h.scheduler.cancel(ready)
+    assert.deepEqual(prepared(), [])
+    // Still pending when its run is cancelled: what Apple answers later is dropped.
+    const pending = h.run([archive(signed)])
+    await h.pass()
+    assert.deepEqual(prepared(), [`${pending}/ios/archive`])
+    h.scheduler.cancel(pending)
+    assert.deepEqual(prepared(), [])
+    signing.resolve()
+    await settled()
+    assert.deepEqual(prepared(), [])
+    assert(!h.log(pending, 'ios/archive').join('\n').includes('Apple signing:'))
+  })
+})
+
+describe('Placement log', () => {
+  const xcode = {
+    version: '16.0',
+    build: '16A242d',
+    path: '/Applications/Xcode-16.0.app',
+    beta: false,
+  }
+  const settled = async (): Promise<void> => {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  it('U5.1 writes Looking once and why each matching node is not free, nothing for an unchanged pass, and forgets the stage once placed', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'beer1' })
+    h.worker({ name: 'beer2' })
+    h.worker({ name: 'beer3', slots: 0 })
+    h.worker({ name: 'lager1', inventory: { quarantine: 'disk full' } })
+    h.worker({ name: 'lager2', connected: false })
+    h.worker({ name: 'mac1', os: 'macos' })
+    h.worker({ name: 'vmhost', inventory: { stages: false } })
+    h.occupy('beer1')
+    h.scheduler.holds.set('run-0/build/ios', {
+      worker: 'fp-beer2',
+      job: 'run-0',
+      stage: 'build/ios',
+      project: 1,
+      until: h.clock + HOLD_MS,
+    })
+    const id = h.run([
+      { name: 'build', on: [{ type: 'linux' }, { type: 'gpu', os: 'linux' }] },
+    ])
+    await h.pass()
+    const first = [
+      'Looking for a node: linux | gpu linux',
+      'Entry 1 (linux): no free node — beer1 busy with App #1 busy-1; beer2 held for build/ios; beer3 disabled; lager1 quarantined: disk full; lager2 offline',
+      'Entry 2: no node matches',
+    ]
+    assert.deepEqual(h.placement(id, 'build'), first)
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build'), first)
+    assert.deepEqual(h.scheduler.placement.keys(), [`${id}/build`])
+    // beer1 is free again: the stage goes there, and is forgotten.
+    h.db
+      .prepare("UPDATE job_stages SET status='succeeded' WHERE job_id='run-1'")
+      .run()
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build').slice(3), [
+      'Placed on beer1 (linux linux x64), entry 1 of 2',
+    ])
+    assert.deepEqual(h.scheduler.placement.keys(), [])
+  })
+
+  it('U5.1 names another project’s runs on a busy or held node only as another project’s', async () => {
+    const h = new SchedulerHarness()
+    h.db
+      .prepare(
+        "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(2,'secret','SecretClient','https://example.test/secret.git','pipeline',3600,0)",
+      )
+      .run()
+    h.worker({ name: 'beer1' })
+    h.worker({ name: 'beer2' })
+    h.worker({ name: 'beer3' })
+    h.occupy('beer1')
+    h.occupy('beer2')
+    h.db.prepare("UPDATE jobs SET project_id=2 WHERE id='run-1'").run()
+    h.scheduler.holds.set('run-9/deploy-prod', {
+      worker: 'fp-beer3',
+      job: 'run-9',
+      stage: 'deploy-prod',
+      project: 2,
+      until: h.clock + HOLD_MS,
+    })
+    const id = h.run([{ name: 'build', on: 'linux' }])
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build'), [
+      'Looking for a node: linux',
+      'Entry 1 (linux): no free node — beer1 busy (1 stage of another project); beer2 busy with App #2 busy-2; beer3 held for another run',
+    ])
+    assert(!h.log(id, 'build').join('\n').includes('SecretClient'))
+  })
+
+  it('U5.1 forgets a waiting stage that is cancelled, and every stage of a run that ends', async () => {
+    const h = new SchedulerHarness()
+    const id = h.run([
+      { name: 'a', on: 'linux' },
+      { name: 'b', on: 'linux' },
+    ])
+    const other = h.run([{ name: 'c', on: 'linux' }])
+    await h.pass()
+    assert.deepEqual(h.scheduler.placement.keys().sort(), [
+      `${id}/a`,
+      `${id}/b`,
+      `${other}/c`,
+    ])
+    assert.deepEqual(h.placement(id, 'a'), [
+      'Looking for a node: linux',
+      'Entry 1: no node matches',
+    ])
+    h.scheduler.cancel(other)
+    await h.pass()
+    assert.deepEqual(h.scheduler.placement.keys().sort(), [
+      `${id}/a`,
+      `${id}/b`,
+    ])
+    h.db.prepare('UPDATE jobs SET deadline=? WHERE id=?').run(h.clock - 1, id)
+    await h.pass()
+    assert.deepEqual(h.scheduler.placement.keys(), [])
+  })
+
+  it('U5.2 names the pools skipped, then the machine started, from the walk’s pool answer', async () => {
+    const h = new SchedulerHarness()
+    h.pools['on-prem'] = {
+      pool: 'corona',
+      reason: 'Starting a corona machine',
+      serving: true,
+      skipped: [
+        { pool: 'milk-tart-pool', reason: 'Its VM host milk is offline' },
+      ],
+      starting: 'proxmox on corona, 9000, 4c-8g-64d',
+    }
+    h.pools.cloud = { reason: 'Backing off', serving: false }
+    const id = h.run([
+      {
+        name: 'build',
+        on: [{ type: 'cloud' }, { type: 'on-prem', os: 'linux' }],
+      },
+    ])
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build'), [
+      'Looking for a node: cloud | on-prem linux',
+      'Entry 1: no node matches',
+      'Skipping pool cloud: Backing off',
+      'Entry 2: no node matches',
+      'Skipping pool milk-tart-pool: Its VM host milk is offline',
+      'Starting a corona machine (proxmox on corona, 9000, 4c-8g-64d)',
+    ])
+    assert.equal(h.row(id, 'build').reason, 'Starting a corona machine')
+  })
+
+  it('U5.3 and U5.6 falls back from one pool to the next, and relays a pool’s machine events to its waiting stages and setup only', async () => {
+    let setupPool = 'corona'
+    const h = new SchedulerHarness()
+    const fake = h.scheduler.options.cloud!
+    const cloud = {
+      ...fake,
+      setupDemand: (): PoolAnswer => ({
+        pool: setupPool,
+        reason: `Waiting for a ${setupPool} machine to start`,
+        serving: true,
+        skipped: [],
+      }),
+    }
+    ;(h.scheduler.options as { cloud?: typeof cloud }).cloud = cloud
+    h.pools['on-prem'] = { pool: 'corona', reason: 'Starting', serving: true }
+    h.pools.cloud = { pool: 'do', reason: 'Starting', serving: true }
+    const id = h.run([
+      { name: 'linux', on: 'on-prem' },
+      { name: 'cloudy', on: 'cloud' },
+    ])
+    const setup = h.setupRun()
+    for (let i = 0; i < 5 && h.placement(setup, '@setup').length < 3; i++)
+      await h.scheduler.settle()
+    assert.deepEqual(h.placement(setup, '@setup'), [
+      'Looking for a node: [setup]',
+      'Entry 1: no node matches',
+      'Waiting for corona: Waiting for a corona machine to start',
+    ])
+    h.scheduler.poolEvent({
+      pool: 'corona',
+      machine: 4,
+      text: 'first boot started',
+    })
+    assert.equal(
+      h.placement(id, 'linux').at(-1),
+      'corona machine 4: first boot started',
+    )
+    assert.equal(
+      h.placement(setup, '@setup').at(-1),
+      'corona machine 4: first boot started',
+    )
+    assert(
+      !h.placement(id, 'cloudy').some((line) => line.includes('machine 4')),
+    )
+    // corona fails: the stage now waits on modelo, falling back to it.
+    h.pools['on-prem'] = {
+      pool: 'modelo',
+      reason: 'Starting a modelo machine',
+      serving: true,
+      skipped: [{ pool: 'corona', reason: 'first boot failed: EHOSTUNREACH' }],
+    }
+    setupPool = 'modelo'
+    await h.pass()
+    assert.equal(
+      h.placement(id, 'linux').at(-1),
+      'Falling back from corona to modelo: first boot failed: EHOSTUNREACH',
+    )
+    assert.equal(
+      h.placement(setup, '@setup').at(-1),
+      'Now waiting for modelo, not corona',
+    )
+    // Setup with no pool says why it waits.
+    const plain = new SchedulerHarness({ cloud: false })
+    const lone = plain.setupRun()
+    for (let i = 0; i < 5 && plain.placement(lone, '@setup').length < 3; i++)
+      await plain.scheduler.settle()
+    assert.deepEqual(plain.placement(lone, '@setup'), [
+      'Looking for a node: [setup]',
+      'Entry 1: no node matches',
+      "Waiting: No connected node is labelled setup, and no cloud pool's machines are: label a node or pool setup to run setup",
+    ])
+    // A setup node: it is placed there.
+    plain.worker({ name: 'linux1' })
+    for (
+      let i = 0;
+      i < 5 && !plain.sent.some((entry) => entry.method === 'setup.run');
+      i++
+    )
+      await plain.scheduler.settle()
+    assert.equal(
+      plain.placement(lone, '@setup').at(-1),
+      'Placed on linux1 (linux linux x64), entry 1 of 1',
+    )
+  })
+
+  it('U5.7 writes the node a stage goes to, and holds while signing is prepared with each release', async () => {
+    let reject: (error: Error) => void = () => undefined
+    let calls = 0
+    const h = new SchedulerHarness({
+      apple: {
+        signing: async (): Promise<never> =>
+          await new Promise<never>((_resolve, fail) => {
+            calls += 1
+            reject = fail
+          }),
+        service: {} as never,
+      },
+    })
+    h.worker({ name: 'mac1', os: 'macos', inventory: { xcodes: [xcode] } })
+    h.worker({ name: 'mac2', os: 'macos', inventory: { xcodes: [xcode] } })
+    const archive = {
+      name: 'ios/archive',
+      on: { os: 'macos' as const },
+      tools: { xcode: '16.0' },
+      apple: { distribution: 'appStore' as const },
+    }
+    const id = h.run([archive])
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'ios/archive'), [
+      'Looking for a node: macos',
+      'Holding mac1 while Apple signing is prepared',
+    ])
+    // The hold moves when mac1 takes other work.
+    h.occupy('mac1')
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'ios/archive').slice(2), [
+      'Released mac1: ios/archive now waits for mac2',
+      'Holding mac2 while Apple signing is prepared',
+    ])
+    // The link closes (and a new one is up at once): the pass it starts holds mac2 again.
+    h.linkClosed('mac2')
+    await h.scheduler.settle()
+    assert.deepEqual(h.placement(id, 'ios/archive').slice(-2), [
+      'Released mac2: its link closed',
+      'Holding mac2 while Apple signing is prepared',
+    ])
+    // Ten minutes pass.
+    h.clock += HOLD_MS
+    await h.pass()
+    assert(
+      h
+        .placement(id, 'ios/archive')
+        .includes('Released mac2: the 10-minute hold passed'),
+    )
+    // Signing fails: the stage fails and is forgotten.
+    assert.equal(calls, 1)
+    reject(new Error('No App Store profile'))
+    await settled()
+    await h.pass()
+    assert.equal(h.row(id, 'ios/archive').status, 'failed')
+    assert.deepEqual(h.scheduler.placement.keys(), [])
+    // Cancelled with a hold: released with the stage's end.
+    const next = h.run([archive])
+    await h.pass()
+    h.scheduler.cancel(next)
+    await h.pass()
+    assert(
+      h
+        .placement(next, 'ios/archive')
+        .includes('Released mac2: the stage cancelled'),
+      h.placement(next, 'ios/archive').join('\n'),
+    )
+  })
+
+  it('U5.7 a stage whose tools are installed first is placed, and one that waits for its locks says so', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    const id = h.run([
+      { name: 'build', on: 'linux', tools: { apt: ['jq'] } },
+      { name: 'one', on: 'linux', lock: ['seat'] },
+    ])
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build'), [
+      'Looking for a node: linux',
+      'Placed on linux1 (linux linux x64), entry 1 of 1',
+    ])
+    assert.equal(h.row(id, 'build').status, 'preparing')
+    // A lock another run holds keeps the next stage waiting, saying so.
+    const h2 = new SchedulerHarness()
+    h2.worker({ name: 'linux1' })
+    h2.db
+      .prepare(
+        "INSERT INTO resource_locks(project_id,name,job_id,stage) VALUES(1,'seat','other','x')",
+      )
+      .run()
+    const locked = h2.run([{ name: 'one', on: 'linux', lock: ['seat'] }])
+    await h2.pass()
+    assert.deepEqual(h2.placement(locked, 'one'), [
+      'Looking for a node: linux',
+      'Waiting for its locks: seat',
+    ])
+  })
+
+  it('a queued stage shows only why it waits now: an attempt’s end or a pool it left is cleared', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1' })
+    h.occupy('linux1')
+    const id = h.run([{ name: 'build', on: 'linux' }])
+    h.db
+      .prepare(
+        "UPDATE job_stages SET reason='exit 1' WHERE job_id=? AND name='build'",
+      )
+      .run(id)
+    await h.pass()
+    assert.deepEqual(h.row(id, 'build'), { status: 'queued' })
+  })
+
+  it('U5.1 names a free node that cannot run the stage, or waits for a checklist item', async () => {
+    const h = new SchedulerHarness({
+      masterChecklist: (): never[] => [
+        {
+          title: 'Apple asks a code for builds@example.com',
+          blocks: ['apple'],
+        } as never,
+      ],
+    })
+    h.worker({ name: 'linux1', labels: ['setup', 'ios'] })
+    h.worker({ name: 'mac1', os: 'macos', labels: ['ios'] })
+    const id = h.run([
+      { name: 'build', on: { labels: ['ios'] }, tools: { xcode: '16.0' } },
+    ])
+    await h.pass()
+    assert.deepEqual(h.placement(id, 'build'), [
+      'Looking for a node: [ios]',
+      'Entry 1 ([ios]): no free node — linux1 cannot run it; mac1 waits for a manual step on the Nodes or Settings page',
+    ])
+    // The step's title, which names an account, stays out of the stage's log.
+    assert(!h.log(id, 'build').join('\n').includes('builds@example.com'))
   })
 })
 

@@ -5,7 +5,10 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { cluster, type Cluster } from '../../test/cluster.js'
-import { stageDemand } from '../scheduler.js'
+import { walkOn } from '../scheduler.js'
+import type { PoolAnswer } from './pools.js'
+import type { GraphStage } from '../../pipeline/graph.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 
 // Runs are read field by field.
@@ -148,7 +151,7 @@ export async function hello(ctx: Stage) {
     assert.equal(cloud.created.length, 1)
   })
 
-  it('U3.7 a selector list stops at the first pool serving it, by the real pool answers', async () => {
+  it('U3.7/U2.7 a selector list stops at the first pool serving it, by the real pool answers', async () => {
     const master = c.master.master!
     const linux = {
       name: 'linux',
@@ -169,18 +172,29 @@ export async function hello(ctx: Stage) {
     const stage = {
       name: 'list',
       on: ['linux', 'spare'],
-    } as unknown as Parameters<typeof stageDemand>[0]
+    } as unknown as GraphStage
+    // With no free node, the walk asks each entry's pool in turn.
+    const poolReason = (
+      on: GraphStage,
+      demand: (entry: NodeSelector) => PoolAnswer | undefined,
+      makesMacs?: (entry: NodeSelector) => boolean | undefined,
+    ): string | undefined =>
+      walkOn(on, {
+        free: () => undefined,
+        demand,
+        ...(makesMacs == null ? {} : { makesMacs }),
+      }).reason
     const full = master.pools.demand('linux')
     assert.equal(full?.serving, true, full?.reason)
     assert.equal(
-      stageDemand(stage, (type) => master.pools.demand(type)),
+      poolReason(stage, (entry) => master.pools.demand(entry)),
       'The linux pool is at its 1-machine limit',
     )
     assert.equal(cloud.created.length, created)
     // A type no pool backs is passed over; the spare pool starts its machine.
     assert.equal(
-      stageDemand({ ...stage, on: ['nope', 'spare'] } as typeof stage, (type) =>
-        master.pools.demand(type),
+      poolReason({ ...stage, on: ['nope', 'spare'] } as typeof stage, (entry) =>
+        master.pools.demand(entry),
       ),
       'Starting a spare machine',
     )
@@ -193,10 +207,10 @@ export async function hello(ctx: Stage) {
     const machines = cloud.created.length
     assert.equal(master.pools.makesMacs('linux'), false)
     assert.equal(
-      stageDemand(
+      poolReason(
         { ...stage, tools: { cocoapods: '1.16.2' } } as typeof stage,
-        (type) => master.pools.demand(type),
-        (type) => master.pools.makesMacs(type),
+        (entry) => master.pools.demand(entry),
+        (entry) => master.pools.makesMacs(entry),
       ),
       undefined,
     )

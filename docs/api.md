@@ -947,17 +947,17 @@ master, which checks every subscription.
 
 - The node sends `{ "key", "event", "data" }`:
 
-  | Event    | Data                                                                                                                                                                                                                                                                           |
-  | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | `run`    | `{ "id", "number", "workflow", "branch", "status", "created", "started"?, "finished"?, "description"?, "reason"? }`                                                                                                                                                            |
-  | `stages` | `[{ "name", "kind", "status", "attempt", "node"?, "started"?, "finished"?, "reason"?, "disconnected"? }]`, without `@setup`                                                                                                                                                    |
-  | `steps`  | `{ "stage", "steps": [{ "id", "kind", "title", "status", "ms", "parent" }] }`                                                                                                                                                                                                  |
-  | `log`    | `{ "stage", "offset", "first", "text", "partial"? }`: `offset` is the byte the text ends at and `first` the number of its first line. A line longer than 256 KB comes in pieces marked `partial`, the last unmarked. A running stage's unfinished last line waits for its end. |
-  | `queue`  | `[{ "job", "project", "workflow", "number", "branch", "stage", "status", "elapsed"?, "progress"? }]`                                                                                                                                                                           |
-  | `status` | the shell's status (`StatusInfo`), as `GET /api/v2/status` answers it                                                                                                                                                                                                          |
-  | `end`    | the run has finished and its log has been sent                                                                                                                                                                                                                                 |
-  | `gone`   | the run does not exist                                                                                                                                                                                                                                                         |
-  | `error`  | `{ "error" }`, for a bad message or a refused subscription                                                                                                                                                                                                                     |
+  | Event    | Data                                                                                                                                                                                                                                                                                                                                                                 |
+  | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `run`    | `{ "id", "number", "workflow", "branch", "status", "created", "started"?, "finished"?, "description"?, "reason"? }`                                                                                                                                                                                                                                                  |
+  | `stages` | `[{ "name", "kind", "status", "attempt", "node"?, "started"?, "finished"?, "reason"?, "disconnected"? }]`: `@setup` first, once the run has one, with its status, node, times and `reason` (why it waits for a node), then the stages; `reason` is why a queued stage waits (a pool starting a machine, its locks, its Apple signing) or why a stage ended as it did |
+  | `steps`  | `{ "stage", "steps": [{ "id", "kind", "title", "status", "ms", "parent" }] }`                                                                                                                                                                                                                                                                                        |
+  | `log`    | `{ "stage", "offset", "first", "text", "partial"? }`: `offset` is the byte the text ends at and `first` the number of its first line. A line longer than 256 KB comes in pieces marked `partial`, the last unmarked. A running stage's unfinished last line waits for its end.                                                                                       |
+  | `queue`  | `[{ "job", "project", "workflow", "number", "branch", "stage", "status", "elapsed"?, "progress"? }]`                                                                                                                                                                                                                                                                 |
+  | `status` | the shell's status (`StatusInfo`), as `GET /api/v2/status` answers it                                                                                                                                                                                                                                                                                                |
+  | `end`    | the run has finished and its log has been sent                                                                                                                                                                                                                                                                                                                       |
+  | `gone`   | the run does not exist                                                                                                                                                                                                                                                                                                                                               |
+  | `error`  | `{ "error" }`, for a bad message or a refused subscription                                                                                                                                                                                                                                                                                                           |
 
   An event is sent only when its data changed. To resume after a dropped
   socket, subscribe again with `after` set to the last `offset` received:
@@ -1626,6 +1626,21 @@ Pools live in the `cloud` settings area beside the monthly budget.
 Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
 answers `null`.
+
+A type may have several pools. A stage's entry that finds no free node asks
+the pools matching it, in the order they are listed: the same `type`, the
+entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
+`macos` `arm64`, a Tart Linux image's `linux` `arm64`, a DigitalOcean
+droplet `linux` `x64`, and a Proxmox VM its node's architecture, `x64` until
+the node reports), and every one of the entry's `labels`. The first pool
+that starts or is starting a machine serves the stage; one that cannot
+start one now is passed over for the next. A pool at its `maxNodes` limit
+is passed over too, for a later pool of the entry that can start a
+machine, and serves the stage only when none can: list a paid pool after a
+free one and the stage overflows to it whenever the free one is full. A
+later pool already starting a machine for this stage serves it before an
+earlier pool starts another, so one stage never starts machines in two
+pools; a machine starting for another stage holds no earlier pool back.
 
 A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 `size` `<cpus>c-<memory>g-<disk>d` and its `cpus`, `memoryGb` and `diskGb`;
@@ -2720,9 +2735,11 @@ export const detail: ArtifactRunDetail = {
 **`GET /api/v2/runs/:id?include=`** answers `RunPage`: the run (status,
 times, commit, description, reason, project), its stages (each with the
 node it ran on, by name; a cloud machine's as `NoMac: <session>` or
-`DO: <droplet>`) and saved artifacts (each with the `url` it
-downloads from: the host's origin), and the parts `include` names,
-comma-separated:
+`DO: <droplet>`; and `reason`, why a queued stage waits for a node, or
+why a stage ended as it did), `setup`, the run's `@setup` as a stage
+(where it ran, its status and times, and why it waits), once the run has
+one, and saved artifacts (each with the `url` it downloads from: the
+host's origin), and the parts `include` names, comma-separated:
 
 | Part      | Adds                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

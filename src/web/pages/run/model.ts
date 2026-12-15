@@ -11,7 +11,7 @@ import type {
 } from '../../../shared/api/index.js'
 import type { LiveStep } from '../../../shared/live.js'
 import { runName } from '../artifacts/Artifacts.js'
-import type { LiveRunState } from './runLive.js'
+import { SETUP, type LiveRunState } from './runLive.js'
 
 /** The include a run page reads with. */
 export const RUN_INCLUDE = ['graph', 'steps', 'history', 'details'] as const
@@ -60,6 +60,8 @@ export interface RunView {
   reason: string | null
   description: string | null
   stages: StageView[]
+  /** The run's setup, drawn as the graph's first bubble. */
+  setup: StageView | undefined
   layout: Layout
   /** Whether it can still change: not finished, and /live has not said it ended. */
   live: boolean
@@ -69,23 +71,44 @@ export interface RunView {
 export const stageLabel = (name: string): string =>
   name.split('/').pop() ?? name
 
+/** What a stage's head and log call it: `Setup` for `@setup`, else its name. */
+export const stageTitle = (name: string): string =>
+  name === SETUP ? 'Setup' : name
+
 /**
  * A run whose graph is no longer kept: its stages one after another, from
- * Start to End.
+ * Start (or its setup) to End.
  */
-export function chainLayout(stages: readonly RunPageStage[]): Layout {
+export function chainLayout(
+  stages: readonly RunPageStage[],
+  setup?: RunPageStage,
+): Layout {
+  const first = setup == null ? '@start' : SETUP
   const bubbles: Bubble[] = [
-    {
-      name: '@start',
-      label: 'Start',
-      kind: 'start',
-      col: 0,
-      row: 0,
-      status: 'start',
-      waitingFor: [],
-      needs: [],
-      dependents: [],
-    },
+    setup == null
+      ? {
+          name: '@start',
+          label: 'Start',
+          kind: 'start',
+          col: 0,
+          row: 0,
+          status: 'start',
+          waitingFor: [],
+          needs: [],
+          dependents: [],
+        }
+      : {
+          name: SETUP,
+          label: 'Setup',
+          kind: 'setup',
+          col: 0,
+          row: 0,
+          status: setup.status,
+          waitingFor: [],
+          needs: [],
+          dependents: stages.length === 0 ? [] : [stages[0]!.name],
+          ...(setup.node == null ? {} : { node: setup.node }),
+        },
     ...stages.map(
       (stage, index): Bubble => ({
         name: stage.name,
@@ -112,7 +135,7 @@ export function chainLayout(stages: readonly RunPageStage[]): Layout {
       dependents: [],
     },
   ]
-  const names = ['@start', ...stages.map((stage) => stage.name), '@end']
+  const names = [first, ...stages.map((stage) => stage.name), '@end']
   return {
     bubbles,
     rails: names.slice(1).map((to, index) => ({ from: names[index]!, to })),
@@ -130,7 +153,8 @@ export function runView(
   const overlay = new Map(
     (live.stages ?? []).map((stage) => [stage.name, stage]),
   )
-  const stages = data.stages.map((stage): StageView => {
+  if (live.setup != null) overlay.set(SETUP, live.setup)
+  const view = (stage: RunPageStage): StageView => {
     const update = overlay.get(stage.name)
     return {
       ...stage,
@@ -142,13 +166,22 @@ export function runView(
             started: update.started ?? stage.started,
             finished: update.finished ?? stage.finished,
             ...(update.node == null ? {} : { node: update.node }),
+            // The live word on why it waits replaces the page's.
+            reason: update.reason,
           }),
-      label: stageLabel(stage.name),
+      label: stage.name === SETUP ? 'Setup' : stageLabel(stage.name),
       depth: stage.name.split('/').length - 1,
     }
-  })
-  const byName = new Map(stages.map((stage) => [stage.name, stage]))
-  const base = data.layout ?? chainLayout(data.stages)
+  }
+  const stages = data.stages.map(view)
+  const setup = data.setup == null ? undefined : view(data.setup)
+  const byName = new Map(
+    [...(setup == null ? [] : [setup]), ...stages].map((stage) => [
+      stage.name,
+      stage,
+    ]),
+  )
+  const base = data.layout ?? chainLayout(data.stages, data.setup)
   const layout: Layout = {
     ...base,
     bubbles: base.bubbles.map((bubble) => {
@@ -179,6 +212,7 @@ export function runView(
     reason: summary?.reason ?? data.reason,
     description: summary?.description ?? data.description,
     stages,
+    setup,
     layout,
     live: finished == null && !live.ended,
   }

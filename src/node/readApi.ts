@@ -35,6 +35,7 @@ import {
   type QueueEntry,
   type RunInclude,
   type RunPage,
+  type RunPageStage,
   type SearchResult,
   type StatusInfo,
   type WorkflowSpec,
@@ -56,7 +57,12 @@ import {
   approvalNotifications,
   notificationsFor,
 } from '../master/pageData/notifications.js'
-import { runData, type RunData, type RunGraph } from '../master/pageData/run.js'
+import {
+  runData,
+  type RunData,
+  type RunGraph,
+  type RunStageData,
+} from '../master/pageData/run.js'
 import { search } from '../master/pageData/search.js'
 import type { Viewer, ViewerRole } from '../master/pageData/viewer.js'
 import { queueEntries } from '../master/queue.js'
@@ -151,6 +157,18 @@ export function notificationsOf(
   return notificationsFor(viewer, approvals, reader.notices())
 }
 
+/** A stage, or setup, as the run page's payload carries it. */
+const pageStage = (stage: RunStageData): RunPageStage => ({
+  name: stage.name,
+  kind: stage.kind,
+  status: stage.status,
+  attempt: stage.attempt,
+  started: stage.started ?? null,
+  finished: stage.finished ?? null,
+  ...(stage.node == null ? {} : { node: stage.node }),
+  ...(stage.reason == null ? {} : { reason: stage.reason }),
+})
+
 /** Everything the run page draws, with the parts asked for. */
 export function runPageData(
   reader: NodeReader,
@@ -177,15 +195,8 @@ export function runPageData(
     description: run.description,
     reason: run.reason,
     project: { slug: run.project.slug, name: run.project.name },
-    stages: run.stages.map((stage) => ({
-      name: stage.name,
-      kind: stage.kind,
-      status: stage.status,
-      attempt: stage.attempt,
-      started: stage.started ?? null,
-      finished: stage.finished ?? null,
-      ...(stage.node == null ? {} : { node: stage.node }),
-    })),
+    stages: run.stages.map(pageStage),
+    ...(run.setup == null ? {} : { setup: pageStage(run.setup) }),
     artifacts: run.artifacts.map((artifact) => ({
       ...artifact,
       url: `${reader.artifactBase()}/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(artifact.name)}`,
@@ -193,7 +204,9 @@ export function runPageData(
   }
   if (include.has('graph') && run.graph != null) {
     const states = new Map<string, StageState>(
-      run.stages.map((stage) => [stage.name, stage]),
+      [...(run.setup == null ? [] : [run.setup]), ...run.stages].map(
+        (stage) => [stage.name, stage],
+      ),
     )
     const known = new Set(run.stages.map((stage) => stage.name))
     page.graph = run.graph

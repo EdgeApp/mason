@@ -174,10 +174,12 @@ export interface StageRef {
 
 export interface StageOptions {
   /**
-   * Node selector, or a list of them: the stage runs on whichever free node
-   * matches any of them. With none free, the first entry whose pool can serve
-   * it starts one machine (or is already starting or waiting for one); a
-   * pool that cannot now passes to the next entry.
+   * Node selector, or a list of them, tried in order: the stage takes the
+   * free node of the earliest entry that has one (the least loaded, then the
+   * first by name), else that entry's pool, which starts one machine (or is
+   * already starting or waiting for one), and only then the next entry. A
+   * pool that cannot now passes to the next entry. List the cheaper or
+   * faster choice first.
    */
   on: NodeSelector | NodeSelector[]
   /** The exported stage function. */
@@ -223,6 +225,12 @@ export interface StageOptions {
   continueOnError?: boolean
   /** Skip this stage if a dependency was `unstable`. */
   requireSuccess?: boolean
+  /**
+   * Placement order within a run: an integer from -100 to 100, default 0.
+   * Ready stages are placed highest first, then in Masonfile order, so a
+   * stage that must win a scarce node (the one Mac) can claim it first.
+   */
+  priority?: number
 }
 
 /** One stage of a sequence inside a parallel group. */
