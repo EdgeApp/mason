@@ -252,6 +252,8 @@ else
     if [[ ! -e $shared/bin/node ]]; then
       ${as_root[@]+"${as_root[@]}"} rm -rf "$shared"
       ${as_root[@]+"${as_root[@]}"} mkdir -p "$prefix/node"
+      # 755 whatever the umask: the service's user must reach the runtime.
+      ${as_root[@]+"${as_root[@]}"} chmod 755 "$prefix/node"
       ${as_root[@]+"${as_root[@]}"} mv "$dest.partial/node" "$shared"
       ${as_root[@]+"${as_root[@]}"} ln -s "../node/$node_version" "$dest.partial/node"
     elif [[ $(sha256_of "$shared/bin/node") == "$(sha256_of "$dest.partial/node/bin/node")" ]]; then

@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash, sign, verify, type KeyObject } from 'node:crypto'
 import {
+  chmodSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -339,6 +340,8 @@ async function shareRuntime(
     // Nothing runs a runtime without its node, so a broken one can go.
     rmSync(shared, { recursive: true, force: true })
     mkdirSync(path.dirname(shared), { recursive: true })
+    // 755 whatever the umask: the service's user must reach the runtime.
+    chmodSync(path.dirname(shared), 0o755)
     renameSync(own, shared)
     link()
     return

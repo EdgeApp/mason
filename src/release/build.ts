@@ -121,7 +121,9 @@ const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
  * leaving the link `node -> ../node/<version>`, which keeps the path of a
  * process already running from the release valid. A release that keeps a
  * real `node/` (a different runtime of the same version, or a prefix this
- * launcher may not write) runs it; any other runs the shared one.
+ * launcher may not write) runs it; any other runs the shared one. The shared
+ * `node/` is made 755 whatever the umask: a root install under `umask 077`
+ * (a pool VM's first boot) must still let the service's user run it.
  */
 export const launcherScript = (nodeVersion: string): string => `#!/bin/sh
 # Runs masond, Mason's service, with the Node.js runtime this release ships:
@@ -139,6 +141,7 @@ fi
 if [ -n "$installed" ] && [ -d "$dir/node" ] && [ ! -L "$dir/node" ] && [ -x "$dir/node/bin/node" ] &&
   [ ! -e "$shared" ] && [ ! -L "$shared" ] && [ -w "$prefix" ]; then
   mkdir -p "$prefix/node" 2>/dev/null &&
+    chmod 755 "$prefix/node" 2>/dev/null &&
     mv "$dir/node" "$shared" 2>/dev/null &&
     ln -s "../node/$node" "$dir/node" 2>/dev/null
 fi

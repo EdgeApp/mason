@@ -926,6 +926,26 @@ describe('Releases, install.sh and updates', function () {
       }
     })
 
+    it("U7.1 a launcher run under umask 077 leaves the shared node/ readable by the service's user", () => {
+      for (const shell of shells) {
+        const prefix = fixturePrefix()
+        unpack(prefix)
+        const masond = path.join(prefix, 'current', 'bin', 'masond')
+        assert.equal(
+          execFileSync(
+            shell,
+            ['-c', `umask 077; exec ${shell} "$0" help`, masond],
+            {
+              encoding: 'utf8',
+              env: { PATH: '/usr/bin:/bin' },
+            },
+          ).trim(),
+          `${prefix}/node/${runtime}/bin/node`,
+        )
+        assert.equal(statSync(path.join(prefix, 'node')).mode & 0o777, 0o755)
+      }
+    })
+
     it('U7.1 a launcher that cannot write the prefix runs the release’s own node/ and moves nothing', function () {
       if (process.getuid?.() === 0) this.skip()
       const prefix = fixturePrefix()
@@ -1082,6 +1102,17 @@ describe('Releases, install.sh and updates', function () {
         { log: (line) => lines.push(line) },
       )
     }
+
+    it("U7.2 installTarball under umask 077 (a pool VM's first boot) leaves the shared node/ readable by the service's user", async () => {
+      const prefix = fixturePrefix()
+      const before = process.umask(0o077)
+      try {
+        await install(prefix, await tarball('2.99.1'))
+      } finally {
+        process.umask(before)
+      }
+      assert.equal(statSync(path.join(prefix, 'node')).mode & 0o777, 0o755)
+    })
 
     it('U7.2–U7.5 installTarball moves the runtime to node/<v>, links releases with the same one, leaves a different one, and adds a new version beside', async () => {
       const prefix = fixturePrefix()
