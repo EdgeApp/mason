@@ -307,7 +307,9 @@ func TestSourceReplay(t *testing.T) {
 		t.Fatalf("start %+v", req)
 	}
 	go f.replay(req, recs)
-	waitFor(t, "every unit", func() bool { return p.count(capture.Video) == markers })
+	waitFor(t, fmt.Sprintf("every unit (%d)", markers), func() bool {
+		return p.count(capture.Video) == markers
+	})
 	cancel()
 	if err := waitDone(t, done); err != nil {
 		t.Fatal(err)
