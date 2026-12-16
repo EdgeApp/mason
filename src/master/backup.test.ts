@@ -2909,6 +2909,19 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     assert.equal(t.timers[0]!.at, t.clock.now + 120_000)
   })
 
+  it('U13.23 a due time stored while the clock ran ahead waits one debounce at most when the master starts', async () => {
+    const t = await setup()
+    await t.backups.backup()
+    t.database.db
+      .prepare(
+        "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      )
+      .run(String(t.clock.now + 86_400_000))
+    t.backups.start()
+    assert.equal(t.timers.length, 1)
+    assert.equal(t.timers[0]!.at, t.clock.now + 120_000)
+  })
+
   it('U13.23 a repository that ignores the partial-clone filter is logged once, and backups still push', async () => {
     const t = await setup()
     assert.equal((await t.backups.backup()).backedUp, true)

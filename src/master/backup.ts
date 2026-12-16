@@ -810,8 +810,8 @@ export class Backups {
 
   /**
    * Schedules the backup a master that stopped first still owed: at its
-   * `backup_due_at`, or at once when that has passed; none while the deploy
-   * key is untried.
+   * `backup_due_at` (no later than one debounce from now), or at once when
+   * that has passed; none while the deploy key is untried.
    */
   start(): void {
     this.dropLegacyClone()
@@ -828,8 +828,14 @@ export class Backups {
       .prepare("SELECT value FROM meta WHERE key='backup_due_at'")
       .get() as { value: string } | undefined
     if (row == null) return
+    // A due time written while the clock ran ahead waits one debounce at most.
+    const latest =
+      this.now() + (setting.debounceSeconds ?? DEBOUNCE_SECONDS) * 1000
     const due = Number(row.value)
-    this.schedule(Number.isFinite(due) ? due : this.now(), false)
+    this.schedule(
+      Number.isFinite(due) ? Math.min(due, latest) : this.now(),
+      false,
+    )
   }
 
   /**
