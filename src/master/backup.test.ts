@@ -2440,7 +2440,12 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     backups: Backups
     clock: { now: number }
     logged: string[]
-    calls: Array<{ args: string[]; packBytes?: number; snapshotBytes?: number }>
+    calls: Array<{
+      args: string[]
+      packBytes?: number
+      packBytesAfter?: number
+      snapshotBytes?: number
+    }>
     timers: Array<{ at: number; fn: () => void }>
     commits: () => number
   }> => {
@@ -2465,6 +2470,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     const calls: Array<{
       args: string[]
       packBytes?: number
+      packBytesAfter?: number
       snapshotBytes?: number
     }> = []
     const timers: Array<{ at: number; fn: () => void }> = []
@@ -2497,6 +2503,16 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
           ).stdout
           call.packBytes = Number(/size-pack: (\d+)/.exec(counted)![1]) * 1024
           call.snapshotBytes = statSync(path.join(cwd, 'latest.enc')).size
+          const out = (await run('git', args, { cwd, env })).stdout
+          // What the push itself fetched: a lazily fetched delta base lands in a pack.
+          call.packBytesAfter =
+            Number(
+              /size-pack: (\d+)/.exec(
+                (await run('git', ['count-objects', '-v'], { cwd, env }))
+                  .stdout,
+              )![1],
+            ) * 1024
+          return out
         }
         return (await run('git', args, { cwd, env, maxBuffer: 1 << 24 })).stdout
       },
@@ -2592,6 +2608,21 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
         '--connectivity-only',
       ]).toString(),
       '',
+    )
+  })
+
+  it('U13.23 a second backup on the same day fetches no earlier snapshot while it pushes', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    t.clock.now += 3_600_000
+    assert.equal((await t.backups.backup()).backedUp, true)
+    const pushes = t.calls.filter((call) => call.args.includes('push'))
+    assert.equal(pushes.length, 2)
+    const push = pushes[1]!
+    // The parent holds today's daily file; a thin pack would fetch it as a delta base.
+    assert(
+      push.packBytesAfter! < push.snapshotBytes!,
+      `${push.packBytesAfter} after the push`,
     )
   })
 

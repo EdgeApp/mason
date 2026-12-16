@@ -1563,9 +1563,13 @@ export class Backups {
         ? await g('commit-tree', tree, '-m', message)
         : await g('commit-tree', tree, '-p', remote!, '-m', message)
     ).trim()
+    // A thin pack would delta the new snapshot against the parent's blob at
+    // the same path, which the clone never fetched, so git would download
+    // it first; ciphertext gains nothing from a delta anyway.
     await g(
       'push',
       '-q',
+      '--no-thin',
       ...(orphan && remote != null ? ['--force'] : []),
       url,
       `${commit}:refs/heads/${setting.branch}`,
