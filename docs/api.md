@@ -2004,6 +2004,12 @@ the builds in it; one location takes new builds. All routes check
 ## 11. Backups
 
 The master pushes encrypted snapshots of its database to a git repository.
+It keeps no clone of that repository: each backup fetches the branch's last
+5 commits without their files (`--depth 5 --filter=blob:none`) into a
+directory in its scratch space, commits `latest.enc` and today's
+`daily/YYYY-MM-DD.enc`, pushes, and deletes the directory, whether the push
+succeeded or not. A `backup-repo` clone an older master left in the data
+directory is deleted.
 
 | Method and path                        | What it does                                                                   | Permission        |
 | -------------------------------------- | ------------------------------------------------------------------------------ | ----------------- |
@@ -2020,7 +2026,7 @@ The master pushes encrypted snapshots of its database to a git repository.
 | `repository`      | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters                             |
 | `branch`          | a branch name (default `master`)                                                                                             |
 | `auth`            | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)                               |
-| `debounceSeconds` | optional, 10 to 3600 (default 120): how long after the previous backup a settings edit backs up; a `PUT` without it keeps it |
+| `debounceSeconds` | optional, 10 to 3600 (default 1800): how long after the previous backup any change backs up; a `PUT` without it keeps it |
 
 The setting answers with the deploy key's public half as `deployKey`, to add
 to the repository, together with the status:
@@ -2079,11 +2085,11 @@ change always pushes.
   import) backs up at once when the previous backup finished
   `debounceSeconds` ago or more; otherwise one backup runs `debounceSeconds`
   after the previous one, and later edits join it, so a steady stream of
-  edits backs up every two minutes by default. No edit waits on git. Once a
+  edits backs up every 30 minutes by default. No edit waits on git. Once a
   save makes a deploy key (the first `deployKey` save, or a switch back from
   `github`), or keeps it for a new `repository`, edits do not back up, since
   the key cannot be on that repository yet, until a backup succeeds there
-  with it, through the key or the GitHub connection it falls back to: the hourly backup, `POST /api/v2/backups`
+  with it, through the key or the GitHub connection it falls back to: the half-hourly check, `POST /api/v2/backups`
   (Back up now) or a project secret change. An edit made while the master is
   stopped (`mason import`, the first admin) backs up as the master next
   starts, even when a later retry or debounce was due, and so does one that
@@ -2091,8 +2097,10 @@ change always pushes.
 - **A failed backup** shows in the master's notices and is retried after 1,
   2, 4, 8 and 16 minutes, then every 30 minutes, until one succeeds; `nextAt`
   says when.
-- **Every hour** the master backs up whatever else changed (runs, builds,
-  their history).
+- **Every half hour** the master checks for whatever else changed (runs,
+  builds, their history) and backs it up on the same debounce as an edit:
+  at once when the previous backup finished `debounceSeconds` ago or more,
+  otherwise that long after it.
 
 Each of these but the project secret is a plain backup, as is
 `POST /api/v2/backups` and `mason backup`: it pushes only when the digest
