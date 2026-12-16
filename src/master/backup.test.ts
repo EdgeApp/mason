@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { execFile, execFileSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -15,12 +15,14 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { startNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import {
   applyPendingRestore,
   backupArea,
@@ -29,6 +31,7 @@ import {
   contentDigest,
   DIGEST_LEAVES_OUT,
   EARLIER_DUE,
+  CLONE_DEPTH,
   formatBackupKey,
   gitMinutes,
   open,
@@ -660,6 +663,7 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
     )
     const settings = new Settings(database)
     const calls: string[] = []
+    const remotes = new Map<string, string>()
     const githubUrl = `file://${bare}`
     const backups = new Backups({
       master: database,
@@ -686,8 +690,17 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
         calls.push(
           `${github ? 'github' : 'key'}:${args.find((arg) => /^(fetch|push|ls-remote)$/.test(arg)) ?? args[args.length - 1]}`,
         )
-        const refused = (github ? options.githubRule : options.rule)?.(args)
-        if (refused != null) throw refused
+        // The clone's named remote: a rule sees the URL it stands for, on
+        // the commands that reach it.
+        if (args.includes('remote') && args.includes('add'))
+          remotes.set(cwd, args.at(-1)!)
+        else {
+          const seen = args.map((arg) =>
+            arg === 'backup' ? (remotes.get(cwd) ?? arg) : arg,
+          )
+          const refused = (github ? options.githubRule : options.rule)?.(seen)
+          if (refused != null) throw refused
+        }
         return execFileSync('git', args, {
           cwd,
           env,
@@ -1009,10 +1022,10 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
     assert.equal(gitMinutes(['clone', 'url', 'dir']), 60)
     assert.equal(gitMinutes(['ls-remote', '--heads', 'url']), 60)
     assert.equal(gitMinutes(['-c', 'a=b', 'commit', '-qm', 'x']), 10)
-    // `git init -q`, then the one fetch.
+    // `git init -q`, the named remote, then the one fetch.
     assert.deepEqual(
       stalled.calls.filter((call) => call.startsWith('key:')),
-      ['key:-q', 'key:fetch'],
+      ['key:-q', 'key:git@github.com:EdgeApp/backup-test.git', 'key:fetch'],
     )
     assert(!stalled.calls.includes('github-access'))
     await assert.rejects(
@@ -1423,7 +1436,8 @@ describe('Backups after settings edits, and retries of failed backups', function
   const setup = async (
     options: {
       configure?: boolean
-      debounceSeconds?: number
+      /** 120 s unless given, the wait these cases count in; `null` leaves it unset (`DEBOUNCE_SECONDS`). */
+      debounceSeconds?: number | null
       /** Registers the area as the running master does, through `Backups.area()`. */
       asMaster?: boolean
     } = {},
@@ -1520,9 +1534,9 @@ describe('Backups after settings edits, and retries of failed backups', function
       await settings.set(localOperator, 'backup', {
         repository: bare,
         branch: 'backups',
-        ...(options.debounceSeconds == null
+        ...(options.debounceSeconds === null
           ? {}
-          : { debounceSeconds: options.debounceSeconds }),
+          : { debounceSeconds: options.debounceSeconds ?? 120 }),
       })
     const live = (): Timer[] =>
       timers.filter((timer) => !timer.cleared && !timer.fired)
@@ -1732,9 +1746,14 @@ describe('Backups after settings edits, and retries of failed backups', function
       (t.settings.value('backup') as BackupSetting).debounceSeconds,
       30,
     )
-    // Unset, the field is not stored.
-    const fresh = await setup()
+    // Unset, the field is not stored and an edit waits DEBOUNCE_SECONDS, 30 minutes.
+    const fresh = await setup({ debounceSeconds: null })
     assert(!('debounceSeconds' in fresh.settings.value('backup')!))
+    assert.equal(DEBOUNCE_SECONDS, 1800)
+    await fresh.fire(fresh.live()[0]!)
+    fresh.clock.now += 60_000
+    fresh.backups.touch()
+    assert.equal(fresh.live()[0]!.ms, 1_740_000)
     // With no backups configured an edit does nothing.
     const none = await setup({ configure: false })
     none.edit()
@@ -2059,6 +2078,27 @@ describe('Backups after settings edits, and retries of failed backups', function
     // A save that changes only the branch keeps the pair tried.
     await t.settings.set(localOperator, 'backup', { branch: 'elsewhere' })
     assert.equal(untried(), undefined)
+  })
+
+  it('U13.19 the half-hourly tick tries an untried deploy key at once, even within the debounce of the last backup', async () => {
+    const t = await setup({ asMaster: true })
+    const untried = (): string | undefined =>
+      (
+        t.database.db
+          .prepare("SELECT value FROM meta WHERE key='backup_untried_key'")
+          .get() as { value: string } | undefined
+      )?.value
+    await t.backups.backup()
+    const moved = path.join(t.dir, 'moved.git')
+    git(t.dir, 'init', '-q', '--bare', moved)
+    t.clock.now += 30_000
+    await t.settings.set(localOperator, 'backup', { repository: moved })
+    assert(untried() != null)
+    await t.backups.tick()
+    assert.equal(t.runs().length, 2)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(untried(), undefined)
+    assert.equal(t.live().length, 0, 'on no timer')
   })
 
   it('U13.19 a save that moves the deploy key to another repository cancels a debounce scheduled before it; a retry stays', async () => {
@@ -2408,6 +2448,648 @@ describe('Backups after settings edits, and retries of failed backups', function
     } finally {
       process.off('unhandledRejection', spy)
     }
+  })
+})
+
+describe('Backups from a throwaway shallow clone, and the half-hourly tick', function () {
+  this.timeout(120_000)
+  const run = promisify(execFile)
+  const setup = async (): Promise<{
+    dir: string
+    bare: string
+    database: MasterDatabase
+    backups: Backups
+    clock: { now: number }
+    logged: string[]
+    calls: Array<{
+      args: string[]
+      packBytes?: number
+      packBytesAfter?: number
+      snapshotBytes?: number
+    }>
+    timers: Array<{ at: number; fn: () => void }>
+    commits: () => number
+    settings: Settings
+    /** Runs before each git call, in its directory; `env` is added to each. */
+    hooks: {
+      before?: (args: string[], cwd: string) => void
+      env?: Record<string, string>
+    }
+  }> => {
+    const dir = root('backup-clone-')
+    const bare = path.join(dir, 'backup.git')
+    git(dir, 'init', '-q', '--bare', bare)
+    git(dir, '-C', bare, 'config', 'uploadpack.allowFilter', 'true')
+    mkdirSync(path.join(dir, 'master'), { mode: 0o700 })
+    const clock = { now: Date.UTC(2026, 11, 1, 12) }
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(dir, 'master', 'master.sqlite')),
+      () => clock.now,
+    )
+    const settings = new Settings(database)
+    settings.register('backup', backupArea)
+    await settings.set(localOperator, 'backup', {
+      repository: bare,
+      branch: 'backups',
+      debounceSeconds: 120,
+    })
+    const logged: string[] = []
+    const calls: Array<{
+      args: string[]
+      packBytes?: number
+      packBytesAfter?: number
+      snapshotBytes?: number
+    }> = []
+    const timers: Array<{ at: number; fn: () => void }> = []
+    const hooks: {
+      before?: (args: string[], cwd: string) => void
+      env?: Record<string, string>
+    } = {}
+    const backups = new Backups({
+      master: database,
+      dir: path.join(dir, 'master'),
+      scratch: path.join(dir, 'master', 'scratch'),
+      setting: (): BackupSetting | undefined =>
+        settings.value('backup') as BackupSetting | undefined,
+      fingerprint: 'mldsa65:test',
+      digest: (): string => String(Math.random()),
+      log: (line): void => {
+        logged.push(line)
+      },
+      timers: {
+        set: (fn, ms): unknown => {
+          const timer = { at: clock.now + ms, fn }
+          timers.push(timer)
+          return timer
+        },
+        clear: (): void => undefined,
+      },
+      git: async (args, { cwd, env: given }): Promise<string> => {
+        const call: (typeof calls)[number] = { args }
+        calls.push(call)
+        hooks.before?.(args, cwd)
+        const env = { ...given, ...hooks.env }
+        if (args.includes('push')) {
+          // What the clone holds when it pushes: the fetched history and the new snapshot.
+          const counted = (
+            await run('git', ['count-objects', '-v'], { cwd, env })
+          ).stdout
+          call.packBytes = Number(/size-pack: (\d+)/.exec(counted)![1]) * 1024
+          call.snapshotBytes = statSync(path.join(cwd, 'latest.enc')).size
+          const out = (await run('git', args, { cwd, env })).stdout
+          // What the push itself fetched: a lazily fetched delta base lands in a pack.
+          call.packBytesAfter =
+            Number(
+              /size-pack: (\d+)/.exec(
+                (await run('git', ['count-objects', '-v'], { cwd, env }))
+                  .stdout,
+              )![1],
+            ) * 1024
+          return out
+        }
+        return (await run('git', args, { cwd, env, maxBuffer: 1 << 24 })).stdout
+      },
+    })
+    const commits = (): number =>
+      Number(
+        execFileSync('git', [
+          '--git-dir',
+          bare,
+          'rev-list',
+          '--count',
+          'backups',
+        ]).toString(),
+      )
+    return {
+      dir,
+      bare,
+      database,
+      backups,
+      clock,
+      logged,
+      calls,
+      timers,
+      commits,
+      settings,
+      hooks,
+    }
+  }
+  const FILTER_IGNORED = /ignores partial clone/
+  /** The branch's commits in the bare repository, newest first: `<author> <subject>`. */
+  const history = (bare: string, branch = 'backups'): string[] =>
+    execFileSync('git', ['--git-dir', bare, 'log', '--format=%ae %s', branch])
+      .toString()
+      .trim()
+      .split('\n')
+  /** Every object in the bare repository, loose or packed. */
+  const objects = (bare: string): number => {
+    const counted = execFileSync('git', [
+      '--git-dir',
+      bare,
+      'count-objects',
+      '-v',
+    ]).toString()
+    return (
+      Number(/^count: (\d+)/m.exec(counted)![1]) +
+      Number(/^in-pack: (\d+)/m.exec(counted)![1])
+    )
+  }
+  /** The files at the branch's head. */
+  const files = (bare: string): string[] =>
+    execFileSync('git', [
+      '--git-dir',
+      bare,
+      'ls-tree',
+      '-r',
+      '--name-only',
+      'backups',
+    ])
+      .toString()
+      .trim()
+      .split('\n')
+  /** A directory the test's user cannot empty; `unlock` makes it removable again. */
+  const lock = (dir: string): (() => void) => {
+    const locked = path.join(dir, 'locked')
+    mkdirSync(locked, { recursive: true })
+    writeFileSync(path.join(locked, 'file'), 'x')
+    chmodSync(locked, 0o500)
+    return () => chmodSync(locked, 0o700)
+  }
+
+  it('U13.23 each backup fetches the last five commits without their snapshots, pushes, and deletes its clone; the old clone in the data directory is removed', async () => {
+    const t = await setup()
+    // A clone a master before this one kept.
+    const legacy = path.join(t.dir, 'master', 'backup-repo')
+    mkdirSync(path.join(legacy, '.git'), { recursive: true })
+    writeFileSync(path.join(legacy, 'latest.enc'), 'old')
+    // A filler table makes each snapshot large next to git's own objects.
+    t.database.db.exec('CREATE TABLE filler(data BLOB)')
+    t.database.db
+      .prepare('INSERT INTO filler(data) VALUES(?)')
+      .run(randomBytes(200_000))
+    for (let day = 0; day < 8; day++) {
+      t.database.db
+        .prepare('UPDATE filler SET data=?')
+        .run(randomBytes(200_000))
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+      t.clock.now += 24 * 3_600_000
+    }
+    assert.equal(existsSync(legacy), false)
+    assert.deepEqual(t.logged, [
+      'Removed the old backup clone from the data directory',
+    ])
+    assert.equal(t.commits(), 8)
+    const fetches = t.calls.filter((call) => call.args.includes('fetch'))
+    assert.equal(fetches.length, 8)
+    for (const fetch of fetches) {
+      assert(fetch.args.includes('--filter=blob:none'), fetch.args.join(' '))
+      assert(fetch.args.includes('backup'), fetch.args.join(' '))
+      assert.equal(
+        fetch.args[fetch.args.indexOf('--depth') + 1],
+        String(CLONE_DEPTH),
+      )
+    }
+    assert.equal(CLONE_DEPTH, 5)
+    // Each head was the master's own last push: no clone fetched more.
+    assert(!t.calls.some((call) => call.args.includes('--unshallow')))
+    // The last push's clone held less than one snapshot: no earlier one was fetched.
+    const push = t.calls.filter((call) => call.args.includes('push')).at(-1)!
+    assert(push.snapshotBytes! > 200_000, String(push.snapshotBytes))
+    assert(push.packBytes! < push.snapshotBytes!, `${push.packBytes} fetched`)
+    // Every clone is gone, and the branch has latest.enc and the eight days.
+    const scratch = path.join(t.dir, 'master', 'scratch')
+    assert.deepEqual(
+      readdirSync(scratch).filter((name) => name.startsWith('backup-clone-')),
+      [],
+    )
+    const files = execFileSync('git', [
+      '--git-dir',
+      t.bare,
+      'ls-tree',
+      '-r',
+      '--name-only',
+      'backups',
+    ])
+      .toString()
+      .trim()
+      .split('\n')
+    assert.equal(files.length, 9)
+    assert(files.includes('latest.enc'))
+    assert.equal(
+      execFileSync('git', [
+        '--git-dir',
+        t.bare,
+        'fsck',
+        '--connectivity-only',
+      ]).toString(),
+      '',
+    )
+  })
+
+  it('U13.23 a second backup on the same day fetches no earlier snapshot while it pushes', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    t.clock.now += 3_600_000
+    assert.equal((await t.backups.backup()).backedUp, true)
+    const pushes = t.calls.filter((call) => call.args.includes('push'))
+    assert.equal(pushes.length, 2)
+    const push = pushes[1]!
+    // The parent holds today's daily file; a thin pack would fetch it as a delta base.
+    assert(
+      push.packBytesAfter! < push.snapshotBytes!,
+      `${push.packBytesAfter} after the push`,
+    )
+  })
+
+  for (const protocol of ['2', '0'])
+    it(`U13.23 the first backup of a month carries the daily files into a new history, and its push neither downloads nor sends them (protocol v${protocol})`, async () => {
+      const t = await setup()
+      if (protocol === '0')
+        t.hooks.env = {
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'protocol.version',
+          GIT_CONFIG_VALUE_0: '0',
+        }
+      t.clock.now = Date.UTC(2026, 10, 27, 12)
+      for (let day = 0; day < 3; day++) {
+        assert.equal((await t.backups.backup()).backedUp, true)
+        t.clock.now += 86_400_000
+      }
+      t.clock.now = Date.UTC(2026, 11, 1, 12)
+      const before = objects(t.bare)
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+      assert.equal(t.commits(), 1, 'a new history')
+      // The commit, its two trees and the snapshot: no daily file again.
+      assert.equal(objects(t.bare) - before, 4)
+      assert.deepEqual(files(t.bare), [
+        'daily/2026-11-27.enc',
+        'daily/2026-11-28.enc',
+        'daily/2026-11-29.enc',
+        'daily/2026-12-01.enc',
+        'latest.enc',
+      ])
+      git(t.dir, '--git-dir', t.bare, 'fsck', '--no-progress')
+      const push = t.calls.filter((call) => call.args.includes('push')).at(-1)!
+      assert.equal(
+        push.packBytesAfter,
+        push.packBytes,
+        'nothing fetched for the push',
+      )
+      assert(!push.args.includes('--no-thin'))
+      const sideFetches = (): number =>
+        t.calls.filter(
+          (call) => call.args.includes('fetch') && call.args.includes('1'),
+        ).length
+      assert.equal(sideFetches(), 0, 'no fetch of the head with its files')
+      // The clock steps back into the month the head holds a day of: the
+      // head's file at today's path is fetched, once, as the delta base.
+      t.clock.now = Date.UTC(2026, 10, 29, 13)
+      const back = await t.backups.backup()
+      assert.equal(back.backedUp, true, back.lastFailure?.error)
+      assert.equal(t.commits(), 1, 'a new history again')
+      const again = t.calls.filter((call) => call.args.includes('push')).at(-1)!
+      assert.equal(again.packBytesAfter, again.packBytes)
+      assert.equal(sideFetches(), 1)
+      git(t.dir, '--git-dir', t.bare, 'fsck', '--no-progress')
+    })
+
+  it("U13.23 the new month's history replaces only the branch the author check saw: a commit pushed meanwhile is kept and refused", async () => {
+    const t = await setup()
+    t.clock.now = Date.UTC(2026, 10, 30, 12)
+    assert.equal((await t.backups.backup()).backedUp, true)
+    t.clock.now = Date.UTC(2026, 11, 1, 12)
+    let raced = false
+    t.hooks.before = (args): void => {
+      if (raced || !args.some((arg) => arg.startsWith('--force-with-lease')))
+        return
+      raced = true
+      const work = path.join(t.dir, 'racer')
+      git(t.dir, 'clone', '-q', '--branch', 'backups', t.bare, work)
+      writeFileSync(path.join(work, 'note'), 'x')
+      git(work, 'add', 'note')
+      git(
+        work,
+        '-c',
+        'user.name=x',
+        '-c',
+        'user.email=someone@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'raced',
+      )
+      git(work, 'push', '-q', 'origin', 'backups')
+    }
+    const status = await t.backups.backup()
+    assert(raced)
+    assert.equal(status.backedUp, false)
+    assert.match(status.lastFailure!.error, /did not write/)
+    assert.equal(history(t.bare)[0], 'someone@example.com raced')
+  })
+
+  it('U13.23 a branch under head/ backs up and backs up again', async () => {
+    const t = await setup()
+    await t.settings.set(localOperator, 'backup', { branch: 'head/backups' })
+    for (let n = 0; n < 2; n++) {
+      t.clock.now += 3_600_000
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+    }
+    assert.equal(history(t.bare, 'head/backups').length, 2)
+  })
+
+  it('U13.23 a branch that does not exist yet is started even when another ref ends in its name', async () => {
+    const t = await setup()
+    const empty = execFileSync('git', [
+      '--git-dir',
+      t.bare,
+      '-c',
+      'user.name=x',
+      '-c',
+      'user.email=x@example.com',
+      'commit-tree',
+      '-m',
+      'old',
+      '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+    ])
+      .toString()
+      .trim()
+    git(
+      t.dir,
+      '--git-dir',
+      t.bare,
+      'update-ref',
+      'refs/heads/old/backups',
+      empty,
+    )
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, true, status.lastFailure?.error)
+    assert.equal(t.commits(), 1)
+  })
+
+  it('U13.23 start() deletes the clones and work directories a master that stopped mid-backup left, and nothing else in scratch', async () => {
+    const t = await setup()
+    const scratch = path.join(t.dir, 'master', 'scratch')
+    mkdirSync(path.join(scratch, 'backup-clone-abc123', '.git'), {
+      recursive: true,
+    })
+    // A work directory holds the deploy key and, mid-snapshot, the plain database.
+    mkdirSync(path.join(scratch, 'backup-Xy12Zw'), { recursive: true })
+    writeFileSync(path.join(scratch, 'backup-Xy12Zw', 'deploy_key'), 'x')
+    mkdirSync(path.join(scratch, 'backup-restore-x'))
+    writeFileSync(path.join(scratch, 'keep.txt'), 'x')
+    t.backups.start()
+    assert.deepEqual(readdirSync(scratch).sort(), [
+      'backup-restore-x',
+      'keep.txt',
+    ])
+  })
+
+  it("U13.23 start() during a backup leaves that backup's work directory and clone alone", async () => {
+    const t = await setup()
+    let started = false
+    t.hooks.before = (args): void => {
+      if (args.includes('fetch') && !started) {
+        started = true
+        t.backups.start()
+      }
+    }
+    const status = await t.backups.backup()
+    assert(started)
+    assert.equal(status.backedUp, true, status.lastFailure?.error)
+    assert.equal(t.commits(), 1)
+  })
+
+  it("U13.23 a clone or old clone that cannot be removed is logged and never changes a backup's outcome", async function () {
+    if (process.getuid?.() === 0) this.skip()
+    const t = await setup()
+    const unlockLegacy = lock(path.join(t.dir, 'master', 'backup-repo'))
+    let unlockClone: (() => void) | undefined
+    t.hooks.before = (args, cwd): void => {
+      if (args.includes('push')) unlockClone = lock(cwd)
+    }
+    try {
+      t.backups.start()
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+      assert.equal(t.commits(), 1)
+      assert.equal(
+        t.calls.filter((call) => call.args.includes('push')).length,
+        1,
+        'pushed once, not retried',
+      )
+      assert(
+        t.logged.some((line) =>
+          /old backup clone .* could not be removed/.test(line),
+        ),
+        t.logged.join('\n'),
+      )
+      assert(
+        t.logged.some((line) =>
+          /scratch directory could not be removed/.test(line),
+        ),
+        t.logged.join('\n'),
+      )
+    } finally {
+      unlockLegacy()
+      unlockClone?.()
+    }
+  })
+
+  it('U13.23 a backup recorded later than now (the clock stepped back) counts as now: the tick waits one debounce', async () => {
+    const t = await setup()
+    await t.backups.backup()
+    t.clock.now -= 86_400_000
+    t.database.audit(localOperator, 'run.start', 'x')
+    await t.backups.tick()
+    assert.equal(t.timers.length, 1)
+    assert.equal(t.timers[0]!.at, t.clock.now + 120_000)
+  })
+
+  it('U13.23 a due time stored while the clock ran ahead waits one debounce at most when the master starts', async () => {
+    const t = await setup()
+    await t.backups.backup()
+    t.database.db
+      .prepare(
+        "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      )
+      .run(String(t.clock.now + 86_400_000))
+    t.backups.start()
+    assert.equal(t.timers.length, 1)
+    assert.equal(t.timers[0]!.at, t.clock.now + 120_000)
+  })
+
+  it('U13.23 a repository that ignores the partial-clone filter is logged once, and backups still push', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    assert(!t.logged.some((line) => FILTER_IGNORED.test(line)))
+    git(t.dir, '-C', t.bare, 'config', 'uploadpack.allowFilter', 'false')
+    for (let n = 0; n < 2; n++) {
+      t.clock.now += 3_600_000
+      assert.equal((await t.backups.backup()).backedUp, true)
+    }
+    assert.equal(t.commits(), 3)
+    assert.equal(
+      t.logged.filter((line) => FILTER_IGNORED.test(line)).length,
+      1,
+      t.logged.join('\n'),
+    )
+  })
+
+  it('U13.23 a commit the master did not write is refused at any depth: a head it does not know fetches the whole history, without files', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    // Someone else's commit, then more of the master's own than one clone fetches.
+    const work = path.join(t.dir, 'forger')
+    git(t.dir, 'clone', '-q', '--branch', 'backups', t.bare, work)
+    const own = `master+${createHash('sha256').update('mldsa65:test').digest('hex').slice(0, 16)}@mason.invalid`
+    const commitAs = (address: string, n: number): void => {
+      writeFileSync(path.join(work, 'note'), String(n))
+      git(work, 'add', 'note')
+      git(
+        work,
+        '-c',
+        'user.name=x',
+        '-c',
+        `user.email=${address}`,
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        `c${n}`,
+      )
+    }
+    commitAs('someone@example.com', 0)
+    for (let n = 1; n <= CLONE_DEPTH; n++) commitAs(own, n)
+    git(work, 'push', '-q', 'origin', 'backups')
+    const before = t.commits()
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, false)
+    assert.match(status.lastFailure!.error, /did not write/)
+    assert.equal(t.commits(), before)
+    const deepened = t.calls.filter((call) => call.args.includes('--unshallow'))
+    assert.equal(deepened.length, 1)
+    assert(deepened[0]!.args.includes('--filter=blob:none'))
+  })
+
+  it('U13.23 a commit the master did not write is refused when a merge brings it in deeper than the window', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    const work = path.join(t.dir, 'merger')
+    git(t.dir, 'clone', '-q', '--branch', 'backups', t.bare, work)
+    const own = `master+${createHash('sha256').update('mldsa65:test').digest('hex').slice(0, 16)}@mason.invalid`
+    const as = (address: string): string[] => [
+      '-c',
+      'user.name=x',
+      '-c',
+      `user.email=${address}`,
+      '-c',
+      'commit.gpgsign=false',
+    ]
+    // A side history: someone else's commit under more of the master's own
+    // than one clone fetches, merged under the head the master knows.
+    git(work, 'checkout', '-q', '--orphan', 'side')
+    for (let n = 0; n <= CLONE_DEPTH; n++) {
+      writeFileSync(path.join(work, 'note'), String(n))
+      git(work, 'add', 'note')
+      git(
+        work,
+        ...as(n === 0 ? 'someone@example.com' : own),
+        'commit',
+        '-qm',
+        `s${n}`,
+      )
+    }
+    git(work, 'checkout', '-q', 'backups')
+    git(
+      work,
+      ...as(own),
+      'merge',
+      '-q',
+      '-s',
+      'ours',
+      '--allow-unrelated-histories',
+      '-m',
+      'merge',
+      'side',
+    )
+    git(work, 'push', '-q', 'origin', 'backups')
+    const before = t.commits()
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, false)
+    assert.match(status.lastFailure!.error, /did not write/)
+    assert.equal(t.commits(), before)
+    assert.equal(
+      t.calls.filter((call) => call.args.includes('--unshallow')).length,
+      1,
+    )
+  })
+
+  it('U13.23 with no record of the branch, a backup fetches its whole history without files, finds only its own commits, and pushes', async () => {
+    const t = await setup()
+    for (let n = 0; n < CLONE_DEPTH + 2; n++)
+      assert.equal((await t.backups.backup()).backedUp, true)
+    // As a master restored from elsewhere: no run records the head.
+    t.database.db.exec('DELETE FROM backup_runs')
+    const before = t.commits()
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, true, status.lastFailure?.error)
+    assert.equal(t.commits(), before + 1)
+    assert.equal(
+      t.calls.filter((call) => call.args.includes('--unshallow')).length,
+      1,
+    )
+  })
+
+  it('U13.23 a failed push deletes its clone too', async () => {
+    const t = await setup()
+    rmSync(t.bare, { recursive: true, force: true })
+    writeFileSync(t.bare, 'not a repository')
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, false)
+    assert.deepEqual(
+      readdirSync(path.join(t.dir, 'master', 'scratch')).filter((name) =>
+        name.startsWith('backup-clone-'),
+      ),
+      [],
+    )
+  })
+
+  it('U13.23 the half-hourly tick backs up what changed on the debounce: at once when the last backup is old enough, otherwise then', async () => {
+    const t = await setup()
+    await t.backups.backup()
+    const first = t.clock.now
+    // A run is not an edit: it schedules nothing by itself.
+    t.database.audit(localOperator, 'run.start', 'x')
+    assert.equal(t.timers.length, 0)
+    t.clock.now += 30_000
+    await t.backups.tick()
+    assert.equal(t.timers.length, 1)
+    assert.equal(t.timers[0]!.at, first + 120_000)
+    assert.equal(t.backups.status().nextAt, first + 120_000)
+    // A tick while one is scheduled joins it.
+    await t.backups.tick()
+    assert.equal(t.timers.length, 1)
+    assert.equal(t.commits(), 1)
+    // The scheduled backup runs at its time.
+    t.clock.now = first + 120_000
+    t.timers[0]!.fn()
+    await t.backups.backup()
+    assert.equal(t.commits(), 2)
+    // Two minutes after that, the tick backs up at once, on no timer.
+    t.clock.now += 120_000
+    await t.backups.tick()
+    assert.equal(t.commits(), 3)
+    assert.equal(t.timers.length, 1)
+    const pushed = t.commits()
+    // Once stopping, the tick does nothing.
+    await t.backups.stop()
+    t.clock.now += 3_600_000
+    await t.backups.tick()
+    assert.equal(t.commits(), pushed)
   })
 })
 
