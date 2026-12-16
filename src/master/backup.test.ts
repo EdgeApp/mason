@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -2559,6 +2559,8 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       )
     }
     assert.equal(CLONE_DEPTH, 5)
+    // Each head was the master's own last push: no clone fetched more.
+    assert(!t.calls.some((call) => call.args.includes('--unshallow')))
     // The last push's clone held less than one snapshot: no earlier one was fetched.
     const push = t.calls.filter((call) => call.args.includes('push')).at(-1)!
     assert(push.snapshotBytes! > 200_000, String(push.snapshotBytes))
@@ -2602,6 +2604,58 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     writeFileSync(path.join(scratch, 'keep.txt'), 'x')
     t.backups.start()
     assert.deepEqual(readdirSync(scratch), ['keep.txt'])
+  })
+
+  it('U13.23 a commit the master did not write is refused at any depth: a head it does not know fetches the whole history, without files', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    // Someone else's commit, then more of the master's own than one clone fetches.
+    const work = path.join(t.dir, 'forger')
+    git(t.dir, 'clone', '-q', '--branch', 'backups', t.bare, work)
+    const own = `master+${createHash('sha256').update('mldsa65:test').digest('hex').slice(0, 16)}@mason.invalid`
+    const commitAs = (address: string, n: number): void => {
+      writeFileSync(path.join(work, 'note'), String(n))
+      git(work, 'add', 'note')
+      git(
+        work,
+        '-c',
+        'user.name=x',
+        '-c',
+        `user.email=${address}`,
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        `c${n}`,
+      )
+    }
+    commitAs('someone@example.com', 0)
+    for (let n = 1; n <= CLONE_DEPTH; n++) commitAs(own, n)
+    git(work, 'push', '-q', 'origin', 'backups')
+    const before = t.commits()
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, false)
+    assert.match(status.lastFailure!.error, /did not write/)
+    assert.equal(t.commits(), before)
+    const deepened = t.calls.filter((call) => call.args.includes('--unshallow'))
+    assert.equal(deepened.length, 1)
+    assert(deepened[0]!.args.includes('--filter=blob:none'))
+  })
+
+  it('U13.23 with no record of the branch, a backup fetches its whole history without files, finds only its own commits, and pushes', async () => {
+    const t = await setup()
+    for (let n = 0; n < CLONE_DEPTH + 2; n++)
+      assert.equal((await t.backups.backup()).backedUp, true)
+    // As a master restored from elsewhere: no run records the head.
+    t.database.db.exec('DELETE FROM backup_runs')
+    const before = t.commits()
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, true, status.lastFailure?.error)
+    assert.equal(t.commits(), before + 1)
+    assert.equal(
+      t.calls.filter((call) => call.args.includes('--unshallow')).length,
+      1,
+    )
   })
 
   it('U13.23 a failed push deletes its clone too', async () => {

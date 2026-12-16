@@ -771,7 +771,7 @@ export class Backups {
    * The save that makes a deploy key, or keeps it for another repository,
    * records the pair as untried, in the save's transaction: the key cannot
    * be on the repository yet, so a backup now
-   * would only fail. Until a backup succeeds with it (the hourly one,
+   * would only fail. Until a backup succeeds with it (the half-hourly one,
    * `POST /api/v2/backups`, or a change), edits do not back up, and the
    * save cancels a debounce scheduled before it, with its `backup_due_at`;
    * a retry already counting failures stays. An edit
@@ -1097,11 +1097,19 @@ export class Backups {
       }
       if (!unchanged) {
         const sealed = seal(this.key(), plain)
+        // The branch's head as this master last pushed or saw it.
+        const known = (
+          this.db
+            .prepare(
+              "SELECT commit_sha FROM backup_runs WHERE status IN ('succeeded','unchanged') AND commit_sha IS NOT NULL ORDER BY id DESC LIMIT 1",
+            )
+            .get() as { commit_sha: string } | undefined
+        )?.commit_sha
         const pushed = await this.withCredential(
           setting,
           work,
           async (access) =>
-            await this.commit(setting, access.url, access.env, sealed),
+            await this.commit(setting, access.url, access.env, sealed, known),
           attempt,
         )
         this.db
@@ -1385,18 +1393,27 @@ export class Backups {
     url: string,
     env: NodeJS.ProcessEnv,
     sealed: Buffer,
+    known: string | undefined,
   ): Promise<{ kind: string; commit: string }> {
     const git = timed(this.options.git ?? realGit)
     this.dropLegacyClone()
     privateDirectory(this.options.scratch)
     const repo = mkdtempSync(path.join(this.options.scratch, 'backup-clone-'))
     try {
-      return await this.commitIn(repo, git, setting, url, env, sealed)
+      return await this.commitIn(repo, git, setting, url, env, sealed, known)
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
   }
 
+  /**
+   * `known` is the branch's head as this master last pushed or saw it. The
+   * commits after it are among the fetched ones when it is too, and the
+   * ones before it were checked when it was pushed; when it is not (another
+   * writer pushed more than `CLONE_DEPTH` commits, or the master has no
+   * record), the clone fetches the branch's whole history, still without
+   * files, so a commit the master did not write is found at any depth.
+   */
   private async commitIn(
     repo: string,
     git: Git,
@@ -1404,6 +1421,7 @@ export class Backups {
     url: string,
     env: NodeJS.ProcessEnv,
     sealed: Buffer,
+    known: string | undefined,
   ): Promise<{ kind: string; commit: string }> {
     await git(['init', '-q'], { cwd: repo, env })
     // Commits carry the master's clock, which also decides each month's orphan.
@@ -1445,6 +1463,20 @@ export class Backups {
       if (listed.trim() !== '') throw error
     }
     if (remote != null) {
+      const fetched = (await g('rev-list', remote)).split('\n')
+      if (
+        (known == null || !fetched.includes(known)) &&
+        (await g('rev-parse', '--is-shallow-repository')).trim() === 'true'
+      )
+        await g(
+          'fetch',
+          '-q',
+          '--no-tags',
+          '--unshallow',
+          '--filter=blob:none',
+          'backup',
+          `+refs/heads/${setting.branch}:refs/remotes/backup/head`,
+        )
       const authors = (await g('log', '--format=%ae', remote))
         .split('\n')
         .filter((line) => line !== '')
@@ -1470,8 +1502,6 @@ export class Backups {
     writeFileSync(path.join(repo, 'latest.enc'), sealed, { mode: 0o600 })
     const blob = (await g('hash-object', '-w', 'latest.enc')).trim()
     const today = dayOf(this.now())
-    for (const name of ['latest.enc', `daily/${today}.enc`])
-      await g('update-index', '--add', '--cacheinfo', `100644,${blob},${name}`)
     // Keep 30 days back from today's file, and, when the window's first
     // day has no file of its own, the newest file before them: it holds the
     // contents for the quiet days the window starts with.
@@ -1483,8 +1513,20 @@ export class Backups {
       .sort()
     const older = files.filter((name) => name.slice(0, 10) < oldest)
     const covered = files.includes(`${oldest}.enc`)
-    for (const name of covered ? older : older.slice(0, -1))
-      await g('update-index', '--force-remove', `daily/${name}`)
+    const dropped = (covered ? older : older.slice(0, -1)).map(
+      (name) => `daily/${name}`,
+    )
+    // One index update: the snapshot as latest.enc and today's file, and
+    // the files past the window gone.
+    await g(
+      'update-index',
+      '--add',
+      '--cacheinfo',
+      `100644,${blob},latest.enc`,
+      '--cacheinfo',
+      `100644,${blob},daily/${today}.enc`,
+      ...(dropped.length === 0 ? [] : ['--force-remove', '--', ...dropped]),
+    )
     const message = `Mason backup ${new Date(this.now()).toISOString()}`
     // The files the branch already holds are not in this clone.
     const tree = (await g('write-tree', '--missing-ok')).trim()

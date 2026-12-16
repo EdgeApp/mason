@@ -1877,6 +1877,19 @@ describe('Backup coverage of the 1.x master schema', function () {
     it('U13.22t (U4.6) a restore keeps the addressPairs pool, its labels and the address_assignments rows; an import or a labels change backs up within the debounce, claims and releases do not', async () => {
       await quiet()
       const master = c.master.master!
+      // The reaper's real 30 s tick would close the claim below, for a
+      // machine that does not exist, between the snapshot and the comparison.
+      await master.reaper.stop()
+      try {
+        await addressPairsRestore(master)
+      } finally {
+        master.reaper.start()
+      }
+    })
+
+    const addressPairsRestore = async (
+      master: NonNullable<Cluster['master']['master']>,
+    ): Promise<void> => {
       const db = master.database.db
       assert(SETTINGS_AREAS.includes('addressPairs'))
       assert(HOURLY.includes('address_assignments'))
@@ -1962,7 +1975,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       } finally {
         restored.db.close()
       }
-    })
+    }
 
     it('U13.22z an aws account and cloud.deviceFarm come back from a backup, the secret access key intact; Device Farm sessions are hourly history', async () => {
       const master = c.master.master!
