@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.9.1 (2026-12-16)
+
 - fixed: The `npm-publish` workflow passes each tarball to `npm publish` as `./packs/…`. npm read `packs/…` as a GitHub `owner/repo` and failed with a git error, so a `build` run's `npm-publish` stage published nothing.
 - changed: A backup keeps no clone of the backup repository. Each one fetches the branch's last 5 commits without their files (`--depth 5 --filter=blob:none`) into a scratch directory (the whole history, still without files, when the branch's head is not one the master pushed, so a commit it did not write is refused at any depth), commits `latest.enc` and today's daily file, pushes, and deletes the directory, whether the push succeeded or not. The `backup-repo` clone older masters kept in the data directory is deleted, and so are clones a master that stopped mid-push left in scratch.
 - changed: Every change backs up on one debounce, 30 minutes by default (was 2 minutes for settings edits and hourly for everything else): at once when the previous backup is 30 minutes old or more, otherwise 30 minutes after it. The master checks every half hour for runs, builds and anything else no edit scheduled. Project secrets and the mesh and SSH CAs still push before they are saved.
