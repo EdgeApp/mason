@@ -2017,9 +2017,10 @@ scratch. The repository must allow partial clone, as GitHub does; a
 self-hosted bare repository needs `git config uploadpack.allowFilter true`,
 and without it each backup downloads the snapshots in those commits (the
 master logs this once). The first backup of each month starts a new history
-that carries the last 30 days' daily files, so it also fetches the head
-with its files (depth 1) and pushes them again, replacing the branch only
-if no one pushed to it since the master checked it.
+that carries the last 30 days' daily files. It pushes them as a thin pack
+against the branch's head, so it neither downloads nor sends them again,
+and it replaces the branch only if no one pushed to it since the master
+checked it.
 
 | Method and path                        | What it does                                                                   | Permission        |
 | -------------------------------------- | ------------------------------------------------------------------------------ | ----------------- |

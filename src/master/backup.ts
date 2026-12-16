@@ -1624,11 +1624,19 @@ export class Backups {
     )
     const message = `Mason backup ${new Date(this.now()).toISOString()}`
     // A month's new history has no parent to tell git that the remote holds
-    // the daily files it carries, so the push sends them. They come from the
-    // branch's head with its files, into a side repository this clone
-    // borrows objects from: an object fetched lazily for the push would be
-    // refused by a server on protocol v0.
-    if (orphan && remote != null) {
+    // the daily files it carries. Pushed thin from a shallow clone, it is
+    // sent against the head's tree (git marks the trees of a shallow push's
+    // remote tips as already there), so those files are neither sent nor
+    // fetched; the head is made the clone's shallow edge for that, also when
+    // the whole branch fit in the clone.
+    if (orphan && remote != null)
+      writeFileSync(path.join(repo, '.git', 'shallow'), `${remote}\n`)
+    // A thin pack may take a delta base from the head's file at the
+    // snapshot's own path, which exists only when the clock stepped back to
+    // a day the head already holds. That base comes from the head with its
+    // files, into a side repository this clone borrows objects from: one
+    // fetched lazily for the push would be refused on protocol v0.
+    if (orphan && remote != null && files.includes(`${today}.enc`)) {
       const tip = path.join(repo, '.git', 'tip')
       await g('init', '-q', '--bare', tip)
       await g(
@@ -1656,11 +1664,12 @@ export class Backups {
     ).trim()
     // A thin pack would delta the new snapshot against the parent's blob at
     // the same path, which the clone never fetched, so git would download
-    // it first; ciphertext gains nothing from a delta anyway.
+    // it first; ciphertext gains nothing from a delta anyway. The month's
+    // new history is the exception above.
     await g(
       'push',
       '-q',
-      '--no-thin',
+      ...(orphan && remote != null ? [] : ['--no-thin']),
       // Replacing the branch only as the author check saw it: a commit
       // pushed since is refused, and the retry checks it.
       ...(orphan && remote != null

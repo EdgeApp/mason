@@ -2581,6 +2581,19 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       .toString()
       .trim()
       .split('\n')
+  /** Every object in the bare repository, loose or packed. */
+  const objects = (bare: string): number => {
+    const counted = execFileSync('git', [
+      '--git-dir',
+      bare,
+      'count-objects',
+      '-v',
+    ]).toString()
+    return (
+      Number(/^count: (\d+)/m.exec(counted)![1]) +
+      Number(/^in-pack: (\d+)/m.exec(counted)![1])
+    )
+  }
   /** The files at the branch's head. */
   const files = (bare: string): string[] =>
     execFileSync('git', [
@@ -2690,7 +2703,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
   })
 
   for (const protocol of ['2', '0'])
-    it(`U13.23 the first backup of a month carries the daily files into a new history, and the push downloads none of them (protocol v${protocol})`, async () => {
+    it(`U13.23 the first backup of a month carries the daily files into a new history, and its push neither downloads nor sends them (protocol v${protocol})`, async () => {
       const t = await setup()
       if (protocol === '0')
         t.hooks.env = {
@@ -2704,9 +2717,12 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
         t.clock.now += 86_400_000
       }
       t.clock.now = Date.UTC(2026, 11, 1, 12)
+      const before = objects(t.bare)
       const status = await t.backups.backup()
       assert.equal(status.backedUp, true, status.lastFailure?.error)
       assert.equal(t.commits(), 1, 'a new history')
+      // The commit, its two trees and the snapshot: no daily file again.
+      assert.equal(objects(t.bare) - before, 4)
       assert.deepEqual(files(t.bare), [
         'daily/2026-11-27.enc',
         'daily/2026-11-28.enc',
@@ -2721,13 +2737,22 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
         push.packBytes,
         'nothing fetched for the push',
       )
-      assert.equal(
+      assert(!push.args.includes('--no-thin'))
+      const sideFetches = (): number =>
         t.calls.filter(
           (call) => call.args.includes('fetch') && call.args.includes('1'),
-        ).length,
-        1,
-        'the head, with its files, once',
-      )
+        ).length
+      assert.equal(sideFetches(), 0, 'no fetch of the head with its files')
+      // The clock steps back into the month the head holds a day of: the
+      // head's file at today's path is fetched, once, as the delta base.
+      t.clock.now = Date.UTC(2026, 10, 29, 13)
+      const back = await t.backups.backup()
+      assert.equal(back.backedUp, true, back.lastFailure?.error)
+      assert.equal(t.commits(), 1, 'a new history again')
+      const again = t.calls.filter((call) => call.args.includes('push')).at(-1)!
+      assert.equal(again.packBytesAfter, again.packBytes)
+      assert.equal(sideFetches(), 1)
+      git(t.dir, '--git-dir', t.bare, 'fsck', '--no-progress')
     })
 
   it("U13.23 the new month's history replaces only the branch the author check saw: a commit pushed meanwhile is kept and refused", async () => {
