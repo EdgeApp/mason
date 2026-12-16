@@ -1,4 +1,4 @@
-// Mason's JavaScript client (`Mason` from @edge.app/mason-cli) for the
+// Mason's JavaScript client (`Mason` from @edge.app/mason) for the
 // browser suites: browser.test.ts, uiAcceptance.test.ts, screens.test.ts,
 // web/theme/bridge.test.ts and safari.test.ts. They drive Chrome (and iOS
 // Safari on a simulator) through a local Mason daemon, named by
@@ -35,13 +35,13 @@ interface MasonClient {
 }
 
 /**
- * The client's entry under `root`: the built npm/mason-cli package itself,
+ * The client's entry under `root`: the built npm/mason package itself,
  * or a Mason checkout holding it.
  */
 export function masonClientEntry(root: string): string {
   const entry = [
     path.join(root, 'dist/cjs/index.js'),
-    path.join(root, 'npm/mason-cli/dist/cjs/index.js'),
+    path.join(root, 'npm/mason/dist/cjs/index.js'),
   ].find((file) => existsSync(file))
   if (entry == null) throw new Error(`No Mason client under ${root}`)
   return entry

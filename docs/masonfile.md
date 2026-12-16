@@ -81,12 +81,12 @@ export async function buildMac(ctx: Stage) {
 `import type` is erased by Node's type stripping, so the file needs nothing at
 run time: every capability comes through `m` and `ctx`. The types are only for
 editors and type-checking: the package `@edge.app/mason-types` provides them
-(in the Mason repository under `types/mason/`; it is packed as an npm package
-but not yet published, so a repository installs the packed tarball, vendors it,
-or maps the import with `paths`). The older name `@mason/types` still
-type-checks the same. A repository without it still builds; only the editor
-loses the types. Mason itself is not on npm yet (section 2 shows how it
-installs).
+(in the Mason repository under `types/mason/`, published to npm at Mason's
+version: `npm install -D @edge.app/mason-types`). The older name
+`@mason/types` still type-checks the same. A repository without it still
+builds; only the editor loses the types. The `mason` command and its
+JavaScript client are `@edge.app/mason` on npm; Mason itself, the service,
+installs from its GitHub release (section 2 shows how).
 
 Stage functions are referenced **by value** (`run: buildMac`); setup maps each
 reference to its export name. A function that is not exported is an error,

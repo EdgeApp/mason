@@ -2,7 +2,7 @@
 // web driver, as src/master/browser.test.ts is. Skipped unless
 // MASON_WEB_E2E=1; it needs MASON_TEST_ROOT, MASON_ARTIFACTS,
 // MASON_BROWSER_BIN, MASON_DAEMON and MASON_CLIENT_ROOT (the built
-// npm/mason-cli package or a Mason checkout holding it), and MASON_BIN when
+// npm/mason package or a Mason checkout holding it), and MASON_BIN when
 // the daemon's binary is not the client's own. Run it compiled, from lib/:
 // a real checkout needs lib/worker/gitProxy.js. Each scenario writes the
 // screenshots and logs that prove it into MASON_ARTIFACTS.

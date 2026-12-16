@@ -1,5 +1,5 @@
 // The migration guide's JavaScript, checked against this client: every
-// name its examples import from @edge.app/mason-cli is an export, every
+// name its examples import from @edge.app/mason is an export, every
 // method they call exists, and every maestro-d name its section 6 maps to a
 // Mason name is one maestro-d's client exports.
 import assert from 'node:assert/strict'
@@ -45,13 +45,13 @@ function checkExamples(md, exports = client) {
   const { Mason, MasonDevice } = exports
   for (const code of blocks) {
     for (const [, names] of code.matchAll(
-      /import\s*\{([^}]*)\}\s*from\s*'@edge\.app\/mason-cli'/g,
+      /import\s*\{([^}]*)\}\s*from\s*'@edge\.app\/mason'/g,
     )) {
       for (const name of names
         .split(',')
         .map((n) => n.trim().split(/\s+/)[0])) {
         if (name !== '' && !(name in exports)) {
-          errors.push(`@edge.app/mason-cli has no export ${name}`)
+          errors.push(`@edge.app/mason has no export ${name}`)
         }
       }
     }
@@ -117,7 +117,7 @@ function checkNameMap(md, maestroD, exports = client) {
   ]
   for (const [, from, to] of pairs) {
     if (!maestroD.has(from)) errors.push(`maestro-d exports no ${from}`)
-    if (!(to in exports)) errors.push(`@edge.app/mason-cli has no export ${to}`)
+    if (!(to in exports)) errors.push(`@edge.app/mason has no export ${to}`)
   }
   return { errors, pairs: pairs.length }
 }
@@ -144,8 +144,8 @@ test('the guide’s JavaScript example uses only what the client has', () => {
 test('a wrong name or method in an example fails', () => {
   const js = (code) => '```js\n' + code + '\n```\n'
   assert.deepEqual(
-    checkExamples(js("import { MaestroD } from '@edge.app/mason-cli'")),
-    ['@edge.app/mason-cli has no export MaestroD'],
+    checkExamples(js("import { MaestroD } from '@edge.app/mason'")),
+    ['@edge.app/mason has no export MaestroD'],
   )
   assert.deepEqual(checkExamples(js('Mason.frobnicate()')), [
     'Mason.frobnicate is not a function',
@@ -188,7 +188,7 @@ test('a wrong name in the name map fails, outside the section it is not read, pa
   assert.deepEqual(
     checkNameMap(doc('- `MaestroDevice` → `MasonFrobnicator`'), maestroD)
       .errors,
-    ['@edge.app/mason-cli has no export MasonFrobnicator'],
+    ['@edge.app/mason has no export MasonFrobnicator'],
   )
   assert.deepEqual(
     checkNameMap(doc('- `MaestroDevice` → `MasonDevice`'), maestroD),

@@ -32,7 +32,7 @@ describe('masonBrowser', () => {
     })
 
     const checkout = path.join(parent, 'mason')
-    const entry = path.join(checkout, 'npm/mason-cli/dist/cjs/index.js')
+    const entry = path.join(checkout, 'npm/mason/dist/cjs/index.js')
     fakeClient(entry, 'checkout')
     assert.equal(masonClientEntry(checkout), entry)
     // No MASON_BIN: the client picks its own binary.

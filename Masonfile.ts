@@ -84,8 +84,56 @@ export async function buildCli(ctx: Stage): Promise<void> {
 }
 
 /**
- * Uploads both archive families, and the UDM conditioner's `-any` tarball
- * with `SHA256SUMS.udm`, to the GitHub release `v<version>`, tagged
+ * Mason's two npm packages, `@edge.app/mason-types` and `@edge.app/mason`
+ * (the client with the Go `mason` for macOS ARM64 and Linux x64 bundled),
+ * at the run's version: `npm run pack:npm -- --out dist` builds and packs
+ * them into `dist/npm` with `SHA256SUMS.npm` (staging in `dist/stage` and
+ * `dist/go`), and the three files are the run's `npm`
+ * artifact. With `publish` on they are stashed for the `github` stage.
+ */
+export async function buildNpm(ctx: Stage): Promise<void> {
+  await ctx.exec('npm', ['ci'])
+  const version = await packageVersion(ctx)
+  const { version: release } = askedVersion(version, ctx.run.params)
+  await ctx.exec('npm', [
+    'run',
+    'pack:npm',
+    '--',
+    '--out',
+    'dist',
+    ...(release === version ? [] : ['--version', release]),
+  ])
+  const files = await npmFiles(ctx, release)
+  await ctx.artifacts.save('npm', files)
+  if (ctx.run.params.publish === true) await ctx.stash('npm', files)
+}
+
+/**
+ * `dist/npm`'s two tarballs at `version`, then `SHA256SUMS.npm`; anything
+ * else there, or one of them missing, is refused.
+ */
+async function npmFiles(ctx: Stage, version: string): Promise<string[]> {
+  const expected = [
+    `dist/npm/edge.app-mason-types-${version}.tgz`,
+    `dist/npm/edge.app-mason-${version}.tgz`,
+    'dist/npm/SHA256SUMS.npm',
+  ]
+  const found = await ctx.fs.glob(['dist/npm/*.tgz', 'dist/npm/SHA256SUMS.npm'])
+  const missing = expected.filter((file) => !found.includes(file))
+  const extra = found.filter((file) => !expected.includes(file))
+  if (missing.length > 0 || extra.length > 0)
+    throw new Error(
+      `expected the two npm tarballs and SHA256SUMS.npm in dist/npm${
+        missing.length > 0 ? `; missing ${missing.join(', ')}` : ''
+      }${extra.length > 0 ? `; unexpected ${extra.join(', ')}` : ''}`,
+    )
+  return expected
+}
+
+/**
+ * Uploads both archive families, the UDM conditioner's `-any` tarball
+ * with `SHA256SUMS.udm`, and the two npm tarballs with `SHA256SUMS.npm`, to
+ * the GitHub release `v<version>`, tagged
  * at the run's commit, with title and notes `Mason <version>`; a prerelease
  * is never latest. `src/release/githubPublish.ts` publishes over GitHub's
  * REST API with Node alone (no gh, no build): it creates a draft, uploads
@@ -95,6 +143,7 @@ export async function buildCli(ctx: Stage): Promise<void> {
 export async function publishGitHub(ctx: Stage): Promise<void> {
   await ctx.unstash('mason')
   await ctx.unstash('cli')
+  await ctx.unstash('npm')
   // The service family's glob also matches the UDM conditioner's tarball,
   // which is one for every platform (`-any`).
   const udmTarballs = await ctx.fs.glob(
@@ -133,6 +182,7 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
   if (typeof pkg.masonReleases !== 'string')
     throw new Error('package.json names no masonReleases repository')
   const { version, prerelease } = askedVersion(pkg.version, ctx.run.params)
+  const npm = await npmFiles(ctx, version)
   await ctx.exec(
     'node',
     [
@@ -152,6 +202,47 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
       ...udmTarballs,
       ...sums,
       ...cliTarballs,
+      ...npm,
+    ],
+    { env: { GH_TOKEN: ctx.secret('GITHUB_TOKEN') } },
+  )
+}
+
+/**
+ * Publishes the two npm tarballs, already on the GitHub release, through
+ * the repository's `npm-publish.yml` workflow and npm trusted publishing:
+ * `src/release/npmPublish.ts` checks them and the registry, checks the
+ * release serves the same bytes, dispatches the workflow with each
+ * tarball's SHA-256, follows it, and confirms both versions on the registry
+ * with provenance. A release publishes under `latest`, a prerelease under
+ * `next`. `GH_TOKEN` is the project's `GITHUB_TOKEN`, which must be able to
+ * dispatch workflows; no npm token is used.
+ */
+export async function publishNpm(ctx: Stage): Promise<void> {
+  await ctx.unstash('npm')
+  const pkg = JSON.parse(await ctx.fs.read('package.json')) as {
+    version: string
+    masonReleases?: string
+  }
+  if (typeof pkg.masonReleases !== 'string')
+    throw new Error('package.json names no masonReleases repository')
+  const { version, prerelease } = askedVersion(pkg.version, ctx.run.params)
+  const tarballs = (await npmFiles(ctx, version)).filter((file) =>
+    file.endsWith('.tgz'),
+  )
+  await ctx.exec(
+    'node',
+    [
+      'src/release/npmPublish.ts',
+      '--repo',
+      pkg.masonReleases,
+      '--release',
+      `v${version}`,
+      '--version',
+      version,
+      '--dist-tag',
+      prerelease ? 'next' : 'latest',
+      ...tarballs,
     ],
     { env: { GH_TOKEN: ctx.secret('GITHUB_TOKEN') } },
   )
@@ -168,7 +259,7 @@ export function setup(m: Setup): void {
           type: 'boolean',
           default: false,
           description:
-            'Upload the tarballs to the GitHub release for this version.',
+            'Upload the tarballs to the GitHub release for this version, then publish the npm packages from it.',
         },
         version: {
           type: 'string',
@@ -196,15 +287,33 @@ export function setup(m: Setup): void {
         timeout: '3h',
         run: buildCli,
       })
-      if (m.params.publish === true)
-        w.stage('github', {
-          needs: [mason, cli],
+      const npm = w.stage('npm', {
+        needs: [],
+        on: onMac,
+        tools,
+        timeout: '3h',
+        run: buildNpm,
+      })
+      if (m.params.publish === true) {
+        const github = w.stage('github', {
+          needs: [mason, cli, npm],
           on: onMac,
           tools: { node: tools.node },
           secrets: ['GITHUB_TOKEN'],
           timeout: '1h',
           run: publishGitHub,
         })
+        w.stage('npm-publish', {
+          needs: [github],
+          on: onMac,
+          tools: { node: tools.node },
+          secrets: ['GITHUB_TOKEN'],
+          // Finding the workflow run, following it and waiting on the
+          // registry take up to 2 + 45 + 15 minutes.
+          timeout: '90m',
+          run: publishNpm,
+        })
+      }
     },
   )
 }

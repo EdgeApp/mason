@@ -120,6 +120,7 @@ describe('goBuild', () => {
       assert.equal(
         call.args[3],
         [
+          '-s -w',
           '-X github.com/devicelab-dev/maestro-runner/pkg/version.Version=4.0.0',
           '-X github.com/devicelab-dev/maestro-runner/pkg/version.Commit=abc1234',
           '-X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate=2026-11-30T01:02:03Z',
@@ -134,6 +135,32 @@ describe('goBuild', () => {
     )
     assert(!existsSync(path.join(out, 'drivers', 'embed.go')))
     assert.equal(logged[0], '$ go build mason for darwin-arm64\n')
+  })
+
+  it('builds only the commands asked for, stripped', async () => {
+    const dir = checkout()
+    const out = path.join(dir, 'out')
+    const calls: Call[] = []
+    await goBuild({
+      repo: dir,
+      version: '2.0.0',
+      out,
+      platforms: ['darwin-arm64', 'linux-x64'],
+      commands: ['mason'],
+      execFile: recorder(calls),
+    })
+    const builds = calls.filter((call) => call.file === 'go')
+    assert.deepEqual(
+      builds.map((call) => [call.env!.GOOS, call.args.at(-1)]),
+      [
+        ['darwin', './cmd/mason'],
+        ['linux', './cmd/mason'],
+      ],
+    )
+    for (const call of builds)
+      assert.match(call.args[call.args.indexOf('-ldflags') + 1]!, /^-s -w -X /)
+    assert(existsSync(path.join(out, 'linux-x64', 'mason')))
+    assert(!existsSync(path.join(out, 'linux-x64', 'mason-engine')))
   })
 
   it('fails naming the platform and command when go fails, and stamps commit none without git', async () => {
