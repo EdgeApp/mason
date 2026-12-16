@@ -1537,6 +1537,8 @@ export class Backups {
         '--depth',
         String(CLONE_DEPTH),
         '--filter=blob:none',
+        // Only the refspec given: the remote's default one could clash with it.
+        '--refmap=',
         'backup',
         `+refs/heads/${setting.branch}:refs/remotes/backup/head`,
       )
@@ -1545,8 +1547,12 @@ export class Backups {
     } catch (error) {
       if (error instanceof GitTimedOut) throw error
       // A branch that does not exist yet starts with the first backup.
-      const listed = await g('ls-remote', '--heads', url, setting.branch)
-      if (listed.trim() !== '') throw error
+      const ref = `refs/heads/${setting.branch}`
+      const listed = await g('ls-remote', '--heads', url, ref)
+      if (
+        listed.split('\n').some((line) => line.split('\t')[1]?.trim() === ref)
+      )
+        throw error
     }
     if (remote != null) {
       // The whole history is fetched (still without files) unless every
@@ -1562,6 +1568,7 @@ export class Backups {
           '--no-tags',
           '--unshallow',
           '--filter=blob:none',
+          '--refmap=',
           'backup',
           `+refs/heads/${setting.branch}:refs/remotes/backup/head`,
         )
@@ -1616,6 +1623,30 @@ export class Backups {
       ...(dropped.length === 0 ? [] : ['--force-remove', '--', ...dropped]),
     )
     const message = `Mason backup ${new Date(this.now()).toISOString()}`
+    // A month's new history has no parent to tell git that the remote holds
+    // the daily files it carries, so the push sends them. They come from the
+    // branch's head with its files, into a side repository this clone
+    // borrows objects from: an object fetched lazily for the push would be
+    // refused by a server on protocol v0.
+    if (orphan && remote != null) {
+      const tip = path.join(repo, '.git', 'tip')
+      await g('init', '-q', '--bare', tip)
+      await g(
+        '-C',
+        tip,
+        'fetch',
+        '-q',
+        '--no-tags',
+        '--depth',
+        '1',
+        url,
+        `+refs/heads/${setting.branch}:refs/tip`,
+      )
+      writeFileSync(
+        path.join(repo, '.git', 'objects', 'info', 'alternates'),
+        `${path.join(tip, 'objects')}\n`,
+      )
+    }
     // The files the branch already holds are not in this clone.
     const tree = (await g('write-tree', '--missing-ok')).trim()
     const commit = (
@@ -1630,7 +1661,11 @@ export class Backups {
       'push',
       '-q',
       '--no-thin',
-      ...(orphan && remote != null ? ['--force'] : []),
+      // Replacing the branch only as the author check saw it: a commit
+      // pushed since is refused, and the retry checks it.
+      ...(orphan && remote != null
+        ? [`--force-with-lease=refs/heads/${setting.branch}:${remote}`]
+        : []),
       url,
       `${commit}:refs/heads/${setting.branch}`,
     )

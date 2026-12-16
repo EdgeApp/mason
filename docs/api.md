@@ -2016,7 +2016,10 @@ work directories and clones a master that stopped mid-backup left in
 scratch. The repository must allow partial clone, as GitHub does; a
 self-hosted bare repository needs `git config uploadpack.allowFilter true`,
 and without it each backup downloads the snapshots in those commits (the
-master logs this once).
+master logs this once). The first backup of each month starts a new history
+that carries the last 30 days' daily files, so it also fetches the head
+with its files (depth 1) and pushes them again, replacing the branch only
+if no one pushed to it since the master checked it.
 
 | Method and path                        | What it does                                                                   | Permission        |
 | -------------------------------------- | ------------------------------------------------------------------------------ | ----------------- |
@@ -2033,7 +2036,7 @@ master logs this once).
 | `repository`      | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters                             |
 | `branch`          | a branch name (default `master`)                                                                                             |
 | `auth`            | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)                               |
-| `debounceSeconds` | optional, 10 to 3600 (default 1800): how long after the previous backup any change backs up (a settings edit at once; runs and builds at the next half-hourly check); a `PUT` without it keeps it |
+| `debounceSeconds` | optional, 10 to 3600 (default 1800): how long after the previous backup any change backs up (a settings edit on this debounce; runs and builds at the next half-hourly check, on the same debounce); a `PUT` without it keeps it |
 
 The setting answers with the deploy key's public half as `deployKey`, to add
 to the repository, together with the status:
@@ -5942,7 +5945,7 @@ the A record's relative name; `labels` the pair's own), so it is in every
 backup. Only the address routes change it: `PUT
 /api/v2/settings/addressPairs` is refused with 403 `Address pairs are
 changed with mason address`. Where each pair is lives in the
-`address_assignments` table (hourly state in the backup); DigitalOcean is
+`address_assignments` table (half-hourly state in the backup); DigitalOcean is
 always read again for it.
 
 ### Capabilities: publicIp and addressPair
@@ -6104,7 +6107,7 @@ step that changes where one pair is assigned (a claim, the assign at
 create, a release, a destroy's release) runs one at a time under that
 pair's lock, so a claim of a pair whose release is still unassigning it
 waits for it. Each claim and release is one `addressPair.claim` or
-`addressPair.release` audit row (target `<name> <machine>`), hourly state
+`addressPair.release` audit row (target `<name> <machine>`), half-hourly state
 rather than a settings edit.
 
 ### Reconciliation and the DNS fix

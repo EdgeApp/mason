@@ -14,9 +14,10 @@ func backupCommand(version string) *cli.Command {
 
 Seals the master's database and pushes it to the backup repository now.
 The master also backs up on its own within 30 minutes of any change, or
-the backup setting's debounce when that is longer. A backup that finds nothing changed since the last
-push pushes nothing and prints that push's commit. It exits 1 when the
-backup fails. It runs on the master, over its control socket.`, func(c *cli.Context, argv []string) error {
+the backup setting's debounce when that is longer. A backup that finds
+nothing changed since the last push pushes nothing and prints that
+push's commit. It exits 1 when the backup fails. It runs on the master,
+over its control socket.`, func(c *cli.Context, argv []string) error {
 		return backup(envOf(c, version), argv)
 	})
 }

@@ -2469,8 +2469,12 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     }>
     timers: Array<{ at: number; fn: () => void }>
     commits: () => number
-    /** Runs before each git call, in its directory. */
-    hooks: { before?: (args: string[], cwd: string) => void }
+    settings: Settings
+    /** Runs before each git call, in its directory; `env` is added to each. */
+    hooks: {
+      before?: (args: string[], cwd: string) => void
+      env?: Record<string, string>
+    }
   }> => {
     const dir = root('backup-clone-')
     const bare = path.join(dir, 'backup.git')
@@ -2497,7 +2501,10 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       snapshotBytes?: number
     }> = []
     const timers: Array<{ at: number; fn: () => void }> = []
-    const hooks: { before?: (args: string[], cwd: string) => void } = {}
+    const hooks: {
+      before?: (args: string[], cwd: string) => void
+      env?: Record<string, string>
+    } = {}
     const backups = new Backups({
       master: database,
       dir: path.join(dir, 'master'),
@@ -2517,10 +2524,11 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
         },
         clear: (): void => undefined,
       },
-      git: async (args, { cwd, env }): Promise<string> => {
+      git: async (args, { cwd, env: given }): Promise<string> => {
         const call: (typeof calls)[number] = { args }
         calls.push(call)
         hooks.before?.(args, cwd)
+        const env = { ...given, ...hooks.env }
         if (args.includes('push')) {
           // What the clone holds when it pushes: the fetched history and the new snapshot.
           const counted = (
@@ -2562,10 +2570,30 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       calls,
       timers,
       commits,
+      settings,
       hooks,
     }
   }
   const FILTER_IGNORED = /ignores partial clone/
+  /** The branch's commits in the bare repository, newest first: `<author> <subject>`. */
+  const history = (bare: string, branch = 'backups'): string[] =>
+    execFileSync('git', ['--git-dir', bare, 'log', '--format=%ae %s', branch])
+      .toString()
+      .trim()
+      .split('\n')
+  /** The files at the branch's head. */
+  const files = (bare: string): string[] =>
+    execFileSync('git', [
+      '--git-dir',
+      bare,
+      'ls-tree',
+      '-r',
+      '--name-only',
+      'backups',
+    ])
+      .toString()
+      .trim()
+      .split('\n')
   /** A directory the test's user cannot empty; `unlock` makes it removable again. */
   const lock = (dir: string): (() => void) => {
     const locked = path.join(dir, 'locked')
@@ -2659,6 +2687,122 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       push.packBytesAfter! < push.snapshotBytes!,
       `${push.packBytesAfter} after the push`,
     )
+  })
+
+  for (const protocol of ['2', '0'])
+    it(`U13.23 the first backup of a month carries the daily files into a new history, and the push downloads none of them (protocol v${protocol})`, async () => {
+      const t = await setup()
+      if (protocol === '0')
+        t.hooks.env = {
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'protocol.version',
+          GIT_CONFIG_VALUE_0: '0',
+        }
+      t.clock.now = Date.UTC(2026, 10, 27, 12)
+      for (let day = 0; day < 3; day++) {
+        assert.equal((await t.backups.backup()).backedUp, true)
+        t.clock.now += 86_400_000
+      }
+      t.clock.now = Date.UTC(2026, 11, 1, 12)
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+      assert.equal(t.commits(), 1, 'a new history')
+      assert.deepEqual(files(t.bare), [
+        'daily/2026-11-27.enc',
+        'daily/2026-11-28.enc',
+        'daily/2026-11-29.enc',
+        'daily/2026-12-01.enc',
+        'latest.enc',
+      ])
+      git(t.dir, '--git-dir', t.bare, 'fsck', '--no-progress')
+      const push = t.calls.filter((call) => call.args.includes('push')).at(-1)!
+      assert.equal(
+        push.packBytesAfter,
+        push.packBytes,
+        'nothing fetched for the push',
+      )
+      assert.equal(
+        t.calls.filter(
+          (call) => call.args.includes('fetch') && call.args.includes('1'),
+        ).length,
+        1,
+        'the head, with its files, once',
+      )
+    })
+
+  it("U13.23 the new month's history replaces only the branch the author check saw: a commit pushed meanwhile is kept and refused", async () => {
+    const t = await setup()
+    t.clock.now = Date.UTC(2026, 10, 30, 12)
+    assert.equal((await t.backups.backup()).backedUp, true)
+    t.clock.now = Date.UTC(2026, 11, 1, 12)
+    let raced = false
+    t.hooks.before = (args): void => {
+      if (raced || !args.some((arg) => arg.startsWith('--force-with-lease')))
+        return
+      raced = true
+      const work = path.join(t.dir, 'racer')
+      git(t.dir, 'clone', '-q', '--branch', 'backups', t.bare, work)
+      writeFileSync(path.join(work, 'note'), 'x')
+      git(work, 'add', 'note')
+      git(
+        work,
+        '-c',
+        'user.name=x',
+        '-c',
+        'user.email=someone@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'raced',
+      )
+      git(work, 'push', '-q', 'origin', 'backups')
+    }
+    const status = await t.backups.backup()
+    assert(raced)
+    assert.equal(status.backedUp, false)
+    assert.match(status.lastFailure!.error, /did not write/)
+    assert.equal(history(t.bare)[0], 'someone@example.com raced')
+  })
+
+  it('U13.23 a branch under head/ backs up and backs up again', async () => {
+    const t = await setup()
+    await t.settings.set(localOperator, 'backup', { branch: 'head/backups' })
+    for (let n = 0; n < 2; n++) {
+      t.clock.now += 3_600_000
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+    }
+    assert.equal(history(t.bare, 'head/backups').length, 2)
+  })
+
+  it('U13.23 a branch that does not exist yet is started even when another ref ends in its name', async () => {
+    const t = await setup()
+    const empty = execFileSync('git', [
+      '--git-dir',
+      t.bare,
+      '-c',
+      'user.name=x',
+      '-c',
+      'user.email=x@example.com',
+      'commit-tree',
+      '-m',
+      'old',
+      '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+    ])
+      .toString()
+      .trim()
+    git(
+      t.dir,
+      '--git-dir',
+      t.bare,
+      'update-ref',
+      'refs/heads/old/backups',
+      empty,
+    )
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, true, status.lastFailure?.error)
+    assert.equal(t.commits(), 1)
   })
 
   it('U13.23 start() deletes the clones and work directories a master that stopped mid-backup left, and nothing else in scratch', async () => {
