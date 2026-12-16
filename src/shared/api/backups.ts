@@ -34,8 +34,8 @@ export interface BackupStatusView {
   lastFailure?: { at: number; error: string }
 }
 
-/** Seconds after the previous backup that a settings edit backs up, while the setting's `debounceSeconds` is unset. */
-export const DEBOUNCE_SECONDS = 120
+/** Seconds after the previous backup that any change backs up, while the setting's `debounceSeconds` is unset. */
+export const DEBOUNCE_SECONDS = 1800
 
 /** What `GET|PUT /api/v2/settings/backup` answers: the setting, its status and, for an administrator, the key. */
 export interface BackupSettingView extends BackupStatusView {
