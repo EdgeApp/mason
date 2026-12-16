@@ -189,6 +189,7 @@ import {
 import { isConditionerKey } from '../conditioner/pairingKey.js'
 import { WdaSigning } from './wda.js'
 import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
+import { BACKUP_TICK_SECONDS } from '../shared/api/backups.js'
 
 const sshUtils = ssh2.utils
 
@@ -1656,15 +1657,12 @@ export class Master {
       60 * 60 * 1000,
     )
     this.compaction.unref()
-    // A backup a stopped master still owed, then hourly backups once
-    // configured; a weekly reminder until they work.
+    // A backup a stopped master still owed, then a check every half hour
+    // once configured; a weekly reminder until they work.
     this.backups.start()
-    this.backupTimer = setInterval(
-      () => {
-        if (!this.stopped) void this.backupTick()
-      },
-      60 * 60 * 1000,
-    )
+    this.backupTimer = setInterval(() => {
+      if (!this.stopped) void this.backupTick()
+    }, BACKUP_TICK_SECONDS * 1000)
     this.backupTimer.unref()
     this.provisioning.start()
     this.apple.start()
@@ -2124,13 +2122,16 @@ export class Master {
     return await this.deviceFarm.view(actor)
   }
 
-  /** The hourly backup, and the weekly reminder while there is none. */
+  /**
+   * The half-hourly backup check, which backs up whatever changed on the
+   * backup debounce, and the weekly reminder while there is none.
+   */
   async backupTick(): Promise<void> {
     this.auth.prune()
     this.mesh.prune()
     if (!this.configured()) return
     if (this.backups.status().configured)
-      await this.backups.backup().catch(() => undefined)
+      await this.backups.tick().catch(() => undefined)
     const reminder = this.backups.remind()
     if (reminder != null)
       (this.options.log ?? console.log)(

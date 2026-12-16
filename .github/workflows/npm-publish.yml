@@ -77,7 +77,8 @@ jobs:
         run: |
           set -euo pipefail
           for name in mason-types mason; do
-            tgz="packs/edge.app-$name-$VERSION.tgz"
+            # ./ keeps npm from reading packs/<file> as a GitHub owner/repo.
+            tgz="./packs/edge.app-$name-$VERSION.tgz"
             if npm view "@edge.app/$name@$VERSION" version >/dev/null 2>&1; then
               echo "@edge.app/$name@$VERSION is already published"; continue
             fi

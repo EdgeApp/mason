@@ -34,8 +34,11 @@ export interface BackupStatusView {
   lastFailure?: { at: number; error: string }
 }
 
-/** Seconds after the previous backup that a settings edit backs up, while the setting's `debounceSeconds` is unset. */
-export const DEBOUNCE_SECONDS = 120
+/** Seconds after the previous backup that any change backs up, while the setting's `debounceSeconds` is unset. */
+export const DEBOUNCE_SECONDS = 1800
+
+/** How often the master checks for changes no edit scheduled (runs, builds) and backs them up on the debounce. */
+export const BACKUP_TICK_SECONDS = 1800
 
 /** What `GET|PUT /api/v2/settings/backup` answers: the setting, its status and, for an administrator, the key. */
 export interface BackupSettingView extends BackupStatusView {
@@ -49,7 +52,7 @@ export interface BackupSettingView extends BackupStatusView {
   backupKey?: string
   /** An administrator with an account: whether they confirmed they stored the key. */
   keyConfirmed?: boolean
-  /** Seconds after the previous backup that a settings edit backs up; `DEBOUNCE_SECONDS` while unset. */
+  /** Seconds after the previous backup that a change backs up; `DEBOUNCE_SECONDS` while unset. */
   debounceSeconds?: number
 }
 
@@ -58,7 +61,7 @@ export interface BackupSettingChange {
   repository: string
   branch: string
   auth?: BackupAuth
-  /** Seconds after the previous backup that a settings edit backs up (10 to 3600, default `DEBOUNCE_SECONDS`); left out, it stays. */
+  /** Seconds after the previous backup that a change backs up (10 to 3600, default `DEBOUNCE_SECONDS`); left out, it stays. */
   debounceSeconds?: number
 }
 

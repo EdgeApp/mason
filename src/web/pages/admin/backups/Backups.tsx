@@ -11,6 +11,7 @@ import {
   asBackupSettingView,
   BACKUP_CONFIRM_PATH,
   BACKUP_SETTING_PATH,
+  BACKUP_TICK_SECONDS,
   DEBOUNCE_SECONDS,
   type BackupSettingChange,
   type BackupSettingView,
@@ -46,12 +47,22 @@ export function backupStatus(view: BackupSettingView): {
 
 const COUNTS = 'one two three four five six seven eight nine'.split(' ')
 
-/** How long after a settings change the master backs up: the setting's `debounceSeconds`, `DEBOUNCE_SECONDS` while unset. */
+/** How long after a change the master backs up: the setting's `debounceSeconds`, `DEBOUNCE_SECONDS` while unset. */
 export function debounceText(seconds = DEBOUNCE_SECONDS): string {
   if (seconds % 60 !== 0) return `${seconds} seconds`
   const minutes = seconds / 60
   const count = COUNTS[minutes - 1] ?? String(minutes)
   return `${count} ${minutes === 1 ? 'minute' : 'minutes'}`
+}
+
+/**
+ * How soon after a change the master backs up: a settings edit within the
+ * debounce, anything else (runs, builds) also waits for the half-hourly check.
+ */
+export function backupDelayText(seconds = DEBOUNCE_SECONDS): string {
+  return seconds >= BACKUP_TICK_SECONDS
+    ? `within ${debounceText(seconds)} of any change`
+    : `within ${debounceText(seconds)} of a settings change and ${debounceText(BACKUP_TICK_SECONDS)} of any other`
 }
 
 /** Which credential pushed a backup, for the state line. */
@@ -207,8 +218,7 @@ function BackupCard({
       <div className="m-card__body m-stack">
         <p className="m-t-callout m-backups__intro">
           The master encrypts a snapshot of its database and pushes it to a git
-          repository within {debounceText(view.debounceSeconds)} of a settings
-          change, and every hour when anything else changed. Add the deploy key
+          repository {backupDelayText(view.debounceSeconds)}. Add the deploy key
           below to that repository with write access.
         </p>
         <StateLine view={view} now={Date.now()} />
