@@ -89,7 +89,7 @@ export interface BackupSetting extends SettingValue {
   /** `deployKey`: the master's generated SSH key; `github`: its GitHub connection. */
   auth: 'deployKey' | 'github'
   deployKey?: { privateKey: string; publicKey: string }
-  /** Seconds after the previous backup that a settings edit backs up; `DEBOUNCE_SECONDS` while unset. */
+  /** Seconds after the previous backup that a change backs up; `DEBOUNCE_SECONDS` while unset. */
   debounceSeconds?: number
 }
 
@@ -485,10 +485,14 @@ export class Backups {
   private newPairing: string | undefined
   /** Called after each backup that succeeded or found nothing changed (`onSucceeded`). */
   private readonly succeeded = new Set<() => void>()
+  /** The work directories and clones this process made in scratch, which start() leaves alone. */
+  private readonly ownWork = new Set<string>()
+  /** Whether the log already says the repository ignores the partial-clone filter. */
+  private filterWarned = false
   constructor(
     private readonly options: {
       master: MasterDatabase
-      /** The data directory: the backup key and the repository clone. */
+      /** The data directory: the backup key (and an older master's repository clone, which is removed). */
       dir: string
       /** A private scratch directory for snapshots and key files. */
       scratch: string
@@ -810,10 +814,8 @@ export class Backups {
    * key is untried.
    */
   start(): void {
-    this.scheduling(() => {
-      this.dropLegacyClone()
-      this.dropStaleClones()
-    })
+    this.dropLegacyClone()
+    this.dropStaleWork()
     const setting = this.options.setting()
     if (
       this.stopping ||
@@ -875,9 +877,9 @@ export class Backups {
       )
       .get() as { finished_at: number } | undefined
     const now = this.now()
-    return previous == null || now - previous.finished_at >= wait
-      ? now
-      : previous.finished_at + wait
+    // A backup that finished in the future (the clock stepped back) counts as now.
+    const last = Math.min(previous?.finished_at ?? -Infinity, now)
+    return now - last >= wait ? now : last + wait
   }
 
   /**
@@ -1034,6 +1036,7 @@ export class Backups {
     try {
       privateDirectory(this.options.scratch)
       work = mkdtempSync(path.join(this.options.scratch, 'backup-'))
+      this.ownWork.add(work)
       id = Number(
         this.db
           .prepare(
@@ -1045,7 +1048,7 @@ export class Backups {
       // No run could be recorded (a full scratch disk, a locked database):
       // a plain backup still retries as a failed one does, and the edits it
       // would have held join the retry. Its own error is the one thrown.
-      if (work != null) rmSync(work, { recursive: true, force: true })
+      if (work != null) this.dropWork(work)
       if (mutate == null)
         this.scheduling(() => {
           this.settled(true)
@@ -1146,7 +1149,7 @@ export class Backups {
         )
     } finally {
       plain?.fill(0)
-      rmSync(work, { recursive: true, force: true })
+      this.dropWork(work)
       // Runs beyond the last hundred are not kept, but for the last push,
       // whose digest and commit the next backup compares against.
       this.db
@@ -1364,21 +1367,49 @@ export class Backups {
   private dropLegacyClone(): void {
     const legacy = path.join(this.options.dir, 'backup-repo')
     if (!existsSync(legacy)) return
-    rmSync(legacy, { recursive: true, force: true })
-    ;(this.options.log ?? console.log)(
-      'Removed the old backup clone from the data directory',
-    )
+    const log = this.options.log ?? console.log
+    // A leftover never fails a backup: the next one tries again.
+    try {
+      rmSync(legacy, { recursive: true, force: true })
+      log('Removed the old backup clone from the data directory')
+    } catch (error) {
+      log(
+        `The old backup clone in the data directory could not be removed: ${(error as Error).message}`,
+      )
+    }
   }
 
-  /** Clones a master that stopped mid-push left in the scratch directory. */
-  private dropStaleClones(): void {
-    if (!existsSync(this.options.scratch)) return
-    for (const name of readdirSync(this.options.scratch))
-      if (name.startsWith('backup-clone-'))
-        rmSync(path.join(this.options.scratch, name), {
-          recursive: true,
-          force: true,
-        })
+  /**
+   * The work directories (a deploy key, a plain snapshot) and clones a
+   * master that stopped mid-backup left in the scratch directory; never one
+   * this process is using.
+   */
+  private dropStaleWork(): void {
+    let names: string[]
+    try {
+      names = existsSync(this.options.scratch)
+        ? readdirSync(this.options.scratch)
+        : []
+    } catch {
+      return
+    }
+    for (const name of names) {
+      const dir = path.join(this.options.scratch, name)
+      if (/^backup-(clone-)?[^-]+$/.test(name) && !this.ownWork.has(dir))
+        this.dropWork(dir)
+    }
+  }
+
+  /** Deletes a work directory or clone; a failure is logged, never thrown. */
+  private dropWork(dir: string): void {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      this.ownWork.delete(dir)
+    } catch (error) {
+      ;(this.options.log ?? console.log)(
+        `A backup's scratch directory could not be removed: ${(error as Error).message}`,
+      )
+    }
   }
 
   /**
@@ -1399,11 +1430,39 @@ export class Backups {
     this.dropLegacyClone()
     privateDirectory(this.options.scratch)
     const repo = mkdtempSync(path.join(this.options.scratch, 'backup-clone-'))
+    this.ownWork.add(repo)
     try {
       return await this.commitIn(repo, git, setting, url, env, sealed, known)
     } finally {
-      rmSync(repo, { recursive: true, force: true })
+      this.dropWork(repo)
     }
+  }
+
+  /**
+   * Logs, once, a repository that ignored `--filter=blob:none`: the fetch
+   * then downloads every snapshot in the window, and git only warns. A
+   * self-hosted one allows it with `git config uploadpack.allowFilter true`.
+   */
+  private async checkFilter(
+    g: (...args: string[]) => Promise<string>,
+    remote: string,
+  ): Promise<void> {
+    if (this.filterWarned) return
+    // `--missing=print` lists what was left out without fetching it.
+    const listed = await g(
+      'rev-list',
+      '--objects',
+      '--missing=print',
+      '-n',
+      '1',
+      remote,
+    )
+    if (listed.split('\n').some((line) => line.startsWith('?'))) return
+    if (!(await g('ls-tree', remote)).includes(' blob ')) return
+    this.filterWarned = true
+    ;(this.options.log ?? console.log)(
+      'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the snapshots in its last commits; allow it on the server with git config uploadpack.allowFilter true',
+    )
   }
 
   /**
@@ -1482,6 +1541,7 @@ export class Backups {
         `+refs/heads/${setting.branch}:refs/remotes/backup/head`,
       )
       remote = (await g('rev-parse', 'refs/remotes/backup/head')).trim()
+      await this.checkFilter(g, remote)
     } catch (error) {
       if (error instanceof GitTimedOut) throw error
       // A branch that does not exist yet starts with the first backup.

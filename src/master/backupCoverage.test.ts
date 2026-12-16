@@ -91,7 +91,7 @@ const CONFIGURATION = [
   'ssh_certificates',
 ]
 /**
- * History and state no settings edit writes, backed up by the hourly tick.
+ * History and state no settings edit writes, backed up by the half-hourly tick.
  * `build_numbers` and `build_number_last` are mostly the numbers runs
  * issue; a seed writes them too, and its audit row backs it up.
  * `mesh_certificates` are the certificates the master issues and renews,
@@ -788,7 +788,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22e an hour of an idle master keeps its digest, and the hourly tick records unchanged and checks the remote', async () => {
+    it('U13.22e an hour of an idle master keeps its digest, and the half-hourly tick records unchanged and checks the remote', async () => {
       const master = c.master.master!
       const db = master.database.db
       // Whatever settles after the setup (the project's first poll) is in the last push.
@@ -971,7 +971,7 @@ describe('Backup coverage of the 1.x master schema', function () {
           branch: 'backups',
         })
         // The save's new deploy key is untried, so it schedules nothing: a
-        // plain backup tries it and writes the branch, as the hourly one would.
+        // plain backup tries it and writes the branch, as the half-hourly one would.
         await master.backups.backup()
       }
       for (const timer of live()) await fire(timer)
@@ -1362,10 +1362,10 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(runs().at(-1)!.status, 'failed')
       await advance(60_000)
       unchanged('retry')
-      // The hourly tick.
+      // The half-hourly tick.
       clock += 3_600_000
       await master.backupTick()
-      unchanged('hourly')
+      unchanged('half-hourly')
       // mason backup.
       const status = (await controlRequest(c.master.dir, 'backup')) as {
         backedUp: boolean

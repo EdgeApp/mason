@@ -2080,6 +2080,27 @@ describe('Backups after settings edits, and retries of failed backups', function
     assert.equal(untried(), undefined)
   })
 
+  it('U13.19 the half-hourly tick tries an untried deploy key at once, even within the debounce of the last backup', async () => {
+    const t = await setup({ asMaster: true })
+    const untried = (): string | undefined =>
+      (
+        t.database.db
+          .prepare("SELECT value FROM meta WHERE key='backup_untried_key'")
+          .get() as { value: string } | undefined
+      )?.value
+    await t.backups.backup()
+    const moved = path.join(t.dir, 'moved.git')
+    git(t.dir, 'init', '-q', '--bare', moved)
+    t.clock.now += 30_000
+    await t.settings.set(localOperator, 'backup', { repository: moved })
+    assert(untried() != null)
+    await t.backups.tick()
+    assert.equal(t.runs().length, 2)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(untried(), undefined)
+    assert.equal(t.live().length, 0, 'on no timer')
+  })
+
   it('U13.19 a save that moves the deploy key to another repository cancels a debounce scheduled before it; a retry stays', async () => {
     const t = await setup({ asMaster: true })
     await t.backups.backup()
@@ -2448,6 +2469,8 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     }>
     timers: Array<{ at: number; fn: () => void }>
     commits: () => number
+    /** Runs before each git call, in its directory. */
+    hooks: { before?: (args: string[], cwd: string) => void }
   }> => {
     const dir = root('backup-clone-')
     const bare = path.join(dir, 'backup.git')
@@ -2474,6 +2497,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       snapshotBytes?: number
     }> = []
     const timers: Array<{ at: number; fn: () => void }> = []
+    const hooks: { before?: (args: string[], cwd: string) => void } = {}
     const backups = new Backups({
       master: database,
       dir: path.join(dir, 'master'),
@@ -2496,6 +2520,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       git: async (args, { cwd, env }): Promise<string> => {
         const call: (typeof calls)[number] = { args }
         calls.push(call)
+        hooks.before?.(args, cwd)
         if (args.includes('push')) {
           // What the clone holds when it pushes: the fetched history and the new snapshot.
           const counted = (
@@ -2537,7 +2562,17 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       calls,
       timers,
       commits,
+      hooks,
     }
+  }
+  const FILTER_IGNORED = /ignores partial clone/
+  /** A directory the test's user cannot empty; `unlock` makes it removable again. */
+  const lock = (dir: string): (() => void) => {
+    const locked = path.join(dir, 'locked')
+    mkdirSync(locked, { recursive: true })
+    writeFileSync(path.join(locked, 'file'), 'x')
+    chmodSync(locked, 0o500)
+    return () => chmodSync(locked, 0o700)
   }
 
   it('U13.23 each backup fetches the last five commits without their snapshots, pushes, and deletes its clone; the old clone in the data directory is removed', async () => {
@@ -2626,15 +2661,100 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     )
   })
 
-  it('U13.23 start() deletes the clones a master that stopped mid-push left, and nothing else in scratch', async () => {
+  it('U13.23 start() deletes the clones and work directories a master that stopped mid-backup left, and nothing else in scratch', async () => {
     const t = await setup()
     const scratch = path.join(t.dir, 'master', 'scratch')
     mkdirSync(path.join(scratch, 'backup-clone-abc123', '.git'), {
       recursive: true,
     })
+    // A work directory holds the deploy key and, mid-snapshot, the plain database.
+    mkdirSync(path.join(scratch, 'backup-Xy12Zw'), { recursive: true })
+    writeFileSync(path.join(scratch, 'backup-Xy12Zw', 'deploy_key'), 'x')
+    mkdirSync(path.join(scratch, 'backup-restore-x'))
     writeFileSync(path.join(scratch, 'keep.txt'), 'x')
     t.backups.start()
-    assert.deepEqual(readdirSync(scratch), ['keep.txt'])
+    assert.deepEqual(readdirSync(scratch).sort(), [
+      'backup-restore-x',
+      'keep.txt',
+    ])
+  })
+
+  it("U13.23 start() during a backup leaves that backup's work directory and clone alone", async () => {
+    const t = await setup()
+    let started = false
+    t.hooks.before = (args): void => {
+      if (args.includes('fetch') && !started) {
+        started = true
+        t.backups.start()
+      }
+    }
+    const status = await t.backups.backup()
+    assert(started)
+    assert.equal(status.backedUp, true, status.lastFailure?.error)
+    assert.equal(t.commits(), 1)
+  })
+
+  it("U13.23 a clone or old clone that cannot be removed is logged and never changes a backup's outcome", async function () {
+    if (process.getuid?.() === 0) this.skip()
+    const t = await setup()
+    const unlockLegacy = lock(path.join(t.dir, 'master', 'backup-repo'))
+    let unlockClone: (() => void) | undefined
+    t.hooks.before = (args, cwd): void => {
+      if (args.includes('push')) unlockClone = lock(cwd)
+    }
+    try {
+      t.backups.start()
+      const status = await t.backups.backup()
+      assert.equal(status.backedUp, true, status.lastFailure?.error)
+      assert.equal(t.commits(), 1)
+      assert.equal(
+        t.calls.filter((call) => call.args.includes('push')).length,
+        1,
+        'pushed once, not retried',
+      )
+      assert(
+        t.logged.some((line) =>
+          /old backup clone .* could not be removed/.test(line),
+        ),
+        t.logged.join('\n'),
+      )
+      assert(
+        t.logged.some((line) =>
+          /scratch directory could not be removed/.test(line),
+        ),
+        t.logged.join('\n'),
+      )
+    } finally {
+      unlockLegacy()
+      unlockClone?.()
+    }
+  })
+
+  it('U13.23 a backup recorded later than now (the clock stepped back) counts as now: the tick waits one debounce', async () => {
+    const t = await setup()
+    await t.backups.backup()
+    t.clock.now -= 86_400_000
+    t.database.audit(localOperator, 'run.start', 'x')
+    await t.backups.tick()
+    assert.equal(t.timers.length, 1)
+    assert.equal(t.timers[0]!.at, t.clock.now + 120_000)
+  })
+
+  it('U13.23 a repository that ignores the partial-clone filter is logged once, and backups still push', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    assert(!t.logged.some((line) => FILTER_IGNORED.test(line)))
+    git(t.dir, '-C', t.bare, 'config', 'uploadpack.allowFilter', 'false')
+    for (let n = 0; n < 2; n++) {
+      t.clock.now += 3_600_000
+      assert.equal((await t.backups.backup()).backedUp, true)
+    }
+    assert.equal(t.commits(), 3)
+    assert.equal(
+      t.logged.filter((line) => FILTER_IGNORED.test(line)).length,
+      1,
+      t.logged.join('\n'),
+    )
   })
 
   it('U13.23 a commit the master did not write is refused at any depth: a head it does not know fetches the whole history, without files', async () => {

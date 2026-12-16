@@ -2008,8 +2008,15 @@ It keeps no clone of that repository: each backup fetches the branch's last
 5 commits without their files (`--depth 5 --filter=blob:none`) into a
 directory in its scratch space, commits `latest.enc` and today's
 `daily/YYYY-MM-DD.enc`, pushes, and deletes the directory, whether the push
-succeeded or not. A `backup-repo` clone an older master left in the data
-directory is deleted.
+succeeded or not. When those 5 commits do not reach the last head the
+master pushed or saw, it fetches the whole history, still without files,
+so every commit on the branch is checked to be its own. A `backup-repo`
+clone an older master left in the data directory is deleted, and so are
+work directories and clones a master that stopped mid-backup left in
+scratch. The repository must allow partial clone, as GitHub does; a
+self-hosted bare repository needs `git config uploadpack.allowFilter true`,
+and without it each backup downloads the snapshots in those commits (the
+master logs this once).
 
 | Method and path                        | What it does                                                                   | Permission        |
 | -------------------------------------- | ------------------------------------------------------------------------------ | ----------------- |
@@ -2026,7 +2033,7 @@ directory is deleted.
 | `repository`      | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters                             |
 | `branch`          | a branch name (default `master`)                                                                                             |
 | `auth`            | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)                               |
-| `debounceSeconds` | optional, 10 to 3600 (default 1800): how long after the previous backup any change backs up; a `PUT` without it keeps it |
+| `debounceSeconds` | optional, 10 to 3600 (default 1800): how long after the previous backup any change backs up (a settings edit at once; runs and builds at the next half-hourly check); a `PUT` without it keeps it |
 
 The setting answers with the deploy key's public half as `deployKey`, to add
 to the repository, together with the status:
