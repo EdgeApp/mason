@@ -2642,6 +2642,59 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     assert(deepened[0]!.args.includes('--filter=blob:none'))
   })
 
+  it('U13.23 a commit the master did not write is refused when a merge brings it in deeper than the window', async () => {
+    const t = await setup()
+    assert.equal((await t.backups.backup()).backedUp, true)
+    const work = path.join(t.dir, 'merger')
+    git(t.dir, 'clone', '-q', '--branch', 'backups', t.bare, work)
+    const own = `master+${createHash('sha256').update('mldsa65:test').digest('hex').slice(0, 16)}@mason.invalid`
+    const as = (address: string): string[] => [
+      '-c',
+      'user.name=x',
+      '-c',
+      `user.email=${address}`,
+      '-c',
+      'commit.gpgsign=false',
+    ]
+    // A side history: someone else's commit under more of the master's own
+    // than one clone fetches, merged under the head the master knows.
+    git(work, 'checkout', '-q', '--orphan', 'side')
+    for (let n = 0; n <= CLONE_DEPTH; n++) {
+      writeFileSync(path.join(work, 'note'), String(n))
+      git(work, 'add', 'note')
+      git(
+        work,
+        ...as(n === 0 ? 'someone@example.com' : own),
+        'commit',
+        '-qm',
+        `s${n}`,
+      )
+    }
+    git(work, 'checkout', '-q', 'backups')
+    git(
+      work,
+      ...as(own),
+      'merge',
+      '-q',
+      '-s',
+      'ours',
+      '--allow-unrelated-histories',
+      '-m',
+      'merge',
+      'side',
+    )
+    git(work, 'push', '-q', 'origin', 'backups')
+    const before = t.commits()
+    const status = await t.backups.backup()
+    assert.equal(status.backedUp, false)
+    assert.match(status.lastFailure!.error, /did not write/)
+    assert.equal(t.commits(), before)
+    assert.equal(
+      t.calls.filter((call) => call.args.includes('--unshallow')).length,
+      1,
+    )
+  })
+
   it('U13.23 with no record of the branch, a backup fetches its whole history without files, finds only its own commits, and pushes', async () => {
     const t = await setup()
     for (let n = 0; n < CLONE_DEPTH + 2; n++)

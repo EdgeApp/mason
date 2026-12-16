@@ -1407,12 +1407,38 @@ export class Backups {
   }
 
   /**
+   * Whether the shallow clone holds every commit the branch gained after
+   * `known`: `known` was fetched, and no commit after it sits on the
+   * window's edge, whose parents were left out. A merge reaches the edge
+   * through its other parents even when `known` is its first parent's.
+   */
+  private async windowCovers(
+    g: (...args: string[]) => Promise<string>,
+    repo: string,
+    remote: string,
+    known: string,
+  ): Promise<boolean> {
+    const fetched = (await g('rev-list', remote)).split('\n')
+    if (!fetched.includes(known)) return false
+    const edge = new Set(
+      readFileSync(path.join(repo, '.git', 'shallow'), 'utf8')
+        .split('\n')
+        .filter((line) => line !== ''),
+    )
+    const after = (await g('rev-list', remote, `^${known}`))
+      .split('\n')
+      .filter((line) => line !== '')
+    return !after.some((commit) => edge.has(commit))
+  }
+
+  /**
    * `known` is the branch's head as this master last pushed or saw it. The
    * commits after it are among the fetched ones when it is too, and the
    * ones before it were checked when it was pushed; when it is not (another
-   * writer pushed more than `CLONE_DEPTH` commits, or the master has no
-   * record), the clone fetches the branch's whole history, still without
-   * files, so a commit the master did not write is found at any depth.
+   * writer pushed more than `CLONE_DEPTH` commits, a merge brought in a
+   * deeper side history, or the master has no record), the clone fetches
+   * the branch's whole history, still without files, so a commit the
+   * master did not write is found at any depth.
    */
   private async commitIn(
     repo: string,
@@ -1463,10 +1489,12 @@ export class Backups {
       if (listed.trim() !== '') throw error
     }
     if (remote != null) {
-      const fetched = (await g('rev-list', remote)).split('\n')
+      // The whole history is fetched (still without files) unless every
+      // commit since the head this master knows is in the shallow window:
+      // a merge can bring in a side history deeper than the window.
       if (
-        (known == null || !fetched.includes(known)) &&
-        (await g('rev-parse', '--is-shallow-repository')).trim() === 'true'
+        (await g('rev-parse', '--is-shallow-repository')).trim() === 'true' &&
+        (known == null || !(await this.windowCovers(g, repo, remote, known)))
       )
         await g(
           'fetch',
