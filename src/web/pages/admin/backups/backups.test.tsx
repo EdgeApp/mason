@@ -44,7 +44,7 @@ describe('Backups', () => {
     )
     await screen.findByRole('region', { name: 'Encrypted backup' })
     within(main()).getByText(
-      'The master encrypts a snapshot of its database and pushes it to a git repository within two minutes of a settings change, and every hour when anything else changed. Add the deploy key below to that repository with write access.',
+      'The master encrypts a snapshot of its database and pushes it to a git repository within 30 minutes of any change. Add the deploy key below to that repository with write access.',
     )
     assert.match(
       stateLine(),
@@ -172,8 +172,8 @@ describe('Backups', () => {
     assert.equal(within(main()).queryByText(/Deploy key/), null)
   })
 
-  it('says the setting’s debounceSeconds in the intro, two minutes while unset', async () => {
-    assert.equal(debounceText(), 'two minutes')
+  it('says the setting’s debounceSeconds in the intro, 30 minutes while unset', async () => {
+    assert.equal(debounceText(), '30 minutes')
     assert.equal(debounceText(60), 'one minute')
     assert.equal(debounceText(540), 'nine minutes')
     assert.equal(debounceText(600), '10 minutes')
@@ -185,7 +185,7 @@ describe('Backups', () => {
     )
     await screen.findByRole('region', { name: 'Encrypted backup' })
     within(main()).getByText(
-      'The master encrypts a snapshot of its database and pushes it to a git repository within five minutes of a settings change, and every hour when anything else changed. Add the deploy key below to that repository with write access.',
+      'The master encrypts a snapshot of its database and pushes it to a git repository within five minutes of any change. Add the deploy key below to that repository with write access.',
     )
   })
 

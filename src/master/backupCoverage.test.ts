@@ -19,6 +19,7 @@ import {
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
@@ -1181,7 +1182,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       fresh.db.close()
     })
 
-    it('U13.22h a settings change backs up at once when the previous backup is two minutes old or more', async () => {
+    it('U13.22h a settings change backs up at once when the previous backup is 30 minutes old or more', async () => {
       await quiet()
       const master = c.master.master!
       const pushes = commits()
@@ -1262,7 +1263,9 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22i otherwise it backs up two minutes after the previous backup, and a stream of edits backs up every two minutes', async () => {
+    it('U13.22i otherwise it backs up 30 minutes after the previous backup, and a stream of edits backs up every 30 minutes', async () => {
+      const wait = DEBOUNCE_SECONDS * 1000
+      assert.equal(wait, 30 * 60_000)
       await quiet()
       const master = c.master.master!
       await master.backups.backup()
@@ -1270,35 +1273,36 @@ describe('Backup coverage of the 1.x master schema', function () {
       clock += 30_000
       master.people.createGroup(localOperator, { name: 'Debounced group' })
       assert.equal(live().length, 1)
-      assert.equal(live()[0]!.at, previous + 120_000)
+      assert.equal(live()[0]!.at, previous + wait)
       const scheduled = timers.length
       clock += 20_000
       master.keys.create(localOperator, { role: 'developer', name: 'joined' })
       assert.equal(timers.length, scheduled, 'the second edit joined it')
       const pushes = commits()
-      assert.deepEqual(await advance(70_000), [previous + 120_000])
+      assert.deepEqual(await advance(wait - 50_000), [previous + wait])
       assert.equal(commits(), pushes + 1)
-      // A stream of edits every 20 s for six minutes.
+      // A stream of edits every five minutes for an hour and a half.
+      const step = wait / 6
       const started: number[] = []
-      for (let second = 0; second < 360; second += 20) {
-        started.push(...(await advance(20_000)))
+      for (let i = 0; i < 18; i++) {
+        started.push(...(await advance(step)))
         await master.settings.set(localOperator, 'buildNumbers', {
-          countBase: 100 + second,
+          countBase: 100 + i,
         })
       }
-      started.push(...(await advance(130_000)))
+      started.push(...(await advance(wait + 10_000)))
       assert(started.length >= 3, String(started))
       for (let i = 1; i < started.length; i++)
-        assert.equal(started[i]! - started[i - 1]!, 120_000)
+        assert.equal(started[i]! - started[i - 1]!, wait)
       assert.equal(live().length, 0, 'the last backup held the last edit')
       assert.equal(
         (master.settings.value('buildNumbers') as { countBase: number })
           .countBase,
-        440,
+        117,
       )
     })
 
-    it('U13.22j the hourly tick pushes only when the contents changed, and checks the remote with ls-remote when they did not', async () => {
+    it('U13.22j the half-hourly tick pushes only when the contents changed, and checks the remote with ls-remote when they did not', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -1378,7 +1382,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(live().length, 0)
     })
 
-    it('U13.22l a cluster setting change backs up at once when the previous backup is two minutes old or more', async () => {
+    it('U13.22l a cluster setting change backs up at once when the previous backup is 30 minutes old or more', async () => {
       await quiet()
       const master = c.master.master!
       const pushes = commits()
@@ -1873,6 +1877,19 @@ describe('Backup coverage of the 1.x master schema', function () {
     it('U13.22t (U4.6) a restore keeps the addressPairs pool, its labels and the address_assignments rows; an import or a labels change backs up within the debounce, claims and releases do not', async () => {
       await quiet()
       const master = c.master.master!
+      // The reaper's real 30 s tick would close the claim below, for a
+      // machine that does not exist, between the snapshot and the comparison.
+      await master.reaper.stop()
+      try {
+        await addressPairsRestore(master)
+      } finally {
+        master.reaper.start()
+      }
+    })
+
+    const addressPairsRestore = async (
+      master: NonNullable<Cluster['master']['master']>,
+    ): Promise<void> => {
       const db = master.database.db
       assert(SETTINGS_AREAS.includes('addressPairs'))
       assert(HOURLY.includes('address_assignments'))
@@ -1958,7 +1975,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       } finally {
         restored.db.close()
       }
-    })
+    }
 
     it('U13.22z an aws account and cloud.deviceFarm come back from a backup, the secret access key intact; Device Farm sessions are hourly history', async () => {
       const master = c.master.master!
