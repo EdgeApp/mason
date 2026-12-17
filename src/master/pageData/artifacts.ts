@@ -457,3 +457,22 @@ export function projectRunsData(
   })
   return { branches, runs, more: rows.length > limit }
 }
+
+/**
+ * The branches with a run publishing an app ID, each with when its latest
+ * such run was made: one grouped query, every branch, for the branch list
+ * of the Request run sheet.
+ */
+export function builtBranches(
+  db: DatabaseSync,
+  project: string,
+  app: string,
+): Map<string, number> {
+  const { where, args } = publishing(db, project, app)
+  const rows = db
+    .prepare(
+      `SELECT j.branch,MAX(j.created) AS at FROM jobs j JOIN projects p ON p.id=j.project_id WHERE p.slug=? AND j.workflow NOT LIKE '@%'${where} GROUP BY j.branch`,
+    )
+    .all(project, ...args) as Array<{ branch: string; at: number }>
+  return new Map(rows.map((row) => [row.branch, Number(row.at)]))
+}
