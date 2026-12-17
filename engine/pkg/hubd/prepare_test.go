@@ -490,11 +490,23 @@ func TestPrepare_IdleReReadAtStaleAge(t *testing.T) {
 	env.settled()
 	shells, sessions := env.shells.Load(), env.sessions.Load()
 	env.clock.advance(29 * time.Minute)
+	// The tick wakes the idle iPhone (one maintenance session) and keeps
+	// the address it has, which is not due; the Pixel is not read.
+	env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		return statusWithIP("10.10.6.99"), nil
+	})
 	env.s.prep.tick()
 	env.settled()
-	if env.shells.Load() != shells || env.sessions.Load() != sessions {
-		t.Fatal("read at 29 minutes")
+	if env.shells.Load() != shells || env.sessions.Load() != sessions+1 {
+		t.Fatalf("at 29 minutes: shells %d sessions %d, want only the wake", env.shells.Load()-shells, env.sessions.Load()-sessions)
 	}
+	if d := env.device("IPHONE-1"); d.Address == nil || d.Address.IPv4 != iphoneIP || d.Address.ReadAt != env.at(-29*time.Minute) {
+		t.Fatalf("the wake read the address: %+v", d.Address)
+	}
+	env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		return statusWithIP(iphoneIP), nil
+	})
+	sessions++
 	// At 30 the iPhone's re-read is a maintenance session too; the Pixel
 	// finds no address now, which clears its address and keeps it ready.
 	env.setADB(func(ctx context.Context, serial string) (string, error) { return wlan0NoIP, nil })
@@ -546,15 +558,23 @@ func TestPrepare_LeaseEndReadsBeforeRelease(t *testing.T) {
 	env.waitPrep("PIXEL-1", isState(daemon.PrepReady))
 	env.settled()
 	ctx := context.Background()
-	// A fresh address: the release reads nothing.
+	// A fresh address: the release wakes the iPhone (one maintenance
+	// session) and keeps the address it has.
 	sessions := env.sessions.Load()
 	l := env.lease(env.remote, daemon.LeaseRequest{Device: "IPHONE-1", TTLSec: 3600})
+	env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		attached()
+		return statusWithIP("10.10.6.99"), nil
+	})
 	if _, err := env.remote.ReleaseLease(ctx, l.Lease.ID); err != nil {
 		t.Fatal(err)
 	}
 	env.settled()
-	if env.sessions.Load() != sessions {
-		t.Fatal("read a fresh address at the release")
+	if env.sessions.Load() != sessions+1 {
+		t.Fatalf("%d sessions at the release, want the one wake", env.sessions.Load()-sessions)
+	}
+	if d := env.device("IPHONE-1"); !d.Available || d.Address.IPv4 != iphoneIP {
+		t.Fatalf("the wake read a fresh address: %+v", d.Address)
 	}
 	// A stale one: the read runs after the release has answered, and the
 	// phone is unavailable until it is done.
@@ -689,6 +709,9 @@ func TestPrepare_HoldBoundedAndWDAFailureOnReRead(t *testing.T) {
 	if d.Prep.State != daemon.PrepReady || d.Address != nil || d.Prep.Reason != "the address read did not finish in time" {
 		t.Fatalf("after a slow re-read %+v %+v", d.Prep, d.Address)
 	}
+	env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		return statusWithIP(iphoneIP), nil // the release's wake
+	})
 	if _, err := env.remote.ReleaseLease(context.Background(), l.Lease.ID); err != nil {
 		t.Fatal(err)
 	}
