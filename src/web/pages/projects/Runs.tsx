@@ -18,6 +18,7 @@ import { relativeTime } from '../../../shared/format.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import type { Crumb } from '../../layout/Breadcrumbs.js'
 import { Page } from '../../layout/Page.js'
+import { useShell } from '../../layout/ShellContext.js'
 import { useRunStatuses } from '../../live/useRunStatuses.js'
 import { Button } from '../../ui/Button.js'
 import { EmptyState } from '../../ui/EmptyState.js'
@@ -36,7 +37,9 @@ import {
   ProjectPage,
   projectCrumb,
   projectHref,
+  RequestRun,
   Unknown,
+  useOverview,
 } from './project.js'
 
 /** The runs read for a branch, an app ID and how many. */
@@ -328,6 +331,8 @@ export function AppRunsPage(): JSX.Element {
   const { slug = '', appId = '' } = useParams()
   const branch = useBranch()
   const runs = useRuns(slug, branch, appId)
+  const overview = useOverview(slug)
+  const { session } = useShell()
   if (runs.data == null && runs.read.error?.status === 404)
     return (
       <Unknown
@@ -348,10 +353,11 @@ export function AppRunsPage(): JSX.Element {
       heading={
         <span className="m-t-mono m-wrap-any m-title-mono">{appId}</span>
       }
-      description={
-        app == null ? undefined : (
-          <AppHeading name={app.name} platforms={app.platforms} />
-        )
+      description={<AppHeading name={app?.name} platforms={app?.platforms} />}
+      actions={
+        session.permissions.includes('runs.request') ? (
+          <RequestRun overview={overview.data} app={appId} branch={branch} />
+        ) : undefined
       }
     >
       <AppTabs slug={slug} appId={appId} current="runs" />
