@@ -355,7 +355,7 @@ export function entities(
       project: (db, id): Projected | undefined => {
         const row = one(
           db,
-          'SELECT id,project_id,workflow,number,branch,commit_sha,trigger,status,created,started,finished,params,actor,description,graph_key,reason FROM jobs WHERE id=?',
+          'SELECT id,project_id,workflow,number,branch,commit_sha,trigger,status,created,started,finished,params,actor,description,graph_key,reason,app_id FROM jobs WHERE id=?',
           id,
         )
         if (row == null) return undefined

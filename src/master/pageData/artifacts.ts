@@ -323,21 +323,27 @@ export function artifactsListData(
 
 /**
  * Whether the run's own workflow (`workflow`, its `jobs.workflow`) has a
- * stage, in `stages` or `post`, whose `publishes` holds the app ID bound to
- * each `?` (bound twice): `graph` is the run's recorded graph as JSON.
+ * stage, in `stages` or `post`, whose list (`publishes`, or `publishes` and
+ * `buildNumbers`) holds the app ID bound to each `?` (one per part and
+ * list): `graph` is the run's recorded graph as JSON.
  */
-const publishesApp = (graph: string, workflow: string): string =>
+const listsApp = (graph: string, workflow: string, lists: string[]): string =>
   `(${['stages', 'post']
-    .map(
-      (part) =>
-        `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${graph}) THEN ${graph} END,'$.workflows') w, json_each(w.value,'$.${part}') s, json_each(s.value,'$.publishes') pub WHERE json_extract(w.value,'$.name')=${workflow} AND pub.value=?)`,
+    .flatMap((part) =>
+      lists.map(
+        (list) =>
+          `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${graph}) THEN ${graph} END,'$.workflows') w, json_each(w.value,'$.${part}') s, json_each(s.value,'$.${list}') pub WHERE json_extract(w.value,'$.name')=${workflow} AND pub.value=?)`,
+      ),
     )
     .join(' OR ')})`
 
 /**
- * The condition on `jobs j` that its run publishes an app ID, for the
- * database at hand: the master keeps each graph once in `graphs`, named by
- * `jobs.graph_key`; the host's copy keeps it on the run, `jobs.graph`.
+ * The condition on `jobs j` that its run builds an app ID: its workflow
+ * publishes it, or the run was requested for it (`jobs.app_id`) and its
+ * workflow publishes or numbers it. A run that failed the app ID check, or
+ * whose workflow publishes and numbers nothing, is left out. The master
+ * reads its `graph_apps` index; the host's copy keeps each graph on the run,
+ * `jobs.graph`.
  */
 function publishing(
   db: DatabaseSync,
@@ -348,15 +354,15 @@ function publishing(
     db
       .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='graph_key'")
       .get() != null
-  // On the master each of the project's graphs is read once, not once per run.
+  const id = '(SELECT id FROM projects WHERE slug=?)'
   return keyed
     ? {
-        where: ` AND j.graph_key IN (SELECT g.key FROM graphs g WHERE g.project_id=(SELECT id FROM projects WHERE slug=?) AND ${publishesApp('g.graph', 'g.workflow')})`,
-        args: [project, app, app],
+        where: ` AND (j.graph_key IN (SELECT ga.graph_key FROM graph_apps ga WHERE ga.project_id=${id} AND ga.app=? AND ga.kind='publishes') OR (j.app_id=? AND j.graph_key IN (SELECT ga.graph_key FROM graph_apps ga WHERE ga.project_id=${id} AND ga.app=?)))`,
+        args: [project, app, app, project, app],
       }
     : {
-        where: ` AND ${publishesApp('j.graph', 'j.workflow')}`,
-        args: [app, app],
+        where: ` AND (${listsApp('j.graph', 'j.workflow', ['publishes'])} OR (j.app_id=? AND ${listsApp('j.graph', 'j.workflow', ['publishes', 'buildNumbers'])}))`,
+        args: [app, app, app, app, app, app, app],
       }
 }
 

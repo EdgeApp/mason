@@ -9,6 +9,8 @@ import { localOperator } from '../master/roles.js'
 import { Link, LinkError } from '../link/link.js'
 import { mergePages, type Sync } from '../master/changes.js'
 import { withoutListedKeys } from '../master/hosts.js'
+import { runPageData } from '../node/readApi.js'
+import { hostReader } from './reads.js'
 
 const root = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'pages-'))
@@ -752,5 +754,74 @@ describe('Host syncs larger than one link message', function () {
       master.database.db.prepare("DELETE FROM jobs WHERE id='run-100'").run()
       master.database.change('job', 'run-100', 'delete')
     })
+  })
+})
+
+describe('A run’s app ID on the host', function () {
+  this.timeout(120_000)
+  let c: Cluster
+  let host: RunningNode
+  before(async () => {
+    c = await cluster(path.join(root(), 'cluster'))
+    host = await c.startHost('host')
+  })
+  after(async () => {
+    await c?.close()
+  })
+
+  it('keeps app_id from the master’s change record, and its run page data carries appId and the project’s app IDs', async () => {
+    const master = c.master.master!
+    master.saveProject(localOperator, 'proof', {
+      name: 'Proof',
+      repository: 'https://github.com/EdgeApp/proof',
+      apps: [
+        { bundleId: 'com.example.proof', name: 'Proof', platforms: ['ios'] },
+        {
+          bundleId: 'com.example.proof.beta',
+          name: 'Proof Beta',
+          platforms: ['android'],
+        },
+      ],
+    })
+    const project = master.projects.get('proof').id
+    const db = master.database.db
+    master.database.transaction(() => {
+      db.prepare(
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,request,app_id) VALUES('with-app',?,'build',1,'master','request','succeeded',?,'{}','com.example.proof.beta'),('without-app',?,'build',2,'master','push','succeeded',?,'{}',NULL)",
+      ).run(project, master.database.now(), project, master.database.now())
+      master.database.change('job', 'with-app')
+      master.database.change('job', 'without-app')
+    })
+    await c.until(
+      () =>
+        held(
+          host,
+          "SELECT COUNT(*) n FROM jobs WHERE id IN ('with-app','without-app')",
+        ) === 2 || undefined,
+      20_000,
+      'the runs on the host',
+    )
+    const cache = host.host!.cache.db
+    assert.equal(
+      cache.prepare("SELECT app_id FROM jobs WHERE id='with-app'").get()!
+        .app_id,
+      'com.example.proof.beta',
+    )
+    assert.equal(
+      cache.prepare("SELECT app_id FROM jobs WHERE id='without-app'").get()!
+        .app_id,
+      null,
+    )
+    const reader = hostReader(host.host!, { testEndpoints: false })
+    const page = runPageData(reader, 'with-app', new Set())!
+    assert.equal(page.appId, 'com.example.proof.beta')
+    assert.deepEqual(page.project.apps, [
+      { bundleId: 'com.example.proof', name: 'Proof' },
+      { bundleId: 'com.example.proof.beta', name: 'Proof Beta' },
+    ])
+    assert.equal(
+      'appId' in runPageData(reader, 'without-app', new Set())!,
+      false,
+    )
   })
 })
