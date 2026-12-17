@@ -1707,6 +1707,7 @@ describe('Node device configuration on the master', function () {
         // Before any report: no probe, Generic only.
         const first = u.devices.browsersView('mldsa65:w')
         assert.equal(first.probe, null)
+        assert.equal(u.devices.view('mldsa65:w').browsers, 0)
         assert.deepEqual(first.supported, ['generic'])
         assert.equal(first.total, 0)
         assert.equal(first.sets.hevc, 0)
@@ -1730,6 +1731,7 @@ describe('Node device configuration on the master', function () {
         assert.equal(saved.total, 5)
         assert.equal(saved.pending, true)
         assert.deepEqual(saved.withdrawn, [])
+        assert.equal(u.devices.view('mldsa65:w').browsers, 5)
         assert.deepEqual(saved.supported, [
           'generic',
           'gpu',
@@ -1771,6 +1773,9 @@ describe('Node device configuration on the master', function () {
         ])
         assert.equal(withdrawn.total, 3)
         assert.deepEqual(withdrawn.sets, ALL)
+        // The devices view counts the browsers it offers: the supported
+        // sets' total, the withdrawn sets left out.
+        assert.equal(u.devices.view('mldsa65:w').browsers, 3)
         // Saving the withdrawn sets unchanged passes; raising one does not.
         u.devices.setBrowsers(manager, 'mldsa65:w', {
           sets: { ...ALL, gpu: 4 },

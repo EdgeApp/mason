@@ -4182,6 +4182,8 @@ the master's own engine, for a caller that does not know the master's
 fingerprint (the Test devices page). Every change writes an audit row
 (`testDevices.config`) and is backed up within the debounce.
 `GET /api/v2/nodes` counts each node's shared devices in `sharedDevices`.
+`browsers` counts the headless browsers the node offers: the supported
+sets' counts, without a set whose capability is no longer detected.
 
 ```ts
 import type { NodeDevicesView } from "@mason/api";
@@ -4226,6 +4228,7 @@ export const view: NodeDevicesView = {
   engine: { adbPath: "/opt/android/platform-tools/adb" },
   applied: { revision: 4, at: 1793450000200 },
   pending: false,
+  browsers: 2,
 };
 ```
 
