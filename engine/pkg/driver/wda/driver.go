@@ -247,6 +247,17 @@ func (d *Driver) EnsureSession(appID string) error {
 		"shouldWaitForQuiescence": false,
 		"waitForIdleTimeout":      0,
 	})
+	// A real phone may sit locked or in StandBy (a SpringBoard restart
+	// comes up locked): wake it to the home screen once per session, so
+	// the flow's launchApp or openLink runs as on an unlocked phone. A
+	// passcode phone cannot be woken, so a failure only warns.
+	if d.info != nil && !d.info.IsSimulator && !d.isTV {
+		if err := d.wakeLockedScreen(""); err != nil {
+			logger.Warn("WDA session start: could not wake the screen: %v", err)
+		} else {
+			logger.Info("WDA session start: woke the screen to the home screen")
+		}
+	}
 	return nil
 }
 
