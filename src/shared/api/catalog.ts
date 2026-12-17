@@ -76,6 +76,8 @@ export interface CatalogBuild {
   size: number
   variant: string
   run: string | null
+  /** The number of the run that published it; null with no run, or one no longer held. */
+  runNumber: number | null
   /** For a build that is only downloaded: what it runs on. */
   download?: string
   /** Whether the selected device (or none, off iOS) may install it. */
@@ -220,6 +222,8 @@ export const asCatalogBuild = asObject<CatalogBuild>({
   size: asNumber,
   variant: asString,
   run: asNullable(asString),
+  // A host older than its master answers without it.
+  runNumber: asOptional(asNullable(asNumber), null),
   download: asOptional(asString),
   eligible: asBoolean,
   token: asOptional(asString),

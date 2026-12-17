@@ -4,6 +4,7 @@ import { afterEach, describe, it } from 'mocha'
 import { useRef, useState, type JSX } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { matchMedia, narrow } from '../test/render.js'
+import { popoverCalls } from '../test/setup.js'
 import { Alert } from './Alert.js'
 import { Dialog } from './Dialog.js'
 import { Menu, TYPEAHEAD_MS, type MenuEntry } from './Menu.js'
@@ -146,6 +147,292 @@ describe('The overlay dialog', () => {
   })
 })
 
+/** Stylesheet rules for one test: jsdom computes styles from them. */
+function withStyle(css: string): () => void {
+  const style = document.createElement('style')
+  style.textContent = css
+  document.head.append(style)
+  return () => style.remove()
+}
+
+/** Logs the order of a <dialog>'s modality and popover calls. */
+function watchDialog(dialog: HTMLDialogElement): string[] {
+  const calls: string[] = []
+  for (const name of [
+    'close',
+    'showModal',
+    'showPopover',
+    'hidePopover',
+  ] as const) {
+    const original = dialog[name].bind(dialog)
+    dialog[name] = (): void => {
+      calls.push(name)
+      original()
+    }
+  }
+  return calls
+}
+
+describe('The overlay dialog’s exit', () => {
+  afterEach(() => {
+    popoverCalls.length = 0
+  })
+
+  /** A dialog whose surface animates its exit (the inline animation-duration), and a page button. */
+  function Leaving({
+    onExited,
+    scrimAnimates = false,
+  }: {
+    onExited: () => void
+    scrimAnimates?: boolean
+  }): JSX.Element {
+    return (
+      <Opener>
+        {(isOpen, close) => (
+          <>
+            <button>Elsewhere</button>
+            <Dialog
+              open={isOpen}
+              onClose={close}
+              label="Rename"
+              onExited={onExited}
+              {...(scrimAnimates ? { scrimClassName: 'm-test-scrim' } : {})}
+            >
+              <form
+                className="m-formsheet"
+                style={{ animationDuration: '300ms' }}
+                onSubmit={(event) => event.preventDefault()}
+              >
+                <input aria-label="Name" />
+                <span className="inner">
+                  <i>inside</i>
+                </span>
+                <button type="submit">Save</button>
+              </form>
+            </Dialog>
+          </>
+        )}
+      </Opener>
+    )
+  }
+
+  it('stops being modal, turns inert and gives focus back at once, then leaves on its surface’s own animationend', async () => {
+    let exited = 0
+    render(<Leaving onExited={() => exited++} />)
+    const trigger = await open()
+    const dialog = document.querySelector('dialog')!
+    assert.equal(dialog.getAttribute('popover'), 'manual')
+    const calls = watchDialog(dialog)
+    popoverCalls.length = 0
+    await act(async () => fireEvent.keyDown(dialog, { key: 'Escape' }))
+    assert.equal(state(), 'closed')
+    // Still drawn, with what it showed, but no longer modal and inert.
+    assert.equal(document.querySelector('dialog'), dialog)
+    const save = screen.getByRole('button', { name: 'Save', hidden: true })
+    assert.equal(dialog.open, false)
+    assert.equal(dialog.hasAttribute('inert'), true)
+    assert.equal(save.closest('[inert]'), dialog)
+    assert.equal(
+      dialog.querySelector('.m-scrim')!.hasAttribute('data-leaving'),
+      true,
+    )
+    assert.deepEqual(calls, ['close', 'showPopover'])
+    assert.deepEqual(popoverCalls, [['show', dialog]])
+    assert.equal(dialog.hasAttribute('data-test-popover-open'), true)
+    // The focus step ran after showPopover(), whose blur would have undone it.
+    assert.equal(document.activeElement, trigger)
+    assert.equal(dialog.contains(document.activeElement), false)
+    // An animationend bubbling from inside the surface is not the surface's.
+    await act(async () =>
+      fireEvent.animationEnd(dialog.querySelector('.inner i')!),
+    )
+    assert.equal(document.querySelector('dialog'), dialog)
+    assert.equal(exited, 0)
+    await act(async () =>
+      fireEvent.animationEnd(dialog.querySelector('.m-formsheet')!),
+    )
+    assert.equal(document.querySelector('dialog'), null)
+    assert.deepEqual(calls, ['close', 'showPopover', 'hidePopover'])
+    assert.deepEqual(popoverCalls, [
+      ['show', dialog],
+      ['hide', dialog],
+    ])
+    assert.equal(exited, 1)
+    assert.equal(document.activeElement, trigger)
+  })
+
+  it('waits for the scrim’s own exit too, and leaves focus where the page moved it', async () => {
+    const restore = withStyle('.m-test-scrim { animation-duration: 0.3s; }')
+    try {
+      let exited = 0
+      render(<Leaving onExited={() => exited++} scrimAnimates />)
+      await open()
+      const dialog = document.querySelector('dialog')!
+      await act(async () => fireEvent.keyDown(dialog, { key: 'Escape' }))
+      // The page is live during the exit: something there takes focus.
+      const elsewhere = screen.getByRole('button', { name: 'Elsewhere' })
+      elsewhere.focus()
+      await act(async () =>
+        fireEvent.animationEnd(dialog.querySelector('.m-formsheet')!),
+      )
+      assert.equal(document.querySelector('dialog'), dialog)
+      assert.equal(exited, 0)
+      await act(async () =>
+        fireEvent.animationEnd(dialog.querySelector('.m-scrim')!),
+      )
+      assert.equal(document.querySelector('dialog'), null)
+      assert.equal(exited, 1)
+      assert.equal(document.activeElement, elsewhere)
+    } finally {
+      restore()
+    }
+  })
+
+  it('reopens on the same <dialog> while it leaves', async () => {
+    render(<Leaving onExited={() => undefined} />)
+    await open()
+    const dialog = document.querySelector('dialog')!
+    const calls = watchDialog(dialog)
+    await act(async () => fireEvent.keyDown(dialog, { key: 'Escape' }))
+    assert.equal(dialog.hasAttribute('inert'), true)
+    await open()
+    assert.equal(state(), 'open')
+    assert.equal(document.querySelector('dialog'), dialog)
+    assert.equal(dialog.open, true)
+    assert.equal(dialog.hasAttribute('inert'), false)
+    assert.equal(
+      dialog.querySelector('.m-scrim')!.hasAttribute('data-leaving'),
+      false,
+    )
+    assert.deepEqual(calls, [
+      'close',
+      'showPopover',
+      'hidePopover',
+      'showModal',
+    ])
+    assert.equal(
+      document.activeElement,
+      screen.getByRole('textbox', { name: 'Name' }),
+    )
+  })
+
+  it('leaves at once with no animation, as jsdom draws it', async () => {
+    let exited = 0
+    render(
+      <Opener>
+        {(isOpen, close) => (
+          <Dialog
+            open={isOpen}
+            onClose={close}
+            label="Plain"
+            onExited={() => exited++}
+          >
+            <div className="panel">
+              <button>Done</button>
+            </div>
+          </Dialog>
+        )}
+      </Opener>,
+    )
+    const trigger = await open()
+    const dialog = document.querySelector('dialog')!
+    popoverCalls.length = 0
+    await act(async () => fireEvent.keyDown(dialog, { key: 'Escape' }))
+    assert.equal(document.querySelector('dialog'), null)
+    assert.deepEqual(popoverCalls, [
+      ['show', dialog],
+      ['hide', dialog],
+    ])
+    assert.equal(exited, 1)
+    assert.equal(document.activeElement, trigger)
+  })
+
+  it('gives focus back when its owner removes it while open, and none when it was never drawn', async () => {
+    function Owner(): JSX.Element {
+      const [mounted, setMounted] = useState(true)
+      const [isOpen, setOpen] = useState(false)
+      return (
+        <>
+          <button onClick={() => setOpen(true)}>Open</button>
+          <button onClick={() => setMounted(false)}>Remove</button>
+          {mounted && (
+            <Dialog
+              open={isOpen}
+              onClose={() => setMounted(false)}
+              label="Owned"
+            >
+              <div className="panel">
+                <input aria-label="Field" />
+              </div>
+            </Dialog>
+          )}
+        </>
+      )
+    }
+    const { unmount } = render(<Owner />)
+    const trigger = await open()
+    assert.equal(
+      document.activeElement,
+      screen.getByRole('textbox', { name: 'Field' }),
+    )
+    await act(async () =>
+      fireEvent.keyDown(document.querySelector('dialog')!, { key: 'Escape' }),
+    )
+    assert.equal(document.querySelector('dialog'), null)
+    assert.equal(document.activeElement, trigger)
+    unmount()
+    // Never drawn: removing it moves no focus.
+    render(<Owner />)
+    const remove = screen.getByRole('button', { name: 'Remove' })
+    remove.focus()
+    await act(async () => remove.click())
+    assert.equal(document.activeElement, remove)
+  })
+
+  it('gives focus to the sheet’s opener when Discard closes the Alert and its sheet together', async () => {
+    render(
+      <Opener>
+        {(isOpen, close) => (
+          <Sheet open={isOpen} onClose={close} title="Edit" dirty>
+            <p>fields</p>
+          </Sheet>
+        )}
+      </Opener>,
+    )
+    const trigger = await open()
+    const closeButton = screen.getByRole('button', { name: 'Close' })
+    closeButton.focus()
+    await act(async () => closeButton.click())
+    await act(async () =>
+      screen.getByRole('button', { name: 'Discard' }).click(),
+    )
+    assert.equal(state(), 'closed')
+    assert.equal(document.querySelector('dialog'), null)
+    assert.equal(document.activeElement, trigger)
+  })
+
+  it('gives focus back to the sheet’s Close when Keep editing closes only the Alert', async () => {
+    render(
+      <Opener>
+        {(isOpen, close) => (
+          <Sheet open={isOpen} onClose={close} title="Edit" dirty>
+            <p>fields</p>
+          </Sheet>
+        )}
+      </Opener>,
+    )
+    await open()
+    const closeButton = screen.getByRole('button', { name: 'Close' })
+    closeButton.focus()
+    await act(async () => closeButton.click())
+    await act(async () =>
+      screen.getByRole('button', { name: 'Keep editing' }).click(),
+    )
+    assert.equal(state(), 'open')
+    assert.equal(document.activeElement, closeButton)
+  })
+})
+
 describe('Sheets', () => {
   it('names itself by its title, has a visible Close, and a footer', async () => {
     render(
@@ -234,6 +521,95 @@ describe('Sheets', () => {
       fireEvent.pointerMove(head, { clientY: 100 + DRAG_TO_CLOSE + 20 })
       await act(async () => fireEvent.pointerUp(head))
       assert.equal(state(), 'closed')
+    } finally {
+      restore()
+    }
+  })
+
+  it('marks a drag, springs a short one back, and leaves a clean sheet from where it was dragged', async () => {
+    const restore = matchMedia(narrow)
+    // The sheet's exit animates, so its leaving frame can be read.
+    const unstyle = withStyle('.m-formsheet { animation-duration: 0.3s; }')
+    try {
+      let exited = 0
+      render(
+        <Opener>
+          {(isOpen, close) => (
+            <Sheet
+              open={isOpen}
+              onClose={close}
+              title="Stage"
+              onExited={() => exited++}
+            >
+              <p>list</p>
+            </Sheet>
+          )}
+        </Opener>,
+      )
+      await open()
+      const head = document.querySelector<HTMLElement>('.m-formsheet__head')!
+      const sheet = document.querySelector<HTMLElement>('.m-formsheet')!
+      fireEvent.pointerDown(head, { clientY: 100 })
+      assert.equal(sheet.hasAttribute('data-dragging'), true)
+      fireEvent.pointerMove(head, { clientY: 140 })
+      assert.equal(sheet.style.getPropertyValue('--m-drag'), '40px')
+      fireEvent.pointerUp(head)
+      assert.equal(sheet.hasAttribute('data-dragging'), false)
+      assert.equal(sheet.style.transform, '')
+      assert.equal(sheet.hasAttribute('data-returned'), true)
+      fireEvent.pointerDown(head, { clientY: 100 })
+      assert.equal(sheet.hasAttribute('data-returned'), false)
+      fireEvent.pointerMove(head, { clientY: 100 + DRAG_TO_CLOSE + 20 })
+      await act(async () => fireEvent.pointerUp(head))
+      assert.equal(state(), 'closed')
+      // Leaving, it keeps the drag its exit starts from.
+      assert.equal(
+        sheet.style.getPropertyValue('--m-drag'),
+        `${DRAG_TO_CLOSE + 20}px`,
+      )
+      assert.equal(sheet.hasAttribute('data-returned'), false)
+      await act(async () => fireEvent.animationEnd(sheet))
+      assert.equal(document.querySelector('dialog'), null)
+      assert.equal(exited, 1)
+      // Opened again, it rests where a sheet rests.
+      await open()
+      const again = document.querySelector<HTMLElement>('.m-formsheet')!
+      assert.equal(again.style.getPropertyValue('--m-drag'), '')
+      assert.equal(again.style.transform, '')
+    } finally {
+      unstyle()
+      restore()
+    }
+  })
+
+  it('springs a dirty sheet dragged far back under its Alert, and Keep editing leaves it at rest', async () => {
+    const restore = matchMedia(narrow)
+    try {
+      render(
+        <Opener>
+          {(isOpen, close) => (
+            <Sheet open={isOpen} onClose={close} title="Edit" dirty>
+              <p>fields</p>
+            </Sheet>
+          )}
+        </Opener>,
+      )
+      await open()
+      const head = document.querySelector<HTMLElement>('.m-formsheet__head')!
+      const sheet = document.querySelector<HTMLElement>('.m-formsheet')!
+      fireEvent.pointerDown(head, { clientY: 100 })
+      fireEvent.pointerMove(head, { clientY: 100 + DRAG_TO_CLOSE + 40 })
+      await act(async () => fireEvent.pointerUp(head))
+      screen.getByRole('alertdialog', { name: 'Discard your changes?' })
+      assert.equal(sheet.hasAttribute('data-dragging'), false)
+      assert.equal(sheet.style.getPropertyValue('--m-drag'), '')
+      assert.equal(sheet.style.transform, '')
+      assert.equal(sheet.hasAttribute('data-returned'), true)
+      await act(async () =>
+        screen.getByRole('button', { name: 'Keep editing' }).click(),
+      )
+      assert.equal(state(), 'open')
+      assert.equal(sheet.style.transform, '')
     } finally {
       restore()
     }

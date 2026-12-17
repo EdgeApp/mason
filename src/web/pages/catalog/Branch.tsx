@@ -26,6 +26,7 @@ import { useResource } from '../../hooks/useResource.js'
 import { Page } from '../../layout/Page.js'
 import { Button, ButtonLink, buttonClass } from '../../ui/Button.js'
 import { EmptyState } from '../../ui/EmptyState.js'
+import { Resize, Reveal } from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import type { IconName } from '../../ui/icons.js'
 import { platformLook } from '../../ui/platform.js'
@@ -121,17 +122,24 @@ type Result =
   | { kind: 'preparing' }
   | { kind: 'refused'; error: ApiError }
 
-/** "4.18.3 (26110902)". */
+/** " · Run 512", the run that published a build; nothing without one. */
+const runSuffix = (run: number | null | undefined): string =>
+  run == null ? '' : ` · Run ${run}`
+
+/** "4.18.3 (26110902) · Run 512". The run is plain text: testers cannot open runs. */
 function Version({
   label,
   number,
+  run,
 }: {
   label: string
   number: string
+  run?: number | undefined
 }): JSX.Element {
   return (
     <span className="m-t-headline">
       {label} <span className="m-t-mono m-tertiary">({number})</span>
+      {run != null && <span className="m-tertiary">{runSuffix(run)}</span>}
     </span>
   )
 }
@@ -180,7 +188,11 @@ function BuildRow({
   const action = actionFor(data, build, branchKey)
   const heading =
     variant == null ? (
-      <Version label={build.version} number={build.buildNumber} />
+      <Version
+        label={build.version}
+        number={build.buildNumber}
+        run={build.runNumber ?? undefined}
+      />
     ) : (
       <Version label={variant} number={build.buildNumber} />
     )
@@ -205,7 +217,7 @@ function BuildRow({
         </button>
       </li>
     )
-  const label = `${action.long} ${build.version} build ${build.buildNumber}${variant == null ? '' : ` (${variant})`}${build.download == null ? '' : ` for the ${build.download}`}`
+  const label = `${action.long} ${build.version} build ${build.buildNumber}${runSuffix(build.runNumber)}${variant == null ? '' : ` (${variant})`}${build.download == null ? '' : ` for the ${build.download}`}`
   const look = primary && action.verb === 'Install' ? 'primary' : 'secondary'
   return (
     <li className="m-list__row m-catalog-build" id={`build-${build.id}`}>
@@ -308,6 +320,9 @@ function Groups({
             <h2 className="m-t-title3" id={titleId}>
               {head.version}{' '}
               <span className="m-t-mono m-tertiary">({head.buildNumber})</span>
+              {head.runNumber != null && (
+                <span className="m-tertiary">{runSuffix(head.runNumber)}</span>
+              )}
             </h2>
             <span className="m-list__sub">
               <Published build={head} /> · {group.length} variants
@@ -531,56 +546,66 @@ export function BranchPage(): JSX.Element {
         )
       }
       description={
-        data == null ? undefined : (
-          <>
-            {`${look.name} builds · newest first`}
-            {note != null && (
-              <>
-                <br />
-                {note}
-              </>
-            )}
-          </>
-        )
+        data == null ? undefined : `${look.name} builds · newest first`
+      }
+      details={
+        // The iOS note grows in and out as the builds' platform changes.
+        <Reveal open={note != null}>
+          <p className="m-page__desc">{note}</p>
+        </Reveal>
       }
     >
       {data != null && (
         <PlatformSwitch platforms={data.platforms} chosen={platform} to={to} />
       )}
-      {result != null && (
-        <ResultCard
-          result={result}
-          appName={appName}
-          busy={preparing}
-          onPrepare={(buildId) => void prepare(buildId)}
-          onDismiss={() => setResult(undefined)}
-        />
-      )}
-      <Stale stale={read.stale}>
-        {id == null || key === '' ? (
-          <CatalogState icon="search" title="This app is unavailable">
-            It may have been removed, or your groups no longer include it.
-          </CatalogState>
-        ) : data != null ? (
-          data.builds.length === 0 ? (
-            <CatalogState icon="inventory_2" title={`No ${look.name} builds`}>
-              This branch has no retained builds for the selected platform.
-              Choose another platform or publish a new build.
-            </CatalogState>
-          ) : (
-            <Groups
-              data={data}
-              branchKey={key}
-              busy={busy}
-              onInstall={(build) => void install(build)}
-            />
-          )
-        ) : read.error != null ? (
-          <CatalogRefusal error={read.error} retry={read.reload} />
-        ) : (
-          <Loading label="Loading the branch’s builds" />
+      <Reveal open={result != null}>
+        {result != null && (
+          <Resize>
+            <div className="m-swap" key={result.kind}>
+              <ResultCard
+                result={result}
+                appName={appName}
+                busy={preparing}
+                onPrepare={(buildId) => void prepare(buildId)}
+                onDismiss={() => setResult(undefined)}
+              />
+            </div>
+          </Resize>
         )}
-      </Stale>
+      </Reveal>
+      <Resize>
+        {/* Keyed by the platform on screen, so another platform's rows cross-fade in. */}
+        <div className="m-swap" key={shown}>
+          <Stale stale={read.stale}>
+            {id == null || key === '' ? (
+              <CatalogState icon="search" title="This app is unavailable">
+                It may have been removed, or your groups no longer include it.
+              </CatalogState>
+            ) : data != null ? (
+              data.builds.length === 0 ? (
+                <CatalogState
+                  icon="inventory_2"
+                  title={`No ${look.name} builds`}
+                >
+                  This branch has no retained builds for the selected platform.
+                  Choose another platform or publish a new build.
+                </CatalogState>
+              ) : (
+                <Groups
+                  data={data}
+                  branchKey={key}
+                  busy={busy}
+                  onInstall={(build) => void install(build)}
+                />
+              )
+            ) : read.error != null ? (
+              <CatalogRefusal error={read.error} retry={read.reload} />
+            ) : (
+              <Loading label="Loading the branch’s builds" />
+            )}
+          </Stale>
+        </div>
+      </Resize>
     </Page>
   )
 }

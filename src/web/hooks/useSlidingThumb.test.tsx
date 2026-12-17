@@ -3,11 +3,13 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { useState, type JSX } from 'react'
 import { FilterPills } from '../ui/FilterPills.js'
+import { installResizeObserver } from '../test/setup.js'
 import { SliderTrack } from '../ui/SliderTrack.js'
 
 afterEach(() => {
   cleanup()
-  delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  // A case may install its own; later tests get the shared stub back.
+  installResizeObserver()
 })
 
 /** Lays the options out in a row, 100 px each, in a 400 px track, as jsdom does not lay out. */
