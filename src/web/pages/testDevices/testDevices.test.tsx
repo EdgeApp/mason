@@ -1365,6 +1365,7 @@ function nodeView(fields: Record<string, unknown> = {}): unknown {
     engine: {},
     applied: { revision: 1, at: 1 },
     pending: false,
+    browsers: 0,
     ...fields,
   }
 }
@@ -1625,9 +1626,20 @@ describe('Test devices → Nodes', () => {
         .value,
       '91',
     )
+    // Another field changes: the unchanged minutes still send their seconds.
+    fireEvent.change(within(pixel).getByLabelText(/^Description/), {
+      target: { value: 'Bench' },
+    })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
     await until(() => put != null, 'the PUT')
     assert.equal(put!.devices[0]!.leaseMaxSeconds, 5430)
+    await until(
+      () =>
+        within(sheet)
+          .getByRole('button', { name: 'Save' })
+          .getAttribute('aria-busy') == null,
+      'the save read back',
+    )
     // Changed minutes are sent as minutes.
     put = undefined
     fireEvent.change(within(pixel).getByLabelText(/^Lease maximum/), {
@@ -2337,8 +2349,202 @@ describe('Test devices → Nodes', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'w1’s test devices',
     })
+    fireEvent.change(within(sheet).getByLabelText(/^adb path/), {
+      target: { value: '/usr/bin/adb' },
+    })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
     await within(sheet).findByText('shaping names an unknown secret NOPE')
+  })
+
+  it('reads each line’s shared devices and browsers: 1 shared browser, 0 shared browsers, and the plural', async () => {
+    openNodes({
+      '/api/v2/nodes/master/devices': nodeView({ browsers: 1 }),
+      '/api/v2/nodes/fp-w1/devices': workerView({
+        shared: [
+          ...(workerView() as { shared: unknown[] }).shared,
+          {
+            id: 'u-1',
+            name: 'iPhone',
+            description: '',
+            unshareAfterLease: false,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        browsers: 3,
+      }),
+    })
+    await screen.findByRole('button', { name: 'Edit w2' })
+    const lines = [...document.querySelectorAll('.m-testdevices__line')].map(
+      (line) => line.querySelector('.m-list__main > .m-secondary')?.textContent,
+    )
+    assert.deepEqual(lines, [
+      '0 shared devices · 1 shared browser · mini',
+      '2 shared devices · 3 shared browsers · w1',
+      '1 shared device · 0 shared browsers',
+    ])
+    // The counts sit above the status pills.
+    const main = document.querySelector('.m-testdevices__line .m-list__main')!
+    assert.ok(
+      main.querySelector('.m-secondary + .m-row .m-status'),
+      'the pills below the counts',
+    )
+  })
+
+  it('draws a line’s first load as “Loading…” inside a Resize that then holds the line', async () => {
+    let answer = (): void => undefined
+    const gate = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': async () => {
+        await gate
+        return new Response(JSON.stringify(workerView()))
+      },
+    })
+    await screen.findByRole('button', { name: 'Edit w2' })
+    const rows = [...document.querySelectorAll('ul.m-list > li.m-list__row')]
+    const loading = within(rows[1] as HTMLElement).getByText('Loading…')
+    const resize = loading.closest('.m-resize')!
+    assert.ok(resize.matches('.m-testdevices__resize'))
+    assert.equal(resize.parentElement, rows[1])
+    answer()
+    await screen.findByRole('button', { name: 'Edit w1' })
+    assert.equal(rows[1]!.querySelector('.m-resize'), resize)
+    assert.ok(resize.querySelector(':scope > .m-testdevices__line strong'))
+    assert.equal(within(rows[1] as HTMLElement).queryByText('Loading…'), null)
+  })
+
+  it('closing the editor reads each line again in place: the same li, one read per line, its name and counts kept until the answer replaces them', async () => {
+    let w1Reads = 0
+    let release = (): void => undefined
+    let gate: Promise<void> = Promise.resolve()
+    const app = openNodes({
+      '/api/v2/nodes/fp-w1/devices': async () => {
+        w1Reads += 1
+        const browsers = w1Reads <= 2 ? 1 : 2
+        if (w1Reads > 2) await gate
+        return new Response(JSON.stringify(workerView({ browsers })))
+      },
+    })
+    await screen.findByText(/^1 shared device · 1 shared browser · w1$/)
+    const before = [
+      ...document.querySelectorAll<HTMLElement>('ul.m-list > li.m-list__row'),
+    ]
+    assert.equal(before.length, 3)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    // The editor's own read of w1.
+    await until(() => w1Reads === 2, 'the editor’s read')
+    gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const reads = (): number =>
+      app.node.requests.filter((request) =>
+        /^GET \/api\/v2\/nodes\/[^/]+\/devices$/.test(request),
+      ).length
+    const sent = reads()
+    fireEvent.click(
+      within(sheet.querySelector<HTMLElement>('footer')!).getByRole('button', {
+        name: 'Close',
+      }),
+    )
+    await until(() => reads() === sent + 3, 'one read per line')
+    // While w1's read is out, every line keeps its content: no Loading….
+    assert.equal(screen.queryByText('Loading…'), null)
+    screen.getByText(/^1 shared device · 1 shared browser · w1$/)
+    const during = [
+      ...document.querySelectorAll<HTMLElement>('ul.m-list > li.m-list__row'),
+    ]
+    assert.deepEqual(during, before)
+    assert.ok(before.every((line) => line.isConnected))
+    release()
+    const changed = await screen.findByText(
+      /^1 shared device · 2 shared browsers · w1$/,
+    )
+    assert.ok(before[1]!.contains(changed), 'the count changed in place')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(reads(), sent + 3, 'no second read')
+  })
+
+  it('the editor’s body follows its height in a Resize, from “Loading the node…” to the editor', async () => {
+    let release = (): void => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let w2Reads = 0
+    openNodes({
+      '/api/v2/nodes/fp-w2/devices': async () => {
+        w2Reads += 1
+        if (w2Reads > 1) await gate
+        return new Response(
+          JSON.stringify(
+            workerView({
+              node: {
+                fingerprint: 'fp-w2',
+                name: 'w2',
+                role: 'worker',
+                connected: true,
+              },
+            }),
+          ),
+        )
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w2' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Node' })
+    const loading = within(sheet).getByText('Loading the node…')
+    const resize = loading.parentElement!
+    assert.ok(resize.matches('.m-resize'))
+    release()
+    await within(sheet).findByRole('region', { name: 'Browsers' })
+    assert.ok(resize.isConnected)
+    assert.ok(resize.querySelector(':scope > .m-stack .m-testdevices__editor'))
+    assert.equal(within(sheet).queryByText('Loading the node…'), null)
+  })
+
+  it('Close sets the sheet closed while the editor stays mounted until its exit has played; Edit on another node meanwhile shows that one', async () => {
+    openNodes()
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    let sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
+    // Make its surface animate, as the theme does: the exit then waits.
+    const surface = (): HTMLElement =>
+      document.querySelector<HTMLElement>('dialog .m-largesheet')!
+    surface().style.animationDuration = '300ms'
+    fireEvent.click(
+      within(sheet.querySelector<HTMLElement>('footer')!).getByRole('button', {
+        name: 'Close',
+      }),
+    )
+    // Leaving: still drawn, its scrim marked leaving, not modal any more.
+    await until(
+      () => document.querySelector('.m-scrim[data-leaving]') != null,
+      'the exit',
+    )
+    assert.ok(document.querySelector('dialog')?.hasAttribute('inert'))
+    assert.ok(surface().textContent?.includes('w1’s test devices'))
+    await act(async () => {
+      fireEvent.animationEnd(surface())
+    })
+    await until(() => document.querySelector('dialog') == null, 'unmounted')
+    // Again, and Edit on mini while w1's sheet leaves.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit w1' }))
+    sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
+    surface().style.animationDuration = '300ms'
+    fireEvent.click(
+      within(sheet.querySelector<HTMLElement>('footer')!).getByRole('button', {
+        name: 'Close',
+      }),
+    )
+    await until(
+      () => document.querySelector('.m-scrim[data-leaving]') != null,
+      'the exit',
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Edit mini' }))
+    await screen.findByRole('dialog', { name: 'mini’s test devices' })
+    assert.equal(document.querySelector('.m-scrim[data-leaving]'), null)
   })
 })
 

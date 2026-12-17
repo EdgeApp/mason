@@ -78,7 +78,6 @@ describe('Settings', () => {
         '#nodeTypes',
         '#logs',
         '#testDevices',
-        '#browsers',
         '#testSecrets',
       ],
     )
@@ -95,7 +94,6 @@ describe('Settings', () => {
       'nodeTypes',
       'logs',
       'testDevices',
-      'browsers',
       'testSecrets',
     ])
       assert.ok(document.getElementById(id), id)
@@ -106,18 +104,19 @@ describe('Settings', () => {
         .filter((id) => ['host', 'cluster', 'storage'].includes(id)),
       ['host', 'cluster', 'storage'],
     )
-    // Logs right after Node types, then Test devices, Browsers and Test
-    // secrets last.
+    // Logs right after Node types, then Test devices and Test secrets last;
+    // there is no Browsers card (each node's editor sets its browsers).
     const cards = [...document.querySelectorAll('.m-settings__card[id]')].map(
       (section) => section.id,
     )
-    assert.deepEqual(cards.slice(-5), [
+    assert.deepEqual(cards.slice(-4), [
       'nodeTypes',
       'logs',
       'testDevices',
-      'browsers',
       'testSecrets',
     ])
+    assert.equal(document.getElementById('browsers'), null)
+    assert.ok(!links.some((link) => link.textContent === 'Browsers'))
     fireEvent.click(links[2]!)
     assert.equal(links[2]!.getAttribute('aria-current'), 'true')
     assert.equal(links[0]!.getAttribute('aria-current'), null)

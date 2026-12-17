@@ -1438,6 +1438,7 @@ export class NodeDevices {
         : { deviceNotices: shapingNotices.devices }),
       ...(wda == null ? {} : { wda }),
       ...(capture == null ? {} : { capture }),
+      browsers: this.browsersView(fingerprint).total,
     }
   }
 
