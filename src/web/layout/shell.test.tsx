@@ -966,6 +966,9 @@ describe('The ⌘K palette', () => {
       ],
     )
     assert.equal(options[0]!.querySelector('mark')!.textContent, '18')
+    // The match is bold through the shared highlight (ui/highlight.tsx), on every kind.
+    assert.equal(options[2]!.querySelector('mark')!.textContent, '18')
+    assert.equal(options[3]!.querySelector('.m-t-mono mark')!.textContent, '18')
     assert.equal(options[0]!.getAttribute('aria-selected'), 'true')
     assert.equal(input.getAttribute('aria-activedescendant'), options[0]!.id)
     assert.equal(input.getAttribute('aria-expanded'), 'true')

@@ -920,6 +920,9 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 
 /* Card gaps follow the tier. */
 @container main (min-width: 64rem) { .m-tiles, .m-grid-2, .m-grid-3 { gap: var(--m-space-7); } }
+/* A row of form fields keeps its form's field gap at every width, so fields
+   it stacks read as one column with the fields above and below it. */
+.m-grid-2.m-grid--fields { gap: var(--m-gap); }
 @container main (min-width: 64rem) { .m-stack--lg { --m-gap: var(--m-space-7); } }
 
 /* Large text: nothing forces the page wider than the screen. */

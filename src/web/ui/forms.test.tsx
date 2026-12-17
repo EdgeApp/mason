@@ -2,6 +2,14 @@ import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { useState, type JSX } from 'react'
+import { popoverCalls, resizeObservers, triggerResize } from '../test/setup.js'
+import {
+  COMBO_LIMIT,
+  ComboInput,
+  comboGroups,
+  type ComboInputProps,
+  type ComboOption,
+} from './ComboInput.js'
 import { COPIED_MS, CopyField } from './CopyField.js'
 import {
   CheckboxInput,
@@ -418,5 +426,365 @@ describe('The large sheet', () => {
     } finally {
       storage.removeItem = removeItem
     }
+  })
+})
+
+/** Branches as the Request run sheet lists them: built first, then the others, then the unchecked. */
+const BRANCHES: ComboOption[] = [
+  { value: 'master', at: 1_700_000_300, group: 'Built com.example.alpha' },
+  { value: 'feature/beta', at: 1_700_000_200, group: 'Other branches' },
+  { value: 'feature/alpha', at: 1_700_000_100, group: 'Other branches' },
+  { value: 'release/feature', at: 1_700_000_400, group: 'Other branches' },
+  { value: 'feature/gamma', at: 1_700_000_500, group: 'Not checked yet' },
+]
+
+/** A branch combobox holding its own value, inside a parent that records the keys reaching it. */
+function Combo(
+  props: Partial<ComboInputProps> & { reached?: string[] },
+): JSX.Element {
+  const [value, setValue] = useState(props.value ?? '')
+  const { reached, ...rest } = props
+  return (
+    <div
+      className="m-formsheet"
+      onKeyDown={(event) => reached?.push(event.key)}
+    >
+      <ComboInput
+        label="Branch"
+        help="The branch to build."
+        id="branch"
+        options={BRANCHES}
+        listLabel="Branches"
+        mono
+        verbatim
+        {...rest}
+        value={value}
+        onChange={(next) => {
+          setValue(next)
+          props.onChange?.(next)
+        }}
+      />
+      <button type="button">Elsewhere</button>
+    </div>
+  )
+}
+
+const comboInput = (): HTMLInputElement =>
+  screen.getByRole('combobox', { name: 'Branch' }) as HTMLInputElement
+const listbox = (): HTMLElement | null =>
+  document.querySelector<HTMLElement>('[role="listbox"]')
+const optionNames = (): string[] =>
+  [...document.querySelectorAll('[role="option"]')].map(
+    (option) => option.querySelector('.m-t-mono')?.textContent ?? '',
+  )
+const key = (target: Element, name: string): boolean =>
+  fireEvent.keyDown(target, { key: name })
+
+describe('The combobox', () => {
+  afterEach(() => {
+    popoverCalls.length = 0
+  })
+
+  it('frames the library text field with its label, help and error, as a combobox', () => {
+    render(<Combo error="Enter a branch." />)
+    const input = comboInput()
+    const wrapper = input.closest('.ios27-textfield')!
+    for (const name of ['m-textfield', 'm-textfield--mono', 'm-textfield--end'])
+      assert.equal(wrapper.classList.contains(name), true, name)
+    assert.equal(input.getAttribute('role'), 'combobox')
+    assert.equal(input.getAttribute('aria-expanded'), 'false')
+    assert.equal(input.getAttribute('aria-autocomplete'), 'list')
+    assert.equal(input.getAttribute('autocapitalize'), 'none')
+    assert.equal(
+      input.getAttribute('aria-describedby'),
+      'branch-help branch-error',
+    )
+    assert.equal(input.getAttribute('aria-invalid'), 'true')
+    screen.getByText('The branch to build.')
+    assert.equal(
+      screen.getByRole('alert').closest('.m-grow')?.hasAttribute('data-open'),
+      true,
+    )
+    // A closed list is not in the DOM.
+    assert.equal(listbox(), null)
+  })
+
+  it('lists every branch under its heading from ▾, and filters what is typed, prefix first', () => {
+    render(<Combo />)
+    fireEvent.click(screen.getByRole('button', { name: 'Show branches' }))
+    const list = listbox()!
+    assert.equal(comboInput().getAttribute('aria-expanded'), 'true')
+    assert.equal(comboInput().getAttribute('aria-controls'), list.id)
+    const groups = [...list.querySelectorAll('.m-palette__group')]
+    assert.deepEqual(
+      groups.map((group) => group.getAttribute('aria-label')),
+      ['Built com.example.alpha', 'Other branches', 'Not checked yet'],
+    )
+    assert.deepEqual(
+      groups.map((group) => group.querySelector('.m-t-eyebrow')?.textContent),
+      ['Built com.example.alpha', 'Other branches', 'Not checked yet'],
+    )
+    assert.deepEqual(optionNames(), [
+      'master',
+      'feature/beta',
+      'feature/alpha',
+      'release/feature',
+      'feature/gamma',
+    ])
+    // ▾ again closes it.
+    fireEvent.click(screen.getByRole('button', { name: 'Show branches' }))
+    assert.equal(listbox(), null)
+    fireEvent.change(comboInput(), { target: { value: 'FEA' } })
+    // Within a group a prefix match comes first, then the newest.
+    assert.deepEqual(optionNames(), [
+      'feature/beta',
+      'feature/alpha',
+      'release/feature',
+      'feature/gamma',
+    ])
+    const marks = [...document.querySelectorAll('[role="option"] mark')]
+    assert.deepEqual(
+      marks.map((mark) => mark.textContent),
+      ['fea', 'fea', 'fea', 'fea'],
+    )
+    // Each shows when its head last changed.
+    assert.equal(
+      document.querySelectorAll('[role="option"] .m-tertiary').length,
+      4,
+    )
+    fireEvent.change(comboInput(), { target: { value: 'nothing' } })
+    screen.getByText('Nothing matches.')
+    assert.equal(comboInput().value, 'nothing')
+  })
+
+  it('shows at most fifty matches', () => {
+    const many = Array.from({ length: 80 }, (_, n) => ({
+      value: `feature/${n}`,
+      at: n,
+    }))
+    render(<Combo options={many} />)
+    fireEvent.change(comboInput(), { target: { value: 'feature' } })
+    assert.equal(optionNames().length, COMBO_LIMIT)
+    assert.equal(optionNames()[0], 'feature/79')
+    // An option with no group has no heading.
+    assert.equal(document.querySelector('.m-palette__group .m-t-eyebrow'), null)
+  })
+
+  it('moves with ↓/↑ over the options, picks one with Enter, and keeps typed text on Enter with none active', () => {
+    const changes: string[] = []
+    const reached: string[] = []
+    render(
+      <Combo onChange={(value) => changes.push(value)} reached={reached} />,
+    )
+    const input = comboInput()
+    // ↓ opens a closed list.
+    key(input, 'ArrowDown')
+    assert.notEqual(listbox(), null)
+    assert.equal(input.getAttribute('aria-activedescendant'), null)
+    key(input, 'ArrowDown')
+    key(input, 'ArrowDown')
+    let active = document.getElementById(
+      input.getAttribute('aria-activedescendant')!,
+    )!
+    assert.equal(active.getAttribute('aria-selected'), 'true')
+    assert.equal(active.textContent?.startsWith('feature/beta'), true)
+    key(input, 'ArrowUp')
+    active = document.getElementById(
+      input.getAttribute('aria-activedescendant')!,
+    )!
+    assert.equal(active.textContent?.startsWith('master'), true)
+    // ↑ from the first wraps to the last; ↓ from the last to the first.
+    key(input, 'ArrowUp')
+    active = document.getElementById(
+      input.getAttribute('aria-activedescendant')!,
+    )!
+    assert.equal(active.textContent?.startsWith('feature/gamma'), true)
+    key(input, 'ArrowDown')
+    key(input, 'ArrowDown')
+    const enter = fireEvent.keyDown(input, { key: 'Enter' })
+    assert.equal(enter, false, 'Enter on the list does not submit')
+    assert.equal(input.value, 'feature/beta')
+    assert.deepEqual(changes, ['feature/beta'])
+    assert.equal(listbox(), null)
+    // Typed text with nothing active: Enter closes the list and keeps it.
+    fireEvent.change(input, { target: { value: 'newthing' } })
+    assert.notEqual(listbox(), null)
+    assert.equal(fireEvent.keyDown(input, { key: 'Enter' }), false)
+    assert.equal(listbox(), null)
+    assert.equal(input.value, 'newthing')
+    // With the list closed, Enter and ↑ are left alone.
+    assert.equal(fireEvent.keyDown(input, { key: 'Enter' }), true)
+    assert.equal(fireEvent.keyDown(input, { key: 'ArrowUp' }), true)
+    assert.equal(listbox(), null)
+    // A list with no options: ↓ moves nothing.
+    fireEvent.change(input, { target: { value: 'zzz' } })
+    key(input, 'ArrowDown')
+    assert.equal(input.getAttribute('aria-activedescendant'), null)
+    // Keys an input method composes with are left alone.
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true })
+    assert.notEqual(listbox(), null)
+  })
+
+  it('picks a clicked option, and keeps the text on Tab and on a press outside', () => {
+    const changes: string[] = []
+    render(<Combo onChange={(value) => changes.push(value)} />)
+    const input = comboInput()
+    fireEvent.change(input, { target: { value: 'alp' } })
+    const option = [...document.querySelectorAll('[role="option"]')].find(
+      (element) => element.textContent?.startsWith('feature/alpha'),
+    )!
+    fireEvent.mouseMove(option)
+    assert.equal(option.getAttribute('aria-selected'), 'true')
+    // A press in the list keeps focus where it is.
+    assert.equal(fireEvent.mouseDown(option), false)
+    fireEvent.click(option)
+    assert.equal(input.value, 'feature/alpha')
+    assert.deepEqual(changes, ['alp', 'feature/alpha'])
+    fireEvent.change(input, { target: { value: 'typed' } })
+    key(input, 'Tab')
+    assert.equal(listbox(), null)
+    assert.equal(input.value, 'typed')
+    fireEvent.change(input, { target: { value: 'typed2' } })
+    assert.notEqual(listbox(), null)
+    fireEvent.mouseDown(screen.getByRole('button', { name: 'Elsewhere' }))
+    assert.equal(listbox(), null)
+    assert.equal(input.value, 'typed2')
+  })
+
+  it('closes only the list on Esc, kept from the sheet; with the list closed Esc is the sheet’s', () => {
+    const reached: string[] = []
+    render(<Combo reached={reached} />)
+    const input = comboInput()
+    fireEvent.change(input, { target: { value: 'fea' } })
+    const event = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      input.dispatchEvent(event)
+    })
+    assert.equal(event.defaultPrevented, true)
+    assert.deepEqual(reached, [])
+    assert.equal(listbox(), null)
+    assert.equal(input.value, 'fea')
+    const second = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      input.dispatchEvent(second)
+    })
+    assert.equal(second.defaultPrevented, false)
+    assert.deepEqual(reached, ['Escape'])
+  })
+
+  it('shows the list in the top layer under the input, and follows the input as the sheet changes size', () => {
+    render(<Combo />)
+    const input = comboInput()
+    let rect = {
+      left: 40,
+      width: 300,
+      bottom: 200,
+      top: 160,
+      right: 340,
+      height: 40,
+    }
+    input.getBoundingClientRect = (): DOMRect =>
+      ({ ...rect, x: rect.left, y: rect.top, toJSON: () => rect }) as DOMRect
+    fireEvent.click(screen.getByRole('button', { name: 'Show branches' }))
+    const list = listbox()!
+    assert.deepEqual(popoverCalls, [['show', list]])
+    assert.equal(list.getAttribute('popover'), 'manual')
+    assert.equal(list.classList.contains('m-combo__list'), true)
+    assert.equal(list.classList.contains('m-menu'), true)
+    assert.equal(list.style.left, '40px')
+    assert.equal(list.style.width, '300px')
+    assert.equal(list.style.top, '204px')
+    assert.notEqual(list.style.maxHeight, '')
+    // The sheet grows, moving the input down: the list follows.
+    rect = { ...rect, top: 190, bottom: 230 }
+    const surface = document.querySelector('.m-formsheet')!
+    const watching = [...resizeObservers].find((observer) =>
+      observer.targets.has(surface),
+    )!
+    act(() => triggerResize(surface, 500))
+    assert.equal(list.style.top, '234px')
+    // A scroll or a resize places it too.
+    rect = { ...rect, top: 100, bottom: 140 }
+    fireEvent.scroll(window)
+    assert.equal(list.style.top, '144px')
+    key(input, 'Escape')
+    assert.equal(listbox(), null)
+    assert.deepEqual(popoverCalls.at(-1), ['hide', list])
+    assert.equal(watching.disconnects, 1)
+  })
+
+  it('plays the list’s exit before it leaves the top layer, and plays the entrance again when opened while leaving', () => {
+    render(<Combo />)
+    const input = comboInput()
+    fireEvent.change(input, { target: { value: 'fea' } })
+    let list = listbox()!
+    list.style.animationDuration = '150ms'
+    key(input, 'Escape')
+    assert.equal(list.hasAttribute('data-leaving'), true)
+    assert.equal(input.getAttribute('aria-expanded'), 'false')
+    assert.deepEqual(
+      popoverCalls.map(([kind]) => kind),
+      ['show'],
+    )
+    // An animation ending inside the list is not the list's own.
+    fireEvent.animationEnd(list.querySelector('[role="option"]')!)
+    assert.equal(listbox(), list)
+    // Opened again while leaving: a new list enters.
+    fireEvent.change(input, { target: { value: 'feat' } })
+    const again = listbox()!
+    assert.notEqual(again, list)
+    assert.equal(again.hasAttribute('data-leaving'), false)
+    assert.deepEqual(popoverCalls.at(-1), ['show', again])
+    list = again
+    list.style.animationDuration = '150ms'
+    key(input, 'Escape')
+    fireEvent.animationEnd(list)
+    assert.equal(listbox(), null)
+    assert.deepEqual(popoverCalls.at(-1), ['hide', list])
+  })
+
+  it('says it is loading, that the branches are unavailable, and warns under the field', () => {
+    const { rerender } = render(<Combo options={[]} loading />)
+    fireEvent.click(screen.getByRole('button', { name: 'Show branches' }))
+    screen.getByText('Loading branches…')
+    rerender(<Combo options={[]} unavailable="Branches unavailable" />)
+    screen.getByText('Branches unavailable')
+    // The typed text is still taken.
+    fireEvent.change(comboInput(), { target: { value: 'develop' } })
+    assert.equal(comboInput().value, 'develop')
+    rerender(<Combo warning="develop does not build com.example.alpha" />)
+    const warning = screen.getByText('develop does not build com.example.alpha')
+    assert.equal(warning.classList.contains('m-field__warning'), true)
+    assert.equal(warning.closest('.m-grow')?.hasAttribute('data-open'), true)
+    assert.equal(
+      comboInput().getAttribute('aria-describedby'),
+      `branch-help ${warning.id}`,
+    )
+    rerender(<Combo />)
+    assert.equal(document.querySelector('.m-field__warning'), null)
+  })
+
+  it('groups and orders the options by recency within a filter', () => {
+    assert.deepEqual(comboGroups(BRANCHES, null).length, 3)
+    assert.deepEqual(
+      comboGroups(BRANCHES, 'mas').map((entry) => entry.group),
+      ['Built com.example.alpha'],
+    )
+    assert.deepEqual(
+      comboGroups(
+        [{ value: 'b' }, { value: 'ab', at: 2 }, { value: 'b2' }],
+        'b',
+        2,
+      ),
+      [{ group: '', options: [{ value: 'b' }, { value: 'b2' }] }],
+    )
   })
 })
