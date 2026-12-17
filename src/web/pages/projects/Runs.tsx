@@ -27,6 +27,7 @@ import { runName } from '../artifacts/Artifacts.js'
 import { runHref } from '../run/actions.js'
 import {
   AppHeading,
+  AppRequestRun,
   AppTabs,
   appCrumbs,
   appHref,
@@ -348,11 +349,8 @@ export function AppRunsPage(): JSX.Element {
       heading={
         <span className="m-t-mono m-wrap-any m-title-mono">{appId}</span>
       }
-      description={
-        app == null ? undefined : (
-          <AppHeading name={app.name} platforms={app.platforms} />
-        )
-      }
+      description={<AppHeading name={app?.name} platforms={app?.platforms} />}
+      actions={<AppRequestRun slug={slug} app={appId} branch={branch} />}
     >
       <AppTabs slug={slug} appId={appId} current="runs" />
       <RunsAndBuilds

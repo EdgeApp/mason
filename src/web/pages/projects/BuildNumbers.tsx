@@ -25,6 +25,7 @@ import { Sheet } from '../../ui/Sheet.js'
 import { useToast } from '../../ui/Toast.js'
 import {
   AppHeading,
+  AppRequestRun,
   AppTabs,
   appCrumbs,
   Failed,
@@ -257,10 +258,9 @@ export function AppBuildNumbersPage(): JSX.Element {
         <span className="m-t-mono m-wrap-any m-title-mono">{appId}</span>
       }
       description={
-        data == null ? undefined : (
-          <AppHeading name={data.app.name} platforms={data.app.platforms} />
-        )
+        <AppHeading name={data?.app.name} platforms={data?.app.platforms} />
       }
+      actions={<AppRequestRun slug={slug} app={appId} />}
     >
       <AppTabs slug={slug} appId={appId} current="build-numbers" />
       {data == null ? (
