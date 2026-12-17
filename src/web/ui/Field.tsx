@@ -10,6 +10,7 @@ import {
 } from 'react'
 import { Button } from './Button.js'
 import { cx } from './cx.js'
+import { Reveal } from './Grow.js'
 import { Icon } from './Icon.js'
 
 /** What every field has around its control (DESIGN-LANGUAGE.md §12 Forms). */
@@ -69,12 +70,12 @@ function FieldFrame({
           {help}
         </p>
       )}
-      {error != null && (
+      <Reveal open={error != null}>
         <p className="m-field__error" id={errorId} role="alert">
           <Icon name="error" />
           {error}
         </p>
-      )}
+      </Reveal>
     </div>
   )
 }

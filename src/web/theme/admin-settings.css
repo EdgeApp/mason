@@ -123,5 +123,5 @@
 
 /* API keys: Limit permissions' areas, each a short column of checkboxes. */
 .m-settings__perms .m-fieldset {
-  gap: var(--m-space-3);
+  --m-gap: var(--m-space-3);
 }
