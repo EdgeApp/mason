@@ -197,6 +197,8 @@ function RequestRun({ overview }: { overview: ProjectOverview }): JSX.Element {
         target={{
           id: `project-${overview.slug}`,
           project: { slug: overview.slug, name: overview.name },
+          apps: overview.appNames,
+          app: overview.appNames[0]?.bundleId ?? null,
           branch: overview.defaultBranch,
           workflow: firstWorkflow(overview),
           workflows: overview.workflows,
