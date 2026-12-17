@@ -256,6 +256,15 @@ const branchOptions = (
 /** A time the master gives in seconds or milliseconds, in milliseconds. */
 const millis = (at: number): number => (at < 1e12 ? at * 1000 : at)
 
+/** What the sheet's fields start on for a target, to tell whether they were changed. */
+const startOf = (target: RequestTarget): string =>
+  JSON.stringify([
+    target.app,
+    target.branch,
+    target.workflow,
+    paramDefaults(paramsOf(target, target.workflow)),
+  ])
+
 /** The Request run sheet: app ID, branch, workflow and that workflow's typed parameters. */
 export function RequestSheet({
   target,
@@ -282,16 +291,26 @@ export function RequestSheet({
   const [failed, setFailed] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
   const error = useRef<HTMLParagraphElement>(null)
-  const initial = useRef(
-    JSON.stringify([
-      target.app,
-      target.branch,
-      target.workflow,
-      paramDefaults(paramsOf(target, target.workflow)),
-    ]),
-  )
-  const dirty =
-    JSON.stringify([app, branch, workflow, values]) !== initial.current
+  const [initial, setInitial] = useState(() => startOf(target))
+  const dirty = JSON.stringify([app, branch, workflow, values]) !== initial
+  /** Starts the fields on the target as it is now: its app ID, branch and workflow. */
+  const reset = (): void => {
+    setApp(target.app)
+    setBranch(target.branch)
+    setWorkflow(target.workflow)
+    setValues(paramDefaults(paramsOf(target, target.workflow)))
+    setErrors({})
+    setBranchError(undefined)
+    setFailed(undefined)
+    setInitial(startOf(target))
+  }
+  // Each open starts on the target the page has then: the page may have moved
+  // to another app ID, branch or project since this sheet was first drawn.
+  const [shown, setShown] = useState(open)
+  if (open !== shown) {
+    setShown(open)
+    if (open) reset()
+  }
   const branches = useBranches(target.project.slug, app, workflow, open)
   const typedBranch = branch.trim()
   const warning =
@@ -303,19 +322,6 @@ export function RequestSheet({
           ? ''
           : ` as of ${absoluteTime(millis(branches.data.mapAt), Date.now())}`)
       : undefined
-  const reset = (): void => {
-    setApp(target.app)
-    setBranch(target.branch)
-    setWorkflow(target.workflow)
-    setValues(paramDefaults(paramsOf(target, target.workflow)))
-    setErrors({})
-    setBranchError(undefined)
-    setFailed(undefined)
-  }
-  const close = (): void => {
-    reset()
-    onClose()
-  }
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
     const typed = typedParams(specs, values)
@@ -341,7 +347,6 @@ export function RequestSheet({
         text: `${runName(workflow, created.number)} requested`,
         icon: 'play_arrow',
       })
-      reset()
       onClose()
       navigate(runHref(created.id))
     } catch (reason) {
@@ -355,7 +360,7 @@ export function RequestSheet({
   return (
     <Sheet
       open={open}
-      onClose={close}
+      onClose={onClose}
       title="Request a run"
       dirty={dirty}
       footer={(requestClose) => (
