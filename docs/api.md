@@ -809,9 +809,14 @@ in this shape:
   `local operator`, or the trigger's own name (`poller`). `requestedBy` names
   them as the pages do: an account by its name, a key by its maker, its name
   and those six characters, `Paul Puey · key "TeamStation CI" (830f19)`.
+- `app` is the project, as it has always been (or the app ID a v1
+  `POST /api/jobs` named it by). `appId` is the app ID the run was requested
+  for (`POST /api/v2/runs`'s `appId`, kept by a restart); a run without one
+  leaves it out, and the Masonfile decides what it builds. The v1 job routes
+  (`/api/jobs`, `/api/queue`) never carry `appId`.
 - A run may also have `finished`, `requested_commit`, `exit_code`, `result`,
-  `description`, `reason` (why it ended), and, for a restart, `restartOf`
-  and `restartFrom`.
+  `description`, `reason` (why it ended), `appId`, and, for a restart,
+  `restartOf` and `restartFrom`.
 - Each stage has `kind` (`setup`, `stage`, `approval` or `script`), a
   `status` (the run statuses plus `preparing`, `awaiting_approval` and
   `skipped`) and `display`, the status as the dashboard writes it. It may
@@ -847,22 +852,33 @@ Requests a run of any workflow on a branch or commit.
   | `workflow` | a workflow name (default `build`)                                                                        |
   | `params`   | an object of the workflow's parameters                                                                   |
   | `commit`   | a 40-hex commit to pin instead of the branch head                                                        |
+  | `appId`    | an app ID the project lists, which the Masonfile reads as `m.app` (default: none; the Masonfile decides) |
 
   ```json
   {
     "project": "phones",
     "branch": "feature/login",
     "workflow": "build",
-    "params": { "seat": "1" }
+    "params": { "seat": "1" },
+    "appId": "com.example.phones"
   }
   ```
+
+- `appId` is not called `app`, which names the project. The run carries it
+  to setup (`m.app`) and every stage (`ctx.run.app`). A run whose workflow
+  publishes or numbers some app ID, but not this one, fails at setup with
+  "`<workflow>` on `<branch>` does not build `<appId>`"; a workflow that
+  publishes and numbers none (a release, a script, a deploy) runs with any.
+  See [the Masonfile's `m.app`](masonfile.md#the-runs-app-id).
 
 - The master pins the branch head (or `commit`) at once. When that commit's
   graph for the workflow is already known, `params` is checked against the
   workflow's parameters before anything runs; otherwise setup checks it.
 - Answers 202 with the run. 400 for an unknown or disabled project, a branch
   no rule allows, an invalid commit, a commit or branch the master cannot
-  fetch, bad parameters, or a queue of 100 queued and running runs.
+  fetch, bad parameters, an `appId` the project does not list
+  (`<appId> is not an app ID of <project>`), or a queue of 100 queued and
+  running runs.
 
 ### GET /api/v2/runs/:id
 
@@ -2752,7 +2768,9 @@ export const detail: ArtifactRunDetail = {
 ### A run page
 
 **`GET /api/v2/runs/:id?include=`** answers `RunPage`: the run (status,
-times, commit, description, reason, project), its stages (each with the
+times, commit, description, reason, `appId` when it was requested for one,
+and its project with `apps`, the project's app IDs as `{ bundleId, name }`
+in the project's order), its stages (each with the
 node it ran on, by name; a cloud machine's as `NoMac: <session>` or
 `DO: <droplet>`; and `reason`, why a queued stage waits for a node, or
 why a stage ended as it did), `setup`, the run's `@setup` as a stage
@@ -2796,7 +2814,8 @@ first, then the 200 most recently run) and the latest runs (50, or
 `?limit=` from 1 to 500), each with its version and the build number it
 reserved (else those it published), and `more`, whether older runs are
 left. `?branch=` narrows the runs; `?app=<app ID>` narrows both to the runs
-whose workflow publishes that app ID and adds the app ID's heading; an app
+whose workflow publishes that app ID, or that were requested for it
+(`appId`) and whose workflow publishes or numbers it, and adds the app ID's heading; an app
 ID the project does not have, that is disabled, or that the caller may not
 see is 404.
 

@@ -92,6 +92,7 @@ export class Retention {
         }
       })
     }
+    // Each pruned graph's `graph_apps` rows go with it (ON DELETE CASCADE).
     const orphans = db
       .prepare(
         'DELETE FROM graphs WHERE created<? AND key NOT IN (SELECT graph_key FROM jobs WHERE graph_key IS NOT NULL)',

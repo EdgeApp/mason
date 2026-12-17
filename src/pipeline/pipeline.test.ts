@@ -1061,6 +1061,30 @@ export async function build(ctx: Stage) {
     }
   })
 
+  it("U6.3 hands the run's app ID to setup as m.app in the sandbox, and undefined without one", async () => {
+    const { dir, masonfile } = checkout(`
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('build', { on: 'linux', run: build, env: { APP: String(m.app) } })
+}
+export async function build(ctx: Stage) {}
+`)
+    for (const [app, expected] of [
+      ['com.example.alpha', 'com.example.alpha'],
+      [undefined, 'undefined'],
+    ] as const) {
+      const graph = (await runSetup({
+        masonfile,
+        checkout: dir,
+        context: { ...context, ...(app == null ? {} : { app }) },
+        scratch: dir,
+        log: memoryLog(),
+      })) as Graph
+      assert.equal(graph.workflows[0]!.stages[0]!.env.APP, expected)
+    }
+  })
+
   it('records every reference example Masonfile', async () => {
     const examples = fileURLToPath(
       new URL('../../test/masonfile-examples/', import.meta.url),

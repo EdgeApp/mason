@@ -49,9 +49,12 @@ export class FakeRepo {
     }
   }
   git(...args: string[]): string {
+    return this.gitWith({}, ...args)
+  }
+  private gitWith(extra: NodeJS.ProcessEnv, ...args: string[]): string {
     return execFileSync('git', args, {
       cwd: this.work,
-      env: this.env(),
+      env: { ...this.env(), ...extra },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim()
@@ -60,11 +63,15 @@ export class FakeRepo {
   get url(): string {
     return canonical(`https://github.com/${this.name}.git`)
   }
-  /** Writes files (null deletes), commits them on a branch and pushes it. */
+  /**
+   * Writes files (null deletes), commits them on a branch and pushes it.
+   * `date` sets the commit's author and committer date; without it, now.
+   */
   commit(
     files: Record<string, string | null>,
     branch = 'master',
     message = 'Change',
+    date?: Date,
   ): string {
     const current = this.git('symbolic-ref', '--short', 'HEAD')
     if (current !== branch)
@@ -82,7 +89,15 @@ export class FakeRepo {
       }
     }
     this.git('add', '-A')
-    this.git('commit', '-q', '--allow-empty', '-m', message)
+    const when = date?.toISOString()
+    this.gitWith(
+      when == null ? {} : { GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when },
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      message,
+    )
     this.git('push', '-q', '--force', this.bare, `${branch}:${branch}`)
     return this.git('rev-parse', 'HEAD')
   }

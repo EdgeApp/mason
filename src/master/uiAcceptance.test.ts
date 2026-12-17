@@ -72,7 +72,9 @@ const STREAM_GATE = path.join(tmpdir(), `mason-e11-gate-${process.pid}`)
  * Two apps, two workflows: build-alpha publishes alpha, build-beta beta;
  * beta shares alpha's sequence. A third, stream, logs 100,000 lines (2 MB)
  * and then a line every quarter second until STREAM_GATE exists. A fourth,
- * release, takes a channel and waits for an administrator's approval.
+ * release, takes a channel and waits for an administrator's approval. A
+ * fifth, build, picks its app ID from the branch, not `m.app`: beta on
+ * develop, alpha on every other branch.
  */
 export const masonfile = `
 import type { Setup, Stage } from '@mason/types'
@@ -91,6 +93,10 @@ export function setup(m: Setup) {
   m.workflow('release', { triggers: [{ request: true }], params: { channel: { type: 'choice', choices: ['testers', 'store'], default: 'testers', description: 'Where the release goes.' } } }, (w) => {
     const approved = w.approval('approve', { roles: ['admin'], message: 'Ship the release?', params: { notes: { type: 'string', description: 'What changed.' } } })
     w.stage('ship', { needs: [approved], on: 'master', run: ship })
+  })
+  m.workflow('build', { triggers: [{ request: true }] }, (w) => {
+    const app = m.branch === 'develop' ? '${BETA}' : '${ALPHA}'
+    w.stage('build', { on: 'master', publishes: [app], run: app === '${BETA}' ? shipBeta : shipAlpha })
   })
 }
 export async function ship(ctx: Stage) {
@@ -154,6 +160,53 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   const people: Record<string, number> = {}
   const origin = (node: RunningNode): string =>
     node.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
+  let developBuild: Promise<Json> | undefined
+  /**
+   * The fixture's `build` run on develop, requested with no app ID on first
+   * need and kept as `runs['build@develop']`: it builds beta. Made after E2
+   * and E8 in file order, so they read the history they always read.
+   */
+  const buildOnDevelop = async (): Promise<Json> =>
+    await (developBuild ??= (async (): Promise<Json> => {
+      const master = c.master.master!
+      const created = await c.api('POST', '/api/v2/runs', {
+        project: 'fixture',
+        branch: 'develop',
+        workflow: 'build',
+      })
+      assert.equal(created.status, 202, created.text)
+      assert.equal(created.json.appId, undefined)
+      const value = await c.until(
+        () => {
+          const run = master.run(created.json.id) as Json
+          return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+            run.status,
+          )
+            ? run
+            : undefined
+        },
+        120_000,
+        'build on develop',
+      )
+      assert.equal(value.status, 'succeeded', master.scheduler.logs(value.id))
+      const graph = JSON.parse(
+        String(
+          master.database.db
+            .prepare(
+              'SELECT g.graph FROM graphs g JOIN jobs j ON j.graph_key=g.key WHERE j.id=?',
+            )
+            .get(value.id)!.graph,
+        ),
+      ) as Json
+      assert.deepEqual(
+        graph.workflows
+          .find((workflow: Json) => workflow.name === 'build')
+          .stages.map((stage: Json) => [stage.name, stage.publishes]),
+        [['build', [BETA]]],
+      )
+      runs['build@develop'] = value
+      return value
+    })())
 
   before(async function () {
     if (!enabled) return this.skip()
@@ -179,12 +232,25 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     const repo = c.repo('fixtures/fixture')
     repo.commit({ 'Masonfile.ts': masonfile }, 'master', 'Fixture Masonfile')
     repo.commit({ 'develop.txt': 'develop\n' }, 'develop', 'Develop work')
+    // Newer branches, each a minute after the one before.
+    let at = Number(repo.git('log', '-1', '--format=%ct')) * 1000
+    for (const branch of ['feature/alpha', 'feature/beta', 'release']) {
+      at += 60_000
+      repo.commit(
+        { [`${branch.replace('/', '-')}.txt`]: `${branch}\n` },
+        branch,
+        `Work on ${branch}`,
+        new Date(at),
+      )
+    }
     master.saveProject(localOperator, 'fixture', {
       name: 'Fixture',
       repository: repo.url,
       rules: [
         { pattern: 'master', mode: 'request' },
         { pattern: 'develop', mode: 'request' },
+        { pattern: 'feature/*', mode: 'request' },
+        { pattern: 'release', mode: 'request' },
       ],
       apps: [
         { bundleId: ALPHA, name: 'Alpha', platforms: ['ios', 'android'] },
@@ -2231,6 +2297,69 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       await b.close()
     }
+  })
+
+  it('E19 the fixture’s build workflow builds BETA on develop', async () => {
+    const log = 'fixture-build-develop.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const run = await buildOnDevelop()
+    note(
+      `build #${run.number} on develop: ${run.status}, appId ${run.appId ?? '(none: the Masonfile decides)'}`,
+    )
+    assert.equal(run.appId, undefined)
+    // Beta's develop branch on Install apps lists the run's build.
+    const beta = Number(
+      c.master
+        .master!.database.db.prepare('SELECT id FROM apps WHERE slug=?')
+        .get(BETA)!.id,
+    )
+    // Install apps reads with a person's session: Paul's, on the master.
+    const base = origin(c.master)
+    const pin = c.master.web!.certificate!.pin
+    const parameters = (await (
+      await pinnedFetch(
+        base + '/api/v2/session/parameters',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ identifier: 'paul' }),
+        },
+        pin,
+      )
+    ).json()) as Json
+    const signedIn = await pinnedFetch(
+      base + '/api/v2/session',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          identifier: 'paul',
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, parameters),
+        }),
+      },
+      pin,
+    )
+    assert.equal(signedIn.status, 200)
+    const session = /^([^;]+)/.exec(signedIn.headers.get('set-cookie')!)![1]!
+    const route = `/api/v2/catalog/apps/${beta}/branches/${encodeURIComponent(branchKey('develop'))}?platform=macos`
+    const reply = await pinnedFetch(
+      base + route,
+      { headers: { cookie: session } },
+      pin,
+    )
+    const text = await reply.text()
+    note(
+      `$ curl -sS -b '__Host-mason-master=<paul>' ${base}${route}\nHTTP ${reply.status}\n${text}`,
+    )
+    assert.equal(reply.status, 200, text)
+    assert(
+      ((JSON.parse(text) as Json).builds as Json[]).some(
+        (build) => build.run === run.id,
+      ),
+      `no build of ${run.id} on Beta's develop: ${text}`,
+    )
   })
 
   it('N5 an administrator adds a secret value and a secret file, edits the file in the editor and deletes the value after the confirm; the host has no Secrets tab', async () => {

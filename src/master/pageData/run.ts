@@ -33,7 +33,16 @@ export interface RunData {
   description: string | null
   reason: string | null
   params: Record<string, unknown>
-  project: { id: number; slug: string; name: string; repository?: string }
+  /** The app ID the run was requested for; unset when the Masonfile decides. */
+  appId?: string
+  project: {
+    id: number
+    slug: string
+    name: string
+    repository?: string
+    /** The project's app IDs, in the project's order. */
+    apps: Array<{ bundleId: string; name: string }>
+  }
   stages: RunStageData[]
   /** The run's setup (`@setup`), when it has one. */
   setup?: RunStageData
@@ -183,11 +192,19 @@ export function runData(
     description: job.description == null ? null : String(job.description),
     reason: job.reason == null ? null : String(job.reason),
     params: JSON.parse(String(job.params ?? '{}')) as Record<string, unknown>,
+    ...(job.app_id == null ? {} : { appId: String(job.app_id) }),
     project: {
       id: projectId,
       slug: String(job.slug),
       name: String(job.project_name),
       ...(repository == null ? {} : { repository }),
+      apps: (
+        db
+          .prepare(
+            'SELECT a.slug,a.name FROM project_apps pa JOIN apps a ON a.id=pa.app_id WHERE pa.project_id=? ORDER BY a.position,a.id',
+          )
+          .all(projectId) as Array<{ slug: string; name: string }>
+      ).map((app) => ({ bundleId: app.slug, name: app.name })),
     },
     stages,
     ...(setup == null ? {} : { setup }),
