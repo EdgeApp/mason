@@ -639,12 +639,27 @@ describe('No host yet', () => {
     const failed = await screen.findByRole('dialog', {
       name: 'Create a host on DigitalOcean',
     })
-    await within(failed).findByText(
+    const warning = await within(failed).findByText(
       'Could not list DigitalOcean’s regions and sizes: DigitalOcean is down',
     )
     await within(failed).findByText('The domains could not be read: No DNS')
+    // The warning grows in above the Machine section, in the form's stack,
+    // never in the section's grid; the section follows its fields' height.
+    const reveal = warning.closest('.m-grow') as HTMLElement
+    assert(reveal.hasAttribute('data-open'))
+    const form = reveal.parentElement!
+    assert(form.matches('form.m-stack'))
+    assert.equal(reveal.closest('.m-formsection__grid'), null)
+    const machine = within(failed)
+      .getByText('Machine', { selector: 'legend' })
+      .closest('.m-formsection')!
+    const resize = machine.parentElement!
+    assert(resize.matches('.m-resize'))
+    assert.equal(resize.parentElement, form)
+    assert.equal(reveal.nextElementSibling, resize)
     const region = within(failed).getByLabelText('Region') as HTMLInputElement
     assert.equal(region.tagName, 'INPUT')
+    assert(resize.contains(region))
     assert.equal(region.value, 'sfo3')
     app.node.set(PATHS.catalog, {
       regions: [{ slug: 'sfo3', name: 'San Francisco 3' }],
@@ -652,7 +667,11 @@ describe('No host yet', () => {
       images: [],
     })
     fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }))
-    await within(failed).findByRole('combobox', { name: 'Region' })
+    const regions = await within(failed).findByRole('combobox', {
+      name: 'Region',
+    })
+    assert(resize.isConnected && resize.contains(regions))
+    await until(() => !reveal.hasAttribute('data-open'), 'the warning closed')
     const size = within(failed).getByRole('combobox', {
       name: 'Size',
     }) as HTMLSelectElement
