@@ -1,9 +1,11 @@
 // The Test devices page's Nodes tab, on the master for testDevices.manage:
 // the master's own engine and every paired node, each with how many devices
-// it shares, whether it applied its configuration, and WebDriverAgent's
-// signing when it shares an iPhone, and the host's iPhone screen-capture
-// permission when it has one. Each opens the node's editor (NodeEditor.tsx).
-import { useEffect, useState, type JSX } from 'react'
+// it shares and how many browsers it offers, whether it applied its
+// configuration, and WebDriverAgent's signing when it shares an iPhone, and
+// the host's iPhone screen-capture permission when it has one. Each opens the
+// node's editor (NodeEditor.tsx). Closing the editor reads every line again
+// in place: a line keeps its content and height while it reloads.
+import { useEffect, useRef, useState, type JSX } from 'react'
 import { asNodeViews, NODES_PATH } from '../../../shared/api/admin.js'
 import { absoluteTime } from '../../../shared/format.js'
 import {
@@ -16,6 +18,7 @@ import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Button } from '../../ui/Button.js'
 import { Card } from '../../ui/Card.js'
 import { EmptyState } from '../../ui/EmptyState.js'
+import { Resize } from '../../ui/Grow.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { NodeEditor } from './NodeEditor.js'
 
@@ -190,28 +193,66 @@ export function wdaState(view: NodeDevicesView): {
   }
 }
 
-/** One node's line: its name, shared count, applied state and WDA, and Edit. */
+/** "1 shared device · 3 shared browsers". */
+export const sharedCounts = (devices: number, browsers: number): string =>
+  `${devices === 1 ? '1 shared device' : `${devices} shared devices`} · ${
+    browsers === 1 ? '1 shared browser' : `${browsers} shared browsers`
+  }`
+
+/**
+ * One node's line: its name, shared devices and browsers, applied state and
+ * WDA, and Edit. A change of `reloads` reads it again, keeping what it shows
+ * meanwhile; its first load grows from "Loading…" to the line (`Resize`).
+ */
 function NodeLine({
   fingerprint,
+  reloads,
   onEdit,
 }: {
   fingerprint: string
+  /** Bumped when the editor closes: read the line again in place. */
+  reloads: number
   onEdit: (fingerprint: string) => void
 }): JSX.Element {
   const read = useNodeView(fingerprint)
   const view = read.data
-  if (view == null)
-    return (
-      <li className="m-list__row">
-        <span className="m-secondary">{read.error?.message ?? 'Loading…'}</span>
-      </li>
-    )
+  const { reload } = read
+  const asked = useRef(reloads)
+  useEffect(() => {
+    if (asked.current === reloads) return
+    asked.current = reloads
+    reload()
+  }, [reloads, reload])
+  return (
+    <li className="m-list__row">
+      <Resize className="m-testdevices__resize">
+        {view == null ? (
+          <div className="m-testdevices__line" key="loading">
+            <span className="m-secondary">
+              {read.error?.message ?? 'Loading…'}
+            </span>
+          </div>
+        ) : (
+          <Line key="line" view={view} onEdit={() => onEdit(fingerprint)} />
+        )}
+      </Resize>
+    </li>
+  )
+}
+
+/** A read line's content. */
+function Line({
+  view,
+  onEdit,
+}: {
+  view: NodeDevicesView
+  onEdit: () => void
+}): JSX.Element {
   const applied = appliedState(view)
   const wda = wdaState(view)
   const capture = captureState(view)
-  const shared = view.shared.length
   return (
-    <li className="m-list__row">
+    <div className="m-testdevices__line">
       <div className="m-list__main">
         <strong>
           {view.node.name}
@@ -220,7 +261,7 @@ function NodeLine({
           )}
         </strong>
         <span className="m-secondary">
-          {shared === 1 ? '1 shared device' : `${shared} shared devices`}
+          {sharedCounts(view.shared.length, view.browsers)}
           {view.node.meshName != null && ` · ${view.node.meshName}`}
         </span>
         <div className="m-row">
@@ -238,11 +279,11 @@ function NodeLine({
         variant="tinted"
         icon="edit"
         aria-label={`Edit ${view.node.name}`}
-        onClick={() => onEdit(fingerprint)}
+        onClick={onEdit}
       >
         Edit
       </Button>
-    </li>
+    </div>
   )
 }
 
@@ -250,8 +291,13 @@ export function NodesTab(): JSX.Element {
   const nodes = useResource(NODES_PATH, asNodeViews)
   // The master's own fingerprint, which its in-process co-worker shares.
   const own = useResource(nodeDevicesPath(MASTER_NODE), asNodeDevicesView)
+  // The node whose editor is mounted, and whether its sheet is open: Close
+  // clears `open` and the sheet plays its exit, then `onExited` unmounts it.
   const [editing, setEditing] = useState<string | undefined>()
-  const [generation, setGeneration] = useState(0)
+  const [open, setOpen] = useState(false)
+  const opened = useRef(false)
+  opened.current = open
+  const [reloads, setReloads] = useState(0)
   const paired = (nodes.data ?? []).filter(
     // The in-process co-worker is the master's own engine, listed first.
     (node) => node.fingerprint !== own.data?.node.fingerprint,
@@ -270,12 +316,16 @@ export function NodesTab(): JSX.Element {
             {nodes.error.message}
           </EmptyState>
         ) : (
-          <ul className="m-list" key={generation}>
+          <ul className="m-list">
             {fingerprints.map((fingerprint) => (
               <NodeLine
                 key={fingerprint}
                 fingerprint={fingerprint}
-                onEdit={setEditing}
+                reloads={reloads}
+                onEdit={(chosen) => {
+                  setEditing(chosen)
+                  setOpen(true)
+                }}
               />
             ))}
           </ul>
@@ -283,11 +333,17 @@ export function NodesTab(): JSX.Element {
       </Card>
       {editing != null && (
         <NodeEditor
+          key={editing}
           fingerprint={editing}
+          open={open}
           onClose={() => {
-            setEditing(undefined)
-            setGeneration((n) => n + 1)
+            setOpen(false)
+            setReloads((n) => n + 1)
             nodes.reload()
+          }}
+          onExited={() => {
+            // Opened again (this node or another) while it left: keep it.
+            if (!opened.current) setEditing(undefined)
           }}
         />
       )}
