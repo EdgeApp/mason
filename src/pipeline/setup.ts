@@ -12,6 +12,7 @@ import {
 } from '../builder/execution.js'
 import { noSymlinks } from '../config.js'
 import { limits, type SetupContext } from './graph.js'
+import type { ProbeResult, SetupProbe } from './assignment.js'
 
 export const runnerPath = fileURLToPath(new URL('./runner.js', import.meta.url))
 
@@ -66,6 +67,28 @@ export interface SetupOptions {
   inspect?: () => ProcessIdentity[]
   /** How long the runner has to exit once it recorded the graph; `RUNNER_EXIT_GRACE_MS` by default. */
   exitGraceMs?: number
+  /** The branches and app IDs to probe after recording the graph. */
+  probe?: SetupProbe
+  /** The probe's budget; `PROBE_BUDGET_MS` (20 s) by default, and never past the setup's own timeout. */
+  probeBudgetMs?: number
+}
+
+/** What a setup run recorded: its graph, unvalidated, and its probe's result when it wrote one. */
+export interface SetupOutcome {
+  graph: unknown
+  probe?: ProbeResult
+}
+
+/** The branch probe's file, as the runner wrote it; undefined when it wrote none or no valid one. */
+function readProbe(file: string): ProbeResult | undefined {
+  try {
+    noSymlinks(file)
+    if (!lstatSync(file).isFile() || lstatSync(file).size > limits.graphBytes)
+      return undefined
+    return JSON.parse(readFileSync(file, 'utf8')) as ProbeResult
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -74,10 +97,23 @@ export interface SetupOptions {
  * The run is contained by the guardian, so nothing it starts survives it.
  */
 export async function runSetup(options: SetupOptions): Promise<unknown> {
+  return (await runSetupProbed(options)).graph
+}
+
+/**
+ * `runSetup`, with the branch probe's result beside the graph: the probe is
+ * passed as `MASON_SETUP_PROBE`, and the runner writes what it found to
+ * `MASON_PROBE_FILE`. A probe that wrote nothing readable yields none; it
+ * never fails the setup.
+ */
+export async function runSetupProbed(
+  options: SetupOptions,
+): Promise<SetupOutcome> {
   const resultFile = path.join(
     options.scratch,
     `setup-${process.pid}-${Date.now()}.json`,
   )
+  const probeFile = `${resultFile.slice(0, -'.json'.length)}-probe.json`
   let tail = ''
   const log = {
     write: (text: string): void => {
@@ -91,10 +127,10 @@ export async function runSetup(options: SetupOptions): Promise<unknown> {
     stopped ??= why
     void execution.stop()
   }
-  const timer = setTimeout(
-    stop('Setup timed out'),
-    (options.timeoutSeconds ?? 300) * 1000,
-  )
+  const timeoutMs = (options.timeoutSeconds ?? 300) * 1000
+  // The probe runs inside the setup's time, so it ends before this does.
+  const deadline = Date.now() + timeoutMs
+  const timer = setTimeout(stop('Setup timed out'), timeoutMs)
   const cancel = stop('Setup cancelled')
   options.signal?.addEventListener('abort', cancel, { once: true })
   let recorded = false
@@ -109,12 +145,24 @@ export async function runSetup(options: SetupOptions): Promise<unknown> {
           ...runnerEnvironment(),
           MASON_RESULT_FILE: resultFile,
           MASON_SETUP_CONTEXT: JSON.stringify(options.context),
+          ...(options.probe == null
+            ? {}
+            : {
+                MASON_SETUP_PROBE: JSON.stringify(options.probe),
+                MASON_PROBE_FILE: probeFile,
+                MASON_SETUP_DEADLINE: String(deadline),
+                ...(options.probeBudgetMs == null
+                  ? {}
+                  : { MASON_PROBE_BUDGET_MS: String(options.probeBudgetMs) }),
+              }),
         },
         false,
         (runner) => {
           runner.on('message', (message: { setup?: unknown } | null) => {
             if (message?.setup !== 'recorded' || recorded) return
             recorded = true
+            // The graph is in: the runner's exit is bounded by the grace below, not the timeout.
+            clearTimeout(timer)
             lingering = stopLingering(
               runner,
               options.exitGraceMs ?? RUNNER_EXIT_GRACE_MS,
@@ -134,7 +182,12 @@ export async function runSetup(options: SetupOptions): Promise<unknown> {
       lstatSync(resultFile).size > limits.graphBytes
     )
       throw new SetupFailed('Setup returned an invalid graph file')
-    return JSON.parse(readFileSync(resultFile, 'utf8')) as unknown
+    const graph = JSON.parse(readFileSync(resultFile, 'utf8')) as unknown
+    const probe =
+      options.probe == null || !existsSync(probeFile)
+        ? undefined
+        : readProbe(probeFile)
+    return { graph, ...(probe == null ? {} : { probe }) }
   } catch (error) {
     if (stopped != null) throw new SetupFailed(stopped)
     if (error instanceof CommandFailure || error instanceof SyntaxError)
@@ -148,5 +201,6 @@ export async function runSetup(options: SetupOptions): Promise<unknown> {
     options.signal?.removeEventListener('abort', cancel)
     await execution.stop()
     if (existsSync(resultFile)) rmSync(resultFile, { force: true })
+    rmSync(probeFile, { recursive: true, force: true })
   }
 }
