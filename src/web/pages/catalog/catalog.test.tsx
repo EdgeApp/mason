@@ -67,6 +67,7 @@ const build = (fields: Partial<CatalogBuild> = {}): CatalogBuild => ({
   size: 84_100_000,
   variant: '',
   run: null,
+  runNumber: null,
   eligible: true,
   ...fields,
 })
@@ -668,6 +669,178 @@ describe('A branch on Install apps', () => {
     assert.equal(
       actionFor(branch({ ios: { via: 'none' } }), build(), KEY).kind,
       'disabled',
+    )
+  })
+
+  it('names the run that published each build, in its row, its group and its labels', async () => {
+    open(path, {
+      [at]: branch({
+        builds: [
+          build({ id: 5, run: 'r1', variant: 'staging', runNumber: 77 }),
+          build({ id: 6, run: 'r1', variant: '', runNumber: 77 }),
+          build({
+            id: 7,
+            version: '4.18.0',
+            buildNumber: '26110101',
+            run: 'r2',
+            runNumber: 512,
+          }),
+          // Uploaded without a run, or its run no longer held.
+          build({ id: 8, version: '4.17.9', buildNumber: '26100101' }),
+        ],
+      }),
+    })
+    const group = await screen.findByRole('region', { name: /^4\.18\.3/ })
+    assert.equal(text(group.querySelector('h2')!), '4.18.3 (26110902) · Run 77')
+    assert.deepEqual(
+      within(group)
+        .getAllByRole('button')
+        .map((button) => button.getAttribute('aria-label')),
+      [
+        'Install 4.18.3 build 26110902 · Run 77 (Default)',
+        'Install 4.18.3 build 26110902 · Run 77 (staging)',
+      ],
+    )
+    const row = document.getElementById('build-7')!
+    assert.equal(
+      text(row.querySelector('.m-t-headline')!),
+      '4.18.0 (26110101) · Run 512',
+    )
+    assert.equal(
+      row.querySelector('.m-t-headline > .m-tertiary:last-child')?.textContent,
+      ' · Run 512',
+    )
+    screen.getByRole('button', {
+      name: 'Install 4.18.0 build 26110101 · Run 512',
+    })
+    const runless = document.getElementById('build-8')!
+    assert.doesNotMatch(text(runless), /Run/)
+    screen.getByRole('button', { name: 'Install 4.17.9 build 26100101' })
+    // The group and the singles card are both children of the one builds swap.
+    const swap = document.querySelector('.m-page > .m-resize > .m-swap')!
+    assert.deepEqual(
+      [...swap.querySelectorAll(':scope > .m-stale > section.m-card')].map(
+        (card) => card.getAttribute('aria-label') ?? 'group',
+      ),
+      ['group', 'Builds'],
+    )
+  })
+
+  it('grows the answer card in above the builds, swaps its kind in place, and collapses it on Back to builds', async () => {
+    const app = open(path, {
+      [at]: branch({
+        builds: [
+          build({ eligible: false }),
+          build({ id: 101, eligible: false, version: '4.18.2' }),
+        ],
+      }),
+      'POST /api/v2/catalog/builds/100/install': { kind: 'register' },
+      'POST /api/v2/catalog/builds/101/install': {
+        kind: 'prepare',
+        buildId: 101,
+      },
+      'POST /api/v2/catalog/builds/101/prepare': { prepared: true },
+    })
+    const cardGrow = (): Element | null =>
+      document.querySelector('.m-page > .m-grow:has(.m-catalog-result)')
+    {
+      const target = await screen.findByRole('button', {
+        name: 'Register Device for 4.18.3 build 26110902',
+      })
+      await act(async () => target.click())
+    }
+    await screen.findByRole('heading', { name: 'Prepare your device' })
+    const grow = cardGrow()!
+    assert.equal(grow.hasAttribute('data-open'), true)
+    assert.equal(grow.parentElement!.classList.contains('m-page'), true)
+    const resize = grow.querySelector('.m-resize')!
+    const registerSwap = resize.querySelector(':scope > .m-swap')!
+    // Install on another row while the card shows: another kind, a new swap.
+    await act(async () =>
+      screen
+        .getByRole('button', {
+          name: 'Register Device for 4.18.2 build 26110902',
+        })
+        .click(),
+    )
+    await screen.findByText(/This build does not yet include your device/)
+    assert.equal(grow.querySelector('.m-resize'), resize)
+    const prepareSwap = resize.querySelector(':scope > .m-swap')!
+    assert.notEqual(prepareSwap, registerSwap)
+    await act(async () =>
+      screen.getByRole('button', { name: 'Prepare for this device' }).click(),
+    )
+    await screen.findByRole('heading', { name: 'Preparing build' })
+    assert.equal(cardGrow(), grow)
+    assert.equal(grow.querySelector('.m-resize'), resize)
+    const preparingSwap = resize.querySelector(':scope > .m-swap')!
+    assert.notEqual(preparingSwap, prepareSwap)
+    assert.match(text(preparingSwap), /Preparing build/)
+    // A refused install's card, then Back to builds closes it.
+    app.node.set('POST /api/v2/catalog/builds/100/install', {
+      kind: 'register',
+    })
+    await act(async () =>
+      screen
+        .getByRole('button', {
+          name: 'Register Device for 4.18.3 build 26110902',
+        })
+        .click(),
+    )
+    await screen.findByRole('heading', { name: 'Prepare your device' })
+    await act(async () =>
+      screen.getByRole('button', { name: 'Back to builds' }).click(),
+    )
+    const closed = document.querySelector(
+      '.m-page > .m-grow:not(:has(.m-page__desc))',
+    )
+    assert.equal(closed, grow)
+    assert.equal(grow.hasAttribute('data-open'), false)
+    assert.equal(grow.querySelector('.m-catalog-result'), null)
+  })
+
+  it('cross-fades the other platform’s builds in a new swap once they arrive, and grows the iOS note only with iOS builds', async () => {
+    let release: () => void = () => undefined
+    open(`/apps/7/branches/${KEY}?platform=android`, {
+      [`${BRANCH}?platform=android`]: branch({
+        builds: [build({ platform: 'android', format: 'apk' })],
+      }),
+      [`${BRANCH}?platform=ios`]: async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        return new Response(
+          JSON.stringify(branch({ builds: [build({ id: 101 })] })),
+          { status: 200 },
+        )
+      },
+    })
+    await screen.findByRole('button', { name: 'Install 4.18.3 build 26110902' })
+    const note = (): Element =>
+      document.querySelector('.m-page__heading > .m-grow')!
+    assert.equal(note().hasAttribute('data-open'), false)
+    assert.equal(note().querySelector('.m-page__desc'), null)
+    const resize = document.querySelector('.m-page > .m-resize')!
+    const android = resize.querySelector(':scope > .m-swap')!
+    const platforms = screen.getByRole('navigation', { name: 'Build platform' })
+    await act(async () =>
+      within(platforms).getByRole('link', { name: /iOS/ }).click(),
+    )
+    await until(() => where.path.endsWith('?platform=ios'), 'iOS chosen')
+    // Only stale yet: the same swap, dimmed.
+    assert.equal(resize.querySelector(':scope > .m-swap'), android)
+    await act(async () => release())
+    await screen.findByText(/iOS builds · newest first/)
+    assert.equal(document.querySelector('.m-page > .m-resize'), resize)
+    const ios = resize.querySelector(':scope > .m-swap')!
+    assert.notEqual(ios, android)
+    assert.equal(note().hasAttribute('data-open'), true)
+    const line = note().querySelector('p.m-page__desc')!
+    assert.match(text(line), /Installation links last up to one hour/)
+    // The description itself no longer holds the note.
+    assert.doesNotMatch(
+      text(document.querySelector('.m-page__heading > p.m-page__desc')!),
+      /Installation links/,
     )
   })
 

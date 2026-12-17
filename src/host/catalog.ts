@@ -216,6 +216,8 @@ export class HostCatalog {
         session,
         relay: this.options.devices,
         grants: input.grants !== false,
+        runNumbers: (ids): Map<string, number> =>
+          this.options.cache.runNumbers(ids),
       })
       return { ok: await run(source, accountId, input) }
     } catch (error) {
