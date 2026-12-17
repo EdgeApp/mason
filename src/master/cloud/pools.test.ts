@@ -25,6 +25,7 @@ import {
   type CloudProvider,
 } from './digitalocean.js'
 import {
+  cloudArea,
   INSTALL_GIT,
   Pools,
   providerLabel,
@@ -311,6 +312,86 @@ export async function work(ctx: Stage) {
     assert(
       !JSON.stringify(settings.get(admin, 'cloudAccounts')).includes(TOKEN),
     )
+  })
+
+  it('M9 defaults a pool’s type and labels by its target, keeping given ones', () => {
+    const area = cloudArea(
+      () => [
+        {
+          id: 'do',
+          name: 'DigitalOcean',
+          provider: 'digitalocean',
+          key: 'dop_v1_' + 'a'.repeat(64),
+        } as never,
+      ],
+      (fingerprint) =>
+        fingerprint === 'mac-fp'
+          ? {
+              name: 'mac',
+              facts: {
+                backend: 'tart',
+                tartVersion: '2.43.0',
+                brew: true,
+                cores: 10,
+                freeCores: 10,
+                memoryGb: 64,
+                subscribableGb: 58,
+                freeMemoryGb: 58,
+                keptGb: 6,
+                diskGb: 994,
+                freeDiskGb: 290,
+                macosGuests: 0,
+                maxMacosGuests: 2,
+                vms: [],
+                images: [
+                  {
+                    id: 'ubuntu',
+                    label: 'Ubuntu',
+                    os: 'linux',
+                    ref: 'ghcr.io/cirruslabs/ubuntu:24.04',
+                    minDiskGb: 20,
+                    pulled: true,
+                  },
+                ],
+              },
+            }
+          : undefined,
+    )
+    const made = (pool: Record<string, unknown>): CloudSetting['pools'][0] =>
+      (
+        area.validate({ pools: [pool] }, undefined, {
+          actor: admin,
+          now: 0,
+        }) as unknown as CloudSetting
+      ).pools[0]!
+    const cloud = {
+      name: 'linux-cloud',
+      account: 'do',
+      region: 'sfo3',
+      size: 's-1vcpu-1gb',
+      image: 'ubuntu-24-04-x64',
+    }
+    const host = {
+      name: 'linux-local',
+      account: 'host:mac-fp',
+      image: 'ubuntu',
+    }
+    const read = (pool: CloudSetting['pools'][0]): unknown => [
+      pool.type,
+      pool.labels,
+    ]
+    assert.deepEqual(read(made(cloud)), ['cloud', ['builder']])
+    assert.deepEqual(read(made(host)), ['on-prem', ['builder', 'setup']])
+    // Given ones are kept, an empty list included; a given type is checked.
+    assert.deepEqual(
+      read(made({ ...cloud, type: 'linux', labels: ['setup'] })),
+      ['linux', ['setup']],
+    )
+    assert.deepEqual(read(made({ ...host, type: 'mac-linux', labels: [] })), [
+      'mac-linux',
+      [],
+    ])
+    assert.throws(() => made({ ...cloud, type: 'Not A Slug' }), /pool.type/)
   })
 
   it('U11.2/U11.3 makes one machine per demand up to maxNodes and pairs it by the master’s certificate and secret', async () => {
@@ -1092,17 +1173,22 @@ export async function work(ctx: Stage) {
       (await c.api('POST', '/api/v2/cloud/pools', form, admin)).status,
       409,
     )
-    // A pool made without labels runs setup, as a node does by default.
+    // A cloud-account pool made without labels or a type is the cloud's
+    // and builds: its machines run no setup.
     const unlabelled: Record<string, string> = { ...form }
     delete unlabelled.labels
+    delete unlabelled.type
     const plain = await c.api(
       'POST',
       '/api/v2/cloud/pools',
-      { ...unlabelled, name: 'plain', type: 'linux-plain' },
+      { ...unlabelled, name: 'plain' },
       admin,
     )
     assert.equal(plain.status, 201, plain.text)
-    assert.deepEqual(plain.json.labels, ['setup'])
+    assert.deepEqual(
+      [plain.json.type, plain.json.labels],
+      ['cloud', ['builder']],
+    )
     assert.equal(
       (await c.api('DELETE', '/api/v2/cloud/pools/plain', undefined, admin))
         .status,
