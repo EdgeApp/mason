@@ -10,7 +10,7 @@ import { nodeInfo, renderApp, shellReplies, type Reply } from './render.js'
 
 const NOW = Date.now()
 const START = NOW - 3_600_000
-const project = { slug: 'fixture', name: 'Fixture' }
+const project = { slug: 'fixture', name: 'Fixture', apps: [] }
 
 /** A finished run of three stages, a parallel pair and an approval. */
 export const runFixture = (fields: Partial<RunPage> = {}): RunPage => ({

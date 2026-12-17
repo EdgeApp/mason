@@ -172,7 +172,14 @@ export interface RunPage {
   finished: number | null
   description: string | null
   reason: string | null
-  project: { slug: string; name: string }
+  /** The app ID the run was requested for (`m.app`); unset when the Masonfile decided. */
+  appId?: string
+  /** The project, with its app IDs in the project's order. */
+  project: {
+    slug: string
+    name: string
+    apps: Array<{ bundleId: string; name: string }>
+  }
   stages: RunPageStage[]
   /** The run's setup (`@setup`): where it ran, how it went and why it waits. */
   setup?: RunPageStage
@@ -303,7 +310,12 @@ export const asRunPage = asObject<RunPage>({
   finished: asNullable(asNumber),
   description: asNullable(asString),
   reason: asNullable(asString),
-  project: asObject({ slug: asString, name: asString }),
+  appId: asOptional(asString),
+  project: asObject({
+    slug: asString,
+    name: asString,
+    apps: asArray(asObject({ bundleId: asString, name: asString })),
+  }),
   stages: asArray(asRunPageStage),
   setup: asOptional(asRunPageStage),
   artifacts: asArray(
@@ -401,11 +413,14 @@ export const asRunLogPage = asObject<RunLogPage>({
 export interface RunCreated {
   id: string
   number: number
+  /** The app ID the run was requested for, when it was. */
+  appId?: string
 }
 
 export const asRunCreated = asObject<RunCreated>({
   id: asString,
   number: asNumber,
+  appId: asOptional(asString),
 })
 
 /** `POST /api/v2/runs/:id/cancel`: whether the run was still running. */

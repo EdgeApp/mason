@@ -42,6 +42,11 @@ export interface JobView {
   quarantine: number
   client_ip?: string
   params: Record<string, unknown>
+  /**
+   * The app ID the run was requested for, which the Masonfile reads as
+   * `m.app`; unset when the Masonfile decides. `app` is the project.
+   */
+  appId?: string
 }
 
 export class BranchRefused extends Error {}
@@ -97,6 +102,7 @@ export class Jobs {
       quarantine: 0,
       ...(row.client_ip == null ? {} : { client_ip: String(row.client_ip) }),
       params: JSON.parse(String(row.params)) as Record<string, unknown>,
+      ...(row.app_id == null ? {} : { appId: String(row.app_id) }),
     }
   }
   job(id: string): JobView | undefined {
@@ -305,6 +311,7 @@ export class Jobs {
       restartOf?: string
       restartFrom?: string
       graphKey?: string
+      appId?: string
     } = {},
   ): JobView {
     return this.master.transaction(() =>
@@ -325,6 +332,7 @@ export class Jobs {
             ? {}
             : { restartFrom: options.restartFrom }),
           ...(options.graphKey == null ? {} : { graphKey: options.graphKey }),
+          ...(options.appId == null ? {} : { appId: options.appId }),
         },
       ),
     )
@@ -345,6 +353,7 @@ export class Jobs {
       restartOf?: string
       restartFrom?: string
       graphKey?: string
+      appId?: string
     },
   ): JobView {
     const count = Number(
@@ -373,7 +382,7 @@ export class Jobs {
     const id = randomUUID()
     this.db
       .prepare(
-        "INSERT INTO jobs(id,project_id,workflow,number,branch,requested_commit,trigger,status,created,request,token,client_ip,key_id,actor,params,restart_of,restart_from,graph_key) VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,requested_commit,trigger,status,created,request,token,client_ip,key_id,actor,params,restart_of,restart_from,graph_key,app_id) VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?)",
       )
       .run(
         id,
@@ -393,6 +402,7 @@ export class Jobs {
         options.restartOf ?? null,
         options.restartFrom ?? null,
         options.graphKey ?? null,
+        options.appId ?? null,
       )
     this.master.change('job', id)
     return this.job(id)!
