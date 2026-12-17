@@ -108,9 +108,13 @@ export interface NodeLinkOptions {
 
 export interface NodeLinks {
   current(): Link | undefined
-  close(): void
+  /** Closes the link as a shutdown, and settles once the master has its close (1 s at most). */
+  close(): Promise<void>
   wss: WebSocketServer
 }
+
+/** How long a stopping node waits for its links' close handshakes. */
+const CLOSE_HANDSHAKE_MS = 1000
 
 /**
  * Serves the master's links on a node's link listener. An unpaired node
@@ -232,9 +236,28 @@ export function serveNodeLinks(
   })
   return {
     current: () => current,
-    close: (): void => {
+    close: async (): Promise<void> => {
       current?.close(CLOSE.normal)
       wss.close()
+      // The listener's closer destroys every socket next: a close frame still
+      // in its write queue would never reach the master, which would log the
+      // shutdown as a lost connection. The master's answering close says ours
+      // arrived.
+      await Promise.all(
+        [...wss.clients]
+          .filter((ws) => ws.readyState === ws.CLOSING)
+          .map(
+            async (ws) =>
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, CLOSE_HANDSHAKE_MS)
+                timer.unref()
+                ws.once('close', () => {
+                  clearTimeout(timer)
+                  resolve()
+                })
+              }),
+          ),
+      )
     },
     wss,
   }
