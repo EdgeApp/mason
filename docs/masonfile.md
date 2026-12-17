@@ -477,6 +477,19 @@ The app ID filters nothing in a run that passes: every stage the Masonfile
 declares runs. Requests for two app IDs on one commit each run their own
 setup and check.
 
+To suggest, in Request run, only the branches that build an app ID, a
+workflow's first run and each new default-branch commit's run also evaluate
+`setup` once for each branch the project's rules allow, with that branch as
+`m.branch`, no app ID, `m.trigger` `'request'` and default parameters. Where
+`setup` reads `m.app`, the branch is evaluated again with each app ID. A
+branch builds the app IDs the workflow then lists in a stage's `publishes`
+or `buildNumbers`. These evaluations print nothing to the setup log (one
+line says how many branches were checked), have 20 seconds in all, and never
+fail the run; a branch whose `setup` throws is left unchecked. So `setup`
+should stay quick and change nothing outside the graph it records. The map,
+its limits and how the list reads it are in the
+[branches route](api.md#project-routes).
+
 ## 4. Stages and ordering
 
 ```ts fragment

@@ -12,8 +12,18 @@ import {
   type ContextResult,
   type StageSnapshot,
 } from './context.js'
-import { GraphError, Recorder, limits, type SetupContext } from './graph.js'
+import {
+  GraphError,
+  Recorder,
+  limits,
+  type Graph,
+  type SetupContext,
+} from './graph.js'
+import type { ProbeResult, SetupProbe } from './assignment.js'
 import { StepChannel, type Port } from './steps.js'
+
+/** How long a branch probe may evaluate setup, across every branch. */
+export const PROBE_BUDGET_MS = 20_000
 
 function report(error: unknown): void {
   process.stderr.write(
@@ -27,6 +37,98 @@ async function load(file: string): Promise<Record<string, unknown>> {
   return (await import(pathToFileURL(file).href)) as Record<string, unknown>
 }
 
+/** The app IDs a graph's workflow lists in a stage's (in `stages` or `post`) `publishes` or `buildNumbers`. */
+export function workflowApps(graph: Graph, workflow: string): Set<string> {
+  const found = graph.workflows.find((entry) => entry.name === workflow)
+  return new Set(
+    (found == null ? [] : [...found.stages, ...found.post]).flatMap((stage) => [
+      ...stage.publishes,
+      ...stage.buildNumbers,
+    ]),
+  )
+}
+
+/** One evaluation of setup: the app IDs the workflow then lists, and whether it read `m.app`. */
+async function evaluate(
+  module: Record<string, unknown>,
+  context: SetupContext,
+): Promise<{ apps: Set<string>; read: boolean }> {
+  const recorder = new Recorder(context, module)
+  await (module.setup as (m: unknown) => unknown)(recorder.setup())
+  return {
+    apps: workflowApps(recorder.graph(), context.workflow),
+    read: recorder.appRead,
+  }
+}
+
+/**
+ * Which of `probe.branches` build which of `probe.apps`: setup evaluated once
+ * per branch as a request with no app ID and default parameters, and again
+ * per app ID only for a branch whose evaluation read `m.app`. A branch whose
+ * evaluation throws is left out, and the branches not reached within
+ * `budgetMs` are unchecked. Undefined when the run's own recorded workflow
+ * lists no app ID: there is nothing to map. Masonfile output is not logged.
+ */
+export async function probeBranches(
+  module: Record<string, unknown>,
+  context: SetupContext,
+  recorded: Graph,
+  probe: SetupProbe,
+  budgetMs = PROBE_BUDGET_MS,
+): Promise<ProbeResult | undefined> {
+  if (workflowApps(recorded, context.workflow).size === 0) return undefined
+  const checked: string[] = []
+  const allowed: Record<string, string[]> = Object.fromEntries(
+    probe.apps.map((app) => [app, []]),
+  )
+  let timer: NodeJS.Timeout | undefined
+  const expired = new Promise<'expired'>((resolve) => {
+    timer = setTimeout(() => resolve('expired'), budgetMs)
+  })
+  const within = async (
+    branch: string,
+    app?: string,
+  ): Promise<{ apps: Set<string>; read: boolean } | 'expired' | 'threw'> =>
+    await Promise.race([
+      evaluate(module, {
+        workflow: context.workflow,
+        branch,
+        commit: context.commit,
+        trigger: 'request',
+        params: {},
+        ...(app == null ? {} : { app }),
+      }).catch(() => 'threw' as const),
+      expired,
+    ])
+  const quiet = ['log', 'info', 'warn', 'error', 'debug'] as const
+  const saved = quiet.map((name) => console[name])
+  for (const name of quiet) console[name] = (): void => undefined
+  try {
+    branches: for (const branch of probe.branches) {
+      const first = await within(branch)
+      if (first === 'expired') break
+      if (first === 'threw') continue
+      const builds = new Set<string>()
+      if (first.read)
+        for (const app of probe.apps) {
+          const again = await within(branch, app)
+          if (again === 'expired') break branches
+          if (again !== 'threw' && again.apps.has(app)) builds.add(app)
+        }
+      else for (const app of first.apps) builds.add(app)
+      checked.push(branch)
+      for (const app of probe.apps)
+        if (builds.has(app)) allowed[app]!.push(branch)
+    }
+  } finally {
+    clearTimeout(timer)
+    quiet.forEach((name, index) => {
+      console[name] = saved[index]!
+    })
+  }
+  return { checked, allowed }
+}
+
 export async function setupMain(masonfile: string): Promise<number> {
   try {
     const context = JSON.parse(
@@ -37,14 +139,40 @@ export async function setupMain(masonfile: string): Promise<number> {
       throw new GraphError('The Masonfile does not export a setup function')
     const recorder = new Recorder(context, module)
     await (module.setup as (m: unknown) => unknown)(recorder.setup())
-    writeFileSync(
-      process.env.MASON_RESULT_FILE!,
-      JSON.stringify(recorder.graph()),
-      {
-        mode: 0o600,
-        flag: 'wx',
-      },
+    const graph = recorder.graph()
+    writeFileSync(process.env.MASON_RESULT_FILE!, JSON.stringify(graph), {
+      mode: 0o600,
+      flag: 'wx',
+    })
+    // A probe that fails leaves the graph as recorded, and the setup succeeds.
+    if (
+      process.env.MASON_SETUP_PROBE != null &&
+      process.env.MASON_PROBE_FILE != null
     )
+      try {
+        const started = Date.now()
+        const probe = JSON.parse(process.env.MASON_SETUP_PROBE) as SetupProbe
+        const found = await probeBranches(
+          module,
+          context,
+          graph,
+          probe,
+          Number(process.env.MASON_PROBE_BUDGET_MS ?? PROBE_BUDGET_MS),
+        )
+        if (found != null) {
+          writeFileSync(process.env.MASON_PROBE_FILE, JSON.stringify(found), {
+            mode: 0o600,
+            flag: 'wx',
+          })
+          process.stdout.write(
+            `Branch probe: ${found.checked.length} of ${probe.branches.length} branches checked in ${((Date.now() - started) / 1000).toFixed(1)} s\n`,
+          )
+        }
+      } catch (error) {
+        process.stdout.write(
+          `Branch probe failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        )
+      }
     // The worker reads the graph from here on, and stops a runner that lingers.
     await new Promise<void>((resolve) => {
       if (process.send == null) resolve()
