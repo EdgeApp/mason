@@ -9,6 +9,8 @@ import {
   asCloudMachine,
   asNamed,
   CLOUD_NODES_PATH,
+  BUILDER_LABEL,
+  CLOUD_TYPE,
   cloudNodePath,
   SETUP_LABEL,
   type CloudMachine,
@@ -20,6 +22,7 @@ import { Alert } from '../../../ui/Alert.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { TextInput } from '../../../ui/Field.js'
+import { Resize } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
@@ -28,10 +31,12 @@ import { digitalOcean } from './host.js'
 import {
   CardError,
   CardLoading,
+  CatalogFailure,
   listOf,
   machineLine,
   MachineError,
   MachineFields,
+  RevealedSubmitError,
   SLUG,
   SubmitError,
   UpdatingNotice,
@@ -48,8 +53,9 @@ interface NodeForm extends MachineChoice {
 
 const NODE_START: NodeForm = {
   name: '',
-  type: '',
-  labels: SETUP_LABEL,
+  // A permanent node on a cloud account is the cloud's, and builds.
+  type: CLOUD_TYPE,
+  labels: BUILDER_LABEL,
   region: 'sfo3',
   size: 's-1vcpu-1gb',
   image: 'ubuntu-24-04-x64',
@@ -176,15 +182,19 @@ export function CreateNodeSheet({
           mono
           verbatim
           autoComplete="off"
-          help={`Labels it carries, comma-separated, for stages that ask for them. A node labelled ${SETUP_LABEL} runs setup.`}
+          help={`Labels it carries, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
         />
-        <MachineFields
-          account={account}
-          catalog={catalog}
-          value={form}
-          onChange={(choice) => set(choice)}
-        />
-        <SubmitError submit={submit} />
+        <CatalogFailure account={account} catalog={catalog} />
+        <Resize>
+          <div className="m-stack">
+            <MachineFields
+              catalog={catalog}
+              value={form}
+              onChange={(choice) => set(choice)}
+            />
+          </div>
+        </Resize>
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )

@@ -14,7 +14,7 @@ import { cutMeshName, MESH_NAME_MAX, nodeName } from '../node/engine.js'
 import { migrateMaster } from './schema.js'
 import { SETUP_LABEL } from '../pipeline/graph.js'
 import { withoutScreen } from './testDevicesSettings.js'
-import { IN_PROCESS } from '../shared/api/nodes.js'
+import { BUILDER_LABEL, IN_PROCESS, ON_PREM_TYPE } from '../shared/api/nodes.js'
 
 export interface NodeRecord {
   id: number
@@ -210,6 +210,30 @@ function asNodeLabels(value: unknown): string[] {
   const list = asArray(asNodeWord('label', false))(value)
   if (list.length > 20) throw new Error('A node has at most 20 labels')
   return [...new Set(list)]
+}
+
+/** The type and labels the master's own worker's row is created with. */
+export interface LocalWorkerDefaults {
+  type: string
+  labels: string[]
+}
+
+/** A new installation's own worker: it runs setup and builds. */
+export const NEW_MASTER_WORKER: LocalWorkerDefaults = {
+  type: ON_PREM_TYPE,
+  labels: [BUILDER_LABEL, SETUP_LABEL],
+}
+
+/** An existing master's `--worker`, as before: setup only, no type. */
+export const EXISTING_MASTER_WORKER: LocalWorkerDefaults = {
+  type: '',
+  labels: [SETUP_LABEL],
+}
+
+/** A paired worker's fields when its pairing leaves them out. */
+const PAIRED_WORKER = {
+  type: ON_PREM_TYPE,
+  labels: [BUILDER_LABEL, SETUP_LABEL],
 }
 
 /** What an administrator may set on a paired node. */
@@ -469,20 +493,51 @@ export class NodeRegistry extends EventEmitter {
     }
   }
 
-  /** Records and links the worker running in the master's process, which runs the master's Mason. */
+  /**
+   * Records and links the worker running in the master's process, which
+   * runs the master's Mason. `defaults` are the type and labels its row is
+   * created with; a row that exists keeps what is stored.
+   */
   async attachLocal(
     wire: Wire,
     fingerprint: string,
     name: string,
+    defaults: LocalWorkerDefaults = EXISTING_MASTER_WORKER,
   ): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen,version,labels)
-         VALUES(?,'','','worker',?,0,?,?,?,?,'["${SETUP_LABEL}"]')
+        `INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen,version,type,labels)
+         VALUES(?,'','','worker',?,0,?,?,?,?,?,?)
          ON CONFLICT(fingerprint) DO UPDATE SET last_seen=excluded.last_seen,version=excluded.version,removed=0`,
       )
-      .run(fingerprint, IN_PROCESS, name, this.now(), this.now(), masonVersion)
+      .run(
+        fingerprint,
+        IN_PROCESS,
+        name,
+        this.now(),
+        this.now(),
+        masonVersion,
+        defaults.type,
+        JSON.stringify(defaults.labels),
+      )
     await this.attach(fingerprint, wire, 'worker', masonVersion, name)
+  }
+
+  /**
+   * Assigns what a pairing sent to the node it paired. A worker is given
+   * the fields left out: type `on-prem` and labels `builder`, `setup`; a
+   * field that was sent, empty or not, is kept as sent. A host comes back
+   * as paired, with any name it was sent.
+   */
+  async assignPaired(
+    node: NodeRecord,
+    assignment: NodeAssignment,
+  ): Promise<NodeRecord> {
+    const filled =
+      node.role === 'worker' ? { ...PAIRED_WORKER, ...assignment } : assignment
+    return Object.keys(filled).length === 0
+      ? node
+      : await this.assign(node.fingerprint, filled)
   }
 
   /** Changes a node's name, type and labels and sends them to it; slots and workspace roots stay on the master. */
