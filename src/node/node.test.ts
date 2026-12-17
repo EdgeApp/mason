@@ -37,17 +37,26 @@ import {
   statusFromFiles,
   webPortFor,
   workerWebNotice,
+  type NodeOptions,
   type RunningNode,
 } from './serve.js'
 import {
   hostSystem,
   installService,
+  serviceDataDir,
   uninstallService,
   type ServiceSystem,
 } from './service.js'
 import { isLoopback, webCertificate } from './web.js'
 import { ENGINE_ENV } from './engine.js'
 import { cluster } from '../test/cluster.js'
+import { quietMac } from '../test/fakeMac.js'
+import { deploymentFixture } from '../test/deployment.js'
+import { DEFAULT_PASSWORD_COSTS } from '../auth/passwordProtocol.js'
+import { PENDING_RESTORE } from '../master/backup.js'
+import type { NodeRecord } from '../master/nodes.js'
+import { setupCommand, type SetupIO } from '../setup/cli.js'
+import { masterRecordsWorker, recordMasterWorker } from './masterWorker.js'
 import {
   fakeAdminRequests,
   fakeCloudPushes,
@@ -1480,12 +1489,48 @@ describe('Configuration-free nodes', function () {
       await nodeMain(['master', '--install', '--data', masterData], masterIO),
       0,
     )
+    // That foreground start made a new installation, which runs its own
+    // worker: the install adds the helper as `--worker` does.
+    assert.match(masterIO.lines[1]!, /Installed app\.mason\.helper/)
     assert.equal(
-      masterIO.lines[1],
+      masterIO.lines[2],
       `Setup code: ${readFileSync(path.join(masterData, 'setup-code'), 'utf8').trim()}`,
     )
     masterService.stop()
     await masterRunning
+    // Under sudo on Linux HOME is root's; the service user's directory decides.
+    const linux = fakeSystem({
+      platform: 'linux',
+      env: { SUDO_USER: 'builder', HOME: '/root' },
+      users: { builder: { uid: 501, gid: 20, home: root } },
+    })
+    const masterRemoval = testIO({ system: () => linux })
+    assert.equal(
+      await nodeMain(
+        ['master', '--uninstall', '--data', masterData],
+        masterRemoval,
+      ),
+      0,
+      masterRemoval.errors.join('\n'),
+    )
+    assert.match(masterRemoval.lines[0]!, /Removed mason-master/)
+    assert.match(
+      masterRemoval.lines[1]!,
+      /Removed mason-helper .* and its master key/,
+    )
+    // As root, --new-key makes the helper forget the master's key.
+    const euid = process.geteuid
+    process.geteuid = (): number => 0
+    try {
+      const rekey = testIO({ system: () => linux })
+      assert.equal(
+        await nodeMain(['master', '--new-key', '--data', masterData], rekey),
+        0,
+      )
+      assert.match(rekey.lines[0]!, /The helper forgot the master key/)
+    } finally {
+      process.geteuid = euid
+    }
   })
 
   it('U11.3 moves a cloud machine’s pairing file into its data directory, owner-only, and prints no pairing key', async () => {
@@ -1856,5 +1901,316 @@ describe('Device Farm credentials by role', function () {
     } finally {
       await c.close()
     }
+  })
+})
+
+describe('M9 a new installation’s master is also a worker', function () {
+  this.timeout(60000)
+  beforeEach(() => {
+    process.umask(0o077)
+    root = mkdtempSync(path.join(process.env.MASON_TEST_ROOT!, 'own-worker-'))
+  })
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const lines: string[] = []
+  const start = async (
+    name: string,
+    extra: Partial<NodeOptions> = {},
+  ): Promise<RunningNode> => {
+    lines.length = 0
+    return await startNode(
+      {
+        role: 'master',
+        data: path.join(root, name),
+        port: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+        workerOptions: { systemRun: quietMac(), vmHost: null },
+        ...extra,
+      },
+      (line) => lines.push(line),
+    )
+  }
+  const recorded = (node: RunningNode): boolean =>
+    node.databases
+      .get('master.sqlite')!
+      .prepare("SELECT value FROM meta WHERE key='master_worker'")
+      .get()?.value === '1'
+  const own = (node: RunningNode): NodeRecord | undefined =>
+    node.master!.registry.list().find((entry) => entry.host === 'in-process')
+  const ownRow = async (node: RunningNode): Promise<NodeRecord> => {
+    const end = Date.now() + 10_000
+    while (Date.now() < end) {
+      const found = own(node)
+      if (found != null) return found
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    throw new Error('No in-process worker')
+  }
+  const kind = (record: NodeRecord): unknown => [record.type, record.labels]
+  const banner = (): string | undefined =>
+    lines.find((line) => line.startsWith('Mason '))
+
+  it('parses every master as defaulting to its own worker, --worker as before', () => {
+    const plain = parseRoleCommand('master', []).options
+    assert.equal(plain.defaultWorker, true)
+    assert.equal(plain.coWorker, undefined)
+    const flagged = parseRoleCommand('master', ['--worker']).options
+    assert.deepEqual([flagged.defaultWorker, flagged.coWorker], [true, true])
+    for (const role of ['worker', 'host'] as const) {
+      const options = parseRoleCommand(role, []).options
+      assert.deepEqual(
+        [options.defaultWorker, options.coWorker],
+        [undefined, undefined],
+      )
+    }
+  })
+
+  it('records its worker on a new data directory, runs it on every start, and keeps its stored labels', async () => {
+    let node = await start('new', { defaultWorker: true })
+    try {
+      assert(recorded(node))
+      assert(node.databases.has('worker.sqlite'))
+      assert.deepEqual(node.status().roles, ['master', 'worker'])
+      assert.match(banner()!, /master with a worker$/)
+      const row = await ownRow(node)
+      assert.deepEqual(kind(row), ['on-prem', ['builder', 'setup']])
+      await node.master!.registry.assign(row.fingerprint, {
+        labels: ['setup'],
+      })
+    } finally {
+      await node.close()
+    }
+    // Restarted without --worker: the record runs it again, labels kept.
+    node = await start('new', { defaultWorker: true })
+    try {
+      assert.deepEqual(node.status().roles, ['master', 'worker'])
+      assert.match(banner()!, /master with a worker$/)
+      assert.deepEqual(kind(await ownRow(node)), ['on-prem', ['setup']])
+    } finally {
+      await node.close()
+    }
+  })
+
+  it('leaves an existing master as it was: no record, a worker only with --worker, labelled setup', async () => {
+    let node = await start('old')
+    await node.close()
+    node = await start('old', { defaultWorker: true })
+    try {
+      assert(!recorded(node))
+      assert(!node.databases.has('worker.sqlite'))
+      assert(!existsSync(path.join(root, 'old', 'worker.sqlite')))
+      assert.deepEqual(node.status().roles, ['master'])
+      assert.match(banner()!, /master$/)
+      assert.equal(own(node), undefined)
+    } finally {
+      await node.close()
+    }
+    node = await start('old', { defaultWorker: true, coWorker: true })
+    try {
+      assert(!recorded(node))
+      assert.deepEqual(node.status().roles, ['master', 'worker'])
+      assert.deepEqual(kind(await ownRow(node)), ['', ['setup']])
+    } finally {
+      await node.close()
+    }
+  })
+
+  it('counts a restore applied at start as an existing database', async () => {
+    const made = await start('source')
+    await made.close()
+    const dir = path.join(root, 'restored')
+    mkdirSync(dir, { mode: 0o700 })
+    const restore = new DatabaseSync(path.join(root, 'source', 'master.sqlite'))
+    restore.exec(`VACUUM INTO '${path.join(dir, PENDING_RESTORE)}'`)
+    restore.close()
+    const node = await start('restored', { defaultWorker: true })
+    try {
+      assert(!existsSync(path.join(dir, PENDING_RESTORE)))
+      assert(!recorded(node))
+      assert.deepEqual(node.status().roles, ['master'])
+    } finally {
+      await node.close()
+    }
+  })
+
+  it('writes no record and runs no worker without defaultWorker, as the tests’ own masters start', async () => {
+    const node = await start('plain')
+    try {
+      assert(!recorded(node))
+      assert.deepEqual(node.status().roles, ['master'])
+      assert(!masterRecordsWorker(path.join(root, 'plain')))
+    } finally {
+      await node.close()
+    }
+  })
+
+  it('reads the record without writing it, false with no database or no meta table', () => {
+    assert.equal(masterRecordsWorker(path.join(root, 'none')), false)
+    const dir = path.join(root, 'bare')
+    mkdirSync(dir)
+    const bare = new DatabaseSync(path.join(dir, 'master.sqlite'))
+    bare.exec('CREATE TABLE other(x)')
+    bare.close()
+    assert.equal(masterRecordsWorker(dir), false)
+    const check = new DatabaseSync(path.join(dir, 'master.sqlite'))
+    assert.equal(
+      check.prepare("SELECT 1 FROM sqlite_master WHERE name='meta'").get(),
+      undefined,
+      'reading made no meta table',
+    )
+    check.exec(
+      'CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT',
+    )
+    check.close()
+    assert.equal(masterRecordsWorker(dir), false)
+    const write = new DatabaseSync(path.join(dir, 'master.sqlite'))
+    recordMasterWorker(write)
+    write.close()
+    assert.equal(masterRecordsWorker(dir), true)
+  })
+
+  it('records the worker on a stopped setup of a new directory, never on an existing one or an import', async () => {
+    const setupIO = (): SetupIO & { lines: string[] } => {
+      const out: string[] = []
+      return {
+        lines: out,
+        out: (line) => out.push(line),
+        stdin: async () => 'Correct-Horse-9\n',
+        costs: DEFAULT_PASSWORD_COSTS,
+      }
+    }
+    const fresh = path.join(root, 'set-up')
+    assert.equal(
+      await setupCommand(
+        ['--data', fresh, '--username', 'paul', '--password-stdin'],
+        setupIO(),
+      ),
+      0,
+    )
+    assert(masterRecordsWorker(fresh))
+    const node = await start('set-up', { defaultWorker: true })
+    try {
+      assert.deepEqual(node.status().roles, ['master', 'worker'])
+      assert.deepEqual(kind(await ownRow(node)), [
+        'on-prem',
+        ['builder', 'setup'],
+      ])
+    } finally {
+      await node.close()
+    }
+    const made = await start('set-up-old')
+    await made.close()
+    assert.equal(
+      await setupCommand(
+        [
+          '--data',
+          path.join(root, 'set-up-old'),
+          '--username',
+          'paul',
+          '--password-stdin',
+        ],
+        setupIO(),
+      ),
+      0,
+    )
+    assert(!masterRecordsWorker(path.join(root, 'set-up-old')))
+    const fixture = deploymentFixture(root)
+    const imported = path.join(root, 'imported')
+    assert.equal(
+      await nodeMain(
+        [
+          'import',
+          '--data',
+          imported,
+          '--distribution',
+          fixture.distribution,
+          '--builder',
+          fixture.builder,
+        ],
+        testIO(),
+      ),
+      0,
+    )
+    assert(existsSync(path.join(imported, 'master.sqlite')))
+    assert(!masterRecordsWorker(imported))
+  })
+
+  it('resolves a service’s data directory as installService does, without making a user', () => {
+    const linux = fakeSystem({
+      platform: 'linux',
+      env: { SUDO_USER: 'builder', HOME: '/root' },
+      users: { builder: { uid: 501, gid: 20, home: '/home/builder' } },
+    })
+    assert.equal(serviceDataDir({ data: 'rel' }, linux), path.resolve('rel'))
+    assert.equal(
+      serviceDataDir({ user: 'builder' }, linux),
+      '/home/builder/.mason',
+    )
+    assert.equal(serviceDataDir({}, linux), '/home/builder/.mason')
+    assert.throws(() => serviceDataDir({ user: 'nobody' }, linux), /No user/)
+    const rootOnly = fakeSystem({ platform: 'linux', env: {} })
+    assert.equal(serviceDataDir({}, rootOnly), '/var/lib/mason/.mason')
+    assert.deepEqual(rootOnly.created, [], 'no user is made')
+    assert.equal(
+      serviceDataDir(
+        {},
+        fakeSystem({ platform: 'linux', env: { SUDO_USER: 'root' } }),
+      ),
+      '/var/lib/mason/.mason',
+    )
+    assert.throws(
+      () => serviceDataDir({}, fakeSystem({ platform: 'darwin', env: {} })),
+      /On macOS Mason runs in a logged-in account/,
+    )
+    assert.equal(
+      installService(
+        { role: 'master', program: ['/usr/bin/node', 'cli.js'], args: [] },
+        linux,
+      ).data,
+      '/home/builder/.mason',
+    )
+  })
+
+  it('installs the helper for a master on a new data directory, not for an existing database without the record', async () => {
+    const system = fakeSystem({
+      env: { SUDO_USER: 'builder' },
+      users: { builder: { uid: 501, gid: 20, home: root } },
+    })
+    const plist = path.join(
+      root,
+      'Library',
+      'LaunchAgents',
+      'app.mason.master.plist',
+    )
+    // The service starts after the install decides; it is started by hand.
+    const installAndServe = async (data: string): Promise<string[]> => {
+      const io = testIO({ system: () => system })
+      const installing = nodeMain(['master', '--install', '--data', data], io)
+      const service = testIO()
+      const running = nodeMain(
+        ['--data', data, '--port', '0', '--listen', '127.0.0.1'],
+        service,
+      )
+      await service.node
+      assert.equal(await installing, 0, io.errors.join('\n'))
+      service.stop()
+      await running
+      return io.lines
+    }
+    const fresh = await installAndServe(path.join(root, 'fresh'))
+    assert.match(fresh[0]!, /Installed app\.mason\.master for builder/)
+    assert.match(fresh[1]!, /Installed app\.mason\.helper/)
+    const args = system.files.get(plist)!.content
+    assert.match(args, /<string>master<\/string>/)
+    assert.doesNotMatch(args, /--worker/)
+    assert(masterRecordsWorker(path.join(root, 'fresh')))
+    const old = await start('existing')
+    await old.close()
+    const existing = await installAndServe(path.join(root, 'existing'))
+    assert.match(existing[0]!, /Installed app\.mason\.master for builder/)
+    assert(!existing.some((line) => /app\.mason\.helper/.test(line)))
   })
 })
