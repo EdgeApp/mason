@@ -692,7 +692,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-howto { margin: 0; padding: 0; list-style: none; counter-reset: how; display: flex; flex-direction: column; gap: var(--m-space-5); }
 .m-howto > li { counter-increment: how; display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: var(--m-space-4); }
 .m-howto > li::before { content: counter(how); width: 1.75rem; height: 1.75rem; border-radius: 50%; display: grid; place-items: center; background: var(--m-accent-soft); color: var(--m-accent-soft-text); font-weight: 700; font-size: 0.8125rem; }
-.m-howto > li > div { display: flex; flex-direction: column; gap: var(--m-space-3); min-width: 0; }
+.m-howto > li > div { display: flex; flex-direction: column; --m-gap: var(--m-space-3); gap: var(--m-gap); min-width: 0; }
+.m-howto > li > .m-resize > div { display: flex; flex-direction: column; gap: var(--m-space-3); min-width: 0; }
 
 /* Checklist. */
 .m-checklist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--m-space-2); font-size: 0.875rem; }
@@ -871,12 +872,12 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-grow { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--m-dur-base) var(--m-ease-gentle); }
 .m-grow[data-open] { grid-template-rows: 1fr; }
 .m-grow__clip { min-height: 0; overflow: hidden; }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:only-child { margin: 0; }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:only-child { margin: 0; }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
 .m-resize { transition: height var(--m-dur-base) var(--m-ease-gentle); }
 .m-resize[data-resizing] { overflow: hidden; }
 /* Content keyed to what it shows: the new content cross-fades in. Its
