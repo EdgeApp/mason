@@ -557,6 +557,41 @@ func (c *Client) ActiveAppID(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("invalid activeAppInfo response")
 }
 
+// ActiveApps returns the bundle ids of the apps the accessibility layer
+// counts as active (WebDriverAgent's /wda/apps/list): SpringBoard alone on
+// a lock screen or the home screen, and SpringBoard beside the app under
+// it while a system alert, Notification Center or Control Center is over
+// an unlocked app. A process whose id WebDriverAgent could not read is
+// "unknown". The request is abandoned when ctx ends.
+func (c *Client) ActiveApps(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+c.sessionPath("/wda/apps/list"), nil)
+	if err != nil {
+		return nil, err
+	}
+	httpResp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+	resp, err := c.parseResponse(httpResp)
+	if err != nil {
+		return nil, err
+	}
+	list, ok := resp["value"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid apps/list response")
+	}
+	ids := make([]string, 0, len(list))
+	for _, v := range list {
+		if app, ok := v.(map[string]interface{}); ok {
+			if id, ok := app["bundleId"].(string); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids, nil
+}
+
 // GetOrientation returns the current orientation.
 func (c *Client) GetOrientation() (string, error) {
 	resp, err := c.get(c.sessionPath("/orientation"))

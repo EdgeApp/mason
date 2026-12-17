@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -6227,5 +6228,185 @@ func TestWDAStatus(t *testing.T) {
 	}
 	if ip := st["value"].(map[string]interface{})["ios"].(map[string]interface{})["ip"]; ip != "10.10.6.20" {
 		t.Fatalf("status %v", st)
+	}
+}
+
+// ensureSessionServer is a WDA that gives out sessions and records every
+// call after the session's settings; launchFails makes /wda/apps/launch
+// answer an error. Its /wda/activeAppInfo answers nothing readable.
+func ensureSessionServer(t *testing.T, launchFails bool) (*httptest.Server, *[]string) {
+	t.Helper()
+	return ensureSessionServerFront(t, launchFails, "")
+}
+
+// ensureSessionServerFront is ensureSessionServer whose /wda/activeAppInfo
+// names front as the app in front ("": an answer with no bundleId).
+func ensureSessionServerFront(t *testing.T, launchFails bool, front string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/wda/apps/launch") {
+			var body struct {
+				BundleID string `json:"bundleId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			calls = append(calls, "launch "+body.BundleID)
+		}
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/session" && r.Method == "POST":
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"sessionId": "new-session"}})
+		case strings.HasSuffix(r.URL.Path, "/wda/apps/launch") && launchFails:
+			w.WriteHeader(http.StatusInternalServerError)
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"error": "unknown error", "message": "device has a passcode"}})
+		case r.URL.Path == "/wda/activeAppInfo" && front != "":
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"bundleId": front}})
+		default:
+			jsonResponse(w, map[string]interface{}{"value": nil})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &calls
+}
+
+// launches are the bundle ids the session's /wda/apps/launch calls named,
+// comma-separated.
+func launches(calls []string) string {
+	var out []string
+	for _, c := range calls {
+		if id, ok := strings.CutPrefix(c, "launch "); ok {
+			out = append(out, id)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// wakeCalls are the session's calls that wake the screen.
+func wakeCalls(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasSuffix(c, "/wda/unlock") || strings.HasSuffix(c, "/wda/apps/launch") || strings.HasSuffix(c, "/wda/pressButton") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// A session that finds SpringBoard in front (the lock screen or StandBy)
+// wakes the phone to its home screen with no app, and brings the session's
+// app back to the front with one; once per session.
+func TestEnsureSessionWakesRealDeviceOncePerSession(t *testing.T) {
+	server, calls := ensureSessionServerFront(t, false, springboardBundleID)
+	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+	if err := d.EnsureSession(""); err != nil {
+		t.Fatal(err)
+	}
+	want := "POST /session/new-session/wda/unlock,POST /session/new-session/wda/apps/launch,POST /session/new-session/wda/pressButton"
+	if got := strings.Join(wakeCalls(*calls), ","); got != want {
+		t.Fatalf("wake calls = %s, want %s", got, want)
+	}
+
+	server, calls = ensureSessionServerFront(t, false, springboardBundleID)
+	d = NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+	if err := d.EnsureSession("com.test.app"); err != nil {
+		t.Fatal(err)
+	}
+	want = "POST /session/new-session/wda/unlock,POST /session/new-session/wda/apps/launch"
+	if got := strings.Join(wakeCalls(*calls), ","); got != want {
+		t.Fatalf("wake calls with an app = %s, want %s", got, want)
+	}
+	if got := launches(*calls); got != "com.test.app" {
+		t.Fatalf("launched %q, want the session's app", got)
+	}
+	// The session is up: a second EnsureSession neither starts one nor
+	// wakes the screen again.
+	n := len(*calls)
+	if err := d.EnsureSession("com.test.app"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != n {
+		t.Fatalf("second EnsureSession made calls %v", (*calls)[n:])
+	}
+}
+
+func TestEnsureSessionDoesNotWakeSimulator(t *testing.T) {
+	server, calls := ensureSessionServer(t, false)
+	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios", IsSimulator: true}, "")
+	if err := d.EnsureSession("com.test.app"); err != nil {
+		t.Fatal(err)
+	}
+	if w := wakeCalls(*calls); len(w) != 0 {
+		t.Fatalf("a simulator was woken: %v", w)
+	}
+}
+
+// An app in front means the phone is unlocked: the session start leaves
+// it there, the flow's app launched by the session and whatever an attach
+// (no app) finds on screen alike.
+func TestEnsureSessionUnlockedKeepsTheAppInFront(t *testing.T) {
+	for _, tc := range []struct{ app, front string }{
+		{"com.test.app", "com.test.app"},
+		{"", "com.other.app"},
+	} {
+		server, calls := ensureSessionServerFront(t, false, tc.front)
+		d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+		if err := d.EnsureSession(tc.app); err != nil {
+			t.Fatal(err)
+		}
+		if w := wakeCalls(*calls); len(w) != 0 {
+			t.Fatalf("session for %q with %s in front woke the screen: %v", tc.app, tc.front, w)
+		}
+	}
+}
+
+// A front app that cannot be read is woken: a locked phone fails every
+// command.
+func TestEnsureSessionWakesWhenTheFrontAppIsUnknown(t *testing.T) {
+	server, calls := ensureSessionServer(t, false)
+	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+	if err := d.EnsureSession("com.test.app"); err != nil {
+		t.Fatal(err)
+	}
+	want := "POST /session/new-session/wda/unlock,POST /session/new-session/wda/apps/launch"
+	if got := strings.Join(wakeCalls(*calls), ","); got != want || launches(*calls) != "com.test.app" {
+		t.Fatalf("wake calls = %s (launched %s), want %s", got, launches(*calls), want)
+	}
+}
+
+// A driver told to skip the session start's wake (the hub's maintenance
+// session) starts its session without one; WakeScreen then wakes it once.
+func TestEnsureSessionSkippedWakeLeavesItToWakeScreen(t *testing.T) {
+	server, calls := ensureSessionServerFront(t, false, springboardBundleID)
+	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+	d.SkipSessionStartWake()
+	if err := d.EnsureSession(""); err != nil {
+		t.Fatal(err)
+	}
+	if w := wakeCalls(*calls); len(w) != 0 {
+		t.Fatalf("the session start woke the screen: %v", w)
+	}
+	if err := d.WakeScreen(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := "POST /session/new-session/wda/unlock,POST /session/new-session/wda/apps/launch,POST /session/new-session/wda/pressButton"
+	if got := strings.Join(wakeCalls(*calls), ","); got != want {
+		t.Fatalf("wake calls = %s, want one wake: %s", got, want)
+	}
+}
+
+func TestEnsureSessionFailedWakeKeepsSession(t *testing.T) {
+	server, calls := ensureSessionServer(t, true)
+	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+	if err := d.EnsureSession("com.test.app"); err != nil {
+		t.Fatalf("a failed wake failed the session: %v", err)
+	}
+	if !d.client.HasSession() {
+		t.Fatal("no session after a failed wake")
+	}
+	if w := wakeCalls(*calls); len(w) != 2 {
+		t.Fatalf("wake calls = %v, want unlock and the failed launch", w)
 	}
 }

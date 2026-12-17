@@ -106,6 +106,20 @@ type Driver struct {
 	// launchApp; text is the size set and how to undo it.
 	lastLaunch launchRecord
 	text       textSizeState
+
+	// noStartWake leaves the session start's wake out
+	// (SkipSessionStartWake): the hub's maintenance session wakes the
+	// phone itself.
+	noStartWake bool
+}
+
+// SkipSessionStartWake makes EnsureSession start its sessions without
+// waking the screen. The hub's maintenance session calls it before its
+// attach (daemon.SessionStartWakeSkipper): it wakes the phone itself
+// (WakeScreen) once the attach is up, so the phone is woken once and the
+// attach it times is the bare attach.
+func (d *Driver) SkipSessionStartWake() {
+	d.noStartWake = true
 }
 
 // viewportCache holds the app's viewport in interface-orientation points, as
@@ -247,7 +261,80 @@ func (d *Driver) EnsureSession(appID string) error {
 		"shouldWaitForQuiescence": false,
 		"waitForIdleTimeout":      0,
 	})
+	if d.info != nil && !d.info.IsSimulator && !d.isTV && !d.noStartWake {
+		d.wakeAtSessionStart(appID)
+	}
 	return nil
+}
+
+// frontAppWait bounds the session start's read of the app in front.
+var frontAppWait = 5 * time.Second
+
+// wakeAtSessionStart wakes a real phone a new session finds locked or in
+// StandBy (a SpringBoard restart comes up locked), so the flow's launchApp
+// or openLink runs as on an unlocked phone. /wda/locked cannot be trusted on
+// a WebDriverAgent started after the lock (wakeLockedScreen), so the sign is
+// the app in front (screenUnlocked): SpringBoard alone (its lock screen,
+// StandBy or the home screen) is woken, and appID, the app the session
+// launched, is brought back to the front, else the phone is left on its
+// home screen. Any other app in front, or under one of SpringBoard's
+// overlays (a system alert, Notification Center, Control Center), means the
+// phone is unlocked: it is left alone, so the session's app and the alert
+// over it stay in front and an attach leaves the screen as it found it. A
+// front app that cannot be read is woken, as a locked phone fails every
+// command. A passcode phone cannot be woken, so a failure only warns.
+func (d *Driver) wakeAtSessionStart(appID string) {
+	if front, ok := d.screenUnlocked(); ok {
+		logger.Info("WDA session start: %s, so the screen is not locked; no wake", front)
+		return
+	}
+	if err := d.wakeLockedScreen(appID); err != nil {
+		logger.Warn("WDA session start: could not wake the screen: %v", err)
+		return
+	}
+	if appID != "" {
+		logger.Info("WDA session start: woke the screen with %s in front", appID)
+	} else {
+		logger.Info("WDA session start: woke the screen to the home screen")
+	}
+}
+
+// unknownBundleID is the id WebDriverAgent's /wda/apps/list gives a
+// process whose bundle id it could not read.
+const unknownBundleID = "unknown"
+
+// screenUnlocked says what shows the phone is unlocked, and true: an app
+// other than SpringBoard in front, or one active under SpringBoard (a
+// system alert, Notification Center or Control Center over it) while
+// /wda/locked does not say locked. A locked phone has suspended the app it
+// had in front, so SpringBoard is active alone. False when SpringBoard is
+// in front with no app under it (its lock screen, StandBy or the home
+// screen), or the front app cannot be read within frontAppWait; the active
+// apps that cannot be read count as SpringBoard alone.
+func (d *Driver) screenUnlocked() (string, bool) {
+	ctx, cancel := context.WithTimeout(d.parentContext(), frontAppWait)
+	defer cancel()
+	front, err := d.client.ActiveAppID(ctx)
+	if err != nil {
+		return "", false
+	}
+	if front != springboardBundleID {
+		return front + " is in front", true
+	}
+	apps, err := d.client.ActiveApps(ctx)
+	if err != nil {
+		return "", false
+	}
+	for _, app := range apps {
+		if app == springboardBundleID || app == unknownBundleID || app == "" || app == d.runnerApp || strings.HasSuffix(app, ".xctrunner") {
+			continue
+		}
+		if locked, err := d.client.IsLocked(); err == nil && locked {
+			return "", false
+		}
+		return springboardBundleID + " is in front over " + app, true
+	}
+	return "", false
 }
 
 // screenSize returns the app's viewport in the coordinates WDA uses for
