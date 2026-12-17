@@ -250,6 +250,7 @@ describe('A project’s Overview', () => {
       project: 'fixture',
       branch: 'master',
       workflow: 'release',
+      appId: 'com.example.alpha',
       params: { notes: 'New player' },
     })
     await until(() => where.path === '/runs/run-190', 'the new run')
