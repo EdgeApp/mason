@@ -1,7 +1,9 @@
 import {
   useId,
+  useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type JSX,
   type PointerEvent,
   type ReactNode,
@@ -33,11 +35,17 @@ export interface SheetProps {
   dirty?: boolean
   /** Where focus goes on open, instead of the first field or the title. */
   initialFocus?: RefObject<HTMLElement | null>
+  /** Called once the sheet has finished leaving. */
+  onExited?: () => void
 }
 
 /**
  * A form sheet: centred on medium and wide, a bottom sheet with a grabber on
- * narrow, which a drag down closes. It always has a visible Close.
+ * narrow, which a drag down closes. It always has a visible Close. A drag
+ * released short springs back (`data-returned`); one released far enough
+ * closes a clean sheet from where it was dragged (`--m-drag`, which its
+ * exit starts from), or springs back under "Discard your changes?" on a
+ * dirty one.
  */
 export function Sheet({
   open,
@@ -48,12 +56,21 @@ export function Sheet({
   size = 'form',
   dirty = false,
   initialFocus,
+  onExited,
 }: SheetProps): JSX.Element {
   const titleId = useId()
   const narrow = useMedia(NARROW)
   const [confirming, setConfirming] = useState(false)
   const [drag, setDrag] = useState(0)
+  const [dragging, setDragging] = useState(false)
+  const [returned, setReturned] = useState(false)
   const start = useRef<number | null>(null)
+  // A sheet opens where it rests, whatever its last close left.
+  useLayoutEffect(() => {
+    if (!open) return
+    setDrag(0)
+    setReturned(false)
+  }, [open])
   const requestClose = (): void => {
     if (dirty) setConfirming(true)
     else onClose()
@@ -61,6 +78,8 @@ export function Sheet({
   const onPointerDown = (event: PointerEvent<HTMLElement>): void => {
     if (!narrow) return
     start.current = event.clientY
+    setDragging(true)
+    setReturned(false)
   }
   const onPointerMove = (event: PointerEvent<HTMLElement>): void => {
     if (start.current == null) return
@@ -69,10 +88,25 @@ export function Sheet({
   const onPointerUp = (): void => {
     if (start.current == null) return
     start.current = null
-    const far = drag > DRAG_TO_CLOSE
-    setDrag(0)
-    if (far) requestClose()
+    setDragging(false)
+    if (drag > DRAG_TO_CLOSE && !dirty) {
+      // It leaves from where the drag left it.
+      onClose()
+      return
+    }
+    if (drag > 0) {
+      setDrag(0)
+      setReturned(true)
+    }
+    if (drag > DRAG_TO_CLOSE) setConfirming(true)
   }
+  const dragStyle =
+    drag > 0
+      ? ({
+          transform: `translateY(${drag}px)`,
+          '--m-drag': `${drag}px`,
+        } as CSSProperties)
+      : undefined
   return (
     <>
       <Dialog
@@ -80,10 +114,13 @@ export function Sheet({
         onClose={requestClose}
         labelledBy={titleId}
         {...(initialFocus == null ? {} : { initialFocus })}
+        {...(onExited == null ? {} : { onExited })}
       >
         <div
           className={cx(size === 'large' ? 'm-largesheet' : 'm-formsheet')}
-          style={drag > 0 ? { transform: `translateY(${drag}px)` } : undefined}
+          style={dragStyle}
+          data-dragging={dragging ? '' : undefined}
+          data-returned={returned ? '' : undefined}
         >
           <header
             className="m-formsheet__head"

@@ -148,11 +148,11 @@ button { cursor: pointer; touch-action: manipulation; }
 }
 
 /* Page. */
-.m-page { max-width: var(--m-content-max); margin: 0 auto; padding: var(--m-space-7) var(--m-space-8) var(--m-space-10); display: flex; flex-direction: column; gap: var(--m-space-7); }
-@container main (max-width: 63.99rem) { .m-page { padding: var(--m-space-6) var(--m-space-6) var(--m-space-9); gap: var(--m-space-6); } }
-@container main (max-width: 46.49rem) { .m-page { padding: var(--m-space-5) var(--m-space-5) var(--m-space-8); gap: var(--m-space-5); } }
+.m-page { max-width: var(--m-content-max); margin: 0 auto; padding: var(--m-space-7) var(--m-space-8) var(--m-space-10); display: flex; flex-direction: column; --m-gap: var(--m-space-7); gap: var(--m-gap); }
+@container main (max-width: 63.99rem) { .m-page { padding: var(--m-space-6) var(--m-space-6) var(--m-space-9); --m-gap: var(--m-space-6); } }
+@container main (max-width: 46.49rem) { .m-page { padding: var(--m-space-5) var(--m-space-5) var(--m-space-8); --m-gap: var(--m-space-5); } }
 .m-page__header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--m-space-5) var(--m-space-7); }
-.m-page__heading { flex: 1 1 28rem; min-width: 0; display: flex; flex-direction: column; gap: var(--m-space-3); }
+.m-page__heading { flex: 1 1 28rem; min-width: 0; display: flex; flex-direction: column; --m-gap: var(--m-space-3); gap: var(--m-gap); }
 .m-page__titleline { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-3) var(--m-space-4); }
 .m-page__desc { margin: 0; color: var(--m-text-secondary); max-width: var(--m-reading-max); }
 .m-page__actions { display: flex; flex-wrap: wrap; gap: var(--m-space-3); }
@@ -164,8 +164,8 @@ button { cursor: pointer; touch-action: manipulation; }
 .m-tiles { display: grid; gap: var(--m-space-5); grid-template-columns: repeat(4, minmax(0, 1fr)); }
 @container main (max-width: 47.99rem) { .m-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container main (max-width: 29.99rem) { .m-tiles { grid-template-columns: minmax(0, 1fr); } }
-.m-stack { display: flex; flex-direction: column; gap: var(--m-space-5); }
-.m-stack--lg { gap: var(--m-space-6); }
+.m-stack { display: flex; flex-direction: column; --m-gap: var(--m-space-5); gap: var(--m-gap); }
+.m-stack--lg { --m-gap: var(--m-space-6); }
 .m-row { display: flex; align-items: center; gap: var(--m-space-3); flex-wrap: wrap; }
 .m-row--between { justify-content: space-between; }
 .m-grid-2 { display: grid; gap: var(--m-space-5); grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
@@ -201,7 +201,7 @@ button { cursor: pointer; touch-action: manipulation; }
 
 /* ---------- Buttons ---------- */
 
-.m-btn { --h: var(--m-control-md); display: inline-flex; align-items: center; justify-content: center; gap: var(--m-space-3); min-height: var(--h); padding: 0 calc(var(--h) / 2); border-radius: calc(var(--h) / 2); border: 1px solid var(--m-edge); font-size: 0.875rem; font-weight: 600; line-height: 1; white-space: nowrap; text-decoration: none; transition: background var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast), box-shadow var(--m-dur-fast), transform var(--m-dur-instant); }
+.m-btn { --h: var(--m-control-md); display: inline-flex; align-items: center; justify-content: center; gap: var(--m-space-3); min-height: var(--h); padding: 0 calc(var(--h) / 2); border-radius: calc(var(--h) / 2); border: 1px solid var(--m-edge); font-size: 0.875rem; font-weight: 600; line-height: 1; white-space: nowrap; text-decoration: none; transition: background var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast), box-shadow var(--m-dur-fast), transform var(--m-dur-instant), opacity var(--m-dur-fast); }
 .m-btn:hover { text-decoration: none; }
 .m-btn:active { transform: scale(0.97); }
 .m-btn .m-icon { font-size: 1.125rem; }
@@ -370,10 +370,10 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 
 /* ---------- Forms ---------- */
 
-.m-form { display: flex; flex-direction: column; gap: var(--m-space-6); max-width: 40rem; }
-.m-fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--m-space-5); }
+.m-form { display: flex; flex-direction: column; --m-gap: var(--m-space-6); gap: var(--m-gap); max-width: 40rem; }
+.m-fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; --m-gap: var(--m-space-5); gap: var(--m-gap); }
 .m-fieldset > legend { padding: 0; margin-bottom: var(--m-space-4); }
-.m-field { display: flex; flex-direction: column; gap: var(--m-space-2); min-width: 0; }
+.m-field { display: flex; flex-direction: column; --m-gap: var(--m-space-2); gap: var(--m-gap); min-width: 0; }
 .m-field__label { font-size: 0.8125rem; font-weight: 600; color: var(--m-text); display: flex; gap: var(--m-space-2); align-items: baseline; }
 .m-field__req { color: var(--m-danger-text); }
 .m-field__help { font-size: 0.8125rem; color: var(--m-text-secondary); margin: 0; }
@@ -684,7 +684,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 @container main (max-width: 59.99rem) { .m-runbody { grid-template-columns: minmax(0, 1fr); } .m-runbody > aside { order: -1; } }
 
 /* Approval box. */
-.m-approval { border: 1px solid var(--m-edge); background: var(--m-warning-soft); border-radius: var(--m-radius-lg); padding: var(--m-space-5); display: flex; flex-direction: column; gap: var(--m-space-4); }
+.m-approval { border: 1px solid var(--m-edge); background: var(--m-warning-soft); border-radius: var(--m-radius-lg); padding: var(--m-space-5); display: flex; flex-direction: column; --m-gap: var(--m-space-4); gap: var(--m-gap); }
 .m-approval__head { display: flex; gap: var(--m-space-3); align-items: center; font-weight: 600; }
 .m-approval__head .m-icon { color: var(--m-warning-solid); }
 
@@ -832,17 +832,61 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-gauge--warning { --g: var(--m-warning-solid); }
 .m-gauge--danger { --g: var(--m-danger-solid); }
 
-/* Overlay motion. Reduce Motion swaps slide and scale for a cross-fade. */
+/* Overlay motion. Reduce Motion swaps slide and scale for a cross-fade.
+   An overlay leaves along the path it entered (Dialog keeps it drawn, inert,
+   with data-leaving on its scrim, until the surface and the scrim have each
+   fired their own animationend); its scrim fades in and out with it, over
+   the same time as its surface. */
 @keyframes m-pop-in { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
 @keyframes m-pop-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.98); } }
 @keyframes m-rise-in { from { transform: translateY(100%); } to { transform: none; } }
+@keyframes m-sink-out { from { transform: translateY(var(--m-drag, 0px)); } to { transform: translateY(100%); } }
 @keyframes m-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes m-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes m-fade-back { from { opacity: 0; } to { opacity: 1; } }
 .m-alert, .m-menu, .m-popover, .m-palette { animation: m-pop-in var(--m-dur-fast) var(--m-ease-stiff); }
 .m-formsheet, .m-largesheet, .m-editor { animation: m-pop-in var(--m-dur-base) var(--m-ease-gentle); }
 @media (max-width: 46.49em) { .m-formsheet, .m-largesheet, .m-actionsheet { animation: m-rise-in var(--m-dur-sheet-in) var(--m-ease-gentle); } }
 .m-toast { animation: m-pop-in var(--m-dur-base) var(--m-ease-snappy); }
+.m-scrim { animation: m-fade-in var(--m-dur-base) var(--m-ease-gentle); }
+.m-scrim[data-leaving] { animation: m-fade-out var(--m-dur-sheet-out) var(--m-ease-exit) forwards; pointer-events: none; }
+.m-scrim[data-leaving]:has(> .m-alert, > .m-palette) { animation-duration: var(--m-dur-fast); }
+.m-scrim[data-leaving] > :is(.m-formsheet, .m-largesheet, .m-editor, .m-actionsheet) { animation: m-pop-out var(--m-dur-sheet-out) var(--m-ease-exit) forwards; }
+.m-scrim[data-leaving] > :is(.m-alert, .m-palette) { animation: m-pop-out var(--m-dur-fast) var(--m-ease-exit) forwards; }
+@media (max-width: 46.49em) { .m-scrim[data-leaving] > :is(.m-formsheet, .m-largesheet, .m-actionsheet) { animation: m-sink-out var(--m-dur-sheet-out) var(--m-ease-exit) forwards; } }
+/* A released drag springs back to rest. */
+.m-formsheet:not([data-dragging]), .m-largesheet:not([data-dragging]) { transition: transform var(--m-dur-base) var(--m-ease-gentle); }
+/* Popovers: a closed <dialog> still leaving draws where it did. */
+.m-dialog:popover-open { display: block; }
 @media (prefers-reduced-motion: reduce) {
-  .m-alert, .m-menu, .m-popover, .m-palette, .m-formsheet, .m-largesheet, .m-editor, .m-actionsheet, .m-toast { animation: m-fade-in 200ms ease-out; }
+  .m-alert, .m-menu, .m-popover, .m-palette, .m-formsheet, .m-largesheet, .m-editor, .m-actionsheet, .m-toast, .m-scrim { animation: m-fade-in 200ms ease-out; }
+  .m-scrim[data-leaving], .m-scrim[data-leaving]:has(> .m-alert, > .m-palette), .m-scrim[data-leaving] > :is(.m-formsheet, .m-largesheet, .m-editor, .m-actionsheet, .m-alert, .m-palette) { animation: m-fade-out 200ms ease-out forwards; }
+  .m-formsheet[data-returned], .m-largesheet[data-returned] { animation: m-fade-in 200ms ease-out, m-fade-back 200ms ease-out; }
+}
+
+/* Height motion (web/ui/Grow.tsx). Reveal grows a row in and out through a
+   0fr → 1fr grid row; Resize follows its content's measured height. A Reveal
+   in a flex column takes its parent's gap inside the collapsing area, so a
+   closed one adds nothing: each of these parents carries its gap in --m-gap. */
+.m-grow { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--m-dur-base) var(--m-ease-gentle); }
+.m-grow[data-open] { grid-template-rows: 1fr; }
+.m-grow__clip { min-height: 0; overflow: hidden; }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:only-child { margin: 0; }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
+.m-resize { transition: height var(--m-dur-base) var(--m-ease-gentle); }
+.m-resize[data-resizing] { overflow: hidden; }
+/* Content keyed to what it shows: the new content cross-fades in. Its
+   children keep the spacing of the page they would otherwise sit in. */
+.m-swap { display: flex; flex-direction: column; gap: var(--m-gap); animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
+@media (prefers-reduced-motion: reduce) {
+  .m-grow, .m-resize { transition: none; }
+  .m-grow[data-open] > .m-grow__clip > .m-grow__pad, .m-resize > * { animation: m-fade-in 200ms ease-out; }
+  .m-grow[data-leaving] { grid-template-rows: 1fr; }
+  .m-grow[data-leaving] > .m-grow__clip > .m-grow__pad { animation: m-fade-out 200ms ease-out forwards; }
 }
 
 /* Live dot: a transform-and-opacity pulse on a pseudo-element. */
@@ -868,7 +912,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 }
 
 /* Card gaps follow the tier. */
-@container main (min-width: 64rem) { .m-tiles, .m-grid-2, .m-grid-3, .m-stack--lg { gap: var(--m-space-7); } }
+@container main (min-width: 64rem) { .m-tiles, .m-grid-2, .m-grid-3 { gap: var(--m-space-7); } }
+@container main (min-width: 64rem) { .m-stack--lg { --m-gap: var(--m-space-7); } }
 
 /* Large text: nothing forces the page wider than the screen. */
 /* break-word wraps a value that cannot fit without lowering its min-content width,

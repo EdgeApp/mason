@@ -50,6 +50,103 @@ if (typeof dialog.showModal !== 'function') {
   }
 }
 
+/**
+ * jsdom has no AnimationEvent, so React would listen for the prefixed
+ * `webkitAnimationEnd` the browsers no longer send; with one defined before
+ * React loads it listens for `animationend`, as in the browser.
+ */
+if (!('AnimationEvent' in dom.window)) {
+  class AnimationEvent extends dom.window.Event {
+    readonly animationName: string
+    readonly elapsedTime: number
+    readonly pseudoElement: string
+    constructor(type: string, init: AnimationEventInit = {}) {
+      super(type, init)
+      this.animationName = init.animationName ?? ''
+      this.elapsedTime = init.elapsedTime ?? 0
+      this.pseudoElement = init.pseudoElement ?? ''
+    }
+  }
+  Object.assign(window, { AnimationEvent })
+}
+
+/** Every `showPopover()` and `hidePopover()` call, in order; a test empties it. */
+export const popoverCalls: Array<['show' | 'hide', HTMLElement]> = []
+
+/**
+ * jsdom has no popovers: showPopover() and hidePopover() record the call and
+ * set or clear `data-test-popover-open`, which assertions read. On a
+ * <dialog> that is not inert, showPopover() also blurs the focused element,
+ * standing in for Chrome's dialog focusing steps, which focus such a
+ * <dialog>; on an inert <dialog>, or any other element, it moves no focus.
+ */
+const popover = window.HTMLElement.prototype as HTMLElement & {
+  showPopover?: () => void
+}
+if (typeof popover.showPopover !== 'function') {
+  popover.showPopover = function (this: HTMLElement): void {
+    popoverCalls.push(['show', this])
+    this.setAttribute('data-test-popover-open', '')
+    if (this instanceof window.HTMLDialogElement && !this.hasAttribute('inert'))
+      (window.document.activeElement as HTMLElement | null)?.blur()
+  }
+  popover.hidePopover = function (this: HTMLElement): void {
+    popoverCalls.push(['hide', this])
+    this.removeAttribute('data-test-popover-open')
+  }
+}
+
+/** A ResizeObserver a test drives: it calls back only on `trigger`. */
+export class FakeResizeObserver {
+  readonly targets = new Set<Element>()
+  disconnects = 0
+  constructor(readonly callback: ResizeObserverCallback) {
+    resizeObservers.add(this)
+  }
+  observe(target: Element): void {
+    this.targets.add(target)
+  }
+  unobserve(target: Element): void {
+    this.targets.delete(target)
+  }
+  disconnect(): void {
+    this.disconnects += 1
+    this.targets.clear()
+    resizeObservers.delete(this)
+  }
+  /** Reports `target` at `height` px to this observer, if it watches it. */
+  trigger(target: Element, height = 0): void {
+    if (!this.targets.has(target)) return
+    const entry = {
+      target,
+      contentRect: { height, width: 0, x: 0, y: 0, top: 0, left: 0 },
+      borderBoxSize: [{ blockSize: height, inlineSize: 0 }],
+      contentBoxSize: [{ blockSize: height, inlineSize: 0 }],
+      devicePixelContentBoxSize: [],
+    } as unknown as ResizeObserverEntry
+    this.callback([entry], this as unknown as ResizeObserver)
+  }
+}
+
+/** Every live FakeResizeObserver. */
+export const resizeObservers = new Set<FakeResizeObserver>()
+
+/** Reports `target` at `height` px to every observer watching it. */
+export function triggerResize(target: Element, height: number): void {
+  for (const observer of [...resizeObservers]) observer.trigger(target, height)
+}
+
+/** Puts the shared stub back on the window and globalThis. */
+export function installResizeObserver(): void {
+  Object.assign(window, { ResizeObserver: FakeResizeObserver })
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    writable: true,
+    value: FakeResizeObserver,
+  })
+}
+installResizeObserver()
+
 // jsdom does not lay out or scroll; scrolling to the top is a no-op here.
 window.scrollTo = (() => undefined) as typeof window.scrollTo
 

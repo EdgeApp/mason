@@ -288,6 +288,7 @@ function hostCatalogCaller(
     source: new StoreCatalogSource(store, {
       session: context.session,
       relay: host.devices,
+      runNumbers: (ids): Map<string, number> => host.cache.runNumbers(ids),
     }),
     checkCsrf: (request): void => {
       csrf(request, store, context.session)

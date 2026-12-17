@@ -389,6 +389,19 @@ export class HostCache {
     )
   }
 
+  /** The numbers of the runs with these ids that the cache holds. */
+  runNumbers(ids: string[]): Map<string, number> {
+    const numbers = new Map<string, number>()
+    if (ids.length === 0) return numbers
+    const rows = this.db
+      .prepare(
+        `SELECT id, number FROM jobs WHERE id IN (${ids.map(() => '?').join(',')})`,
+      )
+      .all(...ids) as Array<{ id: string; number: number }>
+    for (const row of rows) numbers.set(row.id, row.number)
+    return numbers
+  }
+
   /** Writes an account the master just admitted, before the change log arrives. */
   ensureAccount(value: Projected): void {
     this.store.transaction(() => {
