@@ -14,7 +14,7 @@ import { Reveal } from './Grow.js'
 import { Icon } from './Icon.js'
 
 /** What every field has around its control (DESIGN-LANGUAGE.md §12 Forms). */
-interface Frame {
+export interface Frame {
   label: ReactNode
   /** Says "(optional)" after the label; required fields say nothing. */
   optional?: boolean
@@ -25,14 +25,14 @@ interface Frame {
 }
 
 /** The ids a control points its description at. */
-interface Described {
+export interface Described {
   id: string
   describedBy: string | undefined
   invalid: boolean
 }
 
 /** A field's label, its control, its help and its error, tied together by ids. */
-function FieldFrame({
+export function FieldFrame({
   label,
   optional = false,
   help,
