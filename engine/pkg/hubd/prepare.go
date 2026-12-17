@@ -23,7 +23,12 @@ package hubd
 //
 // An idle ready phone's address is read again once it is AddressStale old,
 // under a probe hold (unavailable; a lease request waits for it), and at
-// the end of a released or expired lease when it is that old. Nothing is
+// the end of a released or expired lease when it is that old. A prepared
+// iPhone is also woken (its maintenance session wakes a locked,
+// passcode-less screen) at the end of every released or expired lease and
+// on every idle tick: the wake is queued for the iOS lane and takes the
+// probe hold only once it has it, a lease request cancels a wake still
+// queued, and a tick's wakes spend at most tickWakeShare in the lane. Nothing is
 // read on a phone that has a lease, an attach, an owner or a step in
 // flight. Simulators, emulators, cloud devices, TVs, the computer device
 // and mocks are never prepared; a mock lists the address and preparation
@@ -37,6 +42,7 @@ import (
 	"net/http"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +74,10 @@ var (
 	// platform's lane: past it the hold ends and the read counts as one
 	// that found no address.
 	probeHoldMax = 60 * time.Second
+	// tickWakeShare is how much of each probeTick the idle tick's wakes
+	// may spend in the iOS lane: a tick's wake starts only while the time
+	// since the tick began, plus the last wake's length, is within it.
+	tickWakeShare = 20 * time.Second
 	// adbReadTimeout bounds the Android address read's adb shell.
 	adbReadTimeout = 5 * time.Second
 )
@@ -108,6 +118,14 @@ type prepState struct {
 	// record's latest. cancel ends it.
 	gen    int
 	cancel context.CancelFunc
+	// wakeQueued is true while a wake (queueWakeLocked) waits for the
+	// iOS lane; wakeGen counts wakes queued, so a cancelled one that
+	// gets the lane later does nothing.
+	wakeQueued bool
+	wakeGen    int
+	// wakeFirst marks an iPhone an idle tick queued a wake for that the
+	// tick's lane share ran out before: the next tick queues it first.
+	wakeFirst bool
 }
 
 // readResult is what one preparation or read found.
@@ -131,6 +149,9 @@ type preparer struct {
 	saveMu sync.Mutex
 	// lanes runs one phone at a time per platform.
 	lanes map[string]*sync.Mutex
+	// lastWake is how long the last wake's maintenance session took: the
+	// idle tick's lane share is checked with it before a wake starts.
+	lastWake time.Duration
 
 	// The reads, seams for tests: an iPhone's maintenance session and
 	// /status, and the Android adb shell.
@@ -567,17 +588,57 @@ func (p *preparer) tick() {
 	now := p.now()
 	p.mu.Lock()
 	ids := make([]string, 0, len(p.recs))
-	for id := range p.recs {
+	first := map[string]bool{}
+	for id, rec := range p.recs {
 		ids = append(ids, id)
+		first[id] = rec.wakeFirst
 	}
 	p.mu.Unlock()
+	// The iPhones the last tick's share did not reach go first.
+	sort.Slice(ids, func(i, j int) bool {
+		if first[ids[i]] != first[ids[j]] {
+			return first[ids[i]]
+		}
+		return ids[i] < ids[j]
+	})
+	share := &wakeShare{}
 	for _, id := range ids {
-		p.tickOne(id, now)
+		p.tickOne(id, now, share)
 	}
+	if len(share.wakes) == 0 {
+		return
+	}
+	// The tick's wakes run one after another, in the walk's order, from
+	// when the walk is done: the share counts from the first one.
+	p.runs.add()
+	go func() {
+		defer p.runs.done()
+		share.start = time.Now()
+		for _, w := range share.wakes {
+			p.wake(w.id, w.rec, w.gen, share)
+		}
+	}()
 }
 
-// tickOne retries or reads id when it is due and idle.
-func (p *preparer) tickOne(id string, now time.Time) {
+// wakeShare is one idle tick's wakes, in order, and its lane share
+// (tickWakeShare), counted from start.
+type wakeShare struct {
+	start time.Time
+	wakes []queuedWake
+}
+
+// queuedWake is one wake an idle tick queued.
+type queuedWake struct {
+	id  string
+	rec *prepState
+	gen int
+}
+
+// tickOne retries or reads id when it is due and idle; any other idle
+// prepared iPhone gets a wake queued, in the tick's lane share. A phone
+// locked while idle (a SpringBoard restart comes up locked) is so awake
+// again within about a probeTick, and a lease grant adds no attach.
+func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 	s := p.s
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
@@ -596,6 +657,8 @@ func (p *preparer) tickOne(id string, now time.Time) {
 		logger.Info("prepare %s: reading its address again under a probe hold", id)
 		p.takeHoldLocked(rec)
 		p.startLocked(id, rec, true)
+	default:
+		p.queueWakeLocked(id, rec, "the idle tick", share)
 	}
 }
 
@@ -631,16 +694,31 @@ func (p *preparer) shutdown(d time.Duration) {
 }
 
 // teardownHold is the lease teardown's look at device id, with
-// s.leaseMu held: when its address is due, the phone goes under a probe
-// hold at once, so it is never published available before the read, and
-// the returned read, run once the teardown has detached it, returns when
-// the hold ends. nil when no read is due.
-func (p *preparer) teardownHold(id string) (read func()) {
+// s.leaseMu held, at the end of a released or expired lease. When its
+// address is due, the phone goes under a probe hold at once, so it is
+// never published available before the read, and the returned read, run
+// once the teardown has detached it, returns when the hold ends; the read's
+// maintenance session also wakes the screen. Otherwise a prepared iPhone
+// gets a wake: the returned func, run once the teardown is done (torn
+// closes), queues it (queueWake), and the hold is taken only when the wake
+// has the iOS lane. nil when there is nothing to do.
+func (p *preparer) teardownHold(id string, torn <-chan struct{}) (read func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rec := p.recs[id]
-	if rec == nil || !p.dueLocked(rec, p.now()) {
+	if rec == nil {
 		return nil
+	}
+	if !p.dueLocked(rec, p.now()) {
+		if !p.wakeableLocked(rec) {
+			return nil
+		}
+		return func() {
+			go func() {
+				<-torn
+				p.queueWake(id, "the lease ended")
+			}()
+		}
 	}
 	p.takeHoldLocked(rec)
 	logger.Info("prepare %s: its address is read before the phone is free again", id)
@@ -655,6 +733,135 @@ func (p *preparer) teardownHold(id string) (read func()) {
 		p.mu.Unlock()
 		<-held
 	}
+}
+
+// wakeableLocked reports whether the hub wakes rec's phone: a prepared
+// iPhone (the preparer prepares only physical iPhones and Android
+// phones) that is ready, with a team to sign WebDriverAgent with. The
+// caller holds p.mu.
+func (p *preparer) wakeableLocked(rec *prepState) bool {
+	return rec.platform == "ios" && rec.state == daemon.PrepReady && p.wdaTeam()
+}
+
+// queueWake queues a wake of iPhone id: a maintenance session (which
+// wakes the screen, daemon.MaintenanceStatus) once it has the iOS lane.
+// Nothing is held while it waits: the probe hold is taken when it has the
+// lane, and a lease request meanwhile cancels it (cancelWake). False when
+// it was not queued: no record, not wakeable, a wake already queued, or a
+// preparation or read already running on the phone.
+func (p *preparer) queueWake(id, why string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.queueWakeLocked(id, p.recs[id], why, nil)
+}
+
+// queueWakeLocked is queueWake on rec, with share the idle tick's lane
+// share (nil for a lease end's wake, which has none). The caller holds
+// p.mu.
+func (p *preparer) queueWakeLocked(id string, rec *prepState, why string, share *wakeShare) bool {
+	if rec == nil || !p.wakeableLocked(rec) || rec.wakeQueued || rec.running || rec.probing || p.ctx.Err() != nil {
+		return false
+	}
+	rec.wakeQueued = true
+	rec.wakeGen++
+	if share != nil {
+		share.wakes = append(share.wakes, queuedWake{id: id, rec: rec, gen: rec.wakeGen})
+		return true
+	}
+	logger.Info("prepare %s: %s; a wake is queued", id, why)
+	p.runs.add()
+	go func(gen int) {
+		defer p.runs.done()
+		p.wake(id, rec, gen, nil)
+	}(rec.wakeGen)
+	return true
+}
+
+// cancelWake drops id's queued wake, if one still waits for the lane: a
+// lease request takes the phone first, and the new holder's session wakes
+// it. The caller holds s.leaseMu.
+func (p *preparer) cancelWake(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rec := p.recs[id]; rec != nil && rec.wakeQueued {
+		rec.wakeQueued = false
+		rec.wakeGen++
+		logger.Info("prepare %s: a lease request cancels its queued wake", id)
+	}
+}
+
+// wake runs queued wake wgen on id once it has the iOS lane: unless it was
+// cancelled, the phone was leased, attached or started running or probing
+// meanwhile, or (share, an idle tick's wake) the tick's lane share is
+// spent, it takes the probe hold (a lease request waits for it) and runs a
+// maintenance session bounded by probeHoldMax. A tick's wake that the
+// share stops is marked to go first at the next tick. The address
+// it reads is kept only when it was due; a failure is only logged: a wake
+// never makes an iPhone failed.
+func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
+	lane := p.lanes["ios"]
+	lane.Lock()
+	defer lane.Unlock()
+	s := p.s
+	s.leaseMu.Lock()
+	idle := s.idleLocked(id)
+	p.mu.Lock()
+	if p.recs[id] != rec || rec.wakeGen != wgen || !rec.wakeQueued {
+		p.mu.Unlock()
+		s.leaseMu.Unlock()
+		return // dropped, or cancelled by a lease request
+	}
+	rec.wakeQueued = false
+	if share != nil {
+		rec.wakeFirst = false
+		if time.Since(share.start)+p.lastWake > tickWakeShare {
+			// The tick's share is spent: the next tick starts with it.
+			rec.wakeFirst = true
+			p.mu.Unlock()
+			s.leaseMu.Unlock()
+			logger.Info("prepare %s: the idle tick's wake share is spent; it is woken first at the next tick", id)
+			return
+		}
+	}
+	if !idle || rec.running || rec.probing || !p.wakeableLocked(rec) || p.ctx.Err() != nil {
+		p.mu.Unlock()
+		s.leaseMu.Unlock()
+		logger.Info("prepare %s: its queued wake is skipped: the phone is in use", id)
+		return
+	}
+	due := p.dueLocked(rec, p.now())
+	p.takeHoldLocked(rec)
+	rec.gen++
+	gen := rec.gen
+	rec.running = true
+	ctx, cancel := context.WithTimeout(p.ctx, probeHoldMax)
+	defer cancel()
+	rec.cancel = cancel
+	p.mu.Unlock()
+	s.leaseMu.Unlock()
+	logger.Info("prepare %s: waking the screen under a probe hold", id)
+	began := time.Now()
+	res := p.read(ctx, id, "ios", true, func() {})
+	p.mu.Lock()
+	p.lastWake = time.Since(began)
+	p.mu.Unlock()
+	if due {
+		if p.apply(id, rec, gen, res) {
+			p.persist(id)
+		}
+		return
+	}
+	p.mu.Lock()
+	if p.recs[id] == rec && rec.gen == gen {
+		rec.running, rec.cancel = false, nil
+		p.endHoldLocked(rec)
+	}
+	p.mu.Unlock()
+	if res.wdaErr != nil {
+		logger.Warn("prepare %s: the wake's session failed: %v", id, res.wdaErr)
+		return
+	}
+	logger.Info("prepare %s: the wake is done", id)
 }
 
 // addresses are the Wi-Fi addresses the phones' records hold, as their
