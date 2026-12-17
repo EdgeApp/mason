@@ -1125,12 +1125,41 @@ It keeps only the branches some branch rule of the project allows and that
 the caller may request: a caller without `runs.request` gets none, and a key
 scoped to branches gets those its scopes cover. `app` is one of the
 project's app IDs; without it (the Masonfile decides) every branch is
-`other`. `workflow` names the workflow to request, `build` by default. Each
-branch has `name`, `at` (its head's committer date, in seconds) and `group`:
-`built` when a run of the project published that app ID on it, else
-`other`. The built branches come first, then the others, each newest first.
-`excluded` is empty, and `mapAt` is absent. `branches` and `excluded` hold
-at most 2,000 entries each; `more` says one was cut.
+`other`, `excluded` is empty and `mapAt` is absent. `workflow` names the
+workflow to request, `build` by default. Each branch has `name`, `at` (its
+head's committer date, in seconds) and `group`:
+
+- `built`: a run of the project published that app ID on it, or was
+  requested for it and its workflow builds it.
+- `other`: the workflow's branch map found that it builds the app ID, or
+  there is no map yet.
+- `unchecked`: the map has no word on it (the branch is newer than the map,
+  or the probe ran out of time before it).
+
+The groups come in that order, each newest first. A branch the map checked
+and found not to build the app ID is left out of `branches`, even one built
+through another workflow, since a request for it would fail the setup check
+(see [the run's app ID](masonfile.md#the-runs-app-id)); it is named in
+`excluded`, newest first. `mapAt` is when the map was recorded (ms since the
+epoch); it is absent while the workflow has none. `branches` and `excluded`
+hold at most 2,000 entries each; `more` says one was cut.
+
+**The branch map.** The master never runs Masonfile code, so the worker that
+runs a setup also evaluates the Masonfile's `setup` once per branch the
+project's rules allow (the mirror's newest 500), as a request with no app ID
+and default parameters, and for a branch whose `setup` read `m.app`, once
+more per app ID. Each branch builds the app IDs the workflow then lists in a
+stage's `publishes` or `buildNumbers`. Only two runs carry this probe: a run
+on the project's default branch whose commit the workflow's map is not from
+(so once per default-branch commit), and a workflow's first run, on any
+branch. The probe has 20 seconds, within the setup's own timeout; the
+branches it did not reach are unchecked, a branch whose `setup` throws is
+left unchecked, and a probe that fails never fails its setup. The master
+keeps one map per project and workflow: a default-branch run's map replaces
+it, another run's is kept only while there is none. The map reflects the
+Masonfile at that run's commit: a branch whose own Masonfile differs is
+judged by it, and its own run's setup check has the final word. Opening the
+list never refreshes it.
 
 ```ts
 import type { ProjectBranches } from "@mason/api";
@@ -1140,8 +1169,10 @@ export const branches: ProjectBranches = {
     { name: "feature/alpha", at: 1797400000, group: "built" },
     { name: "master", at: 1797300000, group: "built" },
     { name: "release", at: 1797350000, group: "other" },
+    { name: "feature/gamma", at: 1797500000, group: "unchecked" },
   ],
-  excluded: [],
+  excluded: ["develop"],
+  mapAt: 1797450000000,
   more: false,
 };
 ```
