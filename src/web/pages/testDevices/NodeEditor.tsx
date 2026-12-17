@@ -6,11 +6,13 @@
 // maximum; Unshare drops it (a leased one waits for
 // its lease, shown with no controls and kept out of later saves), and
 // "Unshare and end lease" ends the lease first. The node's
-// own screen (`mac`) and the adb path are here too. Save is one PUT of the
-// whole configuration. "Build again" rebuilds WebDriverAgent for a node
+// own screen (`mac`) and the adb path are here too, and the node's browsers
+// (NodeBrowsers.tsx) at the top. Save sends the whole device configuration
+// when it changed and the browser counts when they changed, and is greyed out
+// while nothing differs from what was read. "Build again" rebuilds WebDriverAgent for a node
 // whose build failed or is ready. A host Mac with an iPhone says whether
 // its screen capture may use the camera, and what to do when it may not.
-import { useState, type JSX } from 'react'
+import { useEffect, useState, type JSX } from 'react'
 import { asUnknown } from 'cleaners'
 import {
   asConditionerViews,
@@ -18,8 +20,13 @@ import {
   type ConditionerView,
 } from '../../../shared/api/conditioners.js'
 import {
+  asNodeBrowsersView,
   asNodeDevicesView,
   asTestSecretsSetting,
+  nodeBrowsersPath,
+  type BrowserCounts,
+  type BrowserSet,
+  type NodeBrowsersView,
   COMPUTER_DEVICE,
   isConditionerShaping,
   nodeDevicePath,
@@ -40,9 +47,16 @@ import {
   TextAreaInput,
   TextInput,
 } from '../../ui/Field.js'
+import { Resize, Reveal } from '../../ui/Grow.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
+import {
+  browsersFormInput,
+  countsChanged,
+  NodeBrowsers,
+  useBrowsersView,
+} from './NodeBrowsers.js'
 import {
   appliedState,
   captureState,
@@ -436,30 +450,89 @@ function ConditionerChoice({
   )
 }
 
+/**
+ * Whether the device part of the form differs from the view: its devices,
+ * the screen (a device too) or the adb path.
+ */
+export function devicesChanged(
+  view: NodeDevicesView,
+  devices: readonly DraftDevice[] | undefined,
+  adbPath: string | undefined,
+): boolean {
+  return (
+    (devices != null &&
+      JSON.stringify(devices) !== JSON.stringify(draftOf(view))) ||
+    (adbPath != null && adbPath !== (view.engine.adbPath ?? ''))
+  )
+}
+
+/** The reads a save waits for before it drops the draft it sent. */
+interface Sent {
+  devices?: NodeDevicesView
+  browsers?: NodeBrowsersView
+}
+
 export function NodeEditor({
   fingerprint,
+  open = true,
   onClose,
+  onExited,
 }: {
   fingerprint: string
+  /** False while the sheet leaves; its owner unmounts it on `onExited`. */
+  open?: boolean
   onClose: () => void
+  onExited?: () => void
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
   const read = useNodeView(fingerprint)
+  const browsersRead = useBrowsersView(fingerprint)
   const secrets = useResource(TEST_SECRETS_SETTINGS_PATH, asTestSecretsSetting)
   const conditioners = useResource(CONDITIONERS_PATH, asConditionerViews)
   const view = read.data
-  // The form's edits; until the first (and again after a save) it shows the
-  // node's configuration as read.
+  const browsersView = browsersRead.data
+  // The form's edits; until the first (and again once a save is read back)
+  // it shows the node's configuration as read.
   const [devices, setDevices] = useState<DraftDevice[] | undefined>()
   const [typedAdbPath, setAdbPath] = useState<string | undefined>()
-  const dirty = devices != null || typedAdbPath != null
+  const [counts, setCounts] = useState<BrowserCounts | undefined>()
+  const devicesDirty =
+    view != null && devicesChanged(view, devices, typedAdbPath)
+  const countsDirty =
+    counts != null &&
+    browsersView != null &&
+    countsChanged(counts, browsersView)
+  const dirty = devicesDirty || countsDirty
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [failure, setFailure] = useState<string | undefined>()
+  const [browsersFailure, setBrowsersFailure] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
+  // A saved part's draft stays until its read comes back, so the form never
+  // shows the old values in between.
+  const [sent, setSent] = useState<Sent>({})
   const [ending, setEnding] = useState<string | undefined>()
   const draft = devices ?? (view == null ? [] : draftOf(view))
   const adbPath = typedAdbPath ?? view?.engine.adbPath ?? ''
+  useEffect(() => {
+    if (sent.devices == null) return
+    if (read.data === sent.devices && read.error == null) return
+    setDevices(undefined)
+    setAdbPath(undefined)
+    setSent(({ devices: _, ...rest }) => rest)
+  }, [sent.devices, read.data, read.error])
+  useEffect(() => {
+    if (sent.browsers == null) return
+    if (browsersRead.data === sent.browsers && browsersRead.error == null)
+      return
+    setCounts(undefined)
+    setSent(({ browsers: _, ...rest }) => rest)
+  }, [sent.browsers, browsersRead.data, browsersRead.error])
+  const saving = busy || sent.devices != null || sent.browsers != null
+  const count = (set: BrowserSet, value: number): void => {
+    if (browsersView == null) return
+    setCounts((was) => ({ ...(was ?? browsersView.sets), [set]: value }))
+  }
   const change = (next: DraftDevice[]): void => {
     setDevices(next)
   }
@@ -476,35 +549,69 @@ export function NodeEditor({
   const screenShared = sharedIds.has(COMPUTER_DEVICE)
   const screenSecrets =
     view == null ? undefined : secrets.data?.screens[view.node.fingerprint]
+  /**
+   * Sends what changed: the device configuration (`PUT …/devices`), then the
+   * browser counts (`PUT …/browsers`). A failed request keeps its part of
+   * the draft and says why: the devices' above the columns, the browsers'
+   * under their block.
+   */
   const save = async (): Promise<void> => {
-    const input = inputOf(
-      draft,
-      conditioners.data == null
-        ? undefined
-        : new Set(conditioners.data.map((entry) => entry.id)),
-    )
-    setErrors(input.errors)
-    if (Object.keys(input.errors).length > 0) return
+    if (view == null) return
+    const sendDevices = devicesDirty
+    const sendCounts = countsDirty
+    let body: { devices: NodeDeviceInput[] } | undefined
+    if (sendDevices) {
+      const input = inputOf(
+        draft,
+        conditioners.data == null
+          ? undefined
+          : new Set(conditioners.data.map((entry) => entry.id)),
+      )
+      setErrors(input.errors)
+      if (Object.keys(input.errors).length > 0) return
+      body = { devices: input.devices }
+    }
     setBusy(true)
     setFailure(undefined)
+    setBrowsersFailure(undefined)
+    let saved = false
     try {
-      await client.put(nodeDevicesPath(fingerprint), asNodeDevicesView, {
-        body: {
-          devices: input.devices,
-          engine: adbPath.trim() === '' ? {} : { adbPath: adbPath.trim() },
-        },
-      })
-      toast({
-        text: `Saved ${view?.node.name ?? 'the node'}`,
-        icon: 'check_circle',
-      })
-      setDevices(undefined)
-      setAdbPath(undefined)
-      read.reload()
-    } catch (error) {
-      setFailure((error as Error).message)
+      if (body != null) {
+        try {
+          await client.put(nodeDevicesPath(fingerprint), asNodeDevicesView, {
+            body: {
+              ...body,
+              engine: adbPath.trim() === '' ? {} : { adbPath: adbPath.trim() },
+            },
+          })
+        } catch (error) {
+          setFailure((error as Error).message)
+          return
+        }
+        saved = true
+        setSent((was) => ({ ...was, devices: view }))
+        read.reload()
+      }
+      if (sendCounts && counts != null && browsersView != null) {
+        try {
+          await client.put(nodeBrowsersPath(fingerprint), asNodeBrowsersView, {
+            body: browsersFormInput(counts, browsersView).body,
+          })
+        } catch (error) {
+          setBrowsersFailure((error as Error).message)
+          return
+        }
+        saved = true
+        setSent((was) => ({ ...was, browsers: browsersView }))
+        browsersRead.reload()
+      }
     } finally {
       setBusy(false)
+      if (saved)
+        toast({
+          text: `Saved ${view.node.name}`,
+          icon: 'check_circle',
+        })
     }
   }
   const endAndUnshare = async (id: string): Promise<void> => {
@@ -549,10 +656,11 @@ export function NodeEditor({
   return (
     <>
       <Sheet
-        open
+        open={open}
         size="large"
         dirty={dirty}
         onClose={onClose}
+        {...(onExited == null ? {} : { onExited })}
         title={view == null ? 'Node' : `${view.node.name}’s test devices`}
         footer={(close) => (
           <>
@@ -562,8 +670,8 @@ export function NodeEditor({
             <Button
               variant="primary"
               icon="check"
-              busy={busy}
-              disabled={view == null}
+              busy={saving}
+              disabled={!dirty && !saving}
               onClick={() => void save()}
             >
               Save
@@ -571,168 +679,188 @@ export function NodeEditor({
           </>
         )}
       >
-        {view == null ? (
-          <p className="m-secondary">
-            {read.error?.message ?? 'Loading the node…'}
-          </p>
-        ) : (
-          <div className="m-stack m-stack--lg">
-            <div className="m-row" aria-label="State">
-              {applied != null && (
-                <StatusPill status={applied.status} label={applied.label} />
-              )}
-              {wda != null && (
-                <StatusPill status={wda.status} label={wda.label} />
-              )}
-              {rebuild && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon="refresh"
-                  busy={busy}
-                  onClick={() => void buildAgain()}
-                >
-                  Build again
-                </Button>
-              )}
-            </div>
-            {failure != null && (
-              <p className="m-field__error" role="alert">
-                {failure}
-              </p>
-            )}
-            <div className="m-testdevices__editor">
-              <div className="m-stack m-stack--lg">
-                <section aria-label="Found devices" className="m-stack">
-                  <h3 className="m-t-headline">Found on {view.node.name}</h3>
-                  {view.discovered.filter((d) => d.id !== COMPUTER_DEVICE)
-                    .length === 0 ? (
-                    <p className="m-secondary">
-                      {view.node.connected
-                        ? 'Its engine found no devices.'
-                        : 'The node is offline; nothing found yet.'}
-                    </p>
-                  ) : (
-                    <ul className="m-list">
-                      {view.discovered
+        <Resize>
+          {view == null ? (
+            <p className="m-secondary" key="loading">
+              {read.error?.message ?? 'Loading the node…'}
+            </p>
+          ) : (
+            <div className="m-stack m-stack--lg" key="editor">
+              <div className="m-row" aria-label="State">
+                {applied != null && (
+                  <StatusPill status={applied.status} label={applied.label} />
+                )}
+                {wda != null && (
+                  <StatusPill status={wda.status} label={wda.label} />
+                )}
+                {rebuild && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="refresh"
+                    busy={busy}
+                    onClick={() => void buildAgain()}
+                  >
+                    Build again
+                  </Button>
+                )}
+              </div>
+              <Reveal open={failure != null}>
+                {failure != null && (
+                  <p className="m-field__error" role="alert">
+                    {failure}
+                  </p>
+                )}
+              </Reveal>
+              <div className="m-testdevices__editor">
+                <div className="m-stack m-stack--lg">
+                  <NodeBrowsers
+                    fingerprint={fingerprint}
+                    name={view.node.name}
+                    read={browsersRead}
+                    counts={counts}
+                    onCount={count}
+                    saveError={browsersFailure}
+                  />
+                  <section aria-label="Found devices" className="m-stack">
+                    <h3 className="m-t-headline">Found on {view.node.name}</h3>
+                    {view.discovered.filter((d) => d.id !== COMPUTER_DEVICE)
+                      .length === 0 ? (
+                      <p className="m-secondary">
+                        {view.node.connected
+                          ? 'Its engine found no devices.'
+                          : 'The node is offline; nothing found yet.'}
+                      </p>
+                    ) : (
+                      <ul className="m-list">
+                        {view.discovered
+                          .filter((device) => device.id !== COMPUTER_DEVICE)
+                          .map((device) => (
+                            <Found
+                              key={device.id}
+                              device={device}
+                              shared={sharedIds.has(device.id)}
+                              waiting={waitingIds.has(device.id)}
+                              onShare={() => share(device)}
+                            />
+                          ))}
+                      </ul>
+                    )}
+                  </section>
+                  {capture != null && (
+                    <section
+                      aria-label="iPhone screen capture"
+                      className="m-stack"
+                    >
+                      <h3 className="m-t-headline">
+                        iPhone screen capture on {view.node.name}
+                      </h3>
+                      <div className="m-row">
+                        <StatusPill
+                          status={capture.status}
+                          label={capture.label}
+                        />
+                      </div>
+                      <p>{capture.sentence}</p>
+                    </section>
+                  )}
+                </div>
+                <section aria-label="Shared devices" className="m-stack">
+                  <h3 className="m-t-headline">Shared</h3>
+                  {draft.filter((d) => d.id !== COMPUTER_DEVICE).length === 0 &&
+                    waiting.every((d) => d.id === COMPUTER_DEVICE) && (
+                      <p className="m-secondary">Nothing shared.</p>
+                    )}
+                  {waiting.some((d) => d.id !== COMPUTER_DEVICE) && (
+                    <ul className="m-list" aria-label="Waiting for a lease">
+                      {waiting
                         .filter((device) => device.id !== COMPUTER_DEVICE)
                         .map((device) => (
-                          <Found
-                            key={device.id}
-                            device={device}
-                            shared={sharedIds.has(device.id)}
-                            waiting={waitingIds.has(device.id)}
-                            onShare={() => share(device)}
-                          />
+                          <li key={device.id} className="m-list__row">
+                            <div className="m-list__main">
+                              <strong>
+                                {device.name ??
+                                  found(device.id)?.name ??
+                                  device.id}
+                              </strong>
+                              <code className="m-secondary">{device.id}</code>
+                            </div>
+                            <StatusPill
+                              status="pending"
+                              label={WAITING}
+                              quiet
+                            />
+                          </li>
                         ))}
                     </ul>
                   )}
-                </section>
-                {capture != null && (
-                  <section
-                    aria-label="iPhone screen capture"
-                    className="m-stack"
-                  >
-                    <h3 className="m-t-headline">
-                      iPhone screen capture on {view.node.name}
-                    </h3>
-                    <div className="m-row">
-                      <StatusPill
-                        status={capture.status}
-                        label={capture.label}
+                  {draft
+                    .filter((device) => device.id !== COMPUTER_DEVICE)
+                    .map((device) => (
+                      <SharedFields
+                        key={device.id}
+                        device={device}
+                        found={found(device.id)}
+                        errors={errors}
+                        secrets={shapingNames}
+                        conditioners={conditioners.data}
+                        notice={view.deviceNotices?.[device.id] ?? view.notice}
+                        onChange={(next) =>
+                          change(
+                            draft.map((entry) =>
+                              entry.id === device.id ? next : entry,
+                            ),
+                          )
+                        }
+                        onUnshare={() =>
+                          change(
+                            draft.filter((entry) => entry.id !== device.id),
+                          )
+                        }
+                        onEndAndUnshare={() => setEnding(device.id)}
                       />
-                    </div>
-                    <p>{capture.sentence}</p>
-                  </section>
-                )}
+                    ))}
+                </section>
               </div>
-              <section aria-label="Shared devices" className="m-stack">
-                <h3 className="m-t-headline">Shared</h3>
-                {draft.filter((d) => d.id !== COMPUTER_DEVICE).length === 0 &&
-                  waiting.every((d) => d.id === COMPUTER_DEVICE) && (
-                    <p className="m-secondary">Nothing shared.</p>
-                  )}
-                {waiting.some((d) => d.id !== COMPUTER_DEVICE) && (
-                  <ul className="m-list" aria-label="Waiting for a lease">
-                    {waiting
-                      .filter((device) => device.id !== COMPUTER_DEVICE)
-                      .map((device) => (
-                        <li key={device.id} className="m-list__row">
-                          <div className="m-list__main">
-                            <strong>
-                              {device.name ??
-                                found(device.id)?.name ??
-                                device.id}
-                            </strong>
-                            <code className="m-secondary">{device.id}</code>
-                          </div>
-                          <StatusPill status="pending" label={WAITING} quiet />
-                        </li>
-                      ))}
-                  </ul>
-                )}
-                {draft
-                  .filter((device) => device.id !== COMPUTER_DEVICE)
-                  .map((device) => (
-                    <SharedFields
-                      key={device.id}
-                      device={device}
-                      found={found(device.id)}
-                      errors={errors}
-                      secrets={shapingNames}
-                      conditioners={conditioners.data}
-                      notice={view.deviceNotices?.[device.id] ?? view.notice}
-                      onChange={(next) =>
-                        change(
-                          draft.map((entry) =>
-                            entry.id === device.id ? next : entry,
+              <section aria-label="This node’s screen" className="m-stack">
+                <h3 className="m-t-headline">This node’s screen</h3>
+                <CheckboxInput
+                  label="Share this node’s screen"
+                  checked={screenShared}
+                  disabled={waitingIds.has(COMPUTER_DEVICE)}
+                  onChange={(checked) =>
+                    change(
+                      checked
+                        ? [...draft, blankDevice(COMPUTER_DEVICE)]
+                        : draft.filter(
+                            (device) => device.id !== COMPUTER_DEVICE,
                           ),
-                        )
-                      }
-                      onUnshare={() =>
-                        change(draft.filter((entry) => entry.id !== device.id))
-                      }
-                      onEndAndUnshare={() => setEnding(device.id)}
-                    />
-                  ))}
+                    )
+                  }
+                  help={
+                    waitingIds.has(COMPUTER_DEVICE)
+                      ? `${WAITING}.`
+                      : screenSecrets == null
+                        ? 'Its screen credentials are not set: set them in Settings → Test secrets.'
+                        : 'Its screen credentials are set.'
+                  }
+                />
               </section>
-            </div>
-            <section aria-label="This node’s screen" className="m-stack">
-              <h3 className="m-t-headline">This node’s screen</h3>
-              <CheckboxInput
-                label="Share this node’s screen"
-                checked={screenShared}
-                disabled={waitingIds.has(COMPUTER_DEVICE)}
-                onChange={(checked) =>
-                  change(
-                    checked
-                      ? [...draft, blankDevice(COMPUTER_DEVICE)]
-                      : draft.filter((device) => device.id !== COMPUTER_DEVICE),
-                  )
-                }
-                help={
-                  waitingIds.has(COMPUTER_DEVICE)
-                    ? `${WAITING}.`
-                    : screenSecrets == null
-                      ? 'Its screen credentials are not set: set them in Settings → Test secrets.'
-                      : 'Its screen credentials are set.'
-                }
+              <TextInput
+                label="adb path"
+                optional
+                value={adbPath}
+                onChange={(value) => {
+                  setAdbPath(value)
+                }}
+                help="Where this node’s adb is, when it is not on the engine’s PATH."
+                mono
+                verbatim
+                autoComplete="off"
               />
-            </section>
-            <TextInput
-              label="adb path"
-              optional
-              value={adbPath}
-              onChange={(value) => {
-                setAdbPath(value)
-              }}
-              help="Where this node’s adb is, when it is not on the engine’s PATH."
-              mono
-              verbatim
-              autoComplete="off"
-            />
-          </div>
-        )}
+            </div>
+          )}
+        </Resize>
       </Sheet>
       <Alert
         open={ending != null}

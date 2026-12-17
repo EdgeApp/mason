@@ -125,6 +125,11 @@ describe('Masonfile documentation examples', function () {
     )
     const markdown = readFileSync('docs/api.md', 'utf8')
     assert(codeBlocks(markdown).length >= 2)
+    // The node devices example counts its browsers, as the type requires.
+    assert.match(
+      markdown,
+      /export const view: NodeDevicesView = \{[^`]*\n {2}browsers: 2,\n\};/,
+    )
     assert.deepEqual(checkExamples(markdown, types, api), [])
   })
 })
