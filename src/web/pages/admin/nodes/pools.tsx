@@ -26,7 +26,10 @@ import {
 import {
   asPool,
   CLOUD_POOLS_PATH,
+  BUILDER_LABEL,
+  CLOUD_TYPE,
   cloudPoolPath,
+  ON_PREM_TYPE,
   SETUP_LABEL,
   type Pool,
   type PoolMachine,
@@ -39,6 +42,7 @@ import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { CheckboxInput, StepperInput, TextInput } from '../../../ui/Field.js'
+import { Resize } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { FormSection, LargeSheet, useDraft } from '../../../ui/LargeSheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
@@ -59,8 +63,10 @@ import {
 import {
   CardError,
   CardLoading,
+  CatalogFailure,
   listOf,
   MachineFields,
+  RevealedSubmitError,
   SLUG,
   SubmitError,
   useCatalog,
@@ -120,11 +126,16 @@ function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
   const local = target.kind === 'host' ? localStart(target.host.facts) : null
   return {
     name: pool?.name ?? (mac ? 'macos-cloud' : ''),
-    type: pool?.type ?? (mac ? 'macos-arm64' : ''),
+    // A cloud account's machines are the cloud's and build; a VM host's
+    // are the cluster's own, and build and run setup.
+    type: pool?.type ?? (target.kind === 'host' ? ON_PREM_TYPE : CLOUD_TYPE),
     region: pool?.region ?? 'sfo3',
     size: pool?.size ?? 's-2vcpu-4gb',
     image: pool?.image ?? local?.image ?? 'ubuntu-24-04-x64',
-    labels: (pool?.labels ?? [SETUP_LABEL]).join(', '),
+    labels: (
+      pool?.labels ??
+      (target.kind === 'host' ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])
+    ).join(', '),
     maxNodes: pool?.maxNodes ?? 1,
     slots: pool?.slots ?? 1,
     ttlMinutes: String(pool?.ttlMinutes ?? 60),
@@ -332,12 +343,16 @@ export function PoolSheet({
         onSubmit={(event) => void save(event)}
       >
         {host != null && facts != null ? (
-          <HostSetup
-            host={host}
-            facts={facts}
-            canSetUp={canSetUp}
-            onFacts={onFacts}
-          />
+          <Resize>
+            <div className="m-stack">
+              <HostSetup
+                host={host}
+                facts={facts}
+                canSetUp={canSetUp}
+                onFacts={onFacts}
+              />
+            </div>
+          </Resize>
         ) : budget?.notice != null ? (
           <Banner
             tone="warning"
@@ -351,166 +366,172 @@ export function PoolSheet({
             Farm: ${budget.monthly}.
           </p>
         ) : null}
-        <FormSection legend="Machine">
-          {host != null && facts != null && !ready && (
-            <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
-              {facts.backend === 'tart'
-                ? 'Install Tart above to choose this pool’s image and size.'
-                : 'Set up Proxmox above to choose this pool’s template and size.'}
-            </p>
-          )}
-          {pool == null && (
+        {host == null && !mac && account != null && (
+          <CatalogFailure account={account} catalog={catalog} />
+        )}
+        <Resize>
+          <FormSection legend="Machine">
+            {host != null && facts != null && !ready && (
+              <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+                {facts.backend === 'tart'
+                  ? 'Install Tart above to choose this pool’s image and size.'
+                  : 'Set up Proxmox above to choose this pool’s template and size.'}
+              </p>
+            )}
+            {pool == null && (
+              <TextInput
+                label="Name"
+                value={form.name}
+                onChange={(name) => set({ name })}
+                required
+                mono
+                verbatim
+                autoComplete="off"
+                placeholder={host == null ? 'linux-cloud' : 'linux-local'}
+                help="The pool’s name on this master."
+                error={errors.name}
+              />
+            )}
             <TextInput
-              label="Name"
-              value={form.name}
-              onChange={(name) => set({ name })}
+              label="Node type"
+              value={form.type}
+              onChange={(type) => set({ type })}
               required
               mono
               verbatim
               autoComplete="off"
-              placeholder={host == null ? 'linux-cloud' : 'linux-local'}
-              help="The pool’s name on this master."
-              error={errors.name}
-            />
-          )}
-          <TextInput
-            label="Node type"
-            value={form.type}
-            onChange={(type) => set({ type })}
-            required
-            mono
-            verbatim
-            autoComplete="off"
-            placeholder={
-              facts == null
-                ? 'linux-x86'
-                : facts.backend === 'tart'
-                  ? 'linux-arm64'
-                  : `linux-${facts.arch}`
-            }
-            help="Type of node as specified in the Masonfile."
-            error={errors.type}
-          />
-          {host != null && facts != null ? (
-            ready && (
-              <LocalMachineFields
-                host={host}
-                facts={facts}
-                value={form}
-                onChange={(fields) => set(fields)}
-                canSetUp={canSetUp}
-                onFacts={onFacts}
-                stored={pool}
-              />
-            )
-          ) : mac ? (
-            <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
-              NoMac runs an Apple silicon Mac with Xcode for up to eight hours,
-              and two at once when the account has bought credit and NoMac has a
-              Mac to spare.
-            </p>
-          ) : (
-            account != null && (
-              <MachineFields
-                account={account}
-                catalog={catalog}
-                value={form}
-                onChange={(choice) => set(choice)}
-                imageLabel="Base image"
-              />
-            )
-          )}
-          {errors.image != null && host != null && (
-            <p className="m-nodes__error m-nodes__wide" role="alert">
-              {errors.image}
-            </p>
-          )}
-          <TextInput
-            label="Labels"
-            optional
-            value={form.labels}
-            onChange={(labels) => set({ labels })}
-            mono
-            verbatim
-            autoComplete="off"
-            help={`Labels its machines carry, comma-separated, for stages that ask for them. Machines labelled ${SETUP_LABEL} run setup.`}
-          />
-          {offersPublicIp && (
-            <CheckboxInput
-              label="Public address"
-              checked={form.publicIp}
-              onChange={(publicIp) => set({ publicIp })}
-              help={
-                publicAddresses > 0
-                  ? `Each machine gets one of ${host.name}’s ${publicAddresses} public ${publicAddresses === 1 ? 'address' : 'addresses'} for its life.`
-                  : `${host.name} has no public addresses now: this pool makes no machines until this is off or an address is added.`
+              placeholder={
+                facts == null
+                  ? 'linux-x86'
+                  : facts.backend === 'tart'
+                    ? 'linux-arm64'
+                    : `linux-${facts.arch}`
               }
+              help="Type of node as specified in the Masonfile."
+              error={errors.type}
             />
-          )}
-        </FormSection>
-        <FormSection legend="Capacity and retirement">
-          {host != null && facts != null ? (
-            ready && (
-              <LocalMaxMachines
-                facts={facts}
-                value={form}
-                onChange={(fields) => set(fields)}
+            {host != null && facts != null ? (
+              ready && (
+                <LocalMachineFields
+                  host={host}
+                  facts={facts}
+                  value={form}
+                  onChange={(fields) => set(fields)}
+                  canSetUp={canSetUp}
+                  onFacts={onFacts}
+                  stored={pool}
+                />
+              )
+            ) : mac ? (
+              <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+                NoMac runs an Apple silicon Mac with Xcode for up to eight
+                hours, and two at once when the account has bought credit and
+                NoMac has a Mac to spare.
+              </p>
+            ) : (
+              account != null && (
+                <MachineFields
+                  catalog={catalog}
+                  value={form}
+                  onChange={(choice) => set(choice)}
+                  imageLabel="Base image"
+                />
+              )
+            )}
+            {errors.image != null && host != null && (
+              <p className="m-nodes__error m-nodes__wide" role="alert">
+                {errors.image}
+              </p>
+            )}
+            <TextInput
+              label="Labels"
+              optional
+              value={form.labels}
+              onChange={(labels) => set({ labels })}
+              mono
+              verbatim
+              autoComplete="off"
+              help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+            />
+            {offersPublicIp && (
+              <CheckboxInput
+                label="Public address"
+                checked={form.publicIp}
+                onChange={(publicIp) => set({ publicIp })}
+                help={
+                  publicAddresses > 0
+                    ? `Each machine gets one of ${host.name}’s ${publicAddresses} public ${publicAddresses === 1 ? 'address' : 'addresses'} for its life.`
+                    : `${host.name} has no public addresses now: this pool makes no machines until this is off or an address is added.`
+                }
               />
-            )
-          ) : mac ? (
+            )}
+          </FormSection>
+        </Resize>
+        <Resize>
+          <FormSection legend="Capacity and retirement">
+            {host != null && facts != null ? (
+              ready && (
+                <LocalMaxMachines
+                  facts={facts}
+                  value={form}
+                  onChange={(fields) => set(fields)}
+                />
+              )
+            ) : mac ? (
+              <StepperInput
+                label="Max machines"
+                value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
+                onChange={(maxNodes) => set({ maxNodes })}
+                min={1}
+                max={NOMAC_MAX_MACS}
+                unit="machines"
+                help={`1–${NOMAC_MAX_MACS}. The second starts beside the first when NoMac has a Mac to spare.`}
+              />
+            ) : (
+              <StepperInput
+                label="Max machines"
+                value={form.maxNodes}
+                onChange={(maxNodes) => set({ maxNodes })}
+                min={1}
+                max={50}
+                unit="machines"
+                help="1–50. Spin up no more than this many at once."
+              />
+            )}
             <StepperInput
-              label="Max machines"
-              value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
-              onChange={(maxNodes) => set({ maxNodes })}
+              label="Stages per machine"
+              value={form.slots}
+              onChange={(slots) => set({ slots })}
               min={1}
-              max={NOMAC_MAX_MACS}
-              unit="machines"
-              help={`1–${NOMAC_MAX_MACS}. The second starts beside the first when NoMac has a Mac to spare.`}
+              max={64}
+              unit="stages"
+              help="1–64. How many stages one machine runs at the same time."
             />
-          ) : (
-            <StepperInput
-              label="Max machines"
-              value={form.maxNodes}
-              onChange={(maxNodes) => set({ maxNodes })}
-              min={1}
-              max={50}
-              unit="machines"
-              help="1–50. Spin up no more than this many at once."
+            <TextInput
+              label="Retire after idle minutes"
+              value={form.ttlMinutes}
+              onChange={(ttlMinutes) => set({ ttlMinutes })}
+              required
+              mono
+              inputMode="numeric"
+              autoComplete="off"
+              help="1–1440. A machine with no stage to run for this long is shut down and deleted."
+              error={errors.ttlMinutes}
             />
-          )}
-          <StepperInput
-            label="Stages per machine"
-            value={form.slots}
-            onChange={(slots) => set({ slots })}
-            min={1}
-            max={64}
-            unit="stages"
-            help="1–64. How many stages one machine runs at the same time."
-          />
-          <TextInput
-            label="Retire after idle minutes"
-            value={form.ttlMinutes}
-            onChange={(ttlMinutes) => set({ ttlMinutes })}
-            required
-            mono
-            inputMode="numeric"
-            autoComplete="off"
-            help="1–1440. A machine with no stage to run for this long is shut down and deleted."
-            error={errors.ttlMinutes}
-          />
-          <TextInput
-            label="Retire after hours up"
-            value={form.maxHoursPerNode}
-            onChange={(maxHoursPerNode) => set({ maxHoursPerNode })}
-            required
-            mono
-            inputMode="numeric"
-            autoComplete="off"
-            help={`1–${maxHours}. A machine is replaced after this many hours, even if it keeps getting work; its current stage finishes first.`}
-            error={errors.maxHoursPerNode}
-          />
-        </FormSection>
-        <SubmitError submit={submit} />
+            <TextInput
+              label="Retire after hours up"
+              value={form.maxHoursPerNode}
+              onChange={(maxHoursPerNode) => set({ maxHoursPerNode })}
+              required
+              mono
+              inputMode="numeric"
+              autoComplete="off"
+              help={`1–${maxHours}. A machine is replaced after this many hours, even if it keeps getting work; its current stage finishes first.`}
+              error={errors.maxHoursPerNode}
+            />
+          </FormSection>
+        </Resize>
+        <RevealedSubmitError submit={submit} />
       </form>
     </LargeSheet>
   )

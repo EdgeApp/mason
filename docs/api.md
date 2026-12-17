@@ -1404,9 +1404,12 @@ report.
 "mason1:mldsa65:…" }`: the node's address and the pairing key it printed on
 first start. It may also take the fields `PUT` sets (below), so a dedicated
 node is paired with its labels and never carries `setup`; they are checked
-before the node is paired. A host takes only a name: given any other field,
-a host is refused before it pairs and can be paired again. It answers the
-node. 400 for a key that is not a pairing key, a field that fails, or a host
+before the node is paired. A worker paired without a `type` gets `on-prem`,
+and one paired without `labels` gets `["builder", "setup"]`, so it takes
+builds and runs setup; a field that is sent is kept as sent, `""` and `[]`
+included. A host takes only a name: given any other field, a host is refused
+before it pairs and can be paired again, and the defaults are never given to
+it, so `{address, key}` alone still pairs a host. It answers the node. 400 for a key that is not a pairing key, a field that fails, or a host
 given a worker's fields; 404 `No test machine <id>` for a `machine:` address
 the caller may not reach (below); 409 when the node is already paired; 502
 when the node does not answer, or its certificate or handshake does not match
@@ -1425,7 +1428,18 @@ session through the relay. Otherwise the pairing is refused before any dial
 with 404 `No test machine <id>`, as for an unknown machine: a machine still
 `creating`, or a colleague's machine paired by someone without
 `testMachines.manage`, is refused this way. The control socket's `nodes.add`
-applies the same rule and fails with the same message.
+(`mason nodes add` on the master's computer) applies the same rule and fails
+with the same message, and gives a worker it pairs the same `on-prem` type
+and `builder` and `setup` labels.
+
+A new installation's master is also a worker: the master whose first start
+(or a `masond setup` with no master running) creates its database runs a
+worker in its own process on every start, with no `--worker`. The list shows
+it as a node with host `in-process` and `managedBy` `master`, as for
+`master --worker`, typed `on-prem` with labels `["builder", "setup"]` when
+its row is first made. A master whose database an earlier release made runs
+a worker only with `--worker`, and that worker's row is made with `setup`
+and no type, as before. A restart keeps whatever type and labels are stored.
 
 **`PUT /api/v2/nodes/:fingerprint`** takes any of:
 
@@ -1699,12 +1713,12 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |
 | `name`                    | required: a slug of lowercase letters, digits and dashes, up to 40    |
-| `type`                    | required: the node type its machines serve, a slug                    |
+| `type`                    | the node type its machines serve, a slug (default `on-prem` on a VM host, `cloud` on a cloud account) |
 | `account`                 | required: a cloud account ID, or `host:<fingerprint>` for a VM host (below) |
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
-| `labels`                  | labels its machines carry, slugs (default `["setup"]`)                |
+| `labels`                  | labels its machines carry, slugs (default `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup) |
 | `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
@@ -1787,7 +1801,7 @@ export const pool: Pool = {
   region: "local",
   size: "2c-4g-20d",
   image: "9000",
-  labels: ["setup"],
+  labels: ["builder", "setup"],
   maxNodes: 2,
   slots: 1,
   ttlMinutes: 60,
@@ -2049,8 +2063,8 @@ Permanent workers the master keeps on DigitalOcean, as many as needed.
 | `DELETE /api/v2/cloud/nodes/:name`         | Destroys the node.                        | `settings.change` |
 
 `POST` takes `name`, `account`, `region`, `size` and `image` as for a host,
-plus `type` (the node type, a slug) and `labels` (up to 20 lowercase
-labels, as a list or comma-separated; default `["setup"]`). The node gets
+plus `type` (the node type, a slug; default `cloud`) and `labels` (up to 20
+lowercase labels, as a list or comma-separated; default `["builder"]`). The node gets
 its type and labels once it pairs. `DELETE` takes `{ "confirm": "<name>" }`.
 Answers are records in the cloud hosts' shape.
 

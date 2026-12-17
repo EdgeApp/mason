@@ -12,7 +12,7 @@ import {
   type ProviderMachine,
 } from './digitalocean.js'
 import { SpaceError } from './spaces.js'
-import { SETUP_LABEL } from '../../pipeline/graph.js'
+import { BUILDER_LABEL, CLOUD_TYPE } from '../../shared/api/nodes.js'
 
 /**
  * Mason hosts the master makes on DigitalOcean. Each is a row in
@@ -339,7 +339,7 @@ export function asNodeInput(value: unknown): NodeInput {
   const labels =
     typeof input.labels === 'string'
       ? input.labels.split(',').map((label) => label.trim())
-      : (input.labels ?? [SETUP_LABEL])
+      : (input.labels ?? [BUILDER_LABEL])
   if (
     !Array.isArray(labels) ||
     labels.length > 20 ||
@@ -361,7 +361,8 @@ export function asNodeInput(value: unknown): NodeInput {
       input.image == null || input.image === ''
         ? 'ubuntu-24-04-x64'
         : text('image', /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/),
-    type: text('type', slug),
+    // A permanent node on a cloud account is the cloud's, and builds.
+    type: input.type === undefined ? CLOUD_TYPE : text('type', slug),
     labels: [...new Set((labels as string[]).filter((label) => label !== ''))],
   }
 }
