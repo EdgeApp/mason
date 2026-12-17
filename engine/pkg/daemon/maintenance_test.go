@@ -66,3 +66,36 @@ func TestMaintenanceStatus(t *testing.T) {
 		t.Fatalf("attach error %v", err)
 	}
 }
+
+// wakingDriver is a WebDriverAgent driver that also wakes the screen.
+type wakingDriver struct {
+	wdaDriver
+	wakes   atomic.Int32
+	wakeErr error
+}
+
+func (d *wakingDriver) WakeScreen() error { d.wakes.Add(1); return d.wakeErr }
+
+// A maintenance session wakes the screen once it is up; a wake that fails
+// (a passcode) still answers /status.
+func TestMaintenanceStatusWakes(t *testing.T) {
+	env := newTestEnv(t, 0)
+	base := env.s.deps.NewDriver
+	drv := &wakingDriver{wdaDriver: wdaDriver{status: map[string]any{"value": map[string]any{"ready": true}}}}
+	env.s.deps.NewDriver = func(ctx context.Context, id string, cfg AttachConfig) (core.Driver, DriverInfo, func(), error) {
+		d, info, cleanup, err := base(ctx, id, cfg)
+		drv.Driver = d.(*mock.Driver)
+		return drv, info, cleanup, err
+	}
+	ctx := context.Background()
+	if st, err := env.s.MaintenanceStatus(ctx, "mock-1", nil); err != nil || st["value"] == nil || drv.wakes.Load() != 1 {
+		t.Fatalf("status %v %v, wakes %d", st, err, drv.wakes.Load())
+	}
+	drv.wakeErr = errors.New("device has a passcode")
+	if st, err := env.s.MaintenanceStatus(ctx, "mock-1", nil); err != nil || st["value"] == nil || drv.wakes.Load() != 2 {
+		t.Fatalf("a failed wake: status %v %v, wakes %d", st, err, drv.wakes.Load())
+	}
+	if env.s.getAttached("mock-1") != nil {
+		t.Fatal("the session outlived the wake")
+	}
+}

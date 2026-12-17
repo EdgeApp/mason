@@ -857,6 +857,46 @@ func (d *Driver) back(step *flow.BackStep) *core.CommandResult {
 	return errorResult(fmt.Errorf("back not supported on iOS"), "iOS doesn't have a back button")
 }
 
+// unlockApp is the app wakeLockedScreen activates when it is given none:
+// Settings is on every iPhone and iPad and has no side effects when opened.
+const unlockApp = "com.apple.Preferences"
+
+// wakeLockedScreen takes a phone with no passcode past its lock screen and
+// StandBy. WDA's /wda/unlock presses home, which on a Face ID iPhone only
+// wakes the lock screen (or StandBy, when the phone charges on its side), and
+// its lock state is seeded only by a change notification, so on a WDA started
+// after the lock it reports unlocked. An app activation through XCTest does
+// unlock a phone with no passcode, so this activates app (which is then in
+// front), or Settings when app is "" and then goes home. A passcode still
+// stops it.
+func (d *Driver) wakeLockedScreen(app string) error {
+	_ = d.client.Unlock() // wakes the screen; on a home-button iPhone it also unlocks
+	if app != "" {
+		return d.client.LaunchApp(app)
+	}
+	if err := d.client.LaunchApp(unlockApp); err != nil {
+		return err
+	}
+	return d.client.Home()
+}
+
+// WakeScreen wakes a locked passcode-less iPhone to its home screen
+// (wakeLockedScreen with no app), starting a WebDriverAgent session first
+// when there is none: the hub's maintenance session calls it
+// (daemon.WDAWaker). A tvOS device has no lock screen to pass, so it is
+// left alone.
+func (d *Driver) WakeScreen() error {
+	if d.isTV {
+		return nil
+	}
+	if !d.client.HasSession() {
+		if err := d.createSession(""); err != nil {
+			return fmt.Errorf("failed to create WDA session: %w", err)
+		}
+	}
+	return d.wakeLockedScreen("")
+}
+
 func (d *Driver) pressKey(step *flow.PressKeyStep) *core.CommandResult {
 	if key := strings.ToLower(step.Key); key == "lock" || key == "unlock" {
 		if d.isTV {
@@ -866,7 +906,12 @@ func (d *Driver) pressKey(step *flow.PressKeyStep) *core.CommandResult {
 		if key == "lock" {
 			err = d.client.Lock()
 		} else {
-			err = d.client.Unlock()
+			// WDA's own unlock only presses home: see wakeLockedScreen.
+			// The session's app comes back to the front.
+			d.app.mu.Lock()
+			app := d.app.expected
+			d.app.mu.Unlock()
+			err = d.wakeLockedScreen(app)
 		}
 		if err != nil {
 			return errorResult(err, fmt.Sprintf("Screen %s failed", key))
