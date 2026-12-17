@@ -15,8 +15,26 @@ export interface SetupAssignment {
   commit: string
   entrypoint?: string
   context: SetupContext
+  /**
+   * Which branches build which app IDs: setup evaluated again per branch.
+   * Sent only on a default-branch run whose commit has no map yet, or a
+   * workflow's first run.
+   */
+  probe?: SetupProbe
   /** Seconds. */
   timeout: number
+}
+
+/** The branches the project's rules allow, newest first (at most 500), and its app IDs. */
+export interface SetupProbe {
+  branches: string[]
+  apps: string[]
+}
+
+/** What a probe found: the branches it evaluated, and per app ID those whose workflow builds it. */
+export interface ProbeResult {
+  checked: string[]
+  allowed: Record<string, string[]>
 }
 
 /** What the master sends a worker for one stage attempt. */
@@ -132,6 +150,8 @@ export interface RunReport {
     string,
     { file: string; version?: string; problem?: string }
   >
+  /** A setup run's branch probe, when it was sent one and its workflow builds some app ID. */
+  probe?: ProbeResult
 }
 
 /** An assignment as the worker journals it: without secrets, files, injected contents or signing keys. */
