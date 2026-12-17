@@ -8,6 +8,7 @@ import type { NodeRecord, NodeRegistry } from '../master/nodes.js'
 import type { Project } from '../master/projects.js'
 import { Scheduler, type SchedulerOptions } from '../master/scheduler.js'
 import type { Graph, GraphStage } from '../pipeline/graph.js'
+import type { RunReport } from '../pipeline/assignment.js'
 import type { FullInventory } from '../worker/inventory.js'
 import type { Link } from '../link/link.js'
 
@@ -81,6 +82,8 @@ export class SchedulerHarness {
     options: Partial<Omit<SchedulerOptions, 'cloud'>> & {
       /** No cloud, or a cloud of its own instead of the fake by type. */
       cloud?: false | SchedulerOptions['cloud']
+      /** The project's fields that differ from the plain one (no app IDs, no rules). */
+      project?: Partial<Project>
     } = {},
   ) {
     this.master = new MasterDatabase(this.db, () => this.clock)
@@ -106,6 +109,7 @@ export class SchedulerHarness {
       secrets: [],
       repositories: [],
       tagPushes: false,
+      ...options.project,
     }
     const registry = {
       list: () => this.nodes,
@@ -120,6 +124,7 @@ export class SchedulerHarness {
       },
     } as unknown as NodeRegistry
     const { cloud, ...rest } = options
+    delete (rest as { project?: unknown }).project
     this.scheduler = new Scheduler({
       master: this.master,
       projects: {
@@ -280,15 +285,38 @@ export class SchedulerHarness {
   }
 
   /** A queued run whose setup is next: its commit is pinned and its Masonfile read. */
-  setupRun(): string {
+  setupRun({
+    branch = 'master',
+    workflow = 'build',
+    commit = 'c0ffee',
+  }: { branch?: string; workflow?: string; commit?: string } = {}): string {
     this.runs += 1
     const id = `run-${this.runs}`
     this.db
       .prepare(
-        "INSERT INTO jobs(id,project_id,workflow,number,branch,commit_sha,trigger,status,created,request) VALUES(?,1,'build',?,'master','c0ffee','request','queued',?,'{}')",
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,commit_sha,trigger,status,created,request) VALUES(?,1,?,?,?,?,'request','queued',?,'{}')",
       )
-      .run(id, this.runs, this.runs)
+      .run(id, workflow, this.runs, branch, commit, this.runs)
     return id
+  }
+
+  /** A worker's report for a run's running setup, as `stage.result` applies it. */
+  setupDone(job: string, report: RunReport): void {
+    const row = this.db
+      .prepare(
+        "SELECT attempt FROM job_stages WHERE job_id=? AND name='@setup'",
+      )
+      .get(job) as { attempt: number }
+    ;(
+      this.scheduler as unknown as {
+        stageDone: (
+          job: string,
+          name: string,
+          attempt: number,
+          report: RunReport,
+        ) => void
+      }
+    ).stageDone(job, '@setup', Number(row.attempt), report)
   }
 
   /** Keeps a worker busy with a running stage of its own run, one per call. */
