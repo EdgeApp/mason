@@ -677,6 +677,17 @@ describe('Motion pieces', () => {
     )
   })
 
+  it('fades content in where a hidden placeholder kept its space', () => {
+    assert.equal(
+      value('.m-arrive', 'animation'),
+      'm-fade-in var(--m-dur-fast) var(--m-ease-stiff)',
+    )
+    assert.equal(
+      declared('.m-arrive', 'animation', REDUCED),
+      'm-fade-in 200ms ease-out',
+    )
+  })
+
   it('fades each scrim in and out over exactly its surface’s exit, at both widths', () => {
     assert.equal(
       value('.m-scrim', 'animation'),
