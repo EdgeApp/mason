@@ -312,9 +312,18 @@ describe('Master web API: the pages’ reads', function () {
         'build',
         'master',
         'succeeded',
-        { slug: 'reads', name: 'Reads' },
+        {
+          slug: 'reads',
+          name: 'Reads',
+          apps: [
+            { bundleId: ALPHA, name: 'Alpha' },
+            { bundleId: BETA, name: 'Beta' },
+          ],
+        },
       ],
     )
+    // Requested with no app ID: the Masonfile decided.
+    assert.equal('appId' in page, false)
     shape(asRunGraph, page.graph)
     shape(asLayout, page.layout)
     assert.deepEqual(
@@ -635,6 +644,86 @@ describe('Master web API: the pages’ reads', function () {
         .length,
       1,
     )
+  })
+
+  it('GET /api/v2/projects/:slug/runs?app=: a run requested for the app ID whose workflow numbers it, never one that failed the check or builds nothing; by graph_apps, not graph JSON', async () => {
+    const A = 'com.example.appids.a'
+    const B = 'com.example.appids.b'
+    const { c } = f
+    const repo = c.repo('fixtures/appids')
+    repo.commit({
+      'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('build', { triggers: [{ request: true }] }, (w) => {
+    w.stage('compile', { on: 'master', publishes: ['${A}'], buildNumbers: ['${B}'], run: quick })
+  })
+  m.workflow('onlya', { triggers: [{ request: true }] }, (w) => {
+    w.stage('compile', { on: 'master', publishes: ['${A}'], run: quick })
+  })
+  m.workflow('release', { triggers: [{ request: true }] }, (w) => {
+    w.stage('ship', { on: 'master', run: quick })
+  })
+}
+export async function quick(ctx: Stage) {}
+`,
+    })
+    const main = master.master!
+    main.saveProject(localOperator, 'appids', {
+      repository: repo.url,
+      format: 'pipeline',
+      rules: [{ pattern: 'master', mode: 'request' }],
+      apps: [A, B].map((bundleId) => ({
+        bundleId,
+        name: bundleId,
+        platforms: ['android'],
+      })),
+    })
+    const run = async (
+      body: Record<string, unknown>,
+      status: string,
+    ): Promise<string> => {
+      const created = await c.api('POST', '/api/v2/runs', {
+        project: 'appids',
+        branch: 'master',
+        ...body,
+      })
+      assert.equal(created.status, 202, created.text)
+      const id = String(created.json.id)
+      await c.until(
+        () =>
+          (main.run(id) as { status: string }).status === status || undefined,
+        120_000,
+        `${JSON.stringify(body)} to be ${status}`,
+      )
+      return id
+    }
+    const forB = await run({ workflow: 'build', appId: B }, 'succeeded')
+    const plain = await run({ workflow: 'build' }, 'succeeded')
+    const failed = await run({ workflow: 'onlya', appId: B }, 'failed')
+    const release = await run({ workflow: 'release', appId: B }, 'succeeded')
+    const listed = async (app: string): Promise<string[]> =>
+      shape(
+        asProjectRuns,
+        (await get(`/api/v2/projects/appids/runs?app=${app}`, as('admin')))
+          .json,
+      ).runs.map((entry) => entry.id)
+    const expected = {
+      [B]: [forB],
+      [A]: [plain, forB],
+    }
+    assert.deepEqual(await listed(B), expected[B])
+    assert.deepEqual(await listed(A), expected[A])
+    assert(![failed, release].some((id) => expected[B].includes(id)))
+    // The master answers from graph_apps: graph JSON it cannot read changes nothing.
+    main.database.db
+      .prepare(
+        "UPDATE graphs SET graph='not json' WHERE project_id=(SELECT id FROM projects WHERE slug='appids')",
+      )
+      .run()
+    assert.deepEqual(await listed(B), expected[B])
+    assert.deepEqual(await listed(A), expected[A])
   })
 
   it('/live status: the shell’s workers and banners for anyone signed in, a run’s status unchanged', async () => {

@@ -455,6 +455,44 @@ describe('Run page data', () => {
     )
   })
 
+  it("U18.8 carries the run's app ID and the project's app IDs in project order; a run without one has none", () => {
+    const db = new MasterDatabase(new DatabaseSync(':memory:'), () => 0).db
+    db.prepare(
+      "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'phones','Phones','git@github.com:example/phones.git','pipeline',3600,0),(2,'other','Other','git@github.com:example/other.git','pipeline',3600,0)",
+    ).run()
+    db.prepare(
+      "INSERT INTO apps(id,slug,name,position,enabled) VALUES(1,'com.example.zeta','Zeta',0,1),(2,'com.example.alpha','Alpha',2,1),(3,'com.example.mid','Mid',1,1),(4,'com.example.elsewhere','Elsewhere',3,1)",
+    ).run()
+    db.prepare(
+      'INSERT INTO project_apps(app_id,project_id) VALUES(1,1),(2,1),(3,1),(4,2)',
+    ).run()
+    db.prepare(
+      "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,request,app_id) VALUES('r1',1,'build',1,'main','request','queued',1000,'{}','com.example.alpha'),('r2',1,'build',2,'main','push','queued',1001,'{}',NULL)",
+    ).run()
+    const apps = [
+      { bundleId: 'com.example.zeta', name: 'Zeta' },
+      { bundleId: 'com.example.mid', name: 'Mid' },
+      { bundleId: 'com.example.alpha', name: 'Alpha' },
+    ]
+    const run = runData(db, 'r1', () => undefined)!
+    assert.equal(run.appId, 'com.example.alpha')
+    assert.deepEqual(run.project.apps, apps)
+    assert.equal('appId' in runData(db, 'r2', () => undefined)!, false)
+    const reader = {
+      db,
+      graphOf: () => undefined,
+      runOptions: () => ({}),
+      artifactBase: () => '',
+      now: () => 0,
+    } as unknown as NodeReader
+    const page = asRunPage(
+      JSON.parse(JSON.stringify(runPageData(reader, 'r1', new Set())!)),
+    )
+    assert.equal(page.appId, 'com.example.alpha')
+    assert.deepEqual(page.project, { slug: 'phones', name: 'Phones', apps })
+    assert.equal('appId' in runPageData(reader, 'r2', new Set())!, false)
+  })
+
   it('U6.1 U6.2 U6.5 reads setup beside the stages and draws it as the first bubble, rails starting from it; a run without one keeps Start', () => {
     const db = new MasterDatabase(new DatabaseSync(':memory:'), () => 0).db
     db.prepare(

@@ -81,7 +81,7 @@ const order = [
   'masonfile',
 ]
 
-const HOST_SCHEMA = 12
+const HOST_SCHEMA = 13
 
 /** The host's own tables beside the distribution tables a `Store` creates. */
 function migrateHost(db: DatabaseSync): void {
@@ -188,6 +188,15 @@ function migrateHost(db: DatabaseSync): void {
     ${keys.some((column) => column.name === 'permissions') ? '' : 'ALTER TABLE host_keys ADD COLUMN permissions TEXT;'}
     INSERT INTO host_meta(key,value) VALUES('revision','0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     INSERT INTO host_meta(key,value) VALUES('host_schema','12') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+    COMMIT;`)
+  }
+  // The app ID each run was requested for. Runs before it have none, so no
+  // resync is needed.
+  if (current < 13) {
+    const jobs = db.prepare('PRAGMA table_info(jobs)').all()
+    db.exec(`BEGIN IMMEDIATE;
+    ${jobs.some((column) => column.name === 'app_id') ? '' : 'ALTER TABLE jobs ADD COLUMN app_id TEXT;'}
+    INSERT INTO host_meta(key,value) VALUES('host_schema','13') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     COMMIT;`)
   }
 }

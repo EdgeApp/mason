@@ -346,7 +346,13 @@ describe('Host cache schema', () => {
             .prepare("SELECT value FROM host_meta WHERE key='host_schema'")
             .get() as { value: string }
         ).value,
-        '12',
+        '13',
+      )
+      // Schema 13: the app ID each run was requested for.
+      assert(
+        (db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>)
+          .map((column) => column.name)
+          .includes('app_id'),
       )
       // Schema 9: the key verifiers, kept on a replay, and a revision of 0,
       // so the next sync is a snapshot that brings every key.
