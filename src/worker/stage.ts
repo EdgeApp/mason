@@ -45,7 +45,7 @@ import {
   type StageAssignment,
 } from '../pipeline/assignment.js'
 import { inside } from '../pipeline/context.js'
-import { runSetup, SetupFailed } from '../pipeline/setup.js'
+import { runSetupProbed, SetupFailed } from '../pipeline/setup.js'
 import {
   forgetSecretFiles,
   recoverSecretFiles,
@@ -1380,10 +1380,11 @@ export class WorkerRuntime {
     const scratch = this.path('tmp')
     mkdirSync(scratch, { recursive: true, mode: 0o700 })
     try {
-      const graph = await runSetup({
+      const { graph, probe } = await runSetupProbed({
         masonfile,
         checkout: dir,
         context: assignment.context,
+        ...(assignment.probe == null ? {} : { probe: assignment.probe }),
         scratch,
         log,
         timeoutSeconds: assignment.timeout,
@@ -1420,6 +1421,7 @@ export class WorkerRuntime {
         value: graph as Json,
         ...(xcodeVersion == null ? {} : { xcodeVersion }),
         ...(tools == null ? {} : { projectTools: tools }),
+        ...(probe == null ? {} : { probe }),
       }
     } catch (error) {
       if (error instanceof SetupFailed)

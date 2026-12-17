@@ -426,18 +426,69 @@ describe('GET /api/v2/projects/:slug/branches', function () {
       'other:release',
       'other:feature/b',
     ])
-    assert.deepEqual(groups(await list('fixture', { app: BETA })), [
+    // The run was build's first, so its setup probed every allowed branch
+    // with master's Masonfile, which builds only alpha: for beta each one
+    // would fail the setup check, feature/b's beta build included.
+    const beta = await list('fixture', { app: BETA })
+    assert.deepEqual(groups(beta), [])
+    assert.deepEqual(beta.excluded, [
+      'master',
+      'feature/c',
+      'release',
+      'feature/b',
+      'feature/a',
+    ])
+    assert.equal(typeof beta.mapAt, 'number')
+    // A workflow with no map yet lists as before the map: built first, nothing excluded.
+    const release = await list('fixture', { app: BETA, workflow: 'release' })
+    assert.deepEqual(groups(release), [
       'built:feature/b',
       'other:master',
       'other:feature/c',
       'other:release',
       'other:feature/a',
     ])
-    // The workflow is taken and changes nothing yet.
-    assert.deepEqual(
-      groups(await list('fixture', { app: BETA, workflow: 'release' })),
-      groups(await list('fixture', { app: BETA })),
+    assert.deepEqual(release.excluded, [])
+    assert.equal(release.mapAt, undefined)
+  })
+
+  it('hides the branches the map excludes, naming them in excluded, lists allowed ones as other and unchecked ones last', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    // Master also built beta, through another workflow.
+    seedBuilt(db, 'fixture', 'master', BETA)
+    db.prepare(
+      "UPDATE app_branches SET checked=?,allowed=?,created=? WHERE workflow='build' AND project_id=(SELECT id FROM projects WHERE slug='fixture')",
+    ).run(
+      JSON.stringify(['master', 'feature/a', 'feature/b', 'release']),
+      JSON.stringify({
+        [ALPHA]: ['master', 'feature/a', 'release'],
+        [BETA]: ['feature/b'],
+      }),
+      1_797_000_000_000,
     )
+    const alpha = await list('fixture', { app: ALPHA })
+    assert.deepEqual(groups(alpha), [
+      'built:master',
+      'built:feature/a',
+      'other:release',
+      'unchecked:feature/c',
+    ])
+    assert.deepEqual(alpha.excluded, ['feature/b'])
+    assert.equal(alpha.mapAt, 1_797_000_000_000)
+    const beta = await list('fixture', { app: BETA, workflow: 'build' })
+    assert.deepEqual(groups(beta), ['built:feature/b', 'unchecked:feature/c'])
+    assert.deepEqual(beta.excluded, ['master', 'release', 'feature/a'])
+    // Without an app ID the map changes nothing.
+    const any = await list('fixture')
+    assert(any.branches.every((branch: Json) => branch.group === 'other'))
+    assert.equal(any.branches.length, 5)
+    assert.deepEqual(any.excluded, [])
+    assert.equal(any.mapAt, undefined)
+    // A branch-scoped key sees only its branches, excluded ones included.
+    const scoped = await list('fixture', { app: ALPHA }, keys.feature)
+    assert.deepEqual(groups(scoped), ['built:feature/a', 'unchecked:feature/c'])
+    assert.deepEqual(scoped.excluded, ['feature/b'])
   })
 
   it('finds every built branch with one grouped query, past 200 branches', async () => {
@@ -499,6 +550,24 @@ describe('GET /api/v2/projects/:slug/branches', function () {
     assert.equal(answer.branches.length, 2000)
     assert.equal(answer.more, true)
     assert.equal(answer.branches[0].name, 'h/0')
+    // The excluded list has the same cap.
+    master.saveProject(localOperator, 'huge', {
+      name: 'Huge',
+      repository: repo.url,
+      rules: [{ pattern: '**', mode: 'request' }],
+      apps: [
+        { bundleId: 'com.example.huge', name: 'Huge', platforms: ['android'] },
+      ],
+    })
+    master.database.db
+      .prepare(
+        "INSERT INTO app_branches(project_id,workflow,branch,commit_sha,created,checked,allowed) SELECT id,'build','h/0','c',1,?,'{}' FROM projects WHERE slug='huge'",
+      )
+      .run(JSON.stringify(Array.from({ length: 2001 }, (_, n) => `h/${n}`)))
+    const excluded = await list('huge', { app: 'com.example.huge' })
+    assert.equal(excluded.branches.length, 0)
+    assert.equal(excluded.excluded.length, 2000)
+    assert.equal(excluded.more, true)
   })
 
   it('answers 404 for an unknown project or app ID, and 503 when a new mirror cannot be fetched', async () => {
