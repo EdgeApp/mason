@@ -1287,6 +1287,12 @@ describe('Master-dialed links', function () {
       assert.equal(paired.fingerprint, node.identity.fingerprint)
       assert.equal(paired.host, '127.0.0.1')
       assert.equal(paired.port, node.link!.port)
+      // Paired from the master's computer, as from the Nodes page: on-prem,
+      // building and running setup.
+      assert.deepEqual(
+        [paired.type, paired.labels],
+        ['on-prem', ['builder', 'setup']],
+      )
       const listed = (await controlRequest(m.dir, 'nodes.list')) as NodeRecord[]
       assert.equal(listed.length, 1)
       assert.equal(listed[0]!.fingerprint, node.identity.fingerprint)
