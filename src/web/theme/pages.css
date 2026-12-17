@@ -6,7 +6,7 @@
 .m-project__link { color: var(--m-text); }
 .m-project__link:hover { color: var(--m-text); text-decoration: none; }
 .m-project__link:hover h2 { text-decoration: underline; }
-.m-stack--tight { gap: var(--m-space-3); }
+.m-stack--tight { --m-gap: var(--m-space-3); }
 .m-card__section { padding: 0 var(--m-space-6) var(--m-space-2); }
 .m-card__body--after { padding-top: 0; }
 @container main (max-width: 37.49rem) { .m-card__section { padding-left: var(--m-space-5); padding-right: var(--m-space-5); } }

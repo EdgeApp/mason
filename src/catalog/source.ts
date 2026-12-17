@@ -125,6 +125,8 @@ export class StoreCatalogSource implements CatalogSource {
       relay?: DeviceRelay
       /** Whether a branch page mints grants for its iOS rows; not for a master that cannot serve them. */
       grants?: boolean
+      /** The numbers of the runs with these ids that are still held. */
+      runNumbers?: (ids: string[]) => Map<string, number>
     } = {},
   ) {
     this.installs = new Installations(store)
@@ -225,35 +227,45 @@ export class StoreCatalogSource implements CatalogSource {
     const app = this.visibleApp(accountId, appId)
     const branch = branchName(branchKey)
     const device = this.device(accountId, deviceId)
-    const builds = this.store
+    const shown = this.store
       .builds(app.id, branch)
       .filter((build) => build.platform === platform)
-      .map((build): CatalogBuild => {
-        const download = downloadOnly(build)
-        const eligible = this.registry.eligible(build, device)
-        const grant =
-          eligible &&
-          download == null &&
-          build.format === 'ipa' &&
-          this.options.grants !== false
-            ? this.installs.create(build.id, this.session, device)
-            : undefined
-        return {
-          id: build.id,
-          platform: build.platform,
-          format: build.format,
-          version: build.version,
-          buildNumber: build.build_number,
-          commit: build.commit_hash,
-          publishedAt: build.published_at,
-          size: build.size,
-          variant: build.variant,
-          run: build.run ?? null,
-          eligible,
-          ...(download == null ? {} : { download }),
-          ...(grant == null ? {} : { token: grant.token }),
-        }
-      })
+    const runs = [
+      ...new Set(
+        shown.flatMap((build) => (build.run == null ? [] : [build.run])),
+      ),
+    ]
+    const numbers =
+      runs.length === 0 || this.options.runNumbers == null
+        ? new Map<string, number>()
+        : this.options.runNumbers(runs)
+    const builds = shown.map((build): CatalogBuild => {
+      const download = downloadOnly(build)
+      const eligible = this.registry.eligible(build, device)
+      const grant =
+        eligible &&
+        download == null &&
+        build.format === 'ipa' &&
+        this.options.grants !== false
+          ? this.installs.create(build.id, this.session, device)
+          : undefined
+      return {
+        id: build.id,
+        platform: build.platform,
+        format: build.format,
+        version: build.version,
+        buildNumber: build.build_number,
+        commit: build.commit_hash,
+        publishedAt: build.published_at,
+        size: build.size,
+        variant: build.variant,
+        run: build.run ?? null,
+        runNumber: build.run == null ? null : (numbers.get(build.run) ?? null),
+        eligible,
+        ...(download == null ? {} : { download }),
+        ...(grant == null ? {} : { token: grant.token }),
+      }
+    })
     return {
       app,
       platforms: this.platforms([app]),

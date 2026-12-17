@@ -1231,6 +1231,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.shot('master-install-apps.png')
       await b.tap('a.m-list__row[href*="/branches/"]')
       await b.visible('^Android builds · newest first$')
+      // The row names the run that published it, read from the host's cache.
+      await holds(
+        b,
+        `document.querySelector('main .m-catalog-build button.m-btn')?.getAttribute('aria-label')?.includes(${JSON.stringify(`· Run ${runs['build-alpha@master'].number}`)})`,
+        'the Install label naming its run',
+      )
       // An Android build installs by downloading its package: Install asks
       // the host for a grant and the browser downloads it from the master.
       await b.tap('main .m-catalog-build button.m-btn')
@@ -2725,6 +2731,115 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   const switchState =
     "[...document.querySelectorAll('nav[aria-label=\"Build platform\"] a')].map((a) => new URL(a.href).searchParams.get('platform') + (a.getAttribute('aria-current') === 'true' ? '*' : '')).join()"
 
+  /**
+   * Samples every frame for 2.5 s from now on the branch page: the builds'
+   * `.m-resize` height, its `.m-swap` child (which, and its opacity), and the
+   * iOS note's `Reveal` in the heading (open, and its height).
+   */
+  const SAMPLE_SWITCH = `
+    const t0 = performance.now()
+    const state = { list: [], done: false, swaps: new WeakMap(), next: 0 }
+    window.masonFrames = state
+    const read = () => {
+      const resize = document.querySelector('main .m-page > .m-resize')
+      const swap = resize && resize.querySelector(':scope > .m-swap')
+      if (swap && !state.swaps.has(swap)) state.swaps.set(swap, state.next++)
+      const note = document.querySelector('.m-page__heading > .m-grow')
+      state.list.push({
+        t: Math.round(performance.now() - t0),
+        height: resize ? Math.round(resize.getBoundingClientRect().height * 10) / 10 : -1,
+        fixed: resize ? resize.style.height : '',
+        swap: swap ? state.swaps.get(swap) : -1,
+        opacity: swap ? Number(getComputedStyle(swap).opacity) : -1,
+        empty: document.querySelector('main .m-empty') != null,
+        noteOpen: note ? note.hasAttribute('data-open') : null,
+        noteHeight: note ? note.getBoundingClientRect().height : -1,
+      })
+      if (performance.now() - t0 < 2500) requestAnimationFrame(read)
+      else state.done = true
+    }
+    requestAnimationFrame(read)
+  `
+  /** Frames of the switch to iOS's empty state: the height rises over several frames, the new swap fades in, the note stays closed. */
+  const checkSwitchFrames = (
+    frames: Array<{
+      t: number
+      height: number
+      fixed: string
+      swap: number
+      opacity: number
+      empty: boolean
+      noteOpen: boolean | null
+      noteHeight: number
+    }>,
+  ): void => {
+    const log = path.join(artifacts!, 'install-branch-switch.log')
+    const from = frames[0]!.height
+    const to = frames.at(-1)!.height
+    const between = frames.filter(
+      (frame) => frame.height > from + 0.5 && frame.height < to - 0.5,
+    )
+    const steps = frames
+      .slice(1)
+      .map((frame, n) => frame.height - frames[n]!.height)
+    const firstEmpty = frames.find((frame) => frame.empty)
+    const lines = [
+      `# E13: Alpha's master branch on the host, Android → iOS (no iOS builds), ${frames.length} frames`,
+      't_ms\theight_px\tinline_height\tswap\tswap_opacity\tempty\tnote_open\tnote_height',
+      ...frames.map((frame) =>
+        [
+          frame.t,
+          frame.height,
+          frame.fixed || 'auto',
+          frame.swap,
+          frame.opacity.toFixed(3),
+          frame.empty,
+          frame.noteOpen,
+          frame.noteHeight,
+        ].join('\t'),
+      ),
+      `from ${from} px (the Android card) to ${to} px (the empty state); ${between.length} frames strictly between; largest step ${Math.max(...steps).toFixed(1)} px; smallest step ${Math.min(...steps).toFixed(1)} px`,
+      `the empty state's swap first drawn at opacity ${firstEmpty?.opacity.toFixed(3)}, last frame ${frames.at(-1)!.opacity.toFixed(3)}`,
+      `note Reveal closed with height 0 in every frame: ${frames.every((frame) => frame.noteOpen === false && frame.noteHeight === 0)}`,
+    ]
+    writeFileSync(log, lines.join('\n') + '\n')
+    assert(to > from + 20, `the height rises: ${from} → ${to}`)
+    assert(
+      steps.every((step) => step >= -0.5),
+      'the height never falls back',
+    )
+    // At 60 Hz the move shows three frames in between and no step of most of
+    // it; under load one sample spans several painted frames, so a step is
+    // judged only between samples ≤34 ms apart, and one frame in between
+    // (a jump leaves none at any rate) is enough when samples are further apart.
+    const gaps = frames.slice(1).map((frame, n) => frame.t - frames[n]!.t)
+    const atFrameRate =
+      [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)]! <= 34
+    assert(
+      between.length >= (atFrameRate ? 3 : 1),
+      `only ${between.length} frames in between`,
+    )
+    assert(
+      Math.max(0, ...steps.filter((_, n) => gaps[n]! <= 34)) <
+        (to - from) * 0.8,
+      'the height moves in one step',
+    )
+    assert(firstEmpty != null, 'the empty state was drawn')
+    assert(firstEmpty.swap !== frames[0]!.swap, 'the empty state is a new swap')
+    assert(
+      firstEmpty.opacity < 0.5,
+      `the new swap starts at opacity ${firstEmpty.opacity}`,
+    )
+    assert.equal(frames.at(-1)!.opacity, 1)
+    assert.equal(frames.at(-1)!.fixed, '', 'the height settles to auto')
+    assert(
+      frames.every(
+        (frame) => frame.noteOpen === false && frame.noteHeight === 0,
+      ),
+      'the iOS note stays closed',
+    )
+  }
+
   it('E13 the platform switch on Install apps changes the address and the builds in place, marks the platform current and keeps the document', async () => {
     const alpha = Number(
       c.master
@@ -2788,8 +2903,20 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         "document.querySelector('main .m-catalog-build button.m-btn') != null",
         'Alpha’s Android build with its Install',
       )
+      // Each frame through the switch: the builds' height, the new swap's
+      // opacity and the iOS note's Reveal (install-branch-switch.log).
+      await holds(
+        h,
+        "document.querySelector('main .m-page > .m-resize')?.style.height === ''",
+        'the builds settled before sampling',
+      )
+      await h.script(SAMPLE_SWITCH)
       await h.tap('nav[aria-label="Build platform"] a[href$="platform=ios"]')
       await shows(`${branch}?platform=ios`, 'No iOS builds', 'ios*,android')
+      await holds(h, 'window.masonFrames?.done === true', 'the sampled frames')
+      checkSwitchFrames(
+        JSON.parse(await value(h, 'JSON.stringify(window.masonFrames.list)')),
+      )
       await holds(
         h,
         "document.querySelector('main .m-catalog-build') == null",
@@ -2895,6 +3022,114 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       await b.close()
     }
+  })
+
+  it('E15 each build on Alpha’s branch page names its run, and the closed answer card and iOS note add nothing to the layout', async () => {
+    const alpha = Number(
+      c.master
+        .master!.database.db.prepare('SELECT id FROM apps WHERE slug=?')
+        .get(ALPHA)!.id,
+    )
+    const page = `/apps/${alpha}/branches/${branchKey('master')}?platform=android`
+    const run = Number(runs['build-alpha@master'].number)
+    const h = await browser('mason-e15-tess', host, '1280x860')
+    try {
+      await hostSignIn(h, 'tess', PASSWORDS.tess!, page)
+      await h.visible('^Android builds · newest first$')
+      await holds(
+        h,
+        "document.querySelectorAll('main .m-catalog-build').length > 0",
+        'Alpha’s builds',
+      )
+      const rows = JSON.parse(
+        await value(
+          h,
+          "JSON.stringify([...document.querySelectorAll('main .m-catalog-build')].map((row) => [row.querySelector('.m-t-headline').textContent, row.querySelector('.m-btn').getAttribute('aria-label')]))",
+        ),
+      ) as Array<[string, string]>
+      for (const [headline, label] of rows) {
+        assert.match(headline, new RegExp(`^\\S+ \\(\\S+\\) · Run ${run}$`))
+        assert.match(label, new RegExp(` · Run ${run}$`))
+      }
+      await h.shot('install-branch-after.png')
+    } finally {
+      await h.close()
+    }
+    // The settled layout at two of .m-page's widths: the closed Reveals add nothing.
+    const log = path.join(artifacts!, 'install-branch-gaps.log')
+    writeFileSync(
+      log,
+      `# E15: Alpha's master branch on Android, on the host as tess (${page})\n`,
+    )
+    for (const size of ['1280x860', '560x860']) {
+      const b = await browser(`mason-e15-gaps-${size}`, host, size)
+      try {
+        await hostSignIn(b, 'tess', PASSWORDS.tess!, page)
+        await b.visible('^Android builds · newest first$')
+        await holds(
+          b,
+          "document.querySelector('main .m-page > .m-resize')?.style.height === '' && document.querySelectorAll('main .m-catalog-build').length > 0",
+          'the settled builds',
+        )
+        const read = JSON.parse(
+          await value(
+            b,
+            `JSON.stringify((() => {
+              const page = document.querySelector('main .m-page')
+              const style = getComputedStyle(page)
+              const nav = [...page.children].find((child) => child.matches('nav[aria-label="Build platform"]'))
+              const card = nav.nextElementSibling
+              const builds = card.nextElementSibling
+              const heading = document.querySelector('.m-page__heading')
+              const desc = heading.querySelector(':scope > p.m-page__desc')
+              const note = desc.nextElementSibling
+              const headingStyle = getComputedStyle(heading)
+              const box = heading.getBoundingClientRect()
+              return {
+                width: innerWidth,
+                rowGap: parseFloat(style.rowGap),
+                card: card.className + (card.hasAttribute('data-open') ? '[open]' : '[closed]'),
+                builds: builds.className,
+                switchBottom: nav.getBoundingClientRect().bottom,
+                cardHeight: card.getBoundingClientRect().height,
+                buildsTop: builds.getBoundingClientRect().top,
+                note: note.className + (note.hasAttribute('data-open') ? '[open]' : '[closed]'),
+                noteHeight: note.getBoundingClientRect().height,
+                descBottom: desc.getBoundingClientRect().bottom,
+                headingContentBottom: box.bottom - parseFloat(headingStyle.paddingBottom) - parseFloat(headingStyle.borderBottomWidth),
+              }
+            })())`,
+          ),
+        ) as Record<string, number | string>
+        const gap = Number(read.buildsTop) - Number(read.switchBottom)
+        const descGap =
+          Number(read.headingContentBottom) - Number(read.descBottom)
+        appendFileSync(
+          log,
+          [
+            `## ${size}`,
+            `.m-page row-gap ${read.rowGap} px; between the switch and the builds: ${read.card} (height ${read.cardHeight} px)`,
+            `switch bottom ${read.switchBottom} → builds (${read.builds}) top ${read.buildsTop}: gap ${gap.toFixed(2)} px (row-gap ${read.rowGap})`,
+            `description bottom ${read.descBottom}; .m-page__heading content bottom ${read.headingContentBottom}: difference ${descGap.toFixed(2)} px, with the note's ${read.note} (height ${read.noteHeight} px) after it`,
+            '',
+          ].join('\n'),
+        )
+        assert.equal(read.card, 'm-grow[closed]')
+        assert.equal(read.builds, 'm-resize')
+        assert.equal(read.note, 'm-grow[closed]')
+        assert(Math.abs(gap - Number(read.rowGap)) < 0.5, `gap ${gap}`)
+        assert(Math.abs(descGap) < 0.5, `description gap ${descGap}`)
+      } finally {
+        await b.close()
+      }
+    }
+    // The two widths take different gaps from .m-page.
+    const text = readFileSync(log, 'utf8')
+    const gaps = [...text.matchAll(/row-gap (\d+(?:\.\d+)?) px;/g)].map(
+      (match) => match[1],
+    )
+    assert.equal(gaps.length, 2)
+    assert.notEqual(gaps[0], gaps[1])
   })
 
   it('N9 the worker’s page: a developer opens it through a device ticket and reads its two runs, the master connected and no engine; a tester has no Runs', async () => {

@@ -406,6 +406,33 @@ describe('Host cache schema', () => {
   })
 })
 
+describe('Host cache run numbers', () => {
+  it('reads the numbers of the runs it holds, in one query, and none for an unknown run', async () => {
+    const dir = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'runs-'),
+    )
+    const runtime = new HostRuntime({ dir, link: (): undefined => undefined })
+    try {
+      const cache = runtime.cache
+      const insert = cache.db.prepare(
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,params,actor) VALUES(?,1,'build',?,'master','manual','succeeded',1,'{}','paul')",
+      )
+      insert.run('job-a', 512)
+      insert.run('job-b', 7)
+      assert.deepEqual(cache.runNumbers([]), new Map())
+      assert.deepEqual(
+        cache.runNumbers(['job-a', 'job-b', 'job-gone']),
+        new Map([
+          ['job-a', 512],
+          ['job-b', 7],
+        ]),
+      )
+    } finally {
+      await runtime.stop()
+    }
+  })
+})
+
 describe('Host cache, sign-in and offline serving', function () {
   this.timeout(120_000)
   let c: Cluster

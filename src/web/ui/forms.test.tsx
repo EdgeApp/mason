@@ -8,6 +8,7 @@ import {
   SelectInput,
   StepperInput,
   TextAreaInput,
+  TextInput,
 } from './Field.js'
 import {
   draftKey,
@@ -94,6 +95,34 @@ describe('The copy field', () => {
 })
 
 describe('The form fields', () => {
+  it('grows a text field’s error row in under it through a Reveal, and out again', () => {
+    const draw = (error?: string): JSX.Element => (
+      <TextInput
+        label="Branch"
+        value=""
+        onChange={() => undefined}
+        id="branch"
+        {...(error == null ? {} : { error })}
+      />
+    )
+    const { rerender } = render(draw())
+    assert.equal(document.querySelector('.m-field__error'), null)
+    rerender(draw('Enter a branch.'))
+    const row = screen.getByRole('alert')
+    assert.equal(row.id, 'branch-error')
+    assert.equal(row.classList.contains('m-field__error'), true)
+    assert.equal(row.textContent?.includes('Enter a branch.'), true)
+    const grow = row.closest('.m-grow')!
+    assert.equal(grow.hasAttribute('data-open'), true)
+    assert.equal(grow.parentElement?.classList.contains('m-field'), true)
+    const input = screen.getByRole('textbox', { name: 'Branch' })
+    assert.equal(input.getAttribute('aria-describedby'), 'branch-error')
+    assert.equal(input.getAttribute('aria-invalid'), 'true')
+    rerender(draw())
+    assert.equal(document.querySelector('.m-field__error'), null)
+    assert.equal(input.getAttribute('aria-describedby'), null)
+  })
+
   it('draws a select with its options, help and error, and reports the choice', () => {
     const chosen: string[] = []
     render(

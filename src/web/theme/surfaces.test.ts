@@ -495,3 +495,296 @@ describe('The catalog platform switch on a phone', () => {
     }
   })
 })
+
+/** A rule's whole selector list as written (a `:is(…)` or `:has(…)` keeps its commas). */
+const preludeOf = (rule: Rule): string => rule.selectors.join(', ')
+
+/** The rules whose selector list is exactly `prelude`, inside `media` ('' at the top level). */
+const rulesAt = (prelude: string, media = ''): Rule[] =>
+  rules.filter((rule) => rule.media === media && preludeOf(rule) === prelude)
+
+/** A declaration of the last rule whose selector list is exactly `prelude`. */
+const declared = (
+  prelude: string,
+  property: string,
+  media = '',
+): string | undefined =>
+  rulesAt(prelude, media)
+    .map((rule) => rule.declarations.get(property))
+    .filter((found) => found != null)
+    .at(-1)
+
+const REDUCED = '@media (prefers-reduced-motion: reduce)'
+const NARROW_MEDIA = '@media (max-width: 46.49em)'
+/** The parents whose gap a Reveal takes inside its collapsing area. */
+const GAP_PARENTS = [
+  '.m-stack',
+  '.m-form',
+  '.m-fieldset',
+  '.m-field',
+  '.m-page',
+  '.m-page__heading',
+  '.m-approval',
+]
+const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
+
+/** A keyframes block's steps, by its name. */
+const keyframes = (name: string): Rule[] =>
+  rules.filter((rule) => rule.media === `@keyframes ${name}`)
+
+describe('Motion pieces', () => {
+  it('fades every button between enabled and disabled', () => {
+    assert.match(value('.m-btn', 'transition')!, /opacity var\(--m-dur-fast\)/)
+  })
+
+  it('grows a Reveal through a grid row and follows a Resize’s height, snapping both and cross-fading a swap under Reduce Motion', () => {
+    assert.equal(value('.m-grow', 'grid-template-rows'), '0fr')
+    assert.equal(
+      value('.m-grow', 'transition'),
+      'grid-template-rows var(--m-dur-base) var(--m-ease-gentle)',
+    )
+    assert.equal(value('.m-grow[data-open]', 'grid-template-rows'), '1fr')
+    assert.equal(value('.m-grow__clip', 'min-height'), '0')
+    assert.equal(value('.m-grow__clip', 'overflow'), 'hidden')
+    assert.equal(
+      value('.m-resize', 'transition'),
+      'height var(--m-dur-base) var(--m-ease-gentle)',
+    )
+    // Clipped without becoming a scroll container, so a flex column (a
+    // sheet's body) keeps it at the height it moves through.
+    assert.equal(value('.m-resize[data-resizing]', 'overflow'), 'clip')
+    assert.equal(value('.m-resize:has(> [data-ghost])', 'position'), 'relative')
+    const ghost = '.m-resize > [data-ghost]'
+    assert.equal(value(ghost, 'position'), 'absolute')
+    assert.equal(value(ghost, 'inset'), '0 0 auto')
+    assert.equal(value(ghost, 'pointer-events'), 'none')
+    assert.equal(
+      value(ghost, 'animation'),
+      'm-fade-out var(--m-dur-instant) var(--m-ease-exit) forwards',
+    )
+    assert.equal(declared('.m-grow, .m-resize', 'transition', REDUCED), 'none')
+    // The snapped height clips a taller ghost while it fades out.
+    assert.equal(
+      declared('.m-resize:has(> [data-ghost])', 'overflow', REDUCED),
+      'clip',
+    )
+    assert.equal(
+      declared('.m-grow[data-leaving]', 'grid-template-rows', REDUCED),
+      '1fr',
+    )
+    assert.equal(
+      declared(
+        '.m-grow[data-leaving] > .m-grow__clip > .m-grow__pad',
+        'animation',
+        REDUCED,
+      ),
+      'm-fade-out 200ms ease-out forwards',
+    )
+    assert.equal(
+      declared(
+        '.m-grow[data-open] > .m-grow__clip > .m-grow__pad, .m-resize > *',
+        'animation',
+        REDUCED,
+      ),
+      'm-fade-in 200ms ease-out',
+    )
+    for (const name of ['m-fade-out', 'm-fade-back', 'm-sink-out'])
+      assert(keyframes(name).length === 2, `${name} is defined`)
+    assert.equal(keyframes('m-fade-out')[1]!.declarations.get('opacity'), '0')
+  })
+
+  it('keeps every layout gap’s value through --m-gap, at each width', () => {
+    const gaps: Array<[string, string, string]> = [
+      ['.m-stack', '', 'var(--m-space-5)'],
+      ['.m-stack--lg', '', 'var(--m-space-6)'],
+      [
+        '.m-stack--lg',
+        '@container main (min-width: 64rem)',
+        'var(--m-space-7)',
+      ],
+      ['.m-stack--tight', '', 'var(--m-space-3)'],
+      ['.m-form', '', 'var(--m-space-6)'],
+      ['.m-fieldset', '', 'var(--m-space-5)'],
+      ['.m-settings__perms .m-fieldset', '', 'var(--m-space-3)'],
+      ['.m-field', '', 'var(--m-space-2)'],
+      ['.m-page', '', 'var(--m-space-7)'],
+      ['.m-page', '@container main (max-width: 63.99rem)', 'var(--m-space-6)'],
+      ['.m-page', '@container main (max-width: 46.49rem)', 'var(--m-space-5)'],
+      ['.m-page__heading', '', 'var(--m-space-3)'],
+      ['.m-approval', '', 'var(--m-space-4)'],
+    ]
+    for (const [selector, media, gap] of gaps)
+      assert.equal(declared(selector, '--m-gap', media), gap, selector + media)
+    for (const selector of GAP_PARENTS)
+      assert.equal(declared(selector, 'gap'), 'var(--m-gap)', selector)
+    // The wide-window rule sets the tiles' and grids' gap, not the stack's.
+    const wide = rules.filter(
+      (rule) =>
+        rule.media === '@container main (min-width: 64rem)' &&
+        rule.declarations.has('gap'),
+    )
+    assert(wide.length > 0)
+    for (const rule of wide)
+      assert(!rule.selectors.includes('.m-stack--lg'), preludeOf(rule))
+  })
+
+  it('sets no gap on a gap parent, or a modifier of one, without --m-gap', () => {
+    const classes = [...GAP_PARENTS, '.m-stack--lg', '.m-stack--tight'].map(
+      (name) => name.slice(1),
+    )
+    const endsInGapParent = (selector: string): boolean => {
+      const last = selector.split(/[\s>+~]+/).at(-1) ?? ''
+      return classes.some((name) =>
+        new RegExp(`\\.${name}(?![\\w-])`).test(last),
+      )
+    }
+    for (const rule of rules) {
+      if (!rule.declarations.has('gap')) continue
+      for (const selector of rule.selectors) {
+        if (!endsInGapParent(selector)) continue
+        const isBase = rule.declarations.get('gap') === 'var(--m-gap)'
+        assert(
+          isBase || rule.declarations.has('--m-gap'),
+          `${rule.file} ${rule.media} ${selector} sets gap without --m-gap`,
+        )
+      }
+    }
+  })
+
+  it('takes a Reveal’s parent gap inside its collapsing area, on its end side when first, none when alone', () => {
+    const grow = `${GAP_IS} > .m-grow`
+    const pad = ' > .m-grow__clip > .m-grow__pad'
+    assert.equal(declared(grow, 'margin-top'), 'calc(-1 * var(--m-gap))')
+    assert.equal(declared(grow + pad, 'padding-top'), 'var(--m-gap)')
+    assert.equal(declared(`${grow}:first-child`, 'margin-top'), '0')
+    assert.equal(
+      declared(`${grow}:first-child`, 'margin-bottom'),
+      'calc(-1 * var(--m-gap))',
+    )
+    assert.equal(
+      declared(`${grow}:first-child${pad}`, 'padding-bottom'),
+      'var(--m-gap)',
+    )
+    assert.equal(declared(`${grow}:first-child${pad}`, 'padding-top'), '0')
+    assert.equal(declared(`${grow}:only-child`, 'margin'), '0')
+    assert.equal(declared(`${grow}:only-child${pad}`, 'padding'), '0')
+  })
+
+  it('cross-fades a swap in as a flex column with its page’s gap', () => {
+    assert.equal(value('.m-swap', 'display'), 'flex')
+    assert.equal(value('.m-swap', 'flex-direction'), 'column')
+    assert.equal(value('.m-swap', 'gap'), 'var(--m-gap)')
+    assert.equal(
+      value('.m-swap', 'animation'),
+      'm-fade-in var(--m-dur-fast) var(--m-ease-stiff)',
+    )
+  })
+
+  it('fades each scrim in and out over exactly its surface’s exit, at both widths', () => {
+    assert.equal(
+      value('.m-scrim', 'animation'),
+      'm-fade-in var(--m-dur-base) var(--m-ease-gentle)',
+    )
+    assert.equal(
+      value('.m-scrim[data-leaving]', 'animation'),
+      'm-fade-out var(--m-dur-sheet-out) var(--m-ease-exit) forwards',
+    )
+    assert.equal(value('.m-scrim[data-leaving]', 'pointer-events'), 'none')
+    const fastScrim = '.m-scrim[data-leaving]:has(> .m-alert, > .m-palette)'
+    assert.equal(declared(fastScrim, 'animation-duration'), 'var(--m-dur-fast)')
+    assert.equal(value('.m-dialog:popover-open', 'display'), 'block')
+    const sheets =
+      '.m-scrim[data-leaving] > :is(.m-formsheet, .m-largesheet, .m-editor, .m-actionsheet)'
+    const small = '.m-scrim[data-leaving] > :is(.m-alert, .m-palette)'
+    const sunk =
+      '.m-scrim[data-leaving] > :is(.m-formsheet, .m-largesheet, .m-actionsheet)'
+    assert.equal(
+      declared(sheets, 'animation'),
+      'm-pop-out var(--m-dur-sheet-out) var(--m-ease-exit) forwards',
+    )
+    assert.equal(
+      declared(small, 'animation'),
+      'm-pop-out var(--m-dur-fast) var(--m-ease-exit) forwards',
+    )
+    assert.equal(
+      declared(sunk, 'animation', NARROW_MEDIA),
+      'm-sink-out var(--m-dur-sheet-out) var(--m-ease-exit) forwards',
+    )
+    assert.equal(
+      keyframes('m-sink-out')[0]!.declarations.get('transform'),
+      'translateY(var(--m-drag, 0px))',
+    )
+    // A drag sets it on the surface each move; registered, it does not inherit.
+    assert.match(
+      readFileSync(path.join(repo, 'src/web/theme/components.css'), 'utf8'),
+      /@property --m-drag \{ syntax: '<length>'; inherits: false; initial-value: 0px; \}/,
+    )
+    // Every surface's exit lasts as long as its scrim's, wide and narrow.
+    const duration = (animation: string): string =>
+      animation.split(' ')[1] ?? ''
+    for (const surface of [
+      '.m-formsheet',
+      '.m-largesheet',
+      '.m-editor',
+      '.m-actionsheet',
+      '.m-alert',
+      '.m-palette',
+    ]) {
+      const small = surface === '.m-alert' || surface === '.m-palette'
+      const scrim = small
+        ? declared(fastScrim, 'animation-duration')
+        : duration(value('.m-scrim[data-leaving]', 'animation')!)
+      const wide = duration(
+        declared(
+          small ? '.m-scrim[data-leaving] > :is(.m-alert, .m-palette)' : sheets,
+          'animation',
+        )!,
+      )
+      assert.equal(wide, scrim, `${surface} wide`)
+      // Below 46.49em the bottom sheets sink out instead.
+      const narrowExit = /formsheet|largesheet|actionsheet/.test(surface)
+        ? duration(declared(sunk, 'animation', NARROW_MEDIA)!)
+        : wide
+      assert.equal(narrowExit, scrim, `${surface} narrow`)
+    }
+  })
+
+  it('springs a released drag back, and fades it back in at rest under Reduce Motion', () => {
+    assert.equal(
+      declared(
+        '.m-formsheet:not([data-dragging]), .m-largesheet:not([data-dragging])',
+        'transition',
+      ),
+      'transform var(--m-dur-base) var(--m-ease-gentle)',
+    )
+    assert.equal(
+      declared(
+        '.m-formsheet[data-returned], .m-largesheet[data-returned]',
+        'animation',
+        REDUCED,
+      ),
+      'm-fade-in 200ms ease-out, m-fade-back 200ms ease-out',
+    )
+  })
+
+  it('fades the scrim in and every overlay out under Reduce Motion', () => {
+    const entering = rules.find(
+      (rule) =>
+        rule.media === REDUCED &&
+        rule.selectors.includes('.m-scrim') &&
+        rule.selectors.includes('.m-formsheet'),
+    )
+    assert.equal(
+      entering?.declarations.get('animation'),
+      'm-fade-in 200ms ease-out',
+    )
+    assert.equal(
+      declared(
+        '.m-scrim[data-leaving], .m-scrim[data-leaving]:has(> .m-alert, > .m-palette), .m-scrim[data-leaving] > :is(.m-formsheet, .m-largesheet, .m-editor, .m-actionsheet, .m-alert, .m-palette)',
+        'animation',
+        REDUCED,
+      ),
+      'm-fade-out 200ms ease-out forwards',
+    )
+  })
+})
