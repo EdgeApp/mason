@@ -2,7 +2,7 @@
 // the header with the project's name, its Masonfile kind, its repository
 // and Request run; the tabs (Secrets on the master only); and the states a
 // project read can end in. The app ID pages head themselves with the app ID.
-import { useState, type JSX, type ReactNode } from 'react'
+import { useCallback, useMemo, useState, type JSX, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import {
   asProjectOverview,
@@ -177,37 +177,95 @@ const firstWorkflow = (overview: ProjectOverview): string => {
   return names.includes('build') ? 'build' : (names[0] ?? 'build')
 }
 
-/** Request run in a project's header: the default branch, a workflow of its latest Masonfile. */
-function RequestRun({ overview }: { overview: ProjectOverview }): JSX.Element {
+/**
+ * Request run in a header: on an app ID (the project's first by default)
+ * and a branch (the default branch by default), with a workflow of the
+ * latest Masonfile. It is drawn before the project is read, disabled, so
+ * the header never grows when the read lands; the sheet comes with it.
+ */
+export function RequestRun({
+  overview,
+  app,
+  branch,
+}: {
+  overview: ProjectOverview | undefined
+  /** The app ID the sheet starts on; none: the project's first. */
+  app?: string | undefined
+  /** The branch the sheet starts on; none: the default branch. */
+  branch?: string | undefined
+}): JSX.Element {
   const [open, setOpen] = useState(false)
   const offline = useOffline()
+  // The sheet's props keep their identity while the shell's status changes,
+  // so a status frame re-renders this button and not the sheet.
+  const target = useMemo(
+    () =>
+      overview == null
+        ? undefined
+        : {
+            id: [`project-${overview.slug}`, app, branch]
+              .filter((part) => part != null)
+              .join('-'),
+            project: { slug: overview.slug, name: overview.name },
+            apps: overview.appNames,
+            app: app ?? overview.appNames[0]?.bundleId ?? null,
+            branch: branch ?? overview.defaultBranch,
+            workflow: firstWorkflow(overview),
+            workflows: overview.workflows,
+          },
+    [overview, app, branch],
+  )
+  const close = useCallback(() => setOpen(false), [])
   return (
     <>
       <Button
         variant="primary"
         icon="play_arrow"
         aria-haspopup="dialog"
-        disabled={offline != null}
+        disabled={overview == null || offline != null}
         title={offline?.reason}
         onClick={() => setOpen(true)}
       >
         Request run
       </Button>
-      <RequestSheet
-        target={{
-          id: `project-${overview.slug}`,
-          project: { slug: overview.slug, name: overview.name },
-          apps: overview.appNames,
-          app: overview.appNames[0]?.bundleId ?? null,
-          branch: overview.defaultBranch,
-          workflow: firstWorkflow(overview),
-          workflows: overview.workflows,
-        }}
-        open={open}
-        onClose={() => setOpen(false)}
-      />
+      {target != null && (
+        <RequestSheet target={target} open={open} onClose={close} />
+      )}
     </>
   )
+}
+
+/**
+ * Request run in an app ID page's header, for those with runs.request: it
+ * reads the project itself, so the page draws neither the shell's session
+ * nor the project read, and a status frame re-renders only this.
+ */
+export function AppRequestRun({
+  slug,
+  app,
+  branch,
+}: {
+  slug: string
+  app: string
+  branch?: string | undefined
+}): JSX.Element | null {
+  const { session } = useShell()
+  return session.permissions.includes('runs.request') ? (
+    <ReadRequestRun slug={slug} app={app} branch={branch} />
+  ) : null
+}
+
+function ReadRequestRun({
+  slug,
+  app,
+  branch,
+}: {
+  slug: string
+  app: string
+  branch?: string | undefined
+}): JSX.Element {
+  const overview = useOverview(slug)
+  return <RequestRun overview={overview.data} app={app} branch={branch} />
 }
 
 /** A project's read, which every project tab heads itself with. */
@@ -339,11 +397,24 @@ export function AppHeading({
   name,
   platforms,
 }: {
-  name: string
-  platforms: string[]
+  /** None while the app ID is read: the line keeps its height, empty. */
+  name: string | undefined
+  platforms: string[] | undefined
 }): JSX.Element {
+  // Drawn first as the hidden placeholder: the line fades in when the read lands.
+  const [waited] = useState(name == null || platforms == null)
+  if (name == null || platforms == null)
+    return (
+      <span
+        className="m-row"
+        aria-hidden="true"
+        style={{ visibility: 'hidden' }}
+      >
+        <PlatformChip platform="ios" />
+      </span>
+    )
   return (
-    <span className="m-row">
+    <span className={waited ? 'm-row m-arrive' : 'm-row'}>
       {name}
       {platforms.map((platform) => (
         <PlatformChip key={platform} platform={platform} />

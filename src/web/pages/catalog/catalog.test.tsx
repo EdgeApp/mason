@@ -152,6 +152,38 @@ describe('Install apps', () => {
     assert.deepEqual(crumbs(), ['Mason Host', 'Install apps'])
   })
 
+  it('has no Request run on its list, an app or a branch, even for an administrator', async () => {
+    const noRequest = (): void =>
+      assert.equal(screen.queryByRole('button', { name: 'Request run' }), null)
+    open(
+      '/apps?platform=ios',
+      { [APPS]: { apps: [alpha], platforms: ['ios'] } },
+      'master',
+      'admin',
+    )
+    await heading('Install apps')
+    await screen.findByRole('link', { name: /Team Station/ })
+    noRequest()
+    cleanup()
+    open(
+      '/apps/7?platform=ios',
+      { [`${APP}?platform=ios`]: appData() },
+      'master',
+      'admin',
+    )
+    await heading('Team Station')
+    noRequest()
+    cleanup()
+    open(
+      `/apps/7/branches/${KEY}?platform=ios`,
+      { [`${BRANCH}?platform=ios`]: branch({ builds: [build()] }) },
+      'master',
+      'admin',
+    )
+    await heading('paul/offline')
+    noRequest()
+  })
+
   it('makes initials for an app’s tile', () => {
     assert.equal(initials('Team Station'), 'TS')
     assert.equal(initials('app.teamstation.tv'), 'AT')

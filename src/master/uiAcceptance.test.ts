@@ -1552,6 +1552,191 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
+  it('E16 an app ID’s Runs and builds and Build numbers have Request run on that app ID, and on Runs and builds on its branch; Install apps has none', async () => {
+    const page = `/projects/fixture/apps/${BETA}`
+    /** The sheet's App ID and Branch as it opens from the header, then closed again. */
+    const sheetStart = async (b: Browser): Promise<string> => {
+      await openRequestSheet(b)
+      const start = await value(
+        b,
+        `[document.querySelector(${JSON.stringify(APP_FIELD)}).value, document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value].join(' ')`,
+      )
+      return start
+    }
+    const b = await browser('mason-e16-paul', c.master, '1280x860')
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      // 1. Runs and builds: Request run on beta and the default branch.
+      await b.open(page)
+      assert.equal(await sheetStart(b), `${BETA} master`)
+      await closeRequestSheet(b)
+      // 2. On a branch: the sheet starts on it.
+      await b.open(`${page}?branch=develop`)
+      assert.equal(await sheetStart(b), `${BETA} develop`)
+      await b.shot('app-page-request-run-after.png')
+      await closeRequestSheet(b)
+      // 5. A run requested here keeps beta: its page names it, and its own
+      // Request run starts on it.
+      await b.open(page)
+      await openRequestSheet(b)
+      await fill(b, WORKFLOW_FIELD, 'build-beta')
+      await b.tap('.m-formsheet__foot .m-btn--primary')
+      await holds(
+        b,
+        `location.pathname.startsWith('/runs/') && document.querySelector('.m-run__meta [data-app-id]')?.dataset.appId === ${JSON.stringify(BETA)}`,
+        'the new run’s page, naming beta',
+      )
+      const id = (await value(b, 'location.pathname')).split('/').pop()!
+      await b.script(
+        "const button = [...document.querySelectorAll('.m-page__actions button')].find((e) => e.textContent.includes('Request run')); button.focus(); button.click()",
+      )
+      await holds(
+        b,
+        `document.querySelector(${JSON.stringify(APP_FIELD)})?.value === ${JSON.stringify(BETA)}`,
+        'the run page’s Request run on beta',
+      )
+      await closeRequestSheet(b)
+      const run = await finished(id)
+      assert.equal(run.appId, BETA)
+      // 4. Install apps has no Request run.
+      await b.open('/apps')
+      await holds(
+        b,
+        "document.querySelector('h1')?.textContent === 'Install apps'",
+        'Install apps',
+      )
+      assert.equal(
+        await value(
+          b,
+          "[...document.querySelectorAll('button')].some((e) => e.textContent.includes('Request run'))",
+        ),
+        'false',
+      )
+    } finally {
+      await b.close()
+    }
+
+    // 2. At 560×900, from the header's first paint until Request run is
+    // enabled: it is there in every frame, and the tabs never move.
+    const narrow = await browser('mason-e16-narrow', c.master, '560x900')
+    try {
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      // From Projects & apps, which does not read the project, the app's
+      // page is opened in place, so its first frame is sampled.
+      await narrow.open('/projects')
+      await holds(
+        narrow,
+        "document.querySelector('h1') != null",
+        'Projects & apps',
+      )
+      const frames = await sampleFrames(
+        narrow,
+        `const h = document.querySelector('h1')
+         const button = document.querySelector(${JSON.stringify(HEADER_REQUEST)})
+         const tab = document.querySelector(${JSON.stringify(`nav.m-tabs a[href="${page}"]`)})
+         const line = document.querySelector('.m-page span.m-row.m-arrive')
+         return {
+           page: h?.textContent === ${JSON.stringify(BETA)},
+           request: button != null,
+           disabled: button == null ? null : button.disabled,
+           tabTop: tab == null ? -1 : Math.round(tab.getBoundingClientRect().top * 10) / 10,
+           nameOpacity: line == null ? null : Math.round(Number(getComputedStyle(line).opacity) * 100) / 100,
+         }`,
+        2500,
+        // The project's read is held 600 ms, as a slow master would (the API
+        // client reads every body through Response.text), so the frames show
+        // Request run disabled before it lands.
+        `const text = Response.prototype.text; Response.prototype.text = async function () { if (this.url.endsWith('/overview')) await new Promise((resolve) => setTimeout(resolve, 600)); return await text.call(this) }; history.pushState(null, '', ${JSON.stringify(page)}); dispatchEvent(new PopStateEvent('popstate'))`,
+      )
+      const header = frames.filter((frame) => frame.page === true)
+      const untilEnabled = header.slice(
+        0,
+        header.findIndex((frame) => frame.disabled === false) + 1,
+      )
+      // The heading's name line, drawn hidden at its height until the app
+      // ID is read, fades in (.m-arrive) rather than appearing in one frame.
+      const named = frames.findIndex((frame) => frame.nameOpacity != null)
+      const nameGap =
+        named > 0 ? Number(frames[named]!.t) - Number(frames[named - 1]!.t) : 0
+      writeFileSync(
+        path.join(artifacts!, 'app-page-request-run-narrow.log'),
+        [
+          frameTable(
+            `E16 step 2: ${page} opened in place from /projects at 560x900, its project read held 600 ms by the page script; each frame from the header's first paint until Request run is enabled`,
+            untilEnabled,
+          ),
+          `Request run in every frame: ${untilEnabled.every((frame) => frame.request === true)}; disabled in ${untilEnabled.filter((frame) => frame.disabled === true).length}, enabled in the last: ${untilEnabled.at(-1)?.disabled === false}`,
+          `Runs and builds tab's top: ${[...new Set(untilEnabled.map((frame) => frame.tabTop))].join(', ')}`,
+          `Name line: first drawn at ${named < 0 ? 'never' : `${String(frames[named]!.t)} ms, opacity ${String(frames[named]!.nameOpacity)}, ${nameGap} ms after the frame before`}; opacity in the last frame ${String(frames.at(-1)?.nameOpacity)}`,
+          '',
+        ].join('\n'),
+      )
+      // The first sample is taken on Projects & apps, before the page opens.
+      assert(named > 0, 'the name line is drawn after the first sample')
+      // At frame rate (≤34 ms between samples) its first frame is mid-fade.
+      if (nameGap <= 34)
+        assert(
+          Number(frames[named]!.nameOpacity) < 1,
+          'the name line fades in, not in one frame',
+        )
+      assert.equal(frames.at(-1)!.nameOpacity, 1, 'the name line settles')
+      assert(untilEnabled.length >= 2, 'Request run was enabled')
+      assert.equal(untilEnabled[0]!.disabled, true, 'disabled at first paint')
+      assert(
+        untilEnabled.every((frame) => frame.request === true),
+        'Request run in every frame',
+      )
+      assert.equal(
+        new Set(untilEnabled.map((frame) => frame.tabTop)).size,
+        1,
+        'the tabs never move',
+      )
+    } finally {
+      await narrow.close()
+    }
+
+    // 3. Build numbers, at 1440×900: Request run on beta and master.
+    const wide = await browser('mason-e16-wide', c.master, '1440x900', {
+      scale: 2,
+    })
+    try {
+      await masterSignIn(wide, 'paul', PASSWORDS.paul!)
+      await holds(wide, "location.pathname !== '/sign-in'", 'signed in')
+      await wide.open(`${page}/build-numbers`)
+      await holds(
+        wide,
+        `document.querySelector(${JSON.stringify(`${HEADER_REQUEST}:not([disabled])`)}) != null && document.querySelector('[data-shared]') != null`,
+        'Build numbers with Request run',
+      )
+      await wide.shot('app-id-build-numbers-after.png')
+      assert.equal(await sheetStart(wide), `${BETA} master`)
+      await closeRequestSheet(wide)
+    } finally {
+      await wide.close()
+    }
+
+    // 4. A tester has no Request run.
+    const t = await browser('mason-e16-tess', c.master, '1280x860')
+    try {
+      await masterSignIn(t, 'tess', PASSWORDS.tess!)
+      await holds(t, "location.pathname !== '/sign-in'", 'signed in')
+      await t.open(page)
+      await holds(t, "document.querySelector('h1') != null", 'the page')
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      assert.equal(
+        await value(
+          t,
+          "[...document.querySelectorAll('button')].some((e) => e.textContent.includes('Request run'))",
+        ),
+        'false',
+      )
+    } finally {
+      await t.close()
+    }
+  })
+
   it('E10 the App IDs table starts every row’s platform chips at one left edge under its header, a chip’s gap apart, and each row links to its app ID page', async () => {
     const log = 'app-ids-card-alignment.log'
     rmSync(path.join(artifacts!, log), { force: true })
