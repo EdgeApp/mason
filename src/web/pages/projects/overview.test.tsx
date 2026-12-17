@@ -256,6 +256,41 @@ describe('A project’s Overview', () => {
     await until(() => where.path === '/runs/run-190', 'the new run')
   })
 
+  it('starts Request run on the first app ID and the default branch; a project with no app IDs has none', async () => {
+    openProject('/projects/fixture', {
+      [OVERVIEW]: overviewFixture({ defaultBranch: 'develop' }),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Request run' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Request a run' })
+    const appId = within(sheet).getByLabelText('App ID') as HTMLSelectElement
+    assert.equal(appId.value, ALPHA)
+    assert.deepEqual(
+      [...appId.options].map((option) => option.value),
+      [ALPHA, BETA, ''],
+    )
+    assert.equal(
+      (within(sheet).getByLabelText('Branch') as HTMLInputElement).value,
+      'develop',
+    )
+    cleanup()
+    const app = openProject('/projects/fixture', {
+      [OVERVIEW]: overviewFixture({ apps: [], appNames: [] }),
+      'POST /api/v2/runs': recording('POST /api/v2/runs', 202, {
+        id: 'run-191',
+        number: 191,
+      }),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Request run' }))
+    const none = await screen.findByRole('dialog', { name: 'Request a run' })
+    assert.equal(within(none).queryByLabelText('App ID'), null)
+    fireEvent.click(within(none).getByRole('button', { name: 'Request' }))
+    assert.deepEqual(await bodyOf(app, 'POST /api/v2/runs'), {
+      project: 'fixture',
+      branch: 'master',
+      workflow: 'build',
+    })
+  })
+
   it('types the workflow when no recorded Masonfile names one, and starts with the first without a build workflow', async () => {
     openProject('/projects/fixture', {
       [OVERVIEW]: overviewFixture({ workflows: undefined }),
