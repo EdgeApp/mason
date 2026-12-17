@@ -46,6 +46,7 @@ import { unitPools, type UnitPools } from '../test/unitPools.js'
 import type { PoolAnswer } from './cloud/pools.js'
 import { IN_PROCESS } from './nodes.js'
 import type { Graph, GraphStage } from '../pipeline/graph.js'
+import type { MirrorBranch } from './mirrors.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1367,6 +1368,20 @@ export async function slow(ctx: Stage) { await ctx.sleep('1s'); return ctx.run.a
     assert.deepEqual(appRows(plainRow.graph_key), [
       { app: A, kind: 'publishes' },
     ])
+    // The workflow's first run probed the branches through its worker: build
+    // on master builds A, and m.app's read evaluated it for each app ID.
+    const probed = database
+      .prepare(
+        "SELECT branch,checked,allowed FROM app_branches WHERE project_id=? AND workflow='build'",
+      )
+      .get(Number(plainRow.project_id))!
+    assert.equal(probed.branch, 'master')
+    assert.deepEqual(JSON.parse(String(probed.checked)), ['master'])
+    assert.deepEqual(JSON.parse(String(probed.allowed)), {
+      [A]: ['master'],
+      [B]: [],
+    })
+    assert.match(await setupLog(plain.id), /Branch probe: 1 of 1 branches/)
 
     // With the app ID the workflow builds: m.app, ctx.run.app, its own graph.
     const created = await c.api('POST', '/api/v2/runs', {
@@ -5400,5 +5415,281 @@ describe('graph_apps: the schema step, its backfill and its index', () => {
       plan.some((detail) => detail.includes('graph_apps_graph')),
       plan.join('\n'),
     )
+  })
+})
+
+describe('Setup branch probe: when a setup carries it, and the map the master keeps', () => {
+  const ALPHA = 'com.example.alpha'
+  const BETA = 'com.example.beta'
+  const listing: MirrorBranch[] = [
+    { name: 'feature/b', at: 4 },
+    { name: 'develop', at: 3 },
+    { name: 'wip/x', at: 2 },
+    { name: 'master', at: 1 },
+  ]
+  /** The rules allow these, newest first: wip/x has no rule. */
+  const allowedBranches = ['feature/b', 'develop', 'master']
+
+  function probing(): {
+    h: SchedulerHarness
+    calls: { branches: number; last: number }
+    mirror: {
+      last: MirrorBranch[] | undefined
+      branches: () => Promise<MirrorBranch[]>
+    }
+  } {
+    const calls = { branches: 0, last: 0 }
+    const mirror = {
+      last: undefined as MirrorBranch[] | undefined,
+      branches: async (): Promise<MirrorBranch[]> => {
+        mirror.last = listing
+        return listing
+      },
+    }
+    const h = new SchedulerHarness({
+      mirrors: {
+        ensure: async (
+          _project: string,
+          _repository: string,
+          want?: { commit?: string },
+        ) => want?.commit ?? 'c0ffee',
+        file: async () => undefined,
+        branches: async () => {
+          calls.branches += 1
+          return await mirror.branches()
+        },
+        lastBranches: () => {
+          calls.last += 1
+          return mirror.last
+        },
+      } as never,
+      project: {
+        apps: [ALPHA, BETA].map((bundleId, id) => ({
+          id,
+          bundleId,
+          name: bundleId,
+          platforms: ['android'],
+        })),
+        rules: [
+          { pattern: 'master', mode: 'automatic' },
+          { pattern: 'develop', mode: 'request' },
+          { pattern: 'feature/*', mode: 'request' },
+        ] as never,
+      },
+    })
+    h.worker({ name: 'w1', slots: 4 })
+    return { h, calls, mirror }
+  }
+
+  /** The setup assignment the run's setup was sent, once it is sent. */
+  async function sent(h: SchedulerHarness, id: string): Promise<Json> {
+    const find = (): Json =>
+      h.sent.find(
+        (entry) =>
+          entry.method === 'setup.run' && (entry.params as Json).job === id,
+      )?.params
+    for (let i = 0; i < 10 && find() == null; i++) await h.scheduler.settle()
+    assert(find() != null, `run ${id}'s setup was sent`)
+    return find()
+  }
+
+  const graph = (app: string): Graph =>
+    ({
+      apiVersion: 1,
+      format: 'pipeline',
+      buildNumbers: {},
+      warnings: [],
+      workflows: [
+        {
+          name: 'build',
+          triggers: [{ request: true }],
+          params: {},
+          env: {},
+          timeout: 3600,
+          concurrency: { group: 'build', cancelPrevious: false },
+          keep: { stashes: 10 },
+          failFast: false,
+          post: [],
+          stages: [
+            new SchedulerHarness().stage({
+              name: 'build',
+              on: 'linux',
+              run: 'build',
+              publishes: [app],
+            }),
+          ],
+        },
+      ],
+    }) as unknown as Graph
+
+  const map = (h: SchedulerHarness): Json => {
+    const row = h.db
+      .prepare(
+        "SELECT branch,commit_sha,checked,allowed FROM app_branches WHERE project_id=1 AND workflow='build'",
+      )
+      .get()
+    return row == null
+      ? undefined
+      : {
+          branch: row.branch,
+          commit: row.commit_sha,
+          checked: JSON.parse(String(row.checked)),
+          allowed: JSON.parse(String(row.allowed)),
+        }
+  }
+
+  it("a workflow's first run carries the rule-allowed branches from prepare's listing and the app IDs; what it names beyond them is dropped", async () => {
+    const { h, calls } = probing()
+    const id = h.setupRun({ branch: 'feature/b', commit: 'c1' })
+    const assignment = await sent(h, id)
+    assert.deepEqual(assignment.probe, {
+      branches: allowedBranches,
+      apps: [ALPHA, BETA],
+    })
+    assert.equal(calls.branches, 1, "prepare's listing")
+    assert.equal(calls.last, 0)
+    h.setupDone(id, {
+      status: 'succeeded',
+      value: graph(ALPHA) as Json,
+      probe: {
+        checked: ['feature/b', 'develop', 'master', 'wip/x', 'evil', 'master'],
+        allowed: {
+          [ALPHA]: ['feature/b', 'master', 'evil', 'wip/x'],
+          [BETA]: ['develop', 'nowhere'],
+          'com.example.other': ['master'],
+        },
+      },
+    })
+    assert.deepEqual(map(h), {
+      branch: 'feature/b',
+      commit: 'c1',
+      checked: allowedBranches,
+      allowed: { [ALPHA]: ['feature/b', 'master'], [BETA]: ['develop'] },
+    })
+    // Another feature-branch run carries none while the map exists.
+    const feature = h.setupRun({ branch: 'feature/b', commit: 'c1' })
+    assert.equal((await sent(h, feature)).probe, undefined)
+    const again = h.setupRun({ branch: 'develop', commit: 'c1' })
+    assert.equal((await sent(h, again)).probe, undefined)
+  })
+
+  it('a default-branch run probes once per commit; its map replaces a feature-branch row, and a feature-branch map never replaces it', async () => {
+    const { h } = probing()
+    // Both are the workflow's first runs, so both carry a probe.
+    const feature = h.setupRun({ branch: 'feature/b', commit: 'c1' })
+    const master = h.setupRun({ branch: 'master', commit: 'c2' })
+    assert.notEqual((await sent(h, feature)).probe, undefined)
+    assert.notEqual((await sent(h, master)).probe, undefined)
+    const found = (app: string, branches: string[]): Json => ({
+      checked: allowedBranches,
+      allowed: { [app]: branches },
+    })
+    h.setupDone(feature, {
+      status: 'succeeded',
+      value: graph(ALPHA) as Json,
+      probe: found(ALPHA, ['feature/b']),
+    })
+    assert.equal(map(h).branch, 'feature/b')
+    h.setupDone(master, {
+      status: 'succeeded',
+      value: graph(ALPHA) as Json,
+      probe: found(ALPHA, ['master']),
+    })
+    assert.deepEqual(map(h), {
+      branch: 'master',
+      commit: 'c2',
+      checked: allowedBranches,
+      allowed: { [ALPHA]: ['master'], [BETA]: [] },
+    })
+    // A second default-branch run on the same commit carries none; a new commit does.
+    const same = h.setupRun({ branch: 'master', commit: 'c2' })
+    assert.equal((await sent(h, same)).probe, undefined)
+    const next = h.setupRun({ branch: 'master', commit: 'c3' })
+    assert.notEqual((await sent(h, next)).probe, undefined)
+    // A feature-branch map, made while there was none, never replaces the default branch's.
+    const late = h.setupRun({ branch: 'feature/b', commit: 'c4' })
+    await sent(h, late)
+    ;(h.scheduler as unknown as { probes: Map<string, unknown> }).probes.set(
+      late,
+      { branches: allowedBranches, apps: [ALPHA, BETA] },
+    )
+    h.setupDone(late, {
+      status: 'succeeded',
+      value: graph(ALPHA) as Json,
+      probe: found(ALPHA, ['feature/b']),
+    })
+    assert.equal(map(h).branch, 'master')
+    assert.deepEqual(map(h).allowed[ALPHA], ['master'])
+    // A probe the setup was never sent is dropped, and a failed setup keeps no map.
+    h.setupDone(same, {
+      status: 'succeeded',
+      value: graph(ALPHA) as Json,
+      probe: found(ALPHA, ['develop']),
+    })
+    h.setupDone(next, {
+      status: 'failed',
+      reason: 'Setup failed',
+      probe: found(ALPHA, ['develop']),
+    })
+    assert.deepEqual(map(h).allowed[ALPHA], ['master'])
+    // Another workflow has its own map: its first run probes.
+    const other = h.setupRun({ workflow: 'release', commit: 'c2' })
+    assert.notEqual((await sent(h, other)).probe, undefined)
+  })
+
+  it("a setup whose job skipped prepare takes the mirror's last listing without a fetch, and carries none without one; setup never awaits", async () => {
+    const { h, calls, mirror } = probing()
+    const first = h.setupRun({ branch: 'master', commit: 'c1' })
+    await sent(h, first)
+    assert.equal(calls.branches, 1)
+    h.setupDone(first, { status: 'failed', reason: 'Setup failed' })
+    // From here a fetch fails the test.
+    mirror.branches = async (): Promise<MirrorBranch[]> =>
+      assert.fail('the setup fetched branches')
+    mirror.last = [
+      { name: 'develop', at: 9 },
+      { name: 'master', at: 1 },
+    ]
+    assert.notEqual(
+      (h.scheduler as unknown as { setup: () => unknown }).setup.constructor
+        .name,
+      'AsyncFunction',
+    )
+    // The commit is ensured, so the run goes straight to its setup, which
+    // assigns it within the call.
+    const second = h.setupRun({ branch: 'master', commit: 'c1' })
+    const row = h.db.prepare('SELECT * FROM jobs WHERE id=?').get(second)
+    const returned = (
+      h.scheduler as unknown as { setup: (job: unknown) => unknown }
+    ).setup(row)
+    assert.equal(returned, undefined)
+    const assignment = h.sent.find(
+      (entry) =>
+        entry.method === 'setup.run' && (entry.params as Json).job === second,
+    )?.params as Json
+    assert.deepEqual(assignment.probe, {
+      branches: ['develop', 'master'],
+      apps: [ALPHA, BETA],
+    })
+    assert.equal(calls.branches, 1, 'no fetch')
+    assert(calls.last >= 1)
+    h.setupDone(second, { status: 'failed', reason: 'Setup failed' })
+    mirror.last = undefined
+    const third = h.setupRun({ branch: 'master', commit: 'c1' })
+    assert.equal((await sent(h, third)).probe, undefined)
+    assert.equal(calls.branches, 1)
+  })
+
+  it('a project with no app IDs, or a listing with no allowed branch, probes nothing', async () => {
+    const plain = new SchedulerHarness()
+    plain.worker({ name: 'w1' })
+    const id = plain.setupRun()
+    assert.equal((await sent(plain, id)).probe, undefined)
+    const { h, mirror } = probing()
+    mirror.branches = async (): Promise<MirrorBranch[]> => [
+      { name: 'wip/x', at: 1 },
+    ]
+    const none = h.setupRun({ branch: 'master', commit: 'c1' })
+    assert.equal((await sent(h, none)).probe, undefined)
   })
 })

@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 56
+export const MASTER_SCHEMA = 57
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1085,6 +1085,17 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     CREATE INDEX IF NOT EXISTS graph_apps_graph ON graph_apps(graph_key);
     CREATE INDEX IF NOT EXISTS jobs_graph ON jobs(graph_key);`)
     backfillGraphApps(db)
+  },
+  // 57: which branches each app ID allows, per project and workflow, from a
+  // setup's branch probe: one row each, the default branch's map winning.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS app_branches (
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      workflow TEXT NOT NULL, branch TEXT NOT NULL, commit_sha TEXT NOT NULL,
+      created INTEGER NOT NULL, checked TEXT NOT NULL, allowed TEXT NOT NULL,
+      PRIMARY KEY(project_id, workflow)
+    ) STRICT;`)
   },
 ]
 
