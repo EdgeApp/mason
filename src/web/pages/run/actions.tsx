@@ -7,16 +7,23 @@ import { useRef, useState, type FormEvent, type JSX } from 'react'
 import { useNavigate } from 'react-router'
 import {
   asCancelled,
+  asProjectBranches,
   asRunCreated,
+  projectBranchesPath,
   runActionPath,
   type ParamSpec,
+  type ProjectBranches,
   type RunPage,
   type WorkflowSpec,
 } from '../../../shared/api/index.js'
+import { absoluteTime } from '../../../shared/format.js'
 import { useApi } from '../../api/context.js'
+import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button } from '../../ui/Button.js'
-import { FormError, TextInput } from '../../ui/Field.js'
+import { ComboInput, type ComboOption } from '../../ui/ComboInput.js'
+import { FormError, SelectInput, TextInput } from '../../ui/Field.js'
+import { Reveal, Resize } from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { useToast } from '../../ui/Toast.js'
@@ -137,7 +144,9 @@ export function ApprovalBox({
           />
         </div>
       )}
-      {failed != null && <FormError ref={error}>{failed}</FormError>}
+      <Reveal open={failed != null}>
+        <FormError ref={error}>{failed}</FormError>
+      </Reveal>
       <div className="m-btngroup">
         <Button
           variant="primary"
@@ -167,11 +176,15 @@ export function ApprovalBox({
   )
 }
 
-/** What Request run starts from: a run's project, branch and workflow, or a project's default branch. */
+/** What Request run starts from: a run's project, app ID, branch and workflow, or a project's defaults. */
 export interface RequestTarget {
   /** Tells one sheet's fields from another's. */
   id: string
   project: { slug: string; name: string }
+  /** The project's app IDs, in its order; none: the sheet has no App ID field. */
+  apps: Array<{ bundleId: string; name: string }>
+  /** The app ID it starts on; `null`: the Masonfile decides. */
+  app: string | null
   branch: string
   workflow: string
   /** The workflows the recorded Masonfile declares; none: the workflow is typed. */
@@ -180,10 +193,12 @@ export interface RequestTarget {
   params?: Record<string, ParamSpec> | undefined
 }
 
-/** A run's Request run: its own branch and workflow. */
+/** A run's Request run: its own app ID (none: the Masonfile decides), branch and workflow. */
 export const runTarget = (run: RunPage): RequestTarget => ({
   id: run.id,
-  project: run.project,
+  project: { slug: run.project.slug, name: run.project.name },
+  apps: run.project.apps,
+  app: run.appId ?? null,
   branch: run.branch,
   workflow: run.workflow,
   workflows: run.graph?.workflows,
@@ -198,7 +213,50 @@ const paramsOf = (
   target.workflows?.find((entry) => entry.name === workflow)?.params ??
   (workflow === target.workflow ? (target.params ?? {}) : {})
 
-/** The Request run sheet: branch, workflow and that workflow's typed parameters. */
+/** The App ID select's value for "Masonfile decides": no app ID is sent. */
+const MASONFILE_DECIDES = ''
+
+/** The branches a person may request for an app ID and workflow; read only while the sheet is open. */
+export const useBranches = (
+  slug: string,
+  app: string | null,
+  workflow: string,
+  open: boolean,
+): Resource<ProjectBranches> =>
+  useResource(
+    open
+      ? projectBranchesPath(slug, {
+          ...(app == null ? {} : { app }),
+          workflow,
+        })
+      : null,
+    asProjectBranches,
+  )
+
+/** A branch list's headings: built for the app ID, the other allowed ones, those no run has checked. */
+const branchOptions = (
+  branches: ProjectBranches | undefined,
+  app: string | null,
+): ComboOption[] =>
+  (branches?.branches ?? []).map((branch) => ({
+    value: branch.name,
+    at: branch.at,
+    ...(app == null
+      ? {}
+      : {
+          group:
+            branch.group === 'built'
+              ? `Built ${app}`
+              : branch.group === 'other'
+                ? 'Other branches'
+                : 'Not checked yet',
+        }),
+  }))
+
+/** A time the master gives in seconds or milliseconds, in milliseconds. */
+const millis = (at: number): number => (at < 1e12 ? at * 1000 : at)
+
+/** The Request run sheet: app ID, branch, workflow and that workflow's typed parameters. */
 export function RequestSheet({
   target,
   open,
@@ -212,6 +270,7 @@ export function RequestSheet({
   const toast = useToast()
   const navigate = useNavigate()
   const workflows = target.workflows?.map((entry) => entry.name)
+  const [app, setApp] = useState<string | null>(target.app)
   const [branch, setBranch] = useState(target.branch)
   const [workflow, setWorkflow] = useState(target.workflow)
   const specs = paramsOf(target, workflow)
@@ -225,13 +284,27 @@ export function RequestSheet({
   const error = useRef<HTMLParagraphElement>(null)
   const initial = useRef(
     JSON.stringify([
+      target.app,
       target.branch,
       target.workflow,
       paramDefaults(paramsOf(target, target.workflow)),
     ]),
   )
-  const dirty = JSON.stringify([branch, workflow, values]) !== initial.current
+  const dirty =
+    JSON.stringify([app, branch, workflow, values]) !== initial.current
+  const branches = useBranches(target.project.slug, app, workflow, open)
+  const typedBranch = branch.trim()
+  const warning =
+    app != null &&
+    typedBranch !== '' &&
+    branches.data?.excluded.includes(typedBranch) === true
+      ? `${typedBranch} does not build ${app}` +
+        (branches.data.mapAt == null
+          ? ''
+          : ` as of ${absoluteTime(millis(branches.data.mapAt), Date.now())}`)
+      : undefined
   const reset = (): void => {
+    setApp(target.app)
     setBranch(target.branch)
     setWorkflow(target.workflow)
     setValues(paramDefaults(paramsOf(target, target.workflow)))
@@ -258,6 +331,7 @@ export function RequestSheet({
           project: target.project.slug,
           branch: branch.trim(),
           workflow,
+          ...(app == null ? {} : { appId: app }),
           ...(Object.keys(typed.params).length > 0
             ? { params: typed.params }
             : {}),
@@ -311,12 +385,41 @@ export function RequestSheet({
         <p className="m-t-callout m-secondary">
           A new run of <strong>{target.project.name}</strong>.
         </p>
+        {target.apps.length > 0 && (
+          <SelectInput
+            label="App ID"
+            name="app"
+            value={app ?? MASONFILE_DECIDES}
+            onChange={(value) =>
+              setApp(value === MASONFILE_DECIDES ? null : value)
+            }
+            options={[
+              ...target.apps.map((entry) => ({
+                value: entry.bundleId,
+                label: `${entry.name} — ${entry.bundleId}`,
+              })),
+              { value: MASONFILE_DECIDES, label: 'Masonfile decides' },
+            ]}
+          />
+        )}
         <div className="m-grid-2">
-          <TextInput
+          <ComboInput
             label="Branch"
             value={branch}
-            onChange={setBranch}
+            onChange={(value) => {
+              setBranch(value)
+              setBranchError(undefined)
+            }}
             error={branchError}
+            warning={warning}
+            options={branchOptions(branches.data, app)}
+            loading={branches.loading}
+            unavailable={
+              branches.error != null && branches.data == null
+                ? 'Branches unavailable'
+                : undefined
+            }
+            listLabel="Branches"
             name="branch"
             mono
             verbatim
@@ -359,20 +462,24 @@ export function RequestSheet({
             />
           )}
         </div>
-        {Object.keys(specs).length > 0 && (
-          <fieldset className="m-formsection">
-            <legend className="m-t-eyebrow">Parameters of {workflow}</legend>
-            <ParamFields
-              specs={specs}
-              values={values}
-              errors={errors}
-              onChange={(name, value) =>
-                setValues((was) => ({ ...was, [name]: value }))
-              }
-            />
-          </fieldset>
-        )}
-        {failed != null && <FormError ref={error}>{failed}</FormError>}
+        <Reveal open={Object.keys(specs).length > 0}>
+          <Resize>
+            <fieldset key={workflow} className="m-formsection">
+              <legend className="m-t-eyebrow">Parameters of {workflow}</legend>
+              <ParamFields
+                specs={specs}
+                values={values}
+                errors={errors}
+                onChange={(name, value) =>
+                  setValues((was) => ({ ...was, [name]: value }))
+                }
+              />
+            </fieldset>
+          </Resize>
+        </Reveal>
+        <Reveal open={failed != null}>
+          <FormError ref={error}>{failed}</FormError>
+        </Reveal>
       </form>
     </Sheet>
   )
