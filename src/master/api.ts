@@ -598,10 +598,9 @@ export function masterApi(context: ApiContext): Router {
           workerOnly || !hosts ? 'worker' : undefined,
         )
         res.status(201)
-        // A dedicated node is paired with its labels, so it never carries `setup`.
-        return Object.keys(assignment).length === 0
-          ? node
-          : await context.registry.assign(node.fingerprint, assignment)
+        // A worker left without a type or labels takes the defaults; a
+        // dedicated node is paired with its labels, so it never carries `setup`.
+        return await context.registry.assignPaired(node, assignment)
       } catch (error) {
         if (error instanceof Error && error.message === 'Wrong role') {
           if (!can(actorOf(res), 'hosts.change'))
