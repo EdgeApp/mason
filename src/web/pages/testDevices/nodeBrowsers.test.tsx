@@ -29,6 +29,16 @@ import { settling } from './NodesTab.js'
 
 afterEach(() => cleanup())
 
+/** Clicks a device's row in a node editor's list, so the right column shows it. */
+const choose = async (sheet: HTMLElement, name: string): Promise<void> => {
+  const list = await within(sheet).findByRole('listbox')
+  const row = within(list)
+    .getAllByRole('option')
+    .find((option) => option.querySelector('strong')?.textContent === name)
+  assert.ok(row, `no row ${name}`)
+  fireEvent.click(row)
+}
+
 const WORKER_DEVICES = '/api/v2/nodes/fp-studio/devices'
 const HOST_DEVICES = '/api/v2/nodes/fp-linux/devices'
 
@@ -514,6 +524,8 @@ describe('Test devices → Nodes → a node’s browsers', () => {
       /studio’s browsers were not saved: studio does not detect HEVC/,
     )
     assert.ok(revealOf(refused).hasAttribute('data-open'))
+    // The toast names the part that was saved, never the whole node.
+    await toasted('Saved studio’s devices')
     assert.equal(devices.bodies.length, 2)
     assert.equal(write.bodies.length, 2)
     // The counts' part of the draft is kept, so Save can send it again.
@@ -549,6 +561,7 @@ describe('Test devices → Nodes → a node’s browsers', () => {
     fireEvent.click(fewer)
     assert.equal(save.disabled, true, 'the count undone')
     // A device's field.
+    await choose(sheet, 'Pixel 8')
     const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
     const description = within(pixel).getByLabelText(/^Description/)
     fireEvent.change(description, { target: { value: 'Bench' } })
