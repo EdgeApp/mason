@@ -1,11 +1,11 @@
 // Settings, on the master for managers and administrators
 // (screen-10-settings, screen-10b-settings-more): a section index beside the
 // cards — Apple ID and signing, API keys, GitHub, Host, Cluster, Storage,
-// Sign-in, Cloud budget, Device Farm, Node types, Logs, Test devices,
-// Browsers, Test secrets — and links to the other administration pages. Each
-// card reads its own area and shows its own loading, empty and error states.
-// testDevices.manage edits Test devices, each node's Browsers and Test
-// secrets. Everyone here reads; settings.change edits GitHub, storage, the
+// Sign-in, Cloud budget, Device Farm, Node types, Logs, Test devices, Test
+// secrets — and links to the other administration pages. Each card reads its
+// own area and shows its own loading, empty and error states.
+// testDevices.manage edits Test devices and Test secrets; each node's
+// browsers are in its editor on Test devices → Nodes. Everyone here reads; settings.change edits GitHub, storage, the
 // budget, Device Farm and node types, and reads the host, the cluster's
 // offline grace and the log store;
 // administrators (signIn.change) also change the host, the offline grace, the
@@ -22,7 +22,6 @@ import { ButtonLink } from '../../../ui/Button.js'
 import type { IconName } from '../../../ui/icons.js'
 import { StorageCard } from '../storage.js'
 import { AppleCard } from './apple.js'
-import { BrowsersCard } from './browsers.js'
 import { ClusterCard } from './cluster.js'
 import { DeviceFarmCard } from './deviceFarm.js'
 import { GithubCard } from './github.js'
@@ -53,7 +52,6 @@ const SECTIONS: ReadonlyArray<{
   { id: 'nodeTypes', label: 'Node types', needs: 'settings.change' },
   { id: 'logs', label: 'Logs', needs: 'settings.change' },
   { id: 'testDevices', label: 'Test devices', needs: 'testDevices.manage' },
-  { id: 'browsers', label: 'Browsers', needs: 'testDevices.manage' },
   { id: 'testSecrets', label: 'Test secrets', needs: 'testDevices.manage' },
 ]
 
@@ -146,7 +144,6 @@ export function SettingsPage(): JSX.Element {
           {may('testDevices.manage') && (
             <>
               <TestDevicesCard />
-              <BrowsersCard />
               <TestSecretsCard />
             </>
           )}

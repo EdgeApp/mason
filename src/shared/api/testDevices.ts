@@ -340,6 +340,8 @@ export interface NodeDevicesView {
   wda?: WdaStatus
   /** The host Mac's iPhone screen-capture permission, from the node's last report. */
   capture?: CapturePermissionView
+  /** The browsers it offers: the supported sets' counts, a withdrawn set's left out. */
+  browsers: number
 }
 
 /** `PUT /api/v2/nodes/:fingerprint/devices`: the whole configuration. */
@@ -695,6 +697,7 @@ export const asNodeDevicesView = asObject<NodeDevicesView>({
   deviceNotices: asOptional(asRecordOf(asString)),
   wda: asOptional(asWdaStatus),
   capture: asOptional(asCapturePermissionView),
+  browsers: asNumber,
 })
 
 /** A probe as the engine answers it: the fields the master keeps, and nothing else (no binary path). */
