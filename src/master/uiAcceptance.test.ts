@@ -17,6 +17,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -4769,12 +4770,44 @@ export async function page(ctx: Stage) {
       for (const page of pages) await page.close()
     }
   })
-  it('N10 Settings → Browsers: a manager reads each node’s probe, offers GPU ×2 on the worker and it reaches its config.json; a lost GPU shows withdrawn with its count kept; a tester has no Browsers card', async () => {
+  /** The newest recording called `name` (.mp4) under the daemon's output, encoded as `file` (.webm) into the artifacts. */
+  const webm = (name: string, file: string): void => {
+    const found: Array<{ file: string; at: number }> = []
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name === `${name}.mp4`)
+          found.push({ file: full, at: statSync(full).mtimeMs })
+      }
+    }
+    walk(path.join(realpathSync(parent!), 'mason-output'))
+    const newest = found.sort((a, b) => b.at - a.at)[0]
+    if (newest == null) throw new Error(`no recording ${name}.mp4`)
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-i',
+      newest.file,
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      '36',
+      '-an',
+      path.join(artifacts!, file),
+    ])
+  }
+
+  it('N10 each node’s editor sets its browsers: Save greys out until a count changes, GPU ×2 reaches config.json and the closed sheet’s line reads 2 shared browsers in place, a lost GPU’s row collapses while its notice grows in; Settings has no Browsers card; a tester has no Nodes tab', async () => {
     const n10 = await cluster(path.join(root, 'n10'), {
       engine: { binary: fakeEngineBinary(path.join(root, 'n10-bin')) },
       workers: [{ name: 'studio' }],
     })
     const log = 'settings-browsers-n10.log'
+    writeFileSync(path.join(artifacts!, log), '')
     const note = (line: string): void =>
       appendFileSync(path.join(artifacts!, log), `${line}\n`)
     const pages: Browser[] = []
@@ -4844,75 +4877,314 @@ export async function page(ctx: Stage) {
         })
       }
       trust(n10.master, linux)
-      const manager = await browser('mason-n10-mona', n10.master, '1440x1000')
+      const manager = await browser('mason-n10-mona', n10.master, '1440x900')
       pages.push(manager)
       await masterSignIn(manager, 'mona', PASSWORDS.mona!)
       await holds(manager, "location.pathname !== '/sign-in'", 'signed in')
-      await manager.open('/settings')
-      const block = (name: string): string =>
-        `document.querySelector('#browsers section[aria-label=${JSON.stringify(name)}]')`
+      await manager.open('/test-devices?tab=nodes')
+      const BLOCK = 'dialog section[aria-label="Browsers"]'
+      const BLOCK_EL = `document.querySelector('${BLOCK}')`
       const words = (css: string): string =>
-        `[...document.querySelectorAll(${JSON.stringify(css)})].map((e) => e.textContent.replace(/[-]/g, '').trim())`
+        `[...document.querySelectorAll(${JSON.stringify(css)})].map((e) => e.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim())`
+      const setRow = (title: string): string =>
+        `[...document.querySelectorAll('dialog li.m-browsers__set')].find((li) => li.querySelector('.m-list__title')?.textContent === ${JSON.stringify(title)})`
+      const SAVE =
+        "[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.includes('Save'))"
+      const step = async (title: string, label: string): Promise<void> => {
+        await manager.script(
+          `${setRow(title)}.querySelector('button[aria-label=${JSON.stringify(label)}]').click()`,
+        )
+      }
+      const line = (name: string): string =>
+        `[...document.querySelectorAll('.m-testdevices__line')].find((l) => l.querySelector('strong')?.textContent.startsWith(${JSON.stringify(name)}))?.textContent ?? ''`
+      const edit = async (name: string): Promise<void> => {
+        await holds(
+          manager,
+          `document.querySelector('button[aria-label="Edit ${name}"]') != null && document.querySelector('dialog') == null`,
+          `Edit ${name}`,
+        )
+        await manager.tap(`button[aria-label="Edit ${name}"]`)
+        await holds(
+          manager,
+          `${BLOCK_EL}?.textContent.includes('Total:') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+          `${name}’s editor and its browsers`,
+        )
+      }
+      const closeEditor = async (): Promise<void> => {
+        await manager.script(
+          "[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.trim() === 'Close').click()",
+        )
+        await holds(
+          manager,
+          "document.querySelector('dialog') == null",
+          'the editor gone',
+        )
+      }
+      // 2. The host's badges, then the worker's.
+      await edit('linux')
       await holds(
         manager,
-        `${block('studio')}?.textContent.includes('This node offers 0 browsers') && ${block('linux')}?.textContent.includes('This node offers')`,
-        'the worker’s and the host’s blocks',
+        `JSON.stringify(${words(`${BLOCK} .m-chip:not(.m-chip--mono)`)}) === '["No GPU"]' && JSON.stringify(${words(`${BLOCK} .m-browsers__set .m-list__title`)}) === '["Generic"]'`,
+        'the host’s No GPU chip, only Generic offered',
       )
+      await closeEditor()
+      await edit('studio')
       await holds(
         manager,
-        `JSON.stringify(${words('#browsers section[aria-label="studio"] .m-chip:not(.m-chip--mono)')}) === '["GPU","Video decode","HEVC"]'`,
+        `JSON.stringify(${words(`${BLOCK} .m-chip:not(.m-chip--mono)`)}) === '["GPU","Video decode","HEVC"]'`,
         'the worker’s three capability chips',
       )
-      await holds(
-        manager,
-        `JSON.stringify(${words('#browsers section[aria-label="linux"] .m-chip:not(.m-chip--mono)')}) === '["No GPU"]'`,
-        'the host’s No GPU chip',
-      )
-      await press(manager, 'Edit', '#browsers section[aria-label="linux"]')
-      await holds(
-        manager,
-        `JSON.stringify(${words('#browsers section[aria-label="linux"] .m-list__title')}) === '["Generic"]'`,
-        'only Generic offered on the host',
-      )
-      await press(manager, 'Cancel', '#browsers section[aria-label="linux"]')
       note(
         'the worker shows GPU, Video decode and HEVC; the host No GPU, only Generic offered',
       )
-      // GPU ×2 on the worker.
-      await press(manager, 'Edit', '#browsers section[aria-label="studio"]')
-      // The GPU row (Generic is first): + twice from 0.
-      for (let i = 0; i < 2; i += 1)
-        await manager.script(
-          `document.querySelector('#browsers section[aria-label="studio"] li:nth-child(2) button[aria-label="More browsers"]').click()`,
+      // 1. Save is greyed out on open; GPU 2 enables it, GPU 0 greys it again.
+      await holds(manager, `${SAVE}.disabled`, 'Save disabled on open')
+      await manager.shot('node-editor-save-disabled.png')
+      const SAMPLE_SAVE = `
+        const t0 = performance.now()
+        const state = { list: [], done: false }
+        window.masonSave = state
+        const read = () => {
+          const save = ${SAVE}
+          state.list.push({ t: Math.round(performance.now() - t0), disabled: save.disabled, opacity: Number(getComputedStyle(save).opacity), fading: save.getAnimations().some((a) => a.transitionProperty === 'opacity' && a.playState === 'running') })
+          if (performance.now() - t0 < 600) requestAnimationFrame(read)
+          else state.done = true
+        }
+        requestAnimationFrame(read)
+      `
+      type Fade = {
+        t: number
+        disabled: boolean
+        opacity: number
+        fading: boolean
+      }
+      const fade = async (title: string, label: string): Promise<Fade[]> => {
+        await manager.script(SAMPLE_SAVE)
+        await step(title, label)
+        await step(title, label)
+        await holds(manager, 'window.masonSave.done', 'Save’s frames')
+        return JSON.parse(
+          await value(manager, 'JSON.stringify(window.masonSave.list)'),
+        ) as Fade[]
+      }
+      await manager.command('startRecording', 'n10-save-fade')
+      const up = await fade('GPU', 'More browsers')
+      const down = await fade('GPU', 'Fewer browsers')
+      await manager.command('stopRecording')
+      webm('n10-save-fade', 'node-editor-save-fade.webm')
+      // A frame drawn mid-fade, or the opacity transition seen running.
+      const between = (frames: Fade[]): number =>
+        frames.filter(
+          (f) => f.fading || (f.opacity > 0.46 && f.opacity < 0.995),
+        ).length
+      const shown = (frames: Fade[]): string =>
+        frames
+          .map((f) => `${f.opacity.toFixed(2)}${f.fading ? '*' : ''}`)
+          .join(' ')
+      note(`Save enabling: ${shown(up)} (* its opacity transition running)`)
+      note(`Save greying: ${shown(down)}`)
+      assert.equal(up.at(-1)!.disabled, false)
+      assert.equal(up.at(-1)!.opacity, 1)
+      assert.equal(down.at(-1)!.disabled, true)
+      assert(down.at(-1)!.opacity < 0.5)
+      assert(between(up) >= 1, `Save enabling in ${between(up)} frames`)
+      assert(between(down) >= 1, `Save greying in ${between(down)} frames`)
+      // 3. GPU 1 saved and closed, then GPU 2: the closed sheet's line reads 2 in place.
+      const config = path.join(home('studio'), 'config.json')
+      const pushedGpu = async (count: number): Promise<unknown> =>
+        await n10.until(
+          () => {
+            if (!existsSync(config)) return undefined
+            const browsers = (
+              JSON.parse(readFileSync(config, 'utf8')) as {
+                browsers?: Record<string, number>
+              }
+            ).browsers
+            return browsers?.gpu === count ? browsers : undefined
+          },
+          20_000,
+          `GPU ×${count} in the worker’s config.json`,
         )
+      await step('GPU', 'More browsers')
+      await press(manager, 'Save', 'dialog footer')
+      await manager.visible('Saved studio')
+      await pushedGpu(1)
+      await holds(manager, `${SAVE}.disabled`, 'Save greyed out after the save')
+      await closeEditor()
       await holds(
         manager,
-        `${block('studio')}.textContent.includes('Total: 2 browsers')`,
+        `${line('studio')}.includes('0 shared devices · 1 shared browser')`,
+        'the line reads 1 shared browser',
+      )
+      await edit('studio')
+      await step('GPU', 'More browsers')
+      await holds(
+        manager,
+        `${BLOCK_EL}.textContent.includes('Total: 2 browsers')`,
         'Total: 2 browsers',
       )
-      await press(manager, 'Save', '#browsers section[aria-label="studio"]')
-      await manager.visible('Browsers saved')
-      const config = path.join(home('studio'), 'config.json')
-      const pushed = await n10.until(
-        () => {
-          if (!existsSync(config)) return undefined
-          const browsers = (
-            JSON.parse(readFileSync(config, 'utf8')) as {
-              browsers?: Record<string, number>
-            }
-          ).browsers
-          return browsers?.gpu === 2 ? browsers : undefined
-        },
-        20_000,
-        'GPU ×2 in the worker’s config.json',
-      )
+      // Sampled from Save: the line, polled while the node applies the
+      // change, and read again on Close, changes its count in place.
+      await manager.script(`
+        const t0 = performance.now()
+        const state = { list: [], done: false, phase: 'save' }
+        window.masonClose = state
+        const lines = () => [...document.querySelectorAll('li.m-list__row')].filter((li) => li.querySelector(':scope > .m-testdevices__resize'))
+        const frame = (source) => {
+          const dialog = document.querySelector('dialog')
+          const sheet = dialog?.querySelector('.m-largesheet')
+          const scrim = dialog?.querySelector('.m-scrim')
+          state.list.push({
+            t: Math.round(performance.now() - t0),
+            source,
+            phase: state.phase,
+            lines: lines().map((li) => { const r = li.getBoundingClientRect(); return { top: Math.round(r.top * 10) / 10, height: Math.round(r.height * 10) / 10, loading: li.textContent.includes('Loading…'), text: li.querySelector('.m-list__main > .m-secondary')?.textContent ?? '' } }),
+            dialog: dialog != null,
+            popover: dialog?.matches(':popover-open') ?? false,
+            modal: dialog?.matches(':modal') ?? false,
+            sheet: sheet ? Number(getComputedStyle(sheet).opacity) : -1,
+            scrim: scrim ? Number(getComputedStyle(scrim).opacity) : -1,
+          })
+        }
+        // An exit's animationend, read before the dialog handles it: the frame it ends on.
+        window.addEventListener('animationend', (event) => {
+          if (event.target.matches?.('dialog .m-largesheet, dialog .m-scrim')) frame('animationend')
+        }, true)
+        const read = () => {
+          frame('frame')
+          const studio = ${line('studio')}
+          if ((state.phase === 'close' && document.querySelector('dialog') == null && studio.includes('2 shared browsers') && state.after++ > 10) || performance.now() - t0 > 60000) state.done = true
+          else requestAnimationFrame(read)
+        }
+        state.after = 0
+        ;[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.includes('Save')).click()
+        requestAnimationFrame(read)
+      `)
+      const pushed = await pushedGpu(2)
       note(`studio config.json browsers: ${JSON.stringify(pushed)}`)
-      await holds(
-        manager,
-        `${block('studio')}.textContent.includes('GPU: 2 browsers') && ${block('studio')}.textContent.includes('This node offers 2 browsers')`,
-        'the read view says GPU: 2 browsers',
+      await holds(manager, `${SAVE}.disabled`, 'Save greyed out after the save')
+      await manager.script(`
+        window.masonClose.phase = 'close'
+        ;[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.trim() === 'Close').click()
+      `)
+      await holds(manager, 'window.masonClose.done', 'the Close frames')
+      type CloseFrame = {
+        t: number
+        source: string
+        phase: string
+        lines: Array<{
+          top: number
+          height: number
+          loading: boolean
+          text: string
+        }>
+        dialog: boolean
+        popover: boolean
+        modal: boolean
+        sheet: number
+        scrim: number
+      }
+      const sampled = JSON.parse(
+        await value(manager, 'JSON.stringify(window.masonClose.list)'),
+      ) as CloseFrame[]
+      // From the last frame before Close, so the log stays short.
+      const closedAt = sampled.findIndex((f) => f.phase === 'close')
+      const frames = sampled.slice(Math.max(0, closedAt - 1))
+      const closing = frames.filter((f) => f.phase === 'close')
+      const savedLines = new Set(
+        sampled
+          .slice(0, closedAt)
+          .map((f) => f.lines.map((l) => l.text).join(' | ')),
       )
-      // The worker's browser loses its GPU.
+      const closeLog = path.join(artifacts!, 'nodes-list-close.log')
+      writeFileSync(
+        closeLog,
+        [
+          `# N10: the worker's editor closed after GPU ×2 saved; ${frames.length} frames from the last before Close (${sampled.length} sampled from Save)`,
+          `# the lines while the editor was open after Save: ${[...savedLines].join(' → ')}`,
+          '# t(ms) source phase dialog popover modal sheet-opacity scrim-opacity | each line: top height loading text',
+          ...frames.map(
+            (f) =>
+              `${f.t} ${f.source} ${f.phase} ${f.dialog} ${f.popover} ${f.modal} ${f.sheet.toFixed(3)} ${f.scrim.toFixed(3)} | ${f.lines.map((l) => `${l.top} ${l.height} ${l.loading} ${l.text}`).join(' | ')}`,
+          ),
+          '',
+        ].join('\n'),
+      )
+      // Drawn: the dialog in the top layer as a popover.
+      const open = closing.filter((f) => f.dialog && f.popover)
+      const last = open.at(-1)!
+      const fading = open.filter(
+        (f) =>
+          f.source === 'frame' &&
+          f.sheet > 0.05 &&
+          f.sheet < 0.95 &&
+          f.scrim > 0.05,
+      )
+      const lineKeys = new Set(
+        sampled.map((f) =>
+          JSON.stringify(f.lines.map((l) => [l.top, l.height])),
+        ),
+      )
+      const texts = (n: number): Set<string> =>
+        new Set(sampled.map((f) => f.lines[n]?.text ?? ''))
+      const summary = [
+        `every frame from Save: ${frames[0]!.lines.length} lines, positions ${lineKeys.size === 1 ? 'unchanged' : `changed (${lineKeys.size} sets)`}, none showing Loading…: ${sampled.every((f) => f.lines.every((l) => !l.loading))}`,
+        `studio's line: ${[...texts(1)].join(' → ')}`,
+        `first frame after Close: popover ${closing[0]!.popover}, modal ${closing[0]!.modal}; ${fading.length} frames fading; last frame before removal: sheet ${last.sheet.toFixed(3)}, scrim ${last.scrim.toFixed(3)}`,
+      ]
+      appendFileSync(closeLog, `${summary.join('\n')}\n`)
+      for (const line of summary) note(line)
+      assert(sampled.every((f) => f.lines.every((l) => !l.loading)))
+      assert.equal(lineKeys.size, 1, 'a line moved or resized')
+      assert(closing[0]!.popover && !closing[0]!.modal, 'leaves as a popover')
+      assert(fading.length >= 1, `the sheet faded in ${fading.length} frames`)
+      assert(last.sheet <= 0.05 && last.scrim <= 0.05, 'faded out')
+      assert(!frames.at(-1)!.dialog, 'the dialog is removed')
+      for (let n = 0; n < frames[0]!.lines.length; n += 1)
+        if (
+          frames.some((f) => f.lines[n]?.text.includes(' · 2 shared browsers'))
+        )
+          assert.deepEqual(
+            [...texts(n)].map((t) => t.replace(/ · [^·]+$/, '')),
+            [
+              '0 shared devices · 1 shared browser',
+              '0 shared devices · 2 shared browsers',
+            ],
+          )
+        else assert.equal(texts(n).size, 1, `line ${n} changed`)
+      await manager.shot('nodes-list-after.png')
+      // 4. The worker's browser loses its GPU while its editor is open.
+      await edit('studio')
+      await manager.command('startRecording', 'n10-browsers-grow')
+      await manager.script(`
+        const t0 = performance.now()
+        const state = { list: [], done: false, settled: 0 }
+        window.masonGrow = state
+        const height = (e) => e ? Math.round(e.getBoundingClientRect().height * 10) / 10 : -1
+        const moving = (e) => e != null && e.getAnimations().some((a) => a.transitionProperty === 'grid-template-rows' && a.playState === 'running')
+        // Read after each paint (a task after the frame), so a Resize's
+        // ResizeObserver has set the height that frame drew.
+        const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+        const read = () => {
+          const sets = [...document.querySelectorAll('dialog li.m-browsers__set > .m-grow')]
+          const notice = document.querySelector('${BLOCK} .m-settings__notice')?.closest('.m-grow')
+          const screen = document.querySelector('dialog section[aria-label="This node’s screen"] h3')
+          const frame = {
+            t: Math.round(performance.now() - t0),
+            sets: sets.map(height),
+            notice: height(notice),
+            rowMoving: moving(sets[1]),
+            noticeMoving: moving(notice),
+            screen: screen ? Math.round(screen.getBoundingClientRect().top * 10) / 10 : -1,
+          }
+          state.list.push(frame)
+          const quiet = notice != null && document.querySelector('dialog .m-grow[data-leaving], dialog .m-resize[data-resizing]') == null && sets.slice(1).every((s) => s.getBoundingClientRect().height === 0)
+          state.settled = quiet ? state.settled + 1 : 0
+          if (state.settled > 20 || performance.now() - t0 > 45000) state.done = true
+          else next()
+        }
+        next()
+      `)
       setFakeBrowsers(home('studio'), {
         probe: {
           ...macProbe,
@@ -4933,36 +5205,127 @@ export async function page(ctx: Stage) {
         30_000,
         'the GPU set withdrawn on the master',
       )
-      await manager.open('/settings')
+      await press(manager, 'Re-check', BLOCK)
       const notice =
         'GPU: 2 browsers withdrawn — GPU is no longer detected. The count is kept.'
       await holds(
         manager,
-        `${block('studio')}?.querySelector('.m-settings__notice')?.textContent.includes(${JSON.stringify(notice)}) && ${block('studio')}.textContent.includes('This node offers 0 browsers')`,
+        `${BLOCK_EL}.querySelector('.m-settings__notice')?.textContent.includes(${JSON.stringify(notice)})`,
         'the withdrawn notice',
       )
-      await manager.script(
-        "document.getElementById('browsers').scrollIntoView({ block: 'start' })",
+      await holds(manager, 'window.masonGrow.done', 'the withdrawal’s frames')
+      await manager.command('stopRecording')
+      webm('n10-browsers-grow', 'node-editor-browsers-grow.webm')
+      type GrowFrame = {
+        t: number
+        sets: number[]
+        notice: number
+        rowMoving: boolean
+        noticeMoving: boolean
+        screen: number
+      }
+      const grow = JSON.parse(
+        await value(manager, 'JSON.stringify(window.masonGrow.list)'),
+      ) as GrowFrame[]
+      // From the last frame before anything moved.
+      const startAt = grow.findIndex(
+        (f, n) =>
+          n > 0 &&
+          (f.notice !== grow[n - 1]!.notice ||
+            f.sets[1] !== grow[n - 1]!.sets[1]),
       )
-      await manager.shot('settings-browsers-withdrawn.png')
-      const stored = master.nodeDevices.browsersView(studio).sets.gpu
-      assert.equal(stored, 2)
+      const moving = grow.slice(Math.max(0, startAt - 1))
+      const first = moving[0]!
+      const end = moving.at(-1)!
+      const gpuStart = first.sets[1]!
+      // A frame drawn mid-collapse, or its grid-template-rows transition running.
+      const rowSteps = moving.filter(
+        (f) => f.rowMoving || (f.sets[1]! > 0.5 && f.sets[1]! < gpuStart - 0.5),
+      ).length
+      const noticeEnd = end.notice
+      const noticeSteps = moving.filter(
+        (f) => f.noticeMoving || (f.notice > 0.5 && f.notice < noticeEnd - 0.5),
+      ).length
+      // Each step per 60 Hz frame: the page is sampled when it paints, and a
+      // loaded machine paints less often than that.
+      const jumps = moving
+        .slice(1)
+        .map(
+          (f, n) =>
+            Math.abs(f.screen - moving[n]!.screen) /
+            Math.max(1, (f.t - moving[n]!.t) / (1000 / 60)),
+        )
+      const sum = (values: number[]): number =>
+        values.reduce((total, v) => total + Math.max(v, 0), 0)
+      const expected =
+        Math.max(noticeEnd, 0) -
+        Math.max(first.notice, 0) +
+        sum(end.sets) -
+        sum(first.sets)
+      const growLines = [
+        `# N10 step 4: Re-check after the GPU was lost; ${moving.length} frames from the first move`,
+        '# t(ms) set-reveal-heights(generic,gpu,videoDecode,hevc) notice-reveal-height screen-heading-top; * its height transition running; read after each paint',
+        ...moving.map(
+          (f) =>
+            `${f.t} ${f.sets.join(',')}${f.rowMoving ? '*' : ''} ${f.notice}${f.noticeMoving ? '*' : ''} ${f.screen}`,
+        ),
+        `GPU row ${gpuStart} → ${end.sets[1]} px over ${rowSteps} frames between; notice 0 → ${noticeEnd} px over ${noticeSteps} frames between`,
+        `This node’s screen: ${first.screen} → ${end.screen} (expected ${(first.screen + expected).toFixed(1)}); largest step per 60 Hz frame ${Math.max(...jumps).toFixed(1)} px, half the GPU row ${(gpuStart / 2).toFixed(1)} px`,
+      ]
+      for (const entry of growLines.slice(-2)) note(entry)
+      writeFileSync(
+        path.join(root, 'n10-browsers-grow.log'),
+        `${growLines.join('\n')}\n`,
+      )
+      assert(rowSteps >= 2, `the GPU row collapsed in ${rowSteps} frames`)
+      assert(noticeSteps >= 2, `the notice grew in ${noticeSteps} frames`)
+      assert(
+        Math.max(...jumps) <= gpuStart / 2,
+        `This node’s screen jumped ${Math.max(...jumps)} px`,
+      )
+      assert(
+        Math.abs(end.screen - (first.screen + expected)) <= 2,
+        `This node’s screen ended at ${end.screen}, not ${first.screen + expected}`,
+      )
+      assert.equal(master.nodeDevices.browsersView(studio).sets.gpu, 2)
+      await closeEditor()
+      await holds(
+        manager,
+        `${line('studio')}.includes('0 shared browsers')`,
+        'the line reads 0 shared browsers',
+      )
       note(
-        `withdrawn on the page: ${notice} (stored ${JSON.stringify(stored)})`,
+        'withdrawn: the GPU row collapsed, its notice grew in; the line reads 0 shared browsers',
       )
-      // A tester has no Browsers card.
+      // 5. Settings has no Browsers section; a tester has no Nodes tab.
+      const settings = await browser(
+        'mason-n10-settings',
+        n10.master,
+        '1440x4600',
+      )
+      pages.push(settings)
+      await masterSignIn(settings, 'mona', PASSWORDS.mona!)
+      await holds(settings, "location.pathname !== '/sign-in'", 'signed in')
+      await settings.open('/settings')
+      await holds(
+        settings,
+        "document.getElementById('testSecrets') != null && document.getElementById('browsers') == null && ![...document.querySelectorAll('nav[aria-label=\"Settings sections\"] a')].some((a) => a.textContent === 'Browsers')",
+        'Settings without Browsers',
+      )
+      await settings.shot('settings-browsers-after.png')
+      note('Settings: no Browsers section or card')
       const tester = await browser('mason-n10-tess', n10.master, '1280x860')
       pages.push(tester)
       await masterSignIn(tester, 'tess', PASSWORDS.tess!)
       await holds(tester, "location.pathname !== '/sign-in'", 'signed in')
-      await tester.open('/settings')
+      await tester.open('/test-devices?tab=nodes')
       await new Promise((resolve) => setTimeout(resolve, 2000))
       await holds(
         tester,
-        "document.getElementById('browsers') == null && ![...document.querySelectorAll('nav[aria-label=\"Settings sections\"] a')].some((a) => a.textContent === 'Browsers')",
-        'no Browsers card for a tester',
+        'document.querySelector(\'nav[aria-label="Test devices"]\') == null && document.querySelector(\'button[aria-label^="Edit "]\') == null',
+        'no Nodes tab for a tester',
       )
-      note('tester: no Browsers card')
+      note('tester: no Nodes tab')
     } finally {
       for (const page of pages) await page.close()
       await n10.close()

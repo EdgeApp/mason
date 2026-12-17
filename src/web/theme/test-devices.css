@@ -23,3 +23,9 @@
   .m-table td > .m-testdevices__actions { flex-wrap: nowrap; }
   .m-table td > .m-testdevices__actions .m-btn { white-space: nowrap; }
 }
+/* A Nodes line: its first load grows from "Loading…" to the line (Resize), laid out as the row was. */
+.m-testdevices__resize { flex: 1; min-width: 0; }
+.m-testdevices__line { display: flex; align-items: center; gap: var(--m-space-4); }
+/* Each browser set's row joins and leaves in its own Reveal, padding and divider inside it; the list's divider comes back between them. */
+.m-browsers__set { list-style: none; }
+.m-browsers__set + .m-browsers__set .m-list__row { border-top: 1px solid var(--m-border-subtle); }
