@@ -34,7 +34,12 @@ import { pinnedFetch } from '../node/pinnedFetch.js'
 import type { RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { fakeEngineBinary, setFakeBrowsers } from '../test/fakeEngine.js'
+import {
+  fakeEngineBinary,
+  setFakeAdminListing,
+  setFakeBrowsers,
+  setFakeCapturePermission,
+} from '../test/fakeEngine.js'
 import {
   connectMason,
   type MasonDaemon as Daemon,
@@ -4013,7 +4018,15 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'document.querySelector(\'button[aria-label^="Share n8-1"]\') != null && document.querySelector(\'button[aria-label^="Share n8-2"]\') != null',
         'n8-1 and n8-2 found',
       )
-      await manager.tap('button[aria-label^="Share n8-1"]')
+      // The row's own Share, in the left column's list: it selects n8-1 too.
+      await manager.tap(
+        'dialog [role="listbox"] button[aria-label^="Share n8-1"]',
+      )
+      await holds(
+        manager,
+        'document.querySelector(\'dialog [role="option"][aria-selected="true"]\')?.textContent.includes("n8-1") && document.querySelector(\'dialog section[aria-label="Device"] fieldset\') != null',
+        'n8-1 selected, its fields on the right',
+      )
       await press(manager, 'Save', 'dialog[open]')
       const saved = Date.now()
       await holds(
@@ -4063,6 +4076,389 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       for (const page of pages) await page.close()
       await n8.close()
+    }
+  })
+
+  it('N11 a node’s editor lists Browsers, its screen and adb path, iPhone screen capture, then its devices; nothing is chosen until a click; a hovered row differs from the chosen one; the chosen device heads the right column', async () => {
+    const n11 = await cluster(path.join(root, 'n11'), {
+      engine: { binary: fakeEngineBinary(path.join(root, 'n11-bin')) },
+    })
+    const log = 'node-editor-n11.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    const home = path.join(n11.root, 'master-daemon')
+    // The master's own engine lists two Androids and a physical iPhone, and
+    // reads this Mac's capture permission, all from the fake engine: no
+    // device or permission prompt of the Mac running the test is touched.
+    setFakeAdminListing(home, {
+      devices: [
+        {
+          id: '3A181FDJH004WG@${name}',
+          name: 'Pixel 8',
+          platform: 'android',
+          kind: 'device',
+          model: 'Pixel 8',
+          osVersion: '15',
+        },
+        {
+          id: 'R5CW10ABCDE@${name}',
+          name: 'Galaxy S23',
+          platform: 'android',
+          kind: 'device',
+          model: 'SM-S911U',
+          osVersion: '16',
+        },
+        {
+          id: '00008120-0014352A0182601E@${name}',
+          name: 'iPhone 15',
+          platform: 'ios',
+          kind: 'device',
+          model: 'iPhone15,4',
+          osVersion: '27.2.1',
+        },
+      ],
+    })
+    setFakeCapturePermission(home, {
+      state: 'authorized',
+      app: 'MaestroDCapture',
+      screenSharing: 'ready',
+      checkedAt: new Date().toISOString(),
+      exitCode: 0,
+    })
+    setFakeBrowsers(home, {
+      probe: {
+        state: 'ok',
+        source: 'chrome',
+        browser: 'Chrome/131.0.6778.86',
+        gpu: true,
+        videoDecode: true,
+        hevc: true,
+        checkedAt: new Date().toISOString(),
+      },
+      supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+      counts: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+      offered: 0,
+    })
+    try {
+      // The editor reads the node once as it opens: wait until the master
+      // has the node's next discovery, with the fake listing and capture.
+      const own = n11.master.identity.fingerprint
+      await n11.until(
+        () => {
+          const view = n11.master.master!.nodeDevices.view(own)
+          return (
+            (view.discovered.length === 3 && view.capture != null) || undefined
+          )
+        },
+        30_000,
+        'the three devices and the capture permission on the master',
+      )
+      trust(n11.master)
+      const manager = await browser('mason-n11-paul', n11.master, '1440x900')
+      pages.push(manager)
+      await masterSignIn(manager, 'paul', PASSWORDS.paul!)
+      await manager.visible('Projects & apps')
+      await manager.open('/test-devices?tab=nodes')
+      await holds(
+        manager,
+        "document.querySelector('.m-list__row button') != null",
+        'the master’s Edit',
+      )
+      await manager.tap('.m-list__row button')
+      const OPTIONS =
+        '[...document.querySelectorAll(\'dialog [role="option"]\')]'
+      await holds(
+        manager,
+        `${OPTIONS}.length === 3 && document.querySelector('dialog section[aria-label="iPhone screen capture"]') != null && document.querySelector('dialog section[aria-label="Browsers"]')?.textContent.includes('Total:') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'the editor with its three devices and the capture permission',
+      )
+      // The sheet has finished entering.
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const row = (name: string): string =>
+        `${OPTIONS}.find((o) => o.querySelector('strong')?.textContent === ${JSON.stringify(name)})`
+      const rowCss = async (name: string): Promise<string> =>
+        `dialog [role="option"][id=${JSON.stringify(await value(manager, `${row(name)}.id`))}]`
+      const DETAIL =
+        'document.querySelector(\'dialog section[aria-label="Device"]\')'
+
+      // 1. The left column, top to bottom.
+      const order = JSON.parse(
+        await value(
+          manager,
+          `JSON.stringify([...document.querySelector('dialog .m-testdevices__editor > .m-stack').children].map((s) => s.querySelector('h3')?.textContent))`,
+        ),
+      ) as string[]
+      note(`left column: ${order.join(' | ')}`)
+      assert.equal(order.length, 4, order.join(' | '))
+      assert.equal(order[0], 'Browsers')
+      assert.equal(order[1], 'This node’s screen')
+      assert.match(order[2]!, /^iPhone screen capture/)
+      assert.match(order[3]!, /^Found on /)
+      const screenOrder = await value(
+        manager,
+        `(() => { const s = document.querySelector('dialog section[aria-label="This node’s screen"]'); const box = s.querySelector('input[type=checkbox]'); const adb = s.querySelector('input:not([type=checkbox])'); return box != null && adb != null && box.getBoundingClientRect().top < adb.getBoundingClientRect().top })()`,
+      )
+      assert.equal(screenOrder, 'true', 'the adb path under the screen box')
+      note('the adb path sits under the screen checkbox; the devices are last')
+
+      // 2. Nothing chosen: the right column holds the empty state only.
+      const empty = await value(
+        manager,
+        `(() => { const d = ${DETAIL}; return JSON.stringify({ empty: d.querySelector('.m-empty')?.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim(), fields: d.querySelectorAll('fieldset, input, select, textarea').length, headings: d.querySelectorAll('h1, h2, h3, h4').length, selected: document.querySelectorAll('dialog [role="option"][aria-selected="true"]').length }) })()`,
+      )
+      note(`right column before a click: ${empty}`)
+      assert.deepEqual(JSON.parse(empty), {
+        empty: 'Choose a device on the left to see and edit it.',
+        fields: 0,
+        headings: 0,
+        selected: 0,
+      })
+
+      // 3. Hover differs from the selection.
+      await manager.tap(await rowCss('Pixel 8'))
+      await manager.command('hoverOn', { css: await rowCss('Galaxy S23') })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const colors = JSON.parse(
+        await value(
+          manager,
+          `(() => { const probe = (v) => { const e = document.createElement('div'); e.style.background = 'var(' + v + ')'; document.querySelector('dialog').append(e); const c = getComputedStyle(e).backgroundColor; e.remove(); return c }; const hovered = ${row('Galaxy S23')}; const chosen = ${row('Pixel 8')}; const idle = ${row('iPhone 15')}; return JSON.stringify({ hover: probe('--m-surface-hover'), selected: probe('--m-surface-selected'), hovered: getComputedStyle(hovered).backgroundColor, hoveredMatches: hovered.matches(':hover'), chosen: getComputedStyle(chosen).backgroundColor, chosenShadow: getComputedStyle(chosen).boxShadow, idle: getComputedStyle(idle).backgroundColor }) })()`,
+        ),
+      ) as Record<string, string | boolean>
+      note(`row colours: ${JSON.stringify(colors)}`)
+      assert.equal(colors.hoveredMatches, true, 'the pointer is on Galaxy S23')
+      assert.equal(colors.hovered, colors.hover)
+      assert.equal(colors.chosen, colors.selected)
+      assert.notEqual(colors.hovered, colors.chosen)
+      assert.notEqual(colors.idle, colors.hovered)
+      assert.match(String(colors.chosenShadow), /inset/, 'the accent bar')
+
+      // 4. The Android, alone on the right under its head.
+      await manager.tap(await rowCss('Galaxy S23'))
+      await holds(
+        manager,
+        `${DETAIL}.querySelector('.m-testdevices__head strong')?.textContent === 'Galaxy S23' && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'Galaxy S23 on the right',
+      )
+      await manager.command('hoverOn', { css: 'dialog header h2, dialog h2' })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const head = JSON.parse(
+        await value(
+          manager,
+          `(() => { const d = ${DETAIL}; const h = d.querySelector('.m-testdevices__head'); return JSON.stringify({ parts: [...h.children].map((p) => p.textContent), weight: Number(getComputedStyle(h.querySelector('strong')).fontWeight), heads: d.querySelectorAll('.m-testdevices__head').length }) })()`,
+        ),
+      ) as { parts: string[]; weight: number; heads: number }
+      note(`Android head: ${head.parts.join(' / ')} (weight ${head.weight})`)
+      assert.deepEqual(head.parts.slice(0, 2), ['Galaxy S23', 'SM-S911U · 16'])
+      assert.match(head.parts[2]!, /^R5CW10ABCDE/)
+      assert.ok(head.weight >= 600, `bold name ${head.weight}`)
+      assert.equal(head.heads, 1, 'only the chosen device')
+      await manager.shot('node-editor-android-head.png')
+
+      // 5. ↓ then Enter chooses the next row; a row's Share chooses its device.
+      // Galaxy S23 is chosen: the row after it (or, last, before it).
+      const names = JSON.parse(
+        await value(
+          manager,
+          `JSON.stringify(${OPTIONS}.map((o) => o.querySelector('strong').textContent))`,
+        ),
+      ) as string[]
+      const at = names.indexOf('Galaxy S23')
+      const last = at === names.length - 1
+      const target = names[last ? at - 1 : at + 1]!
+      await manager.script(
+        'document.querySelector(\'dialog [role="listbox"]\').focus()',
+      )
+      await manager.command('pressKey', { key: last ? 'up' : 'down' })
+      await manager.command('pressKey', { key: 'Enter' })
+      await holds(
+        manager,
+        `${row(target)}.getAttribute('aria-selected') === 'true' && ${DETAIL}.querySelector('.m-testdevices__head strong')?.textContent === ${JSON.stringify(target)}`,
+        `${last ? '↑' : '↓'} and Enter chose ${target}`,
+      )
+      note(
+        `rows: ${names.join(', ')}; from Galaxy S23, ${last ? '↑' : '↓'} then Enter chose ${target}`,
+      )
+      await manager.tap(
+        'dialog [role="listbox"] button[aria-label="Share Galaxy S23"]',
+      )
+      await holds(
+        manager,
+        `${row('Galaxy S23')}.getAttribute('aria-selected') === 'true' && ${DETAIL}.querySelector('fieldset legend')?.textContent.includes('Galaxy S23')`,
+        'Share chose Galaxy S23 and shows its fields',
+      )
+      note('Share on Galaxy S23’s row: Galaxy S23 chosen, its fields shown')
+      await new Promise((resolve) => setTimeout(resolve, 600))
+
+      // 6. Frames through a selection change, Traffic shaping's field
+      // growing in, and Unshare's swap to the sentence and Share.
+      const SAMPLE = `
+        const t0 = performance.now()
+        const state = { list: [], done: false }
+        window.masonSelect = state
+        const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+        const read = () => {
+          const d = document.querySelector('dialog section[aria-label="Device"]')
+          const panel = d?.querySelector('.m-testdevices__panel')
+          const resize = d?.querySelector(':scope > .m-resize')
+          const grow = d?.querySelector('fieldset > .m-grow')
+          const r = (e) => e ? Math.round(e.getBoundingClientRect().height * 10) / 10 : -1
+          state.list.push({
+            t: Math.round(performance.now() - t0),
+            device: panel?.dataset.device?.split('@')[0] ?? '',
+            shared: panel?.querySelector('fieldset') != null,
+            opacity: panel ? Math.round(Number(getComputedStyle(panel).opacity) * 100) / 100 : -1,
+            // Under load a frame can fall either side of the whole fade: a running
+            // opacity animation on the panel proves it as well as an in-between value.
+            fadingIn: panel ? panel.getAnimations().some((a) => a.playState === 'running' && (a.transitionProperty === 'opacity' || a.effect?.getKeyframes().some((k) => 'opacity' in k))) : false,
+            height: r(resize),
+            grow: r(grow),
+          })
+          if (performance.now() - t0 > 2500) state.done = true
+          else next()
+        }
+        next()
+      `
+      type SelectFrame = {
+        t: number
+        device: string
+        shared: boolean
+        opacity: number
+        fadingIn: boolean
+        height: number
+        grow: number
+      }
+      const sampled = async (
+        act: () => Promise<void>,
+      ): Promise<SelectFrame[]> => {
+        await manager.script(SAMPLE)
+        await act()
+        await holds(manager, 'window.masonSelect.done', 'the frames')
+        return JSON.parse(
+          await value(manager, 'JSON.stringify(window.masonSelect.list)'),
+        ) as SelectFrame[]
+      }
+      const moving = (
+        frames: SelectFrame[],
+        key: keyof SelectFrame,
+      ): number => {
+        const end = frames.at(-1)![key] as number
+        const start = frames[0]![key] as number
+        return frames.filter((f) => {
+          const v = f[key] as number
+          return (
+            Math.abs(v - end) > 0.5 &&
+            Math.abs(v - start) > 0.5 &&
+            (v - start) * (end - start) > 0
+          )
+        }).length
+      }
+      const fading = (frames: SelectFrame[]): number =>
+        frames.filter((f) => (f.opacity > 0 || f.fadingIn) && f.opacity < 0.99)
+          .length
+      const lines: string[] = [
+        '# N11 step 6: frames read after each paint',
+        '# t(ms) device shared panel-opacity(* while its fade runs) device-column-height traffic-shaping-reveal-height',
+      ]
+      const record = (title: string, frames: SelectFrame[]): void => {
+        lines.push(`## ${title}`)
+        for (const f of frames)
+          lines.push(
+            `${f.t} ${f.device || '-'} ${f.shared} ${f.opacity}${f.fadingIn ? '*' : ''} ${f.height} ${f.grow}`,
+          )
+      }
+      await manager.command('startRecording', 'n11-select')
+      // Hover, then a selection: Galaxy S23's fields to Pixel 8's sentence.
+      await manager.command('hoverOn', { css: await rowCss('Pixel 8') })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const pixelCss = await rowCss('Pixel 8')
+      const choose = await sampled(async () => {
+        await manager.script(
+          `document.querySelector(${JSON.stringify(pixelCss)}).click()`,
+        )
+      })
+      record('choosing Pixel 8 (unshared) after Galaxy S23 (shared)', choose)
+      // Galaxy S23 again, then Traffic shaping: the conditioner's field.
+      await manager.tap(await rowCss('Galaxy S23'))
+      await holds(
+        manager,
+        `${DETAIL}.querySelector('select') != null && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'Galaxy S23’s fields',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const SHAPING = `[...document.querySelectorAll('dialog section[aria-label="Device"] select')].find((s) => document.querySelector('label[for="' + s.id + '"]')?.textContent.startsWith('Traffic shaping'))`
+      const shaping = await sampled(async () => {
+        await manager.script(
+          `const e = ${SHAPING}; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(e, 'conditioner'); e.dispatchEvent(new Event('change', { bubbles: true }))`,
+        )
+      })
+      record('Traffic shaping set to a UDM conditioner', shaping)
+      // Unshare: the panel swaps to the sentence and Share.
+      const unshare = await sampled(async () => {
+        await manager.script(
+          `document.querySelector('dialog section[aria-label="Device"] button[aria-label="Unshare Galaxy S23"]').click()`,
+        )
+      })
+      record('Unshare Galaxy S23', unshare)
+      await manager.command('stopRecording')
+      webm('n11-select', 'node-editor-select.webm')
+      writeFileSync(
+        path.join(n11.root, 'n11-select.log'),
+        `${lines.join('\n')}\n`,
+      )
+      const summary = (frames: SelectFrame[]): string =>
+        `${fading(frames)} frames fading in, height ${frames[0]!.height} → ${frames.at(-1)!.height} over ${moving(frames, 'height')} frames between`
+      note(`choosing Pixel 8: ${summary(choose)}`)
+      note(
+        `Traffic shaping: the conditioner field ${shaping[0]!.grow} → ${shaping.at(-1)!.grow} px over ${moving(shaping, 'grow')} frames between`,
+      )
+      note(`Unshare: ${summary(unshare)}`)
+      assert.equal(choose.at(-1)!.device, '3A181FDJH004WG')
+      assert.equal(choose.at(-1)!.shared, false)
+      assert(fading(choose) >= 1, 'the chosen device’s panel fades in')
+      assert(
+        moving(choose, 'height') >= 2,
+        `the column’s height over ${moving(choose, 'height')} frames`,
+      )
+      assert(
+        moving(shaping, 'grow') >= 2,
+        `the conditioner field grew over ${moving(shaping, 'grow')} frames`,
+      )
+      assert.equal(unshare.at(-1)!.shared, false)
+      assert.equal(unshare.at(-1)!.device, 'R5CW10ABCDE')
+      assert(fading(unshare) >= 1, 'Unshare’s panel fades in')
+      assert(
+        moving(unshare, 'height') >= 2,
+        `Unshare’s height over ${moving(unshare, 'height')} frames`,
+      )
+
+      // The after shot: Pixel 8 shared and chosen, the list in view.
+      await manager.tap(
+        'dialog [role="listbox"] button[aria-label="Share Pixel 8"]',
+      )
+      await holds(
+        manager,
+        `${DETAIL}.querySelector('fieldset legend')?.textContent.includes('Pixel 8') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'Pixel 8 shared and chosen',
+      )
+      await manager.script(
+        "document.querySelector('dialog section[aria-label=\"Found devices\"]').scrollIntoView({ block: 'end' })",
+      )
+      await manager.command('hoverOn', { css: 'dialog h2' })
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const inView = await value(
+        manager,
+        `(() => { const b = document.querySelector('dialog .m-sheet__body, dialog [class*="body"]') ?? document.querySelector('dialog'); const v = b.getBoundingClientRect(); const head = ${DETAIL}.querySelector('.m-testdevices__head').getBoundingClientRect(); const list = document.querySelector('dialog [role="listbox"]').getBoundingClientRect(); return head.top >= v.top - 1 && head.bottom <= v.bottom + 1 && list.bottom <= v.bottom + 1 })()`,
+      )
+      note(
+        `after shot: the chosen device’s head and the list both in view: ${inView}`,
+      )
+      assert.equal(inView, 'true', 'the chosen device stays in view')
+      await manager.shot('node-editor-after.png')
+    } finally {
+      for (const page of pages) await page.close()
+      await n11.close()
     }
   })
 
