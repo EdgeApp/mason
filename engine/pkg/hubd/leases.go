@@ -1846,6 +1846,11 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 	}
 	e.cloud = d.Provider != ""
 	e.sharedAtGrant.Store(s.sharedInfo(d))
+	if s.prep != nil {
+		// A wake queued at the last lease's end that has not got the lane
+		// yet is dropped: the new holder's session wakes the phone.
+		s.prep.cancelWake(device)
+	}
 	return e, nil
 }
 
@@ -2388,13 +2393,6 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	if pending {
 		return s.endReservationLocked(e, reason)
 	}
-	// A released or expired lease on a phone whose address is due holds
-	// the phone for a read from here; every other end leaves it to the
-	// idle ticker.
-	var read func()
-	if s.prep != nil && (reason == endReleased || reason == endExpired) {
-		read = s.prep.teardownHold(e.device)
-	}
 	s.leases.mu.Lock()
 	key := e.tableKey()
 	s.leases.beginEndingLocked(key, e.avd)
@@ -2405,6 +2403,14 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	e.torn = make(chan struct{})
 	s.leases.torn[key] = e.torn
 	s.leases.mu.Unlock()
+	// A released or expired lease on a phone whose address is due holds
+	// the phone for a read from here; on any other prepared iPhone it
+	// queues a wake once the teardown is done. A device removed, and every
+	// other end, is left to the idle ticker.
+	var read func()
+	if s.prep != nil && (reason == endReleased || reason == endExpired) {
+		read = s.prep.teardownHold(e.device, e.torn)
+	}
 	// Counted from here until finish is done, wherever the teardown runs
 	// (the caller, the sweeper's goroutine, or after the work under the
 	// lease unwound): Shutdown waits for it.
