@@ -891,12 +891,15 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 /* Content keyed to what it shows: the new content cross-fades in. Its
    children keep the spacing of the page they would otherwise sit in. */
 .m-swap { display: flex; flex-direction: column; gap: var(--m-gap); animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
+/* Content drawn into the space a hidden placeholder kept: it fades in. */
+.m-arrive { animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
 @media (prefers-reduced-motion: reduce) {
   .m-grow, .m-resize { transition: none; }
   /* The height snaps, so a swapped-out ghost taller than the new content
      fades out inside the box rather than over what follows it. */
   .m-resize:has(> [data-ghost]) { overflow: hidden; overflow: clip; }
   .m-grow[data-open] > .m-grow__clip > .m-grow__pad, .m-resize > * { animation: m-fade-in 200ms ease-out; }
+  .m-arrive { animation: m-fade-in 200ms ease-out; }
   .m-grow[data-leaving] { grid-template-rows: 1fr; }
   .m-grow[data-leaving] > .m-grow__clip > .m-grow__pad { animation: m-fade-out 200ms ease-out forwards; }
 }
