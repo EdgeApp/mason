@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
@@ -44,6 +44,33 @@ export function githubLfs(remote: {
 
 const sha = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/
 
+/** A branch of a mirror: its name and its head's committer date, in seconds. */
+export interface MirrorBranch {
+  name: string
+  at: number
+}
+
+/** A repository with no mirror yet whose first fetch failed. */
+export class MirrorUnavailable extends Error {}
+
+/** The clock a mirror's branch refresh reads: real by default, fake in tests. */
+export interface MirrorClock {
+  now: () => number
+  /** Resolves once `ms` have passed. */
+  after: (ms: number) => Promise<void>
+}
+
+const realClock: MirrorClock = {
+  now: () => Date.now(),
+  after: async (ms) =>
+    await new Promise((resolve) => setTimeout(resolve, ms).unref()),
+}
+
+/** How old a mirror's last fetch may be before a branch read refreshes it. */
+export const BRANCHES_STALE_MS = 60_000
+/** How long a branch refresh's fetch may take. */
+export const BRANCHES_FETCH_MS = 20_000
+
 /**
  * Bare mirrors of each project's repositories in `<data>/mirrors`. The master
  * is the only node with repository credentials; workers fetch from these
@@ -51,9 +78,18 @@ const sha = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/
  */
 export class Mirrors {
   private readonly locks = new Map<string, Promise<unknown>>()
+  /** When each mirror last fetched every branch, by its directory. */
+  private readonly fetchedAt = new Map<string, number>()
+  /** The branch refresh under way, by mirror directory. */
+  private readonly refreshing = new Map<string, Promise<void>>()
+  /** The branches each mirror's last read listed, by its directory. */
+  private readonly listed = new Map<string, MirrorBranch[]>()
+  /** The mirrors whose first fetch is under way. */
+  private readonly creating = new Set<string>()
   constructor(
     readonly root: string,
     private readonly remote: RemoteResolver,
+    private readonly clock: MirrorClock = realClock,
   ) {}
 
   dir(project: string, repository: string): string {
@@ -78,11 +114,12 @@ export class Mirrors {
     dir: string,
     args: string[],
     env: NodeJS.ProcessEnv = baseEnvironment(),
+    timeout = 30 * 60 * 1000,
   ): Promise<string> {
     const { stdout } = await run('git', ['-C', dir, ...args], {
       env: { ...env, GIT_TERMINAL_PROMPT: '0' },
       maxBuffer: 16 * 1024 * 1024,
-      timeout: 30 * 60 * 1000,
+      timeout,
     })
     return stdout.trim()
   }
@@ -119,25 +156,8 @@ export class Mirrors {
         (await this.has(project, repository, want.commit))
       )
         return want.commit
-      if (!existsSync(dir)) {
-        mkdirSync(dir, { recursive: true, mode: 0o700 })
-        await this.git(dir, ['init', '--bare', '--quiet'])
-        await this.git(dir, ['config', 'uploadpack.allowAnySHA1InWant', 'true'])
-        await this.git(dir, ['config', 'uploadpack.allowFilter', 'true'])
-      }
       const remote = await this.remote(repository)
-      await this.git(
-        dir,
-        [
-          'fetch',
-          '--quiet',
-          '--prune',
-          remote.url,
-          '+refs/heads/*:refs/heads/*',
-          '+refs/tags/*:refs/tags/*',
-        ],
-        remote.env,
-      )
+      await this.fetchAll(dir, remote)
       if (
         want.commit != null &&
         !(await this.has(project, repository, want.commit))
@@ -166,6 +186,128 @@ export class Mirrors {
         })
       return undefined
     })
+  }
+
+  /** Makes the bare mirror if it is missing, then fetches every branch and tag into it. */
+  private async fetchAll(
+    dir: string,
+    remote: Remote,
+    timeout?: number,
+  ): Promise<void> {
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      await this.git(dir, ['init', '--bare', '--quiet'])
+      await this.git(dir, ['config', 'uploadpack.allowAnySHA1InWant', 'true'])
+      await this.git(dir, ['config', 'uploadpack.allowFilter', 'true'])
+    }
+    const started = this.clock.now()
+    await this.git(
+      dir,
+      [
+        'fetch',
+        '--quiet',
+        '--prune',
+        remote.url,
+        '+refs/heads/*:refs/heads/*',
+        '+refs/tags/*:refs/tags/*',
+      ],
+      remote.env,
+      timeout,
+    )
+    this.fetchedAt.set(dir, started)
+  }
+
+  /**
+   * The repository's branches as the mirror holds them, newest committer
+   * date first. It reads the refs as they stand, outside the mirror's lock,
+   * and never waits on a fetch, except for a repository with no mirror yet,
+   * whose first fetch it awaits (`MirrorUnavailable` when that fails). When
+   * the last fetch, an `ensure` included, is over a minute old, it starts
+   * one refresh in the background that concurrent reads share.
+   */
+  async branches(project: string, repository: string): Promise<MirrorBranch[]> {
+    const dir = this.dir(project, repository)
+    const at = this.fetchedAt.get(dir)
+    if (!existsSync(dir) || this.creating.has(dir))
+      await this.refresh(dir, repository).catch((error: unknown) => {
+        throw new MirrorUnavailable(
+          `The master cannot fetch ${repositoryName(repository)}: ${(error as Error).message}`,
+        )
+      })
+    // A mirror from before a restart has no fetch time: it refreshes too.
+    else if (at == null || this.clock.now() - at > BRANCHES_STALE_MS)
+      this.refresh(dir, repository).catch(() => undefined)
+    const listed = await this.git(dir, [
+      'for-each-ref',
+      '--sort=-committerdate',
+      '--format=%(refname:short)%09%(committerdate:unix)',
+      'refs/heads',
+    ])
+    const branches = listed
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => {
+        const tab = line.lastIndexOf('\t')
+        return { name: line.slice(0, tab), at: Number(line.slice(tab + 1)) }
+      })
+    this.listed.set(dir, branches)
+    return branches
+  }
+
+  /** The branches the mirror's last `branches` read listed, if any. */
+  lastBranches(
+    project: string,
+    repository: string,
+  ): MirrorBranch[] | undefined {
+    return this.listed.get(this.dir(project, repository))
+  }
+
+  /**
+   * One fetch of every branch, shared by the reads that ask while it runs.
+   * It waits its turn behind an `ensure`, and skips the fetch when one
+   * landed within the last minute; the fetch has 20 seconds.
+   */
+  private async refresh(dir: string, repository: string): Promise<void> {
+    const running = this.refreshing.get(dir)
+    if (running != null) return await running
+    const refresh = this.locked(dir, async () => {
+      const at = this.fetchedAt.get(dir)
+      if (
+        existsSync(dir) &&
+        at != null &&
+        this.clock.now() - at <= BRANCHES_STALE_MS
+      )
+        return
+      const created = !existsSync(dir)
+      if (created) this.creating.add(dir)
+      let expired = false
+      const fetched = (async (): Promise<'fetched'> => {
+        const remote = await this.remote(repository)
+        if (!expired) await this.fetchAll(dir, remote, BRANCHES_FETCH_MS)
+        return 'fetched'
+      })()
+      try {
+        const outcome = await Promise.race([
+          fetched,
+          this.clock.after(BRANCHES_FETCH_MS).then(() => 'expired' as const),
+        ])
+        if (outcome === 'expired') {
+          expired = true
+          fetched.catch(() => undefined)
+          throw new Error(
+            `the fetch took over ${BRANCHES_FETCH_MS / 1000} seconds`,
+          )
+        }
+      } catch (error) {
+        // A first fetch that failed leaves no empty mirror behind.
+        if (created) rmSync(dir, { recursive: true, force: true })
+        throw error
+      } finally {
+        this.creating.delete(dir)
+      }
+    }).finally(() => this.refreshing.delete(dir))
+    this.refreshing.set(dir, refresh)
+    return await refresh
   }
 
   /** `git upload-pack` on a mirror, for one worker fetch over its link. */
