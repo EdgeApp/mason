@@ -14,6 +14,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -2216,6 +2217,14 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'document.querySelector(\'form[name="request-run"]\') != null',
         'the sheet',
       )
+      // A run made with no app ID requests again with the Masonfile deciding.
+      assert.equal(
+        await value(
+          b,
+          'document.querySelector(\'form[name="request-run"] select[name="app"]\').selectedOptions[0].textContent',
+        ),
+        'Masonfile decides',
+      )
       await b.script(
         "const s = document.querySelector('form[name=\"request-run\"] select[name=\"workflow\"]'); if (![...s.options].some((o) => o.value === 'release')) throw new Error('The workflows are ' + [...s.options].map((o) => o.value)); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'release'); s.dispatchEvent(new Event('change', { bubbles: true }))",
       )
@@ -2238,6 +2247,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       const job = master.run(id) as Json
       assert.equal(job.workflow, 'release')
+      assert.equal(job.appId, undefined, 'no app ID was sent')
       note(
         `$ Request run: master, release, channel testers\n  → /runs/${id} (Run ${job.number})`,
       )
@@ -2366,6 +2376,1096 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       ),
       `no build of ${run.id} on Beta's develop: ${text}`,
     )
+  })
+
+  /** The Request run sheet's form and its fields. */
+  const SHEET = 'form[name="request-run"]'
+  const BRANCH_FIELD = `${SHEET} input[name="branch"]`
+  const APP_FIELD = `${SHEET} select[name="app"]`
+  const WORKFLOW_FIELD = `${SHEET} select[name="workflow"]`
+  /** The branch names the open list shows, in order. */
+  const LISTED =
+    "[...document.querySelectorAll('.m-combo__list [role=option] .m-t-mono')].map((e) => e.textContent).join()"
+  /** The open list's groups, in order, each with its branches. */
+  const GROUPED =
+    "[...document.querySelectorAll('.m-combo__list .m-palette__group')].map((g) => g.getAttribute('aria-label') + ': ' + [...g.querySelectorAll('[role=option] .m-t-mono')].map((e) => e.textContent).join(' ')).join(' | ')"
+  /** The header's Request run. */
+  const HEADER_REQUEST = '.m-page__actions button[aria-haspopup="dialog"]'
+
+  /**
+   * Starts sampling `read` (a function body returning an object) on every
+   * frame for `ms`, its first frame taken before `act` (a page script) runs;
+   * each frame carries `t`, its milliseconds from the start.
+   */
+  const startFrames = async (
+    b: Browser,
+    read: string,
+    ms: number,
+    act = '',
+  ): Promise<void> => {
+    await b.script(`
+      const t0 = performance.now()
+      const state = { list: [], done: false }
+      window.masonSample = state
+      const read = () => {
+        let frame
+        try { frame = (() => { ${read} })() } catch (error) { frame = { error: String(error) } }
+        frame.t = Math.round(performance.now() - t0)
+        state.list.push(frame)
+        if (performance.now() - t0 < ${ms}) requestAnimationFrame(read)
+        else state.done = true
+      }
+      read()
+      ${act}
+    `)
+  }
+  /** The frames `startFrames` sampled, once it is done. */
+  const collectFrames = async (b: Browser): Promise<Json[]> => {
+    await holds(b, 'window.masonSample?.done === true', 'the sampled frames')
+    return JSON.parse(
+      await value(b, 'JSON.stringify(window.masonSample.list)'),
+    ) as Json[]
+  }
+  const sampleFrames = async (
+    b: Browser,
+    read: string,
+    ms: number,
+    act = '',
+  ): Promise<Json[]> => {
+    await startFrames(b, read, ms, act)
+    return await collectFrames(b)
+  }
+  /** The frames as a tab-separated table, under a heading. */
+  const frameTable = (title: string, frames: Json[]): string => {
+    const keys = [
+      ...new Set(frames.flatMap((frame) => Object.keys(frame))),
+    ].filter((key) => key !== 't')
+    return [
+      `# ${title}, ${frames.length} frames`,
+      ['t_ms', ...keys].join('\t'),
+      ...frames.map((frame) =>
+        [frame.t, ...keys.map((key) => JSON.stringify(frame[key]))].join('\t'),
+      ),
+      '',
+    ].join('\n')
+  }
+  /** A value that moves from its first to its last over several frames, never in one step. */
+  const movesSmoothly = (values: number[], what: string): void => {
+    const from = values[0]!
+    const to = values.at(-1)!
+    const low = Math.min(from, to)
+    const high = Math.max(from, to)
+    assert(high - low > 0, `${what} moves: ${from} → ${to}`)
+    const near = (high - low) * 0.02
+    const between = values.filter((v) => v > low + near && v < high - near)
+    assert(
+      between.length >= 2,
+      `${what}: ${between.length} frames between (${values.join(' ')})`,
+    )
+    const steps = values.slice(1).map((v, n) => Math.abs(v - values[n]!))
+    assert(
+      Math.max(...steps) < (high - low) * 0.8,
+      `${what} moves in one step: ${values.join(' ')}`,
+    )
+  }
+
+  /**
+   * Records the browser's screen while `during` runs (the driver's CDP
+   * screencast, an MP4) and keeps it in the artifacts as a WebM.
+   */
+  const recorded = async (
+    b: Browser,
+    file: string,
+    during: () => Promise<void>,
+  ): Promise<void> => {
+    const stem = file.replace(/\.webm$/, '')
+    await b.command('startRecording', { path: `${stem}.mp4` })
+    let saved: string | undefined
+    try {
+      await during()
+    } finally {
+      const stopped = (await b.command('stopRecording')) as {
+        data?: { path?: string }
+      }
+      saved = stopped?.data?.path
+    }
+    const output = path.join(realpathSync(parent!), 'mason-output')
+    const name = path.basename(saved ?? `${stem}.mp4`)
+    const found = readdirSync(output, { recursive: true })
+      .map(String)
+      .filter((entry) => path.basename(entry) === name)
+      .map((entry) => path.join(output, entry))
+    assert(found.length > 0, `no recording ${name} under ${output}`)
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-i',
+      found[0]!,
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      '36',
+      '-an',
+      path.join(artifacts!, file),
+    ])
+  }
+
+  /** Opens the header's Request run and waits for the modal sheet. */
+  const openRequestSheet = async (b: Browser): Promise<void> => {
+    await holds(
+      b,
+      `document.querySelector(${JSON.stringify(`${HEADER_REQUEST}:not([disabled])`)}) != null && document.querySelector('dialog .m-formsheet') == null`,
+      'Request run in the header, the sheet closed',
+    )
+    await b.tap(HEADER_REQUEST)
+    await holds(
+      b,
+      `document.querySelector(${JSON.stringify(SHEET)}) != null && document.querySelector('dialog:modal .m-formsheet') != null`,
+      'the sheet',
+    )
+  }
+  /** Sets the branch as typing would, then closes the list the typing opened. */
+  const setBranch = async (b: Browser, text: string): Promise<void> => {
+    await b.tap(BRANCH_FIELD)
+    await fill(b, BRANCH_FIELD, text)
+    await b.command('pressKey', { key: 'Escape' })
+    await holds(
+      b,
+      "document.querySelector('.m-combo__list') == null",
+      'the list closed',
+    )
+  }
+  /** Presses Cancel, and Discard when the sheet asks, until it has gone. */
+  const closeRequestSheet = async (b: Browser): Promise<void> => {
+    await press(b, 'Cancel', '.m-formsheet__foot')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    if (
+      (await value(b, "document.querySelector('.m-alert') != null")) === 'true'
+    )
+      await press(b, 'Discard', '.m-alert')
+    await holds(
+      b,
+      "document.querySelector('dialog .m-formsheet') == null",
+      'the sheet gone',
+    )
+  }
+  /** A run's end, through the master. */
+  const finished = async (id: string): Promise<Json> =>
+    await c.until(
+      () => {
+        const run = c.master.master!.run(id) as Json
+        return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+          run.status,
+        )
+          ? run
+          : undefined
+      },
+      120_000,
+      `run ${id}`,
+    )
+  let alphaOnFeature: Json | undefined
+  /** `build` for alpha on feature/alpha: N12's run, or one requested through the API. */
+  const buildAlphaOnFeature = async (): Promise<Json> => {
+    if (alphaOnFeature != null) return alphaOnFeature
+    const created = await c.api('POST', '/api/v2/runs', {
+      project: 'fixture',
+      branch: 'feature/alpha',
+      workflow: 'build',
+      appId: ALPHA,
+    })
+    assert.equal(created.status, 202, created.text)
+    const run = await finished(String(created.json.id))
+    assert.equal(
+      run.status,
+      'succeeded',
+      c.master.master!.scheduler.logs(run.id),
+    )
+    alphaOnFeature = run
+    runs['build@feature/alpha'] = run
+    return run
+  }
+
+  /** Each frame of the list: shown, leaving, its look, its place and the input's. */
+  const LIST_FRAME = `
+    const list = document.querySelector('.m-combo__list')
+    const input = document.querySelector(${JSON.stringify(BRANCH_FIELD)})
+    const s = list && getComputedStyle(list)
+    return {
+      list: list != null,
+      leaving: list ? list.hasAttribute('data-leaving') : null,
+      opacity: s ? Number(Number(s.opacity).toFixed(3)) : -1,
+      transform: s ? s.transform : '',
+      top: list ? Math.round(list.getBoundingClientRect().top * 10) / 10 : -1,
+      inputBottom: Math.round(input.getBoundingClientRect().bottom * 10) / 10,
+      toggle: getComputedStyle(document.querySelector('.m-combo__toggle .m-icon')).transform,
+      value: input.value,
+    }`
+  /** Each frame of a leaving overlay, `window.masonDialog`: its state, its surface's and its scrim's looks, and where focus is. */
+  const exitFrame = (surface: string, focus: string): string => `
+    const d = window.masonDialog
+    const s = d.querySelector(${JSON.stringify(surface)})
+    const scrim = d.querySelector('.m-scrim')
+    const box = scrim && scrim.getBoundingClientRect()
+    return {
+      present: d.isConnected,
+      popover: d.isConnected && d.matches(':popover-open'),
+      modal: d.isConnected && d.matches(':modal'),
+      inert: d.hasAttribute('inert'),
+      surface: s && d.isConnected ? Number(Number(getComputedStyle(s).opacity).toFixed(3)) : -1,
+      scrim: scrim && d.isConnected ? Number(Number(getComputedStyle(scrim).opacity).toFixed(3)) : -1,
+      transform: s && d.isConnected ? getComputedStyle(s).transform : '',
+      viewport: box != null && d.isConnected && Math.round(box.width) === innerWidth && Math.round(box.height) === innerHeight,
+      focus: document.activeElement === ${focus},
+    }`
+  /** The frames of an overlay's exit, from the first after the press until it was removed. */
+  const checkExit = (frames: Json[], what: string): Json[] => {
+    const leaving = frames.slice(1).filter((frame) => frame.present === true)
+    assert(leaving.length >= 3, `${what}: ${leaving.length} frames of exit`)
+    assert.equal(frames.at(-1)!.present, false, `${what} was removed`)
+    for (const frame of leaving) {
+      assert.equal(frame.popover, true, `${what} is a popover at ${frame.t} ms`)
+      assert.equal(frame.modal, false, `${what} is not modal at ${frame.t} ms`)
+      assert.equal(frame.inert, true, `${what} is inert at ${frame.t} ms`)
+    }
+    movesSmoothly(
+      [1, ...leaving.map((frame) => frame.surface as number)],
+      `${what}’s surface opacity`,
+    )
+    movesSmoothly(
+      [1, ...leaving.map((frame) => frame.scrim as number)],
+      `${what}’s scrim opacity`,
+    )
+    assert(
+      leaving.at(-1)!.surface <= 0.05,
+      `${what}’s surface ends at ${leaving.at(-1)!.surface}`,
+    )
+    assert(
+      leaving.at(-1)!.scrim <= 0.05,
+      `${what}’s scrim ends at ${leaving.at(-1)!.scrim}`,
+    )
+    return leaving
+  }
+
+  it('N12 Request run chooses an app ID, then a branch from a combobox; the app ID reaches the Masonfile and a branch that does not build it fails at setup; the sheet and its Alert leave as they came, and a narrow sheet’s drag springs back', async () => {
+    const master = c.master.master!
+    const log = 'request-run-n12.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const b = await browser('mason-n12', c.master, '1440x900')
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      await b.open('/projects/fixture')
+      // 1. App ID first, on the project's first app ID, above Branch.
+      await openRequestSheet(b)
+      const appField = `document.querySelector(${JSON.stringify(APP_FIELD)})`
+      assert.equal(await value(b, `${appField}.value`), ALPHA)
+      assert.equal(
+        await value(
+          b,
+          `[...${appField}.options].map((o) => o.textContent).join('|')`,
+        ),
+        `Alpha — ${ALPHA}|Beta — ${BETA}|Masonfile decides`,
+      )
+      assert.equal(
+        await value(
+          b,
+          `${appField}.getBoundingClientRect().bottom <= document.querySelector(${JSON.stringify(BRANCH_FIELD)}).getBoundingClientRect().top`,
+        ),
+        'true',
+      )
+      await fill(b, WORKFLOW_FIELD, 'build')
+      await b.shot('request-run-sheet-after.png')
+      note(
+        `$ Request run on /projects/fixture: App ID ${ALPHA} (Alpha, the first), above Branch; Workflow build`,
+      )
+
+      const workflowBox = `(() => { const r = document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).closest('.m-field').getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round).join() })()`
+      const comboSteps = async (checking: boolean): Promise<void> => {
+        const smooth = checking ? movesSmoothly : (): void => undefined
+        const check = (ok: boolean, message: string): void => {
+          if (checking) assert(ok, message)
+        }
+        const log = (line: string): void => {
+          if (checking) note(line)
+        }
+        // 7. The list opening from ▾, sampled: it pops in under the input and ▾ turns.
+        await setBranch(b, '')
+        const opening = await sampleFrames(
+          b,
+          LIST_FRAME,
+          700,
+          "document.querySelector('.m-combo__toggle').click()",
+        )
+        log(frameTable('N12 step 7: the list opening from ▾', opening))
+        const shown = opening.filter((frame) => frame.list === true)
+        check(shown.length > 3, 'the list was drawn')
+        check(shown[0]!.opacity < 0.9, `it enters at ${shown[0]!.opacity}`)
+        assert.equal(shown.at(-1)!.opacity, 1)
+        // It pops in over --m-dur-fast (150 ms): drawn first below full opacity.
+        check(
+          shown.some((frame) => frame.opacity < 0.9) &&
+            shown.some((frame) => frame.opacity === 1),
+          'the list fades in',
+        )
+        check(
+          Math.abs(shown.at(-1)!.top - (shown.at(-1)!.inputBottom + 4)) <= 1,
+          'the list sits under the input',
+        )
+        assert.notEqual(shown.at(-1)!.toggle, 'none', '▾ turned')
+        // ↓/↑ move the active option.
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'up' })
+        await holds(
+          b,
+          "document.querySelector('.m-combo__list [role=option]')?.getAttribute('aria-selected') === 'true' && document.querySelector('input[name=branch]').getAttribute('aria-activedescendant') === document.querySelector('.m-combo__list [role=option]').id",
+          '↓ ↓ ↑ back on the first option',
+        )
+        log(`$ ▾ lists ${await value(b, GROUPED)}`)
+        await b.command('pressKey', { key: 'Escape' })
+        await holds(
+          b,
+          "document.querySelector('.m-combo__list') == null",
+          'closed',
+        )
+        // 2. Typing filters the list, which overlays the sheet without moving it.
+        const before = await value(b, workflowBox)
+        await b.command('inputText', { text: 'fea' })
+        await holds(
+          b,
+          `${LISTED} === 'feature/beta,feature/alpha'`,
+          'the feature branches, newest first',
+        )
+        const after = await value(b, workflowBox)
+        log(
+          `$ type "fea": ${await value(b, LISTED)}; Workflow's box ${before} before, ${after} with the list open`,
+        )
+        assert.equal(after, before)
+        // 3. ↓ ↓ Enter picks feature/alpha; the list leaves, sampled.
+        await startFrames(b, LIST_FRAME, 1500)
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'Enter' })
+        const picking = await collectFrames(b)
+        log(
+          frameTable(
+            'N12 step 3: ↓ ↓ Enter, the list leaving on the pick',
+            picking,
+          ),
+        )
+        await holds(
+          b,
+          `document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value === 'feature/alpha' && document.querySelector('.m-combo__list') == null && document.querySelector('dialog:modal .m-formsheet') != null`,
+          'feature/alpha picked, the list gone, the sheet open',
+        )
+        const leavingOnPick = picking.filter((frame) => frame.leaving === true)
+        check(
+          leavingOnPick.length >= 1,
+          `the list left over ${leavingOnPick.length} frames`,
+        )
+        check(
+          leavingOnPick.some(
+            (frame) => frame.opacity > 0.05 && frame.opacity < 0.95,
+          ),
+          'the list faded out',
+        )
+        // Typed text kept on Esc; the list leaves, the sheet stays.
+        await fill(b, BRANCH_FIELD, '')
+        await b.command('inputText', { text: 'newthing' })
+        await holds(
+          b,
+          "document.body.textContent.includes('Nothing matches.')",
+          'Nothing matches.',
+        )
+        await startFrames(b, LIST_FRAME, 1000)
+        await b.command('pressKey', { key: 'Escape' })
+        const escaping = await collectFrames(b)
+        log(frameTable('N12 step 3: Esc, the list leaving', escaping))
+        await holds(
+          b,
+          `document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value === 'newthing' && document.querySelector('.m-combo__list') == null && document.querySelector('dialog:modal .m-formsheet') != null`,
+          'newthing kept, the list gone, the sheet open',
+        )
+        check(
+          escaping.some(
+            (frame) =>
+              frame.leaving === true &&
+              frame.opacity > 0.05 &&
+              frame.opacity < 0.95,
+          ),
+          'the list faded out on Esc',
+        )
+        // 8. The Parameters fieldset grows in for release and out for build.
+        const PARAMS_FRAME = `
+          const grow = document.querySelector(${JSON.stringify(`${SHEET} > .m-grow`)})
+          return { height: Math.round(grow.getBoundingClientRect().height * 10) / 10, open: grow.hasAttribute('data-open') }`
+        const setWorkflow = (name: string): string =>
+          `const s = document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, ${JSON.stringify(name)}); s.dispatchEvent(new Event('change', { bubbles: true }))`
+        const growing = await sampleFrames(
+          b,
+          PARAMS_FRAME,
+          800,
+          setWorkflow('release'),
+        )
+        log(
+          frameTable(
+            'N12 step 8: build → release, the Parameters fieldset growing in',
+            growing,
+          ),
+        )
+        smooth(
+          growing.map((frame) => frame.height as number),
+          'the Parameters fieldset growing in',
+        )
+        const shrinking = await sampleFrames(
+          b,
+          PARAMS_FRAME,
+          800,
+          setWorkflow('build'),
+        )
+        log(
+          frameTable(
+            'N12 step 8: release → build, the Parameters fieldset shrinking out',
+            shrinking,
+          ),
+        )
+        smooth(
+          shrinking.map((frame) => frame.height as number),
+          'the Parameters fieldset shrinking out',
+        )
+      }
+      // Sampled without a recording (a screencast slows the page's frames), then recorded.
+      await comboSteps(true)
+      await recorded(
+        b,
+        'branch-combobox-open.webm',
+        async () => await comboSteps(false),
+      )
+
+      // 9. "Enter a branch." grows in under Branch, and out as a branch is typed.
+      const errorSteps = async (checking: boolean): Promise<void> => {
+        const smooth = checking ? movesSmoothly : (): void => undefined
+        const log = (line: string): void => {
+          if (checking) note(line)
+        }
+        await setBranch(b, '')
+        const ERROR_FRAME = `
+          const field = document.querySelector(${JSON.stringify(BRANCH_FIELD)}).closest('.m-field')
+          const grow = field.querySelector(':scope > .m-grow:last-child')
+          return {
+            error: Math.round(grow.getBoundingClientRect().height * 10) / 10,
+            workflowTop: Math.round(document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).getBoundingClientRect().top * 10) / 10,
+          }`
+        const growing = await sampleFrames(
+          b,
+          ERROR_FRAME,
+          800,
+          "document.querySelector('.m-formsheet__foot .m-btn--primary').click()",
+        )
+        log(
+          frameTable(
+            'N12 step 9: Request with no branch, "Enter a branch." growing in',
+            growing,
+          ),
+        )
+        await holds(
+          b,
+          "document.body.textContent.includes('Enter a branch.')",
+          'Enter a branch.',
+        )
+        smooth(
+          growing.map((frame) => frame.workflowTop as number),
+          'Workflow moving down',
+        )
+        const shrinking = await sampleFrames(
+          b,
+          ERROR_FRAME,
+          800,
+          `const e = document.querySelector(${JSON.stringify(BRANCH_FIELD)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, 'f'); e.dispatchEvent(new Event('input', { bubbles: true }))`,
+        )
+        log(
+          frameTable(
+            'N12 step 9: a branch typed, "Enter a branch." shrinking out',
+            shrinking,
+          ),
+        )
+        smooth(
+          shrinking.map((frame) => frame.workflowTop as number),
+          'Workflow moving back up',
+        )
+        await b.command('pressKey', { key: 'Escape' })
+      }
+      // Sampled without a recording (a screencast slows the page's frames), then recorded.
+      await errorSteps(true)
+      await recorded(
+        b,
+        'request-run-error-grow.webm',
+        async () => await errorSteps(false),
+      )
+
+      // 4. alpha, feature/alpha, build: the run succeeds and names its app ID.
+      await setBranch(b, 'feature/alpha')
+      await fill(b, APP_FIELD, ALPHA)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      await b.script('window.__n12 = true')
+      await b.tap('.m-formsheet__foot .m-btn--primary')
+      await holds(
+        b,
+        "location.pathname.startsWith('/runs/') && window.__n12 === true",
+        'the new run, in the same page',
+      )
+      const alphaId = decodeURIComponent(
+        String(await value(b, 'location.pathname')).replace('/runs/', ''),
+      )
+      const alpha = await finished(alphaId)
+      assert.equal(alpha.status, 'succeeded', master.scheduler.logs(alphaId))
+      assert.equal(alpha.appId, ALPHA)
+      await holds(
+        b,
+        `document.querySelector('.m-run__meta [data-app-id="${ALPHA}"]') != null`,
+        'the run page naming its app ID',
+      )
+      alphaOnFeature = alpha
+      runs['build@feature/alpha'] = alpha
+      note(
+        `$ Request run: ${ALPHA}, feature/alpha, build → /runs/${alphaId} (Run ${alpha.number}) ${alpha.status}; its page names ${ALPHA}`,
+      )
+
+      // 5. beta, feature/alpha, build: its own setup, which fails the check.
+      await b.open('/projects/fixture')
+      await openRequestSheet(b)
+      await fill(b, APP_FIELD, BETA)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      await setBranch(b, 'feature/alpha')
+      await b.script('window.__n12 = true')
+      await b.tap('.m-formsheet__foot .m-btn--primary')
+      await holds(
+        b,
+        "location.pathname.startsWith('/runs/') && window.__n12 === true",
+        'the beta run',
+      )
+      const betaId = decodeURIComponent(
+        String(await value(b, 'location.pathname')).replace('/runs/', ''),
+      )
+      const beta = await finished(betaId)
+      const reason = `build on feature/alpha does not build ${BETA}`
+      assert.equal(beta.status, 'failed')
+      const setupLog = master.scheduler.logs(betaId)
+      assert(
+        String(setupLog).includes(reason) ||
+          String(beta.reason).includes(reason),
+        `${beta.reason}\n${setupLog}`,
+      )
+      const keys = master.database.db
+        .prepare('SELECT id, graph_key FROM jobs WHERE id IN (?,?)')
+        .all(alphaId, betaId) as Array<{ id: string; graph_key: string | null }>
+      const keyOf = (id: string): string | null =>
+        keys.find((row) => row.id === id)?.graph_key ?? null
+      assert.notEqual(keyOf(alphaId), null)
+      assert.equal(keyOf(betaId), null, 'the failed run keeps no graph')
+      await holds(
+        b,
+        `document.body.textContent.includes(${JSON.stringify(reason)})`,
+        'the reason on the run page',
+      )
+      note(
+        `$ Request run: ${BETA}, feature/alpha, build → /runs/${betaId} (Run ${beta.number}) ${beta.status}: ${reason}; graph keys: ${alphaId} ${keyOf(alphaId)}, ${betaId} ${keyOf(betaId)} (its own setup)`,
+      )
+
+      // 6. The same through the API, logged.
+      const apiLog = path.join(artifacts!, 'app-run-request.log')
+      const body = {
+        project: 'fixture',
+        branch: 'feature/alpha',
+        workflow: 'build',
+        appId: BETA,
+      }
+      const created = await c.api('POST', '/api/v2/runs', body)
+      assert.equal(created.status, 202, created.text)
+      assert.equal(created.json.appId, BETA)
+      const viaApi = await finished(String(created.json.id))
+      writeFileSync(
+        apiLog,
+        [
+          `$ curl -X POST ${origin(c.master)}/api/v2/runs -H 'authorization: Bearer <admin key>' -H 'content-type: application/json' -d '${JSON.stringify(body)}'`,
+          `HTTP ${created.status}`,
+          JSON.stringify(created.json, null, 2),
+          `$ curl ${origin(c.master)}/api/v2/runs/${created.json.id}  # once it ended`,
+          JSON.stringify(
+            {
+              id: viaApi.id,
+              number: viaApi.number,
+              status: viaApi.status,
+              appId: viaApi.appId,
+              reason: viaApi.reason,
+            },
+            null,
+            2,
+          ),
+          `# the setup's log:`,
+          String(master.scheduler.logs(String(created.json.id)))
+            .split('\n')
+            .filter((line) => line.includes('does not build'))
+            .join('\n'),
+          `# the sheet's runs: ${ALPHA} on feature/alpha → ${alphaId} ${alpha.status}; ${BETA} on feature/alpha → ${betaId} ${beta.status}: ${reason}`,
+          '',
+        ].join('\n'),
+      )
+      assert.equal(viaApi.status, 'failed')
+
+      // 10. Opened unchanged and cancelled: the sheet leaves as it came.
+      await b.open('/projects/fixture')
+      await holds(
+        b,
+        `document.querySelector(${JSON.stringify(`${HEADER_REQUEST}:not([disabled])`)}) != null`,
+        'Request run',
+      )
+      const entering = await sampleFrames(
+        b,
+        `const d = document.querySelector('dialog .m-formsheet')?.closest('dialog')
+         return d == null ? { present: false } : {
+           present: true,
+           modal: d.matches(':modal'),
+           surface: Number(Number(getComputedStyle(d.querySelector('.m-formsheet')).opacity).toFixed(3)),
+           scrim: Number(Number(getComputedStyle(d.querySelector('.m-scrim')).opacity).toFixed(3)),
+         }`,
+        700,
+        `document.querySelector(${JSON.stringify(HEADER_REQUEST)}).click()`,
+      )
+      const opened = entering.filter((frame) => frame.present === true)
+      assert(
+        opened.length >= 3 && opened[0]!.scrim < 0.6,
+        `the scrim fades in from ${opened[0]?.scrim}`,
+      )
+      movesSmoothly(
+        opened.map((frame) => frame.scrim as number),
+        'the scrim fading in',
+      )
+      await holds(
+        b,
+        `document.querySelector(${JSON.stringify(SHEET)}) != null`,
+        'the sheet',
+      )
+      await b.script(
+        "window.masonDialog = document.querySelector('dialog .m-formsheet').closest('dialog')",
+      )
+      const exit = await sampleFrames(
+        b,
+        exitFrame(
+          '.m-formsheet',
+          `document.querySelector(${JSON.stringify(HEADER_REQUEST)})`,
+        ),
+        1200,
+        "[...document.querySelectorAll('.m-formsheet__foot button')].find((e) => e.textContent.includes('Cancel')).click()",
+      )
+      const leaving = checkExit(exit, 'the Request run sheet')
+      assert(
+        leaving.every((frame) => frame.focus === true),
+        'focus back on Request run from the first frame',
+      )
+      assert(
+        leaving.every((frame) => frame.viewport === true),
+        'the scrim covers the viewport',
+      )
+      assert(
+        leaving.some((frame) => /matrix\(0\.9/.test(String(frame.transform))),
+        'the surface scales down',
+      )
+      writeFileSync(
+        path.join(artifacts!, 'request-run-sheet-exit.log'),
+        [
+          frameTable(
+            'N12 step 10: Request run opened from the header of /projects/fixture at 1440x900 (the scrim and surface entering)',
+            entering,
+          ),
+          frameTable(
+            'N12 step 10: Cancel on the unchanged sheet, until its <dialog> is removed',
+            exit,
+          ),
+          `${leaving.length} frames of exit; surface ${leaving.map((f) => f.surface).join(' ')}; scrim ${leaving.map((f) => f.scrim).join(' ')}`,
+          `every leaving frame: :popover-open ${leaving.every((f) => f.popover)}, not :modal ${leaving.every((f) => !f.modal)}, inert ${leaving.every((f) => f.inert)}, focus on Request run ${leaving.every((f) => f.focus)}, scrim box = viewport ${leaving.every((f) => f.viewport)}`,
+          `last frame before removal: surface ${leaving.at(-1)!.surface}, scrim ${leaving.at(-1)!.scrim}`,
+          '',
+        ].join('\n'),
+      )
+
+      // 11. A changed sheet: Cancel asks, and Keep editing's Alert leaves over the modal sheet.
+      await openRequestSheet(b)
+      await setBranch(b, 'feature/beta')
+      await press(b, 'Cancel', '.m-formsheet__foot')
+      await holds(
+        b,
+        "document.querySelector('dialog:modal .m-alert') != null",
+        'Discard your changes?',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await b.script(
+        "window.masonDialog = document.querySelector('.m-alert').closest('dialog')",
+      )
+      const keep = await sampleFrames(
+        b,
+        exitFrame(
+          '.m-alert',
+          "[...document.querySelectorAll('.m-formsheet__foot button')].find((e) => e.textContent.includes('Cancel'))",
+        ).replace(
+          'return {',
+          "const sheet = document.querySelector('.m-formsheet'); return { sheet: Number(Number(getComputedStyle(sheet).opacity).toFixed(3)), sheetModal: sheet.closest('dialog').matches(':modal'),",
+        ),
+        900,
+        "[...document.querySelectorAll('.m-alert button')].find((e) => e.textContent.includes('Keep editing')).click()",
+      )
+      const alertLeaving = checkExit(keep, 'the Alert')
+      assert(
+        keep.every((frame) => frame.sheet === 1 && frame.sheetModal === true),
+        'the sheet stays, modal, at opacity 1',
+      )
+      assert.equal(keep.at(-1)!.focus, true, 'focus back on the sheet’s Cancel')
+      writeFileSync(
+        path.join(artifacts!, 'discard-alert-exit.log'),
+        [
+          frameTable(
+            'N12 step 11: Keep editing on "Discard your changes?", until the Alert’s <dialog> is removed',
+            keep,
+          ),
+          `${alertLeaving.length} frames of exit; alert ${alertLeaving.map((f) => f.surface).join(' ')}; its scrim ${alertLeaving.map((f) => f.scrim).join(' ')}`,
+          `every leaving frame: the Alert :popover-open ${alertLeaving.every((f) => f.popover)}, not :modal ${alertLeaving.every((f) => !f.modal)}; the sheet :modal ${keep.every((f) => f.sheetModal)} at opacity 1 ${keep.every((f) => f.sheet === 1)}`,
+          `last frame before removal: alert ${alertLeaving.at(-1)!.surface}, scrim ${alertLeaving.at(-1)!.scrim}; focus on the sheet's Cancel at the end ${keep.at(-1)!.focus}`,
+          '',
+        ].join('\n'),
+      )
+      await closeRequestSheet(b)
+    } finally {
+      await b.close()
+    }
+
+    // 12. A narrow bottom sheet: drags spring back, leave from their offset, and spring back under the Alert.
+    const narrow = await browser('mason-n12-narrow', c.master, '390x844')
+    const dragLog: string[] = []
+    try {
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await narrow.open('/projects/fixture')
+      await openRequestSheet(narrow)
+      const DRAG_FRAME = `
+        const d = window.masonDialog
+        const s = d.querySelector('.m-formsheet')
+        const foot = d.querySelector('.m-formsheet__foot')
+        return {
+          present: d.isConnected,
+          modal: d.isConnected && d.matches(':modal'),
+          popover: d.isConnected && d.matches(':popover-open'),
+          y: d.isConnected ? Math.round(new DOMMatrix(getComputedStyle(s).transform).m42 * 10) / 10 : -1,
+          height: Math.round(s.getBoundingClientRect().height),
+          scrim: d.isConnected ? Number(Number(getComputedStyle(d.querySelector('.m-scrim')).opacity).toFixed(3)) : -1,
+          alert: document.querySelector('.m-alert') != null,
+          footInView: foot != null && foot.getBoundingClientRect().bottom <= innerHeight,
+        }`
+      /** Drags the sheet's head down `distance` px, 10 px a frame, and samples from the release. */
+      const drag = async (distance: number, ms: number): Promise<Json[]> => {
+        await narrow.script(`
+          const head = document.querySelector('.m-formsheet__head')
+          window.masonDialog = head.closest('dialog')
+          const r = head.getBoundingClientRect()
+          const x = r.left + r.width / 2
+          const y = r.top + r.height / 2
+          const fire = (type, dy) => head.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y + dy, pointerId: 7, pointerType: 'touch', isPrimary: true }))
+          const state = { list: [], done: false }
+          window.masonSample = state
+          fire('pointerdown', 0)
+          let dy = 0
+          const sample = () => {
+            const t0 = performance.now()
+            const read = () => {
+              let frame
+              try { frame = (() => { ${DRAG_FRAME} })() } catch (error) { frame = { error: String(error) } }
+              frame.t = Math.round(performance.now() - t0)
+              state.list.push(frame)
+              if (performance.now() - t0 < ${ms}) requestAnimationFrame(read)
+              else state.done = true
+            }
+            fire('pointerup', dy)
+            read()
+          }
+          const move = () => {
+            dy = Math.min(dy + 10, ${distance})
+            fire('pointermove', dy)
+            if (dy < ${distance}) requestAnimationFrame(move)
+            else requestAnimationFrame(() => requestAnimationFrame(sample))
+          }
+          requestAnimationFrame(move)
+        `)
+        return await collectFrames(narrow)
+      }
+      // Short of DRAG_TO_CLOSE: it springs back, still modal.
+      const short = await drag(40, 700)
+      dragLog.push(
+        frameTable(
+          'N12 step 12: a 40 px drag released (short of DRAG_TO_CLOSE, 80 px)',
+          short,
+        ),
+      )
+      assert(Math.abs(short[0]!.y - 40) <= 4, `starts near 40: ${short[0]!.y}`)
+      assert.equal(short.at(-1)!.y, 0)
+      movesSmoothly(
+        short.map((frame) => frame.y as number),
+        'the short drag springing back',
+      )
+      assert(
+        short.every((frame) => frame.modal === true),
+        'still modal',
+      )
+      // Past it on the unchanged sheet: it leaves from where it was dragged.
+      const past = await drag(120, 900)
+      dragLog.push(
+        frameTable(
+          'N12 step 12: a 120 px drag released on the unchanged sheet',
+          past,
+        ),
+      )
+      const sinking = past.filter((frame) => frame.present === true)
+      assert(
+        Math.abs(sinking[0]!.y - 120) <= 6,
+        `starts near 120: ${sinking[0]!.y}`,
+      )
+      assert(
+        sinking.every((frame) => frame.y > 0),
+        'never back at 0',
+      )
+      movesSmoothly(
+        sinking.map((frame) => frame.y as number),
+        'the sheet sinking',
+      )
+      movesSmoothly(
+        sinking.map((frame) => frame.scrim as number),
+        'the scrim fading',
+      )
+      assert(
+        sinking.at(-1)!.scrim <= 0.05,
+        `the scrim ends at ${sinking.at(-1)!.scrim}`,
+      )
+      assert(
+        sinking.at(-1)!.y > sinking[0]!.height * 0.6,
+        'it sank toward its height',
+      )
+      assert.equal(past.at(-1)!.present, false, 'the sheet was removed')
+      // Past it on a changed sheet: the Alert, and the sheet springs back under it.
+      await openRequestSheet(narrow)
+      await narrow.tap(BRANCH_FIELD)
+      await narrow.command('inputText', { text: 'x' })
+      await narrow.command('pressKey', { key: 'Escape' })
+      await holds(
+        narrow,
+        "document.querySelector('.m-combo__list') == null",
+        'the list closed',
+      )
+      const dirty = await drag(120, 900)
+      dragLog.push(
+        frameTable(
+          'N12 step 12: a 120 px drag released on a changed sheet',
+          dirty,
+        ),
+      )
+      assert(
+        dirty.some((frame) => frame.alert === true),
+        'Discard your changes? opened',
+      )
+      assert(
+        Math.abs(dirty[0]!.y - 120) <= 6,
+        `starts near 120: ${dirty[0]!.y}`,
+      )
+      assert.equal(dirty.at(-1)!.y, 0)
+      movesSmoothly(
+        dirty.map((frame) => frame.y as number),
+        'the changed sheet springing back',
+      )
+      assert(
+        dirty.every((frame) => frame.modal === true),
+        'the sheet stays modal',
+      )
+      await narrow.script(
+        "window.masonAlert = document.querySelector('.m-alert').closest('dialog')",
+      )
+      const kept = await sampleFrames(
+        narrow,
+        DRAG_FRAME.replace(
+          'return {',
+          'return { alertPresent: window.masonAlert.isConnected,',
+        ),
+        900,
+        "[...document.querySelectorAll('.m-alert button')].find((e) => e.textContent.includes('Keep editing')).click()",
+      )
+      dragLog.push(
+        frameTable(
+          'N12 step 12: Keep editing, until the Alert’s <dialog> is removed',
+          kept,
+        ),
+      )
+      assert(
+        kept.every((frame) => frame.y === 0),
+        'the sheet stays at 0',
+      )
+      assert.equal(kept.at(-1)!.alertPresent, false, 'the Alert was removed')
+      assert.equal(kept.at(-1)!.footInView, true, 'the footer is on screen')
+      const returnedRules = await value(
+        narrow,
+        "[...document.styleSheets].flatMap((sheet) => [...sheet.cssRules]).filter((rule) => rule.media?.mediaText.includes('prefers-reduced-motion')).flatMap((rule) => [...rule.cssRules]).filter((rule) => rule.selectorText?.includes('[data-returned]')).length",
+      )
+      dragLog.push(
+        `$ reduced-motion rules covering [data-returned]: ${returnedRules}`,
+      )
+      assert(Number(returnedRules) >= 1, returnedRules)
+      await closeRequestSheet(narrow)
+    } finally {
+      writeFileSync(
+        path.join(artifacts!, 'narrow-sheet-drag.log'),
+        `# 390x844, Request run from /projects/fixture's header; drags dispatched as PointerEvents on .m-formsheet__head, 10 px a frame\n${dragLog.join('\n')}\n`,
+      )
+      await narrow.close()
+    }
+  })
+
+  it('N13 the branch list follows the setup’s map: built first, the others, then the unchecked; a branch the app ID is not built from warns', async () => {
+    const master = c.master.master!
+    // 1. The same history with --grep 'N13 ' alone and in the whole file.
+    await buildOnDevelop()
+    await buildAlphaOnFeature()
+    const b = await browser('mason-n13', c.master, '1440x900')
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      await b.open('/projects/fixture')
+      await openRequestSheet(b)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      const showAll = async (): Promise<string> => {
+        await b.script("document.querySelector('.m-combo__toggle').click()")
+        await holds(
+          b,
+          "document.querySelector('.m-combo__list [role=option]') != null",
+          'the list',
+        )
+        return await value(b, GROUPED)
+      }
+      // 2. beta: only develop, under Built.
+      await fill(b, APP_FIELD, BETA)
+      await holds(
+        b,
+        "document.querySelector('.m-combo__list') == null",
+        'closed',
+      )
+      let grouped = await showAll()
+      assert.equal(grouped, `Built ${BETA}: develop`)
+      await b.shot('branch-combobox-beta.png')
+      await b.command('pressKey', { key: 'Escape' })
+      // 3. alpha: feature/alpha then master built; release then feature/beta; no develop.
+      await fill(b, APP_FIELD, ALPHA)
+      await holds(b, `${LISTED} === ''`, 'the list closed')
+      const workflowTop = `Math.round(document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).getBoundingClientRect().top)`
+      const top = await value(b, workflowTop)
+      grouped = await showAll()
+      assert.equal(
+        grouped,
+        `Built ${ALPHA}: feature/alpha master | Other branches: release feature/beta`,
+      )
+      assert.equal(
+        await value(b, workflowTop),
+        top,
+        'the list leaves Workflow in place',
+      )
+      await b.shot('branch-combobox-alpha.png')
+      await b.command('pressKey', { key: 'Escape' })
+      // 4. feature/gamma, pushed: listed once a background refresh sees it, unchecked, last.
+      const repo = c.repo('fixtures/fixture')
+      repo.commit(
+        { 'feature-gamma.txt': 'feature/gamma\n' },
+        'feature/gamma',
+        'Work on feature/gamma',
+      )
+      const route = (app: string): string =>
+        `/api/v2/projects/fixture/branches?app=${encodeURIComponent(app)}&workflow=build`
+      const deadline = Date.now() + 75_000
+      let gamma: Json | undefined
+      for (;;) {
+        const read = await c.api('GET', route(ALPHA))
+        gamma = (read.json?.branches as Json[] | undefined)?.find(
+          (branch) => branch.name === 'feature/gamma',
+        )
+        if (gamma != null || Date.now() > deadline) break
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+      }
+      assert.equal(gamma?.group, 'unchecked')
+      await closeRequestSheet(b)
+      await openRequestSheet(b)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      grouped = await showAll()
+      assert.equal(
+        grouped,
+        `Built ${ALPHA}: feature/alpha master | Other branches: release feature/beta | Not checked yet: feature/gamma`,
+      )
+      await b.command('pressKey', { key: 'Escape' })
+      // 5. develop with alpha: the warning grows in, Workflow moves down, the list follows the input.
+      await recorded(b, 'branch-warning-grow.webm', async () => {
+        await setBranch(b, '')
+        const frames = await sampleFrames(
+          b,
+          `${LIST_FRAME.replace('return {', `const warning = document.querySelector('.m-field__warning')?.closest('.m-grow'); return { warning: warning ? Math.round(warning.getBoundingClientRect().height * 10) / 10 : 0, workflowTop: Math.round(document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).getBoundingClientRect().top * 10) / 10, nothing: document.body.textContent.includes('Nothing matches.'),`)}`,
+          900,
+          `const e = document.querySelector(${JSON.stringify(BRANCH_FIELD)}); e.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, 'develop'); e.dispatchEvent(new Event('input', { bubbles: true }))`,
+        )
+        writeFileSync(
+          path.join(artifacts!, 'branch-warning-frames.log'),
+          frameTable(
+            'N13 step 5: develop typed with alpha, the warning growing in',
+            frames,
+          ),
+        )
+        await holds(
+          b,
+          `document.body.textContent.includes('develop does not build ${ALPHA}')`,
+          'the warning',
+        )
+        movesSmoothly(
+          frames.map((frame) => frame.workflowTop as number),
+          'Workflow moving down',
+        )
+        const open = frames.filter(
+          (frame) => frame.list === true && frame.leaving === false,
+        )
+        assert(
+          open.length > 3 && open.every((frame) => frame.nothing === true),
+          'the list stays open: Nothing matches.',
+        )
+        for (const frame of open)
+          assert(
+            Math.abs(frame.top - (frame.inputBottom + 4)) <= 1,
+            `the list follows the input at ${frame.t} ms: ${frame.top} vs ${frame.inputBottom}`,
+          )
+        await b.command('pressKey', { key: 'Escape' })
+      })
+      await closeRequestSheet(b)
+      // 6. The route, logged.
+      const lines: string[] = []
+      for (const app of [BETA, ALPHA]) {
+        const read = await c.api('GET', route(app))
+        lines.push(
+          `$ curl ${origin(c.master)}${route(app)} -H 'authorization: Bearer <admin key>'`,
+          `HTTP ${read.status}`,
+          JSON.stringify(read.json, null, 2),
+          '',
+        )
+      }
+      writeFileSync(
+        path.join(artifacts!, 'branches-by-app.log'),
+        lines.join('\n'),
+      )
+      void master
+    } finally {
+      await b.close()
+    }
   })
 
   it('N5 an administrator adds a secret value and a secret file, edits the file in the editor and deletes the value after the confirm; the host has no Secrets tab', async () => {
