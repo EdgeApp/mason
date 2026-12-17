@@ -34,10 +34,12 @@ import type { ClientPasswordCosts } from '../auth/passwordProtocol.js'
 import { readStdin, setupCommand, withStoppedMaster } from '../setup/cli.js'
 import { prepareDataDir, writePrivate } from './dataDir.js'
 import { PAIRING_FILE, readPairingFile } from './identity.js'
+import { masterRecordsWorker } from './masterWorker.js'
 import {
   HELPER_LABEL,
   hostSystem,
   installService,
+  serviceDataDir,
   uninstallService,
   type ServiceSystem,
   installHelperService,
@@ -127,7 +129,7 @@ export function movedCommand(argv: readonly string[]): string | undefined {
 }
 
 const usage = `Usage:
-  masond [master] [--worker] [options]   run the master (and a worker)
+  masond [master] [--worker] [options]   run the master (a new installation also runs a worker; --worker adds one to an existing master)
   masond worker [options]                 run a worker
   masond host [options]                   run the host
   masond status [--data <dir>] [--json]   show a node's state
@@ -211,8 +213,23 @@ async function roleCommand(
   io: MainIO,
 ): Promise<number> {
   const command = parseRoleCommand(role, argv)
-  const helped = role === 'worker' || command.options.coWorker === true
   const system = (): ServiceSystem => io.system()
+  // The privileged helper serves a worker: a worker's own, `master
+  // --worker`'s, and a new installation's master's, decided on the data
+  // directory its service uses. On install, a master whose database does
+  // not exist yet makes it, with the record, on its service's first start.
+  const helped = (installing: boolean): boolean => {
+    if (role === 'worker' || command.options.coWorker === true) return true
+    if (role !== 'master') return false
+    const dir = serviceDataDir(
+      { data: command.dataFlag, user: command.user },
+      system(),
+    )
+    return (
+      (installing && !existsSync(path.join(dir, 'master.sqlite'))) ||
+      masterRecordsWorker(dir)
+    )
+  }
   if (command.uninstall) {
     const removed = uninstallService(
       { role, ...(command.user == null ? {} : { user: command.user }) },
@@ -221,7 +238,7 @@ async function roleCommand(
     io.out(
       `Removed ${removed.label} (${removed.file}); the data directory is kept.`,
     )
-    if (helped) {
+    if (helped(false)) {
       const helper = uninstallHelperService(
         system(),
         helperPaths(system().platform).keyFile,
@@ -233,9 +250,9 @@ async function roleCommand(
   // As root, --new-key also makes the helper forget the master's key.
   if (
     command.options.newKey === true &&
-    helped &&
     process.geteuid?.() === 0 &&
-    system().euid === 0
+    system().euid === 0 &&
+    helped(false)
   ) {
     rmSync(helperPaths(system().platform).keyFile, { force: true })
     io.out(
@@ -244,6 +261,9 @@ async function roleCommand(
     if (!command.install) return 0
   }
   if (command.install) {
+    // Decided before the service starts and makes the database; without
+    // root, installService refuses first.
+    const installHelper = system().euid === 0 && helped(true)
     const installed = installService(
       {
         role,
@@ -271,7 +291,7 @@ async function roleCommand(
     io.out(
       `Installed ${installed.label} for ${installed.user} (${installed.file}); data in ${installed.data}.`,
     )
-    if (helped) {
+    if (installHelper) {
       const helper = installHelperService(
         {
           ...(command.user == null ? {} : { user: command.user }),

@@ -26,6 +26,7 @@ import {
   writePrivate,
 } from '../node/dataDir.js'
 import { clearSetupCode } from '../node/identity.js'
+import { recordMasterWorker } from '../node/masterWorker.js'
 import { claimRole } from '../node/serve.js'
 import { asUsername, createFirstAdmin } from './setup.js'
 
@@ -124,7 +125,11 @@ export async function setupCommand(
     result = (await controlRequest(data, 'setup', request)) as typeof result
   } catch (error) {
     if (!(error instanceof NotRunning)) throw error
+    // A first administrator made before the master first starts makes a
+    // new installation, whose master also runs a worker.
+    const created = !existsSync(path.join(data, 'master.sqlite'))
     result = await withStoppedMaster(data, async (master) => {
+      if (created) recordMasterWorker(master.db)
       const out = await createFirstAdmin(
         master,
         new MasterKeys(master),

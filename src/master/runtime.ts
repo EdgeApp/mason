@@ -2403,7 +2403,11 @@ export class Master {
         }
         if (machine != null && !this.relay.reaches(actor, machine))
           throw new Error(`No test machine ${machine}`)
-        return await this.registry.add(address, String(args.key ?? ''))
+        // A worker paired here takes the same defaults as over the API.
+        return await this.registry.assignPaired(
+          await this.registry.add(address, String(args.key ?? '')),
+          {},
+        )
       },
       'nodes.list': () => this.registry.list(),
       'conditioners.list': (): ConditionerView[] => {

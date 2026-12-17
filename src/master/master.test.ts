@@ -51,6 +51,14 @@ import { clusterArea, hostArea } from './hostSettings.js'
 import { localOperator } from './roles.js'
 import { migrateMaster, MASTER_SCHEMA } from './schema.js'
 import { nomacKey, type Master } from './runtime.js'
+import {
+  EXISTING_MASTER_WORKER,
+  NEW_MASTER_WORKER,
+  type LocalWorkerDefaults,
+  type NodeRecord,
+} from './nodes.js'
+import { Link } from '../link/link.js'
+import { memoryPair } from '../link/wire.js'
 import { clearSetting, keepSecret, Settings } from './settings.js'
 
 let root: string
@@ -4822,6 +4830,264 @@ describe('The master’s own lines in its system log', function () {
       )
     } finally {
       console.log = consoleLog
+      await c.close()
+    }
+  })
+})
+
+describe('M9 default type and labels of paired workers and the master’s own worker', function () {
+  this.timeout(120_000)
+  let top: string
+  before(() => {
+    top = mkdtempSync(path.join(process.env.MASON_TEST_ROOT!, 'defaults-'))
+  })
+
+  const worker = async (name: string): Promise<RunningNode> =>
+    await startNode(
+      {
+        role: 'worker',
+        data: path.join(top, name),
+        port: 0,
+        linkPort: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+      },
+      quiet,
+    )
+
+  it('pairs a worker left without a type or labels as on-prem with builder and setup, keeps sent fields, and pairs a host as before', async () => {
+    const node = await startNode(
+      {
+        role: 'master',
+        data: path.join(top, 'pairing'),
+        port: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+      },
+      quiet,
+    )
+    const started: RunningNode[] = []
+    try {
+      const { token: admin } = await createFirstAdmin(
+        node.master!.database,
+        node.master!.keys,
+        await setupRequest(),
+      )
+      const pair = async (
+        paired: RunningNode,
+        fields: Record<string, unknown> = {},
+      ): Promise<Json> => {
+        const answer = await api(node, 'POST', '/api/v2/nodes', admin, {
+          address: `127.0.0.1:${paired.link!.port}`,
+          key: paired.pairing!.key(),
+          ...fields,
+        })
+        assert.equal(answer.status, 201, JSON.stringify(answer.json))
+        return answer.json
+      }
+      const kinds: Array<[Record<string, unknown>, unknown]> = [
+        [{}, ['on-prem', ['builder', 'setup']]],
+        [{ type: 'linux' }, ['linux', ['builder', 'setup']]],
+        [{ labels: ['docker'] }, ['on-prem', ['docker']]],
+        // Sent empty is sent: kept as sent.
+        [{ type: '', labels: [] }, ['', []]],
+      ]
+      for (const [index, [fields, expected]] of kinds.entries()) {
+        const paired = await worker(`pair-w${index}`)
+        started.push(paired)
+        const answer = await pair(paired, fields)
+        assert.equal(answer.role, 'worker')
+        assert.deepEqual(
+          [answer.type, answer.labels],
+          expected,
+          JSON.stringify(fields),
+        )
+      }
+      // A host paired with its address and key alone is a host, given no
+      // worker's fields.
+      const host = await startNode(
+        {
+          role: 'host',
+          data: path.join(top, 'pair-h'),
+          port: 0,
+          linkPort: 0,
+          listen: '127.0.0.1',
+          heartbeatMs: 0,
+        },
+        quiet,
+      )
+      started.push(host)
+      const hosted = await pair(host)
+      assert.equal(hosted.role, 'host')
+      assert.equal(hosted.type, '')
+      assert(!hosted.labels.includes('builder'), hosted.labels)
+    } finally {
+      for (const paired of started) await paired.close()
+      await node.close()
+    }
+  })
+
+  it('makes the master’s own worker’s row with the defaults it is given, and keeps a stored row’s type and labels', async () => {
+    const node = await startNode(
+      {
+        role: 'master',
+        data: path.join(top, 'local'),
+        port: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+      },
+      quiet,
+    )
+    const links: Link[] = []
+    try {
+      const registry = node.master!.registry
+      const attach = async (
+        fingerprint: string,
+        defaults?: LocalWorkerDefaults,
+      ): Promise<NodeRecord> => {
+        const [masterWire, workerWire] = memoryPair()
+        links.push(
+          new Link(workerWire, {
+            localRole: 'worker',
+            peerRole: 'master',
+            dialer: false,
+            methods: { requests: { 'node.configure': (params): unknown => params } },
+            peer: { fingerprint, version: '0.0.0' },
+          }),
+        )
+        await registry.attachLocal(masterWire, fingerprint, 'local', defaults)
+        return registry.get(fingerprint)!
+      }
+      const read = (record: NodeRecord): unknown => [
+        record.host,
+        record.type,
+        record.labels,
+      ]
+      const fresh = await attach('mldsa65:new-installation', NEW_MASTER_WORKER)
+      assert.deepEqual(read(fresh), [
+        'in-process',
+        'on-prem',
+        ['builder', 'setup'],
+      ])
+      const existing = await attach('mldsa65:existing-master')
+      assert.deepEqual(read(existing), ['in-process', '', ['setup']])
+      assert.deepEqual(
+        read(await attach('mldsa65:existing-master-2', EXISTING_MASTER_WORKER)),
+        ['in-process', '', ['setup']],
+      )
+      // A second attach, with either defaults, keeps what is stored.
+      await registry.assign('mldsa65:existing-master', {
+        type: 'mac',
+        labels: ['signing'],
+      })
+      for (const defaults of [NEW_MASTER_WORKER, EXISTING_MASTER_WORKER]) {
+        assert.deepEqual(
+          read(await attach('mldsa65:existing-master', defaults)),
+          ['in-process', 'mac', ['signing']],
+        )
+        assert.deepEqual(
+          read(await attach('mldsa65:new-installation', defaults)),
+          ['in-process', 'on-prem', ['builder', 'setup']],
+        )
+      }
+    } finally {
+      for (const link of links) link.close()
+      await node.close()
+    }
+  })
+
+  const BUILD_MASONFILE = `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('build', { on: { type: 'on-prem', labels: ['builder'] }, run: build })
+}
+export async function build(ctx: Stage) {
+  return { node: ctx.node.name }
+}
+`
+  const requestBuild = async (c: Cluster): Promise<string> => {
+    const repo = c.repo('fixtures/builder')
+    repo.commit({ 'Masonfile.ts': BUILD_MASONFILE })
+    c.master.master!.saveProject(localOperator, 'builder', {
+      repository: repo.url,
+      rules: [{ pattern: '*', mode: 'request' }],
+    })
+    const created = await c.api('POST', '/api/v2/runs', {
+      project: 'builder',
+      branch: 'master',
+    })
+    assert.equal(created.status, 202, created.text)
+    return String(created.json.id)
+  }
+  const stageOf = (c: Cluster, id: string): Json =>
+    (c.master.master!.run(id) as Json).stages.find(
+      (entry: Json) => entry.name === 'build',
+    )
+
+  it('places an on-prem builder stage on a new installation’s own worker', async () => {
+    const c = await cluster(path.join(top, 'new-cluster'), {
+      master: {
+        defaultWorker: true,
+        workerOptions: { systemRun: quietMac(), vmHost: null },
+      },
+    })
+    try {
+      const own = c.master
+        .master!.registry.list()
+        .find((node) => node.host === 'in-process')!
+      assert.deepEqual(
+        [own.type, own.labels],
+        ['on-prem', ['builder', 'setup']],
+      )
+      const id = await requestBuild(c)
+      const done = await c.until(
+        () =>
+          stageOf(c, id)?.status === 'succeeded' ? stageOf(c, id) : undefined,
+        60_000,
+        'the build stage',
+      )
+      assert.deepEqual(done.output, { node: own.name })
+    } finally {
+      await c.close()
+    }
+  })
+
+  it('places it nowhere on an existing master’s --worker row until a builder connects', async () => {
+    const c = await cluster(path.join(top, 'old-cluster'), { coWorker: true })
+    try {
+      const own = c.master
+        .master!.registry.list()
+        .find((node) => node.host === 'in-process')!
+      assert.deepEqual([own.type, own.labels], ['', ['setup']])
+      const id = await requestBuild(c)
+      // Setup runs on the master's worker; the build stage waits.
+      await c.until(
+        () =>
+          stageOf(c, id)?.status === 'queued' &&
+          (c.master.master!.run(id) as Json).stages.find(
+            (entry: Json) => entry.name === '@setup',
+          )?.status === 'succeeded'
+            ? true
+            : undefined,
+        60_000,
+        'the build stage waiting',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      assert.equal(stageOf(c, id).status, 'queued')
+      await c.startWorker({
+        name: 'builder',
+        type: 'on-prem',
+        labels: ['builder'],
+      })
+      const done = await c.until(
+        () =>
+          stageOf(c, id)?.status === 'succeeded' ? stageOf(c, id) : undefined,
+        60_000,
+        'the build stage on the builder',
+      )
+      assert.equal(done.output.node, 'builder')
+    } finally {
       await c.close()
     }
   })

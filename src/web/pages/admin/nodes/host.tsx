@@ -38,9 +38,11 @@ import { Sheet } from '../../../ui/Sheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import { StorageCard } from '../storage.js'
+import { Resize } from '../../../ui/Grow.js'
 import {
   CardError,
   CardLoading,
+  CatalogFailure,
   dnsName,
   InstallStep,
   machineLine,
@@ -206,26 +208,28 @@ export function CreateHostSheet({
           className="m-stack"
           onSubmit={(event) => void create(event)}
         >
-          <FormSection legend="Machine">
-            <TextInput
-              label="Name"
-              value={form.name}
-              onChange={(name) => set({ name })}
-              required
-              mono
-              verbatim
-              autoComplete="off"
-              placeholder="builds"
-              help="Its name on this master and its droplet’s."
-              error={errors.name}
-            />
-            <MachineFields
-              account={account}
-              catalog={catalog}
-              value={form}
-              onChange={(choice) => set(choice)}
-            />
-          </FormSection>
+          <CatalogFailure account={account} catalog={catalog} />
+          <Resize>
+            <FormSection legend="Machine">
+              <TextInput
+                label="Name"
+                value={form.name}
+                onChange={(name) => set({ name })}
+                required
+                mono
+                verbatim
+                autoComplete="off"
+                placeholder="builds"
+                help="Its name on this master and its droplet’s."
+                error={errors.name}
+              />
+              <MachineFields
+                catalog={catalog}
+                value={form}
+                onChange={(choice) => set(choice)}
+              />
+            </FormSection>
+          </Resize>
           <FormSection legend="Address">
             <SelectInput
               label="DNS domain"

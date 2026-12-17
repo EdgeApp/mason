@@ -65,6 +65,8 @@ export interface ServiceInstall {
 
 const SYSTEM_USER = 'mason'
 const SYSTEM_HOME = '/var/lib/mason'
+const MACOS_ACCOUNT =
+  'On macOS Mason runs in a logged-in account, which Xcode and keychains need: run this with sudo from that account, or pass --user <name>'
 
 export const serviceLabel = (role: Role): string => `app.mason.${role}`
 
@@ -96,10 +98,7 @@ function serviceUser(
   let name = request.user ?? system.env.SUDO_USER
   if (name === 'root') name = undefined
   if (name == null) {
-    if (system.platform === 'darwin')
-      throw new Error(
-        'On macOS Mason runs in a logged-in account, which Xcode and keychains need: run this with sudo from that account, or pass --user <name>',
-      )
+    if (system.platform === 'darwin') throw new Error(MACOS_ACCOUNT)
     let account = system.user(SYSTEM_USER)
     let created = false
     if (account == null) {
@@ -120,6 +119,28 @@ function serviceUser(
   return { name, ...account, created: false }
 }
 
+/**
+ * The data directory a service of this request uses: `--data`, else the
+ * service user's `~/.mason`. The user is found as `installService` finds
+ * it, without creating one: `--user`, else the user who ran `sudo`, else
+ * on Linux the `mason` system user's home.
+ */
+export function serviceDataDir(
+  request: Pick<ServiceRequest, 'data' | 'user'>,
+  system: ServiceSystem,
+): string {
+  if (request.data != null) return path.resolve(request.data)
+  let name = request.user ?? system.env.SUDO_USER
+  if (name === 'root') name = undefined
+  if (name == null) {
+    if (system.platform === 'darwin') throw new Error(MACOS_ACCOUNT)
+    return path.join(system.user(SYSTEM_USER)?.home ?? SYSTEM_HOME, '.mason')
+  }
+  const account = system.user(name)
+  if (account == null) throw new Error(`No user named ${name}`)
+  return path.join(account.home, '.mason')
+}
+
 /** A node's update request, in its data directory: `{ version, at }`. */
 export const UPDATE_REQUEST = 'update-request.json'
 
@@ -135,7 +156,10 @@ export function installService(
 ): ServiceInstall {
   const user = serviceUser(request, system)
   const owner = { uid: user.uid, gid: user.gid }
-  const data = path.resolve(request.data ?? path.join(user.home, '.mason'))
+  const data = serviceDataDir(
+    { data: request.data, user: request.user ?? user.name },
+    system,
+  )
   system.makeDirectory(data, owner, 0o700)
   // A cloud machine's pairing material is in place before the service first starts.
   if (request.pairingFile != null)

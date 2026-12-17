@@ -17,7 +17,7 @@ import { FakeCloud } from '../../test/fakeCloud.js'
 import { clusterCheck, formatCheck } from '../clusterCheck.js'
 import { localOperator } from '../roles.js'
 import type { CloudProvider } from './digitalocean.js'
-import type { CloudHostRow } from './hosts.js'
+import { asNodeInput, type CloudHostRow } from './hosts.js'
 
 // API replies are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -967,5 +967,31 @@ describe('A host made while its account changes', function () {
       ).status,
       403,
     )
+  })
+})
+
+describe('A permanent cloud node’s input', () => {
+  const base = {
+    name: 'linux-1',
+    account: 'do-main',
+    region: 'sfo3',
+    size: 's-4vcpu-8gb',
+  }
+
+  it('M9 defaults a permanent cloud node to type cloud and label builder', () => {
+    const input = asNodeInput(base)
+    assert.deepEqual([input.type, input.labels], ['cloud', ['builder']])
+  })
+
+  it('M9 keeps a given type and labels, a comma-separated list included', () => {
+    assert.deepEqual(
+      [
+        asNodeInput({ ...base, type: 'linux', labels: ['setup'] }).type,
+        asNodeInput({ ...base, type: 'linux', labels: 'setup, docker' }).labels,
+        asNodeInput({ ...base, labels: [] }).labels,
+      ],
+      ['linux', ['setup', 'docker'], []],
+    )
+    assert.throws(() => asNodeInput({ ...base, type: 'Bad Type' }), /node.type/)
   })
 })
