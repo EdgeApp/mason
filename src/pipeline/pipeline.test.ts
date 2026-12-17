@@ -37,7 +37,7 @@ import {
   type ProjectFacts,
   type SetupContext,
 } from './graph.js'
-import { runSetup, SetupFailed } from './setup.js'
+import { runSetup, runSetupProbed, SetupFailed } from './setup.js'
 import {
   maskValue,
   recoverSecretFiles,
@@ -1201,6 +1201,246 @@ export async function build() {}
       /Setup recorded its graph, but its runner did not exit; stopping it/,
     )
     assert(Date.now() - started < 10_000, 'setup waited for the runner')
+  })
+})
+
+describe('pipeline setup branch probe', function () {
+  this.timeout(30000)
+  const ALPHA = 'com.example.alpha'
+  const BETA = 'com.example.beta'
+  const branches = ['feature/b', 'develop', 'feature/a', 'master']
+  const apps = [ALPHA, BETA]
+
+  /** Edge's appFor: develop builds beta, every other branch alpha. Each evaluation appends its branch and m.app to `evals`. */
+  const appFor = (body: string): string => `
+import type { Setup } from '@mason/types'
+import { appendFileSync } from 'node:fs'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  const note = (app: unknown) => appendFileSync('evals', m.branch + ' ' + String(app) + '\\n')
+  ${body}
+  m.workflow('release', { triggers: [{ request: true }] }, (w) => {
+    w.stage('ship', { on: 'linux', run: build })
+  })
+}
+export async function build() {}
+`
+
+  const evals = (dir: string): string[] =>
+    existsSync(path.join(dir, 'evals'))
+      ? readFileSync(path.join(dir, 'evals'), 'utf8').trim().split('\n')
+      : []
+
+  async function probed(
+    source: string,
+    extra: Partial<Parameters<typeof runSetupProbed>[0]> = {},
+  ): Promise<{
+    graph: Graph
+    probe?: { checked: string[]; allowed: Record<string, string[]> }
+    dir: string
+    log: string
+  }> {
+    const { dir, masonfile } = checkout(source)
+    const log = memoryLog()
+    const out = await runSetupProbed({
+      masonfile,
+      checkout: dir,
+      context: { ...context, trigger: 'request' },
+      scratch: dir,
+      log,
+      probe: { branches, apps },
+      ...extra,
+    })
+    return {
+      graph: out.graph as Graph,
+      ...(out.probe == null ? {} : { probe: out.probe }),
+      dir,
+      log: log.text(),
+    }
+  }
+
+  it('alpha allows every branch but develop and beta only develop, from one evaluation per branch', async () => {
+    const { graph, probe, dir, log } = await probed(
+      appFor(`
+  note('-')
+  const app = m.branch === 'develop' ? '${BETA}' : '${ALPHA}'
+  console.log('evaluating ' + m.branch)
+  m.stage('build', { on: 'linux', publishes: [app], run: build })`),
+    )
+    assert.deepEqual(probe, {
+      checked: branches,
+      allowed: {
+        [ALPHA]: ['feature/b', 'feature/a', 'master'],
+        [BETA]: ['develop'],
+      },
+    })
+    // The run's own setup, then one evaluation per branch and no more.
+    assert.deepEqual(evals(dir), [
+      'master -',
+      ...branches.map((branch) => `${branch} -`),
+    ])
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+    // Masonfile output is the run's own, once; the probe logs one line.
+    assert.equal(log.match(/evaluating/g)?.length, 1)
+    assert.match(log, /Branch probe: 4 of 4 branches checked in/)
+  })
+
+  it('a Masonfile reading m.app allows every branch for each app ID it honours, evaluated again per app ID only where it read it', async () => {
+    const { probe, dir } = await probed(
+      appFor(`
+  const app = m.branch.startsWith('feature/')
+    ? (m.app ?? '${ALPHA}')
+    : m.branch === 'develop' ? '${BETA}' : '${ALPHA}'
+  note(m.branch.startsWith('feature/') ? m.app : '-')
+  m.stage('build', { on: 'linux', publishes: [app], run: build })`),
+    )
+    assert.deepEqual(probe, {
+      checked: branches,
+      allowed: {
+        [ALPHA]: ['feature/b', 'feature/a', 'master'],
+        [BETA]: ['feature/b', 'develop', 'feature/a'],
+      },
+    })
+    assert.deepEqual(evals(dir), [
+      'master -',
+      'feature/b undefined',
+      `feature/b ${ALPHA}`,
+      `feature/b ${BETA}`,
+      'develop -',
+      'feature/a undefined',
+      `feature/a ${ALPHA}`,
+      `feature/a ${BETA}`,
+      'master -',
+    ])
+  })
+
+  it('a workflow that publishes and numbers nothing writes no probe result', async () => {
+    const { probe, graph, dir, log } = await probed(
+      appFor(`
+  note('-')
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`),
+      { context: { ...context, workflow: 'release', trigger: 'request' } },
+    )
+    assert.equal(probe, undefined)
+    assert.deepEqual(evals(dir), ['master -'], 'no branch was evaluated')
+    assert.deepEqual(
+      graph.workflows.map((workflow) => workflow.name),
+      ['build', 'release'],
+    )
+    assert.doesNotMatch(log, /Branch probe/)
+  })
+
+  it('a branch whose evaluation throws is left out; buildNumbers count', async () => {
+    const { probe } = await probed(
+      appFor(`
+  if (m.branch === 'feature/b') throw new Error('not on this branch')
+  m.stage('build', { on: 'linux', buildNumbers: ['${ALPHA}'], run: build })`),
+    )
+    assert.deepEqual(probe, {
+      checked: ['develop', 'feature/a', 'master'],
+      allowed: { [ALPHA]: ['develop', 'feature/a', 'master'], [BETA]: [] },
+    })
+  })
+
+  it('a branch whose workflow lists no app ID allows every app ID, as the check after setup does', async () => {
+    const { probe } = await probed(
+      appFor(`
+  const app = m.app ?? '${ALPHA}'
+  if (m.branch === 'feature/a') return
+  if (m.branch === 'develop' && m.app === '${BETA}') return
+  m.stage('build', { on: 'linux', publishes: [app], run: build })`),
+    )
+    assert.deepEqual(probe, {
+      checked: branches,
+      allowed: {
+        // feature/a's build lists nothing, with or without an app ID.
+        [ALPHA]: ['feature/b', 'develop', 'feature/a', 'master'],
+        // develop with m.app set to beta lists nothing either.
+        [BETA]: ['feature/b', 'develop', 'feature/a', 'master'],
+      },
+    })
+  })
+
+  it('a slow Masonfile stops at the budget, with the rest unchecked', async () => {
+    const { probe, graph } = await probed(
+      appFor(`
+  if (m.branch === 'develop') await new Promise((r) => setTimeout(r, 5000))
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`).replace(
+        'export function setup',
+        'export async function setup',
+      ),
+      { probeBudgetMs: 500 },
+    )
+    assert.deepEqual(probe, {
+      checked: ['feature/b'],
+      allowed: { [ALPHA]: ['feature/b'], [BETA]: [] },
+    })
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+  })
+
+  it('a probe gets only what is left of the setup’s timeout, so a setup that ends just inside it succeeds', async () => {
+    const { probe, graph, log } = await probed(
+      appFor(`
+  const state = globalThis as { recorded?: boolean }
+  // The run's own setup takes 1.5 of its 6 seconds; the probe's develop never ends in time.
+  if (state.recorded !== true) {
+    state.recorded = true
+    await new Promise((r) => setTimeout(r, 1500))
+  } else if (m.branch === 'develop') await new Promise((r) => setTimeout(r, 30000))
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`).replace(
+        'export function setup',
+        'export async function setup',
+      ),
+      { timeoutSeconds: 6 },
+    )
+    assert.deepEqual(probe, {
+      checked: ['feature/b'],
+      allowed: { [ALPHA]: ['feature/b'], [BETA]: [] },
+    })
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+    assert.match(log, /Branch probe: 1 of 4 branches checked/)
+  })
+
+  it('a probe starts no evaluation that could outlast the setup’s timeout, so a synchronous setup taking over half of it succeeds', async () => {
+    const { probe, graph, dir } = await probed(
+      appFor(`
+  note('-')
+  // Each evaluation blocks for 2.6 of the setup's 5 seconds; nothing can interrupt it.
+  const until = Date.now() + 2600
+  while (Date.now() < until);
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`),
+      { timeoutSeconds: 5 },
+    )
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+    assert.deepEqual(evals(dir), ['master -'], 'no branch was evaluated')
+    assert.deepEqual(probe?.checked ?? [], [])
+  })
+
+  it('a probe failure leaves the setup and its graph intact', async () => {
+    // The probe's file cannot be written: something already sits there.
+    const { probe, graph, log } = await probed(
+      appFor(`
+  const file = process.env.MASON_PROBE_FILE
+  if (file != null && m.branch !== 'master') (await import('node:fs')).mkdirSync(file, { recursive: true })
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`).replace(
+        'export function setup',
+        'export async function setup',
+      ),
+    )
+    assert.equal(probe, undefined)
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+    assert.match(log, /Branch probe failed/)
+  })
+
+  it('a setup sent no probe evaluates nothing more and sees no probe variables', async () => {
+    const { probe, dir } = await probed(
+      appFor(`
+  note(String(process.env.MASON_SETUP_PROBE) + String(process.env.MASON_PROBE_FILE))
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`),
+      { probe: undefined },
+    )
+    assert.equal(probe, undefined)
+    assert.deepEqual(evals(dir), ['master undefinedundefined'])
   })
 })
 
