@@ -141,6 +141,9 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     // Every role runs its device engine, with the defaults.
     engine: {},
   }
+  // A master on a new installation also runs its own worker; one made by
+  // an earlier release runs a worker only with --worker.
+  if (role === 'master') options.defaultWorker = true
   if (args.flags.has('--worker')) options.coWorker = true
   if (args.flags.has('--vm-host')) {
     if (role !== 'worker') throw new Error('--vm-host is for a worker')

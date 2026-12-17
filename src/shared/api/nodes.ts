@@ -49,6 +49,15 @@ export const IN_PROCESS = 'in-process'
 /** The label a node carries to run setup stages (`src/pipeline/graph.ts`). */
 export const SETUP_LABEL = 'setup'
 
+/** The label Edge's and TeamStation's Masonfiles pick builders by. */
+export const BUILDER_LABEL = 'builder'
+
+/** The type of a node on the cluster's own hardware: a paired worker, a VM-host pool, a new master's own worker. */
+export const ON_PREM_TYPE = 'on-prem'
+
+/** The type of a machine on a cloud account: its pools and permanent nodes. */
+export const CLOUD_TYPE = 'cloud'
+
 /** DigitalOcean's Spaces regions (`src/master/cloud/regions.ts`). */
 export const SPACES_REGIONS = [
   'sfo3',

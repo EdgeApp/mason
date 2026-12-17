@@ -538,8 +538,10 @@ export async function build(ctx: Stage) {
       (defaults.pools as Json[]).map((entry) => [entry.name, entry.type]),
       [['macos-cloud', 'macos-arm64']],
     )
+    // Labelled setup as well, so the runs below set up on the Mac: a cloud
+    // pool's machines carry only builder unless told.
     await settings.set({ role: 'admin', label: 'paul' }, 'cloud', {
-      pools: [pool()],
+      pools: [pool({ labels: ['builder', 'setup'] })],
     })
     // The Nodes page offers a NoMac pool without region, size or image, and
     // no NoMac host: NoMac has no catalog to choose from and no DNS.

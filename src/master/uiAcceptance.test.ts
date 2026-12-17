@@ -31,9 +31,10 @@ import {
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
-import type { RunningNode } from '../node/serve.js'
+import { startNode, type RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { FakeCloud } from '../test/fakeCloud.js'
 import {
   fakeEngineBinary,
   setFakeAdminListing,
@@ -44,6 +45,7 @@ import {
   connectMason,
   type MasonDaemon as Daemon,
 } from '../test/masonBrowser.js'
+import type { NodeRecord } from './nodes.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -146,6 +148,22 @@ export const PASSWORDS: Record<string, string> = {
   mona: 'Mona-Horse-9-long',
 }
 
+/** What N14 holds a catalog read on: open unless N14 shuts it. */
+let catalogGate: Promise<void> = Promise.resolve()
+let openCatalog: () => void = () => undefined
+const shutCatalog = (): void => {
+  catalogGate = new Promise((resolve) => {
+    openCatalog = resolve
+  })
+}
+/** The fake cloud whose catalog answers once N14's gate is open. */
+class GatedCloud extends FakeCloud {
+  override async catalog(): ReturnType<FakeCloud['catalog']> {
+    await catalogGate
+    return await super.catalog()
+  }
+}
+
 describe('Mason in a real browser: people, accounts, navigation', function () {
   this.timeout(600_000)
   const enabled = process.env.MASON_WEB_E2E === '1'
@@ -225,7 +243,27 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await identity.transport(input, init)
     c = await cluster(path.join(root, 'cluster'), {
       coWorker: true,
-      masterOptions: { providerFetch },
+      masterOptions: {
+        providerFetch,
+        // N14's DigitalOcean accounts: a fake account check and a fake
+        // cloud whose catalog N14 can hold.
+        cloudAccounts: {
+          fetch: (async (input: string | URL | Request) =>
+            String(input) === 'https://do.example.test/v2/account'
+              ? Response.json({
+                  account: {
+                    email: 'ops@example.com',
+                    droplet_limit: 25,
+                    status: 'active',
+                  },
+                })
+              : new Response('{}', { status: 404 })) as typeof fetch,
+          endpoints: { digitalocean: 'https://do.example.test/v2' },
+        },
+        cloud: {
+          provider: () => new GatedCloud(path.join(root, 'fake-cloud')),
+        },
+      },
     })
     host = await c.startHost('host', {
       hostOptions: { transport: providerFetch },
@@ -4655,6 +4693,419 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       await settings.set(localOperator, 'signIn', earlier.signIn)
       await settings.set(localOperator, 'master', earlier.master)
+    }
+  })
+
+  /** The newest recording `name` (.mp4) under the daemon's output, as `file` (.webm) in the artifacts. */
+  const n14Webm = (name: string, file: string): void => {
+    const found: Array<{ file: string; at: number }> = []
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name === `${name}.mp4`)
+          found.push({ file: full, at: statSync(full).mtimeMs })
+      }
+    }
+    walk(path.join(realpathSync(parent!), 'mason-output'))
+    const newest = found.sort((a, b) => b.at - a.at)[0]
+    if (newest == null) throw new Error(`no recording ${name}.mp4`)
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-i',
+      newest.file,
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      '36',
+      '-an',
+      path.join(artifacts!, file),
+    ])
+  }
+
+  /**
+   * Samples every painted frame for `ms`: each named expression, a number
+   * (a height or a top in px), into `window.masonN14`.
+   */
+  const n14SampleScript = (
+    reads: Record<string, string>,
+    ms: number,
+  ): string => `
+    const t0 = performance.now()
+    const state = { list: [], done: false }
+    window.masonN14 = state
+    const read = () => {
+      const frame = { t: Math.round(performance.now() - t0) }
+      ${Object.entries(reads)
+        .map(
+          ([name, expression]) =>
+            `try { frame[${JSON.stringify(name)}] = Math.round((${expression}) * 10) / 10 } catch { frame[${JSON.stringify(name)}] = -1 }`,
+        )
+        .join('\n      ')}
+      state.list.push(frame)
+      if (performance.now() - t0 < ${ms}) next()
+      else state.done = true
+    }
+    // Read after each frame is painted, once Resize's observer has run.
+    const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+    next()
+  `
+  type N14Frame = Record<string, number>
+  /** The frames strictly between a series' first and last value: it moved over several frames, never in one. */
+  const n14MovesSmoothly = (
+    frames: N14Frame[],
+    key: string,
+  ): { from: number; to: number; between: number; largest: number } => {
+    const series = frames.map((frame) => frame[key]!)
+    const from = series[0]!
+    const to = series.at(-1)!
+    const low = Math.min(from, to)
+    const high = Math.max(from, to)
+    const between = series.filter(
+      (value) => value > low + 0.5 && value < high - 0.5,
+    ).length
+    const largest = Math.max(
+      0,
+      ...series.slice(1).map((value, n) => Math.abs(value - series[n]!)),
+    )
+    assert(high - low > 4, `${key} moves: ${from} → ${to}`)
+    // A jump leaves no frame in between at any rate; at 60 Hz a move shows two.
+    const gaps = frames
+      .slice(1)
+      .map((frame, n) => frame.t! - frames[n]!.t!)
+      .sort((a, b) => a - b)
+    const atFrameRate = gaps[Math.floor(gaps.length / 2)]! <= 34
+    assert(
+      between >= (atFrameRate ? 2 : 1),
+      `${key}: only ${between} frames in between: ${frames.map((frame) => `${frame[key]}@${frame.t}`).join(' ')}`,
+    )
+    // One step is judged only between frames sampled within two 60 Hz frames:
+    // under load one sample can span several painted frames of the move.
+    const oneFrame = Math.max(
+      0,
+      ...series
+        .slice(1)
+        .map((value, n) =>
+          frames[n + 1]!.t! - frames[n]!.t! <= 34
+            ? Math.abs(value - series[n]!)
+            : 0,
+        ),
+    )
+    assert(
+      oneFrame < (high - low) * 0.8,
+      `${key} moves in one step: ${frames.map((frame) => `${frame[key]}@${frame.t}`).join(' ')}`,
+    )
+    return { from, to, between, largest }
+  }
+  const frameLog = (
+    title: string,
+    frames: N14Frame[],
+    summary: string[],
+  ): string[] => {
+    const keys = Object.keys(frames[0]!)
+    return [
+      `# ${title}, ${frames.length} frames`,
+      keys.join('\t'),
+      ...frames.map((frame) => keys.map((key) => frame[key]).join('\t')),
+      ...summary,
+      '',
+    ]
+  }
+
+  it('N14 new nodes and pools default their type and labels: Pair a node, the REST API, Add pool and the permanent node sheet', async () => {
+    const master = c.master.master!
+    const quiet = (): void => undefined
+    const fresh: RunningNode[] = []
+    const startFresh = async (name: string): Promise<RunningNode> => {
+      const node = await startNode(
+        {
+          role: 'worker',
+          data: path.join(root, name),
+          port: 0,
+          linkPort: 0,
+          listen: '127.0.0.1',
+          heartbeatMs: 0,
+        },
+        quiet,
+      )
+      fresh.push(node)
+      return node
+    }
+    const accounts: string[] = []
+    const b = await browser('mason-n14', c.master, '1440x1150', { scale: 2 })
+    try {
+      // 1. A fresh worker, not paired.
+      const worker = await startFresh('n14-worker')
+      const address = `127.0.0.1:${worker.link!.port}`
+      const key = worker.pairing!.key()!
+      // 2. Pair a node opens on on-prem and builder, setup.
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await b.visible('Projects')
+      await b.open('/nodes')
+      await b.visible('^Nodes$')
+      await press(b, 'Pair a node')
+      await b.visible('^Pair a node$')
+      const sheet = '.m-formsheet'
+      const pairKey = `${sheet} input[placeholder="mason1:…"]`
+      await holds(
+        b,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        'Type on-prem and Labels builder, setup',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      await b.shot('pair-node-sheet-after.png')
+      // The conditioner key collapses Node type and Labels; clearing it grows them back.
+      const typeReveal = `[...document.querySelectorAll('${sheet} .m-grow')].find((e) => e.textContent.includes('Node type'))`
+      const reads = {
+        reveal: `(${typeReveal})?.getBoundingClientRect().height ?? 0`,
+        pair: `[...document.querySelectorAll('.m-scrim button')].find((e) => /Pair (node|conditioner)/.test(e.textContent)).getBoundingClientRect().top`,
+        sheet: `document.querySelector('${sheet}').getBoundingClientRect().top`,
+      }
+      // Sampled first, then filmed: recording slows the page's frames.
+      await b.script(n14SampleScript(reads, 1200))
+      await fill(b, pairKey, 'masonudm1:')
+      await holds(b, 'window.masonN14.done === true', 'the collapse frames')
+      const collapse = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      await holds(
+        b,
+        `document.querySelector('${sheet}').textContent.includes('Install the conditioner') && !document.querySelector('${sheet}').textContent.includes('Node type')`,
+        'the conditioner’s step, no Node type',
+      )
+      await b.script(n14SampleScript(reads, 1200))
+      await fill(b, pairKey, '')
+      await holds(b, 'window.masonN14.done === true', 'the grow frames')
+      const grow = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      await b.command('startRecording', 'n14-pair-swap')
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      await fill(b, pairKey, 'masonudm1:')
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      await fill(b, pairKey, '')
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      await b.command('stopRecording')
+      n14Webm('n14-pair-swap', 'pair-node-conditioner-swap.webm')
+      const swapLog: string[] = []
+      for (const [title, frames] of [
+        ['Pair a node, a masonudm1: key typed', collapse],
+        ['Pair a node, the key cleared', grow],
+      ] as const) {
+        // The raw frames first, so a failed check below still leaves them.
+        appendFileSync(
+          path.join(root, 'pair-node-swap-frames.log'),
+          frameLog(title, frames, []).join('\n'),
+        )
+        const moved = Object.keys(reads).map((name) => {
+          const m = n14MovesSmoothly(frames, name)
+          return `${name}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+        })
+        swapLog.push(...frameLog(title, frames, moved))
+      }
+      // The sampled frames beside the video, outside the proof directory.
+      writeFileSync(
+        path.join(root, 'pair-node-swap-frames.log'),
+        swapLog.join('\n'),
+      )
+      await holds(
+        b,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        'the two fields back with their values',
+      )
+      // 3. Paired with the fields left as shown: the body is {address, key}.
+      // The page's request reaches the master in this process: what it
+      // asked to assign beyond the address and key is recorded there.
+      const registry = master.registry
+      const assignPaired = registry.assignPaired.bind(registry)
+      const asked: unknown[] = []
+      registry.assignPaired = async (node, assignment): Promise<NodeRecord> => {
+        asked.push(assignment)
+        return await assignPaired(node, assignment)
+      }
+      try {
+        await fill(
+          b,
+          `${sheet} input[placeholder="192.168.1.20:9310"]`,
+          address,
+        )
+        await fill(b, pairKey, key)
+        await press(b, 'Pair node', sheet)
+        await c.until(
+          () => (asked.length > 0 ? true : undefined),
+          30_000,
+          'the pairing request',
+        )
+      } finally {
+        registry.assignPaired = assignPaired
+      }
+      assert.deepEqual(asked, [{}], 'the page sent only the address and key')
+      await holds(
+        b,
+        `[...document.querySelectorAll('article')].some((e) => /worker · .*type on-prem · .*builder, setup/.test(e.textContent))`,
+        'the node’s line on Nodes',
+      )
+      // 4. Over the REST API, with nothing but the address and key.
+      const second = await startFresh('n14-worker-2')
+      const body = {
+        address: `127.0.0.1:${second.link!.port}`,
+        key: second.pairing!.key(),
+      }
+      const paired = await c.api('POST', '/api/v2/nodes', body)
+      assert.equal(paired.status, 201, paired.text)
+      const own = master.registry
+        .list()
+        .find((node) => node.host === 'in-process')!
+      writeFileSync(
+        path.join(artifacts!, 'node-defaults.log'),
+        [
+          `$ curl -X POST ${origin(c.master)}/api/v2/nodes -H 'Authorization: Bearer <admin key>' -d '${JSON.stringify({ ...body, key: 'mason1:…' })}'`,
+          `${paired.status} ${JSON.stringify({ name: paired.json.name, role: paired.json.role, type: paired.json.type, labels: paired.json.labels }, null, 2)}`,
+          '',
+          `# The fixture master's own worker, from cluster(…)'s coWorker (an existing master's --worker), no defaultWorker:`,
+          JSON.stringify({
+            host: own.host,
+            type: own.type,
+            labels: own.labels,
+          }),
+          '',
+        ].join('\n'),
+      )
+      assert.equal(paired.json.type, 'on-prem')
+      assert.deepEqual(paired.json.labels, ['builder', 'setup'])
+      assert.deepEqual([own.type, own.labels], ['', ['setup']])
+      // 5. Two DigitalOcean accounts on the fake API and fake cloud.
+      for (const [id, name] of [
+        ['do', 'DigitalOcean'],
+        ['do-node', 'DO nodes'],
+      ] as const) {
+        await master.cloudAccounts.add(localOperator, {
+          id,
+          name,
+          provider: 'digitalocean',
+          key: 'dop_v1_' + 'e'.repeat(64),
+        })
+        accounts.push(id)
+        await master.cloudAccounts.check(localOperator, id)
+      }
+      // 6. Add pool on do: the catalog's held answer lands while sampled.
+      shutCatalog()
+      await b.open('/nodes')
+      await b.visible('^Nodes$')
+      await press(b, 'Add a pool on DigitalOcean')
+      await b.visible('^Add a pool on DigitalOcean$')
+      await holds(
+        b,
+        "document.querySelector('.m-largesheet')?.textContent.includes('Reading the regions')",
+        'the text fields while the catalog is held',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const machineResize = `[...document.querySelectorAll('.m-resize')].find((e) => e.querySelector(':scope > .m-formsection > legend')?.textContent === 'Machine')`
+      const poolReads = {
+        machine: `${machineResize}.getBoundingClientRect().height`,
+        capacity: `[...document.querySelectorAll('.m-formsection')].find((e) => e.querySelector('legend')?.textContent === 'Capacity and retirement').getBoundingClientRect().top`,
+      }
+      await b.script(n14SampleScript(poolReads, 1500))
+      await holds(b, 'window.masonN14.list.length >= 3', 'sampling under way')
+      openCatalog()
+      await holds(b, 'window.masonN14.done === true', 'the pool sheet’s frames')
+      const poolFrames = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      await holds(
+        b,
+        `document.querySelector('.m-largesheet select') != null && ${machineResize}.style.height === ''`,
+        'Region a select, the Machine section at auto',
+      )
+      const machineLog: string[] = []
+      machineLog.push(
+        ...frameLog(
+          'Add pool on do: the held catalog lands (Machine .m-resize height, Capacity and retirement top)',
+          poolFrames,
+          Object.keys(poolReads).map((name) => {
+            const m = n14MovesSmoothly(poolFrames, name)
+            return `${name}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+          }),
+        ),
+      )
+      await holds(
+        b,
+        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
+        'Type cloud, Labels builder, the help naming both, no warning',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await b.shot('pool-sheet-after.png')
+      await press(b, 'Cancel', '.m-largesheet')
+      await b.gone('^Add a pool on DigitalOcean$')
+      // The permanent node sheet on do-node, its first read held.
+      shutCatalog()
+      await press(b, 'Create a node on DO nodes')
+      await b.visible('^Create a node on DO nodes$')
+      await holds(
+        b,
+        "document.querySelector('.m-formsheet')?.textContent.includes('Reading the regions')",
+        'the permanent node sheet’s text fields',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const fieldsResize =
+        "[...document.querySelectorAll('.m-formsheet .m-resize')].find((e) => e.textContent.includes('Region'))"
+      const nodeReads = {
+        fields: `${fieldsResize}.getBoundingClientRect().height`,
+        below: `${fieldsResize}.nextElementSibling.getBoundingClientRect().top`,
+      }
+      await b.script(n14SampleScript(nodeReads, 1500))
+      await holds(b, 'window.masonN14.list.length >= 3', 'sampling under way')
+      openCatalog()
+      await holds(b, 'window.masonN14.done === true', 'the node sheet’s frames')
+      const nodeFrames = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      machineLog.push(
+        ...frameLog(
+          'The permanent node sheet on do-node: the held catalog lands (MachineFields .m-resize height, the top of the row below it)',
+          nodeFrames,
+          Object.keys(nodeReads).map((name) => {
+            const m = n14MovesSmoothly(nodeFrames, name)
+            return `${name}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+          }),
+        ),
+      )
+      writeFileSync(
+        path.join(artifacts!, 'machine-fields-swap.log'),
+        machineLog.join('\n'),
+      )
+      await press(b, 'Cancel', '.m-formsheet')
+      await b.gone('^Create a node on DO nodes$')
+      // Its settled screenshot on do, whose catalog is cached.
+      await press(b, 'Create a node on DigitalOcean')
+      await b.visible('^Create a node on DigitalOcean$')
+      await holds(
+        b,
+        "document.querySelector('.m-formsheet select') != null && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'builder')",
+        'the permanent node sheet on cloud and builder',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await b.shot('permanent-node-sheet-after.png')
+      await press(b, 'Cancel', '.m-formsheet')
+    } finally {
+      // 7. The cluster as the later scenarios see it.
+      openCatalog()
+      await b.close()
+      for (const node of fresh) {
+        const fingerprint = node.identity.fingerprint
+        await node.close()
+        if (master.registry.get(fingerprint) != null)
+          await c.api(
+            'DELETE',
+            `/api/v2/nodes/${encodeURIComponent(fingerprint)}`,
+          )
+      }
+      for (const id of accounts)
+        await master.cloudAccounts.remove(localOperator, id)
     }
   })
 

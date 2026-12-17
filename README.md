@@ -47,7 +47,8 @@ curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh 
 masond status       # role, state, version, fingerprint, web address
 ```
 
-A cluster needs a master and at least one worker; a host is needed to serve
+A new master is also a worker, as a standalone Jenkins is: it alone runs
+setup and builds, and more workers add capacity. A host is needed to serve
 installs and published builds. The master can also make its host and its
 workers itself on a cloud account (the Cloud and Nodes pages), installing
 this same release on them.
@@ -57,8 +58,9 @@ this same release on them.
   that account's `~/.mason`. Run as root with no other account, Linux uses a
   `mason` system user instead; on macOS the service needs a logged-in account
   for Xcode and keychains.
-- Words after the role go to `masond <role> --install`: `master --worker` (the
-  master also runs stages), `master --port 9400`, `host --port 8443 --link-port 9420`.
+- Words after the role go to `masond <role> --install`: `master --worker` (adds
+  a worker to a master made by an earlier release, which runs none without
+  it), `master --port 9400`, `host --port 8443 --link-port 9420`.
   The defaults are 9300 for the master, 9200 for the host's web, 9320 for a
   worker's web (`masond worker --port`), 9310 for links and 9330 for the
   device engines' cluster mesh (`--mesh-port`).
@@ -102,8 +104,14 @@ this same release on them.
 
 ### A worker on the master's computer
 
-`master --worker` runs a worker inside the master's process. It is the
-simplest, but its stages run as the master's account, which can read the
+A new master runs a worker inside its own process: the master whose first
+start (or a `masond setup` before it) creates its database records that it
+does, and runs that worker on every start without a flag. It is typed
+`on-prem` and labelled `builder` and `setup` when its node row is first made,
+and an administrator changes its type and labels like any node's (the Nodes
+page, `PUT /api/v2/nodes/:fingerprint`, `mason nodes set`). A master made by
+an earlier release runs one only with `master --worker`, whose row is made with
+`setup` alone. It is the simplest, but its stages run as the master's account, which can read the
 master's database and every secret in it. A worker that runs only trusted
 work (signing, say) on the same computer is better installed under an account
 of its own. The installer's own `--user` means "no sudo" and does not apply
@@ -317,7 +325,9 @@ meanwhile.
 ## Pairing nodes
 
 A new worker or host prints a pairing key when it first starts. Pair it from
-the master's Nodes page (**Add node**), or from the master's computer:
+the master's Nodes page (**Add node**), or from the master's computer. A
+worker paired with `mason nodes add` or **Add node** is typed `on-prem` and
+labelled `builder` and `setup` unless it is given others:
 
 ```sh
 mason nodes add --address 192.168.1.20:9310 --key mason1:…
@@ -357,8 +367,10 @@ node's labels with the ones it is given. A worker may also be paired with its
 type and labels.
 
 A run's setup, which executes the branch's Masonfile, runs only on nodes
-labelled `setup`. Every new node, permanent cloud node and pool carries that
-label until an administrator removes it. A node dedicated to some stages
+labelled `setup`. A paired worker, a pool on a VM host and a new master's own
+worker carry that label (with `builder`) until an administrator removes it;
+a pool on a cloud account and a permanent cloud node carry only `builder`
+(typed `cloud`), so their machines are not started for a setup. A node dedicated to some stages
 takes a type and a label of its own and no `setup`: it then never runs a
 setup, and takes a stage only when the stage's selector matches it, by its
 type or label, or by OS and architecture alone. Stages that should stay off
