@@ -283,6 +283,25 @@ const sortedParams = (params: Record<string, unknown>): string =>
     ),
   )
 
+/**
+ * The app IDs a graph's own workflow lists in a stage's (in `stages` or
+ * `post`) `publishes` or `buildNumbers`, each with its `graph_apps` kind.
+ */
+export function graphApps(
+  graph: Graph,
+  workflow: string,
+): Array<[string, 'publishes' | 'numbers']> {
+  const found = graph.workflows.find((entry) => entry.name === workflow)
+  const out = new Map<string, [string, 'publishes' | 'numbers']>()
+  for (const stage of found == null ? [] : [...found.stages, ...found.post]) {
+    for (const app of stage.publishes)
+      out.set(`publishes:${app}`, [app, 'publishes'])
+    for (const app of stage.buildNumbers)
+      out.set(`numbers:${app}`, [app, 'numbers'])
+  }
+  return [...out.values()]
+}
+
 /** A worker's inventory row with the master's node record. */
 interface WorkerSlot {
   node: NodeRecord
@@ -794,6 +813,11 @@ export class Scheduler {
     return JSON.parse(String(job.params)) as Record<string, ParamValue>
   }
 
+  /**
+   * A setup's graph key. A run's app ID is hashed in when it has one, so
+   * each app ID gets its own setup and check; a run without one keeps the
+   * key it always had.
+   */
   private graphKey(job: Row, commit: string): string {
     return hash(
       JSON.stringify([
@@ -803,6 +827,7 @@ export class Scheduler {
         job.branch,
         job.trigger === 'restart' ? 'request' : job.trigger,
         sortedParams(this.params(job)),
+        ...(job.app_id == null ? [] : [String(job.app_id)]),
       ]),
     )
   }
@@ -959,6 +984,13 @@ export class Scheduler {
         JSON.stringify(graph),
         this.now(),
       )
+    // Each app ID the graph's own workflow publishes or numbers, for the
+    // `?app=` listing and the branches an app ID allows.
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO graph_apps(project_id,graph_key,app,kind) VALUES(?,?,?,?)',
+    )
+    for (const [app, kind] of graphApps(graph, String(job.workflow)))
+      insert.run(Number(job.project_id), key, app, kind)
   }
 
   /** Assigns the job's setup run to any idle worker. */
@@ -1053,6 +1085,7 @@ export class Scheduler {
           ? 'request'
           : job.trigger) as SetupAssignment['context']['trigger'],
         params: this.params(job),
+        ...(job.app_id == null ? {} : { app: String(job.app_id) }),
       },
       timeout: 300,
     }
@@ -1215,6 +1248,18 @@ export class Scheduler {
       this.appendLog(id, SETUP, `${stage.name}: ${reason}\n`)
       this.finishJob(id, 'failed', `${stage.name}: ${reason}`)
       return
+    }
+    // A run requested for an app ID runs only a workflow that builds it, or
+    // one that publishes and numbers no app ID at all. It stores no graph.
+    if (job.app_id != null) {
+      const listed = graphApps(graph, String(job.workflow))
+      const app = String(job.app_id)
+      if (listed.length > 0 && !listed.some(([entry]) => entry === app)) {
+        const reason = `${String(job.workflow)} on ${String(job.branch)} does not build ${app}`
+        this.appendLog(id, SETUP, `${reason}\n`)
+        this.finishJob(id, 'failed', reason)
+        return
+      }
     }
     const key = this.graphKey(job, String(job.commit_sha))
     this.storeGraph(key, job, String(job.commit_sha), graph)
@@ -2713,6 +2758,7 @@ export class Scheduler {
         params,
         url: this.options.runUrl?.(id) ?? `/runs/${id}`,
         changes: [],
+        ...(job.app_id == null ? {} : { app: String(job.app_id) }),
       },
       matrix: stage.matrix,
       checkout: stage.checkout,
@@ -3054,6 +3100,8 @@ export class Scheduler {
       workflow?: string
       params?: unknown
       commit?: string
+      /** The app ID the Masonfile builds, as `m.app`: one the project lists. */
+      appId?: string
     },
   ): Promise<JobView> {
     allowRole(actor, 'runs.request')
@@ -3065,6 +3113,11 @@ export class Scheduler {
       throw new RunRefused(`No branch rule of ${project.slug} allows ${branch}`)
     if (input.commit != null && !/^[0-9a-f]{40}$/.test(input.commit))
       throw new RunRefused('Invalid commit')
+    if (
+      input.appId != null &&
+      !project.apps.some((app) => app.bundleId === input.appId)
+    )
+      throw new RunRefused(`${input.appId} is not an app ID of ${project.slug}`)
     if (
       input.params != null &&
       (typeof input.params !== 'object' || Array.isArray(input.params))
@@ -3101,6 +3154,7 @@ export class Scheduler {
       params,
       actor,
       commit: commit!,
+      ...(input.appId == null ? {} : { appId: input.appId }),
     })
     this.poke()
     return job
@@ -3212,6 +3266,7 @@ export class Scheduler {
         restartOf: id,
         restartFrom: from,
         graphKey: String(job.graph_key),
+        ...(job.app_id == null ? {} : { appId: String(job.app_id) }),
       },
     )
     const original = new Map(
