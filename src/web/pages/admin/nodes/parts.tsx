@@ -15,6 +15,7 @@ import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { CopyField } from '../../../ui/CopyField.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
+import { Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 
@@ -101,6 +102,25 @@ export function useSubmit(): Submit {
   }
 }
 
+/**
+ * A submit's failure under the fields, growing in and out: a closing one
+ * keeps its text as it collapses. For a sheet whose fields sit in a flex
+ * column with a gap.
+ */
+export function RevealedSubmitError({
+  submit,
+}: {
+  submit: Submit
+}): JSX.Element {
+  return (
+    <Reveal open={submit.failed != null}>
+      {submit.failed != null && (
+        <FormError ref={submit.error}>{submit.failed}</FormError>
+      )}
+    </Reveal>
+  )
+}
+
 /** A submit's failure under the fields, if any. */
 export function SubmitError({
   submit,
@@ -135,46 +155,57 @@ export const installCommand = (
   `curl -fsSL https://github.com/${release.repository}/releases/download/v${release.version}/install.sh | bash -s -- --version ${release.version} ${role}`
 
 /** The how-to's first step: install and start Mason as `role`. */
-export function InstallStep({
-  release,
-  role,
-  where,
-}: {
+export function InstallStep(props: InstallStepProps): JSX.Element {
+  return (
+    <li>
+      <div>
+        <InstallStepBody {...props} />
+      </div>
+    </li>
+  )
+}
+
+interface InstallStepProps {
   release: Release
   role: 'worker' | 'host'
   /** Where to run it: "On the new computer." */
   where: string
-}): JSX.Element {
+}
+
+/** What `InstallStep` shows inside its step. */
+export function InstallStepBody({
+  release,
+  role,
+  where,
+}: InstallStepProps): JSX.Element {
   return (
-    <li>
-      <div>
-        <span className="m-t-headline">
-          Install and start Mason as {role === 'host' ? 'the host' : 'a worker'}
-        </span>
-        {release == null ? (
-          <p className="m-t-subhead m-secondary m-nodes__flush">
-            This master runs no GitHub release of Mason, so there is no install
-            command to give.
-          </p>
-        ) : (
-          <>
-            <span className="m-t-subhead m-secondary">
-              {where} It installs Mason {release.version}, the master’s version,
-              from GitHub, and starts it as a {role} service under your account;
-              it asks for your password once.
-            </span>
-            <CopyField
-              block
-              value={installCommand(release, role)}
-              name={`the ${role} install command`}
-            />
-            <span className="m-t-subhead m-secondary">
-              It prints the pairing key.
-            </span>
-          </>
-        )}
-      </div>
-    </li>
+    <>
+      <span className="m-t-headline">
+        Install and start Mason as {role === 'host' ? 'the host' : 'a worker'}
+      </span>
+      {release == null ? (
+        <p className="m-t-subhead m-secondary m-nodes__flush">
+          This master runs no GitHub release of Mason, so there is no install
+          command to give.
+        </p>
+      ) : (
+        <>
+          <span className="m-t-subhead m-secondary">
+            {where} It installs Mason {release.version}, the master’s version,
+            from GitHub, and starts it as a {role} service under your account;
+            it asks for your password once.
+          </span>
+          <CopyField
+            block
+            value={installCommand(release, role)}
+            name={`the ${role} install command`}
+          />
+          <span className="m-t-subhead m-secondary">
+            It prints the pairing key.
+          </span>
+        </>
+      )}
+    </>
   )
 }
 
@@ -214,63 +245,76 @@ export const conditionerInstallCommand = (
   `curl -fsSL https://github.com/${release.repository}/releases/download/v${release.version}/install.sh | bash -s -- --version ${release.version} udm-conditioner${bridges === '' ? '' : ` --ifaces '${bridges}'`}`
 
 /** The how-to's first step for a `masonudm1:` key: install the conditioner on the gateway. */
-export function ConditionerInstallStep({
-  release,
-  bridges,
-  onBridges,
-}: {
+export function ConditionerInstallStep(
+  props: ConditionerInstallStepProps,
+): JSX.Element {
+  return (
+    <li>
+      <div>
+        <ConditionerInstallStepBody {...props} />
+      </div>
+    </li>
+  )
+}
+
+interface ConditionerInstallStepProps {
   release: Release
   /** The Test network bridges field, as typed. */
   bridges: string
   onBridges: (bridges: string) => void
-}): JSX.Element {
+}
+
+/** What `ConditionerInstallStep` shows inside its step. */
+export function ConditionerInstallStepBody({
+  release,
+  bridges,
+  onBridges,
+}: ConditionerInstallStepProps): JSX.Element {
   const checked = conditionerBridges(bridges)
   return (
-    <li>
-      <div>
-        <span className="m-t-headline">Install the conditioner</span>
-        {release == null ? (
-          <p className="m-t-subhead m-secondary m-nodes__flush">
-            This master runs no GitHub release of Mason, so there is no install
-            command to give.
-          </p>
-        ) : (
-          <>
-            <span className="m-t-subhead m-secondary">
-              On the gateway (UDM Pro), signed in over SSH as root. It installs
-              the conditioner {release.version}, the master’s version, from
-              GitHub, and starts it as a systemd service. It runs as root, so it
-              asks for no password.
-            </span>
-            <TextInput
-              label="Test network bridges"
-              optional
-              value={bridges}
-              onChange={onBridges}
-              mono
-              verbatim
-              autoComplete="off"
-              placeholder="br5:test1,br6:test2"
-              help="bridge[:label], comma-separated: the test networks the conditioner shapes."
-              error={'error' in checked ? checked.error : undefined}
-            />
-            <CopyField
-              block
-              value={conditionerInstallCommand(
-                release,
-                'bridges' in checked ? checked.bridges : '',
-              )}
-              name="the conditioner install command"
-            />
-            <span className="m-t-subhead m-secondary">
-              A first install needs the bridges. Leave the field empty to
-              upgrade a gateway that already runs the conditioner, 1.x included:
-              setup keeps its interfaces. It prints the pairing key.
-            </span>
-          </>
-        )}
-      </div>
-    </li>
+    <>
+      <span className="m-t-headline">Install the conditioner</span>
+      {release == null ? (
+        <p className="m-t-subhead m-secondary m-nodes__flush">
+          This master runs no GitHub release of Mason, so there is no install
+          command to give.
+        </p>
+      ) : (
+        <>
+          <span className="m-t-subhead m-secondary">
+            On the gateway (UDM Pro), signed in over SSH as root. It installs
+            the conditioner {release.version}, the master’s version, from
+            GitHub, and starts it as a systemd service. It runs as root, so it
+            asks for no password.
+          </span>
+          <TextInput
+            label="Test network bridges"
+            optional
+            value={bridges}
+            onChange={onBridges}
+            mono
+            verbatim
+            autoComplete="off"
+            placeholder="br5:test1,br6:test2"
+            help="bridge[:label], comma-separated: the test networks the conditioner shapes."
+            error={'error' in checked ? checked.error : undefined}
+          />
+          <CopyField
+            block
+            value={conditionerInstallCommand(
+              release,
+              'bridges' in checked ? checked.bridges : '',
+            )}
+            name="the conditioner install command"
+          />
+          <span className="m-t-subhead m-secondary">
+            A first install needs the bridges. Leave the field empty to upgrade
+            a gateway that already runs the conditioner, 1.x included: setup
+            keeps its interfaces. It prints the pairing key.
+          </span>
+        </>
+      )}
+    </>
   )
 }
 
@@ -355,15 +399,49 @@ const keeping = (
     ? options
     : [{ value, label: value }, ...options]
 
+/**
+ * Why the catalog could not be read, with Retry, growing in and out. Each
+ * `MachineFields` caller renders one for the same catalog, in a flex column
+ * with a gap (never in a grid, whose row gap a closed row would keep).
+ */
+export function CatalogFailure({
+  account,
+  catalog,
+}: {
+  account: CloudAccountView
+  catalog: Resource<CloudCatalog>
+}): JSX.Element {
+  const failed = catalog.data == null && catalog.error != null
+  return (
+    <Reveal open={failed}>
+      {failed && (
+        <Banner
+          tone="warning"
+          compact
+          title={`Could not list ${account.name}’s regions and sizes: ${catalog.error!.message}`}
+          actions={
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="refresh"
+              onClick={catalog.reload}
+            >
+              Retry
+            </Button>
+          }
+        />
+      )}
+    </Reveal>
+  )
+}
+
 /** Region, size and image: selects from the catalog, text fields without one. */
 export function MachineFields({
-  account,
   catalog,
   value,
   onChange,
   imageLabel = 'Image',
 }: {
-  account: CloudAccountView
   catalog: Resource<CloudCatalog>
   value: MachineChoice
   onChange: (value: MachineChoice) => void
@@ -377,25 +455,6 @@ export function MachineFields({
   if (data == null)
     return (
       <>
-        {catalog.error != null && (
-          <div className="m-nodes__wide">
-            <Banner
-              tone="warning"
-              compact
-              title={`Could not list ${account.name}’s regions and sizes: ${catalog.error.message}`}
-              actions={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="refresh"
-                  onClick={catalog.reload}
-                >
-                  Retry
-                </Button>
-              }
-            />
-          </div>
-        )}
         <TextInput
           label="Region"
           value={value.region}
