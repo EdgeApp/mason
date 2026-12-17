@@ -525,6 +525,7 @@ const GAP_PARENTS = [
   '.m-page',
   '.m-page__heading',
   '.m-approval',
+  '.m-howto > li > div',
 ]
 const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
 
@@ -595,6 +596,7 @@ describe('Motion pieces', () => {
       ['.m-page', '@container main (max-width: 46.49rem)', 'var(--m-space-5)'],
       ['.m-page__heading', '', 'var(--m-space-3)'],
       ['.m-approval', '', 'var(--m-space-4)'],
+      ['.m-howto > li > div', '', 'var(--m-space-3)'],
     ]
     for (const [selector, media, gap] of gaps)
       assert.equal(declared(selector, '--m-gap', media), gap, selector + media)
@@ -612,10 +614,16 @@ describe('Motion pieces', () => {
   })
 
   it('sets no gap on a gap parent, or a modifier of one, without --m-gap', () => {
-    const classes = [...GAP_PARENTS, '.m-stack--lg', '.m-stack--tight'].map(
-      (name) => name.slice(1),
-    )
+    const parents = [...GAP_PARENTS, '.m-stack--lg', '.m-stack--tight']
+    const classes = parents
+      .filter((name) => !name.includes(' '))
+      .map((name) => name.slice(1))
+    // A parent written as a compound selector (`.m-howto > li > div`) is
+    // matched on the selector's end.
+    const compounds = parents.filter((name) => name.includes(' '))
     const endsInGapParent = (selector: string): boolean => {
+      const spaced = selector.replace(/\s*([>+~])\s*/g, ' $1 ').trim()
+      if (compounds.some((compound) => spaced.endsWith(compound))) return true
       const last = selector.split(/[\s>+~]+/).at(-1) ?? ''
       return classes.some((name) =>
         new RegExp(`\\.${name}(?![\\w-])`).test(last),
@@ -651,6 +659,21 @@ describe('Motion pieces', () => {
     assert.equal(declared(`${grow}:first-child${pad}`, 'padding-top'), '0')
     assert.equal(declared(`${grow}:only-child`, 'margin'), '0')
     assert.equal(declared(`${grow}:only-child${pad}`, 'padding'), '0')
+  })
+
+  it('lays a how-to step’s body out the same inside a Resize', () => {
+    for (const selector of [
+      '.m-howto > li > div',
+      '.m-howto > li > .m-resize > div',
+    ]) {
+      assert.equal(value(selector, 'display'), 'flex', selector)
+      assert.equal(value(selector, 'flex-direction'), 'column', selector)
+      assert.equal(value(selector, 'min-width'), '0', selector)
+    }
+    assert.equal(
+      value('.m-howto > li > .m-resize > div', 'gap'),
+      'var(--m-space-3)',
+    )
   })
 
   it('cross-fades a swap in as a flex column with its page’s gap', () => {

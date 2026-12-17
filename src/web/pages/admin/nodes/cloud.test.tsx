@@ -4,6 +4,7 @@ import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
 import {
+  catalog,
   cloudNode,
   doAccount,
   held,
@@ -201,6 +202,18 @@ describe('Cloud nodes', () => {
     })
     within(sheet).getByText(/stays a worker until you remove it/)
     await within(sheet).findByRole('combobox', { name: 'Region' })
+    // A permanent node on a cloud account is the cloud's, and builds.
+    assert.equal(
+      (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
+      'cloud',
+    )
+    assert.equal(
+      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
+      'builder',
+    )
+    within(sheet).getByText(
+      'Labels it carries, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup.',
+    )
     fireEvent.click(within(sheet).getByRole('button', { name: 'Create node' }))
     assert.equal(
       (
@@ -208,7 +221,7 @@ describe('Cloud nodes', () => {
           'Lowercase letters, digits and dashes, up to 40.',
         )
       ).length,
-      2,
+      1,
     )
     fireEvent.change(within(sheet).getByLabelText('Name'), {
       target: { value: 'linux-2' },
@@ -239,6 +252,48 @@ describe('Cloud nodes', () => {
     await screen.findByText('Making the node linux-2')
     await until(() => reads(app, PATHS.cloudNodes) > before, 'read again')
     await until(() => screen.queryByRole('dialog') == null, 'closed')
+  })
+
+  it('M9 grows the catalog’s failure in on the permanent node sheet, swaps its fields inside a Resize, and grows a failed save’s error in', async () => {
+    const app = openNodes({
+      [PATHS.catalog]: { status: 502, body: { error: 'DigitalOcean is down' } },
+      [`POST ${PATHS.cloudNodes}`]: {
+        status: 400,
+        body: { error: 'The name is taken' },
+      },
+    })
+    fireEvent.click(
+      await within(await cloudCard()).findByRole('button', {
+        name: 'Create a node on DigitalOcean',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create a node on DigitalOcean',
+    })
+    const warning = await within(sheet).findByText(
+      'Could not list DigitalOcean’s regions and sizes: DigitalOcean is down',
+    )
+    const reveal = warning.closest('.m-grow') as HTMLElement
+    assert(reveal.hasAttribute('data-open'))
+    const form = sheet.querySelector('form.m-stack')!
+    assert.equal(reveal.parentElement, form)
+    const resize = reveal.nextElementSibling as HTMLElement
+    assert(resize.matches('.m-resize'))
+    assert(resize.firstElementChild!.matches('div.m-stack'))
+    assert(resize.contains(within(sheet).getByLabelText('Region')))
+    app.node.set(PATHS.catalog, catalog)
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Retry' }))
+    const region = await within(sheet).findByRole('combobox', {
+      name: 'Region',
+    })
+    assert(resize.isConnected && resize.contains(region))
+    await until(() => !reveal.hasAttribute('data-open'), 'the warning closed')
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'linux-2' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Create node' }))
+    const error = await within(sheet).findByText('The name is taken')
+    assert(error.closest('.m-grow[data-open]'))
   })
 
   it('keeps a refusal in the create sheet and asks before discarding', async () => {
@@ -483,6 +538,18 @@ describe('Cloud pools', () => {
       ).value,
       's-2vcpu-4gb',
     )
+    // A cloud-account pool is the cloud's, and builds.
+    assert.equal(
+      (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
+      'cloud',
+    )
+    assert.equal(
+      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
+      'builder',
+    )
+    within(sheet).getByText(
+      'Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup.',
+    )
     fireEvent.change(
       within(sheet).getByLabelText('Retire after idle minutes'),
       {
@@ -499,7 +566,7 @@ describe('Cloud pools', () => {
           'Lowercase letters, digits and dashes, up to 40.',
         )
       ).length,
-      2,
+      1,
     )
     within(sheet).getByText('A whole number from 1 to 1440.')
     within(sheet).getByText('A whole number from 1 to 720.')
@@ -583,7 +650,11 @@ describe('Cloud pools', () => {
     )
     assert.equal(
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
-      'macos-arm64',
+      'cloud',
+    )
+    assert.equal(
+      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
+      'builder',
     )
     const max = within(sheet).getByLabelText('Max machines') as HTMLInputElement
     assert.equal(max.value, '1')
@@ -605,8 +676,8 @@ describe('Cloud pools', () => {
     assert.deepEqual(add.body(), {
       account: 'nomac',
       name: 'macos-cloud',
-      type: 'macos-arm64',
-      labels: ['setup'],
+      type: 'cloud',
+      labels: ['builder'],
       maxNodes: 2,
       slots: 1,
       ttlMinutes: 60,
@@ -616,6 +687,68 @@ describe('Cloud pools', () => {
     await within(sheet).findByText('A pool named macos-cloud already exists')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
     await discard()
+  })
+
+  it('M9 grows the catalog’s failure in above the Machine section, outside its grid, and the text fields become selects inside a Resize when it lands', async () => {
+    const app = openNodes({
+      [PATHS.catalog]: { status: 502, body: { error: 'DigitalOcean is down' } },
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Add a pool on DigitalOcean',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    const warning = await within(sheet).findByText(
+      'Could not list DigitalOcean’s regions and sizes: DigitalOcean is down',
+    )
+    const reveal = warning.closest('.m-grow') as HTMLElement
+    assert(reveal.hasAttribute('data-open'))
+    const form = sheet.querySelector('form.m-stack')!
+    assert.equal(reveal.parentElement, form)
+    assert.equal(reveal.closest('.m-formsection__grid'), null)
+    const resize = within(sheet)
+      .getByText('Machine', { selector: 'legend' })
+      .closest('.m-formsection')!.parentElement!
+    assert(resize.matches('.m-resize'))
+    assert.equal(reveal.nextElementSibling, resize)
+    assert.equal(within(sheet).getByLabelText('Region').tagName, 'INPUT')
+    app.node.set(PATHS.catalog, catalog)
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Retry' }))
+    const region = await within(sheet).findByRole('combobox', {
+      name: 'Region',
+    })
+    assert(resize.isConnected && resize.contains(region))
+    await until(() => !reveal.hasAttribute('data-open'), 'the warning closed')
+    assert.equal(within(sheet).queryByText(/Could not list/), null)
+  })
+
+  it('M9 grows a failed pool save’s error in', async () => {
+    openNodes({
+      [`POST ${PATHS.pools}`]: {
+        status: 409,
+        body: { error: 'A pool named linux-big already exists' },
+      },
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Add a pool on DigitalOcean',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    await within(sheet).findByRole('combobox', { name: 'Base image' })
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'linux-big' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    const error = await within(sheet).findByText(
+      'A pool named linux-big already exists',
+    )
+    assert(error.closest('.m-grow[data-open]'))
   })
 
   it('edits a pool, which keeps its name', async () => {
@@ -824,6 +957,44 @@ describe('Pools on VM hosts', () => {
   const field = (sheet: HTMLElement, label: string): HTMLInputElement =>
     within(sheet).getByRole('textbox', { name: label }) as HTMLInputElement
 
+  /**
+   * A host being set up from the sheet: its setup's output in one Resize
+   * holding a stack, a child of the form's stack, and the Machine and the
+   * Capacity and retirement sections each in a Resize.
+   */
+  const hostSheetResizes = (
+    sheet: HTMLElement,
+    setupTitle: string,
+  ): HTMLElement[] => {
+    const form = sheet.querySelector('form.m-stack')!
+    const setup = within(sheet).getByText(setupTitle).closest('.m-resize')!
+    assert.equal(setup.parentElement, form)
+    assert(setup.firstElementChild!.matches('div.m-stack'))
+    const sections = ['Machine', 'Capacity and retirement'].map((legend) => {
+      const resize = within(sheet)
+        .getByText(legend, { selector: 'legend' })
+        .closest('.m-formsection')!.parentElement!
+      assert(resize.matches('.m-resize'), legend)
+      assert.equal(resize.parentElement, form, legend)
+      return resize
+    })
+    assert.equal(within(sheet).queryByLabelText('Max machines'), null)
+    return [setup as HTMLElement, ...sections]
+  }
+
+  /** The same Resizes, now holding the ready host's fields. */
+  const keptResizes = (
+    sheet: HTMLElement,
+    resizes: HTMLElement[],
+    note: string,
+  ): void => {
+    for (const resize of resizes) assert(resize.isConnected)
+    const [, machine, capacity] = resizes
+    assert.equal(within(sheet).queryByText(new RegExp(`^${note}`)), null)
+    assert(machine!.contains(field(sheet, 'vCPUs')))
+    assert(capacity!.contains(within(sheet).getByLabelText('Max machines')))
+  }
+
   const helpOf = (input: HTMLElement): string =>
     (input.getAttribute('aria-describedby') ?? '')
       .split(' ')
@@ -910,6 +1081,12 @@ describe('Pools on VM hosts', () => {
     assert.equal(within(sheet).queryByText(/Monthly budget/), null)
     assert.equal(within(sheet).queryByLabelText('Region'), null)
     assert.equal(within(sheet).queryByLabelText('Size'), null)
+    // A VM host's pool is the cluster's own hardware: it builds and runs setup.
+    assert.equal(field(sheet, 'Node type').value, 'on-prem')
+    assert.equal(
+      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
+      'builder, setup',
+    )
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
       'Capacity and retirement',
@@ -995,7 +1172,7 @@ describe('Pools on VM hosts', () => {
       cpus: 4,
       memoryGb: 4,
       diskGb: 40,
-      labels: ['setup'],
+      labels: ['builder', 'setup'],
       maxNodes: 2,
       slots: 1,
       ttlMinutes: 60,
@@ -1070,7 +1247,7 @@ describe('Pools on VM hosts', () => {
       cpus: 2,
       memoryGb: 4,
       diskGb: 50,
-      labels: ['setup'],
+      labels: ['builder', 'setup'],
       maxNodes: 2,
       slots: 1,
       ttlMinutes: 60,
@@ -1118,6 +1295,7 @@ describe('Pools on VM hosts', () => {
     within(sheet).getByText(
       'Pools on this Mac run as Tart VMs. Mason installs Homebrew first, then Tart; it takes a few minutes.',
     )
+    const resizes = hostSheetResizes(sheet, 'Install Tart on macmini')
     within(sheet).getByText(
       'Install Tart above to choose this pool’s image and size.',
     )
@@ -1144,6 +1322,7 @@ describe('Pools on VM hosts', () => {
     await screen.findByText('Tart installed on macmini')
     await until(() => reads(app, PATHS.vmHosts) > before, 'read again')
     assert.equal(within(sheet).queryByText('Install Tart on macmini'), null)
+    keptResizes(sheet, resizes, 'Install Tart above')
     assert.equal(
       (
         within(sheet).getByRole('combobox', {
@@ -1217,6 +1396,7 @@ describe('Pools on VM hosts', () => {
     })
     const sheet = await openSheet('lanpve2')
     within(sheet).getByText('Set up Proxmox on lanpve2')
+    const resizes = hostSheetResizes(sheet, 'Set up Proxmox on lanpve2')
     within(sheet).getByText(
       'Set up Proxmox above to choose this pool’s template and size.',
     )
@@ -1258,6 +1438,7 @@ describe('Pools on VM hosts', () => {
       ['Made the user mason@pve', 'Made the pool mason'],
     )
     within(sheet).getByText('lanpve2 has no Mason template yet: add one below.')
+    keptResizes(sheet, resizes, 'Set up Proxmox above')
     fireEvent.change(field(sheet, 'Name'), { target: { value: 'pve-local' } })
     fireEvent.change(field(sheet, 'Node type'), {
       target: { value: 'linux-x64' },
@@ -1379,7 +1560,7 @@ describe('Pools on VM hosts', () => {
       cpus: 10,
       memoryGb: 2,
       diskGb: 510,
-      labels: ['setup'],
+      labels: ['builder', 'setup'],
       maxNodes: 1,
       slots: 1,
       ttlMinutes: 60,

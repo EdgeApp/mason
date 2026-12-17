@@ -58,7 +58,12 @@ import { Link, streamDuplex, type MethodTable } from '../link/link.js'
 import { Pairing, serveNodeLinks, type NodeLinks } from '../link/nodeSide.js'
 import { requestUpdate } from './update.js'
 import { memoryPair } from '../link/wire.js'
-import type { NodeRegistry } from '../master/nodes.js'
+import {
+  EXISTING_MASTER_WORKER,
+  NEW_MASTER_WORKER,
+  type NodeRegistry,
+} from '../master/nodes.js'
+import { holdsMasterWorker, recordMasterWorker } from './masterWorker.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
@@ -126,6 +131,13 @@ export interface NodeOptions {
   role: Role
   /** `mason master --worker`: a worker in the master's process. */
   coWorker?: boolean
+  /**
+   * `mason master`: a new installation's master also runs a worker. A
+   * master that creates its database records that, and runs the worker on
+   * every start; one whose database already exists without the record
+   * runs a worker only with `coWorker`.
+   */
+  defaultWorker?: boolean
   /** `mason worker --vm-host`: a worker that hosts VMs and runs no stages. */
   vmHostOnly?: boolean
   data: string
@@ -480,13 +492,31 @@ export async function startNode(
     if (options.role === 'master') applyPendingRestore(dir, log)
     const identity = loadIdentity(dir, { renew: options.newKey === true })
     const databases = new Map<string, DatabaseSync>()
-    for (const name of databaseFiles(options.role, options.coWorker)) {
-      // The host's cache is opened by its runtime, through the distribution store.
-      if (name === 'host-cache.sqlite') continue
+    const open = (name: string): DatabaseSync => {
       const db = openDatabase(path.join(dir, name))
       databases.set(name, db)
       cleanup.push(() => db.close())
+      return db
     }
+    // A master opens its database first: whether it runs a worker is
+    // recorded there. A database this start creates is a new installation's.
+    let recorded = false
+    if (options.role === 'master') {
+      const created = !existsSync(path.join(dir, 'master.sqlite'))
+      const masterDb = open('master.sqlite')
+      if (options.defaultWorker === true) {
+        if (created) recordMasterWorker(masterDb)
+        recorded = holdsMasterWorker(masterDb)
+      }
+    }
+    const coWorker = options.coWorker === true || recorded
+    for (const name of databaseFiles(options.role, coWorker)) {
+      // The host's cache is opened by its runtime, through the distribution store.
+      if (name === 'host-cache.sqlite' || databases.has(name)) continue
+      open(name)
+    }
+    // The master's own worker's row: a new installation's takes builds.
+    const localDefaults = recorded ? NEW_MASTER_WORKER : EXISTING_MASTER_WORKER
     // The audit log's own database, on every role, never in a backup.
     const logsDb = openLogsDb(dir, options.role)
     cleanup.push(() => logsDb.close())
@@ -935,7 +965,7 @@ export async function startNode(
     const workerDb = databases.get('worker.sqlite')
     if (workerDb != null) {
       // A worker beside a master keeps its files apart from the master's stashes and logs.
-      const workerDir = options.coWorker ? path.join(dir, 'worker') : dir
+      const workerDir = coWorker ? path.join(dir, 'worker') : dir
       privateDirectory(workerDir)
       worker = new WorkerRuntime({
         dir: workerDir,
@@ -945,7 +975,7 @@ export async function startNode(
         assignment: (): typeof localAssignment =>
           pairing?.assignment() ?? localAssignment,
         masterKey: (): KeyObject | undefined => {
-          if (options.coWorker) return identity.publicKey
+          if (coWorker) return identity.publicKey
           const master = pairing?.master()
           return master == null
             ? undefined
@@ -1190,7 +1220,7 @@ export async function startNode(
         running.deviceFarm.attach(engine)
         deviceFarmReady = (): void => running.deviceFarm.ready()
       }
-      if (options.coWorker) {
+      if (coWorker) {
         const [masterWire, workerWire] = memoryPair()
         const methods = workerMethods()
         localWorker = new Link(workerWire, {
@@ -1211,7 +1241,12 @@ export async function startNode(
         })
         const local = localWorker
         workerLink = (): Link | undefined => (local.closed ? undefined : local)
-        await nodes.attachLocal(masterWire, identity.fingerprint, hostname())
+        await nodes.attachLocal(
+          masterWire,
+          identity.fingerprint,
+          hostname(),
+          localDefaults,
+        )
       }
       // The master's own lines ship when its nodes' do, within the queue's bound.
       master.logs.onShipping((on) => systemLog.setEnabled(on))
@@ -1255,7 +1290,7 @@ export async function startNode(
       ...statusFromFiles(dir, options.role),
       state: 'running',
       pid: process.pid,
-      roles: options.coWorker ? ['master', 'worker'] : [options.role],
+      roles: coWorker ? ['master', 'worker'] : [options.role],
       ...(web == null ? {} : { web: web.url }),
       ...(link == null ? {} : { link: `:${link.port}` }),
       ...(web?.certificate == null
@@ -1332,9 +1367,7 @@ export async function startNode(
     })
     cleanup.push(() => control.close())
 
-    log(
-      `Mason ${version} ${options.coWorker ? 'master with a worker' : options.role}`,
-    )
+    log(`Mason ${version} ${coWorker ? 'master with a worker' : options.role}`)
     log(`Data: ${dir}`)
     log(`Fingerprint: ${identity.fingerprint}`)
     if (testEndpoints) log('Test endpoints are enabled.')
