@@ -8,8 +8,16 @@ import {
   NotFound,
 } from './api.js'
 import { ProjectConflict, ProjectNotFound } from './projects.js'
-import { allow, allowRole, covers } from './permissions.js'
+import { allow, allowRole, can, covers } from './permissions.js'
 import type { Master } from './runtime.js'
+import { MirrorUnavailable } from './mirrors.js'
+import { builtBranches } from './pageData/artifacts.js'
+import { ruleFor } from './rules.js'
+import {
+  BRANCHES_LIMIT,
+  type ProjectBranch,
+  type ProjectBranches,
+} from '../shared/api/projects.js'
 
 /** Maps project and job errors onto the API's status codes. */
 const errors: express.ErrorRequestHandler = (error, req, res, next) => {
@@ -17,6 +25,8 @@ const errors: express.ErrorRequestHandler = (error, req, res, next) => {
     return apiErrors(new NotFound(error.message), req, res, next)
   if (error instanceof ProjectConflict)
     return apiErrors(new Conflict(error.message), req, res, next)
+  if (error instanceof MirrorUnavailable)
+    return void res.status(503).json({ error: error.message })
   apiErrors(error, req, res, next)
 }
 
@@ -84,6 +94,45 @@ export function projectsApi(master: Master): Router {
         String(req.params.bundleId),
       )
       return null
+    }),
+  )
+  router.get(
+    '/api/v2/projects/:slug/branches',
+    json(async (req, res): Promise<ProjectBranches> => {
+      const slug = String(req.params.slug)
+      const actor = actorOf(res)
+      allowRole(actor, 'projects.read')
+      allow(actor, 'projects.read', { project: slug })
+      const project = master.projects.get(slug)
+      const app = typeof req.query.app === 'string' ? req.query.app : undefined
+      if (app != null && !project.apps.some((entry) => entry.bundleId === app))
+        throw new NotFound(`${app} is not an app ID of ${slug}`)
+      const listed = await master.mirrors.branches(slug, project.repository)
+      // Only branches a rule allows and this actor may request.
+      const requestable = can(actor, 'runs.request')
+      const allowed = listed.filter(
+        (branch) =>
+          requestable &&
+          ruleFor(project.rules, branch.name) != null &&
+          covers(actor, { project: slug, branch: branch.name }),
+      )
+      const built =
+        app == null
+          ? new Map<string, number>()
+          : builtBranches(master.database.db, slug, app)
+      const grouped: ProjectBranch[] = [
+        ...allowed
+          .filter((branch) => built.has(branch.name))
+          .map((branch) => ({ ...branch, group: 'built' as const })),
+        ...allowed
+          .filter((branch) => !built.has(branch.name))
+          .map((branch) => ({ ...branch, group: 'other' as const })),
+      ]
+      return {
+        branches: grouped.slice(0, BRANCHES_LIMIT),
+        excluded: [],
+        more: grouped.length > BRANCHES_LIMIT,
+      }
     }),
   )
   router.put(

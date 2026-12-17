@@ -79,3 +79,25 @@ describe('the audit-log reads a host session may forward', () => {
     assert(!isLogRead('GET', '/api/v2/runs/r1/logs'))
   })
 })
+
+describe('the branch list a host session may forward', () => {
+  it('isRunRead matches a GET of a project’s branches, with or without a query, and nothing else', () => {
+    for (const route of [
+      '/api/v2/projects/fixture/branches',
+      '/api/v2/projects/fixture/branches?app=com.example.alpha&workflow=build',
+    ]) {
+      assert(isRunRead('GET', route), route)
+      assert(isHostSessionRequest('GET', route), route)
+      for (const method of ['POST', 'PUT', 'DELETE'])
+        assert(!isRunRead(method, route), `${method} ${route}`)
+    }
+    for (const other of [
+      '/api/v2/projects/fixture',
+      '/api/v2/projects/branches',
+      '/api/v2/projects/fixture/branches/x',
+      '/api/v2/projects/a/b/branches',
+      '/api/v2/keys?/api/v2/projects/fixture/branches',
+    ])
+      assert(!isRunRead('GET', other), other)
+  })
+})
