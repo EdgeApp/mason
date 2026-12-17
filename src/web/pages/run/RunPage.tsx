@@ -596,6 +596,12 @@ function RunMeta({ run, now }: { run: RunView; now: number }): JSX.Element {
           </span>
         )}
       </span>
+      {data.appId != null && (
+        <span className="m-row m-run__fact" data-app-id={data.appId}>
+          <Icon name="mobile" size="sm" />
+          <span className="m-t-mono-sm">{data.appId}</span>
+        </span>
+      )}
     </div>
   )
 }

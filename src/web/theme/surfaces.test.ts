@@ -617,6 +617,8 @@ describe('Motion pieces', () => {
       assert.equal(declared(selector, '--m-gap', media), gap, selector + media)
     for (const selector of GAP_PARENTS)
       assert.equal(declared(selector, 'gap'), 'var(--m-gap)', selector)
+    // A row of form fields keeps its form's gap past the wide-window rule.
+    assert.equal(value('.m-grid-2.m-grid--fields', 'gap'), 'var(--m-gap)')
     // The wide-window rule sets the tiles' and grids' gap, not the stack's.
     const wide = rules.filter(
       (rule) =>
