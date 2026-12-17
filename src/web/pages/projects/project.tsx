@@ -177,8 +177,23 @@ const firstWorkflow = (overview: ProjectOverview): string => {
   return names.includes('build') ? 'build' : (names[0] ?? 'build')
 }
 
-/** Request run in a project's header: the default branch, a workflow of its latest Masonfile. */
-function RequestRun({ overview }: { overview: ProjectOverview }): JSX.Element {
+/**
+ * Request run in a header: on an app ID (the project's first by default)
+ * and a branch (the default branch by default), with a workflow of the
+ * latest Masonfile. It is drawn before the project is read, disabled, so
+ * the header never grows when the read lands; the sheet comes with it.
+ */
+export function RequestRun({
+  overview,
+  app,
+  branch,
+}: {
+  overview: ProjectOverview | undefined
+  /** The app ID the sheet starts on; none: the project's first. */
+  app?: string | undefined
+  /** The branch the sheet starts on; none: the default branch. */
+  branch?: string | undefined
+}): JSX.Element {
   const [open, setOpen] = useState(false)
   const offline = useOffline()
   return (
@@ -187,25 +202,29 @@ function RequestRun({ overview }: { overview: ProjectOverview }): JSX.Element {
         variant="primary"
         icon="play_arrow"
         aria-haspopup="dialog"
-        disabled={offline != null}
+        disabled={overview == null || offline != null}
         title={offline?.reason}
         onClick={() => setOpen(true)}
       >
         Request run
       </Button>
-      <RequestSheet
-        target={{
-          id: `project-${overview.slug}`,
-          project: { slug: overview.slug, name: overview.name },
-          apps: overview.appNames,
-          app: overview.appNames[0]?.bundleId ?? null,
-          branch: overview.defaultBranch,
-          workflow: firstWorkflow(overview),
-          workflows: overview.workflows,
-        }}
-        open={open}
-        onClose={() => setOpen(false)}
-      />
+      {overview != null && (
+        <RequestSheet
+          target={{
+            id: [`project-${overview.slug}`, app, branch]
+              .filter((part) => part != null)
+              .join('-'),
+            project: { slug: overview.slug, name: overview.name },
+            apps: overview.appNames,
+            app: app ?? overview.appNames[0]?.bundleId ?? null,
+            branch: branch ?? overview.defaultBranch,
+            workflow: firstWorkflow(overview),
+            workflows: overview.workflows,
+          }}
+          open={open}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </>
   )
 }
@@ -339,11 +358,24 @@ export function AppHeading({
   name,
   platforms,
 }: {
-  name: string
-  platforms: string[]
+  /** None while the app ID is read: the line keeps its height, empty. */
+  name: string | undefined
+  platforms: string[] | undefined
 }): JSX.Element {
+  // Drawn first as the hidden placeholder: the line fades in when the read lands.
+  const [waited] = useState(name == null || platforms == null)
+  if (name == null || platforms == null)
+    return (
+      <span
+        className="m-row"
+        aria-hidden="true"
+        style={{ visibility: 'hidden' }}
+      >
+        <PlatformChip platform="ios" />
+      </span>
+    )
   return (
-    <span className="m-row">
+    <span className={waited ? 'm-row m-arrive' : 'm-row'}>
       {name}
       {platforms.map((platform) => (
         <PlatformChip key={platform} platform={platform} />
