@@ -126,6 +126,7 @@ const HOURLY = [
   'device_challenges',
   'device_farm_sessions',
   'devices',
+  'graph_apps',
   'graphs',
   'host_receipts',
   'install_grants',

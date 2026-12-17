@@ -107,6 +107,10 @@ function seedBuilt(
     JSON.stringify(graph),
     Date.now(),
   )
+  // The `?app=` match reads the graph's index, which storeGraph writes.
+  db.prepare(
+    "INSERT INTO graph_apps(project_id,graph_key,app,kind) VALUES(?,?,?,'publishes')",
+  ).run(id, `seeded-${n}`, app)
   db.prepare(
     "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,request,graph_key) VALUES(?,?,'build',?,?,'request','succeeded',?,'{}',?)",
   ).run(`seeded-${n}`, id, 10_000 + n, branch, Date.now(), `seeded-${n}`)
