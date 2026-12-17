@@ -644,4 +644,35 @@ describe('Run page', () => {
     assert.equal(cancel.hasAttribute('disabled'), true)
     assert.match(cancel.getAttribute('title')!, /master is unreachable/)
   })
+
+  for (const [appId, expected] of [
+    ['com.example.beta', 'com.example.beta'],
+    [undefined, ''],
+  ] as const)
+    it(`starts the run page’s Request run on ${appId == null ? 'Masonfile decides for a run made without an app ID' : 'the run’s app ID'}`, async () => {
+      open('/runs/r1', {
+        [RUN_PATH]: runFixture({
+          project: {
+            slug: 'fixture',
+            name: 'Fixture',
+            apps: [
+              { bundleId: 'com.example.alpha', name: 'Alpha' },
+              { bundleId: 'com.example.beta', name: 'Beta' },
+            ],
+          },
+          ...(appId == null ? {} : { appId }),
+        }),
+      })
+      await heading('Build 26110902')
+      // The run's facts name the app ID it was requested for.
+      const fact = document.querySelector('.m-run__meta [data-app-id]')
+      assert.equal(fact?.getAttribute('data-app-id'), appId)
+      assert.equal(fact == null || text(fact).includes(appId ?? ''), true)
+      await act(async () =>
+        screen.getByRole('button', { name: /Request run/ }).click(),
+      )
+      const sheet = screen.getByRole('dialog', { name: 'Request a run' })
+      const select = within(sheet).getByLabelText('App ID') as HTMLSelectElement
+      assert.equal(select.value, expected)
+    })
 })

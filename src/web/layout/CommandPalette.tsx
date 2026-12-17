@@ -19,6 +19,7 @@ import { ApiError } from '../api/client.js'
 import { Button } from '../ui/Button.js'
 import { cx } from '../ui/cx.js'
 import { Dialog } from '../ui/Dialog.js'
+import { highlight } from '../ui/highlight.js'
 import { Icon } from '../ui/Icon.js'
 import type { IconName } from '../ui/icons.js'
 import { Kbd } from '../ui/Kbd.js'
@@ -50,20 +51,6 @@ export const noMatchText = (query: string): string =>
 /** Whether a key press belongs to an input method composing text, not to the palette. */
 export const composing = (event: KeyboardEvent): boolean =>
   event.nativeEvent.isComposing || event.keyCode === 229
-
-/** The label with the query's first match marked. */
-export function highlight(label: string, query: string): ReactNode {
-  const q = query.trim().replace(/^#/, '')
-  const at = q === '' ? -1 : label.toLowerCase().indexOf(q.toLowerCase())
-  if (at < 0) return label
-  return (
-    <>
-      {label.slice(0, at)}
-      <mark>{label.slice(at, at + q.length)}</mark>
-      {label.slice(at + q.length)}
-    </>
-  )
-}
 
 type Answer =
   | { state: 'idle' }
