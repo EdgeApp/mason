@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict'
-import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import {
   asNodeCard,
@@ -35,6 +42,7 @@ import {
   conditionerBridges,
   conditionerInstallCommand,
   installCommand,
+  InstallStep,
   listOf,
 } from './parts.js'
 
@@ -284,6 +292,134 @@ describe('Nodes', () => {
 })
 
 describe('Pair a node', () => {
+  /** The sheet, opened, with a worker's address and key typed in. */
+  const openPair = async (
+    routes: Parameters<typeof openNodes>[0] = {},
+  ): Promise<HTMLElement> => {
+    openNodes(routes)
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair a node' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Pair a node' })
+    await within(sheet).findByText('It prints the pairing key.')
+    fireEvent.change(within(sheet).getByLabelText('Address and port'), {
+      target: { value: '192.168.1.20:9310' },
+    })
+    fireEvent.change(within(sheet).getByLabelText('Pairing key'), {
+      target: { value: 'mason1:abc' },
+    })
+    return sheet
+  }
+
+  it('M9 sends only what differs from a worker’s defaults: the address and key as shown, a changed or cleared field with both', async () => {
+    const cases: Array<[Record<string, string>, Record<string, unknown>]> = [
+      [{}, {}],
+      [{ type: 'linux' }, { type: 'linux' }],
+      [{ labels: 'setup,  builder ' }, { labels: ['setup', 'builder'] }],
+      [{ labels: 'builder,setup' }, {}],
+      [{ labels: 'docker' }, { labels: ['docker'] }],
+      [{ type: '' }, { type: '' }],
+    ]
+    for (const [typed, sent] of cases) {
+      const pair = held()
+      const sheet = await openPair({ [`POST ${PATHS.nodes}`]: pair.reply })
+      if (typed.type != null)
+        fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
+          target: { value: typed.type },
+        })
+      if (typed.labels != null)
+        fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
+          target: { value: typed.labels },
+        })
+      const button = within(sheet).getByRole('button', { name: 'Pair node' })
+      fireEvent.click(button)
+      await until(() => isBusy(button), 'the busy button')
+      assert.deepEqual(
+        pair.body(),
+        { address: '192.168.1.20:9310', key: 'mason1:abc', ...sent },
+        JSON.stringify(typed),
+      )
+      cleanup()
+    }
+  })
+
+  it('M9 collapses Node type and Labels in one Reveal for a conditioner key, cross-fades the intro and install step in keyed swaps, and grows them back with their values', async () => {
+    const sheet = await openPair()
+    const type = within(sheet).getByLabelText(/^Node type/)
+    const reveal = type.closest('.m-grow') as HTMLElement
+    assert(reveal.hasAttribute('data-open'))
+    assert(reveal.contains(within(sheet).getByLabelText(/^Labels/)))
+    assert(reveal.parentElement!.matches('.m-howto > li > div'))
+    assert(reveal.querySelector('.m-grow__pad > .m-stack.m-stack--tight'))
+    fireEvent.change(type, { target: { value: 'linux' } })
+    // The intro and the install step each swap in a keyed .m-swap, so a
+    // conditioner's key cross-fades them in their Resize.
+    const intro = within(sheet).getByText(/^Add a node, which Mason/)
+    const introSwap = intro.parentElement!
+    assert(introSwap.matches('.m-resize > .m-swap'))
+    const introResize = introSwap.parentElement!
+    const step = within(sheet).getByText('Install and start Mason as a worker')
+    const stepSwap = step.parentElement!
+    assert(stepSwap.matches('.m-howto > li > .m-resize > .m-swap'))
+    const stepResize = stepSwap.parentElement!
+    fireEvent.change(within(sheet).getByLabelText('Pairing key'), {
+      target: { value: UDM_KEY },
+    })
+    // Settled at once in jsdom: closed, holding nothing.
+    assert(!reveal.hasAttribute('data-open'))
+    assert.equal(within(sheet).queryByLabelText(/^Node type/), null)
+    assert.equal(within(sheet).queryByLabelText(/^Labels/), null)
+    assert(
+      introResize.textContent!.startsWith('Add a UDM conditioner'),
+      introResize.textContent!,
+    )
+    assert.match(stepResize.textContent!, /^Install the conditioner/)
+    const conditionerIntro = introResize.querySelector(':scope > .m-swap')!
+    const conditionerStep = stepResize.querySelector(':scope > .m-swap')!
+    assert.notEqual(conditionerIntro, introSwap)
+    assert.notEqual(conditionerStep, stepSwap)
+    fireEvent.change(within(sheet).getByLabelText('Pairing key'), {
+      target: { value: '' },
+    })
+    assert(reveal.hasAttribute('data-open'))
+    assert.notEqual(
+      introResize.querySelector(':scope > .m-swap'),
+      conditionerIntro,
+    )
+    assert.notEqual(
+      stepResize.querySelector(':scope > .m-swap'),
+      conditionerStep,
+    )
+    assert.match(introResize.textContent!, /^Add a node, which Mason/)
+    assert.equal(
+      (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
+      'linux',
+    )
+    assert.equal(
+      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
+      'builder, setup',
+    )
+  })
+
+  it('M9 grows a failed pair’s error in, and keeps the host sheets’ install step as before', async () => {
+    const sheet = await openPair({
+      [`POST ${PATHS.nodes}`]: {
+        status: 502,
+        body: { error: 'The node did not answer' },
+      },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Pair node' }))
+    const error = await within(sheet).findByText('The node did not answer')
+    assert(error.closest('.m-grow[data-open]'))
+    // InstallStep, as the host sheets draw it: its body in the step's div.
+    const { container } = render(
+      <ol className="m-howto">
+        <InstallStep release={undefined} role="host" where="Here." />
+      </ol>,
+    )
+    const body = container.querySelector('.m-howto > li > div')!
+    assert.match(body.textContent!, /^Install and start Mason as the host/)
+    assert.equal(container.querySelector('.m-resize'), null)
+  })
+
   it('shows the install command from the master’s release and pairs with type and labels', async () => {
     const pair = held()
     const app = openNodes({ [`POST ${PATHS.nodes}`]: pair.reply })
@@ -300,8 +436,15 @@ describe('Pair a node', () => {
       name: 'Copy: the worker install command',
     })
     assert.equal(
+      (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
+      'on-prem',
+    )
+    assert.equal(
       (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'setup',
+      'builder, setup',
+    )
+    within(sheet).getByText(
+      'Comma-separated. A node labelled builder takes builds; one labelled setup runs setup.',
     )
     fireEvent.click(within(sheet).getByRole('button', { name: 'Pair node' }))
     await within(sheet).findByText('Enter the node’s address and port.')

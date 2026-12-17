@@ -13,8 +13,10 @@ import {
 } from '../../../../shared/api/conditioners.js'
 import {
   asNamed,
+  BUILDER_LABEL,
   IN_PROCESS,
   nodePath,
+  ON_PREM_TYPE,
   SETUP_LABEL,
   type NodeCard as Node,
   type NodeChange,
@@ -28,6 +30,7 @@ import { Alert } from '../../../ui/Alert.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { StepperInput, TextInput } from '../../../ui/Field.js'
+import { Reveal, Resize } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import type { IconName } from '../../../ui/icons.js'
 import { Sheet } from '../../../ui/Sheet.js'
@@ -36,10 +39,11 @@ import { useToast } from '../../../ui/Toast.js'
 import {
   CardError,
   CardLoading,
-  ConditionerInstallStep,
-  InstallStep,
+  ConditionerInstallStepBody,
+  InstallStepBody,
   listOf,
   NODE_TYPE,
+  RevealedSubmitError,
   SubmitError,
   useSubmit,
   type Release,
@@ -499,6 +503,9 @@ export const conditionerAddress = (address: string): string => {
     : `${typed}:${CONDITIONER_PORT}`
 }
 
+/** The labels the master gives a paired worker that is sent none. */
+const PAIRED_LABELS = [BUILDER_LABEL, SETUP_LABEL]
+
 /**
  * Pair a node: install it, then its address, key, and optionally its type
  * and labels. A `masonudm1:` key pairs a UDM conditioner instead: the sheet
@@ -518,11 +525,12 @@ export function PairNodeSheet({
   const client = useApi()
   const toast = useToast()
   const submit = useSubmit()
+  // A worker paired as shown is on-prem and builds and runs setup.
   const blank = {
     address: '',
     key: '',
-    type: '',
-    labels: SETUP_LABEL,
+    type: ON_PREM_TYPE,
+    labels: PAIRED_LABELS.join(', '),
     bridges: '',
   }
   const [form, setForm] = useState(blank)
@@ -558,14 +566,17 @@ export function PairNodeSheet({
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
-    // A conditioner pairs with its address and key only.
+    // A conditioner pairs with its address and key only. A node sends a
+    // type or labels only when they differ from the defaults the master
+    // gives a worker, so a host still pairs with the fields left as shown.
+    const labels = listOf(form.labels)
     const body: NodePairing = conditioner
       ? { address: conditionerAddress(form.address), key: form.key.trim() }
       : {
           address: form.address.trim(),
           key: form.key.trim(),
-          ...(form.type === '' ? {} : { type: form.type }),
-          labels: listOf(form.labels),
+          ...(form.type === ON_PREM_TYPE ? {} : { type: form.type }),
+          ...(labels.join(',') === PAIRED_LABELS.join(',') ? {} : { labels }),
         }
     let name: string | undefined
     if (
@@ -604,26 +615,41 @@ export function PairNodeSheet({
         </>
       )}
     >
-      <p className="m-t-subhead m-secondary m-nodes__flush">
-        {conditioner
-          ? 'Add a UDM conditioner, which shapes the network of the test devices on the gateway’s test networks. Install it on the gateway, then pair it with the key it prints.'
-          : 'Add a node, which Mason can use for building, signing, and testing apps, or any other pipeline tasks. Run the following commands to start Mason on a Linux or macOS computer (Windows coming).'}
-      </p>
+      {/* The intro and the install step are keyed by what is being paired,
+          so a conditioner's key cross-fades them as their boxes resize. */}
+      <Resize>
+        <div className="m-swap" key={conditioner ? 'conditioner' : 'node'}>
+          <p className="m-t-subhead m-secondary m-nodes__flush">
+            {conditioner
+              ? 'Add a UDM conditioner, which shapes the network of the test devices on the gateway’s test networks. Install it on the gateway, then pair it with the key it prints.'
+              : 'Add a node, which Mason can use for building, signing, and testing apps, or any other pipeline tasks. Run the following commands to start Mason on a Linux or macOS computer (Windows coming).'}
+          </p>
+        </div>
+      </Resize>
       <form noValidate id="node-pair" onSubmit={(e) => void pair(e)}>
         <ol className="m-howto">
-          {conditioner ? (
-            <ConditionerInstallStep
-              release={release}
-              bridges={form.bridges}
-              onBridges={(bridges) => setForm({ ...form, bridges })}
-            />
-          ) : (
-            <InstallStep
-              release={release}
-              role="worker"
-              where="On the new computer."
-            />
-          )}
+          <li>
+            <Resize>
+              <div
+                className="m-swap"
+                key={conditioner ? 'conditioner' : 'node'}
+              >
+                {conditioner ? (
+                  <ConditionerInstallStepBody
+                    release={release}
+                    bridges={form.bridges}
+                    onBridges={(bridges) => setForm({ ...form, bridges })}
+                  />
+                ) : (
+                  <InstallStepBody
+                    release={release}
+                    role="worker"
+                    where="On the new computer."
+                  />
+                )}
+              </div>
+            </Resize>
+          </li>
           <li>
             <div>
               <span className="m-t-headline">Pair it here</span>
@@ -653,8 +679,8 @@ export function PairNodeSheet({
                 placeholder="mason1:…"
                 error={errors.key}
               />
-              {!conditioner && (
-                <>
+              <Reveal open={!conditioner}>
+                <div className="m-stack m-stack--tight">
                   <TextInput
                     label="Node type"
                     optional
@@ -675,11 +701,11 @@ export function PairNodeSheet({
                     mono
                     verbatim
                     autoComplete="off"
-                    help={`Comma-separated. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
+                    help={`Comma-separated. A node labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
                   />
-                </>
-              )}
-              <SubmitError submit={submit} />
+                </div>
+              </Reveal>
+              <RevealedSubmitError submit={submit} />
             </div>
           </li>
         </ol>
