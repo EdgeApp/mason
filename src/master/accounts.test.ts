@@ -1631,6 +1631,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/projects/:slug/overview': 'projects.read',
       'GET /api/v2/projects/:slug/runs': 'projects.read',
       'GET /api/v2/projects/:slug/apps/:appId': 'projects.read',
+      'GET /api/v2/projects/:slug/branches': 'projects.read',
       'GET /api/v2/projects/:slug/masonfile/commits': 'projects.read',
       // Every role has an account; a key is answered 401, never 403.
       'GET /api/v2/account': 'builds.read',

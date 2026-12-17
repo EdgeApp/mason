@@ -107,12 +107,14 @@ export function asForwardRequest(value: unknown): ForwardRequest {
 
 /**
  * Reads a host session may make: a run's logs (live updates come over the
- * host's live stream), and the workers the Test devices page's "Open node"
- * links reach, which only the master knows.
+ * host's live stream), the workers the Test devices page's "Open node"
+ * links reach, and a project's branches for the Request run sheet, which
+ * only the master knows.
  */
 const RUN_READS = [
   /^\/api\/v2\/runs\/[^/]+\/logs$/,
   /^\/api\/v2\/device-workers$/,
+  /^\/api\/v2\/projects\/[^/]+\/branches$/,
 ]
 /** Audit-log reads a host session may make; the master checks `audit.read` for its account. */
 const LOG_READS = [

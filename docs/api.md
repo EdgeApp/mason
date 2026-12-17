@@ -1054,6 +1054,7 @@ settings. Errors: 404 for an unknown project, 409 for a conflict.
 | `POST /api/v2/projects/:slug/apps`             | Gives the project an app ID. 201.                             | `projects.change` |
 | `DELETE /api/v2/projects/:slug/apps/:bundleId` | Releases an app ID from the project.                          | `projects.change` |
 | `PUT /api/v2/projects/:slug/rules`             | Replaces the branch rules.                                    | `projects.change` |
+| `GET /api/v2/projects/:slug/branches`          | The branches a run may be requested on, built ones first.     | `projects.read`   |
 
 **`PUT /api/v2/projects/:slug`.** The slug is letters, digits, dots, dashes
 and underscores, up to 160 characters. Every field is optional, but a new
@@ -1109,6 +1110,47 @@ first match decides. `*` matches within one path segment and `**` across,
 so a rule for every branch, leaving the Masonfile's push triggers to narrow
 it, is `**` → automatic; `*` misses branches like `paul/x`. It answers the
 project.
+
+**`GET /api/v2/projects/:slug/branches?app=<bundleId>&workflow=<name>`**
+lists the branches the Request run sheet suggests. It reads the branches
+from the master's mirror of the repository as they stand and does not wait
+on GitHub: when the mirror's last fetch (a run's own fetch included) is over
+a minute old, the read starts one refresh in the background, with 20
+seconds to fetch, that reads made meanwhile share. A repository with no
+mirror yet is cloned first: a read waits up to 20 seconds for the clone,
+which runs on past that, and later reads find the mirror it made. A caller
+without `runs.request` gets an empty list and starts no fetch.
+
+It keeps only the branches some branch rule of the project allows and that
+the caller may request: a caller without `runs.request` gets none, and a key
+scoped to branches gets those its scopes cover. `app` is one of the
+project's app IDs; without it (the Masonfile decides) every branch is
+`other`. `workflow` names the workflow to request, `build` by default. Each
+branch has `name`, `at` (its head's committer date, in seconds) and `group`:
+`built` when a run of the project published that app ID on it, else
+`other`. The built branches come first, then the others, each newest first.
+`excluded` is empty, and `mapAt` is absent. `branches` and `excluded` hold
+at most 2,000 entries each; `more` says one was cut.
+
+```ts
+import type { ProjectBranches } from "@mason/api";
+
+export const branches: ProjectBranches = {
+  branches: [
+    { name: "feature/alpha", at: 1797400000, group: "built" },
+    { name: "master", at: 1797300000, group: "built" },
+    { name: "release", at: 1797350000, group: "other" },
+  ],
+  excluded: [],
+  more: false,
+};
+```
+
+404 for an unknown project, or an `app` the project does not own; 503 when
+the repository has no mirror yet and its first clone fails or is still
+running after the read's 20 seconds. A host forwards
+the route to the master, a signed-in person's read included, and fails it
+while the master is unreachable.
 
 ### Add-project wizard and Masonfile
 
