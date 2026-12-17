@@ -128,6 +128,8 @@ export interface SetupContext {
   commit: string
   trigger: TriggerKind
   params: Record<string, ParamValue>
+  /** The app ID the run was requested for: `m.app`. */
+  app?: string
 }
 
 export class GraphError extends Error {}
@@ -498,6 +500,7 @@ export class Recorder {
       commit: this.context.commit,
       trigger: this.context.trigger,
       params: Object.freeze({ ...this.context.params }),
+      app: this.context.app,
     }
     return new Proxy(Object.freeze(m) as Setup, {
       get(target, property, receiver): unknown {

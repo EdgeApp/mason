@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 55
+export const MASTER_SCHEMA = 56
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1068,7 +1068,39 @@ const migrations: Array<(db: DatabaseSync) => void> = [
         "ALTER TABLE cloud_machines ADD COLUMN release_via TEXT CHECK(release_via IN ('create-failed'))",
       )
   },
+  // 56: the app ID a run was requested for, and each app ID a kept graph's
+  // own workflow publishes or numbers, filled from the graphs already kept.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(jobs)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'app_id'))
+      db.exec('ALTER TABLE jobs ADD COLUMN app_id TEXT')
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS graph_apps (
+      project_id INTEGER NOT NULL, graph_key TEXT NOT NULL REFERENCES graphs(key) ON DELETE CASCADE,
+      app TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('publishes','numbers')),
+      PRIMARY KEY(project_id, app, kind, graph_key)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS graph_apps_graph ON graph_apps(graph_key);`)
+    backfillGraphApps(db)
+  },
 ]
+
+/**
+ * Fills `graph_apps` from the graphs kept in `graphs`, inside SQLite: one
+ * graph at a time, with no graph text read into JavaScript. A graph whose
+ * JSON is not valid adds no rows.
+ */
+export function backfillGraphApps(db: DatabaseSync): void {
+  for (const part of ['stages', 'post'])
+    for (const [list, kind] of [
+      ['publishes', 'publishes'],
+      ['buildNumbers', 'numbers'],
+    ])
+      db.exec(
+        `INSERT OR IGNORE INTO graph_apps(project_id,graph_key,app,kind) SELECT g.project_id, g.key, v.value, '${kind}' FROM graphs g, json_each(CASE WHEN json_valid(g.graph) THEN g.graph END,'$.workflows') w, json_each(w.value,'$.${part}') s, json_each(s.value,'$.${list}') v WHERE json_extract(w.value,'$.name')=g.workflow`,
+      )
+}
 
 /**
  * Migrations 37 and 47: `backup_runs` rebuilt so a run may be `unchanged`

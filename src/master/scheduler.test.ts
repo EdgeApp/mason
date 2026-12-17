@@ -30,7 +30,14 @@ import { seedLegacySecrets, seedSecret } from '../test/secrets.js'
 import { resolveSecrets } from '../pipeline/variants.js'
 import { removePrivateDir, secretFilesPaths } from '../pipeline/stage.js'
 import type { LegacySecrets } from './secrets.js'
-import { busyStagesSql, HOLD_MS, stageConfigs, walkOn } from './scheduler.js'
+import {
+  busyStagesSql,
+  graphApps,
+  HOLD_MS,
+  stageConfigs,
+  walkOn,
+} from './scheduler.js'
+import { backfillGraphApps, migrateMaster } from './schema.js'
 import {
   SchedulerHarness,
   type HarnessStage,
@@ -38,7 +45,7 @@ import {
 import { unitPools, type UnitPools } from '../test/unitPools.js'
 import type { PoolAnswer } from './cloud/pools.js'
 import { IN_PROCESS } from './nodes.js'
-import type { GraphStage } from '../pipeline/graph.js'
+import type { Graph, GraphStage } from '../pipeline/graph.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1269,6 +1276,261 @@ export async function ship(ctx: Stage) { return 'shipped' }
       (await c.api('POST', `/api/v2/runs/${first.id}/restart`, {})).status,
       400,
     )
+  })
+
+  it('U7.33 a run carries an app ID to its Masonfile: m.app, ctx.run.app, the check before the graph is stored, its own graph key, restarts, and the v1 app unchanged', async () => {
+    const A = 'app.example.appids-a'
+    const B = 'app.example.appids-b'
+    const commit = await project(
+      'appids',
+      {
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  console.log('setup app ' + String(m.app))
+  m.stage('build', { on: 'linux', publishes: ['${A}'], run: report })
+  m.workflow('numbered', { triggers: [{ request: true }] }, (w) => {
+    w.stage('one', { on: 'linux', run: report })
+    w.post({ always: { on: 'linux', buildNumbers: ['${B}'], run: report } })
+  })
+  m.workflow('release', { triggers: [{ request: true }] }, (w) => {
+    w.stage('ship', { on: 'linux', run: slow })
+  })
+}
+export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
+export async function slow(ctx: Stage) { await ctx.sleep('1s'); return ctx.run.app ?? 'none' }
+`,
+      },
+      {
+        apps: [A, B].map((bundleId) => ({
+          bundleId,
+          name: bundleId,
+          platforms: ['android'],
+        })),
+      },
+    )
+    const master = c.master.master!
+    const database = master.database.db
+    const setupLog = async (id: string): Promise<string> =>
+      (await c.api('GET', `/api/jobs/${id}/logs`)).text
+    const appRows = (key: unknown): unknown[] =>
+      database
+        .prepare(
+          'SELECT app,kind FROM graph_apps WHERE graph_key=? ORDER BY app,kind',
+        )
+        .all(String(key))
+        .map((row) => ({ ...row }))
+    // An app ID the project does not list is refused.
+    const refused = await c.api('POST', '/api/v2/runs', {
+      project: 'appids',
+      appId: 'app.example.nope',
+    })
+    assert.equal(refused.status, 400)
+    assert.equal(
+      refused.json.error,
+      'app.example.nope is not an app ID of appids',
+    )
+    assert.equal(
+      (await c.api('POST', '/api/v2/runs', { project: 'appids', appId: 7 }))
+        .status,
+      400,
+    )
+
+    // Without appId: as today, and the graph key it always had.
+    const plain = await finished(c, await request('appids'))
+    assert.equal(plain.status, 'succeeded', JSON.stringify(plain))
+    assert.equal(plain.appId, undefined)
+    assert.equal(stage(plain, 'build').output, 'none')
+    assert.match(await setupLog(plain.id), /setup app undefined/)
+    const plainRow = database
+      .prepare('SELECT project_id,graph_key FROM jobs WHERE id=?')
+      .get(plain.id)!
+    assert.equal(
+      plainRow.graph_key,
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            Number(plainRow.project_id),
+            commit,
+            'build',
+            'master',
+            'request',
+            '{}',
+          ]),
+        )
+        .digest('hex'),
+    )
+    assert.deepEqual(appRows(plainRow.graph_key), [
+      { app: A, kind: 'publishes' },
+    ])
+
+    // With the app ID the workflow builds: m.app, ctx.run.app, its own graph.
+    const created = await c.api('POST', '/api/v2/runs', {
+      project: 'appids',
+      appId: A,
+    })
+    assert.equal(created.status, 202, created.text)
+    assert.equal(created.json.appId, A)
+    assert.equal(created.json.app, 'appids')
+    const built = await finished(c, created.json.id)
+    assert.equal(built.status, 'succeeded', JSON.stringify(built))
+    assert.equal(built.appId, A)
+    assert.equal(stage(built, '@setup').status, 'succeeded', 'its own setup')
+    assert.equal(stage(built, 'build').output, A)
+    assert.match(await setupLog(built.id), new RegExp(`setup app ${A}`))
+    const builtKey = database
+      .prepare('SELECT graph_key FROM jobs WHERE id=?')
+      .get(built.id)!.graph_key
+    assert.notEqual(builtKey, plainRow.graph_key)
+    assert.deepEqual(appRows(builtKey), [{ app: A, kind: 'publishes' }])
+    const v2 = await c.api('GET', `/api/v2/runs/${built.id}`)
+    assert.equal(v2.json.appId, A)
+    assert.equal(v2.json.app, 'appids')
+    const v1 = await c.api('GET', `/api/jobs/${built.id}`)
+    assert.equal(v1.json.app, 'appids')
+    assert(!('appId' in v1.json))
+
+    // A restart keeps the app ID and reuses its graph.
+    const restarted = await c.api('POST', `/api/v2/runs/${built.id}/restart`, {
+      stage: 'build',
+    })
+    assert.equal(restarted.status, 201, restarted.text)
+    assert.equal(restarted.json.appId, A)
+    const again = await finished(c, restarted.json.id)
+    assert.equal(again.status, 'succeeded')
+    assert.equal(stage(again, 'build').output, A)
+    assert.equal(
+      database.prepare('SELECT app_id FROM jobs WHERE id=?').get(again.id)!
+        .app_id,
+      A,
+    )
+
+    // Another app ID on the same commit, workflow, branch and params runs its
+    // own setup and fails the check, storing no graph.
+    const graphs = (): number =>
+      Number(database.prepare('SELECT COUNT(*) n FROM graphs').get()!.n)
+    const rows = (): number =>
+      Number(database.prepare('SELECT COUNT(*) n FROM graph_apps').get()!.n)
+    const [graphsBefore, rowsBefore] = [graphs(), rows()]
+    const failures = []
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failed = await finished(c, await request('appids', { appId: B }))
+      assert.equal(failed.status, 'failed')
+      assert.equal(failed.reason, `build on master does not build ${B}`)
+      assert.equal(stage(failed, '@setup').status, 'succeeded', 'setup ran')
+      assert.equal(stage(failed, 'build'), undefined, 'no stage ran')
+      assert.match(
+        await setupLog(failed.id),
+        new RegExp(`build on master does not build ${B}`),
+      )
+      assert.equal(
+        database
+          .prepare('SELECT graph_key FROM jobs WHERE id=?')
+          .get(failed.id)!.graph_key,
+        null,
+      )
+      failures.push(failed)
+    }
+    assert.equal(graphs(), graphsBefore)
+    assert.equal(rows(), rowsBefore)
+    const noGraph = await c.api(
+      'POST',
+      `/api/v2/runs/${failures[0]!.id}/restart`,
+      { stage: 'build' },
+    )
+    assert.equal(noGraph.status, 400)
+    assert.equal(noGraph.json.error, 'The run’s graph is no longer kept')
+
+    // A post stage's buildNumbers counts; the other app ID fails.
+    const numbered = await finished(
+      c,
+      await request('appids', { workflow: 'numbered', appId: B }),
+    )
+    assert.equal(numbered.status, 'succeeded', JSON.stringify(numbered))
+    assert.equal(stage(numbered, 'post/always').output, B)
+    assert.deepEqual(
+      appRows(
+        database
+          .prepare('SELECT graph_key FROM jobs WHERE id=?')
+          .get(numbered.id)!.graph_key,
+      ),
+      [{ app: B, kind: 'numbers' }],
+    )
+    const unnumbered = await finished(
+      c,
+      await request('appids', { workflow: 'numbered', appId: A }),
+    )
+    assert.equal(unnumbered.status, 'failed')
+    assert.equal(unnumbered.reason, `numbered on master does not build ${A}`)
+
+    // A workflow that publishes and numbers nothing runs any app ID; the v1
+    // queue keeps app as the project.
+    const releaseId = await request('appids', {
+      workflow: 'release',
+      appId: B,
+    })
+    const queue = (await c.api('GET', '/api/queue')).json as Json[]
+    const queued = queue.find((entry) => entry.id === releaseId)
+    assert(queued != null, 'the release is still in the queue')
+    assert.equal(queued.app, 'appids')
+    assert(!('appId' in queued))
+    const release = await finished(c, releaseId)
+    assert.equal(release.status, 'succeeded', JSON.stringify(release))
+    assert.equal(stage(release, 'ship').output, B)
+    const releaseKey = database
+      .prepare('SELECT graph_key FROM jobs WHERE id=?')
+      .get(releaseId)!.graph_key
+    assert.notEqual(releaseKey, null)
+    assert.deepEqual(appRows(releaseKey), [])
+
+    // Pruning a graph removes its rows; removing the project removes the rest.
+    const numberedKey = database
+      .prepare('SELECT graph_key FROM jobs WHERE id=?')
+      .get(numbered.id)!.graph_key
+    database
+      .prepare('UPDATE jobs SET graph_key=NULL WHERE graph_key=?')
+      .run(String(numberedKey))
+    database
+      .prepare('UPDATE graphs SET created=0 WHERE key=?')
+      .run(String(numberedKey))
+    master.retention.cleanup()
+    assert.equal(
+      database
+        .prepare('SELECT 1 FROM graphs WHERE key=?')
+        .get(String(numberedKey)),
+      undefined,
+    )
+    assert.deepEqual(appRows(numberedKey), [])
+    const projectId = Number(plainRow.project_id)
+    assert(
+      Number(
+        database
+          .prepare('SELECT COUNT(*) n FROM graph_apps WHERE project_id=?')
+          .get(projectId)!.n,
+      ) > 0,
+    )
+    master.projects.remove(localOperator, 'appids')
+    assert.equal(
+      Number(
+        database
+          .prepare('SELECT COUNT(*) n FROM graph_apps WHERE project_id=?')
+          .get(projectId)!.n,
+      ),
+      0,
+    )
+  })
+
+  it('U7.34 a FakeRepo commit made with a date carries it as its committer date', () => {
+    const repo = c.repo('fixtures/dated')
+    const at = new Date('2026-01-02T03:04:05Z')
+    repo.commit({ 'a.txt': 'a\n' }, 'master', 'Dated', at)
+    assert.equal(
+      repo.git('log', '-1', '--format=%ct %at'),
+      `${at.getTime() / 1000} ${at.getTime() / 1000}`,
+    )
+    repo.commit({ 'b.txt': 'b\n' })
+    assert(Number(repo.git('log', '-1', '--format=%ct')) > at.getTime() / 1000)
   })
 
   it('U7.14 survives a master restart mid-run: running stages report in, approvals keep waiting, nothing is assigned twice', async () => {
@@ -4895,5 +5157,143 @@ describe('Worker journal and cron schedules', () => {
       '5-1 * * * *',
     ])
       assert.throws(() => parseCron(bad), /cron|range|step|5-field/i, bad)
+  })
+})
+
+describe('graph_apps: the schema step, its backfill and its index', () => {
+  const graphOf = (workflows: unknown[]): Graph => ({
+    apiVersion: 1,
+    format: 'pipeline',
+    workflows: workflows as Graph['workflows'],
+    buildNumbers: {},
+    warnings: [],
+  })
+  const stageOf = (
+    name: string,
+    publishes: string[] = [],
+    buildNumbers: string[] = [],
+  ): Record<string, unknown> => ({ name, publishes, buildNumbers })
+
+  it('U7.35 the backfill fills from kept graphs inside SQLite the rows storeGraph would, skipping a graph that is not valid JSON', () => {
+    const db = new DatabaseSync(':memory:', {
+      enableForeignKeyConstraints: false,
+    })
+    migrateMaster(db)
+    db.exec('PRAGMA foreign_keys=OFF')
+    // Back to the schema before graph_apps, with graphs already kept.
+    db.exec('DROP TABLE graph_apps')
+    db.prepare("UPDATE meta SET value='55' WHERE key='master_schema'").run()
+    const graphs: Array<[string, number, string, Graph | string]> = [
+      [
+        'k1',
+        1,
+        'build',
+        graphOf([
+          {
+            name: 'build',
+            stages: [stageOf('a', ['app.one']), stageOf('b', [], ['app.two'])],
+            post: [stageOf('always', ['app.three'], ['app.one'])],
+          },
+          // Another workflow's stages are not the graph's own.
+          { name: 'other', stages: [stageOf('c', ['app.nope'])], post: [] },
+        ]),
+      ],
+      [
+        'k2',
+        2,
+        'release',
+        graphOf([
+          { name: 'release', stages: [stageOf('ship')], post: [] },
+          { name: 'build', stages: [stageOf('x', ['app.four'])], post: [] },
+        ]),
+      ],
+      [
+        'k3',
+        2,
+        'build',
+        graphOf([
+          { name: 'build', stages: [stageOf('x', ['app.four'])], post: [] },
+        ]),
+      ],
+      ['k4', 1, 'build', '{"workflows": [not json'],
+    ]
+    const insert = db.prepare(
+      "INSERT INTO graphs(key,project_id,branch,commit_sha,workflow,graph,created) VALUES(?,?,'master','c',?,?,0)",
+    )
+    for (const [key, project, workflow, graph] of graphs)
+      insert.run(
+        key,
+        project,
+        workflow,
+        typeof graph === 'string' ? graph : JSON.stringify(graph),
+      )
+    // The step reads no graph into JavaScript: it prepares no statement.
+    const exec = db.exec.bind(db)
+    const watched = new Proxy(db, {
+      get(target, property): unknown {
+        if (property === 'exec') return exec
+        if (property === 'prepare')
+          return (sql: string) => {
+            if (/graph\b/.test(sql) && /FROM graphs/.test(sql))
+              throw new Error(`read graph text: ${sql}`)
+            return target.prepare(sql)
+          }
+        const value = Reflect.get(target, property) as unknown
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value
+      },
+    })
+    migrateMaster(watched)
+    const expected = graphs
+      .filter(([, , , graph]) => typeof graph !== 'string')
+      .flatMap(([key, project, workflow, graph]) =>
+        graphApps(graph as Graph, workflow).map(([app, kind]) => ({
+          project_id: project,
+          graph_key: key,
+          app,
+          kind,
+        })),
+      )
+    const order = (rows: Array<Record<string, unknown>>): string[] =>
+      rows.map((row) => JSON.stringify(row)).sort()
+    assert.deepEqual(
+      order(
+        db
+          .prepare('SELECT project_id,graph_key,app,kind FROM graph_apps')
+          .all()
+          .map((row) => ({ ...row })),
+      ),
+      order(expected),
+    )
+    assert.deepEqual(
+      order(expected.filter((row) => row.graph_key === 'k1')),
+      order([
+        { project_id: 1, graph_key: 'k1', app: 'app.one', kind: 'publishes' },
+        { project_id: 1, graph_key: 'k1', app: 'app.two', kind: 'numbers' },
+        { project_id: 1, graph_key: 'k1', app: 'app.three', kind: 'publishes' },
+        { project_id: 1, graph_key: 'k1', app: 'app.one', kind: 'numbers' },
+      ]),
+    )
+    assert.equal(expected.filter((row) => row.graph_key === 'k2').length, 0)
+    // Running it again adds nothing.
+    backfillGraphApps(db)
+    assert.equal(
+      Number(db.prepare('SELECT COUNT(*) n FROM graph_apps').get()!.n),
+      expected.length,
+    )
+  })
+
+  it('U7.36 a graph delete finds its graph_apps rows by the graph_apps_graph index', () => {
+    const db = new DatabaseSync(':memory:')
+    migrateMaster(db)
+    const plan = db
+      .prepare('EXPLAIN QUERY PLAN DELETE FROM graph_apps WHERE graph_key=?')
+      .all('k')
+      .map((row) => String(row.detail))
+    assert(
+      plan.some((detail) => detail.includes('graph_apps_graph')),
+      plan.join('\n'),
+    )
   })
 })
