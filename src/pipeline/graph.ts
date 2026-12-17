@@ -412,6 +412,8 @@ export class Recorder {
   private count = 0
   private buildOptions = false
   private readonly refs = new Map<string, Map<string, string[]>>()
+  /** Whether setup read `m.app`: a branch probe evaluates it again per app ID only then. */
+  appRead = false
 
   constructor(
     readonly context: SetupContext,
@@ -500,8 +502,15 @@ export class Recorder {
       commit: this.context.commit,
       trigger: this.context.trigger,
       params: Object.freeze({ ...this.context.params }),
-      app: this.context.app,
     }
+    const app = this.context.app
+    Object.defineProperty(m, 'app', {
+      enumerable: true,
+      get: (): string | undefined => {
+        this.appRead = true
+        return app
+      },
+    })
     return new Proxy(Object.freeze(m) as Setup, {
       get(target, property, receiver): unknown {
         if (

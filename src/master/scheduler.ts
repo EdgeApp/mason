@@ -29,6 +29,7 @@ import {
 } from '../link/link.js'
 import type {
   SetupAssignment,
+  SetupProbe,
   StageAssignment,
   StageSigning,
   RunReport,
@@ -65,7 +66,7 @@ import type { MasterDatabase } from './database.js'
 import { allowRole } from './permissions.js'
 import { Forbidden, type Actor } from './roles.js'
 import type { Jobs, JobView } from './jobs.js'
-import type { Mirrors } from './mirrors.js'
+import type { MirrorBranch, Mirrors } from './mirrors.js'
 import { IN_PROCESS, type NodeRecord, type NodeRegistry } from './nodes.js'
 import type { Project, Projects } from './projects.js'
 import type { Pushes } from './pushes.js'
@@ -90,6 +91,8 @@ export const masonfileTooLarge = (file: string): string =>
 
 /** The workflow name of a run that only reads the Masonfile (the add-project wizard). */
 export const DISCOVER = '@discover'
+/** The most branches a setup's branch probe evaluates. */
+export const PROBE_BRANCHES = 500
 export const SETUP = '@setup'
 const terminalJob = [
   'succeeded',
@@ -621,6 +624,10 @@ export class Scheduler {
     | { state: 'failed'; error: string }
   >()
   private readonly ensured = new Set<string>()
+  /** The branches `prepare` listed for a run whose setup may probe them, by job. */
+  private readonly listings = new Map<string, MirrorBranch[]>()
+  /** The probe each running setup was sent, by job: its result may name only these. */
+  private readonly probes = new Map<string, SetupProbe>()
   private lastSchedule = 0
   private stopped = false
   private readonly waiters = new Set<() => void>()
@@ -963,6 +970,117 @@ export class Scheduler {
       this.db
         .prepare('UPDATE jobs SET graph_key=? WHERE id=?')
         .run(key, String(job.id))
+    // The setup, which never awaits, probes the branches listed here.
+    else if (this.wantsProbe(job, project, commit!))
+      try {
+        this.listings.set(
+          String(job.id),
+          await this.options.mirrors.branches(project.slug, project.repository),
+        )
+      } catch {
+        // No listing: the setup takes the mirror's last one, or probes nothing.
+      }
+  }
+
+  /**
+   * Whether a run's setup probes which branches build each app ID: on the
+   * workflow's first run (the project has no map for it yet), or on a run on
+   * the default branch whose commit the stored map is not from.
+   */
+  private wantsProbe(job: Row, project: Project, commit: string): boolean {
+    if (
+      project.format === 'script' ||
+      job.workflow === DISCOVER ||
+      project.apps.length === 0
+    )
+      return false
+    const row = this.db
+      .prepare(
+        'SELECT branch,commit_sha FROM app_branches WHERE project_id=? AND workflow=?',
+      )
+      .get(project.id, String(job.workflow))
+    if (row == null) return true
+    return (
+      job.branch === project.defaultBranch &&
+      (row.branch !== project.defaultBranch || row.commit_sha !== commit)
+    )
+  }
+
+  /**
+   * The probe a run's setup carries: the branches the project's rules allow,
+   * from `prepare`'s listing or else the mirror's last one (never a fetch),
+   * newest first, and the project's app IDs. None when no probe is due or
+   * there is no listing.
+   */
+  private probeFor(job: Row, project: Project): SetupProbe | undefined {
+    const id = String(job.id)
+    const prepared = this.listings.get(id)
+    this.listings.delete(id)
+    if (!this.wantsProbe(job, project, String(job.commit_sha))) return undefined
+    const listing =
+      prepared ??
+      this.options.mirrors.lastBranches(project.slug, project.repository)
+    if (listing == null) return undefined
+    const branches = listing
+      .filter((branch) => ruleFor(project.rules, branch.name) != null)
+      .slice(0, PROBE_BRANCHES)
+      .map((branch) => branch.name)
+    return branches.length === 0
+      ? undefined
+      : { branches, apps: project.apps.map((app) => app.bundleId) }
+  }
+
+  /**
+   * Keeps what a setup's probe found, as `app_branches` for the run's
+   * project and workflow, with only the branches and app IDs it was sent.
+   * A default-branch run's map replaces the row; any other run's is kept
+   * only when the workflow has none.
+   */
+  private storeProbe(job: Row, project: Project, found: unknown): void {
+    const sent = this.probes.get(String(job.id))
+    this.probes.delete(String(job.id))
+    if (sent == null || found == null || typeof found !== 'object') return
+    const raw = found as { checked?: unknown; allowed?: unknown }
+    const names = (list: unknown, keep: Set<string>): string[] => [
+      ...new Set(
+        Array.isArray(list)
+          ? list.filter(
+              (branch): branch is string =>
+                typeof branch === 'string' && keep.has(branch),
+            )
+          : [],
+      ),
+    ]
+    const checked = names(raw.checked, new Set(sent.branches))
+    const given =
+      raw.allowed != null &&
+      typeof raw.allowed === 'object' &&
+      !Array.isArray(raw.allowed)
+        ? (raw.allowed as Record<string, unknown>)
+        : {}
+    const allowed = Object.fromEntries(
+      sent.apps.map((app) => [
+        app,
+        names(Object.hasOwn(given, app) ? given[app] : [], new Set(checked)),
+      ]),
+    )
+    this.db
+      .prepare(
+        `INSERT INTO app_branches(project_id,workflow,branch,commit_sha,created,checked,allowed) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,workflow) DO ${
+          job.branch === project.defaultBranch
+            ? 'UPDATE SET branch=excluded.branch,commit_sha=excluded.commit_sha,created=excluded.created,checked=excluded.checked,allowed=excluded.allowed'
+            : 'NOTHING'
+        }`,
+      )
+      .run(
+        project.id,
+        String(job.workflow),
+        String(job.branch),
+        String(job.commit_sha),
+        this.now(),
+        JSON.stringify(checked),
+        JSON.stringify(allowed),
+      )
   }
 
   private storeGraph(
@@ -1067,6 +1185,9 @@ export class Scheduler {
     }
     const attempt = Number(this.stage(id, SETUP)!.attempt) + 1
     const token = randomBytes(24).toString('hex')
+    const probe = this.probeFor(job, project)
+    if (probe == null) this.probes.delete(id)
+    else this.probes.set(id, probe)
     const assignment: SetupAssignment = {
       kind: 'setup',
       key: `${id}/${SETUP}/${attempt}`,
@@ -1087,6 +1208,7 @@ export class Scheduler {
         params: this.params(job),
         ...(job.app_id == null ? {} : { app: String(job.app_id) }),
       },
+      ...(probe == null ? {} : { probe }),
       timeout: 300,
     }
     this.placement.walked(id, SETUP, {
@@ -1218,6 +1340,8 @@ export class Scheduler {
       this.finishJob(id, 'failed', (error as Error).message)
       return
     }
+    // The map stands whatever the rest of this run's checks decide.
+    this.storeProbe(job, project, report.probe)
     const ignored = applyXcodeVersion(graph, report.xcodeVersion)
     if (ignored != null) graph.warnings.push(ignored)
     const unpinned = applyProjectTools(
@@ -2954,6 +3078,8 @@ export class Scheduler {
     this.placement.drop(id)
     this.forgetHeld(id)
     this.forgetSigning(id)
+    this.listings.delete(id)
+    this.probes.delete(id)
     this.options.artifacts?.release(id)
     // A stage still running when its run fails (its pass threw) is asked
     // to stop; it keeps its slot until its worker reports.
