@@ -10,6 +10,11 @@ import { NoMac, type NoMacOptions } from './nomac.js'
 import { HOST_ACCOUNT, hostOf, localSize, VmHostProvider } from './vmhost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
+import {
+  BUILDER_LABEL,
+  CLOUD_TYPE,
+  ON_PREM_TYPE,
+} from '../../shared/api/nodes.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
@@ -229,7 +234,16 @@ function asPool(
   hosts?: VmHostLookup,
   stored?: PoolSetting,
 ): PoolSetting {
-  const input = (value ?? {}) as Record<string, unknown>
+  const given = (value ?? {}) as Record<string, unknown>
+  const fingerprint = hostOf(
+    typeof given.account === 'string' ? given.account : undefined,
+  )
+  // A pool on a VM host is the cluster's own hardware; one on a cloud
+  // account is the cloud's.
+  const input =
+    given.type === undefined
+      ? { ...given, type: fingerprint != null ? ON_PREM_TYPE : CLOUD_TYPE }
+      : given
   const text = (
     field: string,
     pattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/,
@@ -258,16 +272,16 @@ function asPool(
   const publicIp = input.publicIp ?? false
   if (typeof publicIp !== 'boolean')
     throw new Error('pool.publicIp is true or false')
-  // A pool's machines run setup unless its labels leave the label out.
-  const labels = input.labels ?? [SETUP_LABEL]
+  // A VM-host pool's machines build and run setup, a cloud-account pool's
+  // build, unless the pool is given its labels.
+  const labels =
+    input.labels ??
+    (fingerprint != null ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])
   if (
     !Array.isArray(labels) ||
     labels.some((label) => typeof label !== 'string' || !slug.test(label))
   )
     throw new Error('pool.labels is a list of labels')
-  const fingerprint = hostOf(
-    typeof input.account === 'string' ? input.account : undefined,
-  )
   if (fingerprint != null)
     return withPublicIp(
       hostPool(
