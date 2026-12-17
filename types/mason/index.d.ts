@@ -372,6 +372,11 @@ export interface Setup extends WorkflowBuilder {
   readonly commit: string
   readonly trigger: TriggerKind
   readonly params: Readonly<Record<string, ParamValue>>
+  /**
+   * The app ID the run was requested for, one of the project's; undefined
+   * when the Masonfile decides (a push, a schedule, or a request without one).
+   */
+  readonly app: string | undefined
 }
 
 export interface CommandOptions {
@@ -405,6 +410,8 @@ export interface RunInfo {
   commit: string
   trigger: TriggerKind
   params: Readonly<Record<string, ParamValue>>
+  /** The app ID the run was requested for, as `m.app` read it; unset when the Masonfile decides. */
+  app?: string
   url: string
   /** Commits since the workflow's last successful run on this branch. */
   changes: Array<{ sha: string; subject: string; author: string }>

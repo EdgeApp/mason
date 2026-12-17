@@ -462,7 +462,14 @@ export function runsApi(master: Master): Router {
         workflow?: unknown
         params?: unknown
         commit?: unknown
+        appId?: unknown
       }
+      // A number or a blank is no app ID at all: say so, not "<blank> is not one".
+      if (
+        body.appId != null &&
+        (typeof body.appId !== 'string' || body.appId.trim() === '')
+      )
+        throw new RunRefused('appId must be an app ID')
       const project = master.projects.resolve(
         String(body.project ?? body.app ?? ''),
       )
@@ -478,6 +485,7 @@ export function runsApi(master: Master): Router {
           : {}),
         ...(body.params === undefined ? {} : { params: body.params }),
         ...(typeof body.commit === 'string' ? { commit: body.commit } : {}),
+        ...(typeof body.appId === 'string' ? { appId: body.appId } : {}),
       })
       master.database.audit(actor, 'run.request', job.id)
       res.status(202)
