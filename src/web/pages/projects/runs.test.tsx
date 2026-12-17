@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
-import { until, where } from '../../test/render.js'
+import { permissionsOf, sessionFor, until, where } from '../../test/render.js'
 import {
   ALPHA,
   appFixture,
@@ -367,5 +367,139 @@ describe('An app ID’s pages', () => {
     app.node.set(`/api/v2/projects/fixture/apps/${ALPHA}`, appFixture())
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await screen.findByRole('region', { name: 'Build numbers' })
+  })
+})
+
+describe('Request run on an app ID’s pages', () => {
+  const APP_RUNS = `${RUNS}?app=${ALPHA}`
+  const appRuns = (): ReturnType<typeof runsFixture> =>
+    runsFixture({
+      app: {
+        id: 3,
+        bundleId: ALPHA,
+        name: 'Alpha',
+        platforms: ['ios', 'android'],
+      },
+      branches: [{ branch: 'develop', pinned: false, at: Date.now() }],
+      runs: [runRow(181, 'succeeded', { workflow: 'build-alpha' })],
+    })
+  /** The header's Request run. */
+  const requestRun = (): HTMLButtonElement =>
+    document.querySelector(
+      '.m-page__actions button[aria-haspopup="dialog"]',
+    ) as HTMLButtonElement
+  /** Opens the sheet from the header and reads its App ID and Branch. */
+  const sheetStart = async (): Promise<{ app: string; branch: string }> => {
+    await until(() => requestRun()?.disabled === false, 'Request run enabled')
+    fireEvent.click(requestRun())
+    const sheet = await screen.findByRole('dialog', { name: 'Request a run' })
+    return {
+      app: (within(sheet).getByLabelText('App ID') as HTMLSelectElement).value,
+      branch: (within(sheet).getByLabelText('Branch') as HTMLInputElement)
+        .value,
+    }
+  }
+
+  it('puts Request run on Runs and builds with the app ID, and the branch from ?branch=', async () => {
+    openProject(`/projects/fixture/apps/${BETA}`, {
+      [OVERVIEW]: overviewFixture(),
+      [`${RUNS}?app=${BETA}`]: appRuns(),
+    })
+    await heading(BETA)
+    assert.deepEqual(await sheetStart(), { app: BETA, branch: 'master' })
+    cleanup()
+    openProject(`/projects/fixture/apps/${BETA}?branch=develop`, {
+      [OVERVIEW]: overviewFixture(),
+      [`${RUNS}?branch=develop&app=${BETA}`]: {
+        ...appRuns(),
+        branch: 'develop',
+      },
+    })
+    await heading(BETA)
+    assert.deepEqual(await sheetStart(), { app: BETA, branch: 'develop' })
+  })
+
+  it('has Request run, disabled, before the project is read, and enables the same button when it lands', async () => {
+    let answer: () => void = () => undefined
+    const held = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    openProject(`/projects/fixture/apps/${ALPHA}`, {
+      [OVERVIEW]: async () => {
+        await held
+        return new Response(JSON.stringify(overviewFixture()), { status: 200 })
+      },
+      [APP_RUNS]: appRuns(),
+    })
+    await heading(ALPHA)
+    const button = requestRun()
+    assert.notEqual(button, null)
+    assert.equal(button.disabled, true)
+    assert.equal(screen.queryByRole('dialog', { name: 'Request a run' }), null)
+    assert.equal(document.querySelector('form[name="request-run"]'), null)
+    await act(async () => answer())
+    await until(() => requestRun().disabled === false, 'enabled')
+    assert.equal(requestRun(), button, 'the same Button element')
+  })
+
+  it('leaves Request run disabled when the project cannot be read', async () => {
+    openProject(`/projects/fixture/apps/${ALPHA}`, {
+      [OVERVIEW]: { status: 500, body: { error: 'Broken' } },
+      [APP_RUNS]: appRuns(),
+    })
+    await heading(ALPHA)
+    await screen.findByText('Run 181 · build-alpha')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(requestRun().disabled, true)
+  })
+
+  it('has no Request run for a viewer who may not request runs', async () => {
+    // Every role that reads projects may request runs; a session without it.
+    const session = {
+      '/api/v2/session': {
+        ...sessionFor('manager'),
+        permissions: permissionsOf('manager').filter(
+          (name) => name !== 'runs.request',
+        ),
+      },
+    }
+    openProject(`/projects/fixture/apps/${ALPHA}`, {
+      ...session,
+      [OVERVIEW]: overviewFixture(),
+      [APP_RUNS]: appRuns(),
+    })
+    await heading(ALPHA)
+    await screen.findByText('Run 181 · build-alpha')
+    assert.equal(requestRun(), null)
+    cleanup()
+    openProject(`/projects/fixture/apps/${ALPHA}/build-numbers`, {
+      ...session,
+      [OVERVIEW]: overviewFixture(),
+      [`/api/v2/projects/fixture/apps/${ALPHA}`]: appFixture(),
+    })
+    await heading(ALPHA)
+    await screen.findByRole('region', { name: 'Build numbers' })
+    assert.equal(requestRun(), null)
+  })
+
+  it('puts Request run on Build numbers with the app ID and the default branch, disabled until the project is read', async () => {
+    let answer: () => void = () => undefined
+    const held = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    openProject(`/projects/fixture/apps/${BETA}/build-numbers`, {
+      [OVERVIEW]: async () => {
+        await held
+        return new Response(JSON.stringify(overviewFixture()), { status: 200 })
+      },
+      [`/api/v2/projects/fixture/apps/${BETA}`]: appFixture(),
+    })
+    await heading(BETA)
+    const button = requestRun()
+    assert.equal(button.disabled, true)
+    assert.equal(document.querySelector('form[name="request-run"]'), null)
+    await act(async () => answer())
+    assert.deepEqual(await sheetStart(), { app: BETA, branch: 'master' })
+    assert.equal(requestRun(), button)
   })
 })
