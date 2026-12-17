@@ -10,7 +10,6 @@
 .m-testdevices__card { display: flex; flex-direction: column; gap: var(--m-space-4); padding: var(--m-space-4) var(--m-space-5); border-top: 1px solid var(--m-border-subtle); }
 .m-testdevices__card:first-child { border-top: 0; }
 .m-testdevices__card .m-testdevices__actions { justify-content: flex-start; }
-.m-testdevices__editor { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: var(--m-space-6); align-items: start; }
 .m-testdevices__viewer { display: flex; flex-direction: column; align-items: center; gap: var(--m-space-3); }
 .m-testdevices__viewer video { max-width: 100%; max-height: 70vh; background: #000; border-radius: var(--m-radius-md); }
 .m-testdevices__viewer-error { color: var(--m-danger-solid); margin: 0; }
@@ -29,3 +28,19 @@
 /* Each browser set's row joins and leaves in its own Reveal, padding and divider inside it; the list's divider comes back between them. */
 .m-browsers__set { list-style: none; }
 .m-browsers__set + .m-browsers__set .m-list__row { border-top: 1px solid var(--m-border-subtle); }
+/* The node editor: its left column (browsers, screen and adb, capture, devices) beside the chosen device. */
+.m-testdevices__editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--m-space-6); align-items: start; }
+/* Side by side, the chosen device stays in view while the left column scrolls to the devices at its bottom. */
+@media (min-width: 46.5em) { .m-testdevices__editor { grid-template-columns: minmax(18rem, 2fr) 3fr; } .m-testdevices__detail { position: sticky; top: 0; } }
+.m-testdevices__devices:focus-visible { outline: 2px solid var(--m-accent); outline-offset: 2px; border-radius: var(--m-radius-md); }
+.m-testdevices__device { cursor: pointer; transition: background-color var(--m-dur-fast), box-shadow var(--m-dur-fast); }
+.m-testdevices__device:hover { background: var(--m-surface-hover); }
+.m-testdevices__device[aria-selected='true'] { background: var(--m-surface-selected); box-shadow: inset 3px 0 0 var(--m-accent); }
+.m-testdevices__devices:focus-visible .m-testdevices__device[data-active] { box-shadow: inset 0 0 0 2px var(--m-accent); }
+.m-testdevices__devices:focus-visible .m-testdevices__device[data-active][aria-selected='true'] { box-shadow: inset 3px 0 0 var(--m-accent), inset 0 0 0 2px var(--m-accent); }
+.m-testdevices__head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.m-testdevices__head code { font-size: 0.75rem; overflow-wrap: anywhere; }
+/* The chosen device's panel enters by its key: a new device, Unshare and Share each cross-fade while the Resize carries the height. */
+.m-testdevices__panel { animation: m-panel-in var(--m-dur-fast) var(--m-ease-stiff); }
+@keyframes m-panel-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .m-testdevices__panel { animation: m-fade-in 200ms ease-out; } }
