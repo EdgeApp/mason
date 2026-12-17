@@ -52,3 +52,22 @@
 .m-formstatus { margin: 0; }
 .m-stack > .m-formstatus:empty { margin-top: calc(var(--m-space-5) * -1); }
 .m-signin__intro { margin: 0; }
+
+/* A field's warning: drawn as its error row, in the warning tone. */
+.m-field__warning { color: var(--m-warning-text); }
+
+/* A combobox's suggestions: a menu in the top layer, placed under the input
+   (ComboInput sets left, top, width and max-height), in the DOM only while
+   shown or leaving. It enters with .m-menu's m-pop-in and leaves with
+   m-pop-out; ▾ turns while it is open. */
+.m-combo__list { position: fixed; inset: auto; margin: 0; min-width: 0; max-width: none; overflow-y: auto; transform-origin: top; }
+.m-combo__list:not(:popover-open) { display: none; }
+.m-combo__list[data-leaving] { animation: m-pop-out var(--m-dur-fast) var(--m-ease-exit) forwards; }
+.m-combo__option { justify-content: space-between; cursor: pointer; transition: background-color var(--m-dur-fast); }
+.m-combo__option:hover:not([aria-selected='true']) { background: var(--m-surface-hover); }
+.m-combo__toggle .m-icon { transition: transform var(--m-dur-base) var(--m-ease-gentle); }
+.m-combo__toggle[aria-expanded='true'] .m-icon { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) {
+  .m-combo__list[data-leaving] { animation: m-fade-out 200ms ease-out forwards; }
+  .m-combo__toggle .m-icon { transition: none; }
+}

@@ -2,13 +2,40 @@
 // for the server and the web app. Times are in the viewer's zone unless a
 // zone is given, 24-hour, with the zone's short name.
 
+/**
+ * The formatters, built once per style and zone: a list that formats a
+ * time per row builds none of its own.
+ */
+const formatters = new Map<string, Intl.DateTimeFormat>()
+function formatter(
+  style: 'shortGeneric' | 'short' | 'fields',
+  timeZone: string | undefined,
+): Intl.DateTimeFormat {
+  const key = `${style} ${timeZone ?? ''}`
+  let made = formatters.get(key)
+  if (made == null) {
+    made = new Intl.DateTimeFormat('en-US', {
+      ...(timeZone == null ? {} : { timeZone }),
+      ...(style === 'fields'
+        ? {
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23',
+          }
+        : { timeZoneName: style }),
+    })
+    formatters.set(key, made)
+  }
+  return made
+}
+
 /** A zone's short name: the generic one where it is short (`PT`, `ET`), else the specific one (`UTC`, `GMT+1`). */
 function zoneName(at: Date, timeZone: string | undefined): string {
   const name = (style: 'shortGeneric' | 'short'): string =>
-    new Intl.DateTimeFormat('en-US', {
-      ...(timeZone == null ? {} : { timeZone }),
-      timeZoneName: style,
-    })
+    formatter(style, timeZone)
       .formatToParts(at)
       .find((part) => part.type === 'timeZoneName')?.value ?? ''
   const generic = name('shortGeneric')
@@ -21,15 +48,7 @@ function fields(
   timeZone: string | undefined,
 ): Record<'year' | 'month' | 'day' | 'hour' | 'minute', string> {
   const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', {
-      ...(timeZone == null ? {} : { timeZone }),
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    })
+    formatter('fields', timeZone)
       .formatToParts(new Date(at))
       .map((part) => [part.type, part.value]),
   )
