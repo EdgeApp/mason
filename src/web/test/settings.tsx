@@ -465,7 +465,7 @@ const pairedNode = (fields: Partial<NodeView>): NodeView => ({
 })
 
 /**
- * The cluster the Browsers card lists: the master's in-process co-worker
+ * The cluster whose browsers the node editors set: the master's in-process co-worker
  * (the master's own fingerprint, left out), a Mac worker and a Linux host.
  */
 export const browserNodes = (): NodeView[] => [
@@ -526,7 +526,7 @@ export const browsersView = (
   ...fields,
 })
 
-/** The Browsers card's answers: the node list, the master's name, each node's view. */
+/** The nodes' browsers: the node list, the master's devices view (its name), each node's browsers view. */
 export const browsersReplies = (): Record<string, Reply> => ({
   [NODES]: browserNodes(),
   [MASTER_DEVICES]: {
@@ -541,6 +541,7 @@ export const browsersReplies = (): Record<string, Reply> => ({
     engine: {},
     applied: null,
     pending: false,
+    browsers: 2,
   },
   [MASTER_BROWSERS]: browsersView({
     node: {
