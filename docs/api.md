@@ -1713,12 +1713,12 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |
 | `name`                    | required: a slug of lowercase letters, digits and dashes, up to 40    |
-| `type`                    | the node type its machines serve, a slug (default `on-prem` on a VM host, `cloud` on a cloud account) |
+| `type`                    | the node type its machines serve, a slug (left out: the pool's own when it exists, else `on-prem` on a VM host, `cloud` on a cloud account) |
 | `account`                 | required: a cloud account ID, or `host:<fingerprint>` for a VM host (below) |
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
-| `labels`                  | labels its machines carry, slugs (default `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup) |
+| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup) |
 | `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
