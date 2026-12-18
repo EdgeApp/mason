@@ -18,6 +18,9 @@
       "import": "./dist/testing/esm/index.js",
       "require": "./dist/testing/cjs/index.js"
     },
+    "./master": {
+      "types": "./dist/master/index.d.ts"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -25,7 +28,7 @@
     "dist/"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && echo '{\"type\":\"module\"}' > dist/testing/esm/package.json"
+    "build": "rm -rf dist && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && echo '{\"type\":\"module\"}' > dist/testing/esm/package.json && tsc -p tsconfig.master.json"
   },
   "devDependencies": {
     "typescript": "5.9.3"

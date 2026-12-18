@@ -492,6 +492,8 @@ describe('error codes', () => {
     LEASE_NOT_STARTED: [5, 409],
     CAPTURE_UNAVAILABLE: [4, 503],
     UNSUPPORTED: [2, 501],
+    // The client's own; the daemon has no such code.
+    DOWNLOAD_STALLED: [3, 504],
   }
   test('EXIT_CODES and HTTP_STATUS agree with the daemon for every code', () => {
     assert.deepEqual(Object.keys(EXIT_CODES).sort(), Object.keys(TABLE).sort())
