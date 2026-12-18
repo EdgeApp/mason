@@ -282,10 +282,7 @@ var frontAppWait = 5 * time.Second
 // cannot be read is woken, as a locked phone fails every command. A passcode
 // phone cannot be woken, so a failure only warns.
 func (d *Driver) wakeAtSessionStart(appID string) {
-	ctx, cancel := context.WithTimeout(d.parentContext(), frontAppWait)
-	front, err := d.client.ActiveAppID(ctx)
-	cancel()
-	if err == nil && front != springboardBundleID {
+	if front, ok := d.appInFront(); ok {
 		logger.Info("WDA session start: %s is in front, so the screen is not locked; no wake", front)
 		return
 	}
@@ -298,6 +295,17 @@ func (d *Driver) wakeAtSessionStart(appID string) {
 	} else {
 		logger.Info("WDA session start: woke the screen to the home screen")
 	}
+}
+
+// appInFront is the app in front when it is one other than SpringBoard,
+// which means the phone is unlocked; false when SpringBoard (its lock
+// screen, StandBy or the home screen) is in front, or the front app cannot
+// be read within frontAppWait.
+func (d *Driver) appInFront() (string, bool) {
+	ctx, cancel := context.WithTimeout(d.parentContext(), frontAppWait)
+	defer cancel()
+	front, err := d.client.ActiveAppID(ctx)
+	return front, err == nil && front != springboardBundleID
 }
 
 // screenSize returns the app's viewport in the coordinates WDA uses for

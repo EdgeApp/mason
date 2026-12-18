@@ -46,10 +46,15 @@ try {
 }
 ```
 
-`UNLOCK` wakes the screen with WDA's `/wda/unlock` and then activates an app
-through XCTest (`POST /wda/apps/launch`): the session's app, which comes back
-to the front, or Settings (`com.apple.Preferences`) followed by a home press
-when the session names none. WDA's `/wda/unlock` alone only presses home,
+`UNLOCK` first reads the app in front (`/wda/activeAppInfo`). An app other
+than SpringBoard in front means the phone is not locked, so it is left as it
+is. With SpringBoard in front (its lock screen, StandBy or the home screen),
+or when the front app cannot be read, `UNLOCK` wakes the screen with WDA's
+`/wda/unlock` and then activates an app through XCTest (`POST
+/wda/apps/launch`): the session's app (the one it launched or its attach
+named, else the last app a read showed, such as one `openLink` opened), which
+comes back to the front, or Settings (`com.apple.Preferences`) followed by a
+home press when there is none. WDA's `/wda/unlock` alone only presses home,
 which on a Face ID iPhone wakes the lock screen, or StandBy when the phone
 charges on its side, without passing it; an XCTest app activation does pass
 the lock screen of a phone with no passcode. It does not enter or bypass a
