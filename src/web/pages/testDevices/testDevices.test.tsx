@@ -1663,75 +1663,93 @@ describe('Test devices → Nodes', () => {
     assert.equal(put!.devices[0]!.leaseMaxSeconds, 1800)
   })
 
-  it('keeps a save’s draft through a poll that lands while its PUT is out, until its own read is back', async () => {
-    const was = { ...settling }
-    settling.ms = 20
-    try {
-      const pixel = {
-        id: 'a-1',
-        name: 'Pixel 8',
-        description: '',
-        leaseMaxSeconds: 1200,
-        unshareAfterLease: false,
-        createdAt: 1,
-        updatedAt: 1,
+  for (const failed of [false, true])
+    it(`keeps a save’s draft through a poll that lands while its PUT is out, until its own read is back${failed ? ', a poll before it having failed' : ''}`, async () => {
+      const was = { ...settling }
+      settling.ms = 20
+      try {
+        const pixel = {
+          id: 'a-1',
+          name: 'Pixel 8',
+          description: '',
+          leaseMaxSeconds: 1200,
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        }
+        // WebDriverAgent building: the editor polls every settling.ms.
+        const wda = { state: 'building', builds: [] }
+        const before = workerView({ shared: [pixel], wda })
+        const after = workerView({
+          shared: [{ ...pixel, description: 'Bench' }],
+          wda,
+        })
+        let reads = 0
+        let stored = false
+        let failing = false
+        let reveal = (): void => undefined
+        const readBack = new Promise<void>((resolve) => {
+          reveal = resolve
+        })
+        const put = held(200, after)
+        openNodes({
+          '/api/v2/nodes/fp-w1/devices': async (): Promise<Response> => {
+            reads += 1
+            if (!stored)
+              return failing
+                ? new Response(JSON.stringify({ error: 'Unreachable' }), {
+                    status: 502,
+                  })
+                : new Response(JSON.stringify(before))
+            await readBack
+            return new Response(JSON.stringify(after))
+          },
+          'PUT /api/v2/nodes/fp-w1/devices': put.reply,
+        })
+        fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+        const sheet = await screen.findByRole('dialog', {
+          name: 'w1’s test devices',
+        })
+        await choose(sheet, 'Pixel 8')
+        const description = (): HTMLInputElement =>
+          within(
+            within(sheet).getByRole('group', { name: 'Pixel 8' }),
+          ).getByLabelText(/^Description/) as HTMLInputElement
+        fireEvent.change(description(), { target: { value: 'Bench' } })
+        fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+        await until(() => put.bodies.length === 1, 'the PUT')
+        // Polls land while the PUT is out, with the configuration before it.
+        const sent = reads
+        await until(() => reads >= sent + 2, 'two polls')
+        assert.equal(description().value, 'Bench')
+        if (failed) {
+          // The read now holds an error beside its kept answer.
+          failing = true
+          const before = reads
+          await until(() => reads >= before + 2, 'two failed polls')
+          assert.equal(description().value, 'Bench')
+        }
+        stored = true
+        put.release()
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        assert.equal(
+          description().value,
+          'Bench',
+          'the draft waits for its read',
+        )
+        reveal()
+        await until(
+          () =>
+            within(sheet)
+              .getByRole('button', { name: 'Save' })
+              .getAttribute('aria-busy') == null,
+          'the save read back',
+        )
+        assert.equal(description().value, 'Bench')
+      } finally {
+        Object.assign(settling, was)
       }
-      // WebDriverAgent building: the editor polls every settling.ms.
-      const wda = { state: 'building', builds: [] }
-      const before = workerView({ shared: [pixel], wda })
-      const after = workerView({
-        shared: [{ ...pixel, description: 'Bench' }],
-        wda,
-      })
-      let reads = 0
-      let stored = false
-      let reveal = (): void => undefined
-      const readBack = new Promise<void>((resolve) => {
-        reveal = resolve
-      })
-      const put = held(200, after)
-      openNodes({
-        '/api/v2/nodes/fp-w1/devices': async (): Promise<Response> => {
-          reads += 1
-          if (!stored) return new Response(JSON.stringify(before))
-          await readBack
-          return new Response(JSON.stringify(after))
-        },
-        'PUT /api/v2/nodes/fp-w1/devices': put.reply,
-      })
-      fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
-      const sheet = await screen.findByRole('dialog', {
-        name: 'w1’s test devices',
-      })
-      await choose(sheet, 'Pixel 8')
-      const description = (): HTMLInputElement =>
-        within(
-          within(sheet).getByRole('group', { name: 'Pixel 8' }),
-        ).getByLabelText(/^Description/) as HTMLInputElement
-      fireEvent.change(description(), { target: { value: 'Bench' } })
-      fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
-      await until(() => put.bodies.length === 1, 'the PUT')
-      // Polls land while the PUT is out, with the configuration before it.
-      const sent = reads
-      await until(() => reads >= sent + 2, 'two polls')
-      assert.equal(description().value, 'Bench')
-      stored = true
-      put.release()
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      assert.equal(description().value, 'Bench', 'the draft waits for its read')
-      reveal()
-      await until(
-        () =>
-          within(sheet)
-            .getByRole('button', { name: 'Save' })
-            .getAttribute('aria-busy') == null,
-        'the save read back',
-      )
-      assert.equal(description().value, 'Bench')
-    } finally {
-      Object.assign(settling, was)
-    }
-  })
+    })
 
   it('builds WebDriverAgent again from a failed node’s editor', async () => {
     let posted = 0
