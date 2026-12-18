@@ -3,7 +3,11 @@ package wda
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
 )
@@ -74,4 +78,128 @@ func TestInstalledDeviceRejectsOtherDeviceKinds(t *testing.T) {
 			t.Fatalf("accepted unsupported device kind %q", product)
 		}
 	}
+}
+
+// Stub only device boundaries; the real listener, context and restart coordinator run.
+func installedLifecycleFixture(t *testing.T) *InstalledRunner {
+	t.Helper()
+	oldDevice, oldRun, oldReady := installedDevice, installedRun, installedReady
+	t.Cleanup(func() { installedDevice, installedRun, installedReady = oldDevice, oldRun, oldReady })
+	installedDevice = func(string) (goios.DeviceEntry, error) { return goios.DeviceEntry{}, nil }
+	installedRun = func(ctx context.Context, _ string, _ goios.DeviceEntry, _ []string) error { <-ctx.Done(); return nil }
+	installedReady = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+	r := NewInstalledRunner("fixture", "example.runner.xctrunner")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.port = uint16(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+	r.baseURL = fmt.Sprintf("http://127.0.0.1:%d", r.port)
+	r.validated = true
+	t.Cleanup(r.Cleanup)
+	return r
+}
+
+func awaitInstalledResult(t *testing.T, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("lifecycle did not finish")
+		return nil
+	}
+}
+
+func TestInstalledCleanupCancelsBlockedStart(t *testing.T) {
+	r := installedLifecycleFixture(t)
+	entered := make(chan struct{})
+	installedRun = func(ctx context.Context, _ string, _ goios.DeviceEntry, _ []string) error {
+		close(entered)
+		<-ctx.Done()
+		return nil
+	}
+	result := make(chan error, 1)
+	go func() { result <- r.Start(context.Background()) }()
+	<-entered
+	r.Cleanup()
+	if err := awaitInstalledResult(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	if r.done != nil || r.portForwardListener != nil {
+		t.Fatal("cleanup retained launch resources")
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", r.port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+}
+
+func TestInstalledLaunchFailureClosesPortAndCanRetry(t *testing.T) {
+	r := installedLifecycleFixture(t)
+	failure := errors.New("fixture launch failed")
+	installedRun = func(context.Context, string, goios.DeviceEntry, []string) error { return failure }
+	if err := r.Start(context.Background()); !errors.Is(err, failure) {
+		t.Fatalf("got %v", err)
+	}
+	if r.done != nil || r.portForwardListener != nil {
+		t.Fatal("failed start retained resources")
+	}
+	r.Cleanup()
+	installedRun = func(ctx context.Context, _ string, _ goios.DeviceEntry, _ []string) error { <-ctx.Done(); return nil }
+	installedReady = func(context.Context, string, string) error { return nil }
+	if err := r.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstalledRestartOutlivesCallerAndCoalesces(t *testing.T) {
+	r := installedLifecycleFixture(t)
+	installedReady = func(context.Context, string, string) error { return nil }
+	if err := r.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entered, release, launched := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var launches atomic.Int32
+	var stopped atomic.Bool
+	installedRun = func(ctx context.Context, _ string, _ goios.DeviceEntry, _ []string) error {
+		launches.Add(1)
+		defer stopped.Store(true)
+		close(launched)
+		<-ctx.Done()
+		return nil
+	}
+	installedReady = func(ctx context.Context, _, _ string) error {
+		<-launched
+		close(entered)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { first <- r.Restart(ctx) }()
+	<-entered
+	cancel()
+	if err := awaitInstalledResult(t, first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	if stopped.Load() {
+		t.Fatal("restart was killed with its caller")
+	}
+	second := make(chan error, 1)
+	go func() { second <- r.Restart(context.Background()) }()
+	close(release)
+	if err := awaitInstalledResult(t, second); err != nil {
+		t.Fatal(err)
+	}
+	if launches.Load() != 1 {
+		t.Fatalf("launched %d runners", launches.Load())
+	}
+	r.Cleanup()
 }

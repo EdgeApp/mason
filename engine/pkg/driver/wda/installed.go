@@ -17,6 +17,16 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
+// Device-facing seams keep lifecycle tests independent of attached hardware.
+var (
+	installedDevice = goios.GetDevice
+	installedReady  = waitWDAReady
+	installedRun    = func(ctx context.Context, bundle string, device goios.DeviceEntry, env []string) error {
+		_, err := testmanagerd.RunXCUIWithBundleIdsCtx(ctx, bundle, bundle, "WebDriverAgentRunner.xctest", device, nil, env, nil, nil, testmanagerd.NewTestListener(io.Discard, io.Discard, ""))
+		return err
+	}
+)
+
 type InstalledRunner struct {
 	*Runner
 	mu         sync.Mutex
@@ -29,7 +39,7 @@ type InstalledRunner struct {
 }
 
 func NewInstalledRunner(udid, bundle string) *InstalledRunner {
-	r := &InstalledRunner{Runner: NewRunner(udid, "", bundle), bundle: bundle}
+	r := &InstalledRunner{Runner: NewRunner(udid, "", ""), bundle: bundle}
 	r.baseURL = fmt.Sprintf("http://127.0.0.1:%d", r.port)
 	return r
 }
@@ -47,7 +57,7 @@ func (r *InstalledRunner) Build(ctx context.Context) error {
 	if r.bundle == "" {
 		return fmt.Errorf("preinstalled WDA requires its exact runner bundle ID")
 	}
-	device, err := goios.GetDevice(r.deviceUDID)
+	device, err := installedDevice(r.deviceUDID)
 	if err != nil {
 		return err
 	}
@@ -101,7 +111,7 @@ func (r *InstalledRunner) startInstalled(ctx context.Context) error {
 		return err
 	}
 	// A usbmux DeviceID changes when a phone is reattached.
-	device, err := goios.GetDevice(r.deviceUDID)
+	device, err := installedDevice(r.deviceUDID)
 	if err != nil {
 		return err
 	}
@@ -127,20 +137,22 @@ func (r *InstalledRunner) startInstalled(ctx context.Context) error {
 	r.runErr = nil
 	r.startID = newStartID()
 	env := []string{fmt.Sprintf("USE_PORT=%d", r.port), "UPGRADE_TIMESTAMP=" + r.startID}
-	done := r.done
+	done, launch := r.done, installedRun
 	go func() {
-		_, r.runErr = testmanagerd.RunXCUIWithBundleIdsCtx(runCtx, r.bundle, r.bundle, "WebDriverAgentRunner.xctest", device, nil, env, nil, nil, testmanagerd.NewTestListener(io.Discard, io.Discard, ""))
+		r.runErr = launch(runCtx, r.bundle, device, env)
 		close(done)
 	}()
 	readyCtx, readyCancel := context.WithCancel(ctx)
 	defer readyCancel()
 	ready := make(chan error, 1)
-	baseURL, startID := r.BaseURL(), r.startID
-	go func() { ready <- waitWDAReady(readyCtx, baseURL, startID) }()
+	baseURL, startID, waitReady := r.BaseURL(), r.startID, installedReady
+	go func() { ready <- waitReady(readyCtx, baseURL, startID) }()
 	select {
 	case err = <-ready:
 	case <-r.done:
-		if r.runErr != nil {
+		if r.runCtx.Err() != nil {
+			err = r.runCtx.Err()
+		} else if r.runErr != nil {
 			err = fmt.Errorf("preinstalled WDA exited before ready: %w", r.runErr)
 		} else {
 			err = fmt.Errorf("preinstalled WDA exited before ready without a launcher error")
@@ -166,6 +178,9 @@ func (r *InstalledRunner) stopInstalled() error {
 	if r.done != nil {
 		select {
 		case <-r.done:
+			if r.runErr != nil {
+				logger.Warn("preinstalled WDA exited: %v", r.runErr)
+			}
 			r.done = nil
 			r.cancel = nil
 		case <-time.After(5 * time.Second):
@@ -175,12 +190,17 @@ func (r *InstalledRunner) stopInstalled() error {
 	return nil
 }
 func (r *InstalledRunner) Restart(ctx context.Context) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.stopInstalled(); err != nil {
-		return err
-	}
-	return r.startInstalled(ctx)
+	return r.restartWith(ctx, func() error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err := r.stopInstalled(); err != nil {
+			return err
+		}
+		if r.runCtx == nil {
+			return fmt.Errorf("Start must establish the runner lifetime before Restart")
+		}
+		return r.startInstalled(r.runCtx)
+	})
 }
 func (r *InstalledRunner) Stop() { r.Cleanup() }
 func (r *InstalledRunner) Cleanup() {

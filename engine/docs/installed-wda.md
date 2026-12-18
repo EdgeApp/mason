@@ -58,7 +58,9 @@ runner's device rather than building/signing another copy.
 
 ## Scope
 
-This owns XCTest launch, loopback WDA forwarding, restart and cleanup. It is not
+This owns XCTest launch, loopback WDA forwarding and cleanup, and reuses the
+existing runner restart coordinator: concurrent callers join one restart, step
+timeouts do not kill recovery, and repeated launch failures use the same backoff. It is not
 an external-WDA URL, second daemon, signer, or artifact service. The normal WDA
 commands continue to use the same driver. Mac-only adjuncts such as CoreDevice /
 QuickTime capture or host-dependent app reset do not become portable by virtue

@@ -12,7 +12,7 @@
 - added: Test devices' VMs tab shows each VM's CPU, load, memory, disk and bandwidth, and how long it has been idle. Each VM is a card in a window under 1280 px.
 - fixed: On the Cloud and Nodes pages, a sheet whose Create, Save, Pair or Remove is refused moves focus to the error and scrolls it into view. In a narrow window the error stayed out of sight below the fields.
 - fixed: On the Nodes page, Host storage shows a new Space, and that new builds go there, as soon as the host is given one. It kept showing the disk alone until the page was loaded again.
-- added: `--wda-launcher auto|xcode|installed` can run an already signed and installed Mason WebDriverAgent on physical iOS 16 devices without Xcode at launch time. Linux selects this path automatically; macOS keeps Xcode by default and can opt into the installed runner. Building/signing, device pairing and developer-image setup remain separate. See `engine/docs/installed-wda.md`.
+- added: `--wda-launcher auto|xcode|installed` can run an already signed and installed Mason WebDriverAgent on physical iOS devices without Xcode at launch time. Linux selects this path automatically; macOS keeps Xcode by default and can opt into the installed runner. Building/signing, device pairing and developer-image setup remain separate. See `engine/docs/installed-wda.md`.
 
 ## 2.16.0 (2026-12-29)
 
