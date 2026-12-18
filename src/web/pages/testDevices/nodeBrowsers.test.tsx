@@ -524,6 +524,8 @@ describe('Test devices → Nodes → a node’s browsers', () => {
       /studio’s browsers were not saved: studio does not detect HEVC/,
     )
     assert.ok(revealOf(refused).hasAttribute('data-open'))
+    // The toast names the part that was saved, never the whole node.
+    await toasted('Saved studio’s devices')
     assert.equal(devices.bodies.length, 2)
     assert.equal(write.bodies.length, 2)
     // The counts' part of the draft is kept, so Save can send it again.
