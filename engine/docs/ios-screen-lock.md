@@ -48,8 +48,13 @@ try {
 
 `UNLOCK` first reads the app in front (`/wda/activeAppInfo`). An app other
 than SpringBoard in front means the phone is not locked, so it is left as it
-is. With SpringBoard in front (its lock screen, StandBy or the home screen),
-or when the front app cannot be read, `UNLOCK` wakes the screen with WDA's
+is. So does SpringBoard in front of an unlocked app: a system alert (a
+permission prompt), Notification Center or Control Center over it, which
+WebDriverAgent's active apps (`/wda/apps/list`) show as an app active beside
+SpringBoard, unless `/wda/locked` says locked. A locked phone has suspended
+the app it had in front, so SpringBoard is active alone. With SpringBoard
+alone in front (its lock screen, StandBy or the home screen), or when the
+front app cannot be read, `UNLOCK` wakes the screen with WDA's
 `/wda/unlock` and then activates an app through XCTest (`POST
 /wda/apps/launch`): the session's app (the one it launched or its attach
 named, else the last app a read showed, such as one `openLink` opened), which
@@ -87,12 +92,14 @@ points, with no per-command retry:
 
 - **Session start.** Each time the WDA driver starts a session
   (`EnsureSession`), on a physical iPhone, never a simulator or a TV, when
-  SpringBoard is the app in front (`/wda/activeAppInfo`): its lock screen,
-  StandBy or the home screen, since `/wda/locked` cannot be trusted there.
-  The wake brings the session's app back to the front, or leaves the phone
-  on its home screen when the session names none. Any other app in front
-  means the phone is unlocked, so it is left alone: a flow's app stays in
-  front and an attach leaves the screen as it found it. A front app that
+  SpringBoard is the app in front (`/wda/activeAppInfo`) with no app active
+  under it (`/wda/apps/list`): its lock screen, StandBy or the home screen,
+  since `/wda/locked` cannot be trusted there. The wake brings the session's
+  app back to the front, or leaves the phone on its home screen when the
+  session names none. Any other app in front, or under SpringBoard's alert,
+  Notification Center or Control Center (as for `UNLOCK` above), means the
+  phone is unlocked, so it is left alone: a flow's app and the alert over it
+  stay in front, and an attach leaves the screen as it found it. A front app that
   cannot be read is woken. A wake that fails (a passcode) is a warning in
   the log; the session still starts. The hub's own maintenance session
   (below) starts its session without this wake and wakes the phone once,
