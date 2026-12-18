@@ -17,7 +17,10 @@ func TestPressKeyScreenLock(t *testing.T) {
 			calls := []string{}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls = append(calls, r.Method+" "+r.URL.Path)
-				if r.Method == "GET" {
+				if r.URL.Path == "/wda/activeAppInfo" {
+					// A locked phone has SpringBoard in front.
+					jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"bundleId": springboardBundleID}})
+				} else if r.Method == "GET" {
 					jsonResponse(w, map[string]interface{}{"value": locked})
 				} else {
 					jsonResponse(w, map[string]interface{}{"value": nil})
@@ -33,7 +36,7 @@ func TestPressKeyScreenLock(t *testing.T) {
 			if !locked {
 				// WDA's unlock only wakes the screen: Settings is activated
 				// through XCTest, which unlocks, and home is pressed.
-				want = "POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch," +
+				want = "GET /wda/activeAppInfo,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch," +
 					"POST /session/test-session/wda/pressButton,GET /session/test-session/wda/locked"
 			}
 			if strings.Join(calls, ",") != want {
@@ -43,30 +46,76 @@ func TestPressKeyScreenLock(t *testing.T) {
 	}
 }
 
-func TestPressKeyUnlockActivatesExpectedApp(t *testing.T) {
+// unlockServer is a WDA whose /wda/activeAppInfo names front and whose
+// lock state reads unlocked; it records each call and the app launched.
+func unlockServer(front string) (*httptest.Server, *[]string, *string) {
 	calls := []string{}
 	var launched string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.Method+" "+r.URL.Path)
-		if strings.HasSuffix(r.URL.Path, "/apps/launch") {
+		switch {
+		case r.URL.Path == "/wda/activeAppInfo":
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"bundleId": front}})
+			return
+		case strings.HasSuffix(r.URL.Path, "/apps/launch"):
 			var body map[string]interface{}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			launched, _ = body["bundleId"].(string)
 		}
 		jsonResponse(w, map[string]interface{}{"value": false})
 	}))
+	return server, &calls, &launched
+}
+
+func TestPressKeyUnlockActivatesExpectedApp(t *testing.T) {
+	server, calls, launched := unlockServer(springboardBundleID)
 	defer server.Close()
 	d := createTestDriver(server)
 	d.SetExpectedApp("com.example.app")
 	if result := d.Execute(&flow.PressKeyStep{Key: "UNLOCK"}); !result.Success {
 		t.Fatalf("%s: %v", result.Message, result.Error)
 	}
-	want := "POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
-	if strings.Join(calls, ",") != want {
-		t.Fatalf("calls=%v, want %s", calls, want)
+	want := "GET /wda/activeAppInfo,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
+	if strings.Join(*calls, ",") != want {
+		t.Fatalf("calls=%v, want %s", *calls, want)
 	}
-	if launched != "com.example.app" {
-		t.Fatalf("launched %q, want the session's app", launched)
+	if *launched != "com.example.app" {
+		t.Fatalf("launched %q, want the session's app", *launched)
+	}
+}
+
+// A session that named no app (an attach without appId that opened its app
+// with openLink) brings back the last app a read showed, not Settings and
+// the home screen.
+func TestPressKeyUnlockActivatesSeenApp(t *testing.T) {
+	server, calls, launched := unlockServer(springboardBundleID)
+	defer server.Close()
+	d := createTestDriver(server)
+	d.noteSeenApp("com.example.seen")
+	if result := d.Execute(&flow.PressKeyStep{Key: "UNLOCK"}); !result.Success {
+		t.Fatalf("%s: %v", result.Message, result.Error)
+	}
+	want := "GET /wda/activeAppInfo,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
+	if strings.Join(*calls, ",") != want {
+		t.Fatalf("calls=%v, want %s (no home press)", *calls, want)
+	}
+	if *launched != "com.example.seen" {
+		t.Fatalf("launched %q, want the app last seen", *launched)
+	}
+}
+
+// An app other than SpringBoard in front means the phone is not locked:
+// UNLOCK leaves it there and only checks the lock state.
+func TestPressKeyUnlockLeavesAnUnlockedPhone(t *testing.T) {
+	server, calls, launched := unlockServer("com.example.other")
+	defer server.Close()
+	d := createTestDriver(server)
+	if result := d.Execute(&flow.PressKeyStep{Key: "UNLOCK"}); !result.Success {
+		t.Fatalf("%s: %v", result.Message, result.Error)
+	}
+	want := "GET /wda/activeAppInfo,GET /session/test-session/wda/locked"
+	if strings.Join(*calls, ",") != want || *launched != "" {
+		t.Fatalf("calls=%v launched %q, want %s", *calls, *launched, want)
 	}
 }
 
@@ -115,7 +164,7 @@ func TestScreenLockFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			gets := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == "GET" {
+				if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/wda/locked") {
 					gets++
 				}
 				if (r.Method == "POST" && tc.postError) || (r.Method == "GET" && tc.getError) {

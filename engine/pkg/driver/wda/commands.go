@@ -905,13 +905,13 @@ func (d *Driver) pressKey(step *flow.PressKeyStep) *core.CommandResult {
 		var err error
 		if key == "lock" {
 			err = d.client.Lock()
-		} else {
+		} else if _, unlocked := d.appInFront(); !unlocked {
 			// WDA's own unlock only presses home: see wakeLockedScreen.
-			// The session's app comes back to the front.
-			d.app.mu.Lock()
-			app := d.app.expected
-			d.app.mu.Unlock()
-			err = d.wakeLockedScreen(app)
+			// The session's app (launched or named, else the last one a
+			// read showed) comes back to the front. An app other than
+			// SpringBoard in front means the phone is unlocked: it is left
+			// alone, as at session start.
+			err = d.wakeLockedScreen(d.targetApp())
 		}
 		if err != nil {
 			return errorResult(err, fmt.Sprintf("Screen %s failed", key))
