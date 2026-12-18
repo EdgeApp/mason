@@ -450,6 +450,11 @@ request with no app ID (Request run's "Masonfile decides") leave both
 undefined. A run that an `after` trigger starts, or that a push's `build`
 starts on the same commit, carries the app ID of the run it follows, so a
 chain begun for one app ID stays on it. A Masonfile may read it; none has to.
+A setup with an app ID records its own graph, which stands for the branch
+only where no run without one has recorded a graph: schedules and
+`deviceRegistered` read a branch's newest graph recorded without an app ID
+first, and a request's parameters are checked against a graph recorded with
+the same app ID, or none.
 
 ```ts fragment
 const app = m.app ?? (m.branch === 'develop' ? 'app.edge.develop' : 'co.edgesecure.app')
