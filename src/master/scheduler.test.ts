@@ -1524,6 +1524,48 @@ export async function slow(ctx: Stage) { await ctx.sleep('1s'); return ctx.run.a
     )
   })
 
+  it('U7.37 an after run keeps the app ID of the run it follows', async () => {
+    const A = 'app.example.chained-a'
+    await project(
+      'chained',
+      {
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('build', { on: 'linux', publishes: ['${A}'], run: report })
+  m.workflow('deploy', { triggers: [{ after: { workflow: 'build' } }] }, (w) => {
+    w.stage('ship', { on: 'linux', run: report })
+  })
+}
+export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
+`,
+      },
+      { apps: [{ bundleId: A, name: A, platforms: ['android'] }] },
+    )
+    const deploys = (): Json[] =>
+      c.master.master!.runs({ project: 'chained', workflow: 'deploy' }) as Json[]
+    const built = await finished(c, await request('chained', { appId: A }))
+    assert.equal(built.status, 'succeeded', JSON.stringify(built))
+    const chained = await c.until(() => deploys()[0], 30000, 'deploy')
+    assert.equal(chained.trigger, 'after')
+    const deploy = await finished(c, chained.id)
+    assert.equal(deploy.status, 'succeeded', JSON.stringify(deploy))
+    assert.equal(deploy.appId, A)
+    assert.equal(stage(deploy, 'ship').output, A)
+
+    // A run with no app ID starts a chain with none.
+    await finished(c, await request('chained'))
+    const plain = await c.until(
+      () => (deploys().length === 2 ? deploys()[0] : undefined),
+      30000,
+      'second deploy',
+    )
+    const second = await finished(c, plain.id)
+    assert.equal(second.appId, undefined)
+    assert.equal(stage(second, 'ship').output, 'none')
+  })
+
   it('U7.34 a FakeRepo commit made with a date carries it as its committer date', () => {
     const repo = c.repo('fixtures/dated')
     const at = new Date('2026-01-02T03:04:05Z')
