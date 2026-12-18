@@ -284,7 +284,44 @@ describe('the master’s mirror lists a repository’s branches', function () {
     await settle()
     assert.equal(calls, 1)
   })
+
+  it('reads the refs once between two fetches, and again after each fetch', async () => {
+    mode = 'answer'
+    const clock = fakeClock()
+    const mirrors = new Mirrors(path.join(root, 'generation'), remote, clock)
+    const listings = countListings(mirrors)
+    const first = await mirrors.branches('p', repo.url)
+    assert.equal(listings(), 1)
+    assert.deepEqual(await mirrors.branches('p', repo.url), first)
+    assert.deepEqual(await mirrors.branches('p', repo.url), first)
+    assert.equal(listings(), 1, 'no fetch since: the kept list answers')
+
+    // An ensure's fetch, as a refresh's, moves the refs: the next read lists them.
+    datedBranches(repo, [['e-generation', daysAgo(0)]])
+    await mirrors.ensure('p', repo.url)
+    const after = await mirrors.branches('p', repo.url)
+    assert.equal(listings(), 2)
+    assert(after.some((branch) => branch.name === 'e-generation'))
+    assert.deepEqual(mirrors.lastBranches('p', repo.url), after)
+    await mirrors.branches('p', repo.url)
+    assert.equal(listings(), 2)
+  })
 })
+
+/** Counts the mirror's `for-each-ref` reads from here on. */
+function countListings(mirrors: Mirrors): () => number {
+  let count = 0
+  // The git runner is private; the test wraps it to count the listings.
+  const target = mirrors as unknown as {
+    git: (dir: string, args: string[], ...rest: unknown[]) => Promise<string>
+  }
+  const git = target.git.bind(mirrors)
+  target.git = async (dir, args, ...rest): Promise<string> => {
+    if (args[0] === 'for-each-ref') count++
+    return await git(dir, args, ...rest)
+  }
+  return () => count
+}
 
 /** Polls an async check until it is truthy. */
 async function until<T>(check: () => Promise<T>, ms = 10_000): Promise<T> {

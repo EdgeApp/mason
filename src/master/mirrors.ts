@@ -82,8 +82,13 @@ export class Mirrors {
   private readonly fetchedAt = new Map<string, number>()
   /** The branch refresh under way, by mirror directory. */
   private readonly refreshing = new Map<string, Promise<void>>()
-  /** The branches each mirror's last read listed, by its directory. */
-  private readonly listed = new Map<string, MirrorBranch[]>()
+  /** The branches each mirror's last read listed, by its directory, with the fetch generation they were read at. */
+  private readonly listed = new Map<
+    string,
+    { generation: number; branches: MirrorBranch[] }
+  >()
+  /** How many fetches of every branch each mirror has run, by its directory: its refs change only then. */
+  private readonly generations = new Map<string, number>()
   /** The mirrors whose first fetch is under way. */
   private readonly creating = new Set<string>()
   constructor(
@@ -201,19 +206,24 @@ export class Mirrors {
       await this.git(dir, ['config', 'uploadpack.allowFilter', 'true'])
     }
     const started = this.clock.now()
-    await this.git(
-      dir,
-      [
-        'fetch',
-        '--quiet',
-        '--prune',
-        remote.url,
-        '+refs/heads/*:refs/heads/*',
-        '+refs/tags/*:refs/tags/*',
-      ],
-      remote.env,
-      timeout,
-    )
+    try {
+      await this.git(
+        dir,
+        [
+          'fetch',
+          '--quiet',
+          '--prune',
+          remote.url,
+          '+refs/heads/*:refs/heads/*',
+          '+refs/tags/*:refs/tags/*',
+        ],
+        remote.env,
+        timeout,
+      )
+    } finally {
+      // Even a failed fetch may have moved some refs: the next read lists them again.
+      this.generations.set(dir, (this.generations.get(dir) ?? 0) + 1)
+    }
     this.fetchedAt.set(dir, started)
   }
 
@@ -223,7 +233,9 @@ export class Mirrors {
    * and never waits on a fetch, except for a repository with no mirror yet,
    * whose first fetch it awaits (`MirrorUnavailable` when that fails). When
    * the last fetch, an `ensure` included, is over a minute old, it starts
-   * one refresh in the background that concurrent reads share.
+   * one refresh in the background that concurrent reads share. The refs
+   * change only when a fetch runs, so reads between two fetches share one
+   * `for-each-ref`.
    */
   async branches(project: string, repository: string): Promise<MirrorBranch[]> {
     const dir = this.dir(project, repository)
@@ -237,6 +249,9 @@ export class Mirrors {
     // A mirror from before a restart has no fetch time: it refreshes too.
     else if (at == null || this.clock.now() - at > BRANCHES_STALE_MS)
       this.refresh(dir, repository).catch(() => undefined)
+    const generation = this.generations.get(dir) ?? 0
+    const kept = this.listed.get(dir)
+    if (kept != null && kept.generation === generation) return kept.branches
     const listed = await this.git(dir, [
       'for-each-ref',
       '--sort=-committerdate',
@@ -250,7 +265,8 @@ export class Mirrors {
         const tab = line.lastIndexOf('\t')
         return { name: line.slice(0, tab), at: Number(line.slice(tab + 1)) }
       })
-    this.listed.set(dir, branches)
+    // A fetch that landed during the read leaves this list a generation behind.
+    this.listed.set(dir, { generation, branches })
     return branches
   }
 
@@ -259,7 +275,7 @@ export class Mirrors {
     project: string,
     repository: string,
   ): MirrorBranch[] | undefined {
-    return this.listed.get(this.dir(project, repository))
+    return this.listed.get(this.dir(project, repository))?.branches
   }
 
   /**
