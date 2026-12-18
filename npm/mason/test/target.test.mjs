@@ -787,3 +787,83 @@ describe('attach and the hub option', () => {
     )
   })
 })
+
+// MasonMaster's transport settles calls on an abort and ends for good on
+// close(). Every other transport keeps to what Node does.
+describe('a full pool on a transport of a Mason client', () => {
+  /** A pinned server that holds each request for a `/hold…` and answers the rest. */
+  async function holding(run) {
+    const held = []
+    const server = https.createServer(
+      { key: pair.key, cert: pair.cert },
+      (req, res) => {
+        if (req.url.includes('hold')) held.push(res)
+        else json(res, 200, { ok: true, exitCode: 0 })
+      },
+    )
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      await run(`https://127.0.0.1:${server.address().port}`, held)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const reads = (transport, name, n, opts) =>
+    Array.from({ length: n }, (_, i) => transport.raw(`/v1/${name}${i}`, opts))
+
+  /** Abort 8 held reads with 4 queued, then close 2 ms later. */
+  async function abortThenClose(transport, held, close) {
+    const c = new AbortController()
+    const aborted = reads(transport, 'hold', 8, { signal: c.signal })
+    const failures = Promise.allSettled(aborted)
+    while (held.length < 8) await wait(5)
+    const queued = reads(transport, 'queued', 4)
+    await wait(30)
+    c.abort()
+    await wait(2)
+    await close()
+    for (const res of await Promise.all(queued)) assert.equal(res.status, 200)
+    for (const f of await failures)
+      assert.ok(isMasonError(f.reason, 'INTERRUPTED'))
+    assert.equal((await transport.raw('/v1/after')).status, 200)
+    transport.close()
+  }
+
+  test('queued reads are answered after an abort and a close()', async () => {
+    await holding(async (url, held) => {
+      const t = new Transport({ url, token: KEY, pin: pair.pin })
+      await abortThenClose(t, held, () => t.close())
+    })
+  })
+
+  test('and the same through Mason.connect and Mason.close()', async () => {
+    await holding(async (url, held) => {
+      const m = await Mason.connect({
+        url: url + PREFIX,
+        token: KEY,
+        pin: pair.pin,
+      })
+      await abortThenClose(m.transport, held, () => m.close())
+    })
+  })
+
+  test("a queued request's timeout does not count the wait for a socket", async () => {
+    await holding(async (url, held) => {
+      const t = new Transport({ url, token: KEY, pin: pair.pin })
+      const holds = reads(t, 'hold', 8)
+      while (held.length < 8) await wait(5)
+      let settled = false
+      const queued = t
+        .raw('/v1/status', { timeout: 500 })
+        .finally(() => (settled = true))
+      await wait(1000)
+      assert.equal(settled, false)
+      for (const res of held) json(res, 200, {})
+      assert.equal((await queued).status, 200)
+      await Promise.all(holds)
+      t.close()
+    })
+  })
+})

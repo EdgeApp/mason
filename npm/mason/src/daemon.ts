@@ -1521,8 +1521,14 @@ function namingLease(err: unknown, lease: string): unknown {
   return Object.assign(err, { details: { ...details, lease } })
 }
 
-/** PEM text from `ca`: the text itself, a Buffer, or a file path. */
-function readCA(ca: string | Buffer | undefined): string | Buffer | undefined {
+/**
+ * A `ca` option's trust roots: PEM text or a Buffer as given, else the file
+ * the path names.
+ * @internal
+ */
+export function readCA(
+  ca: string | Buffer | undefined,
+): string | Buffer | undefined {
   if (ca === undefined || Buffer.isBuffer(ca)) return ca
   if (ca.includes('-----BEGIN')) return ca
   try {
