@@ -218,6 +218,49 @@ func TestWake_FailureKeepsThePhoneReady(t *testing.T) {
 	}
 }
 
+// A wake whose address read fell due while it waited for the lane, and
+// whose session fails, is logged too: the iPhone is not marked failed, and
+// the address stays due for the tick's own read, which does mark a
+// WebDriverAgent that does not work.
+func TestWake_DueFailureKeepsThePhoneReady(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	lane := env.s.prep.lanes["ios"]
+	l := env.lease(env.remote, daemon.LeaseRequest{Device: "IPHONE-1", TTLSec: 6000})
+	lane.Lock()
+	if _, err := env.remote.ReleaseLease(context.Background(), l.Lease.ID); err != nil {
+		lane.Unlock()
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		env.s.prep.mu.Lock()
+		defer env.s.prep.mu.Unlock()
+		return env.s.prep.recs["IPHONE-1"].wakeQueued
+	})
+	env.clock.advance(31 * time.Minute)
+	env.s.prep.mu.Lock()
+	env.s.prep.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		return nil, fmt.Errorf("WebDriverAgent did not answer")
+	}
+	env.s.prep.mu.Unlock()
+	lane.Unlock()
+	env.settled()
+	pe := &prepEnv{hubEnv: env.hubEnv}
+	if d := pe.device("IPHONE-1"); d.Prep.State != daemon.PrepReady || !d.Available {
+		t.Fatalf("after a failed due wake %+v", d.Prep)
+	}
+	env.s.prep.mu.Lock()
+	due := env.s.prep.dueLocked(env.s.prep.recs["IPHONE-1"], env.s.prep.now())
+	env.s.prep.mu.Unlock()
+	if !due {
+		t.Fatal("the address is no longer due after a failed wake")
+	}
+	env.s.prep.tick()
+	env.settled()
+	if d := pe.device("IPHONE-1"); d.Prep.State != daemon.PrepFailed {
+		t.Fatalf("the tick's due read of a failing WebDriverAgent %+v", d.Prep)
+	}
+}
+
 // Ends other than a release or expiry, Android phones, and a hub with no
 // WebDriverAgent team never wake.
 func TestWake_NotForOtherEndsAndroidOrNoTeam(t *testing.T) {
@@ -331,6 +374,45 @@ func TestWake_IdleTickShare(t *testing.T) {
 	env.settled()
 	if got := env.sessions(); len(got) != 1 || got[0] != "IPHONE-2" {
 		t.Fatalf("second tick %v, want IPHONE-2 first", got)
+	}
+}
+
+// One slow wake (lastWake past the share) never stops later ticks: each
+// tick's first wake still runs, and the normal wakes after it then fit.
+func TestWake_IdleTickAfterASlowWake(t *testing.T) {
+	env := newWakeEnv(t, 3, true)
+	tickWakeShare = 150 * time.Millisecond
+	t.Cleanup(func() { tickWakeShare = 20 * time.Second })
+	env.s.prep.mu.Lock()
+	env.s.prep.lastWake = probeHoldMax
+	env.s.prep.mu.Unlock()
+	env.set(10*time.Millisecond, nil, nil)
+	env.s.prep.tick()
+	env.settled()
+	if got := env.sessions(); len(got) != 3 || got[0] != "IPHONE-1" || got[1] != "IPHONE-2" || got[2] != "IPHONE-3" {
+		t.Fatalf("tick after a slow wake %v, want every iPhone in order", got)
+	}
+	env.s.prep.mu.Lock()
+	last := env.s.prep.lastWake
+	env.s.prep.mu.Unlock()
+	if last >= tickWakeShare {
+		t.Fatalf("lastWake %v after normal wakes", last)
+	}
+	// A tick whose first wake is itself slow wakes only that one; the
+	// next tick starts again with the iPhones it did not reach.
+	env.reset()
+	env.set(200*time.Millisecond, nil, nil)
+	env.s.prep.tick()
+	env.settled()
+	if got := env.sessions(); len(got) != 1 || got[0] != "IPHONE-1" {
+		t.Fatalf("tick with a slow first wake %v, want IPHONE-1 alone", got)
+	}
+	env.reset()
+	env.set(10*time.Millisecond, nil, nil)
+	env.s.prep.tick()
+	env.settled()
+	if got := env.sessions(); len(got) == 0 || got[0] != "IPHONE-2" {
+		t.Fatalf("tick after the slow one %v, want IPHONE-2 first", got)
 	}
 }
 
