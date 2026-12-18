@@ -4,6 +4,7 @@
 // and Restart from a stage. Each shows its busy state, says what happened
 // in a toast, and keeps the node's refusal next to the control.
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -275,8 +276,12 @@ const startOf = (target: RequestTarget): string =>
     paramDefaults(paramsOf(target, target.workflow)),
   ])
 
-/** The Request run sheet: app ID, branch, workflow and that workflow's typed parameters. */
-export function RequestSheet({
+/**
+ * The Request run sheet: app ID, branch, workflow and that workflow's typed
+ * parameters. Memoized: its host's own ticks (a run page's clock, the
+ * shell's status) render nothing inside it while its props keep their identity.
+ */
+export const RequestSheet = memo(function RequestSheet({
   target,
   open,
   onClose,
@@ -511,7 +516,7 @@ export function RequestSheet({
       </form>
     </Sheet>
   )
-}
+})
 
 /**
  * Cancel run: a queued run goes at once (tier 1); one that has started asks

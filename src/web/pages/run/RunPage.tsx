@@ -6,7 +6,14 @@
 // updates in place from /live: status, stages, steps and log. The same page
 // serves the master and the host; on the host the master's actions are
 // forwarded, and its whole-run log waits for the run to end.
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import {
   asRunLogPage,
@@ -273,6 +280,10 @@ function RunScreen({
   const { stage: chosen, step, tab, href } = selection
   const logs = useLogs(data.id)
   const [requesting, setRequesting] = useState(false)
+  // The sheet's props keep their identity while the clock ticks, so the
+  // page's 1 s tick re-renders nothing inside it.
+  const requestTarget = useMemo(() => runTarget(data), [data])
+  const closeRequest = useCallback(() => setRequesting(false), [])
   const offline: Unavailable | undefined =
     shellStatus?.link?.online === false
       ? { reason: 'The master is unreachable: try again once it is back.' }
@@ -522,9 +533,9 @@ function RunScreen({
       <History data={data} now={now} />
       {canRequest && (
         <RequestSheet
-          target={runTarget(data)}
+          target={requestTarget}
           open={requesting}
-          onClose={() => setRequesting(false)}
+          onClose={closeRequest}
         />
       )}
     </Page>
