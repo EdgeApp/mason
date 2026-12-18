@@ -16,6 +16,14 @@ import { FakeCloud } from '../../test/fakeCloud.js'
 type Json = any
 
 const admin = { role: 'admin' as const, label: 'paul' }
+const LINUX_POOL = {
+  name: 'linux',
+  type: 'linux',
+  account: 'do',
+  region: 'sfo3',
+  size: 's-1vcpu-1gb',
+  image: 'ubuntu-24-04-x64',
+}
 
 describe('A master whose only nodes are cloud machines', function () {
   this.timeout(120_000)
@@ -77,18 +85,9 @@ describe('A master whose only nodes are cloud machines', function () {
         },
       ],
     })
-    await master.settings.set(admin, 'cloud', {
-      pools: [
-        {
-          name: 'linux',
-          type: 'linux',
-          account: 'do',
-          region: 'sfo3',
-          size: 's-1vcpu-1gb',
-          image: 'ubuntu-24-04-x64',
-        },
-      ],
-    })
+    // Made with the defaults: a cloud-account pool's machines build and
+    // run no setup.
+    await master.settings.set(admin, 'cloud', { pools: [LINUX_POOL] })
     const repo = c.repo('fixtures/cloud-only')
     repo.commit({
       'Masonfile.ts': `
@@ -111,6 +110,45 @@ export async function hello(ctx: Stage) {
   after(async () => {
     await c?.close()
     await cloud?.close()
+  })
+
+  it('M9 a cloud-account pool made with the defaults starts no machine for a setup, which waits for a node labelled setup', async () => {
+    const master = c.master.master!
+    // No in-process worker: an existing master without --worker.
+    assert.equal(
+      master.registry.list().some((node) => node.host === 'in-process'),
+      false,
+    )
+    const pool = master.pools.pool('linux')!
+    assert.deepEqual([pool.type, pool.labels], ['linux', ['builder']])
+    const created = await c.api('POST', '/api/v2/runs', {
+      project: 'cloud-only',
+      branch: 'master',
+    })
+    assert.equal(created.status, 202, created.text)
+    const id = created.json.id as string
+    const setup = await c.until(
+      () =>
+        (c.master.master!.run(id) as Json).stages.find(
+          (entry: Json) =>
+            entry.name === '@setup' && /labelled setup/.test(entry.reason),
+        ),
+      10_000,
+      'the setup waiting for a setup node',
+    )
+    assert.equal(
+      setup.reason,
+      "No connected node is labelled setup, and no cloud pool's machines are: label a node or pool setup to run setup",
+    )
+    // A tick later still nothing is started.
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(cloud.created.length, 0)
+    const cancelled = await c.api('POST', `/api/v2/runs/${id}/cancel`, {})
+    assert.equal(cancelled.status, 200, cancelled.text)
+    // Labelled setup, the pool's machines run setup again (U3.6).
+    await master.settings.set(admin, 'cloud', {
+      pools: [{ ...LINUX_POOL, labels: ['setup'] }],
+    })
   })
 
   it('U3.6 starts a pool machine for a setup when no worker is connected, then runs the stage there', async () => {

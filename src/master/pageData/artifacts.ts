@@ -323,21 +323,27 @@ export function artifactsListData(
 
 /**
  * Whether the run's own workflow (`workflow`, its `jobs.workflow`) has a
- * stage, in `stages` or `post`, whose `publishes` holds the app ID bound to
- * each `?` (bound twice): `graph` is the run's recorded graph as JSON.
+ * stage, in `stages` or `post`, whose list (`publishes`, or `publishes` and
+ * `buildNumbers`) holds the app ID bound to each `?` (one per part and
+ * list): `graph` is the run's recorded graph as JSON.
  */
-const publishesApp = (graph: string, workflow: string): string =>
+const listsApp = (graph: string, workflow: string, lists: string[]): string =>
   `(${['stages', 'post']
-    .map(
-      (part) =>
-        `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${graph}) THEN ${graph} END,'$.workflows') w, json_each(w.value,'$.${part}') s, json_each(s.value,'$.publishes') pub WHERE json_extract(w.value,'$.name')=${workflow} AND pub.value=?)`,
+    .flatMap((part) =>
+      lists.map(
+        (list) =>
+          `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${graph}) THEN ${graph} END,'$.workflows') w, json_each(w.value,'$.${part}') s, json_each(s.value,'$.${list}') pub WHERE json_extract(w.value,'$.name')=${workflow} AND pub.value=?)`,
+      ),
     )
     .join(' OR ')})`
 
 /**
- * The condition on `jobs j` that its run publishes an app ID, for the
- * database at hand: the master keeps each graph once in `graphs`, named by
- * `jobs.graph_key`; the host's copy keeps it on the run, `jobs.graph`.
+ * The condition on `jobs j` that its run builds an app ID: its workflow
+ * publishes it, or the run was requested for it (`jobs.app_id`) and its
+ * workflow publishes or numbers it. A run that failed the app ID check, or
+ * whose workflow publishes and numbers nothing, is left out. The master
+ * reads its `graph_apps` index; the host's copy keeps each graph on the run,
+ * `jobs.graph`.
  */
 function publishing(
   db: DatabaseSync,
@@ -348,15 +354,15 @@ function publishing(
     db
       .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='graph_key'")
       .get() != null
-  // On the master each of the project's graphs is read once, not once per run.
+  const id = '(SELECT id FROM projects WHERE slug=?)'
   return keyed
     ? {
-        where: ` AND j.graph_key IN (SELECT g.key FROM graphs g WHERE g.project_id=(SELECT id FROM projects WHERE slug=?) AND ${publishesApp('g.graph', 'g.workflow')})`,
-        args: [project, app, app],
+        where: ` AND (j.graph_key IN (SELECT ga.graph_key FROM graph_apps ga WHERE ga.project_id=${id} AND ga.app=? AND ga.kind='publishes') OR (j.app_id=? AND j.graph_key IN (SELECT ga.graph_key FROM graph_apps ga WHERE ga.project_id=${id} AND ga.app=?)))`,
+        args: [project, app, app, project, app],
       }
     : {
-        where: ` AND ${publishesApp('j.graph', 'j.workflow')}`,
-        args: [app, app],
+        where: ` AND (${listsApp('j.graph', 'j.workflow', ['publishes'])} OR (j.app_id=? AND ${listsApp('j.graph', 'j.workflow', ['publishes', 'buildNumbers'])}))`,
+        args: [app, app, app, app, app, app, app],
       }
 }
 
@@ -456,4 +462,41 @@ export function projectRunsData(
     }
   })
   return { branches, runs, more: rows.length > limit }
+}
+
+/**
+ * The branches with a run publishing an app ID, each with when its latest
+ * such run was made: one grouped query, every branch, for the branch list
+ * of the Request run sheet. On the master it starts from the app ID's
+ * `graph_apps` rows and reaches each graph's runs through `jobs_graph`
+ * (`CROSS JOIN` keeps that order), so it visits only the runs whose graph
+ * lists the app ID, never every run the project keeps; `publishing`'s two
+ * arms are its `kind` condition.
+ */
+export function builtBranches(
+  db: DatabaseSync,
+  project: string,
+  app: string,
+): Map<string, number> {
+  const keyed =
+    db
+      .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='graph_key'")
+      .get() != null
+  const rows = (
+    keyed
+      ? db
+          .prepare(
+            `SELECT j.branch,MAX(j.created) AS at FROM graph_apps ga CROSS JOIN jobs j ON j.graph_key=ga.graph_key WHERE ga.project_id=(SELECT id FROM projects WHERE slug=?) AND ga.app=? AND (ga.kind='publishes' OR j.app_id=ga.app) AND j.workflow NOT LIKE '@%' GROUP BY j.branch`,
+          )
+          .all(project, app)
+      : ((): unknown[] => {
+          const { where, args } = publishing(db, project, app)
+          return db
+            .prepare(
+              `SELECT j.branch,MAX(j.created) AS at FROM jobs j JOIN projects p ON p.id=j.project_id WHERE p.slug=? AND j.workflow NOT LIKE '@%'${where} GROUP BY j.branch`,
+            )
+            .all(project, ...args)
+        })()
+  ) as Array<{ branch: string; at: number }>
+  return new Map(rows.map((row) => [row.branch, Number(row.at)]))
 }

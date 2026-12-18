@@ -8,8 +8,37 @@ import {
   NotFound,
 } from './api.js'
 import { ProjectConflict, ProjectNotFound } from './projects.js'
-import { allow, allowRole, covers } from './permissions.js'
+import { allow, allowRole, can, covers } from './permissions.js'
 import type { Master } from './runtime.js'
+import { MirrorUnavailable } from './mirrors.js'
+import { builtBranches } from './pageData/artifacts.js'
+import { ruleFor } from './rules.js'
+import {
+  BRANCHES_LIMIT,
+  type ProjectBranch,
+  type ProjectBranches,
+} from '../shared/api/projects.js'
+
+/** A workflow's branch map for one app ID: the branches it checked, those that build the app ID, and when. */
+function branchMap(
+  master: Master,
+  project: number,
+  workflow: string,
+  app: string,
+): { checked: Set<string>; allowed: Set<string>; at: number } | undefined {
+  const row = master.database.db
+    .prepare(
+      'SELECT checked,allowed,created FROM app_branches WHERE project_id=? AND workflow=?',
+    )
+    .get(project, workflow)
+  if (row == null) return undefined
+  const allowed = JSON.parse(String(row.allowed)) as Record<string, string[]>
+  return {
+    checked: new Set(JSON.parse(String(row.checked)) as string[]),
+    allowed: new Set(Object.hasOwn(allowed, app) ? allowed[app] : []),
+    at: Number(row.created),
+  }
+}
 
 /** Maps project and job errors onto the API's status codes. */
 const errors: express.ErrorRequestHandler = (error, req, res, next) => {
@@ -17,6 +46,8 @@ const errors: express.ErrorRequestHandler = (error, req, res, next) => {
     return apiErrors(new NotFound(error.message), req, res, next)
   if (error instanceof ProjectConflict)
     return apiErrors(new Conflict(error.message), req, res, next)
+  if (error instanceof MirrorUnavailable)
+    return void res.status(503).json({ error: error.message })
   apiErrors(error, req, res, next)
 }
 
@@ -84,6 +115,78 @@ export function projectsApi(master: Master): Router {
         String(req.params.bundleId),
       )
       return null
+    }),
+  )
+  router.get(
+    '/api/v2/projects/:slug/branches',
+    json(async (req, res): Promise<ProjectBranches> => {
+      const slug = String(req.params.slug)
+      const actor = actorOf(res)
+      allowRole(actor, 'projects.read')
+      allow(actor, 'projects.read', { project: slug })
+      const project = master.projects.get(slug)
+      const app = typeof req.query.app === 'string' ? req.query.app : undefined
+      if (app != null && !project.apps.some((entry) => entry.bundleId === app))
+        throw new NotFound(`${app} is not an app ID of ${slug}`)
+      // Only branches a rule allows and this actor may request: an actor
+      // who may not request any gets none, and never touches the mirror.
+      if (!can(actor, 'runs.request'))
+        return { branches: [], excluded: [], more: false }
+      const listed = await master.mirrors.branches(slug, project.repository)
+      const allowed = listed.filter(
+        (branch) =>
+          ruleFor(project.rules, branch.name) != null &&
+          covers(actor, { project: slug, branch: branch.name }),
+      )
+      const built =
+        app == null
+          ? new Map<string, number>()
+          : builtBranches(master.database.db, slug, app)
+      // The workflow's branch map, when a setup recorded one: a branch it
+      // checked and found not to build the app ID would fail the setup check.
+      const workflow =
+        typeof req.query.workflow === 'string' && req.query.workflow !== ''
+          ? req.query.workflow
+          : 'build'
+      const map =
+        app == null ? undefined : branchMap(master, project.id, workflow, app)
+      const excluded = allowed.filter(
+        (branch) =>
+          map != null &&
+          map.checked.has(branch.name) &&
+          !map.allowed.has(branch.name),
+      )
+      const left = new Set(excluded)
+      const kept = allowed.filter((branch) => !left.has(branch))
+      const grouped: ProjectBranch[] = [
+        ...kept
+          .filter((branch) => built.has(branch.name))
+          .map((branch) => ({ ...branch, group: 'built' as const })),
+        ...kept
+          .filter(
+            (branch) =>
+              !built.has(branch.name) &&
+              (map == null || map.checked.has(branch.name)),
+          )
+          .map((branch) => ({ ...branch, group: 'other' as const })),
+        ...kept
+          .filter(
+            (branch) =>
+              !built.has(branch.name) &&
+              map != null &&
+              !map.checked.has(branch.name),
+          )
+          .map((branch) => ({ ...branch, group: 'unchecked' as const })),
+      ]
+      return {
+        branches: grouped.slice(0, BRANCHES_LIMIT),
+        excluded: excluded
+          .slice(0, BRANCHES_LIMIT)
+          .map((branch) => branch.name),
+        ...(map == null ? {} : { mapAt: map.at }),
+        more:
+          grouped.length > BRANCHES_LIMIT || excluded.length > BRANCHES_LIMIT,
+      }
     }),
   )
   router.put(

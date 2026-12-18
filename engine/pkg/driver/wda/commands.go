@@ -857,6 +857,63 @@ func (d *Driver) back(step *flow.BackStep) *core.CommandResult {
 	return errorResult(fmt.Errorf("back not supported on iOS"), "iOS doesn't have a back button")
 }
 
+// unlockApp is the app wakeLockedScreen activates when it is given none:
+// Settings is on every iPhone and iPad and has no side effects when opened.
+const unlockApp = "com.apple.Preferences"
+
+// wakeLockedScreen takes a phone with no passcode past its lock screen and
+// StandBy. WDA's /wda/unlock presses home, which on a Face ID iPhone only
+// wakes the lock screen (or StandBy, when the phone charges on its side), and
+// its lock state is seeded only by a change notification, so on a WDA started
+// after the lock it reports unlocked. An app activation through XCTest does
+// unlock a phone with no passcode, so this activates app (which is then in
+// front), or Settings when app is "" and then goes home. A passcode still
+// stops it.
+func (d *Driver) wakeLockedScreen(app string) error {
+	return d.wakeLockedScreenWithin(context.Background(), app)
+}
+
+// wakeLockedScreenWithin is wakeLockedScreen that starts no step once ctx
+// has ended, so a wake cut by its caller's bound leaves the screen alone.
+// Home still follows a Settings launch that was already sent: it comes
+// back milliseconds after the launch, long before another session could
+// have put its own app in front, and leaving Settings in front would be
+// worse.
+func (d *Driver) wakeLockedScreenWithin(ctx context.Context, app string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_ = d.client.Unlock() // wakes the screen; on a home-button iPhone it also unlocks
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if app != "" {
+		return d.client.LaunchApp(app)
+	}
+	if err := d.client.LaunchApp(unlockApp); err != nil {
+		return err
+	}
+	return d.client.Home()
+}
+
+// WakeScreen wakes a locked passcode-less iPhone to its home screen
+// (wakeLockedScreen with no app), starting a WebDriverAgent session first
+// when there is none: the hub's maintenance session calls it
+// (daemon.WDAWaker). Once ctx has ended it starts no further step
+// (wakeLockedScreenWithin). A tvOS device has no lock screen to pass, so it
+// is left alone.
+func (d *Driver) WakeScreen(ctx context.Context) error {
+	if d.isTV {
+		return nil
+	}
+	if !d.client.HasSession() {
+		if err := d.createSession(""); err != nil {
+			return fmt.Errorf("failed to create WDA session: %w", err)
+		}
+	}
+	return d.wakeLockedScreenWithin(ctx, "")
+}
+
 func (d *Driver) pressKey(step *flow.PressKeyStep) *core.CommandResult {
 	if key := strings.ToLower(step.Key); key == "lock" || key == "unlock" {
 		if d.isTV {
@@ -865,8 +922,14 @@ func (d *Driver) pressKey(step *flow.PressKeyStep) *core.CommandResult {
 		var err error
 		if key == "lock" {
 			err = d.client.Lock()
-		} else {
-			err = d.client.Unlock()
+		} else if _, unlocked := d.screenUnlocked(); !unlocked {
+			// WDA's own unlock only presses home: see wakeLockedScreen.
+			// The session's app (launched or named, else the last one a
+			// read showed) comes back to the front. An app other than
+			// SpringBoard in front, or under one of its overlays (a system
+			// alert), means the phone is unlocked: it is left alone, as at
+			// session start.
+			err = d.wakeLockedScreen(d.targetApp())
 		}
 		if err != nil {
 			return errorResult(err, fmt.Sprintf("Screen %s failed", key))

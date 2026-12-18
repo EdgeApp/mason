@@ -4,10 +4,9 @@
 // text a multi-line field and a string one line matching its pattern. What
 // a field holds becomes the value the API checks: a number, a boolean or
 // text; an empty field leaves its default to the master.
-import { useId, type JSX } from 'react'
+import type { JSX } from 'react'
 import type { ParamSpec } from '../../../shared/api/index.js'
-import { Icon } from '../../ui/Icon.js'
-import { TextInput } from '../../ui/Field.js'
+import { FieldFrame, TextInput } from '../../ui/Field.js'
 
 /** Each parameter's text as its field holds it. */
 export type ParamTexts = Record<string, string>
@@ -100,42 +99,29 @@ function SelectField({
   error?: string | undefined
   onChange: (value: string) => void
 }): JSX.Element {
-  const id = useId()
-  const described =
-    [help != null && `${id}-help`, error != null && `${id}-error`]
-      .filter(Boolean)
-      .join(' ') || undefined
   return (
-    <div className="m-field">
-      <label className="m-field__label m-t-mono" htmlFor={id}>
-        {label}
-      </label>
-      <select
-        id={id}
-        className="m-select"
-        value={value}
-        aria-describedby={described}
-        aria-invalid={error != null || undefined}
-        onChange={(event) => onChange(event.target.value)}
-      >
-        {options.map((option) => (
-          <option key={option} value={option}>
-            {option}
-          </option>
-        ))}
-      </select>
-      {help != null && (
-        <p className="m-field__help" id={`${id}-help`}>
-          {help}
-        </p>
+    <FieldFrame
+      label={<span className="m-t-mono">{label}</span>}
+      help={help}
+      error={error}
+    >
+      {(described) => (
+        <select
+          id={described.id}
+          className="m-select"
+          value={value}
+          aria-describedby={described.describedBy}
+          aria-invalid={described.invalid || undefined}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          {options.map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
       )}
-      {error != null && (
-        <p className="m-field__error" id={`${id}-error`} role="alert">
-          <Icon name="error" />
-          {error}
-        </p>
-      )}
-    </div>
+    </FieldFrame>
   )
 }
 
@@ -153,33 +139,24 @@ function TextAreaField({
   error?: string | undefined
   onChange: (value: string) => void
 }): JSX.Element {
-  const id = useId()
   return (
-    <div className="m-field">
-      <label className="m-field__label m-t-mono" htmlFor={id}>
-        {label}
-      </label>
-      <textarea
-        id={id}
-        className="m-textarea"
-        rows={3}
-        value={value}
-        aria-describedby={help == null ? undefined : `${id}-help`}
-        aria-invalid={error != null || undefined}
-        onChange={(event) => onChange(event.target.value)}
-      />
-      {help != null && (
-        <p className="m-field__help" id={`${id}-help`}>
-          {help}
-        </p>
+    <FieldFrame
+      label={<span className="m-t-mono">{label}</span>}
+      help={help}
+      error={error}
+    >
+      {(described) => (
+        <textarea
+          id={described.id}
+          className="m-textarea"
+          rows={3}
+          value={value}
+          aria-describedby={described.describedBy}
+          aria-invalid={described.invalid || undefined}
+          onChange={(event) => onChange(event.target.value)}
+        />
       )}
-      {error != null && (
-        <p className="m-field__error" role="alert">
-          <Icon name="error" />
-          {error}
-        </p>
-      )}
-    </div>
+    </FieldFrame>
   )
 }
 

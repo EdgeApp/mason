@@ -809,9 +809,14 @@ in this shape:
   `local operator`, or the trigger's own name (`poller`). `requestedBy` names
   them as the pages do: an account by its name, a key by its maker, its name
   and those six characters, `Paul Puey · key "TeamStation CI" (830f19)`.
+- `app` is the project, as it has always been (or the app ID a v1
+  `POST /api/jobs` named it by). `appId` is the app ID the run was requested
+  for (`POST /api/v2/runs`'s `appId`, kept by a restart); a run without one
+  leaves it out, and the Masonfile decides what it builds. The v1 job routes
+  (`/api/jobs`, `/api/queue`) never carry `appId`.
 - A run may also have `finished`, `requested_commit`, `exit_code`, `result`,
-  `description`, `reason` (why it ended), and, for a restart, `restartOf`
-  and `restartFrom`.
+  `description`, `reason` (why it ended), `appId`, and, for a restart,
+  `restartOf` and `restartFrom`.
 - Each stage has `kind` (`setup`, `stage`, `approval` or `script`), a
   `status` (the run statuses plus `preparing`, `awaiting_approval` and
   `skipped`) and `display`, the status as the dashboard writes it. It may
@@ -847,22 +852,33 @@ Requests a run of any workflow on a branch or commit.
   | `workflow` | a workflow name (default `build`)                                                                        |
   | `params`   | an object of the workflow's parameters                                                                   |
   | `commit`   | a 40-hex commit to pin instead of the branch head                                                        |
+  | `appId`    | an app ID the project lists, which the Masonfile reads as `m.app` (default: none; the Masonfile decides) |
 
   ```json
   {
     "project": "phones",
     "branch": "feature/login",
     "workflow": "build",
-    "params": { "seat": "1" }
+    "params": { "seat": "1" },
+    "appId": "com.example.phones"
   }
   ```
+
+- `appId` is not called `app`, which names the project. The run carries it
+  to setup (`m.app`) and every stage (`ctx.run.app`). A run whose workflow
+  publishes or numbers some app ID, but not this one, fails at setup with
+  "`<workflow>` on `<branch>` does not build `<appId>`"; a workflow that
+  publishes and numbers none (a release, a script, a deploy) runs with any.
+  See [the Masonfile's `m.app`](masonfile.md#the-runs-app-id).
 
 - The master pins the branch head (or `commit`) at once. When that commit's
   graph for the workflow is already known, `params` is checked against the
   workflow's parameters before anything runs; otherwise setup checks it.
 - Answers 202 with the run. 400 for an unknown or disabled project, a branch
   no rule allows, an invalid commit, a commit or branch the master cannot
-  fetch, bad parameters, or a queue of 100 queued and running runs.
+  fetch, bad parameters, an `appId` the project does not list
+  (`<appId> is not an app ID of <project>`), or a queue of 100 queued and
+  running runs.
 
 ### GET /api/v2/runs/:id
 
@@ -1038,6 +1054,7 @@ settings. Errors: 404 for an unknown project, 409 for a conflict.
 | `POST /api/v2/projects/:slug/apps`             | Gives the project an app ID. 201.                             | `projects.change` |
 | `DELETE /api/v2/projects/:slug/apps/:bundleId` | Releases an app ID from the project.                          | `projects.change` |
 | `PUT /api/v2/projects/:slug/rules`             | Replaces the branch rules.                                    | `projects.change` |
+| `GET /api/v2/projects/:slug/branches`          | The branches a run may be requested on, built ones first.     | `projects.read`   |
 
 **`PUT /api/v2/projects/:slug`.** The slug is letters, digits, dots, dashes
 and underscores, up to 160 characters. Every field is optional, but a new
@@ -1093,6 +1110,82 @@ first match decides. `*` matches within one path segment and `**` across,
 so a rule for every branch, leaving the Masonfile's push triggers to narrow
 it, is `**` → automatic; `*` misses branches like `paul/x`. It answers the
 project.
+
+**`GET /api/v2/projects/:slug/branches?app=<bundleId>&workflow=<name>`**
+lists the branches the Request run sheet suggests. It reads the branches
+from the master's mirror of the repository as they stand and does not wait
+on GitHub: when the mirror's last fetch (a run's own fetch included) is over
+a minute old, the read starts one refresh in the background, with 20
+seconds to fetch, that reads made meanwhile share. A repository with no
+mirror yet is cloned first: a read waits up to 20 seconds for the clone,
+which runs on past that, and later reads find the mirror it made. A caller
+without `runs.request` gets an empty list and starts no fetch.
+
+It keeps only the branches some branch rule of the project allows and that
+the caller may request: a caller without `runs.request` gets none, and a key
+scoped to branches gets those its scopes cover. `app` is one of the
+project's app IDs; without it (the Masonfile decides) every branch is
+`other`, `excluded` is empty and `mapAt` is absent. `workflow` names the
+workflow to request, `build` by default. Each branch has `name`, `at` (its
+head's committer date, in seconds) and `group`:
+
+- `built`: a run of the project published that app ID on it, or was
+  requested for it and its workflow builds it.
+- `other`: the workflow's branch map found that it builds the app ID, or
+  there is no map yet.
+- `unchecked`: the map has no word on it (the branch is newer than the map,
+  or the probe ran out of time before it).
+
+The groups come in that order, each newest first. A branch the map checked
+and found not to build the app ID is left out of `branches`, even one built
+through another workflow, since a request for it would fail the setup check
+(see [the run's app ID](masonfile.md#the-runs-app-id)); it is named in
+`excluded`, newest first. `mapAt` is when the map was recorded (ms since the
+epoch); it is absent while the workflow has none. `branches` and `excluded`
+hold at most 2,000 entries each; `more` says one was cut.
+
+**The branch map.** The master never runs Masonfile code, so the worker that
+runs a setup also evaluates the Masonfile's `setup` once per branch the
+project's rules allow (the mirror's newest 500), as a request with no app ID
+and default parameters, and for a branch whose `setup` read `m.app`, once
+more per app ID. Each branch builds the app IDs the workflow then lists in a
+stage's `publishes` or `buildNumbers`, or every app ID where it lists none.
+Only two runs carry this probe: a run
+on the project's default branch whose commit the workflow's map is not from
+(so once per default-branch commit), and a workflow's first run, on any
+branch. A workflow that lists no app ID makes no map; while its last setup
+on a branch listed none, its runs there carry no probe. The probe has 20 seconds, within the setup's own timeout, and starts
+an evaluation only while more time is left than the longest one so far took
+(the run's own `setup` included); the
+branches it did not reach are unchecked, a branch whose `setup` throws is
+left unchecked, and a probe that fails never fails its setup. The master
+keeps one map per project and workflow: a default-branch run's map replaces
+it, another run's is kept only while there is none. The map reflects the
+Masonfile at that run's commit: a branch whose own Masonfile differs is
+judged by it, and its own run's setup check has the final word. Opening the
+list never refreshes it.
+
+```ts
+import type { ProjectBranches } from "@mason/api";
+
+export const branches: ProjectBranches = {
+  branches: [
+    { name: "feature/alpha", at: 1797400000, group: "built" },
+    { name: "master", at: 1797300000, group: "built" },
+    { name: "release", at: 1797350000, group: "other" },
+    { name: "feature/gamma", at: 1797500000, group: "unchecked" },
+  ],
+  excluded: ["develop"],
+  mapAt: 1797450000000,
+  more: false,
+};
+```
+
+404 for an unknown project, or an `app` the project does not own; 503 when
+the repository has no mirror yet and its first clone fails or is still
+running after the read's 20 seconds. A host forwards
+the route to the master, a signed-in person's read included, and fails it
+while the master is unreachable.
 
 ### Add-project wizard and Masonfile
 
@@ -1316,9 +1409,12 @@ report.
 "mason1:mldsa65:…" }`: the node's address and the pairing key it printed on
 first start. It may also take the fields `PUT` sets (below), so a dedicated
 node is paired with its labels and never carries `setup`; they are checked
-before the node is paired. A host takes only a name: given any other field,
-a host is refused before it pairs and can be paired again. It answers the
-node. 400 for a key that is not a pairing key, a field that fails, or a host
+before the node is paired. A worker paired without a `type` gets `on-prem`,
+and one paired without `labels` gets `["builder", "setup"]`, so it takes
+builds and runs setup; a field that is sent is kept as sent, `""` and `[]`
+included. A host takes only a name: given any other field, a host is refused
+before it pairs and can be paired again, and the defaults are never given to
+it, so `{address, key}` alone still pairs a host. It answers the node. 400 for a key that is not a pairing key, a field that fails, or a host
 given a worker's fields; 404 `No test machine <id>` for a `machine:` address
 the caller may not reach (below); 409 when the node is already paired; 502
 when the node does not answer, or its certificate or handshake does not match
@@ -1337,7 +1433,18 @@ session through the relay. Otherwise the pairing is refused before any dial
 with 404 `No test machine <id>`, as for an unknown machine: a machine still
 `creating`, or a colleague's machine paired by someone without
 `testMachines.manage`, is refused this way. The control socket's `nodes.add`
-applies the same rule and fails with the same message.
+(`mason nodes add` on the master's computer) applies the same rule and fails
+with the same message, and gives a worker it pairs the same `on-prem` type
+and `builder` and `setup` labels.
+
+A new installation's master is also a worker: the master whose first start
+(or a `masond setup` with no master running) creates its database runs a
+worker in its own process on every start, with no `--worker`. The list shows
+it as a node with host `in-process` and `managedBy` `master`, as for
+`master --worker`, typed `on-prem` with labels `["builder", "setup"]` when
+its row is first made. A master whose database an earlier release made runs
+a worker only with `--worker`, and that worker's row is made with `setup`
+and no type, as before. A restart keeps whatever type and labels are stored.
 
 **`PUT /api/v2/nodes/:fingerprint`** takes any of:
 
@@ -1611,12 +1718,12 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |
 | `name`                    | required: a slug of lowercase letters, digits and dashes, up to 40    |
-| `type`                    | required: the node type its machines serve, a slug                    |
+| `type`                    | the node type its machines serve, a slug (left out: the pool's own when it exists, else `on-prem` on a VM host, `cloud` on a cloud account) |
 | `account`                 | required: a cloud account ID, or `host:<fingerprint>` for a VM host (below) |
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
-| `labels`                  | labels its machines carry, slugs (default `["setup"]`)                |
+| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup) |
 | `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
@@ -1699,7 +1806,7 @@ export const pool: Pool = {
   region: "local",
   size: "2c-4g-20d",
   image: "9000",
-  labels: ["setup"],
+  labels: ["builder", "setup"],
   maxNodes: 2,
   slots: 1,
   ttlMinutes: 60,
@@ -1961,8 +2068,8 @@ Permanent workers the master keeps on DigitalOcean, as many as needed.
 | `DELETE /api/v2/cloud/nodes/:name`         | Destroys the node.                        | `settings.change` |
 
 `POST` takes `name`, `account`, `region`, `size` and `image` as for a host,
-plus `type` (the node type, a slug) and `labels` (up to 20 lowercase
-labels, as a list or comma-separated; default `["setup"]`). The node gets
+plus `type` (the node type, a slug; default `cloud`) and `labels` (up to 20
+lowercase labels, as a list or comma-separated; default `["builder"]`). The node gets
 its type and labels once it pairs. `DELETE` takes `{ "confirm": "<name>" }`.
 Answers are records in the cloud hosts' shape.
 
@@ -2752,7 +2859,9 @@ export const detail: ArtifactRunDetail = {
 ### A run page
 
 **`GET /api/v2/runs/:id?include=`** answers `RunPage`: the run (status,
-times, commit, description, reason, project), its stages (each with the
+times, commit, description, reason, `appId` when it was requested for one,
+and its project with `apps`, the project's app IDs as `{ bundleId, name }`
+in the project's order), its stages (each with the
 node it ran on, by name; a cloud machine's as `NoMac: <session>` or
 `DO: <droplet>`; and `reason`, why a queued stage waits for a node, or
 why a stage ended as it did), `setup`, the run's `@setup` as a stage
@@ -2796,7 +2905,8 @@ first, then the 200 most recently run) and the latest runs (50, or
 `?limit=` from 1 to 500), each with its version and the build number it
 reserved (else those it published), and `more`, whether older runs are
 left. `?branch=` narrows the runs; `?app=<app ID>` narrows both to the runs
-whose workflow publishes that app ID and adds the app ID's heading; an app
+whose workflow publishes that app ID, or that were requested for it
+(`appId`) and whose workflow publishes or numbers it, and adds the app ID's heading; an app
 ID the project does not have, that is disabled, or that the caller may not
 see is 404.
 
@@ -4091,6 +4201,8 @@ the master's own engine, for a caller that does not know the master's
 fingerprint (the Test devices page). Every change writes an audit row
 (`testDevices.config`) and is backed up within the debounce.
 `GET /api/v2/nodes` counts each node's shared devices in `sharedDevices`.
+`browsers` counts the headless browsers the node offers: the supported
+sets' counts, without a set whose capability is no longer detected.
 
 ```ts
 import type { NodeDevicesView } from "@mason/api";
@@ -4135,6 +4247,7 @@ export const view: NodeDevicesView = {
   engine: { adbPath: "/opt/android/platform-tools/adb" },
   applied: { revision: 4, at: 1793450000200 },
   pending: false,
+  browsers: 2,
 };
 ```
 

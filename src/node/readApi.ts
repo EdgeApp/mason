@@ -194,7 +194,12 @@ export function runPageData(
     finished: run.finished,
     description: run.description,
     reason: run.reason,
-    project: { slug: run.project.slug, name: run.project.name },
+    ...(run.appId == null ? {} : { appId: run.appId }),
+    project: {
+      slug: run.project.slug,
+      name: run.project.name,
+      apps: run.project.apps,
+    },
     stages: run.stages.map(pageStage),
     ...(run.setup == null ? {} : { setup: pageStage(run.setup) }),
     artifacts: run.artifacts.map((artifact) => ({

@@ -8,6 +8,7 @@ import {
   asOptional,
   asString,
   asUnknown,
+  asValue,
 } from 'cleaners'
 import { asParamSpec, asRecord, type WorkflowSpec } from './runs.js'
 
@@ -87,6 +88,53 @@ export interface BranchItem {
   /** When its latest run was made. */
   at?: number
 }
+
+/** A branch the Request run sheet suggests, with its head's committer date in seconds. */
+export interface ProjectBranch {
+  name: string
+  at: number
+  /** `built`: it has a run publishing the app ID; `other`: it may build it; `unchecked`: no run has checked. */
+  group: 'built' | 'other' | 'unchecked'
+}
+
+/** `GET /api/v2/projects/:slug/branches`: the branches a person may request, built ones first. */
+export interface ProjectBranches {
+  branches: ProjectBranch[]
+  /** Branches the workflow's setup does not build for the app ID. */
+  excluded: string[]
+  /** When the setup's branch map was recorded. */
+  mapAt?: number
+  /** Whether `branches` or `excluded` was cut at its cap. */
+  more: boolean
+}
+
+/** The most branches, and the most excluded ones, a branch list answers. */
+export const BRANCHES_LIMIT = 2000
+
+/** `GET /api/v2/projects/:slug/branches`, for an app ID (none: the Masonfile decides) and workflow. */
+export const projectBranchesPath = (
+  slug: string,
+  query: { app?: string; workflow?: string } = {},
+): string => {
+  const search = new URLSearchParams()
+  if (query.app != null) search.set('app', query.app)
+  if (query.workflow != null) search.set('workflow', query.workflow)
+  const text = search.toString()
+  return `/api/v2/projects/${encodeURIComponent(slug)}/branches${text === '' ? '' : `?${text}`}`
+}
+
+export const asProjectBranches = asObject<ProjectBranches>({
+  branches: asArray(
+    asObject({
+      name: asString,
+      at: asNumber,
+      group: asValue('built', 'other', 'unchecked'),
+    }),
+  ),
+  excluded: asArray(asString),
+  mapAt: asOptional(asNumber),
+  more: asBoolean,
+})
 
 /** One run of Runs and builds: its status, the app's version and build number, and when it started. */
 export interface ProjectRunRow {

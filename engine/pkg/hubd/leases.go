@@ -1196,8 +1196,7 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 		d.Reservations = s.leases.reservations(d.ID)
 		d.MaxSec = int(s.leaseMaxInfo(*d) / time.Second)
 		d.Machine, d.Addresses = machine, addrs
-		// A cloud device belongs to the lease that launched it: never free.
-		d.Available = d.Ready && d.Lease == nil && !d.Attached && d.Owner == "" && !strings.HasPrefix(d.ID, daemon.AVDPrefix) && d.Provider == ""
+		d.Available = listedFree(*d)
 		if d.Available && s.leases.reserved(*d) {
 			// Booting for a selector lease, or still being released.
 			d.Available = false
@@ -1205,6 +1204,32 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 		// Preparing, failed or under a probe hold: not available.
 		s.annotatePrep(d)
 	}
+}
+
+// listedFree is whether listed device d is free to lease by what its
+// listing says: ready, neither leased nor attached, not another daemon's,
+// not an AVD's name and not a cloud device. A cloud device belongs to the
+// lease that launched it: never free.
+func listedFree(d daemon.DeviceInfo) bool {
+	return !d.Attached && freeButAttached(d)
+}
+
+// freeButAttached is listedFree without the attachment.
+func freeButAttached(d daemon.DeviceInfo) bool {
+	return d.Ready && d.Lease == nil && d.Owner == "" && !strings.HasPrefix(d.ID, daemon.AVDPrefix) && d.Provider == ""
+}
+
+// holdOnly is the channel that closes when listed device d's probe hold
+// ends, when that hold is all that keeps it from a lease (reserved is
+// whether the lease table reserves it); nil otherwise. A hold is taken
+// only on an idle phone, so an attachment under it is the hold's own
+// maintenance session, which ends before the hold does.
+// The caller holds s.leaseMu.
+func (s *Server) holdOnly(d daemon.DeviceInfo, reserved bool) <-chan struct{} {
+	if s.prep == nil || reserved || !freeButAttached(d) {
+		return nil
+	}
+	return s.prep.hold(d.ID)
 }
 
 // dev guards a /v1/devices/{id} route: an unshared device is not found for
@@ -1846,6 +1871,11 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 	}
 	e.cloud = d.Provider != ""
 	e.sharedAtGrant.Store(s.sharedInfo(d))
+	if s.prep != nil {
+		// A wake queued at the last lease's end that has not got the lane
+		// yet is dropped: the new holder's session wakes the phone.
+		s.prep.cancelWake(device)
+	}
 	return e, nil
 }
 
@@ -1933,43 +1963,76 @@ func (s *Server) leaseSelect(r *http.Request, sel daemon.LeaseSelector, cloud *c
 	if cloud != nil {
 		return nil, daemon.Errorf(daemon.CodeUsage, "lease: cloud (idle release, Appium version, …) applies only with select.location cloud").WithDetails("field", "cloud")
 	}
-	matches, me := s.selectorMatches(r, sel)
-	if me != nil {
-		return nil, me
-	}
-	if len(matches) == 0 {
-		return nil, notFound
-	}
+	// A match free but for a probe hold (an idle tick's wake, an address
+	// read) is waited for, as leaseDevice waits for one (lockOutsideHold):
+	// the hold ends within one wake or read, and the selector then lists
+	// its matches again. After probeHoldMax and a quarter, a hold still on
+	// is passed over like any match that is not free.
+	holdWait := time.NewTimer(probeHoldMax * 5 / 4)
+	defer holdWait.Stop()
+	waitHolds := true
+	var matches []daemon.DeviceInfo
 	// A candidate whose maximum window is shorter than ttlSec is skipped; when
 	// that leaves none, the answer is USAGE naming the maximum.
 	var tooLong, reservedIn *daemon.Error
-	s.leaseMu.Lock()
-	for _, d := range matches {
-		if old := s.leases.expiredOn(d); old != nil {
-			// Expired but not swept yet: listed unavailable, so it is
-			// passed over, and ended in the background now.
-			go s.endLeaseLocked(old, endExpired)()
+	for {
+		var me *daemon.Error
+		if matches, me = s.selectorMatches(r, sel); me != nil {
+			return nil, me
 		}
-		s.leases.mu.Lock()
-		reserved := s.leases.reservedLocked(d)
-		s.leases.mu.Unlock()
-		if !d.Available || reserved {
-			continue
+		if len(matches) == 0 {
+			return nil, notFound
 		}
-		e, le := s.leaseDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, ttlSec, claimNone)
-		if le == nil {
-			s.leaseMu.Unlock()
-			return e, nil
-		}
-		if le.Code == daemon.CodeUsage {
-			tooLong = le
-		}
-		// Free now but reserved inside the window: kept, the earliest
-		// reservation first, so the answer can say what window would fit.
-		if next, ok := le.Details["nextStartsAt"].(string); ok && le.Code == daemon.CodeDeviceInUse {
-			if prev, _ := reservedIn.Detail("nextStartsAt"); reservedIn == nil || next < prev {
-				reservedIn = le
+		tooLong, reservedIn = nil, nil
+		var held <-chan struct{}
+		var heldID string
+		s.leaseMu.Lock()
+		for _, d := range matches {
+			if old := s.leases.expiredOn(d); old != nil {
+				// Expired but not swept yet: listed unavailable, so it is
+				// passed over, and ended in the background now.
+				go s.endLeaseLocked(old, endExpired)()
 			}
+			s.leases.mu.Lock()
+			reserved := s.leases.reservedLocked(d)
+			s.leases.mu.Unlock()
+			if !d.Available || reserved {
+				if h := s.holdOnly(d, reserved); held == nil && h != nil {
+					held, heldID = h, d.ID
+				}
+				continue
+			}
+			e, le := s.leaseDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, ttlSec, claimNone)
+			if le == nil {
+				s.leaseMu.Unlock()
+				return e, nil
+			}
+			// A hold taken since the listing: prepRefusal refused it.
+			if h := s.holdOnly(d, false); held == nil && h != nil {
+				held, heldID = h, d.ID
+			}
+			if le.Code == daemon.CodeUsage {
+				tooLong = le
+			}
+			// Free now but reserved inside the window: kept, the earliest
+			// reservation first, so the answer can say what window would fit.
+			if next, ok := le.Details["nextStartsAt"].(string); ok && le.Code == daemon.CodeDeviceInUse {
+				if prev, _ := reservedIn.Detail("nextStartsAt"); reservedIn == nil || next < prev {
+					reservedIn = le
+				}
+			}
+		}
+		if held == nil || !waitHolds {
+			break
+		}
+		s.leaseMu.Unlock()
+		logger.Info("prepare %s: a selector lease waits for its wake or address read", heldID)
+		select {
+		case <-held:
+		case <-holdWait.C:
+			waitHolds = false
+		case <-r.Context().Done():
+			return nil, daemon.Errorf(daemon.CodeInterrupted, "lease: cancelled while %s had its wake or address read", heldID)
 		}
 	}
 	var boot *daemon.DeviceInfo
@@ -2388,13 +2451,6 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	if pending {
 		return s.endReservationLocked(e, reason)
 	}
-	// A released or expired lease on a phone whose address is due holds
-	// the phone for a read from here; every other end leaves it to the
-	// idle ticker.
-	var read func()
-	if s.prep != nil && (reason == endReleased || reason == endExpired) {
-		read = s.prep.teardownHold(e.device)
-	}
 	s.leases.mu.Lock()
 	key := e.tableKey()
 	s.leases.beginEndingLocked(key, e.avd)
@@ -2405,6 +2461,14 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	e.torn = make(chan struct{})
 	s.leases.torn[key] = e.torn
 	s.leases.mu.Unlock()
+	// A released or expired lease on a phone whose address is due holds
+	// the phone for a read from here; on any other prepared iPhone it
+	// queues a wake once the teardown is done. A device removed, and every
+	// other end, is left to the idle ticker.
+	var read func()
+	if s.prep != nil && (reason == endReleased || reason == endExpired) {
+		read = s.prep.teardownHold(e.device, e.torn)
+	}
 	// Counted from here until finish is done, wherever the teardown runs
 	// (the caller, the sweeper's goroutine, or after the work under the
 	// lease unwound): Shutdown waits for it.

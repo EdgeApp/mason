@@ -81,7 +81,7 @@ const order = [
   'masonfile',
 ]
 
-const HOST_SCHEMA = 12
+const HOST_SCHEMA = 13
 
 /** The host's own tables beside the distribution tables a `Store` creates. */
 function migrateHost(db: DatabaseSync): void {
@@ -188,6 +188,17 @@ function migrateHost(db: DatabaseSync): void {
     ${keys.some((column) => column.name === 'permissions') ? '' : 'ALTER TABLE host_keys ADD COLUMN permissions TEXT;'}
     INSERT INTO host_meta(key,value) VALUES('revision','0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     INSERT INTO host_meta(key,value) VALUES('host_schema','12') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+    COMMIT;`)
+  }
+  // The app ID each run was requested for. A master may record it before
+  // this host upgrades, and runs synced meanwhile lost it, so the next sync
+  // is a snapshot that refills it.
+  if (current < 13) {
+    const jobs = db.prepare('PRAGMA table_info(jobs)').all()
+    db.exec(`BEGIN IMMEDIATE;
+    ${jobs.some((column) => column.name === 'app_id') ? '' : 'ALTER TABLE jobs ADD COLUMN app_id TEXT;'}
+    INSERT INTO host_meta(key,value) VALUES('revision','0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+    INSERT INTO host_meta(key,value) VALUES('host_schema','13') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     COMMIT;`)
   }
 }
@@ -387,6 +398,19 @@ export class HostCache {
       (method) =>
         method.id === id && method.enabled && method.admitTesters === true,
     )
+  }
+
+  /** The numbers of the runs with these ids that the cache holds. */
+  runNumbers(ids: string[]): Map<string, number> {
+    const numbers = new Map<string, number>()
+    if (ids.length === 0) return numbers
+    const rows = this.db
+      .prepare(
+        `SELECT id, number FROM jobs WHERE id IN (${ids.map(() => '?').join(',')})`,
+      )
+      .all(...ids) as Array<{ id: string; number: number }>
+    for (const row of rows) numbers.set(row.id, row.number)
+    return numbers
   }
 
   /** Writes an account the master just admitted, before the change log arrives. */

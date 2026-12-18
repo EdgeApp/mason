@@ -14,8 +14,10 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -29,14 +31,21 @@ import {
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
-import type { RunningNode } from '../node/serve.js'
+import { startNode, type RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { fakeEngineBinary, setFakeBrowsers } from '../test/fakeEngine.js'
+import { FakeCloud } from '../test/fakeCloud.js'
+import {
+  fakeEngineBinary,
+  setFakeAdminListing,
+  setFakeBrowsers,
+  setFakeCapturePermission,
+} from '../test/fakeEngine.js'
 import {
   connectMason,
   type MasonDaemon as Daemon,
 } from '../test/masonBrowser.js'
+import type { NodeRecord } from './nodes.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -72,7 +81,9 @@ const STREAM_GATE = path.join(tmpdir(), `mason-e11-gate-${process.pid}`)
  * Two apps, two workflows: build-alpha publishes alpha, build-beta beta;
  * beta shares alpha's sequence. A third, stream, logs 100,000 lines (2 MB)
  * and then a line every quarter second until STREAM_GATE exists. A fourth,
- * release, takes a channel and waits for an administrator's approval.
+ * release, takes a channel and waits for an administrator's approval. A
+ * fifth, build, picks its app ID from the branch, not `m.app`: beta on
+ * develop, alpha on every other branch.
  */
 export const masonfile = `
 import type { Setup, Stage } from '@mason/types'
@@ -91,6 +102,10 @@ export function setup(m: Setup) {
   m.workflow('release', { triggers: [{ request: true }], params: { channel: { type: 'choice', choices: ['testers', 'store'], default: 'testers', description: 'Where the release goes.' } } }, (w) => {
     const approved = w.approval('approve', { roles: ['admin'], message: 'Ship the release?', params: { notes: { type: 'string', description: 'What changed.' } } })
     w.stage('ship', { needs: [approved], on: 'master', run: ship })
+  })
+  m.workflow('build', { triggers: [{ request: true }] }, (w) => {
+    const app = m.branch === 'develop' ? '${BETA}' : '${ALPHA}'
+    w.stage('build', { on: 'master', publishes: [app], run: app === '${BETA}' ? shipBeta : shipAlpha })
   })
 }
 export async function ship(ctx: Stage) {
@@ -133,6 +148,22 @@ export const PASSWORDS: Record<string, string> = {
   mona: 'Mona-Horse-9-long',
 }
 
+/** What N14 holds a catalog read on: open unless N14 shuts it. */
+let catalogGate: Promise<void> = Promise.resolve()
+let openCatalog: () => void = () => undefined
+const shutCatalog = (): void => {
+  catalogGate = new Promise((resolve) => {
+    openCatalog = resolve
+  })
+}
+/** The fake cloud whose catalog answers once N14's gate is open. */
+class GatedCloud extends FakeCloud {
+  override async catalog(): ReturnType<FakeCloud['catalog']> {
+    await catalogGate
+    return await super.catalog()
+  }
+}
+
 describe('Mason in a real browser: people, accounts, navigation', function () {
   this.timeout(600_000)
   const enabled = process.env.MASON_WEB_E2E === '1'
@@ -154,6 +185,53 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   const people: Record<string, number> = {}
   const origin = (node: RunningNode): string =>
     node.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
+  let developBuild: Promise<Json> | undefined
+  /**
+   * The fixture's `build` run on develop, requested with no app ID on first
+   * need and kept as `runs['build@develop']`: it builds beta. Made after E2
+   * and E8 in file order, so they read the history they always read.
+   */
+  const buildOnDevelop = async (): Promise<Json> =>
+    await (developBuild ??= (async (): Promise<Json> => {
+      const master = c.master.master!
+      const created = await c.api('POST', '/api/v2/runs', {
+        project: 'fixture',
+        branch: 'develop',
+        workflow: 'build',
+      })
+      assert.equal(created.status, 202, created.text)
+      assert.equal(created.json.appId, undefined)
+      const value = await c.until(
+        () => {
+          const run = master.run(created.json.id) as Json
+          return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+            run.status,
+          )
+            ? run
+            : undefined
+        },
+        120_000,
+        'build on develop',
+      )
+      assert.equal(value.status, 'succeeded', master.scheduler.logs(value.id))
+      const graph = JSON.parse(
+        String(
+          master.database.db
+            .prepare(
+              'SELECT g.graph FROM graphs g JOIN jobs j ON j.graph_key=g.key WHERE j.id=?',
+            )
+            .get(value.id)!.graph,
+        ),
+      ) as Json
+      assert.deepEqual(
+        graph.workflows
+          .find((workflow: Json) => workflow.name === 'build')
+          .stages.map((stage: Json) => [stage.name, stage.publishes]),
+        [['build', [BETA]]],
+      )
+      runs['build@develop'] = value
+      return value
+    })())
 
   before(async function () {
     if (!enabled) return this.skip()
@@ -165,7 +243,27 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await identity.transport(input, init)
     c = await cluster(path.join(root, 'cluster'), {
       coWorker: true,
-      masterOptions: { providerFetch },
+      masterOptions: {
+        providerFetch,
+        // N14's DigitalOcean accounts: a fake account check and a fake
+        // cloud whose catalog N14 can hold.
+        cloudAccounts: {
+          fetch: (async (input: string | URL | Request) =>
+            String(input) === 'https://do.example.test/v2/account'
+              ? Response.json({
+                  account: {
+                    email: 'ops@example.com',
+                    droplet_limit: 25,
+                    status: 'active',
+                  },
+                })
+              : new Response('{}', { status: 404 })) as typeof fetch,
+          endpoints: { digitalocean: 'https://do.example.test/v2' },
+        },
+        cloud: {
+          provider: () => new GatedCloud(path.join(root, 'fake-cloud')),
+        },
+      },
     })
     host = await c.startHost('host', {
       hostOptions: { transport: providerFetch },
@@ -179,12 +277,25 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     const repo = c.repo('fixtures/fixture')
     repo.commit({ 'Masonfile.ts': masonfile }, 'master', 'Fixture Masonfile')
     repo.commit({ 'develop.txt': 'develop\n' }, 'develop', 'Develop work')
+    // Newer branches, each a minute after the one before.
+    let at = Number(repo.git('log', '-1', '--format=%ct')) * 1000
+    for (const branch of ['feature/alpha', 'feature/beta', 'release']) {
+      at += 60_000
+      repo.commit(
+        { [`${branch.replace('/', '-')}.txt`]: `${branch}\n` },
+        branch,
+        `Work on ${branch}`,
+        new Date(at),
+      )
+    }
     master.saveProject(localOperator, 'fixture', {
       name: 'Fixture',
       repository: repo.url,
       rules: [
         { pattern: 'master', mode: 'request' },
         { pattern: 'develop', mode: 'request' },
+        { pattern: 'feature/*', mode: 'request' },
+        { pattern: 'release', mode: 'request' },
       ],
       apps: [
         { bundleId: ALPHA, name: 'Alpha', platforms: ['ios', 'android'] },
@@ -311,18 +422,27 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       ),
       spki(identity.certificate),
     ].join(',')
+    const chrome = `${quote(browserBin!)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} --ignore-certificate-errors-spki-list=${quote(pins)}`
+    writeFileSync(wrapper, `#!/bin/sh\nexec ${chrome} "$@"\n`, {
+      mode: 0o700,
+    })
     writeFileSync(
-      wrapper,
-      `#!/bin/sh\nexec ${quote(browserBin!)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} --ignore-certificate-errors-spki-list=${quote(pins)} "$@"\n`,
+      `${wrapper}@2x`,
+      `#!/bin/sh\nexec ${chrome} --force-device-scale-factor=2 "$@"\n`,
       { mode: 0o700 },
     )
   }
 
-  /** A fresh Chrome (its own profile) at a window size, on a node's origin. */
+  /**
+   * A fresh Chrome (its own profile) at a window size, on a node's origin;
+   * at a pixel ratio of 2 with `scale: 2`, for screenshots framed like
+   * before shots taken at that ratio.
+   */
   const browser = async (
     name: string,
     node: RunningNode,
     windowSize: string,
+    { scale = 1 }: { scale?: 1 | 2 } = {},
   ): Promise<{
     open: (suffix: string) => Promise<void>
     visible: (text: string) => Promise<void>
@@ -339,7 +459,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       device: name,
       platform: 'web',
       url: base,
-      extra: { browser: wrapper, windowSize },
+      extra: { browser: scale === 2 ? `${wrapper}@2x` : wrapper, windowSize },
       artifacts: 'none',
       commandTimeout: 30000,
       // Mason writes reports here; the artifacts directory holds only proof.
@@ -1231,6 +1351,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.shot('master-install-apps.png')
       await b.tap('a.m-list__row[href*="/branches/"]')
       await b.visible('^Android builds · newest first$')
+      // The row names the run that published it, read from the host's cache.
+      await holds(
+        b,
+        `document.querySelector('main .m-catalog-build button.m-btn')?.getAttribute('aria-label')?.includes(${JSON.stringify(`· Run ${runs['build-alpha@master'].number}`)})`,
+        'the Install label naming its run',
+      )
       // An Android build installs by downloading its package: Install asks
       // the host for a grant and the browser downloads it from the master.
       await b.tap('main .m-catalog-build button.m-btn')
@@ -1467,6 +1593,191 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await h.gone('Set where it stands')
     } finally {
       await h.close()
+    }
+  })
+
+  it('E16 an app ID’s Runs and builds and Build numbers have Request run on that app ID, and on Runs and builds on its branch; Install apps has none', async () => {
+    const page = `/projects/fixture/apps/${BETA}`
+    /** The sheet's App ID and Branch as it opens from the header, then closed again. */
+    const sheetStart = async (b: Browser): Promise<string> => {
+      await openRequestSheet(b)
+      const start = await value(
+        b,
+        `[document.querySelector(${JSON.stringify(APP_FIELD)}).value, document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value].join(' ')`,
+      )
+      return start
+    }
+    const b = await browser('mason-e16-paul', c.master, '1280x860')
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      // 1. Runs and builds: Request run on beta and the default branch.
+      await b.open(page)
+      assert.equal(await sheetStart(b), `${BETA} master`)
+      await closeRequestSheet(b)
+      // 2. On a branch: the sheet starts on it.
+      await b.open(`${page}?branch=develop`)
+      assert.equal(await sheetStart(b), `${BETA} develop`)
+      await b.shot('app-page-request-run-after.png')
+      await closeRequestSheet(b)
+      // 5. A run requested here keeps beta: its page names it, and its own
+      // Request run starts on it.
+      await b.open(page)
+      await openRequestSheet(b)
+      await fill(b, WORKFLOW_FIELD, 'build-beta')
+      await b.tap('.m-formsheet__foot .m-btn--primary')
+      await holds(
+        b,
+        `location.pathname.startsWith('/runs/') && document.querySelector('.m-run__meta [data-app-id]')?.dataset.appId === ${JSON.stringify(BETA)}`,
+        'the new run’s page, naming beta',
+      )
+      const id = (await value(b, 'location.pathname')).split('/').pop()!
+      await b.script(
+        "const button = [...document.querySelectorAll('.m-page__actions button')].find((e) => e.textContent.includes('Request run')); button.focus(); button.click()",
+      )
+      await holds(
+        b,
+        `document.querySelector(${JSON.stringify(APP_FIELD)})?.value === ${JSON.stringify(BETA)}`,
+        'the run page’s Request run on beta',
+      )
+      await closeRequestSheet(b)
+      const run = await finished(id)
+      assert.equal(run.appId, BETA)
+      // 4. Install apps has no Request run.
+      await b.open('/apps')
+      await holds(
+        b,
+        "document.querySelector('h1')?.textContent === 'Install apps'",
+        'Install apps',
+      )
+      assert.equal(
+        await value(
+          b,
+          "[...document.querySelectorAll('button')].some((e) => e.textContent.includes('Request run'))",
+        ),
+        'false',
+      )
+    } finally {
+      await b.close()
+    }
+
+    // 2. At 560×900, from the header's first paint until Request run is
+    // enabled: it is there in every frame, and the tabs never move.
+    const narrow = await browser('mason-e16-narrow', c.master, '560x900')
+    try {
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      // From Projects & apps, which does not read the project, the app's
+      // page is opened in place, so its first frame is sampled.
+      await narrow.open('/projects')
+      await holds(
+        narrow,
+        "document.querySelector('h1') != null",
+        'Projects & apps',
+      )
+      const frames = await sampleFrames(
+        narrow,
+        `const h = document.querySelector('h1')
+         const button = document.querySelector(${JSON.stringify(HEADER_REQUEST)})
+         const tab = document.querySelector(${JSON.stringify(`nav.m-tabs a[href="${page}"]`)})
+         const line = document.querySelector('.m-page span.m-row.m-arrive')
+         return {
+           page: h?.textContent === ${JSON.stringify(BETA)},
+           request: button != null,
+           disabled: button == null ? null : button.disabled,
+           tabTop: tab == null ? -1 : Math.round(tab.getBoundingClientRect().top * 10) / 10,
+           nameOpacity: line == null ? null : Math.round(Number(getComputedStyle(line).opacity) * 100) / 100,
+         }`,
+        2500,
+        // The project's read is held 600 ms, as a slow master would (the API
+        // client reads every body through Response.text), so the frames show
+        // Request run disabled before it lands.
+        `const text = Response.prototype.text; Response.prototype.text = async function () { if (this.url.endsWith('/overview')) await new Promise((resolve) => setTimeout(resolve, 600)); return await text.call(this) }; history.pushState(null, '', ${JSON.stringify(page)}); dispatchEvent(new PopStateEvent('popstate'))`,
+      )
+      const header = frames.filter((frame) => frame.page === true)
+      const untilEnabled = header.slice(
+        0,
+        header.findIndex((frame) => frame.disabled === false) + 1,
+      )
+      // The heading's name line, drawn hidden at its height until the app
+      // ID is read, fades in (.m-arrive) rather than appearing in one frame.
+      const named = frames.findIndex((frame) => frame.nameOpacity != null)
+      const nameGap =
+        named > 0 ? Number(frames[named]!.t) - Number(frames[named - 1]!.t) : 0
+      writeFileSync(
+        path.join(artifacts!, 'app-page-request-run-narrow.log'),
+        [
+          frameTable(
+            `E16 step 2: ${page} opened in place from /projects at 560x900, its project read held 600 ms by the page script; each frame from the header's first paint until Request run is enabled`,
+            untilEnabled,
+          ),
+          `Request run in every frame: ${untilEnabled.every((frame) => frame.request === true)}; disabled in ${untilEnabled.filter((frame) => frame.disabled === true).length}, enabled in the last: ${untilEnabled.at(-1)?.disabled === false}`,
+          `Runs and builds tab's top: ${[...new Set(untilEnabled.map((frame) => frame.tabTop))].join(', ')}`,
+          `Name line: first drawn at ${named < 0 ? 'never' : `${String(frames[named]!.t)} ms, opacity ${String(frames[named]!.nameOpacity)}, ${nameGap} ms after the frame before`}; opacity in the last frame ${String(frames.at(-1)?.nameOpacity)}`,
+          '',
+        ].join('\n'),
+      )
+      // The first sample is taken on Projects & apps, before the page opens.
+      assert(named > 0, 'the name line is drawn after the first sample')
+      // At frame rate (≤34 ms between samples) its first frame is mid-fade.
+      if (nameGap <= 34)
+        assert(
+          Number(frames[named]!.nameOpacity) < 1,
+          'the name line fades in, not in one frame',
+        )
+      assert.equal(frames.at(-1)!.nameOpacity, 1, 'the name line settles')
+      assert(untilEnabled.length >= 2, 'Request run was enabled')
+      assert.equal(untilEnabled[0]!.disabled, true, 'disabled at first paint')
+      assert(
+        untilEnabled.every((frame) => frame.request === true),
+        'Request run in every frame',
+      )
+      assert.equal(
+        new Set(untilEnabled.map((frame) => frame.tabTop)).size,
+        1,
+        'the tabs never move',
+      )
+    } finally {
+      await narrow.close()
+    }
+
+    // 3. Build numbers, at 1440×900: Request run on beta and master.
+    const wide = await browser('mason-e16-wide', c.master, '1440x900', {
+      scale: 2,
+    })
+    try {
+      await masterSignIn(wide, 'paul', PASSWORDS.paul!)
+      await holds(wide, "location.pathname !== '/sign-in'", 'signed in')
+      await wide.open(`${page}/build-numbers`)
+      await holds(
+        wide,
+        `document.querySelector(${JSON.stringify(`${HEADER_REQUEST}:not([disabled])`)}) != null && document.querySelector('[data-shared]') != null`,
+        'Build numbers with Request run',
+      )
+      await wide.shot('app-id-build-numbers-after.png')
+      assert.equal(await sheetStart(wide), `${BETA} master`)
+      await closeRequestSheet(wide)
+    } finally {
+      await wide.close()
+    }
+
+    // 4. A tester has no Request run.
+    const t = await browser('mason-e16-tess', c.master, '1280x860')
+    try {
+      await masterSignIn(t, 'tess', PASSWORDS.tess!)
+      await holds(t, "location.pathname !== '/sign-in'", 'signed in')
+      await t.open(page)
+      await holds(t, "document.querySelector('h1') != null", 'the page')
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      assert.equal(
+        await value(
+          t,
+          "[...document.querySelectorAll('button')].some((e) => e.textContent.includes('Request run'))",
+        ),
+        'false',
+      )
+    } finally {
+      await t.close()
     }
   })
 
@@ -2144,6 +2455,14 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'document.querySelector(\'form[name="request-run"]\') != null',
         'the sheet',
       )
+      // A run made with no app ID requests again with the Masonfile deciding.
+      assert.equal(
+        await value(
+          b,
+          'document.querySelector(\'form[name="request-run"] select[name="app"]\').selectedOptions[0].textContent',
+        ),
+        'Masonfile decides',
+      )
       await b.script(
         "const s = document.querySelector('form[name=\"request-run\"] select[name=\"workflow\"]'); if (![...s.options].some((o) => o.value === 'release')) throw new Error('The workflows are ' + [...s.options].map((o) => o.value)); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'release'); s.dispatchEvent(new Event('change', { bubbles: true }))",
       )
@@ -2166,6 +2485,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       const job = master.run(id) as Json
       assert.equal(job.workflow, 'release')
+      assert.equal(job.appId, undefined, 'no app ID was sent')
       note(
         `$ Request run: master, release, channel testers\n  → /runs/${id} (Run ${job.number})`,
       )
@@ -2228,6 +2548,1244 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       note(
         `$ Cancel run → confirm "Cancel run"\n  live: status ${await status()}`,
       )
+    } finally {
+      await b.close()
+    }
+  })
+
+  it('E19 the fixture’s build workflow builds BETA on develop', async () => {
+    const log = 'fixture-build-develop.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const run = await buildOnDevelop()
+    note(
+      `build #${run.number} on develop: ${run.status}, appId ${run.appId ?? '(none: the Masonfile decides)'}`,
+    )
+    assert.equal(run.appId, undefined)
+    // Beta's develop branch on Install apps lists the run's build.
+    const beta = Number(
+      c.master
+        .master!.database.db.prepare('SELECT id FROM apps WHERE slug=?')
+        .get(BETA)!.id,
+    )
+    // Install apps reads with a person's session: Paul's, on the master.
+    const base = origin(c.master)
+    const pin = c.master.web!.certificate!.pin
+    const parameters = (await (
+      await pinnedFetch(
+        base + '/api/v2/session/parameters',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ identifier: 'paul' }),
+        },
+        pin,
+      )
+    ).json()) as Json
+    const signedIn = await pinnedFetch(
+      base + '/api/v2/session',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          identifier: 'paul',
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, parameters),
+        }),
+      },
+      pin,
+    )
+    assert.equal(signedIn.status, 200)
+    const session = /^([^;]+)/.exec(signedIn.headers.get('set-cookie')!)![1]!
+    const route = `/api/v2/catalog/apps/${beta}/branches/${encodeURIComponent(branchKey('develop'))}?platform=macos`
+    const reply = await pinnedFetch(
+      base + route,
+      { headers: { cookie: session } },
+      pin,
+    )
+    const text = await reply.text()
+    note(
+      `$ curl -sS -b '__Host-mason-master=<paul>' ${base}${route}\nHTTP ${reply.status}\n${text}`,
+    )
+    assert.equal(reply.status, 200, text)
+    assert(
+      ((JSON.parse(text) as Json).builds as Json[]).some(
+        (build) => build.run === run.id,
+      ),
+      `no build of ${run.id} on Beta's develop: ${text}`,
+    )
+  })
+
+  /** The Request run sheet's form and its fields. */
+  const SHEET = 'form[name="request-run"]'
+  const BRANCH_FIELD = `${SHEET} input[name="branch"]`
+  const APP_FIELD = `${SHEET} select[name="app"]`
+  const WORKFLOW_FIELD = `${SHEET} select[name="workflow"]`
+  /** The branch names the open list shows, in order. */
+  const LISTED =
+    "[...document.querySelectorAll('.m-combo__list [role=option] .m-t-mono')].map((e) => e.textContent).join()"
+  /** The open list's groups, in order, each with its branches. */
+  const GROUPED =
+    "[...document.querySelectorAll('.m-combo__list .m-palette__group')].map((g) => g.getAttribute('aria-label') + ': ' + [...g.querySelectorAll('[role=option] .m-t-mono')].map((e) => e.textContent).join(' ')).join(' | ')"
+  /** The header's Request run. */
+  const HEADER_REQUEST = '.m-page__actions button[aria-haspopup="dialog"]'
+
+  /**
+   * Starts sampling `read` (a function body returning an object) on every
+   * frame for `ms`, its first frame taken before `act` (a page script) runs;
+   * each frame carries `t`, its milliseconds from the start.
+   */
+  const startFrames = async (
+    b: Browser,
+    read: string,
+    ms: number,
+    act = '',
+  ): Promise<void> => {
+    await b.script(`
+      const t0 = performance.now()
+      const state = { list: [], done: false }
+      window.masonSample = state
+      const read = () => {
+        let frame
+        try { frame = (() => { ${read} })() } catch (error) { frame = { error: String(error) } }
+        frame.t = Math.round(performance.now() - t0)
+        state.list.push(frame)
+        if (performance.now() - t0 < ${ms}) requestAnimationFrame(read)
+        else state.done = true
+      }
+      read();
+      ${act}
+    `)
+  }
+  /** The frames `startFrames` sampled, once it is done. */
+  const collectFrames = async (b: Browser): Promise<Json[]> => {
+    await holds(b, 'window.masonSample?.done === true', 'the sampled frames')
+    return JSON.parse(
+      await value(b, 'JSON.stringify(window.masonSample.list)'),
+    ) as Json[]
+  }
+  const sampleFrames = async (
+    b: Browser,
+    read: string,
+    ms: number,
+    act = '',
+  ): Promise<Json[]> => {
+    await startFrames(b, read, ms, act)
+    return await collectFrames(b)
+  }
+  /** The frames as a tab-separated table, under a heading. */
+  const frameTable = (title: string, frames: Json[]): string => {
+    const keys = [
+      ...new Set(frames.flatMap((frame) => Object.keys(frame))),
+    ].filter((key) => key !== 't')
+    return [
+      `# ${title}, ${frames.length} frames`,
+      ['t_ms', ...keys].join('\t'),
+      ...frames.map((frame) =>
+        [frame.t, ...keys.map((key) => JSON.stringify(frame[key]))].join('\t'),
+      ),
+      '',
+    ].join('\n')
+  }
+  /** A value that moves from its first to its last over several frames, never in one step. */
+  const movesSmoothly = (values: number[], what: string): void => {
+    const from = values[0]!
+    const to = values.at(-1)!
+    const low = Math.min(from, to)
+    const high = Math.max(from, to)
+    assert(high - low > 0, `${what} moves: ${from} → ${to}`)
+    const near = (high - low) * 0.02
+    const between = values.filter((v) => v > low + near && v < high - near)
+    assert(
+      between.length >= 1,
+      `${what}: ${between.length} frames between (${values.join(' ')})`,
+    )
+    const steps = values.slice(1).map((v, n) => Math.abs(v - values[n]!))
+    assert(
+      // A loaded machine draws ~10 frames a second, so a 250 ms move may
+      // show only one or two frames in between.
+      Math.max(...steps) < (high - low) * 0.95,
+      `${what} moves in one step: ${values.join(' ')}`,
+    )
+  }
+
+  /**
+   * Records the browser's screen while `during` runs (the driver's CDP
+   * screencast, an MP4) and keeps it in the artifacts as a WebM.
+   */
+  const recorded = async (
+    b: Browser,
+    file: string,
+    during: () => Promise<void>,
+  ): Promise<void> => {
+    const stem = file.replace(/\.webm$/, '')
+    await b.command('startRecording', { path: `${stem}.mp4` })
+    let saved: string | undefined
+    try {
+      await during()
+    } finally {
+      const stopped = (await b.command('stopRecording')) as {
+        data?: { path?: string }
+      }
+      saved = stopped?.data?.path
+    }
+    const output = path.join(realpathSync(parent!), 'mason-output')
+    const name = path.basename(saved ?? `${stem}.mp4`)
+    const found = readdirSync(output, { recursive: true })
+      .map(String)
+      .filter((entry) => path.basename(entry) === name)
+      .map((entry) => path.join(output, entry))
+    assert(found.length > 0, `no recording ${name} under ${output}`)
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-i',
+      found[0]!,
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      '36',
+      '-an',
+      path.join(artifacts!, file),
+    ])
+  }
+
+  /** Opens the header's Request run and waits for the modal sheet. */
+  const openRequestSheet = async (b: Browser): Promise<void> => {
+    await holds(
+      b,
+      `document.querySelector(${JSON.stringify(`${HEADER_REQUEST}:not([disabled])`)}) != null && document.querySelector('dialog .m-formsheet') == null`,
+      'Request run in the header, the sheet closed',
+    )
+    await b.tap(HEADER_REQUEST)
+    await holds(
+      b,
+      `document.querySelector(${JSON.stringify(SHEET)}) != null && document.querySelector('dialog:modal .m-formsheet') != null`,
+      'the sheet',
+    )
+  }
+  /** Sets the branch as typing would, then closes the list the typing opened. */
+  const setBranch = async (b: Browser, text: string): Promise<void> => {
+    await b.tap(BRANCH_FIELD)
+    await fill(b, BRANCH_FIELD, text)
+    await b.command('pressKey', { key: 'Escape' })
+    await holds(
+      b,
+      "document.querySelector('.m-combo__list') == null",
+      'the list closed',
+    )
+  }
+  /** Presses Cancel, and Discard when the sheet asks, until it has gone. */
+  const closeRequestSheet = async (b: Browser): Promise<void> => {
+    await press(b, 'Cancel', '.m-formsheet__foot')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    if (
+      (await value(b, "document.querySelector('.m-alert') != null")) === 'true'
+    )
+      await press(b, 'Discard', '.m-alert')
+    await holds(
+      b,
+      "document.querySelector('dialog .m-formsheet') == null",
+      'the sheet gone',
+    )
+  }
+  /** A run's end, through the master. */
+  const finished = async (id: string): Promise<Json> =>
+    await c.until(
+      () => {
+        const run = c.master.master!.run(id) as Json
+        return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+          run.status,
+        )
+          ? run
+          : undefined
+      },
+      120_000,
+      `run ${id}`,
+    )
+  let alphaOnFeature: Json | undefined
+  /** `build` for alpha on feature/alpha: N12's run, or one requested through the API. */
+  const buildAlphaOnFeature = async (): Promise<Json> => {
+    if (alphaOnFeature != null) return alphaOnFeature
+    const created = await c.api('POST', '/api/v2/runs', {
+      project: 'fixture',
+      branch: 'feature/alpha',
+      workflow: 'build',
+      appId: ALPHA,
+    })
+    assert.equal(created.status, 202, created.text)
+    const run = await finished(String(created.json.id))
+    assert.equal(
+      run.status,
+      'succeeded',
+      c.master.master!.scheduler.logs(run.id),
+    )
+    alphaOnFeature = run
+    runs['build@feature/alpha'] = run
+    return run
+  }
+
+  /** Each frame of the list: shown, leaving, its look, its place and the input's. */
+  const LIST_FRAME = `
+    const list = document.querySelector('.m-combo__list')
+    const input = document.querySelector(${JSON.stringify(BRANCH_FIELD)})
+    const s = list && getComputedStyle(list)
+    return {
+      list: list != null,
+      leaving: list ? list.hasAttribute('data-leaving') : null,
+      // Under load a sample can miss the whole of a short fade; its running animation proves it.
+      fading: list ? list.getAnimations().some((a) => a.playState === 'running' && a.animationName?.endsWith('-out')) : false,
+      opacity: s ? Number(Number(s.opacity).toFixed(3)) : -1,
+      transform: s ? s.transform : '',
+      top: list ? Math.round(list.getBoundingClientRect().top * 10) / 10 : -1,
+      inputBottom: Math.round(input.getBoundingClientRect().bottom * 10) / 10,
+      toggle: getComputedStyle(document.querySelector('.m-combo__toggle .m-icon')).transform,
+      value: input.value,
+    }`
+  /** Each frame of a leaving overlay, `window.masonDialog`: its state, its surface's and its scrim's looks, and where focus is. */
+  const exitFrame = (surface: string, focus: string): string => `
+    const d = window.masonDialog
+    const s = d.querySelector(${JSON.stringify(surface)})
+    const scrim = d.querySelector('.m-scrim')
+    if (d.masonEnds == null) {
+      // Each animationend inside the <dialog>: whose, and its opacity then.
+      d.masonEnds = []
+      d.addEventListener('animationend', (e) => {
+        if (!e.animationName.endsWith('-out')) return
+        const what = e.target.matches(${JSON.stringify(surface)}) ? 'surface' : e.target.matches('.m-scrim') ? 'scrim' : e.target.className
+        d.masonEnds.push(what + '@' + Number(Number(getComputedStyle(e.target).opacity).toFixed(3)) + '/' + e.animationName)
+      }, true)
+    }
+    const box = scrim && scrim.getBoundingClientRect()
+    return {
+      present: d.isConnected,
+      popover: d.isConnected && d.matches(':popover-open'),
+      modal: d.isConnected && d.matches(':modal'),
+      inert: d.hasAttribute('inert'),
+      surface: s && d.isConnected ? Number(Number(getComputedStyle(s).opacity).toFixed(3)) : -1,
+      scrim: scrim && d.isConnected ? Number(Number(getComputedStyle(scrim).opacity).toFixed(3)) : -1,
+      transform: s && d.isConnected ? getComputedStyle(s).transform : '',
+      viewport: box != null && d.isConnected && Math.round(box.width) === document.documentElement.clientWidth && Math.round(box.height) === document.documentElement.clientHeight,
+      focus: document.activeElement === ${focus},
+      drawn: d.isConnected && d.checkVisibility(),
+      ended: d.masonEnds.join(' '),
+      surfaceAnim: s && d.isConnected ? s.getAnimations().map((a) => a.animationName + ':' + Math.round(a.effect.getComputedTiming().duration)).join(' ') : '',
+      scrimAnim: scrim && d.isConnected ? scrim.getAnimations().map((a) => a.animationName + ':' + Math.round(a.effect.getComputedTiming().duration)).join(' ') : '',
+    }`
+  /** The frames of an overlay's exit, from the first after the press until it was removed. */
+  const checkExit = (frames: Json[], what: string): Json[] => {
+    // After hidePopover() and before React unmounts it, the closed <dialog> is
+    // still present but not drawn.
+    const leaving = frames.slice(1).filter((frame) => frame.drawn === true)
+    assert(leaving.length >= 2, `${what}: ${leaving.length} frames of exit`)
+    assert.equal(frames.at(-1)!.present, false, `${what} was removed`)
+    for (const frame of leaving) {
+      assert.equal(frame.popover, true, `${what} is a popover at ${frame.t} ms`)
+      assert.equal(frame.modal, false, `${what} is not modal at ${frame.t} ms`)
+      assert.equal(frame.inert, true, `${what} is inert at ${frame.t} ms`)
+    }
+    // Frames come ~100 ms apart on a loaded machine, so the last drawn one
+    // may be mid-fade; the animationends say where each one finished, and
+    // they fired before the first frame the <dialog> was no longer drawn.
+    const gone = frames.find((frame, n) => n > 0 && frame.drawn !== true)!
+    const ended = String(gone.ended).split(' ')
+    for (const part of ['surface', 'scrim'] as const) {
+      const end = ended.find((e) => e.startsWith(`${part}@`))
+      const last = parseFloat(end?.slice(part.length + 1) ?? '')
+      assert(
+        end != null && last <= 0.05,
+        `${what}’s ${part} finished at or below 0.05 before it was removed: ${gone.ended}`,
+      )
+      const values = [1, ...leaving.map((frame) => frame[part] as number), last]
+      if (values.some((v) => v > 0.05 && v < 0.95))
+        movesSmoothly(values, `${what}’s ${part} opacity`)
+      else
+        // No frame fell inside a short exit: it ran as an animation, not a snap.
+        assert(
+          leaving.some((frame) =>
+            String(frame[`${part}Anim`])
+              .split(' ')
+              .some(
+                (anim) =>
+                  /^m-(pop|fade|sink)-out:/.test(anim) &&
+                  Number(anim.split(':')[1]) >= 100,
+              ),
+          ),
+          `${what}’s ${part} ran an exit animation: ${leaving.map((frame) => frame[`${part}Anim`]).join(' | ')}`,
+        )
+    }
+    return leaving
+  }
+
+  it('N12 Request run chooses an app ID, then a branch from a combobox; the app ID reaches the Masonfile and a branch that does not build it fails at setup; the sheet and its Alert leave as they came, and a narrow sheet’s drag springs back', async () => {
+    const master = c.master.master!
+    const log = 'request-run-n12.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const b = await browser('mason-n12', c.master, '1440x900', { scale: 2 })
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      await b.open('/projects/fixture')
+      // 1. App ID first, on the project's first app ID, above Branch.
+      await openRequestSheet(b)
+      const appField = `document.querySelector(${JSON.stringify(APP_FIELD)})`
+      assert.equal(await value(b, `${appField}.value`), ALPHA)
+      assert.equal(
+        await value(
+          b,
+          `[...${appField}.options].map((o) => o.textContent).join('|')`,
+        ),
+        `Alpha — ${ALPHA}|Beta — ${BETA}|Masonfile decides`,
+      )
+      assert.equal(
+        await value(
+          b,
+          `${appField}.getBoundingClientRect().bottom <= document.querySelector(${JSON.stringify(BRANCH_FIELD)}).getBoundingClientRect().top`,
+        ),
+        'true',
+      )
+      await fill(b, WORKFLOW_FIELD, 'build')
+      await b.shot('request-run-sheet-after.png')
+      note(
+        `$ Request run on /projects/fixture: App ID ${ALPHA} (Alpha, the first), above Branch; Workflow build`,
+      )
+
+      const workflowBox = `(() => { const r = document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).closest('.m-field').getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round).join() })()`
+      const comboSteps = async (checking: boolean): Promise<void> => {
+        const smooth = checking ? movesSmoothly : (): void => undefined
+        const check = (ok: boolean, message: string): void => {
+          if (checking) assert(ok, message)
+        }
+        const log = (line: string): void => {
+          if (checking) note(line)
+        }
+        // 7. The list opening from ▾, sampled: it pops in under the input and ▾ turns.
+        await setBranch(b, '')
+        const opening = await sampleFrames(
+          b,
+          LIST_FRAME,
+          700,
+          "document.querySelector('.m-combo__toggle').click()",
+        )
+        log(frameTable('N12 step 7: the list opening from ▾', opening))
+        const shown = opening.filter((frame) => frame.list === true)
+        check(shown.length > 3, 'the list was drawn')
+        check(shown[0]!.opacity < 0.9, `it enters at ${shown[0]!.opacity}`)
+        assert.equal(shown.at(-1)!.opacity, 1)
+        // It pops in over --m-dur-fast (150 ms): drawn first below full opacity.
+        check(
+          shown.some((frame) => frame.opacity < 0.9) &&
+            shown.some((frame) => frame.opacity === 1),
+          'the list fades in',
+        )
+        check(
+          Math.abs(shown.at(-1)!.top - (shown.at(-1)!.inputBottom + 4)) <= 1,
+          'the list sits under the input',
+        )
+        assert.notEqual(shown.at(-1)!.toggle, 'none', '▾ turned')
+        // ↓/↑ move the active option.
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'up' })
+        await holds(
+          b,
+          "document.querySelector('.m-combo__list [role=option]')?.getAttribute('aria-selected') === 'true' && document.querySelector('input[name=branch]').getAttribute('aria-activedescendant') === document.querySelector('.m-combo__list [role=option]').id",
+          '↓ ↓ ↑ back on the first option',
+        )
+        log(`$ ▾ lists ${await value(b, GROUPED)}`)
+        await b.command('pressKey', { key: 'Escape' })
+        await holds(
+          b,
+          "document.querySelector('.m-combo__list') == null",
+          'closed',
+        )
+        // 2. Typing filters the list, which overlays the sheet without moving it.
+        const before = await value(b, workflowBox)
+        await b.command('inputText', { text: 'fea' })
+        await holds(
+          b,
+          `${LISTED} === 'feature/beta,feature/alpha'`,
+          'the feature branches, newest first',
+        )
+        const after = await value(b, workflowBox)
+        log(
+          `$ type "fea": ${await value(b, LISTED)}; Workflow's box ${before} before, ${after} with the list open`,
+        )
+        assert.equal(after, before)
+        // 3. ↓ ↓ Enter picks feature/alpha; the list leaves, sampled.
+        await startFrames(b, LIST_FRAME, 1500)
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'down' })
+        await b.command('pressKey', { key: 'Enter' })
+        const picking = await collectFrames(b)
+        log(
+          frameTable(
+            'N12 step 3: ↓ ↓ Enter, the list leaving on the pick',
+            picking,
+          ),
+        )
+        await holds(
+          b,
+          `document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value === 'feature/alpha' && document.querySelector('.m-combo__list') == null && document.querySelector('dialog:modal .m-formsheet') != null`,
+          'feature/alpha picked, the list gone, the sheet open',
+        )
+        const leavingOnPick = picking.filter((frame) => frame.leaving === true)
+        check(
+          leavingOnPick.length >= 1,
+          `the list left over ${leavingOnPick.length} frames`,
+        )
+        check(
+          leavingOnPick.some(
+            (frame) =>
+              frame.opacity > 0.05 &&
+              (frame.opacity < 0.99 || frame.fading === true),
+          ),
+          'the list faded out',
+        )
+        // Typed text kept on Esc; the list leaves, the sheet stays.
+        await fill(b, BRANCH_FIELD, '')
+        await b.command('inputText', { text: 'newthing' })
+        await holds(
+          b,
+          "document.body.textContent.includes('Nothing matches.')",
+          'Nothing matches.',
+        )
+        await startFrames(b, LIST_FRAME, 1000)
+        await b.command('pressKey', { key: 'Escape' })
+        const escaping = await collectFrames(b)
+        log(frameTable('N12 step 3: Esc, the list leaving', escaping))
+        await holds(
+          b,
+          `document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value === 'newthing' && document.querySelector('.m-combo__list') == null && document.querySelector('dialog:modal .m-formsheet') != null`,
+          'newthing kept, the list gone, the sheet open',
+        )
+        check(
+          escaping.some(
+            (frame) =>
+              frame.leaving === true &&
+              frame.opacity > 0.05 &&
+              (frame.fading === true || frame.opacity < 0.99),
+          ),
+          'the list faded out on Esc',
+        )
+        // 8. The Parameters fieldset grows in for release and out for build.
+        const PARAMS_FRAME = `
+          const grow = document.querySelector(${JSON.stringify(`${SHEET} > .m-grow`)})
+          return { height: Math.round(grow.getBoundingClientRect().height * 10) / 10, open: grow.hasAttribute('data-open') }`
+        const setWorkflow = (name: string): string =>
+          `const s = document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, ${JSON.stringify(name)}); s.dispatchEvent(new Event('change', { bubbles: true }))`
+        const growing = await sampleFrames(
+          b,
+          PARAMS_FRAME,
+          800,
+          setWorkflow('release'),
+        )
+        log(
+          frameTable(
+            'N12 step 8: build → release, the Parameters fieldset growing in',
+            growing,
+          ),
+        )
+        smooth(
+          growing.map((frame) => frame.height as number),
+          'the Parameters fieldset growing in',
+        )
+        const shrinking = await sampleFrames(
+          b,
+          PARAMS_FRAME,
+          800,
+          setWorkflow('build'),
+        )
+        log(
+          frameTable(
+            'N12 step 8: release → build, the Parameters fieldset shrinking out',
+            shrinking,
+          ),
+        )
+        smooth(
+          shrinking.map((frame) => frame.height as number),
+          'the Parameters fieldset shrinking out',
+        )
+      }
+      // Sampled without a recording (a screencast slows the page's frames), then recorded.
+      await comboSteps(true)
+      await recorded(
+        b,
+        'branch-combobox-open.webm',
+        async () => await comboSteps(false),
+      )
+
+      // 9. "Enter a branch." grows in under Branch, and out as a branch is typed.
+      const errorSteps = async (checking: boolean): Promise<void> => {
+        const smooth = checking ? movesSmoothly : (): void => undefined
+        const log = (line: string): void => {
+          if (checking) note(line)
+        }
+        await setBranch(b, '')
+        const ERROR_FRAME = `
+          const field = document.querySelector(${JSON.stringify(BRANCH_FIELD)}).closest('.m-field')
+          const grow = field.querySelector(':scope > .m-grow:last-child')
+          return {
+            error: Math.round(grow.getBoundingClientRect().height * 10) / 10,
+            workflowTop: Math.round(document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).getBoundingClientRect().top * 10) / 10,
+          }`
+        const growing = await sampleFrames(
+          b,
+          ERROR_FRAME,
+          800,
+          "document.querySelector('.m-formsheet__foot .m-btn--primary').click()",
+        )
+        log(
+          frameTable(
+            'N12 step 9: Request with no branch, "Enter a branch." growing in',
+            growing,
+          ),
+        )
+        await holds(
+          b,
+          "document.body.textContent.includes('Enter a branch.')",
+          'Enter a branch.',
+        )
+        smooth(
+          growing.map((frame) => frame.workflowTop as number),
+          'Workflow moving down',
+        )
+        const shrinking = await sampleFrames(
+          b,
+          ERROR_FRAME,
+          800,
+          `const e = document.querySelector(${JSON.stringify(BRANCH_FIELD)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, 'f'); e.dispatchEvent(new Event('input', { bubbles: true }))`,
+        )
+        log(
+          frameTable(
+            'N12 step 9: a branch typed, "Enter a branch." shrinking out',
+            shrinking,
+          ),
+        )
+        smooth(
+          shrinking.map((frame) => frame.workflowTop as number),
+          'Workflow moving back up',
+        )
+        await b.command('pressKey', { key: 'Escape' })
+      }
+      // Sampled without a recording (a screencast slows the page's frames), then recorded.
+      await errorSteps(true)
+      await recorded(
+        b,
+        'request-run-error-grow.webm',
+        async () => await errorSteps(false),
+      )
+
+      // 4. alpha, feature/alpha, build: the run succeeds and names its app ID.
+      await setBranch(b, 'feature/alpha')
+      await fill(b, APP_FIELD, ALPHA)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      await b.script('window.__n12 = true')
+      await b.tap('.m-formsheet__foot .m-btn--primary')
+      await holds(
+        b,
+        "location.pathname.startsWith('/runs/') && window.__n12 === true",
+        'the new run, in the same page',
+      )
+      const alphaId = decodeURIComponent(
+        String(await value(b, 'location.pathname')).replace('/runs/', ''),
+      )
+      const alpha = await finished(alphaId)
+      assert.equal(alpha.status, 'succeeded', master.scheduler.logs(alphaId))
+      assert.equal(alpha.appId, ALPHA)
+      await holds(
+        b,
+        `document.querySelector('.m-run__meta [data-app-id="${ALPHA}"]') != null`,
+        'the run page naming its app ID',
+      )
+      alphaOnFeature = alpha
+      runs['build@feature/alpha'] = alpha
+      note(
+        `$ Request run: ${ALPHA}, feature/alpha, build → /runs/${alphaId} (Run ${alpha.number}) ${alpha.status}; its page names ${ALPHA}`,
+      )
+
+      // 5. beta, feature/alpha, build: its own setup, which fails the check.
+      await b.open('/projects/fixture')
+      await openRequestSheet(b)
+      await fill(b, APP_FIELD, BETA)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      await setBranch(b, 'feature/alpha')
+      await b.script('window.__n12 = true')
+      await b.tap('.m-formsheet__foot .m-btn--primary')
+      await holds(
+        b,
+        "location.pathname.startsWith('/runs/') && window.__n12 === true",
+        'the beta run',
+      )
+      const betaId = decodeURIComponent(
+        String(await value(b, 'location.pathname')).replace('/runs/', ''),
+      )
+      const beta = await finished(betaId)
+      const reason = `build on feature/alpha does not build ${BETA}`
+      assert.equal(beta.status, 'failed')
+      const setupLog = master.scheduler.logs(betaId)
+      assert(
+        String(setupLog).includes(reason) ||
+          String(beta.reason).includes(reason),
+        `${beta.reason}\n${setupLog}`,
+      )
+      const keys = master.database.db
+        .prepare('SELECT id, graph_key FROM jobs WHERE id IN (?,?)')
+        .all(alphaId, betaId) as Array<{ id: string; graph_key: string | null }>
+      const keyOf = (id: string): string | null =>
+        keys.find((row) => row.id === id)?.graph_key ?? null
+      assert.notEqual(keyOf(alphaId), null)
+      assert.equal(keyOf(betaId), null, 'the failed run keeps no graph')
+      await holds(
+        b,
+        `document.body.textContent.includes(${JSON.stringify(reason)})`,
+        'the reason on the run page',
+      )
+      note(
+        `$ Request run: ${BETA}, feature/alpha, build → /runs/${betaId} (Run ${beta.number}) ${beta.status}: ${reason}; graph keys: ${alphaId} ${keyOf(alphaId)}, ${betaId} ${keyOf(betaId)} (its own setup)`,
+      )
+
+      // 6. The same through the API, logged.
+      const apiLog = path.join(artifacts!, 'app-run-request.log')
+      const body = {
+        project: 'fixture',
+        branch: 'feature/alpha',
+        workflow: 'build',
+        appId: BETA,
+      }
+      const created = await c.api('POST', '/api/v2/runs', body)
+      assert.equal(created.status, 202, created.text)
+      assert.equal(created.json.appId, BETA)
+      const viaApi = await finished(String(created.json.id))
+      writeFileSync(
+        apiLog,
+        [
+          `$ curl -X POST ${origin(c.master)}/api/v2/runs -H 'authorization: Bearer <admin key>' -H 'content-type: application/json' -d '${JSON.stringify(body)}'`,
+          `HTTP ${created.status}`,
+          JSON.stringify(created.json, null, 2),
+          `$ curl ${origin(c.master)}/api/v2/runs/${created.json.id}  # once it ended`,
+          JSON.stringify(
+            {
+              id: viaApi.id,
+              number: viaApi.number,
+              status: viaApi.status,
+              appId: viaApi.appId,
+              reason: viaApi.reason,
+            },
+            null,
+            2,
+          ),
+          `# the setup's log:`,
+          String(master.scheduler.logs(String(created.json.id)))
+            .split('\n')
+            .filter((line) => line.includes('does not build'))
+            .join('\n'),
+          `# the sheet's runs: ${ALPHA} on feature/alpha → ${alphaId} ${alpha.status}; ${BETA} on feature/alpha → ${betaId} ${beta.status}: ${reason}`,
+          '',
+        ].join('\n'),
+      )
+      assert.equal(viaApi.status, 'failed')
+
+      // 10. Opened unchanged and cancelled: the sheet leaves as it came.
+      await b.open('/projects/fixture')
+      await holds(
+        b,
+        `document.querySelector(${JSON.stringify(`${HEADER_REQUEST}:not([disabled])`)}) != null`,
+        'Request run',
+      )
+      const entering = await sampleFrames(
+        b,
+        `const d = document.querySelector('dialog .m-formsheet')?.closest('dialog')
+         return d == null ? { present: false } : {
+           present: true,
+           modal: d.matches(':modal'),
+           surface: Number(Number(getComputedStyle(d.querySelector('.m-formsheet')).opacity).toFixed(3)),
+           scrim: Number(Number(getComputedStyle(d.querySelector('.m-scrim')).opacity).toFixed(3)),
+         }`,
+        700,
+        // Focused first, as a pointer's click focuses it: the opener focus returns to.
+        `const opener = document.querySelector(${JSON.stringify(HEADER_REQUEST)}); opener.focus(); opener.click()`,
+      )
+      const opened = entering.filter((frame) => frame.present === true)
+      assert(
+        opened.length >= 3 && opened[0]!.scrim < 0.6,
+        `the scrim fades in from ${opened[0]?.scrim}`,
+      )
+      movesSmoothly(
+        opened.map((frame) => frame.scrim as number),
+        'the scrim fading in',
+      )
+      await holds(
+        b,
+        `document.querySelector(${JSON.stringify(SHEET)}) != null`,
+        'the sheet',
+      )
+      await b.script(
+        "window.masonDialog = document.querySelector('dialog .m-formsheet').closest('dialog')",
+      )
+      const exit = await sampleFrames(
+        b,
+        exitFrame(
+          '.m-formsheet',
+          `document.querySelector(${JSON.stringify(HEADER_REQUEST)})`,
+        ),
+        1200,
+        "[...document.querySelectorAll('.m-formsheet__foot button')].find((e) => e.textContent.includes('Cancel')).click()",
+      )
+      note(frameTable('N12 step 10: the sheet leaving', exit))
+      const leaving = checkExit(exit, 'the Request run sheet')
+      assert(
+        leaving.every((frame) => frame.focus === true),
+        'focus back on Request run from the first frame',
+      )
+      assert(
+        leaving.every((frame) => frame.viewport === true),
+        'the scrim covers the viewport',
+      )
+      assert(
+        leaving.some((frame) => /matrix\(0\.9/.test(String(frame.transform))),
+        'the surface scales down',
+      )
+      writeFileSync(
+        path.join(artifacts!, 'request-run-sheet-exit.log'),
+        [
+          frameTable(
+            'N12 step 10: Request run opened from the header of /projects/fixture at 1440x900 (the scrim and surface entering)',
+            entering,
+          ),
+          frameTable(
+            'N12 step 10: Cancel on the unchanged sheet, until its <dialog> is removed',
+            exit,
+          ),
+          `${leaving.length} frames of exit; surface ${leaving.map((f) => f.surface).join(' ')}; scrim ${leaving.map((f) => f.scrim).join(' ')}`,
+          `every leaving frame: :popover-open ${leaving.every((f) => f.popover)}, not :modal ${leaving.every((f) => !f.modal)}, inert ${leaving.every((f) => f.inert)}, focus on Request run ${leaving.every((f) => f.focus)}, scrim box = viewport ${leaving.every((f) => f.viewport)}`,
+          `last frame before removal: surface ${leaving.at(-1)!.surface}, scrim ${leaving.at(-1)!.scrim}`,
+          `animationend before removal (opacity then): ${exit.at(-1)!.ended}`,
+          '',
+        ].join('\n'),
+      )
+
+      // 11. A changed sheet: Cancel asks, and Keep editing's Alert leaves over the modal sheet.
+      await openRequestSheet(b)
+      await setBranch(b, 'feature/beta')
+      // Focused first, as a pointer's click focuses it: the Alert's opener.
+      await b.script(
+        "const cancel = [...document.querySelectorAll('.m-formsheet__foot button')].find((e) => e.textContent.includes('Cancel')); cancel.focus(); cancel.click()",
+      )
+      await holds(
+        b,
+        "document.querySelector('dialog:modal .m-alert') != null",
+        'Discard your changes?',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await b.script(
+        "window.masonDialog = document.querySelector('.m-alert').closest('dialog')",
+      )
+      const keep = await sampleFrames(
+        b,
+        exitFrame(
+          '.m-alert',
+          "[...document.querySelectorAll('.m-formsheet__foot button')].find((e) => e.textContent.includes('Cancel'))",
+        ).replace(
+          'return {',
+          "const sheet = document.querySelector('.m-formsheet'); return { sheet: Number(Number(getComputedStyle(sheet).opacity).toFixed(3)), sheetModal: sheet.closest('dialog').matches(':modal'),",
+        ),
+        900,
+        "[...document.querySelectorAll('.m-alert button')].find((e) => e.textContent.includes('Keep editing')).click()",
+      )
+      note(frameTable('N12 step 11: the Alert leaving', keep))
+      const alertLeaving = checkExit(keep, 'the Alert')
+      assert(
+        keep.every((frame) => frame.sheet === 1 && frame.sheetModal === true),
+        'the sheet stays, modal, at opacity 1',
+      )
+      assert.equal(keep.at(-1)!.focus, true, 'focus back on the sheet’s Cancel')
+      writeFileSync(
+        path.join(artifacts!, 'discard-alert-exit.log'),
+        [
+          frameTable(
+            'N12 step 11: Keep editing on "Discard your changes?", until the Alert’s <dialog> is removed',
+            keep,
+          ),
+          `${alertLeaving.length} frames of exit; alert ${alertLeaving.map((f) => f.surface).join(' ')}; its scrim ${alertLeaving.map((f) => f.scrim).join(' ')}`,
+          `every leaving frame: the Alert :popover-open ${alertLeaving.every((f) => f.popover)}, not :modal ${alertLeaving.every((f) => !f.modal)}; the sheet :modal ${keep.every((f) => f.sheetModal)} at opacity 1 ${keep.every((f) => f.sheet === 1)}`,
+          `last frame before removal: alert ${alertLeaving.at(-1)!.surface}, scrim ${alertLeaving.at(-1)!.scrim}; focus on the sheet's Cancel at the end ${keep.at(-1)!.focus}`,
+          `animationend before removal (opacity then): ${keep.at(-1)!.ended}`,
+          '',
+        ].join('\n'),
+      )
+      await closeRequestSheet(b)
+    } finally {
+      await b.close()
+    }
+
+    // 12. A narrow bottom sheet: drags spring back, leave from their offset, and spring back under the Alert.
+    const narrow = await browser('mason-n12-narrow', c.master, '390x844')
+    const dragLog: string[] = []
+    try {
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await narrow.open('/projects/fixture')
+      await openRequestSheet(narrow)
+      const DRAG_FRAME = `
+        const d = window.masonDialog
+        const s = d.querySelector('.m-formsheet')
+        const foot = d.querySelector('.m-formsheet__foot')
+        return {
+          present: d.isConnected,
+          modal: d.isConnected && d.matches(':modal'),
+          popover: d.isConnected && d.matches(':popover-open'),
+          y: d.isConnected ? Math.round(new DOMMatrix(getComputedStyle(s).transform).m42 * 10) / 10 : -1,
+          height: Math.round(s.getBoundingClientRect().height),
+          scrim: d.isConnected ? Number(Number(getComputedStyle(d.querySelector('.m-scrim')).opacity).toFixed(3)) : -1,
+          alert: document.querySelector('.m-alert') != null,
+          footInView: foot != null && foot.getBoundingClientRect().bottom <= innerHeight,
+          drawn: d.isConnected && d.checkVisibility(),
+          ended: (d.masonEnds ?? []).join(' '),
+        }`
+      /** Drags the sheet's head down `distance` px, 10 px a frame, and samples from the release. */
+      const drag = async (distance: number, ms: number): Promise<Json[]> => {
+        await narrow.script(`
+          const head = document.querySelector('.m-formsheet__head')
+          window.masonDialog = head.closest('dialog')
+          const dialog = window.masonDialog
+          if (dialog.masonEnds == null) {
+            dialog.masonEnds = []
+            dialog.addEventListener('animationend', (e) => {
+        if (!e.animationName.endsWith('-out')) return
+              const what = e.target.matches('.m-formsheet') ? 'surface' : e.target.matches('.m-scrim') ? 'scrim' : e.target.className
+              dialog.masonEnds.push(what + '@' + Number(Number(getComputedStyle(e.target).opacity).toFixed(3)) + '/' + e.animationName)
+            }, true)
+          }
+          // A drag starts once the sheet has risen in: its entrance's transform would override the drag's.
+          await Promise.all(document.querySelector('.m-formsheet').getAnimations().map((a) => a.finished))
+          const r = head.getBoundingClientRect()
+          const x = r.left + r.width / 2
+          const y = r.top + r.height / 2
+          const fire = (type, dy) => head.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y + dy, pointerId: 7, pointerType: 'touch', isPrimary: true }))
+          const state = { list: [], done: false }
+          window.masonSample = state
+          fire('pointerdown', 0)
+          let dy = 0
+          const sample = () => {
+            const t0 = performance.now()
+            const read = () => {
+              let frame
+              try { frame = (() => { ${DRAG_FRAME} })() } catch (error) { frame = { error: String(error) } }
+              frame.t = Math.round(performance.now() - t0)
+              state.list.push(frame)
+              if (performance.now() - t0 < ${ms}) requestAnimationFrame(read)
+              else state.done = true
+            }
+            fire('pointerup', dy)
+            read()
+          }
+          const move = () => {
+            dy = Math.min(dy + 10, ${distance})
+            fire('pointermove', dy)
+            if (dy < ${distance}) requestAnimationFrame(move)
+            else requestAnimationFrame(() => requestAnimationFrame(sample))
+          }
+          requestAnimationFrame(move)
+        `)
+        return await collectFrames(narrow)
+      }
+      // Short of DRAG_TO_CLOSE: it springs back, still modal.
+      const short = await drag(40, 700)
+      dragLog.push(
+        frameTable(
+          'N12 step 12: a 40 px drag released (short of DRAG_TO_CLOSE, 80 px)',
+          short,
+        ),
+      )
+      assert(Math.abs(short[0]!.y - 40) <= 4, `starts near 40: ${short[0]!.y}`)
+      assert.equal(short.at(-1)!.y, 0)
+      movesSmoothly(
+        short.map((frame) => frame.y as number),
+        'the short drag springing back',
+      )
+      assert(
+        short.every((frame) => frame.modal === true),
+        'still modal',
+      )
+      // Past it on the unchanged sheet: it leaves from where it was dragged.
+      const past = await drag(120, 900)
+      dragLog.push(
+        frameTable(
+          'N12 step 12: a 120 px drag released on the unchanged sheet',
+          past,
+        ),
+      )
+      // The closed <dialog> between hidePopover() and its unmount is not drawn.
+      const sinking = past.filter((frame) => frame.drawn === true)
+      assert(
+        Math.abs(sinking[0]!.y - 120) <= 6,
+        `starts near 120: ${sinking[0]!.y}`,
+      )
+      assert(
+        sinking.every((frame) => frame.y > 0),
+        'never back at 0',
+      )
+      movesSmoothly(
+        sinking.map((frame) => frame.y as number),
+        'the sheet sinking',
+      )
+      movesSmoothly(
+        sinking.map((frame) => frame.scrim as number),
+        'the scrim fading',
+      )
+      // Frames are sparse on a loaded machine: the scrim's animationend says
+      // where it finished, before the first frame it was no longer drawn.
+      const sunk = String(
+        past.find((frame) => frame.drawn !== true)?.ended,
+      ).match(/scrim@([\d.]+)/)
+      assert(
+        sunk != null && Number(sunk[1]) <= 0.05,
+        `the scrim finished at ${sunk?.[1]}, before the sheet was removed`,
+      )
+      assert(
+        sinking.at(-1)!.y > sinking[0]!.y + 100,
+        `it sank: ${sinking.map((frame) => frame.y).join(' ')}`,
+      )
+      // Its last drawn frame may be mid-way; m-sink-out ends at translateY(100%).
+      assert(
+        String(past.at(-1)!.ended).includes('/m-sink-out'),
+        `the surface finished m-sink-out: ${past.at(-1)!.ended}`,
+      )
+      assert.equal(past.at(-1)!.present, false, 'the sheet was removed')
+      // Past it on a changed sheet: the Alert, and the sheet springs back under it.
+      await openRequestSheet(narrow)
+      await narrow.tap(BRANCH_FIELD)
+      await narrow.command('inputText', { text: 'x' })
+      // Esc must close the list, not a sheet whose tap came before it rose in.
+      await holds(
+        narrow,
+        `document.querySelector(${JSON.stringify(BRANCH_FIELD)}).value.endsWith('x') && document.querySelector('.m-combo__list') != null`,
+        'x typed, the list open',
+      )
+      await narrow.command('pressKey', { key: 'Escape' })
+      await holds(
+        narrow,
+        "document.querySelector('.m-combo__list') == null",
+        'the list closed',
+      )
+      const dirty = await drag(120, 900)
+      dragLog.push(
+        frameTable(
+          'N12 step 12: a 120 px drag released on a changed sheet',
+          dirty,
+        ),
+      )
+      assert(
+        dirty.some((frame) => frame.alert === true),
+        'Discard your changes? opened',
+      )
+      assert(
+        Math.abs(dirty[0]!.y - 120) <= 6,
+        `starts near 120: ${dirty[0]!.y}`,
+      )
+      assert.equal(dirty.at(-1)!.y, 0)
+      movesSmoothly(
+        dirty.map((frame) => frame.y as number),
+        'the changed sheet springing back',
+      )
+      assert(
+        dirty.every((frame) => frame.modal === true),
+        'the sheet stays modal',
+      )
+      await narrow.script(
+        "window.masonAlert = document.querySelector('.m-alert').closest('dialog')",
+      )
+      const kept = await sampleFrames(
+        narrow,
+        DRAG_FRAME.replace(
+          'return {',
+          'return { alertPresent: window.masonAlert.isConnected,',
+        ),
+        900,
+        "[...document.querySelectorAll('.m-alert button')].find((e) => e.textContent.includes('Keep editing')).click()",
+      )
+      dragLog.push(
+        frameTable(
+          'N12 step 12: Keep editing, until the Alert’s <dialog> is removed',
+          kept,
+        ),
+      )
+      assert(
+        kept.every((frame) => frame.y === 0),
+        'the sheet stays at 0',
+      )
+      assert.equal(kept.at(-1)!.alertPresent, false, 'the Alert was removed')
+      assert.equal(kept.at(-1)!.footInView, true, 'the footer is on screen')
+      const returnedRules = await value(
+        narrow,
+        "[...document.styleSheets].flatMap((sheet) => [...sheet.cssRules]).filter((rule) => rule.media?.mediaText.includes('prefers-reduced-motion')).flatMap((rule) => [...rule.cssRules]).filter((rule) => rule.selectorText?.includes('[data-returned]')).length",
+      )
+      dragLog.push(
+        `$ reduced-motion rules covering [data-returned]: ${returnedRules}`,
+      )
+      assert(Number(returnedRules) >= 1, returnedRules)
+      await closeRequestSheet(narrow)
+    } finally {
+      writeFileSync(
+        path.join(artifacts!, 'narrow-sheet-drag.log'),
+        `# 390x844, Request run from /projects/fixture's header; drags dispatched as PointerEvents on .m-formsheet__head, 10 px a frame\n${dragLog.join('\n')}\n`,
+      )
+      await narrow.close()
+    }
+  })
+
+  it('N13 the branch list follows the setup’s map: built first, the others, then the unchecked; a branch the app ID is not built from warns', async () => {
+    const master = c.master.master!
+    // 1. The same history with --grep 'N13 ' alone and in the whole file.
+    await buildOnDevelop()
+    await buildAlphaOnFeature()
+    const b = await browser('mason-n13', c.master, '1440x900')
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      await b.open('/projects/fixture')
+      await openRequestSheet(b)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      const showAll = async (): Promise<string> => {
+        await b.script("document.querySelector('.m-combo__toggle').click()")
+        await holds(
+          b,
+          "document.querySelector('.m-combo__list [role=option]') != null",
+          'the list',
+        )
+        return await value(b, GROUPED)
+      }
+      // 2. beta: only develop, under Built.
+      await fill(b, APP_FIELD, BETA)
+      await holds(
+        b,
+        "document.querySelector('.m-combo__list') == null",
+        'closed',
+      )
+      let grouped = await showAll()
+      assert.equal(grouped, `Built ${BETA}: develop`)
+      await b.shot('branch-combobox-beta.png')
+      await b.command('pressKey', { key: 'Escape' })
+      // 3. alpha: feature/alpha then master built; release then feature/beta; no develop.
+      await fill(b, APP_FIELD, ALPHA)
+      await holds(b, `${LISTED} === ''`, 'the list closed')
+      // master warned under beta; that warning closes before Workflow is measured.
+      await holds(
+        b,
+        "document.querySelector('.m-field__warning') == null && ![...document.querySelectorAll('.m-grow')].some((e) => e.getAnimations().some((a) => a.playState === 'running')) && !document.querySelector('.m-formsheet').getAnimations().some((a) => a.playState === 'running')",
+        'beta’s warning closed',
+      )
+      const workflowTop = `Math.round(document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).getBoundingClientRect().top)`
+      const top = await value(b, workflowTop)
+      grouped = await showAll()
+      assert.equal(
+        grouped,
+        `Built ${ALPHA}: feature/alpha master | Other branches: release feature/beta`,
+      )
+      assert.equal(
+        await value(b, workflowTop),
+        top,
+        'the list leaves Workflow in place',
+      )
+      await b.shot('branch-combobox-alpha.png')
+      await b.command('pressKey', { key: 'Escape' })
+      // 4. feature/gamma, pushed: listed once a background refresh sees it, unchecked, last.
+      const repo = c.repo('fixtures/fixture')
+      repo.commit(
+        { 'feature-gamma.txt': 'feature/gamma\n' },
+        'feature/gamma',
+        'Work on feature/gamma',
+      )
+      const route = (app: string): string =>
+        `/api/v2/projects/fixture/branches?app=${encodeURIComponent(app)}&workflow=build`
+      const deadline = Date.now() + 75_000
+      let gamma: Json | undefined
+      for (;;) {
+        const read = await c.api('GET', route(ALPHA))
+        gamma = (read.json?.branches as Json[] | undefined)?.find(
+          (branch) => branch.name === 'feature/gamma',
+        )
+        if (gamma != null || Date.now() > deadline) break
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+      }
+      assert.equal(gamma?.group, 'unchecked')
+      await closeRequestSheet(b)
+      await openRequestSheet(b)
+      await fill(b, WORKFLOW_FIELD, 'build')
+      grouped = await showAll()
+      assert.equal(
+        grouped,
+        `Built ${ALPHA}: feature/alpha master | Other branches: release feature/beta | Not checked yet: feature/gamma`,
+      )
+      await b.command('pressKey', { key: 'Escape' })
+      // 5. develop with alpha: the warning grows in, Workflow moves down, the list follows the input.
+      await recorded(b, 'branch-warning-grow.webm', async () => {
+        await setBranch(b, '')
+        const frames = await sampleFrames(
+          b,
+          `${LIST_FRAME.replace('return {', `const warning = document.querySelector('.m-field__warning')?.closest('.m-grow'); return { warning: warning ? Math.round(warning.getBoundingClientRect().height * 10) / 10 : 0, workflowTop: Math.round(document.querySelector(${JSON.stringify(WORKFLOW_FIELD)}).getBoundingClientRect().top * 10) / 10, nothing: document.body.textContent.includes('Nothing matches.'),`)}`,
+          900,
+          `const e = document.querySelector(${JSON.stringify(BRANCH_FIELD)}); e.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, 'develop'); e.dispatchEvent(new Event('input', { bubbles: true }))`,
+        )
+        writeFileSync(
+          path.join(artifacts!, 'branch-warning-frames.log'),
+          frameTable(
+            'N13 step 5: develop typed with alpha, the warning growing in',
+            frames,
+          ),
+        )
+        await holds(
+          b,
+          `document.body.textContent.includes('develop does not build ${ALPHA}')`,
+          'the warning',
+        )
+        movesSmoothly(
+          frames.map((frame) => frame.workflowTop as number),
+          'Workflow moving down',
+        )
+        const open = frames.filter(
+          (frame) => frame.list === true && frame.leaving === false,
+        )
+        assert(
+          open.length > 3 && open.every((frame) => frame.nothing === true),
+          'the list stays open: Nothing matches.',
+        )
+        // A frame is sampled before the ResizeObserver places the list for it,
+        // so its list sits where the frame before painted it, or already here.
+        for (const frame of open) {
+          const before = frames[frames.indexOf(frame) - 1]!
+          assert(
+            [frame, before].some(
+              (input) => Math.abs(frame.top - (input.inputBottom + 4)) <= 1,
+            ),
+            `the list follows the input at ${frame.t} ms: ${frame.top} vs ${before.inputBottom} then ${frame.inputBottom}`,
+          )
+        }
+        await b.command('pressKey', { key: 'Escape' })
+      })
+      await closeRequestSheet(b)
+      // 6. The route, logged.
+      const lines: string[] = []
+      for (const app of [BETA, ALPHA]) {
+        const read = await c.api('GET', route(app))
+        lines.push(
+          `$ curl ${origin(c.master)}${route(app)} -H 'authorization: Bearer <admin key>'`,
+          `HTTP ${read.status}`,
+          JSON.stringify(read.json, null, 2),
+          '',
+        )
+      }
+      writeFileSync(
+        path.join(artifacts!, 'branches-by-app.log'),
+        lines.join('\n'),
+      )
+      void master
     } finally {
       await b.close()
     }
@@ -2536,7 +4094,21 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'document.querySelector(\'button[aria-label^="Share n8-1"]\') != null && document.querySelector(\'button[aria-label^="Share n8-2"]\') != null',
         'n8-1 and n8-2 found',
       )
-      await manager.tap('button[aria-label^="Share n8-1"]')
+      // The row's own Share, in the left column's list: it selects n8-1 too.
+      // A tap lands where its target was drawn: wait for the dialog to stop moving.
+      await holds(
+        manager,
+        "document.querySelector('dialog[open]').getAnimations({ subtree: true }).every((a) => a.playState !== 'running' || a.effect.getComputedTiming().endTime === Infinity)",
+        'the editor settled',
+      )
+      await manager.tap(
+        'dialog [role="listbox"] button[aria-label^="Share n8-1"]',
+      )
+      await holds(
+        manager,
+        'document.querySelector(\'dialog [role="option"][aria-selected="true"]\')?.textContent.includes("n8-1") && document.querySelector(\'dialog section[aria-label="Device"] fieldset\') != null',
+        'n8-1 selected, its fields on the right',
+      )
       await press(manager, 'Save', 'dialog[open]')
       const saved = Date.now()
       await holds(
@@ -2586,6 +4158,409 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       for (const page of pages) await page.close()
       await n8.close()
+    }
+  })
+
+  it('N11 a node’s editor lists Browsers, its screen and adb path, iPhone screen capture, then its devices; nothing is chosen until a click; a hovered row differs from the chosen one; the chosen device heads the right column', async () => {
+    const n11 = await cluster(path.join(root, 'n11'), {
+      engine: { binary: fakeEngineBinary(path.join(root, 'n11-bin')) },
+    })
+    const log = 'node-editor-n11.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    const home = path.join(n11.root, 'master-daemon')
+    // The master's own engine lists two Androids and a physical iPhone, and
+    // reads this Mac's capture permission, all from the fake engine: no
+    // device or permission prompt of the Mac running the test is touched.
+    setFakeAdminListing(home, {
+      devices: [
+        {
+          id: '3A181FDJH004WG@${name}',
+          name: 'Pixel 8',
+          platform: 'android',
+          kind: 'device',
+          model: 'Pixel 8',
+          osVersion: '15',
+        },
+        {
+          id: 'R5CW10ABCDE@${name}',
+          name: 'Galaxy S23',
+          platform: 'android',
+          kind: 'device',
+          model: 'SM-S911U',
+          osVersion: '16',
+        },
+        {
+          id: '00008120-0014352A0182601E@${name}',
+          name: 'iPhone 15',
+          platform: 'ios',
+          kind: 'device',
+          model: 'iPhone15,4',
+          osVersion: '27.2.1',
+        },
+      ],
+    })
+    setFakeCapturePermission(home, {
+      state: 'authorized',
+      app: 'MaestroDCapture',
+      screenSharing: 'ready',
+      checkedAt: new Date().toISOString(),
+      exitCode: 0,
+    })
+    setFakeBrowsers(home, {
+      probe: {
+        state: 'ok',
+        source: 'chrome',
+        browser: 'Chrome/131.0.6778.86',
+        gpu: true,
+        videoDecode: true,
+        hevc: true,
+        checkedAt: new Date().toISOString(),
+      },
+      supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+      counts: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+      offered: 0,
+    })
+    try {
+      // The editor reads the node once as it opens: wait until the master
+      // has the node's next discovery, with the fake listing and capture.
+      const own = n11.master.identity.fingerprint
+      await n11.until(
+        () => {
+          const view = n11.master.master!.nodeDevices.view(own)
+          return (
+            (view.discovered.length === 3 && view.capture != null) || undefined
+          )
+        },
+        30_000,
+        'the three devices and the capture permission on the master',
+      )
+      trust(n11.master)
+      const manager = await browser('mason-n11-paul', n11.master, '1440x900')
+      pages.push(manager)
+      await masterSignIn(manager, 'paul', PASSWORDS.paul!)
+      await manager.visible('Projects & apps')
+      await manager.open('/test-devices?tab=nodes')
+      await holds(
+        manager,
+        "document.querySelector('.m-list__row button') != null",
+        'the master’s Edit',
+      )
+      await manager.tap('.m-list__row button')
+      const OPTIONS =
+        '[...document.querySelectorAll(\'dialog [role="option"]\')]'
+      await holds(
+        manager,
+        `${OPTIONS}.length === 3 && document.querySelector('dialog section[aria-label="iPhone screen capture"]') != null && document.querySelector('dialog section[aria-label="Browsers"]')?.textContent.includes('Total:') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'the editor with its three devices and the capture permission',
+      )
+      // The sheet has finished entering.
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const row = (name: string): string =>
+        `${OPTIONS}.find((o) => o.querySelector('strong')?.textContent === ${JSON.stringify(name)})`
+      const rowCss = async (name: string): Promise<string> =>
+        `dialog [role="option"][id=${JSON.stringify(await value(manager, `${row(name)}.id`))}]`
+      const DETAIL =
+        'document.querySelector(\'dialog section[aria-label="Device"]\')'
+
+      // 1. The left column, top to bottom.
+      const order = JSON.parse(
+        await value(
+          manager,
+          `JSON.stringify([...document.querySelector('dialog .m-testdevices__editor > .m-stack').children].map((s) => s.querySelector('h3')?.textContent))`,
+        ),
+      ) as string[]
+      note(`left column: ${order.join(' | ')}`)
+      assert.equal(order.length, 4, order.join(' | '))
+      assert.equal(order[0], 'Browsers')
+      assert.equal(order[1], 'This node’s screen')
+      assert.match(order[2]!, /^iPhone screen capture/)
+      assert.match(order[3]!, /^Found on /)
+      const screenOrder = await value(
+        manager,
+        `(() => { const s = document.querySelector('dialog section[aria-label="This node’s screen"]'); const box = s.querySelector('input[type=checkbox]'); const adb = s.querySelector('input:not([type=checkbox])'); return box != null && adb != null && box.getBoundingClientRect().top < adb.getBoundingClientRect().top })()`,
+      )
+      assert.equal(screenOrder, 'true', 'the adb path under the screen box')
+      note('the adb path sits under the screen checkbox; the devices are last')
+
+      // 2. Nothing chosen: the right column holds the empty state only.
+      const empty = await value(
+        manager,
+        `(() => { const d = ${DETAIL}; return JSON.stringify({ empty: d.querySelector('.m-empty')?.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim(), fields: d.querySelectorAll('fieldset, input, select, textarea').length, headings: d.querySelectorAll('h1, h2, h3, h4').length, selected: document.querySelectorAll('dialog [role="option"][aria-selected="true"]').length }) })()`,
+      )
+      note(`right column before a click: ${empty}`)
+      assert.deepEqual(JSON.parse(empty), {
+        empty: 'Choose a device on the left to see and edit it.',
+        fields: 0,
+        headings: 0,
+        selected: 0,
+      })
+
+      // 3. Hover differs from the selection.
+      await manager.tap(await rowCss('Pixel 8'))
+      await manager.command('hoverOn', { css: await rowCss('Galaxy S23') })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const colors = JSON.parse(
+        await value(
+          manager,
+          `(() => { const probe = (v) => { const e = document.createElement('div'); e.style.background = 'var(' + v + ')'; document.querySelector('dialog').append(e); const c = getComputedStyle(e).backgroundColor; e.remove(); return c }; const hovered = ${row('Galaxy S23')}; const chosen = ${row('Pixel 8')}; const idle = ${row('iPhone 15')}; return JSON.stringify({ hover: probe('--m-surface-hover'), selected: probe('--m-surface-selected'), hovered: getComputedStyle(hovered).backgroundColor, hoveredMatches: hovered.matches(':hover'), chosen: getComputedStyle(chosen).backgroundColor, chosenShadow: getComputedStyle(chosen).boxShadow, idle: getComputedStyle(idle).backgroundColor }) })()`,
+        ),
+      ) as Record<string, string | boolean>
+      note(`row colours: ${JSON.stringify(colors)}`)
+      assert.equal(colors.hoveredMatches, true, 'the pointer is on Galaxy S23')
+      assert.equal(colors.hovered, colors.hover)
+      assert.equal(colors.chosen, colors.selected)
+      assert.notEqual(colors.hovered, colors.chosen)
+      assert.notEqual(colors.idle, colors.hovered)
+      assert.match(String(colors.chosenShadow), /inset/, 'the accent bar')
+
+      // 4. The Android, alone on the right under its head.
+      await manager.tap(await rowCss('Galaxy S23'))
+      await holds(
+        manager,
+        `${DETAIL}.querySelector('.m-testdevices__head strong')?.textContent === 'Galaxy S23' && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'Galaxy S23 on the right',
+      )
+      await manager.command('hoverOn', { css: 'dialog header h2, dialog h2' })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const head = JSON.parse(
+        await value(
+          manager,
+          `(() => { const d = ${DETAIL}; const h = d.querySelector('.m-testdevices__head'); return JSON.stringify({ parts: [...h.children].map((p) => p.textContent), weight: Number(getComputedStyle(h.querySelector('strong')).fontWeight), heads: d.querySelectorAll('.m-testdevices__head').length }) })()`,
+        ),
+      ) as { parts: string[]; weight: number; heads: number }
+      note(`Android head: ${head.parts.join(' / ')} (weight ${head.weight})`)
+      assert.deepEqual(head.parts.slice(0, 2), ['Galaxy S23', 'SM-S911U · 16'])
+      assert.match(head.parts[2]!, /^R5CW10ABCDE/)
+      assert.ok(head.weight >= 600, `bold name ${head.weight}`)
+      assert.equal(head.heads, 1, 'only the chosen device')
+      await manager.shot('node-editor-android-head.png')
+
+      // 5. ↓ then Enter chooses the next row; a row's Share chooses its device.
+      // Galaxy S23 is chosen: the row after it (or, last, before it).
+      const names = JSON.parse(
+        await value(
+          manager,
+          `JSON.stringify(${OPTIONS}.map((o) => o.querySelector('strong').textContent))`,
+        ),
+      ) as string[]
+      const at = names.indexOf('Galaxy S23')
+      const last = at === names.length - 1
+      const target = names[last ? at - 1 : at + 1]!
+      await manager.script(
+        'document.querySelector(\'dialog [role="listbox"]\').focus()',
+      )
+      await manager.command('pressKey', { key: last ? 'up' : 'down' })
+      await manager.command('pressKey', { key: 'Enter' })
+      await holds(
+        manager,
+        `${row(target)}.getAttribute('aria-selected') === 'true' && ${DETAIL}.querySelector('.m-testdevices__head strong')?.textContent === ${JSON.stringify(target)}`,
+        `${last ? '↑' : '↓'} and Enter chose ${target}`,
+      )
+      note(
+        `rows: ${names.join(', ')}; from Galaxy S23, ${last ? '↑' : '↓'} then Enter chose ${target}`,
+      )
+      await manager.tap(
+        'dialog [role="listbox"] button[aria-label="Share Galaxy S23"]',
+      )
+      await holds(
+        manager,
+        `${row('Galaxy S23')}.getAttribute('aria-selected') === 'true' && ${DETAIL}.querySelector('fieldset legend')?.textContent.includes('Galaxy S23')`,
+        'Share chose Galaxy S23 and shows its fields',
+      )
+      note('Share on Galaxy S23’s row: Galaxy S23 chosen, its fields shown')
+      await new Promise((resolve) => setTimeout(resolve, 600))
+
+      // 6. Frames through a selection change, Traffic shaping's field
+      // growing in, and Unshare's swap to the sentence and Share.
+      const SAMPLE = `
+        const t0 = performance.now()
+        const state = { list: [], done: false }
+        window.masonSelect = state
+        const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+        const read = () => {
+          const d = document.querySelector('dialog section[aria-label="Device"]')
+          const panel = d?.querySelector('.m-testdevices__panel')
+          const resize = d?.querySelector(':scope > .m-resize')
+          const grow = d?.querySelector('fieldset > .m-grow')
+          const r = (e) => e ? Math.round(e.getBoundingClientRect().height * 10) / 10 : -1
+          state.list.push({
+            t: Math.round(performance.now() - t0),
+            device: panel?.dataset.device?.split('@')[0] ?? '',
+            shared: panel?.querySelector('fieldset') != null,
+            opacity: panel ? Math.round(Number(getComputedStyle(panel).opacity) * 100) / 100 : -1,
+            // Under load a frame can fall either side of the whole fade: a running
+            // opacity animation on the panel proves it as well as an in-between value.
+            fadingIn: panel ? panel.getAnimations().some((a) => a.playState === 'running' && (a.transitionProperty === 'opacity' || a.effect?.getKeyframes().some((k) => 'opacity' in k))) : false,
+            height: r(resize),
+            grow: r(grow),
+          })
+          if (performance.now() - t0 > 2500) state.done = true
+          else next()
+        }
+        next()
+      `
+      type SelectFrame = {
+        t: number
+        device: string
+        shared: boolean
+        opacity: number
+        fadingIn: boolean
+        height: number
+        grow: number
+      }
+      const sampled = async (
+        act: () => Promise<void>,
+      ): Promise<SelectFrame[]> => {
+        await manager.script(SAMPLE)
+        await act()
+        await holds(manager, 'window.masonSelect.done', 'the frames')
+        return JSON.parse(
+          await value(manager, 'JSON.stringify(window.masonSelect.list)'),
+        ) as SelectFrame[]
+      }
+      const moving = (
+        frames: SelectFrame[],
+        key: keyof SelectFrame,
+      ): number => {
+        const end = frames.at(-1)![key] as number
+        const start = frames[0]![key] as number
+        return frames.filter((f) => {
+          const v = f[key] as number
+          return (
+            Math.abs(v - end) > 0.5 &&
+            Math.abs(v - start) > 0.5 &&
+            (v - start) * (end - start) > 0
+          )
+        }).length
+      }
+      // At 60 Hz a move shows two frames in between. Under load one sample can
+      // span most of it, so one is enough when the samples through the move
+      // (from the last frame at its start to the first at its end) came
+      // further apart than two 60 Hz frames; a jump leaves none at any rate.
+      const needed = (
+        frames: SelectFrame[],
+        key: keyof SelectFrame,
+      ): number => {
+        const at = (n: number): number => frames[n]![key] as number
+        const end = at(frames.length - 1)
+        let last = frames.findIndex((_, n) => Math.abs(at(n) - end) <= 0.5)
+        let first = last
+        while (first > 0 && Math.abs(at(first) - at(0)) > 0.5) first--
+        if (last <= first) last = first + 1
+        const gaps = frames
+          .slice(first + 1, last + 1)
+          .map((f, n) => f.t - frames[first + n]!.t)
+          .sort((a, b) => a - b)
+        return gaps[Math.floor(gaps.length / 2)]! <= 34 ? 2 : 1
+      }
+      const fading = (frames: SelectFrame[]): number =>
+        frames.filter((f) => (f.opacity > 0 || f.fadingIn) && f.opacity < 0.99)
+          .length
+      const lines: string[] = [
+        '# N11 step 6: frames read after each paint',
+        '# t(ms) device shared panel-opacity(* while its fade runs) device-column-height traffic-shaping-reveal-height',
+      ]
+      const record = (title: string, frames: SelectFrame[]): void => {
+        lines.push(`## ${title}`)
+        for (const f of frames)
+          lines.push(
+            `${f.t} ${f.device || '-'} ${f.shared} ${f.opacity}${f.fadingIn ? '*' : ''} ${f.height} ${f.grow}`,
+          )
+      }
+      await manager.command('startRecording', 'n11-select')
+      // Hover, then a selection: Galaxy S23's fields to Pixel 8's sentence.
+      await manager.command('hoverOn', { css: await rowCss('Pixel 8') })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const pixelCss = await rowCss('Pixel 8')
+      const choose = await sampled(async () => {
+        await manager.script(
+          `document.querySelector(${JSON.stringify(pixelCss)}).click()`,
+        )
+      })
+      record('choosing Pixel 8 (unshared) after Galaxy S23 (shared)', choose)
+      // Galaxy S23 again, then Traffic shaping: the conditioner's field.
+      await manager.tap(await rowCss('Galaxy S23'))
+      await holds(
+        manager,
+        `${DETAIL}.querySelector('select') != null && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'Galaxy S23’s fields',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const SHAPING = `[...document.querySelectorAll('dialog section[aria-label="Device"] select')].find((s) => document.querySelector('label[for="' + s.id + '"]')?.textContent.startsWith('Traffic shaping'))`
+      const shaping = await sampled(async () => {
+        await manager.script(
+          `const e = ${SHAPING}; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(e, 'conditioner'); e.dispatchEvent(new Event('change', { bubbles: true }))`,
+        )
+      })
+      record('Traffic shaping set to a UDM conditioner', shaping)
+      // Unshare: the panel swaps to the sentence and Share.
+      const unshare = await sampled(async () => {
+        await manager.script(
+          `document.querySelector('dialog section[aria-label="Device"] button[aria-label="Unshare Galaxy S23"]').click()`,
+        )
+      })
+      record('Unshare Galaxy S23', unshare)
+      await manager.command('stopRecording')
+      webm('n11-select', 'node-editor-select.webm')
+      writeFileSync(
+        path.join(n11.root, 'n11-select.log'),
+        `${lines.join('\n')}\n`,
+      )
+      const summary = (frames: SelectFrame[]): string =>
+        `${fading(frames)} frames fading in, height ${frames[0]!.height} → ${frames.at(-1)!.height} over ${moving(frames, 'height')} frames between`
+      note(`choosing Pixel 8: ${summary(choose)}`)
+      note(
+        `Traffic shaping: the conditioner field ${shaping[0]!.grow} → ${shaping.at(-1)!.grow} px over ${moving(shaping, 'grow')} frames between`,
+      )
+      note(`Unshare: ${summary(unshare)}`)
+      assert.equal(choose.at(-1)!.device, '3A181FDJH004WG')
+      assert.equal(choose.at(-1)!.shared, false)
+      assert(fading(choose) >= 1, 'the chosen device’s panel fades in')
+      assert(
+        moving(choose, 'height') >= needed(choose, 'height'),
+        `the column’s height over ${moving(choose, 'height')} frames`,
+      )
+      assert(
+        moving(shaping, 'grow') >= needed(shaping, 'grow'),
+        `the conditioner field grew over ${moving(shaping, 'grow')} frames`,
+      )
+      assert.equal(unshare.at(-1)!.shared, false)
+      assert.equal(unshare.at(-1)!.device, 'R5CW10ABCDE')
+      assert(fading(unshare) >= 1, 'Unshare’s panel fades in')
+      assert(
+        moving(unshare, 'height') >= needed(unshare, 'height'),
+        `Unshare’s height over ${moving(unshare, 'height')} frames`,
+      )
+
+      // The after shot: Pixel 8 shared and chosen, the list in view.
+      await manager.tap(
+        'dialog [role="listbox"] button[aria-label="Share Pixel 8"]',
+      )
+      await holds(
+        manager,
+        `${DETAIL}.querySelector('fieldset legend')?.textContent.includes('Pixel 8') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+        'Pixel 8 shared and chosen',
+      )
+      await manager.script(
+        "document.querySelector('dialog section[aria-label=\"Found devices\"]').scrollIntoView({ block: 'end' })",
+      )
+      await manager.command('hoverOn', { css: 'dialog h2' })
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const inView = await value(
+        manager,
+        `(() => { const b = document.querySelector('dialog .m-sheet__body, dialog [class*="body"]') ?? document.querySelector('dialog'); const v = b.getBoundingClientRect(); const head = ${DETAIL}.querySelector('.m-testdevices__head').getBoundingClientRect(); const list = document.querySelector('dialog [role="listbox"]').getBoundingClientRect(); return head.top >= v.top - 1 && head.bottom <= v.bottom + 1 && list.bottom <= v.bottom + 1 })()`,
+      )
+      note(
+        `after shot: the chosen device’s head and the list both in view: ${inView}`,
+      )
+      assert.equal(inView, 'true', 'the chosen device stays in view')
+      await manager.shot('node-editor-after.png')
+    } finally {
+      for (const page of pages) await page.close()
+      await n11.close()
     }
   })
 
@@ -2721,9 +4696,531 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
+  /** The newest recording `name` (.mp4) under the daemon's output, as `file` (.webm) in the artifacts. */
+  const n14Webm = (name: string, file: string): void => {
+    const found: Array<{ file: string; at: number }> = []
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name === `${name}.mp4`)
+          found.push({ file: full, at: statSync(full).mtimeMs })
+      }
+    }
+    walk(path.join(realpathSync(parent!), 'mason-output'))
+    const newest = found.sort((a, b) => b.at - a.at)[0]
+    if (newest == null) throw new Error(`no recording ${name}.mp4`)
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-i',
+      newest.file,
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      '36',
+      '-an',
+      path.join(artifacts!, file),
+    ])
+  }
+
+  /**
+   * Samples every painted frame for `ms`: each named expression, a number
+   * (a height or a top in px), into `window.masonN14`.
+   */
+  const n14SampleScript = (
+    reads: Record<string, string>,
+    ms: number,
+  ): string => `
+    const t0 = performance.now()
+    const state = { list: [], done: false }
+    window.masonN14 = state
+    const read = () => {
+      const frame = { t: Math.round(performance.now() - t0) }
+      ${Object.entries(reads)
+        .map(
+          ([name, expression]) =>
+            `try { frame[${JSON.stringify(name)}] = Math.round((${expression}) * 10) / 10 } catch { frame[${JSON.stringify(name)}] = -1 }`,
+        )
+        .join('\n      ')}
+      state.list.push(frame)
+      if (performance.now() - t0 < ${ms}) next()
+      else state.done = true
+    }
+    // Read after each frame is painted, once Resize's observer has run.
+    const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+    next()
+  `
+  type N14Frame = Record<string, number>
+  /** The frames strictly between a series' first and last value: it moved over several frames, never in one. */
+  const n14MovesSmoothly = (
+    frames: N14Frame[],
+    key: string,
+  ): { from: number; to: number; between: number; largest: number } => {
+    const series = frames.map((frame) => frame[key]!)
+    const from = series[0]!
+    const to = series.at(-1)!
+    const low = Math.min(from, to)
+    const high = Math.max(from, to)
+    const between = series.filter(
+      (value) => value > low + 0.5 && value < high - 0.5,
+    ).length
+    const largest = Math.max(
+      0,
+      ...series.slice(1).map((value, n) => Math.abs(value - series[n]!)),
+    )
+    assert(high - low > 4, `${key} moves: ${from} → ${to}`)
+    // A jump leaves no frame in between at any rate; at 60 Hz a move shows two.
+    const gaps = frames
+      .slice(1)
+      .map((frame, n) => frame.t! - frames[n]!.t!)
+      .sort((a, b) => a - b)
+    const atFrameRate = gaps[Math.floor(gaps.length / 2)]! <= 34
+    assert(
+      between >= (atFrameRate ? 2 : 1),
+      `${key}: only ${between} frames in between: ${frames.map((frame) => `${frame[key]}@${frame.t}`).join(' ')}`,
+    )
+    // One step is judged only between frames sampled within two 60 Hz frames:
+    // under load one sample can span several painted frames of the move.
+    const oneFrame = Math.max(
+      0,
+      ...series
+        .slice(1)
+        .map((value, n) =>
+          frames[n + 1]!.t! - frames[n]!.t! <= 34
+            ? Math.abs(value - series[n]!)
+            : 0,
+        ),
+    )
+    assert(
+      oneFrame < (high - low) * 0.8,
+      `${key} moves in one step: ${frames.map((frame) => `${frame[key]}@${frame.t}`).join(' ')}`,
+    )
+    return { from, to, between, largest }
+  }
+  const frameLog = (
+    title: string,
+    frames: N14Frame[],
+    summary: string[],
+  ): string[] => {
+    const keys = Object.keys(frames[0]!)
+    return [
+      `# ${title}, ${frames.length} frames`,
+      keys.join('\t'),
+      ...frames.map((frame) => keys.map((key) => frame[key]).join('\t')),
+      ...summary,
+      '',
+    ]
+  }
+
+  it('N14 new nodes and pools default their type and labels: Pair a node, the REST API, Add pool and the permanent node sheet', async () => {
+    const master = c.master.master!
+    const quiet = (): void => undefined
+    const fresh: RunningNode[] = []
+    const startFresh = async (name: string): Promise<RunningNode> => {
+      const node = await startNode(
+        {
+          role: 'worker',
+          data: path.join(root, name),
+          port: 0,
+          linkPort: 0,
+          listen: '127.0.0.1',
+          heartbeatMs: 0,
+        },
+        quiet,
+      )
+      fresh.push(node)
+      return node
+    }
+    const accounts: string[] = []
+    const b = await browser('mason-n14', c.master, '1440x900', { scale: 2 })
+    try {
+      // 1. A fresh worker, not paired.
+      const worker = await startFresh('n14-worker')
+      const address = `127.0.0.1:${worker.link!.port}`
+      const key = worker.pairing!.key()!
+      // 2. Pair a node opens on on-prem and builder, setup.
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await b.visible('Projects')
+      await b.open('/nodes')
+      await b.visible('^Nodes$')
+      await press(b, 'Pair a node')
+      await b.visible('^Pair a node$')
+      const sheet = '.m-formsheet'
+      const pairKey = `${sheet} input[placeholder="mason1:…"]`
+      await holds(
+        b,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        'Type on-prem and Labels builder, setup',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      await b.shot('pair-node-sheet-after.png')
+      // The conditioner key collapses Node type and Labels; clearing it grows them back.
+      const typeReveal = `[...document.querySelectorAll('${sheet} .m-grow')].find((e) => e.textContent.includes('Node type'))`
+      const reads = {
+        reveal: `(${typeReveal})?.getBoundingClientRect().height ?? 0`,
+        pair: `[...document.querySelectorAll('.m-scrim button')].find((e) => /Pair (node|conditioner)/.test(e.textContent)).getBoundingClientRect().top`,
+        sheet: `document.querySelector('${sheet}').getBoundingClientRect().top`,
+      }
+      // Sampled first, then filmed: recording slows the page's frames.
+      await b.script(n14SampleScript(reads, 1200))
+      await fill(b, pairKey, 'masonudm1:')
+      await holds(b, 'window.masonN14.done === true', 'the collapse frames')
+      const collapse = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      await holds(
+        b,
+        `document.querySelector('${sheet}').textContent.includes('Install the conditioner') && !document.querySelector('${sheet}').textContent.includes('Node type')`,
+        'the conditioner’s step, no Node type',
+      )
+      await b.script(n14SampleScript(reads, 1200))
+      await fill(b, pairKey, '')
+      await holds(b, 'window.masonN14.done === true', 'the grow frames')
+      const grow = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      await b.command('startRecording', 'n14-pair-swap')
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      await fill(b, pairKey, 'masonudm1:')
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      await fill(b, pairKey, '')
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      await b.command('stopRecording')
+      n14Webm('n14-pair-swap', 'pair-node-conditioner-swap.webm')
+      const swapLog: string[] = []
+      for (const [title, frames] of [
+        ['Pair a node, a masonudm1: key typed', collapse],
+        ['Pair a node, the key cleared', grow],
+      ] as const) {
+        // The raw frames first, so a failed check below still leaves them.
+        appendFileSync(
+          path.join(root, 'pair-node-swap-frames.log'),
+          frameLog(title, frames, []).join('\n'),
+        )
+        const moved = Object.keys(reads).map((name) => {
+          const m = n14MovesSmoothly(frames, name)
+          return `${name}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+        })
+        swapLog.push(...frameLog(title, frames, moved))
+      }
+      // The sampled frames beside the video, outside the proof directory.
+      writeFileSync(
+        path.join(root, 'pair-node-swap-frames.log'),
+        swapLog.join('\n'),
+      )
+      await holds(
+        b,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        'the two fields back with their values',
+      )
+      // 3. Paired with the fields left as shown: the body is {address, key}.
+      // The page's request reaches the master in this process: what it
+      // asked to assign beyond the address and key is recorded there.
+      const registry = master.registry
+      const assignPaired = registry.assignPaired.bind(registry)
+      const asked: unknown[] = []
+      registry.assignPaired = async (node, assignment): Promise<NodeRecord> => {
+        asked.push(assignment)
+        return await assignPaired(node, assignment)
+      }
+      try {
+        await fill(
+          b,
+          `${sheet} input[placeholder="192.168.1.20:9310"]`,
+          address,
+        )
+        await fill(b, pairKey, key)
+        await press(b, 'Pair node', sheet)
+        await c.until(
+          () => (asked.length > 0 ? true : undefined),
+          30_000,
+          'the pairing request',
+        )
+      } finally {
+        registry.assignPaired = assignPaired
+      }
+      assert.deepEqual(asked, [{}], 'the page sent only the address and key')
+      await holds(
+        b,
+        `[...document.querySelectorAll('article')].some((e) => /worker · .*type on-prem · .*builder, setup/.test(e.textContent))`,
+        'the node’s line on Nodes',
+      )
+      // 4. Over the REST API, with nothing but the address and key.
+      const second = await startFresh('n14-worker-2')
+      const body = {
+        address: `127.0.0.1:${second.link!.port}`,
+        key: second.pairing!.key(),
+      }
+      const paired = await c.api('POST', '/api/v2/nodes', body)
+      assert.equal(paired.status, 201, paired.text)
+      const own = master.registry
+        .list()
+        .find((node) => node.host === 'in-process')!
+      writeFileSync(
+        path.join(artifacts!, 'node-defaults.log'),
+        [
+          `$ curl -X POST ${origin(c.master)}/api/v2/nodes -H 'Authorization: Bearer <admin key>' -d '${JSON.stringify({ ...body, key: 'mason1:…' })}'`,
+          `${paired.status} ${JSON.stringify({ name: paired.json.name, role: paired.json.role, type: paired.json.type, labels: paired.json.labels }, null, 2)}`,
+          '',
+          `# The fixture master's own worker, from cluster(…)'s coWorker (an existing master's --worker), no defaultWorker:`,
+          JSON.stringify({
+            host: own.host,
+            type: own.type,
+            labels: own.labels,
+          }),
+          '',
+        ].join('\n'),
+      )
+      assert.equal(paired.json.type, 'on-prem')
+      assert.deepEqual(paired.json.labels, ['builder', 'setup'])
+      assert.deepEqual([own.type, own.labels], ['', ['setup']])
+      // 5. Two DigitalOcean accounts on the fake API and fake cloud.
+      for (const [id, name] of [
+        ['do', 'DigitalOcean'],
+        ['do-node', 'DO nodes'],
+      ] as const) {
+        await master.cloudAccounts.add(localOperator, {
+          id,
+          name,
+          provider: 'digitalocean',
+          key: 'dop_v1_' + 'e'.repeat(64),
+        })
+        accounts.push(id)
+        await master.cloudAccounts.check(localOperator, id)
+      }
+      // 6. Add pool on do: the catalog's held answer lands while sampled.
+      shutCatalog()
+      await b.open('/nodes')
+      await b.visible('^Nodes$')
+      await press(b, 'Add a pool on DigitalOcean')
+      await b.visible('^Add a pool on DigitalOcean$')
+      await holds(
+        b,
+        "document.querySelector('.m-largesheet')?.textContent.includes('Reading the regions')",
+        'the text fields while the catalog is held',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const machineResize = `[...document.querySelectorAll('.m-resize')].find((e) => e.querySelector(':scope > .m-formsection > legend')?.textContent === 'Machine')`
+      const poolReads = {
+        machine: `${machineResize}.getBoundingClientRect().height`,
+        capacity: `[...document.querySelectorAll('.m-formsection')].find((e) => e.querySelector('legend')?.textContent === 'Capacity and retirement').getBoundingClientRect().top`,
+      }
+      await b.script(n14SampleScript(poolReads, 1500))
+      await holds(b, 'window.masonN14.list.length >= 3', 'sampling under way')
+      openCatalog()
+      await holds(b, 'window.masonN14.done === true', 'the pool sheet’s frames')
+      const poolFrames = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      await holds(
+        b,
+        `document.querySelector('.m-largesheet select') != null && ${machineResize}.style.height === ''`,
+        'Region a select, the Machine section at auto',
+      )
+      const machineLog: string[] = []
+      machineLog.push(
+        ...frameLog(
+          'Add pool on do: the held catalog lands (Machine .m-resize height, Capacity and retirement top)',
+          poolFrames,
+          Object.keys(poolReads).map((name) => {
+            const m = n14MovesSmoothly(poolFrames, name)
+            return `${name}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+          }),
+        ),
+      )
+      await holds(
+        b,
+        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
+        'Type cloud, Labels builder, the help naming both, no warning',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await b.shot('pool-sheet-after.png')
+      await press(b, 'Cancel', '.m-largesheet')
+      await b.gone('^Add a pool on DigitalOcean$')
+      // The permanent node sheet on do-node, its first read held.
+      shutCatalog()
+      await press(b, 'Create a node on DO nodes')
+      await b.visible('^Create a node on DO nodes$')
+      await holds(
+        b,
+        "document.querySelector('.m-formsheet')?.textContent.includes('Reading the regions')",
+        'the permanent node sheet’s text fields',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const fieldsResize =
+        "[...document.querySelectorAll('.m-formsheet .m-resize')].find((e) => e.textContent.includes('Region'))"
+      const nodeReads = {
+        fields: `${fieldsResize}.getBoundingClientRect().height`,
+        below: `${fieldsResize}.nextElementSibling.getBoundingClientRect().top`,
+      }
+      await b.script(n14SampleScript(nodeReads, 1500))
+      await holds(b, 'window.masonN14.list.length >= 3', 'sampling under way')
+      openCatalog()
+      await holds(b, 'window.masonN14.done === true', 'the node sheet’s frames')
+      const nodeFrames = JSON.parse(
+        await value(b, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      machineLog.push(
+        ...frameLog(
+          'The permanent node sheet on do-node: the held catalog lands (MachineFields .m-resize height, the top of the row below it)',
+          nodeFrames,
+          Object.keys(nodeReads).map((name) => {
+            const m = n14MovesSmoothly(nodeFrames, name)
+            return `${name}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+          }),
+        ),
+      )
+      writeFileSync(
+        path.join(artifacts!, 'machine-fields-swap.log'),
+        machineLog.join('\n'),
+      )
+      await press(b, 'Cancel', '.m-formsheet')
+      await b.gone('^Create a node on DO nodes$')
+      // Its settled screenshot on do, whose catalog is cached.
+      await press(b, 'Create a node on DigitalOcean')
+      await b.visible('^Create a node on DigitalOcean$')
+      await holds(
+        b,
+        "document.querySelector('.m-formsheet select') != null && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'builder')",
+        'the permanent node sheet on cloud and builder',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await b.shot('permanent-node-sheet-after.png')
+      await press(b, 'Cancel', '.m-formsheet')
+    } finally {
+      // 7. The cluster as the later scenarios see it.
+      openCatalog()
+      await b.close()
+      for (const node of fresh) {
+        const fingerprint = node.identity.fingerprint
+        await node.close()
+        if (master.registry.get(fingerprint) != null)
+          await c.api(
+            'DELETE',
+            `/api/v2/nodes/${encodeURIComponent(fingerprint)}`,
+          )
+      }
+      for (const id of accounts)
+        await master.cloudAccounts.remove(localOperator, id)
+    }
+  })
+
   /** The platform switch's links, the current one starred: `ios,android*`. */
   const switchState =
     "[...document.querySelectorAll('nav[aria-label=\"Build platform\"] a')].map((a) => new URL(a.href).searchParams.get('platform') + (a.getAttribute('aria-current') === 'true' ? '*' : '')).join()"
+
+  /**
+   * Samples every frame for 2.5 s from now on the branch page: the builds'
+   * `.m-resize` height, its `.m-swap` child (which, and its opacity), and the
+   * iOS note's `Reveal` in the heading (open, and its height).
+   */
+  const SAMPLE_SWITCH = `
+    const t0 = performance.now()
+    const state = { list: [], done: false, swaps: new WeakMap(), next: 0 }
+    window.masonFrames = state
+    const read = () => {
+      const resize = document.querySelector('main .m-page > .m-resize')
+      const swap = resize && resize.querySelector(':scope > .m-swap')
+      if (swap && !state.swaps.has(swap)) state.swaps.set(swap, state.next++)
+      const note = document.querySelector('.m-page__heading > .m-grow')
+      state.list.push({
+        t: Math.round(performance.now() - t0),
+        height: resize ? Math.round(resize.getBoundingClientRect().height * 10) / 10 : -1,
+        fixed: resize ? resize.style.height : '',
+        swap: swap ? state.swaps.get(swap) : -1,
+        opacity: swap ? Number(getComputedStyle(swap).opacity) : -1,
+        empty: document.querySelector('main .m-empty') != null,
+        noteOpen: note ? note.hasAttribute('data-open') : null,
+        noteHeight: note ? note.getBoundingClientRect().height : -1,
+      })
+      if (performance.now() - t0 < 2500) requestAnimationFrame(read)
+      else state.done = true
+    }
+    requestAnimationFrame(read)
+  `
+  /** Frames of the switch to iOS's empty state: the height rises over several frames, the new swap fades in, the note stays closed. */
+  const checkSwitchFrames = (
+    frames: Array<{
+      t: number
+      height: number
+      fixed: string
+      swap: number
+      opacity: number
+      empty: boolean
+      noteOpen: boolean | null
+      noteHeight: number
+    }>,
+  ): void => {
+    const log = path.join(artifacts!, 'install-branch-switch.log')
+    const from = frames[0]!.height
+    const to = frames.at(-1)!.height
+    const between = frames.filter(
+      (frame) => frame.height > from + 0.5 && frame.height < to - 0.5,
+    )
+    const steps = frames
+      .slice(1)
+      .map((frame, n) => frame.height - frames[n]!.height)
+    const firstEmpty = frames.find((frame) => frame.empty)
+    const lines = [
+      `# E13: Alpha's master branch on the host, Android → iOS (no iOS builds), ${frames.length} frames`,
+      't_ms\theight_px\tinline_height\tswap\tswap_opacity\tempty\tnote_open\tnote_height',
+      ...frames.map((frame) =>
+        [
+          frame.t,
+          frame.height,
+          frame.fixed || 'auto',
+          frame.swap,
+          frame.opacity.toFixed(3),
+          frame.empty,
+          frame.noteOpen,
+          frame.noteHeight,
+        ].join('\t'),
+      ),
+      `from ${from} px (the Android card) to ${to} px (the empty state); ${between.length} frames strictly between; largest step ${Math.max(...steps).toFixed(1)} px; smallest step ${Math.min(...steps).toFixed(1)} px`,
+      `the empty state's swap first drawn at opacity ${firstEmpty?.opacity.toFixed(3)}, last frame ${frames.at(-1)!.opacity.toFixed(3)}`,
+      `note Reveal closed with height 0 in every frame: ${frames.every((frame) => frame.noteOpen === false && frame.noteHeight === 0)}`,
+    ]
+    writeFileSync(log, lines.join('\n') + '\n')
+    assert(to > from + 20, `the height rises: ${from} → ${to}`)
+    assert(
+      steps.every((step) => step >= -0.5),
+      'the height never falls back',
+    )
+    // At 60 Hz the move shows three frames in between and no step of most of
+    // it; under load one sample spans several painted frames, so a step is
+    // judged only between samples ≤34 ms apart, and one frame in between
+    // (a jump leaves none at any rate) is enough when samples are further apart.
+    const gaps = frames.slice(1).map((frame, n) => frame.t - frames[n]!.t)
+    const atFrameRate =
+      [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)]! <= 34
+    assert(
+      between.length >= (atFrameRate ? 3 : 1),
+      `only ${between.length} frames in between`,
+    )
+    assert(
+      Math.max(0, ...steps.filter((_, n) => gaps[n]! <= 34)) <
+        (to - from) * 0.8,
+      'the height moves in one step',
+    )
+    assert(firstEmpty != null, 'the empty state was drawn')
+    assert(firstEmpty.swap !== frames[0]!.swap, 'the empty state is a new swap')
+    assert(
+      firstEmpty.opacity < 0.5,
+      `the new swap starts at opacity ${firstEmpty.opacity}`,
+    )
+    assert.equal(frames.at(-1)!.opacity, 1)
+    assert.equal(frames.at(-1)!.fixed, '', 'the height settles to auto')
+    assert(
+      frames.every(
+        (frame) => frame.noteOpen === false && frame.noteHeight === 0,
+      ),
+      'the iOS note stays closed',
+    )
+  }
 
   it('E13 the platform switch on Install apps changes the address and the builds in place, marks the platform current and keeps the document', async () => {
     const alpha = Number(
@@ -2788,8 +5285,20 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         "document.querySelector('main .m-catalog-build button.m-btn') != null",
         'Alpha’s Android build with its Install',
       )
+      // Each frame through the switch: the builds' height, the new swap's
+      // opacity and the iOS note's Reveal (install-branch-switch.log).
+      await holds(
+        h,
+        "document.querySelector('main .m-page > .m-resize')?.style.height === ''",
+        'the builds settled before sampling',
+      )
+      await h.script(SAMPLE_SWITCH)
       await h.tap('nav[aria-label="Build platform"] a[href$="platform=ios"]')
       await shows(`${branch}?platform=ios`, 'No iOS builds', 'ios*,android')
+      await holds(h, 'window.masonFrames?.done === true', 'the sampled frames')
+      checkSwitchFrames(
+        JSON.parse(await value(h, 'JSON.stringify(window.masonFrames.list)')),
+      )
       await holds(
         h,
         "document.querySelector('main .m-catalog-build') == null",
@@ -2895,6 +5404,114 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       await b.close()
     }
+  })
+
+  it('E15 each build on Alpha’s branch page names its run, and the closed answer card and iOS note add nothing to the layout', async () => {
+    const alpha = Number(
+      c.master
+        .master!.database.db.prepare('SELECT id FROM apps WHERE slug=?')
+        .get(ALPHA)!.id,
+    )
+    const page = `/apps/${alpha}/branches/${branchKey('master')}?platform=android`
+    const run = Number(runs['build-alpha@master'].number)
+    const h = await browser('mason-e15-tess', host, '1280x860')
+    try {
+      await hostSignIn(h, 'tess', PASSWORDS.tess!, page)
+      await h.visible('^Android builds · newest first$')
+      await holds(
+        h,
+        "document.querySelectorAll('main .m-catalog-build').length > 0",
+        'Alpha’s builds',
+      )
+      const rows = JSON.parse(
+        await value(
+          h,
+          "JSON.stringify([...document.querySelectorAll('main .m-catalog-build')].map((row) => [row.querySelector('.m-t-headline').textContent, row.querySelector('.m-btn').getAttribute('aria-label')]))",
+        ),
+      ) as Array<[string, string]>
+      for (const [headline, label] of rows) {
+        assert.match(headline, new RegExp(`^\\S+ \\(\\S+\\) · Run ${run}$`))
+        assert.match(label, new RegExp(` · Run ${run}$`))
+      }
+      await h.shot('install-branch-after.png')
+    } finally {
+      await h.close()
+    }
+    // The settled layout at two of .m-page's widths: the closed Reveals add nothing.
+    const log = path.join(artifacts!, 'install-branch-gaps.log')
+    writeFileSync(
+      log,
+      `# E15: Alpha's master branch on Android, on the host as tess (${page})\n`,
+    )
+    for (const size of ['1280x860', '560x860']) {
+      const b = await browser(`mason-e15-gaps-${size}`, host, size)
+      try {
+        await hostSignIn(b, 'tess', PASSWORDS.tess!, page)
+        await b.visible('^Android builds · newest first$')
+        await holds(
+          b,
+          "document.querySelector('main .m-page > .m-resize')?.style.height === '' && document.querySelectorAll('main .m-catalog-build').length > 0",
+          'the settled builds',
+        )
+        const read = JSON.parse(
+          await value(
+            b,
+            `JSON.stringify((() => {
+              const page = document.querySelector('main .m-page')
+              const style = getComputedStyle(page)
+              const nav = [...page.children].find((child) => child.matches('nav[aria-label="Build platform"]'))
+              const card = nav.nextElementSibling
+              const builds = card.nextElementSibling
+              const heading = document.querySelector('.m-page__heading')
+              const desc = heading.querySelector(':scope > p.m-page__desc')
+              const note = desc.nextElementSibling
+              const headingStyle = getComputedStyle(heading)
+              const box = heading.getBoundingClientRect()
+              return {
+                width: innerWidth,
+                rowGap: parseFloat(style.rowGap),
+                card: card.className + (card.hasAttribute('data-open') ? '[open]' : '[closed]'),
+                builds: builds.className,
+                switchBottom: nav.getBoundingClientRect().bottom,
+                cardHeight: card.getBoundingClientRect().height,
+                buildsTop: builds.getBoundingClientRect().top,
+                note: note.className + (note.hasAttribute('data-open') ? '[open]' : '[closed]'),
+                noteHeight: note.getBoundingClientRect().height,
+                descBottom: desc.getBoundingClientRect().bottom,
+                headingContentBottom: box.bottom - parseFloat(headingStyle.paddingBottom) - parseFloat(headingStyle.borderBottomWidth),
+              }
+            })())`,
+          ),
+        ) as Record<string, number | string>
+        const gap = Number(read.buildsTop) - Number(read.switchBottom)
+        const descGap =
+          Number(read.headingContentBottom) - Number(read.descBottom)
+        appendFileSync(
+          log,
+          [
+            `## ${size}`,
+            `.m-page row-gap ${read.rowGap} px; between the switch and the builds: ${read.card} (height ${read.cardHeight} px)`,
+            `switch bottom ${read.switchBottom} → builds (${read.builds}) top ${read.buildsTop}: gap ${gap.toFixed(2)} px (row-gap ${read.rowGap})`,
+            `description bottom ${read.descBottom}; .m-page__heading content bottom ${read.headingContentBottom}: difference ${descGap.toFixed(2)} px, with the note's ${read.note} (height ${read.noteHeight} px) after it`,
+            '',
+          ].join('\n'),
+        )
+        assert.equal(read.card, 'm-grow[closed]')
+        assert.equal(read.builds, 'm-resize')
+        assert.equal(read.note, 'm-grow[closed]')
+        assert(Math.abs(gap - Number(read.rowGap)) < 0.5, `gap ${gap}`)
+        assert(Math.abs(descGap) < 0.5, `description gap ${descGap}`)
+      } finally {
+        await b.close()
+      }
+    }
+    // The two widths take different gaps from .m-page.
+    const text = readFileSync(log, 'utf8')
+    const gaps = [...text.matchAll(/row-gap (\d+(?:\.\d+)?) px;/g)].map(
+      (match) => match[1],
+    )
+    assert.equal(gaps.length, 2)
+    assert.notEqual(gaps[0], gaps[1])
   })
 
   it('N9 the worker’s page: a developer opens it through a device ticket and reads its two runs, the master connected and no engine; a tester has no Runs', async () => {
@@ -3037,12 +5654,44 @@ export async function page(ctx: Stage) {
       for (const page of pages) await page.close()
     }
   })
-  it('N10 Settings → Browsers: a manager reads each node’s probe, offers GPU ×2 on the worker and it reaches its config.json; a lost GPU shows withdrawn with its count kept; a tester has no Browsers card', async () => {
+  /** The newest recording called `name` (.mp4) under the daemon's output, encoded as `file` (.webm) into the artifacts. */
+  const webm = (name: string, file: string): void => {
+    const found: Array<{ file: string; at: number }> = []
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name === `${name}.mp4`)
+          found.push({ file: full, at: statSync(full).mtimeMs })
+      }
+    }
+    walk(path.join(realpathSync(parent!), 'mason-output'))
+    const newest = found.sort((a, b) => b.at - a.at)[0]
+    if (newest == null) throw new Error(`no recording ${name}.mp4`)
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-i',
+      newest.file,
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      '36',
+      '-an',
+      path.join(artifacts!, file),
+    ])
+  }
+
+  it('N10 each node’s editor sets its browsers: Save greys out until a count changes, GPU ×2 reaches config.json and the closed sheet’s line reads 2 shared browsers in place, a lost GPU’s row collapses while its notice grows in; Settings has no Browsers card; a tester has no Nodes tab', async () => {
     const n10 = await cluster(path.join(root, 'n10'), {
       engine: { binary: fakeEngineBinary(path.join(root, 'n10-bin')) },
       workers: [{ name: 'studio' }],
     })
     const log = 'settings-browsers-n10.log'
+    writeFileSync(path.join(artifacts!, log), '')
     const note = (line: string): void =>
       appendFileSync(path.join(artifacts!, log), `${line}\n`)
     const pages: Browser[] = []
@@ -3112,75 +5761,314 @@ export async function page(ctx: Stage) {
         })
       }
       trust(n10.master, linux)
-      const manager = await browser('mason-n10-mona', n10.master, '1440x1000')
+      const manager = await browser('mason-n10-mona', n10.master, '1440x900')
       pages.push(manager)
       await masterSignIn(manager, 'mona', PASSWORDS.mona!)
       await holds(manager, "location.pathname !== '/sign-in'", 'signed in')
-      await manager.open('/settings')
-      const block = (name: string): string =>
-        `document.querySelector('#browsers section[aria-label=${JSON.stringify(name)}]')`
+      await manager.open('/test-devices?tab=nodes')
+      const BLOCK = 'dialog section[aria-label="Browsers"]'
+      const BLOCK_EL = `document.querySelector('${BLOCK}')`
       const words = (css: string): string =>
-        `[...document.querySelectorAll(${JSON.stringify(css)})].map((e) => e.textContent.replace(/[-]/g, '').trim())`
+        `[...document.querySelectorAll(${JSON.stringify(css)})].map((e) => e.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim())`
+      const setRow = (title: string): string =>
+        `[...document.querySelectorAll('dialog li.m-browsers__set')].find((li) => li.querySelector('.m-list__title')?.textContent === ${JSON.stringify(title)})`
+      const SAVE =
+        "[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.includes('Save'))"
+      const step = async (title: string, label: string): Promise<void> => {
+        await manager.script(
+          `${setRow(title)}.querySelector('button[aria-label=${JSON.stringify(label)}]').click()`,
+        )
+      }
+      const line = (name: string): string =>
+        `[...document.querySelectorAll('.m-testdevices__line')].find((l) => l.querySelector('strong')?.textContent.startsWith(${JSON.stringify(name)}))?.textContent ?? ''`
+      const edit = async (name: string): Promise<void> => {
+        await holds(
+          manager,
+          `document.querySelector('button[aria-label="Edit ${name}"]') != null && document.querySelector('dialog') == null`,
+          `Edit ${name}`,
+        )
+        await manager.tap(`button[aria-label="Edit ${name}"]`)
+        await holds(
+          manager,
+          `${BLOCK_EL}?.textContent.includes('Total:') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+          `${name}’s editor and its browsers`,
+        )
+      }
+      const closeEditor = async (): Promise<void> => {
+        await manager.script(
+          "[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.trim() === 'Close').click()",
+        )
+        await holds(
+          manager,
+          "document.querySelector('dialog') == null",
+          'the editor gone',
+        )
+      }
+      // 2. The host's badges, then the worker's.
+      await edit('linux')
       await holds(
         manager,
-        `${block('studio')}?.textContent.includes('This node offers 0 browsers') && ${block('linux')}?.textContent.includes('This node offers')`,
-        'the worker’s and the host’s blocks',
+        `JSON.stringify(${words(`${BLOCK} .m-chip:not(.m-chip--mono)`)}) === '["No GPU"]' && JSON.stringify(${words(`${BLOCK} .m-browsers__set .m-list__title`)}) === '["Generic"]'`,
+        'the host’s No GPU chip, only Generic offered',
       )
+      await closeEditor()
+      await edit('studio')
       await holds(
         manager,
-        `JSON.stringify(${words('#browsers section[aria-label="studio"] .m-chip:not(.m-chip--mono)')}) === '["GPU","Video decode","HEVC"]'`,
+        `JSON.stringify(${words(`${BLOCK} .m-chip:not(.m-chip--mono)`)}) === '["GPU","Video decode","HEVC"]'`,
         'the worker’s three capability chips',
       )
-      await holds(
-        manager,
-        `JSON.stringify(${words('#browsers section[aria-label="linux"] .m-chip:not(.m-chip--mono)')}) === '["No GPU"]'`,
-        'the host’s No GPU chip',
-      )
-      await press(manager, 'Edit', '#browsers section[aria-label="linux"]')
-      await holds(
-        manager,
-        `JSON.stringify(${words('#browsers section[aria-label="linux"] .m-list__title')}) === '["Generic"]'`,
-        'only Generic offered on the host',
-      )
-      await press(manager, 'Cancel', '#browsers section[aria-label="linux"]')
       note(
         'the worker shows GPU, Video decode and HEVC; the host No GPU, only Generic offered',
       )
-      // GPU ×2 on the worker.
-      await press(manager, 'Edit', '#browsers section[aria-label="studio"]')
-      // The GPU row (Generic is first): + twice from 0.
-      for (let i = 0; i < 2; i += 1)
-        await manager.script(
-          `document.querySelector('#browsers section[aria-label="studio"] li:nth-child(2) button[aria-label="More browsers"]').click()`,
+      // 1. Save is greyed out on open; GPU 2 enables it, GPU 0 greys it again.
+      await holds(manager, `${SAVE}.disabled`, 'Save disabled on open')
+      await manager.shot('node-editor-save-disabled.png')
+      const SAMPLE_SAVE = `
+        const t0 = performance.now()
+        const state = { list: [], done: false }
+        window.masonSave = state
+        const read = () => {
+          const save = ${SAVE}
+          state.list.push({ t: Math.round(performance.now() - t0), disabled: save.disabled, opacity: Number(getComputedStyle(save).opacity), fading: save.getAnimations().some((a) => a.transitionProperty === 'opacity' && a.playState === 'running') })
+          if (performance.now() - t0 < 600) requestAnimationFrame(read)
+          else state.done = true
+        }
+        requestAnimationFrame(read)
+      `
+      type Fade = {
+        t: number
+        disabled: boolean
+        opacity: number
+        fading: boolean
+      }
+      const fade = async (title: string, label: string): Promise<Fade[]> => {
+        await manager.script(SAMPLE_SAVE)
+        await step(title, label)
+        await step(title, label)
+        await holds(manager, 'window.masonSave.done', 'Save’s frames')
+        return JSON.parse(
+          await value(manager, 'JSON.stringify(window.masonSave.list)'),
+        ) as Fade[]
+      }
+      await manager.command('startRecording', 'n10-save-fade')
+      const up = await fade('GPU', 'More browsers')
+      const down = await fade('GPU', 'Fewer browsers')
+      await manager.command('stopRecording')
+      webm('n10-save-fade', 'node-editor-save-fade.webm')
+      // A frame drawn mid-fade, or the opacity transition seen running.
+      const between = (frames: Fade[]): number =>
+        frames.filter(
+          (f) => f.fading || (f.opacity > 0.46 && f.opacity < 0.995),
+        ).length
+      const shown = (frames: Fade[]): string =>
+        frames
+          .map((f) => `${f.opacity.toFixed(2)}${f.fading ? '*' : ''}`)
+          .join(' ')
+      note(`Save enabling: ${shown(up)} (* its opacity transition running)`)
+      note(`Save greying: ${shown(down)}`)
+      assert.equal(up.at(-1)!.disabled, false)
+      assert.equal(up.at(-1)!.opacity, 1)
+      assert.equal(down.at(-1)!.disabled, true)
+      assert(down.at(-1)!.opacity < 0.5)
+      assert(between(up) >= 1, `Save enabling in ${between(up)} frames`)
+      assert(between(down) >= 1, `Save greying in ${between(down)} frames`)
+      // 3. GPU 1 saved and closed, then GPU 2: the closed sheet's line reads 2 in place.
+      const config = path.join(home('studio'), 'config.json')
+      const pushedGpu = async (count: number): Promise<unknown> =>
+        await n10.until(
+          () => {
+            if (!existsSync(config)) return undefined
+            const browsers = (
+              JSON.parse(readFileSync(config, 'utf8')) as {
+                browsers?: Record<string, number>
+              }
+            ).browsers
+            return browsers?.gpu === count ? browsers : undefined
+          },
+          20_000,
+          `GPU ×${count} in the worker’s config.json`,
         )
+      await step('GPU', 'More browsers')
+      await press(manager, 'Save', 'dialog footer')
+      await manager.visible('Saved studio')
+      await pushedGpu(1)
+      await holds(manager, `${SAVE}.disabled`, 'Save greyed out after the save')
+      await closeEditor()
       await holds(
         manager,
-        `${block('studio')}.textContent.includes('Total: 2 browsers')`,
+        `${line('studio')}.includes('0 shared devices · 1 shared browser')`,
+        'the line reads 1 shared browser',
+      )
+      await edit('studio')
+      await step('GPU', 'More browsers')
+      await holds(
+        manager,
+        `${BLOCK_EL}.textContent.includes('Total: 2 browsers')`,
         'Total: 2 browsers',
       )
-      await press(manager, 'Save', '#browsers section[aria-label="studio"]')
-      await manager.visible('Browsers saved')
-      const config = path.join(home('studio'), 'config.json')
-      const pushed = await n10.until(
-        () => {
-          if (!existsSync(config)) return undefined
-          const browsers = (
-            JSON.parse(readFileSync(config, 'utf8')) as {
-              browsers?: Record<string, number>
-            }
-          ).browsers
-          return browsers?.gpu === 2 ? browsers : undefined
-        },
-        20_000,
-        'GPU ×2 in the worker’s config.json',
-      )
+      // Sampled from Save: the line, polled while the node applies the
+      // change, and read again on Close, changes its count in place.
+      await manager.script(`
+        const t0 = performance.now()
+        const state = { list: [], done: false, phase: 'save' }
+        window.masonClose = state
+        const lines = () => [...document.querySelectorAll('li.m-list__row')].filter((li) => li.querySelector(':scope > .m-testdevices__resize'))
+        const frame = (source) => {
+          const dialog = document.querySelector('dialog')
+          const sheet = dialog?.querySelector('.m-largesheet')
+          const scrim = dialog?.querySelector('.m-scrim')
+          state.list.push({
+            t: Math.round(performance.now() - t0),
+            source,
+            phase: state.phase,
+            lines: lines().map((li) => { const r = li.getBoundingClientRect(); return { top: Math.round(r.top * 10) / 10, height: Math.round(r.height * 10) / 10, loading: li.textContent.includes('Loading…'), text: li.querySelector('.m-list__main > .m-secondary')?.textContent ?? '' } }),
+            dialog: dialog != null,
+            popover: dialog?.matches(':popover-open') ?? false,
+            modal: dialog?.matches(':modal') ?? false,
+            sheet: sheet ? Number(getComputedStyle(sheet).opacity) : -1,
+            scrim: scrim ? Number(getComputedStyle(scrim).opacity) : -1,
+          })
+        }
+        // An exit's animationend, read before the dialog handles it: the frame it ends on.
+        window.addEventListener('animationend', (event) => {
+          if (event.target.matches?.('dialog .m-largesheet, dialog .m-scrim')) frame('animationend')
+        }, true)
+        const read = () => {
+          frame('frame')
+          const studio = ${line('studio')}
+          if ((state.phase === 'close' && document.querySelector('dialog') == null && studio.includes('2 shared browsers') && state.after++ > 10) || performance.now() - t0 > 60000) state.done = true
+          else requestAnimationFrame(read)
+        }
+        state.after = 0
+        ;[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.includes('Save')).click()
+        requestAnimationFrame(read)
+      `)
+      const pushed = await pushedGpu(2)
       note(`studio config.json browsers: ${JSON.stringify(pushed)}`)
-      await holds(
-        manager,
-        `${block('studio')}.textContent.includes('GPU: 2 browsers') && ${block('studio')}.textContent.includes('This node offers 2 browsers')`,
-        'the read view says GPU: 2 browsers',
+      await holds(manager, `${SAVE}.disabled`, 'Save greyed out after the save')
+      await manager.script(`
+        window.masonClose.phase = 'close'
+        ;[...document.querySelectorAll('dialog footer button')].find((b) => b.textContent.trim() === 'Close').click()
+      `)
+      await holds(manager, 'window.masonClose.done', 'the Close frames')
+      type CloseFrame = {
+        t: number
+        source: string
+        phase: string
+        lines: Array<{
+          top: number
+          height: number
+          loading: boolean
+          text: string
+        }>
+        dialog: boolean
+        popover: boolean
+        modal: boolean
+        sheet: number
+        scrim: number
+      }
+      const sampled = JSON.parse(
+        await value(manager, 'JSON.stringify(window.masonClose.list)'),
+      ) as CloseFrame[]
+      // From the last frame before Close, so the log stays short.
+      const closedAt = sampled.findIndex((f) => f.phase === 'close')
+      const frames = sampled.slice(Math.max(0, closedAt - 1))
+      const closing = frames.filter((f) => f.phase === 'close')
+      const savedLines = new Set(
+        sampled
+          .slice(0, closedAt)
+          .map((f) => f.lines.map((l) => l.text).join(' | ')),
       )
-      // The worker's browser loses its GPU.
+      const closeLog = path.join(artifacts!, 'nodes-list-close.log')
+      writeFileSync(
+        closeLog,
+        [
+          `# N10: the worker's editor closed after GPU ×2 saved; ${frames.length} frames from the last before Close (${sampled.length} sampled from Save)`,
+          `# the lines while the editor was open after Save: ${[...savedLines].join(' → ')}`,
+          '# t(ms) source phase dialog popover modal sheet-opacity scrim-opacity | each line: top height loading text',
+          ...frames.map(
+            (f) =>
+              `${f.t} ${f.source} ${f.phase} ${f.dialog} ${f.popover} ${f.modal} ${f.sheet.toFixed(3)} ${f.scrim.toFixed(3)} | ${f.lines.map((l) => `${l.top} ${l.height} ${l.loading} ${l.text}`).join(' | ')}`,
+          ),
+          '',
+        ].join('\n'),
+      )
+      // Drawn: the dialog in the top layer as a popover.
+      const open = closing.filter((f) => f.dialog && f.popover)
+      const last = open.at(-1)!
+      const fading = open.filter(
+        (f) =>
+          f.source === 'frame' &&
+          f.sheet > 0.05 &&
+          f.sheet < 0.95 &&
+          f.scrim > 0.05,
+      )
+      const lineKeys = new Set(
+        sampled.map((f) =>
+          JSON.stringify(f.lines.map((l) => [l.top, l.height])),
+        ),
+      )
+      const texts = (n: number): Set<string> =>
+        new Set(sampled.map((f) => f.lines[n]?.text ?? ''))
+      const summary = [
+        `every frame from Save: ${frames[0]!.lines.length} lines, positions ${lineKeys.size === 1 ? 'unchanged' : `changed (${lineKeys.size} sets)`}, none showing Loading…: ${sampled.every((f) => f.lines.every((l) => !l.loading))}`,
+        `studio's line: ${[...texts(1)].join(' → ')}`,
+        `first frame after Close: popover ${closing[0]!.popover}, modal ${closing[0]!.modal}; ${fading.length} frames fading; last frame before removal: sheet ${last.sheet.toFixed(3)}, scrim ${last.scrim.toFixed(3)}`,
+      ]
+      appendFileSync(closeLog, `${summary.join('\n')}\n`)
+      for (const line of summary) note(line)
+      assert(sampled.every((f) => f.lines.every((l) => !l.loading)))
+      assert.equal(lineKeys.size, 1, 'a line moved or resized')
+      assert(closing[0]!.popover && !closing[0]!.modal, 'leaves as a popover')
+      assert(fading.length >= 1, `the sheet faded in ${fading.length} frames`)
+      assert(last.sheet <= 0.05 && last.scrim <= 0.05, 'faded out')
+      assert(!frames.at(-1)!.dialog, 'the dialog is removed')
+      for (let n = 0; n < frames[0]!.lines.length; n += 1)
+        if (
+          frames.some((f) => f.lines[n]?.text.includes(' · 2 shared browsers'))
+        )
+          assert.deepEqual(
+            [...texts(n)].map((t) => t.replace(/ · [^·]+$/, '')),
+            [
+              '0 shared devices · 1 shared browser',
+              '0 shared devices · 2 shared browsers',
+            ],
+          )
+        else assert.equal(texts(n).size, 1, `line ${n} changed`)
+      await manager.shot('nodes-list-after.png')
+      // 4. The worker's browser loses its GPU while its editor is open.
+      await edit('studio')
+      await manager.command('startRecording', 'n10-browsers-grow')
+      await manager.script(`
+        const t0 = performance.now()
+        const state = { list: [], done: false, settled: 0 }
+        window.masonGrow = state
+        const height = (e) => e ? Math.round(e.getBoundingClientRect().height * 10) / 10 : -1
+        const moving = (e) => e != null && e.getAnimations().some((a) => a.transitionProperty === 'grid-template-rows' && a.playState === 'running')
+        // Read after each paint (a task after the frame), so a Resize's
+        // ResizeObserver has set the height that frame drew.
+        const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+        const read = () => {
+          const sets = [...document.querySelectorAll('dialog li.m-browsers__set > .m-grow')]
+          const notice = document.querySelector('${BLOCK} .m-settings__notice')?.closest('.m-grow')
+          const screen = document.querySelector('dialog section[aria-label="This node’s screen"] h3')
+          const frame = {
+            t: Math.round(performance.now() - t0),
+            sets: sets.map(height),
+            notice: height(notice),
+            rowMoving: moving(sets[1]),
+            noticeMoving: moving(notice),
+            screen: screen ? Math.round(screen.getBoundingClientRect().top * 10) / 10 : -1,
+          }
+          state.list.push(frame)
+          const quiet = notice != null && document.querySelector('dialog .m-grow[data-leaving], dialog .m-resize[data-resizing]') == null && sets.slice(1).every((s) => s.getBoundingClientRect().height === 0)
+          state.settled = quiet ? state.settled + 1 : 0
+          if (state.settled > 20 || performance.now() - t0 > 45000) state.done = true
+          else next()
+        }
+        next()
+      `)
       setFakeBrowsers(home('studio'), {
         probe: {
           ...macProbe,
@@ -3201,36 +6089,127 @@ export async function page(ctx: Stage) {
         30_000,
         'the GPU set withdrawn on the master',
       )
-      await manager.open('/settings')
+      await press(manager, 'Re-check', BLOCK)
       const notice =
         'GPU: 2 browsers withdrawn — GPU is no longer detected. The count is kept.'
       await holds(
         manager,
-        `${block('studio')}?.querySelector('.m-settings__notice')?.textContent.includes(${JSON.stringify(notice)}) && ${block('studio')}.textContent.includes('This node offers 0 browsers')`,
+        `${BLOCK_EL}.querySelector('.m-settings__notice')?.textContent.includes(${JSON.stringify(notice)})`,
         'the withdrawn notice',
       )
-      await manager.script(
-        "document.getElementById('browsers').scrollIntoView({ block: 'start' })",
+      await holds(manager, 'window.masonGrow.done', 'the withdrawal’s frames')
+      await manager.command('stopRecording')
+      webm('n10-browsers-grow', 'node-editor-browsers-grow.webm')
+      type GrowFrame = {
+        t: number
+        sets: number[]
+        notice: number
+        rowMoving: boolean
+        noticeMoving: boolean
+        screen: number
+      }
+      const grow = JSON.parse(
+        await value(manager, 'JSON.stringify(window.masonGrow.list)'),
+      ) as GrowFrame[]
+      // From the last frame before anything moved.
+      const startAt = grow.findIndex(
+        (f, n) =>
+          n > 0 &&
+          (f.notice !== grow[n - 1]!.notice ||
+            f.sets[1] !== grow[n - 1]!.sets[1]),
       )
-      await manager.shot('settings-browsers-withdrawn.png')
-      const stored = master.nodeDevices.browsersView(studio).sets.gpu
-      assert.equal(stored, 2)
+      const moving = grow.slice(Math.max(0, startAt - 1))
+      const first = moving[0]!
+      const end = moving.at(-1)!
+      const gpuStart = first.sets[1]!
+      // A frame drawn mid-collapse, or its grid-template-rows transition running.
+      const rowSteps = moving.filter(
+        (f) => f.rowMoving || (f.sets[1]! > 0.5 && f.sets[1]! < gpuStart - 0.5),
+      ).length
+      const noticeEnd = end.notice
+      const noticeSteps = moving.filter(
+        (f) => f.noticeMoving || (f.notice > 0.5 && f.notice < noticeEnd - 0.5),
+      ).length
+      // Each step per 60 Hz frame: the page is sampled when it paints, and a
+      // loaded machine paints less often than that.
+      const jumps = moving
+        .slice(1)
+        .map(
+          (f, n) =>
+            Math.abs(f.screen - moving[n]!.screen) /
+            Math.max(1, (f.t - moving[n]!.t) / (1000 / 60)),
+        )
+      const sum = (values: number[]): number =>
+        values.reduce((total, v) => total + Math.max(v, 0), 0)
+      const expected =
+        Math.max(noticeEnd, 0) -
+        Math.max(first.notice, 0) +
+        sum(end.sets) -
+        sum(first.sets)
+      const growLines = [
+        `# N10 step 4: Re-check after the GPU was lost; ${moving.length} frames from the first move`,
+        '# t(ms) set-reveal-heights(generic,gpu,videoDecode,hevc) notice-reveal-height screen-heading-top; * its height transition running; read after each paint',
+        ...moving.map(
+          (f) =>
+            `${f.t} ${f.sets.join(',')}${f.rowMoving ? '*' : ''} ${f.notice}${f.noticeMoving ? '*' : ''} ${f.screen}`,
+        ),
+        `GPU row ${gpuStart} → ${end.sets[1]} px over ${rowSteps} frames between; notice 0 → ${noticeEnd} px over ${noticeSteps} frames between`,
+        `This node’s screen: ${first.screen} → ${end.screen} (expected ${(first.screen + expected).toFixed(1)}); largest step per 60 Hz frame ${Math.max(...jumps).toFixed(1)} px, half the GPU row ${(gpuStart / 2).toFixed(1)} px`,
+      ]
+      for (const entry of growLines.slice(-2)) note(entry)
+      writeFileSync(
+        path.join(root, 'n10-browsers-grow.log'),
+        `${growLines.join('\n')}\n`,
+      )
+      assert(rowSteps >= 2, `the GPU row collapsed in ${rowSteps} frames`)
+      assert(noticeSteps >= 2, `the notice grew in ${noticeSteps} frames`)
+      assert(
+        Math.max(...jumps) <= gpuStart / 2,
+        `This node’s screen jumped ${Math.max(...jumps)} px`,
+      )
+      assert(
+        Math.abs(end.screen - (first.screen + expected)) <= 2,
+        `This node’s screen ended at ${end.screen}, not ${first.screen + expected}`,
+      )
+      assert.equal(master.nodeDevices.browsersView(studio).sets.gpu, 2)
+      await closeEditor()
+      await holds(
+        manager,
+        `${line('studio')}.includes('0 shared browsers')`,
+        'the line reads 0 shared browsers',
+      )
       note(
-        `withdrawn on the page: ${notice} (stored ${JSON.stringify(stored)})`,
+        'withdrawn: the GPU row collapsed, its notice grew in; the line reads 0 shared browsers',
       )
-      // A tester has no Browsers card.
+      // 5. Settings has no Browsers section; a tester has no Nodes tab.
+      const settings = await browser(
+        'mason-n10-settings',
+        n10.master,
+        '1440x4600',
+      )
+      pages.push(settings)
+      await masterSignIn(settings, 'mona', PASSWORDS.mona!)
+      await holds(settings, "location.pathname !== '/sign-in'", 'signed in')
+      await settings.open('/settings')
+      await holds(
+        settings,
+        "document.getElementById('testSecrets') != null && document.getElementById('browsers') == null && ![...document.querySelectorAll('nav[aria-label=\"Settings sections\"] a')].some((a) => a.textContent === 'Browsers')",
+        'Settings without Browsers',
+      )
+      await settings.shot('settings-browsers-after.png')
+      note('Settings: no Browsers section or card')
       const tester = await browser('mason-n10-tess', n10.master, '1280x860')
       pages.push(tester)
       await masterSignIn(tester, 'tess', PASSWORDS.tess!)
       await holds(tester, "location.pathname !== '/sign-in'", 'signed in')
-      await tester.open('/settings')
+      await tester.open('/test-devices?tab=nodes')
       await new Promise((resolve) => setTimeout(resolve, 2000))
       await holds(
         tester,
-        "document.getElementById('browsers') == null && ![...document.querySelectorAll('nav[aria-label=\"Settings sections\"] a')].some((a) => a.textContent === 'Browsers')",
-        'no Browsers card for a tester',
+        'document.querySelector(\'nav[aria-label="Test devices"]\') == null && document.querySelector(\'button[aria-label^="Edit "]\') == null',
+        'no Nodes tab for a tester',
       )
-      note('tester: no Browsers card')
+      note('tester: no Nodes tab')
     } finally {
       for (const page of pages) await page.close()
       await n10.close()

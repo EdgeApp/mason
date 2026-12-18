@@ -104,6 +104,7 @@ const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
 
 const HOURLY = [
   'account_devices',
+  'app_branches',
   'apple_bundle_ids',
   'apple_cache',
   'apple_profiles',
@@ -126,6 +127,7 @@ const HOURLY = [
   'device_challenges',
   'device_farm_sessions',
   'devices',
+  'graph_apps',
   'graphs',
   'host_receipts',
   'install_grants',

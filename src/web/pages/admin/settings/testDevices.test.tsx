@@ -212,6 +212,7 @@ describe('Settings → Test secrets', () => {
           engine: {},
           applied: null,
           pending: false,
+          browsers: 0,
         },
       },
       'manager',

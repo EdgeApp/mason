@@ -10,7 +10,9 @@ import { Button, ButtonLink, buttonClass } from './Button.js'
 import { Card } from './Card.js'
 import { Chip } from './Chip.js'
 import { cx } from './cx.js'
+import { resizeObservers, triggerResize } from '../test/setup.js'
 import { EmptyState } from './EmptyState.js'
+import { durationMs, Resize, Reveal } from './Grow.js'
 import { Icon } from './Icon.js'
 import { glyph, icons } from './icons.js'
 import { isApple, Kbd, paletteShortcut } from './Kbd.js'
@@ -674,5 +676,360 @@ describe('Platforms, stat tiles and filter pills', () => {
         .getAttribute('aria-pressed'),
       'true',
     )
+  })
+})
+
+describe('Reveal', () => {
+  /** A Reveal around a row, in a stack, open or not. */
+  const draw = (open: boolean, text = 'Enter a branch.'): JSX.Element => (
+    <div className="m-stack">
+      <p>above</p>
+      <Reveal open={open}>
+        <p className="row">
+          <span className="inner">{text}</span>
+        </p>
+      </Reveal>
+    </div>
+  )
+  const grow = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-grow')!
+  const pad = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-grow__pad')!
+
+  it('reads computed durations', () => {
+    assert.equal(durationMs(''), 0)
+    assert.equal(durationMs(undefined), 0)
+    assert.equal(durationMs('0s, 0.22s'), 220)
+    assert.equal(durationMs('150ms'), 150)
+    assert.equal(durationMs('auto'), 0)
+  })
+
+  it('opens with its children and drops them at once on close with no transition', () => {
+    const { rerender } = render(draw(false))
+    assert.equal(grow().hasAttribute('data-open'), false)
+    assert.equal(document.querySelector('.row'), null)
+    rerender(draw(true))
+    assert.equal(grow().hasAttribute('data-open'), true)
+    assert.equal(document.querySelector('.row')?.textContent, 'Enter a branch.')
+    rerender(draw(false, 'gone'))
+    assert.equal(grow().hasAttribute('data-open'), false)
+    assert.equal(document.querySelector('.row'), null)
+  })
+
+  it('keeps its last children while it collapses, and settles only on its own grid-template-rows transitionend', () => {
+    const { rerender } = render(draw(true))
+    grow().style.transitionDuration = '220ms'
+    rerender(draw(false, 'the next text'))
+    assert.equal(grow().hasAttribute('data-open'), false)
+    assert.equal(grow().hasAttribute('data-leaving'), true)
+    assert.equal(document.querySelector('.row')?.textContent, 'Enter a branch.')
+    fireEvent.transitionEnd(document.querySelector('.inner')!, {
+      propertyName: 'grid-template-rows',
+    })
+    fireEvent.transitionEnd(grow(), { propertyName: 'opacity' })
+    assert.notEqual(document.querySelector('.row'), null)
+    fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
+    assert.equal(document.querySelector('.row'), null)
+    assert.equal(grow().hasAttribute('data-leaving'), false)
+  })
+
+  it('fades out at full height under Reduce Motion and settles on its own pad’s animationend', () => {
+    const { rerender } = render(draw(true))
+    pad().style.animationDuration = '200ms'
+    rerender(draw(false))
+    assert.equal(grow().hasAttribute('data-leaving'), true)
+    fireEvent.animationEnd(document.querySelector('.inner')!)
+    assert.notEqual(document.querySelector('.row'), null)
+    // A transitionend is not what it waits for here.
+    fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
+    assert.notEqual(document.querySelector('.row'), null)
+    fireEvent.animationEnd(pad())
+    assert.equal(document.querySelector('.row'), null)
+  })
+
+  it('opens again while it collapses, with its new children', () => {
+    const { rerender } = render(draw(true))
+    grow().style.transitionDuration = '220ms'
+    rerender(draw(false))
+    rerender(draw(true, 'again'))
+    assert.equal(grow().hasAttribute('data-leaving'), false)
+    assert.equal(grow().hasAttribute('data-open'), true)
+    assert.equal(document.querySelector('.row')?.textContent, 'again')
+    // A late transitionend from the collapse does not close it.
+    fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
+    assert.equal(document.querySelector('.row')?.textContent, 'again')
+  })
+})
+
+describe('Resize', () => {
+  const box = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-resize')!
+
+  it('moves from the old height to the new one, and back to auto only on its own height transitionend', () => {
+    const { rerender } = render(
+      <Resize>
+        <div key="a" className="a">
+          one
+        </div>
+      </Resize>,
+    )
+    const first = document.querySelector('.a')!
+    assert.equal(resizeObservers.size > 0, true)
+    act(() => triggerResize(first, 60))
+    assert.equal(box().style.height, '')
+    box().style.transitionDuration = '220ms'
+    rerender(
+      <Resize>
+        <div key="b" className="b">
+          two
+        </div>
+      </Resize>,
+    )
+    // The new content is held at the old height before it is laid out.
+    assert.equal(box().style.height, '60px')
+    assert.equal(box().hasAttribute('data-resizing'), true)
+    const second = document.querySelector('.b')!
+    act(() => triggerResize(second, 200))
+    assert.equal(box().style.height, '200px')
+    assert.equal(box().hasAttribute('data-resizing'), true)
+    fireEvent.transitionEnd(second, { propertyName: 'height' })
+    fireEvent.transitionEnd(box(), { propertyName: 'opacity' })
+    assert.equal(box().style.height, '200px')
+    fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+  })
+
+  it('writes the old height, then the new one', () => {
+    render(
+      <Resize className="extra">
+        <div className="a">one</div>
+      </Resize>,
+    )
+    const content = document.querySelector('.a')!
+    assert.equal(box().classList.contains('extra'), true)
+    act(() => triggerResize(content, 60))
+    box().style.transitionDuration = '220ms'
+    const writes: string[] = []
+    const style = box().style
+    const set = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(style) as object,
+      'height',
+    )
+    Object.defineProperty(style, 'height', {
+      configurable: true,
+      get: () => set?.get?.call(style) as string,
+      set: (next: string) => {
+        writes.push(next)
+        set?.set?.call(style, next)
+      },
+    })
+    act(() => triggerResize(content, 120))
+    assert.deepEqual(writes, ['60px', '120px'])
+  })
+
+  it('lets go of a swap whose new content is as tall as the old', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key}>
+          {key}
+        </div>
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    act(() => triggerResize(document.querySelector('.a')!, 80))
+    box().style.transitionDuration = '220ms'
+    rerender(draw('b'))
+    assert.equal(box().style.height, '80px')
+    act(() => triggerResize(document.querySelector('.b')!, 80))
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+  })
+
+  it('fades the swapped-out content out over the new, where it was, until its fade ends', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    try {
+      const draw = (key: string): JSX.Element => (
+        <Resize>
+          <div key={key} className={key}>
+            <button type="button">{key}</button>
+          </div>
+        </Resize>
+      )
+      const { rerender } = render(draw('a'))
+      const old = document.querySelector('.a')!
+      act(() => triggerResize(old, 80))
+      box().style.transitionDuration = '220ms'
+      rerender(draw('b'))
+      // Kept in the box after the new content, out of reach, and not observed.
+      assert.deepEqual(
+        [...box().children].map((child) => child.className),
+        ['b', 'a'],
+      )
+      const ghost = old as HTMLElement
+      assert.equal(ghost.dataset.ghost, '')
+      assert.equal(ghost.getAttribute('aria-hidden'), 'true')
+      assert.equal(ghost.inert, true)
+      assert.equal(screen.queryByRole('button', { name: 'a' }), null)
+      triggerResize(ghost, 500)
+      act(() => triggerResize(document.querySelector('.b')!, 120))
+      assert.equal(box().style.height, '120px')
+      // A fade bubbling from inside it does not end it; its own does.
+      fireEvent.animationEnd(ghost.querySelector('button')!)
+      assert.equal(ghost.isConnected, true)
+      fireEvent.animationEnd(ghost)
+      assert.equal(ghost.isConnected, false)
+      assert.deepEqual(
+        [...box().children].map((child) => child.className),
+        ['b'],
+      )
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('drops the swapped-out content at once when it has no fade (no styles)', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key}>
+          {key}
+        </div>
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    act(() => triggerResize(document.querySelector('.a')!, 80))
+    box().style.transitionDuration = '220ms'
+    rerender(draw('b'))
+    assert.equal(document.querySelector('.a'), null)
+    box().style.transitionDuration = '0s'
+    rerender(draw('c'))
+    assert.equal(document.querySelector('.b'), null)
+  })
+
+  it('cross-fades a swap under Reduce Motion, the height going straight to the new content’s', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    try {
+      const draw = (key: string): JSX.Element => (
+        <Resize>
+          <div key={key} className={key}>
+            {key}
+          </div>
+        </Resize>
+      )
+      const { rerender } = render(draw('a'))
+      const old = document.querySelector('.a') as HTMLElement
+      act(() => triggerResize(old, 80))
+      // Reduce Motion: no height transition, only the fades.
+      box().style.transitionDuration = '0s'
+      rerender(draw('b'))
+      // The old content stays over the new one while it fades out ...
+      assert.deepEqual(
+        [...box().children].map((child) => child.className),
+        ['b', 'a'],
+      )
+      assert.equal(old.dataset.ghost, '')
+      assert.equal(old.inert, true)
+      // ... and the box's height is not held at the old content's.
+      assert.equal(box().style.height, '')
+      assert.equal(box().hasAttribute('data-resizing'), false)
+      act(() => triggerResize(document.querySelector('.b')!, 40))
+      assert.equal(box().style.height, '')
+      assert.equal(box().hasAttribute('data-resizing'), false)
+      fireEvent.animationEnd(old)
+      assert.equal(old.isConnected, false)
+      assert.deepEqual(
+        [...box().children].map((child) => child.className),
+        ['b'],
+      )
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('follows content that is itself moving its height, as drawn, instead of chasing it', () => {
+    render(
+      <Resize>
+        <div className="a">
+          <div className="m-grow">inner</div>
+        </div>
+      </Resize>,
+    )
+    const content = document.querySelector('.a')!
+    const inner = document.querySelector('.m-grow')!
+    act(() => triggerResize(content, 60))
+    box().style.transitionDuration = '220ms'
+    const moving = (
+      property: string,
+      target: Element,
+      playState = 'running',
+    ): Animation =>
+      ({
+        transitionProperty: property,
+        effect: { target },
+        playState,
+      }) as unknown as Animation
+    let animations: Animation[] = [moving('grid-template-rows', inner)]
+    const element = box() as HTMLElement & {
+      getAnimations: (options?: GetAnimationsOptions) => Animation[]
+    }
+    const asked: Array<GetAnimationsOptions | undefined> = []
+    element.getAnimations = (options): Animation[] => {
+      asked.push(options)
+      return animations
+    }
+    // A Reveal growing inside: each frame's height is followed at auto.
+    for (const height of [70, 90, 140]) {
+      act(() => triggerResize(content, height))
+      assert.equal(box().style.height, '')
+      assert.equal(box().hasAttribute('data-resizing'), false)
+    }
+    assert.deepEqual(asked[0], { subtree: true })
+    // A nested Resize's own height transition is followed the same way.
+    animations = [moving('height', inner)]
+    act(() => triggerResize(content, 180))
+    assert.equal(box().style.height, '')
+    // So is the step it ends on, in the frame its transition has finished.
+    animations = []
+    act(() => triggerResize(content, 186))
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+    // Its own transition, a finished one, a fade or a colour is no such motion.
+    for (const other of [
+      moving('height', box()),
+      moving('height', inner, 'finished'),
+      moving('opacity', inner),
+      {
+        effect: { target: inner },
+        playState: 'running',
+      } as unknown as Animation,
+    ]) {
+      animations = [other]
+      box().style.height = ''
+      act(() => triggerResize(content, 100))
+      act(() => triggerResize(content, 200))
+      assert.equal(box().style.height, '200px')
+      fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    }
+  })
+
+  it('stays at auto with no transition, and stops observing when removed', () => {
+    const { unmount } = render(
+      <Resize>
+        <div className="a">one</div>
+      </Resize>,
+    )
+    const content = document.querySelector('.a')!
+    act(() => triggerResize(content, 60))
+    act(() => triggerResize(content, 160))
+    assert.equal(box().style.height, '')
+    const before = resizeObservers.size
+    unmount()
+    assert.equal(resizeObservers.size, before - 1)
   })
 })

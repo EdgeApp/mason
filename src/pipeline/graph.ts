@@ -128,6 +128,8 @@ export interface SetupContext {
   commit: string
   trigger: TriggerKind
   params: Record<string, ParamValue>
+  /** The app ID the run was requested for: `m.app`. */
+  app?: string
 }
 
 export class GraphError extends Error {}
@@ -410,6 +412,8 @@ export class Recorder {
   private count = 0
   private buildOptions = false
   private readonly refs = new Map<string, Map<string, string[]>>()
+  /** Whether setup read `m.app`: a branch probe evaluates it again per app ID only then. */
+  appRead = false
 
   constructor(
     readonly context: SetupContext,
@@ -499,6 +503,14 @@ export class Recorder {
       trigger: this.context.trigger,
       params: Object.freeze({ ...this.context.params }),
     }
+    const app = this.context.app
+    Object.defineProperty(m, 'app', {
+      enumerable: true,
+      get: (): string | undefined => {
+        this.appRead = true
+        return app
+      },
+    })
     return new Proxy(Object.freeze(m) as Setup, {
       get(target, property, receiver): unknown {
         if (

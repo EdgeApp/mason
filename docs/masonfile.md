@@ -441,6 +441,58 @@ params: {
 Values are validated by the master before the run starts and are visible in
 setup (`m.params`) and stages (`ctx.run.params`). Parameters are not secrets.
 
+### The run's app ID
+
+A run requested for one of the project's app IDs (Request run's App ID, or
+`appId` on [`POST /api/v2/runs`](api.md#post-apiv2runs)) carries it to setup
+as `m.app` and to each stage as `ctx.run.app`. A push, a schedule, and a
+request with no app ID (Request run's "Masonfile decides") leave both
+undefined. A run that an `after` trigger starts, or that a push's `build`
+starts on the same commit, carries the app ID of the run it follows, so a
+chain begun for one app ID stays on it. An `after` run whose workflow lists
+other app IDs, and not that one, in its stages' `publishes` or
+`buildNumbers` starts with none instead, and its Masonfile decides. A
+Masonfile may read it; none has to.
+A setup with an app ID records its own graph, which stands for the branch
+only where no run without one has recorded a graph: schedules and
+`deviceRegistered` read a branch's newest graph recorded without an app ID
+first, and a request's parameters are checked against a graph recorded with
+the same app ID, or none.
+
+```ts fragment
+const app = m.app ?? (m.branch === 'develop' ? 'app.edge.develop' : 'co.edgesecure.app')
+```
+
+After setup, the master checks the requested app ID against the workflow it
+recorded:
+
+- If no stage of the workflow (in `stages` or `post`) lists any app ID in
+  `publishes` or `buildNumbers` (a release, a script or deploy workflow), the
+  run goes on: the app ID was only passed to the Masonfile.
+- Otherwise some stage must list the requested app ID in `publishes` or
+  `buildNumbers`. If none does, the run fails at setup with
+  "`<workflow>` on `<branch>` does not build `<app ID>`", and no stage runs.
+
+The app ID filters nothing in a run that passes: every stage the Masonfile
+declares runs. Requests for two app IDs on one commit each run their own
+setup and check.
+
+To suggest, in Request run, only the branches that build an app ID, a
+workflow's first run and each new default-branch commit's run also evaluate
+`setup` once for each branch the project's rules allow, with that branch as
+`m.branch`, no app ID, `m.trigger` `'request'` and default parameters. Where
+`setup` reads `m.app`, the branch is evaluated again with each app ID. A
+branch builds the app IDs the workflow then lists in a stage's `publishes`
+or `buildNumbers`, and, where it lists none, every app ID, as the check
+after setup lets such a run go on. These evaluations print nothing to the setup log (one
+line says how many branches were checked), have 20 seconds in all, and never
+fail the run: one starts only while more of that time, and of the setup's
+own timeout, is left than the longest evaluation so far took, the run's own
+`setup` included. A branch whose `setup` throws is left unchecked. So `setup`
+should stay quick and change nothing outside the graph it records. The map,
+its limits and how the list reads it are in the
+[branches route](api.md#project-routes).
+
 ## 4. Stages and ordering
 
 ```ts fragment
@@ -763,8 +815,9 @@ export async function android(ctx: Stage) {
   it with `await ctx.output(name)`, typed by the caller:
   `await ctx.output<{ version: string }>('test')`.
 - `ctx.run` — `{ id, number, workflow, branch, commit, trigger, params, url,
-  changes }`, where `changes` lists the commits (`{ sha, subject, author }`)
-  since the workflow's last successful run on this branch.
+  changes, app? }`, where `changes` lists the commits (`{ sha, subject, author }`)
+  since the workflow's last successful run on this branch, and `app` is
+  [the run's app ID](#the-runs-app-id), when it was requested for one.
 - `ctx.stage` — `{ name, attempt, matrix }`. `ctx.node` — `{ name, type, os, xcode?,
   arch, labels }`. `ctx.workspace` — the checkout directory.
 

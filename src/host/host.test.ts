@@ -346,7 +346,13 @@ describe('Host cache schema', () => {
             .prepare("SELECT value FROM host_meta WHERE key='host_schema'")
             .get() as { value: string }
         ).value,
-        '12',
+        '13',
+      )
+      // Schema 13: the app ID each run was requested for.
+      assert(
+        (db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>)
+          .map((column) => column.name)
+          .includes('app_id'),
       )
       // Schema 9: the key verifiers, kept on a replay, and a revision of 0,
       // so the next sync is a snapshot that brings every key.
@@ -402,6 +408,33 @@ describe('Host cache schema', () => {
       )
     } finally {
       await again.stop()
+    }
+  })
+})
+
+describe('Host cache run numbers', () => {
+  it('reads the numbers of the runs it holds, in one query, and none for an unknown run', async () => {
+    const dir = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'runs-'),
+    )
+    const runtime = new HostRuntime({ dir, link: (): undefined => undefined })
+    try {
+      const cache = runtime.cache
+      const insert = cache.db.prepare(
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,params,actor) VALUES(?,1,'build',?,'master','manual','succeeded',1,'{}','paul')",
+      )
+      insert.run('job-a', 512)
+      insert.run('job-b', 7)
+      assert.deepEqual(cache.runNumbers([]), new Map())
+      assert.deepEqual(
+        cache.runNumbers(['job-a', 'job-b', 'job-gone']),
+        new Map([
+          ['job-a', 512],
+          ['job-b', 7],
+        ]),
+      )
+    } finally {
+      await runtime.stop()
     }
   })
 })
@@ -2059,6 +2092,35 @@ describe('Plain emails on the host', () => {
           cache.db
             .prepare("SELECT 1 FROM sqlite_master WHERE name='masonfiles'")
             .get(),
+        )
+        assert.equal(cache.revision(), 0)
+      } finally {
+        cache.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('host schema 13 adds each run’s app ID and resyncs, so runs synced before it get theirs', () => {
+    const dir = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'host-v13-'),
+    )
+    try {
+      new HostCache(dir).close()
+      const file = path.join(dir, 'host-cache.sqlite')
+      const old = new DatabaseSync(file)
+      old.exec(`ALTER TABLE jobs DROP COLUMN app_id;
+        UPDATE host_meta SET value='12' WHERE key='host_schema';
+        UPDATE host_meta SET value='30' WHERE key='revision';`)
+      old.close()
+      const cache = new HostCache(dir)
+      try {
+        assert.ok(
+          cache.db
+            .prepare('PRAGMA table_info(jobs)')
+            .all()
+            .some((column) => column.name === 'app_id'),
         )
         assert.equal(cache.revision(), 0)
       } finally {

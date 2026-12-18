@@ -1288,6 +1288,52 @@ describe('Install grants on a distribution store', () => {
     )
   })
 
+  it('names each build’s run number from the lookup, and none without a run or for a run no longer held', async () => {
+    const held = publish('android', 'master', '1')
+    const gone = publish('android', 'master', '2')
+    const runless = publish('android', 'master', '3')
+    store.db.prepare('UPDATE builds SET run=? WHERE id=?').run('run-1', held.id)
+    store.db.prepare('UPDATE builds SET run=? WHERE id=?').run('run-9', gone.id)
+    const asked: string[][] = []
+    const source = new StoreCatalogSource(store, {
+      session: user.session,
+      runNumbers: (ids): Map<string, number> => {
+        asked.push([...ids].sort())
+        return new Map([['run-1', 512]])
+      },
+    })
+    const branch = await source.branch(
+      user.account.id,
+      app,
+      branchKey('master'),
+      'android',
+    )
+    const numbers = new Map(
+      branch.builds.map((build) => [build.id, build.runNumber]),
+    )
+    assert.equal(numbers.get(held.id), 512)
+    assert.equal(numbers.get(gone.id), null)
+    assert.equal(numbers.get(runless.id), null)
+    // One lookup for the page's runs; none for a page of no runs, or no lookup.
+    assert.deepEqual(asked, [['run-1', 'run-9']])
+    const ios = await source.branch(
+      user.account.id,
+      app,
+      branchKey('master'),
+      'ios',
+    )
+    assert.deepEqual(ios.builds, [])
+    assert.equal(asked.length, 1)
+    const plain = new StoreCatalogSource(store, { session: user.session })
+    const unnumbered = await plain.branch(
+      user.account.id,
+      app,
+      branchKey('master'),
+      'android',
+    )
+    assert(unnumbered.builds.every((build) => build.runNumber === null))
+  })
+
   it('refuses grants and devices to an account without tester access, and lists every device to an administrator', async () => {
     const build = publish('android')
     const pending = accounts.login({ ...identity, subject: 'pending' })
