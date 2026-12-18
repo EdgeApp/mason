@@ -284,6 +284,14 @@ const sortedParams = (params: Record<string, unknown>): string =>
   )
 
 /**
+ * SQL for the app ID a kept graph was recorded for (`graphs` row `alias`),
+ * NULL for none: every run sharing a graph key has its app ID, which the key
+ * hashes in. Found through `jobs_graph`.
+ */
+const graphApp = (alias: string): string =>
+  `(SELECT j.app_id FROM jobs j WHERE j.graph_key=${alias}.key LIMIT 1)`
+
+/**
  * The app IDs a graph's own workflow lists in a stage's (in `stages` or
  * `post`) `publishes` or `buildNumbers`, each with its `graph_apps` kind.
  */
@@ -3016,13 +3024,18 @@ export class Scheduler {
           })
   }
 
-  /** The newest recorded graph of each branch of a project. */
+  /**
+   * The newest recorded graph of each branch of a project that a run with no
+   * app ID recorded, else its newest: a setup with `m.app` set may declare
+   * other workflows and triggers, so one app ID's graph never stands for the
+   * branch while an unscoped one is kept.
+   */
   private branchGraphs(
     project: Project,
   ): Array<{ branch: string; commit: string; graph: Graph }> {
     return this.db
       .prepare(
-        'SELECT g.branch,g.commit_sha,g.graph FROM graphs g WHERE g.project_id=? AND g.created=(SELECT MAX(created) FROM graphs WHERE project_id=g.project_id AND branch=g.branch)',
+        `SELECT g.branch,g.commit_sha,g.graph FROM graphs g JOIN (SELECT key, ROW_NUMBER() OVER (PARTITION BY branch ORDER BY ${graphApp('graphs')} IS NOT NULL, created DESC) AS n FROM graphs WHERE project_id=?) w ON w.key=g.key WHERE w.n=1`,
       )
       .all(project.id)
       .map((row) => ({
@@ -3139,11 +3152,13 @@ export class Scheduler {
     } catch (error) {
       throw new RunRefused((error as Error).message)
     }
+    // Only a setup with the same app ID (or none) declares the parameters
+    // this run's setup will check: with `m.app` set it may declare others.
     const known = this.db
       .prepare(
-        'SELECT graph FROM graphs WHERE project_id=? AND commit_sha=? AND workflow=? ORDER BY branch=? DESC, created DESC LIMIT 1',
+        `SELECT g.graph FROM graphs g WHERE g.project_id=? AND g.commit_sha=? AND g.workflow=? AND ${graphApp('g')} IS ? ORDER BY g.branch=? DESC, g.created DESC LIMIT 1`,
       )
-      .get(project.id, commit!, workflowName, branch)
+      .get(project.id, commit!, workflowName, input.appId ?? null, branch)
     const workflow =
       known == null
         ? undefined
