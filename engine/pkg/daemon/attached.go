@@ -222,6 +222,12 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		// JavaScript http reaches none of the host's own addresses.
 		HostRestricted: hostRestricted(CallerFrom(ctx)),
 	}
+	if cfg.Maintenance {
+		// MaintenanceStatus wakes the phone itself once the attach is up.
+		if skipper, ok := core.Unwrap(driver).(SessionStartWakeSkipper); ok {
+			skipper.SkipSessionStartWake()
+		}
+	}
 	session, err := executor.NewSession(base, driver, rc, sc)
 	if err != nil {
 		cleanup()
