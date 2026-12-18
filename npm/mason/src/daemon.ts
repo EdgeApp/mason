@@ -153,6 +153,16 @@ export interface LeaseOptions {
    * defaults). `false` only reserves it.
    */
   attach?: AttachOptions | false
+  /**
+   * Names this one attempt to get a lease (default a fresh UUID over TCP).
+   * For 10 minutes the engine answers a repeated id with the first call's
+   * answer, whatever it was: a grant even after its lease was released, and a
+   * refusal such as DEVICE_IN_USE even when the repeat names another device.
+   * So repeat an id only to learn the outcome of a call whose answer was
+   * lost; a new lease, another device, or another try after a refusal needs
+   * a new id. An empty id is a TypeError.
+   */
+  requestId?: string
   signal?: AbortSignal
 }
 
@@ -207,6 +217,11 @@ export class Mason {
   readonly leaseKey: string
   /** The handles holding the leases this process took, by lease id; `close()` releases them. */
   private readonly leased = new Map<string, MasonDevice>()
+  /**
+   * Every handle bound to a lease, owned or not, by lease id. One that
+   * releases itself leaves; the others stay until `release()` clears them.
+   */
+  private readonly bound = new Map<string, Set<MasonDevice>>()
   // A serial previously returned by this client can still be held by a caller.
   // Keep those aliases even when leases.json cannot be written.
   private readonly emulatorAliases = new Map<string, Set<string>>()
@@ -461,12 +476,15 @@ export class Mason {
    * request. The lease is a fixed window (`ttlSec`); nothing renews it on
    * its own (`device.renew()` does). It is recorded in
    * `<home>/leases.json`, like `mason lease`, and ends with
-   * `device.release()` or `close()`.
+   * `device.release()`, `release(lease.id)` or `close()`. A call repeated
+   * with the same `requestId` resolves with the lease the first one got.
    */
   async lease(opts: LeaseOptions): Promise<MasonDevice> {
     if (!opts || (opts.device === undefined) === (opts.select === undefined)) {
       throw new TypeError('lease() needs a device or a select, not both')
     }
+    if (opts.requestId === '')
+      throw new TypeError('lease() needs a requestId that is not empty')
     if (!this.info?.hub)
       await this.status({ signal: opts.signal }).then(
         (st) => (this.info = st.daemon),
@@ -499,7 +517,8 @@ export class Mason {
       method: 'POST',
       body,
       signal,
-      requestId: this.transport.tcp ? randomUUID() : undefined,
+      requestId:
+        opts.requestId ?? (this.transport.tcp ? randomUUID() : undefined),
     })
     const lease = res.lease
     this.transport.leases.set(lease.device, lease.id)
@@ -657,6 +676,48 @@ export class Mason {
     )
   }
 
+  /**
+   * End a lease by its id, with or without a handle on its device: one a
+   * `lease()` whose answer was lost took, or one another process recorded.
+   * The lease is forgotten (by this client, by every handle of it bound to
+   * the lease, and in `<home>/leases.json`) once the hub has ended it or
+   * answers that it is already gone, which resolves too. Any other failure
+   * rejects and keeps it, so it can be released again. Resolves with a cloud
+   * device's minutes, as `device.release()` does.
+   */
+  async release(
+    leaseId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ deviceMinutes?: DeviceMinutes }> {
+    if (!leaseId) throw new TypeError('release() needs a lease id')
+    let minutes: DeviceMinutes | undefined
+    try {
+      const res = await this.transport.json<
+        Envelope & { deviceMinutes?: DeviceMinutes }
+      >(`/v1/leases/${encodeURIComponent(leaseId)}`, {
+        method: 'DELETE',
+        signal: this.sig(opts.signal),
+      })
+      minutes = res.deviceMinutes
+    } catch (err) {
+      // LEASE_NOT_FOUND is not an ErrorCode, so the codes compare as strings.
+      const code: string | undefined =
+        err instanceof MasonError ? err.code : undefined
+      if (code !== 'LEASE_EXPIRED' && code !== 'LEASE_NOT_FOUND') throw err
+    }
+    const handles = new Set(this.bound.get(leaseId))
+    const owned = this.leased.get(leaseId)
+    if (owned) handles.add(owned)
+    for (const dev of handles) {
+      dev.unbindLease()
+      dev.info = { ...dev.info, attached: false }
+    }
+    this.leased.delete(leaseId)
+    this.bound.delete(leaseId)
+    await this.forgetLease({ id: leaseId })
+    return minutes ? { deviceMinutes: minutes } : {}
+  }
+
   private async bindDevice(
     info: DeviceInfo,
     lease: Lease,
@@ -693,11 +754,17 @@ export class Mason {
         await this.recordLease(l, undefined, false)
       },
       reattach: cfg && ((base, sig) => this.openAttach(base, cfg, sig)),
-      onRelease: async (_d, l) => {
+      onRelease: async (d, l) => {
         this.leased.delete(l.id)
+        const rest = this.bound.get(l.id)
+        rest?.delete(d)
+        if (rest?.size === 0) this.bound.delete(l.id)
         await this.forgetLease(l)
       },
     })
+    const handles = this.bound.get(lease.id)
+    if (handles) handles.add(dev)
+    else this.bound.set(lease.id, new Set([dev]))
     if (owned) this.leased.set(lease.id, dev)
     return dev
   }

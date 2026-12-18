@@ -24,9 +24,13 @@ import { isRetryableError, isRetryableResponse } from '../dist/esm/transport.js'
 
 /** @type {{method: string, url: string, headers: http.IncomingHttpHeaders, body: any}[]} */
 let requests = []
-/** What the next step-running requests do: 'drop' | 'peer' | 'gateway' | 'device-error'. */
+/** What the next step-running requests do: 'drop' | 'peer' | 'expired' | 'gateway' | 'device-error'. */
 let plan = []
-/** What the next lease DELETEs answer: 'fail' (a 500 INTERNAL) | 'expired' | undefined (ok). */
+/** What the next lease POSTs do: 'drop' (grant it, then lose the answer) | undefined (ok). */
+let leasePlan = []
+/** The lease granted to each request id: a repeated id gets the same one, as from the engine. */
+let grants = new Map()
+/** What the next lease DELETEs answer: 'fail' (a 500 INTERNAL) | 'expired' | 'not-found' | 'minutes' | undefined (ok). */
 let releasePlan = []
 /** True to answer /v1/status as a hub. */
 let asHub = false
@@ -72,11 +76,15 @@ function handler(req, res) {
       )
     }
     if (url.pathname === '/v1/leases' && req.method === 'POST') {
+      const requestId = req.headers['x-maestro-request-id']
+      const lease = grants.get(requestId) ?? `lease-${grants.size + 1}`
+      grants.set(requestId, lease)
+      if (leasePlan.shift() === 'drop') return req.socket.destroy()
       return send(
         200,
         ok({
           lease: {
-            id: 'lease-1',
+            id: lease,
             device: 'mock-1',
             expiresAt: '2099-01-01T00:00:00Z',
             ttlSec: 600,
@@ -99,6 +107,14 @@ function handler(req, res) {
           exitCode: 5,
           error: { code: 'LEASE_EXPIRED', message: 'gone' },
         })
+      if (next === 'not-found')
+        return send(404, {
+          ok: false,
+          exitCode: 4,
+          error: { code: 'LEASE_NOT_FOUND', message: 'no such lease' },
+        })
+      if (next === 'minutes')
+        return send(200, ok({ deviceMinutes: { total: 3 } }))
       return send(200, ok({}))
     }
     if (url.pathname.endsWith('/attach'))
@@ -116,6 +132,12 @@ function handler(req, res) {
           message: 'hub-a is down',
           details: { hub: 'hub-a' },
         },
+      })
+    if (next === 'expired')
+      return send(409, {
+        ok: false,
+        exitCode: 5,
+        error: { code: 'LEASE_EXPIRED', message: 'gone' },
       })
     if (next === 'gateway') return send(502, '<html>bad gateway</html>')
     if (next === 'device-error')
@@ -182,6 +204,8 @@ after(() => {
 beforeEach(() => {
   requests = []
   plan = []
+  leasePlan = []
+  grants = new Map()
   releasePlan = []
   asHub = false
   delete process.env.MAESTRO_D_HUB
@@ -744,5 +768,195 @@ describe('release', () => {
         else process.env[key] = value
       }
     }
+  })
+})
+
+/** Run `body` against the hub with a home of its own, so its leases.json starts empty. */
+async function onHub(name, body) {
+  const lf = await import('../dist/esm/leasefile.js')
+  const saved = process.env.MASON_DAEMON_HOME
+  const home = path.join(tmp, name)
+  fs.mkdirSync(home, { recursive: true })
+  process.env.MASON_DAEMON_HOME = process.env.MAESTRO_D_HOME = home
+  asHub = true
+  const md = await Mason.connect({ url: `http://${addr}` })
+  try {
+    await body(md, (device) => lf.findLease(md.leaseKey, device)?.id)
+  } finally {
+    await md.close()
+    process.env.MASON_DAEMON_HOME = process.env.MAESTRO_D_HOME = saved
+  }
+}
+
+const leasePosts = () =>
+  requests.filter((r) => r.method === 'POST' && r.url === '/v1/leases')
+const leaseDeletes = () => requests.filter((r) => r.method === 'DELETE')
+const MOCK = { select: { platform: 'mock' }, attach: false }
+
+describe('lease({requestId})', () => {
+  test('two calls with one id send the same header and get the same lease', async () => {
+    await onHub('request-id-home', async (md) => {
+      const a = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const b = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      assert.deepEqual(
+        leasePosts().map((r) => r.headers['x-maestro-request-id']),
+        ['attempt-1', 'attempt-1'],
+      )
+      assert.equal(a.lease.id, 'lease-1')
+      assert.equal(b.lease.id, 'lease-1')
+      const c = await md.lease({ ...MOCK, requestId: 'attempt-2' })
+      assert.equal(c.lease.id, 'lease-2')
+    })
+  })
+
+  test('a lease whose answer is lost is sent again with the same id', async () => {
+    await onHub('request-id-reset-home', async (md) => {
+      leasePlan = ['drop']
+      const dev = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      assert.equal(dev.lease.id, 'lease-1')
+      assert.deepEqual(
+        leasePosts().map((r) => r.headers['x-maestro-request-id']),
+        ['attempt-1', 'attempt-1'],
+      )
+    })
+  })
+
+  test('without one, each call sends a UUID of its own', async () => {
+    await onHub('request-id-default-home', async (md) => {
+      await md.lease(MOCK)
+      await md.lease(MOCK)
+      const ids = leasePosts().map((r) => r.headers['x-maestro-request-id'])
+      assert.equal(ids.length, 2)
+      assert.notEqual(ids[0], ids[1])
+      for (const id of ids) assert.match(id, /^[0-9a-f-]{36}$/)
+    })
+  })
+
+  test('an empty one is a TypeError and sends nothing', async () => {
+    await onHub('request-id-empty-home', async (md) => {
+      requests = []
+      await assert.rejects(md.lease({ ...MOCK, requestId: '' }), TypeError)
+      assert.equal(requests.length, 0)
+    })
+  })
+})
+
+describe('release(leaseId)', () => {
+  test('ends the lease, drops it from leases.json and stops sending it', async () => {
+    await onHub('release-id-home', async (md, onFile) => {
+      const dev = await md.lease(MOCK)
+      await dev.tapOn('A')
+      assert.equal(requests.at(-1).headers['x-maestro-lease'], 'lease-1')
+      assert.equal(onFile('mock-1'), 'lease-1')
+
+      assert.deepEqual(await md.release('lease-1'), {})
+      assert.deepEqual(
+        leaseDeletes().map((r) => r.url),
+        ['/v1/leases/lease-1'],
+      )
+      assert.equal(onFile('mock-1'), undefined)
+      await dev.tapOn('B')
+      assert.equal(requests.at(-1).headers['x-maestro-lease'], undefined)
+    })
+  })
+
+  test('needs no handle, encodes the id and answers the device minutes', async () => {
+    await onHub('release-id-bare-home', async (md) => {
+      releasePlan = ['minutes']
+      assert.deepEqual(await md.release('a/b c'), {
+        deviceMinutes: { total: 3 },
+      })
+      assert.equal(leaseDeletes()[0].url, '/v1/leases/a%2Fb%20c')
+    })
+  })
+
+  test('clears every handle on the lease with one DELETE, and close() sends no other', async () => {
+    await onHub('release-id-handles-home', async (md) => {
+      const a = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const b = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const c = await md.attach({ device: 'mock-1' })
+      const handles = [a, b, c]
+      for (const dev of handles) assert.equal(dev.lease?.id, 'lease-1')
+      assert.equal(c.info.attached, true)
+
+      await md.release('lease-1')
+      for (const dev of handles) {
+        assert.equal(dev.lease, undefined)
+        assert.equal(dev.info.attached, false)
+      }
+      for (const dev of handles) await dev.release()
+      await md.close()
+      assert.equal(leaseDeletes().length, 1)
+    })
+  })
+
+  test('clears the handles left after one of them released itself', async () => {
+    await onHub('release-id-sibling-home', async (md) => {
+      const a = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const b = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const c = await md.attach({ device: 'mock-1' })
+      await a.release()
+      assert.equal(a.lease, undefined)
+      // A handle's own release() leaves the other handles as they are.
+      assert.equal(b.lease?.id, 'lease-1')
+      assert.equal(c.lease?.id, 'lease-1')
+
+      releasePlan = ['expired']
+      await md.release('lease-1')
+      assert.equal(b.lease, undefined)
+      assert.equal(c.lease, undefined)
+      assert.equal(c.info.attached, false)
+    })
+  })
+
+  test('clears every handle after a request found the lease expired', async () => {
+    await onHub('release-id-step-expired-home', async (md) => {
+      const a = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const b = await md.lease({ ...MOCK, requestId: 'attempt-1' })
+      const c = await md.attach({ device: 'mock-1' })
+      plan = ['expired']
+      await assert.rejects(a.tapOn('A'), (err) =>
+        isMasonError(err, 'LEASE_EXPIRED'),
+      )
+
+      releasePlan = ['expired']
+      await md.release('lease-1')
+      for (const dev of [a, b, c]) assert.equal(dev.lease, undefined)
+    })
+  })
+
+  for (const answer of ['expired', 'not-found']) {
+    test(`a lease already gone (${answer}) resolves and is forgotten`, async () => {
+      await onHub(`release-id-${answer}-home`, async (md, onFile) => {
+        const dev = await md.lease(MOCK)
+        releasePlan = [answer]
+        assert.deepEqual(await md.release('lease-1'), {})
+        assert.equal(dev.lease, undefined)
+        assert.equal(onFile('mock-1'), undefined)
+      })
+    })
+  }
+
+  test('any other failure rejects and keeps the lease, so it can be released again', async () => {
+    await onHub('release-id-fail-home', async (md, onFile) => {
+      const dev = await md.lease(MOCK)
+      releasePlan = ['fail']
+      await assert.rejects(md.release('lease-1'), (err) =>
+        isMasonError(err, 'INTERNAL'),
+      )
+      assert.equal(dev.lease?.id, 'lease-1')
+      assert.equal(onFile('mock-1'), 'lease-1')
+      await md.release('lease-1')
+      assert.equal(dev.lease, undefined)
+      assert.equal(onFile('mock-1'), undefined)
+    })
+  })
+
+  test('an empty id is a TypeError and sends nothing', async () => {
+    await onHub('release-id-empty-home', async (md) => {
+      requests = []
+      await assert.rejects(md.release(''), TypeError)
+      assert.equal(requests.length, 0)
+    })
   })
 })
