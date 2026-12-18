@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -611,6 +612,7 @@ type RunConfig struct {
 	TypingFrequency    int    // WDA typing frequency in keys/sec (0 = use WDA default of 60)
 	TeamID             string // Apple Development Team ID for WDA code signing
 	WDABundleID        string // Custom WDA bundle identifier
+	WDALauncher        string // auto, xcode, or installed
 
 	// Emulator/Simulator management
 	StartEmulator     string // AVD name to start (e.g., Pixel_7_API_33)
@@ -868,6 +870,7 @@ func runTest(c *cli.Context) error {
 		TypingFrequency:    getInt("typing-frequency"),
 		TeamID:             getString("team-id"),
 		WDABundleID:        getString("wda-bundle-id"),
+		WDALauncher:        getString("wda-launcher"),
 		StartEmulator:      getString("start-emulator"),
 		StartSimulator:     getString("start-simulator"),
 		AutoStartEmulator:  getBool("auto-start-emulator"),
@@ -1069,7 +1072,11 @@ func executeTest(cfg *RunConfig) error {
 		if !isSimTarget && !anyIOSTargetAvailable(cfg) {
 			return errors.New(noIOSTargetMessage())
 		}
-		if cfg.TeamID == "" && !isSimTarget {
+		launcher, err := selectWDALauncher(cfg.WDALauncher, runtime.GOOS, isSimTarget)
+		if err != nil {
+			return err
+		}
+		if cfg.TeamID == "" && !isSimTarget && launcher == "xcode" {
 			return fmt.Errorf("iOS on a real device requires --team-id to code-sign the runner\n" +
 				"Usage: maestro-runner --platform ios --team-id <APPLE_TEAM_ID> test <flow-files>\n" +
 				"Note: --team-id is not required for simulators.\n" +

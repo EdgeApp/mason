@@ -125,6 +125,7 @@ func attachToRunConfig(id string, cfg daemon.AttachConfig) *RunConfig {
 		Env:                cfg.Env,
 		TeamID:             cfg.TeamID,
 		WDABundleID:        cfg.WDABundleID,
+		WDALauncher:        cfg.WDALauncher,
 		NoAppInstall:       cfg.NoAppInstall,
 		NoDriverInstall:    cfg.NoDriverInstall,
 		DriverStartTimeout: cfg.DriverStartTimeout,

@@ -57,7 +57,7 @@ func TestTargetHubTestArguments(t *testing.T) {
 func TestHubTestAttachOptions(t *testing.T) {
 	cfg := RunConfig{
 		Platform: "ios", AppFile: "checkout.app", AppID: "test.app", Env: map[string]string{"F": "1"},
-		TeamID: "team", WDABundleID: "wda.bundle", DriverStartTimeout: 22, ConditionTimeout: 310,
+		TeamID: "team", WDABundleID: "wda.bundle", WDALauncher: "installed", DriverStartTimeout: 22, ConditionTimeout: 310,
 		StepDelay: 8, TypingFrequency: 11, NoAppInstall: true, NoDriverInstall: true,
 		NoFlutterFallback: true, AndroidTCPForward: true,
 	}
@@ -67,7 +67,7 @@ func TestHubTestAttachOptions(t *testing.T) {
 	}
 	got := attachToRunConfig("SIM-UP", attach)
 	if got.Platform != cfg.Platform || got.AppFile != cfg.AppFile || got.AppID != cfg.AppID || !reflect.DeepEqual(got.Env, cfg.Env) ||
-		got.TeamID != cfg.TeamID || got.WDABundleID != cfg.WDABundleID || got.DriverStartTimeout != cfg.DriverStartTimeout ||
+		got.TeamID != cfg.TeamID || got.WDABundleID != cfg.WDABundleID || got.WDALauncher != cfg.WDALauncher || got.DriverStartTimeout != cfg.DriverStartTimeout ||
 		got.ConditionTimeout != cfg.ConditionTimeout || got.StepDelay != cfg.StepDelay || got.TypingFrequency != cfg.TypingFrequency ||
 		!got.NoAppInstall || !got.NoDriverInstall || !got.NoFlutterFallback || !got.AndroidTCPForward {
 		t.Fatalf("hub driver settings: %+v", got)

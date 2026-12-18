@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -175,10 +176,12 @@ func newCaptureFixture(t *testing.T, simulators ...string) *captureFixture {
 	oldGOOS, oldList, oldValues, oldOpen := iosCaptureGOOS, iosListDevices, iosGetValues, iosCaptureOpen
 	oldNow, oldWait, oldRunner, oldInfo := iosCaptureNow, iosCaptureWait, newIOSWDARunner, devicectlDeviceInfo
 	oldCD, oldCtl := iosCoreDeviceOpen, iosDevicectlInfo
+	oldInstalledRunner := newInstalledIOSWDARunner
 	t.Cleanup(func() {
 		iosCaptureGOOS, iosListDevices, iosGetValues, iosCaptureOpen = oldGOOS, oldList, oldValues, oldOpen
 		iosCaptureNow, iosCaptureWait, newIOSWDARunner, devicectlDeviceInfo = oldNow, oldWait, oldRunner, oldInfo
 		iosCoreDeviceOpen, iosDevicectlInfo = oldCD, oldCtl
+		newInstalledIOSWDARunner = oldInstalledRunner
 	})
 	cdSess := capture.NewSession(idleSource{})
 	t.Cleanup(cdSess.Close)
@@ -230,6 +233,10 @@ func newCaptureFixture(t *testing.T, simulators ...string) *captureFixture {
 		return f.dev
 	}
 	newIOSWDARunner = func(udid, team, bundle string) iosWDARunner { return f.runner }
+	// Capture tests own a fake runner on either host-selected launcher path.
+	newInstalledIOSWDARunner = func(udid, bundle string) iosWDARunner {
+		return newIOSWDARunner(udid, "", bundle)
+	}
 	devicectlDeviceInfo = func(udid string) (wda.DevicectlDevice, error) {
 		f.log.add("device-info")
 		return wda.DevicectlDevice{Name: "iPhone13Pro", OSVersion: "26.6.1"}, f.devInfoErr
@@ -309,7 +316,21 @@ func TestIOSCapture_FailedAttachClosesCapture(t *testing.T) {
 			f.dev.res.Found = false
 			cfg := captureCfg(capturePhone)
 			tc.setup(f, cfg)
-			if _, _, err := CreateIOSDriver(cfg); err == nil {
+			_, cleanup, err := CreateIOSDriver(cfg)
+			if tc.name == "setup" && runtime.GOOS == "linux" {
+				// Linux auto uses the installed runner and must not require
+				// Xcode sources, even with NoDriverInstall false.
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanup()
+				if f.log.count("build") != 1 || f.log.count("start") != 1 || f.log.count("capture-close") != 1 {
+					t.Fatalf("installed setup/cleanup: %s", f.log.String())
+				}
+				return
+			}
+			if err == nil {
+				cleanup()
 				t.Fatal("attach succeeded")
 			}
 			if got := f.log.String(); !strings.HasSuffix(got, tc.tail) || f.log.count("capture-close") != 1 {
