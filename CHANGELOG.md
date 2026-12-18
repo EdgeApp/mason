@@ -4,6 +4,8 @@
 
 - added: `lease({ requestId })` in `@edge.app/mason` sends the caller's own request id, so a lease whose answer was lost can be asked for again and answers the grant Mason already made. The engine replays an id's answer, a refusal included, for 10 minutes.
 - added: `Mason.release(leaseId)` in `@edge.app/mason` ends a lease by its id, without a device handle. It resolves when the lease is already gone, and clears the lease from `leases.json` and from every handle the client has on it.
+- added: `MasonMaster` in `@edge.app/mason`, a typed client of the master's API: runs, builds, projects, secrets, test machines, addresses and snapshots, with an API key, a pin or a CA, retries and `MasonError`. `builds.download(id, path)` follows the master's one redirect to its storage and writes the file only once it is whole; one that receives nothing for `stallMs` fails with the new code `DOWNLOAD_STALLED`. `runs.request` takes the run's `appId`, and is sent again only when the connection was refused.
+- added: `@edge.app/mason-types/master`, the request and answer types of those routes, which `@edge.app/mason` exports too.
 
 ## 2.9.1 (2026-12-16)
 
