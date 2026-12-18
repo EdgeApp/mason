@@ -5,6 +5,7 @@ import { useState, type JSX } from 'react'
 import { popoverCalls, resizeObservers, triggerResize } from '../test/setup.js'
 import {
   COMBO_LIMIT,
+  COMBO_PAGE,
   ComboInput,
   comboGroups,
   type ComboInputProps,
@@ -570,6 +571,84 @@ describe('The combobox', () => {
     assert.equal(document.querySelector('.m-palette__group .m-t-eyebrow'), null)
   })
 
+  it('draws an unfiltered list a page at a time as it is scrolled, every option counted', () => {
+    const many = Array.from({ length: 2000 }, (_, n) => ({
+      value: `feature/${n}`,
+      at: 1_700_000_000 - n,
+      group: n < 10 ? 'Built' : 'Other branches',
+    }))
+    render(<Combo options={many} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Show branches' }))
+    const list = listbox()!
+    assert.equal(optionNames().length, COMBO_PAGE)
+    assert.equal(optionNames()[0], 'feature/0')
+    const last = document.querySelectorAll('[role="option"]')[COMBO_PAGE - 1]!
+    assert.equal(last.getAttribute('aria-posinset'), String(COMBO_PAGE))
+    assert.equal(last.getAttribute('aria-setsize'), '2000')
+    // Scrolled near its end, it draws the next page; far from it, nothing more.
+    const box = (top: number): void => {
+      Object.defineProperty(list, 'scrollTop', {
+        value: top,
+        configurable: true,
+      })
+      Object.defineProperty(list, 'clientHeight', {
+        value: 400,
+        configurable: true,
+      })
+      Object.defineProperty(list, 'scrollHeight', {
+        value: optionNames().length * 44,
+        configurable: true,
+      })
+      fireEvent.scroll(list)
+    }
+    box(0)
+    assert.equal(optionNames().length, COMBO_PAGE)
+    box(COMBO_PAGE * 44 - 700)
+    assert.equal(optionNames().length, 2 * COMBO_PAGE)
+    // ↑ from none wraps to the last option, which is drawn with the rows before it.
+    key(comboInput(), 'ArrowUp')
+    assert.equal(optionNames().length, 2000)
+    assert.equal(optionNames().at(-1), 'feature/1999')
+    // Typing caps it at fifty again, and a new open starts on the first page.
+    fireEvent.change(comboInput(), { target: { value: 'feature' } })
+    assert.equal(optionNames().length, COMBO_LIMIT)
+    key(comboInput(), 'Escape')
+    fireEvent.click(screen.getByRole('button', { name: 'Show branches' }))
+    assert.equal(optionNames().length, COMBO_PAGE)
+  })
+
+  it('re-renders only the rows whose active state flips as ↓ and the pointer move', () => {
+    // A row reads its option's time as it renders; nothing else does unfiltered.
+    let renders = 0
+    const many = Array.from({ length: 300 }, (_, n) => ({
+      value: `feature/${n}`,
+      get at(): number {
+        renders += 1
+        return 1_600_000_000 - n * 86_400
+      },
+    }))
+    render(<Combo options={many} />)
+    const input = comboInput()
+    key(input, 'ArrowDown')
+    const perRow = renders / COMBO_PAGE
+    assert.equal(Number.isInteger(perRow) && perRow > 0, true)
+    renders = 0
+    key(input, 'ArrowDown')
+    assert.equal(renders, perRow, 'the first row becomes active')
+    renders = 0
+    key(input, 'ArrowDown')
+    assert.equal(renders, 2 * perRow, 'one row leaves, one becomes active')
+    renders = 0
+    const row = document.querySelectorAll('[role="option"]')[7]!
+    fireEvent.mouseMove(row)
+    assert.equal(row.getAttribute('aria-selected'), 'true')
+    assert.equal(renders, 2 * perRow)
+    // The pointer moving within the active row changes nothing.
+    renders = 0
+    fireEvent.mouseMove(row)
+    assert.equal(renders, 0)
+  })
+
   it('moves with ↓/↑ over the options, picks one with Enter, and keeps typed text on Enter with none active', () => {
     const changes: string[] = []
     const reached: string[] = []
@@ -680,7 +759,7 @@ describe('The combobox', () => {
     assert.deepEqual(reached, ['Escape'])
   })
 
-  it('shows the list in the top layer under the input, and follows the input as the sheet changes size', () => {
+  it('shows the list in the top layer under the input, and follows the input as the sheet changes size', async () => {
     render(<Combo />)
     const input = comboInput()
     let rect = {
@@ -711,10 +790,38 @@ describe('The combobox', () => {
     )!
     act(() => triggerResize(surface, 500))
     assert.equal(list.style.top, '234px')
-    // A scroll or a resize places it too.
+    // A scroll that moves the input places it once, in the next frame.
     rect = { ...rect, top: 100, bottom: 140 }
+    let reads = 0
+    const measure = input.getBoundingClientRect
+    input.getBoundingClientRect = (): DOMRect => {
+      reads += 1
+      return measure()
+    }
     fireEvent.scroll(window)
+    fireEvent.scroll(window)
+    assert.equal(list.style.top, '234px')
+    await act(
+      async () =>
+        await new Promise((done) =>
+          requestAnimationFrame(() => done(undefined)),
+        ),
+    )
     assert.equal(list.style.top, '144px')
+    assert.equal(reads, 1)
+    // The list's own scroll does not move the input: nothing is read.
+    fireEvent.scroll(list)
+    await act(
+      async () =>
+        await new Promise((done) =>
+          requestAnimationFrame(() => done(undefined)),
+        ),
+    )
+    assert.equal(reads, 1)
+    // A resize places it at once.
+    rect = { ...rect, top: 120, bottom: 160 }
+    fireEvent(window, new window.Event('resize'))
+    assert.equal(list.style.top, '164px')
     key(input, 'Escape')
     assert.equal(listbox(), null)
     assert.deepEqual(popoverCalls.at(-1), ['hide', list])

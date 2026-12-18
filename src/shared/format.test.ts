@@ -51,6 +51,30 @@ describe('The design language’s formats', () => {
     )
   })
 
+  it('builds its date formatters once per zone, however many times it formats', () => {
+    const Real = Intl.DateTimeFormat
+    let built = 0
+    const Counting = function (
+      ...args: ConstructorParameters<typeof Intl.DateTimeFormat>
+    ): Intl.DateTimeFormat {
+      built += 1
+      return new Real(...args)
+    } as unknown as typeof Intl.DateTimeFormat
+    Intl.DateTimeFormat = Counting
+    try {
+      // A zone no other test formats in, so none of its formatters exist yet.
+      const tokyo = 'Asia/Tokyo'
+      for (let day = 2; day < 200; day += 1)
+        relativeTime(now - day * 86_400_000, now, tokyo)
+      assert.ok(built > 0 && built <= 3, `built ${built} formatters`)
+      const once = built
+      absoluteTime(now - 400 * 86_400_000, now, tokyo)
+      assert.equal(built, once)
+    } finally {
+      Intl.DateTimeFormat = Real
+    }
+  })
+
   it('writes counts with thousands separators', () => {
     assert.equal(count(1284), '1,284')
     assert.equal(count(7), '7')
