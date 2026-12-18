@@ -3146,13 +3146,21 @@ export class Scheduler {
           trigger.after.workflow === job.workflow &&
           ((trigger.after.status ?? 'success') === 'completed' ||
             job.status === 'succeeded')
-        )
-          // A chain keeps the app ID of the run it follows.
+        ) {
+          // A chain keeps the app ID of the run it follows where the next
+          // workflow builds it or lists no app ID; otherwise the Masonfile
+          // decides, as the check after setup would fail it.
+          const listed = graphApps(found.graph, workflow.name)
+          const keeps =
+            job.app_id != null &&
+            (listed.length === 0 ||
+              listed.some(([entry]) => entry === String(job.app_id)))
           this.options.jobs.create(project, String(job.branch), 'after', {
             workflow: workflow.name,
             commit: String(job.commit_sha),
-            ...(job.app_id == null ? {} : { appId: String(job.app_id) }),
+            ...(keeps ? { appId: String(job.app_id) } : {}),
           })
+        }
   }
 
   /**
