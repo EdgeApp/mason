@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
@@ -37,7 +40,7 @@ func TestPressKeyScreenLock(t *testing.T) {
 			if !locked {
 				// WDA's unlock only wakes the screen: Settings is activated
 				// through XCTest, which unlocks, and home is pressed.
-				want = "GET /wda/activeAppInfo,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch," +
+				want = "GET /wda/activeAppInfo,GET /session/test-session/wda/apps/list,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch," +
 					"POST /session/test-session/wda/pressButton,GET /session/test-session/wda/locked"
 			}
 			if strings.Join(calls, ",") != want {
@@ -76,7 +79,7 @@ func TestPressKeyUnlockActivatesExpectedApp(t *testing.T) {
 	if result := d.Execute(&flow.PressKeyStep{Key: "UNLOCK"}); !result.Success {
 		t.Fatalf("%s: %v", result.Message, result.Error)
 	}
-	want := "GET /wda/activeAppInfo,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
+	want := "GET /wda/activeAppInfo,GET /session/test-session/wda/apps/list,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
 	if strings.Join(*calls, ",") != want {
 		t.Fatalf("calls=%v, want %s", *calls, want)
 	}
@@ -96,7 +99,7 @@ func TestPressKeyUnlockActivatesSeenApp(t *testing.T) {
 	if result := d.Execute(&flow.PressKeyStep{Key: "UNLOCK"}); !result.Success {
 		t.Fatalf("%s: %v", result.Message, result.Error)
 	}
-	want := "GET /wda/activeAppInfo,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
+	want := "GET /wda/activeAppInfo,GET /session/test-session/wda/apps/list,POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch,GET /session/test-session/wda/locked"
 	if strings.Join(*calls, ",") != want {
 		t.Fatalf("calls=%v, want %s (no home press)", *calls, want)
 	}
@@ -257,5 +260,84 @@ func TestWakeScreenStopsAtItsBound(t *testing.T) {
 	}
 	if want := "POST /session/test-session/wda/unlock"; strings.Join(calls, ",") != want {
 		t.Fatalf("calls=%v, want %s", calls, want)
+	}
+}
+
+// overlayServer is a WDA with SpringBoard in front, apps active (by
+// /wda/apps/list) and /wda/locked answering locked; it records each call,
+// with the app each launch named.
+func overlayServer(t *testing.T, apps []string, locked bool) (*httptest.Server, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/wda/apps/launch") {
+			var body struct {
+				BundleID string `json:"bundleId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			calls = append(calls, "launch "+body.BundleID)
+		}
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/session" && r.Method == "POST":
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"sessionId": "test-session"}})
+		case r.URL.Path == "/wda/activeAppInfo":
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"bundleId": springboardBundleID}})
+		case strings.HasSuffix(r.URL.Path, "/wda/apps/list"):
+			list := []interface{}{}
+			for i, id := range apps {
+				list = append(list, map[string]interface{}{"pid": 100 + i, "bundleId": id})
+			}
+			jsonResponse(w, map[string]interface{}{"value": list})
+		case strings.HasSuffix(r.URL.Path, "/wda/locked"):
+			jsonResponse(w, map[string]interface{}{"value": locked})
+		default:
+			jsonResponse(w, map[string]interface{}{"value": nil})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &calls
+}
+
+// SpringBoard in front of an unlocked phone (a permission alert over the
+// app, Notification Center, Control Center) is not a lock screen: an attach
+// (no app) and UNLOCK leave the app and the alert in front. SpringBoard
+// alone, or an app under it while /wda/locked says locked, is woken.
+func TestSpringBoardOverAnUnlockedAppIsNotWoken(t *testing.T) {
+	alert := []string{springboardBundleID, "com.example.app"}
+	for _, tc := range []struct {
+		name   string
+		apps   []string
+		locked bool
+		wake   bool
+	}{
+		{name: "alert over an unlocked app", apps: alert},
+		{name: "runner and unknown processes beside SpringBoard", apps: []string{springboardBundleID, "unknown", "com.example.mason.wda.xctrunner"}, wake: true},
+		{name: "SpringBoard alone", apps: []string{springboardBundleID}, wake: true},
+		{name: "an app under it while WDA says locked", apps: alert, locked: true, wake: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, calls := overlayServer(t, tc.apps, tc.locked)
+			d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, &core.PlatformInfo{Platform: "ios"}, "")
+			if err := d.EnsureSession(""); err != nil {
+				t.Fatal(err)
+			}
+			if woke := len(wakeCalls(*calls)) > 0; woke != tc.wake {
+				t.Fatalf("attach woke %t, want %t: %v", woke, tc.wake, *calls)
+			}
+		})
+	}
+	server, calls := overlayServer(t, alert, false)
+	d := createTestDriver(server)
+	d.SetExpectedApp("com.example.app")
+	if result := d.Execute(&flow.PressKeyStep{Key: "UNLOCK"}); !result.Success {
+		t.Fatalf("%s: %v", result.Message, result.Error)
+	}
+	want := "GET /wda/activeAppInfo,GET /session/test-session/wda/apps/list,GET /session/test-session/wda/locked,GET /session/test-session/wda/locked"
+	if strings.Join(*calls, ",") != want {
+		t.Fatalf("UNLOCK over an alert: calls=%v, want %s", *calls, want)
 	}
 }
