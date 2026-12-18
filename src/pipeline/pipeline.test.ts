@@ -1334,12 +1334,30 @@ export async function build() {}
     const { probe } = await probed(
       appFor(`
   if (m.branch === 'feature/b') throw new Error('not on this branch')
-  if (m.branch === 'feature/a') return
   m.stage('build', { on: 'linux', buildNumbers: ['${ALPHA}'], run: build })`),
     )
     assert.deepEqual(probe, {
       checked: ['develop', 'feature/a', 'master'],
-      allowed: { [ALPHA]: ['develop', 'master'], [BETA]: [] },
+      allowed: { [ALPHA]: ['develop', 'feature/a', 'master'], [BETA]: [] },
+    })
+  })
+
+  it('a branch whose workflow lists no app ID allows every app ID, as the check after setup does', async () => {
+    const { probe } = await probed(
+      appFor(`
+  const app = m.app ?? '${ALPHA}'
+  if (m.branch === 'feature/a') return
+  if (m.branch === 'develop' && m.app === '${BETA}') return
+  m.stage('build', { on: 'linux', publishes: [app], run: build })`),
+    )
+    assert.deepEqual(probe, {
+      checked: branches,
+      allowed: {
+        // feature/a's build lists nothing, with or without an app ID.
+        [ALPHA]: ['feature/b', 'develop', 'feature/a', 'master'],
+        // develop with m.app set to beta lists nothing either.
+        [BETA]: ['feature/b', 'develop', 'feature/a', 'master'],
+      },
     })
   })
 
