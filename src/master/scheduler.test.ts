@@ -1524,8 +1524,9 @@ export async function slow(ctx: Stage) { await ctx.sleep('1s'); return ctx.run.a
     )
   })
 
-  it('U7.37 an after run keeps the app ID of the run it follows', async () => {
+  it('U7.37 an after run keeps the app ID of the run it follows where its workflow builds it or lists none', async () => {
     const A = 'app.example.chained-a'
+    const B = 'app.example.chained-b'
     await project(
       'chained',
       {
@@ -1537,14 +1538,30 @@ export function setup(m: Setup) {
   m.workflow('deploy', { triggers: [{ after: { workflow: 'build' } }] }, (w) => {
     w.stage('ship', { on: 'linux', run: report })
   })
+  m.workflow('deploy-beta', { triggers: [{ after: { workflow: 'build' } }] }, (w) => {
+    w.stage('beta', { on: 'linux', publishes: ['${B}'], run: report })
+  })
 }
 export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
 `,
       },
-      { apps: [{ bundleId: A, name: A, platforms: ['android'] }] },
+      {
+        apps: [
+          { bundleId: A, name: A, platforms: ['android'] },
+          { bundleId: B, name: B, platforms: ['android'] },
+        ],
+      },
     )
     const deploys = (): Json[] =>
-      c.master.master!.runs({ project: 'chained', workflow: 'deploy' }) as Json[]
+      c.master.master!.runs({
+        project: 'chained',
+        workflow: 'deploy',
+      }) as Json[]
+    const betas = (): Json[] =>
+      c.master.master!.runs({
+        project: 'chained',
+        workflow: 'deploy-beta',
+      }) as Json[]
     const built = await finished(c, await request('chained', { appId: A }))
     assert.equal(built.status, 'succeeded', JSON.stringify(built))
     const chained = await c.until(() => deploys()[0], 30000, 'deploy')
@@ -1553,6 +1570,12 @@ export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
     assert.equal(deploy.status, 'succeeded', JSON.stringify(deploy))
     assert.equal(deploy.appId, A)
     assert.equal(stage(deploy, 'ship').output, A)
+    // A follow-on that builds only another app ID starts with none.
+    const betaRun = await c.until(() => betas()[0], 30000, 'deploy-beta')
+    const beta = await finished(c, betaRun.id)
+    assert.equal(beta.status, 'succeeded', JSON.stringify(beta))
+    assert.equal(beta.appId, undefined)
+    assert.equal(stage(beta, 'beta').output, 'none')
 
     // A run with no app ID starts a chain with none.
     await finished(c, await request('chained'))
@@ -1564,6 +1587,12 @@ export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
     const second = await finished(c, plain.id)
     assert.equal(second.appId, undefined)
     assert.equal(stage(second, 'ship').output, 'none')
+    const secondBeta = await c.until(
+      () => (betas().length === 2 ? betas()[0] : undefined),
+      30000,
+      'second deploy-beta',
+    )
+    assert.equal((await finished(c, secondBeta.id)).status, 'succeeded')
   })
 
   it('U7.38 schedules and the request parameter check follow a graph without an app ID, not a newer one an app ID recorded, its runs pruned or not', async () => {
