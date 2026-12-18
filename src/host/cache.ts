@@ -190,12 +190,14 @@ function migrateHost(db: DatabaseSync): void {
     INSERT INTO host_meta(key,value) VALUES('host_schema','12') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     COMMIT;`)
   }
-  // The app ID each run was requested for. Runs before it have none, so no
-  // resync is needed.
+  // The app ID each run was requested for. A master may record it before
+  // this host upgrades, and runs synced meanwhile lost it, so the next sync
+  // is a snapshot that refills it.
   if (current < 13) {
     const jobs = db.prepare('PRAGMA table_info(jobs)').all()
     db.exec(`BEGIN IMMEDIATE;
     ${jobs.some((column) => column.name === 'app_id') ? '' : 'ALTER TABLE jobs ADD COLUMN app_id TEXT;'}
+    INSERT INTO host_meta(key,value) VALUES('revision','0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     INSERT INTO host_meta(key,value) VALUES('host_schema','13') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     COMMIT;`)
   }

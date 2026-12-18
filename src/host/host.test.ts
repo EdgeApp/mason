@@ -2102,6 +2102,35 @@ describe('Plain emails on the host', () => {
     }
   })
 
+  it('host schema 13 adds each run’s app ID and resyncs, so runs synced before it get theirs', () => {
+    const dir = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'host-v13-'),
+    )
+    try {
+      new HostCache(dir).close()
+      const file = path.join(dir, 'host-cache.sqlite')
+      const old = new DatabaseSync(file)
+      old.exec(`ALTER TABLE jobs DROP COLUMN app_id;
+        UPDATE host_meta SET value='12' WHERE key='host_schema';
+        UPDATE host_meta SET value='30' WHERE key='revision';`)
+      old.close()
+      const cache = new HostCache(dir)
+      try {
+        assert.ok(
+          cache.db
+            .prepare('PRAGMA table_info(jobs)')
+            .all()
+            .some((column) => column.name === 'app_id'),
+        )
+        assert.equal(cache.revision(), 0)
+      } finally {
+        cache.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('a provider subject stops mapping to an account once the email it came with is taken away', () => {
     const dir = mkdtempSync(
       path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'host-ident-'),
