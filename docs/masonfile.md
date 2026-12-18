@@ -447,7 +447,9 @@ A run requested for one of the project's app IDs (Request run's App ID, or
 `appId` on [`POST /api/v2/runs`](api.md#post-apiv2runs)) carries it to setup
 as `m.app` and to each stage as `ctx.run.app`. A push, a schedule, and a
 request with no app ID (Request run's "Masonfile decides") leave both
-undefined. A Masonfile may read it; none has to.
+undefined. A run that an `after` trigger starts, or that a push's `build`
+starts on the same commit, carries the app ID of the run it follows, so a
+chain begun for one app ID stays on it. A Masonfile may read it; none has to.
 
 ```ts fragment
 const app = m.app ?? (m.branch === 'develop' ? 'app.edge.develop' : 'co.edgesecure.app')

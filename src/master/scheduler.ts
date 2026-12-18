@@ -1284,6 +1284,7 @@ export class Scheduler {
           this.options.jobs.create(project, String(job.branch), 'push', {
             workflow: workflow.name,
             commit: String(job.commit_sha),
+            ...(job.app_id == null ? {} : { appId: String(job.app_id) }),
           })
   }
 
@@ -3007,9 +3008,11 @@ export class Scheduler {
           ((trigger.after.status ?? 'success') === 'completed' ||
             job.status === 'succeeded')
         )
+          // A chain keeps the app ID of the run it follows.
           this.options.jobs.create(project, String(job.branch), 'after', {
             workflow: workflow.name,
             commit: String(job.commit_sha),
+            ...(job.app_id == null ? {} : { appId: String(job.app_id) }),
           })
   }
 
