@@ -1378,6 +1378,29 @@ export async function build() {}
     assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
   })
 
+  it('a probe gets only what is left of the setup’s timeout, so a setup that ends just inside it succeeds', async () => {
+    const { probe, graph, log } = await probed(
+      appFor(`
+  const state = globalThis as { recorded?: boolean }
+  // The run's own setup takes most of its 4 seconds; the probe's develop never ends in time.
+  if (state.recorded !== true) {
+    state.recorded = true
+    await new Promise((r) => setTimeout(r, 1500))
+  } else if (m.branch === 'develop') await new Promise((r) => setTimeout(r, 30000))
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`).replace(
+        'export function setup',
+        'export async function setup',
+      ),
+      { timeoutSeconds: 4 },
+    )
+    assert.deepEqual(probe, {
+      checked: ['feature/b'],
+      allowed: { [ALPHA]: ['feature/b'], [BETA]: [] },
+    })
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+    assert.match(log, /Branch probe: 1 of 4 branches checked/)
+  })
+
   it('a probe failure leaves the setup and its graph intact', async () => {
     // The probe's file cannot be written: something already sits there.
     const { probe, graph, log } = await probed(
