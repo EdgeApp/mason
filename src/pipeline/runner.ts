@@ -24,6 +24,8 @@ import { StepChannel, type Port } from './steps.js'
 
 /** How long a branch probe may evaluate setup, across every branch. */
 export const PROBE_BUDGET_MS = 20_000
+/** What the probe leaves of the setup's timeout, for the runner to report its graph and exit. */
+export const PROBE_EXIT_MARGIN_MS = 1_000
 
 function report(error: unknown): void {
   process.stderr.write(
@@ -163,13 +165,20 @@ export async function setupMain(masonfile: string): Promise<number> {
       try {
         const started = Date.now()
         const probe = JSON.parse(process.env.MASON_SETUP_PROBE) as SetupProbe
-        const found = await probeBranches(
-          module,
-          context,
-          graph,
-          probe,
+        // The probe gets what is left of the setup's timeout, so a setup
+        // that recorded its graph in time is never failed by its probe.
+        const budget = Math.min(
           Number(process.env.MASON_PROBE_BUDGET_MS ?? PROBE_BUDGET_MS),
+          process.env.MASON_SETUP_DEADLINE == null
+            ? Infinity
+            : Number(process.env.MASON_SETUP_DEADLINE) -
+                started -
+                PROBE_EXIT_MARGIN_MS,
         )
+        const found =
+          budget > 0
+            ? await probeBranches(module, context, graph, probe, budget)
+            : undefined
         if (found != null) {
           writeFileSync(process.env.MASON_PROBE_FILE, JSON.stringify(found), {
             mode: 0o600,
