@@ -1518,6 +1518,29 @@ describe('Configuration-free nodes', function () {
       masterRemoval.lines[1]!,
       /Removed mason-helper .* and its master key/,
     )
+    // Without that --data the master's directory is not found: the helper
+    // stays, and the output says so and how to remove it.
+    const elsewhere = fakeSystem({
+      platform: 'linux',
+      env: { SUDO_USER: 'builder', HOME: '/root' },
+      users: {
+        builder: { uid: 501, gid: 20, home: path.join(root, 'nobody') },
+      },
+    })
+    elsewhere.files.set('/etc/systemd/system/mason-helper.service', {
+      content: '',
+      uid: 0,
+      mode: 0o644,
+    })
+    elsewhere.exists = (file): boolean => elsewhere.files.has(file)
+    const leftRemoval = testIO({ system: () => elsewhere })
+    assert.equal(await nodeMain(['master', '--uninstall'], leftRemoval), 0)
+    assert.match(leftRemoval.lines[0]!, /Removed mason-master/)
+    assert.match(
+      leftRemoval.lines[1]!,
+      /^Left the privileged helper \(\/etc\/systemd\/system\/mason-helper\.service\) and its master key: .*nobody\/\.mason holds no master that runs its own worker\..* run this again with --data <that directory>/,
+    )
+    assert(elsewhere.files.has('/etc/systemd/system/mason-helper.service'))
     // As root, --new-key makes the helper forget the master's key.
     const euid = process.geteuid
     process.geteuid = (): number => 0
