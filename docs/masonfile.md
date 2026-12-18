@@ -486,7 +486,9 @@ branch builds the app IDs the workflow then lists in a stage's `publishes`
 or `buildNumbers`, and, where it lists none, every app ID, as the check
 after setup lets such a run go on. These evaluations print nothing to the setup log (one
 line says how many branches were checked), have 20 seconds in all, and never
-fail the run; a branch whose `setup` throws is left unchecked. So `setup`
+fail the run: one starts only while more of that time, and of the setup's
+own timeout, is left than the longest evaluation so far took, the run's own
+`setup` included. A branch whose `setup` throws is left unchecked. So `setup`
 should stay quick and change nothing outside the graph it records. The map,
 its limits and how the list reads it are in the
 [branches route](api.md#project-routes).

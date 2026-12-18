@@ -1382,7 +1382,7 @@ export async function build() {}
     const { probe, graph, log } = await probed(
       appFor(`
   const state = globalThis as { recorded?: boolean }
-  // The run's own setup takes most of its 4 seconds; the probe's develop never ends in time.
+  // The run's own setup takes 1.5 of its 6 seconds; the probe's develop never ends in time.
   if (state.recorded !== true) {
     state.recorded = true
     await new Promise((r) => setTimeout(r, 1500))
@@ -1391,7 +1391,7 @@ export async function build() {}
         'export function setup',
         'export async function setup',
       ),
-      { timeoutSeconds: 4 },
+      { timeoutSeconds: 6 },
     )
     assert.deepEqual(probe, {
       checked: ['feature/b'],
@@ -1399,6 +1399,21 @@ export async function build() {}
     })
     assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
     assert.match(log, /Branch probe: 1 of 4 branches checked/)
+  })
+
+  it('a probe starts no evaluation that could outlast the setup’s timeout, so a synchronous setup taking over half of it succeeds', async () => {
+    const { probe, graph, dir } = await probed(
+      appFor(`
+  note('-')
+  // Each evaluation blocks for 2.6 of the setup's 5 seconds; nothing can interrupt it.
+  const until = Date.now() + 2600
+  while (Date.now() < until);
+  m.stage('build', { on: 'linux', publishes: ['${ALPHA}'], run: build })`),
+      { timeoutSeconds: 5 },
+    )
+    assert.deepEqual(graph.workflows[0]!.stages[0]!.publishes, [ALPHA])
+    assert.deepEqual(evals(dir), ['master -'], 'no branch was evaluated')
+    assert.deepEqual(probe?.checked ?? [], [])
   })
 
   it('a probe failure leaves the setup and its graph intact', async () => {
