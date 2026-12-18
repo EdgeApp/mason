@@ -992,8 +992,9 @@ export class Scheduler {
 
   /**
    * Whether a run's setup probes which branches build each app ID: on the
-   * workflow's first run (the project has no map for it yet), or on a run on
-   * the default branch whose commit the stored map is not from.
+   * workflow's first run (the project has no map for it yet) unless its last
+   * setup on the run's branch listed no app ID, or on a run on the default
+   * branch whose commit the stored map is not from.
    */
   private wantsProbe(job: Row, project: Project, commit: string): boolean {
     if (
@@ -1007,7 +1008,17 @@ export class Scheduler {
         'SELECT branch,commit_sha FROM app_branches WHERE project_id=? AND workflow=?',
       )
       .get(project.id, String(job.workflow))
-    if (row == null) return true
+    if (row == null) {
+      // A workflow whose last setup on this branch listed no app ID has no
+      // map to make (its probe finds nothing): it probes again only once a
+      // setup there lists one.
+      const last = this.db
+        .prepare(
+          'SELECT EXISTS(SELECT 1 FROM graph_apps ga WHERE ga.graph_key=g.key) AS lists FROM graphs g WHERE g.project_id=? AND g.branch=? AND g.workflow=? ORDER BY g.created DESC LIMIT 1',
+        )
+        .get(project.id, String(job.branch), String(job.workflow))
+      return last == null || Number(last.lists) === 1
+    }
     return (
       job.branch === project.defaultBranch &&
       (row.branch !== project.defaultBranch || row.commit_sha !== commit)

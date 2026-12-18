@@ -5680,6 +5680,31 @@ describe('Setup branch probe: when a setup carries it, and the map the master ke
     assert.equal(calls.branches, 1)
   })
 
+  it('a workflow whose last setup on a branch listed no app ID lists no branches and probes no more there, until a setup there lists one', async () => {
+    const { h, calls } = probing()
+    const lists = (apps: string[]): Graph => {
+      const value = JSON.parse(JSON.stringify(graph(ALPHA))) as Json
+      value.workflows[0].stages[0].publishes = apps
+      return value as Graph
+    }
+    const first = h.setupRun({ branch: 'master', commit: 'c1' })
+    assert.notEqual((await sent(h, first)).probe, undefined, 'its first run')
+    // The setup lists no app ID, so its probe reports nothing.
+    h.setupDone(first, { status: 'succeeded', value: lists([]) as Json })
+    assert.equal(map(h), undefined)
+    const second = h.setupRun({ branch: 'master', commit: 'c2' })
+    assert.equal((await sent(h, second)).probe, undefined)
+    assert.equal(calls.branches, 1, 'prepare listed no branches for it')
+    // Another branch has no setup of it yet: its first run there probes.
+    const develop = h.setupRun({ branch: 'develop', commit: 'c3' })
+    assert.notEqual((await sent(h, develop)).probe, undefined)
+    h.setupDone(develop, { status: 'failed', reason: 'Setup failed' })
+    // Once a setup on master lists one, the next run there probes.
+    h.setupDone(second, { status: 'succeeded', value: lists([ALPHA]) as Json })
+    const third = h.setupRun({ branch: 'master', commit: 'c4' })
+    assert.notEqual((await sent(h, third)).probe, undefined)
+  })
+
   it('a project with no app IDs, or a listing with no allowed branch, probes nothing', async () => {
     const plain = new SchedulerHarness()
     plain.worker({ name: 'w1' })
