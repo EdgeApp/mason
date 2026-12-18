@@ -284,14 +284,6 @@ const sortedParams = (params: Record<string, unknown>): string =>
   )
 
 /**
- * SQL for the app ID a kept graph was recorded for (`graphs` row `alias`),
- * NULL for none: every run sharing a graph key has its app ID, which the key
- * hashes in. Found through `jobs_graph`.
- */
-const graphApp = (alias: string): string =>
-  `(SELECT j.app_id FROM jobs j WHERE j.graph_key=${alias}.key LIMIT 1)`
-
-/**
  * The app IDs a graph's own workflow lists in a stage's (in `stages` or
  * `post`) `publishes` or `buildNumbers`, each with its `graph_apps` kind.
  */
@@ -981,7 +973,7 @@ export class Scheduler {
   ): void {
     this.db
       .prepare(
-        'INSERT INTO graphs(key,project_id,branch,commit_sha,workflow,graph,created) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO NOTHING',
+        'INSERT INTO graphs(key,project_id,branch,commit_sha,workflow,graph,created,app_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO NOTHING',
       )
       .run(
         key,
@@ -991,6 +983,8 @@ export class Scheduler {
         String(job.workflow),
         JSON.stringify(graph),
         this.now(),
+        // The key hashes the app ID in, so it is the graph's for good.
+        job.app_id == null ? null : String(job.app_id),
       )
     // Each app ID the graph's own workflow publishes or numbers, for the
     // `?app=` listing and the branches an app ID allows.
@@ -3028,16 +3022,18 @@ export class Scheduler {
    * The newest recorded graph of each branch of a project that a run with no
    * app ID recorded, else its newest: a setup with `m.app` set may declare
    * other workflows and triggers, so one app ID's graph never stands for the
-   * branch while an unscoped one is kept.
+   * branch while an unscoped one is kept. The newest times per branch come
+   * from one pass over `graphs_branch_app`, which holds every column they
+   * read; each branch's graph is then one `graphs_branch` seek.
    */
   private branchGraphs(
     project: Project,
   ): Array<{ branch: string; commit: string; graph: Graph }> {
     return this.db
       .prepare(
-        `SELECT g.branch,g.commit_sha,g.graph FROM graphs g JOIN (SELECT key, ROW_NUMBER() OVER (PARTITION BY branch ORDER BY ${graphApp('graphs')} IS NOT NULL, created DESC) AS n FROM graphs WHERE project_id=?) w ON w.key=g.key WHERE w.n=1`,
+        'WITH b AS (SELECT branch, MAX(created) AS newest, MAX(CASE WHEN app_id IS NULL THEN created END) AS unscoped FROM graphs WHERE project_id=? GROUP BY branch) SELECT g.branch,g.commit_sha,g.graph FROM b JOIN graphs g ON g.project_id=? AND g.branch=b.branch AND g.created=COALESCE(b.unscoped,b.newest) AND (b.unscoped IS NULL OR g.app_id IS NULL) GROUP BY g.branch',
       )
-      .all(project.id)
+      .all(project.id, project.id)
       .map((row) => ({
         branch: String(row.branch),
         commit: String(row.commit_sha),
@@ -3156,7 +3152,7 @@ export class Scheduler {
     // this run's setup will check: with `m.app` set it may declare others.
     const known = this.db
       .prepare(
-        `SELECT g.graph FROM graphs g WHERE g.project_id=? AND g.commit_sha=? AND g.workflow=? AND ${graphApp('g')} IS ? ORDER BY g.branch=? DESC, g.created DESC LIMIT 1`,
+        'SELECT g.graph FROM graphs g WHERE g.project_id=? AND g.commit_sha=? AND g.workflow=? AND g.app_id IS ? ORDER BY g.branch=? DESC, g.created DESC LIMIT 1',
       )
       .get(project.id, commit!, workflowName, input.appId ?? null, branch)
     const workflow =

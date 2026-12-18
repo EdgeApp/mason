@@ -1068,15 +1068,21 @@ const migrations: Array<(db: DatabaseSync) => void> = [
         "ALTER TABLE cloud_machines ADD COLUMN release_via TEXT CHECK(release_via IN ('create-failed'))",
       )
   },
-  // 56: the app ID a run was requested for, and each app ID a kept graph's
-  // own workflow publishes or numbers, filled from the graphs already kept;
-  // runs are found by their graph through `jobs_graph`.
+  // 56: the app ID a run was requested for and the one a kept graph was
+  // recorded for (none for every run and graph before it), and each app ID
+  // a kept graph's own workflow publishes or numbers, filled from the
+  // graphs already kept; runs are found by their graph through `jobs_graph`,
+  // and each branch's newest graph with and without an app ID through
+  // `graphs_branch_app`.
   (db): void => {
-    const columns = db.prepare('PRAGMA table_info(jobs)').all()
-    // Replaying an older schema number keeps the column in place.
-    if (!columns.some((column) => column.name === 'app_id'))
-      db.exec('ALTER TABLE jobs ADD COLUMN app_id TEXT')
+    for (const table of ['jobs', 'graphs']) {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all()
+      // Replaying an older schema number keeps the column in place.
+      if (!columns.some((column) => column.name === 'app_id'))
+        db.exec(`ALTER TABLE ${table} ADD COLUMN app_id TEXT`)
+    }
     db.exec(`
+    CREATE INDEX IF NOT EXISTS graphs_branch_app ON graphs(project_id, branch, app_id, created);
     CREATE TABLE IF NOT EXISTS graph_apps (
       project_id INTEGER NOT NULL, graph_key TEXT NOT NULL REFERENCES graphs(key) ON DELETE CASCADE,
       app TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('publishes','numbers')),
