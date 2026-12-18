@@ -48,6 +48,13 @@ export function workflowApps(graph: Graph, workflow: string): Set<string> {
   )
 }
 
+/**
+ * Whether a workflow listing `apps` runs for `app`, as the master's check
+ * after setup has it: it lists `app`, or it lists no app ID at all.
+ */
+const runsFor = (apps: Set<string>, app: string): boolean =>
+  apps.size === 0 || apps.has(app)
+
 /** One evaluation of setup: the app IDs the workflow then lists, and whether it read `m.app`. */
 async function evaluate(
   module: Record<string, unknown>,
@@ -64,8 +71,10 @@ async function evaluate(
 /**
  * Which of `probe.branches` build which of `probe.apps`: setup evaluated once
  * per branch as a request with no app ID and default parameters, and again
- * per app ID only for a branch whose evaluation read `m.app`. A branch whose
- * evaluation throws is left out, and the branches not reached within
+ * per app ID only for a branch whose evaluation read `m.app`. A branch
+ * whose workflow lists no app ID allows every app ID, as the master's check
+ * after setup passes it. A branch whose evaluation throws is left out, and
+ * the branches not reached within
  * `budgetMs` are unchecked. Undefined when the run's own recorded workflow
  * lists no app ID: there is nothing to map. Masonfile output is not logged.
  */
@@ -113,9 +122,11 @@ export async function probeBranches(
         for (const app of probe.apps) {
           const again = await within(branch, app)
           if (again === 'expired') break branches
-          if (again !== 'threw' && again.apps.has(app)) builds.add(app)
+          if (again !== 'threw' && runsFor(again.apps, app)) builds.add(app)
         }
-      else for (const app of first.apps) builds.add(app)
+      else
+        for (const app of probe.apps)
+          if (runsFor(first.apps, app)) builds.add(app)
       checked.push(branch)
       for (const app of probe.apps)
         if (builds.has(app)) allowed[app]!.push(branch)

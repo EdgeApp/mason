@@ -1149,7 +1149,8 @@ runs a setup also evaluates the Masonfile's `setup` once per branch the
 project's rules allow (the mirror's newest 500), as a request with no app ID
 and default parameters, and for a branch whose `setup` read `m.app`, once
 more per app ID. Each branch builds the app IDs the workflow then lists in a
-stage's `publishes` or `buildNumbers`. Only two runs carry this probe: a run
+stage's `publishes` or `buildNumbers`, or every app ID where it lists none.
+Only two runs carry this probe: a run
 on the project's default branch whose commit the workflow's map is not from
 (so once per default-branch commit), and a workflow's first run, on any
 branch. The probe has 20 seconds, within the setup's own timeout; the
