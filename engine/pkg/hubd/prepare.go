@@ -75,8 +75,9 @@ var (
 	// that found no address.
 	probeHoldMax = 60 * time.Second
 	// tickWakeShare is how much of each probeTick the idle tick's wakes
-	// may spend in the iOS lane: a tick's wake starts only while the time
-	// since the tick began, plus the last wake's length, is within it.
+	// may spend in the iOS lane: the tick's first wake always runs, and
+	// each later one starts only while the time since the tick began,
+	// plus the last wake's length, is within it.
 	tickWakeShare = 20 * time.Second
 	// adbReadTimeout bounds the Android address read's adb shell.
 	adbReadTimeout = 5 * time.Second
@@ -625,6 +626,12 @@ func (p *preparer) tick() {
 type wakeShare struct {
 	start time.Time
 	wakes []queuedWake
+	// ran counts the tick's wakes that started. The first always starts:
+	// one slow wake (a WebDriverAgent reinstall, a read bounded only by
+	// probeHoldMax) leaves lastWake over the share, and a check made
+	// before any wake of the tick ran would then skip every tick's wakes
+	// until a lease-end wake ran.
+	ran int
 }
 
 // queuedWake is one wake an idle tick queued.
@@ -792,12 +799,14 @@ func (p *preparer) cancelWake(id string) {
 
 // wake runs queued wake wgen on id once it has the iOS lane: unless it was
 // cancelled, the phone was leased, attached or started running or probing
-// meanwhile, or (share, an idle tick's wake) the tick's lane share is
-// spent, it takes the probe hold (a lease request waits for it) and runs a
-// maintenance session bounded by probeHoldMax. A tick's wake that the
-// share stops is marked to go first at the next tick. The address
-// it reads is kept only when it was due; a failure is only logged: a wake
-// never makes an iPhone failed.
+// meanwhile, or (share, an idle tick's wake that is not the tick's first
+// to run) the tick's lane share is spent, it takes the probe hold (a lease
+// request waits for it) and runs a maintenance session bounded by
+// probeHoldMax. A tick's wake that the share stops is marked to go first
+// at the next tick. The address it reads is kept only when it was due and
+// the session worked; a failure is only logged and leaves the record as it
+// was (a due address stays due, for the tick's own read): a wake never
+// makes an iPhone failed.
 func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	lane := p.lanes["ios"]
 	lane.Lock()
@@ -814,7 +823,7 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	rec.wakeQueued = false
 	if share != nil {
 		rec.wakeFirst = false
-		if time.Since(share.start)+p.lastWake > tickWakeShare {
+		if share.ran > 0 && time.Since(share.start)+p.lastWake > tickWakeShare {
 			// The tick's share is spent: the next tick starts with it.
 			rec.wakeFirst = true
 			p.mu.Unlock()
@@ -828,6 +837,9 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 		s.leaseMu.Unlock()
 		logger.Info("prepare %s: its queued wake is skipped: the phone is in use", id)
 		return
+	}
+	if share != nil {
+		share.ran++
 	}
 	due := p.dueLocked(rec, p.now())
 	p.takeHoldLocked(rec)
@@ -845,7 +857,7 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	p.mu.Lock()
 	p.lastWake = time.Since(began)
 	p.mu.Unlock()
-	if due {
+	if due && res.wdaErr == nil {
 		if p.apply(id, rec, gen, res) {
 			p.persist(id)
 		}
