@@ -611,14 +611,21 @@ export function devicesChanged(
 /** A part whose PUT succeeded, in the render that reloads its read. */
 const RELOADING = 'reloading'
 
+/** A read as it stood: its answer and its error, which a later answer or failure replaces. */
+interface ReadAt<T> {
+  data: T
+  error: unknown
+}
+
 /**
  * The reads a save waits for before it drops the draft it sent: each part's
- * read as its reload started, so only an answer that reload (or a later read)
- * brings drops it, never a poll that landed while the PUT was out.
+ * read as its reload started, its answer and its error, so only an answer
+ * or a failure that reload (or a later read) brings drops it, never a poll
+ * that landed while the PUT was out, nor an error an earlier poll left.
  */
 interface Sent {
-  devices?: NodeDevicesView | typeof RELOADING
-  browsers?: NodeBrowsersView | typeof RELOADING
+  devices?: ReadAt<NodeDevicesView> | typeof RELOADING
+  browsers?: ReadAt<NodeBrowsersView> | typeof RELOADING
 }
 
 export function NodeEditor({
@@ -669,11 +676,16 @@ export function NodeEditor({
     if (sent.devices == null) return
     if (sent.devices === RELOADING) {
       // This commit started the reload: the read as it stands is the old one.
-      const before = read.data
-      if (before != null) setSent((was) => ({ ...was, devices: before }))
+      const before = { data: read.data, error: read.error }
+      if (before.data != null)
+        setSent((was) => ({
+          ...was,
+          devices: before as ReadAt<NodeDevicesView>,
+        }))
       return
     }
-    if (read.data === sent.devices && read.error == null) return
+    if (read.data === sent.devices.data && read.error === sent.devices.error)
+      return
     setDevices(undefined)
     setAdbPath(undefined)
     setSent(({ devices: _, ...rest }) => rest)
@@ -681,11 +693,18 @@ export function NodeEditor({
   useEffect(() => {
     if (sent.browsers == null) return
     if (sent.browsers === RELOADING) {
-      const before = browsersRead.data
-      if (before != null) setSent((was) => ({ ...was, browsers: before }))
+      const before = { data: browsersRead.data, error: browsersRead.error }
+      if (before.data != null)
+        setSent((was) => ({
+          ...was,
+          browsers: before as ReadAt<NodeBrowsersView>,
+        }))
       return
     }
-    if (browsersRead.data === sent.browsers && browsersRead.error == null)
+    if (
+      browsersRead.data === sent.browsers.data &&
+      browsersRead.error === sent.browsers.error
+    )
       return
     setCounts(undefined)
     setSent(({ browsers: _, ...rest }) => rest)
