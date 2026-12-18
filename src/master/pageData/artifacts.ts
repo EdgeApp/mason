@@ -467,18 +467,36 @@ export function projectRunsData(
 /**
  * The branches with a run publishing an app ID, each with when its latest
  * such run was made: one grouped query, every branch, for the branch list
- * of the Request run sheet.
+ * of the Request run sheet. On the master it starts from the app ID's
+ * `graph_apps` rows and reaches each graph's runs through `jobs_graph`
+ * (`CROSS JOIN` keeps that order), so it visits only the runs whose graph
+ * lists the app ID, never every run the project keeps; `publishing`'s two
+ * arms are its `kind` condition.
  */
 export function builtBranches(
   db: DatabaseSync,
   project: string,
   app: string,
 ): Map<string, number> {
-  const { where, args } = publishing(db, project, app)
-  const rows = db
-    .prepare(
-      `SELECT j.branch,MAX(j.created) AS at FROM jobs j JOIN projects p ON p.id=j.project_id WHERE p.slug=? AND j.workflow NOT LIKE '@%'${where} GROUP BY j.branch`,
-    )
-    .all(project, ...args) as Array<{ branch: string; at: number }>
+  const keyed =
+    db
+      .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='graph_key'")
+      .get() != null
+  const rows = (
+    keyed
+      ? db
+          .prepare(
+            `SELECT j.branch,MAX(j.created) AS at FROM graph_apps ga CROSS JOIN jobs j ON j.graph_key=ga.graph_key WHERE ga.project_id=(SELECT id FROM projects WHERE slug=?) AND ga.app=? AND (ga.kind='publishes' OR j.app_id=ga.app) AND j.workflow NOT LIKE '@%' GROUP BY j.branch`,
+          )
+          .all(project, app)
+      : ((): unknown[] => {
+          const { where, args } = publishing(db, project, app)
+          return db
+            .prepare(
+              `SELECT j.branch,MAX(j.created) AS at FROM jobs j JOIN projects p ON p.id=j.project_id WHERE p.slug=? AND j.workflow NOT LIKE '@%'${where} GROUP BY j.branch`,
+            )
+            .all(project, ...args)
+        })()
+  ) as Array<{ branch: string; at: number }>
   return new Map(rows.map((row) => [row.branch, Number(row.at)]))
 }
