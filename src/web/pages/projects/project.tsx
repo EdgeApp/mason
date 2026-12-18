@@ -2,7 +2,7 @@
 // the header with the project's name, its Masonfile kind, its repository
 // and Request run; the tabs (Secrets on the master only); and the states a
 // project read can end in. The app ID pages head themselves with the app ID.
-import { useState, type JSX, type ReactNode } from 'react'
+import { useCallback, useMemo, useState, type JSX, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import {
   asProjectOverview,
@@ -196,6 +196,26 @@ export function RequestRun({
 }): JSX.Element {
   const [open, setOpen] = useState(false)
   const offline = useOffline()
+  // The sheet's props keep their identity while the shell's status changes,
+  // so a status frame re-renders this button and not the sheet.
+  const target = useMemo(
+    () =>
+      overview == null
+        ? undefined
+        : {
+            id: [`project-${overview.slug}`, app, branch]
+              .filter((part) => part != null)
+              .join('-'),
+            project: { slug: overview.slug, name: overview.name },
+            apps: overview.appNames,
+            app: app ?? overview.appNames[0]?.bundleId ?? null,
+            branch: branch ?? overview.defaultBranch,
+            workflow: firstWorkflow(overview),
+            workflows: overview.workflows,
+          },
+    [overview, app, branch],
+  )
+  const close = useCallback(() => setOpen(false), [])
   return (
     <>
       <Button
@@ -208,25 +228,44 @@ export function RequestRun({
       >
         Request run
       </Button>
-      {overview != null && (
-        <RequestSheet
-          target={{
-            id: [`project-${overview.slug}`, app, branch]
-              .filter((part) => part != null)
-              .join('-'),
-            project: { slug: overview.slug, name: overview.name },
-            apps: overview.appNames,
-            app: app ?? overview.appNames[0]?.bundleId ?? null,
-            branch: branch ?? overview.defaultBranch,
-            workflow: firstWorkflow(overview),
-            workflows: overview.workflows,
-          }}
-          open={open}
-          onClose={() => setOpen(false)}
-        />
+      {target != null && (
+        <RequestSheet target={target} open={open} onClose={close} />
       )}
     </>
   )
+}
+
+/**
+ * Request run in an app ID page's header, for those with runs.request: it
+ * reads the project itself, so the page draws neither the shell's session
+ * nor the project read, and a status frame re-renders only this.
+ */
+export function AppRequestRun({
+  slug,
+  app,
+  branch,
+}: {
+  slug: string
+  app: string
+  branch?: string | undefined
+}): JSX.Element | null {
+  const { session } = useShell()
+  return session.permissions.includes('runs.request') ? (
+    <ReadRequestRun slug={slug} app={app} branch={branch} />
+  ) : null
+}
+
+function ReadRequestRun({
+  slug,
+  app,
+  branch,
+}: {
+  slug: string
+  app: string
+  branch?: string | undefined
+}): JSX.Element {
+  const overview = useOverview(slug)
+  return <RequestRun overview={overview.data} app={app} branch={branch} />
 }
 
 /** A project's read, which every project tab heads itself with. */

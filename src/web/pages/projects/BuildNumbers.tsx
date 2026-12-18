@@ -17,7 +17,6 @@ import {
 import { useApi } from '../../api/context.js'
 import { useResource } from '../../hooks/useResource.js'
 import { Page } from '../../layout/Page.js'
-import { useShell } from '../../layout/ShellContext.js'
 import { Button } from '../../ui/Button.js'
 import { Chip } from '../../ui/Chip.js'
 import { FormError, TextInput } from '../../ui/Field.js'
@@ -26,15 +25,14 @@ import { Sheet } from '../../ui/Sheet.js'
 import { useToast } from '../../ui/Toast.js'
 import {
   AppHeading,
+  AppRequestRun,
   AppTabs,
   appCrumbs,
   Failed,
   Loading,
   PROJECTS,
   projectCrumb,
-  RequestRun,
   Unknown,
-  useOverview,
 } from './project.js'
 
 /** A sequence's scope in words. */
@@ -236,8 +234,6 @@ export function SeedSheet({
 export function AppBuildNumbersPage(): JSX.Element {
   const { slug = '', appId = '' } = useParams()
   const read = useResource(projectAppPath(slug, appId), asProjectApp)
-  const overview = useOverview(slug)
-  const { session } = useShell()
   const [seeding, setSeeding] = useState(false)
   const data = read.data
   if (data == null && read.error?.status === 404)
@@ -264,11 +260,7 @@ export function AppBuildNumbersPage(): JSX.Element {
       description={
         <AppHeading name={data?.app.name} platforms={data?.app.platforms} />
       }
-      actions={
-        session.permissions.includes('runs.request') ? (
-          <RequestRun overview={overview.data} app={appId} />
-        ) : undefined
-      }
+      actions={<AppRequestRun slug={slug} app={appId} />}
     >
       <AppTabs slug={slug} appId={appId} current="build-numbers" />
       {data == null ? (
