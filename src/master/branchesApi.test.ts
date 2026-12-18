@@ -306,6 +306,19 @@ describe('the master’s mirror lists a repository’s branches', function () {
     await mirrors.branches('p', repo.url)
     assert.equal(listings(), 2)
   })
+
+  it('names a branch by its own name when a tag shares it', async () => {
+    mode = 'answer'
+    datedBranches(repo, [['twin', daysAgo(2)]])
+    repo.git('tag', 'twin', 'refs/heads/twin')
+    repo.git('push', '-q', repo.bare, 'refs/tags/twin:refs/tags/twin')
+    const mirrors = new Mirrors(path.join(root, 'twin'), remote)
+    const names = (await mirrors.branches('p', repo.url)).map(
+      (branch) => branch.name,
+    )
+    assert(names.includes('twin'), names.join(', '))
+    assert(!names.some((name) => name.startsWith('heads/')), names.join(', '))
+  })
 })
 
 /** Counts the mirror's `for-each-ref` reads from here on. */

@@ -255,7 +255,8 @@ export class Mirrors {
     const listed = await this.git(dir, [
       'for-each-ref',
       '--sort=-committerdate',
-      '--format=%(refname:short)%09%(committerdate:unix)',
+      // lstrip, not short: short names a branch `heads/<name>` when a tag shares its name.
+      '--format=%(refname:lstrip=2)%09%(committerdate:unix)',
       'refs/heads',
     ])
     const branches = listed
