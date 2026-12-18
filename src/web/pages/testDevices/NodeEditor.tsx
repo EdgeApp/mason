@@ -608,10 +608,17 @@ export function devicesChanged(
   )
 }
 
-/** The reads a save waits for before it drops the draft it sent. */
+/** A part whose PUT succeeded, in the render that reloads its read. */
+const RELOADING = 'reloading'
+
+/**
+ * The reads a save waits for before it drops the draft it sent: each part's
+ * read as its reload started, so only an answer that reload (or a later read)
+ * brings drops it, never a poll that landed while the PUT was out.
+ */
 interface Sent {
-  devices?: NodeDevicesView
-  browsers?: NodeBrowsersView
+  devices?: NodeDevicesView | typeof RELOADING
+  browsers?: NodeBrowsersView | typeof RELOADING
 }
 
 export function NodeEditor({
@@ -660,6 +667,12 @@ export function NodeEditor({
   const adbPath = typedAdbPath ?? view?.engine.adbPath ?? ''
   useEffect(() => {
     if (sent.devices == null) return
+    if (sent.devices === RELOADING) {
+      // This commit started the reload: the read as it stands is the old one.
+      const before = read.data
+      if (before != null) setSent((was) => ({ ...was, devices: before }))
+      return
+    }
     if (read.data === sent.devices && read.error == null) return
     setDevices(undefined)
     setAdbPath(undefined)
@@ -667,6 +680,11 @@ export function NodeEditor({
   }, [sent.devices, read.data, read.error])
   useEffect(() => {
     if (sent.browsers == null) return
+    if (sent.browsers === RELOADING) {
+      const before = browsersRead.data
+      if (before != null) setSent((was) => ({ ...was, browsers: before }))
+      return
+    }
     if (browsersRead.data === sent.browsers && browsersRead.error == null)
       return
     setCounts(undefined)
@@ -728,7 +746,9 @@ export function NodeEditor({
     setBusy(true)
     setFailure(undefined)
     setBrowsersFailure(undefined)
+    // The parts saved, and whether every part sent was.
     let saved = false
+    let refused = false
     try {
       if (body != null) {
         try {
@@ -743,7 +763,7 @@ export function NodeEditor({
           return
         }
         saved = true
-        setSent((was) => ({ ...was, devices: view }))
+        setSent((was) => ({ ...was, devices: RELOADING }))
         read.reload()
       }
       if (sendCounts && counts != null && browsersView != null) {
@@ -752,18 +772,22 @@ export function NodeEditor({
             body: browsersFormInput(counts, browsersView).body,
           })
         } catch (error) {
+          refused = true
           setBrowsersFailure((error as Error).message)
           return
         }
         saved = true
-        setSent((was) => ({ ...was, browsers: browsersView }))
+        setSent((was) => ({ ...was, browsers: RELOADING }))
         browsersRead.reload()
       }
     } finally {
       setBusy(false)
+      // Saved in part, the toast names the part: the refusal is under the block.
       if (saved)
         toast({
-          text: `Saved ${view.node.name}`,
+          text: refused
+            ? `Saved ${view.node.name}’s devices`
+            : `Saved ${view.node.name}`,
           icon: 'check_circle',
         })
     }
