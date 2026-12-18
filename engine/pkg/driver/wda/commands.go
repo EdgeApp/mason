@@ -870,7 +870,23 @@ const unlockApp = "com.apple.Preferences"
 // front), or Settings when app is "" and then goes home. A passcode still
 // stops it.
 func (d *Driver) wakeLockedScreen(app string) error {
+	return d.wakeLockedScreenWithin(context.Background(), app)
+}
+
+// wakeLockedScreenWithin is wakeLockedScreen that starts no step once ctx
+// has ended, so a wake cut by its caller's bound leaves the screen alone.
+// Home still follows a Settings launch that was already sent: it comes
+// back milliseconds after the launch, long before another session could
+// have put its own app in front, and leaving Settings in front would be
+// worse.
+func (d *Driver) wakeLockedScreenWithin(ctx context.Context, app string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_ = d.client.Unlock() // wakes the screen; on a home-button iPhone it also unlocks
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if app != "" {
 		return d.client.LaunchApp(app)
 	}
@@ -883,9 +899,10 @@ func (d *Driver) wakeLockedScreen(app string) error {
 // WakeScreen wakes a locked passcode-less iPhone to its home screen
 // (wakeLockedScreen with no app), starting a WebDriverAgent session first
 // when there is none: the hub's maintenance session calls it
-// (daemon.WDAWaker). A tvOS device has no lock screen to pass, so it is
-// left alone.
-func (d *Driver) WakeScreen() error {
+// (daemon.WDAWaker). Once ctx has ended it starts no further step
+// (wakeLockedScreenWithin). A tvOS device has no lock screen to pass, so it
+// is left alone.
+func (d *Driver) WakeScreen(ctx context.Context) error {
 	if d.isTV {
 		return nil
 	}
@@ -894,7 +911,7 @@ func (d *Driver) WakeScreen() error {
 			return fmt.Errorf("failed to create WDA session: %w", err)
 		}
 	}
-	return d.wakeLockedScreen("")
+	return d.wakeLockedScreenWithin(ctx, "")
 }
 
 func (d *Driver) pressKey(step *flow.PressKeyStep) *core.CommandResult {
