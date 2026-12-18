@@ -5,6 +5,7 @@ import type { RunPage } from '../../../shared/api/index.js'
 import { fakeLogLayout } from '../../test/layout.js'
 import { until, where } from '../../test/render.js'
 import { heading, open, RUN_PATH, runFixture } from '../../test/runs.js'
+import { WORKFLOW_SETTLE_MS } from './actions.js'
 import { paramDefaults, typedParams } from './params.js'
 
 afterEach(() => cleanup())
@@ -637,6 +638,38 @@ describe('The Request run sheet', () => {
       `GET ${BRANCHES_PATH}?app=com.example.beta&workflow=release`,
     )
     assert.equal(branch.value, 'feat')
+  })
+
+  it('reads the branches for a typed workflow once it rests, not per keystroke', async () => {
+    const app = open('/runs/r1', {
+      [RUN_PATH]: appRun('com.example.alpha', {
+        graph: { ...runFixture().graph!, workflows: undefined },
+      }),
+      [BRANCHES_PATH]: branchesReply(),
+    })
+    const sheet = await openSheet()
+    await until(() => branchReads(app).length === 1, 'one branches read')
+    // No recorded workflows: Workflow is a text field.
+    const workflow = field(sheet, 'Workflow')
+    assert.equal(workflow.tagName, 'INPUT')
+    for (const typed of [
+      'r',
+      're',
+      'rel',
+      'rele',
+      'relea',
+      'releas',
+      'release',
+    ])
+      fireEvent.change(workflow, { target: { value: typed } })
+    assert.equal(branchReads(app).length, 1)
+    await until(() => branchReads(app).length === 2, 'the settled read')
+    assert.equal(
+      branchReads(app)[1],
+      `GET ${BRANCHES_PATH}?app=com.example.alpha&workflow=release`,
+    )
+    await new Promise((done) => setTimeout(done, 2 * WORKFLOW_SETTLE_MS))
+    assert.equal(branchReads(app).length, 2)
   })
 
   it('counts the app ID as a change, and starts over from the target', async () => {

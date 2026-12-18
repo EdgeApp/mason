@@ -3,7 +3,14 @@
 // a workflow's typed parameters, Cancel (confirmed once the run has started)
 // and Restart from a stage. Each shows its busy state, says what happened
 // in a toast, and keeps the node's refusal next to the control.
-import { useRef, useState, type FormEvent, type JSX } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type JSX,
+} from 'react'
 import { useNavigate } from 'react-router'
 import {
   asCancelled,
@@ -213,6 +220,9 @@ const paramsOf = (
   target.workflows?.find((entry) => entry.name === workflow)?.params ??
   (workflow === target.workflow ? (target.params ?? {}) : {})
 
+/** How long a typed workflow rests before the branches are read for it. */
+export const WORKFLOW_SETTLE_MS = 300
+
 /** The App ID select's value for "Masonfile decides": no app ID is sent. */
 const MASONFILE_DECIDES = ''
 
@@ -282,6 +292,13 @@ export function RequestSheet({
   const [app, setApp] = useState<string | null>(target.app)
   const [branch, setBranch] = useState(target.branch)
   const [workflow, setWorkflow] = useState(target.workflow)
+  /** The workflow the branches are read for: a typed one once it rests, a chosen one at once. */
+  const [readFor, setReadFor] = useState(target.workflow)
+  useEffect(() => {
+    if (readFor === workflow) return undefined
+    const timer = setTimeout(() => setReadFor(workflow), WORKFLOW_SETTLE_MS)
+    return (): void => clearTimeout(timer)
+  }, [workflow, readFor])
   const specs = paramsOf(target, workflow)
   const [values, setValues] = useState<ParamTexts>(() =>
     paramDefaults(paramsOf(target, target.workflow)),
@@ -298,6 +315,7 @@ export function RequestSheet({
     setApp(target.app)
     setBranch(target.branch)
     setWorkflow(target.workflow)
+    setReadFor(target.workflow)
     setValues(paramDefaults(paramsOf(target, target.workflow)))
     setErrors({})
     setBranchError(undefined)
@@ -311,7 +329,11 @@ export function RequestSheet({
     setShown(open)
     if (open) reset()
   }
-  const branches = useBranches(target.project.slug, app, workflow, open)
+  const branches = useBranches(target.project.slug, app, readFor, open)
+  const options = useMemo(
+    () => branchOptions(branches.data, app),
+    [branches.data, app],
+  )
   const typedBranch = branch.trim()
   const warning =
     app != null &&
@@ -417,7 +439,7 @@ export function RequestSheet({
             }}
             error={branchError}
             warning={warning}
-            options={branchOptions(branches.data, app)}
+            options={options}
             loading={branches.loading}
             unavailable={
               branches.error != null && branches.data == null
@@ -442,6 +464,7 @@ export function RequestSheet({
                 value={workflow}
                 onChange={(event) => {
                   setWorkflow(event.target.value)
+                  setReadFor(event.target.value)
                   setValues(paramDefaults(paramsOf(target, event.target.value)))
                   setErrors({})
                 }}
