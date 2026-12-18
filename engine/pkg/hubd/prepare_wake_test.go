@@ -508,6 +508,62 @@ func TestWake_LeaseDuringTickWaitsOneWake(t *testing.T) {
 	close(started)
 }
 
+// A selector lease that matches only an iPhone an idle tick is waking
+// waits for that wake, as a lease by id does, instead of answering
+// DEVICE_IN_USE; the maintenance session's attachment does not count
+// against it. With the wake bound spent it gives up and answers 409.
+func TestWake_SelectorLeaseWaitsForTheTicksWake(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	inner := env.s.prep.iosStatus
+	env.s.prep.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		env.s.Registry().MarkAttached(daemon.DeviceInfo{ID: id, Platform: "ios", Kind: "device"})
+		defer env.s.Registry().MarkDetached(id)
+		return inner(ctx, id, attached)
+	}
+	sel := daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "ios"}, TTLSec: 600}
+	gate, started := make(chan struct{}), make(chan string, 1)
+	env.set(0, gate, started)
+	env.s.prep.tick()
+	<-started
+	if env.s.prep.hold("IPHONE-1") == nil {
+		close(gate)
+		t.Fatal("no hold during the tick's wake")
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		close(gate)
+	}()
+	start := time.Now()
+	l, err := env.remote.AcquireLease(context.Background(), sel)
+	if took := time.Since(start); err != nil || took < 150*time.Millisecond {
+		t.Fatalf("selector lease during the wake: %v after %v", err, took)
+	}
+	if l.Lease.Device != "IPHONE-1" {
+		t.Fatalf("leased %s", l.Lease.Device)
+	}
+	env.settled()
+	if _, err := env.remote.ReleaseLease(context.Background(), l.Lease.ID); err != nil {
+		t.Fatal(err)
+	}
+	env.settled()
+
+	// A hold that outlasts the wait is passed over: 409.
+	probeHoldMax = 200 * time.Millisecond
+	t.Cleanup(func() { probeHoldMax = 60 * time.Second })
+	gate, started = make(chan struct{}), make(chan string, 1)
+	env.set(0, gate, started)
+	env.s.prep.tick()
+	<-started
+	start = time.Now()
+	_, err = env.remote.AcquireLease(context.Background(), sel)
+	took := time.Since(start)
+	close(gate)
+	env.settled()
+	if err == nil || codeOf(t, err) != daemon.CodeDeviceInUse || took < 200*time.Millisecond {
+		t.Fatalf("selector lease past the wait: %v after %v", err, took)
+	}
+}
+
 // teardownHold has nothing to do for a device with no record, and a due
 // read whose record was dropped before it ran returns at once.
 func TestWake_TeardownHoldNoRecordOrDropped(t *testing.T) {
