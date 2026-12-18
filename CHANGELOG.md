@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: `lease({ requestId })` in `@edge.app/mason` sends the caller's own request id, so a lease whose answer was lost can be asked for again and answers the grant Mason already made. The engine answers a repeated id with the first answer for up to 10 minutes.
+- added: `Mason.release(leaseId)` in `@edge.app/mason` ends a lease by its id, without a device handle. It resolves when the lease is already gone, and clears the lease from `leases.json` and from every handle the client has on it.
+
 ## 2.10.0 (2026-12-18)
 
 - added: Request run asks for an **App ID** first: the project's app IDs in its order, the first by default, then **Masonfile decides**, which sends none. `POST /api/v2/runs` takes `appId` (refused with a 400 when the project does not list it), the run carries it as `appId` beside the unchanged `app` (the project), and the Masonfile reads it as `m.app` in `setup` and `ctx.run.app` in a stage. A run whose workflow publishes or numbers some app ID, but not the requested one, fails at setup with "<workflow> on <branch> does not build <appId>"; a workflow that publishes and numbers nothing runs whatever app ID was sent. Two requests that differ only in `appId` run their own setups. A run's page names its app ID, and its Request run starts on it (on Masonfile decides for a run made without one). A run an `after` trigger starts, or a push's build of the same commit, keeps the app ID of the run it follows when its workflow builds that app ID or lists none; otherwise the Masonfile decides. An app ID's Runs and builds tab also lists the runs requested for it whose workflow publishes or numbers it. `@edge.app/mason-types` has `app` on the setup and on a stage's run.
