@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
@@ -321,6 +327,78 @@ describe('the master’s mirror lists a repository’s branches', function () {
     writeFileSync(gate, '')
     assert.equal((await later).length, 4)
     assert.equal(resolved, 1, 'one clone for both reads')
+  })
+
+  it('waits for the first clone an ensure is making, never reading the half-made mirror, and removes one whose clone fails', async () => {
+    const clock = fakeClock()
+    const gate = path.join(root, 'ensure-gate')
+    const script = path.join(root, 'ensure-upload-pack.sh')
+    writeFileSync(
+      script,
+      `#!/bin/sh\nwhile [ ! -e '${gate}' ]; do sleep 0.05; done\nexec git upload-pack "$1"\n`,
+      { mode: 0o755 },
+    )
+    let url = `ext::${script} ${repo.bare}`
+    const mirrors = new Mirrors(
+      path.join(root, 'ensuring'),
+      async (): Promise<Remote> => ({ url, env: extEnvironment() }),
+      clock,
+    )
+    const dir = mirrors.dir('p', repo.url)
+    const ensured = mirrors.ensure('p', repo.url, { branch: 'a-newest' })
+    await until(async () => gitRunningIn(dir))
+    // The mirror exists but holds no branch yet: a read waits, then refuses.
+    const first = assert.rejects(
+      mirrors.branches('p', repo.url),
+      (error: unknown) =>
+        error instanceof MirrorUnavailable &&
+        /still fetching fixtures\/mirror/.test(error.message),
+    )
+    await settle()
+    await clock.advance(BRANCHES_FETCH_MS)
+    await first
+    assert.equal(mirrors.lastBranches('p', repo.url), undefined)
+    const later = mirrors.branches('p', repo.url)
+    await settle()
+    writeFileSync(gate, '')
+    assert.match((await ensured) ?? '', /^[0-9a-f]{40}$/)
+    assert.equal((await later).length, 4)
+
+    // An ensure whose first clone fails leaves no mirror for a read to list.
+    url = path.join(root, 'no-such-repository.git')
+    const other = new Mirrors(
+      path.join(root, 'ensure-fails'),
+      async (): Promise<Remote> => ({ url, env: extEnvironment() }),
+      clock,
+    )
+    await assert.rejects(other.ensure('p', repo.url))
+    assert(!existsSync(other.dir('p', repo.url)))
+  })
+
+  it('never reads a parent directory’s repository for a mirror directory that is not one', async () => {
+    const outer = path.join(root, 'outer')
+    execFileSync('git', ['init', '--quiet', '-b', 'outer-branch', outer])
+    execFileSync('git', [
+      '-C',
+      outer,
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      'commit',
+      '--quiet',
+      '--allow-empty',
+      '-m',
+      'outer',
+    ])
+    mode = 'fail'
+    const mirrors = new Mirrors(outer, remote)
+    mkdirSync(mirrors.dir('p', repo.url), { recursive: true })
+    await assert.rejects(
+      mirrors.branches('p', repo.url),
+      /not a git repository/,
+    )
+    mode = 'answer'
   })
 
   it('lists a mirror kept from before a restart and refreshes it behind the read', async () => {

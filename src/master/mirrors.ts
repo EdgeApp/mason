@@ -205,9 +205,11 @@ export class Mirrors {
     signal?: AbortSignal,
   ): Promise<string> {
     const options = { env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeout }
+    // --git-dir: git never takes a parent directory's repository for a mirror that is not one yet.
+    const at = ['-C', dir, '--git-dir=.']
     if (signal != null)
-      return await stoppableGit(['-C', dir, ...args], options, signal)
-    const { stdout } = await run('git', ['-C', dir, ...args], {
+      return await stoppableGit([...at, ...args], options, signal)
+    const { stdout } = await run('git', [...at, ...args], {
       ...options,
       maxBuffer: 16 * 1024 * 1024,
     })
@@ -280,7 +282,10 @@ export class Mirrors {
 
   /**
    * Makes the bare mirror if it is missing, then fetches every branch and tag
-   * into it. `signal` stops the git under way and any not yet started.
+   * into it. `signal` stops the git under way and any not yet started. A
+   * mirror it makes, an `ensure`'s included, counts as `creating` until its
+   * first fetch ends, so `branches` waits for it rather than read a
+   * half-made one, and is removed if that fetch fails.
    */
   private async fetchAll(
     dir: string,
@@ -288,37 +293,59 @@ export class Mirrors {
     timeout?: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      const base = baseEnvironment()
-      await this.git(dir, ['init', '--bare', '--quiet'], base, timeout, signal)
-      for (const setting of [
-        'uploadpack.allowAnySHA1InWant',
-        'uploadpack.allowFilter',
-      ])
-        await this.git(dir, ['config', setting, 'true'], base, timeout, signal)
-    }
-    const started = this.clock.now()
+    const made = !existsSync(dir)
+    const marked = made && !this.creating.has(dir)
+    if (marked) this.creating.add(dir)
     try {
-      await this.git(
-        dir,
-        [
-          'fetch',
-          '--quiet',
-          '--prune',
-          remote.url,
-          '+refs/heads/*:refs/heads/*',
-          '+refs/tags/*:refs/tags/*',
-        ],
-        remote.env,
-        timeout,
-        signal,
-      )
+      if (made) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const base = baseEnvironment()
+        await this.git(
+          dir,
+          ['init', '--bare', '--quiet'],
+          base,
+          timeout,
+          signal,
+        )
+        for (const setting of [
+          'uploadpack.allowAnySHA1InWant',
+          'uploadpack.allowFilter',
+        ])
+          await this.git(
+            dir,
+            ['config', setting, 'true'],
+            base,
+            timeout,
+            signal,
+          )
+      }
+      const started = this.clock.now()
+      try {
+        await this.git(
+          dir,
+          [
+            'fetch',
+            '--quiet',
+            '--prune',
+            remote.url,
+            '+refs/heads/*:refs/heads/*',
+            '+refs/tags/*:refs/tags/*',
+          ],
+          remote.env,
+          timeout,
+          signal,
+        )
+      } finally {
+        // Even a failed fetch may have moved some refs: the next read lists them again.
+        this.generations.set(dir, (this.generations.get(dir) ?? 0) + 1)
+      }
+      this.fetchedAt.set(dir, started)
+    } catch (error) {
+      if (made) rmSync(dir, { recursive: true, force: true })
+      throw error
     } finally {
-      // Even a failed fetch may have moved some refs: the next read lists them again.
-      this.generations.set(dir, (this.generations.get(dir) ?? 0) + 1)
+      if (marked) this.creating.delete(dir)
     }
-    this.fetchedAt.set(dir, started)
   }
 
   /**
@@ -441,7 +468,7 @@ export class Mirrors {
   /**
    * A mirror's first fetch, under the mirror's lock: the remote must answer
    * within 20 seconds, then the clone has `ensure`'s timeout. A clone that
-   * fails leaves no mirror behind.
+   * fails leaves no mirror behind (`fetchAll`).
    */
   private async create(dir: string, repository: string): Promise<void> {
     this.creating.add(dir)
@@ -454,12 +481,7 @@ export class Mirrors {
           )
         }),
       ])
-      try {
-        await this.fetchAll(dir, remote)
-      } catch (error) {
-        rmSync(dir, { recursive: true, force: true })
-        throw error
-      }
+      await this.fetchAll(dir, remote)
     } finally {
       this.creating.delete(dir)
     }
