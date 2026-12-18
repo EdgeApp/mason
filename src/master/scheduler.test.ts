@@ -1566,7 +1566,7 @@ export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
     assert.equal(stage(second, 'ship').output, 'none')
   })
 
-  it('U7.38 schedules and the request parameter check follow a graph without an app ID, not a newer one an app ID recorded', async () => {
+  it('U7.38 schedules and the request parameter check follow a graph without an app ID, not a newer one an app ID recorded, its runs pruned or not', async () => {
     const A = 'app.example.scoped-a'
     await project(
       'scoped',
@@ -1624,6 +1624,29 @@ export async function quick(ctx: Stage) {}
       params: { level: 'y' },
     })
     assert.equal(scoped.status, 400, scoped.text)
+
+    // A's graphs stay A's once retention prunes their runs: kept as the
+    // newest graphs with no run pointing at them, they still never stand
+    // for the branch or for a request without an app ID.
+    const db = c.master.master!.database.db
+    db.prepare(
+      'UPDATE graphs SET created=created+86400000 WHERE key IN (SELECT graph_key FROM jobs WHERE app_id=?)',
+    ).run(A)
+    db.prepare('UPDATE jobs SET graph_key=NULL WHERE app_id=?').run(A)
+    scheduler.schedules(Date.UTC(2026, 9, 22, 3, 0, 0))
+    assert.equal(
+      runs('nightly').length,
+      2,
+      'the unscoped graph’s schedule, the pruned runs’ graphs newer',
+    )
+    for (const run of runs('nightly')) await finished(c, run.id)
+    const again = await c.api('POST', '/api/v2/runs', {
+      project: 'scoped',
+      workflow: 'tuned',
+      params: { level: 'z' },
+    })
+    assert.equal(again.status, 202, again.text)
+    await finished(c, again.json.id)
   })
 
   it('U7.34 a FakeRepo commit made with a date carries it as its committer date', () => {
