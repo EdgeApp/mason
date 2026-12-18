@@ -110,7 +110,39 @@
 .m-catalog-build--off .m-t-headline {
   color: var(--m-text-secondary);
 }
+/* An eligible iOS build's QR code, between its facts and Install: for a
+   computer's screen, so not on a phone's (its Install opens the installer)
+   nor where the row is too narrow to hold it. */
+.m-catalog-build__qr {
+  margin: 0;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--m-space-1);
+  text-align: center;
+}
+.m-catalog-build__qr .m-qr {
+  width: auto;
+  height: auto;
+  padding: var(--m-space-2);
+  border-radius: var(--m-radius-md);
+}
+.m-catalog-build__qr img {
+  display: block;
+}
+.m-catalog-build__qr--expired {
+  width: 8rem;
+}
+@media (hover: none) and (pointer: coarse) {
+  .m-catalog-build__qr {
+    display: none;
+  }
+}
 @container main (max-width: 37.49rem) {
+  .m-catalog-build__qr {
+    display: none;
+  }
   .m-catalog-build > .m-btn {
     width: 100%;
     justify-content: center;

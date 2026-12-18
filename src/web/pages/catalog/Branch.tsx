@@ -3,7 +3,9 @@
 // as one build, each row with what the viewer can do with it: Install
 // (an iOS grant is a direct `itms-services` link, so Safari keeps the
 // tap's gesture), Download, Register device, Prepare for device, or Install
-// on the host. Pressing one that is not a direct link answers here: what
+// on the host. On a computer an eligible iOS build's row also shows that
+// same link as a QR code, for the device to scan; it says when the link
+// expires, and once it has, offers a refresh rather than minting a new one. Pressing one that is not a direct link answers here: what
 // the device needs first, the installer's link, or the build being
 // prepared, and every refusal in the catalog's words.
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
@@ -122,6 +124,69 @@ type Result =
   | { kind: 'preparing' }
   | { kind: 'refused'; error: ApiError }
 
+/** "1532 PT", the clock time a grant expires at; with its day when not today. */
+const untilTime = (at: number): string =>
+  absoluteTime(at, Date.now()).replace(/^Today /, '')
+
+/**
+ * An eligible iOS build's installer link as a QR code, beside its Install:
+ * the same grant (`/install/:token/qr.svg` draws the row's own link), so
+ * showing it mints nothing. A phone has its own Install; the code shows
+ * only where there is room and no touch screen to tap it. Once the grant
+ * expires the code goes, and Refresh asks for the branch again.
+ */
+function InstallQr({
+  build,
+  label,
+  onRefresh,
+}: {
+  build: CatalogBuild & { token: string }
+  label: string
+  onRefresh: () => void
+}): JSX.Element {
+  const expiresAt = build.expiresAt
+  // The clock as of the last render that needed it: drawn again at expiry.
+  const [now, setNow] = useState(Date.now)
+  const expired = expiresAt != null && expiresAt <= now
+  useEffect(() => {
+    if (expiresAt == null || expired) return
+    const timer = setTimeout(() => setNow(Date.now()), expiresAt - Date.now())
+    return (): void => clearTimeout(timer)
+  }, [expiresAt, expired])
+  if (expired)
+    return (
+      <div className="m-catalog-build__qr m-catalog-build__qr--expired">
+        <span className="m-t-caption m-secondary">QR code expired</span>
+        <Button
+          variant="plain"
+          size="sm"
+          icon="refresh"
+          aria-label={`Refresh the expired QR code to ${label}`}
+          onClick={onRefresh}
+        >
+          Refresh
+        </Button>
+      </div>
+    )
+  return (
+    <figure className="m-catalog-build__qr">
+      <div className="m-qr">
+        <img
+          src={`/install/${encodeURIComponent(build.token)}/qr.svg`}
+          width={96}
+          height={96}
+          alt={`QR code to ${label} on an iPhone or iPad`}
+        />
+      </div>
+      <figcaption className="m-t-caption m-secondary">
+        {expiresAt == null
+          ? 'Scan to install'
+          : `Scan to install · until ${untilTime(expiresAt)}`}
+      </figcaption>
+    </figure>
+  )
+}
+
 /** " · Run 512", the run that published a build; nothing without one. */
 const runSuffix = (run: number | null | undefined): string =>
   run == null ? '' : ` · Run ${run}`
@@ -175,6 +240,7 @@ function BuildRow({
   primary,
   busy,
   onInstall,
+  onRefresh,
 }: {
   data: BranchData
   branchKey: string
@@ -184,6 +250,7 @@ function BuildRow({
   primary: boolean
   busy: boolean
   onInstall: (build: CatalogBuild) => void
+  onRefresh: () => void
 }): JSX.Element {
   const action = actionFor(data, build, branchKey)
   const heading =
@@ -219,6 +286,13 @@ function BuildRow({
     )
   const label = `${action.long} ${build.version} build ${build.buildNumber}${runSuffix(build.runNumber)}${variant == null ? '' : ` (${variant})`}${build.download == null ? '' : ` for the ${build.download}`}`
   const look = primary && action.verb === 'Install' ? 'primary' : 'secondary'
+  const token = build.token
+  // Only the row's own installer link on this node: never the host's page.
+  const qr =
+    action.kind === 'link' &&
+    data.ios?.via === 'here' &&
+    build.installUrl === action.href &&
+    token != null
   return (
     <li className="m-list__row m-catalog-build" id={`build-${build.id}`}>
       <span className="m-list__main">
@@ -233,6 +307,13 @@ function BuildRow({
           )}
         </span>
       </span>
+      {qr && (
+        <InstallQr
+          build={{ ...build, token }}
+          label={label.replace(/^Install/, 'install')}
+          onRefresh={onRefresh}
+        />
+      )}
       {action.kind === 'link' ? (
         // A plain link, never a script's navigation: the tap itself opens
         // the installer, so Safari keeps its gesture.
@@ -265,11 +346,13 @@ function Groups({
   branchKey,
   busy,
   onInstall,
+  onRefresh,
 }: {
   data: BranchData
   branchKey: string
   busy: number | undefined
   onInstall: (build: CatalogBuild) => void
+  onRefresh: () => void
 }): JSX.Element {
   const groups = groupBuilds(data.builds)
   const first = data.builds[0]?.id
@@ -285,6 +368,7 @@ function Groups({
       primary={build.id === first}
       busy={busy === build.id}
       onInstall={onInstall}
+      onRefresh={onRefresh}
     />
   )
   const flush = (): void => {
@@ -596,6 +680,7 @@ export function BranchPage(): JSX.Element {
                   branchKey={key}
                   busy={busy}
                   onInstall={(build) => void install(build)}
+                  onRefresh={read.reload}
                 />
               )
             ) : read.error != null ? (

@@ -263,7 +263,9 @@ export class StoreCatalogSource implements CatalogSource {
         runNumber: build.run == null ? null : (numbers.get(build.run) ?? null),
         eligible,
         ...(download == null ? {} : { download }),
-        ...(grant == null ? {} : { token: grant.token }),
+        ...(grant == null
+          ? {}
+          : { token: grant.token, expiresAt: grant.expiresAt }),
       }
     })
     return {

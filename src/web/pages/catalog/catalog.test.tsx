@@ -387,6 +387,84 @@ describe('A branch on Install apps', () => {
     ])
   })
 
+  it('shows an eligible build’s installer link as an inline QR code, minting nothing more', async () => {
+    const token = 'T'.repeat(43)
+    const expiresAt = NOW + 30 * 60_000
+    const node = open(path, {
+      [at]: branch({
+        device: true,
+        builds: [
+          build({
+            id: 1,
+            installUrl: 'itms-services://?action=download-manifest&url=x',
+            token,
+            expiresAt,
+          }),
+          build({ id: 2, eligible: false, version: '4.18.2' }),
+          build({
+            id: 3,
+            download: 'iPhone Simulator',
+            format: 'zip',
+            size: 92_000_000,
+          }),
+          build({ id: 4, eligible: true, format: 'ipa' }),
+        ],
+      }),
+    }).node
+    await heading('paul/offline')
+    // Visible without pressing anything, beside the row's own Install.
+    const qr = screen.getByRole('img', {
+      name: 'QR code to install 4.18.3 build 26110902 on an iPhone or iPad',
+    })
+    assert.equal(qr.getAttribute('src'), `/install/${token}/qr.svg`)
+    const row = document.getElementById('build-1')!
+    assert(row.contains(qr))
+    assert.match(text(row), /Scan to install · until /)
+    // Only that row: not Prepare, a download, or a grant this node lacks.
+    assert.equal(document.querySelectorAll('.m-catalog-build__qr').length, 1)
+    // Drawing it asks for no grant: only the branch was requested.
+    assert.equal(
+      node.requests.some(
+        (request) => request.startsWith('POST') || request.includes('/install'),
+      ),
+      false,
+    )
+  })
+
+  it('replaces an expired QR code with Refresh, which asks for the branch again', async () => {
+    const node = open(path, {
+      [at]: branch({
+        device: true,
+        builds: [
+          build({
+            id: 1,
+            installUrl: 'itms-services://?action=download-manifest&url=x',
+            token: 'E'.repeat(43),
+            expiresAt: NOW - 1000,
+          }),
+        ],
+      }),
+    }).node
+    await screen.findByText('QR code expired')
+    assert.equal(screen.queryByRole('img', { name: /^QR code/ }), null)
+    // The row's own Install is as it was.
+    screen.getByRole('link', { name: 'Install 4.18.3 build 26110902' })
+    const asked = (): number =>
+      node.requests.filter((request) => request === `GET ${at}`).length
+    const first = asked()
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Refresh the expired QR code to install 4.18.3 build 26110902',
+      }),
+    )
+    await until(() => asked() > first, 'the branch asked for again')
+    // The answer to it lands, and the page settles on it.
+    await act(
+      async () => await new Promise((resolve) => setTimeout(resolve, 20)),
+    )
+    await screen.findByText('QR code expired')
+  })
+
   it('groups a run’s variants as one build, Default first', async () => {
     open(path, {
       [at]: branch({
@@ -417,7 +495,10 @@ describe('A branch on Install apps', () => {
       {
         [at]: branch({
           ios: { via: 'host', host: 'https://host.example.test' },
-          builds: [build()],
+          // Even with a grant, the master draws no QR code: the host's page does.
+          builds: [
+            build({ token: 'H'.repeat(43), installUrl: 'itms-services://x' }),
+          ],
         }),
       },
       'master',
@@ -425,6 +506,7 @@ describe('A branch on Install apps', () => {
     const link = await screen.findByRole('link', {
       name: 'Install on the host 4.18.3 build 26110902',
     })
+    assert.equal(document.querySelector('.m-catalog-build__qr'), null)
     assert.equal(
       link.getAttribute('href'),
       `https://host.example.test/apps/7/branches/${KEY}?platform=ios`,

@@ -22,6 +22,7 @@ import {
   catalogStatus,
   type CatalogShellOptions,
 } from '../catalog/shell.js'
+import { qrSvg } from '../catalog/routes.js'
 import { CatalogRefused, type CatalogSource } from '../catalog/source.js'
 import { DEVICE_COOKIE } from '../devices/store.js'
 import { HOST_UNREACHABLE_ERROR } from '../shared/api/index.js'
@@ -661,6 +662,41 @@ describe('Install apps and Devices on the master, through the host', function ()
     ).exec(manifestUrl)?.[1]
     assert(token != null, manifestUrl)
     assert.equal(ipa.token, token)
+    // The grant says when it ends: within the hour it may last.
+    assert.equal(typeof ipa.expiresAt, 'number')
+    assert(ipa.expiresAt > Date.now(), String(ipa.expiresAt))
+    assert(ipa.expiresAt <= Date.now() + 3600000, String(ipa.expiresAt))
+    // Its QR code is the row's own installer link, drawn on the master
+    // without minting another grant; only for a signed-in viewer.
+    const grants = (): number =>
+      Number(
+        (
+          host
+            .host!.cache.db.prepare('SELECT COUNT(*) n FROM install_grants')
+            .get() as { n: number }
+        ).n,
+      )
+    const minted = grants()
+    const qr = await request(c.master, `/install/${token}/qr.svg`, {
+      cookie: tess.cookie,
+    })
+    assert.equal(qr.status, 200)
+    assert.equal(qr.headers.get('content-type'), 'image/svg+xml; charset=utf-8')
+    assert.equal(qr.headers.get('cache-control'), 'no-store')
+    assert.equal(qr.text, await qrSvg(ipa.installUrl))
+    assert.equal(grants(), minted)
+    assert.equal(
+      (await request(c.master, `/install/${token}/qr.svg`)).status,
+      303,
+    )
+    assert.equal(
+      (
+        await request(c.master, '/install/not-a-token/qr.svg', {
+          cookie: tess.cookie,
+        })
+      ).status,
+      404,
+    )
     // The build the device is not in has no grant: the web app offers Prepare.
     const stale = row(page, builds.stale!)
     assert.deepEqual(
@@ -1030,6 +1066,15 @@ describe('Install apps and Devices on the master, through the host', function ()
       assert.equal(row(page, builds.ipa!).eligible, true)
       for (const build of page.builds as Json[])
         assert.equal(build.installUrl, undefined)
+      // Nor a QR code for one: the host's page draws its own.
+      assert.equal(
+        (
+          await request(c.master, `/install/${'A'.repeat(43)}/qr.svg`, {
+            cookie: tess.cookie,
+          })
+        ).status,
+        404,
+      )
       // An Android build still downloads from the master.
       const android = await branchOf(c.master, tess, 'android')
       assert.deepEqual(android.ios, { via: 'host', host: url(host) })
