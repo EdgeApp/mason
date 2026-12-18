@@ -24,6 +24,8 @@ import { ensureDaemon, waitForExit, type SpawnOptions } from './spawn.js'
 import {
   devicePath,
   type DeviceBase,
+  isHeaderValue,
+  REPLAYED_HEADER,
   Transport,
   urlPrefix,
 } from './transport.js'
@@ -153,6 +155,24 @@ export interface LeaseOptions {
    * defaults). `false` only reserves it.
    */
   attach?: AttachOptions | false
+  /**
+   * Names this one attempt to get a lease (default a fresh UUID over TCP).
+   * For 10 minutes the engine answers a repeated id with the first call's
+   * answer, whatever it was: a grant even after its lease was released, and a
+   * refusal such as DEVICE_IN_USE even when the repeat names another device.
+   * So repeat an id only to learn the outcome of a call whose answer was
+   * lost; a new lease, another device, or another try after a refusal needs
+   * a new id. A repeated grant is looked up first, and rejects LEASE_EXPIRED
+   * when its lease has ended. The repeated call takes the lease over, as
+   * `claim()` does: `release()` or `close()` on either client ends it for
+   * both. When the lookup or the attach of a repeated grant fails, the lease
+   * stays held, since another handle or process may be using it, and the
+   * error's `details.lease` is its id, for `release(id)`. That includes a
+   * grant whose first answer was lost on the way and that this call's own
+   * retry collected: the two cannot be told apart. An id that is empty, or
+   * that a header cannot carry, is a TypeError.
+   */
+  requestId?: string
   signal?: AbortSignal
 }
 
@@ -207,6 +227,15 @@ export class Mason {
   readonly leaseKey: string
   /** The handles holding the leases this process took, by lease id; `close()` releases them. */
   private readonly leased = new Map<string, MasonDevice>()
+  /**
+   * Every handle bound to a lease, owned or not, by lease id, for
+   * `release()` to clear. They are held weakly: a handle its caller has
+   * dropped is collected, and leaves with its entry.
+   */
+  private readonly bound = new Map<string, Set<WeakRef<MasonDevice>>>()
+  private readonly collected = new FinalizationRegistry<() => void>((unbind) =>
+    unbind(),
+  )
   // A serial previously returned by this client can still be held by a caller.
   // Keep those aliases even when leases.json cannot be written.
   private readonly emulatorAliases = new Map<string, Set<string>>()
@@ -446,6 +475,7 @@ export class Mason {
       await Promise.allSettled(held.map((dev) => dev.release()))
       await this.leaseWrites
     } finally {
+      this.bound.clear()
       this.transport.close()
     }
   }
@@ -461,12 +491,18 @@ export class Mason {
    * request. The lease is a fixed window (`ttlSec`); nothing renews it on
    * its own (`device.renew()` does). It is recorded in
    * `<home>/leases.json`, like `mason lease`, and ends with
-   * `device.release()` or `close()`.
+   * `device.release()`, `release(lease.id)` or `close()`. A call repeated
+   * with the same `requestId` resolves with the lease the first one got,
+   * while that lease lasts.
    */
   async lease(opts: LeaseOptions): Promise<MasonDevice> {
     if (!opts || (opts.device === undefined) === (opts.select === undefined)) {
       throw new TypeError('lease() needs a device or a select, not both')
     }
+    if (opts.requestId === '')
+      throw new TypeError('lease() needs a requestId that is not empty')
+    if (opts.requestId !== undefined && !isHeaderValue(opts.requestId))
+      throw new TypeError('lease() needs a requestId that a header can carry')
     if (!this.info?.hub)
       await this.status({ signal: opts.signal }).then(
         (st) => (this.info = st.daemon),
@@ -493,15 +529,29 @@ export class Mason {
     // such an attach follows the lease; any other goes in the same call.
     const later = cfg !== undefined && this.transport.hub && hasLocalFiles(cfg)
     if (cfg !== undefined && !later) body.attach = cfg
-    const res = await this.transport.json<
+    const { value: res, headers } = await this.transport.jsonAnswer<
       Envelope & { lease: Lease; device?: DeviceInfo }
     >('/v1/leases', {
       method: 'POST',
       body,
       signal,
-      requestId: this.transport.tcp ? randomUUID() : undefined,
+      requestId:
+        opts.requestId ?? (this.transport.tcp ? randomUUID() : undefined),
     })
-    const lease = res.lease
+    // The caller's id was answered before: to another call, whose lease can
+    // have ended since or be in use, or to this call's own first attempt,
+    // whose answer was lost. Nothing tells the two apart, so a failure keeps
+    // the lease and names it. (An id made here is repeated only by this
+    // call's own retries.)
+    const replayed =
+      opts.requestId !== undefined &&
+      headers[REPLAYED_HEADER.toLowerCase()] === 'true'
+    const lease = replayed
+      ? await this.activeGrant(res.lease.id, signal).catch((err: unknown) => {
+          throw namingLease(err, res.lease.id)
+        })
+      : res.lease
+    const previous = this.transport.leases.get(lease.device)
     this.transport.leases.set(lease.device, lease.id)
     let info: DeviceInfo = res.device ?? {
       id: lease.device,
@@ -509,6 +559,8 @@ export class Mason {
       ready: true,
       attached: false,
     }
+    // An emulator's serial can have moved since the first answer.
+    if (replayed) info = { ...info, id: lease.device }
     try {
       if (later)
         info = await this.openAttach(
@@ -517,14 +569,18 @@ export class Mason {
           signal,
         )
     } catch (err) {
-      await this.transport
-        .json<Envelope>(`/v1/leases/${encodeURIComponent(lease.id)}`, {
-          method: 'DELETE',
-        })
-        .catch(() => undefined)
-      if (this.transport.leases.get(lease.device) === lease.id)
-        this.transport.leases.delete(lease.device)
-      throw err
+      if (!replayed)
+        await this.transport
+          .json<Envelope>(`/v1/leases/${encodeURIComponent(lease.id)}`, {
+            method: 'DELETE',
+          })
+          .catch(() => undefined)
+      if (this.transport.leases.get(lease.device) === lease.id) {
+        if (replayed && previous !== undefined)
+          this.transport.leases.set(lease.device, previous)
+        else this.transport.leases.delete(lease.device)
+      }
+      throw replayed ? namingLease(err, lease.id) : err
     }
     return this.bindDevice(info, lease, cfg, signal, true, opts.device)
   }
@@ -657,6 +713,52 @@ export class Mason {
     )
   }
 
+  /**
+   * End a lease by its id, with or without a handle on its device: one a
+   * `lease()` whose answer was lost took, or one another process recorded.
+   * The lease is forgotten (by this client, by every handle of it bound to
+   * the lease, and in `<home>/leases.json`) once the hub has ended it or
+   * answers that it is already gone, which resolves too. Any other failure
+   * rejects and keeps it, so it can be released again. Resolves with a cloud
+   * device's minutes, as `device.release()` does.
+   */
+  async release(
+    leaseId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ deviceMinutes?: DeviceMinutes }> {
+    if (!leaseId) throw new TypeError('release() needs a lease id')
+    let minutes: DeviceMinutes | undefined
+    try {
+      const res = await this.transport.json<
+        Envelope & { deviceMinutes?: DeviceMinutes }
+      >(`/v1/leases/${encodeURIComponent(leaseId)}`, {
+        method: 'DELETE',
+        signal: this.sig(opts.signal),
+      })
+      minutes = res.deviceMinutes
+    } catch (err) {
+      // LEASE_NOT_FOUND is not an ErrorCode, so the codes compare as strings.
+      const code: string | undefined =
+        err instanceof MasonError ? err.code : undefined
+      if (code !== 'LEASE_EXPIRED' && code !== 'LEASE_NOT_FOUND') throw err
+    }
+    const handles = new Set<MasonDevice>()
+    for (const ref of this.bound.get(leaseId) ?? []) {
+      const dev = ref.deref()
+      if (dev) handles.add(dev)
+    }
+    const owned = this.leased.get(leaseId)
+    if (owned) handles.add(owned)
+    for (const dev of handles) {
+      dev.unbindLease()
+      dev.info = { ...dev.info, attached: false }
+    }
+    this.leased.delete(leaseId)
+    this.bound.delete(leaseId)
+    await this.forgetLease({ id: leaseId })
+    return minutes ? { deviceMinutes: minutes } : {}
+  }
+
   private async bindDevice(
     info: DeviceInfo,
     lease: Lease,
@@ -685,6 +787,12 @@ export class Mason {
         keepAttach,
       )) ?? cfg
     const dev = new MasonDevice(this.transport, this, info, signal)
+    const ref = new WeakRef(dev)
+    const unbind = (): void => {
+      const refs = this.bound.get(lease.id)
+      refs?.delete(ref)
+      if (refs?.size === 0) this.bound.delete(lease.id)
+    }
     dev.holdLease(lease, {
       onRenew: async (l) => {
         await this.recordLease(l, undefined, false)
@@ -695,9 +803,14 @@ export class Mason {
       reattach: cfg && ((base, sig) => this.openAttach(base, cfg, sig)),
       onRelease: async (_d, l) => {
         this.leased.delete(l.id)
+        unbind()
         await this.forgetLease(l)
       },
     })
+    const refs = this.bound.get(lease.id)
+    if (refs) refs.add(ref)
+    else this.bound.set(lease.id, new Set([ref]))
+    this.collected.register(dev, unbind)
     if (owned) this.leased.set(lease.id, dev)
     return dev
   }
@@ -1397,6 +1510,13 @@ export function hubURL(hub: string | true): string {
     v = `${host}:${DEFAULT_HUB_PORT}`
   }
   return `${scheme}://${v}`
+}
+
+/** A failure with the id of the lease it leaves held in its `details`. */
+function namingLease(err: unknown, lease: string): unknown {
+  if (!(err instanceof Error)) return err
+  const { details } = err as MasonError
+  return Object.assign(err, { details: { ...details, lease } })
 }
 
 /** PEM text from `ca`: the text itself, a Buffer, or a file path. */

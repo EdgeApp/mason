@@ -1020,15 +1020,24 @@ export class MasonDevice {
     return minutes ? { deviceMinutes: minutes } : {}
   }
 
-  private async forgetLease(): Promise<void> {
+  /**
+   * @internal Drop this handle's lease, and the credential sent with its
+   * requests, without telling the `Mason` that bound it. Returns the lease.
+   */
+  unbindLease(): Lease | undefined {
     const lease = this.lease
-    if (!lease) return
+    if (!lease) return undefined
     this.lease = undefined
     // By grant ID: an emulator's serial may have moved since it was recorded.
     for (const [target, id] of this.transport.leases) {
       if (id === lease.id) this.transport.leases.delete(target)
     }
-    await this.onRelease?.(this, lease)
+    return lease
+  }
+
+  private async forgetLease(): Promise<void> {
+    const lease = this.unbindLease()
+    if (lease) await this.onRelease?.(this, lease)
   }
 
   /**

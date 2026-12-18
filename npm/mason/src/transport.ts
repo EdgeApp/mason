@@ -30,6 +30,9 @@ export const API_VERSION = '1'
 /** Header carrying the id of one logical request. */
 export const REQUEST_ID_HEADER = 'X-Maestro-Request-Id'
 
+/** Header marking an answer the engine gave before, to the same request id. */
+export const REPLAYED_HEADER = 'X-Maestro-Replayed'
+
 /** Sent to a hub: the client names its output files and fetches them back from outputs/. */
 export const CLIENT_OUTPUTS_HEADER = 'X-Maestro-Client-Outputs'
 
@@ -47,6 +50,16 @@ export function machineName(): string {
 
 /** Header carrying the lease of the device a request is for (a hub's leased devices). */
 export const LEASE_HEADER = 'X-Maestro-Lease'
+
+/** True when a header can carry `value`: Node refuses a control character, a newline included. */
+export function isHeaderValue(value: string): boolean {
+  try {
+    http.validateHeaderValue('X-Value', value)
+    return true
+  } catch {
+    return false
+  }
+}
 
 /** Waits before each retry: 0.5 s, then doubling, three retries in all. */
 export const RETRY_DELAYS = [500, 1000, 2000]
@@ -647,6 +660,14 @@ export class Transport {
     path: RequestPath,
     opts: RequestOptions = {},
   ): Promise<T> {
+    return (await this.jsonAnswer<T>(path, opts)).value
+  }
+
+  /** `json()`, with the answer's headers. */
+  async jsonAnswer<T extends Envelope>(
+    path: RequestPath,
+    opts: RequestOptions = {},
+  ): Promise<{ value: T; headers: http.IncomingHttpHeaders }> {
     const res = await this.raw(path, opts)
     const text = res.body.toString('utf8')
     let parsed: T | undefined
@@ -678,7 +699,7 @@ export class Transport {
         `empty response from ${opts.method ?? 'GET'} ${typeof path === 'string' ? path : path.suffix}`,
       )
     }
-    return parsed
+    return { value: parsed, headers: res.headers }
   }
 
   /** Binary request (screenshots, raw hierarchies). */
