@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
@@ -245,7 +245,7 @@ describe('the master’s mirror lists a repository’s branches', function () {
     assert.equal(calls, 2)
   })
 
-  it('refuses with MirrorUnavailable when a new mirror’s first fetch fails or takes over 20 seconds, leaving no mirror', async () => {
+  it('refuses with MirrorUnavailable when a new mirror’s remote fails or does not answer within 20 seconds, leaving no mirror', async () => {
     const clock = fakeClock()
     const mirrors = new Mirrors(path.join(root, 'unavailable'), remote, clock)
     mode = 'fail'
@@ -263,7 +263,13 @@ describe('the master’s mirror lists a repository’s branches', function () {
     const refused = [
       mirrors.branches('p', repo.url),
       mirrors.branches('p', repo.url),
-    ].map(async (read) => await assert.rejects(read, /over 20 seconds/))
+    ].map(
+      async (read) =>
+        await assert.rejects(
+          read,
+          (error: unknown) => error instanceof MirrorUnavailable,
+        ),
+    )
     await settle()
     await clock.advance(BRANCHES_FETCH_MS)
     await Promise.all(refused)
@@ -272,6 +278,49 @@ describe('the master’s mirror lists a repository’s branches', function () {
     // Once it can fetch, the mirror is made.
     mode = 'answer'
     assert.equal((await mirrors.branches('p', repo.url)).length, 4)
+  })
+
+  it('lets a first clone slower than 20 seconds run on, refusing meanwhile, and a later read finds its mirror', async () => {
+    const clock = fakeClock()
+    const gate = path.join(root, 'slow-gate')
+    const script = path.join(root, 'slow-upload-pack.sh')
+    // An upload-pack that waits for the test before it answers.
+    writeFileSync(
+      script,
+      `#!/bin/sh\nwhile [ ! -e '${gate}' ]; do sleep 0.05; done\nexec git upload-pack "$1"\n`,
+      { mode: 0o755 },
+    )
+    let resolved = 0
+    const mirrors = new Mirrors(
+      path.join(root, 'slow'),
+      async (): Promise<Remote> => {
+        resolved++
+        return {
+          url: `ext::${script} ${repo.bare}`,
+          env: extEnvironment(),
+        }
+      },
+      clock,
+    )
+    const dir = mirrors.dir('p', repo.url)
+    const first = assert.rejects(
+      mirrors.branches('p', repo.url),
+      (error: unknown) =>
+        error instanceof MirrorUnavailable &&
+        /still fetching fixtures\/mirror/.test(error.message),
+    )
+    await until(async () => gitRunningIn(dir))
+    await clock.advance(BRANCHES_FETCH_MS)
+    await first
+    assert(gitRunningIn(dir), 'the clone runs on')
+    assert(existsSync(dir), 'its mirror is kept')
+
+    // A read while it runs waits on the same clone, and lists what it made.
+    const later = mirrors.branches('p', repo.url)
+    await settle()
+    writeFileSync(gate, '')
+    assert.equal((await later).length, 4)
+    assert.equal(resolved, 1, 'one clone for both reads')
   })
 
   it('lists a mirror kept from before a restart and refreshes it behind the read', async () => {
@@ -320,35 +369,69 @@ describe('the master’s mirror lists a repository’s branches', function () {
     assert(!names.some((name) => name.startsWith('heads/')), names.join(', '))
   })
 
-  it('stops a refresh’s git when its 20 seconds run out, before letting another fetch in', async () => {
+  it('stops a refresh’s git and its helpers when its 20 seconds run out, and lets another fetch in only once they have exited', async () => {
     const clock = fakeClock()
+    const marker = path.join(root, 'outlived')
+    const script = path.join(root, 'stubborn-upload-pack.sh')
+    // A transport that never answers, and outlives the terminate signal by a second, then writes.
+    // It says when it has set its trap: a new script can take a moment to start.
+    writeFileSync(
+      script,
+      `#!/bin/sh\ntrap 'sleep 1; echo > "${marker}"; exit 1' TERM\necho > "${marker}.started"\nwhile :; do sleep 0.05; done\n`,
+      { mode: 0o755 },
+    )
+    let hangNext = false
+    /** Whether the helper had written when each later fetch was let in. */
+    const outlivedAtFetch: boolean[] = []
     const mirrors = new Mirrors(
       path.join(root, 'stopped'),
-      // A transport that never answers: the fetch hangs in git itself.
-      async (): Promise<Remote> => ({
-        url: 'ext::sleep 60',
-        env: {
-          ...baseEnvironment(),
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_COUNT: '1',
-          GIT_CONFIG_KEY_0: 'protocol.ext.allow',
-          GIT_CONFIG_VALUE_0: 'always',
-        },
-      }),
+      async (): Promise<Remote> => {
+        if (hangNext) {
+          hangNext = false
+          return { url: `ext::${script}`, env: extEnvironment() }
+        }
+        outlivedAtFetch.push(existsSync(marker))
+        return {
+          url: repo.bare,
+          env: { ...baseEnvironment(), GIT_CONFIG_NOSYSTEM: '1' },
+        }
+      },
       clock,
     )
     const dir = mirrors.dir('p', repo.url)
-    const refused = assert.rejects(
-      mirrors.branches('p', repo.url),
-      /over 20 seconds/,
-    )
-    await until(async () => gitRunningIn(dir))
+    await mirrors.branches('p', repo.url)
+    outlivedAtFetch.length = 0
+
+    hangNext = true
+    await clock.advance(BRANCHES_STALE_MS + 1)
+    await mirrors.branches('p', repo.url)
+    await until(async () => existsSync(`${marker}.started`))
+    // An ensure queued behind the hung refresh.
+    const ensured = mirrors.ensure('p', repo.url)
+    await settle()
+    assert.deepEqual(outlivedAtFetch, [], 'the ensure waits its turn')
     await clock.advance(BRANCHES_FETCH_MS)
-    await refused
-    assert(!gitRunningIn(dir), 'the fetch’s git was stopped')
-    assert(!existsSync(dir), 'the new mirror was removed')
+    await ensured
+    assert.deepEqual(
+      outlivedAtFetch,
+      [true],
+      'the ensure fetched only after the stopped helper exited',
+    )
+    assert(!gitRunningIn(dir), 'no git is left in the mirror')
+    assert(existsSync(dir), 'a mirror that existed is kept')
   })
 })
+
+/** Lets git run an `ext::` remote, a script standing in for the transport. */
+function extEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...baseEnvironment(),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'protocol.ext.allow',
+    GIT_CONFIG_VALUE_0: 'always',
+  }
+}
 
 /** Counts the mirror's `for-each-ref` reads from here on. */
 function countListings(mirrors: Mirrors): () => number {

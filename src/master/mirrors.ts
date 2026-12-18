@@ -71,6 +71,88 @@ export const BRANCHES_STALE_MS = 60_000
 /** How long a branch refresh's fetch may take. */
 export const BRANCHES_FETCH_MS = 20_000
 
+/** How long a stopped git's helpers have to exit before they are killed. */
+const STOP_GRACE_MS = 5_000
+
+/**
+ * Runs git as `execFile` does, but in a process group of its own. An abort,
+ * or the timeout, stops git and every helper it started (`index-pack`, a
+ * remote helper), and the promise settles only once they have all exited,
+ * never while one may still write to the mirror.
+ */
+async function stoppableGit(
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; timeout: number },
+  signal: AbortSignal,
+): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn('git', args, {
+      env: options.env,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk
+    })
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk
+    })
+    let stopped: Error | undefined
+    let force: NodeJS.Timeout | undefined
+    const kill = (name: NodeJS.Signals): void => {
+      try {
+        if (child.pid != null) process.kill(-child.pid, name)
+      } catch {
+        // The group has exited.
+      }
+    }
+    const stop = (reason: Error): void => {
+      if (stopped != null) return
+      stopped = reason
+      kill('SIGTERM')
+      // A helper that ignores the terminate signal is killed.
+      force = setTimeout(() => kill('SIGKILL'), STOP_GRACE_MS).unref()
+    }
+    const aborted = (): void => stop(new Error(`git ${args[2]} was stopped`))
+    const timer = setTimeout(
+      () => stop(new Error(`git ${args[2]} timed out`)),
+      options.timeout,
+    ).unref()
+    const finish = (error?: Error): void => {
+      clearTimeout(timer)
+      clearTimeout(force)
+      signal.removeEventListener('abort', aborted)
+      if (error != null) reject(error)
+      else resolve(stdout.trim())
+    }
+    child.on('error', (error) => {
+      // Only a git that never started has no close to wait for.
+      if (child.pid == null) finish(error)
+    })
+    /** After a stop, settles once no process of git's group is left, a helper that left its pipes included. */
+    const whenGone = (reason: Error): void => {
+      try {
+        process.kill(-child.pid!, 0)
+      } catch {
+        return finish(reason)
+      }
+      setTimeout(() => whenGone(reason), 50)
+    }
+    child.on('close', (code) => {
+      if (stopped != null) whenGone(stopped)
+      else if (code !== 0)
+        finish(
+          new Error(`Command failed: git ${args.join(' ')}\n${stderr.trim()}`),
+        )
+      else finish()
+    })
+    if (signal.aborted) aborted()
+    else signal.addEventListener('abort', aborted, { once: true })
+  })
+}
+
 /**
  * Bare mirrors of each project's repositories in `<data>/mirrors`. The master
  * is the only node with repository credentials; workers fetch from these
@@ -122,11 +204,12 @@ export class Mirrors {
     timeout = 30 * 60 * 1000,
     signal?: AbortSignal,
   ): Promise<string> {
+    const options = { env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeout }
+    if (signal != null)
+      return await stoppableGit(['-C', dir, ...args], options, signal)
     const { stdout } = await run('git', ['-C', dir, ...args], {
-      env: { ...env, GIT_TERMINAL_PROMPT: '0' },
+      ...options,
       maxBuffer: 16 * 1024 * 1024,
-      timeout,
-      ...(signal == null ? {} : { signal }),
     })
     return stdout.trim()
   }
@@ -242,7 +325,9 @@ export class Mirrors {
    * The repository's branches as the mirror holds them, newest committer
    * date first. It reads the refs as they stand, outside the mirror's lock,
    * and never waits on a fetch, except for a repository with no mirror yet,
-   * whose first fetch it awaits (`MirrorUnavailable` when that fails). When
+   * whose first fetch it awaits for up to 20 seconds (`MirrorUnavailable`
+   * when that fails or is still running; it runs on, and a later read finds
+   * the mirror it made). When
    * the last fetch, an `ensure` included, is over a minute old, it starts
    * one refresh in the background that concurrent reads share. The refs
    * change only when a fetch runs, so reads between two fetches share one
@@ -251,12 +336,24 @@ export class Mirrors {
   async branches(project: string, repository: string): Promise<MirrorBranch[]> {
     const dir = this.dir(project, repository)
     const at = this.fetchedAt.get(dir)
-    if (!existsSync(dir) || this.creating.has(dir))
-      await this.refresh(dir, repository).catch((error: unknown) => {
+    if (!existsSync(dir) || this.creating.has(dir)) {
+      const made = await Promise.race([
+        this.refresh(dir, repository).then(
+          () => 'made' as const,
+          (error: unknown) => {
+            throw new MirrorUnavailable(
+              `The master cannot fetch ${repositoryName(repository)}: ${(error as Error).message}`,
+            )
+          },
+        ),
+        this.clock.after(BRANCHES_FETCH_MS).then(() => 'waiting' as const),
+      ])
+      // The first fetch runs on; a later read finds its mirror.
+      if (made === 'waiting')
         throw new MirrorUnavailable(
-          `The master cannot fetch ${repositoryName(repository)}: ${(error as Error).message}`,
+          `The master is still fetching ${repositoryName(repository)} for the first time`,
         )
-      })
+    }
     // A mirror from before a restart has no fetch time: it refreshes too.
     else if (at == null || this.clock.now() - at > BRANCHES_STALE_MS)
       this.refresh(dir, repository).catch(() => undefined)
@@ -293,10 +390,13 @@ export class Mirrors {
   /**
    * One fetch of every branch, shared by the reads that ask while it runs.
    * It waits its turn behind an `ensure`, and skips the fetch when one
-   * landed within the last minute; the fetch has 20 seconds. When they run
-   * out, the git under way is stopped, and the lock is released (and a new
-   * mirror removed) only once it has exited, so no later fetch shares the
-   * mirror with it.
+   * landed within the last minute. A mirror's first fetch is a clone that
+   * may take long: once the remote is known (within 20 seconds) it runs to
+   * the end under `ensure`'s own timeout, and its mirror is removed only if
+   * it fails. A refresh of a mirror that exists has 20 seconds. When they
+   * run out, the git under way and every helper it started are stopped, and
+   * the lock is released only once they have all exited, so no later fetch
+   * shares the mirror with them.
    */
   private async refresh(dir: string, repository: string): Promise<void> {
     const running = this.refreshing.get(dir)
@@ -309,8 +409,7 @@ export class Mirrors {
         this.clock.now() - at <= BRANCHES_STALE_MS
       )
         return
-      const created = !existsSync(dir)
-      if (created) this.creating.add(dir)
+      if (!existsSync(dir)) return await this.create(dir, repository)
       const stop = new AbortController()
       /** The git work, once the remote is known; until then nothing touches the mirror. */
       let fetching: Promise<void> | undefined
@@ -321,29 +420,49 @@ export class Mirrors {
         await fetching
         return 'fetched'
       })()
-      try {
-        const outcome = await Promise.race([
-          fetched,
-          this.clock.after(BRANCHES_FETCH_MS).then(() => 'expired' as const),
-        ])
-        if (outcome === 'expired') {
-          stop.abort()
-          fetched.catch(() => undefined)
-          await fetching?.catch(() => undefined)
-          throw new Error(
-            `the fetch took over ${BRANCHES_FETCH_MS / 1000} seconds`,
-          )
-        }
-      } catch (error) {
-        // A first fetch that failed leaves no empty mirror behind.
-        if (created) rmSync(dir, { recursive: true, force: true })
-        throw error
-      } finally {
-        this.creating.delete(dir)
+      const outcome = await Promise.race([
+        fetched,
+        this.clock.after(BRANCHES_FETCH_MS).then(() => 'expired' as const),
+      ])
+      if (outcome === 'expired') {
+        stop.abort()
+        fetched.catch(() => undefined)
+        // Settles only once git and its helpers have exited.
+        await fetching?.catch(() => undefined)
+        throw new Error(
+          `the fetch took over ${BRANCHES_FETCH_MS / 1000} seconds`,
+        )
       }
     }).finally(() => this.refreshing.delete(dir))
     this.refreshing.set(dir, refresh)
     return await refresh
+  }
+
+  /**
+   * A mirror's first fetch, under the mirror's lock: the remote must answer
+   * within 20 seconds, then the clone has `ensure`'s timeout. A clone that
+   * fails leaves no mirror behind.
+   */
+  private async create(dir: string, repository: string): Promise<void> {
+    this.creating.add(dir)
+    try {
+      const remote = await Promise.race([
+        this.remote(repository),
+        this.clock.after(BRANCHES_FETCH_MS).then(() => {
+          throw new Error(
+            `the fetch took over ${BRANCHES_FETCH_MS / 1000} seconds`,
+          )
+        }),
+      ])
+      try {
+        await this.fetchAll(dir, remote)
+      } catch (error) {
+        rmSync(dir, { recursive: true, force: true })
+        throw error
+      }
+    } finally {
+      this.creating.delete(dir)
+    }
   }
 
   /** `git upload-pack` on a mirror, for one worker fetch over its link. */

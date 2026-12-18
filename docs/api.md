@@ -1101,7 +1101,8 @@ from the master's mirror of the repository as they stand and does not wait
 on GitHub: when the mirror's last fetch (a run's own fetch included) is over
 a minute old, the read starts one refresh in the background, with 20
 seconds to fetch, that reads made meanwhile share. A repository with no
-mirror yet is fetched first, with the same 20 seconds.
+mirror yet is cloned first: a read waits up to 20 seconds for the clone,
+which runs on past that, and later reads find the mirror it made.
 
 It keeps only the branches some branch rule of the project allows and that
 the caller may request: a caller without `runs.request` gets none, and a key
@@ -1129,7 +1130,8 @@ export const branches: ProjectBranches = {
 ```
 
 404 for an unknown project, or an `app` the project does not own; 503 when
-the repository has no mirror yet and its first fetch fails. A host forwards
+the repository has no mirror yet and its first clone fails or is still
+running after the read's 20 seconds. A host forwards
 the route to the master, a signed-in person's read included, and fails it
 while the master is unreachable.
 
