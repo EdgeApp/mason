@@ -605,10 +605,26 @@ describe('The combobox', () => {
     assert.equal(optionNames().length, COMBO_PAGE)
     box(COMBO_PAGE * 44 - 700)
     assert.equal(optionNames().length, 2 * COMBO_PAGE)
-    // ↑ from none wraps to the last option, which is drawn with the rows before it.
+    // ↑ from none goes to the last drawn row and draws nothing more.
+    const activeName = (): string | null | undefined =>
+      document
+        .querySelector('[role="option"][aria-selected="true"]')
+        ?.querySelector('.m-t-mono')?.textContent
     key(comboInput(), 'ArrowUp')
-    assert.equal(optionNames().length, 2000)
-    assert.equal(optionNames().at(-1), 'feature/1999')
+    assert.equal(optionNames().length, 2 * COMBO_PAGE)
+    assert.equal(activeName(), `feature/${2 * COMBO_PAGE - 1}`)
+    // ↓ past it draws one page more.
+    key(comboInput(), 'ArrowDown')
+    assert.equal(optionNames().length, 3 * COMBO_PAGE)
+    assert.equal(activeName(), `feature/${2 * COMBO_PAGE}`)
+    // ↑ from the first row wraps to the last drawn row, drawing nothing more.
+    key(comboInput(), 'Escape')
+    key(comboInput(), 'ArrowDown')
+    key(comboInput(), 'ArrowDown')
+    assert.equal(activeName(), 'feature/0')
+    key(comboInput(), 'ArrowUp')
+    assert.equal(optionNames().length, COMBO_PAGE)
+    assert.equal(activeName(), `feature/${COMBO_PAGE - 1}`)
     // Typing caps it at fifty again, and a new open starts on the first page.
     fireEvent.change(comboInput(), { target: { value: 'feature' } })
     assert.equal(optionNames().length, COMBO_LIMIT)
