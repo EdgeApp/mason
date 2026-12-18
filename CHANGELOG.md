@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: `lease({ requestId })` in `@edge.app/mason` sends the caller's own request id, so a lease whose answer was lost can be asked for again and answers the grant Mason already made. The engine replays an id's answer, a refusal included, for 10 minutes.
+- added: `Mason.release(leaseId)` in `@edge.app/mason` ends a lease by its id, without a device handle. It resolves when the lease is already gone, and clears the lease from `leases.json` and from every handle the client has on it.
+
 ## 2.9.1 (2026-12-16)
 
 - fixed: The `npm-publish` workflow passes each tarball to `npm publish` as `./packs/…`. npm read `packs/…` as a GitHub `owner/repo` and failed with a git error, so a `build` run's `npm-publish` stage published nothing.
