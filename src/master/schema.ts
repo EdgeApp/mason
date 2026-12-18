@@ -1069,7 +1069,8 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       )
   },
   // 56: the app ID a run was requested for, and each app ID a kept graph's
-  // own workflow publishes or numbers, filled from the graphs already kept.
+  // own workflow publishes or numbers, filled from the graphs already kept;
+  // runs are found by their graph through `jobs_graph`.
   (db): void => {
     const columns = db.prepare('PRAGMA table_info(jobs)').all()
     // Replaying an older schema number keeps the column in place.
@@ -1081,7 +1082,8 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       app TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('publishes','numbers')),
       PRIMARY KEY(project_id, app, kind, graph_key)
     ) STRICT;
-    CREATE INDEX IF NOT EXISTS graph_apps_graph ON graph_apps(graph_key);`)
+    CREATE INDEX IF NOT EXISTS graph_apps_graph ON graph_apps(graph_key);
+    CREATE INDEX IF NOT EXISTS jobs_graph ON jobs(graph_key);`)
     backfillGraphApps(db)
   },
 ]

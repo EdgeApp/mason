@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { baseEnvironment } from '../builder/config.js'
 import {
@@ -18,7 +18,9 @@ import {
   type MirrorClock,
   type Remote,
 } from './mirrors.js'
+import { builtBranches } from './pageData/artifacts.js'
 import { localOperator } from './roles.js'
+import { migrateMaster } from './schema.js'
 
 // Answers are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -607,5 +609,82 @@ describe('GET /api/v2/projects/:slug/branches', function () {
     reply = await c.api('GET', projectBranchesPath('ghost'))
     assert.equal(reply.status, 503, reply.text)
     assert.match(reply.json.error, /cannot fetch fixtures\/ghost/)
+  })
+})
+
+describe('builtBranches on the master', () => {
+  /** A master database with project 1, `p`, and one run per row: branch, workflow, graph, app ID, when. */
+  function seeded(
+    runs: Array<[string, string, string, string | null, number]>,
+    apps: Array<[graph: string, app: string, kind: 'publishes' | 'numbers']>,
+  ): DatabaseSync {
+    const db = new DatabaseSync(':memory:')
+    migrateMaster(db)
+    db.exec(
+      "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'p','P','https://example.test/p.git','pipeline',3600,0)",
+    )
+    for (const graph of new Set(runs.map((run) => run[2])))
+      db.prepare(
+        "INSERT INTO graphs(key,project_id,branch,commit_sha,workflow,graph,created) VALUES(?,1,'b',?,'build','{}',0)",
+      ).run(graph, 'b'.repeat(40))
+    for (const [graph, app, kind] of apps)
+      db.prepare(
+        'INSERT INTO graph_apps(project_id,graph_key,app,kind) VALUES(1,?,?,?)',
+      ).run(graph, app, kind)
+    runs.forEach(([branch, workflow, graph, app, created], n) =>
+      db
+        .prepare(
+          "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,request,graph_key,app_id) VALUES(?,1,?,?,?,'request','succeeded',?,'{}',?,?)",
+        )
+        .run(`r${n}`, workflow, n + 1, branch, created, graph, app),
+    )
+    return db
+  }
+
+  it('lists a branch whose run publishes the app ID, or was requested for it and numbers it, with its latest such run', () => {
+    const db = seeded(
+      [
+        ['main', 'build', 'g-pub', null, 10],
+        ['main', 'build', 'g-pub', null, 30],
+        ['asked', 'build', 'g-num', ALPHA, 20],
+        ['unasked', 'build', 'g-num', null, 40],
+        ['other-app', 'build', 'g-other', null, 50],
+        ['setup', '@setup', 'g-pub', null, 60],
+      ],
+      [
+        ['g-pub', ALPHA, 'publishes'],
+        ['g-num', ALPHA, 'numbers'],
+        ['g-other', BETA, 'publishes'],
+      ],
+    )
+    assert.deepEqual(
+      [...builtBranches(db, 'p', ALPHA)].sort(),
+      [
+        ['asked', 20],
+        ['main', 30],
+      ],
+    )
+    assert.deepEqual([...builtBranches(db, 'nope', ALPHA)], [])
+  })
+
+  it('starts from the app ID’s graph_apps rows and finds their runs by jobs_graph, scanning no project’s runs', () => {
+    const db = seeded([], [])
+    const prepare = db.prepare.bind(db)
+    const statements: string[] = []
+    db.prepare = (sql: string): StatementSync => {
+      statements.push(sql)
+      return prepare(sql)
+    }
+    builtBranches(db, 'p', ALPHA)
+    const query = statements.find((sql) => sql.includes('GROUP BY'))!
+    const plan = prepare(`EXPLAIN QUERY PLAN ${query}`)
+      .all('p', ALPHA)
+      .map((row) => String(row.detail))
+    assert.match(plan[0]!, /^SEARCH ga USING COVERING INDEX/, plan.join('\n'))
+    assert(
+      plan.some((detail) => /SEARCH j USING INDEX jobs_graph/.test(detail)),
+      plan.join('\n'),
+    )
+    assert(!plan.some((detail) => /SCAN j\b/.test(detail)), plan.join('\n'))
   })
 })
