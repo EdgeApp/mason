@@ -1102,7 +1102,8 @@ on GitHub: when the mirror's last fetch (a run's own fetch included) is over
 a minute old, the read starts one refresh in the background, with 20
 seconds to fetch, that reads made meanwhile share. A repository with no
 mirror yet is cloned first: a read waits up to 20 seconds for the clone,
-which runs on past that, and later reads find the mirror it made.
+which runs on past that, and later reads find the mirror it made. A caller
+without `runs.request` gets an empty list and starts no fetch.
 
 It keeps only the branches some branch rule of the project allows and that
 the caller may request: a caller without `runs.request` gets none, and a key

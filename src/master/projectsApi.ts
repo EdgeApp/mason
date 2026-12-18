@@ -107,12 +107,13 @@ export function projectsApi(master: Master): Router {
       const app = typeof req.query.app === 'string' ? req.query.app : undefined
       if (app != null && !project.apps.some((entry) => entry.bundleId === app))
         throw new NotFound(`${app} is not an app ID of ${slug}`)
+      // Only branches a rule allows and this actor may request: an actor
+      // who may not request any gets none, and never touches the mirror.
+      if (!can(actor, 'runs.request'))
+        return { branches: [], excluded: [], more: false }
       const listed = await master.mirrors.branches(slug, project.repository)
-      // Only branches a rule allows and this actor may request.
-      const requestable = can(actor, 'runs.request')
       const allowed = listed.filter(
         (branch) =>
-          requestable &&
           ruleFor(project.rules, branch.name) != null &&
           covers(actor, { project: slug, branch: branch.name }),
       )

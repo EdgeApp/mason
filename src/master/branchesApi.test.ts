@@ -683,6 +683,13 @@ describe('GET /api/v2/projects/:slug/branches', function () {
       repository: 'https://github.com/fixtures/ghost.git',
       rules: [{ pattern: '**', mode: 'request' }],
     })
+    // A key that may not request gets none without the mirror being touched.
+    assert.deepEqual(names(await list('ghost', {}, keys.reader)), [])
+    assert(
+      !existsSync(
+        master.mirrors.dir('ghost', 'https://github.com/fixtures/ghost.git'),
+      ),
+    )
     reply = await c.api('GET', projectBranchesPath('ghost'))
     assert.equal(reply.status, 503, reply.text)
     assert.match(reply.json.error, /cannot fetch fixtures\/ghost/)
