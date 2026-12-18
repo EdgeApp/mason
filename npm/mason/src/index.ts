@@ -36,6 +36,20 @@ export type {
   Scalar,
   ScreenshotOptions,
 } from './device.js'
+export { MasonMaster } from './master.js'
+export type {
+  BuildDownload,
+  BuildDownloadOptions,
+  MasterAddresses,
+  MasterBuilds,
+  MasterCallOptions,
+  MasterConnectOptions,
+  MasterProjects,
+  MasterRuns,
+  MasterSecrets,
+  MasterSnapshots,
+  MasterTestMachines,
+} from './master.js'
 export {
   MasonError,
   isMasonError,
@@ -71,3 +85,4 @@ export {
   DEFAULT_NAME,
 } from './runfiles.js'
 export * from '@edge.app/mason-types/testing'
+export type * from '@edge.app/mason-types/master'
