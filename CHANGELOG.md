@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- added: `--wda-launcher auto|xcode|installed` can run an already signed and installed Mason WebDriverAgent on physical iOS 16 devices without Xcode at launch time. Linux selects this path automatically; macOS keeps Xcode by default and can opt into the installed runner. Building/signing, device pairing and developer-image setup remain separate. See `engine/docs/installed-wda.md`.
+- added: `--wda-launcher auto|xcode|installed` can run an already signed and installed Mason WebDriverAgent on physical iOS devices without Xcode at launch time. Linux selects this path automatically; macOS keeps Xcode by default and can opt into the installed runner. Building/signing, device pairing and developer-image setup remain separate. See `engine/docs/installed-wda.md`.
 
 ## 2.10.0 (2026-12-18)
 
