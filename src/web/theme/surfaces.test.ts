@@ -714,6 +714,11 @@ describe('Motion pieces', () => {
       keyframes('m-sink-out')[0]!.declarations.get('transform'),
       'translateY(var(--m-drag, 0px))',
     )
+    // A drag sets it on the surface each move; registered, it does not inherit.
+    assert.match(
+      readFileSync(path.join(repo, 'src/web/theme/components.css'), 'utf8'),
+      /@property --m-drag \{ syntax: '<length>'; inherits: false; initial-value: 0px; \}/,
+    )
     // Every surface's exit lasts as long as its scrim's, wide and narrow.
     const duration = (animation: string): string =>
       animation.split(' ')[1] ?? ''

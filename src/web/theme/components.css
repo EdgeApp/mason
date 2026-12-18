@@ -840,6 +840,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 @keyframes m-pop-in { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
 @keyframes m-pop-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.98); } }
 @keyframes m-rise-in { from { transform: translateY(100%); } to { transform: none; } }
+/* A dragged sheet's offset, read only by its own exit: it does not inherit, so a drag restyles the surface alone, not every element in it. */
+@property --m-drag { syntax: '<length>'; inherits: false; initial-value: 0px; }
 @keyframes m-sink-out { from { transform: translateY(var(--m-drag, 0px)); } to { transform: translateY(100%); } }
 @keyframes m-fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes m-fade-out { from { opacity: 1; } to { opacity: 0; } }
