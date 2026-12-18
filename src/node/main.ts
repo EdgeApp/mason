@@ -218,13 +218,12 @@ async function roleCommand(
   // --worker`'s, and a new installation's master's, decided on the data
   // directory its service uses. On install, a master whose database does
   // not exist yet makes it, with the record, on its service's first start.
+  const masterDir = (): string =>
+    serviceDataDir({ data: command.dataFlag, user: command.user }, system())
   const helped = (installing: boolean): boolean => {
     if (role === 'worker' || command.options.coWorker === true) return true
     if (role !== 'master') return false
-    const dir = serviceDataDir(
-      { data: command.dataFlag, user: command.user },
-      system(),
-    )
+    const dir = masterDir()
     return (
       (installing && !existsSync(path.join(dir, 'master.sqlite'))) ||
       masterRecordsWorker(dir)
@@ -244,6 +243,14 @@ async function roleCommand(
         helperPaths(system().platform).keyFile,
       )
       io.out(`Removed ${helper.label} (${helper.file}) and its master key.`)
+    } else if (role === 'master') {
+      // Only the data directory says whether the master ran a worker: one
+      // installed with another --data is not found from here.
+      const unit = helperUnit(system().platform)
+      if ((system().exists ?? existsSync)(unit))
+        io.out(
+          `Left the privileged helper (${unit}) and its master key: ${masterDir()} holds no master that runs its own worker. A worker on this computer may still use it; if the master's data directory was another, run this again with --data <that directory> to remove them.`,
+        )
     }
     return 0
   }
@@ -468,6 +475,12 @@ async function updateCommand(argv: string[], io: MainIO): Promise<number> {
   return 0
 }
 
+/** The privileged helper's LaunchDaemon or systemd unit. */
+const helperUnit = (platform: ServiceSystem['platform']): string =>
+  platform === 'darwin'
+    ? `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
+    : '/etc/systemd/system/mason-helper.service'
+
 /**
  * After an update, the root helper too, once the services it serves run
  * the new release: asked over its socket, it restarts when the requests in
@@ -477,9 +490,7 @@ async function updateCommand(argv: string[], io: MainIO): Promise<number> {
  */
 async function restartHelper(system: ServiceSystem, io: MainIO): Promise<void> {
   const darwin = system.platform === 'darwin'
-  const unit = darwin
-    ? `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
-    : '/etc/systemd/system/mason-helper.service'
+  const unit = helperUnit(system.platform)
   if (!(system.exists ?? existsSync)(unit)) return
   try {
     await (io.helperRequest ?? helperRequest)(
