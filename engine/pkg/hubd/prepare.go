@@ -79,9 +79,29 @@ var (
 	// each later one starts only while the time since the tick began,
 	// plus the last wake's length, is within it.
 	tickWakeShare = 20 * time.Second
+	// wakeHoldMax bounds a wake's maintenance session, from when it has
+	// the iOS lane, well under probeTick: a slower one is cut and counts
+	// as a failed wake.
+	wakeHoldMax = 30 * time.Second
 	// adbReadTimeout bounds the Android address read's adb shell.
 	adbReadTimeout = 5 * time.Second
 )
+
+// wakeBackoffMax is the most idle ticks that pass over an iPhone whose
+// wakes keep failing or overrunning tickWakeShare: after the first such
+// wake the next tick skips it, then 2, 4 and 8 ticks, then 10 each time,
+// until a wake works.
+const wakeBackoffMax = 10
+
+// wakeBackoff is how many idle ticks skip an iPhone after failures wakes
+// in a row failed or overran the share.
+func wakeBackoff(failures int) int {
+	skips := 1
+	for i := 1; i < failures && skips < wakeBackoffMax; i++ {
+		skips *= 2
+	}
+	return min(skips, wakeBackoffMax)
+}
 
 // noWiFiAddress is the reason a phone that answered has no address.
 const noWiFiAddress = "no Wi-Fi IPv4 address; join the test network"
@@ -127,6 +147,12 @@ type prepState struct {
 	// wakeFirst marks an iPhone an idle tick queued a wake for that the
 	// tick's lane share ran out before: the next tick queues it first.
 	wakeFirst bool
+	// wakeFailures counts this iPhone's wakes in a row that failed or
+	// overran tickWakeShare; wakeSkips is how many more idle ticks pass
+	// over it before one queues its wake again (wakeBackoff). A wake that
+	// works resets both.
+	wakeFailures int
+	wakeSkips    int
 }
 
 // readResult is what one preparation or read found.
@@ -664,6 +690,10 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 		logger.Info("prepare %s: reading its address again under a probe hold", id)
 		p.takeHoldLocked(rec)
 		p.startLocked(id, rec, true)
+	case rec.wakeSkips > 0:
+		// Its last wakes failed or ran long: it waits a few ticks, so a
+		// phone whose WebDriverAgent hangs does not hold the lane each tick.
+		rec.wakeSkips--
 	default:
 		p.queueWakeLocked(id, rec, "the idle tick", share)
 	}
@@ -802,11 +832,12 @@ func (p *preparer) cancelWake(id string) {
 // meanwhile, or (share, an idle tick's wake that is not the tick's first
 // to run) the tick's lane share is spent, it takes the probe hold (a lease
 // request waits for it) and runs a maintenance session bounded by
-// probeHoldMax. A tick's wake that the share stops is marked to go first
+// wakeHoldMax. A tick's wake that the share stops is marked to go first
 // at the next tick. The address it reads is kept only when it was due and
 // the session worked; a failure is only logged and leaves the record as it
 // was (a due address stays due, for the tick's own read): a wake never
-// makes an iPhone failed.
+// makes an iPhone failed. A wake that failed or overran the share sets the
+// iPhone's back-off, which idle ticks count down before they wake it again.
 func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	lane := p.lanes["ios"]
 	lane.Lock()
@@ -846,7 +877,7 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	rec.gen++
 	gen := rec.gen
 	rec.running = true
-	ctx, cancel := context.WithTimeout(p.ctx, probeHoldMax)
+	ctx, cancel := context.WithTimeout(p.ctx, wakeHoldMax)
 	defer cancel()
 	rec.cancel = cancel
 	p.mu.Unlock()
@@ -854,8 +885,18 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	logger.Info("prepare %s: waking the screen under a probe hold", id)
 	began := time.Now()
 	res := p.read(ctx, id, "ios", true, func() {})
+	took := time.Since(began)
 	p.mu.Lock()
-	p.lastWake = time.Since(began)
+	p.lastWake = took
+	if p.recs[id] == rec {
+		if res.wdaErr != nil || took > tickWakeShare {
+			rec.wakeFailures++
+			rec.wakeSkips = wakeBackoff(rec.wakeFailures)
+			logger.Info("prepare %s: the idle tick skips its next %d wake(s)", id, rec.wakeSkips)
+		} else {
+			rec.wakeFailures, rec.wakeSkips = 0, 0
+		}
+	}
 	p.mu.Unlock()
 	if due && res.wdaErr == nil {
 		if p.apply(id, rec, gen, res) {

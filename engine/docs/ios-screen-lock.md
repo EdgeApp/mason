@@ -105,8 +105,12 @@ points, with no per-command retry:
   minute. A phone leased meanwhile, or already being prepared or read, is
   skipped. A tick's wakes run one after another and spend at most about 20 s
   of the minute in the lane; the iPhones not reached go first on the next
-  tick. A lease request on an idle iPhone waits at most for the one wake that
-  holds it. Every preparation and address read of an iPhone wakes it too.
+  tick. A wake has at most 30 s. An iPhone whose wake fails or takes over
+  20 s is skipped by the next tick, then by the next 2, 4 and 8 ticks after
+  each further one, then by 10, until a wake works, so a phone whose
+  WebDriverAgent hangs does not hold the lane every minute. A lease request on
+  an idle iPhone waits at most for the one wake that holds it. Every
+  preparation and address read of an iPhone wakes it too.
 
 There is no wake at lease grant. A grant would wait for a whole
 WebDriverAgent attach: measured on an iPhone 15 on iOS 27.2.1 over USB, ten
