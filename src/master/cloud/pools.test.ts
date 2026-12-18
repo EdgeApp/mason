@@ -392,6 +392,44 @@ export async function work(ctx: Stage) {
       [],
     ])
     assert.throws(() => made({ ...cloud, type: 'Not A Slug' }), /pool.type/)
+    // A pool that exists keeps its type and labels when an edit leaves them out.
+    const edited = (
+      pool: Record<string, unknown>,
+      stored: CloudSetting['pools'][0],
+    ): CloudSetting['pools'][0] =>
+      (
+        area.validate(
+          { pools: [pool] },
+          { pools: [stored] },
+          {
+            actor: admin,
+            now: 0,
+          },
+        ) as unknown as CloudSetting
+      ).pools[0]!
+    assert.deepEqual(
+      read(
+        edited(
+          { ...cloud, size: 's-2vcpu-2gb' },
+          made({ ...cloud, type: 'linux', labels: ['setup'] }),
+        ),
+      ),
+      ['linux', ['setup']],
+    )
+    assert.deepEqual(
+      read(edited(host, made({ ...host, type: 'mac-linux', labels: [] }))),
+      ['mac-linux', []],
+    )
+    // Another pool's settings are not its own: a new name takes the defaults.
+    assert.deepEqual(
+      read(
+        edited(
+          { ...cloud, name: 'linux-cloud-2' },
+          made({ ...cloud, type: 'linux', labels: ['setup'] }),
+        ),
+      ),
+      ['cloud', ['builder']],
+    )
   })
 
   it('U11.2/U11.3 makes one machine per demand up to maxNodes and pairs it by the master’s certificate and secret', async () => {

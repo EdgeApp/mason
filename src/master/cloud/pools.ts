@@ -238,11 +238,16 @@ function asPool(
   const fingerprint = hostOf(
     typeof given.account === 'string' ? given.account : undefined,
   )
-  // A pool on a VM host is the cluster's own hardware; one on a cloud
-  // account is the cloud's.
+  // A pool the body leaves without a type keeps the one it has; a new pool
+  // on a VM host is the cluster's own hardware, one on a cloud account the
+  // cloud's.
   const input =
     given.type === undefined
-      ? { ...given, type: fingerprint != null ? ON_PREM_TYPE : CLOUD_TYPE }
+      ? {
+          ...given,
+          type:
+            stored?.type ?? (fingerprint != null ? ON_PREM_TYPE : CLOUD_TYPE),
+        }
       : given
   const text = (
     field: string,
@@ -272,10 +277,11 @@ function asPool(
   const publicIp = input.publicIp ?? false
   if (typeof publicIp !== 'boolean')
     throw new Error('pool.publicIp is true or false')
-  // A VM-host pool's machines build and run setup, a cloud-account pool's
-  // build, unless the pool is given its labels.
+  // A pool given no labels keeps its own; a new VM-host pool's machines
+  // build and run setup, a new cloud-account pool's build.
   const labels =
     input.labels ??
+    stored?.labels ??
     (fingerprint != null ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])
   if (
     !Array.isArray(labels) ||
