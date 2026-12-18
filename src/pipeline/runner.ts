@@ -77,8 +77,11 @@ async function evaluate(
  * whose workflow lists no app ID allows every app ID, as the master's check
  * after setup passes it. A branch whose evaluation throws is left out, and
  * the branches not reached within
- * `budgetMs` are unchecked. Undefined when the run's own recorded workflow
- * lists no app ID: there is nothing to map. Masonfile output is not logged.
+ * `budgetMs` are unchecked. An evaluation starts only while more of the
+ * budget is left than the longest one so far took, the run's own setup
+ * (`evaluationMs`) included: one that runs synchronously cannot be stopped
+ * once started. Undefined when the run's own recorded workflow lists no app
+ * ID: there is nothing to map. Masonfile output is not logged.
  */
 export async function probeBranches(
   module: Record<string, unknown>,
@@ -86,12 +89,15 @@ export async function probeBranches(
   recorded: Graph,
   probe: SetupProbe,
   budgetMs = PROBE_BUDGET_MS,
+  evaluationMs = 0,
 ): Promise<ProbeResult | undefined> {
   if (workflowApps(recorded, context.workflow).size === 0) return undefined
   const checked: string[] = []
   const allowed: Record<string, string[]> = Object.fromEntries(
     probe.apps.map((app) => [app, []]),
   )
+  const ends = Date.now() + budgetMs
+  let longest = evaluationMs
   let timer: NodeJS.Timeout | undefined
   const expired = new Promise<'expired'>((resolve) => {
     timer = setTimeout(() => resolve('expired'), budgetMs)
@@ -99,8 +105,11 @@ export async function probeBranches(
   const within = async (
     branch: string,
     app?: string,
-  ): Promise<{ apps: Set<string>; read: boolean } | 'expired' | 'threw'> =>
-    await Promise.race([
+  ): Promise<{ apps: Set<string>; read: boolean } | 'expired' | 'threw'> => {
+    // The race below cannot interrupt a synchronous evaluation.
+    if (ends - Date.now() <= longest) return 'expired'
+    const started = Date.now()
+    const result = await Promise.race([
       evaluate(module, {
         workflow: context.workflow,
         branch,
@@ -111,6 +120,9 @@ export async function probeBranches(
       }).catch(() => 'threw' as const),
       expired,
     ])
+    longest = Math.max(longest, Date.now() - started)
+    return result
+  }
   const quiet = ['log', 'info', 'warn', 'error', 'debug'] as const
   const saved = quiet.map((name) => console[name])
   for (const name of quiet) console[name] = (): void => undefined
@@ -150,9 +162,12 @@ export async function setupMain(masonfile: string): Promise<number> {
     const module = await load(masonfile)
     if (typeof module.setup !== 'function')
       throw new GraphError('The Masonfile does not export a setup function')
+    const evaluated = Date.now()
     const recorder = new Recorder(context, module)
     await (module.setup as (m: unknown) => unknown)(recorder.setup())
     const graph = recorder.graph()
+    // A probe evaluation takes about as long as this one.
+    const evaluationMs = Date.now() - evaluated
     writeFileSync(process.env.MASON_RESULT_FILE!, JSON.stringify(graph), {
       mode: 0o600,
       flag: 'wx',
@@ -165,8 +180,9 @@ export async function setupMain(masonfile: string): Promise<number> {
       try {
         const started = Date.now()
         const probe = JSON.parse(process.env.MASON_SETUP_PROBE) as SetupProbe
-        // The probe gets what is left of the setup's timeout, so a setup
-        // that recorded its graph in time is never failed by its probe.
+        // The probe gets what is left of the setup's timeout, and starts no
+        // evaluation that could outlast it, so a setup that recorded its
+        // graph in time is never failed by its probe.
         const budget = Math.min(
           Number(process.env.MASON_PROBE_BUDGET_MS ?? PROBE_BUDGET_MS),
           process.env.MASON_SETUP_DEADLINE == null
@@ -177,7 +193,14 @@ export async function setupMain(masonfile: string): Promise<number> {
         )
         const found =
           budget > 0
-            ? await probeBranches(module, context, graph, probe, budget)
+            ? await probeBranches(
+                module,
+                context,
+                graph,
+                probe,
+                budget,
+                evaluationMs,
+              )
             : undefined
         if (found != null) {
           writeFileSync(process.env.MASON_PROBE_FILE, JSON.stringify(found), {

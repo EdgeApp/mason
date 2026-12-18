@@ -1154,7 +1154,9 @@ Only two runs carry this probe: a run
 on the project's default branch whose commit the workflow's map is not from
 (so once per default-branch commit), and a workflow's first run, on any
 branch. A workflow that lists no app ID makes no map; while its last setup
-on a branch listed none, its runs there carry no probe. The probe has 20 seconds, within the setup's own timeout; the
+on a branch listed none, its runs there carry no probe. The probe has 20 seconds, within the setup's own timeout, and starts
+an evaluation only while more time is left than the longest one so far took
+(the run's own `setup` included); the
 branches it did not reach are unchecked, a branch whose `setup` throws is
 left unchecked, and a probe that fails never fails its setup. The master
 keeps one map per project and workflow: a default-branch run's map replaces
