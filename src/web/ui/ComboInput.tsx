@@ -367,16 +367,24 @@ export function ComboInput({
       setDrawn((was) => was + COMBO_PAGE)
   }
 
+  // ↓/↑ stay within the drawn rows, as the pointer does: ↑ from none or from
+  // the first row goes to the last row drawn, not the list's end, and ↓ past
+  // it draws the next page, as scrolling there does. A keystroke so draws at
+  // most a page, and the rows drawn only grow while the list is open.
   const move = (step: number): void => {
     if (flat.length === 0) return
     keyed.current = true
-    setActive((was) =>
-      was < 0
+    const last = Math.min(flat.length, drawn) - 1
+    const next =
+      active < 0
         ? step > 0
           ? 0
-          : flat.length - 1
-        : (was + step + flat.length) % flat.length,
-    )
+          : last
+        : step < 0 && active === 0
+          ? last
+          : (active + step + flat.length) % flat.length
+    if (next >= drawn) setDrawn(next + COMBO_PAGE)
+    setActive(next)
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
@@ -433,8 +441,8 @@ export function ComboInput({
       </p>
     )
   else {
-    // The drawn rows: a page or more, always through the active one.
-    const limit = Math.min(flat.length, Math.max(drawn, active + 1))
+    // The drawn rows: a page or more; the active one is always among them.
+    const limit = Math.min(flat.length, drawn)
     let first = 0
     const shown: JSX.Element[] = []
     for (const entry of groups) {
