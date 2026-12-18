@@ -120,11 +120,13 @@ export class Mirrors {
     args: string[],
     env: NodeJS.ProcessEnv = baseEnvironment(),
     timeout = 30 * 60 * 1000,
+    signal?: AbortSignal,
   ): Promise<string> {
     const { stdout } = await run('git', ['-C', dir, ...args], {
       env: { ...env, GIT_TERMINAL_PROMPT: '0' },
       maxBuffer: 16 * 1024 * 1024,
       timeout,
+      ...(signal == null ? {} : { signal }),
     })
     return stdout.trim()
   }
@@ -193,17 +195,25 @@ export class Mirrors {
     })
   }
 
-  /** Makes the bare mirror if it is missing, then fetches every branch and tag into it. */
+  /**
+   * Makes the bare mirror if it is missing, then fetches every branch and tag
+   * into it. `signal` stops the git under way and any not yet started.
+   */
   private async fetchAll(
     dir: string,
     remote: Remote,
     timeout?: number,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
-      await this.git(dir, ['init', '--bare', '--quiet'])
-      await this.git(dir, ['config', 'uploadpack.allowAnySHA1InWant', 'true'])
-      await this.git(dir, ['config', 'uploadpack.allowFilter', 'true'])
+      const base = baseEnvironment()
+      await this.git(dir, ['init', '--bare', '--quiet'], base, timeout, signal)
+      for (const setting of [
+        'uploadpack.allowAnySHA1InWant',
+        'uploadpack.allowFilter',
+      ])
+        await this.git(dir, ['config', setting, 'true'], base, timeout, signal)
     }
     const started = this.clock.now()
     try {
@@ -219,6 +229,7 @@ export class Mirrors {
         ],
         remote.env,
         timeout,
+        signal,
       )
     } finally {
       // Even a failed fetch may have moved some refs: the next read lists them again.
@@ -282,7 +293,10 @@ export class Mirrors {
   /**
    * One fetch of every branch, shared by the reads that ask while it runs.
    * It waits its turn behind an `ensure`, and skips the fetch when one
-   * landed within the last minute; the fetch has 20 seconds.
+   * landed within the last minute; the fetch has 20 seconds. When they run
+   * out, the git under way is stopped, and the lock is released (and a new
+   * mirror removed) only once it has exited, so no later fetch shares the
+   * mirror with it.
    */
   private async refresh(dir: string, repository: string): Promise<void> {
     const running = this.refreshing.get(dir)
@@ -297,10 +311,14 @@ export class Mirrors {
         return
       const created = !existsSync(dir)
       if (created) this.creating.add(dir)
-      let expired = false
+      const stop = new AbortController()
+      /** The git work, once the remote is known; until then nothing touches the mirror. */
+      let fetching: Promise<void> | undefined
       const fetched = (async (): Promise<'fetched'> => {
         const remote = await this.remote(repository)
-        if (!expired) await this.fetchAll(dir, remote, BRANCHES_FETCH_MS)
+        if (stop.signal.aborted) return 'fetched'
+        fetching = this.fetchAll(dir, remote, BRANCHES_FETCH_MS, stop.signal)
+        await fetching
         return 'fetched'
       })()
       try {
@@ -309,8 +327,9 @@ export class Mirrors {
           this.clock.after(BRANCHES_FETCH_MS).then(() => 'expired' as const),
         ])
         if (outcome === 'expired') {
-          expired = true
+          stop.abort()
           fetched.catch(() => undefined)
+          await fetching?.catch(() => undefined)
           throw new Error(
             `the fetch took over ${BRANCHES_FETCH_MS / 1000} seconds`,
           )

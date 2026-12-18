@@ -319,6 +319,35 @@ describe('the master’s mirror lists a repository’s branches', function () {
     assert(names.includes('twin'), names.join(', '))
     assert(!names.some((name) => name.startsWith('heads/')), names.join(', '))
   })
+
+  it('stops a refresh’s git when its 20 seconds run out, before letting another fetch in', async () => {
+    const clock = fakeClock()
+    const mirrors = new Mirrors(
+      path.join(root, 'stopped'),
+      // A transport that never answers: the fetch hangs in git itself.
+      async (): Promise<Remote> => ({
+        url: 'ext::sleep 60',
+        env: {
+          ...baseEnvironment(),
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'protocol.ext.allow',
+          GIT_CONFIG_VALUE_0: 'always',
+        },
+      }),
+      clock,
+    )
+    const dir = mirrors.dir('p', repo.url)
+    const refused = assert.rejects(
+      mirrors.branches('p', repo.url),
+      /over 20 seconds/,
+    )
+    await until(async () => gitRunningIn(dir))
+    await clock.advance(BRANCHES_FETCH_MS)
+    await refused
+    assert(!gitRunningIn(dir), 'the fetch’s git was stopped')
+    assert(!existsSync(dir), 'the new mirror was removed')
+  })
 })
 
 /** Counts the mirror's `for-each-ref` reads from here on. */
@@ -334,6 +363,15 @@ function countListings(mirrors: Mirrors): () => number {
     return await git(dir, args, ...rest)
   }
   return () => count
+}
+
+/** Whether a git process works in `dir` (its `-C` argument). */
+function gitRunningIn(dir: string): boolean {
+  try {
+    return execFileSync('pgrep', ['-f', `git -C ${dir} `]).length > 0
+  } catch {
+    return false
+  }
 }
 
 /** Polls an async check until it is truthy. */
