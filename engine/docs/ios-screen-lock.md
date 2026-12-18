@@ -81,8 +81,17 @@ iPhone, the way `UNLOCK` does with no app (Settings, then home), at these
 points, with no per-command retry:
 
 - **Session start.** Each time the WDA driver starts a session
-  (`EnsureSession`), on a physical iPhone, never a simulator or a TV. A wake
-  that fails (a passcode) is a warning in the log; the session still starts.
+  (`EnsureSession`), on a physical iPhone, never a simulator or a TV, when
+  SpringBoard is the app in front (`/wda/activeAppInfo`): its lock screen,
+  StandBy or the home screen, since `/wda/locked` cannot be trusted there.
+  The wake brings the session's app back to the front, or leaves the phone
+  on its home screen when the session names none. Any other app in front
+  means the phone is unlocked, so it is left alone: a flow's app stays in
+  front and an attach leaves the screen as it found it. A front app that
+  cannot be read is woken. A wake that fails (a passcode) is a warning in
+  the log; the session still starts. The hub's own maintenance session
+  (below) starts its session without this wake and wakes the phone once,
+  after its attach, so the attach time it logs is the bare attach.
 - **Lease end.** At the end of every released or expired lease on an iPhone
   the hub prepares (a physical iPhone, with a WebDriverAgent team in
   `config.json`'s `engine.wda`). The wake is a maintenance session queued for

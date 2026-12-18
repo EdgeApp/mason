@@ -106,6 +106,20 @@ type Driver struct {
 	// launchApp; text is the size set and how to undo it.
 	lastLaunch launchRecord
 	text       textSizeState
+
+	// noStartWake leaves the session start's wake out
+	// (SkipSessionStartWake): the hub's maintenance session wakes the
+	// phone itself.
+	noStartWake bool
+}
+
+// SkipSessionStartWake makes EnsureSession start its sessions without
+// waking the screen. The hub's maintenance session calls it before its
+// attach (daemon.SessionStartWakeSkipper): it wakes the phone itself
+// (WakeScreen) once the attach is up, so the phone is woken once and the
+// attach it times is the bare attach.
+func (d *Driver) SkipSessionStartWake() {
+	d.noStartWake = true
 }
 
 // viewportCache holds the app's viewport in interface-orientation points, as
@@ -247,18 +261,43 @@ func (d *Driver) EnsureSession(appID string) error {
 		"shouldWaitForQuiescence": false,
 		"waitForIdleTimeout":      0,
 	})
-	// A real phone may sit locked or in StandBy (a SpringBoard restart
-	// comes up locked): wake it to the home screen once per session, so
-	// the flow's launchApp or openLink runs as on an unlocked phone. A
-	// passcode phone cannot be woken, so a failure only warns.
-	if d.info != nil && !d.info.IsSimulator && !d.isTV {
-		if err := d.wakeLockedScreen(""); err != nil {
-			logger.Warn("WDA session start: could not wake the screen: %v", err)
-		} else {
-			logger.Info("WDA session start: woke the screen to the home screen")
-		}
+	if d.info != nil && !d.info.IsSimulator && !d.isTV && !d.noStartWake {
+		d.wakeAtSessionStart(appID)
 	}
 	return nil
+}
+
+// frontAppWait bounds the session start's read of the app in front.
+var frontAppWait = 5 * time.Second
+
+// wakeAtSessionStart wakes a real phone a new session finds locked or in
+// StandBy (a SpringBoard restart comes up locked), so the flow's launchApp
+// or openLink runs as on an unlocked phone. /wda/locked cannot be trusted on
+// a WebDriverAgent started after the lock (wakeLockedScreen), so the sign is
+// the app in front: SpringBoard (its lock screen, StandBy or the home screen)
+// is woken, and appID, the app the session launched, is brought back to the
+// front, else the phone is left on its home screen. Any other app in front
+// means the phone is unlocked: it is left alone, so the session's app stays
+// in front and an attach leaves the screen as it found it. A front app that
+// cannot be read is woken, as a locked phone fails every command. A passcode
+// phone cannot be woken, so a failure only warns.
+func (d *Driver) wakeAtSessionStart(appID string) {
+	ctx, cancel := context.WithTimeout(d.parentContext(), frontAppWait)
+	front, err := d.client.ActiveAppID(ctx)
+	cancel()
+	if err == nil && front != springboardBundleID {
+		logger.Info("WDA session start: %s is in front, so the screen is not locked; no wake", front)
+		return
+	}
+	if err := d.wakeLockedScreen(appID); err != nil {
+		logger.Warn("WDA session start: could not wake the screen: %v", err)
+		return
+	}
+	if appID != "" {
+		logger.Info("WDA session start: woke the screen with %s in front", appID)
+	} else {
+		logger.Info("WDA session start: woke the screen to the home screen")
+	}
 }
 
 // screenSize returns the app's viewport in the coordinates WDA uses for
