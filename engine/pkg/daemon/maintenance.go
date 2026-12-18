@@ -23,6 +23,15 @@ type WDAWaker interface {
 	WakeScreen() error
 }
 
+// SessionStartWakeSkipper is a driver whose session start wakes a locked
+// screen (the WDA driver's EnsureSession) and can be told not to: a
+// maintenance session wakes the phone itself (WDAWaker) once its attach is
+// up, so the phone is woken once and the attach it logs is the bare
+// attach.
+type SessionStartWakeSkipper interface {
+	SkipSessionStartWake()
+}
+
 // errNoWDA is the maintenance session's answer for a driver that is not
 // WebDriverAgent's.
 var errNoWDA = errors.New("the device's driver is not WebDriverAgent")
@@ -30,7 +39,8 @@ var errNoWDA = errors.New("the device's driver is not WebDriverAgent")
 // MaintenanceStatus runs a maintenance session on iPhone id: the attach a
 // lease's iOS session uses (installing the node's WebDriverAgent when it
 // is absent, launching it and waiting for it to answer), owned by the
-// daemon rather than a lease. attached, when given, runs once that attach
+// daemon rather than a lease, whose session start does not wake the phone
+// (SessionStartWakeSkipper). attached, when given, runs once that attach
 // is up. It then wakes the phone (WDAWaker), so every preparation, address
 // read and hub wake leaves a passcode-less iPhone on its home screen; a
 // wake that fails (a passcode) is logged and not returned. It returns
