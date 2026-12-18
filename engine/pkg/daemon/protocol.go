@@ -653,6 +653,7 @@ type AttachConfig struct {
 	URL         string `json:"url,omitempty"`
 	TeamID      string `json:"teamId,omitempty"`
 	WDABundleID string `json:"wdaBundleId,omitempty"`
+	WDALauncher string `json:"wdaLauncher,omitempty"`
 	AppiumURL   string `json:"appiumUrl,omitempty"`
 	// Env are session variables (-e KEY=VALUE).
 	Env map[string]string `json:"env,omitempty"`

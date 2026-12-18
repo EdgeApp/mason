@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: `--wda-launcher auto|xcode|installed` can run an already signed and installed Mason WebDriverAgent on physical iOS 16 devices without Xcode at launch time. Linux selects this path automatically; macOS keeps Xcode by default and can opt into the installed runner. Building/signing, device pairing and developer-image setup remain separate. See `engine/docs/installed-wda.md`.
+
 ## 2.10.0 (2026-12-18)
 
 - added: Request run asks for an **App ID** first: the project's app IDs in its order, the first by default, then **Masonfile decides**, which sends none. `POST /api/v2/runs` takes `appId` (refused with a 400 when the project does not list it), the run carries it as `appId` beside the unchanged `app` (the project), and the Masonfile reads it as `m.app` in `setup` and `ctx.run.app` in a stage. A run whose workflow publishes or numbers some app ID, but not the requested one, fails at setup with "<workflow> on <branch> does not build <appId>"; a workflow that publishes and numbers nothing runs whatever app ID was sent. Two requests that differ only in `appId` run their own setups. A run's page names its app ID, and its Request run starts on it (on Masonfile decides for a run made without one). A run an `after` trigger starts, or a push's build of the same commit, keeps the app ID of the run it follows when its workflow builds that app ID or lists none; otherwise the Masonfile decides. An app ID's Runs and builds tab also lists the runs requested for it whose workflow publishes or numbers it. `@edge.app/mason-types` has `app` on the setup and on a stage's run.
