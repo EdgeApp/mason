@@ -1,0 +1,653 @@
+// The master's `/api/v2/` routes: runs, builds, projects, secrets, test
+// machines, addresses and snapshots, over the same Transport as Mason's
+// daemon and hub client (bearer API key, SPKI pin, retries, MasonError).
+
+import { randomUUID } from 'node:crypto'
+import * as fs from 'node:fs'
+import type { IncomingMessage } from 'node:http'
+
+import { readCA } from './daemon.js'
+import { codeFromHeaders, isMasonError, MasonError } from './errors.js'
+import { type RequestOptions, Transport } from './transport.js'
+import type {
+  AddressPair,
+  Build,
+  BuildQuery,
+  Project,
+  Run,
+  RunQuery,
+  RunRequest,
+  Secret,
+  SecretVariant,
+  Snapshot,
+  SnapshotRequest,
+  TestMachine,
+  TestMachineLogs,
+  TestMachineRequest,
+} from '@edge.app/mason-types/master'
+
+/** Milliseconds a request may go with nothing sent or received. */
+const REQUEST_LIMIT = 120_000
+/** Milliseconds a download may go with nothing received, by default. */
+const STALL_MS = 120_000
+/** The longest wait a Node timer takes; a longer one fires at once. */
+const MAX_TIMER = 2 ** 31 - 1
+/** The bytes read of a refused download's body, for its message. */
+const REFUSAL_BYTES = 64 * 1024
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308])
+
+export interface MasterConnectOptions {
+  /** The master's origin: `https://mason.example.com`. */
+  url: string
+  /** An API key, sent as the bearer of every request to the master. */
+  token: string
+  /**
+   * The master's public key as `mason status` prints it (`sha256//…`),
+   * checked before any byte is sent, in place of the certificate chain. For
+   * a master with a certificate of its own; not with `ca`.
+   */
+  pin?: string
+  /** Trust roots added to the system's: PEM text, a Buffer, or a PEM file's path. */
+  ca?: string | Buffer
+  /** Aborts every request made through the client. */
+  signal?: AbortSignal
+  /** Milliseconds before each retry (default 500, 1000, 2000); [] for none. */
+  retryDelays?: number[]
+}
+
+export interface MasterCallOptions {
+  /** Aborts the call: it rejects `INTERRUPTED`. */
+  signal?: AbortSignal
+}
+
+export interface BuildDownloadOptions extends MasterCallOptions {
+  /** Milliseconds with nothing received before it fails `DOWNLOAD_STALLED` (default 120,000). */
+  stallMs?: number
+}
+
+/** A finished download. */
+export interface BuildDownload {
+  path: string
+  /** The file's size. */
+  bytes: number
+}
+
+export interface MasterRuns {
+  /**
+   * Request a run (`POST /api/v2/runs`). It is sent with a request id
+   * (`requestId`, else a fresh UUID) and sent again only when the connection
+   * was refused: the master does not answer a repeated id with the first
+   * run, so after any other failure a run may exist. Check `runs.list`
+   * before requesting again.
+   */
+  request(
+    body: RunRequest,
+    opts?: MasterCallOptions & { requestId?: string },
+  ): Promise<Run>
+  get(id: string, opts?: MasterCallOptions): Promise<Run>
+  /** Runs, newest first. */
+  list(query?: RunQuery, opts?: MasterCallOptions): Promise<Run[]>
+}
+
+export interface MasterBuilds {
+  /** Published builds, newest first. `variant: ''` asks for the default variant. */
+  list(query?: BuildQuery, opts?: MasterCallOptions): Promise<Build[]>
+  /**
+   * Download a build's file to `path`, following the master's one redirect
+   * to its storage, which is sent neither the API key nor the pin. The file
+   * appears at `path` once it is whole; a failure leaves what was there. It
+   * fails `DOWNLOAD_STALLED` after `stallMs` with nothing received, and
+   * `DAEMON_UNAVAILABLE` when the body breaks off, which is not resumed. The
+   * file is not hashed: compare it with the build's `digest`.
+   */
+  download(
+    id: number,
+    path: string,
+    opts?: BuildDownloadOptions,
+  ): Promise<BuildDownload>
+}
+
+export interface MasterProjects {
+  /** Every project the key covers, in position order. */
+  list(opts?: MasterCallOptions): Promise<Project[]>
+}
+
+export interface MasterSecrets {
+  /** A project's secret variants, never their contents. */
+  list(project: string, opts?: MasterCallOptions): Promise<SecretVariant[]>
+  /** One variant's contents. The master audits each fetch as viewed. */
+  get(project: string, id: number, opts?: MasterCallOptions): Promise<Secret>
+}
+
+/**
+ * `create`, `delete` and `snapshot` are never sent again: after one whose
+ * answer was lost, look before repeating it.
+ */
+export interface MasterTestMachines {
+  create(
+    body: TestMachineRequest,
+    opts?: MasterCallOptions,
+  ): Promise<TestMachine>
+  get(id: string, opts?: MasterCallOptions): Promise<TestMachine>
+  /**
+   * Every machine the key made, newest first, destroyed ones included, so it
+   * grows for the key's life. To follow one machine, poll `get(id)`.
+   */
+  list(opts?: MasterCallOptions): Promise<TestMachine[]>
+  /** Destroy a machine; it answers `destroying`. */
+  delete(id: string, opts?: MasterCallOptions): Promise<TestMachine>
+  /**
+   * One page of the init script's output: at most 1000 chunks after chunk
+   * number `after` (default 0). Pass the last chunk's `seq` as the next
+   * `after`. `done` is true only on the last page of a script that has
+   * ended, so a loop that never passes `after` can wait on it forever.
+   */
+  logs(
+    id: string,
+    opts?: MasterCallOptions & { after?: number },
+  ): Promise<TestMachineLogs>
+  /** Take a snapshot of a machine; it answers `creating`. */
+  snapshot(
+    id: string,
+    body?: SnapshotRequest,
+    opts?: MasterCallOptions,
+  ): Promise<Snapshot>
+}
+
+export interface MasterAddresses {
+  /** The pool's address pairs; with `available`, only those free to claim. */
+  list(
+    opts?: MasterCallOptions & { available?: boolean },
+  ): Promise<AddressPair[]>
+}
+
+export interface MasterSnapshots {
+  /** A snapshot by its id, or by name while it is being taken or available. */
+  get(name: string, opts?: MasterCallOptions): Promise<Snapshot>
+}
+
+/**
+ * A client of a Mason master's API.
+ *
+ *   const master = MasonMaster.connect({ url: 'https://mason.example.com', token })
+ *   const [build] = await master.builds.list({ project: 'phones', latest: true })
+ *   await master.builds.download(build.id, '/tmp/app.apk')
+ *   master.close()
+ *
+ * Every failure is a `MasonError`, whose `httpStatus` is the status the
+ * master answered: `DAEMON_UNAVAILABLE` when nothing did, `INTERRUPTED` on
+ * an abort. Reads are sent again after a dropped link or a gateway's
+ * 502/504. A request with nothing sent or received for 120 s fails
+ * `DAEMON_UNAVAILABLE`.
+ */
+export class MasonMaster {
+  /** The calls in progress, each with what ends it. */
+  private readonly calls = new Set<AbortController>()
+  private closed = false
+
+  /** @internal Use `MasonMaster.connect`. */
+  constructor(
+    private readonly transport: Transport,
+    private readonly opts: Pick<
+      MasterConnectOptions,
+      'ca' | 'retryDelays' | 'signal'
+    >,
+    private readonly requestLimit = REQUEST_LIMIT,
+  ) {}
+
+  /**
+   * A client of the master at `url`. Nothing is sent until the first call,
+   * so a wrong pin or key shows there. Bad options throw `USAGE`.
+   */
+  static connect(opts: MasterConnectOptions): MasonMaster {
+    if (!opts.token) throw MasonError.of('USAGE', 'token: an API key is needed')
+    let url: URL
+    try {
+      url = new URL(opts.url)
+    } catch {
+      throw badURL()
+    }
+    if (
+      !/^https?:$/.test(url.protocol) ||
+      url.pathname !== '/' ||
+      url.search !== '' ||
+      url.hash !== '' ||
+      url.username !== '' ||
+      url.password !== ''
+    )
+      throw badURL()
+    const { token, pin, signal, retryDelays } = opts
+    const ca = readCA(opts.ca)
+    return new MasonMaster(
+      new Transport({
+        url: url.origin,
+        token,
+        pin,
+        ca,
+        retryDelays,
+        bounded: true,
+      }),
+      { ca, signal, retryDelays },
+    )
+  }
+
+  /**
+   * End the client: every call in progress rejects `DAEMON_UNAVAILABLE` at
+   * once, as does every later one, which sends nothing, and its sockets
+   * close.
+   */
+  close(): void {
+    this.closed = true
+    for (const call of [...this.calls]) call.abort(this.closedError())
+    this.transport.close()
+  }
+
+  readonly runs: MasterRuns = {
+    request: async (body, opts = {}) => {
+      if (opts.requestId === '') throw new TypeError('requestId is empty')
+      return await this.json('/api/v2/runs', opts.signal, {
+        method: 'POST',
+        body,
+        requestId: opts.requestId ?? randomUUID(),
+        resend: 'refused',
+      })
+    },
+    get: async (id, opts) =>
+      await this.json(`/api/v2/runs/${segment('id', id)}`, opts?.signal),
+    list: async (query, opts) =>
+      await this.json(`/api/v2/runs${queryString(query)}`, opts?.signal),
+  }
+
+  readonly builds: MasterBuilds = {
+    list: async (query, opts) =>
+      await this.json(`/api/v2/builds${queryString(query)}`, opts?.signal),
+    download: async (id, path, opts = {}) => {
+      const route = `/api/v2/builds/${segment('id', id)}/download`
+      const stallMs = opts.stallMs ?? STALL_MS
+      if (!(stallMs > 0)) throw new TypeError('stallMs must be above 0')
+      return await this.call(opts.signal, (call) =>
+        this.download(route, path, Math.min(stallMs, MAX_TIMER), call),
+      )
+    },
+  }
+
+  readonly projects: MasterProjects = {
+    list: async (opts) => await this.json('/api/v2/projects', opts?.signal),
+  }
+
+  readonly secrets: MasterSecrets = {
+    list: async (project, opts) =>
+      await this.json(
+        `/api/v2/projects/${segment('project', project)}/secrets`,
+        opts?.signal,
+      ),
+    get: async (project, id, opts) =>
+      await this.json(
+        `/api/v2/projects/${segment('project', project)}/secrets/${segment('id', id)}`,
+        opts?.signal,
+      ),
+  }
+
+  readonly testMachines: MasterTestMachines = {
+    create: async (body, opts) =>
+      await this.json('/api/v2/test-machines', opts?.signal, {
+        method: 'POST',
+        body,
+      }),
+    get: async (id, opts) =>
+      await this.json(
+        `/api/v2/test-machines/${segment('id', id)}`,
+        opts?.signal,
+      ),
+    list: async (opts) =>
+      await this.json('/api/v2/test-machines', opts?.signal),
+    delete: async (id, opts) =>
+      await this.json(
+        `/api/v2/test-machines/${segment('id', id)}`,
+        opts?.signal,
+        { method: 'DELETE' },
+      ),
+    logs: async (id, opts = {}) =>
+      await this.json(
+        `/api/v2/test-machines/${segment('id', id)}/logs${queryString({ after: opts.after })}`,
+        opts.signal,
+      ),
+    snapshot: async (id, body = {}, opts) =>
+      await this.json(
+        `/api/v2/test-machines/${segment('id', id)}/snapshots`,
+        opts?.signal,
+        { method: 'POST', body },
+      ),
+  }
+
+  readonly addresses: MasterAddresses = {
+    list: async (opts = {}) =>
+      (
+        await this.json<{ pairs: AddressPair[] }>(
+          `/api/v2/addresses${queryString({ available: opts.available })}`,
+          opts.signal,
+        )
+      ).pairs,
+  }
+
+  readonly snapshots: MasterSnapshots = {
+    get: async (name, opts) =>
+      await this.json(
+        `/api/v2/snapshots/${segment('name', name)}`,
+        opts?.signal,
+      ),
+  }
+
+  private closedError(): MasonError {
+    return MasonError.of(
+      'DAEMON_UNAVAILABLE',
+      `${this.transport.describe}: the client is closed`,
+    )
+  }
+
+  /**
+   * Run one call under a controller that the caller's signal, the client's
+   * and `close()` each abort. The first of them decides the call's error,
+   * which is the abort's reason.
+   */
+  private async call<T>(
+    signal: AbortSignal | undefined,
+    run: (call: AbortController) => Promise<T>,
+  ): Promise<T> {
+    if (this.closed) throw this.closedError()
+    const call = new AbortController()
+    const interrupt = (): void =>
+      call.abort(MasonError.of('INTERRUPTED', 'request aborted'))
+    const signals = [signal, this.opts.signal]
+    for (const s of signals) {
+      if (s?.aborted) interrupt()
+      s?.addEventListener('abort', interrupt, { once: true })
+    }
+    this.calls.add(call)
+    try {
+      return await run(call)
+    } catch (err) {
+      if (call.signal.aborted && isMasonError(err, 'INTERRUPTED'))
+        throw call.signal.reason
+      throw err
+    } finally {
+      this.calls.delete(call)
+      for (const s of signals) s?.removeEventListener('abort', interrupt)
+    }
+  }
+
+  /** Make a request and answer its JSON body; a write takes a socket of its own. */
+  private async json<T>(
+    path: string,
+    signal: AbortSignal | undefined,
+    request: Pick<
+      RequestOptions,
+      'body' | 'method' | 'requestId' | 'resend'
+    > = {},
+  ): Promise<T> {
+    const method = request.method ?? 'GET'
+    return await this.call(signal, async (call) => {
+      const res = await this.transport.raw(path, {
+        ...request,
+        ownSocket: method !== 'GET',
+        signal: call.signal,
+        timeout: this.requestLimit,
+      })
+      const body = res.body.toString('utf8')
+      if (res.status < 200 || res.status >= 300)
+        throw MasonError.fromMaster(
+          res.status,
+          body,
+          codeFromHeaders(res.headers),
+        )
+      try {
+        return JSON.parse(body) as T
+      } catch {
+        // The parser's message quotes the body, which can be a secret.
+        throw MasonError.of(
+          'INTERNAL',
+          `${method} ${path}: the answer is not JSON`,
+        )
+      }
+    })
+  }
+
+  /** Download `route` to `path` through a part file beside it. */
+  private async download(
+    route: string,
+    path: string,
+    stallMs: number,
+    call: AbortController,
+  ): Promise<BuildDownload> {
+    call.signal.throwIfAborted()
+    const part = `${path}.part-${randomUUID()}`
+    // Before the first request: an unwritable directory sends nothing.
+    const file = await local(path, fs.promises.open(part, 'wx', 0o600))
+    const watchdog = new Watchdog(stallMs, call)
+    let storage: Transport | undefined
+    try {
+      let res = await this.transport.open(route, {
+        accept: '*/*',
+        signal: call.signal,
+      })
+      watchdog.feed()
+      if (REDIRECTS.has(res.statusCode ?? 0)) {
+        res.destroy()
+        const target = this.redirectTarget(route, res.headers.location)
+        storage = new Transport({
+          url: target.origin,
+          ca: this.opts.ca,
+          retryDelays: this.opts.retryDelays,
+          bounded: true,
+        })
+        res = await openStorage(storage, target, call.signal)
+        watchdog.feed()
+      } else if (res.statusCode !== 200) {
+        throw MasonError.fromMaster(
+          res.statusCode ?? 0,
+          await refusalBody(res, call.signal),
+          codeFromHeaders(res.headers),
+        )
+      }
+      const source = storage ?? this.transport
+      let bytes = 0
+      for await (const chunk of bodyChunks(res, source.describe, call.signal)) {
+        watchdog.feed()
+        await local(path, writeAll(file, chunk))
+        bytes += chunk.length
+      }
+      watchdog.stop()
+      await local(path, file.close())
+      call.signal.throwIfAborted()
+      await local(path, fs.promises.rename(part, path))
+      return { path, bytes }
+    } catch (err) {
+      // A handle that is already closed, or a part file that cannot be
+      // removed, does not hide the failure itself.
+      await file.close().catch(() => {})
+      await fs.promises.rm(part, { force: true }).catch(() => {})
+      throw err
+    } finally {
+      watchdog.stop()
+      storage?.close()
+    }
+  }
+
+  /**
+   * Where the master's redirect leads. An error never names it: a signed URL
+   * is a credential, and Node's parse error carries it.
+   */
+  private redirectTarget(route: string, location: string | undefined): URL {
+    let target: URL | undefined
+    try {
+      if (location !== undefined)
+        target = new URL(location, new URL(route, this.transport.describe))
+    } catch {
+      // answered below
+    }
+    if (target === undefined || !/^https?:$/.test(target.protocol))
+      throw MasonError.of(
+        'INTERNAL',
+        `GET ${route}: the master's redirect has no usable Location`,
+      )
+    if (
+      target.protocol === 'http:' &&
+      this.transport.describe.startsWith('https:')
+    )
+      throw MasonError.of(
+        'INTERNAL',
+        `GET ${route}: the master redirects from https to http`,
+      )
+    return target
+  }
+}
+
+/** Aborts a call `DOWNLOAD_STALLED` once nothing has fed it for its limit. */
+class Watchdog {
+  private readonly timer: NodeJS.Timeout
+
+  constructor(limit: number, call: AbortController) {
+    this.timer = setTimeout(
+      () =>
+        call.abort(
+          MasonError.of(
+            'DOWNLOAD_STALLED',
+            `the download received nothing for ${limit}ms`,
+          ),
+        ),
+      limit,
+    )
+  }
+
+  feed(): void {
+    this.timer.refresh()
+  }
+
+  stop(): void {
+    clearTimeout(this.timer)
+  }
+}
+
+function badURL(): MasonError {
+  return MasonError.of(
+    'USAGE',
+    "url: expected the master's origin, as https://mason.example.com",
+  )
+}
+
+/** A path segment, encoded. An empty one would reach another route. */
+function segment(name: string, value: string | number): string {
+  const text = String(value ?? '')
+  if (text === '') throw new TypeError(`${name} is empty`)
+  return encodeURIComponent(text)
+}
+
+/**
+ * The query these routes read: true as `1`, '' kept (`variant=` asks for the
+ * default variant), undefined and false left out.
+ */
+function queryString(query: object = {}): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query) as Array<
+    [string, string | number | boolean | undefined]
+  >)
+    if (value !== undefined && value !== false)
+      params.set(key, value === true ? '1' : String(value))
+  const text = params.toString()
+  return text === '' ? '' : `?${text}`
+}
+
+/** A file operation's failure as INTERNAL, naming the path and the errno. */
+async function local<T>(path: string, operation: Promise<T>): Promise<T> {
+  try {
+    return await operation
+  } catch (err) {
+    const { code, message } = err as NodeJS.ErrnoException
+    throw MasonError.of('INTERNAL', `write ${path}: ${code ?? message}`, {
+      cause: err,
+    })
+  }
+}
+
+/** Write a whole chunk: one `write` can take part of it. */
+async function writeAll(
+  file: fs.promises.FileHandle,
+  chunk: Buffer,
+): Promise<void> {
+  for (let done = 0; done < chunk.length; )
+    done += (await file.write(chunk, done)).bytesWritten
+}
+
+/**
+ * GET a signed URL. Its errors name the host and the status only, and carry
+ * no cause: Node's can hold bytes of the answer.
+ */
+async function openStorage(
+  storage: Transport,
+  target: URL,
+  signal: AbortSignal,
+): Promise<IncomingMessage> {
+  let res: IncomingMessage
+  try {
+    res = await storage.open(target.pathname + target.search, {
+      accept: '*/*',
+      bare: true,
+      signal,
+    })
+  } catch (err) {
+    const { code, reason } = err as MasonError
+    throw MasonError.of(code, reason)
+  }
+  const status = res.statusCode ?? 0
+  if (status === 200) return res
+  res.destroy()
+  throw MasonError.of(
+    status >= 500 ? 'DAEMON_UNAVAILABLE' : 'INTERNAL',
+    REDIRECTS.has(status)
+      ? `${storage.describe}: the build's storage redirects again (HTTP ${status})`
+      : `${storage.describe}: the build's storage answered HTTP ${status}`,
+  )
+}
+
+/** A response's chunks; a body that ends early throws. */
+async function* bodyChunks(
+  res: IncomingMessage,
+  source: string,
+  signal: AbortSignal,
+): AsyncGenerator<Buffer, void, undefined> {
+  const end = (): void => {
+    res.destroy()
+  }
+  if (signal.aborted) end()
+  signal.addEventListener('abort', end, { once: true })
+  try {
+    for await (const chunk of res) yield chunk as Buffer
+  } catch {
+    // Told below, without Node's error.
+  } finally {
+    signal.removeEventListener('abort', end)
+    res.destroy()
+  }
+  if (signal.aborted) throw MasonError.of('INTERRUPTED', 'request aborted')
+  if (!res.complete)
+    throw MasonError.of(
+      'DAEMON_UNAVAILABLE',
+      `${source}: the download was cut off`,
+    )
+}
+
+/** The start of a refused download's body, for its error. */
+async function refusalBody(
+  res: IncomingMessage,
+  signal: AbortSignal,
+): Promise<string> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of bodyChunks(res, 'the master', signal)) {
+    chunks.push(chunk)
+    size += chunk.length
+    if (size >= REFUSAL_BYTES) break
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}

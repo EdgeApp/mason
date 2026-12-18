@@ -116,6 +116,8 @@ export type ErrorCode =
   | 'LEASE_NOT_STARTED'
   | 'CAPTURE_UNAVAILABLE'
   | 'UNSUPPORTED'
+  /** Only the JavaScript client raises it: a download received nothing for its `stallMs`. */
+  | 'DOWNLOAD_STALLED'
 
 export interface ErrorBody {
   code: ErrorCode

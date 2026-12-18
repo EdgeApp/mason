@@ -347,6 +347,75 @@ It also resolves when the lease is already gone (`LEASE_EXPIRED` or
 on every device handle it has bound to it. Any other failure rejects with its
 `MasonError` and keeps the lease on file, so it can be released again.
 
+### MasonMaster
+
+`MasonMaster` calls the master's own API (`/api/v2/…`,
+[api.md](../../../docs/api.md)), where `Mason` drives its devices:
+
+```js
+import { MasonMaster } from '@edge.app/mason'
+
+const master = MasonMaster.connect({ url: 'https://mason.example.com', token })
+const run = await master.runs.request({ project: 'phones', branch: 'develop' })
+const [build] = await master.builds.list({ project: 'phones', latest: true })
+await master.builds.download(build.id, '/tmp/app.apk')
+master.close()
+```
+
+`connect({url, token, pin?, ca?, signal?, retryDelays?})` returns the client
+at once and sends nothing: the first call is the first connection. `url` is
+the master's origin, with no path. A master with a certificate of its own
+needs the `pin` that `mason status` prints, which is checked before any byte
+is sent, or its `ca` (PEM text, a Buffer or a file's path), but not both. No
+environment variable is read. Bad options throw a `USAGE` `MasonError`.
+
+| Method | Answers |
+| --- | --- |
+| `runs.request(body, {requestId?, signal?})` | the new `Run` |
+| `runs.get(id)`, `runs.list({project?, workflow?, branch?, status?, limit?})` | `Run`, `Run[]` |
+| `builds.list({project?, app?, branch?, platform?, variant?, run?, latest?, limit?})` | `Build[]`; `variant: ''` is the default variant |
+| `builds.download(id, path, {stallMs?, signal?})` | `{path, bytes}` |
+| `projects.list()` | `Project[]` |
+| `secrets.list(project)`, `secrets.get(project, id)` | `SecretVariant[]`, `Secret` |
+| `testMachines.create(body)`, `.get(id)`, `.list()`, `.delete(id)` | `TestMachine`, or a list of them |
+| `testMachines.logs(id, {after?, signal?})` | one page, `TestMachineLogs` |
+| `testMachines.snapshot(id, body?)` | `Snapshot` |
+| `addresses.list({available?, signal?})` | `AddressPair[]` |
+| `snapshots.get(name)` | `Snapshot` |
+
+Every method takes a `signal`, in its last argument. The types are exported
+by `@edge.app/mason` and by `@edge.app/mason-types/master`.
+
+- **`testMachines.logs`** answers at most 1000 chunks after chunk number
+  `after` (default 0). Pass the last chunk's `seq` as the next `after`.
+  `done` is true only on the last page of a script that has ended, so a loop
+  that never passes `after` can wait on it forever.
+- **`testMachines.list`** includes destroyed machines and grows for the key's
+  life. To follow one machine, poll `testMachines.get(id)`.
+
+**Retries.** A read is sent again after a dropped or refused connection and
+after a gateway's 502 or 504, three times by default. `runs.request` is sent
+again only when the connection was refused, with the same request id: the
+master does not answer a repeated id with the first run. After any other
+failure the run may exist, so check `runs.list` before requesting again.
+`testMachines.create`, `.delete` and `.snapshot` are never sent again.
+
+**Errors.** Every failure is a `MasonError` with the master's message as its
+`reason` and the status it answered as `httpStatus` (a 401 is code `USAGE`,
+`httpStatus` 401). A 502, 503 or 504, no answer, or 120 s with nothing sent or
+received is `DAEMON_UNAVAILABLE`; an abort is `INTERRUPTED`. After `close()`,
+calls in progress and later ones reject `DAEMON_UNAVAILABLE`.
+
+**Downloads.** `builds.download` follows the master's one redirect to its
+storage, which gets neither the API key nor the pin: it is trusted by the
+system's roots, and by `ca` when one was given. The body goes to a part file
+beside `path` and is renamed once whole, so a failure leaves an existing file
+as it was. With nothing received for `stallMs` (default 120,000) it rejects
+`DOWNLOAD_STALLED`; a body that breaks off is `DAEMON_UNAVAILABLE` and is not
+resumed; a file that cannot be written is `INTERNAL` with its errno. The file
+is not hashed: compare it with the build's `digest`, a SHA-256. No error holds
+the signed URL.
+
 ## How the package is built
 
 `npm/maestro-d/` holds the library (TypeScript, no runtime

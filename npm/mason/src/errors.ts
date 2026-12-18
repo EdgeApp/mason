@@ -14,6 +14,8 @@ export const EXIT_CODES: Record<ErrorCode, number> = {
   UNSUPPORTED: 2,
   DAEMON_UNAVAILABLE: 3,
   PEER_UNAVAILABLE: 3,
+  // Only this client raises it: no part of the daemon answers it.
+  DOWNLOAD_STALLED: 3,
   DEVICE_ERROR: 4,
   DEVICE_NOT_FOUND: 4,
   INTERNAL: 4,
@@ -37,6 +39,8 @@ export const HTTP_STATUS: Record<ErrorCode, number> = {
   DAEMON_UNAVAILABLE: 503,
   PEER_UNAVAILABLE: 503,
   CAPTURE_UNAVAILABLE: 503,
+  // Only this client raises it: no part of the daemon answers it.
+  DOWNLOAD_STALLED: 504,
   DEVICE_ERROR: 502,
   FORBIDDEN: 403,
   BUSY: 409,
@@ -121,7 +125,12 @@ export class MasonError extends Error {
 
   constructor(
     body: ErrorBody,
-    options: { cause?: unknown; result?: StepResult | StepsResult } = {},
+    options: {
+      cause?: unknown
+      result?: StepResult | StepsResult
+      /** The status actually answered, when it is not the code's own. */
+      httpStatus?: number
+    } = {},
   ) {
     super(
       body.step
@@ -135,7 +144,7 @@ export class MasonError extends Error {
     this.reason = body.message
     this.code = body.code
     this.exitCode = EXIT_CODES[body.code] ?? 4
-    this.httpStatus = HTTP_STATUS[body.code] ?? 500
+    this.httpStatus = options.httpStatus ?? HTTP_STATUS[body.code] ?? 500
     if (body.step !== undefined) this.step = body.step
     if (body.details !== undefined) this.details = body.details
     if (options.result !== undefined) this.result = options.result
@@ -170,12 +179,49 @@ export class MasonError extends Error {
     } catch {
       // not JSON
     }
-    let msg = body.trim()
-    if (msg === '') msg = `HTTP ${status}`
-    if (msg.length > 200) msg = msg.slice(0, 200) + '…'
     return MasonError.of(
       headerCode ?? codeFromStatus(status),
-      `HTTP ${status}: ${msg}`,
+      statusMessage(status, body),
+    )
+  }
+
+  /**
+   * Decode a failure the master answered: its own `{error: "<message>"}`,
+   * whose code follows the status, or a coded envelope
+   * (`{error: {code, message}}`), which keeps its code, message and details.
+   * `httpStatus` is the status answered, so a 401 stays 401.
+   */
+  static fromMaster(
+    status: number,
+    body: string,
+    headerCode?: ErrorCode,
+  ): MasonError {
+    let error: unknown
+    try {
+      error = (JSON.parse(body) as { error?: unknown } | null)?.error
+    } catch {
+      // not JSON
+    }
+    const coded = error as ErrorBody | null | undefined
+    if (typeof coded?.code === 'string') {
+      return new MasonError(
+        { ...coded, message: coded.message ?? `HTTP ${status}` },
+        { httpStatus: status },
+      )
+    }
+    // A gateway's answer, or the master's own when a peer did not answer it.
+    const unavailable = status === 502 || status === 503 || status === 504
+    return new MasonError(
+      {
+        code:
+          headerCode ??
+          (unavailable ? 'DAEMON_UNAVAILABLE' : codeFromStatus(status)),
+        message:
+          typeof error === 'string' && error !== ''
+            ? error
+            : statusMessage(status, body),
+      },
+      { httpStatus: status },
     )
   }
 
@@ -186,6 +232,14 @@ export class MasonError extends Error {
     if (this.details !== undefined) error.details = this.details
     return { ok: false, exitCode: this.exitCode, error }
   }
+}
+
+/** `HTTP <status>: ` and the first 200 characters of a body that is no envelope. */
+function statusMessage(status: number, body: string): string {
+  let msg = body.trim()
+  if (msg === '') msg = `HTTP ${status}`
+  if (msg.length > 200) msg = msg.slice(0, 200) + '…'
+  return `HTTP ${status}: ${msg}`
 }
 
 /** True when `err` is a MasonError with the given code. */
