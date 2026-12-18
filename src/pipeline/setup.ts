@@ -69,7 +69,7 @@ export interface SetupOptions {
   exitGraceMs?: number
   /** The branches and app IDs to probe after recording the graph. */
   probe?: SetupProbe
-  /** The probe's budget; `PROBE_BUDGET_MS` (20 s) by default. */
+  /** The probe's budget; `PROBE_BUDGET_MS` (20 s) by default, and never past the setup's own timeout. */
   probeBudgetMs?: number
 }
 
@@ -127,10 +127,10 @@ export async function runSetupProbed(
     stopped ??= why
     void execution.stop()
   }
-  const timer = setTimeout(
-    stop('Setup timed out'),
-    (options.timeoutSeconds ?? 300) * 1000,
-  )
+  const timeoutMs = (options.timeoutSeconds ?? 300) * 1000
+  // The probe runs inside the setup's time, so it ends before this does.
+  const deadline = Date.now() + timeoutMs
+  const timer = setTimeout(stop('Setup timed out'), timeoutMs)
   const cancel = stop('Setup cancelled')
   options.signal?.addEventListener('abort', cancel, { once: true })
   let recorded = false
@@ -150,6 +150,7 @@ export async function runSetupProbed(
             : {
                 MASON_SETUP_PROBE: JSON.stringify(options.probe),
                 MASON_PROBE_FILE: probeFile,
+                MASON_SETUP_DEADLINE: String(deadline),
                 ...(options.probeBudgetMs == null
                   ? {}
                   : { MASON_PROBE_BUDGET_MS: String(options.probeBudgetMs) }),
@@ -160,6 +161,8 @@ export async function runSetupProbed(
           runner.on('message', (message: { setup?: unknown } | null) => {
             if (message?.setup !== 'recorded' || recorded) return
             recorded = true
+            // The graph is in: the runner's exit is bounded by the grace below, not the timeout.
+            clearTimeout(timer)
             lingering = stopLingering(
               runner,
               options.exitGraceMs ?? RUNNER_EXIT_GRACE_MS,
