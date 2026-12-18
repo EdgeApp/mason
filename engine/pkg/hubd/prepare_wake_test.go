@@ -274,6 +274,43 @@ func TestWake_FailingWakesBackOff(t *testing.T) {
 	}
 }
 
+// A wake whose session works but whose wake fails (a passcode) backs off
+// as a failed session does, and the address that session read is kept:
+// such an iPhone is not attached and held every tick.
+func TestWake_FailedWakeInAWorkingSessionBacksOff(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	var sessions atomic.Int32
+	env.s.prep.mu.Lock()
+	env.s.prep.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		sessions.Add(1)
+		attached()
+		return statusWithIP(iphoneIP), &daemon.WakeError{Err: fmt.Errorf("device has a passcode")}
+	}
+	env.s.prep.mu.Unlock()
+	var got []int
+	for i := 0; i < 6; i++ {
+		before := sessions.Load()
+		env.s.prep.tick()
+		env.settled()
+		got = append(got, int(sessions.Load()-before))
+	}
+	if fmt.Sprint(got) != "[1 0 1 0 0 1]" {
+		t.Fatalf("failing wakes per tick %v, want [1 0 1 0 0 1]", got)
+	}
+	// A due read whose wake fails keeps the address it read.
+	readAt := (&prepEnv{hubEnv: env.hubEnv}).device("IPHONE-1").Address.ReadAt
+	env.clock.advance(31 * time.Minute)
+	env.s.prep.mu.Lock()
+	env.s.prep.recs["IPHONE-1"].wakeSkips = 0
+	env.s.prep.mu.Unlock()
+	env.s.prep.tick()
+	env.settled()
+	d := (&prepEnv{hubEnv: env.hubEnv}).device("IPHONE-1")
+	if d.Prep.State != daemon.PrepReady || !d.Available || d.Address == nil || d.Address.IPv4 != iphoneIP || d.Address.ReadAt == readAt {
+		t.Fatalf("after failed wakes %+v %+v (read at %s before)", d.Prep, d.Address, readAt)
+	}
+}
+
 // A wake whose address read fell due while it waited for the lane, and
 // whose session fails, is logged too: the iPhone is not marked failed, and
 // the address stays due for the tick's own read, which does mark a

@@ -6388,7 +6388,7 @@ func TestEnsureSessionSkippedWakeLeavesItToWakeScreen(t *testing.T) {
 	if w := wakeCalls(*calls); len(w) != 0 {
 		t.Fatalf("the session start woke the screen: %v", w)
 	}
-	if err := d.WakeScreen(); err != nil {
+	if err := d.WakeScreen(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	want := "POST /session/new-session/wda/unlock,POST /session/new-session/wda/apps/launch,POST /session/new-session/wda/pressButton"

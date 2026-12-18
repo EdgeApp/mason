@@ -1,6 +1,7 @@
 package wda
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -131,7 +132,7 @@ func TestWakeLockedScreenSettingsLaunchFails(t *testing.T) {
 		jsonResponse(w, map[string]interface{}{"value": nil})
 	}))
 	defer server.Close()
-	if err := createTestDriver(server).WakeScreen(); err == nil {
+	if err := createTestDriver(server).WakeScreen(context.Background()); err == nil {
 		t.Fatal("a failed Settings launch was not reported")
 	}
 	want := "POST /session/test-session/wda/unlock,POST /session/test-session/wda/apps/launch"
@@ -142,7 +143,7 @@ func TestWakeLockedScreenSettingsLaunchFails(t *testing.T) {
 
 func TestWakeScreenSkipsTV(t *testing.T) {
 	// A nil client: a TV is left alone before any device access.
-	if err := (&Driver{isTV: true}).WakeScreen(); err != nil {
+	if err := (&Driver{isTV: true}).WakeScreen(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -208,7 +209,7 @@ func TestWakeScreenStartsSessionFirst(t *testing.T) {
 	}))
 	defer server.Close()
 	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, nil, "")
-	if err := d.WakeScreen(); err != nil {
+	if err := d.WakeScreen(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	want := "POST /session,POST /session/s1/wda/unlock,POST /session/s1/wda/apps/launch,POST /session/s1/wda/pressButton"
@@ -224,7 +225,37 @@ func TestWakeScreenSessionFails(t *testing.T) {
 	}))
 	defer server.Close()
 	d := NewDriver(&Client{baseURL: server.URL, httpClient: http.DefaultClient}, nil, "")
-	if err := d.WakeScreen(); err == nil || !strings.Contains(err.Error(), "failed to create WDA session") {
+	if err := d.WakeScreen(context.Background()); err == nil || !strings.Contains(err.Error(), "failed to create WDA session") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A wake whose bound has run out starts no step, and one cut while WDA
+// pressed unlock launches nothing: the screen is left to whoever has the
+// phone now.
+func TestWakeScreenStopsAtItsBound(t *testing.T) {
+	calls := []string{}
+	var cancel context.CancelFunc
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/wda/unlock") && cancel != nil {
+			cancel()
+		}
+		jsonResponse(w, map[string]interface{}{"value": nil})
+	}))
+	defer server.Close()
+	ended, end := context.WithCancel(context.Background())
+	end()
+	if err := createTestDriver(server).WakeScreen(ended); err == nil || len(calls) != 0 {
+		t.Fatalf("an ended wake: %v, calls=%v", err, calls)
+	}
+	var ctx context.Context
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	if err := createTestDriver(server).WakeScreen(ctx); err == nil {
+		t.Fatal("a wake cut at unlock was reported woken")
+	}
+	if want := "POST /session/test-session/wda/unlock"; strings.Join(calls, ",") != want {
+		t.Fatalf("calls=%v, want %s", calls, want)
 	}
 }

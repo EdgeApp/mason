@@ -160,6 +160,10 @@ type readResult struct {
 	address *daemon.DeviceAddress // nil: none
 	reason  string                // why there is no address
 	wdaErr  error                 // iOS: WebDriverAgent did not work
+	// wakeErr is an iOS session's wake that failed (a passcode) or was
+	// left out at its bound (daemon.WakeError), while WebDriverAgent
+	// worked: the address it read stands.
+	wakeErr error
 }
 
 // preparer holds the hub's preparation records and runs them.
@@ -513,13 +517,23 @@ func (p *preparer) readIOS(ctx context.Context, id string, attached func()) read
 		return readResult{reason: noAppleTeam}
 	}
 	st, err := p.iosStatus(ctx, id, attached)
+	var wakeErr *daemon.WakeError
+	if errors.As(err, &wakeErr) && st != nil {
+		err = nil
+	} else {
+		wakeErr = nil
+	}
 	if err != nil {
 		return readResult{wdaErr: err}
 	}
+	res := readResult{reason: noWiFiAddress}
 	if ip := statusIP(st); ip != "" {
-		return readResult{address: &daemon.DeviceAddress{IPv4: ip, Source: "wda"}}
+		res = readResult{address: &daemon.DeviceAddress{IPv4: ip, Source: "wda"}}
 	}
-	return readResult{reason: noWiFiAddress}
+	if wakeErr != nil {
+		res.wakeErr = wakeErr
+	}
+	return res
 }
 
 // statusIP is the IPv4 address in WebDriverAgent's /status answer
@@ -836,8 +850,10 @@ func (p *preparer) cancelWake(id string) {
 // at the next tick. The address it reads is kept only when it was due and
 // the session worked; a failure is only logged and leaves the record as it
 // was (a due address stays due, for the tick's own read): a wake never
-// makes an iPhone failed. A wake that failed or overran the share sets the
-// iPhone's back-off, which idle ticks count down before they wake it again.
+// makes an iPhone failed. A wake whose session or wake itself failed (a
+// passcode), or that overran the share, sets the iPhone's back-off, which
+// idle ticks count down before they wake it again; the address a session
+// that worked read is kept all the same.
 func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	lane := p.lanes["ios"]
 	lane.Lock()
@@ -889,7 +905,9 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	p.mu.Lock()
 	p.lastWake = took
 	if p.recs[id] == rec {
-		if res.wdaErr != nil || took > tickWakeShare {
+		// A wake that failed in a session that worked (a passcode) backs
+		// off as one whose session failed.
+		if res.wdaErr != nil || res.wakeErr != nil || took > tickWakeShare {
 			rec.wakeFailures++
 			rec.wakeSkips = wakeBackoff(rec.wakeFailures)
 			logger.Info("prepare %s: the idle tick skips its next %d wake(s)", id, rec.wakeSkips)
@@ -898,6 +916,9 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 		}
 	}
 	p.mu.Unlock()
+	if res.wakeErr != nil {
+		logger.Warn("prepare %s: the wake failed: %v", id, res.wakeErr)
+	}
 	if due && res.wdaErr == nil {
 		if p.apply(id, rec, gen, res) {
 			p.persist(id)
@@ -914,7 +935,9 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 		logger.Warn("prepare %s: the wake's session failed: %v", id, res.wdaErr)
 		return
 	}
-	logger.Info("prepare %s: the wake is done", id)
+	if res.wakeErr == nil {
+		logger.Info("prepare %s: the wake is done", id)
+	}
 }
 
 // addresses are the Wi-Fi addresses the phones' records hold, as their
