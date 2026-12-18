@@ -7,14 +7,17 @@
 // along the path it came in (DESIGN-LANGUAGE.md §12, ui-state-animation).
 import { TextField as LibraryTextField } from '@ios27_design_system/react'
 import {
+  memo,
   useCallback,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type AnimationEvent,
   type JSX,
   type KeyboardEvent,
+  type UIEvent,
 } from 'react'
 import { relativeTime } from '../../shared/format.js'
 import { Button } from './Button.js'
@@ -37,6 +40,14 @@ export interface ComboOption {
 
 /** The most suggestions a filtered list shows. */
 export const COMBO_LIMIT = 50
+
+/**
+ * The rows an unfiltered list draws at first, and adds each time it is
+ * scrolled within a list's height of its last drawn row: ▾ lists every
+ * option, up to the branches route's 2,000, without putting them all in the
+ * page at once.
+ */
+export const COMBO_PAGE = 60
 
 /** The options' groups in the order they first appear, each with its options. */
 export function comboGroups(
@@ -82,17 +93,82 @@ export function comboGroups(
     .filter((entry) => entry.options.length > 0)
 }
 
-/** A length token (`0.25rem`, `4px`) in pixels; `fallback` when it cannot be read. */
-function tokenPx(name: string, fallback: number): number {
-  const root = document.documentElement
-  const style = getComputedStyle(root)
-  const value = style.getPropertyValue(name).trim()
-  const number = Number.parseFloat(value)
-  if (!Number.isFinite(number)) return fallback
-  if (value.endsWith('rem'))
-    return number * (Number.parseFloat(style.fontSize) || 16)
-  return number
+/** The lengths the list is placed with, in pixels: read once each time it opens. */
+interface Metrics {
+  /** `--m-space-2`: between the input and the list. */
+  gap: number
+  /** `--m-space-4`: kept free below the list. */
+  margin: number
+  /** The root font size. */
+  rem: number
 }
+
+function readMetrics(): Metrics {
+  const style = getComputedStyle(document.documentElement)
+  const rem = Number.parseFloat(style.fontSize) || 16
+  // A length token (`0.25rem`, `4px`) in pixels; `fallback` when it cannot be read.
+  const token = (name: string, fallback: number): number => {
+    const value = style.getPropertyValue(name).trim()
+    const number = Number.parseFloat(value)
+    if (!Number.isFinite(number)) return fallback
+    return value.endsWith('rem') ? number * rem : number
+  }
+  return { gap: token('--m-space-2', 4), margin: token('--m-space-4', 12), rem }
+}
+
+interface ComboRowProps {
+  id: string
+  option: ComboOption
+  /** Its place in the whole list, from 0. */
+  index: number
+  /** How many options the whole list has. */
+  of: number
+  query: string
+  /** When the options arrived: what the row's age is counted from. */
+  now: number
+  active: boolean
+  onHover: (index: number) => void
+  onPick: (value: string) => void
+}
+
+/**
+ * One option. Its props keep their identity while the list's state changes,
+ * so moving the active option re-renders the two rows whose state flips, and
+ * each row formats its time once.
+ */
+const ComboRow = memo(function ComboRow({
+  id,
+  option,
+  index,
+  of,
+  query,
+  now,
+  active,
+  onHover,
+  onPick,
+}: ComboRowProps): JSX.Element {
+  return (
+    <div
+      id={id}
+      className="m-palette__item m-combo__option"
+      role="option"
+      aria-selected={active}
+      aria-posinset={index + 1}
+      aria-setsize={of}
+      onMouseMove={active ? undefined : (): void => onHover(index)}
+      onClick={() => onPick(option.value)}
+    >
+      <span className="m-t-mono m-wrap-any">
+        {highlight(option.value, query)}
+      </span>
+      {option.at != null && (
+        <span className="m-t-subhead m-tertiary">
+          {relativeTime(option.at * 1000, now)}
+        </span>
+      )}
+    </div>
+  )
+})
 
 export interface ComboInputProps extends Frame {
   value: string
@@ -154,38 +230,49 @@ export function ComboInput({
   /** What the list is filtered by; `null`: every option (▾, or ↓ on a closed list). */
   const [filter, setFilter] = useState<string | null>(null)
   const [active, setActive] = useState(-1)
+  /** The next change of `active` came from ↓/↑, so the option is scrolled into view. */
+  const keyed = useRef(false)
+  /** How many rows of the list are drawn. */
+  const [drawn, setDrawn] = useState(COMBO_PAGE)
   const leaving = mounted && !open
 
-  const groups = comboGroups(options, filter)
-  const flat = groups.flatMap((entry) => entry.options)
+  const groups = useMemo(() => comboGroups(options, filter), [options, filter])
+  const flat = useMemo(() => groups.flatMap((entry) => entry.options), [groups])
+  // The rows' ages count from when the options arrived, not from each render.
+  const now = useMemo(() => Date.now(), [options])
 
   const show = (text: string | null): void => {
     setFilter(text)
     setActive(-1)
+    setDrawn(COMBO_PAGE)
     if (open) return
     if (mounted) setGeneration((n) => n + 1)
     setOpen(true)
     setMounted(true)
   }
   const close = useCallback((): void => setOpen(false), [])
-  const pick = (picked: string): void => {
-    onChange(picked)
-    close()
-  }
+  const changed = useRef(onChange)
+  changed.current = onChange
+  const pick = useCallback(
+    (picked: string): void => {
+      changed.current(picked)
+      close()
+    },
+    [close],
+  )
 
   useDismiss(open, root, close)
 
+  const metrics = useRef<Metrics | null>(null)
   // Under the input, as wide as it, as tall as the viewport leaves room for.
   const place = useCallback((): void => {
     const element = list.current
     const anchor = input.current
     if (element == null || anchor == null) return
+    const { gap, margin, rem } = (metrics.current ??= readMetrics())
     const rect = anchor.getBoundingClientRect()
-    const top = rect.bottom + tokenPx('--m-space-2', 4)
-    const rem =
-      Number.parseFloat(getComputedStyle(document.documentElement).fontSize) ||
-      16
-    const room = window.innerHeight - top - tokenPx('--m-space-4', 12)
+    const top = rect.bottom + gap
+    const room = window.innerHeight - top - margin
     element.style.left = `${rect.left}px`
     element.style.width = `${rect.width}px`
     element.style.top = `${top}px`
@@ -228,11 +315,24 @@ export function ComboInput({
     if (!open && event.target === event.currentTarget) settle()
   }
 
-  // While shown, it follows the input: on scroll, on resize, and as the sheet's size changes.
+  // While shown, it follows the input: on a scroll that moves the input (once
+  // a frame), on resize, and as the sheet's size changes.
   useLayoutEffect(() => {
     if (!mounted) return undefined
+    metrics.current = readMetrics()
     place()
-    window.addEventListener('scroll', place, true)
+    let frame = 0
+    const onScroll = (event: Event): void => {
+      // The list's own scroll, or a scroller beside the input, moves nothing.
+      const scroller = event.target
+      if (scroller instanceof Node && !scroller.contains(input.current)) return
+      if (frame !== 0) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        place()
+      })
+    }
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', place)
     const surface =
       input.current?.closest('.m-formsheet') ?? document.documentElement
@@ -242,21 +342,34 @@ export function ComboInput({
         : null
     observer?.observe(surface)
     return (): void => {
-      window.removeEventListener('scroll', place, true)
+      cancelAnimationFrame(frame)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', place)
       observer?.disconnect()
     }
   }, [mounted, generation, place])
 
-  // The active option stays in view as ↓/↑ move.
+  // The active option stays in view as ↓/↑ move; under the pointer it already is.
   useLayoutEffect(() => {
-    if (!open || active < 0) return
+    if (!open || active < 0 || !keyed.current) return
+    keyed.current = false
     const element = document.getElementById(optionId(active))
     element?.scrollIntoView?.({ block: 'nearest' })
   }, [open, active])
 
+  const hover = useCallback((index: number): void => setActive(index), [])
+
+  // Scrolled within a list's height of its last drawn row, it draws the next page.
+  const onListScroll = (event: UIEvent<HTMLDivElement>): void => {
+    if (drawn >= flat.length) return
+    const element = event.currentTarget
+    if (element.scrollTop + 2 * element.clientHeight >= element.scrollHeight)
+      setDrawn((was) => was + COMBO_PAGE)
+  }
+
   const move = (step: number): void => {
     if (flat.length === 0) return
+    keyed.current = true
     setActive((was) =>
       was < 0
         ? step > 0
@@ -296,8 +409,10 @@ export function ComboInput({
 
   const lower = listLabel.toLowerCase()
   const query = filter ?? ''
-  let body: JSX.Element
-  if (unavailable != null)
+  // The rows exist only while the list does.
+  let body: JSX.Element | null = null
+  if (!mounted) body = null
+  else if (unavailable != null)
     body = (
       <div className="m-row m-palette__status">
         <Icon name="warning" />
@@ -318,54 +433,48 @@ export function ComboInput({
       </p>
     )
   else {
-    let n = -1
-    const now = Date.now()
-    body = (
-      <>
-        {groups.map((entry) => (
-          <div
-            key={entry.group}
-            className="m-palette__group"
-            role="group"
-            aria-label={entry.group === '' ? listLabel : entry.group}
-          >
-            {entry.group !== '' && (
-              <p
-                className="m-t-eyebrow"
-                style={{ padding: 'var(--m-space-1) var(--m-space-3)' }}
-                aria-hidden="true"
-              >
-                {entry.group}
-              </p>
-            )}
-            {entry.options.map((option) => {
-              n += 1
-              const at = n
-              return (
-                <div
-                  key={option.value}
-                  id={optionId(at)}
-                  className="m-palette__item m-combo__option"
-                  role="option"
-                  aria-selected={at === active}
-                  onMouseMove={() => setActive(at)}
-                  onClick={() => pick(option.value)}
-                >
-                  <span className="m-t-mono m-wrap-any">
-                    {highlight(option.value, query)}
-                  </span>
-                  {option.at != null && (
-                    <span className="m-t-subhead m-tertiary">
-                      {relativeTime(option.at * 1000, now)}
-                    </span>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        ))}
-      </>
-    )
+    // The drawn rows: a page or more, always through the active one.
+    const limit = Math.min(flat.length, Math.max(drawn, active + 1))
+    let first = 0
+    const shown: JSX.Element[] = []
+    for (const entry of groups) {
+      const start = first
+      first += entry.options.length
+      if (start >= limit) break
+      shown.push(
+        <div
+          key={entry.group}
+          className="m-palette__group"
+          role="group"
+          aria-label={entry.group === '' ? listLabel : entry.group}
+        >
+          {entry.group !== '' && (
+            <p
+              className="m-t-eyebrow"
+              style={{ padding: 'var(--m-space-1) var(--m-space-3)' }}
+              aria-hidden="true"
+            >
+              {entry.group}
+            </p>
+          )}
+          {entry.options.slice(0, limit - start).map((option, n) => (
+            <ComboRow
+              key={option.value}
+              id={optionId(start + n)}
+              option={option}
+              index={start + n}
+              of={flat.length}
+              query={query}
+              now={now}
+              active={start + n === active}
+              onHover={hover}
+              onPick={pick}
+            />
+          ))}
+        </div>,
+      )
+    }
+    body = <>{shown}</>
   }
 
   return (
@@ -450,6 +559,7 @@ export function ComboInput({
                 className="m-menu m-combo__list m-palette__results"
                 data-leaving={leaving ? '' : undefined}
                 onAnimationEnd={onAnimationEnd}
+                onScroll={onListScroll}
                 // A press in the list keeps focus in the input.
                 onMouseDown={(event) => event.preventDefault()}
               >
