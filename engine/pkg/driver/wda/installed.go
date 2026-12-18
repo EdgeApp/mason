@@ -55,16 +55,23 @@ func (r *InstalledRunner) Build(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(values.Value.ProductType, "iPhone") && !strings.HasPrefix(values.Value.ProductType, "iPad") {
-		return fmt.Errorf("preinstalled WDA requires a USB iPhone or iPad")
-	}
-	// First proof scope; newer iOS requires separately verified tunnel handling.
-	if !strings.HasPrefix(values.Value.ProductVersion, "16.") {
-		return fmt.Errorf("preinstalled WDA currently supports verified iOS 16 devices only")
+	if err := validateInstalledDevice(values.Value); err != nil {
+		return err
 	}
 	r.validated = true
 	return nil
 }
+
+// Validate device kind, not a tested-version allowlist. go-ios selects the
+// XCTest protocol for the device OS; signing and transport errors remain real
+// launch failures rather than being confused with missing hardware coverage.
+func validateInstalledDevice(values goios.AllValuesType) error {
+	if !strings.HasPrefix(values.ProductType, "iPhone") && !strings.HasPrefix(values.ProductType, "iPad") {
+		return fmt.Errorf("preinstalled WDA requires a USB iPhone or iPad")
+	}
+	return nil
+}
+
 func (r *InstalledRunner) IsTV() bool { return false }
 func (r *InstalledRunner) Start(ctx context.Context) error {
 	r.mu.Lock()
