@@ -1566,6 +1566,66 @@ export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
     assert.equal(stage(second, 'ship').output, 'none')
   })
 
+  it('U7.38 schedules and the request parameter check follow a graph without an app ID, not a newer one an app ID recorded', async () => {
+    const A = 'app.example.scoped-a'
+    await project(
+      'scoped',
+      {
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('build', { on: 'linux', publishes: ['${A}'], run: quick })
+  if (m.app == null)
+    m.workflow('nightly', { triggers: [{ schedule: '0 3 * * *', branches: ['master'] }] }, (w) => {
+      w.stage('n', { on: 'linux', run: quick })
+    })
+  m.workflow('tuned', { triggers: [{ request: true }], params: m.app == null ? { level: { type: 'string', default: 'x' } } : {} }, (w) => {
+    w.stage('t', { on: 'linux', run: quick })
+  })
+}
+export async function quick(ctx: Stage) {}
+`,
+      },
+      { apps: [{ bundleId: A, name: A, platforms: ['android'] }] },
+    )
+    const runs = (workflow: string): Json[] =>
+      c.master.master!.runs({ project: 'scoped', workflow }) as Json[]
+    // The unscoped graphs first, then newer ones recorded for A.
+    for (const body of [
+      {},
+      { workflow: 'tuned' },
+      { appId: A },
+      { workflow: 'tuned', appId: A },
+    ]) {
+      const run = await finished(c, await request('scoped', body))
+      assert.equal(run.status, 'succeeded', JSON.stringify(run))
+    }
+
+    const scheduler = c.master.master!.scheduler
+    ;(scheduler.options as { timeZone?: string }).timeZone = 'UTC'
+    scheduler.schedules(Date.UTC(2026, 9, 21, 3, 0, 0))
+    assert.equal(runs('nightly').length, 1, 'the unscoped graph’s schedule')
+    for (const run of runs('nightly')) await finished(c, run.id)
+
+    // A request without an app ID is checked against the graph that declares level.
+    const plain = await c.api('POST', '/api/v2/runs', {
+      project: 'scoped',
+      workflow: 'tuned',
+      params: { level: 'y' },
+    })
+    assert.equal(plain.status, 202, plain.text)
+    await finished(c, plain.json.id)
+    // One for A is checked against A's graph, which declares none.
+    const scoped = await c.api('POST', '/api/v2/runs', {
+      project: 'scoped',
+      workflow: 'tuned',
+      appId: A,
+      params: { level: 'y' },
+    })
+    assert.equal(scoped.status, 400, scoped.text)
+  })
+
   it('U7.34 a FakeRepo commit made with a date carries it as its committer date', () => {
     const repo = c.repo('fixtures/dated')
     const at = new Date('2026-01-02T03:04:05Z')
