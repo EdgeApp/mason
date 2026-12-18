@@ -307,6 +307,53 @@ with `FORBIDDEN`). Each takes `{hub}` to name the hub that answers.
 direct mode and through a hub, including an install into the running
 session.
 
+## Only in `@edge.app/mason`
+
+This section describes Mason's own client, `@edge.app/mason`
+([moving to it](../../../docs/migrating-to-mason.md)). `maestro-d` has none
+of what is here.
+
+### Lease request ids and release by id
+
+`mason.lease({requestId})` names one attempt to get a lease, so a call whose
+answer was lost can be made again to learn its outcome, from this process or
+another, and `mason.release(leaseId)` ends a lease without a device handle:
+
+```js
+import { randomUUID } from 'node:crypto'
+import { Mason } from '@edge.app/mason'
+
+const mason = await Mason.connect({ url, token, pin })
+const ask = { device: 'R5CT10ABCDE', ttlSec: 600, requestId: randomUUID(), attach: false }
+const first = await mason.lease(ask)
+const again = await mason.lease(ask) // the same lease: again.lease.id === first.lease.id
+await mason.release(first.lease.id) // clears first.lease and again.lease
+await mason.close()
+```
+
+The engine answers a repeated id with the first call's answer for 10
+minutes, whatever that answer was. A grant is repeated even after its lease
+was released, and a refusal such as `DEVICE_IN_USE` is repeated even when the
+second call names another device. So repeat an id only to learn the outcome of
+a call whose answer was lost: a new lease, another device, or another try
+after a refusal needs a new id. Without `requestId` each call over TCP sends
+a fresh UUID, which the client's own retries of that call keep. A `requestId`
+that is empty, or that a header cannot carry, is a `TypeError`.
+
+A repeated grant is looked up first (`GET /v1/leases/{id}`). When its lease
+has ended the call rejects `LEASE_EXPIRED`, and a newer lease on the device
+stays as it was. When attaching its device fails, the lease stays held, since
+another handle or process may be using it: a failed `lease()` releases only a
+lease that it took itself. Repeat the id with `attach: false` for a handle to
+release it with.
+
+`mason.release(leaseId)` sends `DELETE /v1/leases/{id}` and resolves with
+`{deviceMinutes}` for a cloud device, else `{}`, as `device.release()` does.
+It also resolves when the lease is already gone (`LEASE_EXPIRED` or
+`LEASE_NOT_FOUND`). The client then forgets the lease: in `leases.json`, and
+on every device handle it has bound to it. Any other failure rejects with its
+`MasonError` and keeps the lease on file, so it can be released again.
+
 ## How the package is built
 
 `npm/maestro-d/` holds the library (TypeScript, no runtime
