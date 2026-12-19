@@ -307,6 +307,156 @@ with `FORBIDDEN`). Each takes `{hub}` to name the hub that answers.
 direct mode and through a hub, including an install into the running
 session.
 
+## Only in `@edge.app/mason`
+
+This section describes Mason's own client, `@edge.app/mason`
+([moving to it](../../../docs/migrating-to-mason.md)). `maestro-d` has none
+of what is here.
+
+### Lease request ids and release by id
+
+`mason.lease({requestId})` names one attempt to get a lease, so a call whose
+answer was lost can be made again to learn its outcome, from this process or
+another, and `mason.release(leaseId)` ends a lease without a device handle:
+
+```js
+import { randomUUID } from 'node:crypto'
+import { Mason } from '@edge.app/mason'
+
+const mason = await Mason.connect({ url, token, pin })
+const ask = { device: 'R5CT10ABCDE', ttlSec: 600, requestId: randomUUID(), attach: false }
+const first = await mason.lease(ask)
+const again = await mason.lease(ask) // the same lease: again.lease.id === first.lease.id
+await mason.release(first.lease.id) // clears first.lease and again.lease
+await mason.close()
+```
+
+The engine answers a repeated id with the first call's answer for up to 10
+minutes. A grant is repeated even after its lease was released, and a refusal
+such as `DEVICE_IN_USE` can be repeated even when the second call names
+another device. A repeated grant is the first call's: another `ttlSec` does
+not change it, and another `attach` may not take effect. So repeat an id, with
+the same options, only to learn the outcome of a call whose answer was lost: a
+new lease, another device, other options, or another try after a refusal needs
+a new id. Without `requestId` each call over TCP sends
+a fresh UUID, which the client's own retries of that call keep. A `requestId`
+that is empty or only whitespace, or that a header cannot carry, is a
+`TypeError`.
+
+A repeated grant is looked up first (`GET /v1/leases/{id}`). When its lease
+has ended the call rejects `LEASE_EXPIRED`, and a newer lease on the device
+stays as it was. The repeated call takes the lease over, as `claim()` does, so
+`release()` or `close()` on either client ends it for both.
+
+A failed `lease()` releases the lease it took, except a repeated grant. When
+its lookup or the attach of its device fails, the lease stays held, since
+another handle or process may be using it, and the error's `details.lease` is
+its id: end it with `mason.release(err.details.lease)`, or repeat the id. That
+includes a call whose first answer was lost on the way and whose own retry
+collected the grant, because the client cannot tell the two apart.
+
+`mason.release(leaseId)` sends `DELETE /v1/leases/{id}` and resolves with
+`{deviceMinutes}` for a cloud device, else `{}`, as `device.release()` does.
+It also resolves when the lease is already gone (`LEASE_EXPIRED` or
+`LEASE_NOT_FOUND`). The client then forgets the lease: in `leases.json`, and
+on every device handle it has bound to it. Any other failure rejects with its
+`MasonError` and keeps the lease on file, so it can be released again.
+
+### MasonMaster
+
+`MasonMaster` calls the master's own API (`/api/v2/…`,
+[api.md](../../../docs/api.md)), where `Mason` drives its devices:
+
+```js
+import { MasonMaster } from '@edge.app/mason'
+
+const master = MasonMaster.connect({ url: 'https://mason.example.com', token })
+const run = await master.runs.request({ project: 'phones', branch: 'develop' })
+const [build] = await master.builds.list({ project: 'phones', latest: true })
+await master.builds.download(build.id, '/tmp/app.apk')
+master.close()
+```
+
+`connect({url, token, pin?, ca?, signal?, retryDelays?})` returns the client
+at once and sends nothing: the first call is the first connection. `url` is
+the master's origin, with no path. A master with a certificate of its own
+needs the `pin` that `mason status` prints, which is checked before any byte
+is sent, or its `ca` (PEM text, a Buffer or a file's path), but not both. No
+environment variable is read. Bad options throw a `USAGE` `MasonError`.
+
+| Method | Answers |
+| --- | --- |
+| `runs.request(body, {requestId?, signal?})` | the new `Run` |
+| `runs.get(id)`, `runs.list({project?, workflow?, branch?, status?, limit?})` | `Run`, `Run[]` |
+| `builds.list({project?, app?, branch?, platform?, variant?, run?, latest?, limit?})` | `Build[]`; `variant: ''` is the default variant |
+| `builds.download(id, path, {stallMs?, signal?})` | `{path, bytes}` |
+| `projects.list()` | `Project[]` |
+| `secrets.list(project)`, `secrets.get(project, id)` | `SecretVariant[]`, `Secret` |
+| `testMachines.create(body)`, `.get(id)`, `.list()`, `.delete(id)` | `TestMachine`, or a list of them |
+| `testMachines.logs(id, {after?, signal?})` | one page, `TestMachineLogs` |
+| `testMachines.snapshot(id, body?)` | `Snapshot` |
+| `addresses.list({available?, signal?})` | `AddressPair[]` |
+| `snapshots.get(name)` | `Snapshot` |
+
+Every method takes a `signal`, in its last argument. The types are exported
+by `@edge.app/mason` and by `@edge.app/mason-types/master`. The types of both
+packages need TypeScript 5.0 or later.
+
+- **`testMachines.logs`** answers at most 1000 chunks after chunk number
+  `after` (default 0). Pass the last chunk's `seq` as the next `after`.
+  `done` is true only on the last page of a script that has ended, so a loop
+  that never passes `after` can wait on it forever.
+- **`testMachines.list`** includes destroyed machines and grows for the key's
+  life. To follow one machine, poll `testMachines.get(id)`.
+
+**Retries.** A read is sent again after a dropped or refused connection and
+after a 502 or 504, three times by default. `runs.request` is sent
+again only when the connection was refused, with the same request id: the
+master does not answer a repeated id with the first run. After a call that
+ended with no answer from the master (the 120 s limit, a dropped link, a
+gateway's 502 or 504, an abort), the master may still create the run. It does
+so only once its git fetch of the repository ends: up to 30 minutes, longer
+behind another fetch of that repository, or never when the fetch fails or the
+master refuses the run. So an empty `runs.list` just after does not show that
+there is no run: keep looking for it there, since requesting again can start a
+second one.
+
+`testMachines.create`, `.delete` and `.snapshot` are never sent again. After
+one that ended with no answer from the master:
+
+- **`create`**: the master may still make the machine, and lists it only once
+  it has read the budget and the providers' catalogs. So a machine missing
+  from `testMachines.list` may still appear, and creating again can make a
+  second one. Give each request a label or `purpose` of its own, to recognise
+  its machine by.
+- **`snapshot`**: repeat it with the same `name`, so give each one a name of
+  its own. While the first is being taken or available the repeat is refused
+  with a 409, and `snapshots.get(name)` answers it. Without a name, a repeat
+  can take a second one.
+- **`delete`**: repeat it. Deleting a machine again only answers it.
+
+**Errors.** Every failure is a `MasonError` with the master's message as its
+`reason` and the status it answered as `httpStatus` (a 401 is code `USAGE`,
+`httpStatus` 401). The other fields of the master's answer are its `details`,
+as `failed` of a refused `testMachines.create`. A 502, 503 or 504, no answer, or 120 s with nothing sent or
+received is `DAEMON_UNAVAILABLE`; an abort is `INTERRUPTED`. After `close()`,
+calls in progress and later ones reject `DAEMON_UNAVAILABLE`. A bad argument
+is the exception: an id that is empty, `.` or `..`, a `requestId` that is
+empty or only whitespace or that a header cannot carry, and a `stallMs` not
+above 0 reject with a `TypeError`, and nothing is sent.
+
+**Downloads.** `builds.download` follows the master's one redirect to its
+storage, which gets neither the API key nor the pin: it is trusted by the
+system's roots, and by `ca` when one was given. The body goes to a part file
+beside `path` and is renamed once whole, so a failure leaves an existing file
+as it was. The finished file has mode 0600 whatever it replaces: change its
+mode for other users to read it. With nothing received for `stallMs` (default 120,000) it rejects
+`DOWNLOAD_STALLED`, or with the master's status once the master has refused;
+a body that breaks off is `DAEMON_UNAVAILABLE` and is not resumed; a file that
+cannot be written is `INTERNAL` with its errno. The file is not hashed:
+compare it with the build's `digest`, a SHA-256. No error holds the signed
+URL.
+
 ## How the package is built
 
 `npm/maestro-d/` holds the library (TypeScript, no runtime
