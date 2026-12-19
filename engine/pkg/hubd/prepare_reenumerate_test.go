@@ -1,0 +1,1259 @@
+package hubd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	goios "github.com/danielpaulus/go-ios/ios"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+)
+
+// usbFake is usbmux and mason-usb-reenumerate as a recovery sees them.
+type usbFake struct {
+	s      *Server
+	mu     sync.Mutex
+	phones map[string]*usbPhone
+	// lists counts listUSB calls; lockFree is, for each, whether s.leaseMu
+	// was free (TryLock) inside it; polls are each listing's view of each
+	// phone after a re-enumeration.
+	lists    int
+	lockFree []bool
+	polls    []usbPoll
+	// helps lists the re-enumerated UDIDs; err and seized are the answer.
+	helps  []string
+	err    error
+	seized bool
+	// onHelp runs inside the re-enumeration, onList at the start of each
+	// listing.
+	onHelp func(udid string)
+	onList func()
+	// locks counts the due checks that took s.leaseMu.
+	locks atomic.Int32
+}
+
+// usbPhone is one iPhone as usbmux lists it.
+type usbPhone struct {
+	id   int    // its DeviceID
+	conn string // "USB", "Network" (network only) or "" (not listed)
+	// script is what the listings after a re-enumeration show, one value
+	// per listing (0: not listed), the last staying; nil is the usual
+	// re-enumeration: the old entry once, none, then a new DeviceID.
+	script []int
+	after  []int
+}
+
+type usbPoll struct {
+	udid string
+	at   time.Time
+	id   int // 0: not listed
+}
+
+func (f *usbFake) list() (goios.DeviceList, error) {
+	f.mu.Lock()
+	hook := f.onList
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	free := f.s.leaseMu.TryLock()
+	if free {
+		f.s.leaseMu.Unlock()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lists++
+	f.lockFree = append(f.lockFree, free)
+	var out goios.DeviceList
+	for udid, ph := range f.phones {
+		id, conn := ph.id, ph.conn
+		if len(ph.after) > 0 {
+			id = ph.after[0]
+			if len(ph.after) > 1 {
+				ph.after = ph.after[1:]
+			} else if id != 0 {
+				ph.id, ph.after = id, nil
+			}
+			f.polls = append(f.polls, usbPoll{udid, time.Now(), id})
+			if id == 0 {
+				conn = ""
+			}
+		}
+		if conn == "" {
+			continue
+		}
+		// usbmux lists a Wi-Fi-paired iPhone on the network too.
+		out.DeviceList = append(out.DeviceList, goios.DeviceEntry{DeviceID: 900 + id, Properties: goios.DeviceProperties{SerialNumber: udid, ConnectionType: "Network"}})
+		if conn == "USB" {
+			out.DeviceList = append(out.DeviceList, goios.DeviceEntry{DeviceID: id, Properties: goios.DeviceProperties{SerialNumber: udid, ConnectionType: "USB"}})
+		}
+	}
+	return out, nil
+}
+
+func (f *usbFake) reenumerate(_ context.Context, udid string) (usbResult, error) {
+	f.mu.Lock()
+	f.helps = append(f.helps, udid)
+	hook, err, seized := f.onHelp, f.err, f.seized
+	if ph := f.phones[udid]; ph != nil && err == nil && ph.conn == "USB" {
+		ph.after = append([]int(nil), ph.script...)
+		if ph.script == nil {
+			ph.after = []int{ph.id, 0, ph.id + 100}
+		}
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook(udid)
+	}
+	return usbResult{seized: seized}, err
+}
+
+func (f *usbFake) helped() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.helps)
+}
+
+func (f *usbFake) listed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
+}
+
+func (f *usbFake) set(udid string, mutate func(*usbPhone)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ph := f.phones[udid]
+	if ph == nil {
+		ph = &usbPhone{}
+		f.phones[udid] = ph
+	}
+	mutate(ph)
+}
+
+// newUSBEnv is a prepEnv with a prepared IPHONE-1 that usbmux lists over
+// USB (DeviceID 7), a fake re-enumeration, and the relisting wait's bounds
+// shortened.
+func newUSBEnv(t *testing.T) (*prepEnv, *usbFake) {
+	t.Helper()
+	env := readyIPhone(t)
+	f := &usbFake{s: env.s.Server, phones: map[string]*usbPhone{"IPHONE-1": {id: 7, conn: "USB"}}}
+	prevList, prevPoll, prevMax, prevSettle := listUSB, usbPollEvery, usbRelistMax, usbSettle
+	listUSB, usbPollEvery, usbRelistMax, usbSettle = f.list, time.Millisecond, 300*time.Millisecond, 40*time.Millisecond
+	t.Cleanup(func() {
+		env.s.prep.runs.wait(20 * time.Second)
+		listUSB, usbPollEvery, usbRelistMax, usbSettle = prevList, prevPoll, prevMax, prevSettle
+	})
+	env.s.prep.reenumerate = f.reenumerate
+	env.s.prep.recoveryLock = func() { f.locks.Add(1) }
+	return env, f
+}
+
+// addIPhone shares and lists another iPhone, on USB with DeviceID usbID,
+// and waits for it to be prepared.
+func addIPhone(env *prepEnv, f *usbFake, id string, usbID int) {
+	env.t.Helper()
+	env.rewrite(strings.Replace(prepShared, `{"id": "IPHONE-1"}`, `{"id": "IPHONE-1"}, {"id": "IPHONE-2"}, {"id": "IPHONE-3"}`, 1))
+	f.set(id, func(p *usbPhone) { p.id, p.conn = usbID, "USB" })
+	env.mu.Lock()
+	env.phones = append(env.phones, daemon.DeviceInfo{ID: id, Platform: "ios", Kind: "device", Name: "Lab " + id, State: "connected", Ready: true})
+	env.mu.Unlock()
+	env.waitPrep(id, isState(daemon.PrepReady))
+	env.settled()
+}
+
+// failOn arms n injected faults on id and prepares it once: it fails on its
+// destination now.
+func (e *prepEnv) failOn(id string, n int) {
+	e.t.Helper()
+	e.arm(id, n)
+	if code, de, _ := postPrepare(e.t, e.local, id); code != http.StatusOK {
+		e.t.Fatalf("prepare %s: %d %v", id, code, de)
+	}
+	e.settled()
+	if r, _ := e.recOf(id); r.state != daemon.PrepFailed || !r.destination || !r.failedAt.Equal(e.clock.now()) {
+		e.t.Fatalf("%s did not fail on its destination: %+v", id, r)
+	}
+}
+
+// listAll lists the devices (a complete listing) and waits for what it
+// started.
+func (e *prepEnv) listAll() {
+	e.t.Helper()
+	if _, err := e.local.Devices(context.Background(), ""); err != nil {
+		e.t.Fatal(err)
+	}
+	e.settled()
+}
+
+// recOf is a copy of id's record.
+func (e *prepEnv) recOf(id string) (prepState, bool) {
+	e.s.prep.mu.Lock()
+	defer e.s.prep.mu.Unlock()
+	if r := e.s.prep.recs[id]; r != nil {
+		return *r, true
+	}
+	return prepState{}, false
+}
+
+// episodeOf is a copy of id's episode.
+func (e *prepEnv) episodeOf(id string) (usbEpisode, bool) {
+	e.s.prep.mu.Lock()
+	defer e.s.prep.mu.Unlock()
+	if ep := e.s.prep.episodes[id]; ep != nil {
+		return *ep, true
+	}
+	return usbEpisode{}, false
+}
+
+// setPhones replaces what the registry lists beside the fixed devices.
+func (e *prepEnv) setPhones(phones ...daemon.DeviceInfo) {
+	e.mu.Lock()
+	e.phones = phones
+	e.mu.Unlock()
+}
+
+// ownedByOther has a live daemon "other" list id as attached, or, with
+// attached false, list nothing.
+func ownedByOther(t *testing.T, id string, attached bool) {
+	t.Helper()
+	other := &daemon.Info{Name: "other", PID: os.Getpid(), APIVersion: daemon.APIVersion}
+	if err := daemon.WriteInfo(other); err != nil {
+		t.Fatal(err)
+	}
+	devs := []daemon.DeviceInfo{}
+	if attached {
+		devs = append(devs, daemon.DeviceInfo{ID: id, Platform: "ios", Attached: true})
+	}
+	if err := atomicWriteJSON(daemon.DevicesPath("other"), devs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func countIn(log, s string) int { return strings.Count(log, s) }
+
+// A destination failure is recovered once it is 10 seconds old, on a
+// complete listing, and the phone is prepared again at once.
+func TestUSBRecovery_TenSecondsThenReenumerateAndPrepare(t *testing.T) {
+	env, f := newUSBEnv(t)
+	logged := captureLog(t)
+	env.failOn("IPHONE-1", 1)
+	if r, _ := env.recOf("IPHONE-1"); !r.retryAt.Equal(env.clock.now().Add(5 * time.Minute)) {
+		t.Fatalf("retryAt %v before attempt 1, want the failure plus 5 minutes", r.retryAt)
+	}
+	sessions := env.sessions.Load()
+	env.clock.advance(5 * time.Second)
+	env.listAll()
+	if f.helped() != 0 || f.listed() != 0 {
+		t.Fatalf("a 5-second-old failure was recovered: %d helps, %d usbmux listings", f.helped(), f.listed())
+	}
+	env.clock.advance(5 * time.Second)
+	env.listAll()
+	if f.helped() != 1 || f.helps[0] != "IPHONE-1" {
+		t.Fatalf("not recovered at 10 seconds: %v", f.helps)
+	}
+	d := env.device("IPHONE-1")
+	if d.Prep.State != daemon.PrepReady || d.Address == nil || !d.Available || env.sessions.Load() != sessions+1 {
+		t.Fatalf("after the recovery %+v %+v, %d sessions", d.Prep, d.Address, env.sessions.Load()-sessions)
+	}
+	if _, ok := env.episodeOf("IPHONE-1"); ok {
+		t.Fatal("ready kept the episode")
+	}
+	log := logged()
+	want := []string{
+		"prepare IPHONE-1: re-enumerating USB after " + injectedReason + " (attempt 1)",
+		"prepare IPHONE-1: USB re-enumerated (plain open)",
+		"prepare IPHONE-1: preparing again after USB re-enumeration",
+		"prepare IPHONE-1: ready, address " + iphoneIP,
+	}
+	at := 0
+	for _, w := range want {
+		i := strings.Index(log[at:], w)
+		if i < 0 {
+			t.Fatalf("log lacks %q after offset %d:\n%s", w, at, log)
+		}
+		at += i + len(w)
+	}
+	env.logPrep("recovered", "IPHONE-1")
+}
+
+func TestUSBRecovery_SeizedIsLogged(t *testing.T) {
+	env, f := newUSBEnv(t)
+	logged := captureLog(t)
+	f.seized = true
+	env.failOn("IPHONE-1", 1)
+	env.clock.advance(10 * time.Second)
+	env.listAll()
+	if !strings.Contains(logged(), "prepare IPHONE-1: USB re-enumerated (seized)") {
+		t.Fatalf("log:\n%s", logged())
+	}
+}
+
+// The failure is classified from its whole text.
+func TestUSBRecovery_WhichFailuresQualify(t *testing.T) {
+	cases := []struct {
+		name, err string
+		dest      bool
+	}{
+		{"destination", "xcodebuild: error: Failed to build workspace WebDriverAgent\nxcodebuild: error: Unable to find a destination matching the provided destination specifier:\n\t{ id:IPHONE-1 }", true},
+		{"device", "xcodebuild: error: Something else first\nUnable to find a device matching the provided destination specifier", true},
+		{"timed out", "xcodebuild: error: Timed out waiting for all destinations matching the provided destination specifier to become available", true},
+		{"signing", "xcodebuild: error: No signing certificate \"iOS Development\" found", false},
+		{"trust", "developer profile not trusted", false},
+		{"no answer", "WebDriverAgent did not answer in time", false},
+		{"team", "error: Signing for \"WebDriverAgentRunner\" requires a development team", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := destinationFailure(c.err); got != c.dest {
+				t.Fatalf("destinationFailure = %t", got)
+			}
+			env, f := newUSBEnv(t)
+			env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+				return nil, errors.New(c.err)
+			})
+			env.prepareOnce()
+			r, _ := env.recOf("IPHONE-1")
+			if r.state != daemon.PrepFailed || r.destination != c.dest || r.reason != oneLineReason(c.err) {
+				t.Fatalf("record %+v", r)
+			}
+			env.clock.advance(10 * time.Second)
+			env.listAll()
+			if want := map[bool]int{true: 1, false: 0}[c.dest]; f.helped() != want {
+				t.Fatalf("%d re-enumerations, want %d", f.helped(), want)
+			}
+		})
+	}
+}
+
+// Only a complete listing of a listed phone recovers it.
+func TestUSBRecovery_FilteredListingOrUnlistedPhone(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 1)
+	env.clock.advance(10 * time.Second)
+	for _, platform := range []string{"ios", "android"} {
+		if _, err := env.local.Devices(context.Background(), platform); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env.settled()
+	if f.helped() != 0 || f.listed() != 0 || f.locks.Load() != 0 {
+		t.Fatal("a filtered listing recovered the phone")
+	}
+	env.setPhones(prepPixel)
+	env.listAll()
+	if f.helped() != 0 || f.listed() != 0 {
+		t.Fatal("an unlisted phone was recovered")
+	}
+}
+
+// A phone in use, or with a preparation or read running, is not recovered;
+// a phone in use is passed over for 30 seconds with no attempt counted.
+func TestUSBRecovery_LeftAloneWhileInUse(t *testing.T) {
+	setFailed := func(env *prepEnv) {
+		env.s.prep.mu.Lock()
+		r := env.s.prep.recs["IPHONE-1"]
+		r.state, r.step, r.reason, r.destination, r.failedAt = daemon.PrepFailed, daemon.PrepStepWDA, injectedReason, true, env.clock.now()
+		env.s.prep.mu.Unlock()
+	}
+	cases := map[string]func(env *prepEnv) (busy bool){
+		"leased": func(env *prepEnv) bool {
+			env.lease(env.remote, daemon.LeaseRequest{Device: "IPHONE-1", TTLSec: 3600})
+			setFailed(env)
+			return true
+		},
+		"attached": func(env *prepEnv) bool {
+			env.failOn("IPHONE-1", 1)
+			env.s.Registry().MarkAttached(daemon.DeviceInfo{ID: "IPHONE-1", Platform: "ios", Attached: true})
+			return true
+		},
+		"busy": func(env *prepEnv) bool {
+			env.failOn("IPHONE-1", 1)
+			env.s.Registry().PutRecord(daemon.DeviceInfo{ID: "IPHONE-1", Platform: "ios", Busy: true})
+			return true
+		},
+		"owned": func(env *prepEnv) bool {
+			env.failOn("IPHONE-1", 1)
+			ownedByOther(env.t, "IPHONE-1", true)
+			return true
+		},
+		"running": func(env *prepEnv) bool {
+			env.failOn("IPHONE-1", 1)
+			env.s.prep.mu.Lock()
+			env.s.prep.recs["IPHONE-1"].running = true
+			env.s.prep.mu.Unlock()
+			return false
+		},
+		"probing": func(env *prepEnv) bool {
+			env.failOn("IPHONE-1", 1)
+			env.s.prep.mu.Lock()
+			env.s.prep.takeHoldLocked(env.s.prep.recs["IPHONE-1"])
+			env.s.prep.mu.Unlock()
+			return false
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			env, f := newUSBEnv(t)
+			busy := setup(env)
+			env.clock.advance(10 * time.Second)
+			env.listAll()
+			if f.helped() != 0 || f.listed() != 0 {
+				t.Fatalf("recovered: %d helps, %d usbmux listings", f.helped(), f.listed())
+			}
+			ep, ok := env.episodeOf("IPHONE-1")
+			if busy {
+				if !ok || ep.attempts != 0 || !ep.skipUntil.Equal(env.clock.now().Add(30*time.Second)) || f.locks.Load() != 1 {
+					t.Fatalf("episode %+v %t, %d locks", ep, ok, f.locks.Load())
+				}
+			} else if ok || f.locks.Load() != 0 {
+				t.Fatalf("a running or probing phone took the lock: %+v, %d locks", ep, f.locks.Load())
+			}
+			env.s.prep.mu.Lock()
+			r := env.s.prep.recs["IPHONE-1"]
+			r.running = false
+			env.s.prep.endHoldLocked(r)
+			env.s.prep.mu.Unlock()
+		})
+	}
+}
+
+// A kept screen capture keeps a phone from recovery, logged once per
+// episode; the next due phone is recovered on the same listing.
+func TestUSBRecovery_KeptCaptureSkipped(t *testing.T) {
+	env, f := newUSBEnv(t)
+	logged := captureLog(t)
+	addIPhone(env, f, "IPHONE-2", 8)
+	var asked atomic.Int32
+	env.s.deps.KeptCapture = func(udid string) bool {
+		asked.Add(1)
+		return udid == "IPHONE-1"
+	}
+	env.failOn("IPHONE-1", 1)
+	env.clock.advance(time.Second)
+	env.failOn("IPHONE-2", 1)
+	env.clock.advance(10 * time.Second)
+	env.listAll()
+	if f.helped() != 1 || f.helps[0] != "IPHONE-2" || asked.Load() != 2 {
+		t.Fatalf("helps %v, %d asks", f.helps, asked.Load())
+	}
+	env.clock.advance(time.Minute)
+	env.listAll()
+	env.listAll()
+	if f.helped() != 1 {
+		t.Fatalf("a kept capture was re-enumerated: %v", f.helps)
+	}
+	if n := countIn(logged(), "prepare IPHONE-1: USB recovery skipped: a screen capture is kept running for it"); n != 1 {
+		t.Fatalf("the skip was logged %d times", n)
+	}
+	if ep, _ := env.episodeOf("IPHONE-1"); ep.attempts != 0 {
+		t.Fatalf("a skipped phone counted an attempt: %+v", ep)
+	}
+	if r, _ := env.recOf("IPHONE-1"); !r.retryAt.Equal(r.failedAt.Add(5 * time.Minute)) {
+		t.Fatalf("a skipped phone's retry moved: %+v", r)
+	}
+}
+
+// A nil KeptCapture hook reads as no kept capture.
+func TestUSBRecovery_NilKeptCaptureHook(t *testing.T) {
+	env, _ := newUSBEnv(t)
+	if env.s.deps.KeptCapture != nil || env.s.prep.keptCapture("IPHONE-1") {
+		t.Fatal("a nil hook read as a kept capture")
+	}
+}
+
+// A phone usbmux does not list over USB is not re-enumerated: no attempt,
+// logged once, and passed over for 5 minutes while another due phone is
+// recovered after the worker's 30-second gap.
+func TestUSBRecovery_NotOnUSB(t *testing.T) {
+	for _, conn := range []string{"", "Network"} {
+		t.Run("conn="+conn, func(t *testing.T) {
+			env, f := newUSBEnv(t)
+			logged := captureLog(t)
+			addIPhone(env, f, "IPHONE-2", 8)
+			f.set("IPHONE-1", func(p *usbPhone) { p.conn = conn })
+			env.failOn("IPHONE-1", 2)
+			env.clock.advance(time.Second)
+			env.failOn("IPHONE-2", 1)
+			env.clock.advance(10 * time.Second)
+			env.listAll()
+			ep, _ := env.episodeOf("IPHONE-1")
+			if f.helped() != 0 || f.listed() != 1 || ep.attempts != 0 || !ep.skipUntil.Equal(env.clock.now().Add(5*time.Minute)) {
+				t.Fatalf("helps %v, %d listings, episode %+v", f.helps, f.listed(), ep)
+			}
+			if r, _ := env.recOf("IPHONE-1"); r.state != daemon.PrepFailed || r.running {
+				t.Fatalf("record %+v", r)
+			}
+			env.clock.advance(29 * time.Second)
+			env.listAll()
+			if f.helped() != 0 || f.listed() != 1 {
+				t.Fatal("inside the worker's gap")
+			}
+			env.clock.advance(time.Second)
+			env.listAll()
+			if f.helped() != 1 || f.helps[0] != "IPHONE-2" {
+				t.Fatalf("the second phone was not recovered after the gap: %v", f.helps)
+			}
+			// Past its 5 minutes it is looked at again, and the skip is not
+			// logged again.
+			env.clock.advance(5 * time.Minute)
+			env.listAll()
+			if f.helped() != 1 {
+				t.Fatalf("re-enumerated off USB: %v", f.helps)
+			}
+			if n := countIn(logged(), "prepare IPHONE-1: USB recovery skipped: usbmux does not list it over USB"); n != 1 {
+				t.Fatalf("logged %d times:\n%s", n, logged())
+			}
+		})
+	}
+}
+
+// failStopped fails IPHONE-1 on its destination and stops its episode
+// (no helper on this host), its restart failing again.
+func failStopped(t *testing.T, env *prepEnv, f *usbFake) {
+	t.Helper()
+	f.err = fmt.Errorf("%w: no helper", errUSBUnsupported)
+	env.failOn("IPHONE-1", 2)
+	env.clock.advance(10 * time.Second)
+	env.listAll()
+	ep, ok := env.episodeOf("IPHONE-1")
+	if r, _ := env.recOf("IPHONE-1"); !ok || !ep.stopped || ep.attempts != 0 || r.state != daemon.PrepFailed {
+		t.Fatalf("episode %+v %t, record %+v", ep, ok, r)
+	}
+}
+
+// A phone the listings keep listing (on the network only, say) keeps its
+// stopped episode until a tick's retry makes it ready, or until it has
+// been gone from the listings for more than 30 seconds.
+func TestUSBRecovery_EpisodeEnds(t *testing.T) {
+	t.Run("ready", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		failStopped(t, env, f)
+		f.set("IPHONE-1", func(p *usbPhone) { p.conn = "Network" })
+		for range 6 {
+			env.clock.advance(10 * time.Second)
+			env.listAll()
+		}
+		if _, ok := env.episodeOf("IPHONE-1"); !ok {
+			t.Fatal("a listed phone lost its episode")
+		}
+		r, _ := env.recOf("IPHONE-1")
+		env.clock.advance(r.retryAt.Sub(env.clock.now()))
+		env.s.prep.tick()
+		env.settled()
+		if r, _ := env.recOf("IPHONE-1"); r.state != daemon.PrepReady {
+			t.Fatalf("the tick's retry: %+v", r)
+		}
+		if _, ok := env.episodeOf("IPHONE-1"); ok {
+			t.Fatal("ready kept the episode")
+		}
+	})
+	t.Run("gone", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		failStopped(t, env, f)
+		env.setPhones(prepPixel)
+		env.listAll()
+		env.clock.advance(30 * time.Second)
+		env.listAll()
+		if _, ok := env.episodeOf("IPHONE-1"); !ok {
+			t.Fatal("ended at 30 seconds")
+		}
+		env.clock.advance(time.Second)
+		env.listAll()
+		if _, ok := env.episodeOf("IPHONE-1"); ok {
+			t.Fatal("kept after 31 seconds gone")
+		}
+		// Back, it starts fresh.
+		env.s.prep.setFaults("IPHONE-1", 2)
+		env.setPhones(prepIPhone, prepPixel)
+		f.err = nil
+		env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
+		env.settled()
+		env.clock.advance(10 * time.Second)
+		env.listAll()
+		if f.helped() != 2 {
+			t.Fatalf("a fresh episode did not recover: %v", f.helps)
+		}
+	})
+}
+
+// A complete listing that finds no phone due calls no usbmux and takes no
+// lease lock: the only failing phone waiting out its backoff, stopped, or
+// inside the worker's gap.
+func TestUSBRecovery_DueCheckIsBounded(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 4)
+	env.clock.advance(10 * time.Second)
+	env.listAll()
+	if f.helped() != 1 {
+		t.Fatal("attempt 1 did not run")
+	}
+	for i, free := range f.lockFree {
+		if !free {
+			t.Fatalf("usbmux listing %d ran with s.leaseMu held", i)
+		}
+	}
+	quiet := func(what string, steps int, step time.Duration) {
+		t.Helper()
+		lists, locks := f.listed(), f.locks.Load()
+		for range steps {
+			env.clock.advance(step)
+			env.listAll()
+		}
+		if f.listed() != lists || f.locks.Load() != locks {
+			t.Fatalf("%s: %d usbmux listings, %d lock takes", what, f.listed()-lists, f.locks.Load()-locks)
+		}
+		t.Logf("%s: %d complete listings, no usbmux listing, no lease lock", what, steps)
+	}
+	quiet("inside the worker's gap", 5, 5*time.Second)
+	quiet("waiting out attempt 2's backoff", 8, 30*time.Second)
+	env.clock.advance(35 * time.Second)
+	env.listAll()
+	env.clock.advance(15 * time.Minute)
+	env.listAll()
+	if f.helped() != 3 {
+		t.Fatalf("%d attempts", f.helped())
+	}
+	quiet("stopped", 10, 5*time.Minute)
+}
+
+// A due phone another daemon has attached costs at most one lease-lock
+// take per 30 seconds, and is recovered once it is let go.
+func TestUSBRecovery_DueButNotIdleIsBounded(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 2)
+	ownedByOther(t, "IPHONE-1", true)
+	for range 12 {
+		env.clock.advance(5 * time.Second)
+		env.listAll()
+	}
+	if f.locks.Load() > 2 || f.locks.Load() == 0 || f.listed() != 0 || f.helped() != 0 {
+		t.Fatalf("over 60 seconds: %d lock takes, %d usbmux listings, %d helps", f.locks.Load(), f.listed(), f.helped())
+	}
+	if ep, _ := env.episodeOf("IPHONE-1"); ep.attempts != 0 {
+		t.Fatalf("attempt counted: %+v", ep)
+	}
+	t.Logf("60 seconds attached by another daemon: %d lease-lock takes", f.locks.Load())
+	ownedByOther(t, "IPHONE-1", false)
+	ep, _ := env.episodeOf("IPHONE-1")
+	env.clock.advance(ep.skipUntil.Sub(env.clock.now()))
+	env.listAll()
+	if f.helped() != 1 {
+		t.Fatal("not recovered once let go")
+	}
+}
+
+// Android phones, simulators, TVs and ready iPhones are never recovered.
+func TestUSBRecovery_OnlyFailedIPhones(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.mu.Lock()
+	env.tv, env.tvKnown = true, true
+	env.mu.Unlock()
+	env.s.prep.mu.Lock()
+	r := env.s.prep.recs["PIXEL-1"]
+	r.state, r.destination, r.failedAt = daemon.PrepFailed, true, env.clock.now()
+	env.s.prep.mu.Unlock()
+	env.clock.advance(time.Hour)
+	env.listAll()
+	if f.helped() != 0 || f.locks.Load() != 0 || f.listed() != 0 {
+		t.Fatalf("recovered: %v", f.helps)
+	}
+}
+
+// blockHelp makes the re-enumeration wait for release; entered closes once
+// it is in it.
+func blockHelp(f *usbFake) (entered <-chan struct{}, release func()) {
+	in, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.mu.Lock()
+	f.onHelp = func(string) {
+		once.Do(func() { close(in) })
+		<-gate
+	}
+	f.mu.Unlock()
+	var rel sync.Once
+	return in, func() { rel.Do(func() { close(gate) }) }
+}
+
+// While a recovery holds the phone, nothing else prepares it, and it cannot
+// be leased; a reappearance during the hold is recorded and prepared once
+// the hold ends.
+func TestUSBRecovery_HoldKeepsEverythingElseOff(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 1)
+	entered, release := blockHelp(f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	if _, err := env.local.Devices(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	sessions := env.sessions.Load()
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
+	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB" {
+		t.Fatalf("Retry during the hold: %d %v", code, de)
+	}
+	if env.s.prep.prepareAgain(prepIPhone) {
+		t.Fatal("prepareAgain during the hold")
+	}
+	env.clock.advance(6 * time.Minute)
+	env.s.prep.tick()
+	// It leaves the listings and comes back: recorded, not prepared.
+	env.setPhones(prepPixel)
+	env.device("PIXEL-1")
+	if _, ok := env.recOf("IPHONE-1"); ok {
+		t.Fatal("the gone phone kept its record")
+	}
+	env.setPhones(prepIPhone, prepPixel)
+	env.device("IPHONE-1")
+	if r, ok := env.recOf("IPHONE-1"); !ok || r.state != "" || r.running {
+		t.Fatalf("the reappearance during the hold: %+v %t", r, ok)
+	}
+	if env.sessions.Load() != sessions {
+		t.Fatal("prepared during the hold")
+	}
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
+	release()
+	env.settled()
+	if env.sessions.Load() != sessions+1 {
+		t.Fatalf("%d preparations after the hold, want 1", env.sessions.Load()-sessions)
+	}
+	if d := env.device("IPHONE-1"); d.Prep.State != daemon.PrepReady || !d.Available {
+		t.Fatalf("after the hold %+v", d.Prep)
+	}
+}
+
+// A listing that drops the record during the hold does not stop the
+// restart: the phone is prepared at once when the registry lists it.
+func TestUSBRecovery_RestartAfterTheRecordWasDropped(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 1)
+	entered, release := blockHelp(f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-entered
+	env.setPhones(prepPixel)
+	env.device("PIXEL-1")
+	if _, ok := env.recOf("IPHONE-1"); ok {
+		t.Fatal("kept its record")
+	}
+	env.setPhones(prepIPhone, prepPixel)
+	release()
+	env.settled()
+	if r, ok := env.recOf("IPHONE-1"); !ok || r.state != daemon.PrepReady {
+		t.Fatalf("not prepared at once: %+v %t", r, ok)
+	}
+}
+
+// The relisting wait waits for the drop: the old entry does not end it; a
+// new DeviceID, or the phone listed after a listing without it, does, and
+// preparation starts usbSettle later.
+func TestUSBRecovery_RelistingWaitsForTheDrop(t *testing.T) {
+	cases := map[string][]int{
+		"new DeviceID":         {7, 7, 7, 0, 0, 107},
+		"same DeviceID again":  {7, 7, 0, 7},
+		"new DeviceID at once": {7, 7, 107},
+	}
+	for name, script := range cases {
+		t.Run(name, func(t *testing.T) {
+			env, f := newUSBEnv(t)
+			f.set("IPHONE-1", func(p *usbPhone) { p.script = script })
+			env.failOn("IPHONE-1", 1)
+			var started atomic.Value
+			env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+				started.Store(time.Now())
+				attached()
+				return statusWithIP(iphoneIP), nil
+			})
+			env.clock.advance(10 * time.Second)
+			env.listAll()
+			f.mu.Lock()
+			polls := append([]usbPoll(nil), f.polls...)
+			f.mu.Unlock()
+			// The first poll that ends the wait is the script's first value
+			// that is new, or that follows a 0.
+			end := -1
+			for i, v := range script {
+				if v != 0 && (v != 7 || (i > 0 && script[i-1] == 0)) {
+					end = i
+					break
+				}
+			}
+			if len(polls) < end+1 {
+				t.Fatalf("%d polls, want at least %d", len(polls), end+1)
+			}
+			at, _ := started.Load().(time.Time)
+			if at.IsZero() || at.Sub(polls[end].at) < usbSettle {
+				t.Fatalf("preparation started %v after the relisting, want at least %v", at.Sub(polls[end].at), usbSettle)
+			}
+			if r, _ := env.recOf("IPHONE-1"); r.state != daemon.PrepReady {
+				t.Fatalf("record %+v", r)
+			}
+			t.Logf("%s: %d polls; preparation %v after the relisting", name, len(polls), at.Sub(polls[end].at).Round(time.Millisecond))
+		})
+	}
+}
+
+// A relisting that does not come within the bound: a phone the registry
+// still lists is prepared again; for one it does not, a record a
+// reappearance made during the hold is dropped, and the next listing that
+// lists the phone prepares it.
+func TestUSBRecovery_RelistingTimesOut(t *testing.T) {
+	t.Run("still listed", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		logged := captureLog(t)
+		f.set("IPHONE-1", func(p *usbPhone) { p.script = []int{7} })
+		env.failOn("IPHONE-1", 1)
+		env.clock.advance(10 * time.Second)
+		env.listAll()
+		if !strings.Contains(logged(), "prepare IPHONE-1: usbmux did not list it again within "+usbRelistMax.String()) ||
+			!strings.Contains(logged(), "prepare IPHONE-1: preparing again after USB re-enumeration") {
+			t.Fatalf("log:\n%s", logged())
+		}
+		if r, _ := env.recOf("IPHONE-1"); r.state != daemon.PrepReady {
+			t.Fatalf("record %+v", r)
+		}
+	})
+	t.Run("not listed", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		f.set("IPHONE-1", func(p *usbPhone) { p.script = []int{0} })
+		env.failOn("IPHONE-1", 1)
+		entered, release := blockHelp(f)
+		defer release()
+		env.clock.advance(10 * time.Second)
+		go func() { _, _ = env.local.Devices(context.Background(), "") }()
+		<-entered
+		env.setPhones(prepPixel)
+		env.device("PIXEL-1")
+		env.setPhones(prepIPhone, prepPixel)
+		env.device("IPHONE-1")
+		if r, ok := env.recOf("IPHONE-1"); !ok || r.state != "" {
+			t.Fatalf("reappearance %+v %t", r, ok)
+		}
+		env.setPhones(prepPixel)
+		sessions := env.sessions.Load()
+		release()
+		env.settled()
+		if _, ok := env.recOf("IPHONE-1"); ok || env.sessions.Load() != sessions {
+			t.Fatal("the record a reappearance made was kept, or prepared")
+		}
+		env.setPhones(prepIPhone, prepPixel)
+		if d := env.waitPrep("IPHONE-1", isState(daemon.PrepReady)); !d.Available {
+			t.Fatalf("listed again %+v", d.Prep)
+		}
+	})
+}
+
+// blockRestartLookup makes the restart's registry lookup (the first
+// discovery once the re-enumeration ran) wait for release.
+func blockRestartLookup(env *prepEnv, f *usbFake) (entered <-chan struct{}, release func()) {
+	in, gate := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	f.mu.Lock()
+	f.onHelp = func(string) { armed.Store(true) }
+	f.mu.Unlock()
+	env.mu.Lock()
+	env.onList = func() {
+		if armed.CompareAndSwap(true, false) {
+			close(in)
+			<-gate
+		}
+	}
+	env.mu.Unlock()
+	var rel sync.Once
+	return in, func() { rel.Do(func() { close(gate) }) }
+}
+
+// The restart reads the registry with no lock held: another device is
+// leased meanwhile, a Retry and a lease by id get the hold's 409, and the
+// restart then starts one preparation.
+func TestUSBRecovery_RestartLooksUpWithNoLock(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 1)
+	entered, release := blockRestartLookup(env, f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-entered
+	res, err := env.remote.AcquireLease(context.Background(), daemon.LeaseRequest{Device: "PIXEL-1", TTLSec: 60})
+	if err != nil {
+		t.Fatalf("another device's lease during the restart's lookup: %v", err)
+	}
+	t.Logf("PIXEL-1 leased (%s) while the restart's lookup is blocked", res.Lease.ID)
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
+	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB" {
+		t.Fatalf("Retry: %d %v", code, de)
+	}
+	sessions := env.sessions.Load()
+	release()
+	env.settled()
+	if env.sessions.Load() != sessions+1 {
+		t.Fatalf("%d preparations, want 1", env.sessions.Load()-sessions)
+	}
+}
+
+// A record already running when the restart takes the locks is left as
+// it is.
+func TestUSBRecovery_RestartLeavesARunningRecord(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 1)
+	entered, release := blockRestartLookup(env, f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-entered
+	env.s.prep.mu.Lock()
+	env.s.prep.recs["IPHONE-1"].running = true
+	env.s.prep.mu.Unlock()
+	sessions := env.sessions.Load()
+	release()
+	env.settled()
+	waitFor(t, func() bool { return !env.s.prep.usbHeld("IPHONE-1") })
+	if r, _ := env.recOf("IPHONE-1"); env.sessions.Load() != sessions || !r.running || r.state != daemon.PrepFailed {
+		t.Fatalf("the restart touched a running record: %+v, %d sessions", r, env.sessions.Load()-sessions)
+	}
+	env.s.prep.mu.Lock()
+	env.s.prep.recs["IPHONE-1"].running = false
+	env.s.prep.mu.Unlock()
+}
+
+// A reappearance during the hold on a phone that is not idle when the hold
+// ends takes the form appear gives a phone in use; the phone is read once
+// it is idle and leasable from the pool.
+func TestUSBRecovery_InUseWhenTheHoldEnds(t *testing.T) {
+	t.Run("reservation during the restart", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		ctx := context.Background()
+		r := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "IPHONE-1", StartAt: env.at(time.Minute), TTLSec: 600})
+		env.failOn("IPHONE-1", 1)
+		entered, release := blockRestartLookup(env, f)
+		defer release()
+		env.clock.advance(10 * time.Second)
+		go func() { _, _ = env.local.Devices(ctx, "") }()
+		<-entered
+		// It left the listings and came back during the hold.
+		env.setPhones(prepPixel)
+		env.device("PIXEL-1")
+		env.setPhones(prepIPhone, prepPixel)
+		env.device("IPHONE-1")
+		env.clock.advance(time.Minute)
+		env.sweep()
+		if l, err := env.remote.Lease(ctx, r.ID); err != nil || l.Lease.State != daemon.LeaseActive {
+			t.Fatalf("the reservation did not start: %+v %v", l, err)
+		}
+		release()
+		env.settled()
+		waitFor(t, func() bool { return !env.s.prep.usbHeld("IPHONE-1") })
+		rec, _ := env.recOf("IPHONE-1")
+		if rec.state != daemon.PrepReady || rec.retryAt.IsZero() || rec.address != nil || rec.running {
+			t.Fatalf("after the hold %+v", rec)
+		}
+		if _, err := env.remote.ReleaseLease(ctx, r.ID); err != nil {
+			t.Fatal(err)
+		}
+		env.settled()
+		env.s.prep.tick()
+		env.settled()
+		sel, err := env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "ios", Kind: "device"}, TTLSec: 60})
+		if err != nil || sel.Lease.Device != "IPHONE-1" {
+			t.Fatalf("pool lease: %+v %v", sel, err)
+		}
+		if d := env.device("IPHONE-1"); d.Address == nil || d.Address.IPv4 != iphoneIP {
+			t.Fatalf("not read once idle: %+v %+v", d.Prep, d.Address)
+		}
+	})
+	t.Run("not on USB, attached by another daemon", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		f.set("IPHONE-1", func(p *usbPhone) { p.conn = "" })
+		env.failOn("IPHONE-1", 1)
+		in, gate := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		f.mu.Lock()
+		f.onList = func() { once.Do(func() { close(in); <-gate }) }
+		f.mu.Unlock()
+		env.clock.advance(10 * time.Second)
+		go func() { _, _ = env.local.Devices(context.Background(), "") }()
+		<-in
+		env.setPhones(prepPixel)
+		env.device("PIXEL-1")
+		env.setPhones(prepIPhone, prepPixel)
+		env.device("IPHONE-1")
+		ownedByOther(t, "IPHONE-1", true)
+		close(gate)
+		env.settled()
+		waitFor(t, func() bool { return !env.s.prep.usbHeld("IPHONE-1") })
+		rec, _ := env.recOf("IPHONE-1")
+		if rec.state != daemon.PrepReady || rec.retryAt.IsZero() || rec.address != nil || rec.running {
+			t.Fatalf("after the hold %+v", rec)
+		}
+		ownedByOther(t, "IPHONE-1", false)
+		env.s.prep.tick()
+		env.settled()
+		if d := env.device("IPHONE-1"); d.Address == nil || !d.Available {
+			t.Fatalf("not read once idle: %+v %+v", d.Prep, d.Address)
+		}
+	})
+	t.Run("not on USB, idle", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		f.set("IPHONE-1", func(p *usbPhone) { p.conn = "" })
+		env.failOn("IPHONE-1", 1)
+		in, gate := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		f.mu.Lock()
+		f.onList = func() { once.Do(func() { close(in); <-gate }) }
+		f.mu.Unlock()
+		env.clock.advance(10 * time.Second)
+		go func() { _, _ = env.local.Devices(context.Background(), "") }()
+		<-in
+		env.setPhones(prepPixel)
+		env.device("PIXEL-1")
+		env.setPhones(prepIPhone, prepPixel)
+		env.device("IPHONE-1")
+		close(gate)
+		env.settled()
+		if d := env.device("IPHONE-1"); d.Prep.State != daemon.PrepReady || !d.Available {
+			t.Fatalf("not prepared as it appeared: %+v", d.Prep)
+		}
+	})
+}
+
+// Attempt 2 waits 5 minutes after attempt 1, attempt 3 15 minutes after
+// attempt 2; the tick does not retry between attempts; no fourth attempt
+// runs, the stop is logged once, and after it the tick's 5-minute retry
+// starts no attempt.
+func TestUSBRecovery_Backoff(t *testing.T) {
+	env, f := newUSBEnv(t)
+	logged := captureLog(t)
+	env.failOn("IPHONE-1", 5)
+	sessionsFaulted := func() int { return 5 - env.faultsLeft("IPHONE-1") }
+	env.clock.advance(10 * time.Second)
+	env.listAll()
+	ep, _ := env.episodeOf("IPHONE-1")
+	a1 := ep.lastAttempt
+	r, _ := env.recOf("IPHONE-1")
+	if f.helped() != 1 || ep.attempts != 1 || r.state != daemon.PrepFailed || !r.retryAt.Equal(a1.Add(10*time.Minute)) {
+		t.Fatalf("attempt 1: helps %d, episode %+v, record %+v", f.helped(), ep, r)
+	}
+	// The tick at the failure plus 5 minutes does not retry it.
+	env.clock.advance(4*time.Minute + 50*time.Second)
+	env.s.prep.tick()
+	env.listAll()
+	if f.helped() != 1 || sessionsFaulted() != 2 {
+		t.Fatalf("before 5 minutes: %d helps, %d faults spent", f.helped(), sessionsFaulted())
+	}
+	env.clock.advance(a1.Add(5 * time.Minute).Sub(env.clock.now()))
+	env.listAll()
+	ep, _ = env.episodeOf("IPHONE-1")
+	a2 := ep.lastAttempt
+	r, _ = env.recOf("IPHONE-1")
+	if f.helped() != 2 || !a2.Equal(a1.Add(5*time.Minute)) || !r.retryAt.Equal(a2.Add(20*time.Minute)) {
+		t.Fatalf("attempt 2: helps %d, episode %+v, record %+v", f.helped(), ep, r)
+	}
+	env.clock.advance(14*time.Minute + 59*time.Second)
+	env.s.prep.tick()
+	env.listAll()
+	if f.helped() != 2 || sessionsFaulted() != 3 {
+		t.Fatalf("before 15 minutes: %d helps, %d faults spent", f.helped(), sessionsFaulted())
+	}
+	env.clock.advance(time.Second)
+	env.listAll()
+	ep, _ = env.episodeOf("IPHONE-1")
+	r, _ = env.recOf("IPHONE-1")
+	if f.helped() != 3 || !ep.lastAttempt.Equal(a2.Add(15*time.Minute)) || !ep.stopped || ep.attempts != 3 ||
+		!r.retryAt.Equal(r.failedAt.Add(5*time.Minute)) || r.state != daemon.PrepFailed {
+		t.Fatalf("attempt 3: helps %d, episode %+v, record %+v", f.helped(), ep, r)
+	}
+	// After the stop: the tick's retry at the failure plus 5 minutes fails
+	// on its destination again and starts no attempt.
+	env.clock.advance(r.retryAt.Sub(env.clock.now()))
+	env.s.prep.tick()
+	env.settled()
+	if sessionsFaulted() != 5 {
+		t.Fatalf("the tick did not retry after the stop: %d faults spent", sessionsFaulted())
+	}
+	for range 4 {
+		env.clock.advance(time.Hour)
+		env.listAll()
+	}
+	if f.helped() != 3 {
+		t.Fatalf("a fourth attempt ran: %d", f.helped())
+	}
+	log := logged()
+	if n := countIn(log, "prepare IPHONE-1: USB recovery stopped after 3 attempts"); n != 1 {
+		t.Fatalf("stop logged %d times", n)
+	}
+	for i := 1; i <= 3; i++ {
+		if !strings.Contains(log, fmt.Sprintf("(attempt %d)", i)) {
+			t.Fatalf("no attempt %d in the log", i)
+		}
+	}
+	if strings.Contains(log, "(attempt 4)") || countIn(log, "trying WebDriverAgent again") != 1 {
+		t.Fatalf("log:\n%s", log)
+	}
+	env.s.prep.tick()
+	env.settled()
+	if r, _ := env.recOf("IPHONE-1"); r.state != daemon.PrepReady {
+		t.Fatalf("not ready on the tick's last retry: %+v", r)
+	}
+}
+
+// A Retry's destination failure after a counted attempt defers the tick's
+// retry past the next attempt's earliest time; when that time has passed,
+// it is the failure plus 5 minutes.
+func TestUSBRecovery_RetryAtAfterAnAttempt(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 4)
+	env.clock.advance(10 * time.Second)
+	env.listAll()
+	ep, _ := env.episodeOf("IPHONE-1")
+	env.clock.advance(time.Minute)
+	env.prepareOnce()
+	if r, _ := env.recOf("IPHONE-1"); !r.retryAt.Equal(ep.lastAttempt.Add(10 * time.Minute)) {
+		t.Fatalf("retryAt %v, want attempt 1 plus 10 minutes", r.retryAt)
+	}
+	env.clock.advance(20 * time.Minute)
+	f.mu.Lock()
+	f.onHelp = func(string) { t.Error("re-enumerated during a Retry") }
+	f.mu.Unlock()
+	env.prepareOnce()
+	if r, _ := env.recOf("IPHONE-1"); !r.retryAt.Equal(env.clock.now().Add(5 * time.Minute)) {
+		t.Fatalf("retryAt %v, want the failure plus 5 minutes", r.retryAt)
+	}
+}
+
+// A helper error counts as an attempt; a host that cannot re-enumerate
+// stops the episode, logged once, with no attempt counted.
+func TestUSBRecovery_HelperErrors(t *testing.T) {
+	t.Run("error", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		logged := captureLog(t)
+		f.err = errors.New("mason-usb-reenumerate 00008120: both the plain open and the seize failed (exit 6): e00002c5")
+		env.failOn("IPHONE-1", 2)
+		env.clock.advance(10 * time.Second)
+		env.listAll()
+		ep, _ := env.episodeOf("IPHONE-1")
+		if ep.attempts != 1 || ep.stopped || !strings.Contains(logged(), "prepare IPHONE-1: USB re-enumeration failed: "+f.err.Error()) {
+			t.Fatalf("episode %+v, log:\n%s", ep, logged())
+		}
+		if !strings.Contains(logged(), "prepare IPHONE-1: preparing again after USB re-enumeration") {
+			t.Fatal("not prepared again after the error")
+		}
+	})
+	t.Run("unsupported", func(t *testing.T) {
+		env, f := newUSBEnv(t)
+		logged := captureLog(t)
+		failStopped(t, env, f)
+		// A destination failure from the tick's retry starts nothing.
+		env.arm("IPHONE-1", 1)
+		r, _ := env.recOf("IPHONE-1")
+		env.clock.advance(r.retryAt.Sub(env.clock.now()))
+		env.s.prep.tick()
+		env.settled()
+		env.clock.advance(time.Hour)
+		env.listAll()
+		if f.helped() != 1 || countIn(logged(), "prepare IPHONE-1: USB recovery is not available on this host") != 1 ||
+			strings.Contains(logged(), "stopped after") {
+			t.Fatalf("helps %d, log:\n%s", f.helped(), logged())
+		}
+	})
+}
+
+// Two due phones are recovered one at a time, at least 30 seconds apart.
+func TestUSBRecovery_OneAtATime(t *testing.T) {
+	env, f := newUSBEnv(t)
+	addIPhone(env, f, "IPHONE-2", 8)
+	env.failOn("IPHONE-1", 2)
+	env.failOn("IPHONE-2", 2)
+	entered, release := blockHelp(f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-entered
+	// One runs: past the gap, the other still waits for it.
+	env.clock.advance(time.Minute)
+	env.device("IPHONE-2")
+	if f.helped() != 1 {
+		t.Fatalf("two recoveries at once: %v", f.helps)
+	}
+	f.mu.Lock()
+	f.onHelp = nil
+	f.mu.Unlock()
+	release()
+	env.settled()
+	first := f.helps[0]
+	ep, _ := env.episodeOf(first)
+	env.listAll()
+	if f.helped() != 2 || f.helps[1] == first {
+		t.Fatalf("the second phone: %v", f.helps)
+	}
+	ep2, _ := env.episodeOf(f.helps[1])
+	if ep2.lastAttempt.Sub(ep.lastAttempt) < 30*time.Second {
+		t.Fatalf("%v apart", ep2.lastAttempt.Sub(ep.lastAttempt))
+	}
+	t.Logf("%s then %s, %v apart", first, f.helps[1], ep2.lastAttempt.Sub(ep.lastAttempt))
+}
+
+// Absence during the phone's own recovery keeps its attempt count.
+func TestUSBRecovery_AbsenceDuringItsRecovery(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 2)
+	entered, release := blockHelp(f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-entered
+	env.setPhones(prepPixel)
+	env.device("PIXEL-1")
+	env.clock.advance(31 * time.Second)
+	env.device("PIXEL-1")
+	if ep, ok := env.episodeOf("IPHONE-1"); !ok || ep.attempts != 1 {
+		t.Fatalf("the episode during its recovery: %+v %t", ep, ok)
+	}
+	env.setPhones(prepIPhone, prepPixel)
+	release()
+	env.settled()
+	if ep, ok := env.episodeOf("IPHONE-1"); !ok || ep.attempts != 1 || !ep.absentSince.IsZero() {
+		t.Fatalf("after its recovery: %+v %t", ep, ok)
+	}
+	env.listAll()
+	if ep, ok := env.episodeOf("IPHONE-1"); !ok || ep.attempts != 1 || !ep.absentSince.IsZero() {
+		t.Fatalf("listed again: %+v %t", ep, ok)
+	}
+}
+
+// shutdown waits for a recovery in flight, whose restart then prepares
+// nothing.
+func TestUSBRecovery_ShutdownWaits(t *testing.T) {
+	env, f := newUSBEnv(t)
+	env.failOn("IPHONE-1", 1)
+	entered, release := blockHelp(f)
+	defer release()
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-entered
+	done := make(chan struct{})
+	go func() {
+		env.s.prep.shutdown(20 * time.Second)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("shutdown did not wait for the recovery")
+	case <-time.After(100 * time.Millisecond):
+	}
+	sessions := env.sessions.Load()
+	release()
+	<-done
+	if env.sessions.Load() != sessions || env.s.prep.usbHeld("IPHONE-1") {
+		t.Fatal("prepared after shutdown, or still held")
+	}
+}

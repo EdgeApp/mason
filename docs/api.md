@@ -4433,13 +4433,26 @@ export const phone: EngineDevice = {
 | `prep.state` | Leasable | A lease's answer                                                          |
 | ------------ | -------- | ------------------------------------------------------------------------- |
 | `preparing`  | No       | 409 `device <id> is preparing (<step>)`, `step` `webdriveragent` or `address` |
-| `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects |
+| `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects; a USB iPhone failing because Xcode cannot find its destination is re-enumerated on USB and prepared again (below) |
 | `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
 
 A node lists its engine's devices, and reports the listing to the master
 when it changed, then waits 10 seconds after each listing has finished
 before it starts the next one, so a phone's `prep` reaches the master within
 about 10 seconds plus one listing.
+
+A shared USB iPhone that stays listed while its preparation fails because
+Xcode cannot find its destination (`Unable to find a destination
+matching`, `Unable to find a device matching`, `Timed out waiting for all
+destinations`) is re-enumerated on USB by its node's engine once that
+failure is 10 seconds old: the phone leaves USB, comes back, and is
+prepared again at once. While that runs a lease is refused 409 `device <id>
+is re-enumerating on USB`, and so is a Retry. A second attempt waits 5
+minutes and a third 15 minutes; after three the phone keeps the 5-minute
+retry until it has been unplugged for more than 30 seconds. A phone that is
+leased or attached, listed on the network only, or keeping a screen capture
+running is left alone. Only the macOS ARM64 release carries the program
+that does it (`mason-usb-reenumerate`).
 
 The address is read again every 30 minutes while nobody drives the phone,
 and when a lease ends on a phone whose address is that old, before it can be
