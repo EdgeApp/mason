@@ -179,6 +179,7 @@ import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
 import { NodeDevices, type PoolBrowsers } from './nodeDevices.js'
+import { BrowserPools } from './browserPools.js'
 import { defaultSettings } from './nodeBrowsers.js'
 import {
   allowConditionerList,
@@ -416,6 +417,7 @@ export class Master {
   /** The workers' key replicas: `worker.sync`, and pushes on change. */
   readonly workerAuth: WorkerAuth
   readonly pools: Pools
+  readonly browserPools: BrowserPools
   /** The providers test machines are made in, in order. */
   readonly machineProviders: MachineProviders
   /** The pool of DNS/IP address pairs test machines can be given. */
@@ -890,7 +892,7 @@ export class Master {
       // Device Farm's push first, as before browser pools.
       changed: (): void => {
         this.deviceFarm.changed()
-        this.browserCloudChanged()
+        this.browserPools.cloudChanged()
       },
     })
     this.settings.register(
@@ -1357,6 +1359,8 @@ export class Master {
       paired: (fingerprint): void => {
         if (this.stopped) return
         this.nodeDevices.schedulePush(fingerprint)
+        // Its browsers are read soon.
+        this.browserPools.paired()
         // A probe its engine reported before its row named it a pool's.
         const probe = this.nodeDevices.finishedProbe(fingerprint)
         if (probe != null) this.pools.recordProbe(fingerprint, probe)
@@ -1372,6 +1376,15 @@ export class Master {
       },
     })
     this.cloudSpend.register(this.pools.spendSource())
+    // The browsers of the pools' machines, and the leases waiting for one;
+    // serve.ts attaches the master's engine.
+    this.browserPools = new BrowserPools({
+      pools: this.pools,
+      registry: this.registry,
+      nodeDevices: this.nodeDevices,
+      now: (): number => this.database.now(),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     // A pool machine's events reach the stages and setups waiting on its pool.
     this.pools.events.add((event) => {
       this.scheduler.poolEvent(event)
@@ -2018,6 +2031,9 @@ export class Master {
 
   async stop(): Promise<void> {
     this.stopped = true
+    // Before the pools and Device Farm stop: no pass asks it for a
+    // refresh after this, and it awaits no engine read.
+    this.browserPools.stop()
     // A team setup that finishes may start the app IDs' setups.
     while (this.appleSetups.size > 0) await Promise.all([...this.appleSetups])
     await this.forwarder.close()
@@ -2135,25 +2151,6 @@ export class Master {
     const setting = this.deviceFarmSetting()
     if (setting.account === id) return ['Device Farm']
     return setting.limits[id] == null ? [] : ['Device Farm limits']
-  }
-
-  /**
-   * After a `cloud` save, past Device Farm's push: the probe records of
-   * pools gone or changed are dropped, and every ready browser pool
-   * machine is pushed its pool's counts again. Never throws, since the save
-   * is already stored when `changed` runs.
-   */
-  private browserCloudChanged(): void {
-    try {
-      // A pool that now starts another image or size has no record yet.
-      this.pools.pruneProbes()
-      for (const fingerprint of this.pools.browserNodes())
-        this.nodeDevices.schedulePush(fingerprint)
-    } catch (error) {
-      ;(this.options.log ?? console.log)(
-        `Browser pools: the cloud change failed: ${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
   }
 
   /** `PUT /api/v2/settings/cloud/deviceFarm` and `cloud.deviceFarm.set`: one change of the `deviceFarm` field, the rest of the area kept. */
