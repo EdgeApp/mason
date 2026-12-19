@@ -650,6 +650,8 @@ export async function work(ctx: Stage) {
       assert.deepEqual(fake.tunnels[0], [spec.name, 9310, false])
       const node = c.master.master!.registry.get(row.fingerprint)!
       assert.equal(node.host, `vm:${spec.name}`)
+      // The mesh relay closes its streams on its host's link drop.
+      assert.equal(pools().vmHostOf(node.host), fp)
       assert.equal(
         c.master.master!.nodeLabel(row.fingerprint),
         `Tart: ${spec.name}`,
@@ -875,6 +877,8 @@ export async function work(ctx: Stage) {
         pools().tunnel('vm:mason-nothing', 9310),
         /No VM host machine for vm:mason-nothing/,
       )
+      assert.equal(pools().vmHostOf('vm:mason-nothing'), undefined)
+      assert.equal(pools().vmHostOf('nomac:session-1'), undefined)
     })
 
     it('U4.21 a create whose link drops leaves no VM once the host answers, and a long pull still has its time to pair', async () => {

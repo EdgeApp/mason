@@ -29,6 +29,7 @@ import {
   PRUNE_AFTER_MS,
   relayed,
   RENEW_CHECK_MINUTES,
+  testMachineOf,
 } from './mesh.js'
 import { MeshCa } from './meshCa.js'
 import { localOperator } from './roles.js'
@@ -893,8 +894,93 @@ describe('Cluster mesh pushes', () => {
         ['mac', 'direct', ''],
       ],
     )
-    assert.equal(relayed(t.nodes[0]!), 'tm-abcdef2345')
+    assert.equal(relayed(t.nodes[0]!), 'machine:tm-abcdef2345')
+    assert.equal(testMachineOf(t.nodes[0]!), 'tm-abcdef2345')
     assert.equal(relayed(t.nodes[2]!), undefined)
+    assert.equal(testMachineOf(t.nodes[2]!), undefined)
+  })
+
+  it('M6 VM-host pool machines (vm:<name>, Tart on softnet or Proxmox) are relayed: the placeholder addr and via relay in every peer list, the master’s own included; their own lists are all via relay; GET /api/v2/mesh shows them via relay with no addr', async () => {
+    const t = await meshOn({ meshPort: 9330 })
+    t.nodes.push(
+      node({
+        fingerprint: 'mldsa65:t',
+        meshName: 'tart-1',
+        host: 'vm:mason-pool-tag-tart-gpu-10',
+        port: 9310,
+        meshPort: 9330,
+      }),
+      node({
+        fingerprint: 'mldsa65:p',
+        meshName: 'pve-1',
+        host: 'vm:mason-pool-tag-pve-browsers-3',
+        port: 9310,
+        meshPort: 9330,
+      }),
+      node({
+        fingerprint: 'mldsa65:a',
+        meshName: 'alpha',
+        host: '192.0.2.11',
+        meshPort: 9330,
+      }),
+    )
+    const links = new Map<string, FakeLink>()
+    for (const fingerprint of ['mldsa65:t', 'mldsa65:p', 'mldsa65:a']) {
+      const link = new FakeLink(() => ({
+        publicKey: spkiBase64(newEcKey().privateKey),
+        port: 9330,
+      }))
+      links.set(fingerprint, link)
+      t.links.set(fingerprint, link as unknown as Link)
+      await t.mesh.linkUp(fingerprint, link as unknown as Link)
+    }
+    const peers = (fingerprint: string): Record<string, [string, string]> =>
+      Object.fromEntries(
+        links
+          .get(fingerprint)!
+          .last()!
+          .peers.map((peer) => [peer.name, [peer.via, peer.addr]]),
+      )
+    // No origin: the master has no address, which a relayed VM never needs.
+    assert.deepEqual(peers('mldsa65:a'), {
+      main: ['direct', ''],
+      'tart-1': ['relay', 'https://relay.invalid:9330'],
+      'pve-1': ['relay', 'https://relay.invalid:9330'],
+    })
+    assert.deepEqual(peers('mldsa65:t'), {
+      main: ['relay', ''],
+      'pve-1': ['relay', 'https://relay.invalid:9330'],
+      alpha: ['relay', 'https://192.0.2.11:9330'],
+    })
+    const own = t.mesh.updateFor('main', {
+      certificate: '',
+      serial: '1',
+      notBefore: 0,
+      notAfter: 0,
+    })
+    assert.deepEqual(
+      own.peers.map((peer) => [peer.name, peer.via, peer.addr]),
+      [
+        ['tart-1', 'relay', 'https://relay.invalid:9330'],
+        ['pve-1', 'relay', 'https://relay.invalid:9330'],
+        ['alpha', 'direct', 'https://192.0.2.11:9330'],
+      ],
+    )
+    assert.deepEqual(
+      t.mesh
+        .status()
+        .members.map((member) => [member.name, member.via, member.addr]),
+      [
+        ['main', 'direct', ''],
+        ['tart-1', 'relay', ''],
+        ['pve-1', 'relay', ''],
+        ['alpha', 'direct', 'https://192.0.2.11:9330'],
+      ],
+    )
+    assert.equal(relayed(t.nodes[0]!), 'vm:mason-pool-tag-tart-gpu-10')
+    assert.equal(testMachineOf(t.nodes[0]!), undefined)
+    // A NoMac Mac is reached through NoMac's gateway, not relayed.
+    assert.equal(relayed({ host: 'nomac:session-1' }), undefined)
   })
 
   it('U4.4 a relayed node removed: the next push drops it and its certificate is revoked', async () => {

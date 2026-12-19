@@ -48,7 +48,7 @@ import {
   type MeshStatus,
 } from '../shared/api/mesh.js'
 import { BudgetRefusal } from './machines/spend.js'
-import { MeshRefusal, relayed } from './mesh.js'
+import { MeshRefusal, testMachineOf } from './mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
 import { isConditionerKey } from '../conditioner/pairingKey.js'
@@ -135,7 +135,7 @@ function conditionerId(text: unknown): number {
 /** The test machine a node address is dialed through, if it names one. */
 function relayedMachine(address: string): string | undefined {
   try {
-    return relayed(parseAddress(address))
+    return testMachineOf(parseAddress(address))
   } catch {
     // The pairing itself reports an address that does not parse.
     return undefined

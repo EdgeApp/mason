@@ -9,7 +9,7 @@ import {
 } from '../link/link.js'
 import { streamPair } from './relay/relay.js'
 import { IN_PROCESS, type NodeRecord } from './nodes.js'
-import { relayed } from './mesh.js'
+import { relayed, testMachineOf } from './mesh.js'
 import { asMeshRelayParams, type MeshLinkKind } from '../shared/api/mesh.js'
 
 /**
@@ -34,6 +34,24 @@ export interface MeshRelayOptions {
   machines: {
     on(event: 'destroying' | 'held', listener: (id: string) => void): unknown
   }
+  /** VM-host pool machines, paired at `vm:<name>`. */
+  vms: {
+    /** A stream to a port of the machine, through its VM host's link (`Pools.tunnel`). */
+    tunnel: (host: string, port: number) => Promise<Duplex>
+    /** The fingerprint of the VM host the machine runs on, if the master knows it. */
+    hostOf: (host: string) => string | undefined
+  }
+  /**
+   * The paired nodes' `removed` (a pool machine's retire removes its node)
+   * and `disconnected` (a VM host's link dropped) events: the open streams
+   * into that machine, or through that VM host, close.
+   */
+  registry: {
+    on(
+      event: 'removed' | 'disconnected',
+      listener: (fingerprint: string) => void,
+    ): unknown
+  }
   /** Where the master's own engine listens for the mesh: its port, and its host (loopback by default). */
   meshPort?: number
   meshHost?: string
@@ -43,9 +61,11 @@ export interface MeshRelayOptions {
   now?: () => number
 }
 
-/** One open relay stream, closed when its machine is destroyed or held. */
-interface Open {
-  machine: string | undefined
+/**
+ * One open relay stream, closed when its test machine is destroyed or
+ * held, or its VM-host pool machine retires or its VM host's link drops.
+ */
+interface Open extends Ends {
   close: () => void
 }
 
@@ -54,7 +74,8 @@ interface Open {
  * no peer can reach directly"). A member's engine whose peer is listed
  * `via: relay` dials through its masond, which opens `mesh.relay` on its
  * link to the master (the master's own engine, in process). The master
- * opens the far end, into a relayed peer's machine through the SSH relay,
+ * opens the far end, into a relayed peer's test machine through the SSH
+ * relay, into a relayed VM-host pool machine through its VM host's link,
  * by TCP to a direct peer's mesh address, or to its own engine, and pipes
  * the bytes, which are the mesh's own TLS: the master never reads them.
  * Each stream writes one log line when it opens and one when it closes; a
@@ -68,6 +89,14 @@ export class MeshRelay {
     }
     options.machines.on('destroying', close)
     options.machines.on('held', close)
+    options.registry.on('removed', (fingerprint: string) => {
+      for (const open of [...this.open])
+        if (open.node === fingerprint) open.close()
+    })
+    options.registry.on('disconnected', (fingerprint: string) => {
+      for (const open of [...this.open])
+        if (open.vmHost === fingerprint) open.close()
+    })
   }
 
   private now(): number {
@@ -156,7 +185,7 @@ export class MeshRelay {
       if (port == null) throw new MeshRelayRefusal('the master runs no engine')
       return {
         socket: await this.tcp(this.options.meshHost ?? '127.0.0.1', port),
-        machine: undefined,
+        ends: {},
       }
     }
     const node = this.options
@@ -165,15 +194,28 @@ export class MeshRelay {
     if (node == null) throw new MeshRelayRefusal(`unknown peer ${peer}`)
     if (node.meshPort == null)
       throw new MeshRelayRefusal(`${peer} has no mesh port`)
-    const machine = relayed(node)
-    if (machine != null) {
+    const via = relayed(node)
+    if (via != null) {
+      const machine = testMachineOf(node)
       try {
+        if (machine != null)
+          return {
+            socket: await bounded(
+              this.options.forward(machine, node.meshPort),
+              this.options.connectMs ?? MESH_CONNECT_MS,
+            ),
+            ends: { machine },
+          }
+        const vmHost = this.options.vms.hostOf(via)
         return {
           socket: await bounded(
-            this.options.forward(machine, node.meshPort),
+            this.options.vms.tunnel(via, node.meshPort),
             this.options.connectMs ?? MESH_CONNECT_MS,
           ),
-          machine,
+          ends: {
+            node: node.fingerprint,
+            ...(vmHost == null ? {} : { vmHost }),
+          },
         }
       } catch (error) {
         throw new MeshRelayRefusal(
@@ -181,10 +223,7 @@ export class MeshRelay {
         )
       }
     }
-    return {
-      socket: await this.tcp(node.host, node.meshPort),
-      machine: undefined,
-    }
+    return { socket: await this.tcp(node.host, node.meshPort), ends: {} }
   }
 
   /** A TCP far end, bounded by the connect timeout. */
@@ -204,7 +243,7 @@ export class MeshRelay {
     const started = this.now()
     let bytesIn = 0
     let bytesOut = 0
-    const open: Open = { machine: far.machine, close: () => undefined }
+    const open: Open = { ...far.ends, close: () => undefined }
     this.open.add(open)
     this.options.log(`${name} opened`)
     near.on('data', (chunk: Buffer) => {
@@ -244,10 +283,20 @@ function readParams(params: unknown): { peer: string; kind: MeshLinkKind } {
   }
 }
 
-/** A relay stream's far end, and the machine it runs into, if any. */
+/** What a relay stream runs into, for closing it when that goes. */
+interface Ends {
+  /** The test machine (`machine:<id>`). */
+  machine?: string
+  /** The VM-host pool machine's node, by fingerprint. */
+  node?: string
+  /** That machine's VM host, by fingerprint. */
+  vmHost?: string
+}
+
+/** A relay stream's far end, and what it runs into. */
 interface Far {
   socket: Duplex
-  machine: string | undefined
+  ends: Ends
 }
 
 /**
