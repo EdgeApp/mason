@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 57
+export const MASTER_SCHEMA = 58
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1102,6 +1102,16 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       created INTEGER NOT NULL, checked TEXT NOT NULL, allowed TEXT NOT NULL,
       PRIMARY KEY(project_id, workflow)
     ) STRICT;`)
+  },
+  // 58: whether a pool machine was made for a browser pool: its node takes
+  // no stage and offers its pool's browsers, for as long as it lives.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(cloud_machines)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'browsers'))
+      db.exec(
+        'ALTER TABLE cloud_machines ADD COLUMN browsers INTEGER NOT NULL DEFAULT 0 CHECK(browsers IN (0,1))',
+      )
   },
 ]
 

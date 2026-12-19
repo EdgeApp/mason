@@ -26,6 +26,7 @@ import {
 } from './digitalocean.js'
 import {
   cloudArea,
+  INSTALL_BROWSER_LIBS,
   INSTALL_GIT,
   isBrowserPool,
   Pools,
@@ -1552,6 +1553,114 @@ export async function work(ctx: Stage) {
         .filter((account) => account.id !== 'df')
         .map((account) => ({ ...account, key: { keep: true } })),
     })
+  })
+
+  it('a browser pool machine pairs with no stage slots, offers its pool’s browsers, is pushed again on a pool edit, and keeps its role while it lives', async () => {
+    const master = c.master.master!
+    const settings = master.settings
+    // Standing alone too: the DigitalOcean account the suite adds first.
+    if (master.cloudAccounts.get('do') == null)
+      await settings.set(admin, 'cloudAccounts', {
+        accounts: [
+          ...master.cloudAccounts
+            .all()
+            .map((account) => ({ ...account, key: { keep: true } })),
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: TOKEN,
+          },
+        ],
+      })
+    const stored = (master.settings.value('cloud') ?? { pools: [] }) as Json
+    const ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+    const web = (browsers?: Record<string, number>): Json => ({
+      ...pool({ name: 'web', type: undefined, labels: undefined }),
+      ...(browsers == null ? {} : { browsers }),
+    })
+    const save = async (pools: Json[]): Promise<void> => {
+      await settings.set(admin, 'cloud', { ...stored, pools })
+    }
+    // Each push the runtime schedules, by node.
+    const pushed: string[] = []
+    const schedulePush = master.nodeDevices.schedulePush.bind(
+      master.nodeDevices,
+    )
+    master.nodeDevices.schedulePush = (fingerprint: string): void => {
+      pushed.push(fingerprint)
+      schedulePush(fingerprint)
+    }
+    try {
+      await save([...stored.pools, web({ generic: 2 })])
+      // No demand starts a browser pool's machine before the lease hook:
+      // start one as it will.
+      const inner = master.pools as unknown as {
+        create: (pool: Json, installer: Json) => Promise<void>
+      }
+      await inner.create(master.pools.pool('web'), {
+        repository: 'EdgeApp/mason',
+        version,
+      })
+      assert.match(cloud.created.at(-1)!.userData, /libnss3/)
+      const row = await wait(
+        () =>
+          master.pools
+            .machines('web')
+            .find((machine) => machine.state === 'ready'),
+        30_000,
+        'the web machine paired',
+      )
+      const fp = row.fingerprint!
+      assert.equal(row.browsers, 1)
+      assert.equal(master.registry.get(fp)!.slots, 0)
+      // Pushed once its row names it the pool's.
+      assert(pushed.includes(fp), JSON.stringify(pushed))
+      assert.equal(master.pools.ownerOf(fp), 'web')
+      assert.deepEqual(master.pools.browserNodes(), [fp])
+      assert.deepEqual(master.nodeDevices.configFor(fp, 1).browsers, {
+        ...ZERO,
+        generic: 2,
+      })
+      assert.equal(master.nodeDevices.browsersView(fp).pool, 'web')
+      // A build pool's machines are no pool's for browsers.
+      for (const machine of master.pools.machines('linux-cloud'))
+        if (machine.fingerprint != null)
+          assert.equal(master.pools.ownerOf(machine.fingerprint), undefined)
+      // The node's own PUT is 409.
+      const put = await c.api('PUT', `/api/v2/nodes/${fp}/browsers`, {
+        sets: { generic: 1 },
+      })
+      assert.equal(put.status, 409, put.text)
+      assert.match(put.json.error, /takes its browsers from the web pool/)
+      // A pool edit pushes the ready browser machine, and no other node.
+      pushed.length = 0
+      await save([...stored.pools, web({ generic: 3 })])
+      assert.deepEqual(pushed, [fp])
+      assert.deepEqual(master.nodeDevices.configFor(fp, 2).browsers, {
+        ...ZERO,
+        generic: 3,
+      })
+      // Removed while it lives: zero counts, still the pool's.
+      pushed.length = 0
+      await save(stored.pools)
+      assert.deepEqual(pushed, [fp])
+      assert.equal(master.nodeDevices.configFor(fp, 3).browsers, undefined)
+      assert.equal(master.pools.ownerOf(fp), 'web')
+      assert.equal(master.nodeDevices.browsersView(fp).pool, 'web')
+      // Added back as a build pool: refused; as a browser pool: taken.
+      await assert.rejects(save([...stored.pools, web()]), {
+        message:
+          'Pool web: it has 1 live machines; wait for them to retire before changing whether it offers browsers',
+      })
+      await save([...stored.pools, web({ generic: 1 })])
+      assert.equal(master.nodeDevices.configFor(fp, 4).browsers?.generic, 1)
+      await master.pools.retire(row, 'Idle for 5 minutes')
+      assert.equal(master.pools.ownerOf(fp), undefined)
+    } finally {
+      master.nodeDevices.schedulePush = schedulePush
+      await settings.set(admin, 'cloud', stored)
+    }
   })
 })
 
@@ -3764,5 +3873,157 @@ describe('Browser pools: the setting', () => {
       leaseWaitPath('e2/1'),
       '/api/v2/test-devices/leases/waits/e2%2F1',
     )
+  })
+})
+
+describe('Browser pools: pool-owned machines', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  /** Adds a machine row: its pool, state, node and whether it is a browser machine. */
+  const row = (
+    u: UnitPools,
+    pool: string,
+    state: string,
+    fingerprint: string | null,
+    browsers: 0 | 1,
+  ): void => {
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-1gb',0,?,?)",
+      )
+      .run(pool, state, fingerprint, browsers)
+  }
+
+  it('counts the live rows whose role differs, names a browser machine’s pool, and lists the ready ones', () => {
+    const u = unitPools([
+      {
+        name: 'web',
+        type: 'browsers',
+        provider: 'proxmox',
+        browsers: { ...ALL_ZERO, generic: 2 },
+      },
+      { name: 'linux', type: 'linux', provider: 'proxmox' },
+    ])
+    row(u, 'web', 'ready', 'fp-web-1', 1)
+    row(u, 'web', 'pairing', null, 1)
+    row(u, 'web', 'destroyed', 'fp-web-old', 1)
+    row(u, 'linux', 'ready', 'fp-linux-1', 0)
+    row(u, 'linux', 'destroyed', 'fp-linux-old', 0)
+    // A row of the other role is one a save would change.
+    assert.equal(u.pools.liveMachines('web', true), 0)
+    assert.equal(u.pools.liveMachines('web', false), 2)
+    assert.equal(u.pools.liveMachines('linux', true), 1)
+    assert.equal(u.pools.liveMachines('linux', false), 0)
+    assert.equal(u.pools.ownerOf('fp-web-1'), 'web')
+    // A destroyed browser machine, and a build machine, are no pool's.
+    assert.equal(u.pools.ownerOf('fp-web-old'), undefined)
+    assert.equal(u.pools.ownerOf('fp-linux-1'), undefined)
+    assert.deepEqual(u.pools.browserNodes(), ['fp-web-1'])
+    // Its pool removed: it is still the pool's, until it retires.
+    u.setting.pools = u.setting.pools.filter((pool) => pool.name !== 'web')
+    assert.equal(u.pools.ownerOf('fp-web-1'), 'web')
+    assert.deepEqual(u.pools.browserNodes(), ['fp-web-1'])
+  })
+
+  it('takes a removed pool back only with the role its live machines have, through cloudArea and the runtime’s closure', () => {
+    const u = unitPools([])
+    row(u, 'web', 'ready', 'fp-web-1', 1)
+    row(u, 'linux', 'ready', 'fp-linux-1', 0)
+    const account = {
+      id: 'do',
+      name: 'DigitalOcean',
+      provider: 'digitalocean',
+      key: 'dop_v1_' + 'a'.repeat(64),
+    } as never
+    const area = cloudArea(
+      () => [account],
+      undefined,
+      (pool, browsers) => u.pools.liveMachines(pool, browsers),
+    )
+    const base = {
+      account: 'do',
+      region: 'sfo3',
+      size: 's-1vcpu-2gb',
+      image: 'ubuntu-24-04-x64',
+    }
+    // Neither pool is stored any more: both were removed while their machines live.
+    const save = (pool: Record<string, unknown>): unknown =>
+      area.validate({ pools: [pool] }, { pools: [] }, { actor: admin, now: 0 })
+    const refusal = (name: string): { message: string } => ({
+      message: `Pool ${name}: it has 1 live machines; wait for them to retire before changing whether it offers browsers`,
+    })
+    save({ ...base, name: 'web', browsers: { generic: 2 } })
+    assert.throws(() => save({ ...base, name: 'web' }), refusal('web'))
+    save({ ...base, name: 'linux' })
+    assert.throws(
+      () => save({ ...base, name: 'linux', browsers: { generic: 1 } }),
+      refusal('linux'),
+    )
+  })
+
+  it('installs Chrome’s libraries on a Linux browser pool machine’s first boot only, after git', () => {
+    const u = unitPools([])
+    const installer = { repository: 'EdgeApp/mason', version: '2.12.0' }
+    const browser = u.pools.userData(installer, '{}', 1, true)
+    assert(
+      browser.startsWith(
+        `#!/bin/bash\nset -euo pipefail\n${INSTALL_GIT}\n${INSTALL_BROWSER_LIBS}\nif [ "$(readlink`,
+      ),
+      browser,
+    )
+    // A browser machine still runs a worker with the pool's slots, 1–64.
+    assert.match(browser, / --slots 1\n/)
+    for (const build of [
+      u.pools.userData(installer, '{}', 1),
+      u.pools.userData(installer, '{}', 1, false),
+    ]) {
+      assert(!build.includes('libnss3'))
+      assert(
+        build.startsWith(
+          `#!/bin/bash\nset -euo pipefail\n${INSTALL_GIT}\nif [ "$(readlink`,
+        ),
+      )
+    }
+    assert(!u.pools.macUserData(installer, '{}', 1).includes('libnss3'))
+    assert(!u.pools.nomacUserData(installer, '{}', 1).includes('libnss3'))
+  })
+
+  it('installs the apt list, with the sound library the release names, or the dnf list, name for name', () => {
+    const bin = mkdtempSync(path.join(os.tmpdir(), 'mason-browser-libs-'))
+    const calls = path.join(bin, 'calls')
+    const tool = (name: string, status = 0): void => {
+      writeFileSync(
+        path.join(bin, name),
+        `#!/bin/sh\necho "${name} $*" >> ${calls}\nexit ${status}\n`,
+      )
+      chmodSync(path.join(bin, name), 0o755)
+    }
+    const boot = (): string[] => {
+      writeFileSync(calls, '')
+      const done = spawnSync(
+        '/bin/bash',
+        ['-c', `set -euo pipefail\n${INSTALL_BROWSER_LIBS}`],
+        { env: { PATH: bin }, encoding: 'utf8' },
+      )
+      assert.equal(done.status, 0, done.stderr)
+      return readFileSync(calls, 'utf8').trim().split('\n')
+    }
+    const APT =
+      'libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libgtk-3-0 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 libcairo2 fonts-liberation fonts-noto-color-emoji'
+    const DNF =
+      'nss atk at-spi2-atk cups-libs libdrm mesa-libgbm gtk3 libxkbcommon libXcomposite libXdamage libXfixes libXrandr pango cairo alsa-lib liberation-fonts google-noto-color-emoji-fonts'
+    // Fedora.
+    tool('dnf')
+    assert.deepEqual(boot(), [`dnf install -y -q ${DNF}`])
+    // Ubuntu 24.04 and Debian 13 have libasound2t64.
+    tool('apt-get')
+    tool('apt-cache')
+    assert.deepEqual(boot(), [
+      'apt-get update -q',
+      'apt-cache show libasound2t64',
+      `apt-get install -y -q ${APT} libasound2t64`,
+    ])
+    // Debian 12 does not.
+    tool('apt-cache', 100)
+    assert.deepEqual(boot().at(-1), `apt-get install -y -q ${APT} libasound2`)
   })
 })
