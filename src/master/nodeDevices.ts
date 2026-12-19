@@ -30,6 +30,7 @@ import {
   type NodeDevice,
   type NodeDeviceInput,
   type NodeDevicesApplied,
+  type BrowserCounts,
   type NodeBrowsersView,
   type NodeDevicesView,
   type PushedDevice,
@@ -442,6 +443,16 @@ const asSeedAnswer = asObject({
   devices: asOptional(asArray((v: unknown) => v as SeedDevice)),
 })
 
+/** The browsers of a node a browser pool owns, as `NodeDevices` pushes them. */
+export interface PoolBrowsers {
+  /** The pool's name, which the node's browsers view names. */
+  pool: string
+  /** Each set's count, pushed in place of the node's own settings. */
+  counts: BrowserCounts
+  /** The longest lease its engine may grant, under the cluster's. */
+  leaseMaxSeconds?: number
+}
+
 /** A link's answer as the applied state. */
 const asAppliedAnswer = asObject({
   revision: (v: unknown): number => Number(v),
@@ -537,6 +548,12 @@ export class NodeDevices {
       shapedOnChanged?: () => void
       /** `IPHONE_GONE_MS`; a test shortens it. */
       iphoneGoneMs?: number
+      /**
+       * The browsers of a node a browser pool owns, read at each push: its
+       * pool's counts (zero once the pool is gone) in place of the node's
+       * own settings, and a cap on its leases; undefined for any other node.
+       */
+      poolBrowsers?: (fingerprint: string) => PoolBrowsers | undefined
     },
   ) {}
 
@@ -1055,7 +1072,10 @@ export class NodeDevices {
     })
     const wda = this.options.wda?.(fingerprint)
     const engine = this.engineSettings(fingerprint)
-    const browsers = effectiveCounts(defaultSettings(engine.browsers))
+    const owned = this.options.poolBrowsers?.(fingerprint)
+    const browsers = effectiveCounts(
+      owned == null ? defaultSettings(engine.browsers) : owned.counts,
+    )
     const stored = this.secrets()
     const secrets: PushedSecrets = {}
     const screen = stored.screens[fingerprint]
@@ -1096,7 +1116,10 @@ export class NodeDevices {
       revision,
       devices,
       engine: {
-        leaseMaxSeconds,
+        leaseMaxSeconds:
+          owned?.leaseMaxSeconds == null
+            ? leaseMaxSeconds
+            : Math.min(leaseMaxSeconds, owned.leaseMaxSeconds),
         reservationLeadSeconds: setting.reservationLeadHours * 3600,
         ...(wda == null ? {} : { wda }),
         installAppHosts: [...setting.installAppHosts],
@@ -1462,11 +1485,16 @@ export class NodeDevices {
   browsersView(fingerprint: string): NodeBrowsersView {
     const node = this.target(fingerprint)
     const probe = this.browserProbes.get(fingerprint) ?? null
-    const sets = defaultSettings(this.engineSettings(fingerprint).browsers)
+    const owned = this.options.poolBrowsers?.(fingerprint)
+    const sets =
+      owned == null
+        ? defaultSettings(this.engineSettings(fingerprint).browsers)
+        : defaultSettings(owned.counts)
     const supported = supportedSets(probe)
     const notice = this.notices.get(fingerprint)
     return {
       node,
+      ...(owned == null ? {} : { pool: owned.pool }),
       probe,
       sets,
       supported,
@@ -1491,6 +1519,13 @@ export class NodeDevices {
     body: unknown,
   ): NodeBrowsersView {
     const node = this.target(fingerprint)
+    // Its pool's counts are pushed in place of its own: they are changed there.
+    const owned = this.options.poolBrowsers?.(fingerprint)
+    if (owned != null)
+      throw new NodeDevicesRefusal(
+        `${node.name} takes its browsers from the ${owned.pool} pool; change the pool`,
+        409,
+      )
     const probe = this.browserProbes.get(fingerprint) ?? null
     let sets: ReturnType<typeof browsersInput>
     try {

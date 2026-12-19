@@ -276,6 +276,42 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 58 marks each pool machine a build machine, a browser pool’s machine 1, and replays over a database that has the column', () => {
+    const db = new DatabaseSync(path.join(root, 'browsers.sqlite'))
+    migrateMaster(db)
+    db.exec(`ALTER TABLE cloud_machines DROP COLUMN browsers;
+      INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('linux','ready','s-1vcpu-1gb',0);
+      UPDATE meta SET value='57' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 58)
+    const flags = (): number[] =>
+      (
+        db
+          .prepare('SELECT browsers FROM cloud_machines ORDER BY id')
+          .all() as Array<{
+          browsers: number
+        }>
+      ).map((row) => row.browsers)
+    // A machine from before is a build machine.
+    assert.deepEqual(flags(), [0])
+    db.exec(
+      "INSERT INTO cloud_machines(pool,state,size,created_at,browsers) VALUES('web','ready','s-1vcpu-1gb',0,1)",
+    )
+    assert.deepEqual(flags(), [0, 1])
+    assert.throws(
+      () =>
+        db.exec(
+          "INSERT INTO cloud_machines(pool,state,size,created_at,browsers) VALUES('web','ready','s',0,2)",
+        ),
+      /CHECK/,
+    )
+    // Replaying from 57 keeps the column and its rows.
+    db.exec("UPDATE meta SET value='57' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.deepEqual(flags(), [0, 1])
+    db.close()
+  })
+
   it('migration 53 records the base image of pool machines and their snapshots, and replays over a database that has it', () => {
     const db = new DatabaseSync(path.join(root, 'image.sqlite'))
     migrateMaster(db)

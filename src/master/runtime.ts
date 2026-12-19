@@ -178,7 +178,8 @@ import type { SystemLogTail } from '../node/systemLog.js'
 import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
-import { NodeDevices } from './nodeDevices.js'
+import { NodeDevices, type PoolBrowsers } from './nodeDevices.js'
+import { defaultSettings } from './nodeBrowsers.js'
 import {
   allowConditionerList,
   ConditionerRegistry,
@@ -886,7 +887,11 @@ export class Master {
         // Read at save time, once the pools are built.
         (pool, browsers) => this.pools.liveMachines(pool, browsers),
       ),
-      changed: (): void => this.deviceFarm.changed(),
+      // Device Farm's push first, as before browser pools.
+      changed: (): void => {
+        this.deviceFarm.changed()
+        this.browserCloudChanged()
+      },
     })
     this.settings.register(
       'testStorage',
@@ -1090,6 +1095,17 @@ export class Master {
       },
       shapedOnChanged: (): void => {
         this.conditioners.syncChanged()
+      },
+      // A browser pool machine's node offers its pool's browsers.
+      poolBrowsers: (fingerprint): PoolBrowsers | undefined => {
+        const pool = this.pools.ownerOf(fingerprint)
+        if (pool == null) return undefined
+        // Its pool is gone: its engine withdraws every browser.
+        const counts = this.pools.pool(pool)?.browsers
+        return {
+          pool,
+          counts: counts ?? defaultSettings(),
+        }
       },
       log: (line): void => (options.log ?? console.log)(line),
     })
@@ -1333,6 +1349,10 @@ export class Master {
       },
       log: (line): void => console.log(line),
       afterPass: (): void => this.deviceFarm.gate(),
+      // The node is a pool's now: its browsers come from the pool.
+      paired: (fingerprint): void => {
+        if (!this.stopped) this.nodeDevices.schedulePush(fingerprint)
+      },
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
@@ -2107,6 +2127,22 @@ export class Master {
     const setting = this.deviceFarmSetting()
     if (setting.account === id) return ['Device Farm']
     return setting.limits[id] == null ? [] : ['Device Farm limits']
+  }
+
+  /**
+   * After a `cloud` save, past Device Farm's push: every ready browser pool
+   * machine is pushed its pool's counts again. Never throws, since the save
+   * is already stored when `changed` runs.
+   */
+  private browserCloudChanged(): void {
+    try {
+      for (const fingerprint of this.pools.browserNodes())
+        this.nodeDevices.schedulePush(fingerprint)
+    } catch (error) {
+      ;(this.options.log ?? console.log)(
+        `Browser pools: the cloud change failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
   }
 
   /** `PUT /api/v2/settings/cloud/deviceFarm` and `cloud.deviceFarm.set`: one change of the `deviceFarm` field, the rest of the area kept. */
