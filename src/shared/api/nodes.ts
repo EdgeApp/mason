@@ -16,6 +16,12 @@ import {
 } from 'cleaners'
 import { asNodeView, type NodeView } from './admin.js'
 import { asRecord } from './runs.js'
+import {
+  asBrowserCounts,
+  asBrowserSet,
+  type BrowserCounts,
+  type BrowserSet,
+} from './testDevices.js'
 
 /** `PUT /api/v2/nodes/:fingerprint`: a node's name, type, labels and slots. */
 export const nodePath = (fingerprint: string): string =>
@@ -57,6 +63,9 @@ export const ON_PREM_TYPE = 'on-prem'
 
 /** The type of a machine on a cloud account: its pools and permanent nodes. */
 export const CLOUD_TYPE = 'cloud'
+
+/** The type a browser pool's machines take when it names none: they offer browsers and run no builds. */
+export const BROWSERS_TYPE = 'browsers'
 
 /** DigitalOcean's Spaces regions (`src/master/cloud/regions.ts`). */
 export const SPACES_REGIONS = [
@@ -145,6 +154,18 @@ export interface PoolMachine {
   name?: string
   /** The Proxmox node's public address it holds for its life, in a `publicIp` pool. */
   publicAddress?: string
+  /** A browser pool machine's browsers per set: those its engine offers, and those leased now. */
+  browsers?: { offered: BrowserCounts; leased: BrowserCounts }
+}
+
+/** What a browser pool's machines last offered: the sets their probe supports, on its image and size. */
+export interface PoolBrowserProbe {
+  /** The sets supported, least capable first. */
+  supported: BrowserSet[]
+  /** The browser's product and version, `Chrome/131.0.6778.86`. */
+  browser?: string
+  /** When the probe ended, in milliseconds since the epoch. */
+  at: number
 }
 
 /** A pool, as `GET /api/v2/cloud/pools` lists it. */
@@ -167,8 +188,15 @@ export interface Pool {
   diskGb?: number
   /** A Proxmox pool's: each machine gets one of its node's public addresses. */
   publicIp?: boolean
+  /** A browser pool's browsers per machine, by set; absent for a build pool. */
+  browsers?: BrowserCounts
+  /** A browser pool's last probe record, once one of its machines has reported one. */
+  browserProbe?: PoolBrowserProbe
   machines: PoolMachine[]
 }
+
+/** `POST /api/v2/cloud/pools` and `PUT …/:name`: the saved pool, and what it will not offer. */
+export type PoolSaveAnswer = Pool & { warnings?: string[] }
 
 /** What a node type installs, as far as its summary says. */
 export interface NodeTypeSoftware {
@@ -229,15 +257,18 @@ export interface CloudNodeRequest {
   image: string
 }
 
-/** `POST /api/v2/cloud/pools`, `PUT …/:name` (NoMac and VM host pools leave region and size out). */
+/**
+ * `POST /api/v2/cloud/pools`, `PUT …/:name` (NoMac and VM host pools leave
+ * region and size out; a browser pool leaves type and labels out).
+ */
 export interface PoolRequest {
   account: string
   name: string
-  type: string
+  type?: string
   region?: string
   size?: string
   image?: string
-  labels: string[]
+  labels?: string[]
   maxNodes: number
   slots: number
   ttlMinutes: number
@@ -248,6 +279,8 @@ export interface PoolRequest {
   diskGb?: number
   /** A Proxmox pool's: each machine gets one of its node's public addresses. */
   publicIp?: boolean
+  /** Browsers per machine by set; a missing set is 0, and all 0 makes it a build pool. */
+  browsers?: Partial<BrowserCounts>
 }
 
 /** `POST …/hosts/:name/space`. */
@@ -335,6 +368,15 @@ export const asPoolMachine = asObject<PoolMachine>({
   address: asOptional(asString),
   name: asOptional(asString),
   publicAddress: asOptional(asString),
+  browsers: asOptional(
+    asObject({ offered: asBrowserCounts, leased: asBrowserCounts }),
+  ),
+})
+
+export const asPoolBrowserProbe = asObject<PoolBrowserProbe>({
+  supported: asArray(asBrowserSet),
+  browser: asOptional(asString),
+  at: asNumber,
 })
 
 export const asPool = asObject<Pool>({
@@ -354,9 +396,43 @@ export const asPool = asObject<Pool>({
   memoryGb: asOptional(asNumber),
   diskGb: asOptional(asNumber),
   publicIp: asOptional(asBoolean),
+  browsers: asOptional(asBrowserCounts),
+  browserProbe: asOptional(asPoolBrowserProbe),
   machines: asOptional(asArray(asPoolMachine), () => []),
 })
 export const asPools = asArray(asPool)
+
+/** A pool request body, as the page sends it. */
+export const asPoolRequest = asObject<PoolRequest>({
+  account: asString,
+  name: asString,
+  type: asOptional(asString),
+  region: asOptional(asString),
+  size: asOptional(asString),
+  image: asOptional(asString),
+  labels: asOptional(asArray(asString)),
+  maxNodes: asNumber,
+  slots: asNumber,
+  ttlMinutes: asNumber,
+  maxHoursPerNode: asNumber,
+  cpus: asOptional(asNumber),
+  memoryGb: asOptional(asNumber),
+  diskGb: asOptional(asNumber),
+  publicIp: asOptional(asBoolean),
+  browsers: asOptional(
+    asObject<Partial<BrowserCounts>>({
+      generic: asOptional(asNumber),
+      gpu: asOptional(asNumber),
+      videoDecode: asOptional(asNumber),
+      hevc: asOptional(asNumber),
+    }),
+  ),
+})
+
+export const asPoolSaveAnswer: Cleaner<PoolSaveAnswer> = (raw) => ({
+  ...asPool(raw),
+  ...asObject({ warnings: asOptional(asArray(asString)) })(raw),
+})
 
 const asNames = asOptional(asArray(asString))
 

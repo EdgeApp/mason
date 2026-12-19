@@ -255,4 +255,40 @@ export async function hello(ctx: Stage) {
     assert.equal(cloud.created.length, machines)
     await master.settings.set(admin, 'cloud', { pools: [linux] })
   })
+
+  it('passes over a browser pool of the type, listed first, for a stage and a setup', async () => {
+    const master = c.master.master!
+    await master.settings.set(admin, 'cloud', {
+      pools: [
+        { ...LINUX_POOL, name: 'browsers', browsers: { generic: 2 } },
+        { ...LINUX_POOL, labels: ['setup'] },
+      ],
+    })
+    const browsers = master.pools.pool('browsers')!
+    // Saved as a browser pool: the type the body named, and no labels.
+    assert.deepEqual(
+      [browsers.type, browsers.labels, browsers.browsers],
+      ['linux', [], { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 }],
+    )
+    assert.deepEqual(
+      master.pools.poolsFor('linux').map((pool) => pool.name),
+      ['linux'],
+    )
+    const stage = master.pools.demand('linux')
+    assert.equal(stage?.pool, 'linux', stage?.reason)
+    assert.deepEqual(stage?.skipped, [])
+    const setup = master.pools.setupAnswer()
+    assert.equal(setup?.pool, 'linux', setup?.reason)
+    // The listing carries each pool's browsers.
+    const listed = await c.api('GET', '/api/v2/cloud/pools')
+    assert.equal(listed.status, 200, listed.text)
+    assert.deepEqual(
+      (listed.json as Json[]).map((pool) => [pool.name, pool.browsers]),
+      [
+        ['browsers', { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 }],
+        ['linux', undefined],
+      ],
+    )
+    await master.settings.set(admin, 'cloud', { pools: [LINUX_POOL] })
+  })
 })
