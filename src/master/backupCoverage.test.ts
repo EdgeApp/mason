@@ -157,6 +157,8 @@ const HOURLY = [
   'test_snapshots',
   'test_restores',
   'test_snapshot_transfers',
+  // What each browser pool's machines last offered: a machine's probe writes it.
+  'pool_browser_probes',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_runs']

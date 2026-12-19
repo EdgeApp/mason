@@ -1107,6 +1107,10 @@ export class Master {
           counts: counts ?? defaultSettings(),
         }
       },
+      // A pool machine's finished probe is its pool's record.
+      probed: (fingerprint, probe): void => {
+        this.pools.recordProbe(fingerprint, probe)
+      },
       log: (line): void => (options.log ?? console.log)(line),
     })
     this.conditioners = new ConditionerRegistry({
@@ -1351,7 +1355,11 @@ export class Master {
       afterPass: (): void => this.deviceFarm.gate(),
       // The node is a pool's now: its browsers come from the pool.
       paired: (fingerprint): void => {
-        if (!this.stopped) this.nodeDevices.schedulePush(fingerprint)
+        if (this.stopped) return
+        this.nodeDevices.schedulePush(fingerprint)
+        // A probe its engine reported before its row named it a pool's.
+        const probe = this.nodeDevices.finishedProbe(fingerprint)
+        if (probe != null) this.pools.recordProbe(fingerprint, probe)
       },
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
@@ -2131,12 +2139,15 @@ export class Master {
 
   /** `PUT /api/v2/settings/cloud/deviceFarm` and `cloud.deviceFarm.set`: one change of the `deviceFarm` field, the rest of the area kept. */
   /**
-   * After a `cloud` save, past Device Farm's push: every ready browser pool
+   * After a `cloud` save, past Device Farm's push: the probe records of
+   * pools gone or changed are dropped, and every ready browser pool
    * machine is pushed its pool's counts again. Never throws, since the save
    * is already stored when `changed` runs.
    */
   private browserCloudChanged(): void {
     try {
+      // A pool that now starts another image or size has no record yet.
+      this.pools.pruneProbes()
       for (const fingerprint of this.pools.browserNodes())
         this.nodeDevices.schedulePush(fingerprint)
     } catch (error) {
