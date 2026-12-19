@@ -1112,6 +1112,8 @@ export class Master {
       // A pool machine's finished probe is its pool's record.
       probed: (fingerprint, probe): void => {
         this.pools.recordProbe(fingerprint, probe)
+        // A wait whose every pool the record now rules out fails at once.
+        this.browserPools.want()
       },
       log: (line): void => (options.log ?? console.log)(line),
     })
