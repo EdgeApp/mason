@@ -88,11 +88,13 @@ export function masterApp(context: MasterWebContext): express.Express {
   // Every other /api/ request from a CLI this master does not accept is 426,
   // also one the host forwarded (it carries the CLI's version).
   app.use(cliVersionGate('master', context.version ?? version))
-  // The device engine's API, before any body parser: bodies stream through.
+  // The device engine's API, before any body parser: bodies stream through,
+  // but for a lease, which waits here for a browser pool machine.
   app.use(
     testDevicesRoutes({
       engine: () => context.testDevices?.(),
       authenticate: authenticate(master),
+      leases: master.browserPools.hook(),
     }),
   )
   // Device tickets for worker pages, outside the engine's API above.

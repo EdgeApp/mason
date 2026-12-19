@@ -329,6 +329,32 @@ describe('a worker’s own listener', function () {
     )
   })
 
+  it('with no lease hook, a browser lease and a waits read reach the engine as sent: waitSec kept, the request id unchanged', async () => {
+    const body = '{"select":{"platform":"web","waitSec":30},"holder":"w"}'
+    const before = fakeEngineRequests(home()).length
+    await get(
+      '/api/v2/test-devices/leases',
+      {
+        ...bearer('developer'),
+        'content-type': 'application/json',
+        'x-maestro-request-id': 'w-1',
+      },
+      'POST',
+      body,
+    )
+    await get('/api/v2/test-devices/leases/waits/w-1', bearer('developer'))
+    const seen = fakeEngineRequests(home()).slice(before)
+    assert.deepEqual(
+      seen.map((entry) => `${entry.method} ${entry.url}`),
+      ['POST /v1/leases', 'GET /v1/leases/waits/w-1'],
+    )
+    assert.equal(seen[0]!.headers['x-maestro-request-id'], 'w-1')
+    assert.equal(
+      seen[0]!.sha256,
+      createHash('sha256').update(body).digest('hex'),
+    )
+  })
+
   it('a tester lists devices but cannot lease', async () => {
     const list = await get('/api/v2/test-devices/devices', bearer('tester'))
     assert.equal(list.status, 200)
