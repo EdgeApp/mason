@@ -491,6 +491,83 @@ describe('Device Farm: the push to the master’s engine', function () {
     assert(!f.lines.join('\n').includes(DF_SECRET), 'the log holds no secret')
   })
 
+  it('a cloud save calls Device Farm once and still PUTs, with no browser pool, with one saved, and with the browser re-push throwing; the re-push goes to ready browser machines only', async () => {
+    f = await deviceFarmMaster()
+    const { master } = f
+    await until(() => f!.engine.status().state === 'running')
+    let calls = 0
+    const changed = master.deviceFarm.changed.bind(master.deviceFarm)
+    master.deviceFarm.changed = (): void => {
+      calls++
+      changed()
+    }
+    const pushed: string[] = []
+    master.nodeDevices.schedulePush = (fingerprint: string): void => {
+      pushed.push(fingerprint)
+    }
+    // No browser pool.
+    await change(f, { account: 'df' })
+    assert.equal(calls, 1)
+    assert.equal(puts(f).length, 1)
+    assert.deepEqual(pushed, [])
+    // One browser pool saved, with a ready machine, one still pairing,
+    // and a build pool's ready machine.
+    const browserPool = {
+      name: 'web',
+      account: 'do',
+      region: 'sfo3',
+      size: 's-1vcpu-2gb',
+      image: 'ubuntu-24-04-x64',
+      browsers: { generic: 2 },
+    }
+    const machine = (
+      pool: string,
+      state: string,
+      fingerprint: string | null,
+      browsers: number,
+    ): void => {
+      master.database.db
+        .prepare(
+          "INSERT INTO cloud_machines(pool,state,size,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-2gb',0,?,?)",
+        )
+        .run(pool, state, fingerprint, browsers)
+    }
+    machine('web', 'ready', 'fp-web-1', 1)
+    machine('web', 'pairing', null, 1)
+    machine('linux', 'ready', 'fp-linux-1', 0)
+    await master.settings.set(admin, 'cloud', {
+      ...(master.settings.value('cloud') as Json),
+      pools: [browserPool],
+    })
+    assert.equal(calls, 2)
+    assert.deepEqual(pushed, ['fp-web-1'])
+    await change(f, { limits: { df: { maxDevices: 1 } } })
+    assert.equal(calls, 3)
+    await until(
+      () => puts(f!).length === 2,
+      5000,
+      'the PUT with a browser pool',
+    )
+    assert.equal(puts(f)[1].body.maxDevices, 1)
+    assert.deepEqual(pushed, ['fp-web-1', 'fp-web-1'])
+    // The browser re-push throws: the save still answers, Device Farm
+    // still PUTs, and the failure is logged.
+    master.pools.browserNodes = (): string[] => {
+      throw new Error('the state index is unreadable')
+    }
+    const answer = await change(f, { limits: { df: { maxDevices: 2 } } })
+    assert.equal(answer.engine.maxDevices, 2)
+    assert.equal(calls, 4)
+    await until(() => puts(f!).length === 3, 5000, 'the PUT past the throw')
+    assert.equal(puts(f)[2].body.maxDevices, 2)
+    assert(
+      f.lines.includes(
+        'Browser pools: the cloud change failed: the state index is unreadable',
+      ),
+      f.lines.join('\n'),
+    )
+  })
+
   it('a failing push is a notice and is tried again; a budget change alone sends the budget route', async () => {
     f = await deviceFarmMaster()
     const { master } = f
