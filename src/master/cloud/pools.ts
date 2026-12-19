@@ -2135,17 +2135,12 @@ export class Pools {
    */
   async tunnel(host: string, port: number): Promise<Duplex> {
     if (host.startsWith('vm:')) {
-      const name = host.slice('vm:'.length)
-      const row = this.db
-        .prepare(
-          'SELECT * FROM cloud_machines WHERE provider_id=? ORDER BY id DESC',
-        )
-        .get(name) as MachineRow | undefined
+      const row = this.vmRow(host)
       const provider =
         row == null ? undefined : this.providerOf(this.accountOf(row))
       if (!(provider instanceof VmHostProvider))
         throw new Error(`No VM host machine for ${host}`)
-      return provider.tunnel(name, port)
+      return provider.tunnel(host.slice('vm:'.length), port)
     }
     const session = host.replace(/^nomac:/, '')
     const row = this.db
@@ -2158,6 +2153,22 @@ export class Pools {
     if (!(provider instanceof NoMac))
       throw new Error(`No NoMac machine for ${host}`)
     return await provider.tunnel(session, port)
+  }
+
+  /** The fingerprint of the VM host a `vm:<name>` machine runs on; undefined for no such machine. */
+  vmHostOf(host: string): string | undefined {
+    const row = this.vmRow(host)
+    return row == null ? undefined : hostOf(this.accountOf(row))
+  }
+
+  /** The newest machine whose VM is `vm:<name>`. */
+  private vmRow(host: string): MachineRow | undefined {
+    if (!host.startsWith('vm:')) return undefined
+    return this.db
+      .prepare(
+        'SELECT * FROM cloud_machines WHERE provider_id=? ORDER BY id DESC',
+      )
+      .get(host.slice('vm:'.length)) as MachineRow | undefined
   }
 
   /**

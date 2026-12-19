@@ -161,7 +161,7 @@ import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
 import { MeshCa } from './meshCa.js'
-import { ClusterMesh, MeshRefusal, relayed } from './mesh.js'
+import { ClusterMesh, MeshRefusal, testMachineOf } from './mesh.js'
 import { MeshRelay, meshRelayMethods } from './meshRelay.js'
 import type {
   MeshMemberView,
@@ -516,7 +516,7 @@ export class Master {
         if (host.startsWith('nomac:') || host.startsWith('vm:'))
           return async (): Promise<Duplex> =>
             await this.pools.tunnel(host, port)
-        const machine = relayed({ host })
+        const machine = testMachineOf({ host })
         return machine == null
           ? undefined
           : async (): Promise<Duplex> => await this.relay.forward(machine, port)
@@ -1467,6 +1467,12 @@ export class Master {
       forward: async (machine, port): Promise<Duplex> =>
         await this.relay.forward(machine, port),
       machines: this.testMachines,
+      vms: {
+        tunnel: async (host, port): Promise<Duplex> =>
+          await this.pools.tunnel(host, port),
+        hostOf: (host): string | undefined => this.pools.vmHostOf(host),
+      },
+      registry: this.registry,
       ...(options.meshPort == null ? {} : { meshPort: options.meshPort }),
       ...(options.meshHost == null ? {} : { meshHost: options.meshHost }),
       log: (line): void => (this.options.log ?? console.log)(line),
@@ -2445,7 +2451,7 @@ export class Master {
         // a live machine the caller may reach.
         let machine: string | undefined
         try {
-          machine = relayed(parseAddress(address))
+          machine = testMachineOf(parseAddress(address))
         } catch {
           // The pairing itself reports an address that does not parse.
         }
