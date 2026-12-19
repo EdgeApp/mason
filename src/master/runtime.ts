@@ -178,7 +178,8 @@ import type { SystemLogTail } from '../node/systemLog.js'
 import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
-import { NodeDevices } from './nodeDevices.js'
+import { NodeDevices, type PoolBrowsers } from './nodeDevices.js'
+import { BrowserPools } from './browserPools.js'
 import {
   allowConditionerList,
   ConditionerRegistry,
@@ -415,6 +416,7 @@ export class Master {
   /** The workers' key replicas: `worker.sync`, and pushes on change. */
   readonly workerAuth: WorkerAuth
   readonly pools: Pools
+  readonly browserPools: BrowserPools
   /** The providers test machines are made in, in order. */
   readonly machineProviders: MachineProviders
   /** The pool of DNS/IP address pairs test machines can be given. */
@@ -886,7 +888,11 @@ export class Master {
         // Read at save time, once the pools are built.
         (pool, browsers) => this.pools.liveMachines(pool, browsers),
       ),
-      changed: (): void => this.deviceFarm.changed(),
+      // Device Farm's push first, as before browser pools.
+      changed: (): void => {
+        this.deviceFarm.changed()
+        this.browserPools.cloudChanged()
+      },
     })
     this.settings.register(
       'testStorage',
@@ -1091,6 +1097,9 @@ export class Master {
       shapedOnChanged: (): void => {
         this.conditioners.syncChanged()
       },
+      // A browser pool machine's node offers its pool's browsers.
+      poolBrowsers: (fingerprint): PoolBrowsers | undefined =>
+        this.browserPools.poolBrowsers(fingerprint),
       log: (line): void => (options.log ?? console.log)(line),
     })
     this.conditioners = new ConditionerRegistry({
@@ -1333,6 +1342,10 @@ export class Master {
       },
       log: (line): void => console.log(line),
       afterPass: (): void => this.deviceFarm.gate(),
+      // The node is a pool's now: its browsers come from the pool.
+      paired: (fingerprint): void => {
+        if (!this.stopped) this.nodeDevices.schedulePush(fingerprint)
+      },
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
@@ -1344,6 +1357,11 @@ export class Master {
       },
     })
     this.cloudSpend.register(this.pools.spendSource())
+    this.browserPools = new BrowserPools({
+      pools: this.pools,
+      nodeDevices: this.nodeDevices,
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     // A pool machine's events reach the stages and setups waiting on its pool.
     this.pools.events.add((event) => {
       this.scheduler.poolEvent(event)

@@ -762,11 +762,76 @@ export interface PoolsOptions {
   pairTimeoutMs?: number
   /** After each pass, with the month's spend known: Device Farm's budget gate. */
   afterPass?: () => void
+  /**
+   * A browser pool machine's row turned `ready`, naming its node: the
+   * push that came with its link may have gone before the row named it a
+   * pool's. A build pool machine's pairing calls nothing.
+   */
+  paired?: (fingerprint: string) => void
   log?: (line: string) => void
 }
 
 /** The GitHub release a machine installs Mason from. */
 type Installer = { repository: string; version: string }
+
+/**
+ * A Linux browser pool machine's next step: the libraries Chrome loads,
+ * which a server image lacks, from its package manager. Ubuntu 24.04 and
+ * Debian 13 name the sound library `libasound2t64`, Debian 12 `libasound2`.
+ * A machine that has them (a clone of the pool's snapshot) skips the step:
+ * on apt it looks for the libraries' shared objects in the linker cache
+ * and for the fonts' packages, since Ubuntu 24.04 and Debian 13 ship
+ * several of the libraries only as `t64` packages (`libgtk-3-0t64`) that
+ * `dpkg -s` does not find under the old names.
+ * apt waits up to 5 minutes for the dpkg lock, which apt-daily and
+ * unattended-upgrades often hold on a machine's first boot, and its list
+ * update is tried up to 10 times, 15 s apart; dnf waits for its own lock.
+ */
+export const INSTALL_BROWSER_LIBS = `if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  libs="libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libgtk-3-0 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 libcairo2 fonts-liberation fonts-noto-color-emoji"
+  have=1
+  cache=$(ldconfig -p 2>/dev/null || true)
+  for so in libnss3.so libatk-1.0.so.0 libatk-bridge-2.0.so.0 libcups.so.2 libdrm.so.2 libgbm.so.1 libgtk-3.so.0 libxkbcommon.so.0 libXcomposite.so.1 libXdamage.so.1 libXfixes.so.3 libXrandr.so.2 libpango-1.0.so.0 libcairo.so.2 libasound.so.2; do
+    case "$cache" in *"$so ("*) ;; *) have=0 ;; esac
+  done
+  if [ "$have" != 1 ] || ! dpkg -s fonts-liberation fonts-noto-color-emoji >/dev/null 2>&1; then
+    tries=0
+    until apt-get -o DPkg::Lock::Timeout=300 update -q; do
+      tries=$((tries + 1))
+      if [ "$tries" -ge 10 ]; then exit 1; fi
+      sleep 15
+    done
+    asound=libasound2t64
+    apt-cache show libasound2t64 >/dev/null 2>&1 || asound=libasound2
+    apt-get -o DPkg::Lock::Timeout=300 install -y -q $libs "$asound"
+  fi
+elif command -v dnf >/dev/null 2>&1; then
+  libs="nss atk at-spi2-atk cups-libs libdrm mesa-libgbm gtk3 libxkbcommon libXcomposite libXdamage libXfixes libXrandr pango cairo alsa-lib liberation-fonts google-noto-color-emoji-fonts"
+  rpm -q $libs >/dev/null 2>&1 || dnf install -y -q $libs
+fi`
+
+/**
+ * A Linux browser pool machine's step after Chrome's libraries: Ubuntu
+ * 24.04 keeps unprivileged users out of user namespaces through AppArmor,
+ * and Chromium's sandbox needs one, so Chromium as the worker's user aborts
+ * with "No usable sandbox". An AppArmor profile for the engine's Chromium
+ * download grants it `userns`, as Ubuntu's own `chrome` profile does for
+ * Google Chrome. A release without the restriction (Debian, Fedora) is left
+ * alone.
+ */
+export const ALLOW_CHROMIUM_USERNS = `if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] && command -v apparmor_parser >/dev/null 2>&1; then
+  cat > /etc/apparmor.d/mason-chromium <<'MASON_APPARMOR'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile mason-chromium /var/lib/mason/.maestro-d/browsers/*/chrome flags=(unconfined) {
+  userns,
+  include if exists <local/mason-chromium>
+}
+MASON_APPARMOR
+  apparmor_parser -r /etc/apparmor.d/mason-chromium
+fi`
 
 /**
  * A Linux machine's first step: git, which a stage's checkout needs and
@@ -1202,6 +1267,30 @@ export class Pools {
   liveMachines(pool: string, browsers: boolean): number {
     const flag = browsers ? 1 : 0
     return this.machines(pool).filter((row) => row.browsers !== flag).length
+  }
+
+  /**
+   * The pool of the live browser pool machine whose node this is, whether
+   * or not the pool is still there; undefined for any other node.
+   */
+  ownerOf(fingerprint: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT pool FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed' AND browsers=1",
+      )
+      .get(fingerprint) as { pool: string } | undefined
+    return row?.pool
+  }
+
+  /** The nodes of the ready browser pool machines, in one read of the state index. */
+  browserNodes(): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT fingerprint FROM cloud_machines WHERE state='ready' AND browsers=1 AND fingerprint IS NOT NULL ORDER BY id",
+        )
+        .all() as Array<{ fingerprint: string }>
+    ).map((row) => row.fingerprint)
   }
 
   /**
@@ -1781,12 +1870,17 @@ export class Pools {
    * (a clone of the pool's snapshot already has it), then pair with the
    * material the master made.
    */
-  userData(installer: Installer, pairing: string, slots: number): string {
+  userData(
+    installer: Installer,
+    pairing: string,
+    slots: number,
+    browsers = false,
+  ): string {
     const port = this.options.linkPort ?? 9310
     return `#!/bin/bash
 set -euo pipefail
 ${INSTALL_GIT}
-${installRelease(installer, false)}
+${browsers ? `${INSTALL_BROWSER_LIBS}\n${ALLOW_CHROMIUM_USERNS}\n` : ''}${installRelease(installer, false)}
 umask 077
 cat > /root/mason-pairing.json <<'MASON_PAIRING'
 ${pairing}
@@ -1870,10 +1964,16 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         const id = Number(
           this.db
             .prepare(
-              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at) VALUES(?,?,'creating',?,?,?)",
+              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at,browsers) VALUES(?,?,'creating',?,?,?,?)",
             )
-            .run(pool.name, pool.account, pool.size, pool.image, now)
-            .lastInsertRowid,
+            .run(
+              pool.name,
+              pool.account,
+              pool.size,
+              pool.image,
+              now,
+              isBrowserPool(pool) ? 1 : 0,
+            ).lastInsertRowid,
         )
         return pool.publicIp === true
           ? {
@@ -1976,7 +2076,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
             ? this.nomacUserData(installer, pairing, pool.slots)
             : poolMakesMacs(pool)
               ? this.macUserData(installer, pairing, pool.slots)
-              : this.userData(installer, pairing, pool.slots),
+              : this.userData(
+                  installer,
+                  pairing,
+                  pool.slots,
+                  isBrowserPool(pool),
+                ),
         ...(pool.provider === 'nomac' ? { limits: nomacLimits(pool) } : {}),
         ...(wan == null ? {} : { wan }),
       })
@@ -2413,11 +2518,13 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       // waiting on this pool is placed on it and stops listening.
       const took = Math.round((this.now() - row.created_at) / 1000)
       this.emit(row.pool, row.id, `paired as ${machine.name} in ${took} s`)
+      // A browser pool machine takes no stage: the scheduler places none
+      // on a node with no slots.
       await this.options.registry.assign(node.fingerprint, {
         name: machine.name,
         type: pool.type,
         labels: pool.labels,
-        slots: pool.slots,
+        slots: row.browsers === 1 ? 0 : pool.slots,
       })
       this.db
         .prepare(
@@ -2426,6 +2533,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         .run(node.fingerprint, address, this.now(), this.now(), row.id)
       this.forget(row.id)
       this.log(`${machine.name} paired as ${node.fingerprint} in ${took} s`)
+      if (row.browsers === 1) this.options.paired?.(node.fingerprint)
     } catch (error) {
       // Still booting or installing; the next pass tries again.
       this.log(`${machine.name} is not paired yet: ${(error as Error).message}`)
