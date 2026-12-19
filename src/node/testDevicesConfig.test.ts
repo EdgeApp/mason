@@ -12,7 +12,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
-import { afterEach, describe, it } from 'mocha'
+import { mock } from 'node:test'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 import type {
   BrowserProbe,
   CapturePermissionView,
@@ -37,6 +38,7 @@ import { EngineSupervisor } from './engine.js'
 import {
   adbDirectory,
   CAPTURE_PRIME_BACKOFF_MS,
+  DISCOVERY_MS,
   CAPTURE_PRIME_MAX_MS,
   discoveredReport,
   ownDevices,
@@ -2639,5 +2641,304 @@ describe("A node's WebDriverAgent build", function () {
     } finally {
       process.env.PATH = previous
     }
+  })
+})
+
+/**
+ * A node over an in-process engine whose `GET /v1/devices` can be held
+ * open, on fake timers and a fake clock: each listing's start and end, and
+ * each report, at the clock's time.
+ */
+function loopHarness(): {
+  node: TestDevicesNode
+  events: string[]
+  listings: () => number
+  reports: Array<{ at: number; devices: string[]; shapedOn: number[] }>
+  hold: (on: boolean) => void
+  release: () => void
+  shapedOn: { value: number[] }
+} {
+  const dir = root('td-loop-')
+  const events: string[] = []
+  const reports: Array<{ at: number; devices: string[]; shapedOn: number[] }> =
+    []
+  let started = 0
+  let holding = false
+  const held: Array<() => void> = []
+  const shapedOn = { value: [] as number[] }
+  const engine = {
+    name: 'w',
+    home: path.join(dir, 'engine-home'),
+    status: () => ({ state: 'running' }),
+    admin: async (
+      method: string,
+      requestPath: string,
+    ): Promise<{ status: number; body: string }> => {
+      if (method !== 'GET' || requestPath !== '/v1/devices')
+        return { status: 404, body: '' }
+      const n = ++started
+      events.push(`list ${n} start ${Date.now()}`)
+      if (holding) await new Promise<void>((resolve) => held.push(resolve))
+      events.push(`list ${n} end ${Date.now()}`)
+      return {
+        status: 200,
+        body: JSON.stringify({ devices: [{ id: 'w-1@w', platform: 'mock' }] }),
+      }
+    },
+  } as unknown as EngineSupervisor
+  const node = new TestDevicesNode({
+    dir,
+    engine: (): EngineSupervisor => engine,
+    report: (devices): boolean => {
+      reports.push({
+        at: Date.now(),
+        devices: devices.map((d) => d.id),
+        shapedOn: [...shapedOn.value],
+      })
+      events.push(`report ${Date.now()}`)
+      return true
+    },
+    log: (line): void => {
+      events.push(line)
+    },
+    shapedOn: (): number[] => shapedOn.value,
+  })
+  return {
+    node,
+    events,
+    listings: () => started,
+    reports,
+    hold: (on): void => {
+      holding = on
+    },
+    release: (): void => {
+      for (const resolve of held.splice(0)) resolve()
+    },
+    shapedOn,
+  }
+}
+
+/** Lets the node's promises settle (setImmediate is not faked). */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++)
+    await new Promise((resolve) => setImmediate(resolve))
+}
+
+describe("A node's discovery loop", function () {
+  const nodes: TestDevicesNode[] = []
+  beforeEach(() => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  })
+  afterEach(async () => {
+    for (const node of nodes.splice(0)) await node.stop()
+    mock.timers.reset()
+  })
+  const start = (): ReturnType<typeof loopHarness> => {
+    const h = loopHarness()
+    nodes.push(h.node)
+    return h
+  }
+  const tick = async (ms: number): Promise<void> => {
+    mock.timers.tick(ms)
+    await settle()
+  }
+
+  it('waits 10 seconds after each listing finishes, however long the listing took', async () => {
+    assert.equal(DISCOVERY_MS, 10_000)
+    const h = start()
+    h.node.ready()
+    await settle()
+    assert.equal(h.listings(), 1)
+    assert.equal(h.reports.length, 1)
+    await tick(DISCOVERY_MS - 1)
+    assert.equal(h.listings(), 1)
+    h.hold(true)
+    await tick(1)
+    assert.equal(h.listings(), 2, 'the next listing, 10 s after the first')
+    // Held open for 4 seconds: no other listing starts meanwhile.
+    await tick(4000)
+    assert.equal(h.listings(), 2)
+    h.hold(false)
+    h.release()
+    await settle()
+    await tick(DISCOVERY_MS - 1)
+    assert.equal(h.listings(), 2, 'the full 10 s after the held listing')
+    await tick(1)
+    assert.equal(h.listings(), 3)
+    // An unchanged listing with no force sends no report.
+    assert.equal(h.reports.length, 1)
+    assert.deepEqual(h.events.slice(0, 4), [
+      'list 1 start 1000000',
+      'list 1 end 1000000',
+      'report 1000000',
+      'list 2 start 1010000',
+    ])
+    assert.ok(h.events.includes('list 2 end 1014000'))
+    assert.ok(h.events.includes('list 3 start 1024000'))
+  })
+
+  it('joins a listing in flight for linkUp and reportNow, and still sends their reports', async () => {
+    const h = start()
+    h.node.ready()
+    await settle()
+    assert.equal(h.reports.length, 1)
+    h.hold(true)
+    await tick(DISCOVERY_MS)
+    assert.equal(h.listings(), 2)
+    h.node.linkUp()
+    h.node.reportNow()
+    await tick(1000)
+    assert.equal(h.listings(), 2, 'no second listing beside the one in flight')
+    // shapedOn changes while the listing is in flight: the report reads it after.
+    h.shapedOn.value = [7]
+    h.release()
+    await settle()
+    assert.equal(h.listings(), 2)
+    // The loop's report carries the new shapedOn and linkUp's goes though
+    // it reads the same; reportNow's reads the same too and does not go.
+    assert.equal(h.reports.length, 3)
+    assert.deepEqual(
+      h.reports.map((r) => r.shapedOn),
+      [[], [7], [7]],
+    )
+    h.hold(false)
+    await tick(DISCOVERY_MS - 1)
+    assert.equal(h.listings(), 2)
+    await tick(1)
+    assert.equal(h.listings(), 3, 'the timer re-armed from that listing’s end')
+    assert.equal(h.reports.length, 3)
+  })
+
+  it('reports the shapedOn read after the listing, not before', async () => {
+    const h = start()
+    h.node.ready()
+    await settle()
+    h.hold(true)
+    h.node.reportNow()
+    await settle()
+    assert.equal(
+      h.listings(),
+      2,
+      'reportNow with nothing in flight lists at once',
+    )
+    h.shapedOn.value = [3]
+    h.release()
+    await settle()
+    assert.equal(h.reports.length, 2)
+    assert.deepEqual(h.reports[1]?.shapedOn, [3])
+    // A second reportNow with the same shapedOn sends nothing new.
+    h.hold(false)
+    h.node.reportNow()
+    await settle()
+    assert.equal(h.listings(), 3)
+    assert.equal(h.reports.length, 2)
+  })
+
+  it('lists at once for linkUp with nothing in flight, and re-arms from that listing’s end', async () => {
+    const h = start()
+    h.node.ready()
+    await settle()
+    await tick(6000)
+    h.node.linkUp()
+    await settle()
+    assert.equal(h.listings(), 2)
+    assert.equal(h.reports.length, 2, 'linkUp reports an unchanged listing')
+    // The timer armed by the first listing (due at 10 s) was cancelled.
+    await tick(DISCOVERY_MS - 1)
+    assert.equal(h.listings(), 2)
+    await tick(1)
+    assert.equal(h.listings(), 3)
+  })
+
+  it('lists nothing and fires no timer after stop', async () => {
+    const h = start()
+    h.node.ready()
+    await settle()
+    h.hold(true)
+    await tick(DISCOVERY_MS)
+    assert.equal(h.listings(), 2)
+    await h.node.stop()
+    h.release()
+    await settle()
+    assert.equal(
+      h.reports.length,
+      1,
+      'a listing that ends after stop is not reported',
+    )
+    h.node.linkUp()
+    h.node.reportNow()
+    h.node.ready()
+    await tick(DISCOVERY_MS * 3)
+    assert.equal(h.listings(), 2)
+    assert.equal(h.reports.length, 1)
+  })
+
+  it('before ready: reportNow does nothing, linkUp lists once with force and arms no timer; ready starts the loop', async () => {
+    const h = start()
+    h.node.reportNow()
+    await tick(DISCOVERY_MS * 2)
+    assert.equal(h.listings(), 0)
+    assert.equal(h.reports.length, 0)
+    h.node.linkUp()
+    await settle()
+    assert.equal(h.listings(), 1)
+    assert.equal(h.reports.length, 1)
+    h.node.linkUp()
+    await settle()
+    assert.equal(
+      h.reports.length,
+      2,
+      'linkUp reports even an unchanged listing',
+    )
+    await tick(DISCOVERY_MS * 3)
+    assert.equal(h.listings(), 2, 'no timer before ready')
+    h.hold(true)
+    h.node.linkUp()
+    await settle()
+    assert.equal(h.listings(), 3)
+    // ready joins the listing in flight and arms the timer from its end.
+    h.node.ready()
+    await tick(3000)
+    assert.equal(h.listings(), 3)
+    h.hold(false)
+    h.release()
+    await settle()
+    await tick(DISCOVERY_MS - 1)
+    assert.equal(h.listings(), 3)
+    await tick(1)
+    assert.equal(h.listings(), 4)
+  })
+
+  it('says a listing that cannot be reported, and keeps the loop going', async () => {
+    const h = start()
+    const node = new TestDevicesNode({
+      dir: root('td-loop-throw-'),
+      engine: (): EngineSupervisor =>
+        ({
+          name: 'w',
+          home: '/nonexistent',
+          status: () => ({ state: 'running' }),
+          admin: async () => ({
+            status: 200,
+            body: JSON.stringify({ devices: [{ id: 'w-1@w' }] }),
+          }),
+        }) as unknown as EngineSupervisor,
+      report: (): boolean => {
+        throw new Error('the link broke')
+      },
+      log: (line): void => {
+        h.events.push(line)
+      },
+    })
+    nodes.push(node)
+    node.ready()
+    await settle()
+    await tick(DISCOVERY_MS)
+    assert.equal(
+      h.events.filter((line) =>
+        line.includes('the devices could not be reported: the link broke'),
+      ).length,
+      2,
+    )
   })
 })
