@@ -3,7 +3,10 @@
 // as one build, each row with what the viewer can do with it: Install
 // (an iOS grant is a direct `itms-services` link, so Safari keeps the
 // tap's gesture), Download, Register device, Prepare for device, or Install
-// on the host. Pressing one that is not a direct link answers here: what
+// on the host. On a computer an eligible iOS build's row also has Scan,
+// which opens that same link as a QR code below the row (one row at a
+// time) for the device to scan; it says when the link expires, and once it
+// has, offers a refresh rather than minting a new one. Pressing one that is not a direct link answers here: what
 // the device needs first, the installer's link, or the build being
 // prepared, and every refusal in the catalog's words.
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
@@ -122,6 +125,81 @@ type Result =
   | { kind: 'preparing' }
   | { kind: 'refused'; error: ApiError }
 
+/** "1532 PT", the clock time a grant expires at; with its day when not today. */
+const untilTime = (at: number): string =>
+  absoluteTime(at, Date.now()).replace(/^Today /, '')
+
+/**
+ * An eligible iOS build's installer link as a QR code, opened below its row
+ * by Scan: the same grant (`/install/:token/qr.svg` draws the row's own
+ * link), so showing it mints nothing. It names the build and the device to
+ * scan it with, and when it expires; then the code goes, and Refresh asks
+ * for the branch again.
+ */
+function ScanPanel({
+  id,
+  build,
+  device,
+  onRefresh,
+}: {
+  id: string
+  build: CatalogBuild & { token: string }
+  device: string | undefined
+  onRefresh: () => void
+}): JSX.Element {
+  const expiresAt = build.expiresAt
+  // The clock as of the last render that needed it: drawn again at expiry.
+  const [now, setNow] = useState(Date.now)
+  const expired = expiresAt != null && expiresAt <= now
+  useEffect(() => {
+    if (expiresAt == null || expired) return
+    const timer = setTimeout(() => setNow(Date.now()), expiresAt - Date.now())
+    return (): void => clearTimeout(timer)
+  }, [expiresAt, expired])
+  const what = `${build.version} build ${build.buildNumber}`
+  if (expired)
+    return (
+      <div id={id} className="m-catalog-scan m-catalog-scan--expired">
+        <span className="m-list__main">
+          <span className="m-t-headline">QR code expired</span>
+          <span className="m-list__sub">
+            {build.version}
+            {device == null ? '' : ` · ${device}`}
+          </span>
+        </span>
+        <Button
+          variant="plain"
+          icon="refresh"
+          aria-label={`Refresh the expired QR code for ${what}`}
+          onClick={onRefresh}
+        >
+          Refresh
+        </Button>
+      </div>
+    )
+  return (
+    <figure id={id} className="m-catalog-scan">
+      <div className="m-qr">
+        <img
+          src={`/install/${encodeURIComponent(build.token)}/qr.svg`}
+          width={160}
+          height={160}
+          alt={`QR code to install ${what}`}
+        />
+      </div>
+      <figcaption className="m-stack">
+        <span className="m-t-headline">Scan to install {build.version}</span>
+        <span className="m-list__sub">
+          Open Camera on {device ?? 'your iPhone or iPad'}.
+        </span>
+        {expiresAt != null && (
+          <span className="m-list__sub">Expires at {untilTime(expiresAt)}</span>
+        )}
+      </figcaption>
+    </figure>
+  )
+}
+
 /** " · Run 512", the run that published a build; nothing without one. */
 const runSuffix = (run: number | null | undefined): string =>
   run == null ? '' : ` · Run ${run}`
@@ -175,6 +253,9 @@ function BuildRow({
   primary,
   busy,
   onInstall,
+  scanning,
+  onScan,
+  onRefresh,
 }: {
   data: BranchData
   branchKey: string
@@ -184,6 +265,10 @@ function BuildRow({
   primary: boolean
   busy: boolean
   onInstall: (build: CatalogBuild) => void
+  /** Whether its QR code is open below it. */
+  scanning: boolean
+  onScan: (build: CatalogBuild) => void
+  onRefresh: () => void
 }): JSX.Element {
   const action = actionFor(data, build, branchKey)
   const heading =
@@ -219,8 +304,20 @@ function BuildRow({
     )
   const label = `${action.long} ${build.version} build ${build.buildNumber}${runSuffix(build.runNumber)}${variant == null ? '' : ` (${variant})`}${build.download == null ? '' : ` for the ${build.download}`}`
   const look = primary && action.verb === 'Install' ? 'primary' : 'secondary'
+  const token = build.token
+  // Only the row's own installer link on this node: never the host's page.
+  const qr =
+    action.kind === 'link' &&
+    data.ios?.via === 'here' &&
+    build.installUrl === action.href &&
+    token != null
+  const scanId = `build-${build.id}-scan`
+  const open = qr && scanning
   return (
-    <li className="m-list__row m-catalog-build" id={`build-${build.id}`}>
+    <li
+      className={`m-list__row m-catalog-build${open ? ' m-catalog-build--scanning' : ''}`}
+      id={`build-${build.id}`}
+    >
       <span className="m-list__main">
         {heading}
         <span className="m-list__sub">
@@ -233,6 +330,20 @@ function BuildRow({
           )}
         </span>
       </span>
+      {qr && (
+        <Button
+          variant="plain"
+          icon="qr_code_2"
+          className="m-catalog-build__scan"
+          aria-expanded={scanning}
+          aria-controls={scanId}
+          aria-label={`Scan to ${label.replace(/^Install/, 'install')}`}
+          onClick={() => onScan(build)}
+        >
+          Scan
+          <Icon name="expand_more" />
+        </Button>
+      )}
       {action.kind === 'link' ? (
         // A plain link, never a script's navigation: the tap itself opens
         // the installer, so Safari keeps its gesture.
@@ -255,6 +366,14 @@ function BuildRow({
           {action.verb}
         </Button>
       )}
+      {open && (
+        <ScanPanel
+          id={scanId}
+          build={{ ...build, token }}
+          device={data.deviceName}
+          onRefresh={onRefresh}
+        />
+      )}
     </li>
   )
 }
@@ -265,11 +384,18 @@ function Groups({
   branchKey,
   busy,
   onInstall,
+  scanning,
+  onScan,
+  onRefresh,
 }: {
   data: BranchData
   branchKey: string
   busy: number | undefined
   onInstall: (build: CatalogBuild) => void
+  /** The build whose QR code is open, if any. */
+  scanning: number | undefined
+  onScan: (build: CatalogBuild) => void
+  onRefresh: () => void
 }): JSX.Element {
   const groups = groupBuilds(data.builds)
   const first = data.builds[0]?.id
@@ -285,6 +411,9 @@ function Groups({
       primary={build.id === first}
       busy={busy === build.id}
       onInstall={onInstall}
+      scanning={scanning === build.id}
+      onScan={onScan}
+      onRefresh={onRefresh}
     />
   )
   const flush = (): void => {
@@ -479,6 +608,8 @@ export function BranchPage(): JSX.Element {
   const [result, setResult] = useState<Result>()
   const [busy, setBusy] = useState<number>()
   const [preparing, setPreparing] = useState(false)
+  // One build's QR code open at a time; Scan again closes it.
+  const [scanning, setScanning] = useState<number>()
   const data = read.data
   const look = platformLook(shown)
   const unavailable = id == null || key === '' || read.error?.status === 404
@@ -490,7 +621,10 @@ export function BranchPage(): JSX.Element {
     { label: branch },
   )
   // Another platform's builds are another list: what was answered goes.
-  useEffect(() => setResult(undefined), [platform])
+  useEffect(() => {
+    setResult(undefined)
+    setScanning(undefined)
+  }, [platform])
 
   const install = async (build: CatalogBuild): Promise<void> => {
     setBusy(build.id)
@@ -596,6 +730,13 @@ export function BranchPage(): JSX.Element {
                   branchKey={key}
                   busy={busy}
                   onInstall={(build) => void install(build)}
+                  scanning={scanning}
+                  onScan={(build) =>
+                    setScanning((open) =>
+                      open === build.id ? undefined : build.id,
+                    )
+                  }
+                  onRefresh={read.reload}
                 />
               )
             ) : read.error != null ? (

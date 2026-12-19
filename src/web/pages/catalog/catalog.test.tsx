@@ -387,6 +387,134 @@ describe('A branch on Install apps', () => {
     ])
   })
 
+  it('opens an eligible build’s QR code below its row with Scan, one row at a time, minting nothing', async () => {
+    const one = 'T'.repeat(43)
+    const two = 'U'.repeat(43)
+    const node = open(path, {
+      [at]: branch({
+        device: true,
+        deviceName: 'Studio iPhone 15',
+        builds: [
+          build({
+            id: 1,
+            installUrl: 'itms-services://?action=download-manifest&url=x',
+            token: one,
+            expiresAt: NOW + 30 * 60_000,
+          }),
+          build({
+            id: 2,
+            version: '4.18.2',
+            installUrl: 'itms-services://?action=download-manifest&url=y',
+            token: two,
+            expiresAt: NOW + 30 * 60_000,
+          }),
+          build({ id: 3, eligible: false, version: '4.18.1' }),
+          build({
+            id: 4,
+            download: 'iPhone Simulator',
+            format: 'zip',
+            size: 92_000_000,
+          }),
+          build({ id: 5, eligible: true, format: 'ipa', version: '4.18.0' }),
+        ],
+      }),
+    }).node
+    await heading('paul/offline')
+    // Scan only where the row links to its own grant: not Prepare, a
+    // download, or an Install answered here.
+    const scans = screen.getAllByRole('button', { name: /^Scan to install/ })
+    assert.deepEqual(
+      scans.map((button) => button.getAttribute('aria-label')),
+      [
+        'Scan to install 4.18.3 build 26110902',
+        'Scan to install 4.18.2 build 26110902',
+      ],
+    )
+    // Closed until asked.
+    assert.equal(screen.queryByRole('img', { name: /^QR code/ }), null)
+    assert.equal(scans[0]!.getAttribute('aria-expanded'), 'false')
+    fireEvent.click(scans[0]!)
+    const qr = screen.getByRole('img', {
+      name: 'QR code to install 4.18.3 build 26110902',
+    })
+    assert.equal(qr.getAttribute('src'), `/install/${one}/qr.svg`)
+    const row = document.getElementById('build-1')!
+    assert(row.contains(qr))
+    assert.equal(scans[0]!.getAttribute('aria-expanded'), 'true')
+    assert.equal(scans[0]!.getAttribute('aria-controls'), 'build-1-scan')
+    assert.match(text(row), /Scan to install 4\.18\.3/)
+    assert.match(text(row), /Open Camera on Studio iPhone 15\./)
+    assert.match(text(row), /Expires at /)
+    // Another row's Scan moves the code there.
+    fireEvent.click(scans[1]!)
+    assert.equal(document.querySelectorAll('.m-catalog-scan').length, 1)
+    assert.equal(
+      screen.getByRole('img', { name: /^QR code/ }).getAttribute('src'),
+      `/install/${two}/qr.svg`,
+    )
+    assert.equal(scans[0]!.getAttribute('aria-expanded'), 'false')
+    // Its own Scan again closes it.
+    fireEvent.click(scans[1]!)
+    assert.equal(document.querySelectorAll('.m-catalog-scan').length, 0)
+    // Install is the same plain link throughout.
+    assert.equal(
+      screen
+        .getByRole('link', { name: 'Install 4.18.3 build 26110902' })
+        .getAttribute('href'),
+      'itms-services://?action=download-manifest&url=x',
+    )
+    // None of it asked for a grant: only the branch was requested.
+    assert.equal(
+      node.requests.some(
+        (request) => request.startsWith('POST') || request.includes('/install'),
+      ),
+      false,
+    )
+  })
+
+  it('replaces an expired QR code with Refresh, which asks for the branch again', async () => {
+    const node = open(path, {
+      [at]: branch({
+        device: true,
+        deviceName: 'Studio iPhone 15',
+        builds: [
+          build({
+            id: 1,
+            installUrl: 'itms-services://?action=download-manifest&url=x',
+            token: 'E'.repeat(43),
+            expiresAt: NOW - 1000,
+          }),
+        ],
+      }),
+    }).node
+    await heading('paul/offline')
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Scan to install 4.18.3 build 26110902',
+      }),
+    )
+    const row = document.getElementById('build-1')!
+    assert.match(text(row), /QR code expired/)
+    assert.match(text(row), /4\.18\.3 · Studio iPhone 15/)
+    assert.equal(screen.queryByRole('img', { name: /^QR code/ }), null)
+    // The row's own Install is as it was.
+    screen.getByRole('link', { name: 'Install 4.18.3 build 26110902' })
+    const asked = (): number =>
+      node.requests.filter((request) => request === `GET ${at}`).length
+    const first = asked()
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Refresh the expired QR code for 4.18.3 build 26110902',
+      }),
+    )
+    await until(() => asked() > first, 'the branch asked for again')
+    // The answer to it lands, and the page settles on it.
+    await act(
+      async () => await new Promise((resolve) => setTimeout(resolve, 20)),
+    )
+    await screen.findByText('QR code expired')
+  })
+
   it('groups a run’s variants as one build, Default first', async () => {
     open(path, {
       [at]: branch({
@@ -417,7 +545,10 @@ describe('A branch on Install apps', () => {
       {
         [at]: branch({
           ios: { via: 'host', host: 'https://host.example.test' },
-          builds: [build()],
+          // Even with a grant, the master draws no QR code: the host's page does.
+          builds: [
+            build({ token: 'H'.repeat(43), installUrl: 'itms-services://x' }),
+          ],
         }),
       },
       'master',
@@ -425,6 +556,7 @@ describe('A branch on Install apps', () => {
     const link = await screen.findByRole('link', {
       name: 'Install on the host 4.18.3 build 26110902',
     })
+    assert.equal(screen.queryByRole('button', { name: /^Scan/ }), null)
     assert.equal(
       link.getAttribute('href'),
       `https://host.example.test/apps/7/branches/${KEY}?platform=ios`,

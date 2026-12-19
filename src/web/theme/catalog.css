@@ -110,7 +110,50 @@
 .m-catalog-build--off .m-t-headline {
   color: var(--m-text-secondary);
 }
+/* An eligible iOS build's Scan, beside Install, opens its QR code below
+   the row: for a computer's screen, so not on a phone's (its Install opens
+   the installer) nor where the row is too narrow to hold it. */
+.m-catalog-build > .m-catalog-build__scan {
+  flex: none;
+}
+.m-catalog-build__scan[aria-expanded='true'] .m-icon:last-child {
+  transform: rotate(180deg);
+}
+.m-catalog-build--scanning {
+  flex-wrap: wrap;
+  background: var(--m-surface-hover);
+  box-shadow: inset 3px 0 0 var(--m-accent);
+}
+.m-catalog-scan {
+  flex: 1 0 100%;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--m-space-6);
+  padding: var(--m-space-2) 0 var(--m-space-3);
+}
+.m-catalog-scan .m-qr {
+  width: auto;
+  height: auto;
+  padding: var(--m-space-3);
+}
+.m-catalog-scan img {
+  display: block;
+}
+.m-catalog-scan > .m-stack {
+  --m-gap: var(--m-space-1);
+}
+@media (hover: none) and (pointer: coarse) {
+  .m-catalog-build__scan,
+  .m-catalog-scan {
+    display: none;
+  }
+}
 @container main (max-width: 37.49rem) {
+  .m-catalog-build > .m-catalog-build__scan,
+  .m-catalog-scan {
+    display: none;
+  }
   .m-catalog-build > .m-btn {
     width: 100%;
     justify-content: center;

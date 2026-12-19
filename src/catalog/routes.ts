@@ -1,5 +1,5 @@
 // What Install apps' routes share on each node: the device and platform a
-// request carries, a grant's files, and the registration QR code.
+// request carries, a grant's files, and the QR codes.
 import type { Request, Response } from 'express'
 import QRCode from 'qrcode'
 import type { Platform } from '../validation.js'
@@ -57,7 +57,7 @@ export async function sendInstallFile(
   return true
 }
 
-/** The device-registration QR code: an SVG of the address it opens. */
+/** A QR code (device registration's, or a grant's installer link): an SVG of the address it opens. */
 export async function qrSvg(url: string): Promise<string> {
   return await QRCode.toString(url, {
     type: 'svg',
