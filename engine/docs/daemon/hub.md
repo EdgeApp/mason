@@ -244,6 +244,22 @@ prepares nothing (`maestro-d-hub`) answers the route 404 `no route for
 POST …`. masond calls it for each shared iPhone that is `failed` or has no
 address once a WebDriverAgent build for its node is done.
 
+**Faking a destination failure (tests).** `POST
+/v1/devices/{id}/prepare/fault` with `{"count": n}` (1 to 10) makes the
+shared iPhone's next `n` preparations fail without starting WebDriverAgent,
+with xcodebuild's `Unable to find a destination matching the provided
+destination specifier (injected test fault)`, so the engine's handling of
+that failure can be proven on a phone whose WebDriverAgent works. It
+answers `{"ok": true, "device": "<id>", "faults": n}`; arming again
+replaces the count, and `DELETE` on the same path clears what is left
+(`"faults": 0`). Only a preparation spends a fault (when the phone appears,
+Retry, the 5-minute retry), never a wake or an address read under a probe
+hold; each spent fault logs `prepare <id>: injected destination fault (<n>
+left)`. The count is kept in memory only, so an engine restart clears it.
+Only the admin socket may (403 on the front socket and on a request a peer
+forwards); a device that is not a shared physical iPhone is 400, an
+unknown one 404, and a hub that prepares nothing answers 404.
+
 **Mock devices.** `MAESTRO_D_MOCK_DEVICE_PROPS` may give a mock an
 `address` (listed with `source` `mock`) and a fixed `prep`
 (`{"state": "failed", "step": "webdriveragent", "reason": "…"}`), which the
