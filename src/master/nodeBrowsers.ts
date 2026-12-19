@@ -92,8 +92,22 @@ export function withdrawnSets(
   }))
 }
 
+/**
+ * The browsers of counts that serve a set: its own, and those of every
+ * more capable set whose features cover it, as the engine places a lease
+ * on the least capable free one. Above 0, the counts offer the set.
+ */
+export function servingCount(counts: BrowserCounts, set: BrowserSet): number {
+  const needs = BROWSER_SET_FEATURES[set]
+  let total = 0
+  for (const other of BROWSER_SETS)
+    if (needs.every((feature) => BROWSER_SET_FEATURES[other].includes(feature)))
+      total += counts[other]
+  return total
+}
+
 /** A list in a sentence: "a", "a and b", "a, b and c". */
-function sentenceList(items: string[]): string {
+export function sentenceList(items: string[]): string {
   if (items.length <= 1) return items[0] ?? ''
   return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
 }

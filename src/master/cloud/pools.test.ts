@@ -32,12 +32,15 @@ import {
   INSTALL_GIT,
   isBrowserPool,
   Pools,
+  probeRuledOut,
+  probeWarnings,
   providerLabel,
   refusalBackoff,
   type CloudSetting,
   type LiveMachines,
   type PoolAnswer,
   type PoolEvent,
+  type PoolSetting,
   type PoolsOptions,
   type VmHostLookup,
 } from './pools.js'
@@ -52,7 +55,10 @@ import {
   asLeaseWait,
   asLeaseWaitAnswer,
   asNodeBrowsersView,
+  BROWSER_SETS,
   leaseWaitPath,
+  type BrowserProbe,
+  type BrowserSet,
 } from '../../shared/api/testDevices.js'
 import type { VmHostFacts } from '../../shared/api/vmHosts.js'
 import { FakeVmHost } from '../../test/fakeVmHost.js'
@@ -1663,6 +1669,180 @@ export async function work(ctx: Stage) {
       master.nodeDevices.schedulePush = schedulePush
       await settings.set(admin, 'cloud', stored)
     }
+  })
+
+  it('records a browser pool machine’s probe from its reports and at pairing, lists it, warns on a save, and prunes it on a size change', async () => {
+    const master = c.master.master!
+    const settings = master.settings
+    if (master.cloudAccounts.get('do') == null)
+      await settings.set(admin, 'cloudAccounts', {
+        accounts: [
+          ...master.cloudAccounts
+            .all()
+            .map((account) => ({ ...account, key: { keep: true } })),
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: TOKEN,
+          },
+        ],
+      })
+    const stored = (master.settings.value('cloud') ?? { pools: [] }) as Json
+    const body = (browsers: Record<string, number>, size?: string): Json => {
+      const web: Json = {
+        ...pool({ name: 'probed', ...(size == null ? {} : { size }) }),
+        browsers,
+      }
+      delete web.type
+      delete web.labels
+      return web
+    }
+    const machine = (fingerprint: string): number =>
+      Number(
+        master.database.db
+          .prepare(
+            "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES('probed','ready','s-1vcpu-1gb','ubuntu-24-04-x64',0,?,1)",
+          )
+          .run(fingerprint).lastInsertRowid,
+      )
+    const record = (): Json =>
+      master.database.db
+        .prepare("SELECT * FROM pool_browser_probes WHERE pool='probed'")
+        .get()
+    const listed = async (): Promise<Json> =>
+      (await c.api('GET', '/api/v2/cloud/pools', undefined, c.admin)).json.find(
+        (entry: Json) => entry.name === 'probed',
+      )
+    const ok = {
+      state: 'ok',
+      source: 'chromium',
+      browser: 'Chrome/131.0.6778.86',
+      gpu: false,
+      videoDecode: false,
+      hevc: false,
+      checkedAt: '2026-12-13T00:05:00.000Z',
+    }
+    // Each probe the runtime hands the pools.
+    const recorded: string[] = []
+    const recordProbe = master.pools.recordProbe.bind(master.pools)
+    master.pools.recordProbe = (fingerprint, probe): void => {
+      recorded.push(`${fingerprint} ${probe.state}`)
+      recordProbe(fingerprint, probe)
+    }
+    const rows: number[] = []
+    try {
+      const added = await c.api(
+        'POST',
+        '/api/v2/cloud/pools',
+        body({ generic: 2, gpu: 1 }),
+        c.admin,
+      )
+      assert.equal(added.status, 201, added.text)
+      // No record yet: nothing to warn of.
+      assert.equal(added.json.warnings, undefined)
+      assert.equal((await listed()).browserProbe, undefined)
+      rows.push(machine('fp-probed-1'))
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: { ...ok, state: 'checking' },
+      })
+      assert.deepEqual(recorded, [])
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: ok,
+      })
+      // A report that repeats the finished probe records nothing again.
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: ok,
+      })
+      assert.deepEqual(recorded, ['fp-probed-1 ok'])
+      assert.deepEqual((await listed()).browserProbe, {
+        supported: ['generic'],
+        browser: 'Chrome/131.0.6778.86',
+        at: Date.parse(ok.checkedAt),
+      })
+      // A save that asks for GPU answers the warning, and still saves.
+      const put = await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 2, gpu: 1 }),
+        c.admin,
+      )
+      assert.equal(put.status, 200, put.text)
+      assert.deepEqual(put.json.warnings, [
+        "The probed pool's machines last offered Generic only (no GPU), so its GPU browsers will not be offered",
+      ])
+      assert.deepEqual(asPoolSaveAnswer(put.json).warnings, put.json.warnings)
+      const generic = await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 3 }),
+        c.admin,
+      )
+      assert.equal(generic.status, 200, generic.text)
+      assert(!('warnings' in generic.json), generic.text)
+      // Another size: the cloud change prunes the record.
+      const bigger = await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 3, gpu: 1 }, 's-2vcpu-4gb'),
+        c.admin,
+      )
+      assert.equal(bigger.status, 200, bigger.text)
+      assert.equal(bigger.json.warnings, undefined)
+      assert.equal(record(), undefined)
+      assert.equal((await listed()).browserProbe, undefined)
+      // Back to the machines' size; a node that reported its probe before
+      // its row named it the pool's is recorded once it pairs.
+      await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 3 }),
+        c.admin,
+      )
+      recorded.length = 0
+      master.nodeDevices.discovered('fp-probed-2', {
+        devices: [],
+        browsers: { ...ok, gpu: true },
+      })
+      assert.deepEqual(recorded, ['fp-probed-2 ok'])
+      assert.equal(record(), undefined)
+      rows.push(machine('fp-probed-2'))
+      const options = (master.pools as unknown as { options: PoolsOptions })
+        .options
+      options.paired!('fp-probed-2')
+      assert.deepEqual(recorded, ['fp-probed-2 ok', 'fp-probed-2 ok'])
+      assert.deepEqual((await listed()).browserProbe.supported, [
+        'generic',
+        'gpu',
+      ])
+      // A node with no finished probe records nothing at pairing.
+      options.paired!('fp-probed-3')
+      assert.equal(recorded.length, 2)
+      // A recording that throws is logged; the report is still taken.
+      master.pools.recordProbe = (): void => {
+        throw new Error('the database is locked')
+      }
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: { ...ok, checkedAt: '2026-12-13T00:09:00.000Z' },
+      })
+      assert.equal(
+        master.nodeDevices.finishedProbe('fp-probed-1')?.checkedAt,
+        '2026-12-13T00:09:00.000Z',
+      )
+    } finally {
+      master.pools.recordProbe = recordProbe
+      for (const id of rows)
+        master.database.db
+          .prepare("UPDATE cloud_machines SET state='destroyed' WHERE id=?")
+          .run(id)
+      await settings.set(admin, 'cloud', stored)
+    }
+    // The pool removed: its record goes with it.
+    assert.equal(record(), undefined)
   })
 })
 
@@ -4074,5 +4254,314 @@ describe('Browser pools: pool-owned machines', () => {
       text,
       /^profile mason-chromium \/var\/lib\/mason\/\.maestro-d\/browsers\/\*\/chrome flags=\(unconfined\) \{\n {2}userns,\n/m,
     )
+  })
+})
+
+describe('Browser pools: the probe record', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const CHECKED = '2026-12-13T00:05:00.000Z'
+  /** A finished probe: what it found, ended at `checkedAt`. */
+  const probe = (
+    state: BrowserProbe['state'],
+    found: Partial<Pick<BrowserProbe, 'gpu' | 'videoDecode' | 'hevc'>> = {},
+    checkedAt = CHECKED,
+  ): BrowserProbe => ({
+    state,
+    ...(state === 'ok' || state === 'checking'
+      ? { source: 'chromium', browser: 'Chrome/131.0.6778.86' }
+      : {}),
+    gpu: false,
+    videoDecode: false,
+    hevc: false,
+    ...found,
+    checkedAt,
+  })
+  /** Pools with one browser pool `web` and its machine `fp-web` on the pool's image and size. */
+  const browserPools = (
+    browsers: Record<string, number> = { generic: 2 },
+  ): UnitPools => {
+    const u = unitPools([
+      {
+        name: 'web',
+        type: 'browsers',
+        provider: 'digitalocean',
+        browsers: { ...ALL_ZERO, ...browsers },
+      },
+      { name: 'linux', type: 'linux', provider: 'digitalocean' },
+    ])
+    machine(u, 'web', 'fp-web')
+    return u
+  }
+  /** A machine row of a pool, ready, on an image and size (the pool's by default). */
+  const machine = (
+    u: UnitPools,
+    pool: string,
+    fingerprint: string,
+    extra: { image?: string; size?: string; browsers?: 0 | 1 } = {},
+  ): void => {
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES(?,'ready',?,?,0,?,?)",
+      )
+      .run(
+        pool,
+        extra.size ?? 's-1vcpu-1gb',
+        extra.image ?? 'ubuntu-24-04-x64',
+        fingerprint,
+        extra.browsers ?? 1,
+      )
+  }
+  const web = (u: UnitPools): PoolSetting => u.pools.pool('web')!
+  const records = (u: UnitPools): Json[] =>
+    u.master.db
+      .prepare('SELECT * FROM pool_browser_probes ORDER BY pool')
+      .all()
+      .map((row) => ({ ...row }))
+
+  it('records a pool machine’s finished probe, and not a checking one', () => {
+    const u = browserPools()
+    assert.equal(u.pools.browserSupport(web(u)), undefined)
+    u.pools.recordProbe('fp-web', probe('checking'))
+    assert.deepEqual(records(u), [])
+    u.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    assert.deepEqual(records(u), [
+      {
+        pool: 'web',
+        image: 'ubuntu-24-04-x64',
+        size: 's-1vcpu-1gb',
+        supported: '["generic","gpu"]',
+        browser: 'Chrome/131.0.6778.86',
+        at: Date.parse(CHECKED),
+      },
+    ])
+    assert.deepEqual(u.pools.browserSupport(web(u)), ['generic', 'gpu'])
+    // The latest finished probe replaces it: one that found no browser,
+    // and one that failed, support nothing.
+    const later = '2026-12-13T00:06:00.000Z'
+    u.pools.recordProbe('fp-web', probe('noBrowser', {}, later))
+    assert.deepEqual(u.pools.browserSupport(web(u)), [])
+    assert.equal(records(u)[0].browser, null)
+    u.pools.recordProbe(
+      'fp-web',
+      probe('failed', {}, '2026-12-13T00:07:00.000Z'),
+    )
+    assert.deepEqual(u.pools.browserSupport(web(u)), [])
+    // An older probe (a node reporting again after a restart) leaves it.
+    u.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    assert.deepEqual(u.pools.browserSupport(web(u)), [])
+    // A probe with no end time is recorded at the master's time.
+    const untimed = browserPools()
+    untimed.pools.recordProbe('fp-web', {
+      ...probe('ok'),
+      checkedAt: undefined,
+    })
+    assert.equal(records(untimed)[0].at, Date.UTC(2026, 11, 13))
+    assert.deepEqual(untimed.pools.browserSupport(web(untimed)), ['generic'])
+  })
+
+  it('records nothing from a machine of another image or size, a build machine, another node, or a removed pool', () => {
+    const u = browserPools()
+    machine(u, 'web', 'fp-old-image', { image: 'debian-12-x64' })
+    machine(u, 'web', 'fp-old-size', { size: 's-2vcpu-4gb' })
+    machine(u, 'linux', 'fp-linux', { browsers: 0 })
+    for (const fingerprint of [
+      'fp-old-image',
+      'fp-old-size',
+      'fp-linux',
+      'fp-none',
+    ])
+      u.pools.recordProbe(fingerprint, probe('ok'))
+    assert.deepEqual(records(u), [])
+    u.setting.pools = u.setting.pools.filter((pool) => pool.name !== 'web')
+    u.pools.recordProbe('fp-web', probe('ok'))
+    assert.deepEqual(records(u), [])
+  })
+
+  it('prunes a record when its pool changes image or size or is removed, on a pass too', async () => {
+    const u = browserPools()
+    u.pools.recordProbe('fp-web', probe('ok'))
+    // An edit that keeps the image and size keeps the record.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, maxNodes: 3 } : pool,
+    )
+    u.pools.pruneProbes()
+    assert.equal(records(u).length, 1)
+    // Another size: the record no longer shows, and is pruned.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, size: 's-2vcpu-4gb' } : pool,
+    )
+    assert.equal(u.pools.browserSupport(web(u)), undefined)
+    u.pools.pruneProbes()
+    assert.deepEqual(records(u), [])
+    // Another image, through a pass.
+    machine(u, 'web', 'fp-web-2', { size: 's-2vcpu-4gb' })
+    u.pools.recordProbe('fp-web-2', probe('ok'))
+    assert.equal(records(u).length, 1)
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, image: 'debian-12-x64' } : pool,
+    )
+    await u.pools.tick()
+    assert.deepEqual(records(u), [])
+    // Removed.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, image: 'ubuntu-24-04-x64' } : pool,
+    )
+    u.pools.recordProbe('fp-web-2', probe('ok'))
+    assert.equal(records(u).length, 1)
+    u.setting.pools = u.setting.pools.filter((pool) => pool.name !== 'web')
+    u.pools.pruneProbes()
+    assert.deepEqual(records(u), [])
+    // Nothing to prune is no write.
+    u.pools.pruneProbes()
+  })
+
+  it('rules a pool out for a set with each of the three reasons, never an empty feature list, and tries it before any record', () => {
+    const u = browserPools({ generic: 2, gpu: 1 })
+    // No record yet: every set its counts offer is tried.
+    for (const set of BROWSER_SETS)
+      assert.equal(u.pools.ruledOut(web(u), set), undefined)
+    // Generic only: a GPU request is ruled out; generic is not.
+    u.pools.recordProbe('fp-web', probe('ok'))
+    assert.equal(
+      u.pools.ruledOut(web(u), 'gpu'),
+      "The web pool's machines offer Generic only (no GPU)",
+    )
+    assert.equal(u.pools.ruledOut(web(u), 'generic'), undefined)
+    assert.equal(
+      u.pools.ruledOut(web(u), 'videoDecode'),
+      undefined,
+      'its own counts do not offer video decode',
+    )
+    // GPU only, against a generic request: its GPU browsers need GPU.
+    const gpu = browserPools({ gpu: 1 })
+    gpu.pools.recordProbe('fp-web', probe('ok'))
+    assert.equal(
+      gpu.pools.ruledOut(web(gpu), 'generic'),
+      "The web pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack",
+    )
+    // Two sets asked, neither supported: both named, each feature once.
+    const both = browserPools({ gpu: 1, hevc: 1 })
+    both.pools.recordProbe('fp-web', probe('ok'))
+    assert.equal(
+      both.pools.ruledOut(web(both), 'gpu'),
+      "The web pool's machines offer no browsers: its GPU and GPU + video decode + HEVC browsers need GPU, video decode and HEVC, which its machines lack",
+    )
+    // A GPU machine with no video decode, against a video decode request.
+    const video = browserPools({ gpu: 1, videoDecode: 1 })
+    video.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    assert.equal(
+      video.pools.ruledOut(web(video), 'videoDecode'),
+      "The web pool's machines offer GPU only (no video decode)",
+    )
+    // A more capable supported set serves a less capable request.
+    assert.equal(video.pools.ruledOut(web(video), 'generic'), undefined)
+    assert.equal(video.pools.ruledOut(web(video), 'gpu'), undefined)
+    // No browser found.
+    u.pools.recordProbe(
+      'fp-web',
+      probe('noBrowser', {}, '2026-12-13T01:00:00.000Z'),
+    )
+    for (const set of ['generic', 'gpu'] as const)
+      assert.equal(
+        u.pools.ruledOut(web(u), set),
+        "The web pool's machines found no browser",
+      )
+    // A build pool is never ruled out.
+    assert.equal(u.pools.ruledOut(u.pools.pool('linux')!, 'generic'), undefined)
+  })
+
+  it('never writes an empty feature list in a reason or a warning, for any counts and record', () => {
+    const records: Array<BrowserSet[] | undefined> = [
+      undefined,
+      [],
+      ['generic'],
+      ['generic', 'gpu'],
+      ['generic', 'gpu', 'videoDecode'],
+      [...BROWSER_SETS],
+    ]
+    for (let mask = 1; mask < 16; mask++) {
+      const counts = { ...ALL_ZERO }
+      BROWSER_SETS.forEach((set, i) => {
+        if ((mask & (1 << i)) !== 0) counts[set] = 1
+      })
+      for (const supported of records) {
+        const texts = [
+          ...BROWSER_SETS.map((set) =>
+            probeRuledOut('p', counts, supported, set),
+          ),
+          ...probeWarnings('p', counts, supported),
+        ].filter((text): text is string => text != null)
+        for (const text of texts) {
+          assert(!text.includes('(no )'), text)
+          assert(!text.includes('need ,'), text)
+          assert(!/need {2}|its {2}/.test(text), text)
+        }
+      }
+    }
+  })
+
+  it('warns of each asked set the record does not support, and of none otherwise', () => {
+    const u = browserPools({ generic: 2, gpu: 1, hevc: 1 })
+    assert.deepEqual(u.pools.saveWarnings(web(u)), [])
+    u.pools.recordProbe('fp-web', probe('ok'))
+    assert.deepEqual(u.pools.saveWarnings(web(u)), [
+      "The web pool's machines last offered Generic only (no GPU), so its GPU browsers will not be offered",
+      "The web pool's machines last offered Generic only (no GPU, video decode and HEVC), so its GPU + video decode + HEVC browsers will not be offered",
+    ])
+    u.pools.recordProbe(
+      'fp-web',
+      probe('failed', {}, '2026-12-13T01:00:00.000Z'),
+    )
+    assert.deepEqual(u.pools.saveWarnings(web(u)), [
+      "The web pool's machines last found no browser, so its Generic browsers will not be offered",
+      "The web pool's machines last found no browser, so its GPU browsers will not be offered",
+      "The web pool's machines last found no browser, so its GPU + video decode + HEVC browsers will not be offered",
+    ])
+    const all = browserPools({ generic: 1, hevc: 1 })
+    all.pools.recordProbe(
+      'fp-web',
+      probe('ok', { gpu: true, videoDecode: true, hevc: true }),
+    )
+    assert.deepEqual(all.pools.saveWarnings(web(all)), [])
+    assert.deepEqual(u.pools.saveWarnings(u.pools.pool('linux')!), [])
+  })
+
+  it('lists each browser pool’s current record, and none for a build pool or a stale record', () => {
+    const u = browserPools()
+    machine(u, 'linux', 'fp-linux', { browsers: 0 })
+    const listed = (): Json =>
+      Object.fromEntries(
+        u.pools.listing().map((pool) => [pool.name, pool.browserProbe]),
+      )
+    assert.deepEqual(listed(), { web: undefined, linux: undefined })
+    u.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    // A record under a build pool's name, as one turned back would leave.
+    u.master.db
+      .prepare(
+        "INSERT INTO pool_browser_probes(pool,image,size,supported,browser,at) VALUES('linux','ubuntu-24-04-x64','s-1vcpu-1gb','[\"generic\"]',NULL,1)",
+      )
+      .run()
+    const answer = listed()
+    assert.deepEqual(answer, {
+      web: {
+        supported: ['generic', 'gpu'],
+        browser: 'Chrome/131.0.6778.86',
+        at: Date.parse(CHECKED),
+      },
+      linux: undefined,
+    })
+    assert.deepEqual(asPools(u.pools.listing())[0]!.browserProbe, answer.web)
+    // Another image: the record is stale and no longer listed.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, image: 'debian-12-x64' } : pool,
+    )
+    assert.equal(listed().web, undefined)
+    // A malformed stored list reads as no set, not a crash.
+    u.master.db
+      .prepare(
+        "UPDATE pool_browser_probes SET supported='not json', image='debian-12-x64' WHERE pool='web'",
+      )
+      .run()
+    assert.deepEqual(listed().web.supported, [])
   })
 })
