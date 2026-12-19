@@ -274,6 +274,7 @@ export class StoreCatalogSource implements CatalogSource {
       branch,
       builds,
       device: device != null,
+      ...(device == null ? {} : { deviceName: device.name }),
     }
   }
 

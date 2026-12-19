@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- added: On a computer, an Install apps branch page shows each eligible iOS build's installer link as a QR code in its row, beside Install, for the iPhone or iPad to scan: the same short-lived grant the row's Install opens (on the node's public address, `itms-services`), so drawing it mints none, and the phone needs no Mason sign-in. `GET /install/:token/qr.svg` draws it for a signed-in viewer (`Cache-Control: no-store`), and 404s on a master whose iOS installs go through the host, whose own branch page shows the code. Each branch build with a grant also carries its `expiresAt`; the row says when the code expires, and after that shows Refresh in its place. The code is hidden on a touch screen and in a narrow row, where Install is the way.
+- added: On a computer, each eligible iOS build on an Install apps branch page has **Scan** beside Install, which opens the build's installer link as a QR code below its row (one row at a time; Scan again closes it), for the iPhone or iPad to scan: the same short-lived grant the row's Install opens (on the node's public address, `itms-services`), so showing it mints none, and the phone needs no Mason sign-in. The code names the build, the selected device ("Open Camera on Studio iPhone 15.") and when it expires; after that it is replaced by "QR code expired" and Refresh, which reads the branch again. `GET /install/:token/qr.svg` draws it for a signed-in viewer (`Cache-Control: no-store`), and 404s on a master whose iOS installs go through the host, whose own branch page has Scan. A branch's builds with a grant carry its `expiresAt`, and the branch its selected device's `deviceName`. Scan is hidden on a touch screen and in a narrow row, where Install is the way.
 
 ## 2.10.0 (2026-12-18)
 

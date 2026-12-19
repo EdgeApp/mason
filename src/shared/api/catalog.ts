@@ -111,6 +111,8 @@ export interface BranchData {
   builds: CatalogBuild[]
   /** Whether the viewer has a device selected. */
   device: boolean
+  /** The selected device's name, which an install QR code is for. */
+  deviceName?: string
   /** How iOS installs happen from here; the JSON route always answers it. */
   ios?: IosDelivery
 }
@@ -239,6 +241,7 @@ export const asBranchData = asObject<BranchData>({
   branch: asString,
   builds: asArray(asCatalogBuild),
   device: asBoolean,
+  deviceName: asOptional(asString),
   ios: asOptional(asIosDelivery),
 })
 

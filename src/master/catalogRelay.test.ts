@@ -651,6 +651,10 @@ describe('Install apps and Devices on the master, through the host', function ()
     const device = `; ${DEVICE_COOKIE}=${devices.tess}`
     const page = await branchOf(c.master, tess, 'ios', device)
     assert.deepEqual([page.ios, page.device], [{ via: 'here' }, true])
+    // The selected device's name, for its QR code; none without one.
+    assert.equal(typeof page.deviceName, 'string')
+    assert.notEqual(page.deviceName, '')
+    assert.equal((await branchOf(c.master, tess, 'ios')).deviceName, undefined)
     const ipa = row(page, builds.ipa!)
     const href = /^itms-services:\/\/\?action=download-manifest&url=(.+)$/.exec(
       ipa.installUrl,
