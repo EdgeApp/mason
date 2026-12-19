@@ -16,7 +16,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { baseEnvironment } from '../builder/config.js'
 import { releasesRepository } from '../version.js'
-import { copyDrivers, goBuild, goCommands } from './goBuild.js'
+import { copyDrivers, goBuild, goCommands, macHelpers } from './goBuild.js'
 import { npmPack, type NpmPackOptions } from './npmPack.js'
 import {
   download,
@@ -79,7 +79,8 @@ export interface ReleaseOptions {
   buildArgon2X64?: (argon2Dir: string, nodeVersion: string) => Promise<string>
   /**
    * The Go binaries, laid out as `goBuild` writes them
-   * (`<dir>/<platform>/mason`, `<dir>/<platform>/mason-engine`,
+   * (`<dir>/<platform>/mason`, `<dir>/<platform>/mason-engine`, the
+   * platform's `macHelpers` such as `<dir>/darwin-arm64/mason-usb-reenumerate`,
    * `<dir>/drivers`); built from `engine/` with `goBuild` when omitted.
    */
   binaries?: string
@@ -530,7 +531,12 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
       writeFileSync(path.join(root, 'THIRD_PARTY_LICENCES.md'), notice)
       for (const name of legal)
         copyFileSync(path.join(options.repo, name), path.join(root, name))
-      placeBinaries(binaries, platform, root, goCommands)
+      // The service runs mason-engine, and mason-engine its helpers from
+      // beside itself.
+      placeBinaries(binaries, platform, root, [
+        ...goCommands,
+        ...(macHelpers[platform] ?? []),
+      ])
       // The runtime's own version, which names its shared directory.
       writeFileSync(path.join(root, 'node-version'), `v${nodeVersion}\n`)
       writeFileSync(

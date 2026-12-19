@@ -1,4 +1,4 @@
-.PHONY: gen gen-check cover-changed build install-home size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
+.PHONY: gen gen-check cover-changed build usb-reenumerate install-home size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
 
 # Build variables
 # maestro-d is maestro-runner plus the daemon commands. mason-engine is
@@ -43,17 +43,33 @@ gen:
 gen-check:
 	$(GOCMD) run ./pkg/daemon/gen -check
 
-build:
+build: usb-reenumerate
 	$(GOBUILD) $(LDFLAGS) -o ./ ./cmd/...
 
-# Copy the built commands and drivers into a maestro-d home. Nothing else
-# reaches this target; name it to install.
+# mason-usb-reenumerate, the macOS helper mason-engine runs beside itself to
+# re-enumerate a USB iPhone (pkg/hubd/usb_reenumerate.go). It needs IOKit,
+# so on any other OS there is nothing to build. kIOMainPortDefault makes
+# macOS 12 the minimum.
+usb-reenumerate:
+ifeq ($(shell uname -s),Darwin)
+	xcrun clang -O2 -Wall -Werror -mmacosx-version-min=12.0 -framework IOKit -framework CoreFoundation -o mason-usb-reenumerate native/usbReenumerate/usbReenumerate.c
+else
+	@echo "mason-usb-reenumerate is macOS only: not built"
+endif
+
+# Copy the built commands, mason-usb-reenumerate when it was built, and the
+# drivers into a maestro-d home. Nothing else reaches this target; name it to
+# install.
 install-home: build
 	@mkdir -p "$(INSTALL_DIR)/bin"
 	@set -e; for cmd in $(COMMANDS); do \
 		cp "$$cmd" "$(INSTALL_DIR)/bin/.$$cmd.new"; \
 		mv -f "$(INSTALL_DIR)/bin/.$$cmd.new" "$(INSTALL_DIR)/bin/$$cmd"; \
 	done
+	@if [ -f mason-usb-reenumerate ]; then \
+		cp mason-usb-reenumerate "$(INSTALL_DIR)/bin/.mason-usb-reenumerate.new"; \
+		mv -f "$(INSTALL_DIR)/bin/.mason-usb-reenumerate.new" "$(INSTALL_DIR)/bin/mason-usb-reenumerate"; \
+	fi
 	@if [ -d drivers ]; then cp -r drivers "$(INSTALL_DIR)/"; fi
 
 size: build
