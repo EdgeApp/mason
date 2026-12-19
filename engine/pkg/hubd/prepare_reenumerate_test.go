@@ -712,6 +712,12 @@ func TestUSBRecovery_HoldKeepsEverythingElseOff(t *testing.T) {
 	if _, ok := env.recOf("IPHONE-1"); ok {
 		t.Fatal("the gone phone kept its record")
 	}
+	// Off usbmux during the hold, it is in use, not gone: a lease by id
+	// and a Retry still get the hold's 409, not DEVICE_NOT_FOUND.
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
+	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB" {
+		t.Fatalf("Retry while off the listing during the hold: %d %v", code, de)
+	}
 	env.setPhones(prepIPhone, prepPixel)
 	env.device("IPHONE-1")
 	if r, ok := env.recOf("IPHONE-1"); !ok || r.state != "" || r.running {

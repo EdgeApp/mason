@@ -1060,8 +1060,8 @@ func (s *Server) prepOf(id string) (prep *daemon.DevicePrep, probing bool) {
 // failed (or, in the moment a read takes its hold, being read); nil
 // otherwise.
 func (s *Server) prepRefusal(id string) *daemon.Error {
-	if s.prep != nil && s.prep.usbHeld(id) {
-		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is re-enumerating on USB", id)
+	if e := s.usbHoldRefusal(id); e != nil {
+		return e
 	}
 	prep, probing := s.prepOf(id)
 	switch {
@@ -1075,6 +1075,17 @@ func (s *Server) prepRefusal(id string) *daemon.Error {
 		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is having its address read; try again", id)
 	}
 	return nil
+}
+
+// usbHoldRefusal is 409 "is re-enumerating on USB" while a USB recovery
+// holds device id, and nil otherwise. A lease by id and a Retry check it
+// also when the registry does not list the id: the phone is off usbmux for
+// part of the hold, and is not gone.
+func (s *Server) usbHoldRefusal(id string) *daemon.Error {
+	if s.prep == nil || !s.prep.usbHeld(id) {
+		return nil
+	}
+	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is re-enumerating on USB", id)
 }
 
 // annotatePrep sets d's prep and address, and keeps it unavailable while
@@ -1182,6 +1193,10 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	}
 	d, listed := s.Registry().Lookup(id)
 	if !listed {
+		if e := s.usbHoldRefusal(id); e != nil {
+			daemon.WriteError(w, e)
+			return
+		}
 		daemon.WriteError(w, notFound)
 		return
 	}
@@ -1190,11 +1205,11 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.prep.prepareAgain(d) {
-		msg := "device %s is in use"
-		if s.prep.usbHeld(id) {
-			msg = "device %s is re-enumerating on USB"
+		e := s.usbHoldRefusal(id)
+		if e == nil {
+			e = daemon.Errorf(daemon.CodeDeviceInUse, "device %s is in use", id)
 		}
-		daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceInUse, msg, id))
+		daemon.WriteError(w, e)
 		return
 	}
 	logger.Info("prepare %s: preparing again for %s", id, daemon.DescribeCaller(daemon.CallerFrom(r.Context())))
