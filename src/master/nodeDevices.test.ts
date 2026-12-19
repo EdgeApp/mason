@@ -161,6 +161,7 @@ function unit(
   options: {
     wda?: ConstructorParameters<typeof NodeDevices>[0]['wda']
     poolBrowsers?: ConstructorParameters<typeof NodeDevices>[0]['poolBrowsers']
+    probed?: ConstructorParameters<typeof NodeDevices>[0]['probed']
   } = {},
 ): Unit {
   const database = new MasterDatabase(
@@ -207,6 +208,7 @@ function unit(
     ...(options.poolBrowsers == null
       ? {}
       : { poolBrowsers: options.poolBrowsers }),
+    ...(options.probed == null ? {} : { probed: options.probed }),
   })
   holder.devices = devices
   devices.listen()
@@ -2631,6 +2633,67 @@ describe('A pool-owned node’s browsers', function () {
     const u = unit({ poolBrowsers: (fingerprint) => owned.get(fingerprint) })
     return { u, owned }
   }
+
+  it('hands on each finished probe once: not a checking one, not a report that repeats it, and a throw is logged', async () => {
+    const probed: string[] = []
+    let fail = false
+    const u = unit({
+      probed: (fingerprint, probe): void => {
+        if (fail) throw new Error('the database is locked')
+        probed.push(`${fingerprint} ${probe.state} ${probe.checkedAt}`)
+      },
+    })
+    const link = await u.connect('mldsa65:m1')
+    const report = (browsers?: unknown): void =>
+      u.devices.methods().events['testDevices.discovered']!(
+        { devices: [], ...(browsers == null ? {} : { browsers }) },
+        link as unknown as Link,
+      )
+    report({ ...PROBE, state: 'checking', checkedAt: undefined })
+    assert.deepEqual(probed, [])
+    report(PROBE)
+    report(PROBE)
+    // A check that runs beside the last result is not a new probe.
+    report({ ...PROBE, state: 'checking' })
+    report(PROBE)
+    assert.deepEqual(probed, [`mldsa65:m1 ok ${PROBE.checkedAt}`])
+    assert.equal(
+      u.devices.finishedProbe('mldsa65:m1')?.checkedAt,
+      PROBE.checkedAt,
+    )
+    // The next finished probe, whatever it found.
+    const later = { ...PROBE, checkedAt: '2026-12-18T12:05:00Z' }
+    report(later)
+    const failed = {
+      ...PROBE,
+      state: 'failed',
+      browser: undefined,
+      error: 'Chrome crashed',
+      checkedAt: '2026-12-18T12:10:00Z',
+    }
+    report(failed)
+    assert.deepEqual(probed, [
+      `mldsa65:m1 ok ${PROBE.checkedAt}`,
+      `mldsa65:m1 ok ${later.checkedAt}`,
+      `mldsa65:m1 failed ${failed.checkedAt}`,
+    ])
+    // A report with no probe forgets it: the next one is handed on again.
+    report()
+    assert.equal(u.devices.finishedProbe('mldsa65:m1'), undefined)
+    report(failed)
+    assert.equal(probed.length, 4)
+    // A throw is logged, and the report is still taken.
+    fail = true
+    report(later)
+    assert(
+      u.logs.includes(
+        "Recording mldsa65:m1's browser probe failed: the database is locked",
+      ),
+      u.logs.join('\n'),
+    )
+    assert.equal(u.devices.browsersView('mldsa65:m1').probe?.state, 'ok')
+    u.devices.stop()
+  })
 
   it('pushes its pool’s counts in place of its own, and its view names the pool', async () => {
     const { u, owned } = owning()

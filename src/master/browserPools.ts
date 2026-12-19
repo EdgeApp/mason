@@ -3,7 +3,7 @@ import { defaultSettings } from './nodeBrowsers.js'
 import type { NodeDevices, PoolBrowsers } from './nodeDevices.js'
 
 export interface BrowserPoolsOptions {
-  pools: Pick<Pools, 'browserNodes' | 'ownerOf' | 'pool'>
+  pools: Pick<Pools, 'browserNodes' | 'pruneProbes' | 'ownerOf' | 'pool'>
   /** Pushes a node its browsers again. */
   nodeDevices: Pick<NodeDevices, 'schedulePush'>
   log: (line: string) => void
@@ -17,12 +17,15 @@ export class BrowserPools {
   constructor(private readonly options: BrowserPoolsOptions) {}
 
   /**
-   * The `cloud` area changed, after Device Farm's push: every ready browser
-   * pool machine is pushed its pool's counts again. Never throws, since the
-   * save is already stored when it runs.
+   * The `cloud` area changed, after Device Farm's push: the probe records
+   * of pools gone or changed are dropped, and every ready browser pool
+   * machine is pushed its pool's counts again. Never throws, since the save
+   * is already stored when it runs.
    */
   cloudChanged(): void {
     try {
+      // A pool that now starts another image or size has no record yet.
+      this.options.pools.pruneProbes()
       for (const fingerprint of this.options.pools.browserNodes())
         this.options.nodeDevices.schedulePush(fingerprint)
     } catch (error) {
