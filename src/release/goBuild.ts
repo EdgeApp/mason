@@ -7,6 +7,21 @@ import type { ReleasePlatform } from './build.js'
 /** The Go programs a release and the npm platform packages carry. */
 export const goCommands = ['mason', 'mason-engine'] as const
 
+/**
+ * The native helpers each platform's release carries beside the Go
+ * programs, keyed to the platform. `mason-usb-reenumerate` (IOKit, so macOS
+ * only, and built for Apple silicon only) is run by `mason-engine`, so it is
+ * compiled only when `mason-engine` is built.
+ */
+export const macHelpers: Partial<Record<ReleasePlatform, readonly string[]>> = {
+  'darwin-arm64': ['mason-usb-reenumerate'],
+}
+
+/** The C source of each helper, under `engine/`. */
+const helperSources: Record<string, string> = {
+  'mason-usb-reenumerate': 'native/usbReenumerate/usbReenumerate.c',
+}
+
 /** Runs a program; `child_process.execFile`, or a recorder in tests. */
 export type ExecFile = (
   file: string,
@@ -59,7 +74,10 @@ export function engineVersion(repo: string): string {
  * commit and build date, and Mason's version), into
  * `<out>/<platform>/<command>`, and copies the engine's drivers, without
  * the Go file that embeds them, into `<out>/drivers`. A binary resolves
- * its drivers from the `drivers/` beside its `bin/`.
+ * its drivers from the `drivers/` beside its `bin/`. When `mason-engine` is
+ * among the commands, each platform's `macHelpers` are compiled with
+ * `xcrun clang` into `<out>/<platform>/<helper>`, as engine/Makefile's
+ * `usb-reenumerate` does.
  */
 export async function goBuild(options: GoBuildOptions): Promise<string> {
   const exec = options.execFile ?? promisify(execFile)
@@ -86,11 +104,12 @@ export async function goBuild(options: GoBuildOptions): Promise<string> {
     `-X ${goPackage}/version.BuildDate=${date}`,
     `-X ${goPackage}/mason.Version=${options.version}`,
   ].join(' ')
+  const commands: readonly string[] = options.commands ?? goCommands
   rmSync(options.out, { recursive: true, force: true })
   for (const platform of options.platforms) {
     const dir = path.join(options.out, platform)
     mkdirSync(dir, { recursive: true })
-    for (const command of options.commands ?? goCommands) {
+    for (const command of commands) {
       log(`$ go build ${command} for ${platform}\n`)
       try {
         await exec(
@@ -114,6 +133,37 @@ export async function goBuild(options: GoBuildOptions): Promise<string> {
         const detail = (error as { stderr?: string }).stderr?.trim()
         throw new Error(
           `go build of ${command} for ${platform} failed: ${detail || (error as Error).message}`,
+        )
+      }
+    }
+    if (!commands.includes('mason-engine')) continue
+    for (const helper of macHelpers[platform] ?? []) {
+      log(`$ xcrun clang ${helper} for ${platform}\n`)
+      try {
+        await exec(
+          'xcrun',
+          [
+            'clang',
+            '-arch',
+            platform.endsWith('-x64') ? 'x86_64' : 'arm64',
+            '-O2',
+            '-Wall',
+            '-Werror',
+            '-mmacosx-version-min=12.0',
+            '-framework',
+            'IOKit',
+            '-framework',
+            'CoreFoundation',
+            '-o',
+            path.join(dir, helper),
+            helperSources[helper]!,
+          ],
+          { cwd: engine, maxBuffer: 64 * 1024 * 1024 },
+        )
+      } catch (error) {
+        const detail = (error as { stderr?: string }).stderr?.trim()
+        throw new Error(
+          `xcrun clang of ${helper} for ${platform} failed: ${detail || (error as Error).message}`,
         )
       }
     }

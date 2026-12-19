@@ -122,6 +122,35 @@ else
   fail "make -n engine-build does not stage engine/Makefile's COMMANDS ($commands): $(cat "$work/engine-build-copy")"
 fi
 
+# engine-build stages mason-usb-reenumerate into dist/engine/bin when engine/
+# built it, by the same copy and rename as the commands.
+if grep -qF 'if [ -f engine/mason-usb-reenumerate ]; then' "$work/engine-build-copy" &&
+  grep -qE 'cp engine/mason-usb-reenumerate "[^"]+/dist/engine/bin/\.mason-usb-reenumerate\.new"' "$work/engine-build-copy" &&
+  grep -qE 'mv -f "[^"]+/dist/engine/bin/\.mason-usb-reenumerate\.new" "[^"]+/dist/engine/bin/mason-usb-reenumerate"' "$work/engine-build-copy"; then
+  echo "ok: make -n engine-build stages engine/mason-usb-reenumerate into dist/engine/bin"
+else
+  fail "make -n engine-build does not stage engine/mason-usb-reenumerate: $(cat "$work/engine-build-copy")"
+fi
+
+# make build compiles mason-usb-reenumerate into engine/ on a Mac, and only
+# says it is macOS only elsewhere; install-home copies it when it was built.
+dry "$work/helper" -C "$root/engine" build
+case "$(uname -s)" in
+  Darwin) want='xcrun clang -O2 -Wall -Werror -mmacosx-version-min=12.0 -framework IOKit -framework CoreFoundation -o mason-usb-reenumerate native/usbReenumerate/usbReenumerate.c' ;;
+  *) want='mason-usb-reenumerate is macOS only' ;;
+esac
+if grep -qF -- "$want" "$work/helper"; then
+  echo "ok: make -n -C engine build prints: $want"
+else
+  fail "make -n -C engine build does not print '$want': $(cat "$work/helper")"
+fi
+if grep -qF "cp mason-usb-reenumerate \"$dir/bin/.mason-usb-reenumerate.new\"" "$work/install-home" &&
+  grep -qF "mv -f \"$dir/bin/.mason-usb-reenumerate.new\" \"$dir/bin/mason-usb-reenumerate\"" "$work/install-home"; then
+  echo "ok: make -n -C engine install-home copies mason-usb-reenumerate into $dir/bin"
+else
+  fail "make -n -C engine install-home does not copy mason-usb-reenumerate: $(cat "$work/install-home")"
+fi
+
 # Nothing names install-home but the target itself.
 if grep -nE 'install-home' "$root/engine/Makefile" "$root/Makefile" |
   grep -vE '^[^:]+:[0-9]+:(\.PHONY:|install-home:|#)' >"$work/refs"; then
