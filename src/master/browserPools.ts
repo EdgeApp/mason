@@ -1,15 +1,33 @@
+import { randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import type { EngineClock, EngineEvent } from '../node/engine.js'
 import {
+  failure,
+  sendAnswer,
+  type LeaseForward,
+  type LeaseHook,
+  type LeaseRequest,
+  type TryAnswer,
+} from '../node/testDevices.js'
+import {
   BROWSER_SET_FEATURES,
+  BROWSER_SET_LABELS,
   BROWSER_SETS,
   type BrowserCounts,
   type BrowserSet,
+  type LeaseWait,
 } from '../shared/api/testDevices.js'
-import { isBrowserPool, type BrowserDemand, type Pools } from './cloud/pools.js'
-import { defaultSettings, takeBrowsers } from './nodeBrowsers.js'
+import {
+  isBrowserPool,
+  onVmHost,
+  type BrowserDemand,
+  type PoolSetting,
+  type Pools,
+} from './cloud/pools.js'
+import { defaultSettings, servingCount, takeBrowsers } from './nodeBrowsers.js'
 import type { NodeDevices } from './nodeDevices.js'
 import type { NodeRegistry } from './nodes.js'
+import { can } from './permissions.js'
 import type { Actor } from './roles.js'
 
 /** What `BrowserPools` needs of the master's engine: `EngineSupervisor`'s part. */
@@ -34,6 +52,7 @@ export interface BrowserPoolsOptions {
     | 'liveBrowserNodes'
     | 'browserDemand'
     | 'pruneProbes'
+    | 'ruledOut'
   >
   registry: Pick<NodeRegistry, 'get'>
   /** Pushes a node its browsers again. */
@@ -104,7 +123,73 @@ export interface Waiter {
   /** What it waits for, and on which pool. */
   reason?: string
   pool?: string
+  /** The bytes each try forwards, and how. */
+  bytes?: Buffer
+  forward?: LeaseForward
+  /** When it started waiting, by the master's clock. */
+  started?: number
+  /** Its deadline's timer. */
+  timer?: unknown
+  /** A try is in flight. */
+  trying?: boolean
+  /** Its deadline passed while a try was in flight. */
+  due?: boolean
+  /** The owner hub its last unknown try named. */
+  hub?: string
 }
+
+/** How a forwarded try answered (§5 Answers to a try). */
+type TryKind = 'grant' | 'miss' | 'unknown' | 'final'
+
+/** A try's answer: a grant, a definite miss, an unknown outcome, or any other final answer. */
+export function tryKind(answer: TryAnswer | undefined): TryKind {
+  // Cut off, or never connected: an owner may have granted it.
+  if (answer == null) return 'unknown'
+  if (answer.status === 200) return 'grant'
+  const code = errorOf(answer)?.code
+  if (code === 'DEVICE_NOT_FOUND' || code === 'DEVICE_IN_USE') return 'miss'
+  if (code === 'PEER_UNAVAILABLE' || code === 'DAEMON_UNAVAILABLE')
+    return 'unknown'
+  // The proxy's own 503 while the engine restarts, or a bare 502.
+  if (answer.status >= 500 && code == null) return 'unknown'
+  return 'final'
+}
+
+/** The envelope's error of an answer, if its body has one. */
+function errorOf(
+  answer: TryAnswer,
+): { code?: string; details?: Record<string, unknown> } | undefined {
+  try {
+    const body = JSON.parse(answer.body.toString('utf8')) as {
+      error?: unknown
+    }
+    const error = body?.error
+    if (error == null || typeof error !== 'object') return undefined
+    const { code, details } = error as { code?: unknown; details?: unknown }
+    return {
+      ...(typeof code === 'string' ? { code } : {}),
+      ...(details != null && typeof details === 'object'
+        ? { details: details as Record<string, unknown> }
+        : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** How long a browser lease waits when it names no `waitSec`. */
+export const DEFAULT_WAIT_SEC = 600
+/** The most leases one actor may have waiting, and the most in all. */
+export const MAX_WAITERS_PER_ACTOR = 20
+export const MAX_WAITERS = 200
+/** How long a finished wait's grant is kept for a retry under its id. */
+export const REPLAY_MS = 10 * 60_000
+/** A view older than this is stale: the 5 s timer tries each set's head waiter. */
+export const STALE_VIEW_MS = 2 * 60_000
+
+/** A wait's key: its actor and request id. */
+const keyOf = (actor: Actor, requestId: string): string =>
+  `${actor.label}\n${requestId}`
 
 /** At most one refresh starts in this long. */
 export const REFRESH_THROTTLE_MS = 300
@@ -203,6 +288,16 @@ export class BrowserPools {
   private hubs: Map<string, { fingerprint: string; pool: string }> | undefined
   private readonly clock: EngineClock
   private readonly waiting: Waiter[] = []
+  /** The live waiters by actor and request id. */
+  private readonly live = new Map<string, Waiter>()
+  /** Finished waits' grants, by actor and request id, kept 10 minutes. */
+  private readonly replays = new Map<
+    string,
+    { answer: TryAnswer; until: number }
+  >()
+  private passing = false
+  /** A pass was asked for while one ran: run once after it (a tick when any asking was). */
+  private passAgain: { tick: boolean } | undefined
   private readonly mesh: MeshView = {
     unreadable: false,
     nodes: new Map(),
@@ -278,6 +373,16 @@ export class BrowserPools {
     this.throttle = this.waitTimer = this.readyTimer = undefined
     this.stopStream?.()
     this.stopStream = undefined
+    // Every open wait ends now; a client's retry under its id waits anew
+    // on the restarted master.
+    for (const waiter of [...this.waiting])
+      this.finish(
+        waiter,
+        failure(503, 'BUSY', 'The master is shutting down', {
+          set: waiter.set,
+        }),
+        false,
+      )
   }
 
   /** The view as last read. */
@@ -299,17 +404,446 @@ export class BrowserPools {
   addWaiter(waiter: Waiter): void {
     if (this.stopped) return
     this.waiting.push(waiter)
+    this.live.set(keyOf(waiter.actor, waiter.requestId), waiter)
     this.want()
     this.arm()
   }
 
   /** A lease stops waiting (answered, timed out or closed). */
   dropWaiter(waiter: Waiter): void {
-    const index = this.waiting.indexOf(waiter)
-    if (index < 0) return
-    this.waiting.splice(index, 1)
+    if (!this.remove(waiter)) return
     this.want()
     this.arm()
+  }
+
+  /** Takes a waiter out of the list, its key and its deadline; false when it was not in it. */
+  private remove(waiter: Waiter): boolean {
+    const index = this.waiting.indexOf(waiter)
+    if (index < 0) return false
+    this.waiting.splice(index, 1)
+    const key = keyOf(waiter.actor, waiter.requestId)
+    if (this.live.get(key) === waiter) this.live.delete(key)
+    if (waiter.timer != null) this.clock.clearTimeout(waiter.timer)
+    waiter.timer = undefined
+    return true
+  }
+
+  /** The lease hook the master's `/api/v2/test-devices` routes call. */
+  hook(): LeaseHook {
+    return {
+      lease: async (request) => await this.lease(request),
+      wait: (actor, requestId) => this.waitOf(actor, requestId),
+    }
+  }
+
+  /**
+   * A browser lease. A grant kept under its actor and request id is
+   * replayed, and a live wait under them is joined. Otherwise its first
+   * try goes as `<id>.1` (the client's id, or `mason-wait-<uuid>`): a
+   * grant or a final answer goes back as is, and a miss, or an unknown
+   * outcome, waits when the set has a matching browser pool and its
+   * `waitSec` (600 by default) is above 0. Every matching pool ruled out
+   * by its probe record is 404; only paid pools, none of whose ready
+   * machines offers the set, for an actor without `testDevices.cloud`, is
+   * 403; past the waiter caps it is 503 BUSY.
+   */
+  private async lease(request: LeaseRequest): Promise<void> {
+    const { actor, res, set } = request
+    if (this.stopped) {
+      sendAnswer(
+        res,
+        failure(503, 'BUSY', 'The master is shutting down', { set }),
+      )
+      return
+    }
+    if (request.requestId != null && this.joined(request)) return
+    const requestId = request.requestId ?? `mason-wait-${randomUUID()}`
+    const first = await request.forward(request.bytes, `${requestId}.1`)
+    const kind = tryKind(first)
+    if (kind === 'grant' || kind === 'final' || this.stopped) {
+      this.answerFirst(res, first)
+      return
+    }
+    // The client left during the try: nothing waits for it.
+    if (res.destroyed) return
+    // Asked again under the same id while this try ran.
+    if (request.requestId != null && this.joined(request)) return
+    const waitSec = request.waitSec ?? DEFAULT_WAIT_SEC
+    const may = waitSec > 0 ? this.mayWait(set, actor) : 'miss'
+    if (may === 'miss') {
+      this.answerFirst(res, first)
+      return
+    }
+    if (may !== 'wait') {
+      // A refusal replaces a miss; an unknown outcome goes back as is.
+      this.answerFirst(res, kind === 'miss' ? may : first)
+      return
+    }
+    const mine = this.waiting.filter(
+      (waiter) => waiter.actor.label === actor.label,
+    ).length
+    if (mine >= MAX_WAITERS_PER_ACTOR || this.waiting.length >= MAX_WAITERS) {
+      sendAnswer(
+        res,
+        failure(
+          503,
+          'BUSY',
+          `Too many browser leases are waiting (${mine >= MAX_WAITERS_PER_ACTOR ? mine : this.waiting.length}); try again later`,
+          { set },
+        ),
+      )
+      return
+    }
+    const now = this.options.now()
+    const waiter: Waiter = {
+      id: randomUUID(),
+      actor,
+      paid: can(actor, 'testDevices.cloud'),
+      set,
+      requestId,
+      deadline: now + waitSec * 1000,
+      body: request.body,
+      responses: new Set(),
+      n: kind === 'miss' ? 2 : 1,
+      unknown: kind === 'unknown',
+      reason: `Waiting for a free ${BROWSER_SET_LABELS[set]} browser`,
+      bytes: request.bytes,
+      forward: request.forward,
+      started: now,
+    }
+    this.noteHub(waiter, first)
+    this.listen(waiter, res)
+    waiter.timer = this.clock.setTimeout(() => {
+      waiter.timer = undefined
+      void this.expire(waiter)
+    }, waitSec * 1000)
+    this.addWaiter(waiter)
+  }
+
+  /** Answers a lease that does not wait, an unconnected forward as the proxy does. */
+  private answerFirst(
+    res: ServerResponse,
+    answer: TryAnswer | undefined,
+  ): void {
+    sendAnswer(
+      res,
+      answer ??
+        ({
+          status: 502,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: Buffer.from(
+            JSON.stringify({ error: 'The device engine did not answer' }),
+          ),
+        } satisfies TryAnswer),
+    )
+  }
+
+  /** Replays a kept grant, or joins a live wait, under the request's actor and id. */
+  private joined(request: LeaseRequest): boolean {
+    const key = keyOf(request.actor, request.requestId ?? '')
+    this.pruneReplays()
+    const replay = this.replays.get(key)
+    if (replay != null) {
+      sendAnswer(request.res, replay.answer, { 'X-Maestro-Replayed': 'true' })
+      return true
+    }
+    const waiter = this.live.get(key)
+    if (waiter == null) return false
+    this.listen(waiter, request.res)
+    return true
+  }
+
+  /** A response waits on a waiter; a waiter whose last response closes is dropped. */
+  private listen(waiter: Waiter, res: ServerResponse): void {
+    waiter.responses.add(res)
+    res.on('close', () => {
+      if (res.writableFinished) return
+      waiter.responses.delete(res)
+      if (waiter.responses.size === 0) this.dropWaiter(waiter)
+    })
+  }
+
+  /**
+   * Whether a miss for a set waits: `miss` when no browser pool's own
+   * counts offer it, a 404 when every one is ruled out by its probe
+   * record, a 403 when the rest are paid, the actor may not start one and
+   * no ready machine of them offers the set, else `wait`.
+   */
+  private mayWait(set: BrowserSet, actor: Actor): 'wait' | 'miss' | TryAnswer {
+    const matching = this.matching(set)
+    if (matching.length === 0) return 'miss'
+    const open = matching.filter(
+      (pool) => this.options.pools.ruledOut(pool, set) == null,
+    )
+    if (open.length === 0) return this.ruledOutAnswer(matching[0]!, set)
+    if (
+      !can(actor, 'testDevices.cloud') &&
+      open.every((pool) => !onVmHost(pool)) &&
+      ![...this.mesh.nodes.values()].some(
+        (node) =>
+          open.some((pool) => pool.name === node.pool) &&
+          servingCount(node.offered, set) > 0,
+      )
+    )
+      return failure(
+        403,
+        'FORBIDDEN',
+        `Starting a ${open[0]!.name} machine needs the testDevices.cloud permission`,
+        { pool: open[0]!.name, set },
+      )
+    return 'wait'
+  }
+
+  /** The browser pools whose own counts offer a set, in listed order. */
+  private matching(set: BrowserSet): PoolSetting[] {
+    return this.options.pools
+      .pools()
+      .filter(
+        (pool) =>
+          isBrowserPool(pool) &&
+          pool.browsers != null &&
+          servingCount(pool.browsers, set) > 0,
+      )
+  }
+
+  /** The 404 for a set every matching pool's probe record rules out. */
+  private ruledOutAnswer(pool: PoolSetting, set: BrowserSet): TryAnswer {
+    return failure(
+      404,
+      'DEVICE_NOT_FOUND',
+      this.options.pools.ruledOut(pool, set) ??
+        `The ${pool.name} pool's machines offer no ${BROWSER_SET_LABELS[set]} browsers`,
+      { pool: pool.name, set },
+    )
+  }
+
+  /** The actor's own live wait under a request id, as the waits route answers it. */
+  private waitOf(actor: Actor, requestId: string): LeaseWait | undefined {
+    const waiter = this.live.get(keyOf(actor, requestId))
+    if (waiter == null) return undefined
+    const now = this.options.now()
+    return {
+      set: waiter.set,
+      reason: waiter.reason ?? '',
+      ...(waiter.pool == null ? {} : { pool: waiter.pool }),
+      waitedSec: Math.max(
+        0,
+        Math.floor((now - (waiter.started ?? now)) / 1000),
+      ),
+      deadline: new Date(waiter.deadline).toISOString(),
+    }
+  }
+
+  /**
+   * Records the owner hub an unknown answer names; one that names none (a
+   * restarting engine, a cut connection) leaves the last one named.
+   */
+  private noteHub(waiter: Waiter, answer: TryAnswer | undefined): void {
+    const hub = answer == null ? undefined : errorOf(answer)?.details?.hub
+    if (typeof hub === 'string' && hub !== '') waiter.hub = hub
+  }
+
+  /**
+   * Ends a wait with an answer, to every open response; a grant is kept
+   * 10 minutes for a retry under its id, and its device is marked leased
+   * in the view until the next read.
+   */
+  private finish(waiter: Waiter, answer: TryAnswer, recount = true): void {
+    if (answer.status === 200) {
+      this.pruneReplays()
+      this.replays.set(keyOf(waiter.actor, waiter.requestId), {
+        answer,
+        until: this.options.now() + REPLAY_MS,
+      })
+      this.markLeased(answer)
+    }
+    const responses = [...waiter.responses]
+    waiter.responses.clear()
+    if (recount) this.dropWaiter(waiter)
+    else this.remove(waiter)
+    for (const res of responses) sendAnswer(res, answer)
+  }
+
+  /** Forgets the grants kept longer than 10 minutes. */
+  private pruneReplays(): void {
+    const now = this.options.now()
+    for (const [key, replay] of this.replays)
+      if (replay.until <= now) this.replays.delete(key)
+  }
+
+  /** Marks a grant's device leased in the view, from its answer. */
+  private markLeased(answer: TryAnswer): void {
+    let device: unknown
+    try {
+      device = (
+        JSON.parse(answer.body.toString('utf8')) as {
+          lease?: { device?: unknown }
+        }
+      )?.lease?.device
+    } catch {
+      return
+    }
+    if (typeof device !== 'string') return
+    for (const node of this.mesh.nodes.values())
+      for (const browser of node.browsers) {
+        if (browser.id !== device || browser.leased) continue
+        browser.leased = true
+        node.leased[browser.set]++
+        if (browser.offered) node.free[browser.set]--
+        return
+      }
+  }
+
+  /**
+   * One try of a waiter: `<id>.<n>`. A grant or a final answer ends the
+   * wait; a miss moves to the next id; an unknown outcome keeps it. A
+   * deadline passed during the try is met after it.
+   */
+  private async attempt(waiter: Waiter): Promise<TryKind> {
+    if (waiter.forward == null || waiter.bytes == null) return 'miss'
+    waiter.trying = true
+    let answer: TryAnswer | undefined
+    try {
+      answer = await waiter.forward(
+        waiter.bytes,
+        `${waiter.requestId}.${waiter.n}`,
+      )
+    } finally {
+      waiter.trying = false
+    }
+    const kind = tryKind(answer)
+    if (this.stopped) return kind
+    const live = this.waiting.includes(waiter)
+    // A grant for a wait whose client left is kept for its retry.
+    if (kind === 'grant' || (kind === 'final' && live)) {
+      this.finish(waiter, answer!)
+      return kind
+    }
+    if (kind === 'final') return kind
+    if (kind === 'miss') {
+      waiter.n++
+      waiter.unknown = false
+    } else {
+      waiter.unknown = true
+      this.noteHub(waiter, answer)
+    }
+    if (live && waiter.due === true) {
+      waiter.due = false
+      await this.expire(waiter)
+    }
+    return kind
+  }
+
+  /**
+   * A waiter's deadline: one more try under the same id when its last
+   * outcome was unknown, then 503 BUSY with what it waited for.
+   */
+  private async expire(waiter: Waiter): Promise<void> {
+    if (this.stopped || !this.waiting.includes(waiter)) return
+    if (waiter.trying === true) {
+      waiter.due = true
+      return
+    }
+    if (waiter.unknown) {
+      waiter.timer = undefined
+      waiter.trying = true
+      let answer: TryAnswer | undefined
+      try {
+        answer = await waiter.forward?.(
+          waiter.bytes ?? Buffer.alloc(0),
+          `${waiter.requestId}.${waiter.n}`,
+        )
+      } finally {
+        waiter.trying = false
+      }
+      if (this.stopped) return
+      const kind = tryKind(answer)
+      if (kind === 'grant' || kind === 'final') {
+        this.finish(waiter, answer!)
+        return
+      }
+      if (!this.waiting.includes(waiter)) return
+      if (kind === 'unknown') this.noteHub(waiter, answer)
+      else waiter.unknown = false
+    }
+    const now = this.options.now()
+    const waitedSec = Math.max(
+      0,
+      Math.floor((now - (waiter.started ?? now)) / 1000),
+    )
+    const details: Record<string, unknown> = {
+      ...(waiter.pool == null ? {} : { pool: waiter.pool }),
+      set: waiter.set,
+      waitedSec,
+    }
+    let message = waiter.reason ?? 'No browser came free'
+    if (waiter.unknown) {
+      message =
+        waiter.hub == null
+          ? "The lease's outcome is unknown"
+          : `The lease's outcome at hub ${waiter.hub} is unknown`
+      if (waiter.hub != null) details.hub = waiter.hub
+    }
+    this.finish(waiter, failure(503, 'BUSY', message, details))
+  }
+
+  /**
+   * Asks for a retry pass: one runs now unless one is running, which runs
+   * once more after it. A tick's pass (the 5 s timer) also tries each
+   * waiter whose last outcome was unknown, and each set's head waiter
+   * while the view is stale.
+   */
+  requestPass(tick = false): void {
+    if (this.stopped || this.waiting.length === 0) return
+    if (this.passing) {
+      this.passAgain = { tick: tick || (this.passAgain?.tick ?? false) }
+      return
+    }
+    void this.pass(tick)
+  }
+
+  /**
+   * A retry pass: the sets from the most capable to the least, each set's
+   * waiters in arrival order, one at a time, only while the view shows a
+   * free browser serving the set that no earlier try of the pass took. On
+   * a tick, a waiter whose last outcome was unknown is tried whatever the
+   * view shows, and with a stale view (unreadable, or older than 2
+   * minutes) each set's head waiter is tried.
+   */
+  private async pass(tick: boolean): Promise<void> {
+    this.passing = true
+    try {
+      const now = this.options.now()
+      const stale =
+        this.mesh.unreadable ||
+        this.mesh.at == null ||
+        now - this.mesh.at > STALE_VIEW_MS
+      const free = defaultSettings()
+      if (!stale)
+        for (const node of this.mesh.nodes.values())
+          for (const set of BROWSER_SETS) free[set] += node.free[set]
+      for (const set of [...BROWSER_SETS].reverse()) {
+        let head = true
+        for (const waiter of this.waiting.filter((w) => w.set === set)) {
+          if (this.stopped) return
+          if (!this.waiting.includes(waiter) || waiter.trying === true) continue
+          const first = head
+          head = false
+          if (tick && waiter.unknown) await this.attempt(waiter)
+          else if (stale) {
+            if (tick && first) await this.attempt(waiter)
+          } else if (takeBrowsers(free, set, 1) === 1)
+            await this.attempt(waiter)
+        }
+      }
+    } catch (error) {
+      this.failed('retry pass', error)
+    } finally {
+      this.passing = false
+    }
+    const again = this.passAgain
+    this.passAgain = undefined
+    if (again != null) this.requestPass(again.tick)
   }
 
   /**
@@ -319,6 +853,25 @@ export class BrowserPools {
    */
   want(): void {
     if (this.waiting.length === 0 || this.stopped) return
+    // A probe that rules out every matching pool fails its set's waiters now.
+    try {
+      for (const set of new Set(this.waiting.map((waiter) => waiter.set))) {
+        const matching = this.matching(set)
+        if (
+          matching.length === 0 ||
+          matching.some(
+            (pool) => this.options.pools.ruledOut(pool, set) == null,
+          )
+        )
+          continue
+        const answer = this.ruledOutAnswer(matching[0]!, set)
+        for (const waiter of this.waiting.filter((w) => w.set === set))
+          this.finish(waiter, answer, false)
+      }
+    } catch (error) {
+      this.failed('probe check', error)
+    }
+    if (this.waiting.length === 0) return
     try {
       const demand: BrowserDemand = {}
       for (const waiter of this.waiting) {
@@ -426,6 +979,7 @@ export class BrowserPools {
     if (engine == null || engine.status().state !== 'running') return
     this.refreshing = true
     this.lastStart = this.clock.now()
+    let grew = false
     // A machine that paired or retired since the last read.
     this.hubs = undefined
     try {
@@ -438,7 +992,7 @@ export class BrowserPools {
           headers: { 'Cache-Control': 'no-cache' },
         }),
       ])
-      if (!this.stopped) this.read(devices, leases)
+      if (!this.stopped) grew = this.read(devices, leases)
     } catch (error) {
       if (!this.stopped) {
         if (!this.mesh.unreadable)
@@ -453,17 +1007,22 @@ export class BrowserPools {
     if (this.stopped) return
     this.want()
     this.arm()
+    // A browser came free: the waiters it can serve are tried.
+    if (grew) this.requestPass()
     if (this.trailing) {
       this.trailing = false
       this.requestRefresh()
     }
   }
 
-  /** Builds the view from the two listings: each pool machine's browsers per set. */
+  /**
+   * Builds the view from the two listings: each pool machine's browsers
+   * per set. True when a node's free browsers of some set grew.
+   */
   private read(
     devicesAnswer: { status: number; body: string },
     leasesAnswer: { status: number; body: string },
-  ): void {
+  ): boolean {
     const devices = listing(devicesAnswer, 'devices')
     const leases = listing(leasesAnswer, 'leases')
     const leased = new Set<string>()
@@ -502,6 +1061,13 @@ export class BrowserPools {
       if (isLeased) node.leased[set]++
       if (offered && !isLeased) node.free[set]++
     }
+    const before = this.mesh.nodes
+    const grew = [...nodes.values()].some((node) =>
+      BROWSER_SETS.some(
+        (set) =>
+          node.free[set] > (before.get(node.fingerprint)?.free[set] ?? 0),
+      ),
+    )
     this.mesh.nodes = nodes
     this.mesh.unreachable = new Set([
       ...devices.unreachable,
@@ -509,6 +1075,7 @@ export class BrowserPools {
     ])
     this.mesh.unreadable = false
     this.mesh.at = this.options.now()
+    return grew
   }
 
   /** Keeps the 5 s timer while a lease waits and the 30 s one while a pool machine is ready; stops each otherwise. */
@@ -527,6 +1094,7 @@ export class BrowserPools {
       this.waitTimer = this.clock.setTimeout(() => {
         this.waitTimer = undefined
         this.requestRefresh()
+        this.requestPass(true)
         this.arm()
       }, WAITING_REFRESH_MS)
     else if (!waiting && this.waitTimer != null) {

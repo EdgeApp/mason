@@ -3,10 +3,17 @@ import {
   request,
   type IncomingHttpHeaders,
   type OutgoingHttpHeaders,
+  type ServerResponse,
 } from 'node:http'
 import { actorPermissions, can, listRefusal } from '../master/permissions.js'
 import type { Actor } from '../master/roles.js'
 import type { Permission } from '../shared/permissions.js'
+import {
+  BROWSER_SET_FEATURES,
+  BROWSER_SETS,
+  type BrowserSet,
+  type LeaseWait,
+} from '../shared/api/testDevices.js'
 import type { EngineStatus } from './engine.js'
 import { clientAddress } from '../master/forward.js'
 import {
@@ -30,6 +37,51 @@ export interface TestDevicesEngine {
   principalKey(): Buffer | undefined
 }
 
+/**
+ * One forwarded request's answer, buffered: the engine's, or the proxy's
+ * own 503 while the engine is not running.
+ */
+export interface TryAnswer {
+  status: number
+  headers: OutgoingHttpHeaders
+  body: Buffer
+}
+
+/**
+ * Forwards a lease body once under a request id, signing a fresh
+ * principal; undefined when the forward could not connect or was cut off.
+ */
+export type LeaseForward = (
+  body: Buffer,
+  requestId: string,
+) => Promise<TryAnswer | undefined>
+
+/** A browser lease the hook answers (`POST leases` with a browser selector). */
+export interface LeaseRequest {
+  actor: Actor
+  /** The least capable set whose features cover the selector's. */
+  set: BrowserSet
+  /** The client's `X-Maestro-Request-Id`, if it sent one. */
+  requestId?: string
+  /** The body, `select.waitSec` removed. */
+  body: Record<string, unknown>
+  /** The bytes each try forwards: the body as sent when it had no `waitSec`. */
+  bytes: Buffer
+  /** `select.waitSec`, checked; undefined when the client gave none. */
+  waitSec?: number
+  /** One try on the node's engine, as this request's caller. */
+  forward: LeaseForward
+  res: ServerResponse
+}
+
+/** The master's browser lease waits (`BrowserPools.hook()`). */
+export interface LeaseHook {
+  /** Answers a browser lease: at once, or once it is granted or gives up. */
+  lease(request: LeaseRequest): Promise<void>
+  /** The actor's own live wait under a request id; undefined when there is none. */
+  wait(actor: Actor, requestId: string): LeaseWait | undefined
+}
+
 export interface TestDevicesOptions {
   /** The node's engine; none when the node runs no engine. */
   engine: () => TestDevicesEngine | undefined
@@ -37,6 +89,95 @@ export interface TestDevicesOptions {
   authenticate: express.RequestHandler
   /** Milliseconds since the epoch, for the principal's times. */
   now?: () => number
+  /**
+   * The master's browser lease waits: `POST leases` is buffered, its
+   * `select.waitSec` checked and stripped, and a browser selector goes to
+   * the hook; `GET leases/waits/<request id>` reads a wait. The host's and
+   * the worker's proxies pass none and stream every request.
+   */
+  leases?: LeaseHook
+}
+
+/** The longest lease body the hook buffers; a longer one streams through. */
+export const LEASE_BODY_LIMIT = 1024 * 1024
+
+/** The longest `select.waitSec`. */
+export const MAX_WAIT_SEC = 1800
+
+/** How long one buffered forward may take before it counts as cut off. */
+const FORWARD_TIMEOUT_MS = 120_000
+
+/** Selector fields that name something other than a browser of a set. */
+const NOT_BROWSER = [
+  'name',
+  'osVersion',
+  'osVersionMin',
+  'osVersionMax',
+  'hub',
+  'location',
+  'provider',
+  'boot',
+]
+
+/**
+ * The browser set a selector asks for, or none when it is no browser
+ * selector: `features` non-empty or `platform: web` (and no other
+ * platform), `kind` absent or `browser`, and nothing that names a device,
+ * a hub, a location, a provider or a boot. The set is the least capable
+ * one whose features cover every feature asked; none covers an unknown
+ * feature.
+ */
+export function browserSelectorSet(select: unknown): BrowserSet | undefined {
+  if (select == null || typeof select !== 'object' || Array.isArray(select))
+    return undefined
+  const fields = select as Record<string, unknown>
+  const features = fields.features
+  const asked =
+    Array.isArray(features) && features.length > 0 ? features : undefined
+  if (asked == null && fields.platform !== 'web') return undefined
+  if (fields.platform != null && fields.platform !== 'web') return undefined
+  if (fields.kind != null && fields.kind !== 'browser') return undefined
+  if (NOT_BROWSER.some((name) => fields[name] != null)) return undefined
+  if (asked != null && !asked.every((feature) => typeof feature === 'string'))
+    return undefined
+  return BROWSER_SETS.find((set) =>
+    (asked ?? []).every((feature) =>
+      (BROWSER_SET_FEATURES[set] as string[]).includes(feature as string),
+    ),
+  )
+}
+
+/** An engine-style failure answer: the envelope and its `X-Maestro-Error-Code`. */
+export function failure(
+  status: number,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): TryAnswer {
+  return {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      'x-maestro-error-code': code,
+    },
+    body: Buffer.from(
+      JSON.stringify({
+        ok: false,
+        error: { code, message, ...(details == null ? {} : { details }) },
+      }),
+    ),
+  }
+}
+
+/** Writes a buffered answer, with extra headers; nothing once the response is gone. */
+export function sendAnswer(
+  res: ServerResponse,
+  answer: TryAnswer,
+  extra: OutgoingHttpHeaders = {},
+): void {
+  if (res.headersSent || res.destroyed) return
+  res.writeHead(answer.status, { ...answer.headers, ...extra })
+  res.end(answer.body)
 }
 
 /** Headers that belong to one connection, never passed along. */
@@ -195,6 +336,274 @@ const subject = (actor: Actor | undefined): string | undefined =>
     ? actor.label
     : undefined
 
+/** Who a request goes to the engine as: the principal's fields but its times. */
+export interface Caller {
+  sub: string
+  role: Actor['role']
+  perms: Permission[]
+  addr?: string
+  label?: string
+}
+
+/** The caller of a request, for each principal signed for it. */
+function callerOf(req: express.Request, actor: Actor, sub: string): Caller {
+  // Node reads a header's bytes as Latin-1; a client sends its label as UTF-8.
+  const header = req.headers[CLIENT_LABEL_HEADER]
+  const raw = Array.isArray(header) ? header[0] : header
+  const label = clientLabel(
+    raw == null ? undefined : Buffer.from(raw, 'latin1').toString('utf8'),
+  )
+  const addr = clientAddress(req)
+  return {
+    sub,
+    role: actor.role,
+    perms: testDevicePerms(actor),
+    ...(addr === '' ? {} : { addr }),
+    ...(label == null ? {} : { label }),
+  }
+}
+
+/** A fresh `X-Mason-Principal` for one request to the engine. */
+function principalFor(
+  key: Buffer,
+  engine: TestDevicesEngine,
+  caller: Caller,
+  now: () => number,
+): string {
+  const iat = Math.floor(now() / 1000)
+  return signPrincipal(key, {
+    sub: caller.sub,
+    role: caller.role,
+    perms: caller.perms,
+    node: engine.name,
+    iat,
+    exp: iat + PRINCIPAL_LIFETIME_S,
+    ...(caller.addr == null ? {} : { addr: caller.addr }),
+    ...(caller.label == null ? {} : { label: caller.label }),
+  })
+}
+
+/** Why the engine cannot take a request now (none, missing, not running), as the proxy answers it. */
+function engineRefusal(
+  engine: TestDevicesEngine | undefined,
+): { status: number; body: Record<string, unknown> } | undefined {
+  if (engine == null)
+    return { status: 503, body: { error: 'This node has no device engine' } }
+  const { state } = engine.status()
+  if (state === 'missing')
+    return {
+      status: 503,
+      body: {
+        error: 'This node has no device engine: mason-engine was not found',
+        engine: { state },
+      },
+    }
+  if (state !== 'running' || engine.principalKey() == null)
+    return {
+      status: 503,
+      body: { error: `The device engine is ${state}`, engine: { state } },
+    }
+  return undefined
+}
+
+/**
+ * Forwards one buffered request to the engine's front socket as the
+ * caller, under a freshly signed principal, and buffers its answer. While
+ * the engine is not running the answer is the proxy's own 503. Undefined
+ * when the forward could not connect, was cut off or took too long.
+ */
+export async function forwardOnce(
+  engine: TestDevicesEngine | undefined,
+  caller: Caller,
+  headers: OutgoingHttpHeaders,
+  body: Buffer,
+  options: { path: string; now: () => number; timeoutMs?: number },
+): Promise<TryAnswer | undefined> {
+  const refused = engineRefusal(engine)
+  const key = engine?.principalKey()
+  if (refused != null || engine == null || key == null)
+    return {
+      status: refused?.status ?? 503,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: Buffer.from(JSON.stringify(refused?.body ?? {})),
+    }
+  const out: OutgoingHttpHeaders = { ...headers }
+  delete out['transfer-encoding']
+  out['content-length'] = String(body.length)
+  out[PRINCIPAL_HEADER] = principalFor(key, engine, caller, options.now)
+  return await new Promise((resolve) => {
+    const upstream = request({
+      socketPath: engine.paths.front,
+      method: 'POST',
+      path: options.path,
+      headers: out,
+      timeout: options.timeoutMs ?? FORWARD_TIMEOUT_MS,
+    })
+    upstream.on('response', (answer) => {
+      const chunks: Buffer[] = []
+      answer.on('data', (chunk: Buffer) => chunks.push(chunk))
+      answer.on('end', () => {
+        // A connection cut before the whole body came is no answer.
+        if (!answer.complete) return resolve(undefined)
+        resolve({
+          status: answer.statusCode ?? 502,
+          headers: endToEnd(answer.headers),
+          body: Buffer.concat(chunks),
+        })
+      })
+      answer.on('error', () => resolve(undefined))
+      answer.on('aborted', () => resolve(undefined))
+    })
+    upstream.on('timeout', () => upstream.destroy(new Error('timed out')))
+    upstream.on('error', () => resolve(undefined))
+    upstream.end(body)
+  })
+}
+
+/**
+ * Streams a request to the engine's front socket and its answer back,
+ * unbuffered, under a signed principal; `prefix` is body already read.
+ */
+function stream(
+  req: express.Request,
+  res: express.Response,
+  to: {
+    engine: TestDevicesEngine
+    key: Buffer
+    caller: Caller
+    now: () => number
+    prefix?: Buffer[]
+  },
+): void {
+  const headers = endToEnd(req.headers, STRIPPED)
+  headers[PRINCIPAL_HEADER] = principalFor(to.key, to.engine, to.caller, to.now)
+  // A body with no length is framed again for the engine: Node chunks a
+  // GET or DELETE body only when told to, and would otherwise write its
+  // bytes unframed onto the kept-alive connection.
+  if (req.headers['transfer-encoding'] != null) {
+    delete headers['content-length']
+    headers['transfer-encoding'] = 'chunked'
+  }
+  const upstream = request({
+    socketPath: to.engine.paths.front,
+    method: req.method,
+    path: '/v1' + req.url,
+    headers,
+  })
+  upstream.on('response', (answer) => {
+    res.writeHead(answer.statusCode ?? 502, endToEnd(answer.headers))
+    // Events and stream fragments go out as they come.
+    res.flushHeaders()
+    answer.pipe(res)
+    answer.on('error', () => res.destroy())
+  })
+  upstream.on('error', () => {
+    if (!res.headersSent)
+      res.status(502).json({ error: 'The device engine did not answer' })
+    else res.destroy()
+  })
+  // A client that leaves ends the engine's request.
+  res.on('close', () => {
+    if (!res.writableFinished) upstream.destroy()
+  })
+  for (const chunk of to.prefix ?? []) upstream.write(chunk)
+  req.pipe(upstream)
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value != null && typeof value === 'object' && !Array.isArray(value)
+
+/**
+ * A buffered `POST leases` on the master: `select.waitSec` is checked and
+ * removed, a browser selector goes to the hook, and anything else (a body
+ * that is not JSON, has no selector, or names a device) is forwarded once,
+ * byte for byte unless `waitSec` was removed.
+ */
+async function leaseBody(
+  req: express.Request,
+  res: express.Response,
+  context: {
+    actor: Actor
+    caller: Caller
+    hook: LeaseHook
+    bytes: Buffer
+    engine: () => TestDevicesEngine | undefined
+    now: () => number
+  },
+): Promise<void> {
+  const path = '/v1' + req.url
+  const headers = endToEnd(req.headers, STRIPPED)
+  const once = async (
+    body: Buffer,
+    sent: OutgoingHttpHeaders,
+  ): Promise<TryAnswer | undefined> =>
+    await forwardOnce(context.engine(), context.caller, sent, body, {
+      path,
+      now: context.now,
+    })
+  const forwardAsIs = async (body: Buffer): Promise<void> => {
+    const answer = await once(body, headers)
+    if (answer != null) sendAnswer(res, answer)
+    else if (!res.headersSent)
+      res.status(502).json({ error: 'The device engine did not answer' })
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(context.bytes.toString('utf8'))
+  } catch {
+    parsed = undefined
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.select)) {
+    await forwardAsIs(context.bytes)
+    return
+  }
+  let body = parsed
+  let bytes = context.bytes
+  let waitSec: number | undefined
+  if ('waitSec' in parsed.select) {
+    const value = parsed.select.waitSec
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > MAX_WAIT_SEC
+    ) {
+      sendAnswer(res, failure(400, 'USAGE', WAIT_SEC_USAGE))
+      return
+    }
+    waitSec = value
+    const select = { ...parsed.select }
+    delete select.waitSec
+    body = { ...parsed, select }
+    bytes = Buffer.from(JSON.stringify(body))
+  }
+  const set = body.device == null ? browserSelectorSet(body.select) : undefined
+  if (set == null) {
+    await forwardAsIs(bytes)
+    return
+  }
+  const header = req.headers['x-maestro-request-id']
+  const sent = Array.isArray(header) ? header[0] : header
+  delete headers['x-maestro-request-id']
+  await context.hook.lease({
+    actor: context.actor,
+    set,
+    ...(sent == null || sent === '' ? {} : { requestId: sent }),
+    body,
+    bytes,
+    ...(waitSec == null ? {} : { waitSec }),
+    forward: async (tried, requestId) =>
+      await once(tried, { ...headers, 'x-maestro-request-id': requestId }),
+    res,
+  })
+}
+
+/** `select.waitSec` must be a whole number of seconds from 0 to 1800. */
+const WAIT_SEC_USAGE = `select.waitSec is a whole number of seconds from 0 to ${MAX_WAIT_SEC}`
+
+/** `GET leases/waits/<request id>`, the master's read of a wait. */
+const WAITS = /^leases\/waits\/[^/]+$/
+
 /**
  * `/api/v2/test-devices/<path>`: the node's engine's `/v1/<path>` on its
  * front socket, the query string unchanged, after the role's own
@@ -204,7 +613,9 @@ const subject = (actor: Actor | undefined): string | undefined =>
  * not.
  * Bodies stream both ways unbuffered, so events and the screen stream
  * reach the client as the engine writes them, and a client that leaves
- * ends the engine's request.
+ * ends the engine's request. With a lease hook (the master's), `POST
+ * leases` is buffered instead (`leaseBody`), and `GET leases/waits/<id>`
+ * reads the hook's wait.
  */
 export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
   const now = options.now ?? Date.now
@@ -226,76 +637,61 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       res.status(403).json({ error: refused })
       return
     }
+    const hook = options.leases
+    if (hook != null && req.method === 'GET' && WAITS.test(target)) {
+      const requestId = target.slice('leases/waits/'.length)
+      const wait = hook.wait(actor, requestId)
+      if (wait == null)
+        sendAnswer(
+          res,
+          failure(
+            404,
+            'NOT_FOUND',
+            `No browser lease of yours waits under request id ${requestId}`,
+          ),
+        )
+      else res.status(200).json({ ok: true, wait })
+      return
+    }
     const engine = options.engine()
-    if (engine == null) {
-      res.status(503).json({ error: 'This node has no device engine' })
+    const blocked = engineRefusal(engine)
+    const key = engine?.principalKey()
+    if (blocked != null || engine == null || key == null) {
+      res.status(blocked?.status ?? 503).json(blocked?.body)
       return
     }
-    const { state } = engine.status()
-    const key = engine.principalKey()
-    if (state === 'missing') {
-      res.status(503).json({
-        error: 'This node has no device engine: mason-engine was not found',
-        engine: { state },
+    const caller = callerOf(req, actor, sub)
+    if (hook == null || req.method !== 'POST' || target !== 'leases') {
+      stream(req, res, { engine, key, caller, now })
+      return
+    }
+    // A lease body is read whole, up to 1 MB; a longer one streams through.
+    const chunks: Buffer[] = []
+    let size = 0
+    const onData = (chunk: Buffer): void => {
+      chunks.push(chunk)
+      size += chunk.length
+      if (size <= LEASE_BODY_LIMIT) return
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.pause()
+      stream(req, res, { engine, key, caller, now, prefix: chunks })
+    }
+    const onEnd = (): void => {
+      leaseBody(req, res, {
+        actor,
+        caller,
+        hook,
+        bytes: Buffer.concat(chunks),
+        engine: options.engine,
+        now,
+      }).catch(() => {
+        if (!res.headersSent)
+          res.status(500).json({ error: 'The lease could not be placed' })
       })
-      return
     }
-    if (state !== 'running' || key == null) {
-      res.status(503).json({
-        error: `The device engine is ${state}`,
-        engine: { state },
-      })
-      return
-    }
-    const iat = Math.floor(now() / 1000)
-    const headers = endToEnd(req.headers, STRIPPED)
-    // Node reads a header's bytes as Latin-1; a client sends its label as UTF-8.
-    const header = req.headers[CLIENT_LABEL_HEADER]
-    const raw = Array.isArray(header) ? header[0] : header
-    const label = clientLabel(
-      raw == null ? undefined : Buffer.from(raw, 'latin1').toString('utf8'),
-    )
-    const addr = clientAddress(req)
-    headers[PRINCIPAL_HEADER] = signPrincipal(key, {
-      sub,
-      role: actor.role,
-      perms: testDevicePerms(actor),
-      node: engine.name,
-      iat,
-      exp: iat + PRINCIPAL_LIFETIME_S,
-      ...(addr === '' ? {} : { addr }),
-      ...(label == null ? {} : { label }),
-    })
-    // A body with no length is framed again for the engine: Node chunks a
-    // GET or DELETE body only when told to, and would otherwise write its
-    // bytes unframed onto the kept-alive connection.
-    if (req.headers['transfer-encoding'] != null) {
-      delete headers['content-length']
-      headers['transfer-encoding'] = 'chunked'
-    }
-    const upstream = request({
-      socketPath: engine.paths.front,
-      method: req.method,
-      path: '/v1' + req.url,
-      headers,
-    })
-    upstream.on('response', (answer) => {
-      res.writeHead(answer.statusCode ?? 502, endToEnd(answer.headers))
-      // Events and stream fragments go out as they come.
-      res.flushHeaders()
-      answer.pipe(res)
-      answer.on('error', () => res.destroy())
-    })
-    upstream.on('error', () => {
-      if (!res.headersSent)
-        res.status(502).json({ error: 'The device engine did not answer' })
-      else res.destroy()
-    })
-    // A client that leaves ends the engine's request.
-    res.on('close', () => {
-      if (!res.writableFinished) upstream.destroy()
-    })
-    req.pipe(upstream)
+    req.on('data', onData)
+    req.on('end', onEnd)
   })
   return router
 }

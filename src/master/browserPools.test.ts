@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
+import type { ServerResponse } from 'node:http'
 import path from 'node:path'
 import { afterEach, describe, it } from 'mocha'
-import {
-  EngineSupervisor,
-  type EngineClock,
-  type EngineEvent,
-} from '../node/engine.js'
+import { EngineSupervisor, type EngineEvent } from '../node/engine.js'
 import {
   fakeAdminRequests,
   fakeClosedEventStreams,
@@ -19,9 +17,19 @@ import {
   type FakeAdminRequest,
 } from '../test/fakeEngine.js'
 import { until } from '../test/deviceFarmMaster.js'
+import { FakeClock } from '../test/fakeClock.js'
+import {
+  failure,
+  type LeaseForward,
+  type LeaseRequest,
+  type TryAnswer,
+} from '../node/testDevices.js'
 import {
   BrowserPools,
   READY_REFRESH_MS,
+  REPLAY_MS,
+  STALE_VIEW_MS,
+  tryKind,
   WAITING_REFRESH_MS,
   type BrowserPoolsEngine,
   type BrowserPoolsOptions,
@@ -33,43 +41,6 @@ import type {
   PoolSetting,
 } from './cloud/pools.js'
 import type { BrowserSet } from '../shared/api/testDevices.js'
-
-/** Timers that run only when the test moves the clock. */
-class FakeClock implements EngineClock {
-  time = 0
-  private timers: Array<{ at: number; run: () => void; id: number }> = []
-  private next = 1
-  now(): number {
-    return this.time
-  }
-  setTimeout(run: () => void, ms: number): unknown {
-    const id = this.next++
-    this.timers.push({ at: this.time + ms, run, id })
-    return id
-  }
-  clearTimeout(handle: unknown): void {
-    this.timers = this.timers.filter((timer) => timer.id !== handle)
-  }
-  /** The waits pending, soonest first, relative to now. */
-  pending(): number[] {
-    return this.timers
-      .map((timer) => timer.at - this.time)
-      .sort((a, b) => a - b)
-  }
-  advance(ms: number): void {
-    const end = this.time + ms
-    for (;;) {
-      const due = this.timers
-        .filter((timer) => timer.at <= end)
-        .sort((a, b) => a.at - b.at || a.id - b.id)[0]
-      if (due == null) break
-      this.timers = this.timers.filter((timer) => timer !== due)
-      this.time = due.at
-      due.run()
-    }
-    this.time = end
-  }
-}
 
 const sleep = async (ms: number): Promise<void> =>
   await new Promise((resolve) => setTimeout(resolve, ms))
@@ -107,7 +78,9 @@ interface Stub {
   answer: Partial<Record<BrowserSet, BrowserDemandAnswer>>
   pushes: string[]
   prunes: number
-  throwOn?: 'demand' | 'prune' | 'nodes'
+  /** The probe records' reasons, by `<pool>/<set>`. */
+  ruled: Record<string, string>
+  throwOn?: 'demand' | 'prune' | 'nodes' | 'ruled'
 }
 
 interface Rig {
@@ -170,6 +143,7 @@ async function rig(
     answer: {},
     pushes: [],
     prunes: 0,
+    ruled: {},
   }
   const clock = new FakeClock()
   const delivered: EngineEvent[] = []
@@ -245,6 +219,10 @@ async function rig(
       pruneProbes: () => {
         if (stub.throwOn === 'prune') throw new Error('the state index is gone')
         stub.prunes++
+      },
+      ruledOut: (pool, set) => {
+        if (stub.throwOn === 'ruled') throw new Error('the records are gone')
+        return stub.ruled[`${pool.name}/${set}`]
       },
     },
     registry: {
@@ -476,6 +454,7 @@ describe('Browser pools: the mesh view', function () {
         liveBrowserNodes: (): [] => [],
         browserDemand: (): Record<string, never> => ({}),
         pruneProbes: (): void => {},
+        ruledOut: (): undefined => undefined,
       },
       registry: { get: (): undefined => undefined },
       nodeDevices: { schedulePush: (): void => {} },
@@ -708,7 +687,11 @@ describe('Browser pools: bounded reads', function () {
     ])
     await sleep(300)
     assert.equal(meshReads(r), before)
-    assert.equal(r.bp.waiters().length, 1, 'only the one added before stop')
+    assert.equal(
+      r.bp.waiters().length,
+      0,
+      'the one added before stop was answered, and none is added after',
+    )
     assert.deepEqual(r.stub.pushes, [])
   })
 
@@ -850,5 +833,711 @@ describe('Browser pools: waiters and demand', function () {
     } finally {
       delete HUBS['fp-web-3']
     }
+  })
+})
+
+/** A response a wait answers: what it got, and a client that leaves. */
+class FakeResponse extends EventEmitter {
+  headersSent = false
+  destroyed = false
+  writableFinished = false
+  status?: number
+  headers: Record<string, unknown> = {}
+  text?: string
+  writeHead(status: number, headers: Record<string, unknown>): this {
+    this.status = status
+    this.headers = { ...headers }
+    this.headersSent = true
+    return this
+  }
+  end(body: Buffer | string): this {
+    this.text = String(body)
+    this.writableFinished = true
+    this.emit('close')
+    return this
+  }
+  /** The client leaves before its answer. */
+  leave(): void {
+    this.destroyed = true
+    this.emit('close')
+  }
+  json(): {
+    ok?: boolean
+    lease?: { device: string }
+    error?: { code: string; message: string; details?: unknown }
+  } {
+    return JSON.parse(this.text ?? 'null') as never
+  }
+}
+
+const ADMIN = { role: 'admin', label: 'account:1' } as const
+const LEASE_ONLY = {
+  role: 'admin',
+  label: 'key:2',
+  permissions: ['testDevices.lease', 'testDevices.read'],
+} as const
+
+/** A grant of a browser, as the engine answers it. */
+const grant = (device: string): TryAnswer => ({
+  status: 200,
+  headers: { 'content-type': 'application/json' },
+  body: Buffer.from(
+    JSON.stringify({ ok: true, lease: { id: `lease-${device}`, device } }),
+  ),
+})
+const miss = (): TryAnswer =>
+  failure(404, 'DEVICE_NOT_FOUND', 'no free device matches the selector')
+const unknownAt = (hub: string): TryAnswer =>
+  failure(
+    503,
+    'PEER_UNAVAILABLE',
+    `lease outcome at hub ${hub} is unknown; retry with the same request id`,
+    { hub },
+  )
+
+/** Every try forwarded, by request id, in order. */
+let tried: string[] = []
+
+/**
+ * A browser lease through the hook. Its tries answer from `answers` in
+ * order, the last repeating; a function is called for each.
+ */
+function lease(
+  r: Rig,
+  options: {
+    answers: Array<
+      TryAnswer | undefined | (() => Promise<TryAnswer | undefined>)
+    >
+    set?: BrowserSet
+    requestId?: string
+    waitSec?: number
+    actor?: { role: string; label: string; permissions?: readonly string[] }
+  },
+): { res: FakeResponse; done: Promise<void> } {
+  const res = new FakeResponse()
+  const queue = [...options.answers]
+  const forward: LeaseForward = async (_body, requestId) => {
+    tried.push(requestId)
+    const next = queue.length > 1 ? queue.shift() : queue[0]
+    return typeof next === 'function' ? await next() : next
+  }
+  const request: LeaseRequest = {
+    actor: (options.actor ?? ADMIN) as never,
+    set: options.set ?? 'generic',
+    ...(options.requestId == null ? {} : { requestId: options.requestId }),
+    body: { select: { platform: 'web' } },
+    bytes: Buffer.from('{"select":{"platform":"web"}}'),
+    ...(options.waitSec == null ? {} : { waitSec: options.waitSec }),
+    forward,
+    res: res as unknown as ServerResponse,
+  }
+  return { res, done: r.bp.hook().lease(request) }
+}
+
+/** Two generic browsers on web-1, `leased` of them leased. */
+const webListing = (
+  leased: number[],
+): { devices: unknown[]; leases: unknown[] } => ({
+  devices: [
+    browser('browser-generic-1@web-1'),
+    browser('browser-generic-2@web-1'),
+  ],
+  leases: leased.map((n) => ({
+    id: `l${n}`,
+    device: `browser-generic-${n}@web-1`,
+  })),
+})
+
+/** Re-reads the view after the listing changed. */
+async function reread(r: Rig): Promise<void> {
+  const n = (r.done['/v1/leases'] ?? 0) + 1
+  r.clock.advance(1000)
+  r.bp.requestRefresh()
+  await r.refreshed(n)
+}
+
+const DO_WEB = {
+  ...WEB,
+  name: 'do-web',
+  provider: 'digitalocean',
+  account: 'acct',
+} as unknown as PoolSetting
+const HEVC_WEB = {
+  ...WEB,
+  name: 'hevc-web',
+  browsers: { ...ALL_ZERO, hevc: 1 },
+} as unknown as PoolSetting
+const GPU_WEB = {
+  ...WEB,
+  name: 'gpu-web',
+  browsers: { ...ALL_ZERO, gpu: 1 },
+} as unknown as PoolSetting
+
+describe('Browser pools: the lease hook', function () {
+  this.timeout(60_000)
+  afterEach(async () => {
+    for (const r of rigs) await r.close()
+    rigs = []
+    tried = []
+  })
+
+  it('sorts a try’s answer: a grant, a definite miss, an unknown outcome, or any other final answer', () => {
+    assert.equal(tryKind(grant('b@h')), 'grant')
+    assert.equal(tryKind(miss()), 'miss')
+    assert.equal(tryKind(failure(409, 'DEVICE_IN_USE', 'in use')), 'miss')
+    assert.equal(tryKind(unknownAt('h')), 'unknown')
+    assert.equal(
+      tryKind(failure(503, 'DAEMON_UNAVAILABLE', 'no daemon')),
+      'unknown',
+    )
+    assert.equal(tryKind(undefined), 'unknown')
+    // The proxy's own 503 while the engine restarts, and a bare 502.
+    const bare = (status: number, body: string): TryAnswer => ({
+      status,
+      headers: {},
+      body: Buffer.from(body),
+    })
+    assert.equal(
+      tryKind(bare(503, '{"error":"The device engine is stopped"}')),
+      'unknown',
+    )
+    assert.equal(tryKind(bare(502, '<html>')), 'unknown')
+    for (const code of ['USAGE', 'BUSY', 'FORBIDDEN', 'INTERNAL'])
+      assert.equal(tryKind(failure(400, code, code)), 'final', code)
+    assert.equal(tryKind(bare(500, '{"ok":false,"error":"x"}')), 'unknown')
+    assert.equal(tryKind(bare(400, 'not json')), 'final')
+  })
+
+  it('answers at once a grant, a final answer, a miss with no matching pool or waitSec 0, and an unknown outcome that cannot wait; the first try is <id>.1, or mason-wait-<uuid>.1', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    // No pool offers gpu: the engine's miss.
+    const gpu = lease(r, { set: 'gpu', requestId: 'g', answers: [miss()] })
+    await gpu.done
+    assert.equal(gpu.res.status, 404)
+    assert.equal(gpu.res.json().error?.code, 'DEVICE_NOT_FOUND')
+    const zero = lease(r, { requestId: 'z', waitSec: 0, answers: [miss()] })
+    await zero.done
+    assert.equal(zero.res.status, 404)
+    const unknown = lease(r, {
+      requestId: 'u',
+      waitSec: 0,
+      answers: [unknownAt('web-1')],
+    })
+    await unknown.done
+    assert.equal(unknown.res.status, 503)
+    assert.equal(unknown.res.json().error?.code, 'PEER_UNAVAILABLE')
+    const granted = lease(r, { answers: [grant('browser-generic-1@web-1')] })
+    await granted.done
+    assert.equal(granted.res.status, 200)
+    const usage = lease(r, {
+      requestId: 'x',
+      answers: [failure(400, 'USAGE', 'ttlSec is over every cap')],
+    })
+    await usage.done
+    assert.equal(usage.res.status, 400)
+    // A forward that never connected, with nothing to wait on, is the proxy's 502.
+    const cut = lease(r, { set: 'gpu', requestId: 'c', answers: [undefined] })
+    await cut.done
+    assert.equal(cut.res.status, 502)
+    assert.equal(tried.length, 6)
+    assert.deepEqual(
+      [tried[0], tried[1], tried[2], tried[4], tried[5]],
+      ['g.1', 'z.1', 'u.1', 'x.1', 'c.1'],
+    )
+    assert.match(tried[3]!, /^mason-wait-[0-9a-f-]{36}\.1$/)
+    assert.equal(r.bp.waiters().length, 0)
+  })
+
+  it('a miss waits, and refreshes that free browsers grant the waiters in FIFO order, k forwards for k free browsers; each id advances only after a miss, and a grant marks its browser leased with no read', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, webListing([1, 2]))
+    r.engine.start()
+    await r.refreshed(1)
+    r.stub.answer = {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    }
+    const ids = ['a', 'b', 'c', 'd']
+    const leases = ids.map((id, index) =>
+      lease(r, {
+        requestId: id,
+        answers: [miss(), grant(`browser-generic-${(index % 2) + 1}@web-1`)],
+      }),
+    )
+    for (const entry of leases) await entry.done
+    assert.deepEqual(
+      r.bp.waiters().map((waiter) => waiter.requestId),
+      ids,
+    )
+    assert.equal(r.bp.waiters()[0]!.reason, 'Starting 1 web machine')
+    assert.deepEqual(tried, ['a.1', 'b.1', 'c.1', 'd.1'])
+    // Both browsers come free: two forwards, to a and b.
+    setFakeAdminListing(r.home, webListing([]))
+    await reread(r)
+    await until(() => leases[1]!.res.status != null, 5000, 'b’s grant')
+    assert.deepEqual(tried.slice(4), ['a.2', 'b.2'])
+    assert.equal(leases[0]!.res.status, 200)
+    assert.equal(leases[0]!.res.json().lease?.device, 'browser-generic-1@web-1')
+    assert.equal(leases[2]!.res.status, undefined)
+    // The grants marked both browsers leased, with no read.
+    const reads = r.done['/v1/leases']
+    const node = r.bp.view().nodes.get('fp-web-1')!
+    assert.equal(node.free.generic, 0)
+    assert.equal(node.leased.generic, 2)
+    assert.equal(r.done['/v1/leases'], reads)
+    // One comes free: c alone is tried.
+    setFakeAdminListing(r.home, webListing([2]))
+    await reread(r)
+    await until(() => leases[2]!.res.status != null, 5000, 'c’s grant')
+    await sleep(20)
+    assert.deepEqual(tried.slice(6), ['c.2'])
+    assert.deepEqual(
+      r.bp.waiters().map((waiter) => waiter.requestId),
+      ['d'],
+    )
+  })
+
+  it('joins a live wait under the same actor and id, replays its grant for 10 minutes, and drops a wait whose client left', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, webListing([1, 2]))
+    r.engine.start()
+    await r.refreshed(1)
+    const first = lease(r, {
+      requestId: 'j',
+      answers: [miss(), grant('browser-generic-1@web-1')],
+    })
+    await first.done
+    const second = lease(r, { requestId: 'j', answers: [miss()] })
+    await second.done
+    // Another actor's lease under the same id is its own.
+    const other = lease(r, {
+      requestId: 'j',
+      actor: LEASE_ONLY,
+      answers: [miss()],
+    })
+    await other.done
+    assert.equal(r.bp.waiters().length, 2)
+    assert.deepEqual(tried, ['j.1', 'j.1'])
+    setFakeAdminListing(r.home, webListing([2]))
+    await reread(r)
+    await until(() => second.res.status != null, 5000, 'the grant')
+    assert.equal(first.res.status, 200)
+    assert.equal(second.res.text, first.res.text)
+    // The same actor and id again: the grant, replayed, with no try.
+    const count = tried.length
+    const replayed = lease(r, { requestId: 'j', answers: [miss()] })
+    await replayed.done
+    assert.equal(replayed.res.status, 200)
+    assert.equal(replayed.res.headers['X-Maestro-Replayed'], 'true')
+    assert.equal(replayed.res.text, first.res.text)
+    assert.equal(tried.length, count)
+    // After 10 minutes, the same id starts anew.
+    r.clock.advance(REPLAY_MS + 1)
+    const fresh = lease(r, {
+      requestId: 'j',
+      waitSec: 0,
+      answers: [miss()],
+    })
+    await fresh.done
+    assert.equal(fresh.res.status, 404)
+    assert.equal(tried.at(-1), 'j.1')
+    // The other actor's client leaves: its wait is dropped.
+    other.res.leave()
+    assert.equal(r.bp.waiters().length, 0)
+    // A joined wait stays while one of its clients is left.
+    const a = lease(r, { requestId: 'k', answers: [miss()] })
+    await a.done
+    const b = lease(r, { requestId: 'k', answers: [miss()] })
+    await b.done
+    a.res.leave()
+    assert.equal(r.bp.waiters().length, 1)
+    b.res.leave()
+    assert.equal(r.bp.waiters().length, 0)
+  })
+
+  it('a client that leaves during the first try leaves no wait', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    let release: (answer: TryAnswer) => void = () => {}
+    const held = new Promise<TryAnswer>((resolve) => (release = resolve))
+    const entry = lease(r, {
+      requestId: 'l',
+      answers: [async (): Promise<TryAnswer> => await held],
+    })
+    entry.res.leave()
+    release(miss())
+    await entry.done
+    assert.equal(r.bp.waiters().length, 0)
+    assert.equal(entry.res.status, undefined)
+  })
+
+  it('a join that arrives during the first try joins the wait it becomes', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    let release: (answer: TryAnswer) => void = () => {}
+    const held = new Promise<TryAnswer>((resolve) => (release = resolve))
+    const first = lease(r, {
+      requestId: 'h',
+      answers: [async (): Promise<TryAnswer> => await held],
+    })
+    const second = lease(r, { requestId: 'h', answers: [miss()] })
+    await second.done
+    assert.equal(r.bp.waiters().length, 1)
+    release(miss())
+    await first.done
+    assert.equal(r.bp.waiters().length, 1)
+    assert.equal(r.bp.waiters()[0]!.responses.size, 2)
+  })
+
+  it('at its deadline a wait answers 503 BUSY with its last reason and details; 50 waiters with no free browser make no forward on a tick', async () => {
+    const r = await rig({ start: false, pools: [WEB, HEVC_WEB] })
+    setFakeAdminListing(r.home, webListing([1, 2]))
+    r.engine.start()
+    await r.refreshed(1)
+    const reasons: Array<[BrowserSet, string, string]> = [
+      ['generic', 'web', 'Waiting for a web machine to start'],
+      ['gpu', 'hevc-web', 'The hevc-web pool is at its 2-machine limit'],
+      ['hevc', 'hevc-web', 'The monthly cloud budget of $0 is spent'],
+    ]
+    r.stub.answer = Object.fromEntries(
+      reasons.map(([set, pool, reason]) => [set, { pool, reason }]),
+    )
+    const waits = []
+    for (const [set] of reasons) {
+      const entry = lease(r, {
+        set,
+        requestId: `t-${set}`,
+        waitSec: 60,
+        answers: [miss()],
+      })
+      await entry.done
+      waits.push(entry)
+    }
+    for (let index = 0; index < 47; index++) {
+      const entry = lease(r, {
+        requestId: `many-${index}`,
+        actor: { role: 'admin', label: `key:${index}` },
+        waitSec: 600,
+        answers: [miss()],
+      })
+      await entry.done
+    }
+    assert.equal(r.bp.waiters().length, 50)
+    const before = tried.length
+    r.clock.advance(WAITING_REFRESH_MS)
+    await sleep(50)
+    assert.equal(tried.length, before, 'no forward on a tick')
+    r.clock.advance(60_000 - WAITING_REFRESH_MS)
+    for (const [index, entry] of waits.entries()) {
+      const [set, pool, reason] = reasons[index]!
+      assert.equal(entry.res.status, 503)
+      assert.equal(entry.res.headers['x-maestro-error-code'], 'BUSY')
+      assert.deepEqual(entry.res.json().error, {
+        code: 'BUSY',
+        message: reason,
+        details: { pool, set, waitedSec: 60 },
+      })
+    }
+    assert.equal(r.bp.waiters().length, 47)
+  })
+
+  it('an unknown outcome waits and keeps its id; it is tried on each tick with no free browser while a missed one is not, and at the deadline once more: a grant answers, a second unknown is BUSY naming the hub', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, webListing([1, 2]))
+    r.engine.start()
+    await r.refreshed(1)
+    const missed = lease(r, { requestId: 'm', answers: [miss()] })
+    await missed.done
+    const lost = lease(r, {
+      requestId: 'u',
+      waitSec: 10,
+      answers: [unknownAt('web-1')],
+    })
+    await lost.done
+    let late = false
+    const found = lease(r, {
+      requestId: 'v',
+      waitSec: 10,
+      answers: [
+        unknownAt('web-1'),
+        async (): Promise<TryAnswer> =>
+          late ? grant('browser-generic-2@web-1') : unknownAt('web-1'),
+      ],
+    })
+    await found.done
+    assert.deepEqual(tried, ['m.1', 'u.1', 'v.1'])
+    r.clock.advance(WAITING_REFRESH_MS)
+    await until(() => tried.length === 5, 5000, 'the tick’s tries')
+    assert.deepEqual(tried.slice(3).sort(), ['u.1', 'v.1'])
+    late = true
+    r.clock.advance(10_000 - WAITING_REFRESH_MS)
+    await until(
+      () => lost.res.status != null && found.res.status != null,
+      5000,
+      'the deadlines',
+    )
+    assert(tried.slice(5).every((id) => id === 'u.1' || id === 'v.1'))
+    assert(!tried.includes('m.2'))
+    assert.equal(found.res.status, 200)
+    assert.equal(lost.res.status, 503)
+    assert.deepEqual(lost.res.json().error, {
+      code: 'BUSY',
+      message: "The lease's outcome at hub web-1 is unknown",
+      details: { set: 'generic', waitedSec: 10, hub: 'web-1' },
+    })
+    assert.equal(missed.res.status, undefined)
+  })
+
+  it('a deadline that passes during a try is met after it', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    // A stale view: a tick tries the head waiter.
+    r.clock.advance(STALE_VIEW_MS + 1)
+    let release: (answer: TryAnswer) => void = () => {}
+    const held = new Promise<TryAnswer>((resolve) => (release = resolve))
+    const entry = lease(r, {
+      requestId: 'd',
+      waitSec: 6,
+      answers: [miss(), async (): Promise<TryAnswer> => await held],
+    })
+    await entry.done
+    r.clock.advance(WAITING_REFRESH_MS)
+    await until(() => tried.length === 2, 5000, 'the held try')
+    r.clock.advance(2000)
+    assert.equal(entry.res.status, undefined)
+    release(unknownAt('web-2'))
+    await until(() => entry.res.status != null, 5000, 'the deadline')
+    assert.deepEqual(tried, ['d.1', 'd.2', 'd.2'])
+    assert.equal(
+      entry.res.json().error?.message,
+      "The lease's outcome at hub web-2 is unknown",
+    )
+  })
+
+  it('every matching pool ruled out by its probe is 404 with its reason, at once or when the probe lands; one left open keeps the wait', async () => {
+    const r = await rig({ pools: [WEB, GPU_WEB] })
+    await r.refreshed(1)
+    const reason =
+      "The gpu-web pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack"
+    r.stub.ruled['gpu-web/gpu'] = reason
+    const now = lease(r, { set: 'gpu', requestId: 'n', answers: [miss()] })
+    await now.done
+    assert.equal(now.res.status, 404)
+    assert.deepEqual(now.res.json().error, {
+      code: 'DEVICE_NOT_FOUND',
+      message: reason,
+      details: { pool: 'gpu-web', set: 'gpu' },
+    })
+    // A generic wait on both pools; the first probe rules out one, then both.
+    const early = lease(r, { requestId: 'e', answers: [miss()] })
+    await early.done
+    r.stub.ruled['gpu-web/generic'] = 'gpu-web offers no generic'
+    r.bp.want()
+    assert.equal(early.res.status, undefined)
+    r.stub.ruled['web/generic'] = "The web pool's machines found no browser"
+    r.bp.want()
+    assert.equal(early.res.status, 404)
+    assert.equal(
+      early.res.json().error?.message,
+      "The web pool's machines found no browser",
+    )
+    assert.equal(r.bp.waiters().length, 0)
+    // A record that cannot be read is logged, and nothing fails.
+    const kept = lease(r, { requestId: 'k', answers: [miss()] })
+    delete r.stub.ruled['web/generic']
+    await kept.done
+    r.stub.throwOn = 'ruled'
+    r.bp.want()
+    assert(
+      r.lines.includes(
+        'Browser pools: the probe check failed: the records are gone',
+      ),
+    )
+    assert.equal(r.bp.waiters().length, 1)
+  })
+
+  it('starting a paid machine needs testDevices.cloud: 403 on paid pools alone, a wait with it, on a VM-host pool, or on a running paid machine', async () => {
+    const r = await rig({ pools: [DO_WEB] })
+    await r.refreshed(1)
+    const refused = lease(r, {
+      requestId: 'p',
+      actor: LEASE_ONLY,
+      answers: [miss()],
+    })
+    await refused.done
+    assert.equal(refused.res.status, 403)
+    assert.deepEqual(refused.res.json().error, {
+      code: 'FORBIDDEN',
+      message:
+        'Starting a do-web machine needs the testDevices.cloud permission',
+      details: { pool: 'do-web', set: 'generic' },
+    })
+    const admin = lease(r, { requestId: 'q', answers: [miss()] })
+    await admin.done
+    assert.equal(r.bp.waiters().length, 1)
+    assert.equal(r.bp.waiters()[0]!.paid, true)
+    // A running do-web machine offers generic, all leased: a wait.
+    r.stub.live = [{ fingerprint: 'fp-web-1', pool: 'do-web' }]
+    setFakeAdminListing(r.home, webListing([1, 2]))
+    await reread(r)
+    const running = lease(r, {
+      requestId: 'r',
+      actor: LEASE_ONLY,
+      answers: [miss()],
+    })
+    await running.done
+    assert.equal(r.bp.waiters().length, 2)
+    assert.equal(r.bp.waiters()[1]!.paid, false)
+    // A VM-host pool matching too: a wait.
+    r.stub.list = [DO_WEB, WEB]
+    r.stub.live = []
+    await reread(r)
+    const vmHost = lease(r, {
+      requestId: 's',
+      actor: LEASE_ONLY,
+      answers: [miss()],
+    })
+    await vmHost.done
+    assert.equal(r.bp.waiters().length, 3)
+  })
+
+  it('reads the actor’s own wait: its set, reason, pool, time waited and deadline; none for another actor or id', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    r.stub.answer = {
+      generic: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    }
+    const entry = lease(r, { requestId: 'w', waitSec: 600, answers: [miss()] })
+    await entry.done
+    r.clock.advance(3_500)
+    assert.deepEqual(r.bp.hook().wait(ADMIN as never, 'w'), {
+      set: 'generic',
+      reason: 'Waiting for a web machine to start',
+      pool: 'web',
+      waitedSec: 3,
+      deadline: new Date(1_000_000 + 600_000).toISOString(),
+    })
+    assert.equal(r.bp.hook().wait(LEASE_ONLY as never, 'w'), undefined)
+    assert.equal(r.bp.hook().wait(ADMIN as never, 'x'), undefined)
+    // Before the pools answer, it waits for a free browser of its set.
+    r.stub.answer = {}
+    const gpu = lease(r, {
+      set: 'gpu',
+      requestId: 'g',
+      answers: [miss()],
+    })
+    await gpu.done
+    assert.equal(gpu.res.status, 404)
+    r.stub.list = [WEB, GPU_WEB]
+    const gpuWait = lease(r, { set: 'gpu', requestId: 'g2', answers: [miss()] })
+    await gpuWait.done
+    assert.equal(
+      r.bp.hook().wait(ADMIN as never, 'g2')?.reason,
+      'Waiting for a free GPU browser',
+    )
+  })
+
+  it('with a stale or unreadable view a tick tries each set’s head waiter once; a pass asked for during a pass runs once after it, never beside it', async () => {
+    const r = await rig({ pools: [WEB, GPU_WEB] })
+    await r.refreshed(1)
+    for (const [set, id] of [
+      ['generic', 'g1'],
+      ['generic', 'g2'],
+      ['gpu', 'p1'],
+      ['gpu', 'p2'],
+    ] as const) {
+      const entry = lease(r, { set, requestId: id, answers: [miss()] })
+      await entry.done
+    }
+    setFakeAdminListingBody(r.home, '<html>')
+    await reread(r)
+    assert(r.bp.view().unreadable)
+    tried = []
+    r.clock.advance(WAITING_REFRESH_MS)
+    await until(() => tried.length === 2, 5000, 'the head tries')
+    await sleep(50)
+    assert.deepEqual(tried, ['p1.2', 'g1.2'])
+    // A held try: passes asked for meanwhile fold into one after it.
+    tried = []
+    let inFlight = 0
+    let most = 0
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    for (const waiter of r.bp.waiters())
+      waiter.forward = async (_body, requestId): Promise<TryAnswer> => {
+        tried.push(requestId)
+        inFlight++
+        most = Math.max(most, inFlight)
+        await gate
+        inFlight--
+        return miss()
+      }
+    r.bp.requestPass(true)
+    r.bp.requestPass(true)
+    r.bp.requestPass(false)
+    r.bp.requestPass(true)
+    assert.equal(tried.length, 1)
+    release()
+    await until(() => tried.length === 4, 5000, 'the pass after')
+    await sleep(50)
+    assert.equal(tried.length, 4)
+    assert.equal(most, 1)
+  })
+
+  it('past 20 waits of one actor, or 200 in all, a lease is 503 BUSY', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    for (let index = 0; index < 20; index++)
+      await lease(r, { requestId: `a${index}`, answers: [miss()] }).done
+    const over = lease(r, { requestId: 'a20', answers: [miss()] })
+    await over.done
+    assert.equal(over.res.status, 503)
+    assert.deepEqual(over.res.json().error, {
+      code: 'BUSY',
+      message: 'Too many browser leases are waiting (20); try again later',
+      details: { set: 'generic' },
+    })
+    for (let index = 0; index < 180; index++)
+      await lease(r, {
+        requestId: `b${index}`,
+        actor: { role: 'admin', label: `key:${index % 10}` },
+        answers: [miss()],
+      }).done
+    assert.equal(r.bp.waiters().length, 200)
+    const full = lease(r, {
+      requestId: 'c',
+      actor: { role: 'admin', label: 'key:new' },
+      answers: [miss()],
+    })
+    await full.done
+    assert.equal(full.res.status, 503)
+    assert.equal(
+      full.res.json().error?.message,
+      'Too many browser leases are waiting (200); try again later',
+    )
+  })
+
+  it('stop() answers every open wait 503 BUSY, and a lease after it, with no forward', async () => {
+    const r = await rig()
+    await r.refreshed(1)
+    const a = lease(r, { requestId: 'a', answers: [miss()] })
+    await a.done
+    const b = lease(r, { set: 'generic', requestId: 'b', answers: [miss()] })
+    await b.done
+    const count = tried.length
+    r.bp.stop()
+    for (const entry of [a, b]) {
+      assert.equal(entry.res.status, 503)
+      assert.deepEqual(entry.res.json().error, {
+        code: 'BUSY',
+        message: 'The master is shutting down',
+        details: { set: 'generic' },
+      })
+    }
+    const after = lease(r, { requestId: 'c', answers: [miss()] })
+    await after.done
+    assert.equal(after.res.status, 503)
+    r.clock.advance(60_000)
+    assert.equal(tried.length, count)
   })
 })
