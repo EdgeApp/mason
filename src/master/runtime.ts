@@ -883,6 +883,8 @@ export class Master {
       ...cloudArea(
         () => this.cloudAccounts.all(),
         (fingerprint) => this.vmHosts.named(fingerprint),
+        // Read at save time, once the pools are built.
+        (pool, browsers) => this.pools.liveMachines(pool, browsers),
       ),
       changed: (): void => this.deviceFarm.changed(),
     })

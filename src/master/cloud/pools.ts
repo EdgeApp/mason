@@ -11,10 +11,16 @@ import { HOST_ACCOUNT, hostOf, localSize, VmHostProvider } from './vmhost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import {
+  BROWSERS_TYPE,
   BUILDER_LABEL,
   CLOUD_TYPE,
   ON_PREM_TYPE,
 } from '../../shared/api/nodes.js'
+import {
+  BROWSER_COUNT_MAX,
+  BROWSER_SETS,
+  type BrowserCounts,
+} from '../../shared/api/testDevices.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
@@ -74,6 +80,57 @@ export interface PoolSetting {
    * addresses for its life, behind the pool's inbound rules.
    */
   publicIp?: boolean
+  /**
+   * A browser pool's browsers per machine, by set: stored only when a
+   * count is above 0. Its machines offer browsers and run no builds.
+   */
+  browsers?: BrowserCounts
+}
+
+/** Whether a pool is a browser pool: its machines offer browsers and run no builds. */
+export const isBrowserPool = (pool: Pick<PoolSetting, 'browsers'>): boolean =>
+  pool.browsers != null
+
+/**
+ * A pool body's `browsers`: every set's count, a missing set 0, each a
+ * whole number from 0 to 16; none when every count is 0 (a build pool).
+ */
+function poolBrowsers(value: unknown): BrowserCounts | undefined {
+  if (value == null) return undefined
+  const sets = BROWSER_SETS.join(', ')
+  if (typeof value !== 'object' || Array.isArray(value))
+    throw new Error(`browsers is a count for each browser set: ${sets}`)
+  const given = value as Record<string, unknown>
+  for (const key of Object.keys(given))
+    if (!(BROWSER_SETS as readonly string[]).includes(key))
+      throw new Error(
+        `browsers.${key} is not a browser set; the sets are ${sets}`,
+      )
+  const counts = {} as BrowserCounts
+  for (const set of BROWSER_SETS) {
+    const count = given[set] ?? 0
+    if (
+      typeof count !== 'number' ||
+      !Number.isInteger(count) ||
+      count < 0 ||
+      count > BROWSER_COUNT_MAX
+    )
+      throw new Error(
+        `browsers.${set} is a whole number from 0 to ${BROWSER_COUNT_MAX}`,
+      )
+    counts[set] = count
+  }
+  return BROWSER_SETS.some((set) => counts[set] > 0) ? counts : undefined
+}
+
+/** A pool shape with the body's browsers, whatever the stored pool had. */
+function withBrowsers(
+  pool: PoolSetting,
+  browsers: BrowserCounts | undefined,
+): PoolSetting {
+  const rest = { ...pool }
+  delete rest.browsers
+  return browsers == null ? rest : { ...rest, browsers }
 }
 
 /** A VM host's name and last reported facts, by fingerprint. */
@@ -238,15 +295,27 @@ function asPool(
   const fingerprint = hostOf(
     typeof given.account === 'string' ? given.account : undefined,
   )
+  const browsers = poolBrowsers(given.browsers)
+  // A browser pool made a build pool again keeps neither its `browsers`
+  // type nor its empty labels: it takes a new pool's.
+  const kept =
+    browsers == null && stored != null && isBrowserPool(stored)
+      ? undefined
+      : stored
   // A pool the body leaves without a type keeps the one it has; a new pool
   // on a VM host is the cluster's own hardware, one on a cloud account the
-  // cloud's.
+  // cloud's. A browser pool's is `browsers`, unless it was one already.
   const input =
     given.type === undefined
       ? {
           ...given,
           type:
-            stored?.type ?? (fingerprint != null ? ON_PREM_TYPE : CLOUD_TYPE),
+            browsers != null
+              ? stored != null && isBrowserPool(stored)
+                ? stored.type
+                : BROWSERS_TYPE
+              : (kept?.type ??
+                (fingerprint != null ? ON_PREM_TYPE : CLOUD_TYPE)),
         }
       : given
   const text = (
@@ -278,30 +347,43 @@ function asPool(
   if (typeof publicIp !== 'boolean')
     throw new Error('pool.publicIp is true or false')
   // A pool given no labels keeps its own; a new VM-host pool's machines
-  // build and run setup, a new cloud-account pool's build.
+  // build and run setup, a new cloud-account pool's build. A browser
+  // pool's have none.
   const labels =
     input.labels ??
-    stored?.labels ??
-    (fingerprint != null ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])
+    (browsers != null
+      ? []
+      : (kept?.labels ??
+        (fingerprint != null ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])))
   if (
     !Array.isArray(labels) ||
     labels.some((label) => typeof label !== 'string' || !slug.test(label))
   )
     throw new Error('pool.labels is a list of labels')
+  if (
+    browsers != null &&
+    labels.some((label) => label === BUILDER_LABEL || label === SETUP_LABEL)
+  )
+    throw new Error(
+      'a pool with browsers runs no builds; remove the builder and setup labels',
+    )
   if (fingerprint != null)
-    return withPublicIp(
-      hostPool(
-        input,
-        fingerprint,
-        labels as string[],
-        text,
-        count,
-        hosts,
+    return withBrowsers(
+      withPublicIp(
+        hostPool(
+          input,
+          fingerprint,
+          labels as string[],
+          text,
+          count,
+          hosts,
+          stored,
+        ),
+        publicIp,
         stored,
+        hosts,
       ),
-      publicIp,
-      stored,
-      hosts,
+      browsers,
     )
   if (
     input.provider != null &&
@@ -329,25 +411,28 @@ function asPool(
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
   const nomac = account.provider === 'nomac'
-  return {
-    name: text('name', slug),
-    type: text('type', slug),
-    account: account.id,
-    provider: account.provider,
-    region: nomac ? 'nomac' : text('region', /^[a-z0-9-]{2,20}$/),
-    size: nomac ? 'standard' : text('size', /^[a-z0-9-]{2,40}$/),
-    image: nomac ? 'macos' : text('image'),
-    labels: labels as string[],
-    maxNodes: count('maxNodes', 1, 1, nomac ? NOMAC_MAX_MACS : 50),
-    slots: count('slots', 1, 1, 64),
-    ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
-    maxHoursPerNode: count(
-      'maxHoursPerNode',
-      nomac ? 8 : 24,
-      1,
-      nomac ? 8 : 24 * 30,
-    ),
-  }
+  return withBrowsers(
+    {
+      name: text('name', slug),
+      type: text('type', slug),
+      account: account.id,
+      provider: account.provider,
+      region: nomac ? 'nomac' : text('region', /^[a-z0-9-]{2,20}$/),
+      size: nomac ? 'standard' : text('size', /^[a-z0-9-]{2,40}$/),
+      image: nomac ? 'macos' : text('image'),
+      labels: labels as string[],
+      maxNodes: count('maxNodes', 1, 1, nomac ? NOMAC_MAX_MACS : 50),
+      slots: count('slots', 1, 1, 64),
+      ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
+      maxHoursPerNode: count(
+        'maxHoursPerNode',
+        nomac ? 8 : 24,
+        1,
+        nomac ? 8 : 24 * 30,
+      ),
+    },
+    browsers,
+  )
 }
 
 /** A pool on a VM host, kept as stored or checked against the host's facts. */
@@ -477,9 +562,17 @@ export function providerLabel(name: string, provider?: string): string {
   return prefix == null ? name : `${prefix}: ${name}`
 }
 
+/**
+ * How many of a pool's live machines (rows not `destroyed`) a save would
+ * give another role: those that are not browser machines when `browsers`,
+ * the browser machines when not.
+ */
+export type LiveMachines = (pool: string, browsers: boolean) => number
+
 export function cloudArea(
   accounts: () => CloudAccount[],
   hosts?: VmHostLookup,
+  liveMachines?: LiveMachines,
 ): SettingsArea {
   return {
     validate: (input, previous): SettingValue => {
@@ -517,6 +610,21 @@ export function cloudArea(
         if (names.has(pool.name))
           throw new Error(`Pool ${pool.name} is listed twice`)
         names.add(pool.name)
+      }
+      // A build pool's running machines keep the slots and labels pairing
+      // gave them, and a browser pool's keep their browsers: none may
+      // change role under them. A stored pool that keeps its role matches
+      // its rows; a new name, or one removed and added back while its
+      // machines live, is checked against them.
+      for (const pool of pools) {
+        const was = stored?.find((entry) => entry.name === pool.name)
+        const browsers = isBrowserPool(pool)
+        if (was != null && isBrowserPool(was) === browsers) continue
+        const live = liveMachines?.(pool.name, browsers) ?? 0
+        if (live > 0)
+          throw new Error(
+            `Pool ${pool.name}: it has ${live} live machines; wait for them to retire before changing whether it offers browsers`,
+          )
       }
       // A value without deviceFarm keeps the stored one.
       const deviceFarm = asDeviceFarmSetting(
@@ -561,6 +669,8 @@ interface MachineRow {
   error: string | null
   /** `create-failed` while a retiring row's VM may be one a failed create made. */
   release_via: 'create-failed' | null
+  /** 1 when it was made for a browser pool: it takes no stage, and offers its pool's browsers. */
+  browsers: 0 | 1
 }
 
 /** A pool machine, as `GET /api/v2/cloud/pools` lists it. */
@@ -1024,7 +1134,8 @@ export class Pools {
     const on = typeof entry === 'string' ? { type: entry } : entry
     if (on.type == null || on.type === 'master') return []
     return this.pools().filter((pool) => {
-      if (pool.type !== on.type) return false
+      // A browser pool's machines run no builds.
+      if (isBrowserPool(pool) || pool.type !== on.type) return false
       if (!(on.labels ?? []).every((label) => pool.labels.includes(label)))
         return false
       // The system comes from the pool alone; only an architecture asked
@@ -1081,6 +1192,16 @@ export class Pools {
             `SELECT * FROM cloud_machines WHERE pool=? AND state IN (${LIVE_STATES}) ORDER BY id`,
           )
           .all(pool)) as unknown as MachineRow[]
+  }
+
+  /**
+   * How many of a pool's live machines a save would give another role:
+   * with `browsers`, those not made as browser machines, else the browser
+   * machines.
+   */
+  liveMachines(pool: string, browsers: boolean): number {
+    const flag = browsers ? 1 : 0
+    return this.machines(pool).filter((row) => row.browsers !== flag).length
   }
 
   /**
@@ -1510,8 +1631,8 @@ export class Pools {
 
   /** `setupDemand`'s pool and its whole answer, for setup's placement log. */
   setupAnswer(): PoolAnswer | undefined {
-    const pools = this.pools().filter((entry) =>
-      entry.labels.includes(SETUP_LABEL),
+    const pools = this.pools().filter(
+      (entry) => !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL),
     )
     // A Linux machine is cheaper and quicker for a setup than a Mac: a
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
