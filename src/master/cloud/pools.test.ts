@@ -27,14 +27,31 @@ import {
 import {
   cloudArea,
   INSTALL_GIT,
+  isBrowserPool,
   Pools,
   providerLabel,
   refusalBackoff,
   type CloudSetting,
+  type LiveMachines,
   type PoolAnswer,
   type PoolEvent,
   type PoolsOptions,
+  type VmHostLookup,
 } from './pools.js'
+import {
+  asPool,
+  asPoolRequest,
+  asPools,
+  asPoolSaveAnswer,
+  type PoolRequest,
+} from '../../shared/api/nodes.js'
+import {
+  asLeaseWait,
+  asLeaseWaitAnswer,
+  asNodeBrowsersView,
+  leaseWaitPath,
+} from '../../shared/api/testDevices.js'
+import type { VmHostFacts } from '../../shared/api/vmHosts.js'
 import { FakeVmHost } from '../../test/fakeVmHost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import {
@@ -3321,6 +3338,446 @@ describe('Pools matched to an entry by selector', () => {
     assert.deepEqual(
       u.pools.machines('proxmox-a').map((row) => row.state),
       ['ready'],
+    )
+  })
+})
+
+describe('Browser pools: the setting', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const account = {
+    id: 'do',
+    name: 'DigitalOcean',
+    provider: 'digitalocean',
+    key: 'dop_v1_' + 'a'.repeat(64),
+  } as never
+  /** pve's facts: set up, with template 9001; any other host is gone. */
+  const hosts: VmHostLookup = (fingerprint) =>
+    fingerprint === 'pve-fp'
+      ? {
+          name: 'pve',
+          facts: {
+            backend: 'proxmox',
+            setUp: true,
+            maxCpus: 8,
+            subscribableGb: 32,
+            freeDiskGb: 400,
+            images: [
+              {
+                id: '9001',
+                label: 'Ubuntu 24.04',
+                os: 'linux',
+                ref: 'mason-ubuntu-2404',
+                minDiskGb: 3.5,
+                pulled: true,
+              },
+            ],
+          } as unknown as VmHostFacts,
+        }
+      : undefined
+  const cloudPool = {
+    name: 'p',
+    account: 'do',
+    region: 'sfo3',
+    size: 's-1vcpu-2gb',
+    image: 'ubuntu-24-04-x64',
+  }
+  const pvePool = {
+    name: 'p',
+    account: 'host:pve-fp',
+    image: '9001',
+    cpus: 1,
+    memoryGb: 2,
+    diskGb: 20,
+  }
+  type Saved = CloudSetting['pools'][0]
+  /** Saves pools through the `cloud` area over a stored set, with a live-machines stub. */
+  const save = (
+    pools: Array<Record<string, unknown>>,
+    stored?: Saved[],
+    live: LiveMachines = () => 0,
+  ): Saved[] =>
+    (
+      cloudArea(() => [account], hosts, live).validate(
+        { pools },
+        stored == null ? undefined : { pools: stored },
+        { actor: admin, now: 0 },
+      ) as unknown as CloudSetting
+    ).pools
+  const one = (
+    pool: Record<string, unknown>,
+    stored?: Saved,
+    live?: LiveMachines,
+  ): Saved => save([pool], stored == null ? undefined : [stored], live)[0]!
+
+  it('keeps counts from 0 to 16 for every set, a missing set 0, and refuses any other count', () => {
+    for (const count of [0, 1, 16])
+      assert.deepEqual(
+        one({ ...cloudPool, browsers: { generic: 1, gpu: count } }).browsers,
+        { ...ALL_ZERO, generic: 1, gpu: count },
+      )
+    assert.deepEqual(one({ ...pvePool, browsers: { hevc: 3 } }).browsers, {
+      ...ALL_ZERO,
+      hevc: 3,
+    })
+    for (const count of [17, -1, 1.5, '2'])
+      assert.throws(
+        () => one({ ...cloudPool, browsers: { gpu: count } }),
+        { message: 'Pool p: browsers.gpu is a whole number from 0 to 16' },
+        String(count),
+      )
+    assert.throws(() => one({ ...cloudPool, browsers: 5 }), {
+      message:
+        'Pool p: browsers is a count for each browser set: generic, gpu, videoDecode, hevc',
+    })
+  })
+
+  it('refuses a key that is not a set, and stores no browsers when every count is 0', () => {
+    assert.throws(() => one({ ...cloudPool, browsers: { webgl: 1 } }), {
+      message:
+        'Pool p: browsers.webgl is not a browser set; the sets are generic, gpu, videoDecode, hevc',
+    })
+    for (const browsers of [ALL_ZERO, {}, null]) {
+      const made = one({ ...cloudPool, browsers })
+      assert.equal('browsers' in made, false)
+      assert.equal(isBrowserPool(made), false)
+      // A build pool, with a build pool's defaults.
+      assert.deepEqual([made.type, made.labels], ['cloud', ['builder']])
+    }
+  })
+
+  it('refuses a builder or setup label on a browser pool', () => {
+    for (const labels of [['builder'], ['setup'], ['chrome', 'setup']])
+      for (const pool of [cloudPool, pvePool])
+        assert.throws(
+          () => one({ ...pool, labels, browsers: { generic: 2 } }),
+          {
+            message:
+              'Pool p: a pool with browsers runs no builds; remove the builder and setup labels',
+          },
+        )
+    assert.deepEqual(
+      one({ ...cloudPool, labels: ['chrome'], browsers: { generic: 2 } })
+        .labels,
+      ['chrome'],
+    )
+  })
+
+  it('gives a browser pool no labels and the browsers type unless it was a browser pool already', () => {
+    const read = (pool: Saved): unknown => [pool.type, pool.labels]
+    // New, on each path.
+    const made = one({ ...pvePool, browsers: { generic: 2 } })
+    assert.deepEqual(read(made), ['browsers', []])
+    assert.equal(isBrowserPool(made), true)
+    assert.deepEqual(read(one({ ...cloudPool, browsers: { generic: 2 } })), [
+      'browsers',
+      [],
+    ])
+    // A stored build pool turned browser pool: its type and labels go.
+    const build = one({ ...pvePool, type: 'linux', labels: ['builder'] })
+    assert.deepEqual(read(build), ['linux', ['builder']])
+    assert.deepEqual(read(one({ ...pvePool, browsers: { gpu: 1 } }, build)), [
+      'browsers',
+      [],
+    ])
+    // A stored browser pool keeps its type; labels left out are none.
+    const named = one({
+      ...cloudPool,
+      type: 'chrome',
+      labels: ['web'],
+      browsers: { generic: 2 },
+    })
+    assert.deepEqual(read(named), ['chrome', ['web']])
+    assert.deepEqual(read(one({ ...cloudPool, browsers: { gpu: 1 } }, named)), [
+      'chrome',
+      [],
+    ])
+    // A given type is kept.
+    assert.deepEqual(
+      read(one({ ...cloudPool, type: 'web', browsers: { gpu: 1 } }, named)),
+      ['web', []],
+    )
+  })
+
+  it('refuses a switch between build and browser pool while machines live, asking for the rows of the new role', () => {
+    const calls: Array<[string, boolean]> = []
+    const live =
+      (n: number): LiveMachines =>
+      (pool, browsers) => {
+        calls.push([pool, browsers])
+        return n
+      }
+    const build = one(cloudPool)
+    const browser = one({ ...cloudPool, browsers: { generic: 2 } })
+    const refusal = {
+      message:
+        'Pool p: it has 1 live machines; wait for them to retire before changing whether it offers browsers',
+    }
+    // Build to browser, and back.
+    assert.throws(
+      () => one({ ...cloudPool, browsers: { generic: 2 } }, build, live(1)),
+      refusal,
+    )
+    assert.throws(() => one(cloudPool, browser, live(1)), refusal)
+    assert.deepEqual(calls, [
+      ['p', true],
+      ['p', false],
+    ])
+    // With none live, both are allowed.
+    assert.equal(
+      isBrowserPool(
+        one({ ...cloudPool, browsers: { generic: 2 } }, build, live(0)),
+      ),
+      true,
+    )
+    assert.equal(isBrowserPool(one(cloudPool, browser, live(0))), false)
+    // A pool with no stored entry asks with its role, and is refused when
+    // rows of the other role live.
+    calls.length = 0
+    assert.throws(
+      () => one({ ...cloudPool, browsers: { generic: 2 } }, undefined, live(1)),
+      refusal,
+    )
+    assert.throws(() => one(cloudPool, undefined, live(1)), refusal)
+    assert.deepEqual(calls, [
+      ['p', true],
+      ['p', false],
+    ])
+    // A stored pool that keeps its role is not asked about.
+    calls.length = 0
+    one({ ...cloudPool, maxNodes: 2 }, build, live(5))
+    one({ ...cloudPool, browsers: { gpu: 1 } }, browser, live(5))
+    assert.deepEqual(calls, [])
+    // A save names the pool that cannot change, among the rest.
+    assert.throws(
+      () =>
+        save(
+          [
+            { ...cloudPool, name: 'q' },
+            { ...cloudPool, browsers: { generic: 1 } },
+          ],
+          [{ ...build, name: 'q' }, build],
+          (pool) => (pool === 'p' ? 3 : 0),
+        ),
+      {
+        message:
+          'Pool p: it has 3 live machines; wait for them to retire before changing whether it offers browsers',
+      },
+    )
+  })
+
+  it('counts a pool’s live machines as the rows a browser pool would change, and none for a build pool', () => {
+    const u = unitPools([{ name: 'p', type: 'on-prem', provider: 'proxmox' }])
+    u.machine('p')
+    u.starting('p')
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('p','destroyed','s-1vcpu-1gb',0)",
+      )
+      .run()
+    u.machine('q')
+    assert.equal(u.pools.liveMachines('p', true), 2)
+    assert.equal(u.pools.liveMachines('p', false), 0)
+    assert.equal(u.pools.liveMachines('none', true), 0)
+  })
+
+  it('takes a kept host pool’s counts from the input, not the stored pool', () => {
+    // pve2 is gone: only a pool kept as stored saves.
+    const stored = {
+      ...one({ ...pvePool, browsers: { generic: 2 } }),
+      account: 'host:pve2-fp',
+    }
+    const kept = { ...pvePool, account: 'host:pve2-fp' }
+    assert.deepEqual(one({ ...kept, browsers: { gpu: 1 } }, stored).browsers, {
+      ...ALL_ZERO,
+      gpu: 1,
+    })
+    // Left out, it is a build pool again (none of its machines live),
+    // with the labels given, and a new pool's type, not `browsers`.
+    const build = one({ ...kept, labels: [] }, stored)
+    assert.equal(isBrowserPool(build), false)
+    assert.equal(build.type, 'on-prem')
+    assert.deepEqual(build.labels, [])
+    // Given no type and no labels either, it takes a new pool's: a VM
+    // host's builds and runs setup, a cloud account's builds.
+    const fresh = one(kept, stored)
+    assert.equal(fresh.type, 'on-prem')
+    assert.deepEqual(fresh.labels, ['builder', 'setup'])
+    const cloudStored = one({ ...cloudPool, browsers: { generic: 1 } })
+    const cloudBuild = one(cloudPool, cloudStored)
+    assert.notEqual(cloudBuild.type, 'browsers')
+    assert.deepEqual(cloudBuild.labels, ['builder'])
+    // A build pool keeps its own type and labels.
+    const own = { ...stored, browsers: undefined, type: 'gpu', labels: ['x'] }
+    const again = one(kept, own)
+    assert.deepEqual([again.type, again.labels], ['gpu', ['x']])
+    // A stored build pool's kept shape takes counts too.
+    assert.deepEqual(
+      one(
+        { ...kept, browsers: { hevc: 1 } },
+        { ...stored, browsers: undefined },
+      ).browsers,
+      { ...ALL_ZERO, hevc: 1 },
+    )
+  })
+
+  it('skips a browser pool in poolsFor and setupAnswer, before a matching build pool that still starts', async () => {
+    const u = unitPools([
+      {
+        name: 'browsers',
+        type: 'on-prem',
+        provider: 'proxmox',
+        // Stored by hand: a save refuses setup on a browser pool.
+        labels: ['setup'],
+        browsers: { ...ALL_ZERO, generic: 2 },
+      },
+      {
+        name: 'builds',
+        type: 'on-prem',
+        provider: 'proxmox',
+        labels: ['setup'],
+      },
+    ])
+    assert.deepEqual(
+      u.pools.poolsFor({ type: 'on-prem' }).map((pool) => pool.name),
+      ['builds'],
+    )
+    assert.deepEqual(u.pools.poolsFor({ type: 'browsers' }), [])
+    assert.equal(u.pools.setupAnswer()?.pool, 'builds')
+    assert.equal(u.pools.demand({ type: 'on-prem' })?.pool, 'builds')
+    await Promise.resolve()
+    assert.equal(u.created.includes('browsers'), false)
+    assert.equal(u.created.includes('builds'), true)
+  })
+
+  it('lists each pool’s browsers', () => {
+    const u = unitPools([
+      {
+        name: 'browsers',
+        type: 'browsers',
+        provider: 'proxmox',
+        browsers: { ...ALL_ZERO, gpu: 3 },
+      },
+      { name: 'builds', type: 'on-prem', provider: 'proxmox' },
+    ])
+    const listed = u.pools.listing()
+    assert.deepEqual(listed[0]!.browsers, { ...ALL_ZERO, gpu: 3 })
+    assert.equal('browsers' in listed[1]!, false)
+    // As the page reads it.
+    assert.deepEqual(asPools(JSON.parse(JSON.stringify(listed)))[0]!.browsers, {
+      ...ALL_ZERO,
+      gpu: 3,
+    })
+  })
+
+  it('passes a request body’s browsers through as the form sends it', () => {
+    assert.deepEqual(poolInput({ ...pvePool, browsers: { generic: 2 } }), {
+      ...pvePool,
+      browsers: { generic: 2 },
+    })
+  })
+
+  it('reads every new optional field in the shared types, and an old answer without them', () => {
+    const old = {
+      name: 'p',
+      type: 'on-prem',
+      account: 'host:pve-fp',
+      region: 'local',
+      size: '1c-2g-20d',
+      image: '9001',
+      labels: [],
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+      machines: [{ id: 1, state: 'ready' }],
+    }
+    const read = asPool(old)
+    assert.equal(read.browsers, undefined)
+    assert.equal(read.browserProbe, undefined)
+    assert.equal(read.machines[0]!.browsers, undefined)
+    assert.equal(asPoolSaveAnswer(old).warnings, undefined)
+    const full = {
+      ...old,
+      browsers: { ...ALL_ZERO, generic: 2 },
+      browserProbe: {
+        supported: ['generic'],
+        browser: 'Chrome/158.0.7300.0',
+        at: 1,
+      },
+      machines: [
+        {
+          id: 1,
+          state: 'ready',
+          browsers: {
+            offered: { ...ALL_ZERO, generic: 2 },
+            leased: { ...ALL_ZERO, generic: 1 },
+          },
+        },
+      ],
+      warnings: ['The p pool’s machines last offered Generic only'],
+    }
+    const answer = asPoolSaveAnswer(full)
+    assert.deepEqual(answer.browsers, full.browsers)
+    assert.deepEqual(answer.browserProbe, full.browserProbe)
+    assert.deepEqual(answer.machines[0]!.browsers, full.machines[0]!.browsers)
+    assert.deepEqual(answer.warnings, full.warnings)
+    assert.throws(() =>
+      asPool({ ...old, browserProbe: { supported: ['webgl'], at: 1 } }),
+    )
+    // A browser pool's request leaves type and labels out.
+    const request: PoolRequest = {
+      account: 'host:pve-fp',
+      name: 'p',
+      image: '9001',
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+      browsers: { generic: 2 },
+    }
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(asPoolRequest(request))),
+      request,
+    )
+    assert.deepEqual(
+      asPoolRequest({ ...request, type: 'linux', labels: ['builder'] }).labels,
+      ['builder'],
+    )
+    // A pool machine's node names its pool; another node's view does not.
+    const view = {
+      node: {
+        fingerprint: 'fp-m1',
+        name: 'm-1',
+        role: 'worker',
+        connected: true,
+      },
+      probe: null,
+      sets: { ...ALL_ZERO, generic: 2 },
+      supported: ['generic'],
+      withdrawn: [],
+      total: 2,
+      applied: null,
+      pending: false,
+    }
+    assert.equal(asNodeBrowsersView(view).pool, undefined)
+    assert.equal(
+      asNodeBrowsersView({ ...view, pool: 'pve-browsers' }).pool,
+      'pve-browsers',
+    )
+    const wait = {
+      set: 'gpu',
+      reason: 'Starting 1 pve-browsers machine',
+      pool: 'pve-browsers',
+      waitedSec: 3,
+      deadline: '2026-12-18T20:00:00.000Z',
+    }
+    assert.deepEqual(asLeaseWait(wait), wait)
+    assert.deepEqual(asLeaseWaitAnswer({ ok: true, wait }).wait, wait)
+    assert.equal(asLeaseWait({ ...wait, pool: undefined }).pool, undefined)
+    assert.throws(() => asLeaseWait({ ...wait, set: 'webgl' }))
+    assert.equal(
+      leaseWaitPath('e2/1'),
+      '/api/v2/test-devices/leases/waits/e2%2F1',
     )
   })
 })

@@ -122,6 +122,8 @@ export interface WithdrawnBrowsers {
 /** `GET /api/v2/nodes/:fingerprint/browsers`. */
 export interface NodeBrowsersView {
   node: NodeDevicesView['node']
+  /** The browser pool that sets its counts, for a pool machine's node; its counts are then read-only. */
+  pool?: string
   /** The node's last probe; null before its first report of one. */
   probe: BrowserProbe | null
   /** Each set's count, 0 to 16 (0 is off); a withdrawn set's is kept. */
@@ -775,18 +777,22 @@ export const asBrowserProbe = asObject<BrowserProbe>({
   error: asOptional(asString),
 })
 
-const asBrowserSet = asValue(...BROWSER_SETS)
+export const asBrowserSet = asValue(...BROWSER_SETS)
 const asBrowserFeature = asValue('gpu', 'videoDecode', 'hevc')
+
+/** Every set's count. */
+export const asBrowserCounts = asObject<BrowserCounts>({
+  generic: asNumber,
+  gpu: asNumber,
+  videoDecode: asNumber,
+  hevc: asNumber,
+})
 
 export const asNodeBrowsersView = asObject<NodeBrowsersView>({
   node: asNodeOfView,
+  pool: asOptional(asString),
   probe: asEither(asNull, asBrowserProbe),
-  sets: asObject({
-    generic: asNumber,
-    gpu: asNumber,
-    videoDecode: asNumber,
-    hevc: asNumber,
-  }),
+  sets: asBrowserCounts,
   supported: asArray(asBrowserSet),
   withdrawn: asArray(
     asObject<WithdrawnBrowsers>({
@@ -961,6 +967,35 @@ export const asEngineLeases = asObject({
 
 /** `POST /api/v2/test-devices/leases`. */
 export const asEngineLeaseAnswer = asObject({ lease: asEngineLease })
+
+/** `GET /api/v2/test-devices/leases/waits/:requestId`: a browser lease waiting for a free browser. */
+export const leaseWaitPath = (requestId: string): string =>
+  `${TEST_DEVICES_API}/leases/waits/${encodeURIComponent(requestId)}`
+
+/** A browser lease the master holds until a browser of its set is free, as the waits route answers it. */
+export interface LeaseWait {
+  /** The least capable set whose features cover the request's. */
+  set: BrowserSet
+  /** What it waits on now: `Starting 1 <pool> machine`, `Waiting for a <pool> machine to start`, … */
+  reason: string
+  /** The browser pool it waits on, when one serves it. */
+  pool?: string
+  /** Seconds it has waited. */
+  waitedSec: number
+  /** When it gives up, ISO 8601. */
+  deadline: string
+}
+
+export const asLeaseWait = asObject<LeaseWait>({
+  set: asBrowserSet,
+  reason: asString,
+  pool: asOptional(asString),
+  waitedSec: asNumber,
+  deadline: asString,
+})
+
+/** `GET /api/v2/test-devices/leases/waits/:requestId`'s answer. */
+export const asLeaseWaitAnswer = asObject({ wait: asLeaseWait })
 
 /** `GET /api/v2/worker/runs` on a worker's own listener, with `runs.read`. */
 export const WORKER_RUNS_PATH = '/api/v2/worker/runs'
