@@ -276,6 +276,40 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 59 adds the browser pools’ probe records, one per pool, and replays over a database that has them', () => {
+    const db = new DatabaseSync(path.join(root, 'probes.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP TABLE pool_browser_probes;
+      UPDATE meta SET value='58' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 59)
+    const insert = db.prepare(
+      'INSERT INTO pool_browser_probes(pool,image,size,supported,browser,at) VALUES(?,?,?,?,?,?)',
+    )
+    insert.run('web', 'ubuntu-24-04-x64', 's-1vcpu-2gb', '["generic"]', null, 1)
+    // One record a pool.
+    assert.throws(
+      () => insert.run('web', 'debian-12-x64', 's', '[]', null, 2),
+      /UNIQUE/,
+    )
+    // Strict: a time is a whole number.
+    assert.throws(
+      () => insert.run('gpu', 'i', 's', '[]', null, 'soon'),
+      /cannot store TEXT value in INTEGER column/,
+    )
+    // Replaying from 58 keeps the table and its rows.
+    db.exec("UPDATE meta SET value='58' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.deepEqual(
+      db
+        .prepare('SELECT pool, supported FROM pool_browser_probes')
+        .all()
+        .map((row) => ({ ...row })),
+      [{ pool: 'web', supported: '["generic"]' }],
+    )
+    db.close()
+  })
+
   it('migration 58 marks each pool machine a build machine, a browser pool’s machine 1, and replays over a database that has the column', () => {
     const db = new DatabaseSync(path.join(root, 'browsers.sqlite'))
     migrateMaster(db)
