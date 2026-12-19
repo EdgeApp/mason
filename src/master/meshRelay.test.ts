@@ -75,6 +75,37 @@ function fakeForward(): {
   }
 }
 
+/** The far end of a fake `Pools.tunnel`: echoes, and records the call; `hosts` names each VM's host. */
+function fakeVms(): {
+  calls: Array<[string, number]>
+  ends: Duplex[]
+  hosts: Map<string, string>
+  vms: MeshRelayOptions['vms']
+} {
+  const calls: Array<[string, number]> = []
+  const ends: Duplex[] = []
+  const hosts = new Map<string, string>()
+  return {
+    calls,
+    ends,
+    hosts,
+    vms: {
+      tunnel: async (host, port): Promise<Duplex> => {
+        calls.push([host, port])
+        if (!hosts.has(host)) throw new Error(`No VM host machine for ${host}`)
+        const [near, far] = streamPair()
+        far.on('data', (chunk: Buffer) => {
+          far.write(Buffer.concat([Buffer.from('echo:'), chunk]))
+        })
+        far.on('error', () => undefined)
+        ends.push(far)
+        return near
+      },
+      hostOf: (host): string | undefined => hosts.get(host),
+    },
+  }
+}
+
 /** The master's side of a member's link (`peer` its fingerprint) with `methods`, and the member's side. */
 function memberLink(
   fingerprint: string,
@@ -139,18 +170,24 @@ describe('The master’s mesh relay (mesh.relay)', function () {
     relay: MeshRelay
     logged: string[]
     machines: EventEmitter
+    registry: EventEmitter
     fake: ReturnType<typeof fakeForward>
+    vms: ReturnType<typeof fakeVms>
     clock: { now: number }
   } {
     const logged: string[] = []
     const machines = new EventEmitter()
+    const registry = new EventEmitter()
     const fake = fakeForward()
+    const vms = fakeVms()
     const clock = { now: 1_000_000 }
     const relay = new MeshRelay({
       nodes: (): NodeRecord[] => nodes,
       masterName: (): string => 'main',
       forward: fake.forward,
       machines,
+      vms: vms.vms,
+      registry,
       log: (line): void => {
         logged.push(line)
       },
@@ -158,7 +195,7 @@ describe('The master’s mesh relay (mesh.relay)', function () {
       ...extra,
     })
     closers.push(() => relay.stop())
-    return { relay, logged, machines, fake, clock }
+    return { relay, logged, machines, registry, fake, vms, clock }
   }
 
   const members = (): NodeRecord[] => [
@@ -224,6 +261,8 @@ describe('The master’s mesh relay (mesh.relay)', function () {
       masterName: (): string => 'main',
       forward: slow,
       machines: t.machines,
+      vms: t.vms.vms,
+      registry: t.registry,
       log: (line): void => {
         t.logged.push(line)
       },
@@ -413,6 +452,8 @@ describe('The master’s mesh relay (mesh.relay)', function () {
       forward: async (): Promise<Duplex> =>
         await new Promise<Duplex>((resolve) => late.push(resolve)),
       machines: t.machines,
+      vms: t.vms.vms,
+      registry: t.registry,
       connectMs: 200,
       log: (line): void => {
         t.logged.push(line)
@@ -524,6 +565,137 @@ describe('The master’s mesh relay (mesh.relay)', function () {
     assert.equal(
       t.logged.filter((line) => line.includes(' closed after ')).length,
       2,
+    )
+  })
+
+  /** A member, and two VM-host pool machines on one host and one on another. */
+  const vmMembers = (): NodeRecord[] => [
+    node({ fingerprint: 'mldsa65:a', meshName: 'alpha', meshPort: 19822 }),
+    node({
+      fingerprint: 'mldsa65:t',
+      meshName: 'tart-1',
+      host: 'vm:mason-pool-tag-tart-gpu-10',
+      port: 9310,
+      meshPort: 9330,
+    }),
+    node({
+      fingerprint: 'mldsa65:t2',
+      meshName: 'tart-2',
+      host: 'vm:mason-pool-tag-tart-gpu-11',
+      port: 9310,
+      meshPort: 9330,
+    }),
+    node({
+      fingerprint: 'mldsa65:p',
+      meshName: 'pve-1',
+      host: 'vm:mason-pool-tag-pve-browsers-3',
+      port: 9310,
+      meshPort: 9330,
+    }),
+  ]
+
+  it('M6 for a VM-host pool machine (vm:<name>): Pools.tunnel(vm:<name>, meshPort) through its VM host, never the SSH relay, bytes piped both ways, the usual lines; from the master’s own engine too', async () => {
+    const t = setup({}, vmMembers())
+    t.vms.hosts.set('vm:mason-pool-tag-tart-gpu-10', 'mldsa65:tart-host')
+    const { master, member } = memberLink(
+      'mldsa65:a',
+      meshRelayMethods({ meshRelay: t.relay }),
+    )
+    closers.push(() => master.close())
+    const bulk = open(member, 'mesh.relay', { peer: 'tart-1', kind: 'bulk' })
+    bulk.write('hello')
+    assert.equal(await read(bulk, 10), 'echo:hello')
+    assert.deepEqual(t.vms.calls, [['vm:mason-pool-tag-tart-gpu-10', 9330]])
+    assert.deepEqual(t.fake.calls, [])
+    assert.deepEqual(t.logged, [
+      'mesh bulk link alpha → tart-1 through the relay opened',
+    ])
+    t.clock.now += 2_000
+    bulk.end()
+    t.vms.ends[0]!.end()
+    await until(() => t.logged.length === 2)
+    assert.equal(
+      t.logged[1],
+      'mesh bulk link alpha → tart-1 through the relay closed after 2 s, 5 bytes in, 10 bytes out',
+    )
+    // The master's own engine, in process, reaches it the same way.
+    const own = await meshRelayOpen(
+      { meshRelay: t.relay },
+      'main',
+      'tart-1',
+      'control',
+    )
+    own.write('own')
+    assert.equal(await read(own, 8), 'echo:own')
+    assert.deepEqual(t.vms.calls[1], ['vm:mason-pool-tag-tart-gpu-10', 9330])
+    own.destroy()
+    await until(() => t.logged.length === 4)
+  })
+
+  it('M6 a VM-host pool machine its VM host cannot reach is refused with the reason, one log line', async () => {
+    const t = setup({}, vmMembers())
+    const { master, member } = memberLink(
+      'mldsa65:a',
+      meshRelayMethods({ meshRelay: t.relay }),
+    )
+    closers.push(() => master.close())
+    // No machine with that VM: Pools.tunnel's own refusal.
+    const stream = open(member, 'mesh.relay', { peer: 'pve-1' })
+    await closed(stream)
+    assert.deepEqual(t.logged, [
+      'mesh.relay refused: pve-1 cannot be reached: No VM host machine for vm:mason-pool-tag-pve-browsers-3',
+    ])
+  })
+
+  it('M6 a VM-host pool machine retired (its node removed) or its VM host’s link dropped: the streams into it close; others stay open', async () => {
+    const t = setup({}, vmMembers())
+    t.vms.hosts.set('vm:mason-pool-tag-tart-gpu-10', 'mldsa65:tart-host')
+    t.vms.hosts.set('vm:mason-pool-tag-tart-gpu-11', 'mldsa65:tart-host')
+    t.vms.hosts.set('vm:mason-pool-tag-pve-browsers-3', 'mldsa65:pve-host')
+    const { master, member } = memberLink(
+      'mldsa65:a',
+      meshRelayMethods({ meshRelay: t.relay }),
+    )
+    closers.push(() => master.close())
+    const toTart = open(member, 'mesh.relay', { peer: 'tart-1' })
+    const toTart2 = open(member, 'mesh.relay', { peer: 'tart-2' })
+    const toPve = open(member, 'mesh.relay', { peer: 'pve-1' })
+    for (const [stream, text] of [
+      [toTart, 'a'],
+      [toTart2, 'b'],
+      [toPve, 'c'],
+    ] as const) {
+      stream.write(text)
+      assert.equal(await read(stream, 6), `echo:${text}`)
+    }
+    // A test machine's events touch no VM's stream.
+    t.machines.emit('destroying', 'mason-pool-tag-tart-gpu-10')
+    // Another node removed, or a link that is no VM host's, closes nothing.
+    t.registry.emit('removed', 'mldsa65:a')
+    t.registry.emit('disconnected', 'mldsa65:t')
+    // tart-1 retires: its node is removed.
+    const tartClosed = closed(toTart)
+    t.registry.emit('removed', 'mldsa65:t')
+    await tartClosed
+    for (const stream of [toTart2, toPve]) {
+      assert(!stream.destroyed)
+      stream.write('z')
+      assert.equal(await read(stream, 6), 'echo:z')
+    }
+    // The Proxmox host's link drops: pve-1's stream closes, tart-2's on the Tart host stays.
+    const pveClosed = closed(toPve)
+    t.registry.emit('disconnected', 'mldsa65:pve-host')
+    await pveClosed
+    assert(!toTart2.destroyed)
+    toTart2.write('y')
+    assert.equal(await read(toTart2, 6), 'echo:y')
+    // The Tart host's link drops: tart-2's closes.
+    const tart2Closed = closed(toTart2)
+    t.registry.emit('disconnected', 'mldsa65:tart-host')
+    await tart2Closed
+    assert.equal(
+      t.logged.filter((line) => line.includes(' closed after ')).length,
+      3,
     )
   })
 

@@ -49,11 +49,25 @@ export const PUSH_DEBOUNCE_MS = 200
 export const RELAY_ADDR = 'https://relay.invalid'
 
 /**
+ * The address the master relays a node's mesh links through, for a node no
+ * peer can dial: a test machine's (`machine:<id>`), through the SSH relay,
+ * and a VM-host pool machine's (`vm:<name>`, a Tart VM on softnet or a
+ * Proxmox VM, by NAT or its own address), through its VM host's link.
+ */
+export function relayed(node: Pick<NodeRecord, 'host'>): string | undefined {
+  return node.host.startsWith('machine:') || node.host.startsWith('vm:')
+    ? node.host
+    : undefined
+}
+
+/**
  * The test machine a node is reached through, for a node paired at
  * `machine:<id>`: the master dials it, and relays its mesh links, through
  * the SSH relay.
  */
-export function relayed(node: Pick<NodeRecord, 'host'>): string | undefined {
+export function testMachineOf(
+  node: Pick<NodeRecord, 'host'>,
+): string | undefined {
   return node.host.startsWith('machine:')
     ? node.host.slice('machine:'.length)
     : undefined
