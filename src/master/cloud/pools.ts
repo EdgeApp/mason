@@ -33,6 +33,7 @@ import {
   servingCount,
   setNames,
   supportedSets,
+  takeBrowsers,
 } from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
@@ -168,6 +169,21 @@ export function probeRuledOut(
   const lacks = featuresOf(asked).filter((feature) => !has.includes(feature))
   return `The ${name} pool's machines offer no browsers: its ${setNames(asked)} browsers need ${featureNames(lacks)}, which its machines lack`
 }
+
+/** Per browser set, the leases waiting for one: all of them, and those allowed to start a paid machine. */
+export type BrowserDemand = Partial<
+  Record<BrowserSet, { waiting: number; paidWaiting: number }>
+>
+
+/** What a set's waiting leases wait for: the pool, and why. */
+export interface BrowserDemandAnswer {
+  pool: string
+  reason: string
+}
+
+/** `Starting 1 <pool> machine`, `Starting <k> <pool> machines`. */
+const startingText = (pool: string, machines: number): string =>
+  `Starting ${machines} ${pool} machine${machines === 1 ? '' : 's'}`
 
 /** A `pool_browser_probes` row: what a browser pool's machines last offered. */
 interface ProbeRow {
@@ -1373,6 +1389,17 @@ export class Pools {
     ).map((row) => row.fingerprint)
   }
 
+  /** The node and pool of every live browser pool machine that has a node yet, in one read of the state index. */
+  liveBrowserNodes(): Array<{ fingerprint: string; pool: string }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT fingerprint,pool FROM cloud_machines WHERE state IN (${LIVE_STATES}) AND browsers=1 AND fingerprint IS NOT NULL ORDER BY id`,
+        )
+        .all() as Array<{ fingerprint: string; pool: string }>
+    ).map((row) => ({ fingerprint: row.fingerprint, pool: row.pool }))
+  }
+
   /**
    * A finished probe (`ok`, `noBrowser`) from a browser pool machine's
    * engine: the sets it supports become its pool's record, when the
@@ -1833,23 +1860,15 @@ export class Pools {
   }
 
   /**
-   * One pool asked for a machine: starts one when it has room; answers why
-   * the stage waits, and whether the pool serves it or cannot now. Not
-   * allowed to start one, a pool that could serve answers nothing.
+   * Why a pool cannot start a machine now, before its installer and its
+   * machines are looked at: backed off, the budget spent (a paid pool's),
+   * its account or VM host gone, its host offline, or its host not yet
+   * reconciled (which still serves: a machine comes once it is).
+   * Undefined when nothing holds it back.
    */
-  private demandPool(
+  poolGate(
     pool: PoolSetting,
-    start = true,
-    owner?: string,
-  ):
-    | {
-        reason: string
-        serving: boolean
-        starting?: string
-        /** At its machine limit, all of them busy or starting. */
-        full?: true
-      }
-    | undefined {
+  ): { reason: string; serving: boolean } | undefined {
     const backoff = this.backoff.get(pool.name)
     if (backoff != null && backoff.until > this.now())
       return { reason: backoff.reason, serving: false }
@@ -1878,6 +1897,29 @@ export class Pools {
         reason: `Waiting to reconcile the ${pool.name} pool's VM host ${this.options.registry.get(host!)?.name ?? host!}`,
         serving: true,
       }
+    return undefined
+  }
+
+  /**
+   * One pool asked for a machine: starts one when it has room; answers why
+   * the stage waits, and whether the pool serves it or cannot now. Not
+   * allowed to start one, a pool that could serve answers nothing.
+   */
+  private demandPool(
+    pool: PoolSetting,
+    start = true,
+    owner?: string,
+  ):
+    | {
+        reason: string
+        serving: boolean
+        starting?: string
+        /** At its machine limit, all of them busy or starting. */
+        full?: true
+      }
+    | undefined {
+    const gate = this.poolGate(pool)
+    if (gate != null) return gate
     if (!start) return undefined
     const installer = this.installer(pool)
     // A release still being checked serves once GitHub answers: wait for it.
@@ -1915,6 +1957,166 @@ export class Pools {
       serving: true,
       starting: this.machineText(pool),
     }
+  }
+
+  /**
+   * Starts the browser pool machines that waiting leases need, and says
+   * what each set's waiters wait for. `demand` has, per set, the waiters
+   * (`waiting`) and those allowed to start a paid machine (`paidWaiting`);
+   * `listed` says whether the mesh view already lists a node's browsers.
+   *
+   * The sets are walked from the most capable to the least, each through
+   * the pools whose own counts offer it, in listed order; a pool its probe
+   * record rules out is skipped with the record's reason. A pool's machines
+   * being made, pairing, or ready but not yet listed (and not claimed by
+   * their retire, which drains them first) are coming: their
+   * browsers, at the pool's effective counts, are counted on first, each
+   * once, so a set's waiters leave out what a more capable set's already
+   * count on, and the spare browsers of machines started for a more
+   * capable set count toward the less capable ones. A pool then starts
+   * enough machines for the rest (a paid pool, for the paid waiters left),
+   * up to its `maxNodes`; the rest overflows to the next pool. A pool
+   * that cannot start answers its gate's reason. Each set with waiters
+   * gets one answer: what holds its last waiters back when some are left
+   * over, else the last pool they wait on.
+   */
+  browserDemand(
+    demand: BrowserDemand,
+    listed: (fingerprint: string) => boolean,
+  ): Partial<Record<BrowserSet, BrowserDemandAnswer>> {
+    const out: Partial<Record<BrowserSet, BrowserDemandAnswer>> = {}
+    const pools = this.pools().filter(isBrowserPool)
+    // Each pool's state across the sets: its spare coming browsers, its
+    // live machines, and the machines this call started.
+    interface PoolState {
+      effective: BrowserCounts
+      spare: BrowserCounts
+      live: number
+      started: number
+      gate?: { reason: string } | Installer
+    }
+    const states = new Map<string, PoolState>()
+    const stateOf = (
+      pool: PoolSetting & { browsers: BrowserCounts },
+    ): PoolState => {
+      let state = states.get(pool.name)
+      if (state != null) return state
+      const effective = effectiveCounts(
+        pool.browsers,
+        this.browserSupport(pool),
+      )
+      const machines = this.machines(pool.name)
+      // A ready machine its retire has claimed is draining or drained: the
+      // view lists none of its browsers, and none of them is coming.
+      const coming = machines.filter(
+        (machine) =>
+          machine.browsers === 1 &&
+          (machine.state === 'creating' ||
+            machine.state === 'pairing' ||
+            (machine.state === 'ready' &&
+              !this.retiring.has(machine.id) &&
+              (machine.fingerprint == null || !listed(machine.fingerprint)))),
+      ).length
+      const spare = {} as BrowserCounts
+      for (const set of BROWSER_SETS) spare[set] = effective[set] * coming
+      state = {
+        effective,
+        spare,
+        // Counted as demandPool counts them.
+        live: machines.filter(
+          (machine) =>
+            !(
+              (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
+              machine.state === 'snapshotting'
+            ),
+        ).length,
+        started: 0,
+      }
+      states.set(pool.name, state)
+      return state
+    }
+    for (const set of [...BROWSER_SETS].reverse()) {
+      const asked = demand[set]
+      if (asked == null || asked.waiting <= 0) continue
+      let need = asked.waiting
+      let paid = Math.min(asked.paidWaiting, need)
+      let served: BrowserDemandAnswer | undefined
+      let held: BrowserDemandAnswer | undefined
+      for (const pool of pools) {
+        if (need === 0) break
+        if (pool.browsers == null || servingCount(pool.browsers, set) === 0)
+          continue
+        const ruledOut = this.ruledOut(pool, set)
+        if (ruledOut != null) {
+          held ??= { pool: pool.name, reason: ruledOut }
+          continue
+        }
+        const state = stateOf(pool as PoolSetting & { browsers: BrowserCounts })
+        const counted = takeBrowsers(state.spare, set, need)
+        if (counted > 0) {
+          need -= counted
+          paid = Math.min(paid, need)
+          served = {
+            pool: pool.name,
+            reason:
+              state.started > 0
+                ? startingText(pool.name, state.started)
+                : `Waiting for a ${pool.name} machine to start`,
+          }
+        }
+        if (need === 0) break
+        // A paid machine starts only for a waiter allowed to start one.
+        const wanted = onVmHost(pool) ? need : paid
+        if (wanted === 0) {
+          held ??= {
+            pool: pool.name,
+            reason: `Starting a ${pool.name} machine needs the testDevices.cloud permission`,
+          }
+          continue
+        }
+        state.gate ??= this.poolGate(pool) ?? this.installer(pool)
+        if ('reason' in state.gate) {
+          held ??= { pool: pool.name, reason: state.gate.reason }
+          continue
+        }
+        const perMachine = servingCount(state.effective, set)
+        const machines = Math.ceil(wanted / perMachine)
+        const starts = Math.min(
+          machines,
+          Math.max(0, pool.maxNodes - state.live),
+        )
+        for (let index = 0; index < starts; index++) {
+          void this.create(pool, state.gate)
+          state.live++
+          state.started++
+          for (const other of BROWSER_SETS)
+            state.spare[other] += state.effective[other]
+        }
+        if (starts > 0) {
+          const taken = takeBrowsers(state.spare, set, need)
+          need -= taken
+          paid = Math.min(Math.max(0, paid - taken), need)
+          served = {
+            pool: pool.name,
+            reason: startingText(pool.name, state.started),
+          }
+        }
+        if (starts < machines)
+          held ??= {
+            pool: pool.name,
+            reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
+          }
+        // The waiters left may not start a paid machine.
+        else if (need > 0 && !onVmHost(pool))
+          held ??= {
+            pool: pool.name,
+            reason: `Starting a ${pool.name} machine needs the testDevices.cloud permission`,
+          }
+      }
+      const answer = need > 0 ? (held ?? served) : (served ?? held)
+      if (answer != null) out[set] = answer
+    }
+    return out
   }
 
   /**

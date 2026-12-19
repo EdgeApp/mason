@@ -107,6 +107,30 @@ export function servingCount(counts: BrowserCounts, set: BrowserSet): number {
   return total
 }
 
+/**
+ * Takes up to `need` browsers serving a set out of `counts`, the least
+ * capable first, as the engine places a lease; returns how many it took.
+ */
+export function takeBrowsers(
+  counts: BrowserCounts,
+  set: BrowserSet,
+  need: number,
+): number {
+  const needs = BROWSER_SET_FEATURES[set]
+  let taken = 0
+  for (const other of BROWSER_SETS) {
+    if (taken >= need) break
+    if (
+      !needs.every((feature) => BROWSER_SET_FEATURES[other].includes(feature))
+    )
+      continue
+    const take = Math.min(counts[other], need - taken)
+    counts[other] -= take
+    taken += take
+  }
+  return taken
+}
+
 /** A list in a sentence: "a", "a and b", "a, b and c". */
 export function sentenceList(items: string[]): string {
   if (items.length <= 1) return items[0] ?? ''

@@ -14,6 +14,8 @@ import {
 import {
   failCloudRoutes,
   fakeAdminRequests,
+  fakeClosedEventStreams,
+  holdFakeAdminLeases,
   fakeCloudPushes,
   FAKE_DEVICE_FARM_MODELS,
   scriptEngineEvents,
@@ -79,6 +81,17 @@ const row = (f: DeviceFarmMaster, ref: string): Json =>
 /** Sets `cloud.deviceFarm` through the master's change. */
 const change = async (f: DeviceFarmMaster, value: unknown): Promise<Json> =>
   await f.master.changeDeviceFarm(admin, value)
+
+/** The browser pools' reads of the master's engine: the mesh stream and the view's two listings. */
+const meshReads = (f: DeviceFarmMaster): string[] =>
+  fakeAdminRequests(f.home)
+    .map((entry) => entry.url)
+    .filter(
+      (url) =>
+        url === '/v1/events' ||
+        url.startsWith('/v1/devices') ||
+        url.startsWith('/v1/leases'),
+    )
 
 const puts = (f: DeviceFarmMaster): Json[] =>
   fakeCloudPushes(f.home).filter(
@@ -505,11 +518,12 @@ describe('Device Farm: the push to the master’s engine', function () {
     master.nodeDevices.schedulePush = (fingerprint: string): void => {
       pushed.push(fingerprint)
     }
-    // No browser pool.
+    // No browser pool: no mesh event stream either.
     await change(f, { account: 'df' })
     assert.equal(calls, 1)
     assert.equal(puts(f).length, 1)
     assert.deepEqual(pushed, [])
+    assert.deepEqual(meshReads(f), [])
     // One browser pool saved, with a ready machine, one still pairing,
     // and a build pool's ready machine.
     const browserPool = {
@@ -541,6 +555,18 @@ describe('Device Farm: the push to the master’s engine', function () {
     })
     assert.equal(calls, 2)
     assert.deepEqual(pushed, ['fp-web-1'])
+    // The first browser pool opens the mesh event stream, whose connect
+    // reads the browsers once.
+    await until(
+      () => meshReads(f!).length === 3,
+      5000,
+      'the stream and its refresh',
+    )
+    assert.deepEqual(meshReads(f).sort(), [
+      '/v1/devices?platform=web',
+      '/v1/events',
+      '/v1/leases',
+    ])
     await change(f, { limits: { df: { maxDevices: 1 } } })
     assert.equal(calls, 3)
     await until(
@@ -566,6 +592,73 @@ describe('Device Farm: the push to the master’s engine', function () {
       ),
       f.lines.join('\n'),
     )
+    // Removing the last browser pool, with the re-push still throwing,
+    // closes the stream; Device Farm is called as before.
+    await master.settings.set(admin, 'cloud', {
+      ...(master.settings.value('cloud') as Json),
+      pools: [],
+    })
+    assert.equal(calls, 5)
+    await until(
+      () =>
+        fakeClosedEventStreams(f!.home).some(
+          (entry) => entry.url === '/v1/events',
+        ),
+      5000,
+      'the stream’s close',
+    )
+    assert.equal(
+      fakeAdminRequests(f.home).filter((entry) => entry.url === '/v1/events')
+        .length,
+      1,
+    )
+  })
+
+  it('close() with a browser pool stored and a leases read hung resolves, and Device Farm still stops after it: a change just before it pushes nothing', async () => {
+    // A long debounce: only Device Farm's stop() clears it.
+    f = await deviceFarmMaster({
+      master: {
+        deviceFarm: { debounceMs: 2000, retryMs: 200, reconcileMs: 3_600_000 },
+      },
+    })
+    const closing = f
+    const { master } = closing
+    await until(() => closing.engine.status().state === 'running')
+    holdFakeAdminLeases(closing.home, true)
+    await master.settings.set(admin, 'cloud', {
+      ...(master.settings.value('cloud') as Json),
+      pools: [
+        {
+          name: 'web',
+          account: 'do',
+          region: 'sfo3',
+          size: 's-1vcpu-2gb',
+          image: 'ubuntu-24-04-x64',
+          browsers: { generic: 2 },
+        },
+      ],
+    })
+    await until(
+      () =>
+        fakeAdminRequests(closing.home).some(
+          (entry) => entry.url === '/v1/leases',
+        ),
+      5000,
+      'the hung leases read',
+    )
+    // A Device Farm change, still in its debounce.
+    await master.settings.set(admin, 'cloud', {
+      ...(master.settings.value('cloud') as Json),
+      deviceFarm: changeDeviceFarm(master.deviceFarmSetting(), {
+        account: 'df',
+      }),
+    })
+    f = undefined
+    const started = Date.now()
+    await closing.close()
+    assert(Date.now() - started < 5000, `${Date.now() - started} ms`)
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    assert.deepEqual(puts(closing), [])
   })
 
   it('a failing push is a notice and is tried again; a budget change alone sends the budget route', async () => {

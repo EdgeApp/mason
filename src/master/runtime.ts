@@ -1350,6 +1350,8 @@ export class Master {
       paired: (fingerprint): void => {
         if (this.stopped) return
         this.nodeDevices.schedulePush(fingerprint)
+        // Its browsers are read soon.
+        this.browserPools.paired()
         // A probe its engine reported before its row named it a pool's.
         const probe = this.nodeDevices.finishedProbe(fingerprint)
         if (probe != null) this.pools.recordProbe(fingerprint, probe)
@@ -1365,9 +1367,13 @@ export class Master {
       },
     })
     this.cloudSpend.register(this.pools.spendSource())
+    // The browsers of the pools' machines, and the leases waiting for one;
+    // serve.ts attaches the master's engine.
     this.browserPools = new BrowserPools({
       pools: this.pools,
+      registry: this.registry,
       nodeDevices: this.nodeDevices,
+      now: (): number => this.database.now(),
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     // A pool machine's events reach the stages and setups waiting on its pool.
@@ -2016,6 +2022,9 @@ export class Master {
 
   async stop(): Promise<void> {
     this.stopped = true
+    // Before the pools and Device Farm stop: no pass asks it for a
+    // refresh after this, and it awaits no engine read.
+    this.browserPools.stop()
     // A team setup that finishes may start the app IDs' setups.
     while (this.appleSetups.size > 0) await Promise.all([...this.appleSetups])
     await this.forwarder.close()

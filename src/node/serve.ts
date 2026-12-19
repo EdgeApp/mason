@@ -1219,6 +1219,8 @@ export async function startNode(
       if (engine != null) {
         running.deviceFarm.attach(engine)
         deviceFarmReady = (): void => running.deviceFarm.ready()
+        // The browsers of the browser pools' machines are read through it.
+        running.browserPools.attach(engine)
       }
       if (coWorker) {
         const [masterWire, workerWire] = memoryPair()

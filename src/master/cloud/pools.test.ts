@@ -4721,3 +4721,341 @@ describe('Browser pools: the probe record', () => {
     assert.deepEqual(listed().web.supported, [])
   })
 })
+
+describe('Browser pools: demand', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  /** A browser pool on a VM host (no budget), with its counts and room. */
+  const pool = (
+    name: string,
+    browsers: Partial<Record<BrowserSet, number>>,
+    extra: Partial<UnitPool> = {},
+  ): UnitPool => ({
+    name,
+    type: 'browsers',
+    provider: 'proxmox',
+    maxNodes: 4,
+    browsers: { ...ALL_ZERO, ...browsers },
+    ...extra,
+  })
+  /** A browser pool machine row of a pool, in a state, with its node. */
+  const machine = (
+    u: UnitPools,
+    name: string,
+    state: string,
+    fingerprint: string | null = null,
+  ): void => {
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-1gb',?,0,?,1)",
+      )
+      .run(name, state, u.pools.pool(name)!.image, fingerprint)
+  }
+  const none = (): boolean => false
+  /** `waiting` leases of a set, all allowed a paid start unless `paid` says how many. */
+  const asking = (
+    set: BrowserSet,
+    waiting: number,
+    paid = waiting,
+  ): Partial<Record<BrowserSet, { waiting: number; paidWaiting: number }>> => ({
+    [set]: { waiting, paidWaiting: paid },
+  })
+
+  it('starts nothing for no waiter', () => {
+    const u = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(u.pools.browserDemand({}, none), {})
+    assert.deepEqual(
+      u.pools.browserDemand({ generic: { waiting: 0, paidWaiting: 0 } }, none),
+      {},
+    )
+    assert.deepEqual(u.created, [])
+  })
+
+  it('starts enough machines for the waiters at the per-machine count, and counts those coming once', () => {
+    // 4 waiting on generic: 2 start 2.
+    const four = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(four.pools.browserDemand(asking('generic', 4), none), {
+      generic: { pool: 'web', reason: 'Starting 2 web machines' },
+    })
+    assert.deepEqual(four.created, ['web', 'web'])
+    // 5 waiting on gpu: 4 start 2; a sixth, with those 2 coming, starts none.
+    const five = unitPools([pool('web', { gpu: 4 })])
+    five.pools.browserDemand(asking('gpu', 5), none)
+    assert.deepEqual(five.created, ['web', 'web'])
+    machine(five, 'web', 'creating')
+    machine(five, 'web', 'pairing')
+    assert.deepEqual(five.pools.browserDemand(asking('gpu', 6), none), {
+      gpu: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    })
+    assert.deepEqual(five.created, ['web', 'web'])
+    // One machine reads in the singular.
+    const one = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(one.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+  })
+
+  it('counts a ready machine as coming until the view lists its browsers', () => {
+    const u = unitPools([pool('web', { generic: 2 })])
+    machine(u, 'web', 'ready', 'fp-web-1')
+    // A retiring or destroyed one never comes.
+    machine(u, 'web', 'retiring', 'fp-web-2')
+    machine(u, 'web', 'destroyed', 'fp-web-3')
+    assert.deepEqual(u.pools.browserDemand(asking('generic', 2), none), {
+      generic: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    })
+    assert.deepEqual(u.created, [])
+    // Listed, its browsers are the view's: free ones were tried, leased
+    // ones serve no one, so a machine starts.
+    const listed = (fingerprint: string): boolean => fingerprint === 'fp-web-1'
+    assert.deepEqual(u.pools.browserDemand(asking('generic', 2), listed), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+    assert.deepEqual(u.created, ['web'])
+  })
+
+  it('does not count a ready machine its retire has claimed as coming: it starts one beside it, or says the pool is at its limit', () => {
+    /** A ready, unlisted machine claimed by its retire, as a drain holds it. */
+    const draining = (u: UnitPools, fingerprint: string): void => {
+      machine(u, 'web', 'ready', fingerprint)
+      const { id } = u.master.db
+        .prepare('SELECT id FROM cloud_machines WHERE fingerprint=?')
+        .get(fingerprint) as { id: number }
+      ;(u.pools as unknown as { retiring: Set<number> }).retiring.add(id)
+    }
+    // Its drain pushed 0, so the view lists none of its browsers, yet none
+    // is coming: a lease starts a machine beside it.
+    const room = unitPools([pool('web', { generic: 2 }, { maxNodes: 2 })])
+    draining(room, 'fp-web-1')
+    assert.deepEqual(room.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+    assert.deepEqual(room.created, ['web'])
+    // It is still live until it retires: at the limit, the waiter reads so.
+    const full = unitPools([pool('web', { generic: 2 }, { maxNodes: 1 })])
+    draining(full, 'fp-web-1')
+    assert.deepEqual(full.pools.browserDemand(asking('generic', 1), none), {
+      generic: {
+        pool: 'web',
+        reason: 'The web pool is at its 1-machine limit',
+      },
+    })
+    assert.deepEqual(full.created, [])
+  })
+
+  it('overflows past a pool at its maxNodes to the next, with the limit reason when nothing takes the rest', () => {
+    const u = unitPools([
+      pool('small', { generic: 1 }, { maxNodes: 2 }),
+      pool('big', { generic: 1 }, { maxNodes: 4 }),
+    ])
+    // The small pool's one live machine leaves room for one more.
+    machine(u, 'small', 'ready', 'fp-small-1')
+    assert.deepEqual(
+      u.pools.browserDemand(asking('generic', 5), (fingerprint) =>
+        fingerprint.startsWith('fp-'),
+      ),
+      { generic: { pool: 'big', reason: 'Starting 4 big machines' } },
+    )
+    assert.deepEqual(u.created, ['small', 'big', 'big', 'big', 'big'])
+    // Every pool full: the first limit holds the rest back.
+    const full = unitPools([
+      pool('small', { generic: 1 }, { maxNodes: 1 }),
+      pool('big', { generic: 1 }, { maxNodes: 1 }),
+    ])
+    assert.deepEqual(full.pools.browserDemand(asking('generic', 3), none), {
+      generic: {
+        pool: 'small',
+        reason: 'The small pool is at its 1-machine limit',
+      },
+    })
+    assert.deepEqual(full.created, ['small', 'big'])
+  })
+
+  it('walks the most capable set first: a more capable pool serves a less capable set, and each starting browser is counted once', () => {
+    // hevc: 1 serves gpu waiters.
+    const hevc = unitPools([pool('hevc', { hevc: 1 })])
+    assert.deepEqual(hevc.pools.browserDemand(asking('gpu', 2), none), {
+      gpu: { pool: 'hevc', reason: 'Starting 2 hevc machines' },
+    })
+    assert.deepEqual(hevc.created, ['hevc', 'hevc'])
+    // gpu: 2 with 2 gpu and 2 generic waiters: gpu starts one and counts
+    // on both its browsers, so generic sees none coming and starts one.
+    const mixed = unitPools([pool('web', { gpu: 2 })])
+    assert.deepEqual(
+      mixed.pools.browserDemand(
+        {
+          generic: { waiting: 2, paidWaiting: 2 },
+          gpu: { waiting: 2, paidWaiting: 2 },
+        },
+        none,
+      ),
+      {
+        gpu: { pool: 'web', reason: 'Starting 1 web machine' },
+        generic: { pool: 'web', reason: 'Starting 2 web machines' },
+      },
+    )
+    assert.deepEqual(mixed.created, ['web', 'web'])
+    // A machine started for gpu has a spare generic browser: one generic
+    // waiter counts on it.
+    const spare = unitPools([pool('web', { generic: 1, gpu: 1 })])
+    assert.deepEqual(
+      spare.pools.browserDemand(
+        {
+          generic: { waiting: 1, paidWaiting: 1 },
+          gpu: { waiting: 1, paidWaiting: 1 },
+        },
+        none,
+      ),
+      {
+        gpu: { pool: 'web', reason: 'Starting 1 web machine' },
+        generic: { pool: 'web', reason: 'Starting 1 web machine' },
+      },
+    )
+    assert.deepEqual(spare.created, ['web'])
+    // A pool whose counts do not offer the set is not asked.
+    const generic = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(generic.pools.browserDemand(asking('gpu', 1), none), {})
+    assert.deepEqual(generic.created, [])
+  })
+
+  it('takes the effective counts: a pool its probe rules out starts nothing, with the record’s reason, and the next pool serves', () => {
+    const probe = (gpu: boolean): BrowserProbe => ({
+      state: 'ok',
+      source: 'chromium',
+      browser: 'Chrome/131.0.6778.86',
+      gpu,
+      videoDecode: false,
+      hevc: false,
+      checkedAt: '2026-12-13T00:05:00.000Z',
+    })
+    const u = unitPools([pool('tart-gpu', { gpu: 1 })])
+    machine(u, 'tart-gpu', 'ready', 'fp-tart-1')
+    u.pools.recordProbe('fp-tart-1', probe(false))
+    assert.deepEqual(
+      u.pools.browserDemand(asking('generic', 1), () => true),
+      {
+        generic: {
+          pool: 'tart-gpu',
+          reason:
+            "The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack",
+        },
+      },
+    )
+    assert.deepEqual(u.created, [])
+    // A second pool with no record yet is tried.
+    const two = unitPools([
+      pool('tart-gpu', { gpu: 1 }),
+      pool('pve-gpu', { gpu: 1 }),
+    ])
+    machine(two, 'tart-gpu', 'ready', 'fp-tart-1')
+    two.pools.recordProbe('fp-tart-1', probe(false))
+    assert.deepEqual(
+      two.pools.browserDemand(asking('gpu', 1), () => true),
+      {
+        gpu: { pool: 'pve-gpu', reason: 'Starting 1 pve-gpu machine' },
+      },
+    )
+    assert.deepEqual(two.created, ['pve-gpu'])
+  })
+
+  it('answers the gate’s reason: backoff, a spent budget, an offline host, an unreconciled host and a pending installer', () => {
+    const backoff = unitPools([pool('web', { generic: 1 })])
+    backoff.backOff('web', 'The provider refused: out of capacity')
+    assert.deepEqual(backoff.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'The provider refused: out of capacity' },
+    })
+    const budget = unitPools(
+      [pool('do-web', { generic: 1 }, { provider: 'digitalocean' })],
+      { monthlyBudget: 0 },
+    )
+    assert.deepEqual(budget.pools.browserDemand(asking('generic', 1), none), {
+      generic: {
+        pool: 'do-web',
+        reason: 'The monthly cloud budget of $0 is spent',
+      },
+    })
+    const offline = unitPools([pool('web', { generic: 1 })])
+    offline.offline.add('web-host')
+    assert.deepEqual(offline.pools.browserDemand(asking('generic', 1), none), {
+      generic: {
+        pool: 'web',
+        reason: "The web pool's VM host web-host is offline",
+      },
+    })
+    const unreconciled = unitPools([pool('web', { generic: 1 })])
+    unreconciled.unreconcile('host:web-host')
+    assert.deepEqual(
+      unreconciled.pools.browserDemand(asking('generic', 1), none),
+      {
+        generic: {
+          pool: 'web',
+          reason: "Waiting to reconcile the web pool's VM host web-host",
+        },
+      },
+    )
+    const installer = unitPools([pool('web', { generic: 1 })])
+    installer.release({ reason: 'Checking the 2.8.0 release', pending: true })
+    assert.deepEqual(
+      installer.pools.browserDemand(asking('generic', 1), none),
+      {
+        generic: { pool: 'web', reason: 'Checking the 2.8.0 release' },
+      },
+    )
+    for (const u of [backoff, budget, offline, unreconciled, installer])
+      assert.deepEqual(u.created, [])
+  })
+
+  it('starts a paid machine only for the paid waiters left; the others wait on a VM host pool or are told why', () => {
+    const paid = unitPools([
+      pool('do-web', { generic: 1 }, { provider: 'digitalocean' }),
+    ])
+    assert.deepEqual(paid.pools.browserDemand(asking('generic', 3, 1), none), {
+      generic: {
+        pool: 'do-web',
+        reason:
+          'Starting a do-web machine needs the testDevices.cloud permission',
+      },
+    })
+    assert.deepEqual(paid.created, ['do-web'])
+    // None paid: nothing starts.
+    const unpaid = unitPools([
+      pool('do-web', { generic: 1 }, { provider: 'digitalocean' }),
+    ])
+    assert.deepEqual(
+      unpaid.pools.browserDemand(asking('generic', 2, 0), none),
+      {
+        generic: {
+          pool: 'do-web',
+          reason:
+            'Starting a do-web machine needs the testDevices.cloud permission',
+        },
+      },
+    )
+    assert.deepEqual(unpaid.created, [])
+    // A VM host pool after it takes every waiter.
+    const both = unitPools([
+      pool('do-web', { generic: 1 }, { provider: 'digitalocean' }),
+      pool('pve-web', { generic: 2 }),
+    ])
+    assert.deepEqual(both.pools.browserDemand(asking('generic', 3, 1), none), {
+      generic: { pool: 'pve-web', reason: 'Starting 1 pve-web machine' },
+    })
+    assert.deepEqual(both.created, ['do-web', 'pve-web'])
+  })
+
+  it('poolGate holds the checks demandPool made before its start, and demandPool answers as before', () => {
+    const u = unitPools([{ name: 'linux', type: 'linux', provider: 'proxmox' }])
+    const linux = u.pools.pool('linux')!
+    assert.equal(u.pools.poolGate(linux), undefined)
+    u.offline.add('linux-host')
+    assert.deepEqual(u.pools.poolGate(linux), {
+      reason: "The linux pool's VM host linux-host is offline",
+      serving: false,
+    })
+    assert.deepEqual(u.pools.demand({ type: 'linux' }), {
+      pool: 'linux',
+      reason: "The linux pool's VM host linux-host is offline",
+      serving: false,
+      skipped: [],
+    })
+  })
+})
