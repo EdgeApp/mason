@@ -1103,6 +1103,8 @@ export class Master {
       // A pool machine's finished probe is its pool's record.
       probed: (fingerprint, probe): void => {
         this.pools.recordProbe(fingerprint, probe)
+        // A wait whose every pool the record now rules out fails at once.
+        this.browserPools.want()
       },
       log: (line): void => (options.log ?? console.log)(line),
     })
@@ -1375,6 +1377,8 @@ export class Master {
       nodeDevices: this.nodeDevices,
       now: (): number => this.database.now(),
       log: (line): void => (this.options.log ?? console.log)(line),
+      // A waiting lease's caller is read again before each try.
+      actorNow: (actor): Actor | undefined => this.keys.current(actor),
     })
     // A pool machine's events reach the stages and setups waiting on its pool.
     this.pools.events.add((event) => {

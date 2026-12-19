@@ -251,3 +251,41 @@ describe('API keys with a permission list', () => {
     assert.equal(can(actorOf(keys, listed), 'audit.read'), true)
   })
 })
+
+describe('An actor as it stands now', () => {
+  it('reads a key’s actor again, and none once it is revoked, expired or its creator disabled; an account’s current role, and none once it is disabled or removed; the local operator as it was', () => {
+    const { database, keys } = fresh()
+    const made = keys.create(dev, {
+      role: 'developer',
+      name: 'waits',
+      permissions: ['testDevices.lease', 'testDevices.cloud'],
+    })
+    const actor = actorOf(keys, made)
+    assert.deepEqual(keys.current(actor), actor)
+    // The creator's role is lowered: the key acts no higher.
+    database.db.exec("UPDATE accounts SET role='tester' WHERE id=7")
+    assert.equal(keys.current(actor)!.role, 'tester')
+    assert.equal(keys.current(dev)!.role, 'tester')
+    assert.equal(keys.current({ ...dev, label: 'host:7' })!.label, 'host:7')
+    // Disabled, then removed: neither the account nor its key acts.
+    database.db.exec('UPDATE accounts SET disabled=1 WHERE id=7')
+    assert.equal(keys.current(actor), undefined)
+    assert.equal(keys.current(dev), undefined)
+    database.db.exec('UPDATE accounts SET disabled=0, removed_at=1 WHERE id=7')
+    assert.equal(keys.current(dev), undefined)
+    database.db.exec('UPDATE accounts SET removed_at=NULL WHERE id=7')
+    assert.notEqual(keys.current(actor), undefined)
+    // Revoked, expired, or gone.
+    keys.revoke(localOperator, made.id)
+    assert.equal(keys.current(actor), undefined)
+    const expiring = keys.create(dev, { role: 'tester', name: 'brief' })
+    const brief = actorOf(keys, expiring)
+    database.db
+      .prepare('UPDATE api_keys SET expires_at=? WHERE id=?')
+      .run(database.now() - 1, expiring.id)
+    assert.equal(keys.current(brief), undefined)
+    assert.equal(keys.current({ ...brief, label: 'key:none' }), undefined)
+    assert.equal(keys.current({ ...dev, label: 'account:none' }), undefined)
+    assert.equal(keys.current(localOperator), localOperator)
+  })
+})
