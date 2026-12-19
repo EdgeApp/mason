@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 58
+export const MASTER_SCHEMA = 59
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1112,6 +1112,15 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       db.exec(
         'ALTER TABLE cloud_machines ADD COLUMN browsers INTEGER NOT NULL DEFAULT 0 CHECK(browsers IN (0,1))',
       )
+  },
+  // 59: what each browser pool's machines last offered, on the image and
+  // size they ran: the sets their probe supports, as a JSON array.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS pool_browser_probes (
+      pool TEXT PRIMARY KEY, image TEXT NOT NULL, size TEXT NOT NULL,
+      supported TEXT NOT NULL, browser TEXT, at INTEGER NOT NULL
+    ) STRICT;`)
   },
 ]
 

@@ -1100,6 +1100,10 @@ export class Master {
       // A browser pool machine's node offers its pool's browsers.
       poolBrowsers: (fingerprint): PoolBrowsers | undefined =>
         this.browserPools.poolBrowsers(fingerprint),
+      // A pool machine's finished probe is its pool's record.
+      probed: (fingerprint, probe): void => {
+        this.pools.recordProbe(fingerprint, probe)
+      },
       log: (line): void => (options.log ?? console.log)(line),
     })
     this.conditioners = new ConditionerRegistry({
@@ -1344,7 +1348,11 @@ export class Master {
       afterPass: (): void => this.deviceFarm.gate(),
       // The node is a pool's now: its browsers come from the pool.
       paired: (fingerprint): void => {
-        if (!this.stopped) this.nodeDevices.schedulePush(fingerprint)
+        if (this.stopped) return
+        this.nodeDevices.schedulePush(fingerprint)
+        // A probe its engine reported before its row named it a pool's.
+        const probe = this.nodeDevices.finishedProbe(fingerprint)
+        if (probe != null) this.pools.recordProbe(fingerprint, probe)
       },
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.

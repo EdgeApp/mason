@@ -554,6 +554,11 @@ export class NodeDevices {
        * own settings, and a cap on its leases; undefined for any other node.
        */
       poolBrowsers?: (fingerprint: string) => PoolBrowsers | undefined
+      /**
+       * A node reported a finished probe (`ok`, `noBrowser`, `failed`),
+       * once each: a report that repeats its last one does not call it.
+       */
+      probed?: (fingerprint: string, probe: BrowserProbe) => void
     },
   ) {}
 
@@ -1300,8 +1305,18 @@ export class NodeDevices {
       this.finishedProbes.delete(fingerprint)
     } else {
       this.browserProbes.set(fingerprint, probe)
-      if (probe.state !== 'checking')
+      if (probe.state !== 'checking') {
+        const last = this.finishedProbes.get(fingerprint)
         this.finishedProbes.set(fingerprint, probe)
+        if (last == null || JSON.stringify(last) !== JSON.stringify(probe))
+          try {
+            this.options.probed?.(fingerprint, probe)
+          } catch (error) {
+            this.options.log(
+              `Recording ${fingerprint}'s browser probe failed: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+      }
     }
     const seen =
       this.iphones.get(fingerprint) ??
@@ -1479,6 +1494,11 @@ export class NodeDevices {
       (!this.notices.has(fingerprint) &&
         (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0))
     )
+  }
+
+  /** A node's last finished probe this master has seen, not `checking`. */
+  finishedProbe(fingerprint: string): BrowserProbe | undefined {
+    return this.finishedProbes.get(fingerprint)
   }
 
   /** `GET /api/v2/nodes/:fingerprint/browsers`. */

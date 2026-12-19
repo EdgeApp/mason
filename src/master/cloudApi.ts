@@ -188,6 +188,16 @@ export function cloudApi(master: Master): Router {
         pools,
       })) as unknown as CloudSetting
     ).pools
+  /** A saved pool, with the sets it asks for that its machines last did not offer. */
+  const saved = (
+    pools: PoolSetting[],
+    name: unknown,
+  ): (PoolSetting & { warnings?: string[] }) | undefined => {
+    const pool = pools.find((entry) => entry.name === name)
+    if (pool == null) return undefined
+    const warnings = master.pools.saveWarnings(pool)
+    return warnings.length === 0 ? pool : { ...pool, warnings }
+  }
   const known = (name: string): PoolSetting => {
     const pool = setting().pools.find((entry) => entry.name === name)
     if (pool == null) throw new NotFound(`No pool named ${name}`)
@@ -209,7 +219,7 @@ export function cloudApi(master: Master): Router {
         throw new Conflict(`A pool named ${String(input.name)} already exists`)
       const pools = await save(res, [...setting().pools, input])
       res.status(201)
-      return pools.find((pool) => pool.name === input.name)
+      return saved(pools, input.name)
     }),
   )
   router.put(
@@ -224,7 +234,7 @@ export function cloudApi(master: Master): Router {
         res,
         setting().pools.map((pool) => (pool.name === name ? input : pool)),
       )
-      return pools.find((pool) => pool.name === name)
+      return saved(pools, name)
     }),
   )
   router.delete(

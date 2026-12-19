@@ -15,12 +15,25 @@ import {
   BUILDER_LABEL,
   CLOUD_TYPE,
   ON_PREM_TYPE,
+  type PoolBrowserProbe,
 } from '../../shared/api/nodes.js'
 import {
   BROWSER_COUNT_MAX,
+  BROWSER_SET_FEATURES,
   BROWSER_SETS,
   type BrowserCounts,
+  type BrowserProbe,
+  type BrowserSet,
 } from '../../shared/api/testDevices.js'
+import {
+  effectiveCounts,
+  featureNames,
+  featuresOf,
+  probeWarnings,
+  servingCount,
+  setNames,
+  supportedSets,
+} from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
@@ -121,6 +134,73 @@ function poolBrowsers(value: unknown): BrowserCounts | undefined {
     counts[set] = count
   }
   return BROWSER_SETS.some((set) => counts[set] > 0) ? counts : undefined
+}
+
+/**
+ * Why a browser pool's probe record rules it out for a set its own counts
+ * offer: its effective counts (an unsupported set's at 0) offer the set no
+ * browser. Undefined when its counts do not offer the set, when it has no
+ * record yet (it is tried), or when its effective counts still offer it.
+ */
+export function probeRuledOut(
+  name: string,
+  counts: BrowserCounts,
+  supported: BrowserSet[] | undefined,
+  set: BrowserSet,
+): string | undefined {
+  if (supported == null || servingCount(counts, set) === 0) return undefined
+  const effective = effectiveCounts(counts, supported)
+  if (servingCount(effective, set) > 0) return undefined
+  if (supported.length === 0)
+    return `The ${name} pool's machines found no browser`
+  const offered = BROWSER_SETS.filter((other) => effective[other] > 0)
+  if (offered.length > 0) {
+    // Every offered set covers Generic, so the set lacks at least one feature.
+    const has = featuresOf(offered)
+    const lacks = BROWSER_SET_FEATURES[set].filter(
+      (feature) => !has.includes(feature),
+    )
+    return `The ${name} pool's machines offer ${setNames(offered)} only (no ${featureNames(lacks)})`
+  }
+  // Every set it asks for needs a feature its machines' probe did not find.
+  const asked = BROWSER_SETS.filter((other) => counts[other] > 0)
+  const has = featuresOf(supported)
+  const lacks = featuresOf(asked).filter((feature) => !has.includes(feature))
+  return `The ${name} pool's machines offer no browsers: its ${setNames(asked)} browsers need ${featureNames(lacks)}, which its machines lack`
+}
+
+/** A `pool_browser_probes` row: what a browser pool's machines last offered. */
+interface ProbeRow {
+  pool: string
+  image: string
+  size: string
+  /** The supported sets, a JSON array. */
+  supported: string
+  browser: string | null
+  at: number
+}
+
+/** A probe row as the listing shows it: only while it is of the pool's image and size. */
+function probeRecord(
+  pool: PoolSetting,
+  row: ProbeRow | undefined,
+): PoolBrowserProbe | undefined {
+  if (row == null || row.image !== pool.image || row.size !== pool.size)
+    return undefined
+  let sets: unknown
+  try {
+    sets = JSON.parse(row.supported)
+  } catch {
+    sets = []
+  }
+  const supported = BROWSER_SETS.filter(
+    (set) => Array.isArray(sets) && sets.includes(set),
+  )
+  return {
+    supported,
+    ...(row.browser == null ? {} : { browser: row.browser }),
+    at: row.at,
+  }
 }
 
 /** A pool shape with the body's browsers, whatever the stored pool had. */
@@ -1291,6 +1371,134 @@ export class Pools {
         )
         .all() as Array<{ fingerprint: string }>
     ).map((row) => row.fingerprint)
+  }
+
+  /**
+   * A finished probe (`ok`, `noBrowser`) from a browser pool machine's
+   * engine: the sets it supports become its pool's record, when the
+   * machine runs the pool's current image and size. The latest probe
+   * replaces the record; a `checking` one, a `failed` one (no launch
+   * answered: a crash, a slow first launch), or another node's, writes
+   * nothing.
+   */
+  recordProbe(fingerprint: string, probe: BrowserProbe): void {
+    if (probe.state === 'checking' || probe.state === 'failed') return
+    const row = this.db
+      .prepare(
+        "SELECT pool,image,size FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed' AND browsers=1 ORDER BY id DESC LIMIT 1",
+      )
+      .get(fingerprint) as
+      | { pool: string; image: string | null; size: string }
+      | undefined
+    if (row == null) return
+    const pool = this.pool(row.pool)
+    if (
+      pool == null ||
+      !isBrowserPool(pool) ||
+      row.image !== pool.image ||
+      row.size !== pool.size
+    )
+      return
+    const supported = supportedSets(probe)
+    const ended = Date.parse(probe.checkedAt ?? '')
+    const at = Number.isFinite(ended) ? ended : this.now()
+    const before = this.browserSupport(pool)
+    // An older probe (a node reporting again after a restart) leaves a
+    // newer record of the same image and size alone.
+    this.db
+      .prepare(
+        `INSERT INTO pool_browser_probes(pool,image,size,supported,browser,at) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(pool) DO UPDATE SET image=excluded.image, size=excluded.size,
+          supported=excluded.supported, browser=excluded.browser, at=excluded.at
+        WHERE excluded.at>=pool_browser_probes.at OR pool_browser_probes.image<>excluded.image
+          OR pool_browser_probes.size<>excluded.size`,
+      )
+      .run(
+        pool.name,
+        pool.image,
+        pool.size,
+        JSON.stringify(supported),
+        probe.browser ?? null,
+        at,
+      )
+    const after = this.browserSupport(pool)
+    if (before?.join(',') !== after?.join(','))
+      this.log(
+        after == null || after.length === 0
+          ? `The ${pool.name} pool's machines found no browser`
+          : `The ${pool.name} pool's machines offer ${setNames(after)} browsers`,
+      )
+  }
+
+  /**
+   * Drops each probe record whose pool is gone or now starts machines of
+   * another image or size: its machines' next probe records it again.
+   */
+  pruneProbes(): void {
+    const pools = new Map(this.pools().map((pool) => [pool.name, pool]))
+    const stale = (
+      this.db
+        .prepare('SELECT pool,image,size FROM pool_browser_probes')
+        .all() as Array<Pick<ProbeRow, 'pool' | 'image' | 'size'>>
+    )
+      .filter((row) => {
+        const pool = pools.get(row.pool)
+        return (
+          pool == null || pool.image !== row.image || pool.size !== row.size
+        )
+      })
+      .map((row) => row.pool)
+    if (stale.length === 0) return
+    this.db
+      .prepare(
+        'DELETE FROM pool_browser_probes WHERE pool IN (SELECT value FROM json_each(?))',
+      )
+      .run(JSON.stringify(stale))
+  }
+
+  /**
+   * The sets a pool's machines' probe last supported, least capable
+   * first, on its current image and size; undefined before any probe, and
+   * for a record that found no browser once no machine made before it is
+   * live.
+   */
+  browserSupport(pool: PoolSetting): BrowserSet[] | undefined {
+    const record = probeRecord(
+      pool,
+      this.db
+        .prepare('SELECT * FROM pool_browser_probes WHERE pool=?')
+        .get(pool.name) as ProbeRow | undefined,
+    )
+    if (record == null) return undefined
+    // A record that found no browser holds while a machine made before it
+    // lives; once they are gone the pool is tried again, so demand starts
+    // one machine to probe, and its own probe decides.
+    if (
+      record.supported.length === 0 &&
+      !this.machines(pool.name).some(
+        (machine) => machine.browsers === 1 && machine.created_at <= record.at,
+      )
+    )
+      return undefined
+    return record.supported
+  }
+
+  /**
+   * Why a browser pool whose counts offer a set is ruled out for it by its
+   * probe record; undefined when it is not (no record yet, or its machines
+   * still offer the set) or its counts do not offer the set at all.
+   */
+  ruledOut(pool: PoolSetting, set: BrowserSet): string | undefined {
+    return pool.browsers == null
+      ? undefined
+      : probeRuledOut(pool.name, pool.browsers, this.browserSupport(pool), set)
+  }
+
+  /** A saved pool's warnings: the sets it asks for that its probe record does not support. */
+  saveWarnings(pool: PoolSetting): string[] {
+    return pool.browsers == null
+      ? []
+      : probeWarnings(pool.name, pool.browsers, this.browserSupport(pool))
   }
 
   /**
@@ -2776,6 +2984,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   private async pass(): Promise<void> {
     if (this.stopped) return
+    this.pruneProbes()
     // A VM host's work goes to its lanes (`lanes`); the pass does the
     // cloud accounts' own.
     const cloud = (account: string): boolean => hostOf(account) == null
@@ -3186,33 +3395,52 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   /**
    * Every pool with its live machines, as `GET /api/v2/cloud/pools`
-   * answers them: the machines read once and the open pool leases once,
-   * whatever the number of pools and machines. `address` stays the link
-   * address (`vm:<name>` on a VM host); `publicAddress` is the public
-   * address a machine holds.
+   * answers them: the machines read once, the open pool leases once and
+   * the probe records once, whatever the number of pools and machines.
+   * `address` stays the link address (`vm:<name>` on a VM host);
+   * `publicAddress` is the public address a machine holds. A browser pool
+   * carries its probe record while it is of the pool's image and size.
    */
-  listing(): Array<PoolSetting & { machines: PoolMachineAnswer[] }> {
+  listing(): Array<
+    PoolSetting & {
+      browserProbe?: PoolBrowserProbe
+      machines: PoolMachineAnswer[]
+    }
+  > {
     const leases =
       this.options.hostAddresses?.()?.openPool() ?? new Map<string, string>()
     const machines = this.machines()
-    return this.pools().map((pool) => ({
-      ...pool,
-      machines: machines
-        .filter((machine) => machine.pool === pool.name)
-        .map((machine): PoolMachineAnswer => {
-          const publicAddress = leases.get(String(machine.id))
-          return {
-            id: machine.id,
-            state: machine.state,
-            address: machine.address,
-            ...(machine.provider_id == null
-              ? {}
-              : { name: machine.provider_id }),
-            created: machine.created_at,
-            ...(publicAddress == null ? {} : { publicAddress }),
-          }
-        }),
-    }))
+    const probes = new Map(
+      (
+        this.db
+          .prepare('SELECT * FROM pool_browser_probes')
+          .all() as unknown as ProbeRow[]
+      ).map((row) => [row.pool, row]),
+    )
+    return this.pools().map((pool) => {
+      const browserProbe = isBrowserPool(pool)
+        ? probeRecord(pool, probes.get(pool.name))
+        : undefined
+      return {
+        ...pool,
+        ...(browserProbe == null ? {} : { browserProbe }),
+        machines: machines
+          .filter((machine) => machine.pool === pool.name)
+          .map((machine): PoolMachineAnswer => {
+            const publicAddress = leases.get(String(machine.id))
+            return {
+              id: machine.id,
+              state: machine.state,
+              address: machine.address,
+              ...(machine.provider_id == null
+                ? {}
+                : { name: machine.provider_id }),
+              created: machine.created_at,
+              ...(publicAddress == null ? {} : { publicAddress }),
+            }
+          }),
+      }
+    })
   }
 
   /** Machines and snapshots, for the API and `mason status`. */
