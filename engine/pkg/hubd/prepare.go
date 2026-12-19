@@ -176,6 +176,9 @@ type preparer struct {
 
 	mu   sync.Mutex
 	recs map[string]*prepState
+	// faults is each iPhone's preparations still to fail with an injected
+	// destination fault (prepare_fault.go), in memory only; under mu.
+	faults map[string]int
 	// saveMu orders the writes of prepared.json (prepare_state.go).
 	saveMu sync.Mutex
 	// lanes runs one phone at a time per platform.
@@ -487,8 +490,16 @@ func (p *preparer) endHoldLocked(rec *prepState) {
 // alone. A preparation's counts as a WebDriverAgent that does not answer
 // on an iPhone; a probe's (a re-read under a hold), and any on Android, as
 // a read that found no address, retried at PREPARE_RETRY: a slow session
-// never makes a working iPhone failed.
+// never makes a working iPhone failed. An iPhone's preparation with a
+// fault armed (prepare_fault.go) spends one and fails with it, starting no
+// session.
 func (p *preparer) read(ctx context.Context, id, platform string, probe bool, attached func()) readResult {
+	if platform == "ios" && !probe {
+		if left, ok := p.takeFault(id); ok {
+			logger.Warn("prepare %s: injected destination fault (%d left)", id, left)
+			return injectedFault()
+		}
+	}
 	done := make(chan readResult, 1)
 	go func() {
 		if platform == "ios" {
