@@ -850,6 +850,81 @@ describe('mason-engine supervision', function () {
       }
     })
 
+    it('meshEvents follows the merged GET /v1/events with no scope and no resume, calls onOpen at each connect, and reads nothing after its stop', async () => {
+      const binary = fakeEngineBinary(path.join(root, 'bin'))
+      const { engine, lines } = supervisor('mesh-events', { binary })
+      const home = path.join(root, 'mesh-events-home')
+      const seen: EngineEvent[] = []
+      let opens = 0
+      const stop = engine.meshEvents(
+        (event) => seen.push(event),
+        () => {
+          opens++
+        },
+      )
+      try {
+        // Before the engine runs, nothing connects.
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        assert.equal(opens, 0)
+        engine.start()
+        scriptEngineEvents(home, [
+          { type: 'lease.granted', device: 'browser-generic-1@web-1' },
+          { drop: true },
+          { type: 'lease.released', device: 'browser-generic-1@web-1' },
+        ])
+        // The drop ends the first stream; the next connects from now, and
+        // the fake's merged stream sends its script from the start again.
+        await until(() => seen.length === 3, 10_000, 'the events')
+        assert.equal(opens, 2)
+        assert.deepEqual(
+          seen.map((event) => [event.type, event.device]),
+          [
+            ['lease.granted', 'browser-generic-1@web-1'],
+            ['lease.granted', 'browser-generic-1@web-1'],
+            ['lease.released', 'browser-generic-1@web-1'],
+          ],
+        )
+        const reads = fakeAdminRequests(home).filter((entry) =>
+          entry.url.startsWith('/v1/events'),
+        )
+        assert.deepEqual(
+          reads.map((entry) => [entry.url, entry.lastEventId]),
+          [
+            ['/v1/events', undefined],
+            ['/v1/events', undefined],
+          ],
+        )
+        // A new engine process connects again, and says so.
+        process.kill(engine.status().pid!, 'SIGKILL')
+        await until(() => opens === 3, 20_000, 'the connect to the new engine')
+        // An onOpen that throws is logged, and the stream still reads.
+        const thrown: EngineEvent[] = []
+        const stopThrown = engine.meshEvents(
+          (event) => thrown.push(event),
+          () => {
+            throw new Error('the refresh failed')
+          },
+        )
+        await until(() => thrown.length >= 2, 10_000, 'the throwing follower')
+        assert(
+          lines.includes(
+            "engine: the event stream's open was not handled: the refresh failed",
+          ),
+          lines.join('\n'),
+        )
+        stopThrown()
+        stop()
+        const count = seen.length
+        scriptEngineEvents(home, [
+          { type: 'lease.granted', device: 'browser-generic-2@web-1' },
+        ])
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        assert.equal(seen.length, count)
+      } finally {
+        await engine.stop()
+      }
+    })
+
     it('admin sends a JSON body', async () => {
       const binary = fakeEngineBinary(path.join(root, 'bin'))
       const { engine } = supervisor('admin-body', { binary })
