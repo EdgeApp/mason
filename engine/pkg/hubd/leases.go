@@ -1614,6 +1614,13 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		// would get a lease no driver can use.
 		d, listed := s.Registry().Lookup(req.Device)
 		if !listed {
+			// A phone under a USB recovery hold is off usbmux for part
+			// of it: in use, not gone, and refused as when it is listed.
+			if e := s.usbHoldRefusal(req.Device); e != nil {
+				s.recordRefusedGrant(daemon.RecordContextFrom(r), label, req.Device, audit.LeaseAcquire, e)
+				daemon.WriteError(w, e)
+				return
+			}
 			daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s is not listed on hub %s", req.Device, s.HubName()))
 			return
 		}

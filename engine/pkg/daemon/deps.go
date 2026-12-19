@@ -74,6 +74,12 @@ type Deps struct {
 	// it. A hub that prepares devices (Config.PrepareDevices) never
 	// prepares a mock: it lists these. nil means no mocks.
 	MockProps func(id string) (MockProps, bool)
+	// KeptCapture reports whether a screen capture is kept running between
+	// attaches for the iPhone udid: re-enumerating its USB would end it,
+	// and losing it can drop the Mac's other iPhones off usbmux, so a hub
+	// that prepares devices never re-enumerates that phone. nil means
+	// none is.
+	KeptCapture func(udid string) bool
 
 	// Providers maps a cloud provider's name ("devicefarm") to its
 	// constructor (cloud.go). A plain daemon constructs a provider on first

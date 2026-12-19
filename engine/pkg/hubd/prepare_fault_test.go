@@ -90,6 +90,9 @@ func TestPrepareFault_TwoFaultsThenTheRealSession(t *testing.T) {
 		if env.sessions.Load() != sessions {
 			t.Fatalf("preparation %d started a maintenance session", i)
 		}
+		if r, _ := env.recOf("IPHONE-1"); !r.destination || !r.failedAt.Equal(env.clock.now()) {
+			t.Fatalf("preparation %d is not recorded as a destination failure: %+v", i, r)
+		}
 		if left := env.faultsLeft("IPHONE-1"); left != 2-i {
 			t.Fatalf("after preparation %d: %d faults left", i, left)
 		}

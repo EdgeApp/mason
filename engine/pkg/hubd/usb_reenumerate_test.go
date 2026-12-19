@@ -161,6 +161,24 @@ func TestReenumerateUSBUnsupported(t *testing.T) {
 	}
 }
 
+// The preparer asks usbSupported before it counts an attempt.
+func TestPreparerUSBSupport(t *testing.T) {
+	helper := fakeUSBHelper(t, "#!/bin/sh\n")
+	p := newPreparer(&Server{})
+	usbGOOS = "darwin"
+	if err := p.usbSupport(); err != nil {
+		t.Fatalf("darwin with the helper: %v", err)
+	}
+	want, _ := filepath.EvalSymlinks(helper)
+	if got, err := usbSupported(); err != nil || got != want {
+		t.Fatalf("usbSupported = %q, %v; want %q", got, err, want)
+	}
+	usbGOOS = "linux"
+	if err := p.usbSupport(); !errors.Is(err, errUSBUnsupported) {
+		t.Fatalf("linux: %v, want errUSBUnsupported", err)
+	}
+}
+
 func TestUSBHelperPathFollowsTheEngineSymlink(t *testing.T) {
 	helper := fakeUSBHelper(t, "#!/bin/sh\n")
 	link := filepath.Join(t.TempDir(), "mason-engine")

@@ -60,6 +60,7 @@ func daemonDeps() daemon.Deps {
 		AppID:              appIDOf,
 		TVInfo:             physicalTVInfo,
 		MockProps:          daemonMockProps,
+		KeptCapture:        HasKeptCapture,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
 		NewRemoteDriver:    newRemoteAppiumDriver,
 	}
