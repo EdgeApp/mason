@@ -41,7 +41,9 @@ import { fileURLToPath } from 'node:url'
  * request is answered with the size and SHA-256 of the body it sent.
  *
  * The admin socket answers `PUT /v1/hub/cluster`, the rename preview's
- * `GET /v1/devices` and `GET /v1/leases`, and the master's Device Farm
+ * and the browser pools' `GET /v1/devices` (any query, such as
+ * `?platform=web`) and `GET /v1/leases` (held open on demand, and naming
+ * unreachable hubs on demand), and the master's Device Farm
  * routes: `PUT`, `GET` and `DELETE /v1/cloud/devicefarm` and `PUT
  * /v1/cloud/devicefarm/budget` (recorded, failing while
  * `failCloudRoutes` says so), `GET /v1/events` (the scripted events,
@@ -100,6 +102,34 @@ export function setFakeAdminListing(
     if (listing?.[what] == null) rmSync(file, { force: true })
     else writeFileSync(file, JSON.stringify(listing[what]))
   }
+}
+
+/**
+ * Names hubs as unreachable in the fake engine's admin listings (`GET
+ * /v1/devices` and `GET /v1/leases`, each its own list), as the engine's
+ * router names the peers whose fan-out failed; undefined names none. Only
+ * a listing `setFakeAdminListing` set carries them.
+ */
+export function setFakeAdminUnreachable(
+  home: string,
+  hubs: { devices?: string[]; leases?: string[] } | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-admin-unreachable.json')
+  if (hubs == null) rmSync(file, { force: true })
+  else writeFileSync(file, JSON.stringify(hubs))
+}
+
+/**
+ * Makes the fake engine's admin socket hold every `GET /v1/leases` open
+ * without an answer (recorded all the same), as a hung engine would;
+ * false answers them again.
+ */
+export function holdFakeAdminLeases(home: string, hold: boolean): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-admin-leases-hold')
+  if (hold) writeFileSync(file, '')
+  else rmSync(file, { force: true })
 }
 
 /**
@@ -445,6 +475,8 @@ export interface FakeAdminRequest {
   method: string
   url: string
   lastEventId?: string
+  /** Its `Cache-Control` header, when it sent one. */
+  cacheControl?: string
   /** The engine process that got it. */
   pid: number
 }
@@ -497,6 +529,13 @@ export function scriptEngineEvents(
     path.join(home, 'fake-engine-events.jsonl'),
     events.map((event) => JSON.stringify(event) + '\n').join(''),
   )
+}
+
+/** The event streams (`GET /v1/events…`) that closed on a fake engine's admin socket, by URL, in order. */
+export function fakeClosedEventStreams(
+  home: string,
+): Array<{ url: string; pid: number }> {
+  return jsonLines(path.join(home, 'fake-engine-events-closed.jsonl'))
 }
 
 /** Sets what `GET /v1/providers/devicefarm/sessions` lists. */
@@ -756,7 +795,13 @@ class FakeCloud {
       }
     }
     const timer = setInterval(pump, 50)
-    res.on('close', () => clearInterval(timer))
+    res.on('close', () => {
+      clearInterval(timer)
+      appendFileSync(
+        path.join(this.home, 'fake-engine-events-closed.jsonl'),
+        JSON.stringify({ url: req.url ?? '', pid: process.pid }) + '\n',
+      )
+    })
     pump()
   }
 }
@@ -1061,6 +1106,9 @@ async function serve(argv: string[]): Promise<void> {
             ...(req.headers['last-event-id'] == null
               ? {}
               : { lastEventId: req.headers['last-event-id'] }),
+            ...(req.headers['cache-control'] == null
+              ? {}
+              : { cacheControl: req.headers['cache-control'] }),
             pid: process.pid,
           }) + '\n',
         )
@@ -1146,6 +1194,15 @@ async function serve(argv: string[]): Promise<void> {
       // The admin listing a rename's preview reads: its one linked peer,
       // its devices, as the engine names them, and one live lease.
       const named = flag(argv, '--name') ?? 'node'
+      // A listing's query (`?platform=web`) leaves its route the same.
+      const route = (req.url ?? '').split('?')[0]
+      // A leases read held open, as a hung engine would.
+      if (
+        req.method === 'GET' &&
+        route === '/v1/leases' &&
+        existsSync(path.join(home, 'fake-engine-admin-leases-hold'))
+      )
+        return
       const set = (what: string): unknown[] | undefined => {
         const file = path.join(home, `fake-engine-admin-${what}.json`)
         if (!existsSync(file)) return undefined
@@ -1154,26 +1211,43 @@ async function serve(argv: string[]): Promise<void> {
         ) as unknown[]
       }
       const raw = path.join(home, 'fake-engine-admin-devices.raw')
-      if (
-        req.method === 'GET' &&
-        req.url === '/v1/devices' &&
-        existsSync(raw)
-      ) {
+      if (req.method === 'GET' && route === '/v1/devices' && existsSync(raw)) {
         res
           .writeHead(200, { 'Content-Type': 'text/html' })
           .end(readFileSync(raw))
         return
       }
-      const listed = set(req.url === '/v1/leases' ? 'leases' : 'devices')
+      const what = route === '/v1/leases' ? 'leases' : 'devices'
+      const listed = set(what)
       if (
         req.method === 'GET' &&
-        (req.url === '/v1/devices' || req.url === '/v1/leases') &&
+        (route === '/v1/devices' || route === '/v1/leases') &&
         listed != null
       ) {
+        const unreachableFile = path.join(
+          home,
+          'fake-engine-admin-unreachable.json',
+        )
+        const unreachable = existsSync(unreachableFile)
+          ? ((
+              JSON.parse(readFileSync(unreachableFile, 'utf8')) as Record<
+                string,
+                string[] | undefined
+              >
+            )[what] ?? [])
+          : []
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(
           JSON.stringify({
             ok: true,
-            [req.url === '/v1/leases' ? 'leases' : 'devices']: listed,
+            [what]: listed,
+            ...(unreachable.length === 0
+              ? {}
+              : {
+                  unreachable: unreachable.map((hub) => ({
+                    hub,
+                    error: 'connection refused',
+                  })),
+                }),
           }),
         )
         return
@@ -1190,7 +1264,7 @@ async function serve(argv: string[]): Promise<void> {
           .end(JSON.stringify({ ok: true }))
         return
       }
-      if (req.method === 'GET' && req.url === '/v1/devices') {
+      if (req.method === 'GET' && route === '/v1/devices') {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(
           JSON.stringify({
             ok: true,
@@ -1208,7 +1282,7 @@ async function serve(argv: string[]): Promise<void> {
         )
         return
       }
-      if (req.method === 'GET' && req.url === '/v1/leases') {
+      if (req.method === 'GET' && route === '/v1/leases') {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(
           JSON.stringify({
             ok: true,
