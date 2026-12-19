@@ -4267,10 +4267,11 @@ with the path's directory first on its `PATH`.
 **iPhone screen capture.** Streaming or recording a USB iPhone needs macOS's
 Camera permission for the engine's capture helper on the Mac it is plugged
 into. While a node's engine lists a physical iPhone or iPad, the node reads
-its engine's `GET /v1/host/capture-permission` with every discovery report
-(every 5 s) and reports it as `capture`; the first time it reads
-`not-determined` it asks its engine to prime it (`POST`, admin socket), so
-macOS shows its prompt on that Mac at once, with no capture started. When
+its engine's `GET /v1/host/capture-permission` with every discovery listing
+(each one 10 s after the previous one finished) and reports it as
+`capture`; the first time it reads `not-determined` it asks its engine to
+prime it (`POST`, admin socket), so macOS shows its prompt on that Mac at
+once, with no capture started. When
 the engine holds the Mac's Screen Sharing credentials (the node's screen,
 `mac`, with its [test secrets](#test-secrets)) it clicks Allow itself.
 `capture` is in the view while the node's last report lists a physical
@@ -4434,6 +4435,11 @@ export const phone: EngineDevice = {
 | `preparing`  | No       | 409 `device <id> is preparing (<step>)`, `step` `webdriveragent` or `address` |
 | `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects |
 | `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
+
+A node lists its engine's devices, and reports the listing to the master
+when it changed, then waits 10 seconds after each listing has finished
+before it starts the next one, so a phone's `prep` reaches the master within
+about 10 seconds plus one listing.
 
 The address is read again every 30 minutes while nobody drives the phone,
 and when a lease ends on a phone whose address is that old, before it can be
