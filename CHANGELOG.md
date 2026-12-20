@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-## 2.11.0 (2026-12-18)
+## 2.11.1 (2026-12-20)
+
+- added: A USB iPhone that usbmux still lists but Xcode can no longer find is re-enumerated on its USB bus and prepared again. A preparation that fails with "Unable to find a destination matching…", "Unable to find a device matching…" or "Timed out waiting for all destinations…" and is still failing 10 s later triggers one re-enumeration. The engine waits for the phone to leave usbmux and come back with a new DeviceID, then prepares it at once. Attempts wait 5 and then 15 minutes and stop after 3; a worker runs one at a time, at least 30 s apart. A leased, attached or healthy phone, one on the network only, and one holding a kept screen capture are left alone, and so is a phone Xcode lists as ineligible for a reason of its own (unpaired, not trusted, Developer Mode off, preparing, locked, or an iOS this Xcode does not support). While a recovery holds a phone its `prep` reads `preparing`; a lease or Retry gets 409 `is re-enumerating on USB`, and a reservation whose start falls in the hold waits for it and then for the preparation. See `engine/docs/daemon/hub.md`.
+- added: The macOS ARM64 service tarball ships `bin/mason-usb-reenumerate`, the IOKit helper that does the re-enumeration; `make -C engine build` compiles it on macOS. The npm package and the Linux and darwin-x64 tarballs do not carry it, and a node without it keeps the 5-minute retry.
+- added: A node's admin socket takes `POST /v1/devices/{id}/prepare/fault` with `{"count": n}` (1–10) to fail that many of a shared iPhone's next preparations with a destination error, and `DELETE` to clear them, so recovery can be tried on a healthy phone. The front socket refuses both.
+- changed: A node lists its devices 10 s after its previous listing finished, instead of every 5 s, and never runs two listings at once; a link coming up or a shaping change during a listing is reported by that listing.
+- changed: When WebDriverAgent fails to start because xcodebuild found no eligible destination, its error now carries Xcode's "Ineligible destination" reason for that phone.
 
 - added: `lease({ requestId })` in `@edge.app/mason` sends the caller's own request id, so a lease whose answer was lost can be asked for again and answers the grant Mason already made. The engine answers a repeated id with the first answer for up to 10 minutes.
 - added: `Mason.release(leaseId)` in `@edge.app/mason` ends a lease by its id, without a device handle. It resolves when the lease is already gone, and clears the lease from `leases.json` and from every handle the client has on it.
