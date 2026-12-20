@@ -59,6 +59,8 @@ type RunnerHandle struct {
 	cmd        *exec.Cmd
 	port       int
 	host       string
+	// udid is the destination's id: the simulator's UDID.
+	udid string
 	// waitDone closes once the subprocess exits; waitErr holds cmd.Wait's
 	// result (written before the close). The watch goroutine in startOnce
 	// is the single Wait owner — Stop must select on waitDone instead of
@@ -337,7 +339,7 @@ func startOnce(ctx context.Context, opts SetupOptions, xctestrun, logPath, resul
 	// identical to a hang: the log stopped growing and the stall detector
 	// misreported it 60s later, burning blind retries (#118). This
 	// goroutine is the single cmd.Wait owner — Stop selects on waitDone.
-	handle := &RunnerHandle{cmd: cmd, port: port, host: "127.0.0.1", waitDone: make(chan struct{}), resultBundle: resultBundle}
+	handle := &RunnerHandle{cmd: cmd, port: port, host: "127.0.0.1", udid: opts.SimulatorUDID, waitDone: make(chan struct{}), resultBundle: resultBundle}
 	go func() {
 		handle.waitErr = cmd.Wait()
 		close(handle.waitDone)
@@ -498,7 +500,7 @@ func awaitReady(parent context.Context, c *Client, timeout time.Duration, logPat
 		// instead of misdiagnosing the ensuing silence as a stall (#118).
 		select {
 		case <-exited:
-			return exitedBeforeReadyError(logPath, handle.waitErr)
+			return exitedBeforeReadyError(logPath, handle.udid, handle.waitErr)
 		default:
 		}
 
@@ -548,8 +550,10 @@ func (e *permanentStartupError) Unwrap() error { return e.err }
 
 // exitedBeforeReadyError builds the error for an xcodebuild process that
 // exited before the runner answered. A `xcodebuild: error:` line in the log
-// is a deterministic configuration failure and is marked permanent.
-func exitedBeforeReadyError(logPath string, waitErr error) error {
+// is a deterministic configuration failure and is marked permanent; it
+// carries xcodebuild's reasons for the ineligible entries of the
+// destination udid.
+func exitedBeforeReadyError(logPath, udid string, waitErr error) error {
 	status := "exited unexpectedly (status 0)"
 	if waitErr != nil {
 		status = fmt.Sprintf("exited: %v", waitErr)
@@ -559,7 +563,7 @@ func exitedBeforeReadyError(logPath string, waitErr error) error {
 		for _, line := range strings.Split(string(content), "\n") {
 			if strings.Contains(line, "xcodebuild: error:") {
 				return &permanentStartupError{fmt.Errorf(
-					"%s\n\nFull log: %s", strings.TrimSpace(line), logPath,
+					"%s\n\nFull log: %s", withIneligible(strings.TrimSpace(line), string(content), udid), logPath,
 				)}
 			}
 		}
@@ -569,6 +573,62 @@ func exitedBeforeReadyError(logPath string, waitErr error) error {
 		)
 	}
 	return fmt.Errorf("xcodebuild %s before the runner became ready", status)
+}
+
+// ineligibleReasons are the reasons xcodebuild gives under "Ineligible
+// destinations" for the entries whose id is the destination's, id. They
+// hold the cause that "Unable to find a destination matching" does not
+// name: a phone unpaired or not trusted, with Developer Mode off, busy
+// preparing for development, locked, or on an OS this Xcode does not
+// support. xcodebuild lists there every device it knows for the scheme, so
+// the other devices' entries, and the "Any iOS Device" placeholder, are
+// left out: their states say nothing about this destination.
+func ineligibleReasons(log, id string) []string {
+	var out []string
+	in := false
+	for _, line := range strings.Split(log, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Ineligible destinations"):
+			in = true
+		case !in:
+		case !strings.HasPrefix(line, "{"):
+			in = false
+		case !strings.EqualFold(entryID(line), id) || id == "":
+		default:
+			if _, reason, ok := strings.Cut(line, "error:"); ok {
+				if reason = strings.TrimSpace(strings.TrimSuffix(reason, "}")); reason != "" {
+					out = append(out, reason)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// entryID is the id field of an entry of xcodebuild's destination list,
+// "{ platform:iOS, arch:arm64e, id:<id>, name:<name>, error:<reason> }",
+// or "" when it has none.
+func entryID(entry string) string {
+	for _, sep := range []string{"{ id:", ", id:"} {
+		if _, rest, ok := strings.Cut(entry, sep); ok {
+			if end := strings.IndexAny(rest, ",}"); end >= 0 {
+				rest = rest[:end]
+			}
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
+}
+
+// withIneligible is xcodebuild's error line followed by one "Ineligible
+// destination: <reason>" line per reason log gives for the destination id,
+// so the caller sees why the destination could not be used.
+func withIneligible(line, log, id string) string {
+	for _, r := range ineligibleReasons(log, id) {
+		line += "\nIneligible destination: " + r
+	}
+	return line
 }
 
 // tailLog returns the last n lines of the file at path.

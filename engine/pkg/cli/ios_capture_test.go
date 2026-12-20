@@ -668,3 +668,36 @@ func TestIOSMajorAndModelClass(t *testing.T) {
 		}
 	}
 }
+
+// HasKeptCapture reports a capturing session put for the next attach, and
+// nothing once an attach takes it or it ends.
+func TestHasKeptCapture(t *testing.T) {
+	const udid = "00008110-KEPTCAPTURE00001"
+	sess := capture.NewSession(idleSource{})
+	if err := sess.Start(capture.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sess.Close)
+	waitState(t, sess, capture.StateCapturing)
+	log := &captureLog{}
+	dev := &fakeCaptureDevice{log: log, sess: sess}
+	if HasKeptCapture(udid) {
+		t.Fatal("kept before put")
+	}
+	if !iosKept.put(udid, dev) || !HasKeptCapture(udid) {
+		t.Fatal("not kept after put")
+	}
+	if got := iosKept.take(udid); got != dev || HasKeptCapture(udid) {
+		t.Fatalf("take: %v, still kept %t", got, HasKeptCapture(udid))
+	}
+	if !iosKept.put(udid, dev) {
+		t.Fatal("not kept after the second put")
+	}
+	iosKept.mu.Lock()
+	kc := iosKept.m[udid]
+	iosKept.mu.Unlock()
+	iosKept.end(udid, kc)
+	if HasKeptCapture(udid) || log.count("capture-close") != 1 {
+		t.Fatalf("after end: kept %t, calls %s", HasKeptCapture(udid), log)
+	}
+}

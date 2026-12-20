@@ -4267,10 +4267,11 @@ with the path's directory first on its `PATH`.
 **iPhone screen capture.** Streaming or recording a USB iPhone needs macOS's
 Camera permission for the engine's capture helper on the Mac it is plugged
 into. While a node's engine lists a physical iPhone or iPad, the node reads
-its engine's `GET /v1/host/capture-permission` with every discovery report
-(every 5 s) and reports it as `capture`; the first time it reads
-`not-determined` it asks its engine to prime it (`POST`, admin socket), so
-macOS shows its prompt on that Mac at once, with no capture started. When
+its engine's `GET /v1/host/capture-permission` with every discovery listing
+(each one 10 s after the previous one finished) and reports it as
+`capture`; the first time it reads `not-determined` it asks its engine to
+prime it (`POST`, admin socket), so macOS shows its prompt on that Mac at
+once, with no capture started. When
 the engine holds the Mac's Screen Sharing credentials (the node's screen,
 `mac`, with its [test secrets](#test-secrets)) it clicks Allow itself.
 `capture` is in the view while the node's last report lists a physical
@@ -4432,8 +4433,37 @@ export const phone: EngineDevice = {
 | `prep.state` | Leasable | A lease's answer                                                          |
 | ------------ | -------- | ------------------------------------------------------------------------- |
 | `preparing`  | No       | 409 `device <id> is preparing (<step>)`, `step` `webdriveragent` or `address` |
-| `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects |
+| `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects; a USB iPhone failing because Xcode cannot find its destination is re-enumerated on USB and prepared again (below) |
 | `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
+
+A node lists its engine's devices, and reports the listing to the master
+when it changed, then waits 10 seconds after each listing has finished
+before it starts the next one, so a phone's `prep` reaches the master within
+about 10 seconds plus one listing.
+
+A shared USB iPhone that stays listed while its preparation fails because
+Xcode cannot find its destination (`Unable to find a destination
+matching`, `Unable to find a device matching`, `Timed out waiting for all
+destinations`), for a reason other than being unpaired or not trusted,
+having Developer Mode off, being busy preparing for development, being
+locked, or running an OS that Xcode does not support (each of which keeps
+the 5-minute retry; a phone Xcode has lost, which it reports as browsing
+for it, connecting to it or waiting to reconnect to it, is not one of
+these), is re-enumerated on USB by its node's engine once that
+failure is 10 seconds old (one such failure is enough): the phone leaves USB, comes back, and is
+prepared again at once. While that runs the phone is listed `preparing`
+(`webdriveragent`), a lease is refused 409 `device <id> is re-enumerating on
+USB`, and so is a Retry; a reservation whose start comes waits for it and
+then for the preparation, as for any preparing phone (a phone not listed
+again as the recovery ends is waited for up to 30 seconds more). A second attempt waits 5
+minutes and a third 15 minutes; after three the phone keeps the 5-minute
+retry until it has been gone from the node's listing for more than 30
+seconds (10 minutes when it was still gone as its recovery ended). A
+Wi-Fi-paired iPhone stays listed over the network when unplugged, so
+unplugging alone does not start its attempts over. A phone that is
+leased or attached, listed on the network only, or keeping a screen capture
+running is left alone. Only the macOS ARM64 release carries the program
+that does it (`mason-usb-reenumerate`).
 
 The address is read again every 30 minutes while nobody drives the phone,
 and when a lease ends on a phone whose address is that old, before it can be
