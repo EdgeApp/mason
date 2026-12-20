@@ -138,7 +138,7 @@ describe('Clone identity', () => {
     })
     writeFileSync(path.join(dir, 'identity.key'), 'x')
     assert.deepEqual(runtime.scrub(), {
-      removed: ['identity.key'],
+      removed: [path.join(dir, 'identity.key')],
       remaining: [],
     })
     assert.equal(calls, 0)

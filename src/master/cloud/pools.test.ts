@@ -5352,6 +5352,35 @@ describe('Browser pools: retire', () => {
     )
   })
 
+  it("logs what each retire's scrub removed, by full path, and nothing when it removed nothing", async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const build = r.machine('linux')
+    const paths = [
+      '/var/lib/mason/.mason/identity.key',
+      '/tmp/mason-browsers-e4marker',
+    ]
+    const registry = r.options.registry as unknown as {
+      link: (fingerprint: string) => unknown
+    }
+    const link = registry.link
+    registry.link = (fingerprint): unknown =>
+      fingerprint === web.fingerprint
+        ? {
+            request: async (): Promise<unknown> =>
+              await Promise.resolve({ removed: paths, remaining: [] }),
+          }
+        : link(fingerprint)
+    r.clock.now += 11 * 60_000
+    await r.pools.tick()
+    assert(
+      r.logs.includes(`Machine ${web.id} scrub removed ${paths.join(', ')}`),
+      r.logs.join('\n'),
+    )
+    assert(r.logs.includes(`Machine ${build.id} scrub removed nothing`))
+    assert.equal(r.state(web.id), 'destroyed')
+  })
+
   it('a machine with no link drains at once with the no-link line and retires', async () => {
     const r = rig()
     const web = r.machine('web')

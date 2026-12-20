@@ -3093,7 +3093,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
 
   /**
    * Retires a machine: drains it, has the worker remove its identity,
-   * pairing, stage directories and keychains (and checks none remain),
+   * pairing, stage directories, keychains and browser profile roots (and
+   * checks none remain, logging what went),
    * powers it off, snapshots it, destroys it and deletes the pool's previous
    * snapshot. A failed snapshot still destroys the machine and keeps the
    * previous snapshot.
@@ -3144,6 +3145,11 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           clone ? { clone: true } : {},
           120_000,
         )) as { removed?: string[]; remaining: string[] }
+        // A worker names each path it removed in full (older ones its name).
+        const removed = scrub.removed ?? []
+        this.log(
+          `Machine ${row.id} scrub removed ${removed.length === 0 ? 'nothing' : removed.join(', ')}`,
+        )
         clean = scrub.remaining.length === 0
         if (!clean)
           this.log(
