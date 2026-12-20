@@ -4,15 +4,17 @@
 // counts are part of the editor's draft and its one Save (NodeEditor.tsx):
 // a count per set the probe supports, 0 to 16, where 0 is off. A set whose
 // capability is no longer detected is withdrawn, its count kept, and the
-// block says so. Rows and notices grow in and out (`Reveal`), and the block
-// follows its content's height from its skeleton (`Resize`).
+// block says so. A browser pool machine's node takes its counts from its
+// pool: they are read-only here, and a notice links to the Nodes page.
+// Rows and notices grow in and out (`Reveal`), the block follows its
+// content's height from its skeleton (`Resize`), and a new total cross-fades
+// in over the old (`Resize` with a keyed `.m-swap` child).
 import { useEffect, useRef, useState, type JSX } from 'react'
+import { Link } from 'react-router'
 import {
   asNodeBrowsersView,
-  BROWSER_COUNT_MAX,
   BROWSER_FEATURE_LABELS,
   BROWSER_FEATURE_NAMES,
-  BROWSER_SET_FEATURES,
   BROWSER_SET_LABELS,
   BROWSER_SETS,
   nodeBrowsersCheckPath,
@@ -31,24 +33,12 @@ import { useApi } from '../../api/context.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Button } from '../../ui/Button.js'
 import { Chip } from '../../ui/Chip.js'
-import { FormError, StepperInput } from '../../ui/Field.js'
+import { FormError } from '../../ui/Field.js'
 import { Resize, Reveal } from '../../ui/Grow.js'
-import { Icon } from '../../ui/Icon.js'
 import { SkeletonText } from '../../ui/Skeleton.js'
 import { StatusPill } from '../../ui/StatusPill.js'
+import { BrowserSetRows, browsers, Notice } from './BrowserSetRows.js'
 import { settling } from './NodesTab.js'
-
-/** "1 browser", "3 browsers". */
-export const browsers = (count: number): string =>
-  count === 1 ? '1 browser' : `${count} browsers`
-
-/** A set's features as its row says them: "GPU, Video decode"; Generic's "GPU off". */
-export const setFeatures = (set: BrowserSet): string =>
-  set === 'generic'
-    ? 'GPU off'
-    : BROWSER_SET_FEATURES[set]
-        .map((feature) => BROWSER_FEATURE_LABELS[feature])
-        .join(', ')
 
 /** Names in a sentence: "GPU", "GPU and HEVC", "GPU, video decode and HEVC". */
 const sentence = (names: string[]): string =>
@@ -88,11 +78,16 @@ export function browsersFormInput(
   return { body: { sets }, total }
 }
 
-/** Whether a draft's counts differ from the view's on a set the block shows. */
+/**
+ * Whether a draft's counts differ from the view's on a set the block lets
+ * a person edit: none on a pool machine's node, whose pool sets them.
+ */
 export const countsChanged = (
   form: BrowserCounts,
-  view: Pick<NodeBrowsersView, 'sets' | 'supported'>,
-): boolean => view.supported.some((set) => form[set] !== view.sets[set])
+  view: Pick<NodeBrowsersView, 'sets' | 'supported' | 'pool'>,
+): boolean =>
+  view.pool == null &&
+  view.supported.some((set) => form[set] !== view.sets[set])
 
 /** Whether the probe found a browser (or a check runs after one was found). */
 const found = (probe: BrowserProbe): boolean =>
@@ -144,16 +139,6 @@ function checkedLine(probe: BrowserProbe | null): JSX.Element | null {
   )
 }
 
-/** A notice in the Apple card's markup. */
-function Notice({ children }: { children: string }): JSX.Element {
-  return (
-    <div className="m-callout m-settings__notice">
-      <Icon name="warning" />
-      <span>{children}</span>
-    </div>
-  )
-}
-
 /** The longest wait between reads of a busy block whose reads fail. */
 export const MAX_BROWSERS_BACKOFF_MS = 30_000
 
@@ -165,12 +150,15 @@ export const lastingFailure = (error: ApiError | undefined): boolean =>
   error != null && error.status >= 400 && error.status < 500
 
 /**
- * The wait before the next read of a busy block after `failures` reads in
- * a row failed: `settling.ms`, doubled per failure up to
- * MAX_BROWSERS_BACKOFF_MS.
+ * The wait before the next read of a polled view after `failures` reads in
+ * a row failed: `base`, doubled per failure up to MAX_BROWSERS_BACKOFF_MS.
  */
+export const pollDelay = (base: number, failures: number): number =>
+  Math.min(base * 2 ** failures, MAX_BROWSERS_BACKOFF_MS)
+
+/** The wait before a busy block's next read: `pollDelay` from `settling.ms`. */
 export const browsersPollDelay = (failures: number): number =>
-  Math.min(settling.ms * 2 ** failures, MAX_BROWSERS_BACKOFF_MS)
+  pollDelay(settling.ms, failures)
 
 /**
  * A node's browsers, read again `settling.ms` after each answer that says
@@ -218,8 +206,9 @@ function useKept<T>(now: readonly T[], order: readonly T[]): T[] {
 
 /**
  * The editor's Browsers block: its help, badges, checked time, notices, and
- * a stepper per supported set over `counts`, the editor's draft. Re-check
- * posts the check here; the counts are saved by the editor's Save.
+ * a stepper per supported set over `counts`, the editor's draft (for a
+ * pool machine's node, its pool's counts as text). Re-check posts the check
+ * here; the counts are saved by the editor's Save.
  */
 export function NodeBrowsers({
   fingerprint,
@@ -259,7 +248,8 @@ export function NodeBrowsers({
   const supported = view?.supported ?? []
   const sets = useKept(supported, BROWSER_SETS)
   const withdrawn = view?.withdrawn ?? []
-  const form = counts ?? view?.sets
+  // A pool machine's node shows its pool's counts, never a draft's.
+  const form = view?.pool != null ? view.sets : (counts ?? view?.sets)
   const total =
     view == null || form == null ? 0 : browsersFormInput(form, view).total
   const checked = checkedLine(view?.probe ?? null)
@@ -358,6 +348,14 @@ export function NodeBrowsers({
             <Reveal open={view.notice != null}>
               {view.notice != null && <Notice>{view.notice}</Notice>}
             </Reveal>
+            <Reveal open={view.pool != null}>
+              {view.pool != null && (
+                <Notice>
+                  Set by the {view.pool} pool. Change it on the{' '}
+                  <Link to="/nodes">Nodes page</Link>.
+                </Notice>
+              )}
+            </Reveal>
             {view.probe == null ? (
               <p className="m-t-callout">
                 No browser reported yet: {browsers(view.total)} set, offered
@@ -365,45 +363,19 @@ export function NodeBrowsers({
               </p>
             ) : (
               <>
-                <ul className="m-list" aria-label="Browser sets">
-                  {sets.map((set) => {
-                    const label = BROWSER_SET_LABELS[set]
-                    const open = supported.includes(set)
-                    return (
-                      <li key={set} className="m-browsers__set">
-                        <Reveal open={open}>
-                          {open && form != null && (
-                            <div className="m-list__row">
-                              <div className="m-list__main">
-                                <span className="m-list__title">{label}</span>
-                                <span className="m-list__sub">
-                                  {setFeatures(set)}
-                                </span>
-                              </div>
-                              <div className="m-list__end m-list__end--field">
-                                <StepperInput
-                                  label={
-                                    <>
-                                      Browsers{' '}
-                                      <span className="m-sr">for {label}</span>
-                                    </>
-                                  }
-                                  value={form[set]}
-                                  onChange={(count) => onCount(set, count)}
-                                  min={0}
-                                  max={BROWSER_COUNT_MAX}
-                                  unit="browsers"
-                                  help={`0–${BROWSER_COUNT_MAX}. With 0 this set is off.`}
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </Reveal>
-                      </li>
-                    )
-                  })}
-                </ul>
-                <p className="m-t-callout">Total: {browsers(total)}</p>
+                <BrowserSetRows
+                  sets={sets}
+                  open={(set) => supported.includes(set)}
+                  counts={form}
+                  onCount={onCount}
+                  readOnly={view.pool != null}
+                />
+                {/* Keyed by the total: the new one cross-fades in over the old while the height eases. */}
+                <Resize>
+                  <div className="m-swap" key={total}>
+                    <p className="m-t-callout">Total: {browsers(total)}</p>
+                  </div>
+                </Resize>
               </>
             )}
             <Reveal open={saveError != null}>

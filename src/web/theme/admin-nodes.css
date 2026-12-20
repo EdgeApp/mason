@@ -64,3 +64,23 @@
 .m-nodes__machines .m-btn {
   margin-left: auto;
 }
+/* A pool row's stack, and each machine's: a Reveal in it is spaced by the
+   stack's own gap, as its siblings are. */
+.m-nodes__pool {
+  --m-gap: var(--m-space-2);
+}
+/* A pool's machine list whose rows grow in and out: each row's space sits
+   inside its Reveal (the first's included), so a closed row adds none. */
+.m-nodes__machines--reveal {
+  margin-top: 0;
+  gap: 0;
+}
+.m-nodes__machines--reveal > li > .m-grow > .m-grow__clip > .m-grow__pad {
+  padding-top: var(--m-space-2);
+}
+/* A browser pool sheet's total, in its own swap above the probe line's: no
+   bottom margin, so the two are a gap and one margin apart, as the node
+   editor's callout lines are. */
+.m-nodes__total {
+  margin-bottom: 0;
+}

@@ -4,8 +4,15 @@
 // large sheet (Machine; Capacity and retirement), NoMac's variant without
 // region, size and image, a host's with its vCPUs, memory and storage
 // (hostPools.tsx); Remove is a tier-2 Alert. A VM host pool's machines
-// offer Screen sharing.
+// offer Screen sharing. A browser pool (a count in its sheet's Browsers per
+// machine) takes no node type or labels; its row says its browsers per
+// machine, and each ready machine's leased and offered browsers per set.
+// Machine rows grow in and out (`Reveal`, kept while they leave by
+// `useLeaving`), and a value that changes in a row cross-fades in place
+// while the line eases to its width (`Resize` with `axis="width"`); a line
+// that wraps onto more or fewer lines eases its height (`Resize`).
 import {
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -17,6 +24,14 @@ import { Link } from 'react-router'
 import { asUnknown } from 'cleaners'
 import type { CloudBudget } from '../../../../shared/api/admin.js'
 import { NOMAC_MAX_MACS } from '../../../../master/cloud/nomacLimits.js'
+import { probeWarning, setNames } from '../../../../master/nodeBrowsers.js'
+import { relativeTime } from '../../../../shared/format.js'
+import {
+  BROWSER_SET_LABELS,
+  BROWSER_SETS,
+  type BrowserCounts,
+  type BrowserSet,
+} from '../../../../shared/api/testDevices.js'
 import type { CloudAccountView } from '../../../../shared/api/cloud.js'
 import {
   HOST_ACCOUNT,
@@ -24,7 +39,8 @@ import {
   type VmHostView,
 } from '../../../../shared/api/vmHosts.js'
 import {
-  asPool,
+  asPools,
+  asPoolSaveAnswer,
   CLOUD_POOLS_PATH,
   BUILDER_LABEL,
   CLOUD_TYPE,
@@ -34,15 +50,17 @@ import {
   type Pool,
   type PoolMachine,
   type PoolRequest,
+  type PoolSaveAnswer,
 } from '../../../../shared/api/nodes.js'
 import { useApi } from '../../../api/context.js'
-import type { Resource } from '../../../hooks/useResource.js'
+import { useResource, type Resource } from '../../../hooks/useResource.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
+import { Chip } from '../../../ui/Chip.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { CheckboxInput, StepperInput, TextInput } from '../../../ui/Field.js'
-import { Resize } from '../../../ui/Grow.js'
+import { Resize, Reveal, useLeaving } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { FormSection, LargeSheet, useDraft } from '../../../ui/LargeSheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
@@ -72,13 +90,107 @@ import {
   useCatalog,
   useSubmit,
 } from './parts.js'
+import {
+  BrowserSetRows,
+  browsers,
+  Notice,
+} from '../../testDevices/BrowserSetRows.js'
+import { lastingFailure, pollDelay } from '../../testDevices/NodeBrowsers.js'
 
 const plural = (n: number, word: string): string =>
   `${n} ${word}${n === 1 ? '' : 's'}`
 
-/** `1 of at most 3 machines · 1 stage at a time · retire after 60 idle minutes or 24 hours`. */
+/**
+ * The capacity line after its machine count: `of at most 3 machines · …`.
+ * A browser pool's machines run no stage, so its line has no stages part.
+ */
+const capacityRest = (pool: Pool): string =>
+  [
+    `of at most ${plural(pool.maxNodes, 'machine')}`,
+    ...(pool.browsers == null
+      ? [`${plural(pool.slots, 'stage')} at a time`]
+      : []),
+    `retire after ${pool.ttlMinutes} idle minutes or ${pool.maxHoursPerNode} hours`,
+  ].join(' · ')
+
+/**
+ * `1 of at most 3 machines · 1 stage at a time · retire after 60 idle minutes or 24 hours`;
+ * a browser pool's `1 of at most 2 machines · retire after 2 idle minutes or 24 hours`.
+ */
 export const poolCapacity = (pool: Pool): string =>
-  `${pool.machines.length} of at most ${plural(pool.maxNodes, 'machine')} · ${plural(pool.slots, 'stage')} at a time · retire after ${pool.ttlMinutes} idle minutes or ${pool.maxHoursPerNode} hours`
+  `${pool.machines.length} ${capacityRest(pool)}`
+
+/** No browsers: a build pool's counts. */
+const NO_BROWSERS: BrowserCounts = {
+  generic: 0,
+  gpu: 0,
+  videoDecode: 0,
+  hevc: 0,
+}
+
+/** Whether counts ask for any browser: a browser pool's. */
+const asksBrowsers = (counts: BrowserCounts): boolean =>
+  BROWSER_SETS.some((set) => counts[set] > 0)
+
+/** The sets counts ask browsers of, least capable first. */
+const askedSets = (counts: BrowserCounts): BrowserSet[] =>
+  BROWSER_SETS.filter((set) => counts[set] > 0)
+
+/** `2 Generic, 1 GPU`: a browser pool's browsers per machine. */
+export const browsersPerMachine = (counts: BrowserCounts): string =>
+  askedSets(counts)
+    .map((set) => `${counts[set]} ${BROWSER_SET_LABELS[set]}`)
+    .join(', ')
+
+/** How long after each pools read lands the next one starts, while a browser pool exists. */
+export const poolsPoll = { ms: 5_000 }
+
+/** Whether the page is hidden (another tab, a minimized window), as it changes. */
+function usePageHidden(): boolean {
+  const [hidden, setHidden] = useState(() => document.hidden)
+  useEffect(() => {
+    const changed = (): void => setHidden(document.hidden)
+    document.addEventListener('visibilitychange', changed)
+    return (): void => document.removeEventListener('visibilitychange', changed)
+  }, [])
+  return hidden
+}
+
+/**
+ * The Nodes page's pools listing. While the page shows, it is read again
+ * on each status change, as the nodes are, and `poolsPoll.ms` after each
+ * answer while any pool is a browser pool: a machine can start for a
+ * lease at any time, and its row's state, address and browsers change as
+ * it does. The next poll is armed only once the last read has landed; a
+ * 4xx stops it, and any other failure backs off, doubling up to 30 s.
+ * Nothing is read while the page is hidden, and it is read once when the
+ * page shows again.
+ */
+export function useBrowserPools(): Resource<Pool[]> {
+  const hidden = usePageHidden()
+  const read = useResource(CLOUD_POOLS_PATH, asPools, {
+    invalidatedBy: hidden ? [] : ['status'],
+  })
+  const { reload, loading, error } = read
+  const wasHidden = useRef(hidden)
+  useEffect(() => {
+    if (wasHidden.current && !hidden) reload()
+    wasHidden.current = hidden
+  }, [hidden, reload])
+  const active = read.data?.some((pool) => pool.browsers != null) === true
+  const [failures, setFailures] = useState(0)
+  useEffect(() => {
+    if (loading) return
+    setFailures((n) => (error == null ? 0 : n + 1))
+  }, [loading, error])
+  const stopped = lastingFailure(error)
+  useEffect(() => {
+    if (!active || loading || stopped || hidden) return undefined
+    const timer = setTimeout(reload, pollDelay(poolsPoll.ms, failures))
+    return (): void => clearTimeout(timer)
+  }, [active, loading, stopped, hidden, failures, reload])
+  return read
+}
 
 /** `linux-x86 · DigitalOcean · sfo3 · s-2vcpu-4gb · setup`; a NoMac pool has no region or size. */
 export const poolSummary = (
@@ -119,21 +231,26 @@ interface PoolForm {
   diskGb: number
   /** A Proxmox pool's: each machine gets a public address. */
   publicIp: boolean
+  /** Browsers per machine by set; any above 0 makes it a browser pool. */
+  browsers: BrowserCounts
 }
 
 function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
   const mac = target.kind === 'account' && target.account.provider === 'nomac'
   const local = target.kind === 'host' ? localStart(target.host.facts) : null
+  // A browser pool's type and labels are no build pool's: the hidden Node
+  // type and Labels start as a new pool's, for when its counts go to 0.
+  const build = pool?.browsers == null ? pool : undefined
   return {
     name: pool?.name ?? (mac ? 'macos-cloud' : ''),
     // A cloud account's machines are the cloud's and build; a VM host's
     // are the cluster's own, and build and run setup.
-    type: pool?.type ?? (target.kind === 'host' ? ON_PREM_TYPE : CLOUD_TYPE),
+    type: build?.type ?? (target.kind === 'host' ? ON_PREM_TYPE : CLOUD_TYPE),
     region: pool?.region ?? 'sfo3',
     size: pool?.size ?? 's-2vcpu-4gb',
     image: pool?.image ?? local?.image ?? 'ubuntu-24-04-x64',
     labels: (
-      pool?.labels ??
+      build?.labels ??
       (target.kind === 'host' ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])
     ).join(', '),
     maxNodes: pool?.maxNodes ?? 1,
@@ -144,6 +261,7 @@ function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
     memoryGb: pool?.memoryGb ?? local?.memoryGb ?? 2,
     diskGb: pool?.diskGb ?? local?.diskGb ?? 20,
     publicIp: pool?.publicIp === true,
+    browsers: { ...NO_BROWSERS, ...pool?.browsers },
   }
 }
 
@@ -211,6 +329,18 @@ export function PoolSheet({
   const form = draft.value
   const set = (fields: Partial<PoolForm>): void =>
     draft.set((was) => ({ ...was, ...fields }))
+  const setCount = (browserSet: BrowserSet, count: number): void =>
+    draft.set((was) => ({
+      ...was,
+      browsers: { ...was.browsers, [browserSet]: count },
+    }))
+  // A browser pool's machines take the browsers type and no labels.
+  const browserPool = asksBrowsers(form.browsers)
+  const record = pool?.browserProbe
+  const total = BROWSER_SETS.reduce(
+    (sum, browserSet) => sum + form.browsers[browserSet],
+    0,
+  )
   const maxHours = mac ? 8 : 720
   // A Proxmox node's public addresses; a stored pool that has the option
   // keeps its checkbox after they are removed, so it can be turned off.
@@ -248,7 +378,8 @@ export function PoolSheet({
     const hours = whole(form.maxHoursPerNode, 1, maxHours)
     const wrong: Partial<Record<keyof PoolForm, string>> = {
       ...(pool == null && !SLUG.test(form.name) ? { name: slug } : {}),
-      ...(SLUG.test(form.type) ? {} : { type: slug }),
+      // A browser pool's Type is not on screen, so what is left in it is not checked.
+      ...(browserPool || SLUG.test(form.type) ? {} : { type: slug }),
       ...(ttl == null ? {} : { ttlMinutes: ttl }),
       ...(hours == null ? {} : { maxHoursPerNode: hours }),
     }
@@ -279,11 +410,11 @@ export function PoolSheet({
     const body: PoolRequest = {
       account: targetKey(target),
       name,
-      type: form.type,
+      ...(browserPool ? {} : { type: form.type }),
       ...(mac || host != null
         ? local
         : { region: form.region, size: form.size, image: form.image }),
-      labels: listOf(form.labels),
+      ...(browserPool ? {} : { labels: listOf(form.labels) }),
       maxNodes: mac
         ? Math.min(form.maxNodes, NOMAC_MAX_MACS)
         : limits == null
@@ -293,17 +424,30 @@ export function PoolSheet({
       ttlMinutes: Number(form.ttlMinutes),
       maxHoursPerNode: Number(form.maxHoursPerNode),
       ...(offersPublicIp && form.publicIp ? { publicIp: true } : {}),
+      // Every set's count, for a browser pool and for one made a build pool again.
+      ...(browserPool || pool?.browsers != null
+        ? { browsers: form.browsers }
+        : {}),
     }
+    // The sets the saved pool asks for that its machines last did not offer.
+    let warnings: string[] = []
     if (
       await submit.run(async () => {
-        if (pool == null) await client.post(CLOUD_POOLS_PATH, asPool, { body })
-        else await client.put(cloudPoolPath(pool.name), asPool, { body })
+        const saved: PoolSaveAnswer =
+          pool == null
+            ? await client.post(CLOUD_POOLS_PATH, asPoolSaveAnswer, { body })
+            : await client.put(cloudPoolPath(pool.name), asPoolSaveAnswer, {
+                body,
+              })
+        warnings = saved.warnings ?? []
       })
     ) {
-      toast({
-        text: pool == null ? `${name} added` : `${name} saved`,
-        icon: 'check_circle',
-      })
+      const done = pool == null ? `${name} added` : `${name} saved`
+      toast(
+        warnings.length === 0
+          ? { text: done, icon: 'check_circle' }
+          : { text: `${done}. ${warnings.join('. ')}.`, icon: 'warning' },
+      )
       close()
       onSaved()
     }
@@ -369,171 +513,345 @@ export function PoolSheet({
         {host == null && !mac && account != null && (
           <CatalogFailure account={account} catalog={catalog} />
         )}
+        {/* Keyed by whether it is a browser pool: the fields swap as a whole. */}
         <Resize>
-          <FormSection legend="Machine">
-            {host != null && facts != null && !ready && (
-              <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
-                {facts.backend === 'tart'
-                  ? 'Install Tart above to choose this pool’s image and size.'
-                  : 'Set up Proxmox above to choose this pool’s template and size.'}
-              </p>
-            )}
-            {pool == null && (
+          <div className="m-swap" key={browserPool ? 'browsers' : 'build'}>
+            <FormSection legend="Machine">
+              {host != null && facts != null && !ready && (
+                <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+                  {facts.backend === 'tart'
+                    ? 'Install Tart above to choose this pool’s image and size.'
+                    : 'Set up Proxmox above to choose this pool’s template and size.'}
+                </p>
+              )}
+              {pool == null && (
+                <TextInput
+                  label="Name"
+                  value={form.name}
+                  onChange={(name) => set({ name })}
+                  required
+                  mono
+                  verbatim
+                  autoComplete="off"
+                  placeholder={host == null ? 'linux-cloud' : 'linux-local'}
+                  help="The pool’s name on this master."
+                  error={errors.name}
+                />
+              )}
+              {browserPool ? (
+                <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+                  A browser pool runs no builds: it takes the browsers type and
+                  no labels.
+                </p>
+              ) : (
+                <TextInput
+                  label="Node type"
+                  value={form.type}
+                  onChange={(type) => set({ type })}
+                  required
+                  mono
+                  verbatim
+                  autoComplete="off"
+                  placeholder={
+                    facts == null
+                      ? 'linux-x86'
+                      : facts.backend === 'tart'
+                        ? 'linux-arm64'
+                        : `linux-${facts.arch}`
+                  }
+                  help="Type of node as specified in the Masonfile."
+                  error={errors.type}
+                />
+              )}
+              {host != null && facts != null ? (
+                ready && (
+                  <LocalMachineFields
+                    host={host}
+                    facts={facts}
+                    value={form}
+                    onChange={(fields) => set(fields)}
+                    canSetUp={canSetUp}
+                    onFacts={onFacts}
+                    stored={pool}
+                  />
+                )
+              ) : mac ? (
+                <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+                  NoMac runs an Apple silicon Mac with Xcode for up to eight
+                  hours, and two at once when the account has bought credit and
+                  NoMac has a Mac to spare.
+                </p>
+              ) : (
+                account != null && (
+                  <MachineFields
+                    catalog={catalog}
+                    value={form}
+                    onChange={(choice) => set(choice)}
+                    imageLabel="Base image"
+                  />
+                )
+              )}
+              {errors.image != null && host != null && (
+                <p className="m-nodes__error m-nodes__wide" role="alert">
+                  {errors.image}
+                </p>
+              )}
+              {!browserPool && (
+                <TextInput
+                  label="Labels"
+                  optional
+                  value={form.labels}
+                  onChange={(labels) => set({ labels })}
+                  mono
+                  verbatim
+                  autoComplete="off"
+                  help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+                />
+              )}
+              {offersPublicIp && (
+                <CheckboxInput
+                  label="Public address"
+                  checked={form.publicIp}
+                  onChange={(publicIp) => set({ publicIp })}
+                  help={
+                    publicAddresses > 0
+                      ? `Each machine gets one of ${host.name}’s ${publicAddresses} public ${publicAddresses === 1 ? 'address' : 'addresses'} for its life.`
+                      : `${host.name} has no public addresses now: this pool makes no machines until this is off or an address is added.`
+                  }
+                />
+              )}
+            </FormSection>
+          </div>
+        </Resize>
+        <FormSection legend="Browsers per machine" grid={false}>
+          <div className="m-stack">
+            <BrowserSetRows
+              sets={BROWSER_SETS}
+              counts={form.browsers}
+              onCount={setCount}
+            />
+            {/* A closed Reveal per set, so its notice grows in when its count or a re-read rules it out. */}
+            {BROWSER_SETS.map((browserSet) => {
+              const unsupported =
+                record != null &&
+                form.browsers[browserSet] > 0 &&
+                !record.supported.includes(browserSet)
+              return (
+                <Reveal key={browserSet} open={unsupported}>
+                  {unsupported && pool != null && (
+                    <Notice>
+                      {probeWarning(pool.name, browserSet, record.supported)}.
+                    </Notice>
+                  )}
+                </Reveal>
+              )
+            })}
+            {/* Keyed by the total: the new one cross-fades in over the old. It
+                keeps no bottom margin, which would add to the probe line's top one. */}
+            <Resize>
+              <div className="m-swap" key={total}>
+                <p className="m-t-callout m-nodes__total">
+                  Total: {browsers(total)} per machine
+                </p>
+              </div>
+            </Resize>
+            <Resize>
+              <div className="m-swap" key={record == null ? 'none' : 'probed'}>
+                <p className="m-t-callout m-secondary">
+                  {record == null ? (
+                    'Not probed yet: the first machine’s engine checks its browser'
+                  ) : (
+                    <>
+                      Last probed {relativeTime(record.at, Date.now())}:{' '}
+                      {record.supported.length === 0
+                        ? 'no browser'
+                        : setNames(record.supported)}
+                      {record.browser != null && (
+                        <>
+                          {' '}
+                          <Chip kind="mono">{record.browser}</Chip>
+                        </>
+                      )}
+                    </>
+                  )}
+                </p>
+              </div>
+            </Resize>
+          </div>
+        </FormSection>
+        {/* Keyed by whether it is a browser pool, as the Machine section: its
+            machines run no stage, so Stages per machine leaves with the swap. */}
+        <Resize>
+          <div className="m-swap" key={browserPool ? 'browsers' : 'build'}>
+            <FormSection legend="Capacity and retirement">
+              {host != null && facts != null ? (
+                ready && (
+                  <LocalMaxMachines
+                    facts={facts}
+                    value={form}
+                    onChange={(fields) => set(fields)}
+                  />
+                )
+              ) : mac ? (
+                <StepperInput
+                  label="Max machines"
+                  value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
+                  onChange={(maxNodes) => set({ maxNodes })}
+                  min={1}
+                  max={NOMAC_MAX_MACS}
+                  unit="machines"
+                  help={`1–${NOMAC_MAX_MACS}. The second starts beside the first when NoMac has a Mac to spare.`}
+                />
+              ) : (
+                <StepperInput
+                  label="Max machines"
+                  value={form.maxNodes}
+                  onChange={(maxNodes) => set({ maxNodes })}
+                  min={1}
+                  max={50}
+                  unit="machines"
+                  help="1–50. Spin up no more than this many at once."
+                />
+              )}
+              {!browserPool && (
+                <StepperInput
+                  label="Stages per machine"
+                  value={form.slots}
+                  onChange={(slots) => set({ slots })}
+                  min={1}
+                  max={64}
+                  unit="stages"
+                  help="1–64. How many stages one machine runs at the same time."
+                />
+              )}
               <TextInput
-                label="Name"
-                value={form.name}
-                onChange={(name) => set({ name })}
+                label="Retire after idle minutes"
+                value={form.ttlMinutes}
+                onChange={(ttlMinutes) => set({ ttlMinutes })}
                 required
                 mono
-                verbatim
+                inputMode="numeric"
                 autoComplete="off"
-                placeholder={host == null ? 'linux-cloud' : 'linux-local'}
-                help="The pool’s name on this master."
-                error={errors.name}
-              />
-            )}
-            <TextInput
-              label="Node type"
-              value={form.type}
-              onChange={(type) => set({ type })}
-              required
-              mono
-              verbatim
-              autoComplete="off"
-              placeholder={
-                facts == null
-                  ? 'linux-x86'
-                  : facts.backend === 'tart'
-                    ? 'linux-arm64'
-                    : `linux-${facts.arch}`
-              }
-              help="Type of node as specified in the Masonfile."
-              error={errors.type}
-            />
-            {host != null && facts != null ? (
-              ready && (
-                <LocalMachineFields
-                  host={host}
-                  facts={facts}
-                  value={form}
-                  onChange={(fields) => set(fields)}
-                  canSetUp={canSetUp}
-                  onFacts={onFacts}
-                  stored={pool}
-                />
-              )
-            ) : mac ? (
-              <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
-                NoMac runs an Apple silicon Mac with Xcode for up to eight
-                hours, and two at once when the account has bought credit and
-                NoMac has a Mac to spare.
-              </p>
-            ) : (
-              account != null && (
-                <MachineFields
-                  catalog={catalog}
-                  value={form}
-                  onChange={(choice) => set(choice)}
-                  imageLabel="Base image"
-                />
-              )
-            )}
-            {errors.image != null && host != null && (
-              <p className="m-nodes__error m-nodes__wide" role="alert">
-                {errors.image}
-              </p>
-            )}
-            <TextInput
-              label="Labels"
-              optional
-              value={form.labels}
-              onChange={(labels) => set({ labels })}
-              mono
-              verbatim
-              autoComplete="off"
-              help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
-            />
-            {offersPublicIp && (
-              <CheckboxInput
-                label="Public address"
-                checked={form.publicIp}
-                onChange={(publicIp) => set({ publicIp })}
                 help={
-                  publicAddresses > 0
-                    ? `Each machine gets one of ${host.name}’s ${publicAddresses} public ${publicAddresses === 1 ? 'address' : 'addresses'} for its life.`
-                    : `${host.name} has no public addresses now: this pool makes no machines until this is off or an address is added.`
+                  browserPool
+                    ? '1–1440. A machine with no browser leased for this long is shut down and deleted.'
+                    : '1–1440. A machine with no stage to run for this long is shut down and deleted.'
                 }
+                error={errors.ttlMinutes}
               />
-            )}
-          </FormSection>
-        </Resize>
-        <Resize>
-          <FormSection legend="Capacity and retirement">
-            {host != null && facts != null ? (
-              ready && (
-                <LocalMaxMachines
-                  facts={facts}
-                  value={form}
-                  onChange={(fields) => set(fields)}
-                />
-              )
-            ) : mac ? (
-              <StepperInput
-                label="Max machines"
-                value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
-                onChange={(maxNodes) => set({ maxNodes })}
-                min={1}
-                max={NOMAC_MAX_MACS}
-                unit="machines"
-                help={`1–${NOMAC_MAX_MACS}. The second starts beside the first when NoMac has a Mac to spare.`}
+              <TextInput
+                label="Retire after hours up"
+                value={form.maxHoursPerNode}
+                onChange={(maxHoursPerNode) => set({ maxHoursPerNode })}
+                required
+                mono
+                inputMode="numeric"
+                autoComplete="off"
+                help={
+                  browserPool
+                    ? `1–${maxHours}. A machine is replaced after this many hours, even if it keeps getting work; it takes no new browser lease in its last 10 minutes, and no lease outlives it.`
+                    : `1–${maxHours}. A machine is replaced after this many hours, even if it keeps getting work; its current stage finishes first.`
+                }
+                error={errors.maxHoursPerNode}
               />
-            ) : (
-              <StepperInput
-                label="Max machines"
-                value={form.maxNodes}
-                onChange={(maxNodes) => set({ maxNodes })}
-                min={1}
-                max={50}
-                unit="machines"
-                help="1–50. Spin up no more than this many at once."
-              />
-            )}
-            <StepperInput
-              label="Stages per machine"
-              value={form.slots}
-              onChange={(slots) => set({ slots })}
-              min={1}
-              max={64}
-              unit="stages"
-              help="1–64. How many stages one machine runs at the same time."
-            />
-            <TextInput
-              label="Retire after idle minutes"
-              value={form.ttlMinutes}
-              onChange={(ttlMinutes) => set({ ttlMinutes })}
-              required
-              mono
-              inputMode="numeric"
-              autoComplete="off"
-              help="1–1440. A machine with no stage to run for this long is shut down and deleted."
-              error={errors.ttlMinutes}
-            />
-            <TextInput
-              label="Retire after hours up"
-              value={form.maxHoursPerNode}
-              onChange={(maxHoursPerNode) => set({ maxHoursPerNode })}
-              required
-              mono
-              inputMode="numeric"
-              autoComplete="off"
-              help={`1–${maxHours}. A machine is replaced after this many hours, even if it keeps getting work; its current stage finishes first.`}
-              error={errors.maxHoursPerNode}
-            />
-          </FormSection>
+            </FormSection>
+          </div>
         </Resize>
         <RevealedSubmitError submit={submit} />
       </form>
     </LargeSheet>
+  )
+}
+
+/**
+ * A pool machine's lines: its id, state, address and Screen sharing, and
+ * for a browser pool, once it lists browsers, a chip per set of the pool's
+ * counts with its leased and offered browsers. A value that changes
+ * cross-fades in place; the chip line grows in and collapses (`Reveal`).
+ */
+function MachineLines({
+  pool,
+  machine,
+  local,
+  canShare,
+  onShare,
+}: {
+  pool: Pool
+  machine: PoolMachine
+  /** A VM host pool's: its machines' vm:<name> addresses never show. */
+  local: boolean
+  canShare: boolean
+  onShare: () => void
+}): JSX.Element {
+  const counts = pool.browsers
+  const listed = machine.browsers
+  const address = machine.publicAddress ?? (local ? undefined : machine.address)
+  return (
+    <div className="m-stack m-nodes__pool">
+      <div className="m-row">
+        <span className="m-chip m-chip--mono">{machine.id}</span>
+        <Resize axis="width">
+          <StatusPill
+            key={machine.state}
+            status={machine.state}
+            quiet
+            className="m-arrive"
+          />
+        </Resize>
+        {address != null && (
+          <span className="m-t-mono-sm m-tertiary m-arrive">{address}</span>
+        )}
+        {canShare && (
+          // Its icon alone on every row, so a row that also shows
+          // a public address keeps one line like the rest.
+          <Button
+            variant="plain"
+            size="sm"
+            icon="desktop_mac"
+            iconOnly
+            label={`Screen sharing ${machine.id}`}
+            aria-haspopup="dialog"
+            className="m-arrive"
+            onClick={onShare}
+          />
+        )}
+      </div>
+      <Reveal open={counts != null && listed != null}>
+        {counts != null && listed != null && (
+          // Keyed by the sets: a re-read that changes them cross-fades the
+          // line while its height eases; one that wraps it eases the height.
+          <Resize>
+            <div className="m-row" key={askedSets(counts).join()}>
+              {askedSets(counts).map((browserSet) => (
+                <Chip key={browserSet} className="m-arrive">
+                  <span>
+                    {BROWSER_SET_LABELS[browserSet]}{' '}
+                    <Resize axis="width">
+                      <span
+                        key={listed.leased[browserSet]}
+                        className="m-arrive"
+                      >
+                        {listed.leased[browserSet]}
+                      </span>
+                    </Resize>
+                    /
+                    <Resize axis="width">
+                      <span
+                        key={listed.offered[browserSet]}
+                        className="m-arrive"
+                      >
+                        {listed.offered[browserSet]}
+                      </span>
+                    </Resize>{' '}
+                    leased
+                  </span>
+                </Chip>
+              ))}
+            </div>
+          </Resize>
+        )}
+      </Reveal>
+    </div>
   )
 }
 
@@ -564,6 +882,9 @@ function PoolRow({
   const [editing, setEditing] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [sharing, setSharing] = useState<PoolMachine | undefined>()
+  const machines = useLeaving(pool.machines, (machine) => machine.id)
+  const perMachine =
+    pool.browsers == null ? undefined : browsersPerMachine(pool.browsers)
   const local = onVmHost(pool)
   const target: PoolTarget | undefined = useMemo(
     () =>
@@ -576,7 +897,7 @@ function PoolRow({
   )
   return (
     <li className="m-list__row m-nodes__row" data-pool={pool.name}>
-      <span className="m-list__main m-stack m-nodes__tight">
+      <span className="m-list__main m-stack m-nodes__tight m-nodes__pool">
         <span className="m-row">
           <span className="m-t-mono m-nodes__name">{pool.name}</span>
           {host != null && !host.online && (
@@ -586,46 +907,52 @@ function PoolRow({
         <span className="m-list__sub m-t-mono-sm">
           {local ? localPoolSummary(pool, host) : poolSummary(pool, account)}
         </span>
-        <span className="m-list__sub">{poolCapacity(pool)}</span>
-        {pool.machines.length > 0 && (
-          <ul
-            className="m-nodes__machines"
-            aria-label={`${pool.name}’s machines`}
-          >
-            {pool.machines.map((machine) => (
-              <li key={machine.id} className="m-row">
-                <span className="m-chip m-chip--mono">{machine.id}</span>
-                <StatusPill status={machine.state} quiet />
-                {machine.publicAddress != null ? (
-                  <span className="m-t-mono-sm m-tertiary">
-                    {machine.publicAddress}
-                  </span>
-                ) : (
-                  // A VM host machine's vm:<name> address never shows.
-                  machine.address != null &&
-                  !local && (
-                    <span className="m-t-mono-sm m-tertiary">
-                      {machine.address}
-                    </span>
-                  )
-                )}
-                {canSetUp && canShareScreen(pool, machine) && (
-                  // Its icon alone on every row, so a row that also shows
-                  // a public address keeps one line like the rest.
-                  <Button
-                    variant="plain"
-                    size="sm"
-                    icon="desktop_mac"
-                    iconOnly
-                    label={`Screen sharing ${machine.id}`}
-                    aria-haspopup="dialog"
-                    onClick={() => setSharing(machine)}
-                  />
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
+        <Reveal open={perMachine != null}>
+          {perMachine != null && (
+            // Keyed by the counts: new ones cross-fade in over the old while the height eases.
+            <Resize>
+              <div className="m-list__sub m-swap" key={perMachine}>
+                Browsers per machine: {perMachine}
+              </div>
+            </Resize>
+          )}
+        </Reveal>
+        <span className="m-list__sub">
+          <Resize axis="width">
+            <span key={pool.machines.length} className="m-arrive">
+              {pool.machines.length}
+            </span>
+          </Resize>{' '}
+          {capacityRest(pool)}
+        </span>
+        <Reveal
+          open={pool.machines.length > 0}
+          // The list settled closed: the rows that left with it are gone.
+          onClosed={() => {
+            for (const row of machines) if (!row.present) row.onClosed()
+          }}
+        >
+          {pool.machines.length > 0 && (
+            <ul
+              className="m-nodes__machines m-nodes__machines--reveal"
+              aria-label={`${pool.name}’s machines`}
+            >
+              {machines.map(({ key, item: machine, present, onClosed }) => (
+                <li key={key}>
+                  <Reveal open={present} onClosed={onClosed}>
+                    <MachineLines
+                      pool={pool}
+                      machine={machine}
+                      local={local}
+                      canShare={canSetUp && canShareScreen(pool, machine)}
+                      onShare={() => setSharing(machine)}
+                    />
+                  </Reveal>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Reveal>
         <SubmitError submit={remove} />
       </span>
       {canChange && (

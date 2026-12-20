@@ -3,7 +3,13 @@
 // host setting), and the app opened at /nodes for a role.
 import type { CloudAccountView, CloudCatalog } from '../../shared/api/cloud.js'
 import type { ConditionerView } from '../../shared/api/conditioners.js'
-import type { CloudMachine, NodeCard, Pool } from '../../shared/api/nodes.js'
+import type {
+  CloudMachine,
+  NodeCard,
+  Pool,
+  PoolMachine,
+} from '../../shared/api/nodes.js'
+import type { BrowserCounts } from '../../shared/api/testDevices.js'
 import type { Role } from '../../shared/permissions.js'
 import type {
   ProxmoxFacts,
@@ -351,6 +357,41 @@ export const proxmoxPool = (fields: Partial<Pool> = {}): Pool =>
     diskGb: 30,
     maxNodes: 1,
     machines: [],
+    ...fields,
+  })
+
+/** Every set's count: these, the rest 0. */
+export const counts = (some: Partial<BrowserCounts> = {}): BrowserCounts => ({
+  generic: 0,
+  gpu: 0,
+  videoDecode: 0,
+  hevc: 0,
+  ...some,
+})
+
+/** A browser pool machine, ready, offering and leasing these browsers. */
+export const browserMachine = (
+  offered: Partial<BrowserCounts>,
+  leased: Partial<BrowserCounts> = {},
+  fields: Partial<PoolMachine> = {},
+): PoolMachine => ({
+  id: 7,
+  state: 'ready',
+  address: 'vm:mason-pool-ab-pve-browsers-7',
+  name: 'mason-pool-ab-pve-browsers-7',
+  browsers: { offered: counts(offered), leased: counts(leased) },
+  ...fields,
+})
+
+/** A browser pool on lanpve2: 2 Generic browsers per machine, one machine with one leased, not yet probed. */
+export const browserPool = (fields: Partial<Pool> = {}): Pool =>
+  proxmoxPool({
+    name: 'pve-browsers',
+    type: 'browsers',
+    labels: [],
+    maxNodes: 2,
+    browsers: counts({ generic: 2 }),
+    machines: [browserMachine({ generic: 2 }, { generic: 1 })],
     ...fields,
   })
 
