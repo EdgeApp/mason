@@ -7,6 +7,7 @@ import type { Identity } from '../node/identity.js'
 import type { Link, MethodTable, Stream } from '../link/link.js'
 import { parseAddress } from '../link/network.js'
 import type {
+  BrowserCounts,
   DiscoveredDevice,
   PushedConditioner,
   WdaBuildRequest,
@@ -77,6 +78,7 @@ import {
   Pools,
   providerLabel,
   type CloudSetting,
+  type DrainAnswer,
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
@@ -1097,9 +1099,11 @@ export class Master {
       shapedOnChanged: (): void => {
         this.conditioners.syncChanged()
       },
-      // A browser pool machine's node offers its pool's browsers.
-      poolBrowsers: (fingerprint): PoolBrowsers | undefined =>
-        this.browserPools.poolBrowsers(fingerprint),
+      // A browser pool machine's node offers its pool's browsers, none
+      // while it drains or near its end, with its leases capped to end
+      // before it does.
+      poolBrowsers: (fingerprint, push): PoolBrowsers | undefined =>
+        this.browserPools.poolBrowsers(fingerprint, push),
       // A pool machine's finished probe is its pool's record.
       probed: (fingerprint, probe): void => {
         this.pools.recordProbe(fingerprint, probe)
@@ -1326,9 +1330,20 @@ export class Master {
         this.cloudAccounts.get(account)?.key,
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
-      // A machine held for a stage's Apple signing is in use, too.
+      // A machine held for a stage's Apple signing is in use, too, and so
+      // is a browser pool machine with a lease, or one the mesh view
+      // cannot vouch for.
       busy: (fingerprint): boolean =>
-        this.scheduler.busy(fingerprint) || this.scheduler.held(fingerprint),
+        this.scheduler.busy(fingerprint) ||
+        this.scheduler.held(fingerprint) ||
+        this.browserPools.holds(fingerprint),
+      // A browser pool machine drains before it retires.
+      drain: async (fingerprint): Promise<DrainAnswer> =>
+        await this.browserPools.drain(fingerprint),
+      browsers: (
+        fingerprint,
+      ): { offered: BrowserCounts; leased: BrowserCounts } | undefined =>
+        this.browserPools.machineBrowsers(fingerprint),
       vmHost: (fingerprint): RemoteVmHost | undefined =>
         this.vmHosts.get(fingerprint),
       vmHostBackend: (fingerprint): string | undefined =>

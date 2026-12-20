@@ -18,6 +18,9 @@ export class BrowsersRefusal extends Error {}
 /** Every set's browser count, 0 to 16; 0 is off. */
 export type BrowserSettings = BrowserCounts
 
+/** A pool machine with less life than this left offers no browser. */
+export const END_OF_LIFE_MS = 10 * 60_000
+
 /** A whole number of browsers a set may hold: 0 (off) to 16. */
 const isCount = (value: unknown): value is number =>
   typeof value === 'number' &&
