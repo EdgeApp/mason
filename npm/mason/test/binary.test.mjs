@@ -71,8 +71,11 @@ function onArch(t, arch) {
   t.after(() => Object.defineProperty(process, 'arch', real))
 }
 
-test('the package bundles mason for darwin-arm64 and linux-x64 only, and exports no per-platform package map', () => {
-  assert.deepEqual([...BUNDLED_TARGETS], ['darwin-arm64', 'linux-x64'])
+test('the package bundles mason for darwin-arm64, darwin-x64 and linux-x64 only, and exports no per-platform package map', () => {
+  assert.deepEqual(
+    [...BUNDLED_TARGETS],
+    ['darwin-arm64', 'darwin-x64', 'linux-x64'],
+  )
   assert.equal(PACKAGE_NAME, '@edge.app/mason')
   assert.equal('PACKAGE_BY_TARGET' in client, false)
   assert.equal('hubBinary' in client, false)
@@ -184,7 +187,7 @@ test('on a platform with no bundled binary and nothing on PATH, binaryPath names
     () => binaryPath(),
     (e) =>
       isMasonError(e, 'DAEMON_UNAVAILABLE') &&
-      e.message.includes('darwin-arm64 and linux-x64 only') &&
+      e.message.includes('darwin-arm64, darwin-x64, linux-x64 only') &&
       e.message.includes(`not ${process.platform}-ia32`) &&
       e.message.includes('go build -o mason ./cmd/mason') &&
       /MASON_CLI_BIN/.test(e.message),

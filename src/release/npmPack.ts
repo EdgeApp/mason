@@ -23,6 +23,7 @@ export const npmScope = '@edge.app'
 /** The platforms whose mason `@edge.app/mason` bundles. */
 export const npmPlatforms = [
   'darwin-arm64',
+  'darwin-x64',
   'linux-x64',
 ] as const satisfies readonly ReleasePlatform[]
 

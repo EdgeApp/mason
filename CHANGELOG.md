@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: `@edge.app/mason` bundles the Go `mason` for macOS on Intel as `bin/mason-darwin-x64`, beside macOS ARM64 and Linux x86_64, so `npx --no-install mason` and the JavaScript client run on an Intel Mac without `MASON_CLI_BIN`. The package is 62 MiB, under the 70 MiB the pack allows.
+
 ## 2.11.0 (2026-12-18)
 
 - added: `lease({ requestId })` in `@edge.app/mason` sends the caller's own request id, so a lease whose answer was lost can be asked for again and answers the grant Mason already made. The engine answers a repeated id with the first answer for up to 10 minutes.

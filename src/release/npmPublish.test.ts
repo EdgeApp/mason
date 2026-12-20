@@ -126,6 +126,7 @@ function packs(
         mode: 0o755,
       },
       { name: 'package/bin/mason-darwin-arm64', body: 'darwin', mode: 0o755 },
+      { name: 'package/bin/mason-darwin-x64', body: 'intel', mode: 0o755 },
       { name: 'package/bin/mason-linux-x64', body: 'linux', mode: 0o755 },
       { name: 'package/drivers/ios/', dir: true },
       { name: 'package/drivers/ios/wda.txt', body: 'wda\n' },

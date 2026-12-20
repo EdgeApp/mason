@@ -5,7 +5,7 @@ Mason ships two npm packages, at the root `package.json` version:
 | Package | Holds |
 | --- | --- |
 | `@edge.app/mason-types` | The Masonfile types (`index.d.ts`), the command and event types under `./testing`, and the request and answer types of the master's API under `./master` |
-| `@edge.app/mason` | The `mason` command and its JavaScript client, with the Go `mason` for macOS ARM64 (`bin/mason-darwin-arm64`) and Linux x86_64 (`bin/mason-linux-x64`) and the engine drivers (`drivers/`) |
+| `@edge.app/mason` | The `mason` command and its JavaScript client, with the Go `mason` for macOS ARM64 (`bin/mason-darwin-arm64`), macOS x86_64 (`bin/mason-darwin-x64`) and Linux x86_64 (`bin/mason-linux-x64`) and the engine drivers (`drivers/`) |
 
 `@edge.app/mason` depends on `@edge.app/mason-types` at exactly its own version.
 The Mason service is not on npm: it installs from the GitHub release through

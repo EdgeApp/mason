@@ -85,7 +85,8 @@ export async function buildCli(ctx: Stage): Promise<void> {
 
 /**
  * Mason's two npm packages, `@edge.app/mason-types` and `@edge.app/mason`
- * (the client with the Go `mason` for macOS ARM64 and Linux x64 bundled),
+ * (the client with the Go `mason` for macOS ARM64, macOS x64 and Linux x64
+ * bundled),
  * at the run's version: `npm run pack:npm -- --out dist` builds and packs
  * them into `dist/npm` with `SHA256SUMS.npm` (staging in `dist/stage` and
  * `dist/go`), and the three files are the run's `npm`

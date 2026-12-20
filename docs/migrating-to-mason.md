@@ -30,8 +30,8 @@ npm install -D @edge.app/mason
 ```
 
 `@edge.app/mason` holds the `mason` command, the JavaScript client and its
-types, and the Go `mason` binary for macOS on Apple silicon (`darwin-arm64`)
-and Linux x86_64 (`linux-x64`). Nothing is compiled or downloaded at install
+types, and the Go `mason` binary for macOS on Apple silicon (`darwin-arm64`),
+macOS on Intel (`darwin-x64`) and Linux x86_64 (`linux-x64`). Nothing is compiled or downloaded at install
 time. Run the command with `npx --no-install mason …` (plain `npx mason`
 fetches an unrelated public package named `mason` when this one is not
 installed), and import the client with

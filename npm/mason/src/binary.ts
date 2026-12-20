@@ -19,7 +19,11 @@ export const PACKAGE_NAME = '@edge.app/mason'
  * bin/mason-<platform>-<arch>. Node's process.arch names, so x64 rather
  * than Go's amd64.
  */
-export const BUNDLED_TARGETS = ['darwin-arm64', 'linux-x64'] as const
+export const BUNDLED_TARGETS = [
+  'darwin-arm64',
+  'darwin-x64',
+  'linux-x64',
+] as const
 
 export function target(): string {
   return `${process.platform}-${process.arch}`
@@ -145,7 +149,7 @@ function resolveBinary(
     bundles
       ? `${name} binary not found: ${PACKAGE_NAME}'s bin/${name}-${target()} is missing or not executable; ` +
           `reinstall ${PACKAGE_NAME}, put ${name} on PATH, or set ${envName}`
-      : `${PACKAGE_NAME} bundles ${name} for ${BUNDLED_TARGETS.join(' and ')} only, not ${target()}; ` +
+      : `${PACKAGE_NAME} bundles ${name} for ${BUNDLED_TARGETS.join(', ')} only, not ${target()}; ` +
           `build it from source (go build -o ${name} ./cmd/${name}) and set ${envName} or put it on PATH`,
   )
 }

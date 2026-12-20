@@ -521,7 +521,7 @@ describe('npm packages (npmPack)', function () {
     assert.equal(seen[1]!.binaries, undefined)
     await assert.rejects(
       npmPackMain(['--out', 'o', '--platform', 'linux-arm64'], dir, pack),
-      /linux-arm64 is not one of darwin-arm64, linux-x64/,
+      /linux-arm64 is not one of darwin-arm64, darwin-x64, linux-x64/,
     )
   })
 })

@@ -18,6 +18,7 @@ export const npmPackages = ['@edge.app/mason-types', '@edge.app/mason'] as const
 /** The binaries `@edge.app/mason` must carry, executable. */
 export const bundledBinaries = [
   'package/bin/mason-darwin-arm64',
+  'package/bin/mason-darwin-x64',
   'package/bin/mason-linux-x64',
 ] as const
 
