@@ -423,6 +423,24 @@ capability set as its `config.json`'s `browsers` block asks for
   `videoDecode` and `hevc`, as spelled; any other is `USAGE` naming the
   field (`select.features`, or the CLI's `--feature`). A features
   selector with no platform lists only the web devices.
+- **Waiting for a browser pool machine.** Through a Mason master, a
+  browser lease (`select.features`, or `platform: web`) that finds no
+  free matching browser waits while the master starts a machine of a
+  browser pool that offers one, then takes it. `select.waitSec` sets how
+  long, in whole seconds from 0 to 1800 (default 600); 0 answers at once.
+  It is lease-only: the master removes it before the lease reaches its
+  engine, a hub ignores it, and a reservation never waits. `maestro-d
+  lease --wait <duration>` (`mason lease --wait`), 0 to 30m, sends
+  it, and only when given; with `--device` it is `USAGE` (`--wait applies
+  to a selector lease`). The CLI sends the lease under one
+  `X-Maestro-Request-Id`, kept when it sends it again after a dropped
+  connection, so the retry joins the lease the master holds. While the
+  lease is open it reads `GET /v1/leases/waits/<request id>` every 5 s
+  and prints `Waiting: <reason>` on stderr when the reason changes. It
+  stops at the answer and at "no route" (a target that is not a master).
+  A `NOT_FOUND` never stops it while the lease request is open: before
+  any reason the master's first try is still running, and after one a
+  retry under the same id may not have reached its new wait yet.
 - **Attaching.** A remote caller may attach a listed browser as platform
   `web` with the `cdp` driver (or neither). Whoever the caller is, the hub
   launches the probed browser headless with its set's GPU mode and backend
