@@ -12,7 +12,7 @@ import { Chip } from './Chip.js'
 import { cx } from './cx.js'
 import { resizeObservers, triggerResize } from '../test/setup.js'
 import { EmptyState } from './EmptyState.js'
-import { durationMs, Resize, Reveal } from './Grow.js'
+import { durationMs, Resize, Reveal, useLeaving } from './Grow.js'
 import { Icon } from './Icon.js'
 import { glyph, icons } from './icons.js'
 import { isApple, Kbd, paletteShortcut } from './Kbd.js'
@@ -747,6 +747,47 @@ describe('Reveal', () => {
     assert.equal(document.querySelector('.row'), null)
   })
 
+  it('calls onClosed once each time it settles closed after being open, and never for one that mounts closed', () => {
+    let closed = 0
+    const onClosed = (): void => {
+      closed += 1
+    }
+    const drawn = (open: boolean): JSX.Element => (
+      <div className="m-stack">
+        <Reveal open={open} onClosed={onClosed}>
+          <p className="row">row</p>
+        </Reveal>
+      </div>
+    )
+    // Mounted closed, and closed again: nothing settled.
+    const { rerender } = render(drawn(false))
+    rerender(drawn(false))
+    assert.equal(closed, 0)
+    // No duration (no styles): at once.
+    rerender(drawn(true))
+    rerender(drawn(false))
+    assert.equal(closed, 1)
+    // Full motion: on its own grid-template-rows transitionend, once.
+    rerender(drawn(true))
+    grow().style.transitionDuration = '220ms'
+    rerender(drawn(false))
+    fireEvent.transitionEnd(grow(), { propertyName: 'opacity' })
+    assert.equal(closed, 1)
+    fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
+    fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
+    assert.equal(closed, 2)
+    // Reduce Motion: on its pad's animationend, once.
+    grow().style.transitionDuration = ''
+    rerender(drawn(true))
+    pad().style.animationDuration = '200ms'
+    rerender(drawn(false))
+    fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
+    assert.equal(closed, 2)
+    fireEvent.animationEnd(pad())
+    fireEvent.animationEnd(pad())
+    assert.equal(closed, 3)
+  })
+
   it('opens again while it collapses, with its new children', () => {
     const { rerender } = render(draw(true))
     grow().style.transitionDuration = '220ms'
@@ -758,6 +799,142 @@ describe('Reveal', () => {
     // A late transitionend from the collapse does not close it.
     fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
     assert.equal(document.querySelector('.row')?.textContent, 'again')
+  })
+})
+
+describe('useLeaving', () => {
+  interface Item {
+    id: string
+    text: string
+  }
+  /** A list whose rows grow in and out, each in its own Reveal. */
+  function List({ items }: { items: Item[] }): JSX.Element {
+    const rows = useLeaving(items, (item) => item.id)
+    return (
+      <ul>
+        {rows.map(({ key, item, present, onClosed }) => (
+          <li key={key} data-key={key} data-present={present ? '' : undefined}>
+            <Reveal open={present} onClosed={onClosed}>
+              <span className="text">{item.text}</span>
+            </Reveal>
+          </li>
+        ))}
+      </ul>
+    )
+  }
+  const a = { id: 'a', text: 'A' }
+  const b = { id: 'b', text: 'B' }
+  const c = { id: 'c', text: 'C' }
+  /** Each row drawn: its key, whether present, and its text. */
+  const rows = (): string[] =>
+    [...document.querySelectorAll<HTMLElement>('li')].map(
+      (li) =>
+        `${li.dataset.key}${li.dataset.present != null ? '' : ' leaving'}:${li.querySelector('.text')?.textContent ?? ''}`,
+    )
+  const growOf = (key: string): HTMLElement =>
+    document.querySelector<HTMLElement>(`li[data-key=${key}] > .m-grow`)!
+  const frame = async (): Promise<void> => {
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+  }
+
+  it('draws the first render’s items present at once, and an arrival closed, then open from the next frame', async () => {
+    const { rerender } = render(<List items={[a, c]} />)
+    assert.deepEqual(rows(), ['a:A', 'c:C'])
+    assert.ok(growOf('a').hasAttribute('data-open'))
+    rerender(<List items={[a, b, c]} />)
+    // Mounted closed, in its place.
+    assert.deepEqual(rows(), ['a:A', 'b leaving:', 'c:C'])
+    assert.equal(growOf('b').hasAttribute('data-open'), false)
+    await frame()
+    assert.deepEqual(rows(), ['a:A', 'b:B', 'c:C'])
+    assert.ok(growOf('b').hasAttribute('data-open'))
+  })
+
+  it('keeps a leaving row, not present, with its last value in its place until its Reveal settles on its grid-template-rows transitionend', () => {
+    const { rerender } = render(<List items={[a, b, c]} />)
+    growOf('a').style.transitionDuration = '220ms'
+    rerender(<List items={[{ ...a, text: 'A last' }, b, c]} />)
+    rerender(<List items={[b, c]} />)
+    assert.deepEqual(rows(), ['a leaving:A last', 'b:B', 'c:C'])
+    assert.ok(growOf('a').hasAttribute('data-leaving'))
+    fireEvent.transitionEnd(growOf('a'), { propertyName: 'opacity' })
+    fireEvent.transitionEnd(growOf('b'), { propertyName: 'grid-template-rows' })
+    assert.deepEqual(rows(), ['a leaving:A last', 'b:B', 'c:C'])
+    fireEvent.transitionEnd(growOf('a'), { propertyName: 'grid-template-rows' })
+    assert.deepEqual(rows(), ['b:B', 'c:C'])
+  })
+
+  it('keeps rows that leave together in their order, the first included, each until its own Reveal settles', () => {
+    const d = { id: 'd', text: 'D' }
+    const { rerender } = render(<List items={[a, b, c, d]} />)
+    for (const key of ['a', 'b', 'c'])
+      growOf(key).style.transitionDuration = '220ms'
+    rerender(<List items={[d]} />)
+    assert.deepEqual(rows(), [
+      'a leaving:A',
+      'b leaving:B',
+      'c leaving:C',
+      'd:D',
+    ])
+    fireEvent.transitionEnd(growOf('b'), { propertyName: 'grid-template-rows' })
+    assert.deepEqual(rows(), ['a leaving:A', 'c leaving:C', 'd:D'])
+    // An arrival among them goes in after the staying rows.
+    rerender(<List items={[d, b]} />)
+    assert.deepEqual(rows(), [
+      'a leaving:A',
+      'c leaving:C',
+      'd:D',
+      'b leaving:',
+    ])
+    fireEvent.transitionEnd(growOf('a'), { propertyName: 'grid-template-rows' })
+    fireEvent.transitionEnd(growOf('c'), { propertyName: 'grid-template-rows' })
+    assert.deepEqual(rows(), ['d:D', 'b leaving:'])
+  })
+
+  it('under Reduce Motion keeps a leaving row through a transitionend, until its pad’s animationend ends the fade', () => {
+    const { rerender } = render(<List items={[a, b, c]} />)
+    const padOf = (key: string): HTMLElement =>
+      growOf(key).querySelector<HTMLElement>('.m-grow__pad')!
+    padOf('b').style.animationDuration = '200ms'
+    rerender(<List items={[a, c]} />)
+    assert.deepEqual(rows(), ['a:A', 'b leaving:B', 'c:C'])
+    fireEvent.transitionEnd(growOf('b'), { propertyName: 'grid-template-rows' })
+    assert.deepEqual(rows(), ['a:A', 'b leaving:B', 'c:C'])
+    fireEvent.animationEnd(padOf('b'))
+    assert.deepEqual(rows(), ['a:A', 'c:C'])
+  })
+
+  it('drops a leaving row at once when its Reveal has nothing to wait for, and forgets it so it arrives again', async () => {
+    const { rerender } = render(<List items={[a, b]} />)
+    rerender(<List items={[a]} />)
+    assert.deepEqual(rows(), ['a:A'])
+    rerender(<List items={[a, b]} />)
+    assert.deepEqual(rows(), ['a:A', 'b leaving:'])
+    await frame()
+    assert.deepEqual(rows(), ['a:A', 'b:B'])
+  })
+
+  it('keeps a key that comes back while it leaves, present again with its new value', () => {
+    const { rerender } = render(<List items={[a, b]} />)
+    growOf('b').style.transitionDuration = '220ms'
+    rerender(<List items={[a]} />)
+    assert.deepEqual(rows(), ['a:A', 'b leaving:B'])
+    rerender(<List items={[a, { ...b, text: 'B again' }]} />)
+    assert.deepEqual(rows(), ['a:A', 'b:B again'])
+    assert.ok(growOf('b').hasAttribute('data-open'))
+    // A late transitionend from the collapse forgets nothing.
+    fireEvent.transitionEnd(growOf('b'), { propertyName: 'grid-template-rows' })
+    assert.deepEqual(rows(), ['a:A', 'b:B again'])
+  })
+
+  it('never keeps a row that left before it opened', () => {
+    const { rerender } = render(<List items={[a]} />)
+    rerender(<List items={[a, b]} />)
+    assert.deepEqual(rows(), ['a:A', 'b leaving:'])
+    rerender(<List items={[a]} />)
+    assert.deepEqual(rows(), ['a:A'])
   })
 })
 
@@ -950,6 +1127,105 @@ describe('Resize', () => {
     } finally {
       style.remove()
     }
+  })
+
+  it('with axis="width" is inline, and moves from the old width to the new one, leaving its height alone', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    try {
+      const draw = (key: string): JSX.Element => (
+        <Resize axis="width" className="extra">
+          <span key={key} className={key}>
+            {key}
+          </span>
+        </Resize>
+      )
+      const { rerender } = render(draw('a'))
+      assert.deepEqual(
+        [...box().classList],
+        ['m-resize', 'm-resize--width', 'extra'],
+      )
+      const old = document.querySelector('.a') as HTMLElement
+      act(() => triggerResize(old, 20, 48))
+      assert.equal(box().style.width, '')
+      box().style.transitionDuration = '220ms'
+      rerender(draw('b'))
+      // Held at the old width, the old value fading out over the new one.
+      assert.equal(box().style.width, '48px')
+      assert.equal(box().style.height, '')
+      assert.equal(old.dataset.ghost, '')
+      act(() => triggerResize(document.querySelector('.b')!, 20, 60))
+      assert.equal(box().style.width, '60px')
+      assert.equal(box().style.height, '')
+      fireEvent.transitionEnd(box(), { propertyName: 'height' })
+      assert.equal(box().style.width, '60px')
+      fireEvent.transitionEnd(box(), { propertyName: 'width' })
+      assert.equal(box().style.width, '')
+      assert.equal(box().hasAttribute('data-resizing'), false)
+      fireEvent.animationEnd(old)
+      assert.equal(old.isConnected, false)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('reads no layout on a keyed swap or mid-move, writing the new size alone, and never looks for nested motion on a width', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize axis="width">
+        <span key={key} className={key}>
+          {key}
+        </span>
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    act(() => triggerResize(document.querySelector('.a')!, 20, 48))
+    box().style.transitionDuration = '220ms'
+    const element = box() as HTMLElement & {
+      getAnimations: () => Animation[]
+    }
+    let layouts = 0
+    element.getBoundingClientRect = (): DOMRect => {
+      layouts++
+      return { width: 50 } as DOMRect
+    }
+    Object.defineProperty(element, 'offsetHeight', {
+      configurable: true,
+      get: () => {
+        layouts++
+        return 20
+      },
+    })
+    let scans = 0
+    element.getAnimations = (): Animation[] => {
+      scans++
+      return []
+    }
+    const writes: string[] = []
+    const style = element.style
+    const set = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(style) as object,
+      'width',
+    )
+    Object.defineProperty(style, 'width', {
+      configurable: true,
+      get: () => set?.get?.call(style) as string,
+      set: (next: string) => {
+        writes.push(next)
+        set?.set?.call(style, next)
+      },
+    })
+    // The swap locks the old width, and the observer writes the new one.
+    rerender(draw('b'))
+    act(() => triggerResize(document.querySelector('.b')!, 20, 60))
+    assert.deepEqual(writes, ['48px', '60px'])
+    // Mid-move, another swap's new width is written alone.
+    rerender(draw('c'))
+    act(() => triggerResize(document.querySelector('.c')!, 20, 30))
+    assert.deepEqual(writes, ['48px', '60px', '30px'])
+    assert.equal(layouts, 0)
+    assert.equal(scans, 0)
   })
 
   it('follows content that is itself moving its height, as drawn, instead of chasing it', () => {

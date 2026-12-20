@@ -889,6 +889,18 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
    new content's fade-in; it leaves faster than the new content enters. */
 .m-resize:has(> [data-ghost]) { position: relative; }
 .m-resize > [data-ghost] { position: absolute; inset: 0 0 auto; pointer-events: none; animation: m-fade-out var(--m-dur-instant) var(--m-ease-exit) forwards; }
+/* A ghost is content already on screen, put back to fade out: putting it
+   back restarts its animations, so the fade-ins inside it (an arriving
+   value, a nested swap) stay finished rather than replaying from nothing
+   under the ghost's own fade. A ghost nested in it keeps its fade-out. */
+.m-resize > [data-ghost] .m-arrive:not([data-ghost]), .m-resize > [data-ghost] .m-swap:not([data-ghost]), .m-resize > [data-ghost] .m-resize > :not([data-ghost]) { animation: none; }
+/* A Resize in a line follows its content's width: what follows it on the
+   line moves with it. Its content, a swapped-out ghost's included, keeps
+   its own width rather than the one the wrapper is passing through (a
+   pill's 100% cap included), so what it measures is the content's own. */
+.m-resize--width { display: inline-flex; transition: width var(--m-dur-base) var(--m-ease-gentle); }
+.m-resize.m-resize--width > * { flex-shrink: 0; max-width: none; }
+.m-resize.m-resize--width > [data-ghost] { inset: 0 auto auto 0; width: max-content; }
 /* Content keyed to what it shows: the new content cross-fades in. Its
    children keep the spacing of the page they would otherwise sit in. */
 .m-swap { display: flex; flex-direction: column; gap: var(--m-gap); animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }

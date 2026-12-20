@@ -341,7 +341,7 @@ describe('Test devices → Nodes → a node’s browsers', () => {
       assert.ok(grow.hasAttribute('data-open'))
       assert.ok(
         grow.querySelector(
-          ':scope > .m-grow__clip > .m-grow__pad > div.m-list__row:first-child',
+          ':scope > .m-grow__clip > .m-grow__pad > .m-resize > .m-swap > div.m-list__row:first-child',
         ),
       )
     }
@@ -908,5 +908,131 @@ describe('Test devices → Nodes → a node’s browsers', () => {
     )
     assert.deepEqual(titles(form), ['Generic'])
     within(form).getByText('Total: 1 browser')
+  })
+
+  it('U44a a pool machine’s node: its pool’s counts read-only, the notice with its link to the Nodes page, and Save sends no browsers', async () => {
+    const devices = recorder(() => ({ status: 200, body: studio }))
+    const write = recorder(() => ({ status: 200, body: browsersView() }))
+    openNodes({
+      [`PUT ${WORKER_DEVICES}`]: devices.reply,
+      [`PUT ${WORKER_BROWSERS}`]: write.reply,
+      [WORKER_BROWSERS]: browsersView({
+        pool: 'pve-browsers',
+        sets: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+        total: 2,
+      }),
+    })
+    const form = await block('studio')
+    const sheet = sheetOf(form)
+    // No stepper: each row ends with its count as text.
+    assert.equal(within(form).queryAllByRole('textbox').length, 0)
+    assert.equal(
+      within(form).queryAllByRole('button', { name: /browsers$/ }).length,
+      0,
+    )
+    const generic = row(form, 'Generic')
+    assert.equal(
+      text(generic.querySelector('.m-list__end')),
+      '2 browsers',
+      'the count as text',
+    )
+    assert.ok(
+      generic.querySelector(
+        '.m-list__end:not(.m-list__end--field) > .m-list__sub',
+      ),
+    )
+    assert.equal(
+      text(row(form, 'GPU').querySelector('.m-list__end')),
+      '0 browsers',
+    )
+    within(form).getByText('Total: 2 browsers')
+    const notice = within(form).getByText(
+      (_, element) =>
+        element?.matches('.m-callout > span') === true &&
+        element.textContent ===
+          'Set by the pve-browsers pool. Change it on the Nodes page.',
+    )
+    assert.ok(revealOf(notice).hasAttribute('data-open'))
+    const link = within(notice).getByRole('link', { name: 'Nodes page' })
+    assert.equal(link.getAttribute('href'), '/nodes')
+    // Re-check stays.
+    within(form).getByRole('button', { name: 'Re-check' })
+    // A device change saves the devices alone.
+    fireEvent.change(within(sheet).getByLabelText(/^adb path/), {
+      target: { value: '/usr/bin/adb' },
+    })
+    fireEvent.click(saveOf(sheet))
+    await toasted('Saved studio')
+    assert.equal(devices.bodies.length, 1)
+    assert.equal(write.bodies.length, 0)
+    assert.equal(
+      countsChanged(
+        { generic: 5, gpu: 1, videoDecode: 0, hevc: 0 },
+        {
+          pool: 'pve-browsers',
+          sets: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+          supported: ['generic', 'gpu'],
+        },
+      ),
+      false,
+    )
+  })
+
+  it('U44b a re-read that gains the pool swaps each whole row to its text and grows the notice in; one that loses it swaps them back', async () => {
+    const own = browsersView({
+      sets: { generic: 1, gpu: 0, videoDecode: 0, hevc: 0 },
+      total: 1,
+    })
+    const pooled = browsersView({
+      pool: 'pve-browsers',
+      sets: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+      total: 2,
+    })
+    const app = openNodes({
+      [WORKER_BROWSERS]: own,
+      [`POST ${WORKER_BROWSERS}/check`]: () =>
+        new Response(JSON.stringify(own)),
+    })
+    const form = await block('studio')
+    const sheet = sheetOf(form)
+    const generic = form.querySelector<HTMLElement>('li.m-browsers__set')!
+    const resize = generic.querySelector<HTMLElement>('.m-resize')!
+    const stepperRow = resize.querySelector<HTMLElement>(':scope > .m-swap')!
+    // The whole row is the swap's child, not only its end.
+    assert.ok(stepperRow.querySelector(':scope > .m-list__row .m-list__title'))
+    within(stepperRow).getByRole('textbox', { name: 'Browsers for Generic' })
+    const notice = (): HTMLElement | null =>
+      within(form).queryByText(/^Set by the/, { selector: '.m-callout > span' })
+    assert.equal(notice(), null)
+    // A draft count, then the pool: the draft is no longer Save's.
+    fireEvent.click(
+      within(row(form, 'GPU')).getByRole('button', { name: 'More browsers' }),
+    )
+    assert.equal(saveOf(sheet).disabled, false)
+    app.node.set(WORKER_BROWSERS, pooled)
+    fireEvent.click(within(form).getByRole('button', { name: 'Re-check' }))
+    await until(() => notice() != null, 'the notice')
+    assert.ok(revealOf(notice()!).hasAttribute('data-open'))
+    // The same Resize, a new keyed row: the text one; the stepper's is gone.
+    assert.ok(resize.isConnected)
+    const textRow = resize.querySelector<HTMLElement>(':scope > .m-swap')!
+    assert.notEqual(textRow, stepperRow)
+    assert.equal(stepperRow.isConnected, false)
+    assert.equal(text(textRow.querySelector('.m-list__end')), '2 browsers')
+    assert.equal(within(form).queryAllByRole('textbox').length, 0)
+    within(form).getByText('Total: 2 browsers')
+    assert.equal(saveOf(sheet).disabled, true)
+    // Losing the pool: the notice collapses and the steppers swap back.
+    app.node.set(WORKER_BROWSERS, own)
+    fireEvent.click(within(form).getByRole('button', { name: 'Re-check' }))
+    await until(
+      () => within(form).queryAllByRole('textbox').length > 0,
+      'the steppers back',
+    )
+    assert.equal(notice(), null)
+    const back = resize.querySelector<HTMLElement>(':scope > .m-swap')!
+    assert.notEqual(back, textRow)
+    assert.equal(textRow.isConnected, false)
+    within(back).getByRole('textbox', { name: 'Browsers for Generic' })
   })
 })

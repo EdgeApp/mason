@@ -4,14 +4,18 @@ import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
 import {
+  browserMachine,
+  browserPool,
   catalog,
   cloudNode,
+  counts,
   doAccount,
   held,
   isBusy,
   localPool,
   macHost,
   macPool,
+  NOW,
   nomacAccount,
   openNodes,
   openNodesWithout,
@@ -28,7 +32,9 @@ import type {
   VmHostView,
 } from '../../../../shared/api/vmHosts.js'
 import { fitsAtOnce, hostLimits, localPoolSummary } from './hostPools.js'
-import { poolSummary } from './pools.js'
+import { glyph } from '../../../ui/icons.js'
+import type { Pool } from '../../../../shared/api/nodes.js'
+import { browsersPerMachine, poolsPoll, poolSummary } from './pools.js'
 
 afterEach(() => {
   cleanup()
@@ -47,6 +53,14 @@ const poolsCard = async (): Promise<HTMLElement> =>
 /** A pool's or a cloud node's row by its name. */
 const row = (scope: HTMLElement, name: string): HTMLElement =>
   within(scope).getByText(name, { selector: '.m-nodes__name' }).closest('li')!
+
+/** A row's line (`.m-list__sub`) whose whole text, its children's included, is `content`. */
+const sub = (scope: HTMLElement, content: string): HTMLElement =>
+  within(scope).getByText(
+    (_, element) =>
+      element?.matches('.m-list__sub') === true &&
+      element.textContent === content,
+  )
 
 const discard = async (): Promise<void> => {
   fireEvent.click(
@@ -384,7 +398,8 @@ describe('Cloud pools', () => {
     within(linux).getByText(
       'linux-x86 · DigitalOcean · sfo3 · s-2vcpu-4gb · setup',
     )
-    within(linux).getByText(
+    sub(
+      linux,
       '1 of at most 3 machines · 1 stage at a time · retire after 60 idle minutes or 24 hours',
     )
     const machines = within(linux).getByRole('list', {
@@ -393,7 +408,8 @@ describe('Cloud pools', () => {
     assert.equal(text(machines.querySelector('li')), '48213Ready164.92.1.18')
     const mac = row(card, 'macos-cloud')
     within(mac).getByText('macos-arm64 · NoMac · setup')
-    within(mac).getByText(
+    sub(
+      mac,
       '1 of at most 1 machine · 1 stage at a time · retire after 60 idle minutes or 8 hours',
     )
     within(mac).getByText('Pairing', { selector: '.m-status' })
@@ -527,6 +543,7 @@ describe('Cloud pools', () => {
     )
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
+      'Browsers per machine',
       'Capacity and retirement',
     ])
     await within(sheet).findByRole('combobox', { name: 'Base image' })
@@ -709,9 +726,12 @@ describe('Cloud pools', () => {
     const form = sheet.querySelector('form.m-stack')!
     assert.equal(reveal.parentElement, form)
     assert.equal(reveal.closest('.m-formsection__grid'), null)
-    const resize = within(sheet)
+    // The Machine section swaps whole inside its Resize (a keyed .m-swap).
+    const swap = within(sheet)
       .getByText('Machine', { selector: 'legend' })
       .closest('.m-formsection')!.parentElement!
+    assert(swap.matches('.m-swap'))
+    const resize = swap.parentElement!
     assert(resize.matches('.m-resize'))
     assert.equal(reveal.nextElementSibling, resize)
     assert.equal(within(sheet).getByLabelText('Region').tagName, 'INPUT')
@@ -971,9 +991,11 @@ describe('Pools on VM hosts', () => {
     assert.equal(setup.parentElement, form)
     assert(setup.firstElementChild!.matches('div.m-stack'))
     const sections = ['Machine', 'Capacity and retirement'].map((legend) => {
+      // The Machine section sits in its Resize's keyed .m-swap.
       const resize = within(sheet)
         .getByText(legend, { selector: 'legend' })
-        .closest('.m-formsection')!.parentElement!
+        .closest('.m-formsection')!
+        .closest<HTMLElement>('.m-resize')!
       assert(resize.matches('.m-resize'), legend)
       assert.equal(resize.parentElement, form, legend)
       return resize
@@ -1089,6 +1111,7 @@ describe('Pools on VM hosts', () => {
     )
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
+      'Browsers per machine',
       'Capacity and retirement',
     ])
     const image = within(sheet).getByRole('combobox', {
@@ -2413,5 +2436,790 @@ describe('Public addresses on a Proxmox node', () => {
       ),
       'linux-x64 · lanpve2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · public IP · setup',
     )
+  })
+})
+
+describe('Browser pools', () => {
+  const hosts = { [PATHS.vmHosts]: [proxmoxHost()] }
+
+  /** Runs a test with the pools re-read every 30 ms. */
+  const polling = async (run: () => Promise<void>): Promise<void> => {
+    const saved = poolsPoll.ms
+    poolsPoll.ms = 30
+    try {
+      await run()
+    } finally {
+      poolsPoll.ms = saved
+    }
+  }
+
+  /** Opens a pool's Edit sheet. */
+  const editSheet = async (name: string): Promise<HTMLElement> => {
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: `Edit ${name}`,
+      }),
+    )
+    return await screen.findByRole('dialog', { name: `Edit ${name}` })
+  }
+
+  /** The sheet's Browsers per machine section. */
+  const section = (sheet: HTMLElement): HTMLElement =>
+    within(sheet)
+      .getByText('Browsers per machine', { selector: 'legend' })
+      .closest<HTMLElement>('fieldset')!
+
+  /** A set's row in a section, by its title. */
+  const setRow = (scope: HTMLElement, title: string): HTMLElement =>
+    within(scope)
+      .getByText(title, { selector: '.m-list__title' })
+      .closest<HTMLElement>('.m-list__row')!
+
+  /** The Machine section's keyed swap. */
+  const machineSwap = (sheet: HTMLElement): HTMLElement =>
+    within(sheet)
+      .getByText('Machine', { selector: 'legend' })
+      .closest('.m-formsection')!.parentElement!
+
+  /** The Capacity and retirement section's keyed swap, inside its Resize. */
+  const capacitySwap = (sheet: HTMLElement): HTMLElement =>
+    within(sheet)
+      .getByText('Capacity and retirement', { selector: 'legend' })
+      .closest('.m-formsection')!.parentElement!
+
+  const BUILD_IDLE =
+    '1–1440. A machine with no stage to run for this long is shut down and deleted.'
+  const BROWSER_IDLE =
+    '1–1440. A machine with no browser leased for this long is shut down and deleted.'
+  const BUILD_HOURS =
+    /^1–\d+\. A machine is replaced after this many hours, even if it keeps getting work; its current stage finishes first\.$/
+  const BROWSER_HOURS =
+    /^1–\d+\. A machine is replaced after this many hours, even if it keeps getting work; it takes no new browser lease in its last 10 minutes, and no lease outlives it\.$/
+
+  /** A pool's machine rows: each `<li>`. */
+  const machineItems = (scope: HTMLElement): HTMLElement[] => [
+    ...scope.querySelectorAll<HTMLElement>('.m-nodes__machines > li'),
+  ]
+
+  it('U10.1 the sheet’s Browsers per machine section: the four set rows, the total and the probe line, between Machine and Capacity', async () => {
+    openNodes({ ...hosts, [PATHS.pools]: [browserPool()] })
+    const sheet = await editSheet('pve-browsers')
+    // After the Proxmox node's own Public addresses.
+    assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
+      'Public addresses',
+      'Machine',
+      'Browsers per machine',
+      'Capacity and retirement',
+    ])
+    const browsers = section(sheet)
+    // No grid: one stack, the rows first, then a closed Reveal per set, the total and the probe line.
+    assert.equal(browsers.querySelector('.m-formsection__grid'), null)
+    const stack = browsers.querySelector(':scope > .m-stack')!
+    const children = [...stack.children]
+    assert(children[0]!.matches('ul.m-list'))
+    assert.deepEqual(
+      [...children[0]!.querySelectorAll('.m-list__title')].map(text),
+      ['Generic', 'GPU', 'GPU + video decode', 'GPU + video decode + HEVC'],
+    )
+    for (const reveal of children.slice(1, 5)) {
+      assert(reveal.matches('.m-grow'))
+      assert.equal(reveal.hasAttribute('data-open'), false)
+    }
+    // The total keyed in its own Resize, so a new one cross-fades in over the old.
+    assert(children[5]!.matches('.m-resize'))
+    const total = children[5]!.querySelector(':scope > .m-swap')!
+    assert.equal(text(total), 'Total: 2 browsers per machine')
+    assert(children[6]!.matches('.m-resize'))
+    assert.equal(
+      text(children[6] ?? null),
+      'Not probed yet: the first machine’s engine checks its browser',
+    )
+    assert.equal(
+      (
+        within(setRow(browsers, 'Generic')).getByRole('textbox', {
+          name: 'Browsers for Generic',
+        }) as HTMLInputElement
+      ).value,
+      '2',
+    )
+    fireEvent.click(
+      within(setRow(browsers, 'GPU')).getByRole('button', {
+        name: 'More browsers',
+      }),
+    )
+    const next = children[5]!.querySelector(':scope > .m-swap')!
+    assert.equal(text(next), 'Total: 3 browsers per machine')
+    assert.notEqual(next, total, 'a new total, keyed by its number')
+  })
+
+  it('U10.2 a count above 0 leaves out Node type and Labels for the note, in the Machine section’s keyed swap, and Stages per machine, in Capacity’s, whose idle and hours-up help speak of browser leases; the request sends every count and no type or labels, with a bad Type left over', async () => {
+    const save = held()
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [proxmoxPool()],
+      [`PUT ${PATHS.pools}/pve-local`]: save.reply,
+    })
+    const sheet = await editSheet('pve-local')
+    const note =
+      'A browser pool runs no builds: it takes the browsers type and no labels.'
+    const build = machineSwap(sheet)
+    assert(build.matches('.m-swap'))
+    const resize = build.parentElement!
+    assert(resize.matches('.m-resize'))
+    within(build).getByRole('textbox', { name: 'Node type' })
+    within(build).getByRole('textbox', { name: /^Labels/ })
+    assert.equal(within(sheet).queryByText(note), null)
+    const buildCapacity = capacitySwap(sheet)
+    assert(buildCapacity.matches('.m-swap'))
+    const capacityResize = buildCapacity.parentElement!
+    assert(capacityResize.matches('.m-resize'))
+    within(buildCapacity).getByLabelText('Stages per machine')
+    within(buildCapacity).getByText(BUILD_IDLE)
+    within(buildCapacity).getByText(BUILD_HOURS)
+    fireEvent.change(
+      within(build).getByRole('textbox', { name: 'Node type' }),
+      {
+        target: { value: 'Not A Slug!' },
+      },
+    )
+    fireEvent.click(
+      within(setRow(section(sheet), 'Generic')).getByRole('button', {
+        name: 'More browsers',
+      }),
+    )
+    const browsers = machineSwap(sheet)
+    assert.notEqual(browsers, build, 'a new keyed swap')
+    assert.equal(build.isConnected, false)
+    assert(browsers.parentElement === resize, 'the same Resize')
+    const said = within(browsers).getByText(note)
+    assert(
+      said.matches('p.m-t-subhead.m-secondary.m-nodes__wide.m-nodes__flush'),
+    )
+    assert.equal(
+      within(sheet).queryByRole('textbox', { name: 'Node type' }),
+      null,
+    )
+    assert.equal(
+      within(sheet).queryByRole('textbox', { name: /^Labels/ }),
+      null,
+    )
+    // Its machines run no stage: Capacity swaps whole too, with no Stages
+    // per machine and the idle and hours-up help speaking of browser leases.
+    const browserCapacity = capacitySwap(sheet)
+    assert.notEqual(browserCapacity, buildCapacity, 'a new keyed swap')
+    assert.equal(buildCapacity.isConnected, false)
+    assert(browserCapacity.matches('.m-swap'))
+    assert(browserCapacity.parentElement === capacityResize, 'the same Resize')
+    assert.equal(within(sheet).queryByLabelText('Stages per machine'), null)
+    within(browserCapacity).getByText(BROWSER_IDLE)
+    assert.equal(within(sheet).queryByText(BUILD_IDLE), null)
+    within(browserCapacity).getByText(BROWSER_HOURS)
+    assert.equal(within(sheet).queryByText(BUILD_HOURS), null)
+    within(browserCapacity).getByLabelText('Max machines')
+    // The machine fields stay, with their values.
+    assert.equal(
+      (
+        within(browsers).getByRole('textbox', {
+          name: 'vCPUs',
+        }) as HTMLInputElement
+      ).value,
+      '2',
+    )
+    const button = within(sheet).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(save.body(), {
+      account: 'host:fp-lanpve2',
+      name: 'pve-local',
+      image: '109',
+      cpus: 2,
+      memoryGb: 4,
+      diskGb: 30,
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+      browsers: { generic: 1, gpu: 0, videoDecode: 0, hevc: 0 },
+    })
+    save.answer(
+      200,
+      proxmoxPool({
+        type: 'browsers',
+        labels: [],
+        browsers: counts({ generic: 1 }),
+      }),
+    )
+    await screen.findByText('pve-local saved')
+    assert.equal(
+      document.querySelector('.m-toast')!.getAttribute('data-tone'),
+      'success',
+    )
+  })
+
+  it('U10.3 every count back to 0 swaps Node type, Labels and Stages per machine back, filled as a new pool’s, and a browser pool made a build pool sends its zeros', async () => {
+    const save = held()
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [browserPool()],
+      [`PUT ${PATHS.pools}/pve-browsers`]: save.reply,
+    })
+    const sheet = await editSheet('pve-browsers')
+    const browsers = machineSwap(sheet)
+    assert.equal(
+      within(sheet).queryByRole('textbox', { name: 'Node type' }),
+      null,
+    )
+    const fewer = within(setRow(section(sheet), 'Generic')).getByRole(
+      'button',
+      {
+        name: 'Fewer browsers',
+      },
+    )
+    const browserCapacity = capacitySwap(sheet)
+    assert.equal(
+      within(browserCapacity).queryByLabelText('Stages per machine'),
+      null,
+    )
+    within(browserCapacity).getByText(BROWSER_IDLE)
+    fireEvent.click(fewer)
+    fireEvent.click(fewer)
+    const build = machineSwap(sheet)
+    assert.notEqual(build, browsers)
+    const buildCapacity = capacitySwap(sheet)
+    assert.notEqual(buildCapacity, browserCapacity)
+    within(buildCapacity).getByLabelText('Stages per machine')
+    within(buildCapacity).getByText(BUILD_IDLE)
+    within(buildCapacity).getByText(BUILD_HOURS)
+    assert.equal(within(sheet).queryByText(BROWSER_HOURS), null)
+    assert.equal(
+      (
+        within(build).getByRole('textbox', {
+          name: 'Node type',
+        }) as HTMLInputElement
+      ).value,
+      'on-prem',
+    )
+    assert.equal(
+      (
+        within(build).getByRole('textbox', {
+          name: /^Labels/,
+        }) as HTMLInputElement
+      ).value,
+      'builder, setup',
+    )
+    fireEvent.change(
+      within(build).getByRole('textbox', { name: 'Node type' }),
+      {
+        target: { value: 'linux-x64' },
+      },
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => save.body() != null, 'the request')
+    const body = save.body() as Record<string, unknown>
+    assert.equal(body.type, 'linux-x64')
+    assert.deepEqual(body.labels, ['builder', 'setup'])
+    assert.deepEqual(body.browsers, counts())
+  })
+
+  it('U10.4 a bad Type is refused while every count is 0', async () => {
+    const app = openNodes({ ...hosts, [PATHS.pools]: [proxmoxPool()] })
+    const sheet = await editSheet('pve-local')
+    fireEvent.change(
+      within(sheet).getByRole('textbox', { name: 'Node type' }),
+      {
+        target: { value: 'Not A Slug!' },
+      },
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(sheet).findByText(
+      'Lowercase letters, digits and dashes, up to 40.',
+    )
+    assert(!app.node.requests.some((request) => request.startsWith('PUT ')))
+  })
+
+  it('U10.5 a save’s warnings show in a warning toast', async () => {
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [browserPool()],
+      [`PUT ${PATHS.pools}/pve-browsers`]: {
+        ...browserPool(),
+        warnings: [
+          'The pve-browsers pool’s machines last offered Generic only (no GPU), so its GPU browsers will not be offered',
+        ],
+      },
+    })
+    const sheet = await editSheet('pve-browsers')
+    fireEvent.click(
+      within(setRow(section(sheet), 'GPU')).getByRole('button', {
+        name: 'More browsers',
+      }),
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await screen.findByText(
+      'pve-browsers saved. The pve-browsers pool’s machines last offered Generic only (no GPU), so its GPU browsers will not be offered.',
+    )
+    const toast = document.querySelector('.m-toast')!
+    assert.equal(toast.getAttribute('data-tone'), 'warning')
+    assert.equal(toast.querySelector('.m-icon')!.textContent, glyph('warning'))
+  })
+
+  it('U10.6 a re-read brings the first probe record: the probe line swaps from none to probed, a set asked for that it lacks grows its notice in, and the draft is kept', async () => {
+    await polling(async () => {
+      const app = openNodes({ ...hosts, [PATHS.pools]: [browserPool()] })
+      const sheet = await editSheet('pve-browsers')
+      const browsers = section(sheet)
+      const stack = browsers.querySelector<HTMLElement>(':scope > .m-stack')!
+      const probe = (): HTMLElement =>
+        [
+          ...stack.querySelectorAll<HTMLElement>(
+            ':scope > .m-resize > .m-swap',
+          ),
+        ].at(-1)!
+      const none = probe()
+      assert.equal(
+        text(none),
+        'Not probed yet: the first machine’s engine checks its browser',
+      )
+      const gpuNotice = stack.querySelectorAll(':scope > .m-grow')[1]!
+      fireEvent.click(
+        within(setRow(browsers, 'GPU')).getByRole('button', {
+          name: 'More browsers',
+        }),
+      )
+      // No record: nothing is ruled out.
+      assert.equal(gpuNotice.hasAttribute('data-open'), false)
+      app.node.set(PATHS.pools, [
+        browserPool({
+          browserProbe: {
+            supported: ['generic'],
+            browser: 'Chrome/131.0.6778.86',
+            at: NOW - 5 * 60_000,
+          },
+        }),
+      ])
+      await until(() => probe() !== none, 'the probed line')
+      assert.equal(none.isConnected, false)
+      const probed = probe()
+      assert.equal(
+        text(probed),
+        'Last probed 5m ago: Generic Chrome/131.0.6778.86',
+      )
+      assert(probed.querySelector('.m-chip.m-chip--mono'))
+      assert(gpuNotice.hasAttribute('data-open'))
+      assert.equal(
+        text(gpuNotice),
+        'The pve-browsers pool’s machines last offered Generic only (no GPU), so its GPU browsers will not be offered.',
+      )
+      // The draft's GPU count is kept across the re-read.
+      assert.equal(
+        (
+          within(setRow(browsers, 'GPU')).getByRole('textbox', {
+            name: 'Browsers for GPU',
+          }) as HTMLInputElement
+        ).value,
+        '1',
+      )
+      // A later record of the same pool changes the line in place.
+      app.node.set(PATHS.pools, [
+        browserPool({
+          browserProbe: { supported: ['generic', 'gpu'], at: NOW },
+        }),
+      ])
+      await until(
+        () => text(probe()) === 'Last probed now: Generic and GPU',
+        'the later record',
+      )
+      assert.equal(probe(), probed, 'changed in place')
+      assert.equal(gpuNotice.hasAttribute('data-open'), false)
+      // Its count back to 0 and up again, against a record without it.
+      app.node.set(PATHS.pools, [
+        browserPool({ browserProbe: { supported: [], at: NOW } }),
+      ])
+      await until(() => gpuNotice.hasAttribute('data-open'), 'ruled out again')
+      assert.equal(
+        text(gpuNotice),
+        'The pve-browsers pool’s machines last found no browser, so its GPU browsers will not be offered.',
+      )
+      const fewer = within(setRow(browsers, 'GPU')).getByRole('button', {
+        name: 'Fewer browsers',
+      })
+      fireEvent.click(fewer)
+      assert.equal(gpuNotice.hasAttribute('data-open'), false)
+      fireEvent.click(
+        within(setRow(browsers, 'GPU')).getByRole('button', {
+          name: 'More browsers',
+        }),
+      )
+      assert(gpuNotice.hasAttribute('data-open'))
+      assert.equal(text(probe()), 'Last probed now: no browser')
+    })
+  })
+
+  it('U10.7 the row’s summary line and a chip per set of the pool’s counts, leased then offered', async () => {
+    await polling(async () => {
+      const pve = browserPool({
+        browsers: counts({ generic: 2, gpu: 1 }),
+        machines: [browserMachine({ generic: 2, gpu: 1 }, { generic: 1 })],
+      })
+      const app = openNodes({
+        ...hosts,
+        [PATHS.pools]: [
+          pve,
+          proxmoxPool({ machines: [{ id: 9, state: 'ready' }] }),
+        ],
+      })
+      const card = await poolsCard()
+      await within(card).findByText('pve-browsers')
+      const pool = row(card, 'pve-browsers')
+      const summary = sub(pool, 'Browsers per machine: 2 Generic, 1 GPU')
+      const summaryReveal = summary.closest('.m-grow')!
+      assert(summaryReveal.hasAttribute('data-open'))
+      assert(
+        summaryReveal.parentElement!.matches(
+          '.m-stack.m-nodes__tight.m-nodes__pool',
+        ),
+      )
+      const chips = (): HTMLElement[] => [
+        ...pool.querySelectorAll<HTMLElement>(
+          '.m-nodes__machines .m-chip:not(.m-chip--mono)',
+        ),
+      ]
+      assert.deepEqual(chips().map(text), [
+        'Generic 1/2 leased',
+        'GPU 0/1 leased',
+      ])
+      for (const chip of chips()) {
+        assert(chip.matches('.m-arrive'))
+        // The label is the chip's one child, a span, with the two numbers nested in it.
+        assert.equal(chip.children.length, 1)
+        const label = chip.children[0]!
+        assert.equal(label.tagName, 'SPAN')
+        // Each number keyed in a Resize that eases the line to its width.
+        assert.equal(
+          label.querySelectorAll(':scope > .m-resize--width > span.m-arrive')
+            .length,
+          2,
+        )
+      }
+      const chipLine = chips()[0]!.closest('.m-grow')!
+      assert(chipLine.hasAttribute('data-open'))
+      assert(chipLine.parentElement!.matches('.m-stack.m-nodes__pool'))
+      const offered = chips()[0]!.querySelectorAll('span.m-arrive')[1]!
+      const leased = chips()[0]!.querySelectorAll('span.m-arrive')[0]!
+      // A drain: offered 0, a lease running out; every chip stays.
+      app.node.set(PATHS.pools, [
+        {
+          ...pve,
+          machines: [browserMachine({}, { generic: 1 })],
+        },
+        proxmoxPool(),
+      ])
+      await until(
+        () => text(chips()[0] ?? null) === 'Generic 1/0 leased',
+        'the drain',
+      )
+      assert.deepEqual(chips().map(text), [
+        'Generic 1/0 leased',
+        'GPU 0/0 leased',
+      ])
+      const now = chips()[0]!.querySelectorAll('span.m-arrive')
+      assert.equal(now[0], leased, 'the same leased count, in place')
+      assert.notEqual(now[1], offered, 'a new offered count, keyed by it')
+      assert.equal(offered.isConnected, false)
+      // Retiring: the listing drops its browsers and the chip line closes.
+      app.node.set(PATHS.pools, [
+        {
+          ...pve,
+          machines: [
+            { ...browserMachine({}), state: 'retiring', browsers: undefined },
+          ],
+        },
+        proxmoxPool(),
+      ])
+      await until(
+        () => !chipLine.hasAttribute('data-open'),
+        'the chip line closed',
+      )
+      // A save that sets every count to 0: the summary line closes.
+      app.node.set(PATHS.pools, [
+        { ...pve, browsers: undefined, type: 'linux-x64', machines: [] },
+        proxmoxPool(),
+      ])
+      await until(
+        () => !summaryReveal.hasAttribute('data-open'),
+        'the summary closed',
+      )
+      // The build pool has neither.
+      const build = row(card, 'pve-local')
+      assert.equal(within(build).queryByText(/^Browsers per machine/), null)
+      assert.equal(
+        build.querySelectorAll('.m-nodes__machines .m-chip:not(.m-chip--mono)')
+          .length,
+        0,
+      )
+    })
+  })
+
+  it('U10.8 the first line: the state pill keyed and fading in, the count, the address and Screen sharing fading in', async () => {
+    await polling(async () => {
+      const app = openNodes({
+        ...hosts,
+        [PATHS.pools]: [
+          browserPool({ machines: [{ id: 7, state: 'creating' }] }),
+          pool({
+            name: 'do-browsers',
+            browsers: counts({ generic: 1 }),
+            machines: [{ id: 3, state: 'creating' }],
+          }),
+        ],
+      })
+      const card = await poolsCard()
+      await within(card).findByText('pve-browsers')
+      const pve = row(card, 'pve-browsers')
+      const pill = (): HTMLElement =>
+        pve.querySelector<HTMLElement>('.m-nodes__machines .m-status')!
+      const creating = pill()
+      assert(creating.matches('.m-arrive'))
+      // In a Resize that eases the line to the new pill's width.
+      assert(creating.parentElement!.matches('.m-resize.m-resize--width'))
+      assert.equal(text(creating), 'Creating')
+      assert.equal(
+        within(pve).queryByRole('button', { name: /Screen sharing/ }),
+        null,
+      )
+      const count = sub(
+        pve,
+        '1 of at most 2 machines · retire after 60 idle minutes or 24 hours',
+      )
+      const number = count.querySelector(
+        ':scope > .m-resize--width > span.m-arrive',
+      )!
+      assert.equal(text(number), '1')
+      const doRow = row(card, 'do-browsers')
+      assert.equal(doRow.querySelector('.m-nodes__machines .m-t-mono-sm'), null)
+      app.node.set(PATHS.pools, [
+        browserPool({
+          machines: [
+            {
+              id: 7,
+              state: 'pairing',
+              address: 'vm:mason-pool-ab-pve-browsers-7',
+              name: 'mason-pool-ab-pve-browsers-7',
+            },
+            { id: 8, state: 'creating' },
+          ],
+        }),
+        pool({
+          name: 'do-browsers',
+          browsers: counts({ generic: 1 }),
+          machines: [{ id: 3, state: 'pairing', address: '164.92.1.30' }],
+        }),
+      ])
+      await until(() => text(pill()) === 'Pairing', 'pairing')
+      assert.notEqual(pill(), creating, 'a new pill, keyed by its state')
+      assert(pill().matches('.m-arrive'))
+      const share = within(pve).getByRole('button', {
+        name: 'Screen sharing 7',
+      })
+      assert(share.matches('.m-arrive'))
+      // A VM host machine's vm:<name> address never shows; a droplet's fades in.
+      assert.equal(pve.querySelector('.m-nodes__machines .m-t-mono-sm'), null)
+      const address = doRow.querySelector('.m-nodes__machines .m-t-mono-sm')!
+      assert.equal(text(address), '164.92.1.30')
+      assert(address.matches('.m-arrive'))
+      const counted = count.querySelector(
+        ':scope > .m-resize--width > span.m-arrive',
+      )!
+      assert.equal(text(counted), '2')
+      assert.notEqual(counted, number, 'the count keyed by its number')
+      assert.equal(
+        text(count),
+        '2 of at most 2 machines · retire after 60 idle minutes or 24 hours',
+      )
+    })
+  })
+
+  it('U10.9 machine rows grow in, a leaving one is kept closing in its place until its Reveal settles, every row’s pad in its own Reveal, and the list closes with the last', async () => {
+    await polling(async () => {
+      const a = browserMachine({ generic: 2 }, {}, { id: 1 })
+      const b = { id: 2, state: 'creating' }
+      const app = openNodes({
+        ...hosts,
+        [PATHS.pools]: [browserPool({ machines: [] })],
+      })
+      const card = await poolsCard()
+      await within(card).findByText('pve-browsers')
+      const pve = row(card, 'pve-browsers')
+      // The list's Reveal sits in the row's stack, after the capacity line, closed with no machine.
+      const listReveal = [
+        ...pve.querySelectorAll(':scope > .m-list__main > .m-grow'),
+      ].at(-1)!
+      assert.equal(listReveal.hasAttribute('data-open'), false)
+      assert.equal(pve.querySelector('ul'), null)
+      app.node.set(PATHS.pools, [browserPool({ machines: [a] })])
+      await until(() => machineItems(pve).length === 1, 'A')
+      assert(listReveal.hasAttribute('data-open'))
+      const ul = pve.querySelector('ul')!
+      assert(ul.matches('.m-nodes__machines.m-nodes__machines--reveal'))
+      // A arrives closed, then opens on the next frame.
+      await until(
+        () =>
+          machineItems(pve)[0]!
+            .querySelector(':scope > .m-grow')!
+            .hasAttribute('data-open'),
+        'A open',
+      )
+      app.node.set(PATHS.pools, [browserPool({ machines: [a, b] })])
+      await until(() => machineItems(pve).length === 2, 'B below A')
+      await until(
+        () =>
+          machineItems(pve)[1]!
+            .querySelector(':scope > .m-grow')!
+            .hasAttribute('data-open'),
+        'B open',
+      )
+      // Every li, the first included, is its Reveal alone, the machine's stack in its pad.
+      for (const li of machineItems(pve)) {
+        assert.equal(li.className, '')
+        assert.equal(li.children.length, 1)
+        assert(
+          li.querySelector(
+            ':scope > .m-grow > .m-grow__clip > .m-grow__pad > .m-stack.m-nodes__pool > .m-row',
+          ),
+        )
+      }
+      // A leaves while B stays: A's row is kept, closing, until its own transitionend.
+      const aReveal =
+        machineItems(pve)[0]!.querySelector<HTMLElement>(':scope > .m-grow')!
+      aReveal.style.transitionDuration = '220ms'
+      app.node.set(PATHS.pools, [browserPool({ machines: [b] })])
+      await until(() => aReveal.hasAttribute('data-leaving'), 'A leaving')
+      assert.equal(machineItems(pve).length, 2)
+      assert.equal(
+        text(machineItems(pve)[0]!.querySelector('.m-chip--mono')),
+        '1',
+      )
+      fireEvent.transitionEnd(aReveal, { propertyName: 'grid-template-rows' })
+      await until(() => machineItems(pve).length === 1, 'A gone')
+      assert.equal(
+        text(machineItems(pve)[0]!.querySelector('.m-chip--mono')),
+        '2',
+      )
+      // B leaves: the list closes with it, keeping it until the list settles.
+      ;(listReveal as HTMLElement).style.transitionDuration = '220ms'
+      app.node.set(PATHS.pools, [browserPool({ machines: [] })])
+      await until(
+        () => listReveal.hasAttribute('data-leaving'),
+        'the list leaving',
+      )
+      assert.equal(machineItems(pve).length, 1)
+      fireEvent.transitionEnd(listReveal, {
+        propertyName: 'grid-template-rows',
+      })
+      await until(() => pve.querySelector('ul') == null, 'the list gone')
+      // A new machine later: only it, growing in; B was forgotten with the list.
+      ;(listReveal as HTMLElement).style.transitionDuration = ''
+      app.node.set(PATHS.pools, [
+        browserPool({ machines: [{ id: 3, state: 'creating' }] }),
+      ])
+      await until(
+        () =>
+          machineItems(pve)[0]
+            ?.querySelector(':scope > .m-grow')
+            ?.hasAttribute('data-open') === true,
+        'C open',
+      )
+      assert.equal(machineItems(pve).length, 1)
+      assert.equal(
+        text(machineItems(pve)[0]!.querySelector('.m-chip--mono')),
+        '3',
+      )
+    })
+  })
+
+  it('U10.10 the pools are read again while a browser pool exists, and not otherwise; a 4xx stops it, and nothing is read while the page is hidden, not even on a status change', async () => {
+    await polling(async () => {
+      const app = openNodes({ ...hosts, [PATHS.pools]: [proxmoxPool()] })
+      await within(await poolsCard()).findByText('pve-local')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert.equal(reads(app, PATHS.pools), 1, 'no browser pool: read once')
+      // A status change reads them again while the page shows ...
+      act(() => app.invalidations.invalidate('status'))
+      await until(() => reads(app, PATHS.pools) === 2, 'read on status')
+      // ... and not while it is hidden; it reads them once it shows again.
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => true,
+      })
+      try {
+        act(() => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+        act(() => app.invalidations.invalidate('status'))
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        assert.equal(reads(app, PATHS.pools), 2, 'no read on status hidden')
+      } finally {
+        delete (document as { hidden?: boolean }).hidden
+        act(() => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+      }
+      await until(() => reads(app, PATHS.pools) === 3, 'read once shown')
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      assert.equal(reads(app, PATHS.pools), 3, 'read once')
+      cleanup()
+      const polled = openNodes({ ...hosts, [PATHS.pools]: [browserPool()] })
+      await within(await poolsCard()).findByText('pve-browsers')
+      await until(() => reads(polled, PATHS.pools) >= 3, 'read again')
+      // Hidden: no read.
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => true,
+      })
+      try {
+        act(() => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        const before = reads(polled, PATHS.pools)
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        assert.equal(reads(polled, PATHS.pools), before, 'none while hidden')
+      } finally {
+        delete (document as { hidden?: boolean }).hidden
+        act(() => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+      }
+      const shown = reads(polled, PATHS.pools)
+      await until(
+        () => reads(polled, PATHS.pools) > shown,
+        'read again once shown',
+      )
+      // A 4xx stops it; the page keeps the pools it last read.
+      polled.node.set(
+        PATHS.pools,
+        () => new Response(JSON.stringify({ error: 'no' }), { status: 403 }),
+      )
+      const refused = reads(polled, PATHS.pools)
+      await until(() => reads(polled, PATHS.pools) > refused, 'the 403')
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      within(await poolsCard()).getByText('pve-browsers')
+      const stopped = reads(polled, PATHS.pools)
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert.equal(reads(polled, PATHS.pools), stopped, 'stopped on a 4xx')
+    })
+  })
+
+  it('U10.11 browsersPerMachine names each set asked for, with its count', () => {
+    assert.equal(
+      browsersPerMachine(counts({ generic: 2, gpu: 1 })),
+      '2 Generic, 1 GPU',
+    )
+    assert.equal(
+      browsersPerMachine(counts({ hevc: 3 })),
+      '3 GPU + video decode + HEVC',
+    )
+    const typed: Pool = browserPool()
+    assert.equal(typed.type, 'browsers')
   })
 })

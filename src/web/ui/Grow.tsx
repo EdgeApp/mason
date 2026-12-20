@@ -7,8 +7,10 @@
 // chased. Each settles only on its own wrapper's transition, never on one
 // bubbling from inside it, and at once when there is no transition to wait
 // for (Reduce Motion, where the height snaps and the old and new content
-// cross-fade, and jsdom, which loads no styles).
+// cross-fade, and jsdom, which loads no styles). `useLeaving` keeps a list's
+// rows that left on screen until each one's `Reveal` has settled closed.
 import {
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -39,13 +41,16 @@ type Wait = 'transition' | 'animation'
  * A row that grows in when `open` and collapses when not, pushing what is
  * below it smoothly. While it closes it keeps rendering the children it last
  * had while open; once settled closed it holds none, so nothing in it can be
- * reached by Tab.
+ * reached by Tab. `onClosed` is called each time it settles closed after
+ * being held open (never for one that mounts closed).
  */
 export function Reveal({
   open,
+  onClosed,
   children,
 }: {
   open: boolean
+  onClosed?: () => void
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
@@ -55,6 +60,14 @@ export function Reveal({
   const [held, setHeld] = useState(open)
   const wait = useRef<Wait | null>(null)
   const leaving = !open && held
+  const closedRef = useRef(onClosed)
+  closedRef.current = onClosed
+  /** Settled closed: drop the children, and say so. */
+  const settleClosed = (): void => {
+    wait.current = null
+    setHeld(false)
+    closedRef.current?.()
+  }
 
   useLayoutEffect(() => {
     if (open) {
@@ -71,10 +84,7 @@ export function Reveal({
       durationMs(getComputedStyle(pad.current).animationDuration) > 0
     )
       wait.current = 'animation'
-    else {
-      wait.current = null
-      setHeld(false)
-    }
+    else settleClosed()
     // Only a change of `open` starts or ends a close.
   }, [open])
 
@@ -84,16 +94,12 @@ export function Reveal({
       wait.current === 'transition' &&
       event.target === wrapper.current &&
       event.propertyName === 'grid-template-rows'
-    ) {
-      wait.current = null
-      setHeld(false)
-    }
+    )
+      settleClosed()
   }
   const onAnimationEnd = (event: AnimationEvent<HTMLDivElement>): void => {
-    if (!open && wait.current === 'animation' && event.target === pad.current) {
-      wait.current = null
-      setHeld(false)
-    }
+    if (!open && wait.current === 'animation' && event.target === pad.current)
+      settleClosed()
   }
 
   return (
@@ -114,12 +120,121 @@ export function Reveal({
   )
 }
 
+/** A list row as `useLeaving` gives it: drawn in `<Reveal open={present} onClosed={onClosed}>`. */
+export interface LeavingItem<T> {
+  key: string | number
+  /** The item, or for one that left, its last value. */
+  item: T
+  /** Open its `Reveal`: false for one that left, and for one that just arrived until the next frame. */
+  present: boolean
+  /** Its `Reveal`'s `onClosed`: a row that left is forgotten once it has settled closed. */
+  onClosed: () => void
+}
+
+/**
+ * A list's rows, kept while they leave: the items in order, plus each item
+ * that left, at its last place with its last value and `present: false`,
+ * until its `Reveal` settles closed and calls `onClosed` (no timer: under
+ * Reduce Motion that is the end of its fade). A key that comes back while it
+ * leaves is present again. An item that arrives after the first render is
+ * `present: false` on its first render and `true` from the next frame, so
+ * its `Reveal` mounts closed and then grows in; the first render's items are
+ * present at once, so a page load draws them without motion.
+ */
+export function useLeaving<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string | number,
+): Array<LeavingItem<T>> {
+  type Key = string | number
+  /** The rows last committed, leaving ones included. */
+  const shown = useRef<Array<{ key: Key; item: T }>>([])
+  /** The keys whose rows may be open: the first render's, and each arrival once its frame has passed. */
+  const opened = useRef<Set<Key> | null>(null)
+  /** Rows that settled closed since the last commit, to forget. */
+  const closed = useRef(new Set<Key>())
+  const [, redraw] = useState(0)
+  const now = items.map((item) => ({ key: keyOf(item), item }))
+  const current = new Set(now.map((entry) => entry.key))
+  if (opened.current == null) opened.current = new Set(current)
+  const open = opened.current
+  // Rows that left, each back after the staying row it last followed: only
+  // those once open (a row that never opened never settles closed), and not
+  // those already settled.
+  const after = new Map<Key | null, Array<{ key: Key; item: T }>>()
+  let previous: Key | null = null
+  for (const entry of shown.current) {
+    if (current.has(entry.key)) previous = entry.key
+    else if (open.has(entry.key) && !closed.current.has(entry.key)) {
+      const kept = after.get(previous) ?? []
+      kept.push(entry)
+      after.set(previous, kept)
+    }
+  }
+  const rows: Array<{ key: Key; item: T; present: boolean }> = []
+  const leave = (anchor: Key | null): void => {
+    for (const entry of after.get(anchor) ?? [])
+      rows.push({ ...entry, present: false })
+  }
+  leave(null)
+  for (const entry of now) {
+    rows.push({ ...entry, present: open.has(entry.key) })
+    leave(entry.key)
+  }
+  const forget = useRef(new Map<Key, () => void>())
+  const onClosedOf = (key: Key): (() => void) => {
+    let done = forget.current.get(key)
+    if (done == null) {
+      done = (): void => {
+        closed.current.add(key)
+        redraw((n) => n + 1)
+      }
+      forget.current.set(key, done)
+    }
+    return done
+  }
+  const arriving = rows
+    .filter((row) => !row.present && current.has(row.key))
+    .map((row) => row.key)
+  useLayoutEffect(() => {
+    shown.current = rows
+      .filter((row) => !closed.current.has(row.key))
+      .map(({ key, item }) => ({ key, item }))
+    for (const key of closed.current)
+      if (!current.has(key)) {
+        open.delete(key)
+        forget.current.delete(key)
+      }
+    closed.current.clear()
+  })
+  const waiting = arriving.join('\u0000')
+  const arrivals = useRef(arriving)
+  arrivals.current = arriving
+  useEffect(() => {
+    if (waiting === '') return undefined
+    // Drawn closed in this frame, opened in the next, so each grows in.
+    const frame = requestAnimationFrame(() => {
+      for (const key of arrivals.current) open.add(key)
+      redraw((n) => n + 1)
+    })
+    return (): void => cancelAnimationFrame(frame)
+  }, [waiting, open])
+  return rows.map((row) => ({
+    key: row.key,
+    item: row.item,
+    present: row.present,
+    onClosed: onClosedOf(row.key),
+  }))
+}
+
 /** A swapped-out child a `Resize` keeps while it fades out. */
 const isGhost = (element: Element): boolean =>
   element instanceof HTMLElement && element.dataset.ghost != null
 
-/** An observed element's height, from its border box when the browser gives it. */
-function heightOf(entry: ResizeObserverEntry): number {
+/** The size a `Resize` follows: its content's height, or its width in a line. */
+type Axis = 'height' | 'width'
+
+/** An observed element's size on `axis`, from its border box when the browser gives it. */
+function sizeOf(entry: ResizeObserverEntry, axis: Axis): number {
   const box = entry.borderBoxSize as
     | ReadonlyArray<ResizeObserverSize>
     | ResizeObserverSize
@@ -127,7 +242,9 @@ function heightOf(entry: ResizeObserverEntry): number {
   const size = Array.isArray(box)
     ? (box as ReadonlyArray<ResizeObserverSize>)[0]
     : (box as ResizeObserverSize | undefined)
-  return size?.blockSize ?? entry.contentRect.height
+  return axis === 'height'
+    ? (size?.blockSize ?? entry.contentRect.height)
+    : (size?.inlineSize ?? entry.contentRect.width)
 }
 
 /** How soon after moving content's last frame its final step still counts as that motion. */
@@ -187,13 +304,18 @@ function fadeOut(box: HTMLElement, element: Element): void {
  * selection's panel becoming another's. A swapped-out child fades out over
  * its replacement. While the content is itself moving its height (a `Reveal`
  * or `Resize` inside), the wrapper stays at `auto` and so moves with it.
+ * With `axis="width"` it is inline and follows its content's width instead,
+ * for a value that swaps in a line (a state pill, a count), so what follows
+ * it on the line moves rather than jumps.
  */
 export function Resize({
   children,
   className,
+  axis = 'height',
 }: {
   children?: ReactNode
   className?: string
+  axis?: Axis
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
   const observer = useRef<ResizeObserver | null>(null)
@@ -205,7 +327,7 @@ export function Resize({
   const settle = (): void => {
     const box = wrapper.current
     if (box == null) return
-    box.style.height = ''
+    box.style[axis] = ''
     delete box.dataset.resizing
     delete box.dataset.locked
   }
@@ -217,7 +339,7 @@ export function Resize({
       if (box == null) return
       for (const entry of entries) {
         if (entry.target.parentElement !== box) continue
-        sizes.current.set(entry.target, heightOf(entry))
+        sizes.current.set(entry.target, sizeOf(entry, axis))
       }
       let next = 0
       for (const [element, height] of sizes.current)
@@ -225,35 +347,42 @@ export function Resize({
       const before = total.current
       total.current = next
       if (before == null) return
+      const locked = box.dataset.locked != null
       if (before === next) {
         // A swap whose new content is as tall as the old: nothing to move.
-        if (box.dataset.locked != null) settle()
+        if (locked) settle()
         return
       }
       delete box.dataset.locked
       // Moving content is followed as drawn, and so is the step its motion
       // ends on: the frame it finishes reports no motion but a last change.
+      // Only height moves a layout (`LAYOUT_MOTION`), so a width box looks
+      // for none.
       const now = performance.now()
-      const nested = contentMoving(box)
+      const nested = axis === 'height' && contentMoving(box)
       const tail = followed.current != null && now - followed.current < TAIL_MS
       followed.current = nested ? now : null
+      // A locked box (a keyed swap) was locked only with a transition.
       if (
         nested ||
         tail ||
-        durationMs(getComputedStyle(box).transitionDuration) === 0
+        (!locked && durationMs(getComputedStyle(box).transitionDuration) === 0)
       ) {
         settle()
         return
       }
-      // Mid-move, start from where it is drawn; else from the old content's height.
-      const moving = box.style.height !== ''
-      const from = moving
-        ? box.getBoundingClientRect().height || before
-        : before
-      box.style.height = `${from}px`
-      box.dataset.resizing = ''
-      void box.offsetHeight
-      box.style.height = `${next}px`
+      // Nothing here reads a layout, so the instances the browser calls
+      // one after another force none. A keyed swap's box already holds the
+      // old size, drawn, and mid-move a running transition retargets from
+      // where it is: either way the new size is written alone. From auto,
+      // the old size is written and its style flushed (no layout), so the
+      // transition starts from it.
+      if (box.style[axis] === '') {
+        box.style[axis] = `${before}px`
+        box.dataset.resizing = ''
+        void getComputedStyle(box).transitionProperty
+      }
+      box.style[axis] = `${next}px`
     })
     observer.current = watching
     return (): void => {
@@ -282,15 +411,16 @@ export function Resize({
         swapped = true
       }
     if (!swapped || total.current == null) return
-    // New content (a keyed swap): hold the old height before anything lays
-    // the new content out, so no frame draws it at its own height first; the
-    // observer then moves the height from there. Under Reduce Motion the
-    // height has no transition and goes straight to the new content's.
+    // New content (a keyed swap): hold the old size (its height, or width)
+    // before anything lays the new content out, so no frame draws it at its
+    // own size first; the observer then moves the size from there. Under
+    // Reduce Motion the size has no transition and goes straight to the new
+    // content's.
     if (
-      box.style.height === '' &&
+      box.style[axis] === '' &&
       durationMs(getComputedStyle(box).transitionDuration) > 0
     ) {
-      box.style.height = `${total.current}px`
+      box.style[axis] = `${total.current}px`
       box.dataset.resizing = ''
       box.dataset.locked = ''
     }
@@ -300,14 +430,20 @@ export function Resize({
   })
 
   const onTransitionEnd = (event: TransitionEvent<HTMLDivElement>): void => {
-    if (event.target === wrapper.current && event.propertyName === 'height')
+    if (event.target === wrapper.current && event.propertyName === axis)
       settle()
   }
 
   return (
     <div
       ref={wrapper}
-      className={className == null ? 'm-resize' : `m-resize ${className}`}
+      className={[
+        'm-resize',
+        axis === 'width' ? 'm-resize--width' : null,
+        className,
+      ]
+        .filter((name) => name != null)
+        .join(' ')}
       onTransitionEnd={onTransitionEnd}
     >
       {children}

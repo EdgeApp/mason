@@ -5,8 +5,10 @@
 // every state, its storage and the node types in the aside. Pairing and
 // editing need `nodes.change`; the host's making, reconciling and removal
 // `hosts.change` (administrators); cloud nodes, pools and the host's Space
-// `settings.change`. Every card loads, fails and empties on its own.
-import { useState, type JSX } from 'react'
+// `settings.change`. Every card loads, fails and empties on its own. The
+// pools card reads its own pools (`useBrowserPools`), again every 5 s while
+// one is a browser pool, so their answers re-render that card alone.
+import { useState, type ComponentProps, type JSX } from 'react'
 import {
   asCloudBudget,
   CLOUD_BUDGET_PATH,
@@ -26,10 +28,8 @@ import {
   asHostSettings,
   asNodeCards,
   asNodeTypes,
-  asPools,
   CLOUD_HOSTS_PATH,
   CLOUD_NODES_PATH,
-  CLOUD_POOLS_PATH,
   HOST_SETTINGS_PATH,
   NODE_TYPES_PATH,
   type NodeCard,
@@ -45,8 +45,29 @@ import { HostCard } from './host.js'
 import { EditNodeSheet, NodeList, PairNodeSheet } from './nodeCards.js'
 import { NodeTypesCard } from './nodeTypes.js'
 import type { Allowed } from './parts.js'
-import { PoolsCard } from './pools.js'
+import { PoolsCard, useBrowserPools } from './pools.js'
 import { asVmHostViews, VM_HOSTS_PATH } from '../../../../shared/api/vmHosts.js'
+
+/**
+ * The pools card with its own pools read: a pools answer (each status
+ * change, each browser pool poll) re-renders this card, not the page.
+ */
+function PoolsSection(
+  props: Omit<ComponentProps<typeof PoolsCard>, 'read' | 'onChanged'>,
+): JSX.Element {
+  const pools = useBrowserPools()
+  const { budget } = props
+  return (
+    <PoolsCard
+      {...props}
+      read={pools}
+      onChanged={() => {
+        pools.reload()
+        budget.reload()
+      }}
+    />
+  )
+}
 
 /** `/nodes`, the master only. */
 export function NodesPage(): JSX.Element {
@@ -64,7 +85,6 @@ export function NodesPage(): JSX.Element {
   const conditioners = useResource(CONDITIONERS_PATH, asConditionerViews)
   const hosts = useResource(CLOUD_HOSTS_PATH, asCloudMachines)
   const cloudNodes = useResource(CLOUD_NODES_PATH, asCloudMachines)
-  const pools = useResource(CLOUD_POOLS_PATH, asPools)
   const budget = useResource(CLOUD_BUDGET_PATH, asCloudBudget)
   const accounts = useResource(CLOUD_ACCOUNTS_PATH, asCloudAccountViews)
   const vmHosts = useResource(VM_HOSTS_PATH, asVmHostViews)
@@ -121,17 +141,12 @@ export function NodesPage(): JSX.Element {
               nodes.reload()
             }}
           />
-          <PoolsCard
-            read={pools}
+          <PoolsSection
             budget={budget}
             accounts={accounts}
             vmHosts={vmHosts}
             canChange={allowed.settings}
             canSetUp={allowed.nodes}
-            onChanged={() => {
-              pools.reload()
-              budget.reload()
-            }}
             onHostsChanged={vmHosts.reload}
           />
         </div>
