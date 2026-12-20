@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -11,3 +11,16 @@ if (process.env.MASON_TEST_ROOT == null || process.env.MASON_TEST_ROOT === '') {
     rmSync(root, { recursive: true, force: true })
   })
 }
+
+// A worker's scrub removes the engine's browser profile roots from the
+// system's temporary directory (`scrubTargets`), and a test's workers run in
+// this process: they get a temporary directory of their own, so a test run
+// never removes this computer's own engine's. It is short, under /tmp, so
+// the Unix sockets made in it stay within their path limit.
+const temporary = realpathSync(
+  mkdtempSync(path.join(existsSync('/tmp') ? '/tmp' : tmpdir(), 'mt-')),
+)
+process.env.TMPDIR = temporary
+process.once('exit', () => {
+  rmSync(temporary, { recursive: true, force: true })
+})
