@@ -21,10 +21,16 @@ import {
   isBrowserPool,
   onVmHost,
   type BrowserDemand,
+  type DrainAnswer,
   type PoolSetting,
   type Pools,
 } from './cloud/pools.js'
-import { defaultSettings, servingCount, takeBrowsers } from './nodeBrowsers.js'
+import {
+  defaultSettings,
+  END_OF_LIFE_MS,
+  servingCount,
+  takeBrowsers,
+} from './nodeBrowsers.js'
 import type { NodeDevices, PoolBrowsers } from './nodeDevices.js'
 import type { NodeRegistry } from './nodes.js'
 import { can } from './permissions.js'
@@ -55,10 +61,11 @@ export interface BrowserPoolsOptions {
     | 'ruledOut'
     | 'ownerOf'
     | 'pool'
+    | 'endOf'
   >
-  registry: Pick<NodeRegistry, 'get'>
-  /** Pushes a node its browsers again. */
-  nodeDevices: Pick<NodeDevices, 'schedulePush'>
+  registry: Pick<NodeRegistry, 'get' | 'link'>
+  /** Pushes a node its browsers again, and a drain's push now. */
+  nodeDevices: Pick<NodeDevices, 'schedulePush' | 'pushApplied'>
   /** The master's time, which stamps the view. */
   now: () => number
   log: (line: string) => void
@@ -222,6 +229,22 @@ export const WAITING_REFRESH_MS = 5_000
 export const READY_REFRESH_MS = 30_000
 /** How long one admin read may take. */
 const READ_TIMEOUT_MS = 15_000
+/** A pool machine's lease cap ends this long before its end, less the reservation lead. */
+export const LEASE_END_MARGIN_SECONDS = 480
+/** The shortest lease cap pushed (only under 9 minutes, when nothing is offered). */
+export const MIN_LEASE_SECONDS = 60
+/** How far ahead a reservation on a pool machine may start. */
+export const POOL_RESERVATION_LEAD_SECONDS = 60
+/** How often the pool machines' remaining life is checked. */
+export const LIFE_TICK_MS = 60_000
+/** A pool machine pushed this long ago gets its shrunken cap pushed again. */
+export const REPUSH_MS = 4 * 60_000
+/**
+ * How long a drain waits after its push applied before it reads the
+ * machine's leases: longer than the engine's one-second config cache, so
+ * a lease the engine granted on the old counts is listed by then.
+ */
+export const DRAIN_SETTLE_MS = 2_000
 
 /** Node's timers, unref'd so they never hold the process open. */
 const unrefClock: EngineClock = {
@@ -302,6 +325,9 @@ function listing(
  */
 export class BrowserPools {
   private engine: BrowserPoolsEngine | undefined
+  /** The drains' leases read under way, and the one queued behind it that drains asking now join. */
+  private leasesReading: Promise<Listing | undefined> | undefined
+  private leasesQueued: Promise<Listing | undefined> | undefined
   private stopped = false
   private stopStream: (() => void) | undefined
   private refreshing = false
@@ -310,6 +336,13 @@ export class BrowserPools {
   private throttle: unknown
   private waitTimer: unknown
   private readyTimer: unknown
+  private lifeTimer: unknown
+  /** The pool machines' nodes draining before their retire: they offer nothing. */
+  private readonly draining = new Set<string>()
+  /** When each pool machine's node was last pushed its counts, and whether it was near its end then. */
+  private readonly lastPush = new Map<string, { at: number; ending: boolean }>()
+  /** When each pool machine's node was first found with no open link, until one is found. */
+  private readonly closedSince = new Map<string, number>()
   /** The live pool machines by mesh name; undefined until read again. */
   private hubs: Map<string, { fingerprint: string; pool: string }> | undefined
   private readonly clock: EngineClock
@@ -400,9 +433,18 @@ export class BrowserPools {
    */
   stop(): void {
     this.stopped = true
-    for (const timer of [this.throttle, this.waitTimer, this.readyTimer])
+    for (const timer of [
+      this.throttle,
+      this.waitTimer,
+      this.readyTimer,
+      this.lifeTimer,
+    ])
       if (timer != null) this.clock.clearTimeout(timer)
-    this.throttle = this.waitTimer = this.readyTimer = undefined
+    this.throttle =
+      this.waitTimer =
+      this.readyTimer =
+      this.lifeTimer =
+        undefined
     this.stopStream?.()
     this.stopStream = undefined
     // Every open wait ends now; a client's retry under its id waits anew
@@ -427,6 +469,27 @@ export class BrowserPools {
     return this.mesh.nodes.has(fingerprint)
   }
 
+  /**
+   * Whether a pool machine's node is in use, so it does not retire: the
+   * view lists a lease on one of its browsers, a reservation not yet
+   * started included. For a browser pool machine an unknown counts too:
+   * a view that is unreadable or older than 2 minutes, or one whose
+   * reads named its hub unreachable, until its link has been closed for
+   * longer than its pool's `ttlMinutes` (a dead machine then retires
+   * idle). Makes no engine read. A master with no engine reads no view,
+   * and holds nothing.
+   */
+  holds(fingerprint: string): boolean {
+    const node = this.mesh.nodes.get(fingerprint)
+    if (node?.browsers.some((browser) => browser.leased) === true) return true
+    if (this.engine == null) return false
+    const pool = this.options.pools.ownerOf(fingerprint)
+    if (pool == null || this.deadFor(fingerprint, pool)) return false
+    if (this.stale()) return true
+    const hub = this.options.registry.get(fingerprint)?.meshName
+    return hub != null && this.mesh.unreachable.has(hub)
+  }
+
   /** The view cannot be trusted: never read, its last read failed, or it is older than 2 minutes. */
   private stale(): boolean {
     return (
@@ -437,16 +500,210 @@ export class BrowserPools {
   }
 
   /**
-   * The browsers a pool machine's node is pushed, read at each push: its
-   * pool's counts, or none once its pool is gone. Undefined for any other
-   * node.
+   * Whether a pool machine's node has had no open link for longer than
+   * its pool's `ttlMinutes`; notes when its link was first found closed,
+   * and forgets it once a link is found.
    */
-  poolBrowsers(fingerprint: string): PoolBrowsers | undefined {
+  private deadFor(fingerprint: string, pool: string): boolean {
+    if (this.options.registry.link(fingerprint) != null) {
+      this.closedSince.delete(fingerprint)
+      return false
+    }
+    const now = this.options.now()
+    const since = this.closedSince.get(fingerprint) ?? now
+    this.closedSince.set(fingerprint, since)
+    const ttl = this.options.pools.pool(pool)?.ttlMinutes ?? 0
+    return now - since > ttl * 60_000
+  }
+
+  /** Notes, for every live pool machine's node, whether its link is open, and forgets the machines gone. */
+  private trackLinks(): void {
+    const live = this.options.pools.liveBrowserNodes()
+    this.forget(live)
+    for (const machine of live) this.deadFor(machine.fingerprint, machine.pool)
+  }
+
+  /** Forgets the closed links, pushes and drains of pool machines no longer live. */
+  private forget(
+    live: Array<{
+      fingerprint: string
+    }> = this.options.pools.liveBrowserNodes(),
+  ): void {
+    const kept = new Set(live.map((machine) => machine.fingerprint))
+    for (const noted of [this.closedSince, this.lastPush])
+      for (const fingerprint of noted.keys())
+        if (!kept.has(fingerprint)) noted.delete(fingerprint)
+    for (const fingerprint of this.draining)
+      if (!kept.has(fingerprint)) this.draining.delete(fingerprint)
+  }
+
+  /**
+   * The browsers a pool machine's node is pushed, read at each push
+   * (`push` true) and for its view: its pool's counts, or none while it
+   * drains, within 10 minutes of its end, or once its pool is gone. Its
+   * leases are capped at `max(60, remaining seconds − 480)` and its
+   * reservations start at most 60 s ahead, so none ends after the
+   * machine does. Undefined for any other node.
+   */
+  poolBrowsers(fingerprint: string, push = false): PoolBrowsers | undefined {
     const pool = this.options.pools.ownerOf(fingerprint)
     if (pool == null) return undefined
-    // Its pool is gone: its engine withdraws every browser.
-    const counts = defaultSettings(this.options.pools.pool(pool)?.browsers)
-    return { pool, counts }
+    const end = this.options.pools.endOf(fingerprint)
+    const now = this.options.now()
+    const remaining = end == null ? undefined : end - now
+    const ending = remaining != null && remaining < END_OF_LIFE_MS
+    const counts =
+      ending || this.draining.has(fingerprint)
+        ? defaultSettings()
+        : defaultSettings(this.options.pools.pool(pool)?.browsers)
+    if (push) this.lastPush.set(fingerprint, { at: now, ending })
+    return {
+      pool,
+      counts,
+      ...(remaining == null
+        ? {}
+        : {
+            leaseMaxSeconds: Math.max(
+              MIN_LEASE_SECONDS,
+              Math.floor(remaining / 1000) - LEASE_END_MARGIN_SECONDS,
+            ),
+          }),
+      reservationLeadSeconds: POOL_RESERVATION_LEAD_SECONDS,
+    }
+  }
+
+  /** A pool machine's offered and leased browsers, as the view last listed them. */
+  machineBrowsers(
+    fingerprint: string,
+  ): { offered: BrowserCounts; leased: BrowserCounts } | undefined {
+    const node = this.mesh.nodes.get(fingerprint)
+    return node == null
+      ? undefined
+      : { offered: { ...node.offered }, leased: { ...node.leased } }
+  }
+
+  /**
+   * Drains a pool machine's node before its retire: it is marked
+   * draining, so its push offers nothing. With no open link, no engine
+   * there can hold a lease, and it answers `noLink` at once. Otherwise
+   * the push must apply (`unapplied` when not), and after the engine's
+   * config cache has expired the node's leases are read fresh: a lease
+   * (`leased`), or a read that fails (`unread`), unmarks the node and
+   * pushes its counts back. Else `withdrawn`.
+   */
+  async drain(fingerprint: string): Promise<DrainAnswer> {
+    if (this.stopped) return 'unapplied'
+    this.draining.add(fingerprint)
+    if (this.options.registry.link(fingerprint) == null) return 'noLink'
+    const applied = await this.options.nodeDevices
+      .pushApplied(fingerprint)
+      .catch(() => false)
+    if (!applied) return this.undrain(fingerprint, 'unapplied')
+    await new Promise<void>((resolve) =>
+      this.clock.setTimeout(resolve, DRAIN_SETTLE_MS),
+    )
+    if (this.stopped) return 'unapplied'
+    const leases = await this.leasesOn(fingerprint)
+    if (leases == null) return this.undrain(fingerprint, 'unread')
+    if (leases > 0) return this.undrain(fingerprint, 'leased')
+    // The view sees its browsers withdrawn.
+    this.requestRefresh()
+    return 'withdrawn'
+  }
+
+  /** Ends a drain that did not finish: the node offers its browsers again. */
+  private undrain(
+    fingerprint: string,
+    answer: 'unapplied' | 'leased' | 'unread',
+  ): DrainAnswer {
+    this.draining.delete(fingerprint)
+    this.options.nodeDevices.schedulePush(fingerprint)
+    return answer
+  }
+
+  /**
+   * The lease entries, reservations included, on a node's devices, from a
+   * fresh read (no cache) of the master engine's leases; undefined when
+   * they cannot be read, or its hub is unreachable. With no engine the
+   * master sees no lease, and answers 0.
+   */
+  private async leasesOn(fingerprint: string): Promise<number | undefined> {
+    if (this.engine == null) return 0
+    const hub = this.options.registry.get(fingerprint)?.meshName
+    if (hub == null) return undefined
+    const leases = await this.freshLeases()
+    if (leases == null || leases.unreachable.includes(hub)) return undefined
+    return leases.items.filter(
+      (lease) =>
+        typeof lease.device === 'string' &&
+        splitId(lease.device, lease.hub)?.hub === hub,
+    ).length
+  }
+
+  /**
+   * A leases read that starts after the caller asked for it, shared by
+   * every drain that asks before it starts: one starts on the next turn,
+   * or once the read under way has answered, so the drains a lane runs
+   * together cost one read (1 + H peer requests), whatever their number.
+   */
+  private freshLeases(): Promise<Listing | undefined> {
+    if (this.leasesQueued != null) return this.leasesQueued
+    const queued = (this.leasesReading ?? Promise.resolve())
+      .then(
+        async () => await new Promise<void>((resolve) => setImmediate(resolve)),
+      )
+      .then(async () => {
+        this.leasesQueued = undefined
+        const reading = this.readLeases()
+        this.leasesReading = reading
+        try {
+          return await reading
+        } finally {
+          if (this.leasesReading === reading) this.leasesReading = undefined
+        }
+      })
+    this.leasesQueued = queued
+    return queued
+  }
+
+  /** The master engine's leases, read with no cache; undefined when they cannot be read. */
+  private async readLeases(): Promise<Listing | undefined> {
+    const engine = this.engine
+    if (engine == null || engine.status().state !== 'running') return undefined
+    try {
+      return listing(
+        await engine.admin('GET', '/v1/leases', {
+          timeoutMs: READ_TIMEOUT_MS,
+          headers: { 'Cache-Control': 'no-cache' },
+        }),
+        'leases',
+      )
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Every 60 s while a pool machine is ready: a machine that crossed into
+   * its last 10 minutes, or was last pushed 4 minutes ago or more, is
+   * pushed again, so its shrinking lease cap reaches it at most 5 minutes
+   * apart. Forgets the machines gone.
+   */
+  private lifeTick(): void {
+    this.forget()
+    const now = this.options.now()
+    for (const fingerprint of this.options.pools.browserNodes()) {
+      const end = this.options.pools.endOf(fingerprint)
+      if (end == null) continue
+      const last = this.lastPush.get(fingerprint)
+      const ending = end - now < END_OF_LIFE_MS
+      if (
+        last == null ||
+        (ending && !last.ending) ||
+        now - last.at >= REPUSH_MS
+      )
+        this.options.nodeDevices.schedulePush(fingerprint)
+    }
   }
 
   /** The waiting leases, in arrival order. */
@@ -1203,6 +1460,11 @@ export class BrowserPools {
       this.refreshing = false
     }
     if (this.stopped) return
+    try {
+      this.trackLinks()
+    } catch (error) {
+      this.failed('link check', error)
+    }
     this.want()
     this.arm()
     // A browser came free: the waiters it can serve are tried.
@@ -1309,6 +1571,22 @@ export class BrowserPools {
     else if (!ready && this.readyTimer != null) {
       this.clock.clearTimeout(this.readyTimer)
       this.readyTimer = undefined
+    }
+    if (ready && this.lifeTimer == null)
+      this.lifeTimer = this.clock.setTimeout(() => {
+        this.lifeTimer = undefined
+        try {
+          this.lifeTick()
+        } catch (error) {
+          this.failed('life check', error)
+        }
+        this.arm()
+      }, LIFE_TICK_MS)
+    else if (!ready && this.lifeTimer != null) {
+      this.clock.clearTimeout(this.lifeTimer)
+      this.lifeTimer = undefined
+      // The last ready machine is gone: so are its notes, unless one still retires.
+      this.forget()
     }
   }
 

@@ -26,6 +26,8 @@ import {
 } from '../node/testDevices.js'
 import {
   BrowserPools,
+  DRAIN_SETTLE_MS,
+  LIFE_TICK_MS,
   READY_REFRESH_MS,
   REPLAY_MS,
   STALE_VIEW_MS,
@@ -40,6 +42,7 @@ import type {
   BrowserDemandAnswer,
   PoolSetting,
 } from './cloud/pools.js'
+import { END_OF_LIFE_MS } from './nodeBrowsers.js'
 import type { BrowserSet } from '../shared/api/testDevices.js'
 import type { Actor } from './roles.js'
 
@@ -82,6 +85,20 @@ interface Stub {
   /** The probe records' reasons, by `<pool>/<set>`. */
   ruled: Record<string, string>
   throwOn?: 'demand' | 'prune' | 'nodes' | 'ruled'
+  /** Each pool machine's node's pool. */
+  owner: Record<string, string>
+  /** Each pool machine's end of life, by the master's clock. */
+  ends: Record<string, number>
+  /** The nodes with an open link. */
+  links: Set<string>
+  /** How each drain push answers: applied, not, or a throw. */
+  applied: boolean | 'throw'
+  /** The drain pushes, in order. */
+  drainPushes: string[]
+  /** Runs as a drain push applies. */
+  onApplied?: () => void
+  /** Runs as a push is scheduled. */
+  onPush?: (fingerprint: string) => void
 }
 
 interface Rig {
@@ -145,6 +162,11 @@ async function rig(
     pushes: [],
     prunes: 0,
     ruled: {},
+    owner: Object.fromEntries(Object.keys(HUBS).map((fp) => [fp, 'web'])),
+    ends: {},
+    links: new Set(Object.keys(HUBS)),
+    applied: true,
+    drainPushes: [],
   }
   const clock = new FakeClock()
   const delivered: EngineEvent[] = []
@@ -225,18 +247,29 @@ async function rig(
         if (stub.throwOn === 'ruled') throw new Error('the records are gone')
         return stub.ruled[`${pool.name}/${set}`]
       },
-      ownerOf: (): undefined => undefined,
+      ownerOf: (fingerprint) => stub.owner[fingerprint],
       pool: (name) => stub.list.find((pool) => pool.name === name),
+      endOf: (fingerprint) => stub.ends[fingerprint],
     },
     registry: {
       get: (fingerprint: string) =>
         HUBS[fingerprint] == null
           ? undefined
           : ({ meshName: HUBS[fingerprint] } as never),
+      link: (fingerprint: string) =>
+        stub.links.has(fingerprint) ? ({} as never) : undefined,
     },
     nodeDevices: {
       schedulePush: (fingerprint: string): void => {
         stub.pushes.push(fingerprint)
+        stub.onPush?.(fingerprint)
+      },
+      pushApplied: async (fingerprint: string): Promise<boolean> => {
+        stub.drainPushes.push(fingerprint)
+        await Promise.resolve()
+        if (stub.applied === 'throw') throw new Error('the link broke')
+        if (stub.applied) stub.onApplied?.()
+        return stub.applied
       },
     },
     now: () => 1_000_000 + clock.now(),
@@ -460,9 +493,16 @@ describe('Browser pools: the mesh view', function () {
         ruledOut: (): undefined => undefined,
         ownerOf: (): undefined => undefined,
         pool: (): undefined => undefined,
+        endOf: (): undefined => undefined,
       },
-      registry: { get: (): undefined => undefined },
-      nodeDevices: { schedulePush: (): void => {} },
+      registry: {
+        get: (): undefined => undefined,
+        link: (): undefined => undefined,
+      },
+      nodeDevices: {
+        schedulePush: (): void => {},
+        pushApplied: async (): Promise<boolean> => await Promise.resolve(true),
+      },
       now: (): number => 0,
       log: (line): number => r.lines.push(line),
       clock: r.clock,
@@ -574,9 +614,9 @@ describe('Browser pools: bounded reads', function () {
 
   it('attached before its engine runs, it reads nothing until the engine is running, then refreshes once; never attached, it reads nothing and leaves no timer', async () => {
     const r = await rig({ start: false, ready: ['fp-web-1'] })
-    // The 30 s timer runs while a pool machine is ready; its tick reads
-    // nothing before the engine runs.
-    assert.deepEqual(r.clock.pending(), [READY_REFRESH_MS])
+    // The 30 s timer runs while a pool machine is ready, beside the 60 s
+    // life check; its tick reads nothing before the engine runs.
+    assert.deepEqual(r.clock.pending(), [READY_REFRESH_MS, LIFE_TICK_MS])
     r.bp.requestRefresh()
     r.clock.advance(READY_REFRESH_MS)
     await sleep(300)
@@ -647,16 +687,21 @@ describe('Browser pools: bounded reads', function () {
   it('refreshes every 5 s while a lease waits and every 30 s while a pool machine is ready, and stops each timer when it no longer holds', async () => {
     const r = await rig({ ready: ['fp-web-1'] })
     await r.refreshed(1)
-    assert.deepEqual(r.clock.pending(), [READY_REFRESH_MS])
+    // The 60 s life check runs while a pool machine is ready, too.
+    assert.deepEqual(r.clock.pending(), [READY_REFRESH_MS, LIFE_TICK_MS])
     const w = waiter('generic')
     r.bp.addWaiter(w)
-    assert.deepEqual(r.clock.pending(), [WAITING_REFRESH_MS, READY_REFRESH_MS])
+    assert.deepEqual(r.clock.pending(), [
+      WAITING_REFRESH_MS,
+      READY_REFRESH_MS,
+      LIFE_TICK_MS,
+    ])
     r.clock.advance(WAITING_REFRESH_MS)
     await r.refreshed(2)
-    assert.deepEqual(r.clock.pending(), [WAITING_REFRESH_MS, 25_000])
+    assert.deepEqual(r.clock.pending(), [WAITING_REFRESH_MS, 25_000, 55_000])
     r.bp.dropWaiter(w)
     r.bp.dropWaiter(w)
-    assert.deepEqual(r.clock.pending(), [25_000])
+    assert.deepEqual(r.clock.pending(), [25_000, 55_000])
     // The last ready machine retires: the next tick reads, then stops.
     r.stub.ready = []
     r.clock.advance(25_000)
@@ -1928,5 +1973,456 @@ describe('Browser pools: the lease hook', function () {
     assert.equal(after.res.status, 503)
     r.clock.advance(60_000)
     assert.equal(tried.length, count)
+  })
+})
+
+describe('Browser pools: busy, drain and end of life', function () {
+  this.timeout(60_000)
+  afterEach(async () => {
+    for (const r of rigs) await r.close()
+    rigs = []
+  })
+  const HOUR = 3_600_000
+  /** The master's time in a rig. */
+  const nowOf = (r: Rig): number => 1_000_000 + r.clock.now()
+
+  it('holds a node with a leased browser or a reservation entry, and not a free one, a build node, or any on a master with no engine', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, {
+      devices: [
+        browser('browser-generic-1@web-1'),
+        browser('browser-generic-1@web-2'),
+      ],
+      leases: [
+        {
+          id: 'r1',
+          device: 'browser-generic-1@web-1',
+          state: 'reserved',
+          startsAt: '2099-01-01T00:00:00Z',
+        },
+      ],
+    })
+    r.engine.start()
+    await r.refreshed(1)
+    assert.equal(r.bp.holds('fp-web-1'), true)
+    assert.equal(r.bp.holds('fp-web-2'), false)
+    // A build machine's node is no pool machine's.
+    assert.equal(r.bp.holds('fp-build'), false)
+    setFakeAdminListing(r.home, {
+      devices: [
+        browser('browser-generic-1@web-1'),
+        browser('browser-generic-1@web-2'),
+      ],
+      leases: [
+        { id: 'l1', device: 'browser-generic-1@web-2', state: 'active' },
+      ],
+    })
+    await reread(r)
+    assert.equal(r.bp.holds('fp-web-1'), false)
+    assert.equal(r.bp.holds('fp-web-2'), true)
+    // With no engine nothing is read, and an unknown holds nothing.
+    const lone = await rig({ attach: false, start: false })
+    assert.equal(lone.bp.holds('fp-web-1'), false)
+  })
+
+  it('holds a pool machine while the view is unread, unreadable or stale, and a node either read names unreachable, with no read beyond the refresh’s two', async () => {
+    const r = await rig({ start: false })
+    // Attached, never read: an unknown.
+    assert.equal(r.bp.holds('fp-web-1'), true)
+    setFakeAdminListing(r.home, {
+      devices: [
+        browser('browser-generic-1@web-1'),
+        browser('browser-generic-1@web-2'),
+      ],
+      leases: [],
+    })
+    setFakeAdminUnreachable(r.home, { devices: ['web-2'] })
+    r.engine.start()
+    await r.refreshed(1)
+    assert.equal(r.bp.holds('fp-web-1'), false)
+    assert.equal(r.bp.holds('fp-web-2'), true)
+    setFakeAdminUnreachable(r.home, { leases: ['web-1'] })
+    await reread(r)
+    assert.equal(r.bp.holds('fp-web-1'), true)
+    assert.equal(r.bp.holds('fp-web-2'), false)
+    const reads = fakeAdminRequests(r.home).length
+    for (let i = 0; i < 5; i++) r.bp.holds('fp-web-1')
+    await sleep(50)
+    assert.equal(fakeAdminRequests(r.home).length, reads)
+    assert.equal(r.done['/v1/devices'], 2)
+    assert.equal(r.done['/v1/leases'], 2)
+    setFakeAdminUnreachable(r.home, undefined)
+    await reread(r)
+    assert.equal(r.bp.holds('fp-web-1'), false)
+    // Older than 2 minutes: stale.
+    r.clock.advance(STALE_VIEW_MS + 1)
+    assert.equal(r.bp.holds('fp-web-1'), true)
+    await reread(r)
+    assert.equal(r.bp.holds('fp-web-1'), false)
+    // A read that fails: unreadable.
+    setFakeAdminListingBody(r.home, 'not json')
+    await reread(r)
+    assert.equal(r.bp.view().unreadable, true)
+    assert.equal(r.bp.holds('fp-web-1'), true)
+  })
+
+  it('stops counting an unknown once a node’s link has been closed longer than its pool’s ttlMinutes, and counts it again once a link is found', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, { devices: [], leases: [] })
+    setFakeAdminUnreachable(r.home, { devices: ['web-2'] })
+    r.engine.start()
+    await r.refreshed(1)
+    r.stub.links.delete('fp-web-2')
+    // Its link is found closed at the next refresh.
+    await reread(r)
+    assert.equal(r.bp.holds('fp-web-2'), true)
+    // WEB's ttlMinutes is 10: still held at 10 minutes, though stale.
+    r.clock.advance(10 * 60_000)
+    assert.equal(r.bp.holds('fp-web-2'), true)
+    r.clock.advance(1)
+    assert.equal(r.bp.holds('fp-web-2'), false)
+    // A leased browser still holds it.
+    // Its link back: the unknown counts again.
+    r.stub.links.add('fp-web-2')
+    assert.equal(r.bp.holds('fp-web-2'), true)
+    // A machine that is gone is forgotten at the next refresh.
+    r.stub.links.delete('fp-web-2')
+    r.stub.live = r.stub.live.filter((m) => m.fingerprint !== 'fp-web-2')
+    await reread(r)
+    r.stub.live.push({ fingerprint: 'fp-web-2', pool: 'web' })
+    assert.equal(r.bp.holds('fp-web-2'), true)
+  })
+
+  it('drains: the push applies, the leases are read fresh only after the config cache’s 2 s, and with none its browsers are withdrawn', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, {
+      devices: [browser('browser-generic-1@web-1')],
+      leases: [
+        // Another machine's lease does not hold this one.
+        { id: 'l9', device: 'browser-generic-1@web-2', state: 'active' },
+      ],
+    })
+    r.engine.start()
+    await r.refreshed(1)
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, {
+      ...ALL_ZERO,
+      generic: 2,
+    })
+    const before = r.reads('/v1/leases').length
+    const drained = r.bp.drain('fp-web-1')
+    await sleep(50)
+    assert.deepEqual(r.stub.drainPushes, ['fp-web-1'])
+    // Draining: its push offers nothing.
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, ALL_ZERO)
+    r.clock.advance(DRAIN_SETTLE_MS - 1)
+    await sleep(50)
+    assert.equal(r.reads('/v1/leases').length, before)
+    r.clock.advance(1)
+    assert.equal(await drained, 'withdrawn')
+    const read = r.reads('/v1/leases').slice(before)
+    assert.equal(read.length, 1)
+    assert.equal(read[0]!.cacheControl, 'no-cache')
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, ALL_ZERO)
+    assert.deepEqual(r.stub.pushes, [])
+  })
+
+  it('drains that settle together share one fresh leases read, each counting its own hub; one asking during a read waits for the next', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, {
+      devices: [
+        browser('browser-generic-1@web-1'),
+        browser('browser-generic-1@web-2'),
+      ],
+      leases: [
+        { id: 'l2', device: 'browser-generic-1@web-2', state: 'active' },
+      ],
+    })
+    r.engine.start()
+    await r.refreshed(1)
+    const before = r.reads('/v1/leases').length
+    const one = r.bp.drain('fp-web-1')
+    const two = r.bp.drain('fp-web-2')
+    await sleep(50)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.deepEqual(await Promise.all([one, two]), ['withdrawn', 'leased'])
+    const read = r.reads('/v1/leases').slice(before)
+    assert.equal(read.length, 1)
+    assert.equal(read[0]!.cacheControl, 'no-cache')
+    // A drain that asks while a read is under way gets a read of its own,
+    // started after that one answered (no refresh reads beside them).
+    r.bp.requestRefresh = (): void => undefined
+    const engineAdmin = r.counted.admin
+    let release: () => void = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const fresh: string[] = []
+    r.counted.admin = async (
+      method,
+      requestPath,
+      options,
+    ): Promise<{ status: number; body: string }> => {
+      const noCache = options?.headers?.['Cache-Control'] === 'no-cache'
+      if (requestPath === '/v1/leases' && noCache) {
+        fresh.push(fresh.length === 0 ? 'held' : 'next')
+        if (fresh.length === 1) await held
+      }
+      return await engineAdmin(method, requestPath, options)
+    }
+    const early = r.bp.drain('fp-web-1')
+    await sleep(50)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    await until(() => fresh.length === 1, 5000, 'the first read')
+    const late = r.bp.drain('fp-web-1')
+    await sleep(50)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    await sleep(50)
+    assert.deepEqual(fresh, ['held'], 'not beside the read under way')
+    release()
+    assert.equal(await early, 'withdrawn')
+    assert.equal(await late, 'withdrawn')
+    assert.deepEqual(fresh, ['held', 'next'])
+    r.counted.admin = engineAdmin
+  })
+
+  it('cancels a drain when a lease is granted inside the config cache’s window, and pushes the counts back', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, {
+      devices: [browser('browser-generic-1@web-1')],
+      leases: [],
+    })
+    r.engine.start()
+    await r.refreshed(1)
+    // The engine still grants on its cached counts for up to a second
+    // after the drain's push applies.
+    r.stub.onApplied = (): void =>
+      setFakeAdminListing(r.home, {
+        devices: [browser('browser-generic-1@web-1')],
+        leases: [
+          { id: 'l1', device: 'browser-generic-1@web-1', state: 'active' },
+        ],
+      })
+    const drained = r.bp.drain('fp-web-1')
+    await sleep(50)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await drained, 'leased')
+    assert.deepEqual(r.stub.pushes, ['fp-web-1'])
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, {
+      ...ALL_ZERO,
+      generic: 2,
+    })
+  })
+
+  it('answers noLink at once with no push, unapplied for a push that did not apply or threw, and unread for a read that cannot vouch', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, { devices: [], leases: [] })
+    // No link: no engine there holds a lease, and it stays draining.
+    r.stub.links.delete('fp-web-1')
+    assert.equal(await r.bp.drain('fp-web-1'), 'noLink')
+    assert.deepEqual(r.stub.drainPushes, [])
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, ALL_ZERO)
+    r.stub.links.add('fp-web-1')
+    // A push not applied, or one that threw: unmarked and pushed back.
+    for (const applied of [false, 'throw'] as const) {
+      r.stub.applied = applied
+      assert.equal(await r.bp.drain('fp-web-1'), 'unapplied')
+      assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, {
+        ...ALL_ZERO,
+        generic: 2,
+      })
+    }
+    assert.deepEqual(r.stub.pushes, ['fp-web-1', 'fp-web-1'])
+    r.stub.applied = true
+    // The engine not running: its leases cannot be read.
+    let drained = r.bp.drain('fp-web-1')
+    await sleep(20)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await drained, 'unread')
+    r.engine.start()
+    await until(() => r.engine.status().state === 'running')
+    // Its hub unreachable on the leases read.
+    setFakeAdminUnreachable(r.home, { leases: ['web-1'] })
+    drained = r.bp.drain('fp-web-1')
+    await sleep(20)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await drained, 'unread')
+    // A read that fails.
+    setFakeAdminUnreachable(r.home, undefined)
+    setFakeAdminListing(r.home, undefined)
+    setFakeAdminListingBody(r.home, undefined)
+    const engineAdmin = r.counted.admin
+    r.counted.admin = async (): Promise<{ status: number; body: string }> =>
+      await Promise.resolve({ status: 500, body: '{}' })
+    drained = r.bp.drain('fp-web-1')
+    await sleep(20)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await drained, 'unread')
+    r.counted.admin = engineAdmin
+    // A node with no mesh name.
+    r.stub.owner['fp-other'] = 'web'
+    r.stub.links.add('fp-other')
+    drained = r.bp.drain('fp-other')
+    await sleep(20)
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await drained, 'unread')
+    // Stopped: nothing drains.
+    r.bp.stop()
+    assert.equal(await r.bp.drain('fp-web-1'), 'unapplied')
+  })
+
+  it('drains on a master with no engine as having no lease, and stops a drain the master stops during', async () => {
+    const lone = await rig({ attach: false, start: false })
+    const drained = lone.bp.drain('fp-web-1')
+    await sleep(20)
+    lone.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await drained, 'withdrawn')
+    const r = await rig({ start: false })
+    const stopped = r.bp.drain('fp-web-1')
+    await sleep(20)
+    r.bp.stop()
+    r.clock.advance(DRAIN_SETTLE_MS)
+    assert.equal(await stopped, 'unapplied')
+  })
+
+  it('answers each pool machine’s counts, its lease cap max(60, remaining − 480) and a 60 s reservation lead; none within 10 minutes of its end or once its pool is gone', async () => {
+    const r = await rig({ attach: false, start: false })
+    assert.equal(r.bp.poolBrowsers('fp-build'), undefined)
+    // No end known (its pool is gone, say): no cap, the lead still.
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1'), {
+      pool: 'web',
+      counts: { ...ALL_ZERO, generic: 2 },
+      reservationLeadSeconds: 60,
+    })
+    r.stub.ends['fp-web-1'] = nowOf(r) + 3 * HOUR + 500
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1'), {
+      pool: 'web',
+      counts: { ...ALL_ZERO, generic: 2 },
+      leaseMaxSeconds: 3 * 3600 - 480,
+      reservationLeadSeconds: 60,
+    })
+    // At the 10-minute mark it still offers; inside it, nothing.
+    r.stub.ends['fp-web-1'] = nowOf(r) + END_OF_LIFE_MS
+    assert.equal(r.bp.poolBrowsers('fp-web-1')!.counts.generic, 2)
+    assert.equal(r.bp.poolBrowsers('fp-web-1')!.leaseMaxSeconds, 120)
+    r.stub.ends['fp-web-1'] = nowOf(r) + END_OF_LIFE_MS - 1
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, ALL_ZERO)
+    assert.equal(r.bp.poolBrowsers('fp-web-1')!.leaseMaxSeconds, 119)
+    // The floor, under 9 minutes, and past the end.
+    r.stub.ends['fp-web-1'] = nowOf(r) + 5 * 60_000
+    assert.equal(r.bp.poolBrowsers('fp-web-1')!.leaseMaxSeconds, 60)
+    r.stub.ends['fp-web-1'] = nowOf(r) - 1
+    assert.equal(r.bp.poolBrowsers('fp-web-1')!.leaseMaxSeconds, 60)
+    // Its pool gone: nothing offered.
+    r.stub.list = []
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-1')!.counts, ALL_ZERO)
+  })
+
+  it('re-pushes at the first 60 s tick 4 minutes after the last push and as it crosses the 10-minute mark, so a reservation placed until the next push applies ends by the machine’s end', async () => {
+    const r = await rig({ ready: ['fp-web-1'], start: false })
+    // The machine's end, 2 hours and 30 s from the timers' start: its
+    // 10-minute mark falls between two 5-minute re-pushes.
+    const end = nowOf(r) + 2 * HOUR + 30_000
+    r.stub.ends['fp-web-1'] = end
+    const built: Array<{ at: number; cap: number; offered: number }> = []
+    const build = (): void => {
+      const pushed = r.bp.poolBrowsers('fp-web-1', true)!
+      built.push({
+        at: nowOf(r),
+        cap: pushed.leaseMaxSeconds!,
+        offered: pushed.counts.generic,
+      })
+    }
+    // NodeDevices builds each push after its 200 ms debounce.
+    r.stub.onPush = (): unknown => r.clock.setTimeout(build, 200)
+    // The push at its pairing, 1 s in: the first tick is 59 s after it.
+    r.clock.advance(1000)
+    build()
+    r.clock.advance(2 * HOUR + 60_000)
+    const at = built.map((push) => push.at - built[0]!.at)
+    // The first re-push is at the first tick 4 minutes or more after the
+    // push: 299 s after it, plus the debounce.
+    assert.equal(at[1], 299_200)
+    for (let k = 1; k < built.length; k++) {
+      const gap = built[k]!.at - built[k - 1]!.at
+      assert(gap <= 300_200, `push ${k} came ${gap} ms after the last`)
+    }
+    // The 10-minute mark: a tick pushes the counts to 0 though the last
+    // push was under 4 minutes before it.
+    const crossing = built.findIndex((push) => push.offered === 0)
+    assert(crossing > 0)
+    assert(built[crossing]!.at - built[crossing - 1]!.at < 240_000)
+    assert(end - built[crossing]!.at < END_OF_LIFE_MS)
+    assert(end - built[crossing]!.at >= END_OF_LIFE_MS - LIFE_TICK_MS - 200)
+    for (const push of built)
+      assert.equal(
+        push.cap,
+        Math.max(60, Math.floor((end - push.at) / 1000) - 480),
+      )
+    // A reservation placed under a cap, at any instant until the next
+    // push applies (2 minutes after it is built), starts within the 60 s
+    // lead and ends by the machine's end, while browsers are offered.
+    for (let k = 0; k + 1 < built.length; k++) {
+      if (built[k]!.offered === 0) continue
+      for (let t = built[k]!.at; t <= built[k + 1]!.at + 120_000; t += 1000)
+        assert(
+          t + 60_000 + built[k]!.cap * 1000 <= end,
+          `a reservation at ${t} under push ${k} ends after the machine`,
+        )
+    }
+    // Every push near the end offers nothing.
+    for (const push of built)
+      if (end - push.at < END_OF_LIFE_MS) assert.equal(push.offered, 0)
+  })
+
+  it('forgets the pushes and drains of machines gone, and skips a ready node whose end is unknown', async () => {
+    const r = await rig({ ready: ['fp-web-1', 'fp-web-2'], start: false })
+    r.stub.ends['fp-web-1'] = nowOf(r) + 3 * HOUR
+    // fp-web-2's pool is gone: no end, no push from the tick.
+    r.stub.links.delete('fp-web-2')
+    assert.equal(await r.bp.drain('fp-web-2'), 'noLink')
+    r.clock.advance(LIFE_TICK_MS)
+    assert.deepEqual(r.stub.pushes, ['fp-web-1'])
+    // Both gone: forgotten, and the timers stop.
+    r.stub.ready = []
+    r.stub.live = []
+    r.clock.advance(LIFE_TICK_MS)
+    assert.deepEqual(r.bp.poolBrowsers('fp-web-2')!.counts, {
+      ...ALL_ZERO,
+      generic: 2,
+    })
+    assert.deepEqual(r.clock.pending(), [])
+    // A life check that throws is logged, and the timer goes on.
+    const t = await rig({ ready: ['fp-web-1'], start: false })
+    Object.defineProperty(t.stub.ends, 'fp-web-1', {
+      get: () => {
+        throw new Error('the rows are gone')
+      },
+    })
+    t.clock.advance(LIFE_TICK_MS)
+    assert(
+      t.lines.includes(
+        'Browser pools: the life check failed: the rows are gone',
+      ),
+      t.lines.join('\n'),
+    )
+    assert(t.clock.pending().includes(LIFE_TICK_MS))
+  })
+
+  it('lists a listed machine’s offered and leased counts, and none for one the view does not list', async () => {
+    const r = await rig({ start: false })
+    setFakeAdminListing(r.home, {
+      devices: [
+        browser('browser-generic-1@web-1'),
+        browser('browser-generic-2@web-1'),
+      ],
+      leases: [
+        { id: 'l1', device: 'browser-generic-1@web-1', state: 'active' },
+      ],
+    })
+    r.engine.start()
+    await r.refreshed(1)
+    assert.deepEqual(r.bp.machineBrowsers('fp-web-1'), {
+      offered: { ...ALL_ZERO, generic: 2 },
+      leased: { ...ALL_ZERO, generic: 1 },
+    })
+    assert.equal(r.bp.machineBrowsers('fp-web-2'), undefined)
   })
 })

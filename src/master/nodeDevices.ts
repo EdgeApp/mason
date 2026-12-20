@@ -451,6 +451,8 @@ export interface PoolBrowsers {
   counts: BrowserCounts
   /** The longest lease its engine may grant, under the cluster's. */
   leaseMaxSeconds?: number
+  /** How far ahead a reservation may start, under the cluster's. */
+  reservationLeadSeconds?: number
 }
 
 /** A link's answer as the applied state. */
@@ -549,11 +551,16 @@ export class NodeDevices {
       /** `IPHONE_GONE_MS`; a test shortens it. */
       iphoneGoneMs?: number
       /**
-       * The browsers of a node a browser pool owns, read at each push: its
-       * pool's counts (zero once the pool is gone) in place of the node's
-       * own settings, and a cap on its leases; undefined for any other node.
+       * The browsers of a node a browser pool owns, read at each push
+       * (`push` true) and for its view: its pool's counts (zero once the
+       * pool is gone, while it drains or near its end) in place of the
+       * node's own settings, and caps on its leases and reservations;
+       * undefined for any other node.
        */
-      poolBrowsers?: (fingerprint: string) => PoolBrowsers | undefined
+      poolBrowsers?: (
+        fingerprint: string,
+        push?: boolean,
+      ) => PoolBrowsers | undefined
       /**
        * A node reported a finished probe (`ok`, `noBrowser`, `failed`),
        * once each: a report that repeats its last one does not call it.
@@ -1077,7 +1084,7 @@ export class NodeDevices {
     })
     const wda = this.options.wda?.(fingerprint)
     const engine = this.engineSettings(fingerprint)
-    const owned = this.options.poolBrowsers?.(fingerprint)
+    const owned = this.options.poolBrowsers?.(fingerprint, true)
     const browsers = effectiveCounts(
       owned == null ? defaultSettings(engine.browsers) : owned.counts,
     )
@@ -1125,7 +1132,13 @@ export class NodeDevices {
           owned?.leaseMaxSeconds == null
             ? leaseMaxSeconds
             : Math.min(leaseMaxSeconds, owned.leaseMaxSeconds),
-        reservationLeadSeconds: setting.reservationLeadHours * 3600,
+        reservationLeadSeconds:
+          owned?.reservationLeadSeconds == null
+            ? setting.reservationLeadHours * 3600
+            : Math.min(
+                setting.reservationLeadHours * 3600,
+                owned.reservationLeadSeconds,
+              ),
         ...(wda == null ? {} : { wda }),
         installAppHosts: [...setting.installAppHosts],
         ...(setting.aiMaxBudgetUsdPerCall == null
@@ -1157,11 +1170,28 @@ export class NodeDevices {
 
   /** Pushes now, one push at a time per node; a node that is away waits for its link. */
   async push(fingerprint: string): Promise<void> {
+    await this.pushQueued(fingerprint)
+  }
+
+  /**
+   * Pushes now, as `push` does, and answers whether the node applied this
+   * push: true only when it answered this push's revision with no error
+   * (a warning names only a file it left in place, so the rest applied).
+   * A node that is not ready, has no open link or waits for its features
+   * is not pushed, and a push it refused or never answered is recorded:
+   * each is false.
+   */
+  async pushApplied(fingerprint: string): Promise<boolean> {
+    return await this.pushQueued(fingerprint)
+  }
+
+  private async pushQueued(fingerprint: string): Promise<boolean> {
     const previous = this.inFlight.get(fingerprint) ?? Promise.resolve()
+    let applied = false
     // The push runs however the one before it ended: a failure there is
     // that caller's to see, not this push's to skip.
     const run = async (): Promise<void> => {
-      await this.pushNow(fingerprint)
+      applied = await this.pushNow(fingerprint)
     }
     const next = previous.then(run, run)
     this.inFlight.set(fingerprint, next)
@@ -1171,19 +1201,21 @@ export class NodeDevices {
       if (this.inFlight.get(fingerprint) === next)
         this.inFlight.delete(fingerprint)
     }
+    return applied
   }
 
-  private async pushNow(fingerprint: string): Promise<void> {
+  /** One push; true when the node applied its revision. */
+  private async pushNow(fingerprint: string): Promise<boolean> {
     if (
       this.stopped ||
       !this.ready.has(fingerprint) ||
       this.featuresWait.has(fingerprint)
     )
-      return
+      return false
     const own = fingerprint === this.options.fingerprint
     const link = own ? undefined : this.options.registry.link(fingerprint)
-    if (!own && link == null) return
-    if (own && this.local == null) return
+    if (!own && link == null) return false
+    if (own && this.local == null) return false
     const revision = (this.revisions.get(fingerprint) ?? 0) + 1
     this.revisions.set(fingerprint, revision)
     try {
@@ -1208,6 +1240,7 @@ export class NodeDevices {
         ...(answer.warning == null ? {} : { error: answer.warning }),
       })
       this.options.pushed?.(fingerprint)
+      return answer.revision === revision
     } catch (error) {
       if (error instanceof LinkError && error.code === 'not_allowed') {
         const version = this.options.registry.get(fingerprint)?.version ?? '?'
@@ -1215,9 +1248,9 @@ export class NodeDevices {
           fingerprint,
           `This node runs Mason ${version}; its configuration applies after it is upgraded`,
         )
-        return
+        return false
       }
-      if (error instanceof LinkError && error.code === 'closed') return
+      if (error instanceof LinkError && error.code === 'closed') return false
       // Any other answer comes from a node that takes the push: the
       // older-node notice gives way to the error.
       this.notices.delete(fingerprint)
@@ -1226,6 +1259,7 @@ export class NodeDevices {
         at: this.now(),
         error: (error as Error)?.message ?? String(error),
       })
+      return false
     }
   }
 

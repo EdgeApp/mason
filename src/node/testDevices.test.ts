@@ -1234,9 +1234,16 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
         ruledOut: (): undefined => undefined,
         ownerOf: (): undefined => undefined,
         pool: (): undefined => undefined,
+        endOf: (): undefined => undefined,
       },
-      registry: { get: (): undefined => undefined },
-      nodeDevices: { schedulePush: (): void => {} },
+      registry: {
+        get: (): undefined => undefined,
+        link: (): undefined => undefined,
+      },
+      nodeDevices: {
+        schedulePush: (): void => {},
+        pushApplied: async (): Promise<boolean> => await Promise.resolve(true),
+      },
       now: (): number => 1_764_540_000_000 + clock.now(),
       log: (): void => {},
       clock,

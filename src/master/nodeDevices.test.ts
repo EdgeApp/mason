@@ -2761,6 +2761,83 @@ describe('A pool-owned node’s browsers', function () {
     u.devices.stop()
   })
 
+  it('caps a pool node’s leases at its pool’s cap and its reservations at a 60 s lead, under the cluster’s, and asks for its counts as a push only when it pushes', async () => {
+    const asked: Array<[string, boolean]> = []
+    const u = unit({
+      poolBrowsers: (fingerprint, push) => {
+        asked.push([fingerprint, push === true])
+        return fingerprint === 'mldsa65:m1'
+          ? {
+              pool: 'pve-browsers',
+              counts: { ...ZERO, generic: 2 },
+              leaseMaxSeconds: 7200 - 480,
+              reservationLeadSeconds: 60,
+            }
+          : undefined
+      },
+    })
+    const link = await u.connect('mldsa65:m1')
+    await sleep(PUSH_DEBOUNCE_MS + 150)
+    const pushed = u.pushes(link).at(-1)!
+    assert.equal(pushed.engine.leaseMaxSeconds, 6720)
+    assert.equal(pushed.engine.reservationLeadSeconds, 60)
+    // Its view reads the counts, not as a push.
+    asked.length = 0
+    u.devices.browsersView('mldsa65:m1')
+    assert.deepEqual(asked, [['mldsa65:m1', false]])
+    asked.length = 0
+    u.devices.configFor('mldsa65:m1', 9)
+    assert.deepEqual(asked, [['mldsa65:m1', true]])
+    // Another node keeps the cluster's lead.
+    assert.equal(
+      u.devices.configFor('mldsa65:w', 1).engine.reservationLeadSeconds,
+      86400,
+    )
+    u.devices.stop()
+  })
+
+  it('answers pushApplied true only when the node applied this push’s revision', async () => {
+    let mode: 'apply' | 'stale' | 'refuse' | 'closed' | 'old' = 'apply'
+    const u = unit()
+    // Not linked, so not ready: nothing is pushed.
+    assert.equal(await u.devices.pushApplied('mldsa65:m1'), false)
+    const link = await u.connect('mldsa65:m1', (method, params) => {
+      if (method !== 'testDevices.config')
+        return method === 'testDevices.seed' ? { seed: null } : { ended: [] }
+      const revision = (params as TestDevicesConfig).revision
+      if (mode === 'refuse') throw new Error('the config did not validate')
+      if (mode === 'closed') throw new LinkError('closed', 'closed')
+      if (mode === 'old')
+        throw new LinkError('testDevices.config is not allowed', 'not_allowed')
+      return {
+        revision: mode === 'stale' ? revision - 1 : revision,
+        appliedAt: 1234,
+        ...(mode === 'apply' ? { warning: 'computer.json was left' } : {}),
+      }
+    })
+    await sleep(PUSH_DEBOUNCE_MS + 150)
+    const before = u.pushes(link).length
+    assert.equal(await u.devices.pushApplied('mldsa65:m1'), true)
+    // It pushes at once, not after the debounce.
+    assert.equal(u.pushes(link).length, before + 1)
+    for (const answer of ['stale', 'refuse', 'closed', 'old'] as const) {
+      mode = answer
+      assert.equal(await u.devices.pushApplied('mldsa65:m1'), false, answer)
+    }
+    // A refused push is recorded as the node's applied error.
+    mode = 'refuse'
+    await u.devices.pushApplied('mldsa65:m1')
+    assert.equal(
+      u.devices.browsersView('mldsa65:m1').applied?.error,
+      'the config did not validate',
+    )
+    // No open link.
+    mode = 'apply'
+    u.registry.links.delete('mldsa65:m1')
+    assert.equal(await u.devices.pushApplied('mldsa65:m1'), false)
+    u.devices.stop()
+  })
+
   it('withdraws every browser once its pool is gone (zero counts), still naming the pool', async () => {
     const { u, owned } = owning()
     await u.connect('mldsa65:m1')

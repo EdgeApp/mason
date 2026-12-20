@@ -36,6 +36,7 @@ import {
   providerLabel,
   refusalBackoff,
   type CloudSetting,
+  type DrainAnswer,
   type LiveMachines,
   type PoolAnswer,
   type PoolEvent,
@@ -84,6 +85,7 @@ import {
 } from '../../test/deviceFarmMaster.js'
 import { fakeCloudPushes } from '../../test/fakeEngine.js'
 import { inventoryPlatform } from '../updates.js'
+import { BrowserPools, type BrowserPoolsEngine } from '../browserPools.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1599,6 +1601,7 @@ export async function work(ctx: Stage) {
       pushed.push(fingerprint)
       schedulePush(fingerprint)
     }
+    const pushApplied = master.nodeDevices.pushApplied.bind(master.nodeDevices)
     try {
       await save([...stored.pools, web({ generic: 2 })])
       // No demand starts a browser pool's machine before the lease hook:
@@ -1663,10 +1666,22 @@ export async function work(ctx: Stage) {
       })
       await save([...stored.pools, web({ generic: 1 })])
       assert.equal(master.nodeDevices.configFor(fp, 4).browsers?.generic, 1)
+      // Its retire drains it first: this fake machine's node does not
+      // apply the drain push, so the retire is put off and it stays.
+      await master.pools.retire(row, 'Idle for 5 minutes')
+      assert.equal(master.pools.ownerOf(fp), 'web')
+      assert.equal(
+        master.pools.machines('web').find((one) => one.id === row.id)?.state,
+        'ready',
+      )
+      // Applied, it retires.
+      master.nodeDevices.pushApplied = async (): Promise<boolean> =>
+        await Promise.resolve(true)
       await master.pools.retire(row, 'Idle for 5 minutes')
       assert.equal(master.pools.ownerOf(fp), undefined)
     } finally {
       master.nodeDevices.schedulePush = schedulePush
+      master.nodeDevices.pushApplied = pushApplied
       await settings.set(admin, 'cloud', stored)
     }
   })
@@ -4737,18 +4752,25 @@ describe('Browser pools: demand', () => {
     browsers: { ...ALL_ZERO, ...browsers },
     ...extra,
   })
-  /** A browser pool machine row of a pool, in a state, with its node. */
+  /** A browser pool machine row of a pool, in a state, with its node, made `age` ms ago (now). */
   const machine = (
     u: UnitPools,
     name: string,
     state: string,
     fingerprint: string | null = null,
+    age = 0,
   ): void => {
     u.master.db
       .prepare(
-        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-1gb',?,0,?,1)",
+        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-1gb',?,?,?,1)",
       )
-      .run(name, state, u.pools.pool(name)!.image, fingerprint)
+      .run(
+        name,
+        state,
+        u.pools.pool(name)!.image,
+        u.master.now() - age,
+        fingerprint,
+      )
   }
   const none = (): boolean => false
   /** `waiting` leases of a set, all allowed a paid start unless `paid` says how many. */
@@ -4840,6 +4862,24 @@ describe('Browser pools: demand', () => {
       },
     })
     assert.deepEqual(full.created, [])
+  })
+
+  it('does not count a machine in its last 10 minutes as coming: an idle one 8 minutes from its end starts a machine for its waiter', () => {
+    // maxHoursPerNode 4: made 3 h 52 min ago, 8 minutes are left. It is
+    // pushed no browser, so the view lists none, yet none is coming.
+    const u = unitPools([pool('web', { generic: 2 }, { maxNodes: 2 })])
+    machine(u, 'web', 'ready', 'fp-web-1', 4 * 3_600_000 - 8 * 60_000)
+    assert.deepEqual(u.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+    assert.deepEqual(u.created, ['web'])
+    // Eleven minutes from its end it still offers browsers, and is coming.
+    const early = unitPools([pool('web', { generic: 2 }, { maxNodes: 2 })])
+    machine(early, 'web', 'ready', 'fp-web-1', 4 * 3_600_000 - 11 * 60_000)
+    assert.deepEqual(early.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    })
+    assert.deepEqual(early.created, [])
   })
 
   it('overflows past a pool at its maxNodes to the next, with the limit reason when nothing takes the rest', () => {
@@ -5057,5 +5097,482 @@ describe('Browser pools: demand', () => {
       serving: false,
       skipped: [],
     })
+  })
+})
+
+describe('Browser pools: retire', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const HOUR = 3_600_000
+  /** A browser pool and a build pool on one DigitalOcean account, and a NoMac browser pool. */
+  const POOLS = [
+    {
+      name: 'web',
+      type: 'browsers',
+      provider: 'digitalocean',
+      account: 'do',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'ubuntu-24-04-x64',
+      labels: [],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 10,
+      maxHoursPerNode: 4,
+      browsers: { ...ALL_ZERO, generic: 2 },
+    },
+    {
+      name: 'linux',
+      type: 'linux-cloud',
+      provider: 'digitalocean',
+      account: 'do',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'ubuntu-24-04-x64',
+      labels: [],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 10,
+      maxHoursPerNode: 4,
+    },
+    {
+      name: 'mac',
+      type: 'browsers',
+      provider: 'nomac',
+      account: 'do',
+      region: '',
+      size: 'm4',
+      image: 'macos',
+      labels: [],
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 10,
+      maxHoursPerNode: 24,
+      browsers: { ...ALL_ZERO, generic: 1 },
+    },
+  ]
+  const rig = (): {
+    pools: Pools
+    setting: CloudSetting
+    clock: { now: number }
+    busy: Set<string>
+    /** The nodes with no open link. */
+    unlinked: Set<string>
+    drains: string[]
+    answer: { value: DrainAnswer | Error }
+    destroyed: string[]
+    logs: string[]
+    machine: (
+      pool: string,
+      extra?: { browsers?: 0 | 1; readyAgo?: number; createdAgo?: number },
+    ) => { id: number; fingerprint: string }
+    state: (id: number) => string | undefined
+    lastUsed: (id: number) => number | null
+    options: PoolsOptions
+    master: MasterDatabase
+  } => {
+    const clock = { now: Date.UTC(2026, 11, 19) }
+    const master = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const setting = {
+      monthlyBudget: 100,
+      pools: structuredClone(POOLS),
+    } as unknown as CloudSetting
+    const busy = new Set<string>()
+    const unlinked = new Set<string>()
+    const drains: string[] = []
+    const answer: { value: DrainAnswer | Error } = { value: 'withdrawn' }
+    const destroyed: string[] = []
+    const logs: string[] = []
+    const provider = {
+      powerOff: async () => await Promise.resolve(),
+      snapshot: async (id: string) =>
+        await Promise.resolve({ id: `snap-${id}`, sizeGb: 1 }),
+      deleteSnapshot: async () => await Promise.resolve(),
+      destroy: async (id: string) => {
+        await Promise.resolve()
+        destroyed.push(id)
+      },
+      priceHourly: async () => await Promise.resolve(0),
+    } as unknown as CloudProvider
+    const options = {
+      master,
+      masterId: 'abc',
+      registry: {
+        link: (fingerprint: string) =>
+          unlinked.has(fingerprint)
+            ? undefined
+            : {
+                request: async (): Promise<unknown> =>
+                  await Promise.resolve({ removed: [], remaining: [] }),
+              },
+        get: (fingerprint: string) => ({ meshName: `hub-${fingerprint}` }),
+        remove: () => undefined,
+      },
+      setting: () => setting,
+      accountKey: (account: string) => `token-${account}`,
+      provider: () => provider,
+      busy: (fingerprint: string) => busy.has(fingerprint),
+      drain: async (fingerprint: string): Promise<DrainAnswer> => {
+        drains.push(fingerprint)
+        await Promise.resolve()
+        if (answer.value instanceof Error) throw answer.value
+        return answer.value
+      },
+      browsers: (fingerprint: string) =>
+        fingerprint.startsWith('fp-web')
+          ? {
+              offered: { ...ALL_ZERO, generic: 2 },
+              leased: { ...ALL_ZERO, generic: 1 },
+            }
+          : undefined,
+      log: (line: string) => logs.push(line),
+    } as unknown as PoolsOptions
+    const pools = new Pools(options)
+    let count = 0
+    const machine = (
+      pool: string,
+      extra: { browsers?: 0 | 1; readyAgo?: number; createdAgo?: number } = {},
+    ): { id: number; fingerprint: string } => {
+      count++
+      const fingerprint = `fp-${pool}-${count}`
+      const browsers = extra.browsers ?? (pool === 'linux' ? 0 : 1)
+      const created = clock.now - (extra.createdAgo ?? extra.readyAgo ?? 0)
+      const id = Number(
+        master.db
+          .prepare(
+            "INSERT INTO cloud_machines(pool,account,provider_id,fingerprint,size,state,image,created_at,ready_at,last_used,browsers) VALUES(?,'do',?,?,'s-1vcpu-1gb','ready','ubuntu-24-04-x64',?,?,?,?)",
+          )
+          .run(
+            pool,
+            `vm-${pool}-${count}`,
+            fingerprint,
+            created,
+            clock.now - (extra.readyAgo ?? 0),
+            clock.now,
+            browsers,
+          ).lastInsertRowid,
+      )
+      return { id, fingerprint }
+    }
+    const row = (id: number): { state: string; last_used: number | null } =>
+      master.db
+        .prepare('SELECT state,last_used FROM cloud_machines WHERE id=?')
+        .get(id) as { state: string; last_used: number | null }
+    return {
+      pools,
+      setting,
+      clock,
+      busy,
+      unlinked,
+      drains,
+      answer,
+      destroyed,
+      logs,
+      machine,
+      state: (id) => row(id)?.state,
+      lastUsed: (id) => row(id)?.last_used ?? null,
+      options,
+      master,
+    }
+  }
+
+  it('drains an idle browser machine before it retires: the drain line, then the retire, then destroyed', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const build = r.machine('linux')
+    r.clock.now += 11 * 60_000
+    await r.pools.tick()
+    // Only the browser machine is drained; the build machine retires as before.
+    assert.deepEqual(r.drains, [web.fingerprint])
+    assert.deepEqual(r.destroyed.sort(), ['vm-linux-2', 'vm-web-1'])
+    assert.equal(r.state(web.id), 'destroyed')
+    assert.equal(r.state(build.id), 'destroyed')
+    const draining = r.logs.indexOf(
+      `Draining web machine ${web.id}: its browsers are withdrawn`,
+    )
+    const retiring = r.logs.indexOf(
+      `Retiring web machine ${web.id}: Idle for 10 minutes`,
+    )
+    assert(draining >= 0 && retiring > draining, r.logs.join('\n'))
+  })
+
+  it('starts the drains of N retiring browser machines off the pass, all at once, so the pass waits on none of them', async () => {
+    const r = rig()
+    const webs = [r.machine('web'), r.machine('web'), r.machine('web')]
+    const build = r.machine('linux')
+    r.clock.now += 11 * 60_000
+    // Each drain holds until the test lets it answer, as a real one waits
+    // 2 s past the engine's config cache.
+    const held: Array<() => void> = []
+    ;(r.options as { drain: PoolsOptions['drain'] }).drain = async (
+      fingerprint,
+    ): Promise<DrainAnswer> => {
+      r.drains.push(fingerprint)
+      await new Promise<void>((resolve) => held.push(resolve))
+      return 'withdrawn'
+    }
+    let passes = 0
+    ;(r.options as { afterPass?: () => void }).afterPass = (): void => {
+      passes++
+    }
+    // A pass that waited on a held drain would never end: give up after 1 s.
+    const passed = async (count: number): Promise<void> => {
+      const deadline = Date.now() + 1000
+      while (passes < count) {
+        if (Date.now() > deadline) {
+          for (const release of held) release()
+          assert.fail(`pass ${count} waited on the drains`)
+        }
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+    const first = r.pools.tick()
+    await passed(1)
+    // The pass is over with every drain started and none answered.
+    assert.deepEqual(
+      [...r.drains].sort(),
+      webs.map((web) => web.fingerprint).sort(),
+    )
+    assert.equal(held.length, webs.length)
+    for (const web of webs) assert.equal(r.state(web.id), 'ready')
+    // The build machine retired in the pass itself.
+    assert.equal(r.state(build.id), 'destroyed')
+    // A pass while the drain lane runs starts no second drain.
+    const second = r.pools.tick()
+    await passed(2)
+    assert.equal(r.drains.length, webs.length)
+    for (const release of held) release()
+    await Promise.all([first, second])
+    for (const web of webs) assert.equal(r.state(web.id), 'destroyed')
+    assert.deepEqual(
+      r.destroyed.filter((id) => id.startsWith('vm-web')).sort(),
+      webs.map((_, index) => `vm-web-${index + 1}`),
+    )
+  })
+
+  it('a machine with no link drains at once with the no-link line and retires', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    r.answer.value = 'noLink'
+    await r.pools.retire(r.pools.machines()[0]!, 'Idle for 10 minutes')
+    assert(
+      r.logs.includes(
+        `Draining web machine ${web.id}: it has no link, so it has no lease to wait for`,
+      ),
+    )
+    assert.equal(r.state(web.id), 'destroyed')
+  })
+
+  it('puts the retire off when the drain push is not applied, the leases cannot be read or the drain throws, and cancels it when a lease landed; the row stays ready', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const cases: Array<[DrainAnswer | Error, string]> = [
+      ['unapplied', 'put off: its drain push was not applied'],
+      ['unread', 'put off: its leases could not be read'],
+      [
+        new Error('the engine is gone'),
+        'put off: its leases could not be read',
+      ],
+      ['leased', 'cancelled: a lease landed while it drained'],
+    ]
+    for (const [answer, line] of cases) {
+      r.answer.value = answer
+      await r.pools.retire(r.pools.machines()[0]!, 'Idle for 10 minutes')
+      assert(
+        r.logs.includes(`Retire of web machine ${web.id} ${line}`),
+        r.logs.join('\n'),
+      )
+      assert.equal(r.state(web.id), 'ready')
+    }
+    assert.deepEqual(r.destroyed, [])
+    assert(!r.logs.some((line) => line.startsWith('Retiring web')))
+    // The next pass tries again, and goes on once the drain does.
+    r.clock.now += 11 * 60_000
+    r.answer.value = 'withdrawn'
+    await r.pools.tick()
+    assert.equal(r.state(web.id), 'destroyed')
+  })
+
+  it('leaves a machine that left ready while it drained as it is', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const drain = r.options.drain!
+    ;(r.options as { drain: PoolsOptions['drain'] }).drain = async (
+      fingerprint,
+    ): Promise<DrainAnswer> => {
+      const answer = await drain(fingerprint)
+      // A second retire of the same machine meanwhile does nothing.
+      await r.pools.retire(r.pools.machines()[0]!, 'again')
+      r.master.db
+        .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+        .run(web.id)
+      return answer
+    }
+    await r.pools.retire(r.pools.machines()[0]!, 'Idle for 10 minutes')
+    assert.deepEqual(r.drains, [web.fingerprint])
+    assert.deepEqual(r.destroyed, [])
+    assert(!r.logs.some((line) => line.startsWith('Retiring web')))
+  })
+
+  it('retires a busy browser machine at its hard limit, whatever its drain answers, and still skips a busy build machine', async () => {
+    for (const [answer, line] of [
+      ['unapplied', 'its drain push was not applied'],
+      ['leased', 'a lease landed while it drained'],
+      ['unread', 'its leases could not be read'],
+    ] as Array<[DrainAnswer, string]>) {
+      const r = rig()
+      const web = r.machine('web', { readyAgo: 4 * HOUR })
+      const build = r.machine('linux', { readyAgo: 5 * HOUR })
+      const young = r.machine('web', { readyAgo: 3 * HOUR })
+      for (const one of [web, build, young]) r.busy.add(one.fingerprint)
+      r.answer.value = answer
+      await r.pools.tick()
+      assert(
+        r.logs.includes(
+          `Retire of web machine ${web.id} goes on at its 4-hour limit: ${line}`,
+        ),
+        r.logs.join('\n'),
+      )
+      assert(r.logs.includes(`Retiring web machine ${web.id}: Up for 4 hours`))
+      assert.equal(r.state(web.id), 'destroyed')
+      // A busy build machine past its hours, and a younger browser machine, stay.
+      assert.equal(r.state(build.id), 'ready')
+      assert.equal(r.state(young.id), 'ready')
+      assert.equal(r.lastUsed(build.id), r.clock.now)
+      assert.deepEqual(r.drains, [web.fingerprint])
+    }
+  })
+
+  it('retires a VM host lane’s browser machine at its hard limit while busy, and skips a busy one before it', async () => {
+    const r = rig()
+    const web = r.machine('web', { readyAgo: 4 * HOUR })
+    r.busy.add(web.fingerprint)
+    const inner = r.pools as unknown as {
+      retireIfDue: (id: number) => Promise<void>
+    }
+    const early = r.machine('web', { readyAgo: HOUR })
+    r.busy.add(early.fingerprint)
+    await inner.retireIfDue(early.id)
+    assert.equal(r.state(early.id), 'ready')
+    await inner.retireIfDue(web.id)
+    assert.equal(r.state(web.id), 'destroyed')
+    assert(r.logs.includes(`Retiring web machine ${web.id}: Up for 4 hours`))
+  })
+
+  it('ends a browser machine’s life at ready_at plus its hours, a NoMac one at created_at plus its session, and none for a build machine or a gone pool', () => {
+    const r = rig()
+    const web = r.machine('web', { readyAgo: HOUR, createdAgo: HOUR + 300_000 })
+    const mac = r.machine('mac', {
+      readyAgo: HOUR,
+      createdAgo: HOUR + 600_000,
+    })
+    const build = r.machine('linux')
+    assert.equal(r.pools.endOf(web.fingerprint), r.clock.now - HOUR + 4 * HOUR)
+    // NoMac's session is at most 8 hours, from its creation.
+    assert.equal(
+      r.pools.endOf(mac.fingerprint),
+      r.clock.now - HOUR - 600_000 + 8 * HOUR,
+    )
+    assert.equal(r.pools.endOf(build.fingerprint), undefined)
+    assert.equal(r.pools.endOf('fp-nobody'), undefined)
+    r.setting.pools = r.setting.pools.filter((pool) => pool.name !== 'web')
+    assert.equal(r.pools.endOf(web.fingerprint), undefined)
+  })
+
+  it('retires a busy NoMac browser machine at its session’s end, before its pool’s 24 hours', async () => {
+    const r = rig()
+    const mac = r.machine('mac', {
+      readyAgo: 8 * HOUR - 600_000,
+      createdAgo: 8 * HOUR,
+    })
+    r.busy.add(mac.fingerprint)
+    await r.pools.tick()
+    assert(r.logs.includes(`Retiring mac machine ${mac.id}: Up for 8 hours`))
+    assert.equal(r.state(mac.id), 'destroyed')
+  })
+
+  it('lists offered and leased browsers for a ready browser machine only', () => {
+    const r = rig()
+    r.machine('web')
+    r.machine('linux')
+    const listing = r.pools.listing()
+    const web = listing.find((pool) => pool.name === 'web')!
+    const linux = listing.find((pool) => pool.name === 'linux')!
+    assert.deepEqual(web.machines[0]!.browsers, {
+      offered: { ...ALL_ZERO, generic: 2 },
+      leased: { ...ALL_ZERO, generic: 1 },
+    })
+    assert.equal('browsers' in linux.machines[0]!, false)
+  })
+
+  it('a node whose link has been closed longer than ttlMinutes is no longer held by unreachable, and retires at its idle time with the no-link drain', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    r.unlinked.add(web.fingerprint)
+    // The master engine's reads name the machine's hub unreachable.
+    const hub = `hub-${web.fingerprint}`
+    let reads = 0
+    const engine: BrowserPoolsEngine = {
+      status: () => ({ state: 'running' }),
+      admin: async (_method, requestPath) => {
+        reads++
+        await Promise.resolve()
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            [requestPath.startsWith('/v1/devices') ? 'devices' : 'leases']: [],
+            unreachable: [{ hub, error: 'dial failed' }],
+          }),
+        }
+      },
+      meshEvents: (_onEvent, onOpen) => {
+        onOpen?.()
+        return () => {}
+      },
+    }
+    const pushes: string[] = []
+    const bp = new BrowserPools({
+      pools: r.pools,
+      registry: r.options.registry,
+      nodeDevices: {
+        schedulePush: (fingerprint): number => pushes.push(fingerprint),
+        pushApplied: async (): Promise<boolean> => await Promise.resolve(true),
+      },
+      now: (): number => r.clock.now,
+      log: (line): number => r.logs.push(line),
+    })
+    ;(r.options as { busy: PoolsOptions['busy'] }).busy = (
+      fingerprint,
+    ): boolean => bp.holds(fingerprint)
+    ;(r.options as { drain: PoolsOptions['drain'] }).drain = async (
+      fingerprint,
+    ): Promise<DrainAnswer> => await bp.drain(fingerprint)
+    bp.attach(engine)
+    await until(() => bp.view().at != null)
+    assert.equal(reads, 2)
+    assert(bp.view().unreachable.has(hub))
+    // Unreachable, with its link closed only now: it is held, so used now.
+    assert.equal(bp.holds(web.fingerprint), true)
+    await r.pools.tick()
+    assert.equal(r.state(web.id), 'ready')
+    const used = r.lastUsed(web.id)
+    assert.equal(used, r.clock.now)
+    // Its link stays closed past the pool's ttlMinutes: no longer held,
+    // and no longer used, so it retires idle ttlMinutes after that.
+    r.clock.now += 10 * 60_000 + 1
+    assert.equal(bp.holds(web.fingerprint), false)
+    await r.pools.tick()
+    assert.equal(r.state(web.id), 'destroyed')
+    assert(
+      r.logs.includes(
+        `Draining web machine ${web.id}: it has no link, so it has no lease to wait for`,
+      ),
+    )
+    // holds reads nothing of the engine.
+    assert.equal(reads, 2)
+    bp.stop()
   })
 })

@@ -27,6 +27,7 @@ import {
 } from '../../shared/api/testDevices.js'
 import {
   effectiveCounts,
+  END_OF_LIFE_MS,
   featureNames,
   featuresOf,
   probeWarnings,
@@ -780,7 +781,22 @@ export interface PoolMachineAnswer {
   created: number
   /** The public address it leased, in a `publicIp` pool. */
   publicAddress?: string
+  /** A ready browser pool machine's browsers, as the mesh view last listed them. */
+  browsers?: { offered: BrowserCounts; leased: BrowserCounts }
 }
+
+/**
+ * How a browser pool machine's drain before its retire went: its browsers
+ * withdrawn and no lease on it, or no link (so no lease to wait for), or
+ * the retire is held back: the drain push was not applied, a lease landed
+ * while it drained, or its leases could not be read.
+ */
+export type DrainAnswer =
+  | 'withdrawn'
+  | 'noLink'
+  | 'unapplied'
+  | 'leased'
+  | 'unread'
 
 /**
  * Why a stage waits for a pool, and whether the pool is serving it or
@@ -830,8 +846,17 @@ export interface PoolsOptions {
   vmHostArch?: (fingerprint: string) => 'x64' | 'arm64' | undefined
   /** The VM hosts' public addresses, which a `publicIp` pool's machines lease. */
   hostAddresses?: () => HostAddresses | undefined
-  /** Whether a worker is running or preparing a stage. */
+  /** Whether a worker is running or preparing a stage, or holds a browser lease. */
   busy: (fingerprint: string) => boolean
+  /**
+   * Drains a browser pool machine's node before its retire: its browsers
+   * are withdrawn, and the answer says whether the retire may go on.
+   */
+  drain?: (fingerprint: string) => Promise<DrainAnswer>
+  /** A browser pool machine's offered and leased browsers, from the mesh view. */
+  browsers?: (
+    fingerprint: string,
+  ) => { offered: BrowserCounts; leased: BrowserCounts } | undefined
   /** The master's own release on GitHub, which new machines install. */
   github?: () => { repository: string; version: string } | undefined
   /** A GitHub release's asset names; the GitHub API by default. */
@@ -1059,6 +1084,9 @@ const accountWide = (error: unknown): boolean =>
 /** The `lanes` key of a VM host account's pairing lane. */
 const pairLane = (account: string): string => `pair:${account}`
 
+/** The `lanes` key of a cloud account's browser pool machines' drains and retires. */
+const drainLane = (account: string): string => `drain:${account}`
+
 /**
  * Cloud node pools: a node type backed by machines the master creates when
  * a stage needs one and none is free, reuses across stages up to `slots` at
@@ -1102,7 +1130,9 @@ export class Pools {
    * sweeps and retires. A host's requests can take many minutes (a full
    * copy for a snapshot, a refused destroy that runs to its timeout), so
    * they run beside the pass, one lane a host, and no host holds up
-   * another's or a cloud machine's pairing.
+   * another's or a cloud machine's pairing. A cloud account's browser pool
+   * machines retire in a lane of their own too (`startDrains`): each drain
+   * waits seconds on its engine.
    */
   private readonly lanes = new Map<string, Promise<void>>()
   /** A VM host whose reconcile failed by its own answer: asked again after. */
@@ -1398,6 +1428,57 @@ export class Pools {
         )
         .all() as Array<{ fingerprint: string; pool: string }>
     ).map((row) => ({ fingerprint: row.fingerprint, pool: row.pool }))
+  }
+
+  /**
+   * When the live browser pool machine whose node this is reaches the end
+   * of its life, by the master's clock; undefined for any other node, or
+   * a machine whose pool is gone.
+   */
+  endOf(fingerprint: string): number | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed' AND browsers=1",
+      )
+      .get(fingerprint) as MachineRow | undefined
+    return row == null ? undefined : this.lifeOf(row)?.end
+  }
+
+  /**
+   * A browser pool machine's end of life and its length in hours:
+   * `ready_at` (`created_at` before it is ready) plus its pool's
+   * `maxHoursPerNode`. A NoMac session is given its `maxSeconds` when it
+   * is made, and its boot, install and pairing come out of it, so its end
+   * is `created_at` plus those. Undefined for a build machine, or one whose
+   * pool is gone. `pool` is its pool's setting, when the caller has read it.
+   */
+  private lifeOf(
+    row: MachineRow,
+    pool = this.pool(row.pool),
+  ): { end: number; hours: number } | undefined {
+    if (row.browsers !== 1) return undefined
+    if (pool == null) return undefined
+    if (pool.provider === 'nomac') {
+      const { maxSeconds } = nomacLimits(pool)
+      return {
+        end: row.created_at + maxSeconds * 1000,
+        hours: maxSeconds / 3600,
+      }
+    }
+    return {
+      end: (row.ready_at ?? row.created_at) + pool.maxHoursPerNode * 3_600_000,
+      hours: pool.maxHoursPerNode,
+    }
+  }
+
+  /**
+   * The hours of a browser pool machine that has reached the end of its
+   * life, which retires even while busy: its leases were capped to end
+   * by then. Undefined for any other machine.
+   */
+  private atLimit(row: MachineRow): number | undefined {
+    const life = this.lifeOf(row)
+    return life != null && this.now() >= life.end ? life.hours : undefined
   }
 
   /**
@@ -1969,7 +2050,8 @@ export class Pools {
    * the pools whose own counts offer it, in listed order; a pool its probe
    * record rules out is skipped with the record's reason. A pool's machines
    * being made, pairing, or ready but not yet listed (and not claimed by
-   * their retire, which drains them first) are coming: their
+   * their retire, which drains them first) are coming, unless in their
+   * last 10 minutes, when they are pushed no browser: their
    * browsers, at the pool's effective counts, are counted on first, each
    * once, so a set's waiters leave out what a more capable set's already
    * count on, and the spare browsers of machines started for a more
@@ -2006,17 +2088,22 @@ export class Pools {
         this.browserSupport(pool),
       )
       const machines = this.machines(pool.name)
-      // A ready machine its retire has claimed is draining or drained: the
-      // view lists none of its browsers, and none of them is coming.
-      const coming = machines.filter(
-        (machine) =>
-          machine.browsers === 1 &&
-          (machine.state === 'creating' ||
-            machine.state === 'pairing' ||
-            (machine.state === 'ready' &&
-              !this.retiring.has(machine.id) &&
-              (machine.fingerprint == null || !listed(machine.fingerprint)))),
-      ).length
+      const now = this.now()
+      // A ready machine its retire has claimed is draining or drained, and
+      // one in its last 10 minutes is pushed no browser: the view lists none
+      // of their browsers, and none of them is coming.
+      const coming = machines.filter((machine) => {
+        if (machine.browsers !== 1) return false
+        const life = this.lifeOf(machine, pool)
+        if (life != null && life.end - now < END_OF_LIFE_MS) return false
+        if (machine.state === 'creating' || machine.state === 'pairing')
+          return true
+        return (
+          machine.state === 'ready' &&
+          !this.retiring.has(machine.id) &&
+          (machine.fingerprint == null || !listed(machine.fingerprint))
+        )
+      }).length
       const spare = {} as BrowserCounts
       for (const set of BROWSER_SETS) spare[set] = effective[set] * coming
       state = {
@@ -3012,147 +3099,201 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
    * previous snapshot.
    */
   async retire(row: MachineRow, why: string): Promise<void> {
-    const provider = this.providerOf(this.accountOf(row))
-    if (
-      provider == null ||
-      row.provider_id == null ||
-      this.retiring.has(row.id)
-    )
-      return
-    this.retiring.add(row.id)
+    if (!this.claim(row)) return
     try {
-      this.db
-        .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
-        .run(row.id)
-      this.log(`Retiring ${row.pool} machine ${row.id}: ${why}`)
-      this.emit(row.pool, row.id, `retiring: ${why}`)
-      let clean = false
-      const link =
-        row.fingerprint == null
-          ? undefined
-          : this.options.registry.link(row.fingerprint)
-      // A VM host's snapshot is cloned again, so the guest's machine
-      // identity goes too: on the worker's own scrub, else over SSH.
-      const clone = hostOf(this.accountOf(row)) != null
-      if (link != null)
-        try {
-          const scrub = (await link.request(
-            'node.scrub',
-            clone ? { clone: true } : {},
-            120_000,
-          )) as { removed?: string[]; remaining: string[] }
-          clean = scrub.remaining.length === 0
-          if (!clean)
-            this.log(
-              `Machine ${row.id} kept ${scrub.remaining.join(', ')}; it is not snapshotted`,
-            )
-          else if (
-            clone &&
-            scrub.removed?.includes('machine-id') !== true &&
-            provider.resetIdentity != null
-          )
-            await provider.resetIdentity(row.provider_id)
-        } catch (error) {
-          clean = false
-          this.log(
-            `Machine ${row.id} did not scrub: ${(error as Error).message}`,
-          )
-        }
-      // A node a person already removed stays removed.
-      if (
-        row.fingerprint != null &&
-        this.options.registry.get(row.fingerprint) != null
-      )
-        this.options.registry.remove(row.fingerprint)
-      await provider.powerOff(row.provider_id).catch(() => undefined)
-      // A provider without snapshots (NoMac) just stops the machine. A
-      // machine its pool would not make now (the pool is gone, starts from
-      // another image or is on another account) leaves nothing for a next
-      // machine.
-      const pool = this.pool(row.pool)
-      if (
-        clean &&
-        provider.supportsSnapshots !== false &&
-        pool != null &&
-        this.accountOf(row) === pool.account &&
-        (row.image == null || row.image === pool.image)
-      ) {
-        this.db
-          .prepare("UPDATE cloud_machines SET state='snapshotting' WHERE id=?")
-          .run(row.id)
-        try {
-          const snapshot = await provider.snapshot(
-            row.provider_id,
-            `${this.tag()}-${row.pool}-${new Date(this.now()).toISOString().replace(/[:.]/g, '-')}`,
-          )
-          // Only this account's and image's: a pool that moved leaves its
-          // old account's snapshots to the sweep, through their own
-          // provider, as it does an earlier image's.
-          const previous = this.db
-            .prepare(
-              'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND (image IS NULL OR image=?) AND deleted_at IS NULL',
-            )
-            .all(row.pool, this.accountOf(row) ?? null, pool.image) as Array<{
-            id: number
-            provider_id: string
-          }>
-          this.db
-            .prepare(
-              'INSERT INTO cloud_snapshots(pool,account,provider_id,source_machine,size_gb,version,image,created_at) VALUES(?,?,?,?,?,?,?,?)',
-            )
-            .run(
-              row.pool,
-              this.accountOf(row) ?? null,
-              snapshot.id,
-              row.id,
-              snapshot.sizeGb,
-              this.options.github?.()?.version ?? '',
-              row.image,
-              this.now(),
-            )
-          // One not deleted now stays live, and the sweep deletes it:
-          // a newer one replaced it.
-          for (const old of previous) {
-            try {
-              await provider.deleteSnapshot(old.provider_id)
-            } catch (error) {
-              this.log(
-                `The ${row.pool} snapshot ${old.provider_id} was not deleted: ${(error as Error).message}`,
-              )
-              continue
-            }
-            this.db
-              .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
-              .run(this.now(), old.id)
-          }
-        } catch (error) {
-          this.log(
-            `Snapshot of machine ${row.id} failed; the previous snapshot stays: ${(error as Error).message}`,
-          )
-        }
-      }
-      // A destroy that fails leaves the machine `retiring`, with why, to
-      // the stray sweep, which asks again while the failure is transient:
-      // the pass goes on, and the machine still counts until it is gone.
-      try {
-        await provider.destroy(row.provider_id)
-        this.destroyed(row.id, 'destroy')
-        this.emit(row.pool, row.id, `destroyed: ${why}`)
-      } catch (error) {
-        const failed = (error as Error).message
-        this.db
-          .prepare(
-            "UPDATE cloud_machines SET state='retiring',error=? WHERE id=?",
-          )
-          .run(failed, row.id)
-        const account = this.accountOf(row)
-        if (account != null)
-          this.strays.set(row.provider_id, { account, row: row.id })
-        this.log(`Machine ${row.id} was not destroyed: ${failed}`)
-      }
+      if (!(await this.drained(row))) return
+      await this.retireClaimed(row, why)
     } finally {
       this.retiring.delete(row.id)
     }
+  }
+
+  /** Marks a machine retiring in this master, unless it already is or cannot be. */
+  private claim(row: MachineRow): boolean {
+    if (
+      this.providerOf(this.accountOf(row)) == null ||
+      row.provider_id == null ||
+      this.retiring.has(row.id)
+    )
+      return false
+    this.retiring.add(row.id)
+    return true
+  }
+
+  /** The rest of `retire`, once the machine is claimed and drained. */
+  private async retireClaimed(row: MachineRow, why: string): Promise<void> {
+    const provider = this.providerOf(this.accountOf(row))
+    if (provider == null || row.provider_id == null) return
+    this.db
+      .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+      .run(row.id)
+    this.log(`Retiring ${row.pool} machine ${row.id}: ${why}`)
+    this.emit(row.pool, row.id, `retiring: ${why}`)
+    let clean = false
+    const link =
+      row.fingerprint == null
+        ? undefined
+        : this.options.registry.link(row.fingerprint)
+    // A VM host's snapshot is cloned again, so the guest's machine
+    // identity goes too: on the worker's own scrub, else over SSH.
+    const clone = hostOf(this.accountOf(row)) != null
+    if (link != null)
+      try {
+        const scrub = (await link.request(
+          'node.scrub',
+          clone ? { clone: true } : {},
+          120_000,
+        )) as { removed?: string[]; remaining: string[] }
+        clean = scrub.remaining.length === 0
+        if (!clean)
+          this.log(
+            `Machine ${row.id} kept ${scrub.remaining.join(', ')}; it is not snapshotted`,
+          )
+        else if (
+          clone &&
+          scrub.removed?.includes('machine-id') !== true &&
+          provider.resetIdentity != null
+        )
+          await provider.resetIdentity(row.provider_id)
+      } catch (error) {
+        clean = false
+        this.log(`Machine ${row.id} did not scrub: ${(error as Error).message}`)
+      }
+    // A node a person already removed stays removed.
+    if (
+      row.fingerprint != null &&
+      this.options.registry.get(row.fingerprint) != null
+    )
+      this.options.registry.remove(row.fingerprint)
+    await provider.powerOff(row.provider_id).catch(() => undefined)
+    // A provider without snapshots (NoMac) just stops the machine. A
+    // machine its pool would not make now (the pool is gone, starts from
+    // another image or is on another account) leaves nothing for a next
+    // machine.
+    const pool = this.pool(row.pool)
+    if (
+      clean &&
+      provider.supportsSnapshots !== false &&
+      pool != null &&
+      this.accountOf(row) === pool.account &&
+      (row.image == null || row.image === pool.image)
+    ) {
+      this.db
+        .prepare("UPDATE cloud_machines SET state='snapshotting' WHERE id=?")
+        .run(row.id)
+      try {
+        const snapshot = await provider.snapshot(
+          row.provider_id,
+          `${this.tag()}-${row.pool}-${new Date(this.now()).toISOString().replace(/[:.]/g, '-')}`,
+        )
+        // Only this account's and image's: a pool that moved leaves its
+        // old account's snapshots to the sweep, through their own
+        // provider, as it does an earlier image's.
+        const previous = this.db
+          .prepare(
+            'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND (image IS NULL OR image=?) AND deleted_at IS NULL',
+          )
+          .all(row.pool, this.accountOf(row) ?? null, pool.image) as Array<{
+          id: number
+          provider_id: string
+        }>
+        this.db
+          .prepare(
+            'INSERT INTO cloud_snapshots(pool,account,provider_id,source_machine,size_gb,version,image,created_at) VALUES(?,?,?,?,?,?,?,?)',
+          )
+          .run(
+            row.pool,
+            this.accountOf(row) ?? null,
+            snapshot.id,
+            row.id,
+            snapshot.sizeGb,
+            this.options.github?.()?.version ?? '',
+            row.image,
+            this.now(),
+          )
+        // One not deleted now stays live, and the sweep deletes it:
+        // a newer one replaced it.
+        for (const old of previous) {
+          try {
+            await provider.deleteSnapshot(old.provider_id)
+          } catch (error) {
+            this.log(
+              `The ${row.pool} snapshot ${old.provider_id} was not deleted: ${(error as Error).message}`,
+            )
+            continue
+          }
+          this.db
+            .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
+            .run(this.now(), old.id)
+        }
+      } catch (error) {
+        this.log(
+          `Snapshot of machine ${row.id} failed; the previous snapshot stays: ${(error as Error).message}`,
+        )
+      }
+    }
+    // A destroy that fails leaves the machine `retiring`, with why, to
+    // the stray sweep, which asks again while the failure is transient:
+    // the pass goes on, and the machine still counts until it is gone.
+    try {
+      await provider.destroy(row.provider_id)
+      this.destroyed(row.id, 'destroy')
+      this.emit(row.pool, row.id, `destroyed: ${why}`)
+    } catch (error) {
+      const failed = (error as Error).message
+      this.db
+        .prepare(
+          "UPDATE cloud_machines SET state='retiring',error=? WHERE id=?",
+        )
+        .run(failed, row.id)
+      const account = this.accountOf(row)
+      if (account != null)
+        this.strays.set(row.provider_id, { account, row: row.id })
+      this.log(`Machine ${row.id} was not destroyed: ${failed}`)
+    }
+  }
+
+  /**
+   * A browser pool machine's drain before its retire, while its row is
+   * still `ready`: true when the retire goes on. A drain that withdrew
+   * its browsers with no lease on it, or found no link, goes on; one whose
+   * push was not applied, that a lease landed in, or whose leases could
+   * not be read, puts the retire off to a later pass, unless the machine
+   * is at its hard limit. Any other machine goes on at once.
+   */
+  private async drained(row: MachineRow): Promise<boolean> {
+    const drain = this.options.drain
+    if (row.browsers !== 1 || row.fingerprint == null || drain == null)
+      return true
+    const limit = this.atLimit(row)
+    const answer = await drain(row.fingerprint).catch(
+      (): DrainAnswer => 'unread',
+    )
+    const machine = `${row.pool} machine ${row.id}`
+    if (answer === 'noLink')
+      this.log(
+        `Draining ${machine}: it has no link, so it has no lease to wait for`,
+      )
+    else if (answer === 'withdrawn')
+      this.log(`Draining ${machine}: its browsers are withdrawn`)
+    else {
+      const held = {
+        unapplied: 'its drain push was not applied',
+        leased: 'a lease landed while it drained',
+        unread: 'its leases could not be read',
+      }[answer]
+      if (limit == null) {
+        this.log(
+          `Retire of ${machine} ${answer === 'leased' ? 'cancelled' : 'put off'}: ${held}`,
+        )
+        return false
+      }
+      this.log(
+        `Retire of ${machine} goes on at its ${limit}-hour limit: ${held}`,
+      )
+    }
+    // The drain took seconds: a machine that left `ready` meanwhile stays as it is.
+    return this.machineRow(row.id)?.state === 'ready'
   }
 
   /** One pass: pair booting machines, track use, retire idle ones, keep the firewall and budget current. */
@@ -3203,6 +3344,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     const cloud = (account: string): boolean => hostOf(account) == null
     const retires = new Map<string, MachineRow[]>()
     const pairs = new Map<string, MachineRow[]>()
+    const drains = new Map<string, Array<{ row: MachineRow; why: string }>>()
     // Before the early return: the last pool's snapshots outlive its last
     // machine, and with them every account.
     await this.dropGoneSnapshots(cloud)
@@ -3247,13 +3389,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         continue
       }
       if (row.state !== 'ready' || row.fingerprint == null) continue
-      if (this.options.busy(row.fingerprint)) {
-        this.db
-          .prepare('UPDATE cloud_machines SET last_used=? WHERE id=?')
-          .run(this.now(), row.id)
-        continue
-      }
-      const why = this.retireReason(row, overBudget)
+      const why = this.retireWhy(row, row.fingerprint, overBudget)
       if (why == null) continue
       const account = this.accountOf(row)
       // A VM host's machine retires in its lane, once the lane is free.
@@ -3262,9 +3398,64 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           retires.set(account, [...(retires.get(account) ?? []), row])
         continue
       }
+      // A browser pool machine's drain waits seconds on its engine, so
+      // it retires off the pass, in its account's drain lane.
+      if (account != null && this.drainsFirst(row)) {
+        if (!this.lanes.has(drainLane(account)))
+          drains.set(account, [...(drains.get(account) ?? []), { row, why }])
+        continue
+      }
       await this.retire(row, why)
     }
     this.startLanes(retires, pairs)
+    this.startDrains(drains)
+  }
+
+  /** Whether a machine's retire starts with a drain (`drained`). */
+  private drainsFirst(row: MachineRow): boolean {
+    return (
+      row.browsers === 1 &&
+      row.fingerprint != null &&
+      this.options.drain != null
+    )
+  }
+
+  /**
+   * Starts a drain lane for each cloud account with browser pool machines
+   * to retire and none running. Their drains run together, so N machines
+   * wait out the engine's config cache once, not N times; then the drained
+   * ones retire one at a time, as the pass retires its own, so one pool's
+   * snapshots do not race.
+   */
+  private startDrains(
+    drains: Map<string, Array<{ row: MachineRow; why: string }>>,
+  ): void {
+    if (this.stopped) return
+    for (const [account, chosen] of drains) {
+      const key = drainLane(account)
+      if (this.lanes.has(key)) continue
+      const lane = (async (): Promise<void> => {
+        const claimed = chosen.filter(({ row }) => this.claim(row))
+        try {
+          const goes = await Promise.all(
+            claimed.map(async ({ row }) => await this.drained(row)),
+          )
+          for (const [index, { row, why }] of claimed.entries()) {
+            if (this.stopped) return
+            if (goes[index] === true) await this.retireClaimed(row, why)
+          }
+        } finally {
+          for (const { row } of claimed) this.retiring.delete(row.id)
+        }
+      })()
+        .catch((error: unknown) =>
+          this.log(
+            `Retiring account ${account}'s browser machines failed: ${(error as Error).message}`,
+          ),
+        )
+        .finally(() => this.lanes.delete(key))
+      this.lanes.set(key, lane)
+    }
   }
 
   /** Why an idle ready machine retires now, if it does. */
@@ -3281,6 +3472,9 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     const idle = this.now() - (row.last_used ?? row.ready_at ?? row.created_at)
     if (idle >= pool.ttlMinutes * 60_000)
       return `Idle for ${pool.ttlMinutes} minutes`
+    // A browser pool machine's life may end before this (NoMac's session).
+    const limit = this.atLimit(row)
+    if (limit != null) return `Up for ${limit} hours`
     const age = this.now() - (row.ready_at ?? row.created_at)
     if (age >= pool.maxHoursPerNode * 3_600_000)
       return `Up for ${pool.maxHoursPerNode} hours`
@@ -3364,15 +3558,29 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
   private async retireIfDue(id: number): Promise<void> {
     const row = this.machineRow(id)
     if (row?.state !== 'ready' || row.fingerprint == null) return
-    if (this.options.busy(row.fingerprint)) {
-      this.db
-        .prepare('UPDATE cloud_machines SET last_used=? WHERE id=?')
-        .run(this.now(), row.id)
-      return
-    }
     // The budget retires no VM host's machine (`retireReason`).
-    const why = this.retireReason(row, false)
+    const why = this.retireWhy(row, row.fingerprint, false)
     if (why != null) await this.retire(row, why)
+  }
+
+  /**
+   * Why a ready machine retires now, if it does. A busy one is used now,
+   * so its idle time starts again, and it stays, unless it is a browser
+   * pool machine at its hard limit, whose leases were capped to end by
+   * then. An outdated machine retires only once idle.
+   */
+  private retireWhy(
+    row: MachineRow,
+    fingerprint: string,
+    overBudget: boolean,
+  ): string | undefined {
+    if (!this.options.busy(fingerprint))
+      return this.retireReason(row, overBudget)
+    this.db
+      .prepare('UPDATE cloud_machines SET last_used=? WHERE id=?')
+      .run(this.now(), row.id)
+    const limit = this.atLimit(row)
+    return limit == null ? undefined : `Up for ${limit} hours`
   }
 
   /**
@@ -3641,6 +3849,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           .filter((machine) => machine.pool === pool.name)
           .map((machine): PoolMachineAnswer => {
             const publicAddress = leases.get(String(machine.id))
+            const browsers =
+              machine.state === 'ready' &&
+              machine.browsers === 1 &&
+              machine.fingerprint != null
+                ? this.options.browsers?.(machine.fingerprint)
+                : undefined
             return {
               id: machine.id,
               state: machine.state,
@@ -3650,6 +3864,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
                 : { name: machine.provider_id }),
               created: machine.created_at,
               ...(publicAddress == null ? {} : { publicAddress }),
+              ...(browsers == null ? {} : { browsers }),
             }
           }),
       }
