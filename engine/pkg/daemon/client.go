@@ -615,12 +615,22 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) *
 }
 
 func (c *Client) callWithLease(ctx context.Context, method, path string, body, out any, lease string) *Error {
+	var set http.Header
+	if lease != "" {
+		set = http.Header{HeaderLease: {lease}}
+	}
+	return c.callWithHeaders(ctx, method, path, body, out, set)
+}
+
+// callWithHeaders is call with set's headers on the request, in place of
+// any the client would send under the same names.
+func (c *Client) callWithHeaders(ctx context.Context, method, path string, body, out any, set http.Header) *Error {
 	req, err := c.newRequest(ctx, method, path, body)
 	if err != nil {
 		return WrapErr(CodeUsage, err)
 	}
-	if lease != "" {
-		req.Header.Set(HeaderLease, lease)
+	for k, v := range set {
+		req.Header[http.CanonicalHeaderKey(k)] = v
 	}
 	resp, e := c.do(req)
 	if e != nil {
@@ -1534,12 +1544,37 @@ func boxSize(b []byte) (int, bool) {
 
 // AcquireLease takes a lease (POST /v1/leases).
 func (c *Client) AcquireLease(ctx context.Context, req LeaseRequest) (*LeaseResult, error) {
+	return c.AcquireLeaseKeyed(ctx, req, "")
+}
+
+// AcquireLeaseKeyed is AcquireLease under the X-Maestro-Request-Id
+// requestID ("" for one of the client's own), kept across the client's own
+// retries: a retry after a dropped connection joins the request the
+// daemon, or a Mason master's browser lease wait, already holds under that
+// id, and LeaseWait reads that wait by it.
+func (c *Client) AcquireLeaseKeyed(ctx context.Context, req LeaseRequest, requestID string) (*LeaseResult, error) {
 	req.Device = c.qualify(req.Device)
+	var set http.Header
+	if requestID != "" {
+		set = http.Header{HeaderRequestID: {requestID}}
+	}
 	var out LeaseResult
-	if e := c.call(ctx, http.MethodPost, "/v1/leases", req, &out); e != nil {
+	if e := c.callWithHeaders(ctx, http.MethodPost, "/v1/leases", req, &out, set); e != nil {
 		return nil, e
 	}
 	return &out, nil
+}
+
+// LeaseWait is what a selector lease sent under requestID waits on at a
+// Mason master (GET /v1/leases/waits/{id}): NOT_FOUND once it no longer
+// waits, and a daemon's "no route" (USAGE) from a target that is not a
+// master.
+func (c *Client) LeaseWait(ctx context.Context, requestID string) (*LeaseWait, error) {
+	var out LeaseWaitResult
+	if e := c.call(ctx, http.MethodGet, "/v1/leases/waits/"+url.PathEscape(requestID), nil, &out); e != nil {
+		return nil, e
+	}
+	return &out.Wait, nil
 }
 
 // Reserve reserves a device for a window that starts later (POST

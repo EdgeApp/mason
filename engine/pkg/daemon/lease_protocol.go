@@ -96,9 +96,18 @@ type LeaseSelector struct {
 	// videoDecode, hevc; browser.go). Only browsers carry features, so a
 	// selector naming any picks a browser, the least capable that matches.
 	Features []string `json:"features,omitempty"`
+	// WaitSec is how long a browser lease waits on a Mason master for a
+	// browser pool machine to offer a matching browser: 0 to 1800 seconds,
+	// default 600 there. It is lease-only and read only by a Mason
+	// master's entry, which removes it before the lease reaches its
+	// engine; a hub ignores it, and so does a reservation, whose request
+	// shares this type. A pointer, so that 0 is sent and an unset wait is
+	// not.
+	WaitSec *int `json:"waitSec,omitempty"`
 }
 
-// IsZero reports whether the selector names nothing.
+// IsZero reports whether the selector names a device. WaitSec is not
+// part of the choice and is ignored.
 func (sel LeaseSelector) IsZero() bool {
 	return sel.Platform == "" && sel.Kind == "" && sel.Name == "" && sel.OSVersion == "" && sel.Hub == "" &&
 		sel.Location == "" && sel.Provider == "" && sel.OSVersionMin == "" && sel.OSVersionMax == "" && !sel.Boot &&
@@ -153,6 +162,26 @@ type LeaseResult struct {
 	DeviceMinutes *cloudprov.DeviceMinutes `json:"deviceMinutes,omitempty"`
 }
 
+// LeaseWait is a Mason master's browser lease wait, as GET
+// /v1/leases/waits/{request id} answers it (its LeaseWait type).
+type LeaseWait struct {
+	// Reason is what the lease waits on now: "Starting 1 <pool> machine",
+	// "Waiting for a <pool> machine to start", ….
+	Reason string `json:"reason"`
+	// Pool is the browser pool it waits on, when one serves it.
+	Pool string `json:"pool,omitempty"`
+	// WaitedSec is how long it has waited; Deadline (RFC 3339) when it
+	// stops waiting.
+	WaitedSec int    `json:"waitedSec"`
+	Deadline  string `json:"deadline,omitempty"`
+}
+
+// LeaseWaitResult answers GET /v1/leases/waits/{request id}.
+type LeaseWaitResult struct {
+	Envelope
+	Wait LeaseWait `json:"wait"`
+}
+
 // LeasesResult answers GET /v1/leases.
 type LeasesResult struct {
 	Envelope
@@ -182,6 +211,7 @@ type ReservationRequest struct {
 }
 
 // String renders the selector for messages: {platform=ios kind=simulator}.
+// WaitSec is not part of the choice and is left out.
 func (sel LeaseSelector) String() string {
 	var parts []string
 	for _, kv := range [][2]string{{"platform", sel.Platform}, {"kind", sel.Kind}, {"name", sel.Name}, {"osVersion", sel.OSVersion},

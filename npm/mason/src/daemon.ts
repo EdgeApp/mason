@@ -180,8 +180,12 @@ export interface LeaseOptions {
 export interface ReserveOptions {
   /** The device to reserve, by id, as for `lease()`. */
   device?: string
-  /** Or the first device that matches and is free for the whole window (ready now; never booted, an emulator or a cloud device). */
-  select?: Omit<LeaseSelector, 'boot' | 'location' | 'provider'>
+  /**
+   * Or the first device that matches and is free for the whole window
+   * (ready now; never booted, an emulator or a cloud device). A
+   * reservation never waits, so it takes no `waitSec`.
+   */
+  select?: Omit<LeaseSelector, 'boot' | 'location' | 'provider' | 'waitSec'>
   /**
    * The window's start: a Date or an RFC 3339 string, at most the hub's
    * lead ahead (24 hours by default). This machine's clock goes with it,
@@ -199,6 +203,15 @@ export interface ReserveOptions {
   description?: string
   signal?: AbortSignal
 }
+
+/**
+ * `npm run typecheck` fails when `ReserveOptions.select` takes `waitSec`:
+ * only a lease waits. A type alone, so nothing of it is emitted.
+ */
+type ReserveSelectRefusesWaitSec<T extends true> = T
+type _ReserveSelectWaitSecCheck = ReserveSelectRefusesWaitSec<
+  'waitSec' extends keyof NonNullable<ReserveOptions['select']> ? false : true
+>
 
 export interface ClaimOptions {
   /** How to attach the device (default `{}`); `false` only takes the lease. */
