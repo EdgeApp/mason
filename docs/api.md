@@ -1709,26 +1709,27 @@ Pools live in the `cloud` settings area beside the monthly budget.
 
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`).                 | `settings.read`   |
+| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`, and a browser pool machine's `browsers`), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
 | `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
-| `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
-| `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
+| `POST /api/v2/cloud/pools`         | Adds a pool. 201, with a browser pool's `warnings` (below).                                                       | `settings.change` |
+| `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name. Answers a browser pool's `warnings` too.                                      | `settings.change` |
 | `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire without a snapshot, then its snapshots are deleted.                           | `settings.change` |
 
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |
 | `name`                    | required: a slug of lowercase letters, digits and dashes, up to 40    |
-| `type`                    | the node type its machines serve, a slug (left out: the pool's own when it exists, else `on-prem` on a VM host, `cloud` on a cloud account) |
+| `type`                    | the node type its machines serve, a slug (left out: the pool's own when it exists, else `on-prem` on a VM host, `cloud` on a cloud account; a browser pool's own when it was one, else `browsers`) |
 | `account`                 | required: a cloud account ID, or `host:<fingerprint>` for a VM host (below) |
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
-| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup) |
+| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool) |
 | `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
 | `maxHoursPerNode`         | 1–720 (default 24); NoMac 1–8 (default 8)                             |
 | `publicIp`                | a Proxmox pool's only: `true` gives each machine one of its node's public addresses (below); default off |
+| `browsers`                | browsers per machine by set, `{ "generic", "gpu", "videoDecode", "hevc" }`, each a whole number from 0 to 16 (a set left out is 0); a count above 0 makes it a browser pool (below) |
 
 Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
@@ -1822,6 +1823,136 @@ export const pool: Pool = {
       address: "vm:mason-pool-ab12cd34ef-pve-public-41:9310",
       name: "mason-pool-ab12cd34ef-pve-public-41",
       publicAddress: "198.51.100.136",
+    },
+  ],
+};
+```
+
+**A browser pool.** A pool saved with a `browsers` count above 0 is a
+browser pool. Each of its machines offers that many headless Chrome
+browsers of each set (section 18, [Browsers](#browsers)) to the mesh, and
+runs no build or setup stage. Its machines start when a browser lease
+waits on the master for a browser of a set it offers (section 18,
+[Browser leases that wait](#browser-leases-that-wait)), never for a stage:
+no stage's entry and no setup asks a browser pool. It works on every
+provider: DigitalOcean and NoMac machines are paid and count toward the
+budget, Tart and Proxmox machines are free.
+
+- It carries no `builder` or `setup` label, or is 400:
+  `Pool <name>: a pool with browsers runs no builds; remove the builder and setup labels`.
+  Sent without `labels` it has none. Sent without `type`, a new pool, or a build
+  pool turned into a browser pool, takes the type `browsers`, and a stored
+  browser pool keeps its own. The dashboard sends neither for a browser
+  pool.
+- A count outside 0–16 is 400
+  `Pool <name>: browsers.gpu is a whole number from 0 to 16`, and a key
+  that is not a set is 400
+  `Pool <name>: browsers.<key> is not a browser set; the sets are generic, gpu, videoDecode, hevc`.
+  A pool sent with every count at 0 stores no `browsers` and is a build
+  pool.
+- A pool whose machines are live cannot change between a build pool and a
+  browser pool, and a removed pool's name cannot come back with the other
+  role while its machines live: 400
+  `Pool <name>: it has <n> live machines; wait for them to retire before changing whether it offers browsers`.
+- Its machines pair with 0 slots, so the scheduler places no stage on them.
+  A Linux machine's first boot also installs the libraries Chrome needs,
+  with apt or dnf. Each machine's node takes its browser counts from the
+  pool, and a save of the pool pushes them again to every ready machine.
+  Such a node's `GET /api/v2/nodes/:fingerprint/browsers` answers
+  `pool: "<pool>"`, and its `PUT` is 409
+  `<node> takes its browsers from the <pool> pool; change the pool`. A
+  machine whose pool is removed offers no browser and retires once it
+  holds no lease.
+
+**What its machines offer.** Each machine's engine probes its browser as
+any node's does (section 18, Browsers). The pool keeps the last finished
+probe of a machine made from its current image and size as
+`browserProbe`: `supported`, the sets the probe detects every feature of;
+`browser`, the browser's version; and `at`, when the probe ended. A probe
+that `failed` (no launch answered) is not kept. A pool saved with another
+image or size drops it. A set the record does not support is withdrawn by
+the machines' engines, and a lease for it starts none of the pool's
+machines. A record that found no browser at all holds only while a machine
+made before it lives: once those are gone, a lease starts one machine, and
+its own probe decides. Saving a pool that asks for such a set still
+succeeds, and the `POST` or `PUT` answer carries `warnings`:
+
+```json
+{
+  "name": "pve-browsers",
+  "type": "browsers",
+  "labels": [],
+  "browsers": { "generic": 2, "gpu": 1, "videoDecode": 0, "hevc": 0 },
+  "warnings": [
+    "The pve-browsers pool’s machines last offered Generic only (no GPU), so its GPU browsers will not be offered"
+  ],
+  "…": "…"
+}
+```
+
+**Each machine's browsers.** A ready machine of a browser pool is listed
+with `browsers: { offered, leased }`, each set's count as the mesh lists
+the machine's engine: the browsers it offers now, and those held by a
+lease or by a reservation whose window has not begun. The listing reads
+them from the master's view of the mesh, which it keeps while a browser
+pool exists, and makes no read of its own.
+
+**Busy, drain and retire.** A machine with a browser under a lease, or
+under a reservation whose window has not begun, is busy and does not
+retire idle; its idle time starts when its last lease ends. So is one the
+master cannot read the leases of (its view of the mesh failed or is over
+2 minutes old, or the machine's hub is unreachable), until its link has
+been closed for longer than `ttlMinutes`. Before a machine retires, it
+drains: its counts are pushed as 0, and once its node has applied that
+push the master waits 2 s and reads its leases. A lease found then
+cancels the retire, and the counts are pushed back (`Retire of <pool>
+machine <id> cancelled: a lease landed while it drained`); a push not
+applied puts the retire off to the next pass. A machine with no link to
+the master has no lease to wait for and retires at once.
+
+**End of life.** A machine's life ends `maxHoursPerNode` after it was
+ready; a NoMac machine's ends with its session, `maxHoursPerNode` after it
+was made. With under 10 minutes left it offers no new browser. Every
+lease and reservation on it ends before then: its node's
+`leaseMaxSeconds` is its remaining life less 8 minutes (60 s at least),
+pushed again as it shrinks, and a reservation may start at most a minute
+ahead. When its life ends it retires, busy or not.
+
+```ts
+import type { Pool } from "@mason/api";
+
+export const browserPool: Pool = {
+  name: "pve-browsers",
+  type: "browsers",
+  account: "host:3f2a9c1d",
+  provider: "proxmox",
+  region: "local",
+  size: "1c-2g-20d",
+  image: "9000",
+  labels: [],
+  maxNodes: 2,
+  slots: 1,
+  ttlMinutes: 30,
+  maxHoursPerNode: 24,
+  cpus: 1,
+  memoryGb: 2,
+  diskGb: 20,
+  browsers: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+  browserProbe: {
+    supported: ["generic"],
+    browser: "Chrome/131.0.6778.86",
+    at: 1793450000000,
+  },
+  machines: [
+    {
+      id: 52,
+      state: "ready",
+      address: "vm:mason-pool-ab12cd34ef-pve-browsers-52:9310",
+      name: "mason-pool-ab12cd34ef-pve-browsers-52",
+      browsers: {
+        offered: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+        leased: { generic: 1, gpu: 0, videoDecode: 0, hevc: 0 },
+      },
     },
   ],
 };
@@ -3387,7 +3518,9 @@ by `select` with `features`: of the free browsers that have every feature
 asked, the least capable is taken, first on the node asked and then across
 the mesh, so a `gpu` lease never gets a Generic browser and leaves the HEVC
 ones for the leases that need them. A lease whose matches are all held is
-`DEVICE_IN_USE`.
+`DEVICE_IN_USE`. On the master, a browser lease that finds no free match
+can wait while a browser pool starts a machine that offers one
+([Browser leases that wait](#browser-leases-that-wait), below).
 
 ```sh
 curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
@@ -4581,6 +4714,151 @@ count, so they are not in the node's `discovered` devices. Each lease runs
 the browser with a fresh profile, deleted when the lease ends. A browser is
 leased like any device, by id or by `select.features` (Test devices,
 above).
+
+**A browser pool machine.** The node of a browser pool's machine
+(section 9, A browser pool) takes its counts from its pool, not from its
+own settings. Its view answers `pool` with the pool's name and the pool's
+counts in `sets`, and its `PUT` is 409 `<node> takes its browsers from the
+<pool> pool; change the pool`. Re-check works as on any node. The node's
+own settings are kept, and apply again if it stops being a pool machine.
+
+### Browser leases that wait
+
+On the master, a lease that asks for a browser by selector can wait for a
+browser pool (section 9, A browser pool) to start a machine that offers
+one. It applies to a `POST leases` with no `device` whose `select` asks
+only for a browser: `features` not empty or `platform` `web`, `kind`
+absent or `browser`, and none of `name`, `osVersion`, `osVersionMin`,
+`osVersionMax`, `hub`, `location`, `provider` or `boot`. Every other lease
+and every reservation go to the engine once, as before, with no time limit
+(a client that leaves ends the engine's request), and so does every lease
+sent to a host or a worker.
+
+`select.waitSec` is how long the lease may wait: a whole number of
+seconds from 0 to 1800, 600 when left out. Any other value is 400 with
+`{"ok": false, "error": {"code": "USAGE", "message": "select.waitSec is a
+whole number of seconds from 0 to 1800"}}`. The master removes `waitSec`
+from every lease body before its engine reads it, and a reservation's is
+ignored.
+
+```sh
+curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -H 'X-Maestro-Request-Id: ci-42-browser' \
+  -d '{"select": {"platform": "web", "waitSec": 900}, "holder": "ci run 42"}'
+```
+
+**How a lease waits.**
+
+1. The master sends the lease to its engine, which places it on the least
+   capable free matching browser in the mesh, as for any lease. A grant,
+   or any answer but a miss, is the answer.
+2. A miss (`DEVICE_NOT_FOUND` or `DEVICE_IN_USE`) waits when a browser
+   pool's counts offer the lease's set and `waitSec` is above 0, unless
+   the 404 or 403 below applies; otherwise the miss is the answer. The
+   lease's set is the least capable set whose features cover every one of
+   `select.features` (`generic` for `platform` `web` alone), and a pool's
+   counts offer it when one of them, for that set or a more capable one,
+   is above 0.
+3. While leases wait, the master starts as many machines of the matching
+   pools as they need, passing over a pool whose probe record rules the
+   set out: the most capable set's leases first, each pool in the order
+   the pools are listed, counting the browsers of every machine
+   already starting, each pool within its `maxNodes` (a pool at its limit
+   passes the rest to the next), its host, and for a paid pool the
+   monthly budget. A running machine with a free browser of the set takes
+   the lease, and nothing new starts.
+4. Each time the mesh lists more free browsers, the master sends the
+   waiting leases again, each set's in the order they came, one for each
+   free browser that matches, and every 5 s while any waits. The first
+   grant is the lease's answer, the engine's 200 as for any lease.
+5. When no pool's counts offer the set any more (its pool removed, or
+   saved without the set), each lease waiting for it is sent once more at
+   once, and that answer ends its wait, as a new lease is answered.
+
+The caller is read again before each try: each try goes with the
+permissions the caller's key or account has then, and only a caller that
+still has `testDevices.cloud` starts a paid machine.
+
+The client's connection stays open while the lease waits. A client that
+disconnects ends its wait, once any try under way for it has returned:
+until then the same request id sent again joins the wait, and gets that
+try's grant. The same request id sent within 10 minutes of a wait that
+ended this way goes on from that wait's next try. A machine already
+started for it stays, and retires idle as usual.
+
+**Paid machines.** Starting a DigitalOcean or NoMac machine for a lease
+needs `testDevices.cloud`; a Tart or Proxmox machine needs only
+`testDevices.lease`. A caller without `testDevices.cloud` still waits for
+free pools' machines and for running machines' browsers, and starts no
+paid machine.
+
+**Answers that end or refuse a wait.** Each is the engine's envelope, with
+`X-Maestro-Error-Code` set to its code:
+
+| Status | Code               | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, `The monthly cloud budget of $<n> is spent`, or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                              |
+| 503    | `BUSY`             | `Too many browser leases are waiting (<n>); try again later`: 20 of the caller's leases, or 200 in all, already wait. `details` has `set`.                                                                                                                                                                                                                                                                                                                          |
+| 503    | `BUSY`             | `The master is shutting down`, to every waiting lease. The same request id sent again starts a new wait on the restarted master.                                                                                                                                                                                                                                                                                                                                    |
+| 404    | `DEVICE_NOT_FOUND` | Every pool whose counts offer the set is ruled out by its probe record, with the first one's reason: `The do-browsers pool's machines offer Generic only (no GPU)`, `The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack`, or `The <pool> pool's machines found no browser`. `details` has `pool` and `set`. It is answered at once, and to a waiting lease when a first probe rules out the last pool it waited on. |
+| 403    | `FORBIDDEN`        | The pools that offer the set are all paid, the caller lacks `testDevices.cloud`, and none of their running machines offers the set: `Starting a <pool> machine needs the testDevices.cloud permission`. `details` has `pool` and `set`.                                                                                                                                                                                                                             |
+| 403    | `FORBIDDEN`        | `This caller may no longer lease test devices`: while the lease waited, its key was revoked or expired, its account disabled or removed, or its role or key lost `testDevices.lease`. `details` has `set`.                                                                                                                                                                                                                                                          |
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "BUSY",
+    "message": "The pve-browsers pool is at its 2-machine limit",
+    "details": { "pool": "pve-browsers", "set": "generic", "waitedSec": 600 }
+  }
+}
+```
+
+**Request ids.** A waiting lease is known by its caller and its
+`X-Maestro-Request-Id` (one the master makes, `mason-wait-<uuid>`, when
+the client sends none). The same caller sending the same id while the
+lease waits joins it: both requests get the one answer. A granted lease's
+200 is kept for 10 minutes, and the same caller and id get it again with
+`X-Maestro-Replayed: true`. Once a wait has ended without a grant, the
+same id starts a new one, unless its last try's outcome was unknown
+(below). Each time the master sends the lease to its
+engine it uses `<id>.<n>`, where `n` counts from 1 and moves on after
+each miss, so the engine's own replay of an id never answers a later try
+with an earlier miss; a try whose outcome is unknown (a peer that did not
+answer) is sent again under the same `<id>.<n>`, so a grant a peer made
+for it is found. That holds past the end of a wait or a lease: one that
+ends on an unknown outcome keeps its `<id>.<n>` for 10 minutes, where the
+same caller and id start again, and a probe's 404 ends such a wait only
+after one more try under it. `mason lease` sends one id for the whole
+lease, and sends it again with that id after a dropped connection.
+
+**`GET /api/v2/test-devices/leases/waits/:requestId`** (`testDevices.lease`,
+the master only) answers `{"ok": true, "wait": LeaseWait}` for the
+caller's own lease waiting under that id, and 404 `NOT_FOUND` (`No
+browser lease of yours waits under request id <id>`) for any other id,
+including one whose wait has ended or not yet begun. `mason lease` reads
+it every 5 s while a selector lease is open, and prints each new reason
+on stderr (`Waiting: Starting 1 pve-browsers machine`).
+
+```ts
+import type { LeaseWait } from "@mason/api";
+
+export const wait: LeaseWait = {
+  set: "generic",
+  reason: "Waiting for a pve-browsers machine to start",
+  pool: "pve-browsers",
+  waitedSec: 41,
+  deadline: "2026-12-20T18:10:00.000Z",
+};
+```
+
+`reason` is what the lease waits on now: `Waiting for a free Generic
+browser` (the set's name) before a pool answers, then `Starting 1 <pool> machine`
+(`Starting <k> <pool> machines`), `Waiting for a <pool> machine to
+start`, or a reason the pool cannot start one. `deadline` is when it
+gives up.
 
 ### Engine settings
 
