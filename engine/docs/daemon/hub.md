@@ -320,7 +320,10 @@ leased, attached, busy, owned by another daemon, preparing or being read is
 left alone (one in use is looked at again 30 s later), and so is one usbmux
 lists on the network only (5 minutes later) or whose screen capture is kept
 running between leases, which re-enumerating would end and whose loss can
-drop the Mac's other iPhones off usbmux. Only the macOS ARM64 release
+drop the Mac's other iPhones off usbmux. Only a phone below iOS 27 keeps
+its capture that way: one on iOS 27 or later captures through its
+CoreDevice display stream, never QuickTime, and keeps nothing once its
+stream stops ([streaming](streaming.md#iphones-and-ipads)). Only the macOS ARM64 release
 carries `mason-usb-reenumerate`; elsewhere the engine checks for it before
 an attempt, logs once that recovery is not available on the host, counts no
 attempt and prepares nothing, and the phone keeps the 5-minute retry.
