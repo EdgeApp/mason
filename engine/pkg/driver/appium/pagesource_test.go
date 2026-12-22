@@ -229,6 +229,38 @@ func TestFilterBySelector_iOS(t *testing.T) {
 	}
 }
 
+// Typed text is in the field in composed form, so on iOS the text a flow gave
+// finds it whichever form either has. Android types and compares text as given.
+func TestSelectorTextMatchesEitherUnicodeFormOnIOS(t *testing.T) {
+	const composed, decomposed = "caf\u00e9 9", "cafe\u0301 9"
+	for _, tc := range []struct{ name, pattern, held string }{
+		{"decomposed text, composed field", decomposed, composed},
+		{"composed text, decomposed field", composed, decomposed},
+		{"decomposed regex, composed field", "cafe\u0301.*", composed},
+		{"composed regex, decomposed field", "caf\u00e9.*", decomposed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			longer := &ParsedElement{Value: "un " + tc.held, Text: "un " + tc.held}
+			whole := &ParsedElement{Value: tc.held, Text: tc.held}
+			elements := []*ParsedElement{longer, whole, {Value: "cafe 9", Text: "cafe 9"}}
+			sel := flow.Selector{Text: tc.pattern}
+
+			got := FilterBySelector(elements, sel, "ios")
+			if len(got) != 2 || got[0] != longer || got[1] != whole {
+				t.Fatalf("iOS matched %d elements, want the two that hold the text", len(got))
+			}
+			if !core.LooksLikeRegex(tc.pattern) {
+				if best := BestTextMatches(got, tc.pattern, "ios"); len(best) != 1 || best[0] != whole {
+					t.Errorf("best of %d matches, want the whole text alone", len(best))
+				}
+			}
+			if got := FilterBySelector(elements, sel, "android"); len(got) != 0 {
+				t.Errorf("Android matched %d elements, want none", len(got))
+			}
+		})
+	}
+}
+
 func TestFilterBySelector_Regex(t *testing.T) {
 	elements := []*ParsedElement{
 		{Text: "Price: $10.00"},

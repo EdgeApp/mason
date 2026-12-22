@@ -9,6 +9,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ParsedElement represents an element from page source XML.
@@ -321,7 +322,7 @@ func matchesSelector(elem *ParsedElement, sel flow.Selector, platform string) bo
 	// Text matching
 	if sel.Text != "" {
 		if platform == "ios" {
-			if !matchesText(sel.Text, elem.Label, elem.Name, elem.Value, elem.PlaceholderValue) {
+			if !matchesText(norm.NFC.String(sel.Text), iosTexts(elem)...) {
 				return false
 			}
 		} else {
@@ -393,6 +394,17 @@ func matchesID(pattern, id string) bool {
 	return re.MatchString(id)
 }
 
+// iosTexts are the texts an iOS element is found by, in NFC. The selector's
+// text is compared in NFC too: a field holds the composed form of what was
+// typed (core.FirstCharacterAlone), and a flow finds it with the text it gave.
+func iosTexts(elem *ParsedElement) []string {
+	texts := []string{elem.Label, elem.Name, elem.Value, elem.PlaceholderValue}
+	for i, text := range texts {
+		texts[i] = norm.NFC.String(text)
+	}
+	return texts
+}
+
 func matchesText(pattern string, texts ...string) bool {
 	if core.LooksLikeRegex(pattern) {
 		// Case-sensitive, deliberately. Compiling with (?i) meant an anchored
@@ -445,12 +457,15 @@ func BestTextMatches(candidates []*ParsedElement, text, platform string) []*Pars
 	if text == "" || core.LooksLikeRegex(text) {
 		return candidates
 	}
+	if platform == "ios" {
+		text = norm.NFC.String(text)
+	}
 	best := 0
 	var kept []*ParsedElement
 	for _, elem := range candidates {
 		texts := []string{elem.Text, elem.ContentDesc, elem.HintText}
 		if platform == "ios" {
-			texts = []string{elem.Label, elem.Name, elem.Value, elem.PlaceholderValue}
+			texts = iosTexts(elem)
 		}
 		rank := textMatchRank(text, texts...)
 		switch {

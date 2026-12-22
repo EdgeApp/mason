@@ -2663,17 +2663,13 @@ func TestInputTextError(t *testing.T) {
 	}
 }
 
-// TestInputTextIOSUsesMobileKeys verifies iOS uses "mobile: keys" instead of W3C key actions
-func TestInputTextIOSUsesMobileKeys(t *testing.T) {
+// TestInputTextIOSUsesKeyActions verifies iOS types through W3C key actions when
+// no element has focus
+func TestInputTextIOSUsesKeyActions(t *testing.T) {
 	var lastPath string
-	var lastBody map[string]interface{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		lastPath = r.URL.Path
-		if strings.Contains(r.URL.Path, "/execute/sync") {
-			body, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(body, &lastBody)
-		}
 		writeJSON(w, map[string]interface{}{"value": nil})
 	}))
 	defer server.Close()
@@ -2687,11 +2683,8 @@ func TestInputTextIOSUsesMobileKeys(t *testing.T) {
 	if !result.Success {
 		t.Errorf("iOS inputText failed: %v", result.Error)
 	}
-	if !strings.Contains(lastPath, "/execute/sync") {
-		t.Errorf("iOS inputText should use /execute/sync (mobile: keys), got %s", lastPath)
-	}
-	if script, ok := lastBody["script"].(string); !ok || script != "mobile: keys" {
-		t.Errorf("iOS inputText should call 'mobile: keys', got %v", lastBody["script"])
+	if !strings.HasSuffix(lastPath, "/actions") {
+		t.Errorf("iOS inputText should use /actions, got %s", lastPath)
 	}
 }
 
