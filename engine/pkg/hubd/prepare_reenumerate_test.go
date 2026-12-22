@@ -668,8 +668,8 @@ func TestUSBRecovery_EpisodeEnds(t *testing.T) {
 }
 
 // A complete listing that finds no phone due calls no usbmux and takes no
-// lease lock: the only failing phone waiting out its backoff, stopped, or
-// inside the worker's gap.
+// lease lock: the only failing phone waiting out its backoff (30 minutes
+// from the third attempt on) or inside the worker's gap.
 func TestUSBRecovery_DueCheckIsBounded(t *testing.T) {
 	env, f := newUSBEnv(t)
 	env.failOn("IPHONE-1", 4)
@@ -704,7 +704,12 @@ func TestUSBRecovery_DueCheckIsBounded(t *testing.T) {
 	if f.helped() != 3 {
 		t.Fatalf("%d attempts", f.helped())
 	}
-	quiet("stopped", 10, 5*time.Minute)
+	quiet("waiting out attempt 3's 30 minutes", 5, 5*time.Minute)
+	env.clock.advance(5 * time.Minute)
+	env.listAll()
+	if f.helped() != 4 {
+		t.Fatalf("attempt 4 at 30 minutes: %d attempts", f.helped())
+	}
 }
 
 // A due phone another daemon has attached costs at most one lease-lock
@@ -1388,41 +1393,44 @@ func TestUSBRecovery_Backoff(t *testing.T) {
 	env.listAll()
 	ep, _ = env.episodeOf("IPHONE-1")
 	r, _ = env.recOf("IPHONE-1")
-	if f.helped() != 3 || !ep.lastAttempt.Equal(a2.Add(15*time.Minute)) || !ep.stopped || ep.attempts != 3 ||
+	// From the third attempt on the 5-minute retry is not deferred (the
+	// tick's, which now also starts the CoreDevice reset, is in
+	// prepare_coredevice_test.go), and attempts go on 30 minutes apart.
+	a3 := ep.lastAttempt
+	if f.helped() != 3 || !a3.Equal(a2.Add(15*time.Minute)) || ep.stopped || ep.attempts != 3 ||
 		!r.retryAt.Equal(r.failedAt.Add(5*time.Minute)) || r.state != daemon.PrepFailed {
 		t.Fatalf("attempt 3: helps %d, episode %+v, record %+v", f.helped(), ep, r)
 	}
-	// After the stop: the tick's retry at the failure plus 5 minutes fails
-	// on its destination again and starts no attempt.
-	env.clock.advance(r.retryAt.Sub(env.clock.now()))
-	env.s.prep.tick()
-	env.settled()
-	if sessionsFaulted() != 5 {
-		t.Fatalf("the tick did not retry after the stop: %d faults spent", sessionsFaulted())
-	}
-	for range 4 {
-		env.clock.advance(time.Hour)
-		env.listAll()
-	}
+	env.clock.advance(a3.Add(30*time.Minute).Sub(env.clock.now()) - time.Second)
+	env.listAll()
 	if f.helped() != 3 {
-		t.Fatalf("a fourth attempt ran: %d", f.helped())
+		t.Fatalf("attempt 4 before 30 minutes: %d helps", f.helped())
+	}
+	env.clock.advance(time.Second)
+	env.listAll()
+	ep, _ = env.episodeOf("IPHONE-1")
+	r, _ = env.recOf("IPHONE-1")
+	if f.helped() != 4 || ep.attempts != 4 || !ep.lastAttempt.Equal(a3.Add(30*time.Minute)) || sessionsFaulted() != 5 ||
+		!r.retryAt.Equal(r.failedAt.Add(5*time.Minute)) {
+		t.Fatalf("attempt 4: helps %d, episode %+v, record %+v", f.helped(), ep, r)
 	}
 	log := logged()
-	if n := countIn(log, "prepare IPHONE-1: USB recovery stopped after 3 attempts"); n != 1 {
-		t.Fatalf("stop logged %d times", n)
-	}
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= 4; i++ {
 		if !strings.Contains(log, fmt.Sprintf("(attempt %d)", i)) {
 			t.Fatalf("no attempt %d in the log", i)
 		}
 	}
-	if strings.Contains(log, "(attempt 4)") || countIn(log, "trying WebDriverAgent again") != 1 {
+	if strings.Contains(log, "USB recovery stopped") || strings.Contains(log, "trying WebDriverAgent again") {
 		t.Fatalf("log:\n%s", log)
 	}
-	env.s.prep.tick()
-	env.settled()
-	if r, _ := env.recOf("IPHONE-1"); r.state != daemon.PrepReady {
-		t.Fatalf("not ready on the tick's last retry: %+v", r)
+	// Attempt 5 comes 30 minutes later, and makes it ready.
+	env.clock.advance(30 * time.Minute)
+	env.listAll()
+	if r, _ := env.recOf("IPHONE-1"); f.helped() != 5 || r.state != daemon.PrepReady {
+		t.Fatalf("attempt 5: helps %d, record %+v", f.helped(), r)
+	}
+	if _, ok := env.episodeOf("IPHONE-1"); ok {
+		t.Fatal("ready kept the episode")
 	}
 }
 

@@ -622,6 +622,56 @@ type DevicePrep struct {
 	Step    string `json:"step,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	RetryAt string `json:"retryAt,omitempty"`
+	// Recovery is the healing under way: an iPhone's USB recovery after
+	// its preparation failed on its destination, and the CoreDevice reset
+	// of its machine; on every other iPhone of the machine, the reset
+	// alone while the machine drains for it or runs it.
+	Recovery *DeviceRecovery `json:"recovery,omitempty"`
+}
+
+// DeviceRecovery is an iPhone's USB recovery (USBAttempts made so far in
+// its episode, the last at LastUSBAttemptAt and the next no sooner than
+// NextUSBAttemptAt, RFC 3339) and its machine's CoreDevice reset.
+type DeviceRecovery struct {
+	USBAttempts      int              `json:"usbAttempts,omitempty"`
+	LastUSBAttemptAt string           `json:"lastUsbAttemptAt,omitempty"`
+	NextUSBAttemptAt string           `json:"nextUsbAttemptAt,omitempty"`
+	CoreDeviceReset  *CoreDeviceReset `json:"coreDeviceReset,omitempty"`
+}
+
+// CoreDeviceReset states (CoreDeviceReset.State).
+const (
+	ResetWanted    = "wanted"
+	ResetDraining  = "draining"
+	ResetResetting = "resetting"
+)
+
+// CoreDeviceReset is a machine's restart of CoreDeviceService, wanted
+// once an iPhone's third USB recovery attempt has not healed it and until
+// every such iPhone is ready or gone. State is wanted (it waits for the
+// machine's Apple devices to be idle), draining (none was idle by DrainAt:
+// new leases of them are refused until it runs, or until DrainEndsAt) or
+// resetting. Devices are the iPhones it is for; BlockedBy the Apple
+// devices in use (leased, attached, booting, being torn down or another
+// daemon's) that kept the last check from running it. Times are RFC 3339:
+// WantedSince, DueAt (the earliest it may run: 30 minutes after the last,
+// then 1 hour, 2 hours and 4 hours after each later one that has not
+// ended the want), DrainAt (the earliest the machine drains, if a lease,
+// attach, boot, teardown or reservation keeps it off then, never the
+// hub's own work; while draining, when it began; absent once every iPhone
+// it is for has drained the machine), DrainEndsAt (while draining: when the drain gives up and
+// the reset waits for an idle gap), and the last reset's LastResetAt, with
+// LastResetError when it failed.
+type CoreDeviceReset struct {
+	State          string   `json:"state"`
+	Devices        []string `json:"devices"`
+	WantedSince    string   `json:"wantedSince"`
+	DueAt          string   `json:"dueAt,omitempty"`
+	DrainAt        string   `json:"drainAt,omitempty"`
+	DrainEndsAt    string   `json:"drainEndsAt,omitempty"`
+	BlockedBy      []string `json:"blockedBy,omitempty"`
+	LastResetAt    string   `json:"lastResetAt,omitempty"`
+	LastResetError string   `json:"lastResetError,omitempty"`
 }
 
 // DeviceAddress is the IPv4 address a phone has on its Wi-Fi network,

@@ -581,6 +581,64 @@ describe("A node's device configuration", function () {
     )
   })
 
+  it('passes an iPhone’s recovery on without its empty fields, and drops a malformed one but not its prep', () => {
+    const reset = {
+      state: 'draining',
+      devices: ['U1'],
+      wantedSince: '2030-01-01T00:00:00Z',
+      dueAt: '2030-01-01T00:00:00Z',
+      drainAt: '2030-01-01T02:00:00Z',
+      drainEndsAt: '2030-01-01T04:00:00Z',
+      blockedBy: ['U2'],
+    }
+    assert.deepEqual(
+      ownDevices(
+        [
+          {
+            id: 'U1@w',
+            prep: {
+              state: 'failed',
+              reason: 'x',
+              recovery: {
+                usbAttempts: 3,
+                lastUsbAttemptAt: '2030-01-01T00:00:00Z',
+                coreDeviceReset: { ...reset, lastResetAt: undefined },
+              },
+            },
+          },
+          {
+            id: 'U2@w',
+            prep: { state: 'ready', recovery: { coreDeviceReset: reset } },
+          },
+          {
+            id: 'U3@w',
+            prep: { state: 'ready', recovery: { usbAttempts: 'three' } },
+          },
+        ],
+        'w',
+      ),
+      [
+        {
+          id: 'U1',
+          prep: {
+            state: 'failed',
+            reason: 'x',
+            recovery: {
+              usbAttempts: 3,
+              lastUsbAttemptAt: '2030-01-01T00:00:00Z',
+              coreDeviceReset: reset,
+            },
+          },
+        },
+        {
+          id: 'U2',
+          prep: { state: 'ready', recovery: { coreDeviceReset: reset } },
+        },
+        { id: 'U3', prep: { state: 'ready' } },
+      ],
+    )
+  })
+
   it('addressNow posts the engine’s address read and answers the device it lists, or throws with the engine’s words', async () => {
     const h = await harness('address-now', {
       before: ({ home }) =>
