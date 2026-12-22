@@ -65,7 +65,11 @@ const variants = (): SecretVariant[] => [
   }),
 ]
 
-const audit: SecretAuditEntry[] = [
+/**
+ * The audit, made per call so its rows are timed from the call: the refused
+ * row reads as yesterday however long the suite has run.
+ */
+const audit = (): SecretAuditEntry[] => [
   {
     id: 9,
     name: 'SENTRY_DSN',
@@ -73,7 +77,7 @@ const audit: SecretAuditEntry[] = [
     action: 'configs changed',
     who: 'Paul Puey',
     address: '198.51.100.42',
-    at: NOW - 60_000,
+    at: Date.now() - 60_000,
     detail: 'all → release',
   },
   {
@@ -83,7 +87,7 @@ const audit: SecretAuditEntry[] = [
     action: 'refused',
     who: 'Sam Rivera',
     address: '73.12.4.9',
-    at: NOW - 86_400_000,
+    at: Date.now() - 86_400_000,
   },
 ]
 
@@ -100,7 +104,7 @@ const openSecrets = (
       [OVERVIEW]: overview,
       [SECRETS]: variants(),
       [BACKUPS]: { backupsConfigured: configured },
-      [AUDIT]: audit,
+      [AUDIT]: audit(),
       ...extra,
     },
     role,

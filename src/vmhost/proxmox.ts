@@ -365,11 +365,26 @@ const tagsOf = (vm: { tags?: string }): string[] =>
 export class ProxmoxHost {
   private readonly lock = new Lock()
   /**
-   * VMs whose clone was started under the lock and that are not running
-   * yet, at their size: the next create's room check counts them while
-   * their copy and start run outside the lock.
+   * VMs being created, at their size and with their address: an entry is
+   * set under the lock before a restore's VM goes aside and before the
+   * clone is asked for, and dropped if either fails or once the VM's copy,
+   * settings and start, run outside the lock, are done. The room check
+   * under the lock and the lockless ledger reads (`ledger`, `facts`) count
+   * them.
    */
   private readonly starting = new Map<string, LedgerVm>()
+  /**
+   * The `starting` entries as they were when each node read began
+   * (`nodeInfo`, `capacityInfo`): `ledgerOf` counts those too, so a VM
+   * whose create ended during the read, listed by it before it ran, still
+   * counts at its size.
+   */
+  private readonly startingAtRead = new WeakMap<object, LedgerVm[]>()
+  /**
+   * Entries of creates that failed: a read's copy no longer counts them,
+   * as their VM is gone or put back.
+   */
+  private readonly startingFailed = new WeakSet<LedgerVm>()
 
   constructor(private readonly options: ProxmoxHostOptions) {
     mkdirSync(options.dir, { recursive: true, mode: 0o700 })
@@ -456,11 +471,13 @@ export class ProxmoxHost {
 
   /** The node's VMs, storages and bridges, read by the helper as root. */
   async nodeInfo(): Promise<ProxmoxNodeInfo> {
+    const before = [...this.starting.values()]
     const info = (await this.options.helper(
       'proxmox.ledger',
       {},
     )) as ProxmoxNodeInfo
     this.repin(info.pin)
+    this.startingAtRead.set(info, before)
     return info
   }
 
@@ -471,15 +488,19 @@ export class ProxmoxHost {
    * on one node do not queue behind the whole ledger.
    */
   private async capacityInfo(node: string): Promise<CapacityInfo> {
+    const before = [...this.starting.values()]
+    let info: CapacityInfo
     try {
-      return (await this.options.helper('proxmox.capacity', {
+      info = (await this.options.helper('proxmox.capacity', {
         node,
       })) as CapacityInfo
     } catch (error) {
       // A helper from before this operation still answers the full read.
       if (!/is not a helper operation/.test(String(error))) throw error
-      return await this.nodeInfo()
+      info = await this.nodeInfo()
     }
+    this.startingAtRead.set(info, before)
+    return info
   }
 
   /**
@@ -508,13 +529,27 @@ export class ProxmoxHost {
         vmid: vm.vmid,
         wanIps: wanIpsOf(vm, wan),
       }))
-    // A VM still being copied or started counts at its size, once.
-    for (const [name, vm] of this.starting) {
+    // A VM still being copied or started counts at its size, once: the
+    // entries of when the read began, and any set since.
+    const pending = new Map<string, LedgerVm>()
+    for (const vm of this.startingAtRead.get(info) ?? [])
+      if (!this.startingFailed.has(vm)) pending.set(vm.name, vm)
+    for (const [name, vm] of this.starting) pending.set(name, vm)
+    for (const [name, vm] of pending) {
       const listed = out.findIndex((entry) => entry.name === name)
       if (listed < 0) out.push(vm)
       else if (!out[listed]!.running) out[listed] = vm
     }
     return out
+  }
+
+  /**
+   * Drops a create's `starting` entry, unless another create of that name
+   * (an overlapping restore) has set its own since.
+   */
+  private dropStarting(entry: LedgerVm): void {
+    if (this.starting.get(entry.name) === entry)
+      this.starting.delete(entry.name)
   }
 
   /** Every VM on the node, Mason's or not. */
@@ -710,9 +745,10 @@ export class ProxmoxHost {
 
   /**
    * Clones, configures and starts a VM. The room check, a restore's removal
-   * and the clone's start hold the host's lock; the VM then counts as
-   * starting at its size while its copy, settings and start run outside
-   * it, so creates on one node overlap. With `replaces` (a restore), the
+   * and the clone's start hold the host's lock; the VM counts as starting
+   * at its size from before a restore's removal and the clone request,
+   * and while its copy, settings and start run outside the lock, so
+   * creates on one node overlap. With `replaces` (a restore), the
    * VM of that name is stopped and set aside under the same hold once its
    * copy fits without it, its disk not counted again, so no other create
    * takes its room in between. It is deleted once its copy starts, and put
@@ -729,7 +765,7 @@ export class ProxmoxHost {
     const replaces = options.replaces
     // The token file is read under the lock: an address change or Set up
     // Proxmox ahead of this create rewrites it.
-    const { clone, config, api } = await this.lock.run(async () => {
+    const { clone, config, api, entry } = await this.lock.run(async () => {
       const { config, api } = this.setUp()
       const info = await this.capacityInfo(config.node)
       let ledger = this.ledgerOf(info)
@@ -759,8 +795,27 @@ export class ProxmoxHost {
       // Its address too, before a restore's VM goes aside: a refused
       // restore keeps it.
       const net = this.netFor(spec.wan, config, info, ledger)
+      // A create in flight counts at its size, and holds its address before
+      // its network is written, from before a restore's VM goes aside and
+      // before its copy is asked for: a ledger read meanwhile (it takes no
+      // lock) would otherwise see the VM stopped or gone, at no size.
+      const entry: LedgerVm = {
+        name,
+        os: 'linux',
+        cpus: spec.cpus,
+        memoryMb,
+        running: true,
+        mason: true,
+        ...(spec.wan == null ? {} : { wanIps: [spec.wan.ip] }),
+      }
+      this.starting.set(name, entry)
       // A restore's VM goes aside under the same hold, once its copy fits.
-      if (replaces != null) await this.setAside(replaces, name)
+      if (replaces != null)
+        await this.setAside(replaces, name).catch((error: unknown) => {
+          this.startingFailed.add(entry)
+          this.dropStarting(entry)
+          throw error
+        })
       const started = await this.startClone(api, config, source.vmid, {
         name,
         pool: PROXMOX_POOL,
@@ -769,21 +824,13 @@ export class ProxmoxHost {
         // The clone that did not start made nothing. A put-back that fails
         // leaves the VM aside, where destroy still finds it; the caller
         // needs the clone's failure.
+        this.startingFailed.add(entry)
+        this.dropStarting(entry)
         if (replaces != null)
           await this.putBack(replaces, name, snippet).catch(() => undefined)
         throw error
       })
-      // A create in flight holds its address before its network is written.
-      this.starting.set(name, {
-        name,
-        os: 'linux',
-        cpus: spec.cpus,
-        memoryMb,
-        running: true,
-        mason: true,
-        ...(spec.wan == null ? {} : { wanIps: [spec.wan.ip] }),
-      })
-      return { clone: { ...started, net }, config, api }
+      return { clone: { ...started, net }, config, api, entry }
     })
     const vm = `/nodes/${config.node}/qemu/${clone.vmid}`
     try {
@@ -831,13 +878,14 @@ export class ProxmoxHost {
         // VMs under one name would leave find and destroy to whichever the
         // node lists first. A copy that stays keeps the name, and the VM
         // stays aside, where destroy still finds it.
+        this.startingFailed.add(entry)
         const gone = await this.removeOwn(clone.vmid, name).catch(() => false)
         if (replaces != null && gone)
           await this.putBack(replaces, name, snippet).catch(() => undefined)
         throw error
       }
     } finally {
-      this.starting.delete(name)
+      this.dropStarting(entry)
     }
     if (replaces != null)
       await this.remove(replaces.vmid, asideName(name), false).catch(
@@ -927,7 +975,7 @@ export class ProxmoxHost {
     const holder = ledger.find((vm) => vm.wanIps?.includes(wan.ip) === true)
     if (holder != null)
       throw new CapacityError(
-        this.starting.get(holder.name) === holder
+        holder.vmid == null || this.starting.get(holder.name) === holder
           ? `${wan.ip} is being given to a VM on ${node}`
           : `${wan.ip} is held by VM ${holder.vmid} on ${node}`,
       )

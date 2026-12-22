@@ -80,6 +80,8 @@ export class FakeProxmox {
   refuseNext = new Map<string, string>()
   /** A task's status is answered once this settles: a slow copy. */
   holdTasks: Promise<void> | undefined
+  /** A clone request is answered once this settles, after it is recorded. */
+  holdClone: Promise<void> | undefined
   /** The guest agent's answers to `exec`. */
   execResult = { exitcode: 0, out: 'done\n', err: '' }
   /** `exec` calls refused before one is taken (an agent still starting). */
@@ -333,6 +335,7 @@ export class FakeProxmox {
       return { status: 500, errors: { detail: refused } }
     }
     if (method === 'POST' && rest === '/clone') {
+      await this.holdClone
       const source = this.vm(id)
       const newid = Number(form.get('newid'))
       if (this.vms.has(newid))
