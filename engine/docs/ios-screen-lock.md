@@ -113,16 +113,18 @@ points, with no per-command retry:
   session wakes the phone. A lease that ends because its device was removed
   wakes nothing.
 - **Idle tick.** Every 60 s the hub queues a wake for each idle prepared
-  iPhone, so a phone that locks while idle is awake again within about a
-  minute. A phone leased meanwhile, or already being prepared or read, is
-  skipped. A tick's wakes run one after another and spend at most about 20 s
-  of the minute in the lane; the iPhones not reached go first on the next
-  tick. A wake has at most 30 s. An iPhone whose wake fails or takes over
-  20 s is skipped by the next tick, then by the next 2, 4 and 8 ticks after
-  each further one, then by 10, until a wake works, so a phone whose
-  WebDriverAgent hangs does not hold the lane every minute. A lease request on
-  an idle iPhone waits at most for the one wake that holds it. Every
-  preparation and address read of an iPhone wakes it too.
+  iPhone not woken in the last 5 minutes, so a phone that locks while idle
+  is awake again within about 5 minutes. A wake, and the session of every
+  preparation and address read of the iPhone (which wakes it too), starts
+  the 5 minutes again. A phone leased meanwhile, or already being prepared
+  or read, is skipped. A tick's wakes run one after another and spend at
+  most about 20 s of the minute in the lane; the iPhones not reached go
+  first on the next tick. A wake has at most 30 s. An iPhone whose wake
+  fails or takes over 20 s passes over its next due wake, then the next 2,
+  4 and 8 after each further one, then 10, until a wake works, so a phone
+  whose WebDriverAgent hangs does not hold the lane every 5 minutes. A
+  lease request on an idle iPhone waits at most for the one wake that holds
+  it.
 
 There is no wake at lease grant. A grant would wait for a whole
 WebDriverAgent attach: measured on an iPhone 15 on iOS 27.2.1 over USB, ten

@@ -31,6 +31,10 @@ type wakeEnv struct {
 
 func newWakeEnv(t *testing.T, n int, team bool) *wakeEnv {
 	t.Helper()
+	// Each tick may wake: TestWake_IdleWakeEveryFiveMinutes restores the
+	// spacing.
+	idleWakeEvery = 0
+	t.Cleanup(func() { idleWakeEvery = 5 * time.Minute })
 	ids := []string{`{"id": "PIXEL-1"}`}
 	phones := []daemon.DeviceInfo{prepPixel}
 	for i := 1; i <= n; i++ {
@@ -437,6 +441,53 @@ func TestWake_IdleTickWakesEachIdleIPhone(t *testing.T) {
 	env.settled()
 	if got := env.sessions(); len(got) != 2 {
 		t.Fatalf("due tick sessions %v", got)
+	}
+}
+
+// The idle tick wakes an iPhone at most every idleWakeEvery: from its last
+// wake, or the last session a read ran on it. A failing wake's back-off
+// passes over due wakes, not ticks.
+func TestWake_IdleWakeEveryFiveMinutes(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	idleWakeEvery = 5 * time.Minute
+	wakes := func() int {
+		env.reset()
+		env.s.prep.tick()
+		env.settled()
+		return len(env.sessions())
+	}
+	// The setup's preparation woke it a moment ago.
+	if n := wakes(); n != 0 {
+		t.Fatalf("woken %d time(s) right after its preparation", n)
+	}
+	var got []int
+	for i := 0; i < 11; i++ {
+		env.clock.advance(time.Minute)
+		got = append(got, wakes())
+	}
+	if fmt.Sprint(got) != "[0 0 0 0 1 0 0 0 0 1 0]" {
+		t.Fatalf("wakes per minute %v, want one every 5 minutes", got)
+	}
+	// A failing wake backs off by due wakes: the next is passed over, so
+	// 10 minutes pass before the one after.
+	env.s.prep.mu.Lock()
+	inner := env.s.prep.iosStatus
+	env.s.prep.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		status, _ := inner(ctx, id, attached)
+		return status, &daemon.WakeError{Err: fmt.Errorf("device has a passcode")}
+	}
+	env.s.prep.mu.Unlock()
+	env.clock.advance(4 * time.Minute)
+	if n := wakes(); n != 1 {
+		t.Fatalf("the due failing wake ran %d time(s)", n)
+	}
+	got = got[:0]
+	for i := 0; i < 10; i++ {
+		env.clock.advance(time.Minute)
+		got = append(got, wakes())
+	}
+	if fmt.Sprint(got) != "[0 0 0 0 0 0 0 0 0 1]" {
+		t.Fatalf("wakes per minute after a failed wake %v, want the next at 10 minutes", got)
 	}
 }
 

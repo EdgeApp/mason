@@ -28,7 +28,7 @@ package hubd
 // the end of a released or expired lease when it is that old. A prepared
 // iPhone is also woken (its maintenance session wakes a locked,
 // passcode-less screen) at the end of every released or expired lease and
-// on every idle tick: the wake is queued for the iOS lane and takes the
+// by the idle tick, at most every idleWakeEvery per phone: the wake is queued for the iOS lane and takes the
 // probe hold only once it has it, a lease request cancels a wake still
 // queued, and a tick's wakes spend at most tickWakeShare in the lane. Nothing is
 // read on a phone that has a lease, an attach, an owner or a step in
@@ -85,14 +85,18 @@ var (
 	// the iOS lane, well under probeTick: a slower one is cut and counts
 	// as a failed wake.
 	wakeHoldMax = 30 * time.Second
+	// idleWakeEvery is how long after an iPhone's last wake, or the last
+	// session a preparation or read ran on it, before the idle tick wakes
+	// it again.
+	idleWakeEvery = 5 * time.Minute
 	// adbReadTimeout bounds the Android address read's adb shell.
 	adbReadTimeout = 5 * time.Second
 )
 
-// wakeBackoffMax is the most idle ticks that pass over an iPhone whose
+// wakeBackoffMax is the most idle wakes passed over on an iPhone whose
 // wakes keep failing or overrunning tickWakeShare: after the first such
-// wake the next tick skips it, then 2, 4 and 8 ticks, then 10 each time,
-// until a wake works.
+// wake the next one due (idleWakeEvery later) is skipped, then 2, 4 and 8,
+// then 10 each time, until a wake works.
 const wakeBackoffMax = 10
 
 // wakeBackoff is how many idle ticks skip an iPhone after failures wakes
@@ -160,6 +164,9 @@ type prepState struct {
 	// works resets both.
 	wakeFailures int
 	wakeSkips    int
+	// wokeAt is when the phone was last woken: a wake took it, or a
+	// preparation or read's session ended on it.
+	wokeAt time.Time
 }
 
 // readResult is what one preparation or read found.
@@ -459,6 +466,9 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 	}
 	now := p.now()
 	rec.destination, rec.failedAt = false, time.Time{}
+	if res.wdaErr == nil {
+		rec.wokeAt = now
+	}
 	switch {
 	case res.wdaErr != nil:
 		// The whole text is classified: the one line may hold another error.
@@ -737,9 +747,10 @@ type queuedWake struct {
 }
 
 // tickOne retries or reads id when it is due and idle; any other idle
-// prepared iPhone gets a wake queued, in the tick's lane share. A phone
-// locked while idle (a SpringBoard restart comes up locked) is so awake
-// again within about a probeTick, and a lease grant adds no attach. A
+// prepared iPhone not woken within idleWakeEvery gets a wake queued, in
+// the tick's lane share. A phone locked while idle (a SpringBoard restart
+// comes up locked) is so awake again within about idleWakeEvery, and a
+// lease grant adds no attach. A
 // phone under a USB recovery hold is left to the recovery.
 func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 	s := p.s
@@ -760,10 +771,14 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 		logger.Info("prepare %s: reading its address again under a probe hold", id)
 		p.takeHoldLocked(rec)
 		p.startLocked(id, rec, true)
+	case !rec.wokeAt.IsZero() && now.Sub(rec.wokeAt) < idleWakeEvery:
+		// Woken lately: not due a wake yet.
 	case rec.wakeSkips > 0:
-		// Its last wakes failed or ran long: it waits a few ticks, so a
-		// phone whose WebDriverAgent hangs does not hold the lane each tick.
+		// Its last wakes failed or ran long: it passes over a few due
+		// wakes, so a phone whose WebDriverAgent hangs does not hold the
+		// lane each time.
 		rec.wakeSkips--
+		rec.wokeAt = now
 	default:
 		p.queueWakeLocked(id, rec, "the idle tick", share)
 	}
@@ -946,6 +961,7 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	}
 	due := p.dueLocked(rec, p.now())
 	p.takeHoldLocked(rec)
+	rec.wokeAt = p.now()
 	rec.gen++
 	gen := rec.gen
 	rec.running = true
