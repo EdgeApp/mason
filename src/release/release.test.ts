@@ -3962,8 +3962,14 @@ describe('Releases, install.sh and updates', function () {
               home: dir,
             }),
           }) as unknown as ServiceSystem,
-        stopped: async () => await stopped,
+        // What the helper had said when it asked for its stop: nothing, as
+        // it asks before it serves.
+        stopped: async () => {
+          linesWhenAsked = [...cli.lines]
+          await stopped
+        },
       })
+      let linesWhenAsked: string[] | undefined
       const serving = nodeMain(
         [
           'helper',
@@ -3989,6 +3995,7 @@ describe('Releases, install.sh and updates', function () {
       stop()
       assert.equal(await serving, 0)
       assert.deepEqual(cli.lines, ['Mason helper serving mason'])
+      assert.deepEqual(linesWhenAsked, [])
     })
 
     it('U9.14 mason releases list, add and current through the master', async () => {

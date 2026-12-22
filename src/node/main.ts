@@ -55,8 +55,14 @@ export interface MainIO {
   err(line: string): void
   /** The operating system for `--install` and `--uninstall`. */
   system(): ServiceSystem
-  /** Resolves when the process is asked to stop. */
-  stopped(): Promise<void>
+  /**
+   * Resolves when the process is asked to stop. A node or helper asks for
+   * it before it serves, so it must begin listening when called, not after
+   * an await; it never rejects. When `signal` aborts (the start failed), it
+   * stops listening and never resolves; given one already aborted, it never
+   * listens.
+   */
+  stopped(signal?: AbortSignal): Promise<void>
   /** How an installed service starts Mason. */
   program(): string[]
   /** Called once a node is serving, for tests. */
@@ -80,15 +86,24 @@ export const processIO: MainIO = {
   out: (line) => console.log(line),
   err: (line) => console.error(line),
   system: () => hostSystem(),
-  stopped: () =>
+  // Listens from the call, so a signal that lands while a node starts waits
+  // for it rather than killing it.
+  stopped: (signal) =>
     new Promise((resolve) => {
-      const stop = (): void => {
+      // Already aborted: its start has failed, so nothing listens.
+      if (signal?.aborted) return
+      const drop = (): void => {
         process.off('SIGTERM', stop)
         process.off('SIGINT', stop)
+        signal?.removeEventListener('abort', drop)
+      }
+      const stop = (): void => {
+        drop()
         resolve()
       }
       process.once('SIGTERM', stop)
       process.once('SIGINT', stop)
+      signal?.addEventListener('abort', drop, { once: true })
     }),
   program: () =>
     serviceProgram(
@@ -332,16 +347,50 @@ async function roleCommand(
     rmSync(command.pairingFile, { force: true })
   }
   const { engine, ...options } = command.options
-  const node = await startNode(
-    io.engine === false
-      ? options
-      : { ...options, engine: { ...engine, ...io.engine } },
-    io.out,
-  )
-  io.started?.(node)
-  await io.stopped()
+  const node = await serveUntilStopped(io, 'node', async () => {
+    const node = await startNode(
+      io.engine === false
+        ? options
+        : { ...options, engine: { ...engine, ...io.engine } },
+      io.out,
+    )
+    io.started?.(node)
+    return node
+  })
   await node.close()
   return 0
+}
+
+/**
+ * Starts a node or the helper with its stop already asked for, then waits
+ * for the stop. A SIGTERM that lands once the node has printed its address
+ * or pairing key, before it is up, then stops it cleanly instead of killing
+ * it; the stop is said and kept until the start ends, and a start that then
+ * fails still fails. A start that fails
+ * stops listening for the stop.
+ */
+async function serveUntilStopped<T>(
+  io: MainIO,
+  what: 'node' | 'helper',
+  start: () => Promise<T>,
+): Promise<T> {
+  const failed = new AbortController()
+  let up = false
+  const stopped = io.stopped(failed.signal).then(() => {
+    if (!up) io.out(`Stopping the ${what} once its start ends`)
+  })
+  // Handled from here, so a start that throws leaves no rejection unseen.
+  stopped.catch(() => undefined)
+  let served: T
+  try {
+    served = await start()
+  } catch (error) {
+    failed.abort()
+    throw error
+  }
+  up = true
+  await stopped
+  return served
 }
 
 /** `mason import`: a stopped master's database from the current deployment. */
@@ -379,19 +428,21 @@ async function helperCommand(argv: string[], io: MainIO): Promise<number> {
   // A helper beside another Mason's keeps its own socket, key and work.
   const keyFile = single(args, '--key-file')
   const work = single(args, '--work')
-  const server = await serveHelper(
-    single(args, '--socket') ?? helperPaths(system.platform).socket,
-    systemContext(
-      system.platform,
-      { name: name!, ...user },
-      {
-        ...(keyFile == null ? {} : { keyFile }),
-        ...(work == null ? {} : { work }),
-      },
-    ),
-  )
-  io.out(`Mason helper serving ${name!}`)
-  await io.stopped()
+  const server = await serveUntilStopped(io, 'helper', async () => {
+    const server = await serveHelper(
+      single(args, '--socket') ?? helperPaths(system.platform).socket,
+      systemContext(
+        system.platform,
+        { name: name!, ...user },
+        {
+          ...(keyFile == null ? {} : { keyFile }),
+          ...(work == null ? {} : { work }),
+        },
+      ),
+    )
+    io.out(`Mason helper serving ${name!}`)
+    return server
+  })
   server.close()
   return 0
 }

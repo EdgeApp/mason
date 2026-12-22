@@ -48,6 +48,7 @@ import {
   parsePairingKey,
   spendPairingKey,
 } from './identity.js'
+import { nodeMain, processIO, type MainIO } from './main.js'
 
 let root: string
 const cli = new URL('../cli.js', import.meta.url).pathname
@@ -288,6 +289,132 @@ describe('Node identity and data directory', function () {
       (error: unknown) => error instanceof LockHeld && error.pid == null,
     )
     held.release()
+  })
+
+  describe('a foreground node and its stop', () => {
+    /** Runs a worker on this test's data directory, recording what it asks for and says. */
+    const run = (
+      stopped: (signal?: AbortSignal) => Promise<void>,
+    ): {
+      order: string[]
+      errors: string[]
+      running: Promise<number>
+      up: Promise<void>
+    } => {
+      const order: string[] = []
+      const errors: string[] = []
+      let up!: () => void
+      const started = new Promise<void>((resolve) => (up = resolve))
+      const io: MainIO = {
+        out: (line) => {
+          if (line.startsWith('Pairing key:')) order.push('pairing key')
+          else if (line.startsWith('Stopping')) order.push(line)
+        },
+        err: (line) => errors.push(line),
+        system: (): never => {
+          throw new Error('unused')
+        },
+        stopped: async (signal) => {
+          order.push('stop asked')
+          await stopped(signal)
+        },
+        program: () => [],
+        started: () => {
+          order.push('started')
+          up()
+        },
+        engine: false,
+      }
+      const running = nodeMain(
+        [
+          'worker',
+          '--data',
+          path.join(root, 'data'),
+          '--port',
+          '0',
+          '--link-port',
+          '0',
+          '--listen',
+          '127.0.0.1',
+        ],
+        io,
+      )
+      // A start that fails ends the wait too, with what it said.
+      const upOrFailed = Promise.race([
+        started,
+        running.then((code) => {
+          throw new Error(`exited ${code}: ${errors.join('; ')}`)
+        }),
+      ])
+      // A test that expects the start to fail need not read it.
+      upOrFailed.catch(() => undefined)
+      return { order, errors, running, up: upOrFailed }
+    }
+
+    it('listens before it serves, so a SIGTERM once it has printed its pairing key stops it cleanly', async () => {
+      let stop!: () => void
+      const stopping = new Promise<void>((resolve) => (stop = resolve))
+      const { order, running, up } = run(async () => await stopping)
+      await up
+      stop()
+      assert.equal(await running, 0)
+      assert.deepEqual(order, ['stop asked', 'pairing key', 'started'])
+    })
+
+    it('keeps a stop that lands while it starts, says so, and stops once it is up', async () => {
+      const { order, running } = run(async () => undefined)
+      assert.equal(await running, 0)
+      assert.deepEqual(order, [
+        'stop asked',
+        'Stopping the node once its start ends',
+        'pairing key',
+        'started',
+      ])
+    })
+
+    it('stops listening for the stop when its start fails', async () => {
+      const dir = prepareDataDir(path.join(root, 'data'))
+      const lock = lockDataDir(dir)
+      let aborted: boolean | undefined
+      // As processIO does: once its signal aborts, it never resolves.
+      const { running, errors, order } = run(
+        (signal) =>
+          new Promise<void>(() => {
+            signal?.addEventListener('abort', () => {
+              aborted = signal.aborted
+            })
+          }),
+      )
+      assert.equal(await running, 1)
+      assert.equal(aborted, true)
+      assert.deepEqual(order, ['stop asked'])
+      assert.match(errors.join('\n'), new RegExp(`PID ${process.pid}`))
+      lock.release()
+    })
+
+    it('the process stop listens from the call, stops listening when its signal aborts, and never listens given one already aborted', () => {
+      const before = [
+        process.listenerCount('SIGTERM'),
+        process.listenerCount('SIGINT'),
+      ]
+      const failed = new AbortController()
+      void processIO.stopped(failed.signal)
+      assert.deepEqual(
+        [process.listenerCount('SIGTERM'), process.listenerCount('SIGINT')],
+        [before[0]! + 1, before[1]! + 1],
+      )
+      failed.abort()
+      assert.deepEqual(
+        [process.listenerCount('SIGTERM'), process.listenerCount('SIGINT')],
+        before,
+      )
+      // Given a signal already aborted, it never listens.
+      void processIO.stopped(failed.signal)
+      assert.deepEqual(
+        [process.listenerCount('SIGTERM'), process.listenerCount('SIGINT')],
+        before,
+      )
+    })
   })
 
   it('resolves the default data directory under the home directory', () => {
