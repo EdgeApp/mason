@@ -27,6 +27,35 @@ func TestBaseLauncherKeepsCoveredAndBackgroundPagesRunning(t *testing.T) {
 	}
 }
 
+// disabledFeatures is the launcher's --disable-features value.
+func disabledFeatures(l *launcher.Launcher) string {
+	values, _ := l.GetFlags("disable-features")
+	return strings.Join(values, ",")
+}
+
+// withNoClone is the --disable-features value a launch has on this system:
+// features, and on macOS the code-sign copy's feature after them.
+func withNoClone(features string) string {
+	if runtime.GOOS == "darwin" {
+		return features + ",MacAppCodeSignClone"
+	}
+	return features
+}
+
+// On macOS every launch turns the code-sign copy off and keeps go-rod's own
+// disabled features; elsewhere the flag is go-rod's.
+func TestBaseLauncherMakesNoCodeSignClone(t *testing.T) {
+	for _, headless := range []bool{true, false} {
+		if got, want := disabledFeatures(baseLauncher(headless)), withNoClone("site-per-process,TranslateUI"); got != want {
+			t.Errorf("headless=%v: --disable-features = %q, want %q", headless, got, want)
+		}
+	}
+	probe := probeLauncher("/bin/chrome", nil, t.TempDir())
+	if got, want := disabledFeatures(probe), withNoClone("site-per-process,TranslateUI"); got != want {
+		t.Errorf("the probe's --disable-features = %q, want %q", got, want)
+	}
+}
+
 // U5: the GPU modes' flags. GPUDefault adds none, so every attach that
 // names no mode launches as before.
 func TestBrowserLauncherGPUFlags(t *testing.T) {
@@ -100,9 +129,8 @@ func TestBrowserLauncherWebOnlySiteIsolation(t *testing.T) {
 	if web.Has("disable-site-isolation-trials") {
 		t.Errorf("web-only launch keeps --disable-site-isolation-trials: %v", web.FormatArgs())
 	}
-	disabled, _ := web.GetFlags("disable-features")
-	if got := strings.Join(disabled, ","); got != "TranslateUI" {
-		t.Errorf("web-only --disable-features = %q, want TranslateUI", got)
+	if got, want := disabledFeatures(web), withNoClone("TranslateUI"); got != want {
+		t.Errorf("web-only --disable-features = %q, want %q", got, want)
 	}
 	for _, arg := range web.FormatArgs() {
 		if strings.Contains(arg, "site-per-process") || strings.Contains(arg, "site-isolation") {

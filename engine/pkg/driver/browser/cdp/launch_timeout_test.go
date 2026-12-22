@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -65,9 +64,11 @@ func waitGone(t *testing.T, pids []int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for _, pid := range pids {
-		for syscall.Kill(pid, 0) == nil {
+		for processAlive(pid) {
 			if time.Now().After(deadline) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				if proc, err := os.FindProcess(pid); err == nil {
+					_ = proc.Kill()
+				}
 				t.Errorf("fake browser %d was left running", pid)
 				break
 			}
@@ -226,6 +227,35 @@ func TestChromiumBinDownloadsABrokenBinaryAgain(t *testing.T) {
 	}
 	if err := validateChromium(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Error("validateChromium passed a missing binary")
+	}
+}
+
+// The Chromium check makes no code-sign copy on macOS, and runs as before
+// elsewhere.
+func TestValidateChromiumMakesNoCodeSignClone(t *testing.T) {
+	args := filepath.Join(t.TempDir(), "args")
+	b := fakeDownload(t, fmt.Sprintf(`printf '%%s\n' "$@" > %q
+echo '<html><head></head><body></body></html>'`, args))
+	if err := validateChromium(b.BinPath()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled []string
+	got := strings.Fields(string(data))
+	for _, arg := range got {
+		if strings.HasPrefix(arg, "--disable-features") {
+			disabled = append(disabled, arg)
+		}
+	}
+	want := ""
+	if runtime.GOOS == "darwin" {
+		want = "--disable-features=MacAppCodeSignClone"
+	}
+	if strings.Join(disabled, " ") != want || got[len(got)-1] != "about:blank" {
+		t.Errorf("the check ran with %q, want --disable-features %q and about:blank last", got, want)
 	}
 }
 
