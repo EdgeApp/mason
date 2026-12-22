@@ -1,7 +1,8 @@
 import { Router, type Request, type Response } from 'express'
 import { DEVICE_COOKIE } from '../devices/store.js'
 import { asId } from '../validation.js'
-import type { CatalogApiCaller } from './api.js'
+import { iosDelivery, type CatalogApiCaller } from './api.js'
+import { iosInstallUrl } from './install.js'
 import { branchName } from './platform.js'
 import {
   chosenPlatform,
@@ -79,7 +80,8 @@ export async function catalogStatus(
  * (which answer the web app's shell, src/node/webRoutes.ts): the
  * registration's completion link, which first selects the device it
  * registered and then answers the shell (410 for a link that is gone);
- * the QR code; the grants' manifests and packages.
+ * the QR codes (registration's, and a grant's installer link); the
+ * grants' manifests and packages.
  */
 export function catalogShellRoutes(options: CatalogShellOptions): Router {
   const router = Router()
@@ -119,6 +121,26 @@ export function catalogShellRoutes(options: CatalogShellOptions): Router {
     }
     qrSvg(options.qr(caller)).then((svg) => {
       res.type('image/svg+xml').send(svg)
+    }, next)
+  })
+  // A grant's installer link as a QR code, for a phone to scan from a
+  // branch page: the same link the row's Install opens, on the node's own
+  // address. It carries only the token it is asked for (the grant itself
+  // is checked when the phone fetches the manifest), so a page draws it
+  // without minting another; none where iOS installs elsewhere.
+  router.get('/install/:token/qr.svg', (req, res, next) => {
+    const caller = signedIn(req, res)
+    if (caller == null) return
+    const token = String(req.params.token)
+    if (
+      iosDelivery(caller).via !== 'here' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(token)
+    ) {
+      res.status(404).type('text/plain').send('Not found')
+      return
+    }
+    qrSvg(iosInstallUrl(caller.installOrigin!, token)).then((svg) => {
+      res.set('Cache-Control', 'no-store').type('image/svg+xml').send(svg)
     }, next)
   })
   router.get('/install/:token/:part', (req, res, next) => {

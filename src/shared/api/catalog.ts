@@ -84,6 +84,8 @@ export interface CatalogBuild {
   eligible: boolean
   /** The grant for an eligible iOS app, so the tap opens the installer. */
   token?: string
+  /** When that grant stops working (ms since the epoch). */
+  expiresAt?: number
   /**
    * The grant's `itms-services` link, on the node's public address: the
    * row links straight to it, so Safari keeps the tap's gesture.
@@ -109,6 +111,8 @@ export interface BranchData {
   builds: CatalogBuild[]
   /** Whether the viewer has a device selected. */
   device: boolean
+  /** The selected device's name, which an install QR code is for. */
+  deviceName?: string
   /** How iOS installs happen from here; the JSON route always answers it. */
   ios?: IosDelivery
 }
@@ -227,6 +231,7 @@ export const asCatalogBuild = asObject<CatalogBuild>({
   download: asOptional(asString),
   eligible: asBoolean,
   token: asOptional(asString),
+  expiresAt: asOptional(asNumber),
   installUrl: asOptional(asString),
 })
 
@@ -236,6 +241,7 @@ export const asBranchData = asObject<BranchData>({
   branch: asString,
   builds: asArray(asCatalogBuild),
   device: asBoolean,
+  deviceName: asOptional(asString),
   ios: asOptional(asIosDelivery),
 })
 
