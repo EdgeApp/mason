@@ -408,12 +408,12 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "script", Type: "string", Doc: ""},
 	}},
-	"evalWebViewScript": {Name: "evalWebViewScript", Scalar: "script", BareField: "script", ValueLess: false, Compound: false, FreeForm: false, Doc: "Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app.", Fields: []FieldSpec{
+	"evalWebViewScript": {Name: "evalWebViewScript", Scalar: "script", BareField: "script", ValueLess: false, Compound: false, FreeForm: false, Doc: "Executes JavaScript in the web page on screen of an Android device over DevTools and returns the script's result. With the default uiautomator2 driver the script runs in the tab on screen when a browser such as Chrome is in front, and else in the largest visible WebView of the app in front, which must call WebView.setWebContentsDebuggingEnabled(true). It waits for a page until the step's timeout (10 s by default, the script included), then fails with the reason. No tab is closed. Objects and arrays come back as JSON text, strings, numbers and booleans as plain text, and nothing or null as empty text. The devicelab driver uses the WebView it is already connected to, fails at once without one, gives the script 10 s, and returns objects and arrays in Go's print format.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
-		{Key: "script", Type: "string", Doc: "JS code to execute in the WebView"},
+		{Key: "script", Type: "string", Doc: "JS code to execute in the page, the body of an async function: return its result"},
 		{Key: "output", Type: "string", Doc: "Variable name to store the return value"},
 	}},
 	"extendedWaitUntil": {Name: "extendedWaitUntil", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Waits for a condition.", Fields: []FieldSpec{
@@ -928,7 +928,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "output", Type: "string", Doc: "Output names a flow variable to receive the command's trimmed stdout, making it available to later steps as ${NAME}."},
 		{Key: "env", Type: "map[string]string", Doc: "Env adds variables to the command's environment, on top of the runner's own and the MAESTRO_* values describing the device under test. `timeout` comes from BaseStep and bounds the command; it defaults to 30s here, because a hung shell call must not hang the run."},
 	}},
-	"runWebViewScript": {Name: "runWebViewScript", Scalar: "file", BareField: "file", ValueLess: false, Compound: false, FreeForm: false, Doc: "Loads and executes a JS file in a mobile WebView via CDP.", Fields: []FieldSpec{
+	"runWebViewScript": {Name: "runWebViewScript", Scalar: "file", BareField: "file", ValueLess: false, Compound: false, FreeForm: false, Doc: "Loads a JS file and executes it in the web page on screen of an Android device over DevTools, where evalWebViewScript runs its script, with the same wait, timeout and result formats.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},

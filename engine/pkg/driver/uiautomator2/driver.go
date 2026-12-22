@@ -86,6 +86,9 @@ type Driver struct {
 	// recording on it (recording.go)
 	screen capture.DriverCapture
 
+	// maestro-d: the web page on screen, over DevTools (webpages.go)
+	webPages *webPages
+
 	// currentAppID is the package launched by the last launchApp, used to
 	// detect a mid-flow crash/termination so a failing step reports "app
 	// crashed" instead of a generic "element not found".
@@ -277,6 +280,12 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 		result = d.assertLightMode(s)
 	case *flow.TravelStep:
 		result = d.travel(s)
+
+	// maestro-d: scripts in the web page on screen (webscript.go)
+	case *flow.EvalWebViewScriptStep:
+		result = d.evalWebViewScript(s)
+	case *flow.RunWebViewScriptStep:
+		result = d.runWebViewScript(s)
 
 	// Wait commands
 	case *flow.WaitUntilStep:

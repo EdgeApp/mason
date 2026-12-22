@@ -128,8 +128,8 @@ COMMANDS:
      evalScript              Evaluates JavaScript.
      evalBrowserScript       Executes JavaScript in the browser page context (web only). Unlike EvalScriptStep which runs in Maestro's internal JS engine, this runs directly in the browser via CDP, with access to window, document, DOM, etc.
      runBrowserScript        Loads and executes a JS file in the browser page context.
-     evalWebViewScript       Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app.
-     runWebViewScript        Loads and executes a JS file in a mobile WebView via CDP.
+     evalWebViewScript       Executes JavaScript in the web page on screen of an Android device over DevTools and returns the script's result. With the default uiautomator2 driver the script runs in the tab on screen when a browser such as Chrome is in front, and else in the largest visible WebView of the app in front, which must call WebView.setWebContentsDebuggingEnabled(true). It waits for a page until the step's timeout (10 s by default, the script included), then fails with the reason. No tab is closed. Objects and arrays come back as JSON text, strings, numbers and booleans as plain text, and nothing or null as empty text. The devicelab driver uses the WebView it is already connected to, fails at once without one, gives the script 10 s, and returns objects and arrays in Go's print format.
+     runWebViewScript        Loads a JS file and executes it in the web page on screen of an Android device over DevTools, where evalWebViewScript runs its script, with the same wait, timeout and result formats.
      getConsoleLogs          Retrieves captured browser console logs as JSON.
      clearConsoleLogs        Clears captured browser console logs.
      assertNoJSErrors        Asserts that no console errors or uncaught exceptions occurred.

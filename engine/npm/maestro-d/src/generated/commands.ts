@@ -577,14 +577,14 @@ export interface EvalScriptParams {
   script?: string
 }
 
-/** Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app. */
+/** Executes JavaScript in the web page on screen of an Android device over DevTools and returns the script's result. With the default uiautomator2 driver the script runs in the tab on screen when a browser such as Chrome is in front, and else in the largest visible WebView of the app in front, which must call WebView.setWebContentsDebuggingEnabled(true). It waits for a page until the step's timeout (10 s by default, the script included), then fails with the reason. No tab is closed. Objects and arrays come back as JSON text, strings, numbers and booleans as plain text, and nothing or null as empty text. The devicelab driver uses the WebView it is already connected to, fails at once without one, gives the script 10 s, and returns objects and arrays in Go's print format. */
 export interface EvalWebViewScriptParams {
   optional?: boolean
   label?: string
   timeout?: number
   /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
   platform?: string
-  /** JS code to execute in the WebView */
+  /** JS code to execute in the page, the body of an async function: return its result */
   script?: string
   /** Variable name to store the return value */
   output?: string
@@ -1394,7 +1394,7 @@ export interface RunShellParams {
   env?: Record<string, string>
 }
 
-/** Loads and executes a JS file in a mobile WebView via CDP. */
+/** Loads a JS file and executes it in the web page on screen of an Android device over DevTools, where evalWebViewScript runs its script, with the same wait, timeout and result formats. */
 export interface RunWebViewScriptParams {
   optional?: boolean
   label?: string
@@ -2036,7 +2036,7 @@ export const COMMANDS = {
   eraseText: { name: 'eraseText', scalar: 'characters', bareField: 'characters', valueLess: false, compound: false, doc: 'Erases text.' },
   evalBrowserScript: { name: 'evalBrowserScript', scalar: 'script', bareField: 'script', valueLess: false, compound: false, doc: 'Executes JavaScript in the browser page context (web only). Unlike EvalScriptStep which runs in Maestro\'s internal JS engine, this runs directly in the browser via CDP, with access to window, document, DOM, etc.' },
   evalScript: { name: 'evalScript', scalar: 'script', bareField: 'script', valueLess: false, compound: false, doc: 'Evaluates JavaScript.' },
-  evalWebViewScript: { name: 'evalWebViewScript', scalar: 'script', bareField: 'script', valueLess: false, compound: false, doc: 'Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app.' },
+  evalWebViewScript: { name: 'evalWebViewScript', scalar: 'script', bareField: 'script', valueLess: false, compound: false, doc: 'Executes JavaScript in the web page on screen of an Android device over DevTools and returns the script\'s result. With the default uiautomator2 driver the script runs in the tab on screen when a browser such as Chrome is in front, and else in the largest visible WebView of the app in front, which must call WebView.setWebContentsDebuggingEnabled(true). It waits for a page until the step\'s timeout (10 s by default, the script included), then fails with the reason. No tab is closed. Objects and arrays come back as JSON text, strings, numbers and booleans as plain text, and nothing or null as empty text. The devicelab driver uses the WebView it is already connected to, fails at once without one, gives the script 10 s, and returns objects and arrays in Go\'s print format.' },
   extendedWaitUntil: { name: 'extendedWaitUntil', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Waits for a condition.' },
   extractTextWithAI: { name: 'extractTextWithAI', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Uses AI to extract text from screen.' },
   getConsoleLogs: { name: 'getConsoleLogs', scalar: 'output', bareField: 'output', valueLess: false, compound: false, doc: 'Retrieves captured browser console logs as JSON.' },
@@ -2083,7 +2083,7 @@ export const COMMANDS = {
   runFlow: { name: 'runFlow', scalar: 'file', bareField: 'file', valueLess: false, compound: true, doc: 'Runs another flow.', files: { file: { kind: 'flow' }, else: { kind: 'flow' } } },
   runScript: { name: 'runScript', scalar: 'script', bareField: 'script', valueLess: false, compound: false, doc: 'Runs a script.', files: { script: { kind: 'path', suffix: '.js' }, file: { kind: 'path', suffix: '.js' } } },
   runShell: { name: 'runShell', scalar: 'command', bareField: 'command', valueLess: false, compound: false, doc: 'Runs a command on the machine driving the test — the host, not the device. That is what makes it useful: it is the escape hatch for adb, simctl, xcrun and the rest of the platform tooling a flow occasionally needs and the runner deliberately does not wrap.' },
-  runWebViewScript: { name: 'runWebViewScript', scalar: 'file', bareField: 'file', valueLess: false, compound: false, doc: 'Loads and executes a JS file in a mobile WebView via CDP.', files: { file: { kind: 'path' } } },
+  runWebViewScript: { name: 'runWebViewScript', scalar: 'file', bareField: 'file', valueLess: false, compound: false, doc: 'Loads a JS file and executes it in the web page on screen of an Android device over DevTools, where evalWebViewScript runs its script, with the same wait, timeout and result formats.', files: { file: { kind: 'path' } } },
   saveAuthState: { name: 'saveAuthState', scalar: 'path', bareField: 'path', valueLess: false, compound: false, doc: 'Saves cookies + localStorage + sessionStorage to a JSON file.', files: { path: { kind: 'output' } } },
   scroll: { name: 'scroll', scalar: 'direction', bareField: 'direction', valueLess: false, compound: false, doc: 'Scrolls the screen.' },
   scrollAt: { name: 'scrollAt', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Turns the computer\'s scroll wheel at a point.' },
