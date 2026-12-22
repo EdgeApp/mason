@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -70,7 +71,8 @@ func newServeE2E(t *testing.T) *serveE2E {
 		}
 		e.env = append(e.env, kv)
 	}
-	e.env = append(e.env, "HOME="+filepath.Join(dir, "user"), EnvDiscovery+"=mock", "MAESTRO_D_MOCK_DEVICES=mock-1,mock-2")
+	e.env = append(e.env, "HOME="+filepath.Join(dir, "user"), EnvDiscovery+"=mock", "MAESTRO_D_MOCK_DEVICES=mock-1,mock-2",
+		daemon.EnvCodeSignCloneRoot+"="+filepath.Join(dir, "X"))
 	if coverDir != "" {
 		e.env = append(e.env, "GOCOVERDIR="+coverDir)
 	}
@@ -226,6 +228,10 @@ func (e *serveE2E) leases() []any {
 
 func TestE2E_MasonEngineServe(t *testing.T) {
 	e := newServeE2E(t)
+	// Its engines never sweep the code-sign copies of the caller's browsers.
+	if want := daemon.EnvCodeSignCloneRoot + "=" + filepath.Join(e.dir, "X"); !slices.Contains(e.env, want) {
+		t.Errorf("the harness's environment lacks %s", want)
+	}
 
 	// The app: serve and version, none of the hub's commands.
 	help, _, code := e.run("--help")

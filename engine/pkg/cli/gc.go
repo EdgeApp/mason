@@ -29,7 +29,7 @@ var gcFlags = []dflag{
 
 var gcCommand = &cli.Command{
 	Name:      "gc",
-	Usage:     "Delete what maestro-d no longer needs: old blobs, idle reports, dead daemons' run dirs, orphaned Chrome profiles",
+	Usage:     "Delete what maestro-d no longer needs: old blobs, idle reports, dead daemons' run dirs, orphaned Chrome profiles and browser code-sign copies",
 	ArgsUsage: " ",
 	Description: "Runs the housekeeping sweep every daemon runs half a minute after it starts and hourly, against\n" +
 		"MAESTRO_D_HOME (default ~/.maestro-d), without starting a daemon.\n\n" + common.FlagHelp("", gcFlags),

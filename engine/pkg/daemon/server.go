@@ -362,8 +362,8 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 	// The housekeeping sweep (old blobs, idle reports, dead daemons' run
-	// dirs, orphaned Chrome profiles) runs now and hourly while this
-	// daemon runs.
+	// dirs, orphaned Chrome profiles and browser code-sign copies) runs now
+	// and hourly while this daemon runs.
 	hkCtx, stopHousekeeping := context.WithCancel(context.Background())
 	defer stopHousekeeping()
 	go s.housekeep(hkCtx)

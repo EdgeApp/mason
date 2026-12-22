@@ -12,6 +12,7 @@ import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import './cloneRoot.mjs'
 import { CLIENT_MACHINE_HEADER, MaestroD, isMaestroError, machineName, withQuery } from '../dist/esm/index.js'
 import { FakeDeviceFarm, fakeEnv } from './fakeDeviceFarm.mjs'
 

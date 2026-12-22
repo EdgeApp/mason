@@ -12,6 +12,7 @@ import * as path from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import {
   BUNDLED_TARGETS,
   COMMANDS,

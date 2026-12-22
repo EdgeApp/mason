@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import * as client from '../dist/esm/index.js'
 
 const { binaryPath, BUNDLED_TARGETS, isMasonError, Mason, PACKAGE_NAME } =

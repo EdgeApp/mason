@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'mocha'
@@ -53,5 +53,34 @@ describe('masonBrowser', () => {
     await assert.rejects(connectMason({ root: empty, name: 'm9' }), {
       message: `No Mason client under ${empty}`,
     })
+  })
+
+  it('gives the daemon a code-sign clone root that does not exist, or the one the caller set', async () => {
+    const name = 'MAESTRO_D_CODE_SIGN_CLONE_ROOT'
+    const root = mkdtempSync(path.join(tmpdir(), 'mason-browser-'))
+    const entry = path.join(root, 'dist/cjs/index.js')
+    mkdirSync(path.dirname(entry), { recursive: true })
+    writeFileSync(
+      entry,
+      `exports.Mason = { connect: async () => ({ seen: process.env.${name} }) }\n`,
+    )
+    const seen = async (): Promise<string | undefined> =>
+      (
+        (await connectMason({ root, name: 'm9' })) as unknown as {
+          seen?: string
+        }
+      ).seen
+    const before = process.env[name]
+    try {
+      delete process.env[name]
+      const chosen = await seen()
+      assert(chosen != null && path.isAbsolute(chosen), chosen)
+      assert(!existsSync(chosen))
+      process.env[name] = '/scratch/clones'
+      assert.equal(await seen(), '/scratch/clones')
+    } finally {
+      if (before == null) delete process.env[name]
+      else process.env[name] = before
+    }
   })
 })

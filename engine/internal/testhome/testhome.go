@@ -52,6 +52,10 @@ var unsetPrefixes = []string{"MAESTRO_", "MASON_", "MASOND_"}
 // browserStartProbe is pkg/browsers' EnvStartProbe, which Setup sets off.
 const browserStartProbe = "MAESTRO_D_BROWSER_START_PROBE"
 
+// codeSignCloneRoot is pkg/daemon's EnvCodeSignCloneRoot, which Setup points
+// into the root.
+const codeSignCloneRoot = "MAESTRO_D_CODE_SIGN_CLONE_ROOT"
+
 // keep lists the variables under those prefixes that tests read on purpose:
 // opt-in switches, the e2e coverage directory, and the switches the
 // caller's machine needs for a test to run at all (MAESTRO_NO_SANDBOX).
@@ -146,7 +150,8 @@ type saved struct {
 // it and TMPDIR at it, pins GOCACHE, GOMODCACHE, GOPATH and GOENV, keeps the
 // caller's Android user directory (the shared adb server and its key), and
 // unsets every other variable that names a home, daemon, device, binary, hub
-// or master. It turns the go command's telemetry off in the root's config
+// or master. It points the housekeeping sweep's code-sign copies into the
+// root and turns the go command's telemetry off in the root's config
 // directory. restore puts every variable back and removes the root.
 //
 // A process whose EnvRoot names an existing directory is a child of a test
@@ -221,6 +226,9 @@ func Setup(opts ...Option) (restore func(), err error) {
 	// browser pool's test switch, pkg/browsers); a test of that probe
 	// clears it.
 	set(browserStartProbe, "off")
+	// No sweep a test or its daemon runs removes the code-sign copies of the
+	// caller's browsers.
+	set(codeSignCloneRoot, filepath.Join(root, "X"))
 	// Every t.TempDir, every child's temp file and every daemon socket that
 	// falls back to the temp directory stays in this process's root.
 	set("TMPDIR", root)

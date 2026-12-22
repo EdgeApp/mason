@@ -4015,6 +4015,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
           ...process.env,
           MASON_ENGINE_DISCOVERY: 'mock',
           MAESTRO_D_MOCK_DEVICES: 'n8-1,n8-2',
+          MAESTRO_D_CODE_SIGN_CLONE_ROOT: path.join(root, 'n8', 'clones'),
         },
       },
     })

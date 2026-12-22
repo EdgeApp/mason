@@ -13,6 +13,7 @@ import { after, before, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as zlib from 'node:zlib'
 
+import './cloneRoot.mjs'
 import { MaestroD, buildValue, isMaestroError, pack, upload } from '../dist/esm/index.js'
 import { HubFiles, diffScreenshotPath, hash8, withPNG } from '../dist/esm/pack.js'
 import { Transport } from '../dist/esm/transport.js'

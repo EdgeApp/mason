@@ -12,6 +12,7 @@ import * as path from 'node:path'
 import { after, before, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import { EXIT_CODES, HTTP_STATUS, MaestroD, codeFromStatus, hubURL, isMaestroError } from '../dist/esm/index.js'
 import { isRetryableError, isRetryableResponse } from '../dist/esm/transport.js'
 
