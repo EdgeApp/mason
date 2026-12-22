@@ -89,7 +89,10 @@ writeFileSync(
 <meta name="color-scheme" content="dark light">
 <meta name="mason-password-worker" content="${assets}/${worker}">
 <title>Mason</title>
-<link rel="icon" href="/favicon.ico">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48 64x64">
+<link rel="icon" type="image/png" sizes="256x256" href="/assets/logo/mason-logo-256.png">
+<link rel="icon" type="image/png" sizes="512x512" href="/assets/logo/mason-logo-512.png">
+<link rel="apple-touch-icon" href="/assets/logo/mason-logo-180.png">
 <script src="${assets}/theme-boot.js"></script>
 <link rel="stylesheet" href="${assets}/${css}">
 <script type="module" src="${assets}/${app}"></script>

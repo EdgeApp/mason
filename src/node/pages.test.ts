@@ -186,6 +186,38 @@ describe('Pages on the master and the host', function () {
     }
   })
 
+  it('serves every icon the shell declares to a signed-out browser, on both nodes', async () => {
+    const types: Record<string, string> = {
+      '.ico': 'image/x-icon',
+      '.png': 'image/png',
+    }
+    for (const [node, route] of [
+      [c.master, '/sign-in'],
+      [host, '/auth/login'],
+    ] as const) {
+      const page = await get(node, route)
+      assert.equal(page.status, 200, route)
+      const icons = [
+        ...page.text.matchAll(
+          /<link rel="(icon|apple-touch-icon)"[^>]*? href="([^"]+)"/g,
+        ),
+      ].map(([, rel, href]) => ({ rel: rel!, href: href! }))
+      assert(
+        icons.some(({ rel }) => rel === 'apple-touch-icon'),
+        `${route} declares a touch icon`,
+      )
+      assert(
+        icons.some(({ rel, href }) => rel === 'icon' && href.endsWith('.png')),
+        `${route} declares a PNG icon`,
+      )
+      for (const { href } of icons) {
+        const reply = await get(node, href)
+        assert.equal(reply.status, 200, `${route}: ${href}`)
+        assert.equal(reply.type, types[path.extname(href)], href)
+      }
+    }
+  })
+
   it('U17.3 the host never renders administration; the master shows it to the roles that hold it', async () => {
     for (const route of ['/', '/artifacts', '/apps', '/devices']) {
       const reply = await get(host, route, onHost('admin'))
