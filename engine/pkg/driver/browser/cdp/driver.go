@@ -178,13 +178,23 @@ type Driver struct {
 	closeErr  error
 }
 
+// noCodeSignClone is the Chromium feature that, on macOS, makes a browser
+// copy its app bundle into the per-user temporary directory
+// (<bundle id>.code_sign_clone/code_sign_clone.<id>) as it starts, so that
+// its code signature stays valid on disk when an update replaces the app
+// under it. The browser removes the copy only when it exits cleanly and is
+// left to finish; one that Mason kills leaves it behind for good. Every
+// launch turns the feature off. maestro-d
+const noCodeSignClone = "MacAppCodeSignClone"
+
 // baseLauncher is Chrome with a clean profile, the password manager off, and
 // no throttling of a page that is covered or in the background: on a Mac
 // running several browsers at once, Chrome otherwise suspends a covered
 // window's renderer, its timers stop, and every CDP call to it hangs until
-// the protocol timeout.
+// the protocol timeout. On macOS it also makes no code-sign copy of itself
+// (noCodeSignClone).
 func baseLauncher(headless bool) *launcher.Launcher {
-	return launcher.New().Headless(headless).
+	l := launcher.New().Headless(headless).
 		Set("no-first-run").
 		Set("disable-default-apps").
 		Set("disable-popup-blocking").
@@ -194,6 +204,11 @@ func baseLauncher(headless bool) *launcher.Launcher {
 		Set("disable-renderer-backgrounding").
 		Set("disable-component-update").
 		Set("password-store", "basic")
+	// maestro-d: Append keeps go-rod's own disabled features.
+	if runtime.GOOS == "darwin" {
+		l = l.Append("disable-features", noCodeSignClone)
+	}
+	return l
 }
 
 // New creates a new browser Driver.
@@ -627,16 +642,21 @@ func chromiumBin(b *launcher.Browser) (string, error) {
 }
 
 // validateChromium is go-rod's Browser.Validate within launchTimeout: bin
-// must print an empty page's DOM.
+// must print an empty page's DOM. Like every launch, the check leaves no
+// code-sign copy on macOS, not even when it is killed (noCodeSignClone).
 func validateChromium(bin string) error {
 	if _, err := os.Stat(bin); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), launchTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--headless", "--no-sandbox",
+	args := []string{"--headless", "--no-sandbox",
 		"--use-mock-keychain", "--disable-dev-shm-usage",
-		"--disable-gpu", "--dump-dom", "about:blank")
+		"--disable-gpu", "--dump-dom"}
+	if runtime.GOOS == "darwin" { // maestro-d
+		args = append(args, "--disable-features="+noCodeSignClone)
+	}
+	cmd := exec.CommandContext(ctx, bin, append(args, "about:blank")...)
 	// A helper process that outlives the killed browser must not hold
 	// CombinedOutput open.
 	cmd.WaitDelay = time.Second
