@@ -85,13 +85,17 @@ func TestRedactTextAndRedactIn(t *testing.T) {
 		{"Entered text: hunter22", "hunter22", "Entered text: <redacted, 8 chars>"},
 		// The %q form of a secret with a quote in it is scrubbed as well.
 		{`failed to type "pa\"ss"`, `pa"ss`, `failed to type "<redacted, 5 chars>"`},
-		// A value shorter than MinScrubLen would garble the message.
-		{"element 1 of 12", "1", "element 1 of 12"},
+		{"Type '234'", "234", "Type '<redacted, 3 chars>'"},
+		{"Entered text: ", "", "Entered text: "},
 		{"", "hunter22", ""},
 	}
 	for _, c := range cases {
 		if got := RedactIn(c.in, c.secret); got != c.want {
 			t.Errorf("RedactIn(%q, %q) = %q, want %q", c.in, c.secret, got, c.want)
 		}
+	}
+	// "red" is not looked for inside the placeholder that replaced "Fred".
+	if got, want := RedactIn("Fred, red", "Fred", "red"), "<redacted, 4 chars>, <redacted, 3 chars>"; got != want {
+		t.Errorf("RedactIn = %q, want %q", got, want)
 	}
 }

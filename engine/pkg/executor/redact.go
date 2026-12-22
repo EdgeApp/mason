@@ -1,6 +1,9 @@
 package executor
 
 import (
+	"errors"
+	"strings"
+
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/tracelog"
@@ -9,13 +12,27 @@ import (
 // redactResult scrubs the text a step typed (flow.TypedTexts) from the
 // driver's answer before it reaches a report, an event, a log or the
 // caller: drivers echo it ("Entered text: …"), and it may be a password.
-// Every occurrence of the text becomes its "<redacted, N chars>"
-// placeholder; the rest of the answer is kept.
+// Every occurrence of the text, as given or composed as an iOS driver sends it
+// (core.FirstCharacterAlone), becomes its "<redacted, N chars>" placeholder;
+// everything else in the answer is kept. When the error says that the text was
+// partly typed, the refused part is scrubbed too, however short it is. A text
+// shorter than tracelog.MinScrubLen is left alone.
 func redactResult(step flow.Step, r *core.CommandResult) {
 	if r == nil {
 		return
 	}
-	secrets := flow.TypedTexts(step)
+	partlyTyped := errors.Is(r.Error, core.ErrPartlyTyped)
+	var secrets []string
+	for _, text := range flow.TypedTexts(step) {
+		if len([]rune(text)) < tracelog.MinScrubLen {
+			continue
+		}
+		parts := core.FirstCharacterAlone(text)
+		secrets = append(secrets, text, strings.Join(parts, ""))
+		if partlyTyped {
+			secrets = append(secrets, parts[1:]...)
+		}
+	}
 	if len(secrets) == 0 {
 		return
 	}

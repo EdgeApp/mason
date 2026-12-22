@@ -83,6 +83,33 @@ func TestRedactResult(t *testing.T) {
 	redactResult(&flow.InputTextStep{Text: secretPW}, nil) // no panic
 }
 
+// An iOS driver's error may quote what one of its requests carried: the
+// composed text or, once the first character is in, the rest. Any other error
+// that happens to hold the rest keeps it.
+func TestRedactResultScrubsTextAsTypedOnIOS(t *testing.T) {
+	for _, tc := range []struct {
+		text, quoted string
+		err          error
+		want         string
+	}{
+		{"Demo stripes", "emo stripes", core.ErrPartlyTyped, "<redacted, 11 chars>"},
+		{"cafe\u0301 9", "caf\u00e9 9", errSentinel, "<redacted, 6 chars>"},
+		{"cafe\u0301 9", "af\u00e9 9", core.ErrPartlyTyped, "<redacted, 5 chars>"},
+		{"1234", "234", core.ErrPartlyTyped, "<redacted, 3 chars>"},
+		{"123", "23", core.ErrPartlyTyped, "23"},
+		{"123", "123", errSentinel, "123"},
+		{"Username", "id=username", errSentinel, "id=username"},
+	} {
+		t.Run(tc.text+" quoted as "+tc.quoted, func(t *testing.T) {
+			r := core.ErrorResult(fmt.Errorf("Type '%s': %w", tc.quoted, tc.err), "Input text failed")
+			redactResult(&flow.InputTextStep{Text: tc.text}, r)
+			if want := "Type '" + tc.want + "': " + tc.err.Error(); r.Error.Error() != want {
+				t.Errorf("Error = %q, want %q", r.Error, want)
+			}
+		})
+	}
+}
+
 // A top-level flow (executeStep) writes no typed text to its report, even
 // when the text came from a variable and the step failed.
 func TestRunner_RedactsTypedTextInReports(t *testing.T) {

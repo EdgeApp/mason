@@ -2,12 +2,15 @@ package wda
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,7 +65,7 @@ func TestEraseTextPartialEraseWithRemainingText(t *testing.T) {
 							parts = append(parts, s)
 						}
 					}
-					sentKeysText = strings.Join(parts, "")
+					sentKeysText += strings.Join(parts, "")
 				}
 			}
 			jsonResponse(w, map[string]interface{}{"status": 0})
@@ -164,7 +167,7 @@ func TestEraseTextUnicodeRunes(t *testing.T) {
 							parts = append(parts, s)
 						}
 					}
-					sentKeysText = strings.Join(parts, "")
+					sentKeysText += strings.Join(parts, "")
 				}
 			}
 			jsonResponse(w, map[string]interface{}{"status": 0})
@@ -5459,5 +5462,222 @@ func TestScrollKeepsDragSwipeMovesAtItsDuration(t *testing.T) {
 				t.Errorf("swipe actions %v moving %v ms, want %v moving %v ms", types, moveMs, tt.types, tt.moveMs)
 			}
 		})
+	}
+}
+
+// =============================================================================
+// typing in parts: the first character alone, then the rest
+// =============================================================================
+
+// typingRequest is one request that types: the element's id, or "keys" for
+// /wda/keys, with its text and frequency.
+type typingRequest struct {
+	To, Text  string
+	Frequency float64
+}
+
+// typingServer is a fake WebDriverAgent with one field, field-1, of type class
+// holding value and keyboard focus. It records the requests that type, the taps,
+// and the reads of the field's value that follow typing. refuse, when set, says
+// which typing requests fail.
+type typingServer struct {
+	class, value string
+	refuse       func(typingRequest) bool
+
+	mu                          sync.Mutex
+	typed                       []typingRequest
+	taps, clears, readsAfterKey int
+}
+
+func (s *typingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/session/test-session")
+	reply := func(value interface{}) { jsonResponse(w, map[string]interface{}{"value": value}) }
+	switch {
+	case path == "/wda/keys" || path == "/element/field-1/value":
+		var body struct {
+			Value     []string `json:"value"`
+			Frequency float64  `json:"frequency"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		req := typingRequest{To: "keys", Text: strings.Join(body.Value, ""), Frequency: body.Frequency}
+		if path != "/wda/keys" {
+			req.To = "field-1"
+		}
+		s.typed = append(s.typed, req)
+		if s.refuse != nil && s.refuse(req) {
+			w.WriteHeader(http.StatusInternalServerError)
+			reply(map[string]interface{}{"error": "invalid element state", "message": "refused"})
+			return
+		}
+		reply(nil)
+	case path == "/element/active" || path == "/element":
+		reply(map[string]interface{}{"ELEMENT": "field-1"})
+	case path == "/element/field-1/name":
+		reply(s.class)
+	case path == "/element/field-1/text" || strings.HasPrefix(path, "/element/field-1/attribute/"):
+		if len(s.typed) > 0 {
+			s.readsAfterKey++
+		}
+		reply(s.value)
+	case path == "/element/field-1/rect":
+		reply(map[string]interface{}{"x": 24.0, "y": 356.0, "width": 342.0, "height": 89.0})
+	case path == "/element/field-1/displayed":
+		reply(true)
+	case path == "/element/field-1/clear":
+		s.clears++
+		reply(nil)
+	case strings.Contains(path, "/tap") || path == "/element/field-1/click":
+		s.taps++
+		reply(nil)
+	default:
+		reply(nil)
+	}
+}
+
+// startTypingServer returns a driver on s that types at 30 keys a second.
+func startTypingServer(t *testing.T, s *typingServer) *Driver {
+	t.Helper()
+	server := httptest.NewServer(s)
+	t.Cleanup(server.Close)
+	driver := createTestDriver(server)
+	if err := driver.SetTypingFrequency(30); err != nil {
+		t.Fatal(err)
+	}
+	return driver
+}
+
+func TestInputTextTypesFirstCharacterAlone(t *testing.T) {
+	const textField = "XCUIElementTypeTextField"
+	selector := flow.Selector{ID: "username"}
+	refuseTo := func(to string) func(typingRequest) bool {
+		return func(r typingRequest) bool { return r.To == to }
+	}
+	refuseRest := func(r typingRequest) bool { return r.Text == "emo stripes" }
+	for _, tc := range []struct {
+		name     string
+		class    string
+		text     string
+		selector flow.Selector
+		tv       bool
+		refuse   func(typingRequest) bool
+		want     []typingRequest
+		wantTaps int
+		wantFail bool
+	}{
+		{name: "into an element", class: textField, text: "Demo stripes", selector: selector,
+			want: []typingRequest{{"field-1", "D", 30}, {"keys", "emo stripes", 30}}},
+		{name: "into the focused field", text: "Demo stripes",
+			want: []typingRequest{{"keys", "D", 30}, {"keys", "emo stripes", 30}}},
+		{name: "one character", class: textField, text: "D", selector: selector,
+			want: []typingRequest{{"field-1", "D", 30}}},
+		{name: "decomposed accent", class: textField, text: "e\u0301abc", selector: selector,
+			want: []typingRequest{{"field-1", "\u00e9", 30}, {"keys", "abc", 30}}},
+		{name: "element refuses the first part", class: "XCUIElementTypeOther", text: "Demo stripes", selector: selector,
+			refuse:   refuseTo("field-1"),
+			want:     []typingRequest{{"field-1", "D", 30}, {"keys", "D", 30}, {"keys", "emo stripes", 30}},
+			wantTaps: 1},
+		{name: "rest refused after the element took the first part", class: textField, text: "Demo stripes", selector: selector,
+			refuse:   refuseRest,
+			want:     []typingRequest{{"field-1", "D", 30}, {"keys", "emo stripes", 30}},
+			wantFail: true},
+		{name: "rest refused after the keyboard took the first part", text: "Demo stripes",
+			refuse:   refuseRest,
+			want:     []typingRequest{{"keys", "D", 30}, {"keys", "emo stripes", 30}},
+			wantFail: true},
+		{name: "picker wheel", class: "XCUIElementTypePickerWheel", text: "Fe\u0301vrier", selector: selector,
+			want: []typingRequest{{"field-1", "Fe\u0301vrier", 30}}},
+		{name: "slider", class: "XCUIElementTypeSlider", text: "0.5", selector: selector,
+			want: []typingRequest{{"field-1", "0.5", 30}}},
+		{name: "picker wheel that refuses its element request", class: "XCUIElementTypePickerWheel", text: "May", selector: selector,
+			refuse:   refuseTo("field-1"),
+			want:     []typingRequest{{"field-1", "May", 30}, {"keys", "May", 30}},
+			wantTaps: 1},
+		{name: "Apple TV element", class: textField, text: "cafe\u0301", selector: selector, tv: true,
+			want: []typingRequest{{"field-1", "cafe\u0301", 30}}},
+		{name: "Apple TV focused field", text: "cafe\u0301", tv: true,
+			want: []typingRequest{{"keys", "cafe\u0301", 30}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &typingServer{class: tc.class, refuse: tc.refuse}
+			driver := startTypingServer(t, s)
+			driver.SetTVMode(tc.tv)
+
+			result := driver.inputText(&flow.InputTextStep{Text: tc.text, Selector: tc.selector})
+
+			if result.Success == tc.wantFail {
+				t.Errorf("success = %v: %s", result.Success, result.Message)
+			}
+			if tc.wantFail && (result.Message != "Input text failed" || !errors.Is(result.Error, core.ErrPartlyTyped)) {
+				t.Errorf("message %q, error %v; want Input text failed and ErrPartlyTyped", result.Message, result.Error)
+			}
+			if !reflect.DeepEqual(s.typed, tc.want) {
+				t.Errorf("typed %+v, want %+v", s.typed, tc.want)
+			}
+			if s.taps != tc.wantTaps {
+				t.Errorf("%d taps, want %d", s.taps, tc.wantTaps)
+			}
+			if s.readsAfterKey != 0 || s.clears != 0 {
+				t.Errorf("the field was read %d times and cleared %d times after typing", s.readsAfterKey, s.clears)
+			}
+		})
+	}
+}
+
+func TestInputRandomTypesFirstCharacterAlone(t *testing.T) {
+	s := &typingServer{}
+	driver := startTypingServer(t, s)
+
+	result := driver.inputRandom(&flow.InputRandomStep{DataType: "TEXT", Length: 8})
+
+	text, _ := result.Data.(string)
+	if !result.Success || len(text) != 8 {
+		t.Fatalf("success = %v, data %q", result.Success, text)
+	}
+	want := []typingRequest{{"keys", text[:1], 30}, {"keys", text[1:], 30}}
+	if !reflect.DeepEqual(s.typed, want) {
+		t.Errorf("typed %+v, want %+v", s.typed, want)
+	}
+}
+
+func TestEraseTextTypesKeptTextInParts(t *testing.T) {
+	backspaces := typingRequest{"keys", "\b\b\b", 30}
+	for _, tc := range []struct {
+		name   string
+		refuse string
+		want   []typingRequest
+	}{
+		{"kept text typed", "", []typingRequest{{"keys", "D", 30}, {"keys", "emo stri", 30}}},
+		{"first part refused", "D", []typingRequest{{"keys", "D", 30}, backspaces}},
+		{"rest refused", "emo stri", []typingRequest{{"keys", "D", 30}, {"keys", "emo stri", 30}, backspaces}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &typingServer{value: "Demo stripes", refuse: func(r typingRequest) bool { return r.Text == tc.refuse }}
+			driver := startTypingServer(t, s)
+
+			result := driver.eraseText(&flow.EraseTextStep{Characters: 3})
+
+			if !result.Success {
+				t.Errorf("eraseText failed: %s", result.Message)
+			}
+			if s.clears != 1 {
+				t.Errorf("%d clears, want 1", s.clears)
+			}
+			if !reflect.DeepEqual(s.typed, tc.want) {
+				t.Errorf("typed %+v, want %+v", s.typed, tc.want)
+			}
+		})
+	}
+}
+
+func TestPressKeySendsOneRequest(t *testing.T) {
+	s := &typingServer{}
+	driver := startTypingServer(t, s)
+	if result := driver.pressKey(&flow.PressKeyStep{Key: "enter"}); !result.Success {
+		t.Fatalf("pressKey failed: %s", result.Message)
+	}
+	if len(s.typed) != 1 || s.typed[0].To != "keys" {
+		t.Errorf("typed %+v, want one /wda/keys request", s.typed)
 	}
 }

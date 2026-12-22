@@ -7,6 +7,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.21
 	github.com/aws/aws-sdk-go-v2/service/devicefarm v1.54.0
 	github.com/aws/smithy-go v1.28.9
+	github.com/rivo/uniseg v0.4.7
 	github.com/urfave/cli/v2 v2.27.7
 	golang.org/x/crypto v0.24.0
 	golang.org/x/text v0.16.0

@@ -2,8 +2,11 @@ package flutter
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -92,6 +95,99 @@ func TestFlutterDriver_NonElementError_NoFallback(t *testing.T) {
 	// Should NOT fallback for network errors
 	if result.Error.Error() != "network timeout" {
 		t.Errorf("error = %q, want %q", result.Error.Error(), "network timeout")
+	}
+}
+
+// A text whose rest was refused is typed once, even when the driver's error
+// reads like a missing element.
+func TestFlutterDriver_PartlyTypedText_NotTypedAgain(t *testing.T) {
+	for _, refusal := range []string{"invalid element state", "no such element: the element was not found"} {
+		t.Run(refusal, func(t *testing.T) {
+			var typed []string
+			inner := &mockDriver{executeFunc: func(step flow.Step) *core.CommandResult {
+				record := func(err error) func(string) error {
+					return func(text string) error {
+						typed = append(typed, text)
+						return err
+					}
+				}
+				text := step.(*flow.InputTextStep).Text
+				_, err := core.TypeParts(core.FirstCharacterAlone(text), record(nil), record(errors.New(refusal)))
+				return core.ErrorResult(err, "Input text failed")
+			}}
+			fd := &FlutterDriver{inner: inner, findTimeoutMs: 2000}
+
+			result := fd.Execute(&flow.InputTextStep{Text: "Demo stripes", Selector: flow.Selector{ID: "username"}})
+
+			if result.Success || result.Message != "Input text failed" {
+				t.Errorf("success = %v, message %q; want Input text failed", result.Success, result.Message)
+			}
+			if want := []string{"D", "emo stripes"}; !reflect.DeepEqual(typed, want) {
+				t.Errorf("typed %q, want %q", typed, want)
+			}
+		})
+	}
+}
+
+// lastChanceDriver is an inner driver that finds its element only once Flutter
+// has: from the last attempt it gets then, or after a tap. It types a text's first character
+// and is refused the rest.
+type lastChanceDriver struct {
+	mockDriver
+	found bool
+	typed []string
+}
+
+func (m *lastChanceDriver) SetFindTimeout(ms int) {
+	m.found = m.found || ms == innerGraceTimeout
+}
+
+func (m *lastChanceDriver) Execute(step flow.Step) *core.CommandResult {
+	input, ok := step.(*flow.InputTextStep)
+	if !ok {
+		m.found = true
+		return core.SuccessResult("tapped", nil)
+	}
+	if !m.found {
+		time.Sleep(10 * time.Millisecond)
+		return core.ErrorResult(errors.New("element not found"), "")
+	}
+	_, err := core.TypeParts(core.FirstCharacterAlone(input.Text), func(text string) error {
+		m.typed = append(m.typed, text)
+		return nil
+	}, func(text string) error {
+		m.typed = append(m.typed, text)
+		return errors.New("invalid element state")
+	})
+	return core.ErrorResult(err, "Input text failed")
+}
+
+// A text whose rest was refused in that last attempt is not typed again at
+// Flutter's coordinates.
+func TestFlutterDriver_PartlyTypedInLastAttempt_NotTypedAgain(t *testing.T) {
+	wsURL, cleanup := startMockVMService(t, `SemanticsNode#0
+ Rect.fromLTRB(0.0, 0.0, 411.4, 890.3)
+ scaled by 1.0x
+ ├─SemanticsNode#1
+   Rect.fromLTRB(100.0, 200.0, 300.0, 250.0)
+   identifier: "username"
+`)
+	defer cleanup()
+	client, err := Connect(wsURL)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+	inner := &lastChanceDriver{}
+	fd := &FlutterDriver{inner: inner, client: client, findTimeoutMs: 5000}
+
+	result := fd.Execute(&flow.InputTextStep{Text: "Demo stripes", Selector: flow.Selector{ID: "username"}})
+
+	if !errors.Is(result.Error, core.ErrPartlyTyped) {
+		t.Errorf("error %v, want ErrPartlyTyped", result.Error)
+	}
+	if want := []string{"D", "emo stripes"}; !reflect.DeepEqual(inner.typed, want) {
+		t.Errorf("typed %q, want %q", inner.typed, want)
 	}
 }
 
