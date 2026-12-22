@@ -908,6 +908,76 @@ describe('Proxmox VM host', () => {
     await assert.rejects(host().start('mason-tm-m0-s1'), /did not make/)
   })
 
+  it('U5.33b a read counts a create that ended while it was out at its size, but not one that failed', async () => {
+    let hold: Promise<void> | undefined
+    let reads = 0
+    const proxmox = host({
+      helper: async (op, args): Promise<unknown> => {
+        helperCalls.push(op)
+        const snippets = { paths: { snippets: path.join(dir, 'snippets') } }
+        if (op === 'proxmox.snippet.write')
+          return proxmoxSnippetWrite(args, snippets as HelperContext)
+        if (op === 'proxmox.snippet.remove')
+          return proxmoxSnippetRemove(args, snippets as HelperContext)
+        // The node as the read found it, answered once the hold ends.
+        const answer = fake.nodeInfo(info)
+        if (op === 'proxmox.ledger' && hold != null) {
+          reads++
+          await hold
+        }
+        return answer
+      },
+    })
+    setUp()
+    const until = async (check: () => boolean): Promise<void> => {
+      for (let tries = 0; !check(); tries++) {
+        if (tries > 500) throw new Error('Timed out')
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    }
+    const create = (name: string): Promise<unknown> =>
+      proxmox.create({
+        name,
+        image: '9000',
+        cpus: 2,
+        memoryGb: 3,
+        diskGb: 10,
+        userData: 'x',
+      })
+    for (const fails of [false, true]) {
+      const name = fails ? 'mason-pool-r-2' : 'mason-pool-r-1'
+      let releaseTasks!: () => void
+      fake.holdTasks = new Promise((resolve) => (releaseTasks = resolve))
+      if (fails) fake.failNext.set('qmclone', 'clone failed: storage full')
+      const made = create(name).catch((error: unknown) => error)
+      await until(
+        () =>
+          fake.calls.some((call) => call.includes('/clone')) &&
+          fake.vms.size > 0 &&
+          [...fake.vms.values()].some((vm) => vm.name === name),
+      )
+      // A read begins while the copy runs, and the create ends before it
+      // answers.
+      let releaseRead!: () => void
+      hold = new Promise((resolve) => (releaseRead = resolve))
+      const before = reads
+      const reading = proxmox.ledger()
+      await until(() => reads > before)
+      releaseTasks()
+      fake.holdTasks = undefined
+      const result = await made
+      assert.equal(result instanceof Error, fails)
+      releaseRead()
+      hold = undefined
+      const vm = (await reading).find((entry) => entry.name === name)
+      assert.deepEqual(
+        [vm?.cpus ?? 0, vm?.memoryMb ?? 0],
+        fails ? [0, 0] : [2, 3072],
+        fails ? 'a failed create counts' : 'a create that ended uncounted',
+      )
+    }
+  })
+
   it('U5.33 holds the lock only to start a clone: creates overlap, each counted at its size until it runs', async () => {
     const proxmox = host()
     setUp()
@@ -1559,6 +1629,67 @@ describe('Proxmox VM host', () => {
     { type: 'in', action: 'ACCEPT', enable: '1', proto: 'tcp', dport: '9330' },
     { type: 'in', action: 'ACCEPT', enable: '1', proto: 'icmp' },
   ]
+
+  it('U2.40 counts a VM at its size and holds its address while its clone request is out', async () => {
+    wanNode()
+    const proxmox = host()
+    let release!: () => void
+    fake.holdClone = new Promise((resolve) => (release = resolve))
+    const made = proxmox.create({
+      name: 'mason-tm-h',
+      ...small,
+      wan: { ip: '198.51.100.136', inbound: 'open' },
+    })
+    await until(() =>
+      fake.calls.some((call) => /^POST \S+\/qemu\/9000\/clone/.test(call)),
+    )
+    const held = (await proxmox.ledger()).find((vm) => vm.name === 'mason-tm-h')
+    release()
+    fake.holdClone = undefined
+    await made
+    assert.deepEqual(
+      [held?.cpus, held?.memoryMb, held?.running, held?.wanIps],
+      [1, 1024, true, ['198.51.100.136']],
+    )
+  })
+
+  it('U2.41 a refused clone request frees its name, size and address, for a create and a restore', async () => {
+    wanNode()
+    const proxmox = host()
+    const spec = {
+      name: 'mason-tm-r',
+      ...small,
+      wan: { ip: '198.51.100.136', inbound: 'open' as const },
+    }
+    fake.refuseNext.set('POST /clone', 'storage busy')
+    await assert.rejects(proxmox.create(spec), /storage busy/)
+    assert.equal(
+      (await proxmox.ledger()).some((vm) => vm.name === 'mason-tm-r'),
+      false,
+    )
+    await proxmox.create(spec)
+    assert.equal(byName('mason-tm-r').status, 'running')
+    // A restore whose clone is refused puts its VM back, stopped, and
+    // counts no copy of it.
+    await proxmox.stop('mason-tm-r')
+    await proxmox.snapshot('mason-tm-r', 'mason-tm-r-s1', { keep: true })
+    await proxmox.start('mason-tm-r')
+    fake.refuseNext.set('POST /clone', 'storage busy')
+    await assert.rejects(
+      proxmox.restore('mason-tm-r', 'mason-tm-r-s1'),
+      /storage busy/,
+    )
+    const kept = (await proxmox.ledger()).filter(
+      (vm) => vm.name === 'mason-tm-r',
+    )
+    assert.deepEqual(
+      kept.map((vm) => [vm.running, vm.cpus]),
+      [[false, 0]],
+    )
+    await proxmox.start('mason-tm-r')
+    await proxmox.restore('mason-tm-r', 'mason-tm-r-s1')
+    assert.equal(byName('mason-tm-r').status, 'running')
+  })
 
   it('U2.1 creates a VM with a public address: its MAC and address in the one config write, then its firewall, then the start', async () => {
     wanNode()
