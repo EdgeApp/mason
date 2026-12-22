@@ -1143,6 +1143,10 @@ func (r *Runner) waitForStartup(logPath string, exit <-chan error) error {
 				continue
 			}
 			if err := r.checkLog(string(content), logPath); err != errNotReady {
+				var perm *permanentStartupError
+				if errors.As(err, &perm) {
+					return r.settledError(logPath, exit, len(content), err)
+				}
 				return err
 			}
 			// Did the file grow since last tick? If not for stallDetectWindow,
@@ -1164,6 +1168,54 @@ func (r *Runner) waitForStartup(logPath string, exit <-chan error) error {
 }
 
 var errNotReady = fmt.Errorf("not ready")
+
+// The wait for the rest of xcodebuild's failure once a poll has read its
+// "xcodebuild: error:" line; variables for tests.
+var (
+	// errorSettleMax bounds the wait.
+	errorSettleMax = 2 * time.Second
+	// errorSettleQuiet is how long the log stops growing before the
+	// failure counts as written.
+	errorSettleQuiet = 200 * time.Millisecond
+)
+
+// settledError is the error for a failure whose "xcodebuild: error:" line
+// a poll read, err being the one checkLog built from that read, whose
+// length was size. xcodebuild writes the destination lists after that line,
+// and a block longer than stderr's buffer goes out in several writes, so
+// the poll can land before the "Ineligible destinations" block: the error
+// would lack the reasons destinationFailure needs. It waits, at most
+// errorSettleMax, for xcodebuild to exit or the log to stop growing for
+// errorSettleQuiet, and builds the error again from a fresh read.
+func (r *Runner) settledError(logPath string, exit <-chan error, size int, err error) error {
+	deadline := time.NewTimer(errorSettleMax)
+	defer deadline.Stop()
+	quiet := time.NewTicker(errorSettleQuiet)
+	defer quiet.Stop()
+wait:
+	for {
+		select {
+		case <-exit:
+			break wait
+		case <-deadline.C:
+			break wait
+		case <-quiet.C:
+			content, rerr := r.readAttemptLog(logPath)
+			if rerr == nil && len(content) == size {
+				break wait
+			}
+			size = len(content)
+		}
+	}
+	content, rerr := r.readAttemptLog(logPath)
+	if rerr != nil {
+		return err
+	}
+	if cerr := r.checkLog(string(content), logPath); cerr != errNotReady && cerr != nil {
+		return cerr
+	}
+	return err
+}
 
 // readAttemptLog reads what the current start attempt wrote to logPath:
 // the log from logStart on.
@@ -1193,9 +1245,10 @@ func (r *Runner) checkLog(log, logPath string) error {
 	}
 	// Generic xcodebuild errors (bad -destination, missing runtime, …)
 	// are deterministic configuration failures: surface the actual error
-	// line and skip the retry loop (#118).
+	// line, with xcodebuild's reasons for the phone's ineligible entries, and
+	// skip the retry loop (#118).
 	if line := firstLineContaining(log, "xcodebuild: error:"); line != "" {
-		return &permanentStartupError{fmt.Errorf("%s\n\nFull log: %s", line, logPath)}
+		return &permanentStartupError{fmt.Errorf("%s\n\nFull log: %s", withIneligible(line, log, r.deviceUDID), logPath)}
 	}
 	if strings.Contains(log, "Testing failed:") {
 		return fmt.Errorf("WDA failed:\n%s\n\nFull log: %s", tailLog(logPath, 20), logPath)
@@ -1221,6 +1274,62 @@ func firstLineContaining(log, substr string) string {
 		}
 	}
 	return ""
+}
+
+// ineligibleReasons are the reasons xcodebuild gives under "Ineligible
+// destinations" for the entries whose id is the destination's, id. They
+// hold the cause that "Unable to find a destination matching" does not
+// name: a phone unpaired or not trusted, with Developer Mode off, busy
+// preparing for development, locked, or on an OS this Xcode does not
+// support. xcodebuild lists there every device it knows for the scheme, so
+// the other devices' entries, and the "Any iOS Device" placeholder, are
+// left out: their states say nothing about this destination.
+func ineligibleReasons(log, id string) []string {
+	var out []string
+	in := false
+	for _, line := range strings.Split(log, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Ineligible destinations"):
+			in = true
+		case !in:
+		case !strings.HasPrefix(line, "{"):
+			in = false
+		case !strings.EqualFold(entryID(line), id) || id == "":
+		default:
+			if _, reason, ok := strings.Cut(line, "error:"); ok {
+				if reason = strings.TrimSpace(strings.TrimSuffix(reason, "}")); reason != "" {
+					out = append(out, reason)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// entryID is the id field of an entry of xcodebuild's destination list,
+// "{ platform:iOS, arch:arm64e, id:<id>, name:<name>, error:<reason> }",
+// or "" when it has none.
+func entryID(entry string) string {
+	for _, sep := range []string{"{ id:", ", id:"} {
+		if _, rest, ok := strings.Cut(entry, sep); ok {
+			if end := strings.IndexAny(rest, ",}"); end >= 0 {
+				rest = rest[:end]
+			}
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
+}
+
+// withIneligible is xcodebuild's error line followed by one "Ineligible
+// destination: <reason>" line per reason log gives for the destination id,
+// so the caller sees why the destination could not be used.
+func withIneligible(line, log, id string) string {
+	for _, r := range ineligibleReasons(log, id) {
+		line += "\nIneligible destination: " + r
+	}
+	return line
 }
 
 func tailLog(path string, lines int) string {

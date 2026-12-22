@@ -134,6 +134,17 @@ func (k *keptCaptures) put(udid string, dev iosCaptureDevice) bool {
 	return true
 }
 
+// has reports whether a capture is kept for udid.
+func (k *keptCaptures) has(udid string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.m[udid] != nil
+}
+
+// HasKeptCapture reports whether a screen capture is kept running for the
+// iPhone udid's next attach (daemon.Deps.KeptCapture).
+func HasKeptCapture(udid string) bool { return iosKept.has(udid) }
+
 // take hands udid's kept capture to an attach, or nil when there is none
 // or it no longer captures (that one is closed).
 func (k *keptCaptures) take(udid string) iosCaptureDevice {

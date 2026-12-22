@@ -125,15 +125,19 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	if s.prep != nil {
 		mux.HandleFunc("POST /v1/devices/{id}/prepare", s.handlePrepare)
 		mux.HandleFunc("POST /v1/devices/{id}/address", s.handleReadAddress)
+		mux.HandleFunc("POST /v1/devices/{id}/prepare/fault", s.handlePrepareFault)
+		mux.HandleFunc("DELETE /v1/devices/{id}/prepare/fault", s.handlePrepareFault)
 	} else {
 		mux.HandleFunc("POST /v1/devices/{id}/prepare", noPrepareRoute)
 		mux.HandleFunc("POST /v1/devices/{id}/address", noPrepareRoute)
+		mux.HandleFunc("POST /v1/devices/{id}/prepare/fault", noPrepareRoute)
+		mux.HandleFunc("DELETE /v1/devices/{id}/prepare/fault", noPrepareRoute)
 	}
 }
 
-// noPrepareRoute answers POST /v1/devices/{id}/prepare on a hub that does
-// not prepare its phones (no Config.PrepareDevices): 404, as a route it
-// does not have.
+// noPrepareRoute answers the preparation routes (prepare, address and
+// prepare/fault) on a hub that does not prepare its phones (no
+// Config.PrepareDevices): 404, as a route it does not have.
 func noPrepareRoute(w http.ResponseWriter, r *http.Request) {
 	e := daemon.Errorf(daemon.CodeUsage, "%s", daemon.NoRouteMessage(r.Method, r.URL.Path))
 	w.Header().Set(daemon.HeaderErrorCode, string(e.Code))

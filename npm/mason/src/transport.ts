@@ -30,6 +30,9 @@ export const API_VERSION = '1'
 /** Header carrying the id of one logical request. */
 export const REQUEST_ID_HEADER = 'X-Maestro-Request-Id'
 
+/** Header marking an answer the engine gave before, to the same request id. */
+export const REPLAYED_HEADER = 'X-Maestro-Replayed'
+
 /** Sent to a hub: the client names its output files and fetches them back from outputs/. */
 export const CLIENT_OUTPUTS_HEADER = 'X-Maestro-Client-Outputs'
 
@@ -47,6 +50,16 @@ export function machineName(): string {
 
 /** Header carrying the lease of the device a request is for (a hub's leased devices). */
 export const LEASE_HEADER = 'X-Maestro-Lease'
+
+/** True when a header can carry `value`: Node refuses a control character, a newline included. */
+export function isHeaderValue(value: string): boolean {
+  try {
+    http.validateHeaderValue('X-Value', value)
+    return true
+  } catch {
+    return false
+  }
+}
 
 /** Waits before each retry: 0.5 s, then doubling, three retries in all. */
 export const RETRY_DELAYS = [500, 1000, 2000]
@@ -94,6 +107,14 @@ export interface TransportOptions {
   hub?: boolean
   /** Milliseconds before each retry (default RETRY_DELAYS); [] disables retries. */
   retryDelays?: number[]
+  /**
+   * Every call settles at once when its signal aborts, also while it waits
+   * for a socket, and `timeout` counts that wait too. `close()` is final: it
+   * ends the handshakes in progress, and no call is sent after it. An
+   * answer that cannot be parsed fails without Node's error as the cause.
+   * @internal
+   */
+  bounded?: boolean
 }
 
 export interface RequestOptions {
@@ -107,6 +128,19 @@ export interface RequestOptions {
   timeout?: number
   /** Sent as X-Maestro-Request-Id, and kept across retries. */
   requestId?: string
+  /**
+   * `refused`: sent again only when the connection was refused, so never
+   * once the server may have read it. For a request whose id the server does
+   * not answer once.
+   */
+  resend?: 'refused'
+  /**
+   * A socket of its own in place of the pool's. One the server has just
+   * closed fails as a reset, which a request without a retry cannot repeat.
+   */
+  ownSocket?: boolean
+  /** Leaves out the client's own headers: for a server that is not Mason. */
+  bare?: boolean
 }
 
 export interface RawResponse {
@@ -130,12 +164,58 @@ const RETRY_ERRNOS = new Set([
   'UND_ERR_SOCKET',
 ])
 
+/**
+ * The failure of each address tried, when Node tried several for one name:
+ * the error itself then has the first one's code and an empty message.
+ */
+function addressErrors(err: unknown): NodeJS.ErrnoException[] {
+  const errors = (err as AggregateError | undefined)?.errors
+  return Array.isArray(errors) ? (errors as NodeJS.ErrnoException[]) : []
+}
+
 /** True for a dropped or refused connection, not a certificate or name failure. */
 export function isRetryableError(err: unknown): boolean {
   const e = err as NodeJS.ErrnoException
   if (!e) return false
+  if (addressErrors(err).some(isRetryableError)) return true
   if (e.code && RETRY_ERRNOS.has(e.code)) return true
   return /socket hang up|ECONNRESET|connection reset/i.test(e.message ?? '')
+}
+
+/**
+ * True when the connection was refused, so nothing was sent: at the one
+ * address, or at one of several when no other got past connecting.
+ */
+export function isRefused(err: unknown): boolean {
+  const errors = addressErrors(err)
+  if (errors.length === 0)
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED'
+  return (
+    errors.every((e) => e.syscall === 'connect') &&
+    errors.some((e) => e.code === 'ECONNREFUSED')
+  )
+}
+
+/**
+ * True for Node's error on an answer it cannot parse. It carries the bytes
+ * received (`rawPacket`), which can hold a secret or a signed URL.
+ */
+function isParseError(err: unknown): boolean {
+  const e = err as (NodeJS.ErrnoException & { rawPacket?: unknown }) | undefined
+  return e?.rawPacket !== undefined || /^HPE_/.test(e?.code ?? '')
+}
+
+/** An error's message; for one without, each address's, else its code. */
+function errorText(err: unknown): string {
+  const e = err as NodeJS.ErrnoException
+  return (
+    e.message ||
+    addressErrors(err)
+      .map((one) => one.message)
+      .join('; ') ||
+    e.code ||
+    String(err)
+  )
 }
 
 /**
@@ -194,12 +274,21 @@ const PIN_FORM = /^sha256\/\/[A-Za-z0-9+/]{43}=$/
  * no bearer) reaches a server whose key does not.
  */
 class PinnedAgent extends https.Agent {
+  /** Ends each handshake in progress: Node's agent does not hold those sockets yet. */
+  private readonly handshakes = new Set<(err: Error) => void>()
+
   constructor(
     opts: https.AgentOptions,
     private readonly pin: string,
     private readonly origin: string,
   ) {
     super(opts)
+  }
+
+  /** Fail every handshake in progress, and close its socket. */
+  endHandshakes(): void {
+    for (const end of [...this.handshakes])
+      end(MasonError.of('DAEMON_UNAVAILABLE', `${this.origin}: closed`))
   }
 
   override createConnection(
@@ -213,6 +302,7 @@ class PinnedAgent extends https.Agent {
     const settle = (err: Error | null): void => {
       if (settled) return
       settled = true
+      this.handshakes.delete(settle)
       sock.removeListener('error', onError)
       sock.removeListener('timeout', onTimeout)
       if (err) {
@@ -230,6 +320,7 @@ class PinnedAgent extends https.Agent {
           `${this.origin} did not finish the TLS handshake within ${String(options.timeout)}ms`,
         ),
       )
+    this.handshakes.add(settle)
     sock.once('error', onError)
     sock.once('timeout', onTimeout)
     sock.once('secureConnect', () => {
@@ -251,6 +342,21 @@ class PinnedAgent extends https.Agent {
     })
     return undefined
   }
+}
+
+/** Destroy an agent's sockets, those still in a pinned handshake included. */
+function endAgent(agent: http.Agent): void {
+  if (agent instanceof PinnedAgent) agent.endHandshakes()
+  agent.destroy()
+}
+
+/** True while a request waits for one of the agent's sockets. */
+function isQueued(agent: http.Agent, req: http.ClientRequest): boolean {
+  // Node keeps the requests themselves there; its types say messages.
+  const waiting = Object.values(agent.requests) as unknown as Array<
+    http.ClientRequest[] | undefined
+  >
+  return waiting.some((list) => list?.includes(req))
 }
 
 /** The device id of a /v1/devices/{id}… path. */
@@ -287,6 +393,9 @@ export class Transport {
   /** Milliseconds before each retry of a request, or of a blob upload; [] over a unix socket. */
   readonly retryDelays: number[]
   readonly describe: string
+  private readonly bounded: boolean
+  /** Set by a bounded transport's `close()`. */
+  private closed = false
   /** True for a TCP connection (request ids and retries). */
   readonly tcp: boolean
   /** True when connected to a hub: no host directories are sent. */
@@ -349,6 +458,7 @@ export class Transport {
     if (this.secure && opts.ca)
       this.ca = [...tls.rootCertificates, opts.ca.toString()]
     this.hub = opts.hub === true
+    this.bounded = opts.bounded === true
     this.retryDelays = this.tcp ? (opts.retryDelays ?? RETRY_DELAYS) : []
     // The daemon serialises steps per device; keep a few idle sockets so a
     // long step and an event stream do not fight over one connection.
@@ -382,11 +492,34 @@ export class Transport {
     return m ? this.prefix + path.slice(m[0].length) : path
   }
 
-  /** Close idle keep-alive sockets, and the streams' agent with its sockets. */
+  /**
+   * Close idle keep-alive sockets, and the streams' agent with its sockets.
+   * A bounded transport sends nothing afterwards.
+   */
   close(): void {
-    this.agent.destroy()
+    if (this.bounded) {
+      this.closed = true
+      // Node opens a socket for a request still in the pool's queue once a
+      // destroyed one makes room, and would keep it.
+      const refuse = (
+        _options: unknown,
+        cb: (err: Error) => void,
+      ): undefined => {
+        cb(this.closedError())
+        return undefined
+      }
+      Object.assign(this.agent, { createConnection: refuse })
+      endAgent(this.agent)
+    } else this.agent.destroy()
     this.streamAgent?.destroy()
     this.streamAgent = undefined
+  }
+
+  private closedError(): MasonError {
+    return MasonError.of(
+      'DAEMON_UNAVAILABLE',
+      `${this.describe}: the client is closed`,
+    )
   }
 
   private cachedLease(path: string): string | undefined {
@@ -480,7 +613,7 @@ export class Transport {
         if (
           opts.signal?.aborted ||
           attempt >= delays.length ||
-          !isRetryableError(err)
+          !(opts.resend === 'refused' ? isRefused(err) : isRetryableError(err))
         ) {
           throw this.transportError(err, opts.signal)
         }
@@ -488,6 +621,7 @@ export class Transport {
         continue
       }
       if (
+        opts.resend === undefined &&
         attempt < delays.length &&
         isRetryableResponse(res.status, res.body.toString('utf8'))
       ) {
@@ -531,13 +665,95 @@ export class Transport {
     }
   }
 
-  private once(path: string, opts: RequestOptions): Promise<RawResponse> {
-    const method = opts.method ?? 'GET'
-    const headers: http.OutgoingHttpHeaders = {
-      'X-Maestro-Api-Version': API_VERSION,
-      [CLIENT_MACHINE_HEADER]: machineName(),
-      Accept: opts.accept ?? 'application/json',
+  /**
+   * GET a path and resolve with the response once its headers arrive, its
+   * body unread and any redirect unfollowed, on a socket of its own: a body
+   * can hold it for minutes. A dropped link and a gateway's 502/504 are
+   * retried as a read's are, each answer passed over being closed. `signal`
+   * ends the wait for the headers; from then on the caller reads the
+   * response or destroys it.
+   */
+  async open(
+    path: string,
+    opts: Pick<RequestOptions, 'accept' | 'bare' | 'signal'> = {},
+  ): Promise<http.IncomingMessage> {
+    const { signal } = opts
+    for (let attempt = 0; ; attempt++) {
+      let res: http.IncomingMessage
+      try {
+        res = await this.send<http.IncomingMessage>(
+          path,
+          { ...opts, ownSocket: true },
+          (answer, resolve) => {
+            // Its reader hears a failure; one nobody reads fails quietly.
+            answer.on('error', () => {})
+            resolve(answer)
+          },
+        )
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          attempt >= this.retryDelays.length ||
+          !isRetryableError(err)
+        )
+          throw this.transportError(err, signal)
+        await sleep(this.retryDelays[attempt] as number, signal)
+        continue
+      }
+      if (
+        attempt >= this.retryDelays.length ||
+        !isRetryableResponse(res.statusCode ?? 0, '')
+      )
+        return res
+      res.destroy()
+      await sleep(this.retryDelays[attempt] as number, signal)
     }
+  }
+
+  private once(path: string, opts: RequestOptions): Promise<RawResponse> {
+    return this.send<RawResponse>(path, opts, (res, resolve, reject) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () =>
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        }),
+      )
+      res.on('error', reject)
+      res.on('aborted', () =>
+        reject(
+          Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+        ),
+      )
+    })
+  }
+
+  /** Make one attempt of a request, and settle as `answer` does with its response. */
+  private send<T>(
+    path: string,
+    opts: RequestOptions,
+    answer: (
+      res: http.IncomingMessage,
+      resolve: (value: T) => void,
+      reject: (err: unknown) => void,
+    ) => void,
+  ): Promise<T> {
+    const { signal, timeout } = opts
+    if (this.bounded) {
+      if (this.closed) return Promise.reject(this.closedError())
+      if (signal?.aborted)
+        return Promise.reject(MasonError.of('INTERRUPTED', 'request aborted'))
+    }
+    const method = opts.method ?? 'GET'
+    const headers: http.OutgoingHttpHeaders = opts.bare
+      ? {}
+      : {
+          'X-Maestro-Api-Version': API_VERSION,
+          [CLIENT_MACHINE_HEADER]: machineName(),
+        }
+    headers.Accept = opts.accept ?? 'application/json'
     let payload: Buffer | undefined
     if (opts.body !== undefined) {
       payload = Buffer.from(JSON.stringify(opts.body), 'utf8')
@@ -551,34 +767,53 @@ export class Transport {
     if (this.hub && method === 'POST') headers[CLIENT_OUTPUTS_HEADER] = '1'
 
     const reqOpts = {
-      ...this.baseOptions(method, headers, opts.signal),
+      ...this.baseOptions(method, headers, signal),
       path: this.wirePath(path),
     }
-    if (opts.timeout) reqOpts.timeout = opts.timeout
+    if (timeout) reqOpts.timeout = timeout
+    const own = opts.ownSocket
+      ? this.trustAgent({ keepAlive: false, maxSockets: 1 })
+      : undefined
+    if (own) reqOpts.agent = own
 
-    return new Promise<RawResponse>((resolve, reject) => {
-      const req = this.request(reqOpts, (res) => {
-        const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
-        res.on('end', () =>
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks),
-          }),
-        )
-        res.on('error', reject)
-        res.on('aborted', () =>
-          reject(
-            Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
-          ),
-        )
-      })
+    return new Promise<T>((settle, fail) => {
+      let queued: NodeJS.Timeout | undefined
+      const done = (): void => {
+        clearTimeout(queued)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const resolve = (value: T): void => {
+        done()
+        settle(value)
+      }
+      const reject = (err: unknown): void => {
+        done()
+        fail(err)
+      }
+      // Node destroys the request on the abort too, but holds its error back
+      // until the request has a socket.
+      const onAbort = (): void => {
+        reject(MasonError.of('INTERRUPTED', 'request aborted'))
+        if (own) endAgent(own)
+      }
+      if (this.bounded)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      const req = this.request(reqOpts, (res) => answer(res, resolve, reject))
       req.on('error', reject)
-      if (opts.timeout) {
+      if (timeout) {
         req.on('timeout', () =>
-          req.destroy(new Error(`no response within ${opts.timeout}ms`)),
+          req.destroy(new Error(`no response within ${timeout}ms`)),
         )
+        // Node counts the timeout from the socket, and a request in the
+        // pool's queue has none yet.
+        if (this.bounded && isQueued(this.agent, req)) {
+          queued = setTimeout(() => {
+            const err = new Error(`no free connection within ${timeout}ms`)
+            reject(err)
+            req.destroy(err)
+          }, timeout)
+          req.once('socket', () => clearTimeout(queued))
+        }
       }
       if (payload) req.write(payload)
       req.end()
@@ -647,6 +882,14 @@ export class Transport {
     path: RequestPath,
     opts: RequestOptions = {},
   ): Promise<T> {
+    return (await this.jsonAnswer<T>(path, opts)).value
+  }
+
+  /** `json()`, with the answer's headers. */
+  async jsonAnswer<T extends Envelope>(
+    path: RequestPath,
+    opts: RequestOptions = {},
+  ): Promise<{ value: T; headers: http.IncomingHttpHeaders }> {
     const res = await this.raw(path, opts)
     const text = res.body.toString('utf8')
     let parsed: T | undefined
@@ -678,7 +921,7 @@ export class Transport {
         `empty response from ${opts.method ?? 'GET'} ${typeof path === 'string' ? path : path.suffix}`,
       )
     }
-    return parsed
+    return { value: parsed, headers: res.headers }
   }
 
   /** Binary request (screenshots, raw hierarchies). */
@@ -889,14 +1132,15 @@ export class Transport {
   private transportError(err: unknown, signal?: AbortSignal): MasonError {
     if (err instanceof MasonError) return err
     const e = err as NodeJS.ErrnoException
+    const cause = this.bounded && isParseError(err) ? undefined : err
     if (signal?.aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR') {
-      return MasonError.of('INTERRUPTED', 'request aborted', { cause: err })
+      return MasonError.of('INTERRUPTED', 'request aborted', { cause })
     }
-    return MasonError.of(
-      'DAEMON_UNAVAILABLE',
-      `daemon ${this.describe}: ${e.message ?? String(err)}`,
-      { cause: err },
-    )
+    // A bounded transport's server is the master or a build's storage.
+    const peer = this.bounded ? this.describe : `daemon ${this.describe}`
+    return MasonError.of('DAEMON_UNAVAILABLE', `${peer}: ${errorText(err)}`, {
+      cause,
+    })
   }
 }
 

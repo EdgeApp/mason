@@ -240,6 +240,9 @@ connects to the target and attaches the device in one call.
 The key needs `testDevices.read` to list devices and leases, and
 `testDevices.lease` to lease and drive a device (section 3).
 
+What the client has that maestro-d's does not is in
+[Only in `@edge.app/mason`](../engine/docs/daemon/js.md#only-in-edgeappmason).
+
 ## 7. REST
 
 A hub's `/v1/<path>` with a client bearer token becomes

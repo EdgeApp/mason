@@ -91,6 +91,7 @@ npm/**/node_modules/
 /maestro-d
 /maestro-d-*
 /mason-engine
+/mason-usb-reenumerate
 /mason
 npm/dist-maestro-d/
 
