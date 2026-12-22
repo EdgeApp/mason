@@ -98,7 +98,7 @@ func TestPrepareFault_TwoFaultsThenTheRealSession(t *testing.T) {
 		}
 		env.logPrep("injected fault "+itoa(i), "IPHONE-1")
 	}
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready: "+injectedReason)
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready (no lease holds it): "+injectedReason)
 	if saved := env.savedPreps()["IPHONE-1"]; saved.State != daemon.PrepFailed || saved.Reason != injectedReason {
 		t.Fatalf("saved %+v", saved)
 	}

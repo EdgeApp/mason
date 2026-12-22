@@ -627,6 +627,33 @@ func TestOfflineBootDutyRetriedBeforeConfigRemoval(t *testing.T) {
 	}
 }
 
+// An offline removal refused for a grant says what holds the device:
+// lease for one that has started, reservation for one that has not.
+func TestOfflineRemovalSaysWhatHoldsTheDevice(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		starts time.Time
+		heldBy string
+	}{{now.Add(-time.Minute), daemon.HeldByLease}, {now.Add(time.Hour), daemon.HeldByReservation}} {
+		t.Run(tc.heldBy, func(t *testing.T) {
+			t.Setenv(daemon.EnvHome, t.TempDir())
+			path := daemontest.DeviceConfig(t, "sim")
+			grant := leaseRecord{Lease: daemon.Lease{ID: "l", Device: "sim", Holder: "Ada", StartsAt: tc.starts.Format(time.RFC3339), ExpiresAt: tc.starts.Add(2 * time.Hour).Format(time.RFC3339)}}
+			if err := writeLeases(LeasesPath("hub"), leaseFile{Version: 2, Leases: []leaseRecord{grant}}); err != nil {
+				t.Fatal(err)
+			}
+			f, err := OpenOfflineConfig(path, daemon.Deps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var de *daemon.Error
+			if err := f.Remove("sim", false); !errors.As(err, &de) || de.Code != daemon.CodeDeviceInUse || de.Details["heldBy"] != tc.heldBy {
+				t.Fatalf("removal: %v", err)
+			}
+		})
+	}
+}
+
 func TestRestoreWithoutVerifiedAVDIdentity(t *testing.T) {
 	env := newHubEnv(t, daemon.Config{})
 	env.emuAVD = "Elsewhere"

@@ -51,8 +51,10 @@ const (
 	// CodeDeviceExternal: refusing to shut down a device the daemon did not
 	// boot without force. Exit 5 / HTTP 409.
 	CodeDeviceExternal Code = "DEVICE_EXTERNAL"
-	// CodeDeviceInUse: another daemon has the device attached. Exit 5 /
-	// HTTP 409; details name the owner.
+	// CodeDeviceInUse: something holds the device: a lease or reservation,
+	// another daemon's attachment, or the hub's own preparation or recovery
+	// of it. Exit 5 / HTTP 409; details.heldBy names which (HeldBy*), and
+	// details.since when it began, where the hub knows.
 	CodeDeviceInUse Code = "DEVICE_IN_USE"
 	// CodeDeviceNotFound: no such device is connected or booted. Exit 4 /
 	// HTTP 404.
@@ -622,6 +624,11 @@ type DevicePrep struct {
 	Step    string `json:"step,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	RetryAt string `json:"retryAt,omitempty"`
+	// Since is when the device entered its state, RFC 3339: for preparing
+	// and failed, when it stopped being ready (a retry that fails again
+	// keeps it); for ready, when it became ready. Empty when the hub has
+	// not seen the change (a state restored at start).
+	Since string `json:"since,omitempty"`
 	// Recovery is the healing under way: an iPhone's USB recovery after
 	// its preparation failed on its destination, and the CoreDevice reset
 	// of its machine; on every other iPhone of the machine, the reset
@@ -638,6 +645,22 @@ type DeviceRecovery struct {
 	NextUSBAttemptAt string           `json:"nextUsbAttemptAt,omitempty"`
 	CoreDeviceReset  *CoreDeviceReset `json:"coreDeviceReset,omitempty"`
 }
+
+// HeldBy values: what holds a device, in a DEVICE_IN_USE refusal's
+// details.heldBy. Only lease and reservation are a holder's; every other
+// one is the hub's own work on the device, or another daemon's, and no
+// lease holds the device then.
+const (
+	HeldByLease           = "lease"
+	HeldByReservation     = "reservation"
+	HeldByRelease         = "release"
+	HeldByBoot            = "boot"
+	HeldByDaemon          = "daemon"
+	HeldByPreparation     = "preparation"
+	HeldByProbe           = "probe-hold"
+	HeldByUSBRecovery     = "usb-recovery"
+	HeldByCoreDeviceReset = "coredevice-reset"
+)
 
 // CoreDeviceReset states (CoreDeviceReset.State).
 const (

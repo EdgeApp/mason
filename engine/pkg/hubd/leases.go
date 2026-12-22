@@ -277,7 +277,8 @@ func leaseExpiredErr(e *leaseEntry) *daemon.Error {
 // beingReleasedErr is DEVICE_IN_USE for a device whose ended lease is
 // still being torn down.
 func beingReleasedErr(device string) *daemon.Error {
-	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease ended); try again shortly", device)
+	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease ended); try again shortly", device).
+		WithDetails("heldBy", daemon.HeldByRelease)
 }
 
 // pending counts work that must finish before the hub stops (the lease
@@ -579,10 +580,10 @@ func overlapErr(device string, c *leaseEntry) *daemon.Error {
 	if c.pending() {
 		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is reserved by %s from %s until %s; ask for a window that ends by %s",
 			device, daemon.HolderName(c.holder), starts, expires, starts).
-			WithDetails("holder", c.holder, "startsAt", starts, "expiresAt", expires, "nextStartsAt", starts)
+			WithDetails("heldBy", daemon.HeldByReservation, "holder", c.holder, "startsAt", starts, "expiresAt", expires, "nextStartsAt", starts)
 	}
 	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is leased by %s until %s", device, daemon.HolderName(c.holder), expires).
-		WithDetails("holder", c.holder, "startsAt", starts, "expiresAt", expires)
+		WithDetails("heldBy", daemon.HeldByLease, "holder", c.holder, "startsAt", starts, "expiresAt", expires)
 }
 
 // notStartedErr is LEASE_NOT_STARTED for a request under reservation e.
@@ -763,7 +764,8 @@ func (t *leaseTable) grant(device, avd, holder string, starts time.Time, ttl, ma
 // none holds it. The caller holds t.mu.
 func (t *leaseTable) conflictLocked(device, avd string, now, starts, expires time.Time) *daemon.Error {
 	if !starts.After(now) && t.expiredOnLocked(device, avd, now) != nil {
-		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease expired); try again shortly", device)
+		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease expired); try again shortly", device).
+			WithDetails("heldBy", daemon.HeldByRelease)
 	}
 	if avd != "" {
 		if c := t.overlapLocked(avd, starts, expires, nil); c != nil {
@@ -1870,7 +1872,8 @@ func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, tt
 			}
 		}
 	}
-	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s: its expired lease is still ending; try again", device)
+	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s: its expired lease is still ending; try again", device).
+		WithDetails("heldBy", daemon.HeldByRelease)
 }
 
 // leaseDeviceLocked grants the lease with Server.leaseMu held: a window
@@ -1901,14 +1904,15 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 	ending := s.leases.ending[device] || k != "" && s.leases.ending[k]
 	s.leases.mu.Unlock()
 	if reserved {
-		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is booting for another lease", device)
+		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is booting for another lease", device).
+			WithDetails("heldBy", daemon.HeldByBoot)
 	}
 	if ending {
 		return nil, beingReleasedErr(device)
 	}
 	if owner := s.cfg.FindDeviceOwner(device); owner != nil {
 		e := daemon.Errorf(daemon.CodeDeviceInUse, "device %s is attached to daemon %q (pid %d)", device, owner.Name, owner.Info.PID)
-		return nil, e.WithDetails("owner", owner.Name, "ownerPid", owner.Info.PID)
+		return nil, e.WithDetails("heldBy", daemon.HeldByDaemon, "owner", owner.Name, "ownerPid", owner.Info.PID)
 	}
 	// A drain or a reset refuses only an Apple device nothing holds: one a
 	// lease or reservation holds says whose it is, as grant would.

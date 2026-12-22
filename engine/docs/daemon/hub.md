@@ -178,9 +178,37 @@ Each listing entry of a prepared phone carries `prep` and `address`:
 
 | `prep.state` | Leasable | |
 | --- | --- | --- |
-| `preparing` | No: 409 `device <id> is preparing (<step>)` | `step` is `webdriveragent` or `address` |
-| `failed` | No: 409 `device <id> is not ready: <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
+| `preparing` | No: 409 `device <id> is preparing (<step>; no lease holds it)` | `step` is `webdriveragent` or `address` |
+| `failed` | No: 409 `device <id> is not ready (no lease holds it): <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
 | `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
+
+`prep.since` (RFC 3339) is when the phone entered its state: for
+`preparing` and `failed`, when it stopped being ready, which a retry that
+fails again keeps; for `ready`, when it became ready. A state restored from
+`prepared.json` at the engine's start has none.
+
+Every `DEVICE_IN_USE` says what holds the device in `details.heldBy`, and
+when it began in `details.since` where the engine knows:
+
+| `heldBy` | Held by | `since` |
+| --- | --- | --- |
+| `lease` | A lease (`details.holder`, `startsAt`, `expiresAt`), or another lease's or session's attachment; a config removal's started grant | — |
+| `reservation` | A reservation whose window the request overlaps; a config removal's grants when none has started | — |
+| `release` | A lease that ended or expired and is still being released | — |
+| `boot` | A boot for another lease | — |
+| `daemon` | Another daemon's attachment (`details.owner`, `ownerPid`) | — |
+| `preparation` | Preparation: `preparing` or `failed` (`details.prep`) | `prep.since` |
+| `probe-hold` | A read of the phone's address | When the read took the phone |
+| `usb-recovery` | A USB recovery (below) | When the recovery took the phone |
+| `coredevice-reset` | The machine's CoreDevice reset (below; `details.coreDeviceReset`) | When the reset started, or the drain's `drainAt` |
+
+Only `lease` and `reservation` are a holder's: the other refusals say "no
+lease holds it" in their message, so a client tells a phone that is not
+ready from one someone holds without reading the lease list. A Retry of a
+phone in use answers as a lease of it would, and a Retry or an address
+read while a preparation runs answers `is preparing` (`preparation`). A
+selector's refusal, which is about several devices, carries
+`details.candidates` instead.
 
 A phone whose shaping calls need its address (`needsAddress`, a UDM
 conditioner's) lists `trafficShaping` only while it is `ready` with an
@@ -231,7 +259,12 @@ masond's conditioner relay calls it at each `setTrafficShape`. Only the
 admin socket may (403 on the front socket); an iPhone is 400 `device <id>'s
 address is read again only on Android; an iPhone's is read while it is
 idle`, since its read needs a WebDriverAgent session; a read already
-running on the phone is 409. A hub that prepares nothing answers 404.
+running on the phone is 409: on a leased phone `device <id> is leased by
+…` (`heldBy` `lease`, with `details.holder`), as any refusal of a leased
+device; during a preparation `device <id> is preparing …`
+(`preparation`); otherwise `device <id> is having its address read by
+another request; try again` (`probe-hold`). A hub that prepares nothing
+answers 404.
 
 `MASON_ENGINE_ADDRESS_STALE_SEC` and `MASON_ENGINE_PREPARE_RETRY_SEC`
 (whole seconds, at least 30) shorten the 30 minutes and the 5 minutes for
@@ -302,7 +335,7 @@ listing that fails or does not answer is no drop), 1.5 s more, and
 prepares it again at once. Throughout, the phone is under a recovery hold:
 its listing shows it `preparing` (`webdriveragent`) with no address
 whatever its record holds, the tick does not retry it, Retry and a lease
-get 409 `device <id> is re-enumerating on USB`, a reservation by id is
+get 409 `device <id> is re-enumerating on USB (no lease holds it)`, a reservation by id is
 taken (one that starts at once gets that 409), each answered so even
 while usbmux does not list the phone, never `DEVICE_NOT_FOUND`, a
 reservation whose start comes waits for the hold and then for the
@@ -395,8 +428,8 @@ the CoreDevice reset ended; its address is read once it is idle`; an
 Android phone that appears then is prepared at once.
 
 While the reset runs, a lease of any of the machine's Apple devices is 409
-`device <id>: CoreDevice is being reset on this machine; try again in a
-minute`, a Retry of one of its iPhones is 409 the same (an Android phone's Retry runs), the tick prepares, reads and wakes
+`device <id>: CoreDevice is being reset on this machine (no lease holds
+it); try again in a minute`, a Retry of one of its iPhones is 409 the same (an Android phone's Retry runs), the tick prepares, reads and wakes
 nothing, USB recovery waits, and a reservation's start waits for it; a
 reservation then waits for the preparation that follows, while it waits
 for the lane and then up to 2 minutes from the latest of the reset's end
@@ -408,7 +441,12 @@ own preparations, reads, wakes or USB recoveries, which end by themselves),
 the machine drains: a new lease of an Apple device of it, by id
 or by selector, is 409 `device <id>: this machine is draining for a
 CoreDevice reset for <iPhones>, whose USB recovery has not made it ready;
-its Apple devices take no new lease until the reset has run`, and a
+its Apple devices take no new lease until the reset has run (it waits for
+<devices>, in use) or until <drainEndsAt>`, naming the `blockedBy`
+devices when the engine knows them (a device a lease, reservation, boot,
+teardown or another daemon holds is refused as held by it, `lease` with
+its `holder` for one, so `coredevice-reset` always means no lease holds
+it), and a
 reservation whose start comes waits; running leases (and their renewals)
 go on, and the reset runs once the last has ended, reservations
 notwithstanding. A drain lasts at most 2 hours: when a lease that keeps

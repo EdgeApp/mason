@@ -460,10 +460,12 @@ func TestCoreDeviceReset_DrainsAfterTwoHours(t *testing.T) {
 	if !strings.Contains(de.Message, "device IPHONE-3: this machine is draining for a CoreDevice reset for IPHONE-1") || de.Details["coreDeviceReset"] == nil {
 		t.Fatalf("lease while draining: %s %v", de.Message, de.Details)
 	}
+	wantHeld(t, de, daemon.HeldByCoreDeviceReset, d3.Prep.Recovery.CoreDeviceReset.DrainAt)
 	t.Logf("lease IPHONE-3: %s", de.Message)
 	// The leased iPhone that keeps the reset off says who holds it.
 	_, err = env.local.AcquireLease(ctx, daemon.LeaseRequest{Device: "IPHONE-2", TTLSec: 60})
 	de = wantErrCode(t, err, daemon.CodeDeviceInUse)
+	wantHeld(t, de, daemon.HeldByLease, "")
 	if de.Details["holder"] != l.Lease.Holder || l.Lease.Holder == "" || !strings.HasPrefix(de.Message, "device IPHONE-2 is leased by ") {
 		t.Fatalf("lease of the leased IPHONE-2 while draining: %s %v", de.Message, de.Details)
 	}
@@ -732,6 +734,14 @@ func TestCoreDeviceReset_DrainEndsAfterTwoHours(t *testing.T) {
 		t.Fatalf("draining: %+v", v)
 	}
 	env.logPrep("draining", "IPHONE-3")
+	_, err := env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "IPHONE-3", TTLSec: 60})
+	de := wantErrCode(t, err, daemon.CodeDeviceInUse)
+	if want := "its Apple devices take no new lease until the reset has run (it waits for IPHONE-2, in use) or until " + v.DrainEndsAt; !strings.HasSuffix(de.Message, want) {
+		t.Fatalf("lease while draining: %q, want it to end %q", de.Message, want)
+	}
+	if got, _ := de.Details["coreDeviceReset"].(map[string]any); got == nil || fmt.Sprint(got["blockedBy"]) != "[IPHONE-2]" {
+		t.Fatalf("details %v", de.Details)
+	}
 	for range 4 {
 		env.clock.advance(29 * time.Minute)
 		renew()
@@ -925,10 +935,16 @@ func TestCoreDeviceReset_HoldsTheMachineWhileItRuns(t *testing.T) {
 	defer release()
 	go env.s.prep.tick()
 	<-entered
-	const msg = "device IPHONE-2: CoreDevice is being reset on this machine; try again in a minute"
-	env.wantRefused("IPHONE-2", msg)
+	const msg = "device IPHONE-2: CoreDevice is being reset on this machine (no lease holds it); try again in a minute"
+	wantHeld(t, env.wantRefused("IPHONE-2", msg), daemon.HeldByCoreDeviceReset, env.at(0))
 	if code, de, _ := postPrepare(t, env.local, "IPHONE-2"); code != 409 || de == nil || de.Message != msg {
 		t.Fatalf("retry during the reset: %d %v", code, de)
+	}
+	// The Retry's refusal is decided where the reset was seen, under the
+	// same lock: it stays the reset's however soon the reset ends.
+	d, _ := env.s.Registry().Lookup("IPHONE-2")
+	if ok, de := env.s.prep.prepareAgain(d); ok || de == nil || de.Message != msg || de.Details["coreDeviceReset"] == nil {
+		t.Fatalf("prepareAgain during the reset: %t %v", ok, de)
 	}
 	d2 := env.device("IPHONE-2")
 	if d2.Available || d2.Prep.Recovery == nil || d2.Prep.Recovery.CoreDeviceReset == nil || d2.Prep.Recovery.CoreDeviceReset.State != daemon.ResetResetting {

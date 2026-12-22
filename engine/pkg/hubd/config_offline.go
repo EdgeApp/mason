@@ -210,6 +210,7 @@ func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 	}
 	removed.prune(f.now)
 	var windows []string
+	heldBy := daemon.HeldByReservation
 	keep := make([]leaseRecord, 0, len(f.state.Leases))
 	target, _ := listedConfigDevice(id, f.devices)
 	for _, r := range f.state.Leases {
@@ -227,6 +228,9 @@ func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 					removed[r.ID] = removedLease{Device: device, Until: expires}
 				}
 				windows = append(windows, fmt.Sprintf("%s (%s to %s)", daemon.HolderName(r.Holder), r.StartsAt, r.ExpiresAt))
+				if starts, err := time.Parse(time.RFC3339, r.StartsAt); err != nil || !f.now.Before(starts) {
+					heldBy = daemon.HeldByLease
+				}
 			}
 			if r.Booted {
 				duty := bootDuty{Device: r.Device, AVD: r.AVD}
@@ -239,7 +243,8 @@ func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 		}
 	}
 	if len(windows) != 0 && !endLeases {
-		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is in use by %s", id, strings.Join(windows, ", "))
+		e := daemon.Errorf(daemon.CodeDeviceInUse, "device %s is in use by %s", id, strings.Join(windows, ", "))
+		return e.WithDetails("heldBy", heldBy)
 	}
 	if len(keep) != len(f.state.Leases) {
 		if err := removedWindowLimit(len(removed)); err != nil {

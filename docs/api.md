@@ -4432,9 +4432,23 @@ export const phone: EngineDevice = {
 
 | `prep.state` | Leasable | A lease's answer                                                          |
 | ------------ | -------- | ------------------------------------------------------------------------- |
-| `preparing`  | No       | 409 `device <id> is preparing (<step>)`, `step` `webdriveragent` or `address` |
-| `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects; a USB iPhone failing because Xcode cannot find its destination is re-enumerated on USB and prepared again (below) |
+| `preparing`  | No       | 409 `device <id> is preparing (<step>; no lease holds it)`, `step` `webdriveragent` or `address` |
+| `failed`     | No       | 409 `device <id> is not ready (no lease holds it): <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects; a USB iPhone failing because Xcode cannot find its destination is re-enumerated on USB and prepared again (below) |
 | `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
+
+`prep.since` (RFC 3339) is when the phone entered its state: for
+`preparing` and `failed`, when it stopped being ready (a retry that fails
+again keeps it); for `ready`, when it became ready.
+
+A lease's 409 `DEVICE_IN_USE` says what holds the device in
+`details.heldBy`: `lease` or `reservation` (with `details.holder`) when
+someone holds it; `release`, `boot` or `daemon`; or, with "no lease holds
+it" in the message, `preparation` (with `details.prep`), `probe-hold`,
+`usb-recovery` or `coredevice-reset` (with `details.coreDeviceReset`).
+`details.since` is when that began, where the node's engine knows. A
+Retry's 409 says the same; while the machine drains for a CoreDevice reset
+the message names the devices in use that hold the reset up
+(`coreDeviceReset.blockedBy`).
 
 A node lists its engine's devices, and reports the listing to the master
 when it changed, then waits 10 seconds after each listing has finished
@@ -4473,8 +4487,8 @@ retried every 5 minutes (the reset prepares it again), so the hub's own
 preparations never keep it off. With no idle gap within 2 hours and a
 lease, attach, boot, teardown or reservation in the way, the machine drains: new
 leases of its Apple devices are refused 409 `DEVICE_IN_USE` until the reset
-has run, for 2 hours at most, and a reservation whose start comes waits. During the reset itself a lease is 409 `device <id>:
-CoreDevice is being reset on this machine; try again
+has run (`heldBy` `coredevice-reset`; one a lease holds names its holder), for 2 hours at most, and a reservation whose start comes waits. During the reset itself a lease is 409 `device <id>:
+CoreDevice is being reset on this machine (no lease holds it); try again
 in a minute`. The
 want ends once every iPhone that wanted it is `ready`, no longer shared,
 listed not ready for more than 30 seconds (untrusted, or locked since a

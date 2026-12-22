@@ -190,6 +190,7 @@ type usbEpisode struct {
 	attempts    int       // counted attempts
 	lastAttempt time.Time // when the last counted attempt started
 	inFlight    bool      // a recovery runs: the recovery hold
+	heldSince   time.Time // when the recovery hold began
 	// device is the phone as the listing showed it when the hold began:
 	// a reservation by id takes it while usbmux does not list the phone.
 	device      daemon.DeviceInfo
@@ -262,9 +263,19 @@ func (p *preparer) usbHeldLocked(id string) bool {
 
 // usbHeld reports whether a recovery holds id.
 func (p *preparer) usbHeld(id string) bool {
+	_, held := p.usbHeldSince(id)
+	return held
+}
+
+// usbHeldSince is when the recovery that holds id began, and whether one
+// holds it.
+func (p *preparer) usbHeldSince(id string) (time.Time, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.usbHeldLocked(id)
+	if !p.usbHeldLocked(id) {
+		return time.Time{}, false
+	}
+	return p.episodes[id].heldSince, true
 }
 
 // awaitingRelist reports whether a reservation on id whose start has come
@@ -471,7 +482,7 @@ func (p *preparer) startRecovery(d daemon.DeviceInfo, now time.Time) {
 		}
 		return
 	}
-	ep.inFlight, ep.device, p.recovering, p.lastRecovery = true, d, true, now
+	ep.inFlight, ep.heldSince, ep.device, p.recovering, p.lastRecovery = true, now, d, true, now
 	p.runs.add()
 	go p.recover(id, ep, rec.reason)
 }

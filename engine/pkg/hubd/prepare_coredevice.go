@@ -88,6 +88,7 @@ type cdState struct {
 	wantedSince time.Time
 	draining    bool
 	resetting   bool
+	started     time.Time // when the reset that runs began
 	// last is when the last reset started; lastEnd when it ended, and
 	// lastErr why it failed ("" when it worked).
 	last, lastEnd time.Time
@@ -419,11 +420,18 @@ func (p *preparer) cdRefusalLocked(id string) *daemon.Error {
 		return nil
 	}
 	if p.cd.resetting {
-		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s: CoreDevice is being reset on this machine; try again in a minute", id).
-			WithDetails("coreDeviceReset", v)
+		e := daemon.Errorf(daemon.CodeDeviceInUse, "device %s: CoreDevice is being reset on this machine (no lease holds it); try again in a minute", id)
+		return notReadyErr(e, daemon.HeldByCoreDeviceReset, rfc3339(p.cd.started)).WithDetails("coreDeviceReset", v)
 	}
-	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s: this machine is draining for a CoreDevice reset for %s, whose USB recovery has not made it ready; its Apple devices take no new lease until the reset has run",
-		id, strings.Join(v.Devices, ", ")).WithDetails("coreDeviceReset", v)
+	msg := fmt.Sprintf("device %s: this machine is draining for a CoreDevice reset for %s, whose USB recovery has not made it ready; its Apple devices take no new lease until the reset has run",
+		id, strings.Join(v.Devices, ", "))
+	if len(v.BlockedBy) > 0 {
+		msg += fmt.Sprintf(" (it waits for %s, in use) or until %s", strings.Join(v.BlockedBy, ", "), v.DrainEndsAt)
+	} else {
+		msg += " or until " + v.DrainEndsAt
+	}
+	e := daemon.Errorf(daemon.CodeDeviceInUse, "%s", msg)
+	return notReadyErr(e, daemon.HeldByCoreDeviceReset, v.DrainAt).WithDetails("coreDeviceReset", v)
 }
 
 // maybeReset starts the wanted reset when it is due and the machine's
@@ -519,7 +527,7 @@ func (p *preparer) maybeReset() {
 		return
 	}
 	draining = p.cd.draining
-	p.cd.resetting, p.cd.blockedBy, p.cd.reserved = true, nil, false
+	p.cd.resetting, p.cd.started, p.cd.blockedBy, p.cd.reserved = true, now, nil, false
 	p.runs.add()
 	go p.runReset(ids, draining, now)
 }

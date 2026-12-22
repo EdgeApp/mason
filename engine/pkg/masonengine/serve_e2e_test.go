@@ -455,7 +455,7 @@ func (e *serveE2E) mockPrepProps() {
 		t.Fatalf("mock-2: %v", two)
 	}
 	if code, body := e.call(e.adminSocket(), "POST", "/v1/leases", "", map[string]any{"device": "mock-2"}); code != 409 ||
-		!strings.Contains(fmt.Sprint(body), "device mock-2 is not ready: developer profile not trusted") {
+		!strings.Contains(fmt.Sprint(body), "device mock-2 is not ready (no lease holds it): developer profile not trusted") {
 		t.Fatalf("lease the failed mock: %d %v", code, body)
 	}
 	if code, body := e.call(e.adminSocket(), "POST", "/v1/devices/mock-1/prepare", "", nil); code != 400 {

@@ -599,6 +599,7 @@ describe("A node's device configuration", function () {
             prep: {
               state: 'failed',
               reason: 'x',
+              since: '2029-12-31T23:40:00Z',
               recovery: {
                 usbAttempts: 3,
                 lastUsbAttemptAt: '2030-01-01T00:00:00Z',
@@ -623,6 +624,7 @@ describe("A node's device configuration", function () {
           prep: {
             state: 'failed',
             reason: 'x',
+            since: '2029-12-31T23:40:00Z',
             recovery: {
               usbAttempts: 3,
               lastUsbAttemptAt: '2030-01-01T00:00:00Z',

@@ -275,7 +275,7 @@ func TestLeases_AcquireByIDAndInUse(t *testing.T) {
 	}
 	// A second client: DEVICE_IN_USE naming the holder.
 	_, err := env.local.AcquireLease(ctx, daemon.LeaseRequest{Device: "mock-1"})
-	if de := wantErrCode(t, err, daemon.CodeDeviceInUse); de.Details["holder"] != "alice" {
+	if de := wantErrCode(t, err, daemon.CodeDeviceInUse); de.Details["holder"] != "alice" || de.Details["heldBy"] != daemon.HeldByLease {
 		t.Fatalf("details: %+v", de.Details)
 	}
 	// Attached by another daemon on this machine: DEVICE_IN_USE naming it.

@@ -784,11 +784,12 @@ func TestUSBRecovery_HoldKeepsEverythingElseOff(t *testing.T) {
 	}
 	<-entered
 	sessions := env.sessions.Load()
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
-	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB" {
+	de := env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB (no lease holds it)")
+	wantHeld(t, de, daemon.HeldByUSBRecovery, env.at(0))
+	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB (no lease holds it)" {
 		t.Fatalf("Retry during the hold: %d %v", code, de)
 	}
-	if env.s.prep.prepareAgain(prepIPhone) {
+	if ok, _ := env.s.prep.prepareAgain(prepIPhone); ok {
 		t.Fatal("prepareAgain during the hold")
 	}
 	env.clock.advance(6 * time.Minute)
@@ -801,8 +802,8 @@ func TestUSBRecovery_HoldKeepsEverythingElseOff(t *testing.T) {
 	}
 	// Off usbmux during the hold, it is in use, not gone: a lease by id
 	// and a Retry still get the hold's 409, not DEVICE_NOT_FOUND.
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
-	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB" {
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB (no lease holds it)")
+	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB (no lease holds it)" {
 		t.Fatalf("Retry while off the listing during the hold: %d %v", code, de)
 	}
 	// A reservation by id is taken as while the phone is listed, and one
@@ -812,7 +813,7 @@ func TestUSBRecovery_HoldKeepsEverythingElseOff(t *testing.T) {
 		t.Fatalf("reservation while off the listing during the hold: %+v", later)
 	}
 	_, err := env.reserve(env.remote, daemon.ReservationRequest{Device: "IPHONE-1", StartAt: env.at(0), TTLSec: 60})
-	if de := wantErrCode(t, err, daemon.CodeDeviceInUse); de.Message != "device IPHONE-1 is re-enumerating on USB" {
+	if de := wantErrCode(t, err, daemon.CodeDeviceInUse); de.Message != "device IPHONE-1 is re-enumerating on USB (no lease holds it)" {
 		t.Fatalf("reservation starting now while off the listing during the hold: %v", de)
 	}
 	env.setPhones(prepIPhone, prepPixel)
@@ -823,7 +824,7 @@ func TestUSBRecovery_HoldKeepsEverythingElseOff(t *testing.T) {
 	if env.sessions.Load() != sessions {
 		t.Fatal("prepared during the hold")
 	}
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB (no lease holds it)")
 	release()
 	env.settled()
 	if env.sessions.Load() != sessions+1 {
@@ -1178,8 +1179,8 @@ func TestUSBRecovery_RestartLooksUpWithNoLock(t *testing.T) {
 		t.Fatalf("another device's lease during the restart's lookup: %v", err)
 	}
 	t.Logf("PIXEL-1 leased (%s) while the restart's lookup is blocked", res.Lease.ID)
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB")
-	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB" {
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is re-enumerating on USB (no lease holds it)")
+	if code, de, _ := postPrepare(t, env.local, "IPHONE-1"); code != http.StatusConflict || de.Message != "device IPHONE-1 is re-enumerating on USB (no lease holds it)" {
 		t.Fatalf("Retry: %d %v", code, de)
 	}
 	sessions := env.sessions.Load()

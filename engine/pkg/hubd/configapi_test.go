@@ -101,7 +101,7 @@ func TestConfigDeviceFieldsAndWindows(t *testing.T) {
 	configRequest(t, env.local, "DELETE", "/missing", "", 404)
 	before := configFileBytes(t, path)
 	b := configRequest(t, env.local, "DELETE", "/mock-1", "", 409)
-	for _, want := range []string{"DEVICE_IN_USE", "Ada", "Grace", env.at(0), env.at(time.Minute), env.at(2 * time.Minute), env.at(3 * time.Minute)} {
+	for _, want := range []string{"DEVICE_IN_USE", `"heldBy": "lease"`, "Ada", "Grace", env.at(0), env.at(time.Minute), env.at(2 * time.Minute), env.at(3 * time.Minute)} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("missing %s: %s", want, b)
 		}
@@ -184,6 +184,16 @@ func TestConfigTVAndComputer(t *testing.T) {
 	configRequest(t, env.local, "PUT", "/mac", `{"description":"host"}`, 201)
 	if !env.s.shared("TV-1") || env.s.shared("mac") || env.s.DeviceConfig().Devices["mac"].Description != "host" {
 		t.Fatal("TV or computer policy")
+	}
+}
+
+// A removal refused for a reservation alone says so in details.heldBy.
+func TestConfigRemoveHeldByReservation(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{})
+	writeShapingConfig(t, env.s.config.path, "https://lab.invalid")
+	env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", Holder: "Grace", StartAt: env.at(time.Hour), TTLSec: 60})
+	if b := configRequest(t, env.local, "DELETE", "/mock-1", "", 409); !strings.Contains(string(b), `"heldBy": "reservation"`) {
+		t.Fatalf("reserved removal: %s", b)
 	}
 }
 

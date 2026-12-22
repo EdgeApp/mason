@@ -358,6 +358,12 @@ export interface DevicePrep {
   /** RFC 3339: the next attempt, for a `failed` phone or a `ready` one without an address. */
   retryAt?: string
   /**
+   * RFC 3339: when it entered its state. For `preparing` and `failed`, when
+   * it stopped being ready (a retry that fails again keeps it); for `ready`,
+   * when it became ready.
+   */
+  since?: string
+  /**
    * The healing under way: an iPhone's USB recovery after its preparation
    * failed on its destination, and its machine's CoreDevice reset; on every
    * other iPhone of the machine, the reset alone while the machine drains

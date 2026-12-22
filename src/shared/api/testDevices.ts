@@ -221,12 +221,16 @@ export interface DeviceHold {
  * WebDriverAgent did not work; `reason` says why) or `ready` (leasable;
  * `reason` says why it has no address). `retryAt` (RFC 3339) is the next
  * attempt for a `failed` phone or a `ready` one without an address.
+ * `since` (RFC 3339) is when it entered its state: for `preparing` and
+ * `failed`, when it stopped being ready (a retry that fails again keeps
+ * it); for `ready`, when it became ready.
  */
 export interface DevicePrep {
   state: string
   step?: string
   reason?: string
   retryAt?: string
+  since?: string
   /**
    * The healing under way: an iPhone's USB recovery after its preparation
    * failed on its destination, and its machine's CoreDevice reset; on every
@@ -646,6 +650,7 @@ export const asDevicePrep = asMaybe(
     step: asOptional(asString),
     reason: asOptional(asString),
     retryAt: asOptional(asString),
+    since: asOptional(asString),
     recovery: asDeviceRecovery,
   }),
 )
