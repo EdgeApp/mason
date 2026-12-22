@@ -30,7 +30,9 @@ export const doAccount = (
   adminKeyed: true,
   check: {
     state: 'ok',
-    checkedAt: NOW - 5 * MINUTE,
+    // From when the account is made, so "5m ago" holds however long the
+    // suite has run.
+    checkedAt: Date.now() - 5 * MINUTE,
     digitalocean: {
       email: 'ops@example.test',
       dropletLimit: 10,
@@ -51,7 +53,9 @@ export const nomacAccount = (
   adminKeyed: false,
   check: {
     state: 'ok',
-    checkedAt: NOW - 5 * MINUTE,
+    // From when the account is made, so "5m ago" holds however long the
+    // suite has run.
+    checkedAt: Date.now() - 5 * MINUTE,
     nomac: {
       credit: 42.5,
       spendableSeconds: 12.3 * 3600,
@@ -76,7 +80,9 @@ export const awsAccount = (
   deviceFarmProject: 'mason',
   check: {
     state: 'ok',
-    checkedAt: NOW - 5 * MINUTE,
+    // From when the account is made, so "5m ago" holds however long the
+    // suite has run.
+    checkedAt: Date.now() - 5 * MINUTE,
     aws: {
       trialMinutes: { total: 1000, remaining: 600 },
       unmeteredDevices: { ANDROID: 0, IOS: 1 },

@@ -114,13 +114,14 @@ describe('UDM conditioners', () => {
 
   it('words its status, address and interfaces, and reads a view loosely', () => {
     const view = conditionerView()
-    assert.equal(conditionerStatus(view, NOW), 'ok')
+    assert.equal(conditionerStatus(view, view.lastSeen! + 20_000), 'ok')
     assert.equal(
       conditionerStatus(view, view.lastSeen! + CONDITIONER_STALE_MS + 1),
       'offline',
     )
+    const failing = conditionerView({ lastError: 'x' })
     assert.equal(
-      conditionerStatus(conditionerView({ lastError: 'x' }), NOW),
+      conditionerStatus(failing, failing.lastSeen! + 20_000),
       'noanswer',
     )
     assert.equal(conditionerAt(view), '10.10.7.1:10443')

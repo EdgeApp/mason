@@ -115,7 +115,8 @@ export const conditionerView = (
   activeCount: 1,
   maxSlots: 64,
   addedAt: NOW - 86_400_000,
-  lastSeen: NOW - 20_000,
+  // From when the view is made, so "now" holds however long the suite has run.
+  lastSeen: Date.now() - 20_000,
   lastError: null,
   ...fields,
 })

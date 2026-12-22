@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
+import type { OpenSearchStatus } from '../../../../shared/api/logShipping.js'
 import { until } from '../../../test/render.js'
 import {
   ACCOUNTS,
@@ -34,21 +35,26 @@ const OPTIONS = '/api/v2/logs/opensearch/options'
 const PROVISION = 'POST /api/v2/logs/opensearch/provision'
 const PROVISIONED = 'DELETE /api/v2/logs/opensearch/provisioned'
 
-const connected = logsStatus({
-  store: 'opensearch',
-  connection: {
-    host: 'logs.example.com:9200',
-    username: 'mason',
-    version: '2.19.8',
-    clusterName: 'mason-logs',
-    health: 'green',
-    ism: true,
-  },
-  retentionDays: 45,
-  retention: 'ism',
-  systemSource: 'opensearch',
-  lastWrite: { at: Date.now() - 30_000, ok: true },
-})
+/**
+ * A connected cluster, made per call so its last write, 30 seconds before
+ * the call, reads as "now" however long the suite has run.
+ */
+const connected = (): OpenSearchStatus =>
+  logsStatus({
+    store: 'opensearch',
+    connection: {
+      host: 'logs.example.com:9200',
+      username: 'mason',
+      version: '2.19.8',
+      clusterName: 'mason-logs',
+      health: 'green',
+      ism: true,
+    },
+    retentionDays: 45,
+    retention: 'ism',
+    systemSource: 'opensearch',
+    lastWrite: { at: Date.now() - 30_000, ok: true },
+  })
 
 const storedSetting = {
   store: 'local',
@@ -111,7 +117,7 @@ describe('Settings → Logs, its words', () => {
   it('says the store, the queue, the retention and the switch’s share', () => {
     assert.equal(storeSentence(logsStatus()), 'Local store, 30 days')
     assert.equal(
-      storeSentence(connected),
+      storeSentence(connected()),
       'OpenSearch logs.example.com:9200, 2.19.8, health green, 45 days, retention by ISM',
     )
     assert.equal(
@@ -222,7 +228,7 @@ describe('Settings → Logs', () => {
   })
 
   it('shows a connected cluster: health, retention by ISM or the master, the last write, rejected rows', async () => {
-    openSettings({ [LOGS_STATUS]: connected })
+    openSettings({ [LOGS_STATUS]: connected() })
     let logs = await logsCard()
     assert.equal(
       part(logs, 'store'),
@@ -240,8 +246,12 @@ describe('Settings → Logs', () => {
     cleanup()
     openSettings({
       [LOGS_STATUS]: logsStatus({
-        ...connected,
-        connection: { ...connected.connection!, health: 'yellow', ism: false },
+        ...connected(),
+        connection: {
+          ...connected().connection!,
+          health: 'yellow',
+          ism: false,
+        },
         retention: 'master',
         retentionMessage:
           'The cluster has no ISM: the master deletes indices past 45 days.',
@@ -267,7 +277,7 @@ describe('Settings → Logs', () => {
   it('shows an unreachable cluster’s last error', async () => {
     openSettings({
       [LOGS_STATUS]: logsStatus({
-        ...connected,
+        ...connected(),
         connection: { host: 'logs.example.com:9200', username: 'mason' },
         unreachableSince: Date.now() - 600_000,
         lastProbe: {
@@ -327,7 +337,7 @@ describe('Settings → Logs', () => {
     // A finished switch with no error shows no bar.
     openSettings({
       [LOGS_STATUS]: logsStatus({
-        ...connected,
+        ...connected(),
         switch: {
           to: 'opensearch',
           phase: 'done',
@@ -532,7 +542,7 @@ describe('Settings → Logs', () => {
     // Connected with a stored certificate: Save, and an emptied field clears it.
     const again = recorder(() => ({ status: 200, body: {} }))
     openSettings({
-      [LOGS_STATUS]: connected,
+      [LOGS_STATUS]: connected(),
       [LOG_SHIPPING]: {
         ...storedSetting,
         store: 'opensearch',
@@ -587,7 +597,7 @@ describe('Settings → Logs', () => {
       type(form, 'Password', 'pw')
       type(form, 'Retention days', '45')
       // The master has switched: the status and the setting say so.
-      app.node.set(LOGS_STATUS, connected)
+      app.node.set(LOGS_STATUS, connected())
       app.node.set(LOG_SHIPPING, {
         ...storedSetting,
         store: 'opensearch',
@@ -649,7 +659,7 @@ describe('Settings → Logs', () => {
       app.node.set(
         LOGS_STATUS,
         logsStatus({
-          ...connected,
+          ...connected(),
           connection: { host: 'logs.example.com:9200', username: 'mason' },
           provisioned: provisionedCluster(),
         }),
@@ -662,7 +672,7 @@ describe('Settings → Logs', () => {
       assert.equal(live().length, 1, 'still reading')
       app.node.set(
         LOGS_STATUS,
-        logsStatus({ ...connected, provisioned: provisionedCluster() }),
+        logsStatus({ ...connected(), provisioned: provisionedCluster() }),
       )
       await act(async () => live()[0]!.tick())
       await until(() => /health green/.test(part(logs, 'store')), 'the health')
@@ -682,7 +692,7 @@ describe('Settings → Logs', () => {
         : { status: 200, body: {} },
     )
     openSettings({
-      [LOGS_STATUS]: connected,
+      [LOGS_STATUS]: connected(),
       [LOG_SHIPPING]: { ...storedSetting, store: 'opensearch' },
       [`PUT ${LOG_SHIPPING}`]: save.reply,
     })
@@ -957,7 +967,7 @@ describe('Settings → Logs', () => {
     // Connected to it: no Delete cluster.
     openSettings({
       [LOGS_STATUS]: logsStatus({
-        ...connected,
+        ...connected(),
         provisioned: provisionedCluster(),
       }),
     })

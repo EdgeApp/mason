@@ -30,7 +30,9 @@ const fixture = (): DashboardData['projects'][number] => ({
   latest: {
     commit: 'ec24b917a3c1ec24b917a3c1ec24b917a3c1ec24',
     description: 'Fix player socket rehydration',
-    at: NOW - 5 * MINUTE,
+    // From when the fixture is made, so "5m ago" holds however long the
+    // suite has run.
+    at: Date.now() - 5 * MINUTE,
   },
   runs: [
     {
@@ -616,7 +618,7 @@ describe('Projects & apps', () => {
         branches: 1,
       },
     ]
-    lone.latest = { commit: 'abcdef1234', description: '', at: NOW }
+    lone.latest = { commit: 'abcdef1234', description: '', at: Date.now() }
     dashboardFor(
       'admin',
       'master',
