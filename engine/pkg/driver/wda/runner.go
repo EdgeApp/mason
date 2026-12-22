@@ -433,6 +433,20 @@ var restartRetryInterval = 60 * time.Second
 // restartRetryInterval of it, so a WDA that will not come back fails each
 // step promptly instead of restarting it once per step.
 func (r *Runner) Restart(ctx context.Context) error {
+	return r.restartWith(ctx, func() error {
+		runCtx := r.runCtx
+		if runCtx == nil {
+			runCtx = context.Background()
+		}
+		r.stopProcess()
+		r.baseURL = ""
+		return r.start(runCtx, true)
+	})
+}
+
+// restartWith shares restart coalescing, caller cancellation and failure backoff
+// between launchers. The action owns its launch lifetime, not the caller's ctx.
+func (r *Runner) restartWith(ctx context.Context, action func() error) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("WDA not restarted: %w", err)
 	}
@@ -451,7 +465,7 @@ func (r *Runner) Restart(ctx context.Context) error {
 					time.Since(last.ended).Round(time.Second), last.err)
 			}
 		}
-		run = r.beginRestart()
+		run = r.beginRestart(action)
 	}
 	r.restartMu.Unlock()
 
@@ -468,17 +482,11 @@ func (r *Runner) Restart(ctx context.Context) error {
 
 // beginRestart starts a restart in the background and records it as
 // running; restartMu is held.
-func (r *Runner) beginRestart() *restartRun {
-	runCtx := r.runCtx
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
+func (r *Runner) beginRestart(action func() error) *restartRun {
 	run := &restartRun{done: make(chan struct{})}
 	r.restartRun = run
 	go func() {
-		r.stopProcess()
-		r.baseURL = ""
-		err := r.start(runCtx, true)
+		err := action()
 		if err != nil {
 			logger.Warn("WDA restart failed: %v", err)
 		}

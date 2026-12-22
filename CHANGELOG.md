@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: `--wda-launcher auto|xcode|installed` can run an already signed and installed Mason WebDriverAgent on physical iOS devices without Xcode at launch time. Linux selects this path automatically; macOS keeps Xcode by default and can opt into the installed runner. Building/signing, device pairing and developer-image setup remain separate. See `engine/docs/installed-wda.md`.
+
 ## 2.11.1 (2026-12-20)
 
 - added: A USB iPhone that usbmux still lists but Xcode can no longer find is re-enumerated on its USB bus and prepared again. A preparation that fails with "Unable to find a destination matching…", "Unable to find a device matching…" or "Timed out waiting for all destinations…" and is still failing 10 s later triggers one re-enumeration. The engine waits for the phone to leave usbmux and come back with a new DeviceID, then prepares it at once. Attempts wait 5 and then 15 minutes and stop after 3; a worker runs one at a time, at least 30 s apart. A leased, attached or healthy phone, one on the network only, and one holding a kept screen capture are left alone, and so is a phone Xcode lists as ineligible for a reason of its own (unpaired, not trusted, Developer Mode off, preparing, locked, or an iOS this Xcode does not support). While a recovery holds a phone its `prep` reads `preparing`; a lease or Retry gets 409 `is re-enumerating on USB`, and a reservation whose start falls in the hold waits for it and then for the preparation. See `engine/docs/daemon/hub.md`.

@@ -270,6 +270,8 @@ var (
 			func(a *daemon.AttachConfig, v string) { a.URL = v }),
 		attachStr("team-id", "Apple Development Team ID for WDA code signing (iOS)", []string{"MAESTRO_TEAM_ID", "DEVELOPMENT_TEAM"},
 			func(a *daemon.AttachConfig, v string) { a.TeamID = v }),
+		attachStr("wda-launcher", "WDA launcher: auto, xcode, installed", []string{"MAESTRO_WDA_LAUNCHER"},
+			func(a *daemon.AttachConfig, v string) { a.WDALauncher = v }),
 		attachStr("wda-bundle-id", "Custom WDA bundle identifier (iOS)", []string{"MAESTRO_WDA_BUNDLE_ID"},
 			func(a *daemon.AttachConfig, v string) { a.WDABundleID = v }),
 		attachStr("appium-url", "Appium server URL (appium driver)", []string{"APPIUM_URL"},

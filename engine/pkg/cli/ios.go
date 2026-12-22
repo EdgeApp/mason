@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -98,6 +99,11 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		logger.Info("Device %s is a physical device", udid)
 	}
 
+	launcher, err := selectWDALauncher(cfg.WDALauncher, runtime.GOOS, isSimulator)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// maestro-d: step 0, screen capture before app install and WDA (ios_capture.go)
 	capt := startIOSCapture(cfg, udid, isSimulator)
 	defer capt.closeUnlessKept() // maestro-d: every early return ends the capture session
@@ -115,7 +121,7 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	}
 
 	// 2. Verify bundled WDA is present (no auto-download — releases ship WDA)
-	if !cfg.NoDriverInstall {
+	if launcher == "xcode" && !cfg.NoDriverInstall {
 		printSetupStep("Checking WDA installation...")
 		if _, err := wdadriver.Setup(); err != nil {
 			return nil, nil, fmt.Errorf("WDA setup failed: %w", err)
@@ -124,17 +130,30 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	}
 
 	// 3. Create WDA runner
-	printSetupStep("Building WDA...")
-	logger.Info("Building WDA for device %s (team ID: %s)", udid, cfg.TeamID)
-	runner := newIOSWDARunner(udid, cfg.TeamID, cfg.WDABundleID)
+	var runner iosWDARunner
+	if launcher == "installed" {
+		printSetupStep("Validating installed WDA...")
+		runner = newInstalledIOSWDARunner(udid, wdadriver.RunnerAppID(cfg.WDABundleID))
+	} else {
+		printSetupStep("Building WDA...")
+		logger.Info("Building WDA for device %s (team ID: %s)", udid, cfg.TeamID)
+		runner = newIOSWDARunner(udid, cfg.TeamID, cfg.WDABundleID)
+	}
 	ctx := context.Background()
 
 	if err := runner.Build(ctx); err != nil {
-		logger.Error("WDA build failed: %v", err)
-		return nil, nil, fmt.Errorf("WDA build failed: %w", err)
+		if launcher == "xcode" {
+			logger.Error("WDA build failed: %v", err)
+			return nil, nil, fmt.Errorf("WDA build failed: %w", err)
+		}
+		return nil, nil, fmt.Errorf("installed WDA validation failed: %w", err)
 	}
-	logger.Info("WDA build completed successfully")
-	printSetupSuccess("WDA built")
+	if launcher == "xcode" {
+		logger.Info("WDA build completed successfully")
+		printSetupSuccess("WDA built")
+	} else {
+		printSetupSuccess("Installed WDA validated")
+	}
 
 	// 4. Start WDA
 	printSetupStep("Starting WDA...")
@@ -142,6 +161,9 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	if err := runner.Start(ctx); err != nil {
 		logger.Error("WDA start failed: %v", err)
 		runner.Cleanup()
+		if launcher == "installed" {
+			return nil, nil, fmt.Errorf("installed WDA start failed: %w; check the signed runner and developer image, unlock the phone and approve XCTest Enable UI Automation if prompted", err)
+		}
 		return nil, nil, fmt.Errorf("WDA start failed: %w", err)
 	}
 	logger.Info("WDA started successfully on port %d", runner.Port())

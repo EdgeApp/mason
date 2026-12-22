@@ -91,10 +91,16 @@ func collectDevices(platform string, includeShutdown bool) []DeviceEntry {
 	var entries []DeviceEntry
 
 	android := startAndroidEntries(platform, includeShutdown) // maestro-d: Android is listed beside iOS
-	if (platform == "" || platform == "ios") && runtime.GOOS == "darwin" {
-		entries = append(entries, simulatorEntries(includeShutdown)...)
-		entries = append(entries, physicalIOSEntries()...)
-		entries = append(entries, physicalTVEntries(entries, includeShutdown)...)
+	if platform == "" || platform == "ios" {
+		if runtime.GOOS == "darwin" {
+			entries = append(entries, simulatorEntries(includeShutdown)...)
+		}
+		if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+			entries = append(entries, physicalIOSEntries()...)
+		}
+		if runtime.GOOS == "darwin" {
+			entries = append(entries, physicalTVEntries(entries, includeShutdown)...)
+		}
 	}
 	return append(android(), entries...) // maestro-d
 }
@@ -257,9 +263,11 @@ func noDevicesHint(platform string) string {
 		b.WriteString("  - Connect a device with USB debugging on, then check `adb devices`\n")
 		b.WriteString("  - Or start an emulator, or pass --auto-start-emulator to a run\n")
 	}
-	if (platform == "" || platform == "ios") && runtime.GOOS == "darwin" {
+	if (platform == "" || platform == "ios") && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
 		b.WriteString("iOS:\n")
-		b.WriteString("  - Boot a simulator, or run `maestro-runner devices --all` to see the shut-down ones\n")
+		if runtime.GOOS == "darwin" {
+			b.WriteString("  - Boot a simulator, or run `maestro-runner devices --all` to see the shut-down ones\n")
+		}
 		b.WriteString("  - Or connect an iPhone, unlock it, and trust this computer\n")
 	}
 	b.WriteString("\nRun `maestro-runner doctor` to check the toolchain itself.\n")

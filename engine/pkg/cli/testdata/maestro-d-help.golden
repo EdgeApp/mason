@@ -195,6 +195,7 @@ GLOBAL OPTIONS:
    --no-app-install                                 Skip app installation even if --app-file is provided (default: false) [$MAESTRO_NO_APP_INSTALL]
    --no-driver-install                              Skip driver installation (UIAutomator2, WDA, DeviceLab) (default: false) [$MAESTRO_NO_DRIVER_INSTALL]
    --team-id value                                  Apple Development Team ID for WDA code signing (iOS) [$MAESTRO_TEAM_ID, $DEVELOPMENT_TEAM]
+   --wda-launcher value                             WDA launcher: auto (Xcode on Mac, installed on Linux), xcode, installed [$MAESTRO_WDA_LAUNCHER]
    --wda-bundle-id value                            Custom WDA bundle identifier for code signing (iOS) [$MAESTRO_WDA_BUNDLE_ID]
    --start-emulator value                           Start Android emulator with AVD name (e.g., Pixel_7_API_33) [$MAESTRO_START_EMULATOR]
    --start-simulator value                          Start iOS simulator by name or UDID (e.g., 'iPhone 15 Pro') [$MAESTRO_START_SIMULATOR]
