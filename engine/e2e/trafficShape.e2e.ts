@@ -46,6 +46,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
+import './cloneRoot.mjs'
+
 type Client = typeof import('../npm/maestro-d/dist/types/index.js')
 
 const run = promisify(execFile)

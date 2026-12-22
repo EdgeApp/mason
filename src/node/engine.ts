@@ -125,6 +125,9 @@ export const ENGINE_ENV = [
   // seconds, at least 30), for end-to-end tests; unset in production.
   'MASON_ENGINE_ADDRESS_STALE_SEC',
   'MASON_ENGINE_PREPARE_RETRY_SEC',
+  // Where the engine's sweep looks for browsers' code-sign copies on macOS,
+  // for end-to-end tests; unset in production.
+  'MAESTRO_D_CODE_SIGN_CLONE_ROOT',
 ] as const
 
 export const READY_TIMEOUT_MS = 30_000

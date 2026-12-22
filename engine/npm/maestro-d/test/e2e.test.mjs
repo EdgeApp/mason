@@ -12,6 +12,7 @@ import * as path from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import { COMMANDS, MaestroD, MaestroError, PACKAGE_BY_TARGET, buildValue, isMaestroError, liveInfo, uploadPath } from '../dist/esm/index.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))

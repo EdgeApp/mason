@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import './cloneRoot.mjs'
 import { testClientBin } from './clientBin.mjs'
 import * as fs from 'node:fs'
 import * as http from 'node:http'

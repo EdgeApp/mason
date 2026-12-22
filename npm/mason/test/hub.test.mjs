@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import * as v8 from 'node:v8'
 import * as vm from 'node:vm'
 
+import './cloneRoot.mjs'
 import {
   EXIT_CODES,
   HTTP_STATUS,

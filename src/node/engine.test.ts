@@ -380,6 +380,8 @@ describe('mason-engine supervision', function () {
         // The preparation timing overrides reach it too.
         MASON_ENGINE_ADDRESS_STALE_SEC: '120',
         MASON_ENGINE_PREPARE_RETRY_SEC: '60',
+        // So does the code-sign copies' directory of a test.
+        MAESTRO_D_CODE_SIGN_CLONE_ROOT: '/scratch/clones',
         AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
         AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
       }
@@ -430,6 +432,7 @@ describe('mason-engine supervision', function () {
         MAESTRO_D_TEST_FAST_CLOUD: '1',
         MASON_ENGINE_ADDRESS_STALE_SEC: '120',
         MASON_ENGINE_PREPARE_RETRY_SEC: '60',
+        MAESTRO_D_CODE_SIGN_CLONE_ROOT: '/scratch/clones',
       })
       for (const name of Object.keys(child.options.env!))
         assert((ENGINE_ENV as readonly string[]).includes(name))

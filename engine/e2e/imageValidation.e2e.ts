@@ -63,6 +63,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
+import './cloneRoot.mjs'
+
 const run = promisify(execFile)
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 

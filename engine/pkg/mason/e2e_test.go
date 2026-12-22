@@ -84,7 +84,8 @@ func newBinE2E(t *testing.T) *binE2E {
 		e.env = append(e.env, kv)
 	}
 	e.env = append(e.env, "HOME="+filepath.Join(dir, "home"), "MASON_DAEMON_HOME="+filepath.Join(dir, "daemon"),
-		"MASON_DAEMON=e2e", "MAESTRO_D_MOCK_DEVICES=mock-1", "NO_COLOR=1")
+		"MASON_DAEMON=e2e", "MAESTRO_D_MOCK_DEVICES=mock-1", "NO_COLOR=1",
+		daemon.EnvCodeSignCloneRoot+"="+filepath.Join(dir, "X"))
 	if coverDir != "" {
 		e.env = append(e.env, "GOCOVERDIR="+coverDir)
 	}
@@ -133,6 +134,10 @@ func (e *binE2E) ok(args ...string) binResult {
 
 func TestE2E_MasonBinary(t *testing.T) {
 	e := newBinE2E(t)
+	// Its daemons never sweep the code-sign copies of the caller's browsers.
+	if want := daemon.EnvCodeSignCloneRoot + "=" + filepath.Join(e.dir, "X"); !slices.Contains(e.env, want) {
+		t.Errorf("the harness's environment lacks %s", want)
+	}
 
 	r := e.ok("--version")
 	if first, _, _ := strings.Cut(r.stdout, "\n"); !strings.HasPrefix(first, "mason 2.0.0-e2e (engine 4.0.0-e2e, maestro-runner ") {

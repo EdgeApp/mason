@@ -38,6 +38,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { inflateSync } from 'node:zlib'
 
+import './cloneRoot.mjs'
+
 const run = promisify(execFile)
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
