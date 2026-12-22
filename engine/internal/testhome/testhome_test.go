@@ -193,6 +193,7 @@ func TestSetup_UnsetsTargetsAndKeepsSwitches(t *testing.T) {
 		"MAESTRO_NO_SANDBOX":        "1",
 		"MAESTRO_DISABLE_HIT_TEST":  "1",
 		browserStartProbe:           "on",
+		codeSignCloneRoot:           "/sentinel/X",
 	}
 	for k, v := range sentinels {
 		t.Setenv(k, v)
@@ -201,6 +202,10 @@ func TestSetup_UnsetsTargetsAndKeepsSwitches(t *testing.T) {
 	// U8: every hub a test starts holds off its start probe.
 	if got := os.Getenv(browserStartProbe); got != "off" {
 		t.Errorf("%s = %q, want off", browserStartProbe, got)
+	}
+	// No test's sweep reaches the caller's browsers' code-sign copies.
+	if got, want := os.Getenv(codeSignCloneRoot), filepath.Join(os.Getenv(EnvRoot), "X"); got != want {
+		t.Errorf("%s = %q, want %q", codeSignCloneRoot, got, want)
 	}
 	for _, k := range []string{"MAESTRO_D_HUB", "MAESTRO_D_TOKEN", "MAESTRO_D", "MAESTRO_DEVICE", "MASON_DAEMON_HOME", "MASON_URL", "MASOND_BIN", "MAESTRO_DISABLE_HIT_TEST"} {
 		if v, ok := os.LookupEnv(k); ok {

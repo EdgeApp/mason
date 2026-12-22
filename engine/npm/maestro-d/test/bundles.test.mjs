@@ -13,6 +13,7 @@ import * as path from 'node:path'
 import { after, before, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import { MaestroD, MaestroDevice, MaestroError, fetchBundleOutputs, isMaestroError, packFlow } from '../dist/esm/index.js'
 import { HubFiles } from '../dist/esm/pack.js'
 

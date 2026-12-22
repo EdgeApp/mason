@@ -13,6 +13,7 @@ import { after, before, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as zlib from 'node:zlib'
 
+import './cloneRoot.mjs'
 import {
   Mason,
   buildValue,

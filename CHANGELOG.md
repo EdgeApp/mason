@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: On macOS a browser Mason launches no longer leaves a copy of its app bundle in the per-user temporary directory (`org.chromium.Chromium.code_sign_clone` or `com.google.Chrome.code_sign_clone`) when it is closed or killed, or when its launch is abandoned. Every launch, of Mason's Chromium and of an installed Chrome, turns off the Chromium feature that makes the copy (`MacAppCodeSignClone`). An installed Chrome that updates itself during a Mason session may lose its valid on-disk signature until that session ends.
+- added: On macOS the hourly housekeeping sweep and `maestro-d gc` remove the orphaned copies of their app bundle that Chromium and Chrome left in `org.chromium.Chromium.code_sign_clone` and `com.google.Chrome.code_sign_clone`, those of earlier Mason versions and of a person's own Chrome included. A copy goes once it is 24 hours old and older than every running browser of its kind, or a week old when the process list cannot be read. `gc --dry-run` and `--json` list them, with a size of 0 because a copy shares its blocks with the browser. A daemon removes copies for at most 2 minutes per sweep and continues at the next; `gc` removes them all in one run, which can take tens of minutes on a large backlog. `MAESTRO_D_CODE_SIGN_CLONE_ROOT` names another directory to sweep, for tests.
 
 ## 2.11.1 (2026-12-20)
 

@@ -14,6 +14,7 @@ import { pipeline } from 'node:stream/promises'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import { Mason, isMasonError } from '../dist/esm/index.js'
 import { Transport, boxSize } from '../dist/esm/transport.js'
 
