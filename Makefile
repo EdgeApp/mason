@@ -25,7 +25,8 @@ GORELEASER ?= go run github.com/goreleaser/goreleaser/v2@v2.20.3
 # engine/Makefile's COMMANDS, read from it so the two never drift.
 ENGINE_COMMANDS := $(shell sed -n 's/^COMMANDS=//p' engine/Makefile)
 
-# The binaries (maestro-d, maestro-d-hub, mason-engine, mason) in
+# The binaries (maestro-d, maestro-d-hub, mason-engine, mason, and on a Mac
+# mason-usb-reenumerate, which mason-engine runs from beside itself) in
 # dist/engine/bin and the drivers in dist/engine/drivers. engine/'s build
 # only compiles into engine/, and this target stages dist/engine itself, so
 # nothing is installed in ~/.maestro-d.
@@ -36,6 +37,10 @@ engine-build:
 		cp "engine/$$cmd" "$(CURDIR)/dist/engine/bin/.$$cmd.new"; \
 		mv -f "$(CURDIR)/dist/engine/bin/.$$cmd.new" "$(CURDIR)/dist/engine/bin/$$cmd"; \
 	done
+	@if [ -f engine/mason-usb-reenumerate ]; then \
+		cp engine/mason-usb-reenumerate "$(CURDIR)/dist/engine/bin/.mason-usb-reenumerate.new"; \
+		mv -f "$(CURDIR)/dist/engine/bin/.mason-usb-reenumerate.new" "$(CURDIR)/dist/engine/bin/mason-usb-reenumerate"; \
+	fi
 	@if [ -d engine/drivers ]; then cp -r engine/drivers "$(CURDIR)/dist/engine/"; fi
 
 engine-gen-check:

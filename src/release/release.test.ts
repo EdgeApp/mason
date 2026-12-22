@@ -135,9 +135,10 @@ const sha256 = (file: string): string =>
  * Go binaries as goBuild lays them out, for every platform: a fake `mason`
  * that prints its version and hands every other command to the `masond`
  * beside its resolved path, as the real one hands over the lifecycle, and a
- * fake `mason-engine`; and drivers, with the `embed.go` a release leaves out.
+ * fake `mason-engine`; darwin-arm64's fake `mason-usb-reenumerate`, unless
+ * `helper` is false; and drivers, with the `embed.go` a release leaves out.
  */
-function fakeBinaries(dir: string, version: string): string {
+function fakeBinaries(dir: string, version: string, helper = true): string {
   for (const platform of [
     'darwin-arm64',
     'darwin-x64',
@@ -161,6 +162,12 @@ function fakeBinaries(dir: string, version: string): string {
       '#!/bin/sh\necho mason-engine\n',
     )
   }
+  if (helper)
+    writeFileSync(
+      path.join(dir, 'darwin-arm64', 'mason-usb-reenumerate'),
+      '#!/bin/sh\necho mason-usb-reenumerate\n',
+      { mode: 0o644 },
+    )
   mkdirSync(path.join(dir, 'drivers', 'ios'), { recursive: true })
   writeFileSync(path.join(dir, 'drivers', 'ios', 'runner.txt'), 'driver\n')
   writeFileSync(path.join(dir, 'drivers', 'embed.go'), 'package drivers\n')
@@ -797,6 +804,8 @@ describe('Releases, install.sh and updates', function () {
       ),
     )
     assert(!list.includes('node_modules/argon2/build/'))
+    // The USB helper is built for Apple silicon only.
+    assert(!list.includes('mason-usb-reenumerate'))
     assert.deepEqual(
       appleDouble(path.join(out, tarballName('0.1.9', 'darwin-x64'))),
       [],
@@ -804,6 +813,64 @@ describe('Releases, install.sh and updates', function () {
     await assert.rejects(
       buildRelease({ repo, version: 'one', out, nodeSource: distBase }),
       /not a semver version/,
+    )
+  })
+
+  it('U9.1 ships mason-usb-reenumerate executable in the darwin-arm64 service archive only, and refuses a darwin-arm64 build without it', async () => {
+    const out = path.join(work, 'arm64')
+    await buildRelease({
+      repo,
+      version: '0.1.8',
+      out,
+      platforms: ['darwin-arm64', 'linux-x64'],
+      nodeVersion: '24.22.0',
+      nodeSource: distBase,
+      modules: path.join(repo, 'node_modules'),
+      binaries,
+    })
+    const verbose = (name: string): string[] =>
+      execFileSync('tar', ['-tvzf', path.join(out, name)], {
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      }).split('\n')
+    assert.match(
+      verbose(tarballName('0.1.8', 'darwin-arm64')).find((line) =>
+        line.endsWith(' mason-0.1.8/bin/mason-usb-reenumerate'),
+      ) ?? '',
+      /^-rwxr-xr-x/,
+    )
+    for (const name of [
+      tarballName('0.1.8', 'linux-x64'),
+      cliArchiveName('0.1.8', 'darwin-arm64'),
+      cliArchiveName('0.1.8', 'linux-x64'),
+    ])
+      assert(
+        !verbose(name).some((line) => line.includes('mason-usb-reenumerate')),
+        name,
+      )
+    const lacking = fakeBinaries(
+      path.join(work, 'go-no-helper'),
+      '0.1.8',
+      false,
+    )
+    await assert.rejects(
+      buildRelease({
+        repo,
+        version: '0.1.8',
+        out: path.join(work, 'arm64-no-helper'),
+        platforms: ['darwin-arm64'],
+        nodeVersion: '24.22.0',
+        nodeSource: distBase,
+        modules: path.join(repo, 'node_modules'),
+        binaries: lacking,
+      }),
+      (error: Error) => {
+        assert.equal(
+          error.message,
+          `${lacking} has no darwin-arm64 mason-usb-reenumerate`,
+        )
+        return true
+      },
     )
   })
 

@@ -104,8 +104,18 @@ export function discoveredReport(
   }
 }
 
-/** How often the node reads its engine's devices for its discovery report. */
-export const DISCOVERY_MS = 5000
+/** One discovery listing: what a report sends, apart from the relay's `shapedOn`. */
+interface Listed {
+  devices: DiscoveredDevice[]
+  capture: CapturePermissionView | undefined
+  browsers: BrowserProbe | undefined
+}
+
+/**
+ * How long the node waits, after one listing of its engine's devices has
+ * finished, before it starts the next one for its discovery report.
+ */
+export const DISCOVERY_MS = 10_000
 /** How long a READY waits for the engine's first devices, for a node that shared every local one. */
 export const FIRST_LISTING_MS = 15_000
 /**
@@ -326,7 +336,12 @@ export class TestDevicesNode {
   private captureAcceptAsked: string | undefined
   /** The engine's last listing was not JSON: said once, until one is read. */
   private listingUnreadable = false
-  private poll: NodeJS.Timeout | undefined
+  /** `ready()` has started the discovery loop. */
+  private looping = false
+  /** The discovery listing in flight: one at a time, joined by every caller. */
+  private listing: Promise<Listed | undefined> | undefined
+  /** Starts the next listing, `discoveryMs` after the last one finished. */
+  private nextListing: NodeJS.Timeout | undefined
   private stopped = false
   private applying: Promise<unknown> = Promise.resolve()
   private readyWaiters: Array<() => void> = []
@@ -508,8 +523,8 @@ export class TestDevicesNode {
 
   private stopShort(): void {
     this.stopped = true
-    clearInterval(this.poll)
-    this.poll = undefined
+    clearTimeout(this.nextListing)
+    this.nextListing = undefined
     for (const wake of this.readyWaiters) wake()
     this.readyWaiters = []
   }
@@ -517,7 +532,8 @@ export class TestDevicesNode {
   /**
    * The engine said READY: a node that has applied nothing yet applies its
    * seed as revision 0; the configuration is checked against `state.json`;
-   * the engine's devices are reported, and then every few seconds.
+   * the engine's devices are listed and reported, and from then on each
+   * listing starts `discoveryMs` after the previous one finished.
    */
   ready(): void {
     void (async (): Promise<void> => {
@@ -531,24 +547,29 @@ export class TestDevicesNode {
       }
       for (const wake of this.readyWaiters) wake()
       this.readyWaiters = []
+      if (this.stopped) return
+      this.looping = true
+      // Joins a listing in flight, or starts one (which cancels an armed
+      // timer); the timer is armed from that listing's end.
       await this.discover(false)
-      if (this.poll == null && !this.stopped) {
-        this.poll = setInterval(() => {
-          void this.discover(false)
-        }, this.options.discoveryMs ?? DISCOVERY_MS)
-        this.poll.unref()
-      }
     })()
   }
 
-  /** The link came up: the last report goes again. */
+  /**
+   * The link came up: the last report goes again, from the listing in
+   * flight or a new one, even when it reads as the last one did.
+   */
   linkUp(): void {
     void this.discover(true)
   }
 
-  /** Something the report carries changed (the relay's `shapedOn`): it goes now if it differs. */
+  /**
+   * Something the report carries changed (the relay's `shapedOn`): once the
+   * loop runs, it goes now if it differs, from the listing in flight or a
+   * new one.
+   */
   reportNow(): void {
-    if (this.poll != null) void this.discover(false)
+    if (this.looping) void this.discover(false)
   }
 
   /** A device's `trafficShaping`: its own calls, or the relay's for a conditioner (none while the relay is not up). */
@@ -1246,33 +1267,81 @@ export class TestDevicesNode {
   }
 
   /**
-   * Reports the engine's devices when they changed (or always, at link up).
-   * Never rejects: its callers do not wait for it.
+   * Lists the engine's devices (joining the listing in flight) and reports
+   * them when they changed, or always with `force` (link up). Never
+   * rejects: its callers do not wait for it.
    */
   private async discover(force: boolean): Promise<void> {
     if (this.stopped) return
+    const listed = await this.list()
+    if (listed == null || this.stopped) return
+    try {
+      this.report(listed, force)
+    } catch (error) {
+      this.couldNotReport(error)
+    }
+  }
+
+  /**
+   * The discovery listing: the one in flight, or a new one, which cancels
+   * the armed timer. Once the loop runs, the timer is armed when the
+   * listing finishes, so the next one starts `discoveryMs` after it.
+   */
+  private async list(): Promise<Listed | undefined> {
+    if (this.listing != null) return await this.listing
+    clearTimeout(this.nextListing)
+    this.nextListing = undefined
+    const listing = this.read().finally(() => {
+      this.listing = undefined
+      if (!this.looping || this.stopped) return
+      clearTimeout(this.nextListing)
+      this.nextListing = setTimeout(() => {
+        this.nextListing = undefined
+        void this.discover(false)
+      }, this.options.discoveryMs ?? DISCOVERY_MS)
+      this.nextListing.unref()
+    })
+    this.listing = listing
+    return await listing
+  }
+
+  /** One listing: the engine's devices, its capture permission while it has a physical iPhone, and its browser probe. */
+  private async read(): Promise<Listed | undefined> {
     try {
       const devices = await this.ownDevices()
-      if (devices == null) return
+      if (devices == null) return undefined
       const capture = devices.some(isPhysicalIos)
         ? await this.capturePermission()
         : undefined
       const browsers = await this.browserProbe()
-      // A changed address read time alone is not news (reportKey).
-      const text = JSON.stringify({
-        devices: reportKey(devices),
-        capture,
-        shapedOn: this.options.shapedOn?.(),
-        browsers,
-      })
-      if (!force && text === this.lastReport) return
-      if (this.options.report(devices, capture, browsers))
-        this.lastReport = text
+      return { devices, capture, browsers }
     } catch (error) {
-      this.options.log(
-        `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
-      )
+      this.couldNotReport(error)
+      return undefined
     }
+  }
+
+  /**
+   * Sends a listing to the master with the relay's current `shapedOn` when
+   * the report differs from the last one sent, or always with `force`.
+   */
+  private report(listed: Listed, force: boolean): void {
+    const { devices, capture, browsers } = listed
+    // A changed address read time alone is not news (reportKey).
+    const text = JSON.stringify({
+      devices: reportKey(devices),
+      capture,
+      shapedOn: this.options.shapedOn?.(),
+      browsers,
+    })
+    if (!force && text === this.lastReport) return
+    if (this.options.report(devices, capture, browsers)) this.lastReport = text
+  }
+
+  private couldNotReport(error: unknown): void {
+    this.options.log(
+      `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
+    )
   }
 
   /**

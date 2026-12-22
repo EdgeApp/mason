@@ -179,7 +179,7 @@ Each listing entry of a prepared phone carries `prep` and `address`:
 | `prep.state` | Leasable | |
 | --- | --- | --- |
 | `preparing` | No: 409 `device <id> is preparing (<step>)` | `step` is `webdriveragent` or `address` |
-| `failed` | No: 409 `device <id> is not ready: <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done |
+| `failed` | No: 409 `device <id> is not ready: <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
 | `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
 
 A phone whose shaping calls need its address (`needsAddress`, a UDM
@@ -237,12 +237,106 @@ tests; masond passes them to its engine. They are unset in production.
 at once for an idle phone in any state, and answers the device. A phone
 with a lease, attach, owner or preparation in flight is 409 `device <id>
 is in use`; a device the hub does not prepare is 400 `device <id> is not
-prepared`. On the admin socket it needs nothing more; on the front socket
+prepared`; during a USB recovery it is 409 `device <id> is re-enumerating
+on USB`. On the admin socket it needs nothing more; on the front socket
 the caller's principal needs `testDevices.manage` (403 otherwise). Like
 every `{id}` route, `<id>@<node>` goes to the device's node. A hub that
 prepares nothing (`maestro-d-hub`) answers the route 404 `no route for
 POST …`. masond calls it for each shared iPhone that is `failed` or has no
 address once a WebDriverAgent build for its node is done.
+
+**Faking a destination failure (tests).** `POST
+/v1/devices/{id}/prepare/fault` with `{"count": n}` (1 to 10) makes the
+shared iPhone's next `n` preparations fail without starting WebDriverAgent,
+with xcodebuild's `Unable to find a destination matching the provided
+destination specifier (injected test fault)`, so the engine's handling of
+that failure can be proven on a phone whose WebDriverAgent works. It
+answers `{"ok": true, "device": "<id>", "faults": n}`; arming again
+replaces the count, and `DELETE` on the same path clears what is left
+(`"faults": 0`). Only a preparation spends a fault (when the phone appears,
+Retry, the 5-minute retry), never a wake or an address read under a probe
+hold; each spent fault logs `prepare <id>: injected destination fault (<n>
+left)`. The count is kept in memory only, so an engine restart clears it.
+Only the admin socket may (403 on the front socket and on a request a peer
+forwards); a device that is not a shared physical iPhone is 400, an
+unknown one 404, and a hub that prepares nothing answers 404.
+
+**USB recovery.** A shared USB iPhone that a complete listing (`GET
+/v1/devices` with no platform, the 60-second tick's own) still lists, idle
+and `failed` because xcodebuild cannot use its destination (the whole
+error contains `Unable to find a destination matching`, `Unable to find a
+device matching` or `Timed out waiting for all destinations`, and no
+ineligible destination's reason names a state re-enumerating cannot fix;
+any other failure keeps the 5-minute retry), is re-enumerated on USB once that
+failure is 10 seconds old: one such failure is enough. xcodebuild gives one error line for a phone
+that is unpaired or not trusted, has Developer Mode off, is busy preparing
+for development (after an iOS update, say), is locked, or runs an OS this
+Xcode does not support; its real reason is in the log's `Ineligible
+destinations` list, which the WebDriverAgent runner carries into the
+error as `Ineligible destination: <reason>` lines. A reason that names
+one of those states in Xcode's words (`is unpaired`, `not paired`, `does
+not trust this Mac`, `is not trusted`, `Developer Mode disabled`, `enable
+Developer Mode`, an operation such as `Preparing <name> for development`
+or `Copying shared cache symbols` that the phone is busy with, `is
+locked`, `must be unlocked`, `passcode protected`, `not supported by this
+version of Xcode`, `deployment target`) keeps the 5-minute retry:
+re-enumerating would not fix it, and would start a preparation for
+development over. A phone CoreDevice has lost while usbmux lists it, the
+state re-enumerating fixes, has reasons whose hints mention unlocking and
+Developer Mode (`Browsing on the local area network for <name>. Ensure
+the device is unlocked …`) or that say it is busy `Connecting to` or
+`Waiting to reconnect to` it; those qualify. The engine runs `mason-usb-reenumerate`, the
+program beside it, on the phone's USB serial (the UDID without hyphens): it
+opens the one device, seizing it when a plain open fails, and calls
+`USBDeviceReEnumerate`, so the phone leaves USB and attaches again. Its
+exits: 0 re-enumerated after a plain open, 3 after a seize, 2 usage, 4 no
+USB device with that serial, 5 the plugin or interface could not be
+created, 6 both opens failed, 7 the re-enumeration failed. The engine then
+waits, at most 15 s, for usbmux to list the phone over USB again (a new
+DeviceID, or listed again after a listing that answered without it; a
+listing that fails or does not answer is no drop), 1.5 s more, and
+prepares it again at once. Throughout, the phone is under a recovery hold:
+its listing shows it `preparing` (`webdriveragent`) with no address
+whatever its record holds, the tick does not retry it, Retry and a lease
+get 409 `device <id> is re-enumerating on USB`, a reservation by id is
+taken (one that starts at once gets that 409), each answered so even
+while usbmux does not list the phone, never `DEVICE_NOT_FOUND`, a
+reservation whose start comes waits for the hold and then for the
+restart's preparation (whether the listings still list the phone or not;
+for a phone still unlisted as the hold ends, up to 30 s more for the
+listing that lists it again and prepares it, and then the reservation
+starts), and a reappearance is left to the recovery. One
+phone is recovered at a time per worker, at least 30 s apart. Attempt 2 may
+run 5 minutes after attempt 1 and attempt 3 15 minutes after attempt 2,
+each only after preparation failed on the destination again (the
+5-minute retry is deferred past the next attempt meanwhile); after three
+the phone keeps the 5-minute retry, and attempts start afresh only once it
+has been gone from the listings for more than 30 s. A phone still unlisted
+when its recovery ends left during it, and is slow to come back: its
+episode ends only after 10 minutes gone, so one that comes back later and
+fails again goes on with its attempt count instead of starting at attempt
+1. A phone that is
+leased, attached, busy, owned by another daemon, preparing or being read is
+left alone (one in use is looked at again 30 s later), and so is one usbmux
+lists on the network only (5 minutes later) or whose screen capture is kept
+running between leases, which re-enumerating would end and whose loss can
+drop the Mac's other iPhones off usbmux. Only the macOS ARM64 release
+carries `mason-usb-reenumerate`; elsewhere the engine checks for it before
+an attempt, logs once that recovery is not available on the host, counts no
+attempt and prepares nothing, and the phone keeps the 5-minute retry.
+
+The engine's log follows a recovery with `prepare <id>:` lines:
+`re-enumerating USB after <reason> (attempt <n>)`, `USB re-enumerated
+(plain open)` or `(seized)` (or `USB re-enumeration failed: <exit
+meaning>`), `usbmux did not list it again within 15s` when it does not come
+back, `preparing again after USB re-enumeration`, and `USB recovery stopped
+after 3 attempts`; a phone in use as the hold ends logs `in use after USB
+re-enumeration; it is prepared again once it is idle` for a record a
+reappearance made, or `…; its failed preparation is retried at <time>` for
+its failed record; a phone passed over logs `USB recovery waits: the phone
+is in use`, `USB recovery skipped: a screen capture is kept running for it`
+or `USB recovery skipped: usbmux does not list it over USB` once per
+episode, and `USB recovery is not available on this host (<why>)` once.
 
 **Mock devices.** `MAESTRO_D_MOCK_DEVICE_PROPS` may give a mock an
 `address` (listed with `source` `mock`) and a fixed `prep`

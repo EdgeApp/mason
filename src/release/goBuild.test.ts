@@ -14,6 +14,7 @@ import {
   engineVersion,
   goBuild,
   goTarget,
+  macHelpers,
   type ExecFile,
 } from './goBuild.js'
 
@@ -42,16 +43,27 @@ function checkout(version = '4.0.0'): string {
   return dir
 }
 
-/** Records each call; `go` writes its -o file, unless `fail` names the platform. */
+/**
+ * Records each call; `go` writes its -o file, unless `fail` names the
+ * platform, and `xcrun` writes its own, unless `failClang` is set.
+ */
 function recorder(
   calls: Call[],
-  options: { fail?: string; git?: string | Error } = {},
+  options: { fail?: string; git?: string | Error; failClang?: boolean } = {},
 ): ExecFile {
   return async (file, args, opts) => {
     calls.push({ file, args, cwd: opts.cwd, env: opts.env })
     if (file === 'git') {
       if (options.git instanceof Error) throw options.git
       return { stdout: options.git ?? 'abc1234\n', stderr: '' }
+    }
+    if (file === 'xcrun') {
+      if (options.failClang === true)
+        throw Object.assign(new Error('Command failed: xcrun clang'), {
+          stderr: 'usbReenumerate.c:1:1: error: unknown type name\n',
+        })
+      writeFileSync(args[args.indexOf('-o') + 1]!, 'helper')
+      return { stdout: '', stderr: '' }
     }
     const platform = `${opts.env!.GOOS}-${opts.env!.GOARCH}`
     if (options.fail === platform)
@@ -87,7 +99,7 @@ describe('goBuild', () => {
       cwd: dir,
       env: undefined,
     })
-    const builds = calls.slice(1)
+    const builds = calls.filter((call) => call.file === 'go')
     assert.deepEqual(
       builds.map((call) => [
         call.env!.GOOS,
@@ -135,6 +147,110 @@ describe('goBuild', () => {
     )
     assert(!existsSync(path.join(out, 'drivers', 'embed.go')))
     assert.equal(logged[0], '$ go build mason for darwin-arm64\n')
+  })
+
+  it('compiles mason-usb-reenumerate for darwin-arm64 only, beside mason-engine', async () => {
+    assert.deepEqual(macHelpers, { 'darwin-arm64': ['mason-usb-reenumerate'] })
+    const dir = checkout()
+    const out = path.join(dir, 'out')
+    const calls: Call[] = []
+    const logged: string[] = []
+    await goBuild({
+      repo: dir,
+      version: '2.0.0',
+      out,
+      platforms: ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'],
+      execFile: recorder(calls),
+      log: (text) => logged.push(text),
+    })
+    const clang = calls.filter((call) => call.file === 'xcrun')
+    assert.deepEqual(clang, [
+      {
+        file: 'xcrun',
+        args: [
+          'clang',
+          '-arch',
+          'arm64',
+          '-O2',
+          '-Wall',
+          '-Werror',
+          '-mmacosx-version-min=12.0',
+          '-framework',
+          'IOKit',
+          '-framework',
+          'CoreFoundation',
+          '-o',
+          path.join(out, 'darwin-arm64', 'mason-usb-reenumerate'),
+          'native/usbReenumerate/usbReenumerate.c',
+        ],
+        cwd: path.join(dir, 'engine'),
+        env: undefined,
+      },
+    ])
+    // It follows darwin-arm64's Go programs, before the next platform's.
+    const order = calls.map((call) => `${call.file} ${call.args.at(-1)}`)
+    assert.equal(
+      order.indexOf('xcrun native/usbReenumerate/usbReenumerate.c'),
+      order.indexOf('go ./cmd/mason-engine') + 1,
+    )
+    assert(existsSync(path.join(out, 'darwin-arm64', 'mason-usb-reenumerate')))
+    for (const platform of ['darwin-x64', 'linux-x64', 'linux-arm64'])
+      assert(!existsSync(path.join(out, platform, 'mason-usb-reenumerate')))
+    assert(
+      logged.includes('$ xcrun clang mason-usb-reenumerate for darwin-arm64\n'),
+    )
+  })
+
+  it('compiles no helper where nothing runs it: the npm packages build only mason', async () => {
+    const dir = checkout()
+    const calls: Call[] = []
+    for (const platforms of [
+      ['darwin-x64', 'linux-x64', 'linux-arm64'],
+      ['darwin-arm64'],
+    ] as const) {
+      await goBuild({
+        repo: dir,
+        version: '2.0.0',
+        out: path.join(dir, 'out'),
+        platforms,
+        commands: platforms.length === 1 ? ['mason'] : undefined,
+        execFile: recorder(calls),
+      })
+    }
+    assert.deepEqual(
+      calls.filter((call) => call.file === 'xcrun'),
+      [],
+    )
+  })
+
+  it('fails naming mason-usb-reenumerate when clang fails', async () => {
+    const dir = checkout()
+    await assert.rejects(
+      goBuild({
+        repo: dir,
+        version: '2.0.0',
+        out: path.join(dir, 'out'),
+        platforms: ['darwin-arm64'],
+        execFile: recorder([], { failClang: true }),
+      }),
+      /^Error: xcrun clang of mason-usb-reenumerate for darwin-arm64 failed: usbReenumerate\.c:1:1: error: unknown type name$/,
+    )
+    // An error without stderr is named by its message.
+    const bare: ExecFile = async (file, args) => {
+      if (file === 'xcrun') throw new Error('spawn xcrun ENOENT')
+      if (file === 'go') writeFileSync(args[args.indexOf('-o') + 1]!, 'binary')
+      return { stdout: '', stderr: '' }
+    }
+    await assert.rejects(
+      goBuild({
+        repo: dir,
+        version: '2.0.0',
+        out: path.join(dir, 'out'),
+        platforms: ['darwin-arm64'],
+        execFile: bare,
+      }),
+      /xcrun clang of mason-usb-reenumerate for darwin-arm64 failed: spawn xcrun ENOENT/,
+    )
   })
 
   it('builds only the commands asked for, stripped', async () => {
