@@ -297,6 +297,19 @@ await dev.resetDeviceEmulation({ keys: ['timezone', 'forced-colors'] })
 const { data } = await dev.resetDeviceEmulation() // {mediaFeatures: {}}
 ```
 
+On the browser `switchFrame` selects an iframe, cross-origin, sandboxed or
+nested ones included, and the steps after it find, act and run scripts in
+that frame until `switchFrame({ top: true })` or a step that opens a page
+or changes the tab ([the details](rest.md#frames)):
+
+```js
+await dev.switchFrame({ url: 'https://pay.example/card*' })
+await dev.assertVisible('Card number')
+await dev.tapOn('Pay')
+const { data } = await dev.evalBrowserScript({ script: 'return document.title' })
+await dev.switchFrame({ top: true })
+```
+
 On the browser a press can span several calls. `pointerDown`,
 `pointerMove` and `pointerUp` keep the pointer down between them, so the
 calls in between read the page mid-drag; `keyDown` and `keyUp` hold a key
