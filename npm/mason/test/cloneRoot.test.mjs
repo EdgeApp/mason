@@ -20,7 +20,8 @@ test('every test file that names MASON_CLI_BIN imports cloneRoot.mjs', () => {
     .filter((name) => {
       const text = fs.readFileSync(path.join(here, name), 'utf8')
       return (
-        /\bMASON_CLI_BIN\b/.test(text) && !/^import '\.\/cloneRoot\.mjs'$/m.test(text)
+        /\bMASON_CLI_BIN\b/.test(text) &&
+        !/^import '\.\/cloneRoot\.mjs'$/m.test(text)
       )
     })
   assert.deepEqual(missing, [])
