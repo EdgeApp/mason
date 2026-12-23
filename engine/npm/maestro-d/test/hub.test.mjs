@@ -100,6 +100,32 @@ beforeEach(() => {
 const stepRequests = () => requests.filter((r) => /\/(commands|steps|flows)/.test(r.url))
 
 describe('connect({hub})', () => {
+  test('devices() takes a hub stale for one lease from the page it answered', async () => {
+    asHub = true
+    const md = await MaestroD.connect({ hub: addr, token: 'tk' })
+    md.transport.leases.set('p1@hub-a', 'lease-1')
+    md.transport.leases.set('p2@hub-b', 'lease-2')
+    const dev = (id, more = {}) => ({ id, platform: 'mock', ...more })
+    const pages = {
+      'lease-1': {
+        devices: [dev('m@hub'), dev('p1@hub-a', { stale: true }), dev('gone@hub-a', { stale: true }), dev('p2@hub-b', { stale: true })],
+        stale: [{ hub: 'hub-a' }, { hub: 'hub-b' }],
+      },
+      'lease-2': { devices: [dev('m@hub'), dev('p1@hub-a')], unreachable: [{ hub: 'hub-b' }] },
+    }
+    md.transport.json = async (_path, { lease }) => pages[lease]
+    assert.deepEqual(await md.devices(), [dev('m@hub'), dev('p2@hub-b', { stale: true }), dev('p1@hub-a')])
+    pages['lease-2'] = { devices: [] }
+    assert.deepEqual(await md.devices(), [dev('m@hub')], 'both answered with nothing')
+    pages['lease-1'] = { devices: [dev('gone@hub-a', { stale: true }), dev('p1@hub-a', { stale: true })], stale: [{ hub: 'hub-a', listedAt: '2026-12-31T10:00:00Z' }] }
+    pages['lease-2'] = { devices: [dev('p1@hub-a', { stale: true })], stale: [{ hub: 'hub-a', listedAt: '2026-12-31T10:08:00Z' }] }
+    assert.deepEqual(await md.devices(), [dev('p1@hub-a', { stale: true })], 'stale for both: the newest')
+    pages['lease-1'] = { devices: [dev('p1@hub-a', { stale: true, attached: true }), dev('p2@hub-b', { attached: true })], stale: [{ hub: 'hub-a' }] }
+    pages['lease-2'] = pages['lease-1']
+    assert.equal(await md.resolveDevice(), 'p2@hub-b', 'a stale attachment is not the only attached device')
+    md.close()
+  })
+
   test('sends the token, no cwd, and a request id on every step-running call', async () => {
     const md = await MaestroD.connect({ hub: addr, token: 'tk' })
     assert.equal(md.hub, true)

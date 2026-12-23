@@ -95,14 +95,15 @@ func TestMesh_FanoutListAndCache(t *testing.T) {
 	if a.count("GET /v1/devices") != before {
 		t.Fatal("the second list within 2 s asked the peer again")
 	}
-	// A peer that does not answer in time is listed under unreachable.
+	// A peer that does not answer in time, and has no good listing to stand
+	// in, is listed under unreachable.
 	a.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path == "/v1/devices" {
 			time.Sleep(1500 * time.Millisecond)
 		}
 		return false
 	})
-	b.mesh.cache.drop("hub-a")
+	b.mesh.cache.forget("hub-a")
 	res, err = b.client().DeviceList(context.Background(), "mock")
 	if err != nil {
 		t.Fatal(err)
@@ -1346,6 +1347,11 @@ func TestMesh_UnqualifiedPeerIDResolvedOnce(t *testing.T) {
 	}
 	if n := b.count("GET /v1/devices") - fans; n > 1 {
 		t.Fatalf("and fanned out %d times", n)
+	}
+	// A file the peer has not yet is a 404 of the device it has: an upload
+	// asks for each of its files first.
+	if code, _ := a.do(t, http.MethodHead, "/v1/devices/b1/blobs/"+strings.Repeat("ab", 32), nil, daemon.HeaderLease, lr.Lease.ID); code != http.StatusNotFound {
+		t.Fatalf("a missing file: %d", code)
 	}
 	if hub, ok := a.mesh.peerIDFor("b1"); !ok || hub != "hub-b" {
 		t.Fatalf("remembered: %q %v", hub, ok)

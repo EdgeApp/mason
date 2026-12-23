@@ -1131,23 +1131,51 @@ export class Mason {
   ): Promise<DeviceInfo[]> {
     const { signal, ...q } = opts
     const path = withQuery('/v1/devices', q)
+    type Page = Envelope & {
+      devices: DeviceInfo[]
+      stale?: { hub: string; listedAt?: string }[]
+      unreachable?: { hub: string }[]
+    }
     const list = async (collectionLease?: string) =>
-      (
-        await this.transport.json<Envelope & { devices: DeviceInfo[] }>(path, {
-          signal: this.sig(signal),
-          lease: collectionLease,
-        })
-      ).devices
-    if (!this.leasing) return list()
+      this.transport.json<Page>(path, {
+        signal: this.sig(signal),
+        lease: collectionLease,
+      })
+    if (!this.leasing) return (await list()).devices
     const leases = new Set(this.transport.leases.values())
     for (const record of this.records()) {
       if (record.id) leases.add(record.id)
     }
-    if (leases.size === 0) return list()
+    if (leases.size === 0) return (await list()).devices
+    const pages: Page[] = []
+    for (const lease of leases) pages.push(await list(lease))
+    // A page names each hub that did not answer for it. One that answered
+    // for another page is listed from that one alone.
+    const silent = pages.map(
+      (page) =>
+        new Set(
+          [...(page.stale ?? []), ...(page.unreachable ?? [])].map(
+            (p) => p.hub,
+          ),
+        ),
+    )
+    const answered = (hub: string) => silent.some((hubs) => !hubs.has(hub))
+    // A hub stale for every page is listed from the newest of them.
+    const newest = new Map<string, { at: string; page: Page }>()
+    for (const page of pages) {
+      for (const { hub, listedAt: at = '' } of page.stale ?? []) {
+        if (at > (newest.get(hub)?.at ?? '') || !newest.has(hub))
+          newest.set(hub, { at, page })
+      }
+    }
     const devices = new Map<string, DeviceInfo>()
-    for (const lease of leases) {
-      for (const d of await list(lease)) {
-        if (!devices.has(d.id)) devices.set(d.id, d)
+    for (const page of pages) {
+      for (const d of page.devices) {
+        const hub = d.id.slice(d.id.lastIndexOf('@') + 1)
+        if (devices.has(d.id)) continue
+        if (d.stale && (answered(hub) || newest.get(hub)?.page !== page))
+          continue
+        devices.set(d.id, d)
       }
     }
     return [...devices.values()]
@@ -1597,14 +1625,19 @@ export class Mason {
     )
   }
 
-  /** Explicit id → $MASON_DEVICE → the only attached device → USAGE. */
+  /**
+   * Explicit id → $MASON_DEVICE → the only attached device → USAGE.
+   * A stale entry's attachment may have ended since, and its hub is silent.
+   */
   private async resolveDevice(
     id: string | undefined,
     signal?: AbortSignal,
   ): Promise<string> {
     const chosen = id || process.env[ENV_DEVICE]
     if (chosen) return chosen
-    const attached = (await this.devices({ signal })).filter((d) => d.attached)
+    const attached = (await this.devices({ signal })).filter(
+      (d) => d.attached && !d.stale,
+    )
     if (attached.length === 1 && attached[0]) return attached[0].id
     const list = attached.map((d) => `${d.id} (${d.platform})`).join(', ')
     throw MasonError.of(

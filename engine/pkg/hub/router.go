@@ -9,7 +9,9 @@ package hub
 //     owner as one tunnelled request.
 //   - GET /v1/devices and GET /v1/leases fan out to every linked peer
 //     (scope=local) and merge; a peer that does not answer within 3 s is
-//     listed under unreachable. Peers' answers are cached for 2 s.
+//     listed under unreachable. Peers' answers are cached for 2 s. A linked
+//     peer whose device listing fails is listed under stale instead, with
+//     the devices of its last good listing, for up to 10 minutes.
 //   - POST /v1/leases routes by its body's device; a selector is tried on
 //     this hub first, then on the peers by RTT.
 //   - GET /v1/events?device=<id> routes by the id; without device the
@@ -345,7 +347,7 @@ func (rt *router) device(w http.ResponseWriter, r *http.Request, id, fwd string)
 		}
 		hub = target
 		if hub != self {
-			r = withSeg(r, 2, qualify(local, hub))
+			r = withResolvedID(withSeg(r, 2, qualify(local, hub)), local)
 		}
 	}
 	switch {
@@ -381,19 +383,17 @@ func (rt *router) resolve(r *http.Request, id string) (string, *daemon.Error) {
 	if rt.localHas(r, id) {
 		return self, nil
 	}
-	var hits []string
-	silent := rt.m.downPeers()
-	for _, res := range rt.m.fanout(r.Context(), "/v1/devices", "scope=local") {
-		var devs daemon.DevicesResult
-		if res.err != nil || json.Unmarshal(res.body, &devs) != nil {
-			silent = append(silent, res.hub)
-			continue
-		}
-		for _, d := range devs.Devices {
-			l, _ := splitID(d.ID)
-			if d.LocalID == id || l == id {
-				hits = append(hits, d.ID)
-			}
+	hits, silent := rt.peersWith(r, id, rt.m.cfg.CacheFor)
+	if len(hits) == 0 && len(silent) == 0 || len(hits) > 1 {
+		// A busy peer answers from its last discovery. Only a new one says
+		// that none has the device, or that two have it, rather than that it
+		// has moved; a peer too busy for one is silent.
+		before := hits
+		hits, silent = rt.peersWith(r, id, discovered)
+		if slices.ContainsFunc(before, func(hit string) bool { _, h := splitID(hit); return slices.Contains(silent, h) }) {
+			// One that listed it may have it still: the others' hits do not
+			// settle it.
+			hits = nil
 		}
 	}
 	sort.Strings(hits)
@@ -412,6 +412,26 @@ func (rt *router) resolve(r *http.Request, id string) (string, *daemon.Error) {
 	}
 	return "", daemon.Errorf(daemon.CodeUsage, "device %s is on more than one hub; name one: %s", id, strings.Join(hits, ", ")).
 		WithDetails("candidates", hits)
+}
+
+// peersWith are the qualified ids of device id on the peers, and the peers
+// that did not answer, those whose link is down included.
+func (rt *router) peersWith(r *http.Request, id string, maxAge time.Duration) (hits, silent []string) {
+	silent = rt.m.downPeers()
+	for _, res := range rt.m.fanoutWithLease(r.Context(), "/v1/devices", unfiltered, "", "", maxAge) {
+		var devs daemon.DevicesResult
+		if res.err != nil || json.Unmarshal(res.body, &devs) != nil {
+			silent = append(silent, res.hub)
+			continue
+		}
+		for _, d := range devs.Devices {
+			l, _ := splitID(d.ID)
+			if d.LocalID == id || l == id {
+				hits = append(hits, d.ID)
+			}
+		}
+	}
+	return hits, silent
 }
 
 type peerID struct {
@@ -445,6 +465,29 @@ func (m *Mesh) rememberPeerID(id, hub string) {
 	m.peerIDsMu.Lock()
 	m.peerIDs[id] = peerID{hub: hub, at: time.Now()}
 	m.peerIDsMu.Unlock()
+}
+
+// resolvedID is the context key of the bare id a forwarded request's hub was
+// resolved from.
+type resolvedID struct{}
+
+func withResolvedID(r *http.Request, id string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), resolvedID{}, id))
+}
+
+// forgetResolved drops what the request of ctx was resolved to when hub says
+// that it has not the device: it may have listed it from an earlier
+// discovery.
+func (m *Mesh) forgetResolved(ctx context.Context, hub string) {
+	id, ok := ctx.Value(resolvedID{}).(string)
+	if !ok {
+		return
+	}
+	m.peerIDsMu.Lock()
+	defer m.peerIDsMu.Unlock()
+	if m.peerIDs[id].hub == hub {
+		delete(m.peerIDs, id)
+	}
 }
 
 // forgetPeerIDs drops every remembered resolution: a device booted or
@@ -628,6 +671,7 @@ func (rt *router) routeAcquisition(w http.ResponseWriter, r *http.Request, fwd s
 				writeError(w, 0, re)
 				return
 			}
+			r = withResolvedID(r, local)
 		}
 		if hub == "" || hub == self || fwd != "" {
 			obj["device"] = mustJSON(local)
@@ -1093,6 +1137,13 @@ type fanoutResult struct {
 	hub  string
 	body []byte
 	err  error
+	// keys are what a last good listing that may stand in for a failure of
+	// the request was kept under (goodKeys). refused says that the peer
+	// answered, and refused it: then none does.
+	keys    [][]string
+	refused bool
+	// forced: the answer is of a discovery that began with the request.
+	forced bool
 }
 
 type fanoutEntry struct {
@@ -1101,34 +1152,180 @@ type fanoutEntry struct {
 	// addrs are the device addresses a device listing's answer carries
 	// (listedAddrs).
 	addrs []net.IP
+	// listing: res is a device listing that can be read.
+	listing bool
 }
 
 type fanoutCache struct {
 	mu      sync.Mutex
 	entries map[string]fanoutEntry
+	// good keeps each device listing's last good answer for staleFor, past
+	// a drop, to stand in for a linked peer that stops answering.
+	good     map[string]fanoutEntry
+	staleFor time.Duration
+	// guarded is what a refusal leaves of the listings it forgets: their
+	// addresses alone, for deviceAddrs.
+	guarded map[string]fanoutEntry
+	// pruned is when good's old entries were last deleted.
+	pruned time.Time
+	// now is the clock; nil means time.Now.
+	now func() time.Time
+}
+
+func newFanoutCache(staleFor time.Duration) fanoutCache {
+	return fanoutCache{entries: map[string]fanoutEntry{}, good: map[string]fanoutEntry{}, guarded: map[string]fanoutEntry{}, staleFor: staleFor}
+}
+
+func (c *fanoutCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *fanoutCache) get(key string, ttl time.Duration) (fanoutResult, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || time.Since(e.at) > ttl {
+	if !ok || c.clock().Sub(e.at) > ttl {
 		return fanoutResult{}, false
 	}
 	return e.res, true
 }
 
-func (c *fanoutCache) put(key string, res fanoutResult) {
-	addrs := listedAddrs(key, res.body)
+// getForced is get for an answer of a discovery that began with its request.
+func (c *fanoutCache) getForced(key string, ttl time.Duration) (fanoutResult, bool) {
+	res, ok := c.get(key, ttl)
+	return res, ok && res.forced
+}
+
+// refuse forgets what is kept of a peer for the caller it refused, whom
+// prefix names: neither that nor what a lease showed is the caller's to see.
+// The addresses of its phones stay refused to that caller's browsers.
+func (c *fanoutCache) refuse(prefix string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = fanoutEntry{at: time.Now(), res: res, addrs: addrs}
+	now := c.clock()
+	for key, e := range c.guarded {
+		if now.Sub(e.at) > c.staleFor {
+			delete(c.guarded, key)
+		}
+	}
+	for i, kept := range []map[string]fanoutEntry{c.entries, c.good} {
+		for key := range kept {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			// What deviceAddrs counted until now: entries of any age, and good
+			// ones while they may stand in.
+			if e := kept[key]; len(e.addrs) > 0 && c.guarded != nil && (i == 0 || now.Sub(e.at) <= c.staleFor) {
+				held := fanoutEntry{at: now, addrs: slices.Clone(c.guarded[key].addrs)}
+				for _, ip := range e.addrs {
+					if !slices.ContainsFunc(held.addrs, ip.Equal) {
+						held.addrs = append(held.addrs, ip)
+					}
+				}
+				c.guarded[key] = held
+			}
+			delete(kept, key)
+		}
+	}
+}
+
+// lastGood is the newest good device listing kept for one of keys, at most
+// maxAge old, and when it was answered.
+func (c *fanoutCache) lastGood(keys []string, maxAge time.Duration) (res fanoutResult, at time.Time, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range keys {
+		if e, kept := c.good[key]; kept && c.clock().Sub(e.at) <= maxAge && (!ok || e.at.After(at)) {
+			res, at, ok = e.res, e.at, true
+		}
+	}
+	return res, at, ok
+}
+
+func (c *fanoutCache) put(key string, res fanoutResult) {
+	addrs, listing := listedAddrs(key, res.body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := fanoutEntry{at: c.clock(), res: res, addrs: addrs, listing: listing}
+	c.entries[key] = e
+	c.keepLocked(key, e)
+}
+
+// keep holds res, the answer to a request asked with a lease the peer owns,
+// only to stand in for a later failure of the same: it shows what no other
+// caller may see, and is asked for again each time.
+func (c *fanoutCache) keep(key string, res fanoutResult) {
+	addrs, listing := listedAddrs(key, res.body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.keepLocked(key, fanoutEntry{at: c.clock(), res: res, addrs: addrs, listing: listing})
+}
+
+func (c *fanoutCache) keepLocked(key string, e fanoutEntry) {
+	if !e.listing || c.staleFor <= 0 {
+		return
+	}
+	c.good[key] = e
+	delete(c.guarded, key)
+	if e.at.Sub(c.pruned) < pruneEvery {
+		return
+	}
+	c.pruned = e.at
+	for k, g := range c.good {
+		if e.at.Sub(g.at) > c.staleFor {
+			delete(c.good, k)
+		}
+	}
+}
+
+// pruneEvery is how often a put walks every kept listing for the old ones.
+const pruneEvery = time.Minute
+
+// goodKeys are what a last good listing that may stand in for a failed
+// request is kept under: those asked with the same lease, before those of
+// the same caller without one. The newest of a group is the one: the same
+// request's or, since the hub filters again after it merges, the unfiltered
+// one's.
+func goodKeys(prefix, lease, path, query string) [][]string {
+	if path != "/v1/devices" {
+		return nil
+	}
+	prefixes := []string{prefix}
+	if lease != "" {
+		prefixes = []string{leaseKey(prefix, lease), prefix}
+	}
+	out := make([][]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		group := []string{p + path + "?" + query}
+		if query != unfiltered {
+			group = append(group, p+path+"?"+unfiltered)
+		}
+		out = append(out, group)
+	}
+	return out
+}
+
+// unfiltered is the query of a peer's whole listing.
+const unfiltered = "scope=local"
+
+// leaseKey is the prefix of the keys of what caller prefix asked with lease.
+func leaseKey(prefix, lease string) string { return prefix + "lease=" + url.QueryEscape(lease) + " " }
+
+// keyPath is the request path of a cache key ("<peer> <caller>
+// <path>?<query>").
+func keyPath(key string) string {
+	path, _, _ := strings.Cut(key[strings.LastIndexByte(key, ' ')+1:], "?")
+	return path
 }
 
 // deviceAddrs are the device addresses of every cached peer listing: a
 // peer's shared phones' Wi-Fi addresses, which netguard refuses to a
 // remote caller's browser and session JavaScript on this hub (Mesh.Start).
-// An answer stays until a newer one or a drop replaces it.
+// An answer stays until a newer one or a drop replaces it; a device
+// listing a drop removed still counts while it may be listed as stale.
 func (c *fanoutCache) deviceAddrs() []net.IP {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1136,41 +1333,48 @@ func (c *fanoutCache) deviceAddrs() []net.IP {
 	for _, e := range c.entries {
 		out = append(out, e.addrs...)
 	}
+	now := c.clock()
+	for k, e := range c.good {
+		if live, ok := c.entries[k]; (!ok || !live.listing) && now.Sub(e.at) <= c.staleFor {
+			out = append(out, e.addrs...)
+		}
+	}
+	for _, e := range c.guarded {
+		if now.Sub(e.at) <= c.staleFor {
+			out = append(out, e.addrs...)
+		}
+	}
 	return out
 }
 
 // listedAddrs is every DeviceInfo.Address.IPv4 in body when key asks a
 // peer for its device listing (GET /v1/devices) or one device's entry
-// (GET /v1/devices/{id}); nil otherwise.
-func listedAddrs(key string, body []byte) []net.IP {
-	path := key[strings.LastIndexByte(key, ' ')+1:]
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
-	}
-	rest, ok := strings.CutPrefix(path, "/v1/devices")
+// (GET /v1/devices/{id}); nil otherwise. listing reports whether body is a
+// device listing that can be read.
+func listedAddrs(key string, body []byte) (addrs []net.IP, listing bool) {
+	rest, ok := strings.CutPrefix(keyPath(key), "/v1/devices")
 	if !ok || (rest != "" && (rest[0] != '/' || strings.Contains(rest[1:], "/"))) {
-		return nil
+		return nil, false
 	}
-	var listing struct {
-		Devices []daemon.DeviceInfo `json:"devices"`
-		Device  *daemon.DeviceInfo  `json:"device"`
+	var answer struct {
+		daemon.DevicesResult
+		Device *daemon.DeviceInfo `json:"device"`
 	}
-	if json.Unmarshal(body, &listing) != nil {
-		return nil
+	if json.Unmarshal(body, &answer) != nil {
+		return nil, false
 	}
-	if listing.Device != nil {
-		listing.Devices = append(listing.Devices, *listing.Device)
+	if answer.Device != nil {
+		answer.Devices = append(answer.Devices, *answer.Device)
 	}
-	var out []net.IP
-	for _, d := range listing.Devices {
+	for _, d := range answer.Devices {
 		if d.Address == nil {
 			continue
 		}
 		if ip := net.ParseIP(d.Address.IPv4); ip != nil {
-			out = append(out, ip)
+			addrs = append(addrs, ip)
 		}
 	}
-	return out
+	return addrs, rest == ""
 }
 
 // dropAll forgets every cached answer.
@@ -1178,15 +1382,32 @@ func (c *fanoutCache) dropAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.entries)
+	clear(c.good)
+	clear(c.guarded)
 }
 
-// drop forgets a hub's cached answers (after a request that changed it).
+// drop forgets a hub's cached answers (after a request that changed it),
+// so the next listing asks it again. Its last good listing stays.
 func (c *fanoutCache) drop(hub string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k := range c.entries {
+	dropHub(c.entries, hub)
+}
+
+// forget is drop for a hub that is no longer linked: its last good listing
+// goes too.
+func (c *fanoutCache) forget(hub string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	dropHub(c.entries, hub)
+	dropHub(c.good, hub)
+	dropHub(c.guarded, hub)
+}
+
+func dropHub(entries map[string]fanoutEntry, hub string) {
+	for k := range entries {
 		if strings.HasPrefix(k, hub+" ") {
-			delete(c.entries, k)
+			delete(entries, k)
 		}
 	}
 }
@@ -1212,6 +1433,13 @@ func (m *Mesh) fanoutTo(ctx context.Context, path, query string, peers map[strin
 // fan-out cache nor kept in it.
 const uncached = time.Duration(-1)
 
+// discovered is the maxAge of an answer from a discovery that starts with
+// the request (Cache-Control: no-cache), where a busy peer otherwise
+// answers from its last one. One from less than CacheFor ago will do, so an
+// id nobody has, asked for again and again, does not keep every peer
+// discovering.
+const discovered = time.Duration(-2)
+
 // An answer younger than maxAge is taken from the cache.
 func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner string, maxAge time.Duration) []fanoutResult {
 	return m.fanoutLinks(ctx, m.linked(), path, query, lease, owner, maxAge)
@@ -1228,10 +1456,21 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 	var wg sync.WaitGroup
 	for i, l := range links {
 		// A cluster peer answers each principal for itself.
-		key := l.peer + " " + sub + " " + path + "?" + query
+		prefix := l.peer + " " + sub + " "
+		key := prefix + path + "?" + query
 		private := lease != "" && owner == l.peer
+		keys := goodKeys(prefix, "", path, query)
+		if private {
+			keys = goodKeys(prefix, lease, path, query)
+		}
 		if !private && maxAge > 0 {
 			if res, ok := m.cache.get(key, maxAge); ok {
+				out[i] = res
+				continue
+			}
+		}
+		if maxAge == discovered {
+			if res, ok := m.cache.getForced(key, m.cfg.CacheFor); ok {
 				out[i] = res
 				continue
 			}
@@ -1239,12 +1478,15 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 		wg.Add(1)
 		go func(i int, l *Link, key string) {
 			defer wg.Done()
-			res := fanoutResult{hub: l.peer}
+			res := fanoutResult{hub: l.peer, keys: keys, forced: maxAge == discovered}
 			cctx, cancel := context.WithTimeout(ctx, m.cfg.FanoutTimeout)
 			defer cancel()
 			headers := m.peerHeaders(nil)
 			if private {
 				headers.Set(daemon.HeaderLease, lease)
+			}
+			if maxAge == discovered {
+				headers.Set("Cache-Control", "no-cache")
 			}
 			resp, err := l.RoundTrip(cctx, Request{Method: http.MethodGet, Path: path, Query: query, Header: headers,
 				Principal: "hub " + m.cfg.Name, Caller: caller})
@@ -1260,11 +1502,24 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 			resp.Body.Close()
 			if err == nil && resp.Status != http.StatusOK {
 				err = fmt.Errorf("HTTP %d", resp.Status)
+				res.refused = resp.Status >= 400 && resp.Status < 500
 			}
 			res.err = err
 			out[i] = res
-			if err == nil && !private && maxAge != uncached {
-				m.cache.put(key, res)
+			if res.refused && path == "/v1/devices" {
+				m.cache.refuse(prefix)
+			}
+			if err == nil && maxAge != uncached {
+				if private {
+					m.cache.keep(leaseKey(prefix, lease)+path+"?"+query, res)
+				} else {
+					m.cache.put(key, res)
+				}
+				// The link may have ended, and the peer been forgotten,
+				// while this answer was read.
+				if _, e := m.link(l.peer); e != nil {
+					m.cache.forget(l.peer)
+				}
 			}
 		}(i, l, key)
 	}
@@ -1417,7 +1672,11 @@ func (rt *router) listDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// mergePeerDevices adds the peers' listings to out. A linked peer whose
+// listing failed is listed from its last good one, marked stale; any other
+// failure, and every peer whose link is down, is unreachable.
 func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResult) {
+	down := m.down()
 	for _, res := range results {
 		var devs daemon.DevicesResult
 		if res.err == nil {
@@ -1426,12 +1685,50 @@ func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResul
 			}
 		}
 		if res.err != nil {
+			isDown := slices.ContainsFunc(down, func(p daemon.UnreachablePeer) bool { return p.Hub == res.hub })
+			if stale, at, ok := m.staleDevices(res); ok && !isDown {
+				out.Devices = append(out.Devices, stale...)
+				out.Stale = append(out.Stale, daemon.StalePeer{Hub: res.hub, Error: res.err.Error(), ListedAt: at.UTC().Format(time.RFC3339)})
+				continue
+			}
 			out.Unreachable = append(out.Unreachable, daemon.UnreachablePeer{Hub: res.hub, Error: res.err.Error()})
 			continue
 		}
 		out.Devices = append(out.Devices, devs.Devices...)
 	}
-	out.Unreachable = append(out.Unreachable, m.down()...)
+	out.Unreachable = append(out.Unreachable, down...)
+}
+
+// staleDevices is the last good listing that stands in for the failed res,
+// each device marked stale, and when it was answered: none for a request
+// the peer refused, a peer that is no longer linked, or a listing older than
+// StaleFor. It may hold more than res asked for: the caller filters.
+func (m *Mesh) staleDevices(res fanoutResult) ([]daemon.DeviceInfo, time.Time, bool) {
+	if res.refused {
+		return nil, time.Time{}, false
+	}
+	var good fanoutResult
+	var at time.Time
+	ok := false
+	for _, group := range res.keys {
+		if good, at, ok = m.cache.lastGood(group, m.cfg.StaleFor); ok {
+			break
+		}
+	}
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	if _, e := m.link(res.hub); e != nil {
+		return nil, time.Time{}, false
+	}
+	var devs daemon.DevicesResult
+	if json.Unmarshal(good.body, &devs) != nil {
+		return nil, time.Time{}, false
+	}
+	for i := range devs.Devices {
+		devs.Devices[i].Stale = true
+	}
+	return devs.Devices, at, true
 }
 
 // listLeases merges this hub's leases with every peer's. A request with
@@ -1474,7 +1771,7 @@ func (rt *router) listLeases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxAge := rt.m.cfg.CacheFor
-	if strings.Contains(r.Header.Get("Cache-Control"), "no-cache") {
+	if daemon.NoCache(r) {
 		maxAge = 0
 	}
 	for _, res := range rt.m.fanoutWithLease(r.Context(), "/v1/leases", "scope=local", "", "", maxAge) {
@@ -1543,7 +1840,7 @@ func (rt *router) events(w http.ResponseWriter, r *http.Request, fwd string, wid
 			hub = target
 			if hub != self {
 				q.Set("device", qualify(local, hub))
-				r = r.Clone(r.Context())
+				r = withResolvedID(r.Clone(r.Context()), local)
 				r.URL.RawQuery = q.Encode()
 			}
 		}
@@ -1878,6 +2175,9 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 	defer res.Body.Close()
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		m.cache.drop(h)
+	}
+	if daemon.CodeFromHeader(res.Header) == daemon.CodeDeviceNotFound {
+		m.forgetResolved(r.Context(), h)
 	}
 	for k, v := range res.Header {
 		if k == "Content-Length" && r.Method != http.MethodHead {
