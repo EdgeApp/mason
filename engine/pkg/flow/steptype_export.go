@@ -115,4 +115,5 @@ var stepTypeOrder = []StepType{
 	StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp,
 	StepMoveMouse, StepClickOn, StepScrollAt,
 	StepJavascriptDialog, StepAnswerJavascriptDialog,
+	StepSwitchFrame,
 }

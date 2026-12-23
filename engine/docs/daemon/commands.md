@@ -112,6 +112,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`stopRecording`](#stoprecording) | `path` | Stops the running recording and saves it; path is ignored. Its data is the file's path relative to the report; on the browser it is {path, durationMs, frames}. |
 | [`stopSampler`](#stopsampler) | `kind` | Stops a sampler startSampler started and answers {kind, unit, appId, intervalMs, durationMs, count, min, max, mean, samples: [{atMs, value}]}, the same fields on every platform. |
 | [`swipe`](#swipe) | `direction` |  |
+| [`switchFrame`](#switchframe) | `url` | Selects an iframe of the current browser tab, cross-origin, sandboxed or nested ones included, and waits up to timeout for it to attach and finish loading. url (the bare form) is the frame's whole URL, or a pattern when it holds *, and finds a frame at any depth; selector (one of css, id, testId, name, title, or text for its aria-label or title) names an <iframe> element of the document selected now; index picks one of several matches, which otherwise fail; top: true returns to the page. Until then, or until openLink, openBrowser, launchApp, stopApp, killApp, back, openTab, switchTab or closeTab, the steps that find an element, scroll or run a script, and the hierarchy, work in the frame; points, screenshots, keys, cookies and network stay the page's. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`switchTab`](#switchtab) | `tabLabel` | Switches to another browser tab. |
 | [`takeScreenshot`](#takescreenshot) | `path` | Takes a screenshot. When CropOn is set, the screenshot is cropped to the bounds of the matched element instead of capturing the whole screen. Mirrors Maestro's takeScreenshot.cropOn (see https://docs.maestro.dev/reference/commands-available/takescreenshot). |
 | [`tapOn`](#tapon) | `text` | Taps on an element. |
@@ -2542,6 +2543,30 @@ await m.swipe({ direction: '<direction>', … })
 | `speed` | `number` | Speed 0-100 |
 | `distance` | `number` | Fraction of screen (0-1) for direction swipes; 0 = default |
 | `waitToSettleTimeoutMs` | `number` |  |
+
+## `switchFrame`
+
+Selects an iframe of the current browser tab, cross-origin, sandboxed or nested ones included, and waits up to timeout for it to attach and finish loading. url (the bare form) is the frame's whole URL, or a pattern when it holds *, and finds a frame at any depth; selector (one of css, id, testId, name, title, or text for its aria-label or title) names an <iframe> element of the document selected now; index picks one of several matches, which otherwise fail; top: true returns to the page. Until then, or until openLink, openBrowser, launchApp, stopApp, killApp, back, openTab, switchTab or closeTab, the steps that find an element, scroll or run a script, and the hierarchy, work in the frame; points, screenshots, keys, cookies and network stay the page's. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d switchFrame <url>
+maestro-d switchFrame --url <url> [--key value …]
+```
+```js
+await m.switchFrame('<url>')
+await m.switchFrame({ url: '<url>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `url` | `string` | The frame's URL, or a pattern with * over the whole URL |
+| `selector` | `Selector` | The <iframe> element: css, id, testId, name, title or text |
+| `index` | `number` | Which match, from 0 in document order, when there are several |
+| `top` | `boolean` | true returns to the page's top document |
 
 ## `switchTab`
 
