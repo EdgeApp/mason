@@ -42,7 +42,8 @@ func startAndroidEntries(platform string, includeShutdown bool) func() []DeviceE
 				done <- nil
 			}
 		}()
-		done <- avdEntries(androidEntries(), includeShutdown)
+		entries, confirmed := androidEntries()
+		done <- avdEntries(entries, confirmed, includeShutdown)
 	}()
 	return func() []DeviceEntry { return <-done }
 }

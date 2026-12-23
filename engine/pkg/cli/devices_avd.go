@@ -27,12 +27,11 @@ var (
 
 // avdEntries names each running emulator after its AVD and, with
 // includeShutdown, appends every AVD that is not running as avd:<name>. A
-// running AVD is listed once, under its serial.
-func avdEntries(entries []DeviceEntry, includeShutdown bool) []DeviceEntry {
+// running AVD is listed once, under its serial. confirmed is androidEntries':
+// without a live answer from adb, any AVD may be running.
+func avdEntries(entries []DeviceEntry, confirmed, includeShutdown bool) []DeviceEntry {
 	running := map[string]bool{}
-	// androidEntries returns nil when adb discovery failed, and an empty
-	// non-nil slice when adb confirmed there are no transports.
-	complete := entries != nil
+	complete := confirmed
 	var bySerial map[string]string
 	for i := range entries {
 		e := &entries[i]

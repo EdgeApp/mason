@@ -19,7 +19,7 @@ const tvListTimeout = 1500 * time.Millisecond
 // in while devicectl fails.
 const (
 	tvListFresh = 5 * time.Second
-	tvListStale = time.Minute
+	tvListStale = discoveryKeepFor
 )
 
 // listDevicectlTVs is the devicectl reading the TV cache uses; tests
