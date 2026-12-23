@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, it } from 'mocha'
-import { clientLabel, signPrincipal, type Principal } from './principal.js'
+import {
+  clientLabel,
+  isHolderId,
+  signPrincipal,
+  type Principal,
+} from './principal.js'
 
 describe('signPrincipal', () => {
   it('reproduces the Go verifier’s golden header', () => {
@@ -26,6 +31,41 @@ describe('signPrincipal', () => {
       }),
       golden.header,
     )
+  })
+})
+
+describe('a holder session’s id', () => {
+  it('is hs_ and 26 lowercase letters or digits, signed last as hid', () => {
+    const id = 'hs_0123456789abcdefghijklmnop'
+    assert.equal(isHolderId(id), true)
+    for (const bad of [
+      '',
+      'hs_',
+      id + 'x',
+      id.slice(0, -1),
+      id.toUpperCase(),
+      ` ${id}`,
+      `${id}\n`,
+      `${id}, ${id}`,
+    ])
+      assert.equal(isHolderId(bad), false, JSON.stringify(bad))
+    const principal: Principal = {
+      sub: 'key:7',
+      role: 'developer',
+      perms: [],
+      node: 'n',
+      iat: 1,
+      exp: 2,
+      label: 'e1',
+      hid: id,
+    }
+    const payload = (p: Principal): string =>
+      Buffer.from(
+        signPrincipal(Buffer.alloc(32), p).split('.')[1]!,
+        'base64url',
+      ).toString()
+    assert(payload(principal).endsWith(`"exp":2,"label":"e1","hid":"${id}"}`))
+    assert(!payload({ ...principal, hid: '' }).includes('hid'))
   })
 })
 

@@ -1780,7 +1780,7 @@ func TestLeases_GrantNeverDropsAnUnendedLease(t *testing.T) {
 				}
 				return before.Add(6 * time.Second)
 			}
-			_, e := env.s.leaseDevice(false, daemon.DeviceInfo{ID: "mock-1"}, "bob", 0, claimNone)
+			_, e := env.s.leaseDevice(false, daemon.DeviceInfo{ID: "mock-1"}, leaseOwner{holder: "bob"}, 0, claimNone)
 			if e == nil || e.Code != daemon.CodeDeviceInUse {
 				t.Fatalf("leased a device an unended lease holds: %v", e)
 			}
@@ -1801,12 +1801,12 @@ func TestLeases_GrantRefusesAnExpiredUnendedLease(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
 	tb := newLeaseTable()
 	tb.now = clock.now
-	old, e := tb.grant("d", "", "alice", time.Time{}, time.Second, time.Hour, false)
+	old, e := tb.grant("d", "", leaseOwner{holder: "alice"}, time.Time{}, time.Second, time.Hour, false)
 	if e != nil {
 		t.Fatal(e)
 	}
 	clock.advance(2 * time.Second)
-	if _, e := tb.grant("d", "", "bob", time.Time{}, time.Second, time.Hour, false); e == nil || e.Code != daemon.CodeDeviceInUse ||
+	if _, e := tb.grant("d", "", leaseOwner{holder: "bob"}, time.Time{}, time.Second, time.Hour, false); e == nil || e.Code != daemon.CodeDeviceInUse ||
 		!strings.Contains(e.Message, "being released") {
 		t.Fatalf("grant over an unended lease: %v", e)
 	}
@@ -3299,4 +3299,167 @@ func TestLeases_GrantKeepsAnEndingLeasesAttachment(t *testing.T) {
 	finish()
 	waitFor(t, func() bool { return !env.s.leases.tearingDown("mock-1") })
 	env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", TTLSec: 60})
+}
+
+// Two holder sessions of the ownership tests.
+const (
+	holderA = "hs_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	holderB = "hs_bbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+// under is a client of the front socket as sub under holder session hid.
+func (e *hubEnv) under(sub, hid string) *daemon.Client {
+	e.t.Helper()
+	return e.front(sub, permsUse+"|"+hid)
+}
+
+// A lease taken under a holder session is that session's: the same key
+// under another session, or under none, is refused it by every route. A
+// lease taken under none is every caller's of its key.
+func TestLeases_HolderScopedOwnership(t *testing.T) {
+	env := frontHubEnv(t)
+	ctx := t.Context()
+	a, b, none := env.under("key:7", holderA), env.under("key:7", holderB), env.front("key:7", permsUse)
+	scoped := env.lease(a, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "mock"}}).Lease
+	if scoped.Holder != "key:7" || scoped.HolderID != holderA {
+		t.Fatalf("lease %+v", scoped)
+	}
+	devs, err := none.Devices(ctx, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range devs {
+		if d.ID == "mock-1" && (d.Lease == nil || d.Lease.HolderID != holderA) {
+			t.Fatalf("listed %+v", d.Lease)
+		}
+	}
+	refused := func(what string, err error, lease string) {
+		t.Helper()
+		de := wantErrCode(t, err, daemon.CodeForbidden)
+		if de.Details["holderId"] != holderA || de.Details["holder"] != "key:7" || de.Details["lease"] != lease ||
+			de.Message != "lease "+lease+" is held by key:7 under holder "+holderA {
+			t.Fatalf("%s: %q %v", what, de.Message, de.Details)
+		}
+	}
+	for name, c := range map[string]*daemon.Client{"another session": b, "no session": none} {
+		c.SetLease("mock-1", scoped.ID)
+		refused(name+" uses it", errOnly(c.Command(ctx, "mock-1", "tapOn", "X", true)), scoped.ID)
+		refused(name+" attaches", errOnly(c.Attach(ctx, "mock-1", daemon.AttachConfig{Platform: "mock"})), scoped.ID)
+		refused(name+" renews", errOnly(c.RenewLease(ctx, scoped.ID, 60)), scoped.ID)
+		refused(name+" releases", errOnly(c.ReleaseLease(ctx, scoped.ID)), scoped.ID)
+	}
+	// Another key under the same session id is as foreign as ever.
+	refused("another key", errOnly(env.under("key:8", holderA).RenewLease(ctx, scoped.ID, 60)), scoped.ID)
+	a.SetLease("mock-1", scoped.ID)
+	if _, err := a.Command(ctx, "mock-1", "tapOn", "X", true); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := a.RenewLease(ctx, scoped.ID, 60); err != nil || r.Lease.HolderID != holderA {
+		t.Fatalf("its holder renews: %+v %v", r, err)
+	}
+	// With no principal the id stays the capability.
+	if _, err := env.remote.RenewLease(ctx, scoped.ID, 60); err != nil {
+		t.Fatal(err)
+	}
+	// testDevices.manage releases it, under any session.
+	if _, err := env.front("key:7", permsManage+"|"+holderB).ReleaseLease(ctx, scoped.ID); err != nil {
+		t.Fatal(err)
+	}
+	open := env.lease(none, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "mock"}}).Lease
+	if open.HolderID != "" {
+		t.Fatalf("lease %+v", open)
+	}
+	for _, c := range []*daemon.Client{a, b, none} {
+		c.SetLease("mock-1", open.ID)
+		if _, err := c.Command(ctx, "mock-1", "tapOn", "X", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.RenewLease(ctx, open.ID, 60); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantHeldBy(t, errOnly(env.under("key:8", holderA).ReleaseLease(ctx, open.ID)), open.ID, "key:7")
+	if _, err := b.ReleaseLease(ctx, open.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// listLeases is h's answer to GET /v1/leases with query.
+func listLeases(t *testing.T, h http.Handler, query string) (res daemon.LeasesResult, devices string) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/v1/leases"+query, nil)
+	r.RemoteAddr = "192.0.2.9:1"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || w.Code != http.StatusOK || res.Leases == nil {
+		t.Fatalf("%s: %d %s", query, w.Code, w.Body)
+	}
+	var ids []string
+	for _, l := range res.Leases {
+		ids = append(ids, l.Device)
+	}
+	slices.Sort(ids)
+	return res, strings.Join(ids, " ")
+}
+
+// ?mine=1 lists the caller's own leases alone, and says so: a principal's
+// under exactly its own holder session, any other caller's by holder text.
+func TestLeases_ListMine(t *testing.T) {
+	env := frontHubEnv(t)
+	env.lease(env.under("key:7", holderA), daemon.LeaseRequest{Device: "mock-1"})
+	env.lease(env.front("key:7", permsUse), daemon.LeaseRequest{Device: "mock-2"})
+	hub := env.s.HubName()
+	as := func(hid string) http.Handler {
+		if hid != "" {
+			hid = "|" + hid
+		}
+		return env.signed("key:7", permsUse+hid)
+	}
+	unix := env.s.Handler()
+	for _, c := range []struct {
+		name  string
+		h     http.Handler
+		query string
+		mine  bool
+		want  string
+	}{
+		{"everyone's", as(holderA), "", false, "mock-1 mock-2"},
+		{"device and holder alone filter nothing", as(holderA), "?device=mock-1&holder=x", false, "mock-1 mock-2"},
+		{"A's", as(holderA), "?mine=1", true, "mock-1"},
+		{"B's", as(holderB), "?mine=1", true, ""},
+		{"no session's", as(""), "?mine=1", true, "mock-2"},
+		{"another key's", env.signed("key:8", permsUse+"|"+holderA), "?mine=1", true, ""},
+		{"a principal's holder text is not read", as(holderB), "?mine=1&holder=key:7", true, ""},
+		{"A's on the device", as(holderA), "?mine=1&device=mock-1", true, "mock-1"},
+		{"A's on the device of this hub", as(holderA), "?mine=1&device=mock-1@" + strings.ToUpper(hub), true, "mock-1"},
+		{"A's on another hub's device", as(holderA), "?mine=1&device=mock-1@elsewhere", true, ""},
+		{"A's on another device", as(holderA), "?mine=1&device=mock-2", true, ""},
+		{"the unix caller's by text", unix, "?mine=1&holder=key:7", true, "mock-1 mock-2"},
+		{"the unix caller's own", unix, "?mine=1", true, ""},
+	} {
+		res, got := listLeases(t, c.h, c.query)
+		if res.Mine != c.mine || got != c.want {
+			t.Errorf("%s: mine %v, %q; want %v, %q", c.name, res.Mine, got, c.mine, c.want)
+		}
+	}
+	// A caller that named no holder is held, and listed, by its description.
+	if _, err := env.front("key:7", permsUse).ReleaseLease(t.Context(), mustLeaseOn(t, unix, "mock-2")); err != nil {
+		t.Fatal(err)
+	}
+	env.lease(env.local, daemon.LeaseRequest{Device: "mock-2"})
+	if res, got := listLeases(t, unix, "?mine=1"); got != "mock-2" || res.Leases[0].Holder != "unix socket" {
+		t.Fatalf("the unix caller's own: %+v", res)
+	}
+}
+
+func mustLeaseOn(t *testing.T, h http.Handler, device string) string {
+	t.Helper()
+	res, _ := listLeases(t, h, "")
+	for _, l := range res.Leases {
+		if l.Device == device {
+			return l.ID
+		}
+	}
+	t.Fatalf("no lease on %s: %+v", device, res.Leases)
+	return ""
 }

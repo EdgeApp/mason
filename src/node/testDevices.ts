@@ -19,6 +19,8 @@ import { clientAddress } from '../master/forward.js'
 import {
   CLIENT_LABEL_HEADER,
   clientLabel,
+  HOLDER_HEADER,
+  isHolderId,
   PRINCIPAL_HEADER,
   PRINCIPAL_LIFETIME_S,
   signPrincipal,
@@ -209,6 +211,7 @@ const STRIPPED = new Set([
   'authorization',
   'cookie',
   PRINCIPAL_HEADER,
+  HOLDER_HEADER,
   'x-mason-cli-version',
   'x-mason-csrf',
 ])
@@ -353,6 +356,23 @@ export interface Caller {
   perms: Permission[]
   addr?: string
   label?: string
+  /** The holder session named in `X-Mason-Holder`. */
+  holderId?: string
+}
+
+/**
+ * The holder session a request names in `X-Mason-Holder`, or none; a value
+ * that is no holder id is `malformed`, never ignored, so a broken
+ * `MASON_HOLDER` cannot take leases its key's other holders can use.
+ */
+export function holderOf(req: { headers: IncomingHttpHeaders }): {
+  id?: string
+  malformed: boolean
+} {
+  const header = req.headers[HOLDER_HEADER]
+  if (header == null) return { malformed: false }
+  const id = String(header)
+  return isHolderId(id) ? { id, malformed: false } : { malformed: true }
 }
 
 /** The caller of a request sent from `addr`, for each principal signed for it. */
@@ -361,6 +381,7 @@ export function callerOf(
   addr: string,
   actor: Actor,
   sub: string,
+  holderId: string | undefined,
 ): Caller {
   // Node reads a header's bytes as Latin-1; a client sends its label as UTF-8.
   const header = req.headers[CLIENT_LABEL_HEADER]
@@ -374,6 +395,7 @@ export function callerOf(
     perms: testDevicePerms(actor),
     ...(addr === '' ? {} : { addr }),
     ...(label == null ? {} : { label }),
+    ...(holderId == null ? {} : { holderId }),
   }
 }
 
@@ -394,6 +416,7 @@ export function principalFor(
     exp: iat + PRINCIPAL_LIFETIME_S,
     ...(caller.addr == null ? {} : { addr: caller.addr }),
     ...(caller.label == null ? {} : { label: caller.label }),
+    ...(caller.holderId == null ? {} : { hid: caller.holderId }),
   })
 }
 
@@ -686,6 +709,9 @@ async function leaseBody(
 /** `select.waitSec` must be a whole number of seconds from 0 to 1800. */
 const WAIT_SEC_USAGE = `select.waitSec is a whole number of seconds from 0 to ${MAX_WAIT_SEC}`
 
+export const HOLDER_USAGE =
+  'X-Mason-Holder is not a holder session id (hs_ and 26 lowercase letters or digits)'
+
 /** `GET leases/waits/<request id>`, the master's read of a wait. */
 const WAITS = /^leases\/waits\/[^/]+$/
 
@@ -694,8 +720,9 @@ const WAITS = /^leases\/waits\/[^/]+$/
  * front socket, the query string unchanged, after the role's own
  * authentication and the `testDevices.*` gate (`refusal`). The caller goes
  * to the engine as a signed `X-Mason-Principal` carrying its
- * `testDevices.*` permissions; its credentials and Mason's own headers do
- * not.
+ * `testDevices.*` permissions and the holder session it names in
+ * `X-Mason-Holder` (a malformed one is 400 `USAGE`); its credentials and
+ * Mason's own headers do not.
  * Bodies stream both ways unbuffered, so events and the screen stream
  * reach the client as the engine writes them, and a client that leaves
  * ends the engine's request. With a lease hook (the master's), `POST
@@ -730,6 +757,11 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       res.status(403).json({ error: refused })
       return
     }
+    const holder = holderOf(req)
+    if (holder.malformed) {
+      sendAnswer(res, failure(400, 'USAGE', HOLDER_USAGE))
+      return
+    }
     const hook = options.leases
     if (hook != null && req.method === 'GET' && WAITS.test(target)) {
       const requestId = target.slice('leases/waits/'.length)
@@ -753,7 +785,7 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       res.status(blocked?.status ?? 503).json(blocked?.body)
       return
     }
-    const caller = callerOf(req, clientAddress(req), actor, sub)
+    const caller = callerOf(req, clientAddress(req), actor, sub, holder.id)
     if (hook == null || req.method !== 'POST' || target !== 'leases') {
       stream(req, res, { engine, key, caller, now })
       return

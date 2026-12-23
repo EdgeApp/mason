@@ -2,6 +2,7 @@ package daemon
 
 // Wire types and conventions shared by hub clients, the mesh and the hub.
 import (
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -34,6 +35,11 @@ type Lease struct {
 	// principal (account:<id> or key:<id>), elsewhere the request's holder
 	// text or its caller.
 	Holder string `json:"holder,omitempty"`
+	// HolderID is the holder session the lease was taken under, "" for
+	// none: only a request of the same principal under the same session
+	// uses, renews or releases it. A reservation, and the lease it starts,
+	// has none.
+	HolderID string `json:"holderId,omitempty"`
 	// Label is a front-socket caller's own holder text (LeaseLabel); empty
 	// for every other caller.
 	Label       string `json:"label,omitempty"`
@@ -65,6 +71,7 @@ const (
 // active lease, and each reservation, which carries StartsAt.
 type DeviceLease struct {
 	Holder      string `json:"holder,omitempty"`
+	HolderID    string `json:"holderId,omitempty"`
 	Label       string `json:"label,omitempty"`
 	Description string `json:"description,omitempty"`
 	StartsAt    string `json:"startsAt,omitempty"`
@@ -278,8 +285,44 @@ type LeaseWaitResult struct {
 type LeasesResult struct {
 	Envelope
 	Leases []Lease `json:"leases"`
+	// Mine is true when Leases holds only the caller's own (?mine=1). A
+	// hub that predates the filter ignores it and leaves this out, so a
+	// client never takes a whole listing for its own leases.
+	Mine bool `json:"mine,omitempty"`
 	// Unreachable, on a hub, names the peers whose leases are missing.
 	Unreachable []UnreachablePeer `json:"unreachable,omitempty"`
+}
+
+// LeaseQuery is the query of GET /v1/leases.
+type LeaseQuery struct {
+	// Mine (?mine=1) keeps the caller's own leases. Without it the listing
+	// is whole, and Device and Holder do nothing.
+	Mine bool
+	// Device keeps the lease of one device, its id with or without @<hub>.
+	Device string
+	// Holder names the holder a caller that is no principal asks for.
+	Holder string
+}
+
+// ParseLeaseQuery reads the query of GET /v1/leases.
+func ParseLeaseQuery(q url.Values) LeaseQuery {
+	return LeaseQuery{Mine: q.Get("mine") == "1", Device: q.Get("device"), Holder: strings.TrimSpace(q.Get("holder"))}
+}
+
+// Keeps reports whether a mine=1 listing asked by principal p has lease l,
+// which is on hub's device: for a principal, one it holds under exactly
+// its own holder session (none for none); for any other caller (nil), one
+// whose holder is q.Holder.
+func (q LeaseQuery) Keeps(l Lease, p *Principal, hub string) bool {
+	if p != nil && (l.Holder != p.Sub || l.HolderID != p.HolderID) || p == nil && l.Holder != q.Holder {
+		return false
+	}
+	if q.Device == "" || q.Device == l.Device {
+		return true
+	}
+	suffix := "@" + hub
+	id := strings.TrimSuffix(l.Device, suffix)
+	return q.Device == id || strings.EqualFold(q.Device, id+suffix)
 }
 
 // DefaultReservationLead is how far ahead a reservation may start unless
