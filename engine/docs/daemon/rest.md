@@ -1194,6 +1194,56 @@ session ends.
   timeout, a client that disconnects), it fails and the keys it had already
   changed go back to what they were, within 20 s.
 
+### Frames
+
+On a browser device, `switchFrame` selects an iframe of the current tab, and
+the steps after it work in that frame's document until it is told otherwise.
+The frame may be cross-origin, sandboxed (without scripts too) or nested. The
+other devices answer `UNSUPPORTED`.
+
+```sh
+C=$D/v1/devices/web-1/commands
+curl -s -H "$H" $C/switchFrame   -d '{"url":"https://pay.example/card*"}'
+curl -s -H "$H" $C/assertVisible -d '{"text":"Card number"}'
+curl -s -H "$H" $C/tapOn         -d '{"text":"Pay"}'
+curl -s -H "$H" $C/switchFrame   -d '{"top":true}'
+```
+
+| Field | Selects |
+| --- | --- |
+| `url` | the frame whose whole URL this is, or fits when it holds `*` (any run of characters), at any depth |
+| `selector` | the `<iframe>` element in the document selected now, by one of `css`, `id`, `testId`, `name`, `title` or `text` (its `aria-label` or `title`) |
+| `index` | which match, from 0 in document order; several matches without it fail, and are listed |
+| `top: true` | the page itself |
+| `timeout` | milliseconds to wait for the frame to attach and finish loading |
+
+- **In the frame** work the steps that name an element (find, assert, wait,
+  copy, tap, hover, hold, type, upload, drag), `scroll`, a `swipe` by
+  direction, `scrollUntilVisible`, `waitForAnimationToEnd`, the script steps
+  and the hierarchy. An element is scrolled into view in the frame and in
+  every document above it. A tap is refused, and nothing pressed, when
+  something of any of those documents covers the element.
+- **On the page** stay a step at a bare `point`, screenshots, recordings,
+  `pressKey`, and `inputText` and `eraseText` with no selector (they go to
+  whatever has the focus), cookies, network mocks and tabs. An element's
+  `bounds` are the page's too, so `mask` covers it in a screenshot.
+- **The selection follows the frame** through its own navigations. It ends,
+  back on the page, with `openLink`, `openBrowser`, `launchApp`, `stopApp`,
+  `killApp`, `back`, `openTab`, `switchTab`, `closeTab` and the end of the
+  session. Once the page has removed the frame, each step in it fails and
+  says that it is gone, until `switchFrame` selects another or `top: true`.
+  A tap that itself removes or replaces the frame succeeds.
+
+Its limits:
+
+- `<object>` and `<embed>` documents, and iframes in closed shadow roots, are
+  not found.
+- Console capture, network mocks and `setDeviceEmulation` do not reach a
+  cross-site frame of a leased browser.
+- `cropOn` returns the whole page on the browser, in a frame or not.
+- While no frame is selected, a step acts inside a same-origin iframe as
+  before.
+
 ### A pointer or a key held between commands
 
 `pointerDown`, `pointerMove` and `pointerUp` split a press into three

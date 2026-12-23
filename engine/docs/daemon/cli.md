@@ -28,6 +28,7 @@ maestro-d setDeviceEmulation --touch.enabled true --safeAreaInsets.bottom 34
 maestro-d setDeviceEmulation --locale de-DE --appId com.example.app   # Android 13+: one app's language
 maestro-d getDeviceEmulation --json | jq .data
 maestro-d resetDeviceEmulation --keys '[timezone]'   # or bare: everything
+maestro-d switchFrame 'https://pay.example/card*'    # the browser: later steps work in that iframe; --top goes back to the page
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
