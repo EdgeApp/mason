@@ -86,6 +86,7 @@ import {
   type DeviceFilter,
 } from './filter.js'
 import { changesTable, useDeviceFeed, type FeedEvent } from './live.js'
+import { settling } from './NodesTab.js'
 import { Viewer } from './Viewer.js'
 
 /** A duration as the table says it: `1 h 5 m`, `12 m`. */
@@ -972,11 +973,23 @@ export function DevicesTab(): JSX.Element {
   useDeviceFeed(refresh, onEvent)
   const pollMs = prepPollMs(list)
   const reloadDevices = devices.reload
+  // Armed once the last read has landed: a listing that waits for a hub that
+  // does not answer takes longer than the quick poll, and a reload aborts the
+  // read before it. Each read arms the next, as in usePolled. One that never
+  // answers, as on a connection gone dead, is started again as the Nodes tab's
+  // are.
+  const [polls, setPolls] = useState(0)
   useEffect(() => {
     if (pollMs == null) return
-    const timer = setInterval(reloadDevices, pollMs)
-    return (): void => clearInterval(timer)
-  }, [pollMs, reloadDevices])
+    const timer = setTimeout(
+      () => {
+        reloadDevices()
+        setPolls((n) => n + 1)
+      },
+      devices.loading ? settling.stalledMs : pollMs,
+    )
+    return (): void => clearTimeout(timer)
+  }, [pollMs, devices.loading, polls, reloadDevices])
   const [leasing, setLeasing] = useState<EngineDevice | undefined>()
   const [ending, setEnding] = useState<Row | undefined>()
   const [viewing, setViewing] = useState<Row | undefined>()
