@@ -1863,6 +1863,10 @@ function finishRestore(
     db.exec(
       "BEGIN; DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key'); DELETE FROM change_log",
     )
+    // Holder sessions too: a stale beat would reap a live client's work.
+    // A backup from before schema 61 has none.
+    if (Number(schema.value) >= 61)
+      db.exec('DELETE FROM holders; DELETE FROM holder_unreached')
     // The log starts at a revision above any a host holds from the old
     // master, so every host is sent a snapshot and no number means two
     // changes. No host knows the entity, so none is sent this row.

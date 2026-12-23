@@ -1299,6 +1299,8 @@ export async function startNode(
             seed: async () => await testDevicesNode.seedAnswer(),
             endLeases: async (devices) =>
               await testDevicesNode.endLeases(devices),
+            endHolderLeases: async (sub, holderIds) =>
+              await testDevicesNode.endHolderLeases(sub, holderIds),
             wdaBuild: async (request) =>
               await testDevicesNode.wdaBuild(request),
             browserCheck: async () => await testDevicesNode.browserCheck(),

@@ -18,6 +18,11 @@ import {
   isRunRead,
 } from '../master/forward.js'
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
+import {
+  HOLDER_HEADER,
+  holderHeaderRefusal,
+  isHolderId,
+} from '../shared/api/holders.js'
 import type { HostRuntime } from './runtime.js'
 
 /**
@@ -129,6 +134,11 @@ export function forwardRoutes(host: HostRuntime): Router {
           res.status(503).json({ error: UNREACHABLE })
           return
         }
+        const holder = req.get(HOLDER_HEADER)
+        if (holder != null && !isHolderId(holder)) {
+          res.status(400).json(holderHeaderRefusal)
+          return
+        }
         const authorization = req.get('authorization')
         let account: { id: number; permissionVersion: number } | undefined
         // A `mason login` start and poll go with no caller: the CLI has no key yet.
@@ -202,6 +212,8 @@ export function forwardRoutes(host: HostRuntime): Router {
           address: clientAddress(req),
           // The master's own gate judges the CLI too.
           ...(cliVersion == null ? {} : { cliVersion }),
+          // What the client takes through this host is its session's.
+          ...(holder == null ? {} : { holder }),
         })
         try {
           // A person's own record changed: the page that reloads after it

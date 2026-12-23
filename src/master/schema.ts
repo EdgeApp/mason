@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 60
+export const MASTER_SCHEMA = 61
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1131,6 +1131,33 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       path TEXT PRIMARY KEY, digest TEXT NOT NULL, blob TEXT NOT NULL,
       sha256 TEXT NOT NULL
     ) STRICT;`)
+  },
+  // 61: holder sessions (one agent under a shared key), the nodes that
+  // still have to end a reaped session's leases, and the session each test
+  // machine was made under.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_machines)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'holder'))
+      db.exec('ALTER TABLE test_machines ADD COLUMN holder TEXT')
+    db.exec(`
+    CREATE INDEX IF NOT EXISTS test_machines_holder
+      ON test_machines(holder) WHERE holder IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS holders (
+      id TEXT PRIMARY KEY, sub TEXT NOT NULL, label TEXT,
+      started_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+      ended_at INTEGER, ended_via TEXT CHECK(ended_via IN ('end','missed')),
+      reaped_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS holders_seen ON holders(ended_at, last_seen_at);
+    CREATE INDEX IF NOT EXISTS holders_unreaped
+      ON holders(ended_at) WHERE ended_at IS NOT NULL AND reaped_at IS NULL;
+    CREATE INDEX IF NOT EXISTS holders_sub ON holders(sub, ended_at);
+    CREATE TABLE IF NOT EXISTS holder_unreached (
+      node TEXT NOT NULL, holder_id TEXT NOT NULL, since INTEGER NOT NULL,
+      PRIMARY KEY(node, holder_id)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS holder_unreached_since ON holder_unreached(since);`)
   },
 ]
 

@@ -36,7 +36,7 @@ import { fileURLToPath } from 'node:url'
  * the real engine does, and records every request it gets in
  * `<home>/fake-engine-requests.jsonl`. It answers `GET /v1/devices` with
  * `mock-1` and `mock-2`, `POST /v1/leases` with a lease held by the
- * principal and labelled with the body's `holder`, `GET /v1/events` with one event and then holds it open, and
+ * principal (with its `hid` as `holderId`) and labelled with the body's `holder`, `GET /v1/events` with one event and then holds it open, and
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
  * holds it open (a request that closes early is recorded). It takes a
  * WebSocket upgrade, and holds it open, only while
@@ -388,6 +388,9 @@ function frontHandler(
           id: 'lease-1',
           holder: String(checked.principal.sub),
           ...(typeof label === 'string' && label !== '' ? { label } : {}),
+          ...(checked.principal.hid == null
+            ? {}
+            : { holderId: checked.principal.hid }),
         })
       } else if (req.method === 'GET' && route === '/v1/events')
         holdOpen('text/event-stream', 'event: hello\ndata: {}\n\n')

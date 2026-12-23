@@ -522,6 +522,14 @@ describe('A snapshot as parts', function () {
         "INSERT INTO sign_in_failures(key,failures,first_at) VALUES('ann',1,0)",
       ],
       [
+        'a holder session',
+        "INSERT INTO holders(id,sub,started_at,last_seen_at) VALUES('hs_1','key:1',0,1)",
+      ],
+      [
+        'a node owed a session’s end',
+        "INSERT INTO holder_unreached VALUES('fp1','hs_1',1)",
+      ],
+      [
         'the change log and its counter',
         "INSERT INTO change_log(entity,key,operation,at) VALUES('app','1','put',1)",
       ],

@@ -77,6 +77,11 @@ import {
 /** The engine admin route of the host's iPhone screen-capture permission. */
 export const CAPTURE_PERMISSION_PATH = '/v1/host/capture-permission'
 
+/** The most leases a holder session's end tears down at once on a node. */
+export const HOLDER_ENDS = 8
+/** How long one lease's end may take: its device's teardown runs first. */
+const HOLDER_END_TIMEOUT_MS = 240_000
+
 /** A physical iPhone or iPad: what needs the host's capture permission. */
 export const isPhysicalIos = (device: DiscoveredDevice): boolean =>
   device.platform === 'ios' && device.kind === 'device'
@@ -478,6 +483,13 @@ export class TestDevicesNode {
           await this.endLeases(
             asObject({ devices: asArray(asString) })(params).devices,
           ),
+        'testDevices.endHolderLeases': async (params): Promise<unknown> => {
+          const { sub, holderIds } = asObject({
+            sub: asString,
+            holderIds: asArray(asString),
+          })(params)
+          return await this.endHolderLeases(sub, holderIds)
+        },
         'testDevices.seed': async () => await this.seedAnswer(),
         'testDevices.wdaBuild': async (params) => await this.wdaBuild(params),
         'testDevices.browserCheck': async () => await this.browserCheck(),
@@ -1621,6 +1633,78 @@ export class TestDevicesNode {
       if (done.status >= 200 && done.status < 300) ended.push(lease.id)
     }
     return { ended }
+  }
+
+  /**
+   * `testDevices.endHolderLeases`: ends every lease this node's own hub
+   * holds for a caller under one of the holder sessions named, at most
+   * `HOLDER_ENDS` at a time, each once its teardown is done. Answers the
+   * lease ids ended and how many each session had; fails when a lease did
+   * not end, so the master asks again. A node with no engine has none.
+   */
+  async endHolderLeases(
+    sub: string,
+    holderIds: string[],
+  ): Promise<{ ended: string[]; holders: Record<string, number> }> {
+    const engine = this.options.engine()
+    if (engine == null) return { ended: [], holders: {} }
+    // Before READY it may not have restored every lease: the master asks again.
+    if (engine.status().state !== 'running')
+      throw new Error('The engine is not running')
+    // The hub's own table: another hub's leases are ended by its node.
+    const answer = await engine.admin('GET', '/v1/leases?scope=local')
+    if (answer.status !== 200)
+      throw new Error(
+        `The engine did not list its leases (status ${answer.status})`,
+      )
+    const wanted = new Set(holderIds)
+    const listing = asObject({
+      leases: asOptional(
+        asArray(
+          asObject({
+            id: asOptional(asString),
+            holder: asOptional(asString),
+            holderId: asOptional(asString),
+          }),
+        ),
+      ),
+    })(JSON.parse(answer.body) as unknown)
+    const leases = (listing.leases ?? []).flatMap(({ id, holder, holderId }) =>
+      id != null &&
+      (!id.includes('@') || id.endsWith(`@${engine.name}`)) &&
+      holder === sub &&
+      holderId != null &&
+      wanted.has(holderId)
+        ? [{ id, holderId }]
+        : [],
+    )
+    const ended: string[] = []
+    const holders: Record<string, number> = {}
+    const failed: string[] = []
+    const queue = leases.values()
+    const work = async (): Promise<void> => {
+      // The workers share one iterator, so each lease is ended once.
+      for (const { id, holderId } of queue)
+        try {
+          const done = await engine.admin(
+            'DELETE',
+            `/v1/leases/${encodeURIComponent(id)}`,
+            { timeoutMs: HOLDER_END_TIMEOUT_MS },
+          )
+          if (done.status >= 200 && done.status < 300) {
+            ended.push(id)
+            holders[holderId] = (holders[holderId] ?? 0) + 1
+          } else if (!done.body.includes('"LEASE_EXPIRED"'))
+            // Expired or released since the listing is ended too.
+            failed.push(`${id} (status ${done.status})`)
+        } catch (error) {
+          failed.push(`${id} (${(error as Error).message})`)
+        }
+    }
+    await Promise.all(Array.from({ length: HOLDER_ENDS }, work))
+    if (failed.length > 0)
+      throw new Error(`These leases did not end: ${failed.join(', ')}`)
+    return { ended, holders }
   }
 
   /**
