@@ -66,7 +66,7 @@ import {
   type Command,
 } from '../worker/apple/keychain.js'
 import { installProfiles, removeProfiles } from '../worker/apple/profiles.js'
-import type { EngineSupervisor } from './engine.js'
+import { HEALTH_TIMEOUT_MS, type EngineSupervisor } from './engine.js'
 import {
   isDirectory,
   readSeed,
@@ -1197,13 +1197,29 @@ export class TestDevicesNode {
     }
   }
 
-  /** The engine's own devices (no cloud device, no mesh peer's), as the master is told of them. */
-  async ownDevices(): Promise<DiscoveredDevice[] | undefined> {
+  /**
+   * The engine's own devices (no cloud device, no mesh peer's), as the master
+   * is told of them. The engine answers from its last discovery, a few
+   * seconds old at most on an idle node; `fresh` waits for a new one.
+   */
+  async ownDevices(
+    options: { fresh?: boolean } = {},
+  ): Promise<DiscoveredDevice[] | undefined> {
     const engine = this.options.engine()
     if (engine == null || engine.status().state !== 'running') return undefined
     let body: string
     try {
-      const answer = await engine.admin('GET', '/v1/devices')
+      const answer = await engine.admin(
+        'GET',
+        '/v1/devices',
+        options.fresh === true
+          ? {
+              headers: { 'Cache-Control': 'no-cache' },
+              // It may wait for the discovery in flight and then its own.
+              timeoutMs: 2 * HEALTH_TIMEOUT_MS,
+            }
+          : {},
+      )
       if (answer.status !== 200) return undefined
       body = answer.body
     } catch {
@@ -1510,9 +1526,10 @@ export class TestDevicesNode {
   /**
    * At the first READY with no configuration applied: the seed, as revision
    * 0. A `shareLocal` seed takes the engine's listing once it has settled:
-   * two polls in a row (half a second apart) that list the same devices, so
-   * a device still enumerating at the first listing is shared too; at the
-   * `firstListingMs` deadline the last listing is taken as it is.
+   * two polls in a row (half a second apart, each its own discovery) that
+   * list the same devices, so a device still enumerating at the first
+   * listing is shared too; at the `firstListingMs` deadline the last listing
+   * is taken as it is.
    */
   private async applySeed(): Promise<void> {
     const seed = readSeed(this.options.dir)
@@ -1526,7 +1543,7 @@ export class TestDevicesNode {
       let settled = false
       while (!settled && Date.now() < deadline && !this.stopped) {
         await new Promise((resolve) => setTimeout(resolve, 500))
-        const again = (await this.ownDevices()) ?? []
+        const again = (await this.ownDevices({ fresh: true })) ?? []
         settled = own.length !== 0 && ids(again) === ids(own)
         own = again
       }

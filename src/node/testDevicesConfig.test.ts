@@ -1233,6 +1233,22 @@ describe("A node's device configuration", function () {
       h.lines.some((line) => line.includes('shared 2 device(s)')),
       h.lines.join('\n'),
     )
+    // Each settle poll asks for a discovery of its own; the first listing
+    // and the reports after it take the engine's last one.
+    const cacheControls = (): Array<string | undefined> =>
+      fakeAdminRequests(h.home)
+        .filter((request) => request.url === '/v1/devices')
+        .map((request) => request.cacheControl)
+    assert.equal(cacheControls()[0], undefined)
+    assert(
+      cacheControls().includes('no-cache'),
+      JSON.stringify(cacheControls()),
+    )
+    await until(
+      () => cacheControls().at(-1) === undefined,
+      10_000,
+      'a report’s listing',
+    )
   })
 
   describe('a device shaped through a conditioner', function () {

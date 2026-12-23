@@ -149,3 +149,35 @@ func TestAttachToRunConfigStallTimeout(t *testing.T) {
 		}
 	}
 }
+
+// The mock discovery delay slows only listings that run discovery, and
+// only beside mock devices.
+func TestDaemonListDevices_MockDiscoveryDelay(t *testing.T) {
+	withAndroidDevices(t, nil, nil)
+	withAVDs(t, nil, nil)
+	const delay = 300 * time.Millisecond
+	took := func(platform string) time.Duration {
+		start := time.Now()
+		daemonListDevices(platform)
+		return time.Since(start)
+	}
+	t.Setenv(envMockDevices, "mock-1")
+	t.Setenv(envMockDiscoveryDelay, delay.String())
+	if d := took("android"); d < delay {
+		t.Errorf("android took %v, want at least %v", d, delay)
+	}
+	for _, platform := range []string{"mock", "web"} {
+		if d := took(platform); d >= delay {
+			t.Errorf("%s took %v", platform, d)
+		}
+	}
+	t.Setenv(envMockDiscoveryDelay, "soon")
+	if d := mockDiscoveryDelay(); d != 0 {
+		t.Errorf("an unreadable delay is %v", d)
+	}
+	t.Setenv(envMockDevices, "")
+	t.Setenv(envMockDiscoveryDelay, delay.String())
+	if d := mockDiscoveryDelay(); d != 0 {
+		t.Errorf("without mock devices the delay is %v", d)
+	}
+}

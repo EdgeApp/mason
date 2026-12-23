@@ -317,6 +317,23 @@ func isTVDriver(driver core.Driver) bool {
 // selectors and id normalization see them. Read only when set.
 const envMockDevices = "MAESTRO_D_MOCK_DEVICES"
 
+// envMockDiscoveryDelay makes a listing that runs discovery take that much
+// longer (a Go duration), as on a loaded host. Read only with
+// MAESTRO_D_MOCK_DEVICES set, for tests.
+const envMockDiscoveryDelay = "MAESTRO_D_MOCK_DISCOVERY_DELAY"
+
+// mockDiscoveryDelay is that delay, or none.
+func mockDiscoveryDelay() time.Duration {
+	if os.Getenv(envMockDevices) == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(os.Getenv(envMockDiscoveryDelay))
+	if err != nil {
+		return 0
+	}
+	return d
+}
+
 // mockDevices returns the listed mock devices, if any.
 func mockDevices() []daemon.DeviceInfo {
 	v := os.Getenv(envMockDevices)
@@ -389,6 +406,7 @@ func daemonListDevices(platform string) []daemon.DeviceInfo {
 	if platform == "mock" || platform == "web" {
 		return mocks
 	}
+	time.Sleep(mockDiscoveryDelay())
 	if platform == computer.Platform {
 		if mac, ok := computerEntry(); ok {
 			return []daemon.DeviceInfo{mac}

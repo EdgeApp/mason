@@ -50,6 +50,19 @@ type Registry struct {
 	boot func(platform, name string, timeout time.Duration) (string, error)
 	// shutdown stops a simulator or emulator (a seam over shutdownDevice).
 	shutdown func(DeviceInfo) error
+	// onChange is told that a device was booted, stopped, created or
+	// deleted, so a discovery read before it is out of date.
+	onChange func()
+}
+
+// SetOnChange has fn called after each boot, stop, create and delete, with
+// no registry lock held. Set it before the registry is used.
+func (r *Registry) SetOnChange(fn func()) { r.onChange = fn }
+
+func (r *Registry) changed() {
+	if r.onChange != nil {
+		r.onChange()
+	}
 }
 
 // NewRegistry creates a registry for daemon name. list discovers live
@@ -342,6 +355,7 @@ func (r *Registry) Boot(ctx context.Context, req BootRequest) (DeviceInfo, error
 		byName := strings.EqualFold(d.Name, name) && (!avdOnly || d.Kind == "emulator" || emulator.IsEmulator(d.ID))
 		if d.Ready && (d.ID == req.Name || byName) {
 			logger.Info("device start: %s already running as %s", req.Name, d.ID)
+			r.changed()
 			return d, nil
 		}
 	}
@@ -365,7 +379,10 @@ func (r *Registry) Boot(ctx context.Context, req BootRequest) (DeviceInfo, error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		id, err = r.boot(platform, name, timeout)
+		// Here, not after the wait: a cancelled boot still boots.
+		if id, err = r.boot(platform, name, timeout); err == nil {
+			r.changed()
+		}
 	}()
 	select {
 	case <-done:
@@ -462,6 +479,7 @@ func (r *Registry) stopDevice(info DeviceInfo, force bool) error {
 	if err := r.shutdown(info); err != nil {
 		return err
 	}
+	defer r.changed()
 	r.mu.Lock()
 	delete(r.records, id)
 	r.persistLocked()

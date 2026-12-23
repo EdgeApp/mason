@@ -113,6 +113,7 @@ func (r *Registry) Create(ctx context.Context, req BootRequest) (DeviceInfo, *Er
 	if e != nil {
 		return DeviceInfo{}, e
 	}
+	r.changed()
 	if req.Boot != nil && !*req.Boot {
 		return info, nil
 	}
@@ -328,6 +329,8 @@ func (r *Registry) Delete(id string, force bool, detach func(id string)) (info D
 			return DeviceInfo{}, false, WrapErr(CodeDeviceError, err)
 		}
 	}
+	// Also when the delete fails: the device was shut down.
+	defer r.changed()
 	if err := del(key); err != nil {
 		return info, running, WrapErr(CodeDeviceError, err)
 	}

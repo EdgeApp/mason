@@ -153,6 +153,11 @@ type Config struct {
 	// are shipped). Every other listener answers it FORBIDDEN; a daemon
 	// without it (maestro-d's own) has no such route.
 	LogLimit LogLimit
+	// InventoryFresh and InventoryWait replace how long GET /v1/devices
+	// answers one discovery without starting another (2 seconds), and how
+	// long it waits for the next one while the last can still answer (1
+	// second); zero keeps the default.
+	InventoryFresh, InventoryWait time.Duration
 }
 
 // Server is the daemon: registry + attached devices + HTTP handlers.
@@ -170,6 +175,7 @@ type Server struct {
 	launches       context.Context
 	cancelLaunches context.CancelFunc
 	registry       *Registry
+	inventory      *inventory
 	events         *EventBus
 	idle           *idleTimer
 	idem           *idemCache
@@ -230,6 +236,8 @@ func New(cfg Config, deps Deps) *Server {
 	s.registry.runDir = cfg.RunDir()
 	s.audit = audit.NewRecorder(cfg.Audit, s.HubName, s.deviceModel)
 	s.registry.deps = deps
+	s.inventory = newInventory(s.registry.Live, cfg.InventoryFresh, cfg.InventoryWait)
+	s.registry.SetOnChange(s.inventory.invalidate)
 	if deps.BootDevice != nil {
 		s.registry.boot = deps.BootDevice
 	}
@@ -864,7 +872,12 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, e)
 		return
 	}
-	devs := s.visible(r, s.registry.List(q.Platform))
+	// Only a peer's fan-out carries scope=local.
+	discovered := s.inventory.devices(r.Context(), q.Platform, inventoryRequest{
+		noCache: strings.EqualFold(r.Header.Get("Cache-Control"), "no-cache"),
+		mesh:    r.URL.Query().Get("scope") == "local",
+	})
+	devs := s.visible(r, s.registry.ListDiscovered(q.Platform, discovered))
 	if s.cfg.Hub == nil {
 		annotateAvailable(devs, s.cfg.OtherOwners())
 	}
