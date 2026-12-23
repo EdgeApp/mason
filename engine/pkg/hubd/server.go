@@ -22,6 +22,7 @@ type Server struct {
 	leases         *leaseTable
 	leaseMu        sync.Mutex
 	writer         leaseWriter
+	endedLog       endedLog
 	teardowns      pending
 	cloudLaunching int
 
@@ -57,6 +58,7 @@ func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) 
 	s.config = newConfigCache(daemon.DeviceConfigPath(cfg.DeviceConfig), s.forgetShares, s.configChanged)
 	s.leases = newLeaseTable()
 	s.writer.write = writeLeases
+	s.endedLog.append = appendSynced
 	s.removing = make(map[string]bool)
 	s.sharedIDs = make(map[string]bool)
 	s.shareSeen = make(map[string]shareAnswer)
@@ -134,6 +136,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/leases/{lid}", s.handleGetLease)
 	mux.HandleFunc("POST /v1/leases/{lid}/renew", s.handleRenewLease)
 	mux.HandleFunc("DELETE /v1/leases/{lid}", s.handleReleaseLease)
+	mux.HandleFunc("POST /v1/holders/ended", s.handleHoldersEnded)
 	s.forwardRoutes(mux)
 	if s.prep != nil {
 		mux.HandleFunc("POST /v1/devices/{id}/prepare", s.handlePrepare)

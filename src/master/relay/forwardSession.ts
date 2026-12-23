@@ -5,12 +5,14 @@ import {
   type IncomingMessage,
 } from 'node:http'
 import type { Permission } from '../../shared/permissions.js'
+import { holderHeaderRefusal } from '../../shared/api/holders.js'
 import type { MasterDatabase } from '../database.js'
 import type { MasterKeys } from '../keys.js'
 import { actorPermissions, allow } from '../permissions.js'
 import { Forbidden, type Actor } from '../roles.js'
 import {
   callerOf,
+  holderOf,
   principalFor,
   subject,
   testDevicePerms,
@@ -180,11 +182,17 @@ export function serveForwardSession(
       refuseUpgrade(socket, 503, 'The device engine is not running')
       return
     }
+    const holder = holderOf(req)
+    if (holder.malformed) {
+      refuseUpgrade(socket, 400, holderHeaderRefusal.error)
+      return
+    }
     const caller = callerOf(
       req,
       (req.socket.remoteAddress ?? '').replace(/^::ffff:/, ''),
       actor,
       sub,
+      holder.id,
     )
     const upstream = request({
       socketPath: engine.paths.front,

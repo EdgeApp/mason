@@ -113,6 +113,10 @@ const (
 	// CodeNoForwardPort: the node's --forward-ports range has no free
 	// port. Exit 3 / HTTP 503.
 	CodeNoForwardPort Code = "NO_FORWARD_PORT"
+	// CodeHolderEnded: a lease was asked for under a holder session
+	// (X-Mason-Holder) that has ended; the agent starts a new one. Exit 5 /
+	// HTTP 410; details.holderId names it.
+	CodeHolderEnded Code = "HOLDER_ENDED"
 )
 
 // Codes lists every code, for tables and tests.
@@ -121,7 +125,7 @@ var Codes = []Code{
 	CodeDeviceExternal, CodeDeviceInUse, CodeDeviceNotFound, CodeDeviceNotAttached,
 	CodeInterrupted, CodeInternal, CodeForbidden, CodePeerUnavailable, CodeHubNameTaken,
 	CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted, CodeCaptureUnavailable, CodeUnsupported,
-	CodeCapabilityUnavailable, CodeForwardLimit, CodeNoForwardPort,
+	CodeCapabilityUnavailable, CodeForwardLimit, CodeNoForwardPort, CodeHolderEnded,
 }
 
 // ExitCode returns the CLI exit status for the code.
@@ -138,7 +142,7 @@ func (c Code) ExitCode() int {
 	case CodeDeviceError, CodeDeviceNotFound, CodeInternal, CodeCaptureUnavailable:
 		return 4
 	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted,
-		CodeForwardLimit:
+		CodeForwardLimit, CodeHolderEnded:
 		return 5
 	case CodeInterrupted:
 		return 130
@@ -168,6 +172,8 @@ func (c Code) HTTPStatus() int {
 		return http.StatusConflict
 	case CodeDeviceNotFound, CodeDeviceNotAttached:
 		return http.StatusNotFound
+	case CodeHolderEnded:
+		return http.StatusGone
 	case CodeInterrupted:
 		return 499
 	case CodeInternal:

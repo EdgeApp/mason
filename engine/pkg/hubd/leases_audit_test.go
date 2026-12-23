@@ -489,7 +489,7 @@ func TestLeaseAudit_ReplayAndFailedAcquire(t *testing.T) {
 func TestLeaseAudit_EndBeforeTheGrantRecord(t *testing.T) {
 	env, sink := auditHubEnv(t, daemon.Config{})
 	s := env.s.Server
-	e, de := s.leaseDevice(false, daemon.DeviceInfo{ID: "mock-1", Platform: "mock", Ready: true}, "alice", 60, claimNone)
+	e, de := s.leaseDevice(false, daemon.DeviceInfo{ID: "mock-1", Platform: "mock", Ready: true}, leaseOwner{holder: "alice"}, 60, claimNone)
 	if de != nil {
 		t.Fatal(de)
 	}
@@ -505,7 +505,7 @@ func TestLeaseAudit_EndBeforeTheGrantRecord(t *testing.T) {
 	}
 	// A recorder that keeps nothing records nothing, and marks nothing.
 	plain := newHubEnv(t, daemon.Config{})
-	p, de := plain.s.leaseDevice(false, daemon.DeviceInfo{ID: "mock-1", Platform: "mock", Ready: true}, "alice", 60, claimNone)
+	p, de := plain.s.leaseDevice(false, daemon.DeviceInfo{ID: "mock-1", Platform: "mock", Ready: true}, leaseOwner{holder: "alice"}, 60, claimNone)
 	if de != nil {
 		t.Fatal(de)
 	}

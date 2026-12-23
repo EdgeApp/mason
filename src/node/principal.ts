@@ -16,8 +16,9 @@ export const PRINCIPAL_LIFETIME_S = 60
  * permissions (in the shared list's order), the node the header is for,
  * and when it was issued and expires, in Unix seconds; and the client's
  * address as masond saw it (no port) and its label, which the engine puts
- * in its audit records. The fields are in the order the engine's verifier
- * writes them.
+ * in its audit records; and the holder session the request was made under,
+ * which scopes the leases it takes. The fields are in the order the
+ * engine's verifier writes them.
  */
 export interface Principal {
   sub: string
@@ -28,6 +29,7 @@ export interface Principal {
   exp: number
   addr?: string
   label?: string
+  hid?: string
 }
 
 /** Go's `unicode.IsSpace` past the control characters `clientLabel` already dropped. */
@@ -53,7 +55,7 @@ export function clientLabel(text: string | undefined): string | undefined {
  * base64url text. `mason-engine serve` verifies it on its front socket.
  */
 export function signPrincipal(key: Buffer, principal: Principal): string {
-  const { sub, role, perms, node, iat, exp, addr, label } = principal
+  const { sub, role, perms, node, iat, exp, addr, label, hid } = principal
   const payload = Buffer.from(
     JSON.stringify({
       sub,
@@ -64,6 +66,7 @@ export function signPrincipal(key: Buffer, principal: Principal): string {
       exp,
       ...(addr == null || addr === '' ? {} : { addr }),
       ...(label == null || label === '' ? {} : { label }),
+      ...(hid == null || hid === '' ? {} : { hid }),
     }),
   ).toString('base64url')
   const mac = createHmac('sha256', key)
