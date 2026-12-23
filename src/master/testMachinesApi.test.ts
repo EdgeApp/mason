@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
@@ -17,12 +23,15 @@ import type { MachineProvider, PlatformCatalog } from './machines/providers.js'
 import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 import { FakeMachine } from '../test/fakeMachine.js'
+import { proofLog } from '../test/proofLog.js'
 import { Recorded } from '../test/relayRig.js'
+import { certAuth, run } from '../test/ssh2ProxyClient.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import ssh2 from 'ssh2'
+import { createWebSocketStream, WebSocket } from 'ws'
 import { MASTER_SESSION_COOKIE } from './auth.js'
 import { sshKeyPair } from './relay/onward.js'
-import { parseCertificate } from './relay/sshCert.js'
+import { certKey, parseCertificate } from './relay/sshCert.js'
 import { UNBACKED_CA } from './relay/sshCa.js'
 import {
   asPools,
@@ -102,6 +111,65 @@ class FakeDigitalOcean {
 
 const root = (name: string): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), name))
+
+/**
+ * A session on a ready machine as `mason ssh` opens one: a certificate from
+ * the machine's route for a fresh key, the master's SSH WebSocket, and the
+ * relay's host key pinned. Answers the echo and what the relay recorded.
+ */
+async function relaySession(
+  c: Cluster,
+  id: string,
+  key: string,
+  records: Recorded,
+): Promise<string> {
+  const pair = sshKeyPair('me')
+  const traded = await c.api(
+    'POST',
+    `/api/v2/test-machines/${id}/ssh-certificate`,
+    { publicKey: pair.public },
+    key,
+  )
+  assert.equal(traded.status, 200, traded.text)
+  const issued = asTestMachineSshCertificate(traded.json)
+  const pinned = ssh2.utils.parseKey(issued.relayHostKey)
+  assert(!(pinned instanceof Error))
+  const ws = new WebSocket(
+    `${c.master.web!.url.replace(/^https:\/\/[^:]+:/, 'wss://127.0.0.1:')}/api/v2/ssh/${id}`,
+    {
+      headers: { authorization: `Bearer ${key}` },
+      rejectUnauthorized: false,
+    },
+  )
+  const client = new ssh2.Client()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ws.once('error', reject)
+      ws.once('open', () => {
+        client.once('ready', () => resolve())
+        client.once('error', reject)
+        client.connect({
+          sock: createWebSocketStream(ws),
+          username: issued.user,
+          authHandler: certAuth(
+            issued.user,
+            certKey(pair.private, issued.certificate),
+          ),
+          hostVerifier: (presented: Buffer): boolean =>
+            presented.equals(pinned.getPublicSSH()),
+        })
+      })
+    })
+    const out = await run(client, 'echo relay session up')
+    assert.equal(out.code, 0, out.stderr)
+    const session = records.starts.at(-1)!
+    assert.equal(session.machine, id)
+    return `${out.stdout}(relay session record: machine=${session.machine} transport=${session.transport}, certificate serial ${issued.serial})`
+  } finally {
+    client.end()
+    ws.close()
+  }
+}
 
 describe('The test-machine platforms route', function () {
   this.timeout(120_000)
@@ -635,6 +703,7 @@ describe('The test-machine platforms route', function () {
 class InProcessProvider implements MachineProvider {
   name = 'fixture'
   destroyed: string[] = []
+  readinessCheck?: MachineProvider['readinessCheck']
   constructor(readonly machine: FakeMachine) {}
   platforms = async (): Promise<PlatformCatalog> =>
     await Promise.resolve({
@@ -1533,5 +1602,115 @@ describe('The test-machine routes', function () {
         }
       }
     })
+  })
+
+  it('E1 readiness probe: creating while the check fails, ready after three fresh passes, then the relay path and an init script', async () => {
+    const runs = path.join(machine.dir, '.probe-runs')
+    // Fails its first two runs on each machine, then passes.
+    const check = [
+      'n=$(cat /root/.probe-runs 2>/dev/null || echo 0)',
+      'n=$((n+1))',
+      'echo $n > /root/.probe-runs',
+      '[ "$n" -gt 2 ] || { echo "probe run $n: no default route"; exit 1; }',
+    ].join('\n')
+    const ran = (): number =>
+      existsSync(runs) ? Number(readFileSync(runs, 'utf8').trim()) : 0
+    provider.readinessCheck = (): string => check
+    /** Polls until `want`, logging each state change with the runs and connections so far. */
+    const follow = async (
+      id: string,
+      want: string,
+      since: number,
+    ): Promise<Array<{ state: string; runs: number; connections: number }>> => {
+      const seen: Array<{ state: string; runs: number; connections: number }> =
+        []
+      const end = Date.now() + 20_000
+      for (;;) {
+        const reply = await api('GET', `/api/v2/test-machines/${id}`)
+        const at = {
+          state: String(reply.json.state),
+          runs: ran(),
+          connections: machine.connections - since,
+        }
+        if (seen.at(-1)?.state !== at.state || seen.at(-1)?.runs !== at.runs) {
+          seen.push(at)
+          proofLog(
+            `GET /api/v2/test-machines/${id}`,
+            `${reply.status} state=${at.state} reason=${reply.json.reason ?? ''} (checks run: ${at.runs}, new SSH connections: ${at.connections})`,
+          )
+        }
+        if (at.state === want) return seen
+        if (Date.now() > end)
+          throw new Error(`${id} is ${at.state}, not ${want}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+    try {
+      rmSync(runs, { force: true })
+      let since = machine.connections
+      const made = await api('POST', '/api/v2/test-machines', create)
+      proofLog(
+        `POST /api/v2/test-machines ${JSON.stringify(create)}`,
+        `${made.status} ${JSON.stringify({ id: made.json.id, state: made.json.state })}`,
+      )
+      assert.equal(made.status, 201, made.text)
+      const id = asTestMachine(made.json).id
+      const seen = await follow(id, 'ready', since)
+      // Two failing checks, then three passes, each on its own connection.
+      for (const at of seen.slice(0, -1)) assert.equal(at.state, 'creating')
+      assert(seen.some((at) => at.state === 'creating' && at.runs >= 1))
+      assert.equal(ran(), 5)
+      assert.equal(machine.connections - since, 5)
+      proofLog(
+        'FakeMachine connections and checks',
+        `${machine.connections - since} SSH connections, ${ran()} checks: two failed, then three passed`,
+      )
+      const echoed = await relaySession(c, id, keys.lease!, records)
+      assert.match(echoed, /^relay session up\n/)
+      proofLog(
+        `ssh ${id} through the relay (wss /api/v2/ssh/${id}): echo relay session up`,
+        echoed,
+      )
+      await api('DELETE', `/api/v2/test-machines/${id}`)
+      await until(id, 'destroyed')
+
+      // With an init script: the probe first, then the script.
+      rmSync(runs, { force: true })
+      since = machine.connections
+      const commandsBefore = machine.commands.length
+      const scripted = { ...create, initScript: '#!/bin/bash\necho init ran\n' }
+      const second = await api('POST', '/api/v2/test-machines', scripted)
+      proofLog(
+        `POST /api/v2/test-machines ${JSON.stringify({ ...create, initScript: '…' })}`,
+        `${second.status} ${JSON.stringify({ id: second.json.id, state: second.json.state })}`,
+      )
+      const initId = asTestMachine(second.json).id
+      const states = await follow(initId, 'ready', since)
+      for (const at of states)
+        if (at.state !== 'creating') assert.equal(at.runs, 5, at.state)
+      const commands = machine.commands.slice(commandsBefore)
+      const upload = commands.findIndex((command) =>
+        command.includes('/root/.mason-init'),
+      )
+      assert.deepEqual(commands.slice(0, upload), [
+        check,
+        check,
+        check,
+        check,
+        check,
+      ])
+      const logs = await api('GET', `/api/v2/test-machines/${initId}/logs`)
+      assert.match(logs.text, /init ran/)
+      proofLog(
+        `GET /api/v2/test-machines/${initId}/logs`,
+        `${logs.status} ${logs.text}\n(commands on the machine, in order: ${upload} checks, then the init script)`,
+      )
+      assert.equal(machine.connections - since, 5)
+      await api('DELETE', `/api/v2/test-machines/${initId}`)
+      await until(initId, 'destroyed')
+    } finally {
+      delete provider.readinessCheck
+      rmSync(runs, { force: true })
+    }
   })
 })

@@ -23,6 +23,7 @@
 - fixed: On macOS, `sudo masond <role> --install` waits until the service it replaces has ended. It could fail with `Bootstrap failed: 5` and leave the service stopped (EdgeApp/mason#135).
 - changed: Mason run from a source checkout gets no updater and refuses an update with `update it with git` (EdgeApp/mason#135).
 - fixed: On a browser, a window that a page opened keeps its own size once another DevTools client lets go of it. On a busy machine it could stay 3 pixels wider and 2 lower.
+- changed: A test machine is `ready` only after it has passed a readiness check three times in a row, 5 s apart, each on a fresh SSH connection from the master (the relay's path), not after its first SSH authentication. The check needs a default route and, on a DigitalOcean droplet, the metadata service answering the public IPv4 the master dialled; a VM host machine checks its route only. A machine with an init script runs it on the third pass's connection, after the probe. A failed pass starts the count again and is the machine's last failure (`the readiness check exited 1: …`), which a `stuck:` reason names. Read a machine's public IPv4 from the answer's `address` (or `addressPair.ip`), not from the metadata service on the machine. See `docs/api.md` section 20 (EdgeApp/mason#97).
 
 ## 2.17.0 (2026-12-30)
 
