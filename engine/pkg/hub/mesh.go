@@ -114,6 +114,7 @@ type Config struct {
 	BulkRetry     time.Duration // 60 s: retesting a peer address bulk links failed on
 	FanoutTimeout time.Duration // 3 s
 	CacheFor      time.Duration // 2 s
+	StaleFor      time.Duration // 10 min: a linked peer's last good device listing
 	LocalCacheFor time.Duration // 30 s: an unqualified id this hub listed
 	// PeerIDCacheFor (10 s): an unqualified id this hub did not list and
 	// exactly one peer did, so the next request for it skips this hub's
@@ -137,6 +138,7 @@ func (c *Config) defaults() {
 	set(&c.BulkRetry, time.Minute)
 	set(&c.FanoutTimeout, 3*time.Second)
 	set(&c.CacheFor, 2*time.Second)
+	set(&c.StaleFor, 10*time.Minute)
 	set(&c.LocalCacheFor, 30*time.Second)
 	set(&c.PeerIDCacheFor, 10*time.Second)
 	if c.MissedPongs <= 0 {
@@ -267,7 +269,7 @@ func New(cfg Config) *Mesh {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Mesh{cfg: cfg, instance: uuid.New().String(), ctx: ctx, cancel: cancel, cloud: slices.Clone(cfg.Cloud),
 		peers: map[string]*peerState{}, dialers: map[string]*dialer{}, change: make(chan struct{}),
-		cache: fanoutCache{entries: map[string]fanoutEntry{}}, bulkSems: map[string]chan struct{}{}, peerIDs: map[string]peerID{},
+		cache: newFanoutCache(cfg.StaleFor), bulkSems: map[string]chan struct{}{}, peerIDs: map[string]peerID{},
 		cdialers: map[string]*clusterDialer{}, transports: map[string]Transport{}, apiVersion: daemon.APIVersion}
 }
 
@@ -1053,10 +1055,12 @@ func (m *Mesh) watch(l *Link) {
 	}
 	removed := p != nil && p.link == nil
 	m.mu.Unlock()
-	if removed {
-		m.logf("link %s down: %s", l.peer, l.Reason())
+	if !removed {
+		m.cache.drop(l.peer)
+		return
 	}
-	m.cache.drop(l.peer)
+	m.logf("link %s down: %s", l.peer, l.Reason())
+	m.cache.forget(l.peer)
 }
 
 func (m *Mesh) broadcastPeers() {

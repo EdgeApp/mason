@@ -897,6 +897,17 @@ var (
 	devicePrepareFlags = common.FlagSet(daemonSelectFlags, daemonSpawnFlags[:1], targetFlags)
 )
 
+// stalePeerLine is device list's line for a hub listed from its last good
+// answer.
+func stalePeerLine(p daemon.StalePeer, now time.Time) string {
+	listed := "at " + p.ListedAt
+	if at, err := time.Parse(time.RFC3339, p.ListedAt); err == nil {
+		// The hub's clock may be ahead of this computer's.
+		listed = max(now.Sub(at), 0).Round(time.Second).String() + " ago"
+	}
+	return fmt.Sprintf("stale: hub %s (listed %s; %s)", p.Hub, listed, p.Error)
+}
+
 var daemonDeviceCommand = &cli.Command{
 	Name:  "device",
 	Usage: "List, create, boot, shut down and delete devices, simulators and emulators",
@@ -927,6 +938,9 @@ var daemonDeviceCommand = &cli.Command{
 				printDevices(os.Stdout, res.Devices)
 				for _, u := range res.Unreachable {
 					fmt.Fprintf(os.Stderr, "unreachable: hub %s (%s)\n", u.Hub, u.Error)
+				}
+				for _, p := range res.Stale {
+					fmt.Fprintln(os.Stderr, stalePeerLine(p, time.Now()))
 				}
 				return nil
 			}),

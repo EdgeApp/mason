@@ -3,11 +3,14 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,5 +243,64 @@ func TestHostIPs(t *testing.T) {
 	}
 	if hostIPs(func() ([]net.Addr, error) { return nil, errors.New("no interfaces") }) != nil {
 		t.Fatal("hostIPs on error")
+	}
+}
+
+// A client confined to one node keeps that node's stale entry alone.
+func TestDeviceListQuery_StaleOnNode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/hub" {
+			WriteJSON(w, http.StatusOK, HubStatusResult{Envelope: Envelope{OK: true}, Hub: HubStatus{Name: "entry", Peers: []HubPeer{{Name: "aa"}, {Name: "bb"}}}})
+			return
+		}
+		WriteJSON(w, http.StatusOK, DevicesResult{Envelope: Envelope{OK: true},
+			Devices: []DeviceInfo{{ID: "1@aa", Stale: true}, {ID: "1@bb", Stale: true}, {ID: "1@entry"}},
+			Stale:   []StalePeer{{Hub: "aa", Error: "slow"}, {Hub: "bb", Error: "slow"}}})
+	}))
+	defer srv.Close()
+	c := NewHTTPClient(srv.URL, "", nil)
+	c.node = "bb"
+	got, err := c.DeviceListQuery(context.Background(), DeviceQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Devices) != 1 || got.Devices[0].ID != "1@bb" || !got.Devices[0].Stale || len(got.Stale) != 1 || got.Stale[0].Hub != "bb" {
+		t.Fatalf("confined to bb: %+v", got)
+	}
+}
+
+// The listings a client asks with each of its leases are merged per hub: a
+// fresh answer wins over a stale one, and a stale one over none.
+func TestDeviceListQuery_StaleAcrossLeases(t *testing.T) {
+	dev := func(id string, stale bool) DeviceInfo { return DeviceInfo{ID: id, Name: id, Stale: stale} }
+	const older, newer = "2026-12-23T10:00:00Z", "2026-12-23T10:00:07Z"
+	pages := map[string]DevicesResult{
+		// Asked with aa's own lease: aa answered it, bb and cc did not.
+		"1": {Devices: []DeviceInfo{dev("1@aa", true), dev("gone@aa", true), dev("1@bb", true)},
+			Stale:       []StalePeer{{Hub: "aa", Error: "slow", ListedAt: older}, {Hub: "bb", Error: "slow", ListedAt: older}},
+			Unreachable: []UnreachablePeer{{Hub: "cc", Error: "slow"}, {Hub: "dd", Error: "slow"}}},
+		"2": {Devices: []DeviceInfo{dev("1@aa", false), dev("1@bb", true), dev("1@cc", true)},
+			Stale: []StalePeer{{Hub: "bb", Error: "slower", ListedAt: newer}, {Hub: "cc", Error: "slow", ListedAt: older}}},
+		"3": {Devices: []DeviceInfo{dev("1@aa", true), dev("1@bb", true)},
+			Stale:       []StalePeer{{Hub: "aa", Error: "slow", ListedAt: newer}, {Hub: "bb", Error: "slow", ListedAt: older}},
+			Unreachable: []UnreachablePeer{{Hub: "dd", Error: "slow"}}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(pages[r.Header.Get(HeaderLease)])
+	}))
+	defer srv.Close()
+	c := NewHTTPClient(srv.URL, "", nil)
+	c.StoredLeases = func() []string { return []string{"1", "2", "3"} }
+	got, err := c.DeviceList(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &DevicesResult{
+		Devices:     []DeviceInfo{dev("1@bb", true), dev("1@aa", false), dev("1@cc", true)},
+		Stale:       []StalePeer{{Hub: "bb", Error: "slower", ListedAt: newer}, {Hub: "cc", Error: "slow", ListedAt: older}},
+		Unreachable: []UnreachablePeer{{Hub: "dd", Error: "slow"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged\n%+v\nwant\n%+v", got, want)
 	}
 }

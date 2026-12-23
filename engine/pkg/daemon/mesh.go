@@ -126,6 +126,16 @@ type UnreachablePeer struct {
 	Error string `json:"error,omitempty"`
 }
 
+// StalePeer is a linked hub that did not answer a mesh-wide device listing
+// and is listed from its last good answer.
+type StalePeer struct {
+	Hub string `json:"hub"`
+	// Error is why the hub's own answer is missing.
+	Error string `json:"error"`
+	// ListedAt is when the hub gave the listing shown (RFC 3339, UTC).
+	ListedAt string `json:"listedAt"`
+}
+
 // Hub returns GET /v1/hub.
 func (c *Client) Hub(ctx context.Context) (*HubStatusResult, error) {
 	var out HubStatusResult
@@ -169,6 +179,7 @@ func (c *Client) DeviceListQuery(ctx context.Context, q DeviceQuery) (*DevicesRe
 	res.Devices = kept
 	// Only the node's own silence matters to its listing.
 	res.Unreachable = slices.DeleteFunc(res.Unreachable, func(p UnreachablePeer) bool { return p.Hub != c.node })
+	res.Stale = slices.DeleteFunc(res.Stale, func(p StalePeer) bool { return p.Hub != c.node })
 	return res, nil
 }
 
@@ -189,9 +200,7 @@ func (c *Client) deviceListQuery(ctx context.Context, q DeviceQuery) (*DevicesRe
 		leases = []string{""}
 	}
 	path := withQuery("/v1/devices", q.Values())
-	seenDevices := map[string]bool{}
-	seenHubs := map[string]bool{}
-	merged := DevicesResult{Devices: []DeviceInfo{}}
+	var pages []DevicesResult
 	for _, lease := range leases {
 		var page DevicesResult
 		if e := c.callWithLease(ctx, http.MethodGet, path, nil, &page, lease); e != nil {
@@ -200,21 +209,70 @@ func (c *Client) deviceListQuery(ctx context.Context, q DeviceQuery) (*DevicesRe
 		if len(leases) == 1 {
 			return &page, nil
 		}
+		pages = append(pages, page)
+	}
+	return mergeDevicePages(pages), nil
+}
+
+// mergeDevicePages merges the listings one client asked for with each of
+// its leases. Per hub: one listed fresh on any page is not stale, and only
+// its fresh entries are kept; one stale on a page is listed once, under
+// stale, with its newest listedAt, and not under unreachable; any other
+// unreachable hub stays.
+func mergeDevicePages(pages []DevicesResult) *DevicesResult {
+	merged := &DevicesResult{Devices: []DeviceInfo{}}
+	fresh := map[string]bool{}
+	for _, page := range pages {
 		merged.Envelope = page.Envelope
 		for _, d := range page.Devices {
-			if !seenDevices[d.ID] {
-				seenDevices[d.ID] = true
-				merged.Devices = append(merged.Devices, d)
-			}
-		}
-		for _, peer := range page.Unreachable {
-			if !seenHubs[peer.Hub] {
-				seenHubs[peer.Hub] = true
-				merged.Unreachable = append(merged.Unreachable, peer)
+			if !d.Stale {
+				fresh[deviceHub(d)] = true
 			}
 		}
 	}
-	return &merged, nil
+	devices := map[string]bool{}
+	stale := map[string]int{}
+	for _, page := range pages {
+		for _, d := range page.Devices {
+			if devices[d.ID] || (d.Stale && fresh[deviceHub(d)]) {
+				continue
+			}
+			devices[d.ID] = true
+			merged.Devices = append(merged.Devices, d)
+		}
+		for _, p := range page.Stale {
+			if fresh[p.Hub] {
+				continue
+			}
+			i, seen := stale[p.Hub]
+			switch {
+			case !seen:
+				stale[p.Hub] = len(merged.Stale)
+				merged.Stale = append(merged.Stale, p)
+			case p.ListedAt > merged.Stale[i].ListedAt:
+				merged.Stale[i] = p
+			}
+		}
+	}
+	unreachable := map[string]bool{}
+	for _, page := range pages {
+		for _, p := range page.Unreachable {
+			if _, listed := stale[p.Hub]; listed || unreachable[p.Hub] {
+				continue
+			}
+			unreachable[p.Hub] = true
+			merged.Unreachable = append(merged.Unreachable, p)
+		}
+	}
+	return merged
+}
+
+// deviceHub is the hub in a qualified device id ("" when it has none).
+func deviceHub(d DeviceInfo) string {
+	if i := strings.LastIndexByte(d.ID, '@'); i >= 0 {
+		return d.ID[i+1:]
+	}
+	return ""
 }
 
 // asError is err as an *Error (DAEMON_UNAVAILABLE when it is not one).

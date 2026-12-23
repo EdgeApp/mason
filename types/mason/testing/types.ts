@@ -279,6 +279,8 @@ export interface DeviceInfo {
   reservations?: DeviceLease[]
   /** On a hub: true for a ready device that is neither leased nor attached. */
   available?: boolean
+  /** In a mesh-wide listing: true for an entry of the last good listing (up to 10 minutes old) of a hub that did not answer this one. */
+  stale?: boolean
   /** On a hub: the longest lease window the device takes, in seconds. */
   maxSec?: number
   /** The host name of the machine the device is attached to (for a cloud device, the machine holding its session). */

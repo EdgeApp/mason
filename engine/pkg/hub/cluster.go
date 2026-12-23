@@ -439,7 +439,7 @@ func (m *Mesh) applyCluster(c ClusterConfig) {
 		m.armExpiry(l)
 	}
 	for _, name := range dropped {
-		m.cache.drop(name)
+		m.cache.forget(name)
 		m.logf("node %s left the peer list", name)
 	}
 	if len(dropped) > 0 {

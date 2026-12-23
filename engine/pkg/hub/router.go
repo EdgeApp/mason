@@ -9,7 +9,9 @@ package hub
 //     owner as one tunnelled request.
 //   - GET /v1/devices and GET /v1/leases fan out to every linked peer
 //     (scope=local) and merge; a peer that does not answer within 3 s is
-//     listed under unreachable. Peers' answers are cached for 2 s.
+//     listed under unreachable. Peers' answers are cached for 2 s. A linked
+//     peer whose device listing fails is listed under stale instead, with
+//     the devices of its last good listing, for up to 10 minutes.
 //   - POST /v1/leases routes by its body's device; a selector is tried on
 //     this hub first, then on the peers by RTT.
 //   - GET /v1/events?device=<id> routes by the id; without device the
@@ -931,6 +933,9 @@ type fanoutResult struct {
 	hub  string
 	body []byte
 	err  error
+	// key is the request's cache key; "" for a lease-private request, whose
+	// failure no cached answer may stand in for.
+	key string
 }
 
 type fanoutEntry struct {
@@ -944,35 +949,88 @@ type fanoutEntry struct {
 type fanoutCache struct {
 	mu      sync.Mutex
 	entries map[string]fanoutEntry
+	// good keeps each device listing's last good answer for staleFor, past
+	// a drop, to stand in for a linked peer that stops answering.
+	good     map[string]fanoutEntry
+	staleFor time.Duration
+	// now is the clock; nil means time.Now.
+	now func() time.Time
+}
+
+func newFanoutCache(staleFor time.Duration) fanoutCache {
+	return fanoutCache{entries: map[string]fanoutEntry{}, good: map[string]fanoutEntry{}, staleFor: staleFor}
+}
+
+func (c *fanoutCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *fanoutCache) get(key string, ttl time.Duration) (fanoutResult, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || time.Since(e.at) > ttl {
+	if !ok || c.clock().Sub(e.at) > ttl {
 		return fanoutResult{}, false
 	}
 	return e.res, true
 }
 
-func (c *fanoutCache) put(key string, res fanoutResult) {
-	addrs := listedAddrs(key, res.body)
+// lastGood is the last good device listing kept for key, at most maxAge
+// old, and when it was answered.
+func (c *fanoutCache) lastGood(key string, maxAge time.Duration) (fanoutResult, time.Time, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = fanoutEntry{at: time.Now(), res: res, addrs: addrs}
+	e, ok := c.good[key]
+	if !ok || c.clock().Sub(e.at) > maxAge {
+		return fanoutResult{}, time.Time{}, false
+	}
+	return e.res, e.at, true
+}
+
+func (c *fanoutCache) put(key string, res fanoutResult) {
+	addrs := listedAddrs(key, res.body)
+	good := c.staleFor > 0 && keyPath(key) == "/v1/devices" && json.Unmarshal(res.body, new(daemon.DevicesResult)) == nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := fanoutEntry{at: c.clock(), res: res, addrs: addrs}
+	c.entries[key] = e
+	for k, g := range c.good {
+		if e.at.Sub(g.at) > c.staleFor {
+			delete(c.good, k)
+		}
+	}
+	if good {
+		c.good[key] = e
+	}
+}
+
+// keyPath is the request path of a cache key ("<peer> <caller>
+// <path>?<query>").
+func keyPath(key string) string {
+	path, _, _ := strings.Cut(key[strings.LastIndexByte(key, ' ')+1:], "?")
+	return path
 }
 
 // deviceAddrs are the device addresses of every cached peer listing: a
 // peer's shared phones' Wi-Fi addresses, which netguard refuses to a
 // remote caller's browser and session JavaScript on this hub (Mesh.Start).
-// An answer stays until a newer one or a drop replaces it.
+// An answer stays until a newer one or a drop replaces it; a device
+// listing a drop removed still counts while it may be listed as stale.
 func (c *fanoutCache) deviceAddrs() []net.IP {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []net.IP
 	for _, e := range c.entries {
 		out = append(out, e.addrs...)
+	}
+	now := c.clock()
+	for k, e := range c.good {
+		if _, live := c.entries[k]; !live && now.Sub(e.at) <= c.staleFor {
+			out = append(out, e.addrs...)
+		}
 	}
 	return out
 }
@@ -981,11 +1039,7 @@ func (c *fanoutCache) deviceAddrs() []net.IP {
 // peer for its device listing (GET /v1/devices) or one device's entry
 // (GET /v1/devices/{id}); nil otherwise.
 func listedAddrs(key string, body []byte) []net.IP {
-	path := key[strings.LastIndexByte(key, ' ')+1:]
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
-	}
-	rest, ok := strings.CutPrefix(path, "/v1/devices")
+	rest, ok := strings.CutPrefix(keyPath(key), "/v1/devices")
 	if !ok || (rest != "" && (rest[0] != '/' || strings.Contains(rest[1:], "/"))) {
 		return nil
 	}
@@ -1016,15 +1070,30 @@ func (c *fanoutCache) dropAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.entries)
+	clear(c.good)
 }
 
-// drop forgets a hub's cached answers (after a request that changed it).
+// drop forgets a hub's cached answers (after a request that changed it),
+// so the next listing asks it again. Its last good listing stays.
 func (c *fanoutCache) drop(hub string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k := range c.entries {
+	dropHub(c.entries, hub)
+}
+
+// forget is drop for a hub that is no longer linked: its last good listing
+// goes too.
+func (c *fanoutCache) forget(hub string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	dropHub(c.entries, hub)
+	dropHub(c.good, hub)
+}
+
+func dropHub(entries map[string]fanoutEntry, hub string) {
+	for k := range entries {
 		if strings.HasPrefix(k, hub+" ") {
-			delete(c.entries, k)
+			delete(entries, k)
 		}
 	}
 }
@@ -1073,7 +1142,10 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 		wg.Add(1)
 		go func(i int, l *Link, key string) {
 			defer wg.Done()
-			res := fanoutResult{hub: l.peer}
+			res := fanoutResult{hub: l.peer, key: key}
+			if private {
+				res.key = ""
+			}
 			cctx, cancel := context.WithTimeout(ctx, m.cfg.FanoutTimeout)
 			defer cancel()
 			headers := m.peerHeaders(nil)
@@ -1099,6 +1171,11 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 			out[i] = res
 			if err == nil && !private {
 				m.cache.put(key, res)
+				// The link may have ended, and the peer been forgotten,
+				// while this answer was read.
+				if _, e := m.link(l.peer); e != nil {
+					m.cache.forget(l.peer)
+				}
 			}
 		}(i, l, key)
 	}
@@ -1251,7 +1328,11 @@ func (rt *router) listDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// mergePeerDevices adds the peers' listings to out. A linked peer whose
+// listing failed is listed from its last good one, marked stale; any other
+// failure, and every peer whose link is down, is unreachable.
 func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResult) {
+	down := m.down()
 	for _, res := range results {
 		var devs daemon.DevicesResult
 		if res.err == nil {
@@ -1260,12 +1341,43 @@ func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResul
 			}
 		}
 		if res.err != nil {
+			isDown := slices.ContainsFunc(down, func(p daemon.UnreachablePeer) bool { return p.Hub == res.hub })
+			if stale, at, ok := m.staleDevices(res); ok && !isDown {
+				out.Devices = append(out.Devices, stale...)
+				out.Stale = append(out.Stale, daemon.StalePeer{Hub: res.hub, Error: res.err.Error(), ListedAt: at.UTC().Format(time.RFC3339)})
+				continue
+			}
 			out.Unreachable = append(out.Unreachable, daemon.UnreachablePeer{Hub: res.hub, Error: res.err.Error()})
 			continue
 		}
 		out.Devices = append(out.Devices, devs.Devices...)
 	}
-	out.Unreachable = append(out.Unreachable, m.down()...)
+	out.Unreachable = append(out.Unreachable, down...)
+}
+
+// staleDevices is the last good listing that stands in for the failed res,
+// each device marked stale, and when it was answered: none for a
+// lease-private request, a peer that is no longer linked, or a listing
+// older than StaleFor.
+func (m *Mesh) staleDevices(res fanoutResult) ([]daemon.DeviceInfo, time.Time, bool) {
+	if res.key == "" {
+		return nil, time.Time{}, false
+	}
+	good, at, ok := m.cache.lastGood(res.key, m.cfg.StaleFor)
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	if _, e := m.link(res.hub); e != nil {
+		return nil, time.Time{}, false
+	}
+	var devs daemon.DevicesResult
+	if json.Unmarshal(good.body, &devs) != nil {
+		return nil, time.Time{}, false
+	}
+	for i := range devs.Devices {
+		devs.Devices[i].Stale = true
+	}
+	return devs.Devices, at, true
 }
 
 // listLeases merges this hub's leases with every peer's. A request with
