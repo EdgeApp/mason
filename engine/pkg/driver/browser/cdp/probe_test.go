@@ -2,6 +2,9 @@ package cdp
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/go-rod/rod/lib/launcher/flags"
 )
 
@@ -410,4 +414,134 @@ func TestProbeBrowserEnvIsAllowlisted(t *testing.T) {
 		t.Fatal("a browser that exited started")
 	}
 	wantAllowlistedEnv(t, "the probe's browser", dump)
+}
+
+// silentPageDevTools is a DevTools endpoint that answers every command but
+// Target.createTarget, so a probe page never opens.
+func silentPageDevTools(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/version" {
+			_, _ = fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/fake"}`, r.Host)
+			return
+		}
+		// rod's key is no valid one: accept another, and answer rod's.
+		digest := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		r.Header.Set("Sec-WebSocket-Key", "AAAAAAAAAAAAAAAAAAAAAA==")
+		c, err := websocket.Accept(networkHandshakeWriter{w, base64.StdEncoding.EncodeToString(digest[:])}, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.CloseNow() }()
+		for {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int    `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(data, &req) != nil || req.Method == "Target.createTarget" {
+				continue
+			}
+			result := `{}`
+			switch req.Method {
+			case "Browser.getVersion":
+				result = `{"product":"Chrome/158.0.0.0"}`
+			case "SystemInfo.getInfo":
+				result = `{"gpu":{"devices":[],"featureStatus":{"gpu_compositing":"enabled","webgl":"enabled","video_decode":"enabled"}}}`
+			}
+			if c.Write(r.Context(), websocket.MessageText, fmt.Appendf(nil, `{"id":%d,"result":%s}`, req.ID, result)) != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://")
+}
+
+// U10 (EdgeApp/mason#108): a probe that ran out of time before a backend
+// confirmed the GPU is inconclusive; one that ran to its end is not.
+func TestBusyProbe_Inconclusive(t *testing.T) {
+	t.Run("the launch times out", func(t *testing.T) {
+		shortLaunch(t)
+		(&fakeProbe{}).install(t, "darwin")
+		probeLaunch = probeSession
+		dir := t.TempDir()
+		r := Probe(context.Background(), ProbeOptions{Browser: fakeBrowser(t, dir, 0, "")})
+		if r.State != ProbeFailed || !r.Inconclusive {
+			t.Fatalf("probe = %+v", r)
+		}
+		waitGone(t, fakePids(t, dir))
+	})
+	t.Run("the page read times out", func(t *testing.T) {
+		shortLaunch(t)
+		launchTimeout = 3 * time.Second // the fake browser has to start in it
+		(&fakeProbe{}).install(t, "darwin")
+		probeLaunch = probeSession
+		dir := t.TempDir()
+		r := Probe(context.Background(), ProbeOptions{Browser: fakeBrowser(t, dir, 1, silentPageDevTools(t))})
+		if r.State != ProbeOK || !r.Inconclusive || r.GPU || r.Browser != "Chrome/158.0.0.0" || !strings.Contains(r.Error, "open the probe page") {
+			t.Fatalf("probe = %+v", r)
+		}
+		waitGone(t, fakePids(t, dir))
+	})
+	t.Run("no browser", func(t *testing.T) {
+		(&fakeProbe{}).install(t, "darwin")
+		if r := Probe(context.Background(), ProbeOptions{}); r.State != ProbeNoBrowser || r.Inconclusive {
+			t.Fatalf("probe = %+v", r)
+		}
+	})
+
+	noGPU := func() (probeInfo, probePage, error) {
+		info := macInfo()
+		info.FeatureStatus["gpu_compositing"] = "disabled_software"
+		return info, probePage{Renderer: "SwiftShader"}, nil
+	}
+	for name, c := range map[string]struct {
+		second       func() (probeInfo, probePage, error)
+		gpu          bool
+		inconclusive bool
+		err          string
+	}{
+		"the second backend times out": {
+			second: func() (probeInfo, probePage, error) {
+				return probeInfo{}, probePage{}, fmt.Errorf("launch chrome: %w", context.DeadlineExceeded)
+			}, inconclusive: true, err: "launch chrome: context deadline exceeded"},
+		"the second backend's page times out": {
+			second: func() (probeInfo, probePage, error) {
+				return macInfo(), probePage{Error: "context deadline exceeded", timedOut: true}, nil
+			}, inconclusive: true, err: "the probe page failed: context deadline exceeded"},
+		"the second backend fails": {
+			second: func() (probeInfo, probePage, error) { return probeInfo{}, probePage{}, errors.New("egl crashed") }},
+		"the second backend confirms the GPU": {
+			second: func() (probeInfo, probePage, error) { return macInfo(), macPage(), nil }, gpu: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeProbe{chrome: "/usr/bin/google-chrome", launch: func(n int, _ []string) (probeInfo, probePage, error) {
+				if n == 1 {
+					return noGPU()
+				}
+				return c.second()
+			}}
+			f.install(t, "linux")
+			r := Probe(context.Background(), ProbeOptions{})
+			if r.State != ProbeOK || r.GPU != c.gpu || r.Inconclusive != c.inconclusive || r.Error != c.err || len(f.backends) != 2 {
+				t.Fatalf("probe = %+v after %v", r, f.backends)
+			}
+		})
+	}
+	t.Run("a GPU confirmed after a timeout", func(t *testing.T) {
+		f := &fakeProbe{chrome: "/usr/bin/google-chrome", launch: func(n int, _ []string) (probeInfo, probePage, error) {
+			if n == 1 {
+				return probeInfo{}, probePage{}, context.DeadlineExceeded
+			}
+			return macInfo(), macPage(), nil
+		}}
+		f.install(t, "linux")
+		if r := Probe(context.Background(), ProbeOptions{}); !r.GPU || r.Inconclusive {
+			t.Fatalf("probe = %+v", r)
+		}
+	})
 }
