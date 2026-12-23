@@ -6,6 +6,7 @@
 // given, the daemon's binary from MASON_BIN.
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 /** A node of a device's view hierarchy. */
@@ -49,13 +50,20 @@ export function masonClientEntry(root: string): string {
 
 /**
  * Connects to the local Mason daemon `name` (started when it is not
- * running) through the client under `root`, with `bin` as its binary.
+ * running) through the client under `root`, with `bin` as its binary. The
+ * daemon inherits this environment, so unless the caller set it,
+ * MAESTRO_D_CODE_SIGN_CLONE_ROOT gets a path that does not exist: the
+ * daemon's sweep never removes the code-sign copies of this Mac's browsers.
  */
 export async function connectMason(options: {
   root: string
   name: string
   bin?: string
 }): Promise<MasonDaemon> {
+  process.env.MAESTRO_D_CODE_SIGN_CLONE_ROOT ||= path.join(
+    tmpdir(),
+    `no-code-sign-clones-${process.pid}`,
+  )
   const require = createRequire(import.meta.url)
   const { Mason } = require(masonClientEntry(options.root)) as MasonClient
   return await Mason.connect({

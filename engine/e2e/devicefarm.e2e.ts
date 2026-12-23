@@ -44,6 +44,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import './cloneRoot.mjs'
+
 import type { DeviceInfo, MaestroD, MaestroDevice } from '../npm/maestro-d/dist/types/index.js'
 
 interface Client {

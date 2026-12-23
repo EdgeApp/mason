@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 const hkDay = 24 * time.Hour
@@ -208,7 +211,73 @@ func TestSweepInterval(t *testing.T) {
 	if sweepInterval() != time.Hour {
 		t.Error("a bad override should fall back to an hour")
 	}
-	logSweep(SweepResult{Removed: []SweepEntry{{Path: "/x", Size: 1, Reason: "r"}}})
+}
+
+// A daemon's sweep logs each path once, before it deletes the next, so that
+// one the daemon's end cuts short has named what it removed. The summary
+// names none.
+func TestSweepLogsEachDeletionAsItHappens(t *testing.T) {
+	log := daemonLog(t)
+	home := t.TempDir()
+	blobs := []string{filepath.Join(home, "blobs", "sha256", "aa"), filepath.Join(home, "blobs", "sha256", "bb")}
+	for _, blob := range blobs {
+		writeFile(t, blob, "x")
+		ageTree(t, blob, 2*hkDay)
+	}
+	want := []string{blobs[0] + " (1 bytes): blob unused", blobs[1] + " (1 bytes): blob unused"}
+	summary := "housekeeping: freed 2 bytes in 2 path(s)"
+	if sweepRunDirs {
+		dead := filepath.Join(home, "run", "dead")
+		writeFile(t, filepath.Join(dead, "daemon.log"), "old")
+		ageTree(t, dead, 8*hkDay)
+		want = append(want, dead+" (3 bytes): daemon gone")
+		summary = "housekeeping: freed 5 bytes in 3 path(s)"
+	}
+	opts := (&Server{}).sweepOptions()
+	opts.TempDir, opts.procArgs = t.TempDir(), noProcs
+	record := opts.deleted
+	logged := 0
+	opts.deleted = func(e SweepEntry) {
+		record(e)
+		if e.Path == blobs[0] && !present(blobs[1]) {
+			t.Error("the second blob went before the first was logged")
+		}
+		logged++
+		if n := strings.Count(log(), "housekeeping: deleted "); n != logged {
+			t.Errorf("%d deletions logged after %d", n, logged)
+		}
+	}
+	opts.DryRun = true
+	if Sweep(home, opts); logged != 0 {
+		t.Errorf("a dry run logged %d deletions", logged)
+	}
+	opts.DryRun = false
+	logSweep(Sweep(home, opts))
+	for _, line := range want {
+		if n := strings.Count(log(), "housekeeping: deleted "+line); n != 1 {
+			t.Errorf("%q is logged %d times, want once:\n%s", line, n, log())
+		}
+	}
+	if !strings.Contains(log(), summary) {
+		t.Errorf("no summary:\n%s", log())
+	}
+}
+
+// daemonLog sends the log to a file for the test and returns its reader.
+func daemonLog(t *testing.T) func() string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "daemon.log")
+	if err := logger.Init(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	return func() string {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
 }
 
 func TestHousekeepLoopSweepsTheHome(t *testing.T) {

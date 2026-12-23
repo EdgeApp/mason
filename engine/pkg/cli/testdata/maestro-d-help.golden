@@ -69,7 +69,7 @@ COMMANDS:
    claim       Take a lease by its id (a reservation once it has started), record it and attach the device
    renew       Renew this client's lease on a device (or every lease it holds on the hub): its window starts again now
    release     End this client's leases on a device (or one lease, or --all): the hub detaches it
-   gc          Delete what maestro-d no longer needs: old blobs, idle reports, dead daemons' run dirs, orphaned Chrome profiles
+   gc          Delete what maestro-d no longer needs: old blobs, idle reports, dead daemons' run dirs, orphaned Chrome profiles and browser code-sign copies
    help, h     Shows a list of commands or help for one command
    YAML commands:
      tapOn                   Taps on an element.

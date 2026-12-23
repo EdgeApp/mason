@@ -2,8 +2,9 @@ package daemon
 
 // housekeeping.go: the sweep every daemon runs shortly after start and hourly, and
 // `maestro-d gc` runs on demand. It deletes what no later run reads: old
-// blobs, report directories idle for days, temporary Chrome profiles a
-// crashed web session left, and the run directories of daemons long gone.
+// blobs, report directories idle for days, the run directories of daemons
+// long gone, temporary Chrome profiles a crashed web session left and, on
+// macOS, the copies of their app bundle that ended browsers left.
 // bin/, drivers/, browsers/, profiles/, hub/ and leases.json are never
 // touched; the build cache belongs to the iOS runners' own prune.
 
@@ -27,10 +28,17 @@ const (
 	reportMaxAge = 3 * 24 * time.Hour
 	// runDirMaxAge is how long a dead daemon's run directory is kept.
 	runDirMaxAge = 7 * 24 * time.Hour
-	// rodProfileMaxAge is how long an orphaned go-rod Chrome profile is
-	// kept; rodProfileMaxAgeNoPS where running processes cannot be listed.
-	rodProfileMaxAge     = 24 * time.Hour
-	rodProfileMaxAgeNoPS = 7 * 24 * time.Hour
+	// orphanMaxAge is how long what an ended browser left (a go-rod profile,
+	// a macOS code-sign copy) is kept; orphanMaxAgeNoPS where running
+	// processes cannot be listed.
+	orphanMaxAge     = 24 * time.Hour
+	orphanMaxAgeNoPS = 7 * 24 * time.Hour
+	// cloneSweepBudget is a daemon's SweepOptions.CloneBudget.
+	cloneSweepBudget = 2 * time.Minute
+	// EnvCodeSignCloneRoot overrides the directory that holds browsers'
+	// code-sign copies on macOS (default: X beside the per-user temporary
+	// directory), so that a test's sweep never reaches the real one.
+	EnvCodeSignCloneRoot = "MAESTRO_D_CODE_SIGN_CLONE_ROOT"
 	// EnvHousekeepingInterval overrides how often a running daemon sweeps
 	// (a Go duration; default an hour).
 	EnvHousekeepingInterval = "MAESTRO_D_HOUSEKEEPING_INTERVAL"
@@ -50,6 +58,13 @@ type SweepOptions struct {
 	// daemon with an installed launchd service, whose log launchd writes
 	// to run/<name>/daemon.log and cannot recreate the directory for.
 	KeepRunDir func(name string) bool
+	// CloneBudget limits how long one sweep spends removing code-sign
+	// copies, and the sweep to cloneSweepMax of them; a later sweep removes
+	// the rest. Zero means no limit.
+	CloneBudget time.Duration
+	// deleted is told of each path as soon as it is deleted; nil tells
+	// nobody.
+	deleted func(SweepEntry)
 	// procArgs lists the command lines of running processes; nil uses
 	// processArgs, the platform's lister.
 	procArgs func() ([]string, bool)
@@ -84,8 +99,11 @@ func (r SweepResult) Bytes() int64 {
 //   - report directories run/<name>/reports/<device>/<ts>/ idle for
 //     reportMaxAge that no live daemon lists in its devices.json;
 //   - run/<name>/ of a daemon that is not live, idle for runDirMaxAge;
-//   - go-rod Chrome profiles under TempDir idle for rodProfileMaxAge that
-//     no running process names in --user-data-dir.
+//   - go-rod Chrome profiles under TempDir idle for orphanMaxAge that
+//     no running process names in --user-data-dir;
+//   - on macOS, Chromium's and Chrome's code-sign copies older than
+//     orphanMaxAge that no running browser can own, for at most
+//     CloneBudget.
 //
 // A daemon is live when its daemon.lock is held or its daemon.json pid is
 // alive. Where neither test works (Windows, sweepRunDirs false), report and
@@ -116,6 +134,7 @@ func Sweep(home string, opts SweepOptions) SweepResult {
 		tmp = os.TempDir()
 	}
 	s.rodProfiles(filepath.Join(tmp, "rod", "user-data"))
+	s.codeSignClones() // last: a large backlog delays none of the others
 	return res
 }
 
@@ -124,16 +143,30 @@ type sweeper struct {
 	res  *SweepResult
 }
 
-// remove records path and, unless dry, deletes it.
+// remove records path with its size and, unless dry, deletes it.
 func (s *sweeper) remove(path, reason string) {
-	size := fsage.Size(path)
+	s.delete(path, fsage.Size(path), reason)
+}
+
+// delete records path as size bytes and, unless dry, deletes it.
+func (s *sweeper) delete(path string, size int64, reason string) {
 	if !s.opts.DryRun {
 		if err := os.RemoveAll(path); err != nil {
 			logger.Warn("housekeeping: remove %s: %v", path, err)
 			return
 		}
 	}
-	s.res.Removed = append(s.res.Removed, SweepEntry{Path: path, Size: size, Reason: reason})
+	s.record(path, size, reason)
+}
+
+// record adds path to the result and, unless dry, tells opts.deleted that it
+// is gone. Every entry Sweep returns is added here.
+func (s *sweeper) record(path string, size int64, reason string) {
+	e := SweepEntry{Path: path, Size: size, Reason: reason}
+	s.res.Removed = append(s.res.Removed, e)
+	if s.opts.deleted != nil && !s.opts.DryRun {
+		s.opts.deleted(e)
+	}
 }
 
 func (s *sweeper) blobs(root string) {
@@ -238,7 +271,7 @@ func (s *sweeper) deadRunDir(dir string) {
 		// Taking the lock would create daemon.lock and make the dir look
 		// fresh to the real sweep that follows.
 		if !pidLive(dir) {
-			s.res.Removed = append(s.res.Removed, SweepEntry{Path: dir, Size: fsage.Size(dir), Reason: reason})
+			s.record(dir, fsage.Size(dir), reason)
 		}
 		return
 	}
@@ -272,7 +305,7 @@ func (s *sweeper) deadRunDir(dir string) {
 	if err := os.RemoveAll(tomb); err != nil {
 		logger.Warn("housekeeping: remove %s: %v", tomb, err)
 	}
-	s.res.Removed = append(s.res.Removed, SweepEntry{Path: dir, Size: size, Reason: reason})
+	s.record(dir, size, reason)
 }
 
 // tombstonePrefix names a dead run dir moved aside for deletion; a sweep
@@ -295,16 +328,16 @@ func (s *sweeper) rodProfiles(root string) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
-		if !fsage.IdleFor(dir, rodProfileMaxAge) {
+		if !fsage.IdleFor(dir, orphanMaxAge) {
 			continue
 		}
 		if !asked { // list processes only when a profile is old enough to matter
 			args, listed = list()
 			asked = true
 		}
-		maxAge := rodProfileMaxAge
+		maxAge := orphanMaxAge
 		if !listed {
-			maxAge = rodProfileMaxAgeNoPS
+			maxAge = orphanMaxAgeNoPS
 		}
 		if !fsage.IdleFor(dir, maxAge) || namedInArgs(args, dir) {
 			continue
@@ -393,11 +426,15 @@ func sweepInterval() time.Duration {
 	return defaultSweepInterval
 }
 
-// logSweep reports a sweep's deletions in the daemon log.
+// logDeleted reports one deletion in the daemon log. A sweep calls it as it
+// goes: the daemon does not wait for a running sweep when it stops, and one
+// that clears a backlog of code-sign copies takes minutes.
+func logDeleted(e SweepEntry) {
+	logger.Info("housekeeping: deleted %s (%d bytes): %s", e.Path, e.Size, e.Reason)
+}
+
+// logSweep sums up a finished sweep in the daemon log.
 func logSweep(res SweepResult) {
-	for _, e := range res.Removed {
-		logger.Info("housekeeping: deleted %s (%d bytes): %s", e.Path, e.Size, e.Reason)
-	}
 	if n := len(res.Removed); n > 0 {
 		logger.Info("housekeeping: freed %d bytes in %d path(s)", res.Bytes(), n)
 	}
@@ -406,6 +443,11 @@ func logSweep(res SweepResult) {
 // firstSweepDelay keeps the start-up sweep out of a daemon's busy first
 // seconds; a daemon that lives less than that never sweeps.
 const firstSweepDelay = 30 * time.Second
+
+// sweepOptions are the options of every sweep this daemon runs.
+func (s *Server) sweepOptions() SweepOptions {
+	return SweepOptions{KeepRunDir: s.cfg.KeepRunDir, BlobsDir: s.cfg.BlobsDir, CloneBudget: cloneSweepBudget, deleted: logDeleted}
+}
 
 // housekeep sweeps Home() shortly after start, then every sweepInterval,
 // until ctx ends.
@@ -416,7 +458,7 @@ func (s *Server) housekeep(ctx context.Context) {
 		return
 	case <-time.After(min(firstSweepDelay, interval)):
 	}
-	opts := SweepOptions{KeepRunDir: s.cfg.KeepRunDir, BlobsDir: s.cfg.BlobsDir}
+	opts := s.sweepOptions()
 	logSweep(Sweep(Home(), opts))
 	t := time.NewTicker(interval)
 	defer t.Stop()

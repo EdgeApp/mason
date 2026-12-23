@@ -13,6 +13,7 @@ import * as path from 'node:path'
 import { after, before, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import './cloneRoot.mjs'
 import {
   Mason,
   MasonDevice,
