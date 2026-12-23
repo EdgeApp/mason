@@ -240,7 +240,6 @@ export function vmHostMachineProvider(
         : [],
     tunnel: (id, port): Duplex => vms.tunnel(id, port),
     // A VM has no metadata service: its default route only.
-    readinessCheck: (platform): string =>
-      readinessCommand({ os: platform.os }),
+    readinessCheck: (platform): string => readinessCommand({ os: platform.os }),
   }
 }

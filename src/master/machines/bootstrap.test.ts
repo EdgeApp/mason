@@ -223,7 +223,8 @@ describe('The bootstrap script', () => {
 describe('The readiness check', () => {
   const dirs: string[] = []
   after(() => {
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+    for (const dir of dirs.splice(0))
+      rmSync(dir, { recursive: true, force: true })
   })
   const grep = spawnSync('/bin/bash', ['-c', 'command -v grep'], {
     encoding: 'utf8',
@@ -235,7 +236,10 @@ describe('The readiness check', () => {
     tools: Record<string, string>,
   ): { status: number | null; out: string; err?: string } => {
     const dir = mkdtempSync(
-      path.join(realpathSync(process.env.MASON_TEST_ROOT ?? tmpdir()), 'probe-'),
+      path.join(
+        realpathSync(process.env.MASON_TEST_ROOT ?? tmpdir()),
+        'probe-',
+      ),
     )
     dirs.push(dir)
     symlinkSync(grep, path.join(dir, 'grep'))
@@ -304,7 +308,8 @@ describe('The readiness check', () => {
     assert.equal(neither.status, 0)
     assert.equal(neither.out, 'no curl or wget; metadata not checked\n')
     assert.throws(
-      () => readinessCommand({ os: 'ubuntu', metadataAddress: "1.2.3.4'; true" }),
+      () =>
+        readinessCommand({ os: 'ubuntu', metadataAddress: "1.2.3.4'; true" }),
       /is not an IP address/,
     )
   })
