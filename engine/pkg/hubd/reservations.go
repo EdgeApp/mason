@@ -288,19 +288,44 @@ func (s *Server) reserveSelect(r *http.Request, sel daemon.LeaseSelector, holder
 	if sel.Hub != "" && !strings.EqualFold(sel.Hub, s.HubName()) {
 		return nil, notFound
 	}
-	matches, e := s.selectorMatches(r, sel)
-	if e != nil {
-		return nil, e
+	remote := daemon.CallerFrom(r.Context()).Remote
+	for detaches := 0; ; detaches++ {
+		matches, e := s.selectorMatches(r, sel)
+		if e != nil {
+			return nil, e
+		}
+		if len(matches) == 0 {
+			return nil, notFound
+		}
+		ids := make([]string, 0, len(matches))
+		for _, d := range matches {
+			ids = append(ids, d.ID)
+		}
+		entry, stale, tooLong := s.reserveFirst(remote, matches, holder, start, ttlSec)
+		if entry != nil {
+			return entry, nil
+		}
+		if stale == nil || detaches == grantTries {
+			if tooLong != nil {
+				return nil, tooLong
+			}
+			return nil, daemon.Errorf(daemon.CodeDeviceInUse, "every device matching %s is reserved, leased past the start, or not ready", sel.String()).
+				WithDetails("candidates", ids)
+		}
+		// Detached outside leaseMu; then the matches are listed and
+		// checked again.
+		s.detachStale(stale)
 	}
-	if len(matches) == 0 {
-		return nil, notFound
-	}
-	var tooLong *daemon.Error
-	ids := make([]string, 0, len(matches))
+}
+
+// reserveFirst reserves the first of matches that is free for the window,
+// as reserveSelect says. When none is granted, stale is the attachment
+// that kept a start now from a device nothing else holds, and tooLong the
+// USAGE of a device whose maximum the window is over.
+func (s *Server) reserveFirst(remote bool, matches []daemon.DeviceInfo, holder string, start time.Time, ttlSec int) (entry *leaseEntry, stale *staleAttachment, tooLong *daemon.Error) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	for _, d := range matches {
-		ids = append(ids, d.ID)
 		if !d.Ready || isEmulator(d) {
 			continue
 		}
@@ -313,20 +338,19 @@ func (s *Server) reserveSelect(r *http.Request, sel daemon.LeaseSelector, holder
 		var e *leaseEntry
 		var le *daemon.Error
 		if start.IsZero() {
-			e, le = s.leaseDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, ttlSec, claimNone)
+			var st *staleAttachment
+			if e, st, le = s.leaseDeviceLocked(remote, d, holder, ttlSec, claimNone); st != nil {
+				return nil, st, tooLong
+			}
 		} else {
-			e, le = s.reserveDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, start, ttlSec)
+			e, le = s.reserveDeviceLocked(remote, d, holder, start, ttlSec)
 		}
 		if le == nil {
-			return e, nil
+			return e, nil, nil
 		}
 		if le.Code == daemon.CodeUsage {
 			tooLong = le
 		}
 	}
-	if tooLong != nil {
-		return nil, tooLong
-	}
-	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "every device matching %s is reserved, leased past the start, or not ready", sel.String()).
-		WithDetails("candidates", ids)
+	return nil, nil, tooLong
 }

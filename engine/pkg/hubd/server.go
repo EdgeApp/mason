@@ -27,6 +27,10 @@ type Server struct {
 
 	configEdits sync.Mutex      // serializes socket mutations, including publication
 	removing    map[string]bool // protected by leaseMu; includes verified aliases
+	// staleStarts are the stale attachments the last startDue found on the
+	// devices of reservations whose start has come, for sweepLeases to
+	// detach. Protected by leaseMu.
+	staleStarts []*staleAttachment
 	config      *configCache
 	shareMu     sync.Mutex
 	sharedIDs   map[string]bool

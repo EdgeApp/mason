@@ -22,6 +22,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/computer"
 	"github.com/devicelab-dev/maestro-runner/pkg/emulator"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 	"github.com/devicelab-dev/maestro-runner/pkg/version"
 )
@@ -63,6 +64,7 @@ func daemonDeps() daemon.Deps {
 		KeptCapture:        HasKeptCapture,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
 		NewRemoteDriver:    newRemoteAppiumDriver,
+		Serving:            plantStaleAttachments,
 	}
 }
 
@@ -375,6 +377,28 @@ func isMockDevice(id string) bool {
 		}
 	}
 	return false
+}
+
+// envStaleAttach names listed mocks (MAESTRO_D_TEST_STALE_ATTACH=
+// mock-1,mock-2) that a test's hub starts with an attachment on that no
+// lease owns: what a crashed maintenance session or a missed teardown
+// leaves. An id that is not in MAESTRO_D_MOCK_DEVICES is ignored.
+const envStaleAttach = "MAESTRO_D_TEST_STALE_ATTACH"
+
+// plantStaleAttachments is daemon.Deps.Serving: it attaches each mock
+// envStaleAttach names under a window of its own that no lease has.
+func plantStaleAttachments(ctx context.Context, s *daemon.Server) {
+	for _, id := range strings.Split(os.Getenv(envStaleAttach), ",") {
+		if id = strings.TrimSpace(id); id == "" || !isMockDevice(id) {
+			continue
+		}
+		cfg := &daemon.AttachConfig{Platform: "mock"}
+		if _, e := s.AttachDevice(daemon.WithLeaseWindow(ctx, make(chan struct{})), id, cfg); e != nil {
+			logger.Warn("%s: attach %s: %v", envStaleAttach, id, e)
+			continue
+		}
+		logger.Info("%s: attached %s for no lease", envStaleAttach, id)
+	}
 }
 
 // daemonListDevices adapts `maestro-runner devices` discovery.
