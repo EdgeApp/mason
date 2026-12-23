@@ -1357,7 +1357,9 @@ func (s *Server) lockOutsideHold(id string) {
 // for the lane, then up to reservationPrepWait from when the latest of the
 // start, the preparation's lane and (an Apple device) the last CoreDevice
 // reset's end came. Fail at once on a failed phone, and on one still
-// preparing after the wait. The caller holds the lease table's lock.
+// preparing after the wait. A device nothing holds that still has a stale
+// attachment waits too, and is added to staleStarts. The caller holds
+// s.leaseMu and the lease table's lock.
 func (s *Server) reservationHold(e *leaseEntry, now time.Time) (wait bool, fail string) {
 	if s.prep != nil && (s.prep.usbHeld(e.device) || s.prep.awaitingRelist(e.device, now) || s.prep.cdBlocks(e.device)) {
 		return true, ""
@@ -1373,13 +1375,19 @@ func (s *Server) reservationHold(e *leaseEntry, now time.Time) (wait bool, fail 
 	}
 	switch {
 	case prep == nil:
-		return false, ""
 	case prep.State == daemon.PrepFailed:
 		return false, fmt.Sprintf("device %s is not ready: %s", e.device, prep.Reason)
 	case prep.State == daemon.PrepPreparing && now.Sub(from) >= reservationPrepWait:
 		return false, fmt.Sprintf("device %s is preparing (%s)", e.device, prep.Step)
+	case prep.State == daemon.PrepPreparing || probing:
+		return true, ""
 	}
-	return prep.State == daemon.PrepPreparing || probing, ""
+	if stale, _ := s.attachmentLocked(e.device); stale != nil {
+		stale.by = e.id
+		s.staleStarts = append(s.staleStarts, stale)
+		return true, ""
+	}
+	return false, ""
 }
 
 // handlePrepare serves POST /v1/devices/{id}/prepare: preparation again,
