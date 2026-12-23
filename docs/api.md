@@ -4319,6 +4319,18 @@ them; a `{{secret:NAME}}` must name a [test secret](#test-secrets)) and a
 the device already holds, seeded or set before the maximum was lowered, is
 kept, and the push caps it). `mac` takes only a name and a description.
 
+`capabilities` here is what was configured. In the device listing and in
+lease answers, the node also adds the features a physical device has by its
+kind to `capabilities.features`: `microphone` and `push` on an iPhone or iPad,
+`microphone` on an Android device. A `withoutFeatures` array in
+`capabilities` keeps the ones it names off:
+`{"class": "ios-phone", "features": ["gpu"], "withoutFeatures": ["push"]}`.
+A device configured with no `capabilities` lists none. An Android TV, or an
+emulator reached as `host:port`, is taken for a physical Android device; when
+it has no microphone, name `microphone` in its `withoutFeatures`. The
+[engine's documentation](../engine/docs/daemon/config.md#features-mason-adds)
+has the whole rule.
+
 | Method and path                                                  | What it does                                                                           |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `GET /api/v2/nodes/:fingerprint/devices`                         | The node's configuration, its discovered devices beside it, and what the node applied. |

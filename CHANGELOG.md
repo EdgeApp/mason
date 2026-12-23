@@ -21,6 +21,7 @@
 - added: `setDarkMode`, `toggleDarkMode`, `assertDarkMode` and `assertLightMode` work on a physical iPhone or iPad.
 - changed: On Android and iOS, an appearance set with `setDarkMode` or `toggleDarkMode` no longer outlives the session or the local `mason test` run: its end puts back the one the device had, as `resetDeviceEmulation` does.
 - changed: On a browser, `openTab` sets the new tab up before it navigates, and closes it when the page cannot be opened; `closeTab` closes the tab before it switches to the next one.
+- added: A physical iPhone or iPad lists `microphone` and `push`, and a physical Android device `microphone`, in the `features` of its `capabilities`, whatever its configuration names there, so a client that asks for a phone with either finds one. A `withoutFeatures` array in the device's `capabilities` keeps the ones it names off (`"withoutFeatures": ["push"]`). Simulators, emulators, Apple TVs and devices with no `capabilities` list what they are configured with (EdgeApp/mason#119).
 
 ## 2.11.1 (2026-12-20)
 

@@ -63,6 +63,67 @@ func TestMesh_DeviceCapabilitiesFromTheOwner(t *testing.T) {
 	}
 }
 
+// The features a physical iPhone has by its kind are added by the hub it is
+// plugged into, once, and every other hub passes them on: in the listing,
+// on their own and in a lease's answer. The other hub's own config entry
+// for that id changes nothing.
+func TestMesh_DerivedFeaturesFromTheOwner(t *testing.T) {
+	setupHome(t)
+	dir := t.TempDir()
+	write := func(name, data string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	aConfig := write("a.json", `{"hubDevices": [{"id": "a1", "capabilities": {"class": "ios-phone", "features": ["gpu"]}}]}`)
+	bConfig := write("b.json", `{"hubDevices": [{"id": "b1"}, {"id": "a1", "capabilities": {"class": "other", "withoutFeatures": ["push"]}},
+		{"id": "a1@hub-a", "capabilities": {"class": "other", "withoutFeatures": ["push"]}}]}`)
+	iPhone := []daemon.DeviceInfo{{ID: "a1", Platform: "ios", Kind: "device", Name: "iPhone", State: "device", Ready: true}}
+	a := startHub(t, "hub-a", iPhone, withDeviceConfig(aConfig))
+	b := startHub(t, "hub-b", testDevices("b"), withPeers(a.addr), withDeviceConfig(bConfig))
+	waitLinked(t, a, "hub-b")
+	waitLinked(t, b, "hub-a")
+	ctx := context.Background()
+
+	const want = `{"class":"ios-phone","features":["gpu","microphone","push"]}`
+	check := func(request string, d *daemon.DeviceInfo) {
+		t.Helper()
+		if d == nil {
+			t.Fatalf("hub-b %s: no a1@hub-a", request)
+		}
+		got := compactJSON(d.Capabilities)
+		t.Logf("hub-b %s: %s %s", request, d.ID, got)
+		if got != want {
+			t.Errorf("want %s", want)
+		}
+	}
+	var listed *daemon.DeviceInfo
+	for deadline := time.Now().Add(10 * time.Second); listed == nil && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		res, err := b.client().DeviceList(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, d := range res.Devices {
+			if d.ID == "a1@hub-a" {
+				listed = &res.Devices[i]
+			}
+		}
+	}
+	check("GET /v1/devices", listed)
+	d, err := b.client().Device(ctx, "a1@hub-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("GET /v1/devices/a1@hub-a", d)
+	lr, err := b.client().AcquireLease(ctx, daemon.LeaseRequest{Device: "a1@hub-a", Holder: "tester"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("POST /v1/leases", lr.Device)
+}
+
 // The commands M1 adds, and an install from a URL, reach the device's own
 // hub through a peer unchanged.
 func TestMesh_NewCommandsRouteToTheOwner(t *testing.T) {

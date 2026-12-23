@@ -785,8 +785,10 @@ capability set as its `config.json`'s `browsers` block asks for
   `clearState` on a physical iPhone or iPad reinstalls it there.
 - **Device config across the mesh.** A device's `description` and
   `capabilities` come from the hub it is plugged into and reach every hub's
-  `device list`, `GET /v1/devices/{id}` and lease answers unchanged:
-  `capabilities` byte for byte, never re-encoded or rewritten (a hub
+  `device list`, `GET /v1/devices/{id}` and lease answers unchanged.
+  The owning hub adds [the features a physical phone or tablet has by its
+  kind](config.md#features-mason-adds) to `capabilities`; every other hub
+  passes that on byte for byte, never re-encoded or rewritten (a hub
   qualifies the `id` and `device` fields of an answer, never anything
   inside `capabilities`).
 - Uploads over 1 MiB, artifacts, screenshots, screen streams and event

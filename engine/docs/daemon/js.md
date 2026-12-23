@@ -253,7 +253,8 @@ that build, and `clearState` on a physical iPhone or iPad reinstalls it. `md.att
 session the keys its AI checks spend when the daemon has no `ai` block of
 its own ([config.md](config.md#ai)); the keys are sent, never kept on the
 handle or its `info`. Device records carry `capabilities`, the JSON their
-host's config.json gives them, untouched. `createDevice({platform:
+host's config.json gives them, with [the features a physical phone or
+tablet has by its kind](config.md#features-mason-adds) added. `createDevice({platform:
 'android', name, hub})` makes an AVD on another hub's machine, as it does a
 simulator.
 

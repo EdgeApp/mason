@@ -590,7 +590,9 @@ type DeviceInfo struct {
 	// config.json, if any.
 	Description string `json:"description,omitempty"`
 	// Capabilities is the JSON the device's host gives it in its
-	// config.json (hubDevices[].capabilities), passed on as written.
+	// config.json (hubDevices[].capabilities), as written but for the
+	// features its host adds to a physical phone or tablet
+	// (devicefeatures.go). Every other hub passes it on unchanged.
 	Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	// Prep and Address, on Mason's engine (Config.PrepareDevices), are a
 	// shared physical phone's preparation and the Wi-Fi address read over
