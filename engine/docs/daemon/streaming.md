@@ -519,30 +519,124 @@ device a UUID of its own as its unique ID, which no CoreMediaIO device
 property, IOKit USB entry or lockdown value of the device repeats, and
 which no UUID derivation of the UDID gives. The helper reports the Mac's
 external capture devices whose model is `iOS Device`, their IDs and names,
-and the engine decides which one is the phone's:
+and the engine decides which one is the phone's. The first of these that
+applies wins:
 
 | the daemon logs | matched when |
 | --- | --- |
 | `capturing (match: serial)` | a capture device's unique ID, without dashes, is the UDID (macOS does not give one today) |
+| `capturing (match: learned)` | the capture device remembered for the phone is listed |
 | `capturing (match: name)` | the phone is the only USB iOS device the open has seen, exactly one capture device is listed, and it has the phone's name |
-| `capturing (match: name)` | several devices are present, the phone's name is not a default one, `devicectl` names every USB iOS device the open has seen and no other has that name, and exactly one capture device has it |
+| `capturing (match: learned)` | [learning](#learning-a-phones-capture-device) proved the pair just now |
+| `capturing (match: name)` | learning cannot run on this host, the phone's name is not a default one, `devicectl` names every USB iOS device the open has seen and no other has that name, and exactly one capture device has it |
 
 - The name is the current one, from `xcrun devicectl list devices`
   (lockdown's when `devicectl` does not answer within 3 s), so a phone
   renamed in Settings → General → About → Name is found under its new name.
+  Where learning cannot run and the phone is not alone, only `devicectl`'s
+  answer counts, and it is waited for until the search ends.
 - A default name (`iPhone`, `iPad`, `iPhone (2)`) matches only a phone that
   is alone: any other phone may have it too.
-- The names are compared once the list has settled: unchanged for 2 s, with
-  usbmux listing this phone and every USB device it listed when the open
-  began, and a capture device for each. The search ends 10 s after the
-  helper is ready, settled or not.
+- The names are compared, and learning starts, once the list has settled:
+  unchanged for 2 s, with usbmux listing this phone and every USB device it
+  listed when the open began, and a capture device for each. The search ends
+  10 s after the helper is ready, settled or not. A phone whose capture
+  device is remembered gets the whole 10 s to show it, and is then learned
+  again.
 - A result that is not clear fails the capture, and the engine never
   guesses: a phone whose own capture device is missing is not given another
-  phone's. Two phones with one name both answer `ambiguous-device-name`;
-  give each its own.
+  phone's. Where learning cannot run, two phones with one name both answer
+  `ambiguous-device-name`; give each its own.
 - The failure names the phone, what was searched, whether usbmux lists it,
   and every other USB iOS device and capture device seen, those that left
   marked `(gone)`.
+
+#### Learning a phone's capture device
+
+The capture device's ID lasts: it is the same after a re-enumeration, and
+from one day to the next. So the engine finds a phone's once per Mac, by
+re-enumerating that phone alone on USB (`mason-usb-reenumerate`, no root)
+and seeing which capture device leaves and returns with it. This happens at
+the phone's first capture on a Mac where it is not the only iOS device, in
+step 1 of the [attach](#usb-re-enumeration-and-the-attach-order), before
+anything is connected to the phone, and takes 4 to 5 s:
+
+1. The capture list must be quiet for 2 s and not be empty, and usbmux must
+   list the phone.
+   When that does not hold within 10 s, the capture fails and the phone is
+   not re-enumerated. Neither is one that usbmux does not list.
+2. The phone is re-enumerated (10 s at most), and followed until usbmux
+   lists it anew, the capture device that left with it is listed again, the
+   list has been quiet for 2 s and usbmux has answered once more after that
+   (15 s at most).
+3. The pair is accepted when exactly one capture device left and the same
+   one returned, the phone's usbmux DeviceID changed, every other phone's
+   stayed, the capture device is not remembered for another phone, and its
+   name, where `devicectl` gave the phone's, does not say it is another's.
+   The log then has `capture <udid>: learned its capture device <id>: …`
+   with the DeviceIDs.
+
+Anything else fails `no-capture-device` with "re-enumerating it on USB
+proved nothing: …" or "re-enumerating it on USB failed: …", opens nothing,
+and the next attach tries again.
+
+The pairs are kept in `<home>/cache/capture-devices.json` (mode 0600), per
+Mac and daemon home:
+
+```json
+{"version":1,"devices":{"00008120-000A11CE0000B0B1":{"capture":"11111111-2222-4333-8444-555555555555","learnedAt":"2026-01-01T00:00:00Z"}}}
+```
+
+Deleting the file only makes each phone learned again. When a run shows that
+a remembered pair is another phone's, both entries go.
+
+**The USB gate.** Starting or stopping one phone's capture can move the
+others on USB, which would make a learning run unclear. So a run has USB to
+itself, from its first step until its phone captures, or has failed and its
+session is stopped. Every other phone's capture start (once
+its capture device is known) and stop wait for the run in progress, and at
+most one queued before them. Capture starts also wait for each other: of two
+capture devices opened at the same moment, one never sends a frame. Each
+takes about 1 s. A phone that sends no frame within 5 s of its open (its
+display is off, say) stops holding the others up, runs included, while its own
+start goes on to its 15 s. A start whose capture device left the list while it
+queued, since another phone's start or stop dropped it off USB, waits up to 5 s
+in its turn for that same device to return, and fails `no-capture-device`
+without it. A run starts 2 s after the last start or stop at the earliest.
+Stops do not wait for each other or for a start. A detach does not wait: it
+returns, and the stop goes out later. A new attach of that phone waits for its
+stop, and so does an attach whose own start failed, for up to 5 min, before it
+connects to the phone. The helper has 5 s to confirm a stop. An attach waits in
+the queue for up to 5 min, which counts against none of its other limits, and leaves it at once when it is cancelled; the log has `capture
+<udid>: waited 4.2s for its turn on USB`.
+
+The hub's [USB recovery](hub.md) of a phone has USB to itself as a run has,
+until that phone is back. It waits for its turn for 1 min at most and then
+goes ahead (`the USB recovery of <udid> has no turn on USB and goes on
+without`), so that a broken phone can always be recovered. When only another
+process is in the way (`… goes on without the USB lock`, below), the captures of
+its own process still wait for it.
+
+Several engine processes of one user on a Mac (the installed service and an
+agent's daemon) take turns too: a run, a capture start and a USB recovery also
+hold a lock on `/tmp/maestro-d-cap-<uid>/usb.lock`, a path that neither
+`$TMPDIR` nor the daemon home changes. A process that gave it up leaves it to
+the others for 0.15 s, also with more captures of its own queued. The file's
+time says when a process last gave it up, from which a run counts its 2 s too.
+The wait for the lock is part of the same 5 min, and macOS frees it when its
+process dies. A lock file that cannot be used is logged
+(`the USB lock cannot be used`) and the capture goes on without it. Not
+covered are processes of other users, versions from before the lock, a
+capture that another process stops, by a detach or its exit, during a run,
+the start of a capture helper, with a process's first capture, and a USB
+recovery that went ahead without its turn: such a run can prove nothing and
+fail, and the next attach tries again.
+
+**Where it works.** Only the darwin-arm64 service release carries
+`mason-usb-reenumerate`. With the npm package, or on an Intel Mac, no phone
+is learned: a phone is matched by its current name when that is unique, and
+an ambiguous name is refused, never guessed. The same applies when the
+program could not reach the phone (its exits 2 and 4 to 6).
 
 **Signing.** The helper is signed with `MAESTRO_D_CAPTURE_SIGN_IDENTITY`
 when set, else the first `Apple Development:` identity
@@ -643,12 +737,17 @@ order is:
 1. Start the capture: launch the helper if the process has none, open
    the device, and wait until it captures. Each phase has its own limit:
    120 s for the helper to be built and launched and the Camera prompt to
-   be answered, 10 s to find the device's capture source, and 15 s from
-   opening it to its first frame. An attach that is cancelled meanwhile (its
+   be answered, 10 s to find the device's capture source, 5 min in the
+   queue for the USB gate, 5 s more for a capture source that left USB
+   meanwhile to return, up to 35 s to
+   [learn](#learning-a-phones-capture-device) a phone that was not found
+   (once per phone and Mac), and 15 s from opening it to its first frame.
+   An attach that is cancelled meanwhile (its
    lease ended, its client left) closes the capture and answers
    `INTERRUPTED`; no app is installed and WebDriverAgent does not start.
-2. When the device re-enumerated (the helper found its capture device),
-   wait until usbmuxd lists it again, and at least 1.5 s.
+2. When the device re-enumerated (the helper found its capture device, or
+   the engine re-enumerated it to learn that, whether or not the capture then
+   started), wait until usbmuxd lists it again, and at least 1.5 s.
 3. Install the app, build and start WebDriverAgent, as before.
 
 Detaching stops WebDriverAgent first. The daemon then keeps the device's
@@ -659,7 +758,9 @@ detach". Stopping one iPhone's capture stream can drop the *other* USB
 iPhones on the Mac off usbmux (on one hub Mac, stopping one iPhone's stream was
 followed 40 ms later by another iPhone's detach and its WebDriverAgent's
 "Failed connecting to service, error code:2"), so neither a release nor a
-re-attach stops or starts one. A kept capture ends when it is lost (the
+re-attach stops or starts one. A stop that does happen waits while another
+phone is learned ([the USB gate](#learning-a-phones-capture-device)). A kept
+capture ends when it is lost (the
 device was unplugged; the daemon logs "the kept capture ended") or when the
 daemon exits. `maestro-d test` still stops its captures at the end of the
 run.
@@ -742,9 +843,13 @@ statuses.
 | `capture-lost` "another client (Xcode Device Hub) took the device's screen stream" | — | close the Device Hub's screen view for the device, then open the stream again |
 | `capture-lost` "the device sent nothing for 20s" | — | the tunnel dropped: unlock the device, check `xcrun devicectl list devices`; the next stream starts again |
 | `helper-failed` "the device refused the display stream: … (9022)" | — | the device's camera or microphone is in use by another app or client; close it |
+| `no-capture-device` "re-enumerating it on USB proved nothing" or "… failed" | the same message | attach again; if it repeats, unplug and replug the phone, and leave the Mac's other phones alone meanwhile |
+| `no-capture-device` "the capture devices kept changing" | "capture devices seen:" in the message | a phone keeps leaving USB: check the cables and hubs of the ones marked `(gone)` |
+| `no-capture-device` "it was matched with …, which then left" | `(gone)` in the message | the phone left USB while other captures started, and did not return within 5 s: check its cable, then attach again |
+| `helper-failed` "waited 5m0s for other captures" | `waited … for its turn on USB` | other phones' captures were starting; attach again |
 | `no-capture-device` "usbmux lists it: no" | — | reconnect the cable; unlock the device and trust the Mac |
 | `no-capture-device` "none has that name" or "none is listed" | "capture devices seen:" in the message | the device's own capture source did not appear within 10 s: unlock the device, trust the Mac, reconnect the cable |
 | `no-capture-device` "devicectl does not name USB device …" or "did not confirm the name" | `xcrun devicectl list devices` | pair the named device with this Mac (trust it in Xcode's Devices window) or unplug it, or get `devicectl` answering, then attach again |
-| `ambiguous-device-name` | the other devices named in the message | give the device a unique name, not `iPhone` or `iPad` (Settings → General → About → Name) |
+| `ambiguous-device-name` | the other devices named in the message, and why the phone cannot be learned | run the darwin-arm64 service release, which learns it, or give the device a unique name, not `iPhone` or `iPad` (Settings → General → About → Name) |
 | `capture-lost` | "capture helper pid … exited" | detach and attach again; another process starting or stopping capture on the Mac also causes it ([one per Mac](#one-capture-enabled-process-per-mac)) |
 | `no-frames` (stream) | — | wake the device's screen |

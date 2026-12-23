@@ -6,9 +6,11 @@ package quicktime
 // and build everywhere, so they are tested on every platform.
 //
 // macOS gives a phone's capture device an ID that says nothing of the phone's
-// UDID, so past the serial match only the name can tell. A name can belong
-// to another phone, one whose own capture device is missing included, so a
-// result that is not clear is refused: the engine never guesses.
+// UDID. The ID lasts, so a phone whose capture device was once proven
+// (learn.go) is matched by it (memory.go). Where nothing can be learned only
+// the name can tell. A name can belong to another phone, one whose own
+// capture device is missing included, so a result that is not clear is
+// refused: the engine never guesses.
 
 import (
 	"context"
@@ -90,6 +92,8 @@ func (u *usbView) allBack(udid string, captureDevices int) bool {
 type evidence struct {
 	udid     string
 	lockdown string
+	known    string          // the ID remembered for the phone's capture device, or ""
+	learnErr error           // why its capture device cannot be learned, nil when it can
 	devices  []captureDevice // listed now
 	seen     []captureDevice // listed at any time since the open began
 	usb      usbView
@@ -110,9 +114,10 @@ func normalizedID(id string) string {
 	return strings.ToLower(strings.ReplaceAll(id, "-", ""))
 }
 
-// bySerial is the capture device whose unique ID is the phone's UDID.
-func bySerial(udid string, devices []captureDevice) (captureDevice, bool) {
-	want := normalizedID(udid)
+// bySerial is the capture device whose unique ID is id, whatever its dashes
+// and case.
+func bySerial(id string, devices []captureDevice) (captureDevice, bool) {
+	want := normalizedID(id)
 	for _, d := range devices {
 		if normalizedID(d.ID) == want {
 			return d, true
@@ -129,6 +134,40 @@ func isDefaultName(name string) bool {
 	return defaultNameRe.MatchString(strings.TrimSpace(name))
 }
 
+// named are the listed capture devices with the phone's current name.
+func (e *evidence) named() []captureDevice {
+	var named []captureDevice
+	for _, d := range e.devices {
+		if name := e.name(); name != "" && d.Name == name {
+			named = append(named, d)
+		}
+	}
+	return named
+}
+
+// alone matches a phone that is the only USB iOS device the open has seen, to
+// the only capture device listed, when that has the phone's name.
+func (e *evidence) alone() (captureDevice, bool) {
+	named := e.named()
+	if !e.usb.lists(e.udid) || len(e.usb.seen) != 1 || len(e.devices) != 1 || len(named) != 1 {
+		return captureDevice{}, false
+	}
+	return named[0], true
+}
+
+// absent is the failure of a phone that cannot be matched now, by any rule,
+// and is not re-enumerated either: no capture device is listed, or usbmux
+// does not list the phone. nil when it is present.
+func (e *evidence) absent() error {
+	if len(e.devices) == 0 {
+		return e.missing("none is listed")
+	}
+	if !e.usb.lists(e.udid) {
+		return e.missing("")
+	}
+	return nil
+}
+
 // byName matches the phone by its current name, once the list is settled or
 // the search is over:
 //
@@ -141,22 +180,13 @@ func isDefaultName(name string) bool {
 // Anything else is an *capture.Unavailable that says what was searched and
 // seen.
 func (e *evidence) byName() (captureDevice, error) {
-	name := e.name()
-	if len(e.devices) == 0 {
-		return captureDevice{}, e.missing("none is listed")
+	if err := e.absent(); err != nil {
+		return captureDevice{}, err
 	}
-	if !e.usb.lists(e.udid) {
-		return captureDevice{}, e.missing("")
+	if d, ok := e.alone(); ok {
+		return d, nil
 	}
-	var named []captureDevice
-	for _, d := range e.devices {
-		if name != "" && d.Name == name {
-			named = append(named, d)
-		}
-	}
-	if len(e.usb.seen) == 1 && len(e.devices) == 1 && len(named) == 1 {
-		return named[0], nil
-	}
+	name, named := e.name(), e.named()
 	var sharing, unnamed []string
 	for _, udid := range sortedKeys(e.usb.seen) {
 		n, ok := e.names[udid]
@@ -189,14 +219,18 @@ func (e *evidence) byName() (captureDevice, error) {
 }
 
 // missing is the no-capture-device failure; why, when not empty, says why
-// the name settled nothing.
+// the rest settled nothing.
 func (e *evidence) missing(why string) error {
 	if why != "" {
 		why = " (" + why + ")"
 	}
+	looked := "its serial number"
+	if e.known != "" {
+		looked = e.known + " (learned)"
+	}
 	return &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: fmt.Sprintf(
-		"no capture device for %s (%q): looked for its serial number, then by name%s; %s; is it connected over USB, unlocked and trusted?",
-		e.udid, e.name(), why, e.found())}
+		"no capture device for %s (%q): looked for %s, then by name%s; %s; is it connected over USB, unlocked and trusted?",
+		e.udid, e.name(), looked, why, e.found())}
 }
 
 // ambiguous is the ambiguous-device-name failure.
@@ -240,8 +274,12 @@ func (e *evidence) found() string {
 		}
 		seen = append(seen, s)
 	}
-	return fmt.Sprintf("usbmux lists it: %s; other USB iOS devices seen: %s; capture devices seen: %s",
+	msg := fmt.Sprintf("usbmux lists it: %s; other USB iOS devices seen: %s; capture devices seen: %s",
 		listed, orNone(usb), orNone(seen))
+	if e.learnErr != nil {
+		msg = "its capture device cannot be learned: " + e.learnErr.Error() + "; " + msg
+	}
+	return msg
 }
 
 // see adds the listed devices to the ones seen since the open began. A

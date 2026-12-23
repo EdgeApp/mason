@@ -341,19 +341,23 @@ func TestIOSCapture_FailureStillStartsWDA(t *testing.T) {
 		t.Fatalf("Capture: %v", err)
 	}
 
-	// After device-found the device re-enumerated: the wait applies.
-	g := newCaptureFixture(t)
-	g.dev.res = quicktime.Result{Found: true, At: iosCaptureNow(), Err: &capture.Unavailable{Reason: capture.ReasonHelperFailed}}
-	_, cleanup2, err := CreateIOSDriver(captureCfg(capturePhone))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanup2()
-	if got := g.log.String(); !strings.HasPrefix(got, "list values open wait capture-close relist build") {
-		t.Fatalf("calls %s", got)
-	}
-	if g.log.count("capture-close") != 1 {
-		t.Fatalf("closed %d times", g.log.count("capture-close"))
+	// After device-found, and after a learning run that proved nothing, the
+	// device re-enumerated: the wait applies.
+	for _, reason := range []string{capture.ReasonHelperFailed, capture.ReasonNoCaptureDevice} {
+		g := newCaptureFixture(t)
+		g.relisted = 1
+		g.dev.res = quicktime.Result{Found: true, At: iosCaptureNow(), Err: &capture.Unavailable{Reason: reason}}
+		_, cleanup2, err := CreateIOSDriver(captureCfg(capturePhone))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup2()
+		if got := g.log.String(); !strings.HasPrefix(got, "list values open wait capture-close relist relist build") {
+			t.Fatalf("%s: calls %s", reason, got)
+		}
+		if g.log.count("capture-close") != 1 {
+			t.Fatalf("closed %d times", g.log.count("capture-close"))
+		}
 	}
 }
 
@@ -425,10 +429,11 @@ func (d *waitingCapture) Wait(ctx context.Context) quicktime.Result {
 	return quicktime.Result{Found: d.found, At: iosCaptureNow(), Err: &capture.Unavailable{Reason: capture.ReasonHelperFailed, Message: ctx.Err().Error()}}
 }
 
-// U2: daemonNewDriver gives the capture start its context. When that ends
-// there, the attach answers INTERRUPTED: no app is installed and
+// U2, U6c: daemonNewDriver gives the capture start its context. When that
+// ends there, also while the open queues for the USB gate, the device is
+// closed and the attach answers INTERRUPTED: no app is installed and
 // WebDriverAgent does not start. A phone that may have been re-enumerated is
-// still waited for first.
+// still waited for first. The next attach of the phone opens it again.
 func TestIOSCapture_AttachEndsDuringStart(t *testing.T) {
 	for _, tc := range []struct {
 		found bool
@@ -455,6 +460,25 @@ func TestIOSCapture_AttachEndsDuringStart(t *testing.T) {
 		}
 		if got := f.log.String(); got != tc.calls {
 			t.Fatalf("found %v: calls %q, want %q", tc.found, got, tc.calls)
+		}
+
+		iosCaptureOpen = func(quicktime.Phone) iosCaptureDevice {
+			f.log.add("open")
+			return f.dev
+		}
+		_, _, cleanup, err = daemonNewDriver(context.Background(), capturePhone, daemon.AttachConfig{Platform: "ios", NoDriverInstall: true})
+		if err != nil {
+			t.Fatalf("found %v: the next attach: %v", tc.found, err)
+		}
+		if f.log.count("open") != 2 || f.log.count("start") != 1 {
+			t.Fatalf("found %v: the next attach: calls %s", tc.found, f.log)
+		}
+		cleanup()
+		iosKept.mu.Lock()
+		kept := iosKept.m[capturePhone]
+		iosKept.mu.Unlock()
+		if kept != nil {
+			iosKept.end(capturePhone, kept)
 		}
 	}
 }

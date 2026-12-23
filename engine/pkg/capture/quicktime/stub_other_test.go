@@ -20,4 +20,5 @@ func TestStub_NotMacOS(t *testing.T) {
 		t.Fatalf("stub result: %+v", res)
 	}
 	d.Close()
+	Alone(context.Background(), "00008110-EXAMPLE000000001")()
 }

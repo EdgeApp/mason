@@ -1460,6 +1460,83 @@ func TestUSBRecovery_RetryAtAfterAnAttempt(t *testing.T) {
 	}
 }
 
+// A recovery has USB to itself from before its first listing until the phone is
+// back, and gives it up before the phone is prepared, also when it makes no
+// attempt.
+func TestUSBRecovery_AloneOnUSB(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *usbFake)
+		helps int
+	}{
+		{"recovered", func(*usbFake) {}, 1},
+		{"the program fails", func(f *usbFake) { f.err = errors.New("exit 6") }, 1},
+		{"not on USB", func(f *usbFake) { f.set("IPHONE-1", func(ph *usbPhone) { ph.conn = "Network" }) }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, f := newUSBEnv(t)
+			var held, turns atomic.Int32
+			env.s.deps.AloneOnUSB = func(_ context.Context, udid string) func() {
+				if udid != "IPHONE-1" {
+					t.Errorf("for %s", udid)
+				}
+				turns.Add(1)
+				held.Add(1)
+				return func() { held.Add(-1) }
+			}
+			env.failOn("IPHONE-1", 2)
+			env.clock.advance(10 * time.Second)
+			tc.setup(f)
+			lists := f.listed()
+			f.mu.Lock()
+			f.onHelp = func(string) {
+				if held.Load() != 1 {
+					t.Error("re-enumerated without USB to itself")
+				}
+			}
+			f.onList = func() {
+				if turns.Load() == 1 && f.helped() == 0 && held.Load() != 1 {
+					t.Error("listed before it had USB to itself")
+				}
+			}
+			f.mu.Unlock()
+			env.listAll()
+			env.settled()
+			if turns.Load() != 1 || held.Load() != 0 || f.helped() != tc.helps || f.listed() == lists {
+				t.Errorf("%d turns, %d held, %d re-enumerations", turns.Load(), held.Load(), f.helped())
+			}
+		})
+	}
+}
+
+// A hub that stops while a recovery waits for its turn on USB makes no attempt,
+// and its log says nothing of one.
+func TestUSBRecovery_HubStopsWhileItWaits(t *testing.T) {
+	env, f := newUSBEnv(t)
+	var held atomic.Int32
+	waiting := make(chan struct{})
+	env.s.deps.AloneOnUSB = func(ctx context.Context, _ string) func() {
+		held.Add(1)
+		close(waiting)
+		<-ctx.Done()
+		return func() { held.Add(-1) }
+	}
+	env.failOn("IPHONE-1", 1)
+	logged := captureLog(t)
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-waiting
+	lists := f.listed()
+	env.s.prep.shutdown(20 * time.Second)
+	ep, _ := env.episodeOf("IPHONE-1")
+	if f.helped() != 0 || f.listed() != lists || ep.attempts != 0 || held.Load() != 0 || env.s.prep.usbHeld("IPHONE-1") {
+		t.Errorf("%d re-enumerations, %d usbmux listings, %d turns held, %+v", f.helped(), f.listed()-lists, held.Load(), ep)
+	}
+	if strings.Contains(logged(), "re-enumerat") {
+		t.Errorf("logged:\n%s", logged())
+	}
+}
+
 // A helper error counts as an attempt; a host that cannot re-enumerate
 // stops the episode before any attempt, logged once, with no attempt
 // counted or logged and nothing prepared.

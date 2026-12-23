@@ -221,11 +221,12 @@ type preparer struct {
 	// USB recovery's seams: whether the host can re-enumerate
 	// (usbreenum.Supported), the re-enumeration (usbreenum.Reenumerate),
 	// whether a screen capture is kept running for an iPhone
-	// (Deps.KeptCapture), and, when set, a call made each time a due
-	// phone's check takes s.leaseMu.
+	// (Deps.KeptCapture), USB to itself for it (Deps.AloneOnUSB), and, when
+	// set, a call made each time a due phone's check takes s.leaseMu.
 	usbSupport   func() error
 	reenumerate  func(ctx context.Context, udid string) (usbreenum.Result, error)
 	keptCapture  func(udid string) bool
+	aloneOnUSB   func(ctx context.Context, udid string) (release func())
 	recoveryLock func()
 	// resetCoreDevice restarts CoreDeviceService (prepare_coredevice.go).
 	resetCoreDevice func(ctx context.Context) error
@@ -255,6 +256,12 @@ func newPreparer(s *Server) *preparer {
 	p.resetCoreDevice = coreDeviceResetter
 	p.keptCapture = func(udid string) bool {
 		return s.deps.KeptCapture != nil && s.deps.KeptCapture(udid)
+	}
+	p.aloneOnUSB = func(ctx context.Context, udid string) func() {
+		if s.deps.AloneOnUSB == nil {
+			return func() {}
+		}
+		return s.deps.AloneOnUSB(ctx, udid)
 	}
 	return p
 }

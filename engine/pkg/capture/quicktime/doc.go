@@ -16,7 +16,11 @@
 // 16-byte little-endian header (type u8, flags u8, reserved u16, pts_us
 // i64, len u32) and its payload (protocol.go). The helper reports the
 // capture devices it sees and opens the one it is told to; which one is a
-// phone's is decided here (identity.go).
+// phone's is decided here (identity.go). A phone nothing identifies is
+// re-enumerated on USB once, alone, to see which capture device leaves and
+// returns with it (learn.go), and the pair is remembered (memory.go). While
+// that runs, no other phone's capture opens or stops, and captures always open
+// one at a time (gate.go).
 //
 // On anything but darwin, Open answers capture.Unavailable{not-macos}.
 package quicktime

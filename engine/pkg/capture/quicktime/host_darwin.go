@@ -10,26 +10,42 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
+	"github.com/devicelab-dev/maestro-runner/pkg/config"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 // The limits of a capture start (variables so the tests can shorten them).
 // Its phases each have a clock of their own: starting the helper, searching
-// for the phone's capture device, and opening it.
+// for the phone's capture device, waiting for the USB gate, learning the
+// device (learn_darwin.go), and opening it.
 var (
 	// startWait bounds the start phase: the helper's build and launch, and
 	// the user's answer to the Camera prompt.
 	startWait = 120 * time.Second
 	// searchWait bounds the search phase, from the helper being ready.
 	searchWait = 10 * time.Second
+	// queueWait bounds an open's wait for the USB gate.
+	queueWait = 5 * time.Minute
+	// returnWait bounds an open's wait, once it has its turn, for its capture
+	// device to be listed again: the open or stop before it can have dropped
+	// the phone off USB, which it is back on in a second or two. The phones
+	// behind it wait as long.
+	returnWait = 5 * time.Second
 	// openWait bounds the opening phase, from the open to capturing.
 	openWait = 15 * time.Second
+	// openHold is how long an open without a frame keeps the USB gate and
+	// this Mac's USB lock, so that phones that never send one (a display that
+	// is off) cost those behind them little. The first frame came 0.5 to 1.5 s
+	// after the open in 78 opens of real iPhones; this is over three times
+	// the slowest.
+	openHold = 5 * time.Second
 
 	// quietWait is how long the capture list must be unchanged to count as
 	// settled.
@@ -40,10 +56,13 @@ var (
 	// usbWait is how long an open waits for usbmux where it needs a listing
 	// to go on: its first one, and the one that ends a search.
 	usbWait = 2 * time.Second
-	// namesWait bounds the lookup of the devices' current names.
+	// namesWait bounds the lookup of the devices' current names, where
+	// something else can still identify the phone. On a host that cannot learn
+	// the lookup has searchWait.
 	namesWait = 3 * time.Second
 	// closedWait is how long a session that was told to stop has to say it
-	// did, before a new open of its phone goes on without that.
+	// did, before the USB gate and a new open of its phone go on without
+	// that.
 	closedWait = 5 * time.Second
 	// handshakeWait bounds a new connection's hello.
 	handshakeWait = 10 * time.Second
@@ -65,6 +84,16 @@ type hostConfig struct {
 	// usb lists usbmux's USB devices, UDID to DeviceID, and gives up on a
 	// usbmux that does not answer: the Host runs one listing at a time.
 	usb func() (map[string]int, error)
+	// reenumerate re-enumerates one USB phone, and canLearn says why this
+	// host cannot, nil when it can.
+	reenumerate func(ctx context.Context, udid string) (usbreenum.Result, error)
+	canLearn    func() error
+	// lockUSB takes the lock that this Mac's engine processes share, at once
+	// or not at all: fsage.ErrLocked says that another one has it. left is
+	// when a process last gave it up, zero when none is known to have.
+	lockUSB func() (unlock func(), left time.Time, err error)
+	// memory is the file of the learned capture devices.
+	memory func() string
 	// connectTimeout is how long a launched helper has to connect.
 	connectTimeout time.Duration
 }
@@ -83,17 +112,24 @@ type Host struct {
 	devices  map[string]*source // open devices by UDID
 	changed  chan struct{}      // closed and replaced on every state change
 
-	stopping map[string]*sessionStop // sessions told to stop that have not said they did, by UDID
-	usbBusy  bool                    // a usbmux listing is running
-	usbAt    time.Time               // when the latest usbmux listing began
-	lookup   *nameLookup             // the name lookup under way, nil when none is
+	gate     usbGate                 // has captures start one at a time, and USB still while a phone is learned
+	stopping map[string]*sessionStop // sessions that are to stop and have not said they did, by UDID
+	movedAt  time.Time               // when what can drop phones off USB last ended: a session's stop, a hold of the gate, or another process's
+	unlocked time.Time               // when this process last gave the Mac's USB lock up
+
+	usbBusy bool        // a usbmux listing is running
+	usbAt   time.Time   // when the latest usbmux listing began
+	lookup  *nameLookup // the name lookup under way, nil when none is
 }
 
-// sessionStop is a capture session the helper was told to stop.
+// sessionStop is the stop of a capture session, which holds the USB gate from
+// the helper being told until it says that the session stopped.
 type sessionStop struct {
 	helper *helper
+	gate   *gateTicket
 	done   chan struct{} // closed once it stopped, or closedWait passed
-	timer  *time.Timer
+	timer  *time.Timer   // closedWait, once the helper was told
+	at     time.Time     // when done closed
 }
 
 // nameLookup is one run of a Phone's Names, shared by the opens that need it
@@ -139,6 +175,10 @@ func Default() *Host {
 			now:            time.Now,
 			sleep:          time.Sleep,
 			usb:            usbreenum.Devices,
+			reenumerate:    usbreenum.Reenumerate,
+			canLearn:       func() error { _, err := usbreenum.Supported(); return err },
+			lockUSB:        func() (func(), time.Time, error) { return lockUSB(usbLockPath(os.Getuid())) },
+			memory:         func() string { return filepath.Join(config.GetCacheDir(), memoryFile) },
 			connectTimeout: 10 * time.Second,
 		})
 	})
@@ -185,8 +225,9 @@ func (h *Host) Open(phone Phone) *Device {
 // failed outright.
 func (d *Device) Session() *capture.Session { return d.sess }
 
-// Close ends the device's capture: the helper is told to stop its capture
-// session, and the device's connection closes. The helper keeps running.
+// Close ends the device's capture: the device's connection closes, and the
+// helper is told to stop its capture session, in the background once no other
+// phone is being learned. The helper keeps running.
 func (d *Device) Close() {
 	if d.sess != nil {
 		d.sess.Close()
@@ -197,8 +238,9 @@ func (d *Device) Close() {
 }
 
 // Wait blocks until the device captures or its capture start fails, which
-// each phase of the start does at its own limit. When ctx ends first, Wait
-// closes the device and answers that; a ctx that ends later changes nothing.
+// each phase of the start does at its own limit. A failure is answered once the
+// session it opened has stopped too. When ctx ends first, Wait closes the
+// device and answers that; a ctx that ends later changes nothing.
 func (d *Device) Wait(ctx context.Context) Result {
 	if d.err != nil {
 		return Result{Err: d.err}
@@ -206,6 +248,9 @@ func (d *Device) Wait(ctx context.Context) Result {
 	res, done := d.src.wait(ctx)
 	if !done {
 		d.Close()
+		// The close cut a re-enumeration short, which may have taken the phone
+		// off USB all the same.
+		res, _ = d.src.wait(context.Background())
 		res.Err = &capture.Unavailable{Reason: capture.ReasonHelperFailed,
 			Message: fmt.Sprintf("the capture start of %s ended with its caller: %v", d.src.udid, ctx.Err())}
 		return res
@@ -219,8 +264,34 @@ func (d *Device) Wait(ctx context.Context) Result {
 		case <-ctx.Done():
 		case <-time.After(2 * time.Second):
 		}
+		if at := d.src.awaitOwnStop(ctx); !at.IsZero() {
+			res.At = at
+		}
 	}
 	return res
+}
+
+// awaitOwnStop waits until the session of s, which has failed, has stopped, and
+// answers when that was. The stop can be queued behind learning runs and can
+// drop the phone off USB, so the caller must not connect to the phone before
+// it. The answer is zero when s has no stop, or ctx or queueWait ended first.
+func (s *source) awaitOwnStop(ctx context.Context) time.Time {
+	s.h.mu.Lock()
+	st := s.stop
+	s.h.mu.Unlock()
+	if st == nil {
+		return time.Time{}
+	}
+	limit := time.NewTimer(queueWait)
+	defer limit.Stop()
+	select {
+	case <-st.done:
+		return st.at
+	case <-ctx.Done():
+	case <-limit.C:
+		logger.Warn("capture %s: its capture session has not stopped within %s; going on without that", s.udid, queueWait)
+	}
+	return time.Time{}
 }
 
 // source is one device's capture.Source on the Host. Its state is
@@ -235,11 +306,17 @@ type source struct {
 	usbListed  bool      // a usbmux listing ended since the open began
 	usbAt      time.Time // when the latest of those began
 	namesAsked bool
+	namesAt    time.Time // when it asked
 	namesDone  bool
 
+	gate     *gateTicket // its hold of the USB gate, or its place in the queue; nil without one
+	learning *learning   // what the learning run under way has seen
+	running  bool        // the re-enumeration program runs for it
+
 	helper    *helper
-	opened    bool // the helper was told to open it
-	stopped   bool // and to stop it
+	opened    bool         // the helper was told to open it
+	stopped   bool         // and to stop it
+	stop      *sessionStop // that stop, nil without one
 	conn      net.Conn
 	connCh    chan net.Conn // the device connection, once the helper opened it
 	found     bool
@@ -348,6 +425,7 @@ func (s *source) onStatus(payload []byte) error {
 			return nil // the opening phase ended first: its connection is closed
 		}
 		s.found, s.capturing, s.at = true, true, h.cfg.now()
+		h.releaseLocked(s)
 		match := s.match
 		h.notifyLocked()
 		h.mu.Unlock()
@@ -402,7 +480,7 @@ func (s *source) wait(ctx context.Context) (res Result, done bool) {
 		if s.closed && res.Err == nil {
 			res.Err = &capture.Unavailable{Reason: capture.ReasonHelperFailed, Message: fmt.Sprintf("the capture of %s was closed", s.udid)}
 		}
-		done = s.capturing || res.Err != nil
+		done = s.capturing || (res.Err != nil && !s.running)
 		ch := h.changed
 		h.mu.Unlock()
 		if done {
@@ -462,19 +540,34 @@ func (h *Host) closeSource(s *source) {
 	h.notifyLocked()
 }
 
-// stopLocked tells the helper, once, to stop s's session. One that was
-// never opened has nothing to stop.
+// stopLocked has the helper stop s's session, once. One that was never opened
+// has nothing to stop. The stop keeps the USB gate s still holds; a session
+// that captures has given it up, so its stop takes it anew, and waits for the
+// learning run in progress.
 func (h *Host) stopLocked(s *source) {
-	if !s.opened || s.stopped {
+	if !s.opened || s.stopped || s.helper.gone {
+		s.stopped = s.opened
+		h.releaseLocked(s)
 		return
 	}
 	s.stopped = true
-	hp := s.helper
-	if hp.gone {
+	st := &sessionStop{helper: s.helper, gate: s.gate, done: make(chan struct{})}
+	s.stop, h.stopping[s.udid] = st, st
+	tell := func() { h.tellStopLocked(s.udid, st) }
+	if s.gate != nil {
+		s.gate = nil
+		tell()
 		return
 	}
-	udid := s.udid
-	st := &sessionStop{helper: hp, done: make(chan struct{})}
+	st.gate = h.gate.enter(gateStop, tell)
+}
+
+// tellStopLocked tells the helper to stop udid's session, now that st holds
+// the USB gate.
+func (h *Host) tellStopLocked(udid string, st *sessionStop) {
+	if st.helper.gone {
+		return // goneLocked ends st
+	}
 	st.timer = time.AfterFunc(closedWait, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -485,33 +578,57 @@ func (h *Host) stopLocked(s *source) {
 			}
 			st.helper.unconfirmed[udid]++
 			h.stoppedLocked(udid)
+			h.notifyLocked()
 		}
 	})
-	h.stopping[udid] = st
-	h.sendLocked(hp, controlOp{Op: opClose, UDID: udid})
+	h.sendLocked(st.helper, controlOp{Op: opClose, UDID: udid})
 }
 
 // closedLocked handles hp's closed for udid, which says only the UDID. The
 // helper answers every close once, so while an earlier one is unconfirmed this
 // may be its answer, and the current stop waits for the next one or for
-// closedWait.
+// closedWait. A stop the helper has not been told of is not answered yet.
 func (h *Host) closedLocked(hp *helper, udid string) {
 	if hp.unconfirmed[udid] > 0 {
 		hp.unconfirmed[udid]--
+		h.movedAt = h.cfg.now()
 		return
 	}
-	if st := h.stopping[udid]; st != nil && st.helper == hp {
+	if st := h.stopping[udid]; st != nil && st.helper == hp && st.timer != nil {
 		h.stoppedLocked(udid)
 	}
 }
 
-// stoppedLocked ends the wait for udid's session to stop.
+// stoppedLocked ends the stop of udid's session: the USB gate is free.
 func (h *Host) stoppedLocked(udid string) {
-	if st := h.stopping[udid]; st != nil {
-		st.timer.Stop()
-		delete(h.stopping, udid)
-		close(st.done)
+	st := h.stopping[udid]
+	if st == nil {
+		return
 	}
+	if st.timer != nil {
+		st.timer.Stop()
+	}
+	delete(h.stopping, udid)
+	h.movedAt = h.cfg.now()
+	st.at = h.movedAt
+	close(st.done)
+	h.gate.leave(st.gate)
+}
+
+// releaseLocked gives up s's hold of the USB gate, or its place in the queue.
+// A source whose phone the re-enumeration program is running for keeps it
+// until that ends.
+func (h *Host) releaseLocked(s *source) {
+	if s.gate == nil || s.running {
+		return
+	}
+	t := s.gate
+	s.gate = nil
+	if t.granted { // it may have opened or re-enumerated a phone
+		h.movedAt = h.cfg.now()
+	}
+	h.gate.leave(t)
+	h.notifyLocked()
 }
 
 // sendLocked writes one control line.
@@ -642,6 +759,11 @@ func (h *Host) readControl(hp *helper) {
 		case stateDevices:
 			if !hp.listed || !slices.Equal(hp.devices, st.Devices) {
 				hp.listed, hp.devices, hp.listedAt = true, st.Devices, h.cfg.now()
+				for _, s := range h.devices {
+					if s.helper == hp && s.learning != nil {
+						s.learning.list(st.Devices)
+					}
+				}
 			}
 		case stateClosed:
 			h.closedLocked(hp, st.UDID)

@@ -18,6 +18,9 @@ func Open(Phone) *Device {
 		Message: "iOS screen capture needs a macOS host with the device connected over USB"}}
 }
 
+// Alone does nothing: there is no capture to keep out of the way of.
+func Alone(context.Context, string) (release func()) { return func() {} }
+
 // Session is nil: there is no capture.
 func (d *Device) Session() *capture.Session { return nil }
 

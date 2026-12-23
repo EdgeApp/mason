@@ -83,14 +83,19 @@ type AudioFormat struct {
 // StartResult is how a device's capture start ended, as an iOS capture
 // device's Wait reports it.
 type StartResult struct {
-	// Found is true once the capture device was discovered (QuickTime:
-	// status device-found or capturing): the device has then re-enumerated
-	// on USB. A CoreDevice start leaves it false: nothing re-enumerates.
+	// Found is true once the device may have re-enumerated on USB, also when
+	// the start then failed. QuickTime sets it when the helper opened the
+	// capture device (status device-found or capturing), and when the engine
+	// re-enumerated the phone to learn its capture device, a run that timed
+	// out or was cancelled included. A CoreDevice start leaves it false:
+	// nothing re-enumerates.
 	Found bool
-	// At is when the latest of those statuses arrived.
+	// At is the latest of: when the learned phone was back on USB (or when a
+	// run ended that did not see it return), when those statuses arrived, and
+	// when the session of a start that failed had stopped.
 	At time.Time
 	// Match is how the capture matched the device once capturing:
-	// QuickTime's "serial" or "name", or "coredevice".
+	// QuickTime's "serial", "learned" or "name", or "coredevice".
 	Match string
 	// Err is nil when the device can capture, else the *Unavailable that
 	// says why it cannot.

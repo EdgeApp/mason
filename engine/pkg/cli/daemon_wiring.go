@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/capture/quicktime"
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
@@ -62,6 +63,7 @@ func daemonDeps() daemon.Deps {
 		TVInfo:             physicalTVInfo,
 		MockProps:          daemonMockProps,
 		KeptCapture:        HasKeptCapture,
+		AloneOnUSB:         quicktime.Alone,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
 		NewRemoteDriver:    newRemoteAppiumDriver,
 	}

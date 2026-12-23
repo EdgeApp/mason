@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,16 +17,18 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture/fake"
+	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 // deviceBehaviour is what the fake helper does for one device.
 type deviceBehaviour struct {
-	unavailable string // answer unavailable with this reason
-	silent      bool   // never open the device connection
-	foundOnly   bool   // send device-found, then nothing
-	frames      int    // video frames to send (default 30), then idle
-	floatAudio  bool   // send non-interleaved 32-bit float PCM, as some iPhone attaches do, instead of s16
-	brokenAudio bool   // with floatAudio, cut every audio sample short of a whole frame
+	unavailable string        // answer unavailable with this reason
+	silent      bool          // never open the device connection
+	foundOnly   bool          // send device-found, then nothing
+	startTakes  time.Duration // from device-found to capturing; a device opened during another's never captures, as on macOS
+	frames      int           // video frames to send (default 30), then idle
+	floatAudio  bool          // send non-interleaved 32-bit float PCM, as some iPhone attaches do, instead of s16
+	brokenAudio bool          // with floatAudio, cut every audio sample short of a whole frame
 }
 
 // fakeHelper speaks protocol 2 like MaestroDCapture: a control connection,
@@ -60,6 +64,7 @@ type fakeHelper struct {
 	// launch must not close the next launch's connections).
 	launchOf map[string]int
 	listed   []captureDevice // the capture devices the helper sees
+	starting int             // devices between their open and capturing
 	watched  net.Conn        // the control connection watching them, or nil
 	log      []string        // every control op, as "op udid id"
 }
@@ -174,7 +179,7 @@ func (f *fakeHelper) run(socket string, pid int) {
 			f.watched = nil
 			f.mu.Unlock()
 		case opOpen:
-			go f.device(socket, op.UDID, pid)
+			go f.device(socket, op.UDID, op.ID, pid)
 		case opClose:
 			f.closeDevice(op.UDID)
 			if !f.noClosed {
@@ -254,8 +259,14 @@ func (f *fakeHelper) kill() {
 	}
 }
 
-func (f *fakeHelper) device(socket, udid string, launch int) {
+func (f *fakeHelper) device(socket, udid, id string, launch int) {
+	f.mu.Lock()
+	listed := slices.ContainsFunc(f.listed, func(d captureDevice) bool { return d.ID == id })
+	f.mu.Unlock()
 	b := f.behaviour(udid)
+	if !listed { // MaestroDCapture looks once
+		b = deviceBehaviour{unavailable: capture.ReasonNoCaptureDevice}
+	}
 	if b.silent {
 		return
 	}
@@ -277,6 +288,19 @@ func (f *fakeHelper) device(socket, udid string, launch int) {
 	send(statusFrame(status{State: stateDeviceFound, Message: "fake device"}))
 	if b.foundOnly {
 		return
+	}
+	if b.startTakes > 0 {
+		f.mu.Lock()
+		overlaps := f.starting > 0
+		f.starting++
+		f.mu.Unlock()
+		time.Sleep(b.startTakes)
+		f.mu.Lock()
+		f.starting--
+		f.mu.Unlock()
+		if overlaps {
+			return
+		}
 	}
 	format, frames, err := fake.ParseClip(fake.Clip())
 	if err != nil {
@@ -346,6 +370,9 @@ func testHost(t *testing.T, f *fakeHelper) *Host {
 		now:            time.Now,
 		sleep:          func(time.Duration) {},
 		usb:            func() (map[string]int, error) { return map[string]int{"A": 1}, nil },
+		canLearn:       func() error { return usbreenum.ErrUnsupported },
+		lockUSB:        func() (func(), time.Time, error) { return lockUSB(filepath.Join(tmp, "usb", usbLockFile)) },
+		memory:         func() string { return filepath.Join(tmp, memoryFile) },
 		connectTimeout: 2 * time.Second,
 	})
 	t.Cleanup(func() {

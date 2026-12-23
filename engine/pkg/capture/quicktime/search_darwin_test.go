@@ -6,12 +6,14 @@ package quicktime
 // the limits are the real ones and the tests take no time.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -105,9 +107,17 @@ type rig struct {
 	usbCalls []time.Time
 	silent   chan struct{} // usbmux answers nothing until it closes
 
+	phones   []*fakePhone // phones on USB with a capture device (learn_darwin_test.go)
+	canLearn error        // why nothing can be learned here
+	program  func(ctx context.Context, p *fakePhone) error
+	memory   string        // the memory file
+	lock     string        // the Mac's USB lock
+	others   []*fakeHelper // the helpers of the Mac's other engine processes (usblock_darwin_test.go)
+
 	names     map[string]string
 	namesErr  error
 	namesHang bool
+	namesTake time.Duration // how long devicectl takes, 100 ms when 0
 	lookups   int
 }
 
@@ -116,7 +126,9 @@ func inBubble(t *testing.T, f func(r *rig)) {
 	t.Helper()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		r := &rig{t: t, f: newFakeHelper(t), start: time.Now(), usb: map[string]int{}}
+		r := &rig{t: t, f: newFakeHelper(t), start: time.Now(), usb: map[string]int{},
+			canLearn: usbreenum.ErrUnsupported, memory: filepath.Join(dir, "cache", memoryFile),
+			lock: filepath.Join(dir, "usb", usbLockFile)}
 		r.f.list()
 		r.h = newHost(hostConfig{
 			app:            func() (string, error) { return "/fake.app", nil },
@@ -124,6 +136,10 @@ func inBubble(t *testing.T, f func(r *rig)) {
 			now:            time.Now,
 			sleep:          time.Sleep,
 			usb:            r.listUSB,
+			reenumerate:    r.reenumerate,
+			canLearn:       func() error { return r.canLearn },
+			lockUSB:        func() (func(), time.Time, error) { return lockUSB(r.lock) },
+			memory:         func() string { return r.memory },
 			connectTimeout: 10 * time.Second,
 		})
 		r.h.ln, r.h.dir = noListener{}, dir
@@ -170,14 +186,14 @@ func (r *rig) phone(udid, lockdown string) Phone {
 	return Phone{UDID: udid, LockdownName: lockdown, Names: func(ctx context.Context) (map[string]string, error) {
 		r.mu.Lock()
 		r.lookups++
-		hang, names, err := r.namesHang, r.names, r.namesErr
+		hang, names, err, take := r.namesHang, r.names, r.namesErr, cmp.Or(r.namesTake, 100*time.Millisecond)
 		r.mu.Unlock()
 		if hang {
 			<-ctx.Done()
 			time.Sleep(time.Second) // it does not even heed its context
 			return nil, ctx.Err()
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(take)
 		return names, err
 	}}
 }
@@ -362,9 +378,8 @@ func TestSearch_PhoneReturns(t *testing.T) {
 	})
 }
 
-// U4: a devicectl that hangs is given up at 3 s, and the open still fails
-// at 10 s with everything it saw; the opens that ask at one moment share one
-// lookup.
+// U4: with a devicectl that hangs the open still fails at 10 s with
+// everything it saw; the opens that ask at one moment share one lookup.
 func TestSearch_NamesHang(t *testing.T) {
 	inBubble(t, func(r *rig) {
 		r.plug(udidA, udidB)
@@ -373,6 +388,36 @@ func TestSearch_NamesHang(t *testing.T) {
 		r.refused(r.phone(udidA, "Bench"), searchWait, capture.ReasonNoCaptureDevice, `("Bench")`, `"Desk" `+idB, "none has that name")
 		if r.lookups != 1 {
 			t.Errorf("%d lookups", r.lookups)
+		}
+	})
+}
+
+// On a host that cannot learn, only devicectl's names tell two phones apart: a
+// slow answer is waited for as long as the search lasts. A phone that is alone
+// waits 3 s for it.
+func TestSearch_NamesSlow(t *testing.T) {
+	inBubble(t, func(r *rig) {
+		r.plug(udidA, udidB)
+		r.names, r.namesTake = map[string]string{udidA: "Bench", udidB: "Desk"}, 6*time.Second
+		r.f.list(captureDevice{idB, "Desk"}, captureDevice{idA, "Bench"})
+		defer r.captured(r.phone(udidA, "Bench"), idA, matchName).Close()
+		if got := r.elapsed(); got < 6*time.Second || got > 6500*time.Millisecond || r.lookups != 1 {
+			t.Errorf("captured after %v with %d lookups", got, r.lookups)
+		}
+	})
+	inBubble(t, func(r *rig) {
+		r.plug(udidA, udidB)
+		r.namesHang = true
+		r.f.list(captureDevice{idB, "Desk"}, captureDevice{idA, "Bench"})
+		r.refused(r.phone(udidA, "Bench"), searchWait, capture.ReasonNoCaptureDevice, "devicectl did not confirm the name: no answer")
+	})
+	inBubble(t, func(r *rig) {
+		r.plug(udidA)
+		r.namesHang = true
+		r.f.list(captureDevice{idA, "iPhone"})
+		defer r.captured(r.phone(udidA, "iPhone"), idA, matchName).Close()
+		if got := r.elapsed(); got < namesWait || got > namesWait+time.Second {
+			t.Errorf("a lone phone captured after %v", got)
 		}
 	})
 }
@@ -502,7 +547,7 @@ func TestSearch_WatchEndsWithTheLastSearch(t *testing.T) {
 	inBubble(t, func(r *rig) {
 		r.plug(udidA, udidB)
 		serial := strings.ReplaceAll(udidA, "-", "")
-		r.f.list(captureDevice{serial, "Bench"})
+		r.at(time.Second, func() { r.f.list(captureDevice{serial, "Bench"}) })
 		a := r.h.Open(r.phone(udidA, "Bench"))
 		b := r.h.Open(r.phone(udidB, "Desk"))
 		defer b.Close()
@@ -595,32 +640,58 @@ func TestStop_NewOpenWaits(t *testing.T) {
 }
 
 // A closed that comes after closedWait gave its stop up belongs to that stop:
-// it does not end a later one of the phone.
+// it ends no later one of the phone, neither one that waits for the gate nor
+// one the helper was told of.
 func TestStop_LateClosed(t *testing.T) {
+	stopping := func(r *rig) bool {
+		synctest.Wait()
+		r.h.mu.Lock()
+		defer r.h.mu.Unlock()
+		return r.h.stopping[udidA] != nil
+	}
+	for _, told := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the next stop was sent %v", told), func(t *testing.T) {
+			inBubble(t, func(r *rig) {
+				r.plug(udidA)
+				serial := strings.ReplaceAll(udidA, "-", "")
+				r.f.list(captureDevice{serial, "iPhone"})
+				r.f.noClosed = true
+				r.captured(r.phone(udidA, "iPhone"), serial, matchSerial).Close()
+				time.Sleep(closedWait + time.Second)
+				d := r.h.Open(r.phone(udidA, "iPhone"))
+				mustCapture(t, d)
+				release := func() {}
+				if !told {
+					release = r.holdGate()
+				}
+				d.Close()
+				r.f.closed(udidA) // the first stop's
+				if !stopping(r) {
+					t.Fatal("the late closed ended the second stop")
+				}
+				release()
+				synctest.Wait()
+				if r.f.did(opClose) != 2 {
+					t.Errorf("the second stop was not sent: %s", r.f.history())
+				}
+				r.f.closed(udidA) // its own
+				if stopping(r) {
+					t.Error("its own closed did not end the second stop")
+				}
+			})
+		})
+	}
+	// Neither does one that nothing asked for.
 	inBubble(t, func(r *rig) {
-		stopping := func() bool {
-			synctest.Wait()
-			r.h.mu.Lock()
-			defer r.h.mu.Unlock()
-			return r.h.stopping[udidA] != nil
-		}
 		r.plug(udidA)
-		serial := strings.ReplaceAll(udidA, "-", "")
-		r.f.list(captureDevice{serial, "iPhone"})
-		r.f.noClosed = true
-		r.captured(r.phone(udidA, "iPhone"), serial, matchSerial).Close()
-		time.Sleep(closedWait + time.Second)
-		d := r.h.Open(r.phone(udidA, "iPhone"))
-		mustCapture(t, d)
+		r.f.list(captureDevice{idA, "iPhone"})
+		d := r.captured(r.phone(udidA, "iPhone"), idA, matchName)
+		release := r.holdGate()
 		d.Close()
-		r.f.closed(udidA) // the first stop's
-		if !stopping() {
-			t.Fatal("the late closed ended the second stop")
+		if r.f.closed(udidA); !stopping(r) {
+			t.Error("a closed ended a stop the helper was not told of")
 		}
-		r.f.closed(udidA) // its own
-		if stopping() {
-			t.Error("its own closed did not end the second stop")
-		}
+		release()
 	})
 }
 

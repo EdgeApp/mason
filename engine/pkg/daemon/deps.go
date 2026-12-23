@@ -80,6 +80,10 @@ type Deps struct {
 	// that prepares devices never re-enumerates that phone. nil means
 	// none is.
 	KeptCapture func(udid string) bool
+	// AloneOnUSB keeps every screen capture's start, stop and learning run
+	// off USB while a hub re-enumerates the iPhone udid, until release. It
+	// waits a bounded time for those under way. nil means nothing needs it.
+	AloneOnUSB func(ctx context.Context, udid string) (release func())
 
 	// Providers maps a cloud provider's name ("devicefarm") to its
 	// constructor (cloud.go). A plain daemon constructs a provider on first
