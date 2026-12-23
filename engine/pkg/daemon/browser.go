@@ -71,7 +71,9 @@ func (a BrowserAttach) Apply(cfg AttachConfig) AttachConfig {
 // BrowserProbe is the last probe's result, as GET /v1/host/browsers
 // answers it: the cdp driver's ProbeResult, field for field. State is ok,
 // noBrowser, failed, or checking while a probe runs (beside the last
-// result's capabilities).
+// result's capabilities). Inconclusive marks a probe that timed out before
+// it confirmed the GPU; the pool answers one only when it has no earlier
+// probe that found a browser.
 type BrowserProbe struct {
 	State       string    `json:"state"`
 	Source      string    `json:"source,omitempty"`
@@ -85,6 +87,8 @@ type BrowserProbe struct {
 	Fingerprint string    `json:"fingerprint,omitempty"`
 	CheckedAt   time.Time `json:"checkedAt,omitzero"`
 	Error       string    `json:"error,omitempty"`
+
+	Inconclusive bool `json:"inconclusive,omitempty"`
 }
 
 // BrowsersState is the pool's state: the probe (nil before the first one,

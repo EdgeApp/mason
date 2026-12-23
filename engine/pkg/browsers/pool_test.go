@@ -474,3 +474,213 @@ func TestPool_LastOKSurvivesRestart(t *testing.T) {
 		t.Fatal("a failed probe in the ok file attached")
 	}
 }
+
+var allNames = []string{"generic", "gpu", "videoDecode", "hevc"}
+
+// timedOutProbes are the two shapes of an inconclusive probe: no launch
+// answered, and a browser found whose page read timed out.
+func timedOutProbes() map[string]cdp.ProbeResult {
+	const deadline = "context deadline exceeded"
+	return map[string]cdp.ProbeResult{
+		"failed": {State: cdp.ProbeFailed, Inconclusive: true, Error: "launch chrome: " + deadline, CheckedAt: time.Now()},
+		"ok": {State: cdp.ProbeOK, Browser: "Chrome/159.0", Binary: "/bin/chrome", Fingerprint: "Chrome/159.0|busy", Inconclusive: true,
+			Error: "the probe page failed: " + deadline, CheckedAt: time.Now()},
+	}
+}
+
+// storeProbe writes r as home's file name, as the pool would.
+func storeProbe(t *testing.T, home, name string, r cdp.ProbeResult) {
+	t.Helper()
+	p := New(Options{Home: home})
+	defer p.Close()
+	if err := p.save(filepath.Join(home, name), r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, home, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(home, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// U11 (EdgeApp/mason#108): an inconclusive probe never replaces a probe
+// that found a browser.
+func TestBusyProbe_KeepsLastOK(t *testing.T) {
+	ok := macProbe("Chrome/158.0|mac")
+	ok.CheckedAt = time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	for shape, timedOut := range timedOutProbes() {
+		// start is a pool over stored (none: only the ok file), whose
+		// every probe is timedOut.
+		start := func(t *testing.T, stored *cdp.ProbeResult) (*Pool, *logs, *atomic.Int32, string) {
+			t.Helper()
+			home := t.TempDir()
+			storeProbe(t, home, LastOKFile, ok)
+			if stored != nil {
+				storeProbe(t, home, ProbeFile, *stored)
+			}
+			l, changed := &logs{}, &atomic.Int32{}
+			p := New(Options{Home: home, Logf: l.logf, Changed: func() { changed.Add(1) },
+				Probe: func(context.Context, cdp.ProbeOptions) cdp.ProbeResult { return timedOut }})
+			t.Cleanup(p.Close)
+			p.Start(context.Background())
+			return p, l, changed, home
+		}
+		// keptOK fails unless the pool answers the ok probe and still
+		// holds it, in memory and on disk.
+		keptOK := func(t *testing.T, p *Pool, l *logs, home, okFile string) {
+			t.Helper()
+			st := p.State()
+			if !slices.Equal(st.Supported, allNames) || st.Probe.State != cdp.ProbeOK || !st.Probe.CheckedAt.Equal(ok.CheckedAt) ||
+				st.Probe.Error != "" || st.Probe.Inconclusive {
+				t.Fatalf("state = %+v, probe %+v", st, st.Probe)
+			}
+			p.mu.Lock()
+			lastOK, lastGPU := p.lastOK, p.lastGPU
+			p.mu.Unlock()
+			if lastOK.Fingerprint != ok.Fingerprint || lastGPU.Fingerprint != ok.Fingerprint || readFile(t, home, LastOKFile) != okFile {
+				t.Fatalf("the last ok probe changed: %+v, %+v", lastOK, lastGPU)
+			}
+			if !l.has(timedOut.Error + "; keeping the sets of the probe from 2026-12-20T09:00:00Z") {
+				t.Fatalf("log = %v", l.lines)
+			}
+		}
+
+		t.Run(shape+"/a conclusive ok probe stays", func(t *testing.T) {
+			p, l, changed, home := start(t, &ok)
+			before, okFile := readFile(t, home, ProbeFile), readFile(t, home, LastOKFile)
+			for _, probe := range []func(){func() { p.Observe("Chrome/159.0|mac") }, func() { p.Check() }} {
+				probe()
+				waitIdle(t, p)
+				keptOK(t, p, l, home, okFile)
+			}
+			if readFile(t, home, ProbeFile) != before || changed.Load() != 0 {
+				t.Fatalf("the stored probe changed, or Changed ran %d times", changed.Load())
+			}
+		})
+
+		legacy := cdp.ProbeResult{State: cdp.ProbeFailed, Error: "launch chrome: context deadline exceeded"}
+		for name, stored := range map[string]*cdp.ProbeResult{
+			"an inconclusive probe gives way":      &timedOut,
+			"an older engine's timeout gives way":  &legacy,
+			"a lost stored probe is written again": nil,
+		} {
+			t.Run(shape+"/"+name, func(t *testing.T) {
+				t.Setenv(EnvStartProbe, "")
+				p, l, changed, home := start(t, stored)
+				if shape == "ok" && stored == &timedOut {
+					// Start takes an ok stored probe as the last ok one;
+					// here the ok file's stands, as within one run.
+					p.mu.Lock()
+					p.lastOK, p.lastGPU = &ok, &ok
+					p.mu.Unlock()
+				}
+				okFile := readFile(t, home, LastOKFile)
+				p.Ready()
+				waitIdle(t, p)
+				keptOK(t, p, l, home, okFile)
+				p.Check()
+				waitIdle(t, p)
+				if readFile(t, home, ProbeFile) != okFile || changed.Load() != 1 {
+					t.Fatalf("stored %s, Changed ran %d times", readFile(t, home, ProbeFile), changed.Load())
+				}
+			})
+		}
+
+		t.Run(shape+"/a conclusive failure stays", func(t *testing.T) {
+			failed := cdp.ProbeResult{State: cdp.ProbeFailed, Error: "chrome crashed"}
+			p, _, changed, home := start(t, &failed)
+			before := readFile(t, home, ProbeFile)
+			p.Check()
+			waitIdle(t, p)
+			if st := p.State(); len(st.Supported) != 0 || st.Probe.Error != "chrome crashed" || changed.Load() != 0 || readFile(t, home, ProbeFile) != before {
+				t.Fatalf("state = %+v, Changed ran %d times", st, changed.Load())
+			}
+		})
+
+		t.Run(shape+"/with no ok probe it is stored", func(t *testing.T) {
+			home := t.TempDir()
+			p, _ := newPool(t, home, netshape.Browsers{}, func(context.Context, cdp.ProbeOptions) cdp.ProbeResult { return timedOut })
+			p.Check()
+			waitIdle(t, p)
+			if st := p.State(); st.Probe == nil || st.Probe.State != timedOut.State || !st.Probe.Inconclusive || !strings.Contains(readFile(t, home, ProbeFile), `"inconclusive": true`) {
+				t.Fatalf("state = %+v", st)
+			}
+		})
+	}
+}
+
+// U11: a browser that reports the same fingerprint, or version, starts no
+// other probe for inconclusiveBackoff after an inconclusive one.
+func TestBusyProbe_Backoff(t *testing.T) {
+	home := t.TempDir()
+	storeProbe(t, home, ProbeFile, macProbe("Chrome/158.0|mac"))
+	var mu sync.Mutex
+	now, result := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), timedOutProbes()["failed"]
+	var calls int32
+	p := New(Options{Home: home, Logf: t.Logf,
+		Now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		Probe: func(context.Context, cdp.ProbeOptions) cdp.ProbeResult {
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			return result
+		}})
+	defer p.Close()
+	p.Start(context.Background())
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	step := func(what string, probe func(), want int32) {
+		t.Helper()
+		probe()
+		waitIdle(t, p)
+		mu.Lock()
+		defer mu.Unlock()
+		if calls != want {
+			t.Fatalf("%s: %d probes, want %d", what, calls, want)
+		}
+	}
+	gpu := func() { p.Observe("Chrome/159.0|mac") }
+	generic := func() { p.ObserveVersion("Chrome/159.0") }
+	step("a new fingerprint", gpu, 1)
+	step("the same fingerprint", gpu, 1)
+	step("its version, from a Generic browser", generic, 1)
+	step("Re-check inside the backoff", func() { p.Check() }, 2)
+	step("the same fingerprint after Re-check", gpu, 2)
+	advance(inconclusiveBackoff - time.Second)
+	step("just inside the backoff", gpu, 2)
+	advance(time.Second)
+	step("after the backoff", gpu, 3)
+	step("another fingerprint", func() { p.Observe("Chrome/160.0|mac") }, 4)
+	step("another version", generic, 5)
+	step("the same version", generic, 5)
+	advance(inconclusiveBackoff)
+	step("the version after the backoff", generic, 6)
+
+	// A conclusive probe clears the record.
+	mu.Lock()
+	result = macProbe("Chrome/158.0|mac")
+	mu.Unlock()
+	step("a conclusive Re-check", func() { p.Check() }, 7)
+	step("the same version, no longer held off", generic, 8)
+}
+
+// U12: a probe that ran to its end and found no HEVC withdraws the set.
+func TestBusyProbe_ConclusiveWithdraws(t *testing.T) {
+	home := t.TempDir()
+	storeProbe(t, home, ProbeFile, macProbe("fp-1"))
+	less := macProbe("fp-2")
+	less.HEVC = false
+	var changed atomic.Int32
+	p := New(Options{Home: home, Logf: t.Logf, Changed: func() { changed.Add(1) },
+		Probe: func(context.Context, cdp.ProbeOptions) cdp.ProbeResult { return less }})
+	defer p.Close()
+	p.Start(context.Background())
+	p.Observe("fp-2")
+	waitIdle(t, p)
+	if st := p.State(); !slices.Equal(st.Supported, allNames[:3]) || st.Probe.Fingerprint != "fp-2" || changed.Load() != 1 {
+		t.Fatalf("state = %+v, Changed ran %d times", st, changed.Load())
+	}
+}
