@@ -1046,6 +1046,10 @@ func (m *Mesh) fanoutTo(ctx context.Context, path, query string, peers map[strin
 	return m.fanoutLinks(ctx, links, path, query, "", "", m.cfg.CacheFor)
 }
 
+// uncached is the maxAge of an answer that is neither read from the
+// fan-out cache nor kept in it.
+const uncached = time.Duration(-1)
+
 // An answer younger than maxAge is taken from the cache.
 func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner string, maxAge time.Duration) []fanoutResult {
 	return m.fanoutLinks(ctx, m.linked(), path, query, lease, owner, maxAge)
@@ -1097,7 +1101,7 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 			}
 			res.err = err
 			out[i] = res
-			if err == nil && !private {
+			if err == nil && !private && maxAge != uncached {
 				m.cache.put(key, res)
 			}
 		}(i, l, key)
@@ -1271,11 +1275,40 @@ func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResul
 // listLeases merges this hub's leases with every peer's. A request with
 // Cache-Control: no-cache asks every peer now: a lease released through
 // another hub is otherwise still listed for up to CacheFor.
+//
+// A mine=1 listing holds the caller's own leases alone. Each peer filters
+// its own, and what it answers is filtered again here: a peer one release
+// older ignores mine and answers with everyone's. It is never cached: the
+// cache's key does not tell one holder session from another, and a client
+// asks to see a lease it has just taken. With a device of another hub, only
+// that hub is asked.
 func (rt *router) listLeases(w http.ResponseWriter, r *http.Request) {
+	q := daemon.ParseLeaseQuery(r.URL.Query())
+	if q.Mine {
+		if _, h := splitID(q.Device); h != "" && h != rt.m.cfg.Name {
+			l, e := rt.m.link(h)
+			if e != nil {
+				writeError(w, 0, e)
+				return
+			}
+			out := daemon.LeasesResult{Envelope: daemon.Envelope{OK: true}, Leases: []daemon.Lease{}, Mine: true}
+			rt.addPeerLeases(r, &out, q, []*Link{l})
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+	}
 	rec := rt.localCapture(r)
 	var out daemon.LeasesResult
 	if rec.status != http.StatusOK || json.Unmarshal(rec.buf.Bytes(), &out) != nil {
 		rec.copyTo(w)
+		return
+	}
+	if q.Mine {
+		if _, h := splitID(q.Device); h == "" {
+			rt.addPeerLeases(r, &out, q, rt.m.linked())
+			out.Unreachable = append(out.Unreachable, rt.m.down()...)
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	maxAge := rt.m.cfg.CacheFor
@@ -1297,6 +1330,35 @@ func (rt *router) listLeases(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Unreachable = append(out.Unreachable, rt.m.down()...)
 	writeJSON(w, http.StatusOK, out)
+}
+
+// addPeerLeases adds to out the caller's own leases on the hubs of links.
+func (rt *router) addPeerLeases(r *http.Request, out *daemon.LeasesResult, q daemon.LeaseQuery, links []*Link) {
+	p := daemon.RequestPrincipal(r.Context())
+	if q.Holder == "" {
+		// How a peer describes this caller, on the leases it took through
+		// this hub without a holder text.
+		q.Holder = "remote " + principal(r, rt.m.cfg.Name) + " via hub " + rt.m.cfg.Name
+	}
+	query := url.Values{"scope": {"local"}, "mine": {"1"}, "holder": {q.Holder}}
+	if q.Device != "" {
+		query.Set("device", q.Device)
+	}
+	for _, res := range rt.m.fanoutLinks(r.Context(), links, "/v1/leases", query.Encode(), "", "", uncached) {
+		var ls daemon.LeasesResult
+		if res.err == nil {
+			res.err = json.Unmarshal(res.body, &ls)
+		}
+		if res.err != nil {
+			out.Unreachable = append(out.Unreachable, daemon.UnreachablePeer{Hub: res.hub, Error: res.err.Error()})
+			continue
+		}
+		for _, l := range ls.Leases {
+			if q.Keeps(l, p, res.hub) {
+				out.Leases = append(out.Leases, l)
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

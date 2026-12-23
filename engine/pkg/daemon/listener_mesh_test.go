@@ -63,6 +63,25 @@ func TestListener_MeshCaller(t *testing.T) {
 	if f := (&Principal{Sub: "s", Role: "r", Perms: []string{"x"}, Node: "n"}).Forward("e"); f.Sub != "s" || f.Entry != "e" || f.Perms[0] != "x" {
 		t.Fatalf("Forward: %+v", f)
 	}
+	// The holder id crosses with the principal, in the frame's JSON; an
+	// older peer's frame has none, and a malformed one is dropped.
+	const hid = "hs_0123456789abcdefghijklmnop"
+	for frame, want := range map[string]string{
+		`{"sub":"key:7","role":"developer","perms":[],"entry":"a","hid":"` + hid + `"}`: hid,
+		`{"sub":"key:7","role":"developer","perms":[],"entry":"a"}`:                     "",
+		`{"sub":"key:7","role":"developer","perms":[],"entry":"a","hid":"hs_X"}`:        "",
+	} {
+		var fp ForwardedPrincipal
+		if err := json.Unmarshal([]byte(frame), &fp); err != nil {
+			t.Fatal(err)
+		}
+		if code := call(&fp, ""); code != 200 || p.HolderID != want {
+			t.Fatalf("%s: %d, holder id %q", frame, code, p.HolderID)
+		}
+	}
+	if f := (&Principal{Sub: "s", HolderID: hid}).Forward("e"); f.HolderID != hid {
+		t.Fatalf("Forward: %+v", f)
+	}
 	if ForwardedPrincipalFrom(context.Background()) != nil || RequestPrincipal(context.Background()) != nil {
 		t.Fatal("empty context")
 	}

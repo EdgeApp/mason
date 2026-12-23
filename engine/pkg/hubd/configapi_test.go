@@ -287,7 +287,7 @@ func TestConfigRemoveStaleAdmissions(t *testing.T) {
 						_, e = env.s.reserveDeviceLocked(true, d, "Grace", env.clock.now().Add(time.Minute), 10)
 						env.s.leaseMu.Unlock()
 					} else {
-						_, e = env.s.leaseDevice(true, d, "Ada", 10, claimNone)
+						_, e = env.s.leaseDevice(true, d, leaseOwner{holder: "Ada"}, 10, claimNone)
 					}
 					result <- e
 				}()
@@ -391,7 +391,7 @@ func TestConfigRemoveHoldsAdmissionDuringTeardown(t *testing.T) {
 	env.s.leaseMu.Lock()
 	_, reserveErr := env.s.reserveDeviceLocked(true, d, "next", env.clock.now().Add(time.Minute), 10)
 	env.s.leaseMu.Unlock()
-	_, grantErr := env.s.leaseDevice(true, d, "next", 10, claimNone)
+	_, grantErr := env.s.leaseDevice(true, d, leaseOwner{holder: "next"}, 10, claimNone)
 	other, otherErr := env.remote.AcquireLease(context.Background(), daemon.LeaseRequest{Device: "mock-1"})
 	close(resume)
 	<-done
