@@ -15,9 +15,9 @@ import (
 
 func shortCleanup(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := cleanupBound
-	cleanupBound = d
-	t.Cleanup(func() { cleanupBound = old })
+	old, oldEnd := cleanupBound, emulationEndBound
+	cleanupBound, emulationEndBound = d, d
+	t.Cleanup(func() { cleanupBound, emulationEndBound = old, oldEnd })
 }
 
 func TestCleanup_ResetsWhatTheSessionShaped(t *testing.T) {

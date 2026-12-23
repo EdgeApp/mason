@@ -283,6 +283,7 @@ func isStepType(key string) bool {
 		StepSetStatusBar, StepKeyboardVisible, StepStartSampler, StepStopSampler, // maestro-d
 		StepSetDisplayDensity, StepResetDisplayDensity, // maestro-d
 		StepSetTextSize, StepResetTextSize, // maestro-d
+		StepSetDeviceEmulation, StepResetDeviceEmulation, StepGetDeviceEmulation, // maestro-d
 		StepHoverOn, StepHoldOn, StepDragPath, // maestro-d
 		StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp, // maestro-d
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
@@ -771,6 +772,18 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 
 	case StepResetTextSize: // maestro-d (device_steps.go)
 		return &ResetTextSizeStep{BaseStep: BaseStep{StepType: stepType}}, nil
+
+	case StepSetDeviceEmulation: // maestro-d (device_emulation.go)
+		var s SetDeviceEmulationStep
+		return decodeSetDeviceEmulation(&s, valueNode, sourcePath)
+
+	case StepResetDeviceEmulation: // maestro-d (device_emulation.go)
+		var s ResetDeviceEmulationStep
+		return decodeResetDeviceEmulation(&s, valueNode, sourcePath)
+
+	case StepGetDeviceEmulation: // maestro-d (device_emulation.go)
+		var s GetDeviceEmulationStep
+		return decodeGetDeviceEmulation(&s, valueNode, sourcePath)
 
 	case StepHoverOn: // maestro-d (pointer_steps.go)
 		var s HoverOnStep

@@ -110,6 +110,7 @@ var stepTypeOrder = []StepType{
 	StepSetStatusBar, StepKeyboardVisible, StepStartSampler, StepStopSampler,
 	StepSetDisplayDensity, StepResetDisplayDensity,
 	StepSetTextSize, StepResetTextSize,
+	StepSetDeviceEmulation, StepResetDeviceEmulation, StepGetDeviceEmulation,
 	StepHoverOn, StepHoldOn, StepDragPath,
 	StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp,
 	StepMoveMouse, StepClickOn, StepScrollAt,

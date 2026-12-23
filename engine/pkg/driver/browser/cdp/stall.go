@@ -89,7 +89,16 @@ type stuckStep struct {
 type stallGuard struct {
 	mu         sync.Mutex
 	stuck      *stuckStep
+	did        string // what the running step has already done, for its stall's error
 	noEvidence atomic.Bool
+}
+
+// setDid notes what the running step has done that a caller must know of if
+// the step stalls now.
+func (g *stallGuard) setDid(what string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.did = what
 }
 
 // SetStallEvidence implements core.StallEvidenceSwitch.
@@ -151,6 +160,12 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 	}
 	if isHoldingNavigation(step) {
 		ms += pageReadyWaitMs
+	}
+	switch step.(type) {
+	case *flow.SetDeviceEmulationStep, *flow.ResetDeviceEmulationStep, *flow.OpenTabStep, *flow.SwitchTabStep, *flow.CloseTabStep:
+		if d.emulation.emulating() {
+			ms += int(otherTabWait / time.Millisecond) // the other tabs' clears (emulation.go)
+		}
 	}
 	finds, fields := waitFields(reflect.ValueOf(step))
 	for _, optional := range finds {
@@ -289,7 +304,7 @@ func (d *Driver) watch(step flow.Step, run func() *core.CommandResult) *core.Com
 	}
 	start := time.Now()
 	if behind, ok := d.waitStuck(limit); !ok {
-		return d.stallResult(name, time.Since(start), behind.name, behind.target)
+		return d.stallResult(&core.StallError{Step: name, Elapsed: time.Since(start), Behind: behind.name}, behind.target)
 	}
 	if unbounded {
 		r := run()
@@ -300,6 +315,7 @@ func (d *Driver) watch(step flow.Step, run func() *core.CommandResult) *core.Com
 	}
 	// No step runs beside this one now: its page is read before it starts.
 	target := d.pageTarget()
+	d.stall.setDid("")
 	ch := make(chan stepOutcome, 1)
 	done := make(chan struct{})
 	go func() {
@@ -342,9 +358,10 @@ func (d *Driver) watch(step flow.Step, run func() *core.CommandResult) *core.Com
 		}
 		d.stall.mu.Lock()
 		d.stall.stuck = &stuckStep{name: name, target: target, done: done}
+		did := d.stall.did
 		d.stall.mu.Unlock()
 		log.Printf("[browser] %s stalled: no answer after %s (its waits plus the %s stall limit)", name, limit, d.stallLimit())
-		return d.stallResult(name, time.Since(start), "", target)
+		return d.stallResult(&core.StallError{Step: name, Elapsed: time.Since(start), Did: did}, target)
 	}
 }
 
@@ -385,18 +402,16 @@ func (d *Driver) stalledRead(what string) error {
 	return nil
 }
 
-// stallResult is the failed result of a stall, with its evidence: the
+// stallResult is the failed result of the stall err, with its evidence: the
 // capture of target's window and the screen, or, with the capture off, an
 // empty Stalled one.
-func (d *Driver) stallResult(name string, elapsed time.Duration, behind string, target proto.TargetTargetID) *core.CommandResult {
+func (d *Driver) stallResult(err *core.StallError, target proto.TargetTargetID) *core.CommandResult {
 	ev := &core.StallEvidence{}
-	captured := ""
 	if !d.stall.noEvidence.Load() {
 		ev = d.captureEvidence(target)
-		captured = capturedClause(ev)
+		err.Captured = capturedClause(ev)
 	}
 	ev.Stalled = true
-	err := &core.StallError{Step: name, Elapsed: elapsed, Behind: behind, Captured: captured}
 	return &core.CommandResult{Success: false, Error: err, Message: err.Error(), Evidence: ev}
 }
 

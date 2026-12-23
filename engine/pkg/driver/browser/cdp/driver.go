@@ -174,6 +174,10 @@ type Driver struct {
 	// maestro-d: the stall watchdog (stall.go)
 	stall stallGuard
 
+	// maestro-d: what setDeviceEmulation and setDarkMode have in force
+	// (emulation.go)
+	emulation emulation
+
 	closeOnce sync.Once
 	closeErr  error
 }

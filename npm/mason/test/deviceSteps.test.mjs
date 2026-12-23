@@ -435,6 +435,52 @@ describe('JavaScript dialogs', () => {
   })
 })
 
+describe('device emulation', () => {
+  test('set, reset and get post their own bodies and answer the state in force', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const params = {
+      timezone: 'America/New_York',
+      mediaFeatures: { 'prefers-reduced-motion': 'reduce' },
+      touch: { enabled: true },
+    }
+    const state = { ...params, touch: { enabled: true, maxTouchPoints: 5 } }
+    answers.setDeviceEmulation = { data: state }
+    answers.getDeviceEmulation = { data: state }
+    answers.resetDeviceEmulation = { data: { mediaFeatures: {} } }
+    assert.deepEqual((await dev.setDeviceEmulation(params)).data, state)
+    assert.deepEqual((await dev.getDeviceEmulation()).data, state)
+    await dev.resetDeviceEmulation({ keys: ['timezone', 'prefers-contrast'] })
+    assert.deepEqual((await dev.resetDeviceEmulation()).data, {
+      mediaFeatures: {},
+    })
+    const sent = (name) =>
+      requests
+        .filter((r) => r.url.endsWith(`/commands/${name}`))
+        .map((r) => r.body)
+    assert.deepEqual(sent('setDeviceEmulation'), [params])
+    assert.deepEqual(sent('getDeviceEmulation'), [null])
+    assert.deepEqual(sent('resetDeviceEmulation'), [
+      { keys: ['timezone', 'prefers-contrast'] },
+      null,
+    ])
+    const message =
+      'setDeviceEmulation: this android device cannot emulate touch; nothing was changed'
+    answers.setDeviceEmulation = {
+      status: 501,
+      exitCode: 6,
+      error: { code: 'UNSUPPORTED', message },
+    }
+    await assert.rejects(
+      () => dev.setDeviceEmulation({ touch: { enabled: true } }),
+      (err) =>
+        isMasonError(err, 'UNSUPPORTED') &&
+        err.message.includes('cannot emulate touch'),
+    )
+    md.close()
+  })
+})
+
 describe('createDevice hub', () => {
   test('an Android create names its hub beside the spec, as iOS does', async () => {
     const md = await connect()

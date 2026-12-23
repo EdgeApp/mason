@@ -68,6 +68,7 @@ var valueOptional = map[string]bool{
 	"takeScreenshot": true, "scroll": true, "eraseText": true,
 	"waitForAnimationToEnd": true, "startRecording": true, "stopRecording": true,
 	"setTrafficShape":       true, // every field defaults: no flags sends the unshaped shape
+	"resetDeviceEmulation":  true, // maestro-d: resets every key
 	"assertNoDefectsWithAI": true, // maestro-d: its assertion is built in, and its options default
 	"pointerUp":             true, // maestro-d: releases the held pointer where it is
 }

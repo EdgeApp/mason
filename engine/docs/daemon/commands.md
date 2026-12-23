@@ -46,6 +46,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`extractTextWithAI`](#extracttextwithai) | — | Uses AI to extract text from screen. |
 | [`getConsoleLogs`](#getconsolelogs) | `output` | Retrieves captured browser console logs as JSON. |
 | [`getCookies`](#getcookies) | `output` | Retrieves browser cookies and stores them as JSON. |
+| [`getDeviceEmulation`](#getdeviceemulation) | _none_ | Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it. |
 | [`grantPermissions`](#grantpermissions) | — | Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones. |
 | [`hideKeyboard`](#hidekeyboard) | _none_ | Hides the keyboard. |
 | [`holdOn`](#holdon) | `text` | Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS. |
@@ -77,6 +78,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`pressKey`](#presskey) | `key` | Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field. |
 | [`removeMedia`](#removemedia) | _none_ | Clears media added by addMedia (Android: MediaStore index). |
 | [`repeat`](#repeat) | — | Repeats steps. |
+| [`resetDeviceEmulation`](#resetdeviceemulation) | — | Puts settings setDeviceEmulation, setDarkMode or toggleDarkMode changed back to what the device had before the session: the keys named, or every key. A key that is not set, or that the device cannot emulate, is no error. It answers the emulation still in force. |
 | [`resetDisplayDensity`](#resetdisplaydensity) | _none_ | Puts an Android device's display density back to its physical one (wm density reset). |
 | [`resetPermissions`](#resetpermissions) | _none_ | Resets all browser permissions. |
 | [`resetTextSize`](#resettextsize) | _none_ | Puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument. |
@@ -95,6 +97,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`setClipboard`](#setclipboard) | `text` | Sets the clipboard to a specific text value. |
 | [`setCookies`](#setcookies) | — | Sets browser cookies via CDP. |
 | [`setDarkMode`](#setdarkmode) | `enabled` | Switches the system UI between dark and light appearance. |
+| [`setDeviceEmulation`](#setdeviceemulation) | — | Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current; any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with the browser's setDarkMode and toggleDarkMode. |
 | [`setDisplayDensity`](#setdisplaydensity) | `density` | Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED. |
 | [`setLocation`](#setlocation) | — | Sets device location. |
 | [`setNetworkConditions`](#setnetworkconditions) | — | Simulates network throttling or offline mode. |
@@ -971,6 +974,24 @@ await m.getCookies({ output: '<output>', … })
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `output` | `string` | Variable name to store JSON result |
 
+## `getDeviceEmulation`
+
+Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it.
+
+```sh
+maestro-d getDeviceEmulation
+```
+```js
+await m.getDeviceEmulation()
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
 ## `grantPermissions`
 
 Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones.
@@ -1779,6 +1800,25 @@ Nested steps (`commands:` / `steps:`) are given as a YAML list or JSON array; th
 | `while` | `Condition` |  |
 | `commands` | `Step[]` | Steps to repeat |
 
+## `resetDeviceEmulation`
+
+Puts settings setDeviceEmulation, setDarkMode or toggleDarkMode changed back to what the device had before the session: the keys named, or every key. A key that is not set, or that the device cannot emulate, is no error. It answers the emulation still in force.
+
+```sh
+maestro-d resetDeviceEmulation --key value […]
+```
+```js
+await m.resetDeviceEmulation({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `keys` | `(DeviceEmulationKey | WithVariable)[]` | What to reset (default: everything): timezone, locale, media, touch, safeAreaInsets, mediaFeatures (all of them) or one media feature's name; ${VAR} allowed |
+
 ## `resetDisplayDensity`
 
 Puts an Android device's display density back to its physical one (wm density reset).
@@ -2169,6 +2209,31 @@ await m.setDarkMode({ enabled: '<enabled>', … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `enabled` | `unknown` |  |
+
+## `setDeviceEmulation`
+
+Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current; any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with the browser's setDarkMode and toggleDarkMode.
+
+```sh
+maestro-d setDeviceEmulation --key value […]
+```
+```js
+await m.setDeviceEmulation({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `timezone` | `string` | IANA time zone (America/New_York); ${VAR} allowed |
+| `locale` | `string` | BCP 47 language tag (en-GB): Intl, navigator.language(s) and Accept-Language; ${VAR} allowed |
+| `appId` | `string` | The app a per-app locale goes to (default: the app under test), refused without a locale; ${VAR} allowed. The browser has none and ignores it |
+| `mediaFeatures` | `DeviceMediaFeaturesInput` | Media features by name: prefers-reduced-motion (reduce, no-preference), prefers-contrast (more, less, custom, no-preference), prefers-color-scheme (dark, light), forced-colors (active, none); ${VAR} allowed in a value |
+| `media` | `string` | CSS media type: screen or print; ${VAR} allowed |
+| `touch` | `TouchEmulation` | Touch screen: {enabled, maxTouchPoints} (maxTouchPoints 1–16, default 5) |
+| `safeAreaInsets` | `SafeAreaInsets` | env(safe-area-inset-*) in CSS pixels: {top, bottom, left, right}, one left out is 0 |
 
 ## `setDisplayDensity`
 

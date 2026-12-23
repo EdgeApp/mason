@@ -17,7 +17,10 @@
 //     [MAESTRO_D_HUB_PORTS=<two free ports, default 7520,7521>] \
 //     node e2e/browserDevices.e2e.ts [--only B1,B3,…]
 //
-// B5 streams a browser on B live through A for 8 s.
+// B5 streams a browser on B live through A for 8 s. B6 leases a browser on
+// B through A, emulates every device setting (setDeviceEmulation) on its
+// page and in a new tab, resets, and sets them again before the release: the
+// next lease of that browser has none of them.
 //
 // The test page is served from this machine, whose own addresses a remote
 // caller's browser device never reaches, so the hubs start with the test
@@ -701,6 +704,90 @@ scenario('B5', async () => {
   )
   await call(`${m.id}.release()`, async () => await m.release())
   delete held.stream
+})
+
+scenario('B6', async () => {
+  // What a page sees of the emulated settings.
+  const read = `const o = Intl.DateTimeFormat().resolvedOptions()
+const on = (q) => matchMedia(q).matches
+const box = document.createElement('div')
+box.style.cssText = 'position:fixed;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)'
+document.body.append(box)
+const insets = getComputedStyle(box).padding
+box.remove()
+return JSON.stringify({ zone: o.timeZone, locale: o.locale, languages: navigator.languages.join(), motion: on('(prefers-reduced-motion: reduce)'), contrast: on('(prefers-contrast: more)'), dark: on('(prefers-color-scheme: dark)'), forced: on('(forced-colors: active)'), print: on('print'), coarse: on('(pointer: coarse)'), points: navigator.maxTouchPoints, insets })`
+  const everyKey = {
+    timezone: 'America/New_York',
+    locale: 'en-GB',
+    mediaFeatures: {
+      'prefers-reduced-motion': 'reduce',
+      'prefers-contrast': 'more',
+      'prefers-color-scheme': 'dark',
+      'forced-colors': 'active',
+    },
+    media: 'print',
+    touch: { enabled: true, maxTouchPoints: 5 },
+    safeAreaInsets: { top: 59, bottom: 34, left: 0, right: 0 },
+  }
+  const emulated = {
+    zone: 'America/New_York',
+    locale: 'en-GB',
+    languages: 'en-GB,en',
+    motion: true,
+    contrast: true,
+    dark: true,
+    forced: true,
+    print: true,
+    coarse: true,
+    points: 5,
+    insets: '59px 0px 34px',
+  }
+  const nothing = { mediaFeatures: {} }
+  const reading = async (): Promise<unknown> =>
+    await call(`${held.emulation.id}.evalBrowserScript(<the page>)`, async () =>
+      JSON.parse(
+        (await held.emulation.evalBrowserScript({ script: read }))
+          .data as string,
+      ),
+    )
+  const step = async (name: string, params?: unknown): Promise<unknown> =>
+    await call(
+      `${held.emulation.id}.${name}(${params === undefined ? '' : JSON.stringify(params)})`,
+      async () => (await held.emulation[name](params)).data,
+    )
+  const lease = async (device?: string): Promise<string> => {
+    const what =
+      device === undefined ? { select: { platform: 'web' } } : { device }
+    show(`lease(${JSON.stringify(what)})`)
+    held.emulation = await md.lease(what)
+    console.log(`  got ${held.emulation.id}`)
+    await step('openLink', pageURL)
+    return held.emulation.id as string
+  }
+
+  // Run alone, B6 comes before the hubs' probes have listed the browsers.
+  for (let i = 0; i < 120; i++) {
+    const list: Array<{ id: string }> = await md.devices({ platform: 'web' })
+    if (Object.keys(want).every((w) => list.some((d) => d.id === w))) break
+    await sleep(1000)
+  }
+  const id = await lease()
+  assert.match(id, /@b$/, 'the browser is on B')
+  const first = await reading()
+  assert.deepEqual(await step('setDeviceEmulation', everyKey), everyKey)
+  assert.deepEqual(await reading(), emulated)
+  await step('openTab', { url: pageURL })
+  assert.deepEqual(await reading(), emulated, 'the new tab')
+  assert.deepEqual(await step('resetDeviceEmulation'), nothing)
+  assert.deepEqual(await reading(), first, 'after the reset')
+  await step('setDeviceEmulation', everyKey)
+  await call(`${id}.release()`, async () => await held.emulation.release())
+
+  assert.equal(await lease(id), id)
+  assert.deepEqual(await step('getDeviceEmulation'), nothing)
+  assert.deepEqual(await reading(), first, 'the next lease')
+  await call(`${id}.release()`, async () => await held.emulation.release())
+  delete held.emulation
 })
 
 // --- main --------------------------------------------------------------------
