@@ -20,6 +20,9 @@
 // F2 selects by selector, from one frame to the one nested in it, tells two
 // equal frames apart by index, waits for a frame the page adds later, and
 // checks the refusals and that each leaves the selection as it was.
+// F3 finds, waits for and copies text in the embed beside a decoy on the
+// page, follows the embed to another document, reports it removed, and
+// returns to the page with openLink and the tab steps.
 //
 // Every action is printed as a `$ ` line followed by what it returned, so
 // the output is the scenario's log; the addresses are printed as <page>,
@@ -154,8 +157,14 @@ async function servePages(): Promise<void> {
     '/embed': () =>
       html(
         'Embed',
-        `<h1>Embed</h1><button id="press" onclick="this.textContent = 'Pressed'">Press me</button>
+        `<h1>Embed</h1><p>Balance <b id="balance">42 in the embed</b></p><button id="press" onclick="this.textContent = 'Pressed'">Press me</button>
 <p><iframe name="nested" width="320" height="90" src="${sites.deep}/nested?session=1"></iframe></p>`,
+      ),
+    '/second': () =>
+      html(
+        'Second',
+        `<p>Second document</p><p id="soon"></p>
+<script>setTimeout(() => { document.getElementById('soon').textContent = 'Ready now' }, 1500)</script>`,
       ),
     '/twin': () => html('Twin', '<p>Twin</p>'),
     '/late': () => html('Late', '<p>Late</p>'),
@@ -164,11 +173,12 @@ async function servePages(): Promise<void> {
     '/': () =>
       html(
         'Page',
-        `<h1>Page</h1>
+        `<h1>Page</h1><p>Balance <b id="balance">7 on the page</b></p>
 <iframe id="embed" title="Card form" sandbox="allow-scripts allow-same-origin" width="520" height="320" src="${sites.embed}/embed"></iframe>
 <iframe class="twin" width="200" height="80" src="${sites.embed}/twin"></iframe>
 <iframe class="twin" width="200" height="80" src="${sites.embed}/twin"></iframe>
 <script>
+addEventListener('message', () => document.getElementById('embed').remove())
 function addLater() {
   setTimeout(() => {
     const frame = document.createElement('iframe')
@@ -248,6 +258,52 @@ const scenarios: Record<string, () => Promise<void>> = {
     await step('evalBrowserScript', { script: 'addLater()' })
     await step('switchFrame', { url: `${sites.embed}/late` })
     await isIn('Late', sites.embed)
+  },
+
+  F3: async () => {
+    const embed = { url: `${sites.embed}/embed` }
+    await openPage()
+    await step('switchFrame', embed)
+    await step('assertVisible', '42 in the embed')
+    await step('assertNotVisible', '7 on the page')
+    assert.equal(
+      await step('copyTextFrom', { id: 'balance' }),
+      '42 in the embed',
+    )
+    await step('evalBrowserScript', { script: "location.href = '/second'" })
+    await step('assertVisible', 'Second document')
+    await step('extendedWaitUntil', { visible: 'Ready now', timeout: 10_000 })
+    await step('extendedWaitUntil', { notVisible: 'Press me', timeout: 5000 })
+
+    await step('switchFrame', { top: true })
+    await step('assertVisible', '7 on the page')
+    await step('switchFrame', { selector: { id: 'embed' } })
+    // An embed may remove itself through its page; here the script does.
+    await step('evalBrowserScript', {
+      script: "parent.postMessage('remove me', '*')",
+    })
+    for (const [name, params] of [
+      ['assertVisible', 'Second document'],
+      ['assertNotVisible', 'Second document'],
+      ['evalBrowserScript', { script: 'return 1' }],
+    ] as const)
+      assert.match(
+        await stepFails(name, params),
+        /the selected frame \(.*\) is gone: the page removed it/,
+      )
+    await step('switchFrame', { top: true })
+    await isIn('Page', sites.page)
+
+    await openPage()
+    await step('switchFrame', embed)
+    await step('openLink', `${sites.page}/`)
+    await isIn('Page', sites.page)
+    await step('switchFrame', embed)
+    await step('openTab', { url: `${sites.page}/`, tabLabel: 'second' })
+    await isIn('Page', sites.page)
+    await step('switchFrame', embed)
+    await step('closeTab')
+    await isIn('Page', sites.page)
   },
 }
 
