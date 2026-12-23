@@ -138,6 +138,7 @@ func (d *Driver) dropFrameSessions() {
 			continue
 		}
 		delete(d.frameSessions, id)
+		d.forgetFileChoosers(id)
 		d.browser.RemoveState(id)
 		if page.GetContext().Err() == nil {
 			detachSession(d.browser, page.SessionID)
@@ -355,6 +356,7 @@ func (d *Driver) openTarget(ctx context.Context, id proto.TargetTargetID) (*rod.
 			return page, nil
 		}
 		delete(d.frameSessions, id)
+		d.forgetFileChoosers(id)
 		d.browser.RemoveState(id)
 	}
 	// The session's context is the attach's, which must outlive ctx.
@@ -382,6 +384,7 @@ func (d *Driver) openTarget(ctx context.Context, id proto.TargetTargetID) (*rod.
 		d.frameSessions = map[proto.TargetTargetID]*rod.Page{}
 	}
 	d.frameSessions[id] = page
+	d.watchFileChoosers(page)
 	return page, nil
 }
 

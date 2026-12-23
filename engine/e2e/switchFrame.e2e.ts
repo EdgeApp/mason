@@ -8,6 +8,7 @@
 //
 //   make engine-build && (cd npm/mason && npm install && npm run build)
 //   cd engine && MASON_CLI_BIN=$PWD/../dist/engine/bin/mason \
+//     MASON_E2E_SCRATCH=<a scratch directory; frame-tapped.png is left there> \
 //     [MASON_E2E_HTTP_PORT=<a free port, default 7523>] \
 //     node e2e/switchFrame.e2e.ts [--only F1,F2,…]
 //
@@ -23,15 +24,22 @@
 // F3 finds, waits for and copies text in the embed beside a decoy on the
 // page, follows the embed to another document, reports it removed, and
 // returns to the page with openLink and the tab steps.
+// F4 taps the embed's button and reads its new state from a script, types,
+// presses Enter, scrolls, drags and uploads in the embed, taps the page at a
+// bare point meanwhile, and leaves a screenshot.
+// F5 does F4's first steps through the CLI, REST and a flow file.
 //
 // Every action is printed as a `$ ` line followed by what it returned, so
 // the output is the scenario's log; the addresses are printed as <page>,
 // <embed> and <deep>. The script exits 1 at the end when any scenario failed.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
 import "./cloneRoot.mjs";
 
@@ -40,6 +48,7 @@ const repoRoot = path.resolve(
   "..",
   "..",
 );
+const run = promisify(execFile);
 const DAEMON = "switchFrame";
 const device = "web-1";
 
@@ -47,8 +56,13 @@ function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
   return i > 0 ? process.argv[i + 1] : undefined;
 }
-if ((process.env.MASON_CLI_BIN ?? "") === "")
-  throw new Error("MASON_CLI_BIN is required");
+function env(name: string): string {
+  const value = process.env[name] ?? "";
+  if (value === "") throw new Error(`${name} is required`);
+  return value;
+}
+const bin = env("MASON_CLI_BIN");
+const scratch = env("MASON_E2E_SCRATCH");
 const restAddress = `127.0.0.1:${process.env.MASON_E2E_HTTP_PORT ?? "7523"}`;
 const only = arg("only")
   ?.split(",")
@@ -59,6 +73,7 @@ let token = "";
 const sites = { page: "", embed: "", deep: "" };
 function redact(line: string): string {
   let out = token === "" ? line : line.split(token).join("<token>");
+  out = out.split(scratch).join("<scratch>");
   for (const [name, origin] of Object.entries(sites))
     if (origin !== "") out = out.split(origin).join(`<${name}>`);
   return out;
@@ -158,7 +173,18 @@ async function servePages(): Promise<void> {
       html(
         "Embed",
         `<h1>Embed</h1><p>Balance <b id="balance">42 in the embed</b></p><button id="press" onclick="this.textContent = 'Pressed'">Press me</button>
-<p><iframe name="nested" width="320" height="90" src="${sites.deep}/nested?session=1"></iframe></p>`,
+<p><iframe name="nested" width="320" height="90" src="${sites.deep}/nested?session=1"></iframe></p>
+<form onsubmit="document.getElementById('sent').textContent = 'Sent ' + this.city.value; return false">
+<input id="city"> <span id="sent"></span></form>
+<div style="height: 500px"></div>
+<button id="low" onclick="this.textContent = 'Low pressed'">Low</button>
+<input id="file" type="file" style="display: none" onchange="this.nextElementSibling.textContent = this.files[0].name">
+<button id="choose" onclick="document.getElementById('file').click()">Choose a file</button>
+<div style="height: 60px"></div>
+<div style="display: flex; gap: 120px; user-select: none">
+<div id="card" onmousedown="window.dragged = true" style="width: 70px; height: 50px; background: #93c5fd">Card</div>
+<div id="slot" onmouseup="if (window.dragged) this.textContent = 'Dropped'" style="width: 90px; height: 50px; background: #fcd34d">Slot</div></div>
+<div style="height: 1500px"></div><p id="end">The end</p>`,
       ),
     "/second": () =>
       html(
@@ -173,8 +199,9 @@ async function servePages(): Promise<void> {
     "/": () =>
       html(
         "Page",
-        `<h1>Page</h1><p>Balance <b id="balance">7 on the page</b></p>
-<iframe id="embed" title="Card form" sandbox="allow-scripts allow-same-origin" width="520" height="320" src="${sites.embed}/embed"></iframe>
+        `<h1>Page</h1><button id="top" style="position: fixed; right: 16px; top: 16px" onclick="this.textContent = 'Page pressed'">Page button</button>
+<p>Balance <b id="balance">7 on the page</b></p>
+<iframe id="embed" title="Card form" sandbox="allow-scripts allow-same-origin allow-forms" width="520" height="320" src="${sites.embed}/embed"></iframe>
 <iframe class="twin" width="200" height="80" src="${sites.embed}/twin"></iframe>
 <iframe class="twin" width="200" height="80" src="${sites.embed}/twin"></iframe>
 <script>
@@ -305,6 +332,134 @@ const scenarios: Record<string, () => Promise<void>> = {
     await step("closeTab");
     await isIn("Page", sites.page);
   },
+
+  F4: async () => {
+    const read = async (script: string): Promise<unknown> =>
+      await step("evalBrowserScript", { script: `return ${script}` });
+    const text = async (id: string): Promise<unknown> =>
+      await read(`document.getElementById('${id}').textContent`);
+    await openPage();
+    const point = await read(
+      `(() => { const r = document.getElementById('top').getBoundingClientRect(); return Math.round(r.x + r.width / 2) + ', ' + Math.round(r.y + r.height / 2) })()`,
+    );
+
+    await step("switchFrame", { url: `${sites.embed}/embed` });
+    await step("assertVisible", "42 in the embed");
+    await step("tapOn", "Press me");
+    assert.equal(await text("press"), "Pressed");
+    await step("tapOn", { point });
+    show("dev.screenshot()");
+    await writeFile(
+      path.join(scratch, "frame-tapped.png"),
+      await dev.screenshot(),
+    );
+    console.log("  frame-tapped.png");
+    await step("switchFrame", { top: true });
+    assert.equal(await text("top"), "Page pressed");
+
+    await step("switchFrame", { url: `${sites.embed}/embed` });
+    await step("inputText", { text: "Zürich", id: "city" });
+    await step("pressKey", "Enter");
+    assert.equal(await text("sent"), "Sent Zürich");
+    await step("tapOn", { id: "low" });
+    assert.equal(await text("low"), "Low pressed");
+    const before = Number(await read("scrollY"));
+    await step("scroll");
+    // The wheel's scroll is under way when the step ends.
+    const deadline = Date.now() + 5000;
+    while (Number(await read("scrollY")) <= before)
+      assert.ok(Date.now() < deadline, "the embed did not scroll");
+    await step("dragAndDrop", {
+      from: { id: "card" },
+      to: { id: "slot" },
+      holdDuration: 100,
+    });
+    assert.equal(await text("slot"), "Dropped");
+    const file = path.join(scratch, "statement.txt");
+    await writeFile(file, "statement");
+    await step("uploadFile", { path: file, id: "choose" });
+    assert.equal(await text("choose"), "statement.txt");
+    await step("scrollUntilVisible", { element: "The end" });
+    const below = await read(
+      "document.getElementById('end').getBoundingClientRect().bottom - innerHeight",
+    );
+    assert.ok(Number(below) < 1, `The end is ${below} px below the embed`);
+  },
+
+  F5: async () => {
+    const embed = `${sites.embed}/embed`;
+    const script = "return document.getElementById('press').textContent";
+    const got: Record<string, unknown> = {};
+
+    const cli = async (...args: string[]): Promise<unknown> => {
+      const argv = ["device", device, ...args, "-n", DAEMON, "--json"];
+      show(
+        `mason ${argv.map((a) => (/[ (]/.test(a) ? `"${a}"` : a)).join(" ")}`,
+      );
+      const { data } = JSON.parse((await run(bin, argv)).stdout);
+      if (data !== undefined) print(data);
+      return data;
+    };
+    await openPage();
+    await cli("switchFrame", embed);
+    await cli("assertVisible", "42 in the embed");
+    await cli("tapOn", "Press me");
+    got.cli = await cli("evalBrowserScript", "--script", script);
+    await cli("switchFrame", "--top");
+
+    const rest = async (name: string, body: unknown): Promise<unknown> => {
+      const url = `http://${restAddress}/v1/devices/${device}/commands/${name}`;
+      const json = JSON.stringify(body);
+      show(
+        `curl -X POST -H 'Authorization: Bearer <token>' ${url} -d '${json}'`,
+      );
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: json,
+      });
+      const answer = (await res.json()) as { data?: unknown };
+      console.log(`  HTTP ${res.status}`);
+      assert.equal(res.status, 200, JSON.stringify(answer));
+      if (answer.data !== undefined) print(answer.data);
+      return answer.data;
+    };
+    await openPage();
+    await rest("switchFrame", { url: embed });
+    await rest("assertVisible", { text: "42 in the embed" });
+    await rest("tapOn", { text: "Press me" });
+    got.rest = await rest("evalBrowserScript", { script });
+    await rest("switchFrame", { top: true });
+
+    const flow = path.join(scratch, "frame.yaml");
+    await writeFile(
+      flow,
+      `url: ${sites.page}/
+env:
+  EMBED: ${embed}
+---
+- openLink: ${sites.page}/
+- switchFrame: \${EMBED}
+- assertVisible: 42 in the embed
+- tapOn: Press me
+- evalBrowserScript:
+    script: ${script}
+    output: state
+- assertTrue: \${state == 'Pressed'}
+`,
+    );
+    const argv = ["device", device, "run", flow, "-n", DAEMON];
+    show(`mason ${argv.join(" ")}`);
+    console.log(redact((await run(bin, argv)).stdout.trim()));
+    got.flow = await step("evalBrowserScript", { script });
+    await step("switchFrame", { top: true });
+    await isIn("Page", sites.page);
+
+    assert.deepEqual(got, { cli: "Pressed", rest: "Pressed", flow: "Pressed" });
+  },
 };
 
 // --- main --------------------------------------------------------------------
@@ -319,6 +474,7 @@ async function main(): Promise<void> {
     ).href
   );
   isMasonError = client.isMasonError;
+  await mkdir(scratch, { recursive: true });
   await servePages();
   let failures = 0;
   try {
