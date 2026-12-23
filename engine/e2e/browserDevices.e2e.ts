@@ -20,12 +20,14 @@
 // B5 streams a browser on B live through A for 8 s. B6 leases a browser on
 // B through A, emulates every device setting (setDeviceEmulation) on its
 // page and in a new tab, resets, and sets them again before the release: the
-// next lease of that browser has none of them.
+// next lease of that browser has none of them. B7 leases a browser on B
+// through A and works in a sandboxed, cross-origin iframe of a page
+// (switchFrame): the next lease of that browser starts on the page.
 //
 // The test page is served from this machine, whose own addresses a remote
 // caller's browser device never reaches, so the hubs start with the test
-// switch MAESTRO_D_BROWSER_ALLOW_HOST_PORTS naming the page's address and
-// port only. B4 checks that a second listener on the same address, at
+// switch MAESTRO_D_BROWSER_ALLOW_HOST_PORTS naming the address and the ports
+// of the page and of the document B7 embeds only. B4 checks that a second listener on the same address, at
 // another port, is still refused.
 //
 // The machine needs Google Chrome (or MAESTRO_D_BROWSER) with a GPU and
@@ -247,8 +249,11 @@ let pageURL = ''
 // switch does not name: a browser device must not reach it.
 let other: Server
 let otherURL = ''
+// embed serves the document of B7's iframe, at an origin of its own.
+let embed: Server
+let embedURL = ''
 // allowHostPorts is the hubs' MAESTRO_D_BROWSER_ALLOW_HOST_PORTS: the
-// page's address and port, nothing else.
+// page's and the embed's address and ports, nothing else.
 let allowHostPorts = ''
 
 async function listen(server: Server, host: string): Promise<number> {
@@ -258,8 +263,14 @@ async function listen(server: Server, host: string): Promise<number> {
 }
 
 async function servePage(): Promise<void> {
-  page = createServer((_req, res) => {
+  page = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' })
+    if (req.url === '/embedding') {
+      res.end(`<!doctype html><title>Embedding page</title>
+<p>Balance on the page: 7</p><div style="height:900px"></div>
+<iframe sandbox="allow-scripts" width="420" height="260" src="${embedURL}"></iframe>`)
+      return
+    }
     res.end(`<!doctype html><html><head><title>Browser devices</title></head>
 <body style="margin:0;background:#1d4ed8;color:white;font:32px sans-serif">
 <h1 id="title">Browser devices e2e</h1>
@@ -282,7 +293,15 @@ setInterval(() => { const g = document.getElementById('c').getContext('2d'); g.f
   pageHost = host
   const port = await listen(page, host)
   pageURL = `http://${host}:${port}/`
-  allowHostPorts = `${host}:${port}`
+  embed = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end(`<!doctype html><title>Embedded</title><p>Balance in the embed: 42</p>
+<button id="press" onclick="this.textContent = 'Pressed'">Press me</button>
+<input id="city" onchange="document.title = 'City ' + this.value">`)
+  })
+  const embedPort = await listen(embed, host)
+  embedURL = `http://${host}:${embedPort}/`
+  allowHostPorts = `${host}:${port},${host}:${embedPort}`
   say(`page served at ${pageURL}`)
   other = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' })
@@ -323,6 +342,14 @@ const want: Record<string, string[]> = {
   'browser-generic-1@b': [],
   'browser-generic-2@b': [],
   'browser-gpu-1@b': ['gpu'],
+}
+
+async function browsersListed(): Promise<void> {
+  for (let i = 0; i < 120; i++) {
+    const list: Array<{ id: string }> = await md.devices({ platform: 'web' })
+    if (Object.keys(want).every((w) => list.some((d) => d.id === w))) break
+    await sleep(1000)
+  }
 }
 
 scenario('B1', async () => {
@@ -766,11 +793,7 @@ return JSON.stringify({ zone: o.timeZone, locale: o.locale, languages: navigator
   }
 
   // Run alone, B6 comes before the hubs' probes have listed the browsers.
-  for (let i = 0; i < 120; i++) {
-    const list: Array<{ id: string }> = await md.devices({ platform: 'web' })
-    if (Object.keys(want).every((w) => list.some((d) => d.id === w))) break
-    await sleep(1000)
-  }
+  await browsersListed()
   const id = await lease()
   assert.match(id, /@b$/, 'the browser is on B')
   const first = await reading()
@@ -788,6 +811,49 @@ return JSON.stringify({ zone: o.timeZone, locale: o.locale, languages: navigator
   assert.deepEqual(await reading(), first, 'the next lease')
   await call(`${id}.release()`, async () => await held.emulation.release())
   delete held.emulation
+})
+
+scenario('B7', async () => {
+  // Run alone, B7 comes before the hubs' probes have listed the browsers.
+  await browsersListed()
+  const step = async (name: string, params?: unknown): Promise<unknown> =>
+    await call(
+      `${held.frame.id}.${name}(${params === undefined ? '' : JSON.stringify(params)})`,
+      async () => (await held.frame[name](params)).data,
+    )
+  const lease = async (what: unknown): Promise<string> => {
+    show(`lease(${JSON.stringify(what)})`)
+    held.frame = await md.lease(what)
+    console.log(`  got ${held.frame.id}`)
+    await step('openLink', `${pageURL}embedding`)
+    return held.frame.id as string
+  }
+  const title = async (): Promise<unknown> =>
+    await step('evalBrowserScript', { script: 'return document.title' })
+
+  const id = await lease({ select: { platform: 'web' } })
+  assert.match(id, /@b$/, 'the browser is on B')
+  await step('switchFrame', { url: embedURL })
+  await step('assertVisible', 'Balance in the embed: 42')
+  await step('assertNotVisible', 'Balance on the page: 7')
+  await step('tapOn', 'Press me')
+  assert.equal(
+    await step('evalBrowserScript', {
+      script: "return document.getElementById('press').textContent",
+    }),
+    'Pressed',
+  )
+  await step('inputText', { text: 'Zürich', id: 'city' })
+  assert.equal(await title(), 'City Zürich')
+  await step('switchFrame', { top: true })
+  assert.equal(await title(), 'Embedding page')
+  await step('switchFrame', { url: embedURL })
+  await call(`${id}.release()`, async () => await held.frame.release())
+
+  assert.equal(await lease({ device: id }), id)
+  assert.equal(await title(), 'Embedding page', 'the next lease')
+  await call(`${id}.release()`, async () => await held.frame.release())
+  delete held.frame
 })
 
 // --- main --------------------------------------------------------------------
@@ -842,6 +908,7 @@ async function main(): Promise<void> {
     await stopHubs()
     page?.close()
     other?.close()
+    embed?.close()
   }
   say(
     failures === 0 ? 'all scenarios passed' : `${failures} scenario(s) failed`,
