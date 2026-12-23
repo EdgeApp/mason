@@ -474,6 +474,20 @@ describe('The test-machine platforms route', function () {
         { snapshotTtlHours: '24' },
         'testMachines.snapshotTtlHours is a whole number of hours from 1 to 720',
       ],
+      ...[59, 901, 120.5, '300'].map(
+        (value) =>
+          [
+            { maxReadyTimeoutSeconds: value },
+            'testMachines.maxReadyTimeoutSeconds is a whole number of seconds from 60 to 900',
+          ] as const,
+      ),
+      ...[-1, 6, 1.5, true].map(
+        (value) =>
+          [
+            { maxReplaceAttempts: value },
+            'testMachines.maxReplaceAttempts is a whole number from 0 to 5',
+          ] as const,
+      ),
     ] as const) {
       const reply = await put(body)
       assert.equal(reply.status, 400, JSON.stringify(body))
@@ -502,6 +516,20 @@ describe('The test-machine platforms route', function () {
       assert.equal((await put({ snapshotTtlHours: hours })).status, 200)
       assert.deepEqual(master.settings.value('testMachines'), {
         snapshotTtlHours: hours,
+      })
+    }
+    for (const [seconds, attempts] of [
+      [60, 0],
+      [900, 5],
+    ]) {
+      const capped = await put({
+        maxReadyTimeoutSeconds: seconds,
+        maxReplaceAttempts: attempts,
+      })
+      assert.equal(capped.status, 200, capped.text)
+      assert.deepEqual(master.settings.value('testMachines'), {
+        maxReadyTimeoutSeconds: seconds,
+        maxReplaceAttempts: attempts,
       })
     }
     // A write without it leaves it absent: 168 applies at each use.
@@ -719,6 +747,52 @@ describe('The test-machine routes', function () {
       ttl.json.error,
       'ttlMinutes is a whole number of minutes from 5 to 10080',
     )
+    for (const [field, value, sentence] of [
+      [
+        'readyTimeoutSeconds',
+        59,
+        'readyTimeoutSeconds is a whole number of seconds from 60 to 900',
+      ],
+      [
+        'readyTimeoutSeconds',
+        901,
+        'readyTimeoutSeconds is a whole number of seconds from 60 to 900',
+      ],
+      ['replaceAttempts', 3, 'replaceAttempts is a whole number from 0 to 2'],
+      ['replaceAttempts', -1, 'replaceAttempts is a whole number from 0 to 2'],
+    ] as const) {
+      const refused = await api('POST', '/api/v2/test-machines', {
+        ...create,
+        [field]: value,
+      })
+      assert.equal(refused.status, 400, `${field} ${value}`)
+      assert.equal(refused.json.error, sentence)
+    }
+    // The setting's caps name the sentence's bound.
+    const master = c.master.master!
+    await master.settings.set(localOperator, 'testMachines', {
+      maxReadyTimeoutSeconds: 120,
+      maxReplaceAttempts: 0,
+    })
+    try {
+      for (const [field, value, sentence] of [
+        [
+          'readyTimeoutSeconds',
+          300,
+          'readyTimeoutSeconds is a whole number of seconds from 60 to 120',
+        ],
+        ['replaceAttempts', 1, 'replaceAttempts is a whole number from 0 to 0'],
+      ] as const) {
+        const refused = await api('POST', '/api/v2/test-machines', {
+          ...create,
+          [field]: value,
+        })
+        assert.equal(refused.status, 400, `${field} ${value}`)
+        assert.equal(refused.json.error, sentence)
+      }
+    } finally {
+      await master.settings.set(localOperator, 'testMachines', {})
+    }
     const bang = await api('POST', '/api/v2/test-machines', {
       ...create,
       initScript: 'echo hi',
@@ -1261,7 +1335,8 @@ describe('The test-machine routes', function () {
           )
         }
         if (at.state === want) return seen
-        if (Date.now() > end) throw new Error(`${id} is ${at.state}, not ${want}`)
+        if (Date.now() > end)
+          throw new Error(`${id} is ${at.state}, not ${want}`)
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
     }
@@ -1343,6 +1418,213 @@ describe('The test-machine routes', function () {
     } finally {
       delete provider.readinessCheck
       rmSync(runs, { force: true })
+    }
+  })
+})
+
+/**
+ * A provider whose droplets are fake machines handed out in turn: each
+ * create takes the next one, so a scenario makes its first droplet
+ * unreachable or failing and its second good.
+ */
+class FlakyProvider extends InProcessProvider {
+  creates: string[] = []
+  constructor(readonly droplets: FakeMachine[]) {
+    super(droplets[0]!)
+  }
+  create = async (spec: MachineSpec): Promise<ProviderMachine> => {
+    this.creates.push(spec.name)
+    const droplet = this.droplets[this.creates.length - 1]!
+    droplet.bootstrap(spec.userData)
+    return await Promise.resolve({
+      id: `vm-${this.creates.length}`,
+      name: spec.name,
+      status: 'active' as const,
+      tags: spec.tags,
+      address: '127.0.0.1',
+      port: droplet.port,
+    })
+  }
+}
+
+describe('Replacing unready test machines on a running master', function () {
+  this.timeout(120_000)
+  const droplets = [new FakeMachine(), new FakeMachine()]
+  let provider: FlakyProvider
+  let c: Cluster
+  let key = ''
+  /** How far the master's clock runs ahead of this process's. */
+  let ahead = 0
+  before(async () => {
+    for (const droplet of droplets) await droplet.start()
+    provider = new FlakyProvider(droplets)
+    c = await cluster(root('test-machine-replace-'), {
+      masterOptions: {
+        now: (): number => Date.now() + ahead,
+        testMachines: { fixture: provider },
+      },
+    })
+    key = c.master.master!.keys.create(localOperator, {
+      name: 'lease',
+      role: 'manager',
+      permissions: ['testMachines.lease'],
+    }).token
+  })
+  after(async () => {
+    await c?.close()
+    for (const droplet of droplets) await droplet.close()
+  })
+  const api = async (
+    method: string,
+    route: string,
+    body?: unknown,
+  ): Promise<{ status: number; json: Json; text: string }> =>
+    await c.api(method, route, body, key)
+  const create = {
+    platform: { os: 'ubuntu', version: '>=24.04' },
+    ttlMinutes: 30,
+    purpose: 'replace',
+    readyTimeoutSeconds: 60,
+  }
+  /**
+   * Polls the machine until `done`, logging each change of state, attempt
+   * or reason. A second into each attempt in `expire`, the master's clock
+   * is moved on past its 60 s window.
+   */
+  const follow = async (
+    id: string,
+    done: (machine: Json) => boolean,
+    expire: number[] = [],
+  ): Promise<Json> => {
+    const end = Date.now() + 30_000
+    let last = ''
+    let attempt = 0
+    let since = Date.now()
+    for (;;) {
+      const reply = await api('GET', `/api/v2/test-machines/${id}`)
+      const seen = `${reply.status} id=${reply.json.id} state=${reply.json.state} attempt=${reply.json.attempt ?? 1}${reply.json.reason == null ? '' : ` reason=${reply.json.reason}`}`
+      if (seen !== last) {
+        proofLog(`GET /api/v2/test-machines/${id}`, seen)
+        last = seen
+      }
+      if (done(reply.json)) return reply.json
+      if (Date.now() > end) throw new Error(`${id}: ${seen}`)
+      const now = Number(reply.json.attempt ?? 1)
+      if (now !== attempt) {
+        attempt = now
+        since = Date.now()
+      }
+      // A second of probes on this attempt, then its window is over.
+      if (
+        reply.json.state === 'creating' &&
+        expire.includes(attempt) &&
+        Date.now() - since > 1000
+      ) {
+        expire = expire.filter((entry) => entry !== attempt)
+        ahead += 61_000
+        proofLog(
+          'master clock',
+          `moved on 61 s, past attempt ${attempt}'s ready window`,
+        )
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+
+  it('E2 replaces an unreachable machine under the same id: ready with attempt 2, a relay session, and a cap refusal', async () => {
+    provider.creates.length = 0
+    provider.destroyed.length = 0
+    droplets[0]!.down = true
+    const made = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      replaceAttempts: 2,
+    })
+    proofLog(
+      `POST /api/v2/test-machines ${JSON.stringify({ ...create, replaceAttempts: 2 })}`,
+      `${made.status} ${JSON.stringify({ id: made.json.id, state: made.json.state })}`,
+    )
+    assert.equal(made.status, 201, made.text)
+    const id = asTestMachine(made.json).id
+    const ready = await follow(id, (machine) => machine.state !== 'creating', [
+      1,
+    ])
+    assert.equal(ready.state, 'ready', JSON.stringify(ready))
+    assert.equal(ready.id, id)
+    assert.equal(asTestMachine(ready).attempt, 2)
+    assert.deepEqual(provider.creates, [id, id])
+    assert.deepEqual(provider.destroyed, ['vm-1'])
+    assert.equal(droplets[0]!.connections, 0)
+    proofLog(
+      'provider',
+      `creates: ${provider.creates.join(', ')}; destroyed: ${provider.destroyed.join(', ')}`,
+    )
+    const echoed = await c.master.master!.testMachines.connect(
+      id,
+      async (client) =>
+        await new Promise<string>((resolve, reject) => {
+          client.exec('echo relay session up', (error, stream) => {
+            if (error != null) {
+              reject(error)
+              return
+            }
+            let out = ''
+            stream.on('data', (chunk: Buffer) => (out += chunk.toString()))
+            stream.on('close', () => resolve(out.trim()))
+          })
+        }),
+    )
+    assert.equal(echoed, 'relay session up')
+    proofLog(`onward session on ${id}: echo relay session up`, echoed)
+    const capped = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      replaceAttempts: 9,
+    })
+    proofLog(
+      `POST /api/v2/test-machines ${JSON.stringify({ ...create, replaceAttempts: 9 })}`,
+      `${capped.status} ${capped.text}`,
+    )
+    assert.equal(capped.status, 400)
+    assert.equal(
+      capped.json.error,
+      'replaceAttempts is a whole number from 0 to 2',
+    )
+    await api('DELETE', `/api/v2/test-machines/${id}`)
+    await follow(id, (machine) => machine.state === 'destroyed')
+  })
+
+  it('E3 destroys a machine unready once its attempts are spent', async () => {
+    provider.creates.length = 0
+    provider.destroyed.length = 0
+    const check = 'echo "no default route"; exit 1'
+    provider.readinessCheck = (): string => check
+    droplets[0]!.down = false
+    try {
+      const body = { ...create, replaceAttempts: 1 }
+      const made = await api('POST', '/api/v2/test-machines', body)
+      proofLog(
+        `POST /api/v2/test-machines ${JSON.stringify(body)}`,
+        `${made.status} ${JSON.stringify({ id: made.json.id, state: made.json.state })}`,
+      )
+      assert.equal(made.status, 201, made.text)
+      const id = asTestMachine(made.json).id
+      const ended = await follow(
+        id,
+        (machine) => machine.state === 'destroyed',
+        [1, 2],
+      )
+      assert.equal(
+        ended.reason,
+        'unready: the readiness check exited 1: no default route (after 2 attempts)',
+      )
+      assert.equal(ended.attempt, 2)
+      assert.deepEqual(provider.creates, [id, id])
+      assert.deepEqual(provider.destroyed, ['vm-1', 'vm-2'])
+      proofLog(
+        'provider',
+        `creates: ${provider.creates.join(', ')}; destroyed: ${provider.destroyed.join(', ')}`,
+      )
+    } finally {
+      delete provider.readinessCheck
     }
   })
 })

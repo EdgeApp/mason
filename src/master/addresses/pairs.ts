@@ -1303,6 +1303,38 @@ export class AddressPairs implements MachineAddresses {
     })
   }
 
+  /**
+   * A machine's droplet is being replaced: under its pair's lock, an
+   * assigned DigitalOcean IP still on the old droplet is unassigned, and the
+   * claim goes back to `pending` with no droplet, for `attach` to assign to
+   * the new one. A host pair's address goes into the new VM at create, so
+   * its claim only goes back. A pending claim, or none, is left alone.
+   * Throws why the IP could not be unassigned.
+   */
+  async detach(id: string): Promise<void> {
+    const open = this.claimOf(id)
+    if (open?.state !== 'assigned') return
+    await this.track(async () => {
+      await this.locked(open.name, async () => {
+        const row = this.claimOf(id)
+        if (row?.state !== 'assigned') return
+        if (!this.onHost(row)) await this.unassignFromDroplet(row)
+        this.options.database.transaction(() => {
+          this.db
+            .prepare(
+              "UPDATE address_assignments SET state='pending', droplet=NULL, assigned_at=NULL WHERE id=? AND state='assigned'",
+            )
+            .run(row.id)
+          this.options.database.audit(
+            masterActor('master replace'),
+            'addressPair.detach',
+            `${row.name} ${id}`,
+          )
+        })
+      })
+    })
+  }
+
   /** The init script's `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP`. */
   initEnv(id: string): Record<string, string> | undefined {
     const pair = this.pairOf(id)

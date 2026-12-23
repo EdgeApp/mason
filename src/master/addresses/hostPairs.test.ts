@@ -901,6 +901,21 @@ describe('Address pairs on host addresses', () => {
     )
   })
 
+  it('U13 a host pair’s detach only puts its claim back to pending, asking no provider, and attach takes it again', async () => {
+    await importAll('sample1')
+    hold('tm-a', { addressPairName: 'sample1.example-ip.test' })
+    await pairs.attach('tm-a')
+    assert.equal(pairs.claimOf('tm-a')?.state, 'assigned')
+    await pairs.detach('tm-a')
+    assert.deepEqual(
+      [pairs.claimOf('tm-a')?.state, pairs.claimOf('tm-a')?.droplet],
+      ['pending', null],
+    )
+    await pairs.attach('tm-a')
+    assert.equal(pairs.claimOf('tm-a')?.state, 'assigned')
+    assert.deepEqual(cloud.ipCalls, [])
+  })
+
   it('U4.13 a host pair’s teardown, through destroyed() and through reapMissed, closes its claim without asking DigitalOcean; a DigitalOcean pair still unassigns', async () => {
     await importAll('sample1', 'sample3', 'do-1')
     const machines = new EventEmitter()

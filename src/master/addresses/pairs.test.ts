@@ -1319,6 +1319,69 @@ describe('The address pool', function () {
       assert.equal(a.ipCalls.length, 2)
     })
 
+    it('U13 detach takes an assigned pair off the old droplet and back to pending, audited and no edit; a pending claim or none is left alone', async () => {
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1', 'creating')
+      // No claim: nothing is asked.
+      await pairs.detach('m-1')
+      pairs.hold(
+        'm-1',
+        request(),
+        provider('digitalocean', 'do-a'),
+        offer('nyc3'),
+        lease,
+      )
+      // A pending claim stays pending, with nothing asked.
+      await pairs.detach('m-1')
+      assert.deepEqual(a.ipCalls, [])
+      assert.equal(pairs.claimOf('m-1')?.state, 'pending')
+      await pairs.attach('m-1')
+      a.ipCalls.length = 0
+      const before = edits
+      await pairs.detach('m-1')
+      assert.deepEqual(a.ipCalls, [
+        'read 203.0.113.10',
+        'unassign 203.0.113.10',
+      ])
+      assert.equal(a.reservedIpList.get('203.0.113.10')?.dropletId, undefined)
+      const claim = pairs.claimOf('m-1')!
+      assert.deepEqual(
+        [claim.state, claim.droplet, claim.assigned_at],
+        ['pending', null, null],
+      )
+      assert.deepEqual(audit().slice(-1), [
+        'addressPair.detach pair-1.example.com m-1',
+      ])
+      assert.equal(edits, before)
+      // The new droplet takes it.
+      database.db
+        .prepare("UPDATE test_machines SET provider_id='d-2' WHERE id='m-1'")
+        .run()
+      await pairs.attach('m-1')
+      assert.deepEqual(a.ipCalls.slice(-2), [
+        'read 203.0.113.10',
+        'assign 203.0.113.10 d-2',
+      ])
+      assert.equal(pairs.claimOf('m-1')?.droplet, 'd-2')
+    })
+
+    it('U13 a detach whose unassign fails throws and leaves the claim assigned', async () => {
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1', 'creating')
+      pairs.hold(
+        'm-1',
+        request(),
+        provider('digitalocean', 'do-a'),
+        offer('nyc3'),
+        lease,
+      )
+      await pairs.attach('m-1')
+      a.unassignReservedIp = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean: 500 down', 'unavailable')
+      }
+      await assert.rejects(pairs.detach('m-1'), /DigitalOcean: 500 down/)
+      assert.equal(pairs.claimOf('m-1')?.state, 'assigned')
+      assert.equal(pairs.claimOf('m-1')?.droplet, 'd-1')
+    })
+
     it('throws why it could not assign: outside Mason (the row closed), a provider error (the row kept for the destroy), no droplet', async () => {
       insertMachine(database.db, 'm-1', 'do-a', 'd-1', 'creating')
       insertMachine(database.db, 'm-2', 'do-a', 'd-2', 'creating')

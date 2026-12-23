@@ -1928,8 +1928,22 @@ describe('Backup coverage of the 1.x master schema', function () {
         'addressPair.release',
         'pair-1.example.com tm-aaaaaaaaaa',
       )
+      master.database.audit(
+        localOperator,
+        'addressPair.detach',
+        'pair-1.example.com tm-aaaaaaaaaa',
+      )
+      master.database.audit(
+        localOperator,
+        'testMachine.replace',
+        'tm-aaaaaaaaaa',
+      )
       master.database.audit(localOperator, 'addressPair.dnsFix', 'pair-1')
-      assert.equal(live().length, 0, 'a claim or release scheduled a backup')
+      assert.equal(
+        live().length,
+        0,
+        'a claim, release, detach or replacement scheduled a backup',
+      )
       master.database.audit(
         localOperator,
         'addressPair.import',

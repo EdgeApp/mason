@@ -85,6 +85,8 @@ const offer = (overrides: Partial<PlatformOffer> = {}): PlatformOffer => ({
   ...overrides,
 })
 
+type ReadyCapsArgument = Parameters<typeof machineRequest>[2]
+
 const body = (
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> => ({
@@ -106,6 +108,8 @@ class FakeProvider implements MachineProvider {
   createWaits: Promise<void> | undefined
   createError: Error | undefined
   readinessCheck?: MachineProvider['readinessCheck']
+  /** The ids the next creates answer, in turn; `p-1` once none is left. */
+  ids: string[] = []
   address: string | undefined = '127.0.0.1'
   port: number
   constructor(readonly machine: FakeMachine) {
@@ -120,7 +124,7 @@ class FakeProvider implements MachineProvider {
     this.machine.bootstrap(spec.userData, { hold: this.hold })
     await Promise.resolve()
     return {
-      id: 'p-1',
+      id: this.ids.shift() ?? 'p-1',
       name: spec.name,
       status: 'active',
       tags: spec.tags,
@@ -460,6 +464,8 @@ describe('Test machines', function () {
           ttlMinutes: 30,
           purpose: 'a test',
           labels: [],
+          readyTimeoutSeconds: 300,
+          replaceAttempts: 2,
         },
       )
       assert.deepEqual(
@@ -478,6 +484,8 @@ describe('Test machines', function () {
           ttlMinutes: 30,
           purpose: 'a test',
           labels: [],
+          readyTimeoutSeconds: 300,
+          replaceAttempts: 2,
         },
       )
       for (const value of ['', 7, 'x'.repeat(101)])
@@ -508,6 +516,8 @@ describe('Test machines', function () {
         ttlMinutes: 30,
         purpose: 'a test',
         labels: [],
+        readyTimeoutSeconds: 300,
+        replaceAttempts: 2,
       })
       assert.equal(
         machineRequest(
@@ -622,6 +632,8 @@ describe('Test machines', function () {
           publicIp: true,
           addressPair: false,
           snapshot: true,
+          readyTimeoutSeconds: 300,
+          replaceAttempts: 2,
         },
       )
     })
@@ -641,6 +653,8 @@ describe('Test machines', function () {
             labels: [],
             addressPair: true,
             addressPairName: 'pair-1.example.com',
+            readyTimeoutSeconds: 300,
+            replaceAttempts: 2,
           },
         )
     })
@@ -657,6 +671,8 @@ describe('Test machines', function () {
             labels: [],
             addressPair: true,
             addressPairLabel: 'slice-a',
+            readyTimeoutSeconds: 300,
+            replaceAttempts: 2,
           },
         )
       const badLabel =
@@ -681,6 +697,102 @@ describe('Test machines', function () {
           () => machineRequest(body(extra), 600),
           (error: Error) => error.message === sentence,
         )
+    })
+
+    it('U7 reads readyTimeoutSeconds and replaceAttempts, their defaults capped by the setting, and refuses each value past its cap', () => {
+      const read = (
+        extra: Record<string, unknown>,
+        caps = { maxReadyTimeoutSeconds: 900, maxReplaceAttempts: 2 },
+      ): [number | undefined, number | undefined] => {
+        const out = machineRequest(body(extra), 10080, caps)
+        return [out.readyTimeoutSeconds, out.replaceAttempts]
+      }
+      assert.deepEqual(read({}), [300, 2])
+      // Without caps, the setting's defaults: 900 and 2.
+      const plain = machineRequest(body({}), 10080)
+      assert.deepEqual(
+        [plain.readyTimeoutSeconds, plain.replaceAttempts],
+        [300, 2],
+      )
+      assert.deepEqual(
+        read({}, { maxReadyTimeoutSeconds: 120, maxReplaceAttempts: 1 }),
+        [120, 1],
+      )
+      assert.deepEqual(
+        read({}, { maxReadyTimeoutSeconds: 900, maxReplaceAttempts: 0 }),
+        [300, 0],
+      )
+      assert.deepEqual(
+        read({ readyTimeoutSeconds: 60, replaceAttempts: 0 }),
+        [60, 0],
+      )
+      assert.deepEqual(
+        read({ readyTimeoutSeconds: 900, replaceAttempts: 2 }),
+        [900, 2],
+      )
+      const timeout = (cap: number): string =>
+        `readyTimeoutSeconds is a whole number of seconds from 60 to ${cap}`
+      const replace = (cap: number): string =>
+        `replaceAttempts is a whole number from 0 to ${cap}`
+      const cases: Array<
+        [Record<string, unknown>, string, ReadyCapsArgument?]
+      > = [
+        [{ readyTimeoutSeconds: 59 }, timeout(900)],
+        [{ readyTimeoutSeconds: 901 }, timeout(900)],
+        [{ readyTimeoutSeconds: 60.5 }, timeout(900)],
+        [{ readyTimeoutSeconds: -60 }, timeout(900)],
+        [{ readyTimeoutSeconds: '300' }, timeout(900)],
+        [
+          { readyTimeoutSeconds: 121 },
+          timeout(120),
+          { maxReadyTimeoutSeconds: 120, maxReplaceAttempts: 2 },
+        ],
+        [{ replaceAttempts: -1 }, replace(2)],
+        [{ replaceAttempts: 3 }, replace(2)],
+        [{ replaceAttempts: 1.5 }, replace(2)],
+        [{ replaceAttempts: true }, replace(2)],
+        [
+          { replaceAttempts: 1 },
+          replace(0),
+          { maxReadyTimeoutSeconds: 900, maxReplaceAttempts: 0 },
+        ],
+      ]
+      for (const [extra, sentence, caps] of cases)
+        assert.throws(
+          () => read(extra, caps),
+          (error: Error) => error.message === sentence,
+          JSON.stringify(extra),
+        )
+      assert.throws(
+        () => machineRequest(body({ replaceAttempts: 3 }), 10080),
+        (error: Error) => error.message === replace(2),
+      )
+    })
+
+    it('U7 a create stores the checked values, capped by the testMachines setting, and refuses one past it', async () => {
+      const r = await rig({
+        setting: (): TestMachinesSetting => ({
+          maxReadyTimeoutSeconds: 120,
+          maxReplaceAttempts: 0,
+        }),
+      })
+      const { id } = await r.machines.create(lease, body())
+      const stored = JSON.parse(state(r, id).request) as Record<string, unknown>
+      assert.deepEqual(
+        [stored.readyTimeoutSeconds, stored.replaceAttempts],
+        [120, 0],
+      )
+      await assert.rejects(
+        r.machines.create(lease, body({ replaceAttempts: 1 })),
+        (error: Error) =>
+          error.message === 'replaceAttempts is a whole number from 0 to 0',
+      )
+      await assert.rejects(
+        r.machines.create(lease, body({ readyTimeoutSeconds: 300 })),
+        (error: Error) =>
+          error.message ===
+          'readyTimeoutSeconds is a whole number of seconds from 60 to 120',
+      )
     })
 
     it('makes unguessable ids', () => {
@@ -1177,17 +1289,20 @@ describe('Test machines', function () {
       assert.equal(output(r, id), 'up\n')
     })
 
-    it('destroys as stuck at 15 minutes when the host key never matches', async () => {
+    it('destroys as unready at its 15-minute ready timeout when the host key never matches', async () => {
       const r: Rig = await rig({
         retryMs: 60_000,
         onSleep: () => void reapStuck(r),
       })
       r.provider.hold = true
-      const { id } = await r.machines.create(lease, body())
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 900, replaceAttempts: 0 }),
+      )
       await until(() => state(r, id).state === 'destroyed', 'destroyed')
       assert.equal(
         state(r, id).reason,
-        'stuck: the host key never matched the pinned key',
+        'unready: the host key never matched the pinned key (after 1 attempt)',
       )
       assert.equal(state(r, id).destroyed_at, r.clock.now)
       assert.equal(r.clock.now - state(r, id).created_at, 15 * 60_000)
@@ -1195,7 +1310,7 @@ describe('Test machines', function () {
       const via = r.database.db
         .prepare("SELECT via FROM audit WHERE action='testMachine.destroy'")
         .get()
-      assert.equal(via!.via, 'reaper stuck')
+      assert.equal(via!.via, 'master unready')
     })
 
     it('destroys as stuck when nothing answers SSH in 15 minutes, and waits for an address first', async () => {
@@ -1288,7 +1403,15 @@ describe('Test machines', function () {
 
     it('U1.5 leaves a machine stuck creating to the reaper, which destroys it once', async () => {
       const r = await rig({ retryMs: 60_000 })
-      r.provider.hold = true
+      // The provider never reports it running: no ready deadline starts.
+      r.provider.address = undefined
+      r.provider.get = async (): Promise<ProviderMachine> =>
+        await Promise.resolve({
+          id: 'p-1',
+          name: 'x',
+          status: 'new' as const,
+          tags: [],
+        })
       const { id } = await r.machines.create(lease, body())
       // The bring-up keeps retrying past stuckMs and destroys nothing.
       await until(
@@ -1473,20 +1596,17 @@ describe('Test machines', function () {
       assert.equal(state(r, id).ready_at, state(r, id).created_at + 20_000)
     })
 
-    it('U2 a check that keeps failing is the last failure: the stuck reason names its exit and output', async () => {
+    it('U2 a check that keeps failing is the last failure: the unready reason names its exit and output', async () => {
       const r = await rig({ retryMs: 60_000 })
       r.provider.readinessCheck = (): string => CHECK
-      const { id } = await r.machines.create(lease, body())
-      await until(
-        () => r.clock.now - state(r, id).created_at >= 20 * 60_000,
-        'twenty minutes of failed checks',
+      const { id } = await r.machines.create(
+        lease,
+        body({ replaceAttempts: 0 }),
       )
-      assert.equal(state(r, id).state, 'creating')
-      await reapStuck(r)
       await until(() => state(r, id).state === 'destroyed', 'destroyed')
       assert.match(
         state(r, id).reason!,
-        /^stuck: the readiness check exited 1: cat: .*probe-ok: No such file or directory$/,
+        /^unready: the readiness check exited 1: cat: .*probe-ok: No such file or directory \(after 1 attempt\)$/,
       )
       assert.equal(state(r, id).ready_at, null)
     })
@@ -1515,15 +1635,13 @@ describe('Test machines', function () {
           if (downAfter === 1) s.machine.down = true
         },
       })
-      const stuck = await s.machines.create(lease, body())
-      await until(
-        () => s.clock.now - state(s, stuck.id).created_at >= 20 * 60_000,
-        'twenty minutes of refused connections',
-      )
-      await reapStuck(s)
+      const stuck = await s.machines.create(lease, body({ replaceAttempts: 0 }))
       await until(() => state(s, stuck.id).state === 'destroyed', 'destroyed')
       assert.equal(s.machine.connections, 1)
-      assert.match(state(s, stuck.id).reason!, /^stuck: /)
+      assert.match(
+        state(s, stuck.id).reason!,
+        /^unready: .* \(after 1 attempt\)$/,
+      )
       assert.doesNotMatch(state(s, stuck.id).reason!, /readiness check/)
     })
 
@@ -1559,14 +1677,10 @@ describe('Test machines', function () {
       r.provider.readinessCheck = (): string => CHECK
       const { id } = await r.machines.create(
         lease,
-        body({ initScript: '#!/bin/bash\necho up\n' }),
+        body({ initScript: '#!/bin/bash\necho up\n', replaceAttempts: 0 }),
       )
-      await until(
-        () => r.clock.now - state(r, id).created_at >= 20 * 60_000,
-        'twenty minutes of failed checks',
-      )
-      await reapStuck(r)
       await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      assert.match(state(r, id).reason!, /^unready: /)
       assert(r.machine.commands.length > 1)
       assert(r.machine.commands.every((ran) => ran === CHECK))
       assert.equal(output(r, id), '')
@@ -1711,8 +1825,9 @@ describe('Test machines', function () {
       assert.deepEqual(calls[0], [platform, '127.0.0.1'])
       assert.equal(state(r, id).state, 'creating')
       // A restarted master has the row only: no offer.
-      const options = (r.machines as unknown as { options: TestMachinesOptions })
-        .options
+      const options = (
+        r.machines as unknown as { options: TestMachinesOptions }
+      ).options
       const restarted = new TestMachines({
         ...options,
         onward: new OnwardConnections(),
@@ -1733,6 +1848,358 @@ describe('Test machines', function () {
         [platform, '127.0.0.1'],
         [platform, '127.0.0.1'],
       ])
+    })
+  })
+
+  describe('replacing an unready machine', () => {
+    /** The machine refuses every connection until the provider's `n`-th create. */
+    const answersFrom = (r: Rig, n: number): void => {
+      r.machine.down = true
+      const create = r.provider.create
+      r.provider.create = async (spec): Promise<ProviderMachine> => {
+        const made = await create(spec)
+        if (r.provider.creates.length >= n) r.machine.down = false
+        return made
+      }
+    }
+    const audits = (r: Rig, action: string): string[] =>
+      (
+        r.database.db
+          .prepare('SELECT via FROM audit WHERE action=? ORDER BY id')
+          .all(action) as Array<{ via: string }>
+      ).map((row) => row.via)
+    /** A creating row a restarted master finds, on attempt `attempt`. */
+    const restartRow = (
+      r: Rig,
+      id: string,
+      attempt: number,
+      providerId: string | null,
+    ): void => {
+      r.database.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,address,port,attempt,created_at,expires_at)
+           VALUES(?,'key:k1','p','[]',?,'ubuntu','24.04','x64','fixture','nyc3','s',1,1,1,0,'{}','inbound',?,?,'creating',?,?,?,?,?,?)`,
+        )
+        .run(
+          id,
+          JSON.stringify({ readyTimeoutSeconds: 60, replaceAttempts: 2 }),
+          sshKeyPair(id).public,
+          sshKeyPair(`mason ${id}`).private,
+          providerId,
+          providerId == null ? null : '127.0.0.1',
+          providerId == null ? null : r.provider.port,
+          attempt,
+          r.clock.now - 10 * 60_000,
+          r.clock.now + 3_600_000,
+        )
+    }
+
+    it('U9 replaces a machine whose first droplet never answers, under the same id, keys and request, once its deadline passes', async () => {
+      const lines: string[] = []
+      const r = await rig({ log: (line) => lines.push(line) })
+      r.provider.ids = ['p-1', 'p-2']
+      answersFrom(r, 2)
+      const made = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60 }),
+      )
+      assert.equal('attempt' in made, false)
+      const first = state(r, made.id)
+      await until(() => state(r, made.id).state === 'ready', 'ready')
+      const row = state(r, made.id)
+      assert.equal(row.attempt, 2)
+      assert.equal(row.provider_id, 'p-2')
+      assert.deepEqual(
+        [row.host_key, row.machine_key],
+        [first.host_key, first.machine_key],
+      )
+      // The first droplet destroyed, then the same create asked again.
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      assert.equal(r.provider.creates.length, 2)
+      assert.equal(r.provider.creates[1]!.name, made.id)
+      assert.deepEqual(r.provider.creates[1], r.provider.creates[0])
+      assert.deepEqual(audits(r, 'testMachine.replace'), ['master replace'])
+      const replacing = lines.filter((line) => line.endsWith('replacing it'))
+      assert.equal(replacing.length, 1)
+      assert.match(
+        replacing[0]!,
+        new RegExp(
+          `^Test machine ${made.id}: attempt 1 did not pass the readiness probe in 60 s \\(.+\\); replacing it$`,
+        ),
+      )
+      // 60 s of refused connections, then three passes 5 s apart.
+      assert.equal(row.ready_at, row.created_at + 70_000)
+      assert.equal(r.machines.get(lease, made.id).attempt, 2)
+    })
+
+    it('U10 with replaceAttempts 0 the deadline destroys the machine unready after 1 attempt; with 2, after 3', async () => {
+      const r = await rig()
+      r.machine.down = true
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60, replaceAttempts: 0 }),
+      )
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      assert.match(state(r, id).reason!, /^unready: .+ \(after 1 attempt\)$/)
+      assert.equal(state(r, id).destroyed_at, state(r, id).created_at + 60_000)
+      assert.equal(r.provider.creates.length, 1)
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      assert.deepEqual(audits(r, 'testMachine.destroy'), ['master unready'])
+
+      const s = await rig()
+      s.machine.down = true
+      s.provider.ids = ['p-1', 'p-2', 'p-3']
+      const again = await s.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60 }),
+      )
+      await until(() => state(s, again.id).state === 'destroyed', 'destroyed')
+      assert.match(
+        state(s, again.id).reason!,
+        /^unready: .+ \(after 3 attempts\)$/,
+      )
+      assert.equal(state(s, again.id).attempt, 3)
+      assert.equal(s.provider.creates.length, 3)
+      assert.deepEqual(s.provider.destroyed, ['p-1', 'p-2', 'p-3'])
+      assert.equal(audits(s, 'testMachine.replace').length, 2)
+    })
+
+    it('U11 a destroy during a replacement’s create waits for it, then destroys the new droplet once', async () => {
+      const r = await rig()
+      r.provider.ids = ['p-1', 'p-2']
+      r.machine.down = true
+      let release!: () => void
+      const create = r.provider.create
+      r.provider.create = async (spec): Promise<ProviderMachine> => {
+        if (r.provider.creates.length === 1)
+          r.provider.createWaits = new Promise((resolve) => (release = resolve))
+        return await create(spec)
+      }
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60 }),
+      )
+      await until(() => r.provider.creates.length === 2, 'the second create')
+      await r.machines.destroy(lease, id)
+      await delay(20)
+      assert.equal(state(r, id).state, 'destroying')
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      release()
+      await r.machines.settled(id)
+      assert.equal(state(r, id).state, 'destroyed')
+      assert.deepEqual(r.provider.destroyed, ['p-1', 'p-2'])
+    })
+
+    it('U11 a destroy between the replacement’s provider destroy and its row update asks for no new droplet and destroys the old one once', async () => {
+      const r = await rig()
+      r.machine.down = true
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      let asked = false
+      const destroy = r.provider.destroy
+      r.provider.destroy = async (id): Promise<void> => {
+        if (!asked) {
+          asked = true
+          await held
+        }
+        await destroy(id)
+      }
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60 }),
+      )
+      await until(() => asked, 'the replacement’s destroy')
+      await r.machines.destroy(lease, id)
+      release()
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      await r.machines.settled(id)
+      assert.equal(r.provider.creates.length, 1)
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      assert.equal(state(r, id).attempt, 1)
+      assert.equal(state(r, id).provider_id, null)
+      assert.deepEqual(audits(r, 'testMachine.replace'), [])
+    })
+
+    it('U11b at the cap the replacement comes before the stuck reaper', async () => {
+      const r: Rig = await rig({ onSleep: () => void reapStuck(r) })
+      r.provider.ids = ['p-1', 'p-2']
+      r.machine.down = true
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 900, replaceAttempts: 1 }),
+      )
+      await until(() => state(r, id).attempt === 2, 'the replacement', 60_000)
+      assert.equal(state(r, id).state, 'creating')
+      await until(() => state(r, id).state === 'destroyed', 'destroyed', 60_000)
+      assert.match(state(r, id).reason!, /^unready: .+ \(after 2 attempts\)$/)
+      assert.deepEqual(audits(r, 'testMachine.destroy'), ['master unready'])
+      assert.deepEqual(r.provider.destroyed, ['p-1', 'p-2'])
+    })
+
+    it('U11b a bring-up held past its deadline and the 180 s grace is still reaped stuck', async () => {
+      let attached: (() => void) | undefined
+      const r = await rig({
+        addresses: () => ({
+          filter: (): undefined => undefined,
+          hold: (): void => undefined,
+          attach: async (): Promise<void> =>
+            await new Promise<void>((resolve) => (attached = resolve)),
+          detach: async (): Promise<void> => await Promise.resolve(),
+          initEnv: (): undefined => undefined,
+          pairOf: (): undefined => undefined,
+        }),
+      })
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 900 }),
+      )
+      await until(() => attached != null, 'the attach')
+      r.clock.now += 900_000 + 180_000 - 1
+      await reapStuck(r)
+      assert.equal(state(r, id).state, 'creating')
+      r.clock.now += 1
+      await reapStuck(r)
+      assert.match(state(r, id).reason!, /^stuck: /)
+      attached!()
+      await r.machines.settled(id)
+      assert.equal(state(r, id).state, 'destroyed')
+    })
+
+    it('U12 a restart during attempt 2 gives it a full window from now, then destroys it unready, asking for no new droplet', async () => {
+      const r = await rig()
+      r.machine.down = true
+      restartRow(r, 'tm-eeeeeeeeee', 2, 'p-2')
+      const restarted = r.clock.now
+      r.machines.start()
+      await until(
+        () => state(r, 'tm-eeeeeeeeee').state === 'destroyed',
+        'destroyed',
+      )
+      const row = state(r, 'tm-eeeeeeeeee')
+      assert.match(row.reason!, /^unready: .+ \(after 2 attempts\)$/)
+      assert.equal(row.destroyed_at, restarted + 60_000)
+      assert.equal(r.provider.creates.length, 0)
+      assert.deepEqual(r.provider.destroyed, ['p-2'])
+
+      // Between the provider destroy and the new answer: no droplet recorded.
+      const s = await rig()
+      restartRow(s, 'tm-ffffffffff', 2, null)
+      s.machines.start()
+      await s.machines.settled('tm-ffffffffff')
+      assert.equal(state(s, 'tm-ffffffffff').state, 'destroyed')
+      assert.match(
+        state(s, 'tm-ffffffffff').reason!,
+        /^create-failed: the master restarted before the provider made the machine$/,
+      )
+      assert.equal(s.provider.creates.length, 0)
+    })
+
+    it('U12b a provider that reports the machine new past the timeout starts the window once it is active', async () => {
+      const r = await rig()
+      r.provider.address = undefined
+      let start = 0
+      r.provider.get = async (): Promise<ProviderMachine> =>
+        await Promise.resolve(
+          r.clock.now - start < 120_000
+            ? { id: 'p-1', name: 'x', status: 'new' as const, tags: [] }
+            : {
+                id: 'p-1',
+                name: 'x',
+                status: 'active' as const,
+                tags: [],
+                address: '127.0.0.1',
+                port: r.provider.port,
+              },
+        )
+      start = r.clock.now
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60 }),
+      )
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.equal(state(r, id).attempt, 1)
+      assert.equal(r.provider.creates.length, 1)
+      assert.deepEqual(r.provider.destroyed, [])
+      assert(state(r, id).ready_at! - start >= 120_000)
+    })
+
+    it('U15 an attempt’s create retries run from its own start, its backoff is never reaped stuck, and its adoption skips the destroyed droplet', async () => {
+      const r: Rig = await rig({ onSleep: () => void reapStuck(r) })
+      r.machine.down = true
+      const listed: ProviderMachine[] = []
+      r.provider.list = async (): Promise<ProviderMachine[]> =>
+        await Promise.resolve(listed)
+      const create = r.provider.create
+      let calls = 0
+      r.provider.create = async (spec): Promise<ProviderMachine> => {
+        calls++
+        // A slow first create: its answer comes a minute after the request.
+        if (calls === 1) {
+          r.clock.now += 60_000
+          return await create(spec)
+        }
+        if (calls === 2) {
+          // The destroyed droplet is still listed under the machine's name.
+          listed.push({ id: 'p-1', name: spec.name, status: 'off', tags: [] })
+          r.provider.creates.push(spec)
+          throw new ProviderError(
+            'DigitalOcean POST /droplets: 503 Service unavailable',
+            'unavailable',
+            undefined,
+            503,
+          )
+        }
+        r.provider.ids = ['p-2']
+        r.machine.down = false
+        return await create(spec)
+      }
+      const { id } = await r.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 900 }),
+      )
+      await until(() => state(r, id).state === 'ready', 'ready', 60_000)
+      const row = state(r, id)
+      assert.equal(row.attempt, 2)
+      assert.equal(row.provider_id, 'p-2')
+      // Attempt 2's create failed more than 15 minutes after the request.
+      assert.equal(calls, 3)
+      assert(r.clock.now - row.created_at > 15 * 60_000)
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      assert.deepEqual(audits(r, 'testMachine.destroy'), [])
+
+      // A lost answer's droplet, listed beside the destroyed one, is adopted.
+      const s = await rig()
+      s.machine.down = true
+      const both: ProviderMachine[] = []
+      s.provider.list = async (): Promise<ProviderMachine[]> =>
+        await Promise.resolve(both)
+      const made = s.provider.create
+      let asked = 0
+      s.provider.create = async (spec): Promise<ProviderMachine> => {
+        asked++
+        if (asked === 1) return await made(spec)
+        s.machine.down = false
+        s.provider.ids = ['p-9']
+        const lost = await made(spec)
+        both.push(
+          { id: 'p-1', name: spec.name, status: 'off', tags: [] },
+          { ...lost },
+        )
+        throw new ProviderError(
+          'DigitalOcean POST /droplets: 503 Service unavailable',
+          'unavailable',
+          undefined,
+          503,
+        )
+      }
+      const adopted = await s.machines.create(
+        lease,
+        body({ readyTimeoutSeconds: 60 }),
+      )
+      await until(() => state(s, adopted.id).state === 'ready', 'ready')
+      assert.equal(state(s, adopted.id).provider_id, 'p-9')
+      assert.equal(asked, 2)
+      assert.deepEqual(s.provider.destroyed, ['p-1'])
     })
   })
 
@@ -2694,6 +3161,79 @@ describe('Test machines', function () {
       assert.equal(released(r, made.id), 'destroy')
       assert.equal(r.machines.get(lease, made.id).addressPair, undefined)
       assert.equal('addressPair' in r.machines.get(lease, made.id), false)
+    })
+
+    it('U13 a replacement takes the assigned pair off the old droplet and assigns it to the new one before its probe, with no settings edit', async () => {
+      const r = await pairedRig()
+      r.provider.ids = ['p-1', 'p-2']
+      r.machine.down = true
+      const create = r.provider.create
+      r.provider.create = async (spec): Promise<ProviderMachine> => {
+        const made = await create(spec)
+        if (r.provider.creates.length === 2) r.machine.down = false
+        return made
+      }
+      const { id } = await r.machines.create(
+        lease,
+        body({ addressPair: true, readyTimeoutSeconds: 60 }),
+      )
+      await until(
+        () => r.cloud.ipCalls.includes('assign 203.0.113.10 p-1'),
+        'the first assign',
+      )
+      const edits = r.edits
+      // The next assign is the new droplet's: held, nothing dials it.
+      const assign = r.cloud.holdIp('assign')
+      await until(
+        () => r.cloud.ipCalls.includes('assign 203.0.113.10 p-2'),
+        'the second assign',
+      )
+      await delay(50)
+      assert.equal(r.machine.commands.length, 0)
+      assert.equal(state(r, id).state, 'creating')
+      assert.equal(claim(r, id) != null, true)
+      assign()
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.deepEqual(
+        r.cloud.ipCalls.filter((call) => !call.startsWith('read ')),
+        [
+          'assign 203.0.113.10 p-1',
+          'unassign 203.0.113.10',
+          'assign 203.0.113.10 p-2',
+        ],
+      )
+      assert.equal(r.pairs.claimOf(id)?.droplet, 'p-2')
+      assert.deepEqual(claim(r, id), {
+        name: 'pair-1.example.com',
+        state: 'assigned',
+        via: 'create',
+      })
+      const detached = r.database.db
+        .prepare(
+          "SELECT via,target FROM audit WHERE action='addressPair.detach'",
+        )
+        .all()
+        .map((row) => ({ ...row }))
+      assert.deepEqual(detached, [
+        { via: 'master replace', target: `pair-1.example.com ${id}` },
+      ])
+      assert.equal(r.edits, edits)
+    })
+
+    it('U13 a detach that fails destroys the machine unready, and its teardown destroys the old droplet', async () => {
+      const r = await pairedRig()
+      r.machine.down = true
+      r.cloud.unassignReservedIp = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean: 500 down', 'unavailable')
+      }
+      const { id } = await r.machines.create(
+        lease,
+        body({ addressPair: true, readyTimeoutSeconds: 60 }),
+      )
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      assert.equal(state(r, id).reason, 'unready: DigitalOcean: 500 down')
+      assert.equal(r.provider.creates.length, 1)
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
     })
 
     it('runs the base command for a machine without a pair', async () => {

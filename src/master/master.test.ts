@@ -276,6 +276,31 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 60 numbers each test machine’s attempt from 1, and replays over a database that has the column', () => {
+    const db = new DatabaseSync(path.join(root, 'attempt.sqlite'))
+    migrateMaster(db)
+    db.exec(`ALTER TABLE test_machines DROP COLUMN attempt;
+      INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at)
+        VALUES('tm-aaaaaaaaaa','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','nyc3','s',1,1,1,0,'{}','inbound','k','k','ready',0,1);
+      UPDATE meta SET value='59' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 60)
+    const attempts = (): number[] =>
+      (
+        db
+          .prepare('SELECT attempt FROM test_machines ORDER BY id')
+          .all() as Array<{ attempt: number }>
+      ).map((row) => row.attempt)
+    // A machine from before is on its first attempt.
+    assert.deepEqual(attempts(), [1])
+    db.exec("UPDATE test_machines SET attempt=2 WHERE id='tm-aaaaaaaaaa'")
+    // Replaying from 59 keeps the column and its values.
+    db.exec("UPDATE meta SET value='59' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.deepEqual(attempts(), [2])
+    db.close()
+  })
+
   it('migration 59 adds the browser pools’ probe records, one per pool, and replays over a database that has them', () => {
     const db = new DatabaseSync(path.join(root, 'probes.sqlite'))
     migrateMaster(db)
@@ -1395,8 +1420,10 @@ describe('Master database, setup and import', function () {
         .prepare('SELECT * FROM test_machines ORDER BY id')
         .all()
         .map((row) => {
-          const { from_snapshot, ...rest } = row as Json
+          // Columns later migrations add: no snapshot, the first attempt.
+          const { from_snapshot, attempt, ...rest } = row as Json
           assert.equal(from_snapshot, null)
+          assert.equal(attempt, 1)
           return rest
         }),
       before.machines.map((row) => ({ ...row })),

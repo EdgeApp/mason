@@ -86,6 +86,19 @@ export interface TestMachineRequest {
    * snapshot's, and its region one of the snapshot's.
    */
   fromSnapshot?: string
+  /**
+   * How long the machine may take to pass its readiness probe once the
+   * provider reports it running: 60 to `testMachines.maxReadyTimeoutSeconds`
+   * (900 when unset); min(300, that cap) when absent. Past it the machine is
+   * replaced, or destroyed `unready:` once its replacements are spent.
+   */
+  readyTimeoutSeconds?: number
+  /**
+   * How many times an unready machine is replaced under the same id: 0 to
+   * `testMachines.maxReplaceAttempts` (2 when unset); min(2, that cap) when
+   * absent.
+   */
+  replaceAttempts?: number
 }
 
 /** A restore of a test machine in place, as the machine's answer carries it. */
@@ -146,6 +159,11 @@ export interface TestMachine {
   restore?: TestMachineRestore
   /** The snapshot (`ts-…`) the machine was made from, absent when none. */
   fromSnapshot?: string
+  /**
+   * Which droplet of the machine this is, from 2 once an unready one was
+   * replaced under the same id; absent on the first.
+   */
+  attempt?: number
 }
 
 /** `GET /api/v2/test-machines/:id/logs?after=<seq>`: the init script's output after a chunk. */
