@@ -187,7 +187,12 @@ window.__maestro = {
   // pre-existing behaviour (and Maestro CLI semantics): visibility is about
   // whether an element is rendered, not whether it currently sits inside
   // the visible portion of the top viewport.
-  _isElementVisible: function(el) {
+  //
+  // The iframes that clip an element are those between its document and the
+  // root one: the document steps work in, `root` iframes below the topmost
+  // document this one can reach (_iframeDepth). Without root it is the
+  // helper's own document. maestro-d
+  _isElementVisible: function(el, root) {
     if (!el || !el.isConnected) return false;
     // Use element's own window — getComputedStyle from a different window
     // may return null for cross-document elements.
@@ -210,7 +215,7 @@ window.__maestro = {
     var style2 = ownerWin.getComputedStyle(el);
     if (style2 && style2.visibility === 'hidden') return false;
     if (this._isInIframe(el)) {
-      return this._intersectsIframeChain(el, rect);
+      return this._intersectsIframeChain(el, rect, root === undefined ? this._iframeDepth(window) : root);
     }
     return true;
   },
@@ -274,11 +279,13 @@ window.__maestro = {
   // Transformed iframe ancestors short-circuit to true — same bail
   // Playwright takes (we follow that decision rather than computing through
   // DOMMatrix), and consistent with the tap path.
-  _intersectsIframeChain: function(el, rect) {
+  // The walk ends at the document `root` iframes deep.
+  _intersectsIframeChain: function(el, rect, root) {
     var left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
     var doc = el.ownerDocument;
     while (doc && doc.defaultView) {
       var w = doc.defaultView;
+      if (this._iframeDepth(w) <= root) return true;
       var iframe;
       try { iframe = w.frameElement; } catch (e) { return true; }
       if (!iframe) return true; // reached top frame
@@ -300,6 +307,19 @@ window.__maestro = {
       doc = iframe.ownerDocument;
     }
     return true;
+  },
+
+  // _iframeDepth: how many iframes w is inside, as far up as this document
+  // may look: a cross-origin parent ends the count. maestro-d
+  _iframeDepth: function(w) {
+    var n = 0;
+    try {
+      for (var f = w.frameElement; f; f = w.frameElement) {
+        n++;
+        w = f.ownerDocument.defaultView;
+      }
+    } catch (e) {}
+    return n;
   },
 
   // Find elements matching selector config and return true if any are visible.
