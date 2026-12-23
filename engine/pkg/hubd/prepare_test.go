@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,9 +43,9 @@ const (
 // the iPhone's maintenance session and the Android adb shell.
 type prepEnv struct {
 	*hubEnv
-	mu  sync.Mutex
-	ios func(ctx context.Context, id string, attached func()) (map[string]any, error)
-	adb func(ctx context.Context, serial string) (string, error)
+	readsMu sync.Mutex // guards ios and adb; mu is hubEnv's, for what it lists
+	ios     func(ctx context.Context, id string, attached func()) (map[string]any, error)
+	adb     func(ctx context.Context, serial string) (string, error)
 	// sessions and shells count the reads.
 	sessions, shells atomic.Int32
 }
@@ -66,16 +69,16 @@ func newPrepEnv(t *testing.T, mutate ...func(*daemon.Config)) *prepEnv {
 	if p := env.s.prep; p != nil {
 		p.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
 			pe.sessions.Add(1)
-			pe.mu.Lock()
+			pe.readsMu.Lock()
 			f := pe.ios
-			pe.mu.Unlock()
+			pe.readsMu.Unlock()
 			return f(ctx, id, attached)
 		}
 		p.adbShell = func(ctx context.Context, serial string) (string, error) {
 			pe.shells.Add(1)
-			pe.mu.Lock()
+			pe.readsMu.Lock()
 			f := pe.adb
-			pe.mu.Unlock()
+			pe.readsMu.Unlock()
 			return f(ctx, serial)
 		}
 	}
@@ -86,15 +89,15 @@ func newPrepEnv(t *testing.T, mutate ...func(*daemon.Config)) *prepEnv {
 }
 
 func (e *prepEnv) setIOS(f func(ctx context.Context, id string, attached func()) (map[string]any, error)) {
-	e.mu.Lock()
+	e.readsMu.Lock()
 	e.ios = f
-	e.mu.Unlock()
+	e.readsMu.Unlock()
 }
 
 func (e *prepEnv) setADB(f func(ctx context.Context, serial string) (string, error)) {
-	e.mu.Lock()
+	e.readsMu.Lock()
 	e.adb = f
-	e.mu.Unlock()
+	e.readsMu.Unlock()
 }
 
 // device lists id as the unix socket sees it.
@@ -182,6 +185,78 @@ func postPrepare(t *testing.T, c *daemon.Client, id string) (int, *daemon.Error,
 		return res.StatusCode, &daemon.Error{ErrorBody: *out.Error}, out.Device
 	}
 	return res.StatusCode, nil, out.Device
+}
+
+// A listing answered from an earlier discovery says nothing about the phones
+// now: it neither ends the preparation of one that came since nor prepares
+// one that went. The live discovery behind a listing does both.
+func TestPrepare_OldSnapshotIsNotTheTruth(t *testing.T) {
+	env := newPrepEnv(t, func(c *daemon.Config) { c.InventoryFresh = time.Hour })
+	list := func(phones ...daemon.DeviceInfo) {
+		env.mu.Lock()
+		env.phones = phones
+		env.mu.Unlock()
+	}
+	records := func() string {
+		env.s.prep.mu.Lock()
+		defer env.s.prep.mu.Unlock()
+		return strings.Join(slices.Sorted(maps.Keys(env.s.prep.recs)), ",")
+	}
+	listing := func(noCache bool) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, env.remote.BaseURL()+"/v1/devices", nil)
+		req.Header.Set("Authorization", "Bearer t")
+		if noCache {
+			req.Header.Set("Cache-Control", "no-store, no-cache")
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("listing: %v %v", res, err)
+		}
+		res.Body.Close()
+	}
+	list(prepPixel)
+	listing(false)
+	if got := records(); got != "PIXEL-1" {
+		t.Fatalf("the first listing's discovery: %s", got)
+	}
+	list(prepIPhone)
+	env.s.prep.observe([]daemon.DeviceInfo{prepIPhone}, true) // the tick's
+	listing(false)
+	if got := records(); got != "IPHONE-1" {
+		t.Fatalf("after a listing from the snapshot: %s", got)
+	}
+	list(prepIPhone, prepPixel)
+	listing(true)
+	if got := records(); got != "IPHONE-1,PIXEL-1" {
+		t.Fatalf("after a new discovery: %s", got)
+	}
+}
+
+// A listing given up before the first discovery ended has no answer: it is
+// no listing of an empty hub, and drops no prepared phone.
+func TestPrepare_CancelledFirstListingIsNoListing(t *testing.T) {
+	env := newPrepEnv(t)
+	env.s.prep.observe([]daemon.DeviceInfo{prepIPhone, prepPixel}, true)
+	release := make(chan struct{})
+	defer close(release)
+	env.mu.Lock()
+	env.onList = func() { <-release }
+	env.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/devices", nil)
+	req.Header.Set("Authorization", "Bearer t")
+	rec := httptest.NewRecorder()
+	env.s.TCPHandler().ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK {
+		t.Errorf("a listing with no discovery behind it: %d %s", rec.Code, rec.Body)
+	}
+	env.s.prep.mu.Lock()
+	defer env.s.prep.mu.Unlock()
+	if len(env.s.prep.recs) != 2 {
+		t.Errorf("records %v", env.s.prep.recs)
+	}
 }
 
 func TestPrepare_IOSWebDriverAgentThenAddress(t *testing.T) {

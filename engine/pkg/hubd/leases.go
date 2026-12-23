@@ -1207,14 +1207,22 @@ func (s *Server) remoteEvent(ev daemon.Event) (daemon.Event, bool) {
 	return ev, true
 }
 
+// Discovered shows the preparer what a live discovery found: a phone that
+// appeared and, in a complete one, the phones that went.
+func (s *Server) Discovered(devs []daemon.DeviceInfo, complete bool) {
+	if s.prep != nil {
+		s.prep.observe(devs, complete)
+	}
+}
+
 // visible filters and annotates a device list for the request's caller:
 // a remote caller sees only the shared pool, and on a hub every entry
 // carries its lease state.
 func (s *Server) Visible(r *http.Request, devs []daemon.DeviceInfo) []daemon.DeviceInfo {
-	if s.prep != nil {
-		// Every listing shows a phone that appeared; a whole one (no
-		// platform) also shows the ones that went.
-		s.prep.observe(devs, r.URL.Path == "/v1/devices" && r.URL.Query().Get("platform") == "")
+	// GET /v1/devices may answer from an earlier discovery, which says
+	// nothing about the phones now: Discovered has the live ones.
+	if s.prep != nil && r.URL.Path != "/v1/devices" {
+		s.prep.observe(devs, false)
 	}
 	c := daemon.CallerFrom(r.Context())
 	return s.visible(devs, c.Remote, r.Header.Get(daemon.HeaderLease), c.Principal)

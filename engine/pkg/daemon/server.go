@@ -160,6 +160,12 @@ type Config struct {
 	// are shipped). Every other listener answers it FORBIDDEN; a daemon
 	// without it (maestro-d's own) has no such route.
 	LogLimit LogLimit
+	// InventoryFresh and InventoryWait replace how long GET /v1/devices
+	// answers one discovery without starting another (2 seconds), and how
+	// long it waits for the next one while the last can still answer (1
+	// second); zero keeps the default. A negative InventoryFresh is for
+	// tests: every listing waits for a discovery that starts after it.
+	InventoryFresh, InventoryWait time.Duration
 }
 
 // Server is the daemon: registry + attached devices + HTTP handlers.
@@ -177,6 +183,7 @@ type Server struct {
 	launches       context.Context
 	cancelLaunches context.CancelFunc
 	registry       *Registry
+	inventory      *inventory
 	events         *EventBus
 	idle           *idleTimer
 	idem           *idemCache
@@ -241,6 +248,13 @@ func New(cfg Config, deps Deps) *Server {
 	s.registry.runDir = cfg.RunDir()
 	s.audit = audit.NewRecorder(cfg.Audit, s.HubName, s.deviceModel)
 	s.registry.deps = deps
+	s.inventory = newInventory(s.registry.Live, cfg.InventoryFresh, cfg.InventoryWait)
+	s.registry.SetOnChange(s.inventory.invalidate)
+	if cfg.Hub != nil {
+		s.inventory.seen = func(platform string, devs []DeviceInfo) {
+			cfg.Hub.Discovered(s.registry.ListDiscovered(platform, devs), platform == "")
+		}
+	}
 	if deps.BootDevice != nil {
 		s.registry.boot = deps.BootDevice
 	}
@@ -870,6 +884,12 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // Device handlers
 
+// NoCache reports whether r asks for an answer that no cache gives
+// (Cache-Control: no-cache, among other directives or alone).
+func NoCache(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
+}
+
 // handleListDevices serves GET /v1/devices: every device the caller may
 // see, each with its location relative to the caller's machine, filtered by
 // the query (filter.go).
@@ -879,7 +899,20 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, e)
 		return
 	}
-	devs := s.visible(r, s.registry.List(q.Platform))
+	// A caller that asks for scope=local itself is answered as a peer is.
+	discovered, err := s.inventory.devices(r.Context(), q.Platform, inventoryRequest{
+		noCache: NoCache(r) || s.cfg.InventoryFresh < 0,
+		mesh:    r.URL.Query().Get("scope") == "local",
+	})
+	switch {
+	case r.Context().Err() != nil && err != nil:
+		WriteError(w, Errorf(CodeInterrupted, "device list: cancelled before the devices were discovered"))
+		return
+	case err != nil:
+		WriteError(w, WrapErr(CodeDeviceError, err))
+		return
+	}
+	devs := s.visible(r, s.registry.ListDiscovered(q.Platform, discovered))
 	if s.cfg.Hub == nil {
 		annotateAvailable(devs, s.cfg.OtherOwners())
 	}

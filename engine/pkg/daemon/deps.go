@@ -36,6 +36,9 @@ type Deps struct {
 	InstallSystemImage func(image string) error
 	DeleteSimulator    func(udid string) error
 	DeleteAVD          func(name string) error
+	// DeviceChanged, when set, is told that device id was booted, stopped,
+	// created or deleted here, so ListDevices remembers it no longer.
+	DeviceChanged func(id string)
 
 	// Apps: install a file (.apk, .app, .ipa) on a device, uninstall by id,
 	// and read a file's app id (CFBundleIdentifier or package name).

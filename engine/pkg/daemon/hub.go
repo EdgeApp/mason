@@ -17,6 +17,9 @@ type Hub interface {
 	TCPCaller(addr string, clientOutputs bool) Caller
 	Gate(LeaseMode, http.HandlerFunc) http.HandlerFunc
 	Visible(*http.Request, []DeviceInfo) []DeviceInfo
+	// Discovered is given what each live discovery behind GET /v1/devices
+	// found; complete says it is the host's whole listing.
+	Discovered(devs []DeviceInfo, complete bool)
 	EventsHandler(http.ResponseWriter, *http.Request)
 	CheckBoot(*http.Request, BootRequest) *Error
 	VerifyBinding(context.Context, string) *Error
