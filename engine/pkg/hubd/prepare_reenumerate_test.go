@@ -15,6 +15,7 @@ import (
 	goios "github.com/danielpaulus/go-ios/ios"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 // usbFake is usbmux and mason-usb-reenumerate as a recovery sees them.
@@ -22,9 +23,9 @@ type usbFake struct {
 	s      *Server
 	mu     sync.Mutex
 	phones map[string]*usbPhone
-	// lists counts listUSB calls; lockFree is, for each, whether s.leaseMu
-	// was free (TryLock) inside it; polls are each listing's view of each
-	// phone after a re-enumeration.
+	// lists counts usbreenum.ListUSB calls; lockFree is, for each, whether
+	// s.leaseMu was free (TryLock) inside it; polls are each listing's view
+	// of each phone after a re-enumeration.
 	lists    int
 	lockFree []bool
 	polls    []usbPoll
@@ -109,7 +110,7 @@ func (f *usbFake) list() (goios.DeviceList, error) {
 	return out, nil
 }
 
-func (f *usbFake) reenumerate(_ context.Context, udid string) (usbResult, error) {
+func (f *usbFake) reenumerate(_ context.Context, udid string) (usbreenum.Result, error) {
 	f.mu.Lock()
 	f.helps = append(f.helps, udid)
 	hook, err, seized := f.onHelp, f.err, f.seized
@@ -123,7 +124,7 @@ func (f *usbFake) reenumerate(_ context.Context, udid string) (usbResult, error)
 	if hook != nil {
 		hook(udid)
 	}
-	return usbResult{seized: seized}, err
+	return usbreenum.Result{Seized: seized}, err
 }
 
 func (f *usbFake) helped() int {
@@ -156,11 +157,11 @@ func newUSBEnv(t *testing.T) (*prepEnv, *usbFake) {
 	t.Helper()
 	env := readyIPhone(t)
 	f := &usbFake{s: env.s.Server, phones: map[string]*usbPhone{"IPHONE-1": {id: 7, conn: "USB"}}}
-	prevList, prevPoll, prevMax, prevSettle := listUSB, usbPollEvery, usbRelistMax, usbSettle
-	listUSB, usbPollEvery, usbRelistMax, usbSettle = f.list, time.Millisecond, 300*time.Millisecond, 40*time.Millisecond
+	prevList, prevPoll, prevMax, prevSettle := usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle
+	usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle = f.list, time.Millisecond, 300*time.Millisecond, 40*time.Millisecond
 	t.Cleanup(func() {
 		env.s.prep.runs.wait(20 * time.Second)
-		listUSB, usbPollEvery, usbRelistMax, usbSettle = prevList, prevPoll, prevMax, prevSettle
+		usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle = prevList, prevPoll, prevMax, prevSettle
 	})
 	env.s.prep.usbSupport = func() error {
 		f.mu.Lock()
@@ -592,7 +593,7 @@ func TestUSBRecovery_NotOnUSB(t *testing.T) {
 func failStopped(t *testing.T, env *prepEnv, f *usbFake) {
 	t.Helper()
 	f.mu.Lock()
-	f.unsupported = fmt.Errorf("%w: no helper", errUSBUnsupported)
+	f.unsupported = fmt.Errorf("%w: no helper", usbreenum.ErrUnsupported)
 	f.mu.Unlock()
 	env.failOn("IPHONE-1", 1)
 	failed, _ := env.recOf("IPHONE-1")

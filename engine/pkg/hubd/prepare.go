@@ -51,6 +51,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 const (
@@ -218,12 +219,12 @@ type preparer struct {
 	// WebDriverAgent with (Server.WDATeam).
 	wdaTeam func() bool
 	// USB recovery's seams: whether the host can re-enumerate
-	// (usbSupported), the re-enumeration (reenumerateUSB), whether a
-	// screen capture is kept running for an iPhone (Deps.KeptCapture),
-	// and, when set, a call made each time a due phone's check takes
-	// s.leaseMu.
+	// (usbreenum.Supported), the re-enumeration (usbreenum.Reenumerate),
+	// whether a screen capture is kept running for an iPhone
+	// (Deps.KeptCapture), and, when set, a call made each time a due
+	// phone's check takes s.leaseMu.
 	usbSupport   func() error
-	reenumerate  func(ctx context.Context, udid string) (usbResult, error)
+	reenumerate  func(ctx context.Context, udid string) (usbreenum.Result, error)
 	keptCapture  func(udid string) bool
 	recoveryLock func()
 	// resetCoreDevice restarts CoreDeviceService (prepare_coredevice.go).
@@ -247,10 +248,10 @@ func newPreparer(s *Server) *preparer {
 		return ok && team != ""
 	}
 	p.usbSupport = func() error {
-		_, err := usbSupported()
+		_, err := usbreenum.Supported()
 		return err
 	}
-	p.reenumerate = reenumerateUSB
+	p.reenumerate = usbreenum.Reenumerate
 	p.resetCoreDevice = coreDeviceResetter
 	p.keptCapture = func(udid string) bool {
 		return s.deps.KeptCapture != nil && s.deps.KeptCapture(udid)
