@@ -680,6 +680,28 @@ describe('The node’s member of the cluster mesh', function () {
         linked: ['alpha'],
         unreachable: ['charlie', 'delta'],
       })
+      // A linked peer listed from its last good answer did not answer: it is
+      // unreachable, and its stale devices are not listed.
+      bodies['/v1/devices'] = JSON.stringify({
+        devices: [{ id: 'a-1@alpha', stale: true }, { id: 'm-1@master' }],
+        stale: [
+          {
+            hub: 'alpha',
+            error: 'no answer within 3s',
+            listedAt: '2026-12-23T10:00:00Z',
+          },
+        ],
+      })
+      bodies['/v1/leases'] = JSON.stringify({
+        leases: [],
+        unreachable: [{ hub: 'alpha' }],
+      })
+      assert.deepEqual(await engineListing(recording as never), {
+        devices: ['m-1@master'],
+        leases: [],
+        linked: ['alpha'],
+        unreachable: ['alpha'],
+      })
       const failing = {
         status: (): { state: string } => ({ state: 'running' }),
         admin: async (): Promise<{ status: number; body: string }> => ({

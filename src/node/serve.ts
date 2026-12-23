@@ -1458,8 +1458,9 @@ export async function engineLeases(
  * The device ids and the devices of live leases the engine lists on its
  * admin socket, with the mesh peers it is linked to and those its merged
  * listing could not reach (`unreachable`): a peer not linked, or
- * unreachable, has no devices in the listing. Undefined when the engine is
- * not running or does not answer.
+ * unreachable, has no devices in the listing. A peer the engine lists from
+ * its last good answer (`stale`) counts as unreachable, without the stale
+ * devices. Undefined when the engine is not running or does not answer.
  */
 export async function engineListing(
   engine: EngineSupervisor | undefined,
@@ -1486,8 +1487,9 @@ export async function engineListing(
     if (hub.status !== 200 || devices.status !== 200 || leases.status !== 200)
       return undefined
     const devicesBody = JSON.parse(devices.body) as {
-      devices?: Array<{ id?: unknown }>
+      devices?: Array<{ id?: unknown; stale?: unknown }>
       unreachable?: Array<{ hub?: unknown }>
+      stale?: Array<{ hub?: unknown }>
     }
     const leasesBody = JSON.parse(leases.body) as {
       leases?: Array<{ device?: unknown }>
@@ -1499,7 +1501,9 @@ export async function engineListing(
       )
     return {
       devices: (devicesBody.devices ?? []).flatMap((device) =>
-        typeof device.id === 'string' ? [device.id] : [],
+        typeof device.id === 'string' && device.stale !== true
+          ? [device.id]
+          : [],
       ),
       leases: (leasesBody.leases ?? []).flatMap((lease) =>
         typeof lease.device === 'string' ? [lease.device] : [],
@@ -1518,6 +1522,7 @@ export async function engineListing(
       unreachable: [
         ...new Set([
           ...hubs(devicesBody.unreachable),
+          ...hubs(devicesBody.stale),
           ...hubs(leasesBody.unreachable),
         ]),
       ],

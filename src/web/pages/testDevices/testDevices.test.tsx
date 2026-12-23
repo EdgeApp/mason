@@ -627,6 +627,63 @@ describe('Test devices', () => {
       )
     })
 
+    it('U23 lists a stale hub’s devices as ordinary rows: a free one with Lease, a leased one with its holder and time left, your own with no View or Release', async () => {
+      const stale = (id: string, name: string, rest: object): object => ({
+        id: `${id}@w1`,
+        hub: 'w1',
+        localId: id,
+        platform: 'ios',
+        kind: 'device',
+        name,
+        ready: true,
+        available: false,
+        stale: true,
+        ...rest,
+      })
+      open('developer', 'master', {
+        [`${API}/devices`]: {
+          ok: true,
+          devices: [
+            stale('s-1', 'Free phone', { available: true }),
+            stale('s-2', 'Taken phone', {
+              lease: { holder: 'account:7', expiresAt: inAnHour() },
+            }),
+            stale('s-3', 'My phone', {
+              lease: { holder: 'account:1', expiresAt: inAnHour() },
+            }),
+          ],
+          stale: [
+            {
+              hub: 'w1',
+              error: 'no answer within 3s',
+              listedAt: new Date().toISOString(),
+            },
+          ],
+        },
+        // The lease listing takes fresh answers only.
+        [`${API}/leases`]: {
+          ok: true,
+          leases: [],
+          unreachable: [{ hub: 'w1', error: 'no answer within 3s' }],
+        },
+      })
+      await table()
+      await until(
+        () => row('s-2@w1').textContent!.includes('Devon Developer'),
+        'the holder’s name',
+      )
+      const buttons = (id: string): string[] =>
+        [...row(id).querySelectorAll('button')].map(
+          (button) => button.getAttribute('aria-label') ?? button.textContent!,
+        )
+      assert.match(row('s-1@w1').textContent!, /Free/)
+      assert.deepEqual(buttons('s-1@w1'), ['Lease Free phone'])
+      assert.match(row('s-2@w1').textContent!, /(59 m|1 h) left/)
+      assert.deepEqual(buttons('s-2@w1'), [])
+      assert.match(row('s-3@w1').textContent!, /(59 m|1 h) left/)
+      assert.deepEqual(buttons('s-3@w1'), [])
+    })
+
     it('shows an unknown holder as its raw id', async () => {
       open('tester', 'master', { '/api/v2/principals': {} })
       await table()

@@ -420,6 +420,45 @@ describe('Browser pools: the mesh view', function () {
     assert.deepEqual([...r.bp.view().unreachable], [])
   })
 
+  it('counts a hub listed stale as unreachable, and none of its stale browsers', async () => {
+    const r = await rig({ start: false })
+    const listed = (peer: object): string =>
+      JSON.stringify({
+        ok: true,
+        devices: [
+          browser('browser-generic-1@web-1'),
+          { ...browser('browser-generic-1@web-2'), ...peer },
+        ],
+        leases: [],
+        ...('stale' in peer
+          ? {
+              stale: [
+                {
+                  hub: 'web-2',
+                  error: 'no answer within 3s',
+                  listedAt: '2026-12-23T10:00:00Z',
+                },
+              ],
+            }
+          : {}),
+      })
+    setFakeAdminListingBody(r.home, listed({ stale: true }))
+    r.engine.start()
+    await r.refreshed(1)
+    assert.equal(r.bp.view().unreadable, false)
+    assert.deepEqual([...r.bp.view().unreachable], ['web-2'])
+    assert.deepEqual([...r.bp.view().nodes.keys()], ['fp-web-1'])
+    // Its machine is kept, as one that did not answer.
+    assert.equal(r.bp.holds('fp-web-2'), true)
+    assert.equal(r.bp.holds('fp-web-1'), false)
+    // It answers again.
+    setFakeAdminListingBody(r.home, listed({}))
+    await reread(r)
+    assert.deepEqual([...r.bp.view().unreachable], [])
+    assert.equal(r.bp.view().nodes.get('fp-web-2')?.free.generic, 1)
+    assert.equal(r.bp.holds('fp-web-2'), false)
+  })
+
   it('marks the view unreadable on a failed read, keeping the last good one, until the next good read', async () => {
     const r = await rig({ start: false })
     setFakeAdminListing(r.home, {
