@@ -135,6 +135,11 @@ func VerifyPrincipal(key []byte, node, header string, now time.Time) (*daemon.Pr
 	// the lease label's rule whatever the signer sent (control characters
 	// dropped, trimmed, at most 64 characters).
 	p.Label, p.Addr = daemon.LeaseLabel(p.Label), daemon.LeaseLabel(p.Addr)
+	// A malformed holder id is dropped, as an unknown permission is: the
+	// request is then its key's, under no holder session.
+	if !daemon.ValidHolderID(p.HolderID) {
+		p.HolderID = ""
+	}
 	return &p, nil
 }
 

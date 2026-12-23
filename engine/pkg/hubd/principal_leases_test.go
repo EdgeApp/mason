@@ -16,18 +16,23 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
-// testPrincipal accepts "p|<sub>|<perm>,<perm>…" signed for any node, as
+// testPrincipal accepts "p|<sub>|<perm>,<perm>…", with "|<holder id>" after
+// it for a request under a holder session, signed for any node, as
 // masond's signed X-Mason-Principal would name that caller.
 func testPrincipal(_ []byte, node, header string, now time.Time) (*daemon.Principal, error) {
 	parts := strings.Split(header, "|")
-	if len(parts) != 3 || parts[0] != "p" {
+	if len(parts) != 3 && len(parts) != 4 || parts[0] != "p" {
 		return nil, errors.New("the signature does not match")
 	}
 	perms := []string{}
 	if parts[2] != "" {
 		perms = strings.Split(parts[2], ",")
 	}
-	return &daemon.Principal{Sub: parts[1], Role: "developer", Perms: perms, Node: node, IssuedAt: now.Unix(), Expires: now.Unix() + 60}, nil
+	p := &daemon.Principal{Sub: parts[1], Role: "developer", Perms: perms, Node: node, IssuedAt: now.Unix(), Expires: now.Unix() + 60}
+	if len(parts) == 4 {
+		p.HolderID = parts[3]
+	}
+	return p, nil
 }
 
 const (

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -63,7 +64,16 @@ type Principal struct {
 	// empty.
 	Addr  string `json:"addr,omitempty"`
 	Label string `json:"label,omitempty"`
+	// HolderID is the holder session (X-Mason-Holder) the request was made
+	// under, "" for none. It scopes the leases the request takes to that
+	// session: another holder of the same key cannot use them.
+	HolderID string `json:"hid,omitempty"`
 }
+
+var holderID = regexp.MustCompile(`^hs_[0-9a-z]{26}$`)
+
+// ValidHolderID reports whether id has the form of a holder session's id.
+func ValidHolderID(id string) bool { return holderID.MatchString(id) }
 
 // The test-device permissions a principal may carry. Only shell and
 // manage change what the engine does: read and lease are masond's gate.
@@ -118,6 +128,8 @@ type ForwardedPrincipal struct {
 	// Addr and Label are the principal's, for the owning node's records.
 	Addr  string `json:"addr,omitempty"`
 	Label string `json:"label,omitempty"`
+	// HolderID is the principal's; a node one minor release older sends none.
+	HolderID string `json:"hid,omitempty"`
 }
 
 // Forward is p as the entry node entry forwards it.
@@ -125,7 +137,7 @@ func (p *Principal) Forward(entry string) *ForwardedPrincipal {
 	if p == nil {
 		return nil
 	}
-	return &ForwardedPrincipal{Sub: p.Sub, Role: p.Role, Perms: append([]string{}, p.Perms...), Entry: entry, Addr: p.Addr, Label: p.Label}
+	return &ForwardedPrincipal{Sub: p.Sub, Role: p.Role, Perms: append([]string{}, p.Perms...), Entry: entry, Addr: p.Addr, Label: p.Label, HolderID: p.HolderID}
 }
 
 type forwardedKey struct{}
@@ -168,6 +180,9 @@ func meshCaller(r *http.Request, clientOutputs bool) *http.Request {
 		return r.WithContext(withCaller(r.Context(), Caller{Remote: true, Addr: r.RemoteAddr, ClientOutputs: clientOutputs}))
 	}
 	p := &Principal{Sub: fp.Sub, Role: fp.Role, Perms: knownPerms(fp.Perms), Node: fp.Entry, Addr: fp.Addr, Label: LeaseLabel(fp.Label)}
+	if ValidHolderID(fp.HolderID) {
+		p.HolderID = fp.HolderID
+	}
 	if id := r.Header.Get(HeaderRequestID); id != "" && !strings.HasPrefix(id, p.Sub+"/") {
 		r.Header.Set(HeaderRequestID, p.Sub+"/"+id)
 	}

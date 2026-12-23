@@ -723,7 +723,7 @@ same.
   `GET /v1/catalog` by `hub` in the body or query (or a qualified `name`).
 - **Mesh-wide lists.** `GET /v1/devices`, `GET /v1/leases` and
   `GET /v1/events` without `device` include every linked hub (each asked
-  within 3 s, answers cached 2 s); `unreachable: [{hub, error}]` names a hub
+  within 3 s, answers cached 2 s, but never those of `GET /v1/leases?mine=1`); `unreachable: [{hub, error}]` names a hub
   that did not answer or whose link is down. `?scope=local` limits a list
   to this hub. The merged event stream adds a hub as it links and
   resubscribes one that restarts; it carries no `id:` lines, and `after` or
@@ -931,6 +931,24 @@ and `state`), or one (`{lease}`); a lease that has ended is
 shared devices' leases: another device's lease
 is `LEASE_EXPIRED` to it here, on renew and on `DELETE`, and is left as it
 is.
+
+Each lease shows its `holder` and, when it was taken under a holder session
+(`X-Mason-Holder`, on Mason's engine), its `holderId`. Such a lease belongs
+to that session: a request of the same key under another session, or under
+none, that uses, renews or releases it is `FORBIDDEN` (403) with
+`details.holderId`. A lease taken under no session is every caller's of its
+key. A reservation, and the lease it starts, never has a `holderId`, so any
+holder of the key can claim it. `testDevices.manage` still releases any
+lease.
+
+| Query | |
+|---|---|
+| `mine=1` | only the caller's own leases, and `"mine": true` in the answer; a hub that predates the filter answers without it and with every lease. For a principal: the leases it holds under exactly its own holder session, or under none when it sends none. For any other caller: those whose holder is `holder`, or how the hub names the caller when it gave none |
+| `device` | with `mine=1`, only that device's lease; the id with or without `@<hub>`. An id of another hub asks that hub alone |
+| `holder` | with `mine=1`, the holder text a caller that is no principal took its leases with |
+
+Through the mesh each hub filters its own leases, and a `mine=1` answer is
+never cached.
 
 A restored active grant exposes `awaitingAttach: true` to its holder until a
 successful attach. On an emulator grant the holder lookup returns the AVD’s
