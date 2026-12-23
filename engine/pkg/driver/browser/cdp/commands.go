@@ -565,6 +565,12 @@ func (d *Driver) assertVisible(step *flow.AssertVisibleStep) *core.CommandResult
 
 	selectorType, selectorValue := jsSelectorTypeValue(step.Selector)
 	if selectorType != "" && !needsGoFinder(step.Selector) {
+		if d.frame != nil { // maestro-d: frame_find.go
+			if err := d.waitInFrame(step.Selector, true, timeoutMs); err != nil {
+				return errorResult(err, fmt.Sprintf("Element %s is not visible", desc))
+			}
+			return successResult(fmt.Sprintf("Element %s is visible", desc), nil)
+		}
 		// Use RAF-based JS polling: consistent with waitUntil visibility checks
 		result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
 			rod.Eval(`(type, value, timeout) => window.__maestro.waitForVisible(type, value, timeout)`,
@@ -626,6 +632,12 @@ func (d *Driver) assertVisibleCount(sel flow.Selector, expected, timeoutMs int) 
 		return errorResult(err, err.Error())
 	}
 
+	if d.frame != nil { // maestro-d: frame_find.go
+		if err := d.waitCountInFrame(selectorType, selectorValue, expected, timeoutMs); err != nil {
+			return errorResult(err, fmt.Sprintf("Expected %d visible matches of %s", expected, desc))
+		}
+		return successResult(fmt.Sprintf("Element %s is visible exactly %d time(s)", desc, expected), nil)
+	}
 	result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
 		rod.Eval(`(type, value, expected, timeout) => window.__maestro.waitForVisibleCount(type, value, expected, timeout)`,
 			selectorType, selectorValue, expected, timeoutMs).ByPromise(),
@@ -684,6 +696,13 @@ func (d *Driver) assertNotVisible(step *flow.AssertNotVisibleStep) *core.Command
 
 	selectorType, selectorValue := jsSelectorTypeValue(step.Selector)
 	desc := step.Selector.DescribeQuoted()
+
+	if d.frame != nil { // maestro-d: frame_find.go
+		if err := d.waitInFrame(step.Selector, false, timeoutMs); err != nil {
+			return errorResult(err, fmt.Sprintf("Element %s is still visible", desc))
+		}
+		return successResult(fmt.Sprintf("Element %s is not visible", desc), nil)
+	}
 
 	// A selector the JS helper cannot serve is polled Go-side: handing an
 	// empty type to waitForNotVisible would match nothing and pass.
@@ -901,6 +920,9 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 	partiallyVisible := false
 	for i := 0; i < maxScrolls; i++ {
 		elem, info, err := d.findElementOnce(step.Element)
+		if errors.Is(err, core.ErrFrameGone) { // maestro-d
+			return errorResult(err, err.Error())
+		}
 		if step.CenterElement && err == nil && elem != nil {
 			// centerElement: scroll the element itself to the middle of
 			// the viewport, the way the mobile drivers centre it, and read
@@ -1473,6 +1495,15 @@ func (d *Driver) waitUntilVisible(sel flow.Selector, timeoutMs int) *core.Comman
 	selectorType, selectorValue := jsSelectorTypeValue(sel)
 	desc := sel.DescribeQuoted()
 
+	if d.frame != nil { // maestro-d: frame_find.go
+		if err := d.waitInFrame(sel, true, timeoutMs); err != nil {
+			return errorResult(
+				fmt.Errorf("wait condition not met within %dms: %w", timeoutMs, err),
+				fmt.Sprintf("Wait condition not met within %ds", timeoutMs/1000),
+			)
+		}
+		return successResult(fmt.Sprintf("Element %s is now visible", desc), nil)
+	}
 	if selectorType != "" {
 		result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
 			rod.Eval(`(type, value, timeout) => window.__maestro.waitForVisible(type, value, timeout)`,
@@ -1513,6 +1544,12 @@ func (d *Driver) waitUntilNotVisible(sel flow.Selector, timeoutMs int) *core.Com
 	selectorType, selectorValue := jsSelectorTypeValue(sel)
 	desc := sel.DescribeQuoted()
 
+	if d.frame != nil { // maestro-d: frame_find.go
+		if err := d.waitInFrame(sel, false, timeoutMs); err != nil {
+			return errorResult(err, fmt.Sprintf("Element %s is still visible", desc))
+		}
+		return successResult(fmt.Sprintf("Element %s is no longer visible", desc), nil)
+	}
 	if selectorType != "" {
 		result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
 			rod.Eval(`(type, value, timeout) => window.__maestro.waitForNotVisible(type, value, timeout)`,
@@ -1552,6 +1589,12 @@ func (d *Driver) waitForAnimationToEnd(step *flow.WaitForAnimationToEndStep) *co
 	timeoutMs := step.TimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = 15000
+	}
+	if d.frame != nil { // maestro-d: frame_find.go
+		if err := d.waitFrameStable(timeoutMs); err != nil {
+			return errorResult(err, "DOM did not stabilize")
+		}
+		return successResult("Animation ended (DOM stable)", nil)
 	}
 	p := d.page.Timeout(time.Duration(timeoutMs) * time.Millisecond)
 	if err := p.WaitDOMStable(300*time.Millisecond, 0); err != nil {

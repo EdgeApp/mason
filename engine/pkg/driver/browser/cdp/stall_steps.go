@@ -24,7 +24,7 @@ func (d *Driver) HoverOn(step *flow.HoverOnStep) *core.CommandResult {
 	return d.watch(step, func() *core.CommandResult {
 		run := func() *core.CommandResult { return d.hoverOn(step) }
 		if d.frame != nil && usesFrame(step) { // frame.go
-			return d.inFrame(run)
+			return d.inFrame(step, run)
 		}
 		return run()
 	})
