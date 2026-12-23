@@ -380,6 +380,7 @@ func (d *Driver) openTarget(ctx context.Context, id proto.TargetTargetID) (*rod.
 		}
 		return nil, err
 	}
+	context.AfterFunc(page.GetContext(), cancel) // own ends with the session
 	if d.frameSessions == nil {
 		d.frameSessions = map[proto.TargetTargetID]*rod.Page{}
 	}
