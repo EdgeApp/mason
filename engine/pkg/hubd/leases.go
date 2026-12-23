@@ -386,6 +386,9 @@ type leaseTable struct {
 	// the last is done.
 	ending  map[string]bool
 	endingN map[string]int
+	// tearing holds the ended leases whose teardown has not detached their
+	// sessions yet: an attachment made under one is that teardown's.
+	tearing map[*leaseEntry]bool
 }
 
 // beginEndingLocked reserves keys ("" skipped) for one more teardown.
@@ -460,7 +463,7 @@ func (t *leaseTable) markBooted(device string) bool {
 
 func newLeaseTable() *leaseTable {
 	return &leaseTable{removed: make(removedWindows), duties: dutyBook{states: map[string]*dutyState{}}, replays: map[string]daemon.AcquisitionReplay{}, attempts: map[string]daemon.SelectorAttempt{}, now: time.Now, byID: map[string]*leaseEntry{}, byDevice: map[string]*leaseEntry{},
-		scheduled: map[string][]*leaseEntry{}, torn: map[string]chan struct{}{}, booting: map[string]bool{}, ending: map[string]bool{}, endingN: map[string]int{}}
+		scheduled: map[string][]*leaseEntry{}, torn: map[string]chan struct{}{}, booting: map[string]bool{}, ending: map[string]bool{}, endingN: map[string]int{}, tearing: map[*leaseEntry]bool{}}
 }
 
 // liveAt reports whether e has started and its window has not ended.
@@ -1248,7 +1251,7 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 		d.Reservations = s.leases.reservations(d.ID)
 		d.MaxSec = int(s.leaseMaxInfo(*d) / time.Second)
 		d.Machine, d.Addresses = machine, addrs
-		d.Available = listedFree(*d)
+		d.Available = listedFree(*d) || d.Attached && freeButAttached(*d) && s.staleAttached(d.ID)
 		if d.Available && s.leases.reserved(*d) {
 			// Booting for a selector lease, or still being released.
 			d.Available = false
@@ -1256,6 +1259,55 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 		// Preparing, failed or under a probe hold: not available.
 		s.annotatePrep(d)
 		s.annotateForward(d)
+	}
+}
+
+// staleAttachment is a session open on a device that no lease owns: one a
+// crashed maintenance session or a missed teardown left. A grant detaches
+// it first, so the new holder's attach never finds it.
+type staleAttachment struct {
+	device string
+	lease  <-chan struct{}
+	// by names, for the log, the lease the detach makes way for.
+	by string
+}
+
+// attachmentLocked looks at the session open on device id: stale when no
+// lease in the table owns it and no ended lease's teardown is still to
+// detach it, else its owner. Both are nil when id is not attached. Whether
+// a preparation, address read or wake owns it is the caller's to rule out
+// first (prepRefusal, reservationHold). The caller holds t.mu.
+func (s *Server) attachmentLocked(id string) (stale *staleAttachment, owner *leaseEntry) {
+	lease, ok := s.AttachmentLease(id)
+	if !ok {
+		return nil, nil
+	}
+	for _, e := range s.leases.byID {
+		if e.ended == lease {
+			return nil, e
+		}
+	}
+	for e := range s.leases.tearing {
+		if e.ended == lease {
+			return nil, e
+		}
+	}
+	return &staleAttachment{device: id, lease: lease}, nil
+}
+
+// staleAttached reports whether the session open on device id is stale.
+func (s *Server) staleAttached(id string) bool {
+	s.leases.mu.Lock()
+	defer s.leases.mu.Unlock()
+	stale, _ := s.attachmentLocked(id)
+	return stale != nil
+}
+
+// detachStale closes stale session st, which can take a driver teardown's
+// seconds. The caller holds neither s.leaseMu nor the lease table's lock.
+func (s *Server) detachStale(st *staleAttachment) {
+	if s.DetachStale(st.device, st.lease) {
+		logger.Info("lease %s: detached a stale attachment on %s", st.by, st.device)
 	}
 }
 
@@ -1842,6 +1894,10 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 	}
 }
 
+// grantTries is how often one lease request ends or detaches what is left
+// of a device's last session before it answers DEVICE_IN_USE.
+const grantTries = 3
+
 // bootClaim is what a lease request holds on a device a selector lease
 // reserved for booting: nothing (the reservation refuses it), the
 // reservation only (the device was running by the time Boot ran), or the
@@ -1861,22 +1917,28 @@ const (
 // fresh session. When that lease had booted the device, its teardown shut
 // it down, so the device is looked up again: one no longer listed (an
 // emulator's serial) is DEVICE_NOT_FOUND.
+// A stale attachment on the device is detached first, outside leaseMu too,
+// and every check runs again.
 // bind, when given, runs on the granted entry before leaseMu is released,
 // so nothing that ends the lease sees it half set up.
 func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, ttlSec int, claim bootClaim, bind ...func(*leaseEntry)) (*leaseEntry, *daemon.Error) {
 	device := d.ID
-	for range 3 {
+	for range grantTries {
 		s.lockOutsideHold(device)
 		old := s.leases.expiredOn(d)
 		if old == nil {
-			defer s.leaseMu.Unlock()
-			e, le := s.leaseDeviceLocked(remote, d, holder, ttlSec, claim)
-			if le == nil {
+			e, stale, le := s.leaseDeviceLocked(remote, d, holder, ttlSec, claim)
+			if e != nil {
 				for _, f := range bind {
 					f(e)
 				}
 			}
-			return e, le
+			s.leaseMu.Unlock()
+			if stale == nil {
+				return e, le
+			}
+			s.detachStale(stale)
+			continue
 		}
 		teardown := s.endLeaseLocked(old, endExpired)
 		s.leaseMu.Unlock()
@@ -1890,7 +1952,7 @@ func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, tt
 			}
 		}
 	}
-	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s: its expired lease is still ending; try again", device).
+	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s: its last session is still ending; try again", device).
 		WithDetails("heldBy", daemon.HeldByRelease)
 }
 
@@ -1900,19 +1962,22 @@ func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, tt
 // selector's candidate) is not granted: that lease is ended in the
 // background and the device is DEVICE_IN_USE until its teardown is done.
 // d is the device as the caller listed it: nothing here runs discovery,
-// which would hold leaseMu, and every other lease call, for seconds.
-func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder string, ttlSec int, claim bootClaim) (*leaseEntry, *daemon.Error) {
+// which would hold leaseMu, and every other lease call, for seconds. Nor
+// is a session closed here: when a stale attachment is all that is in the
+// way, nothing is granted and it is returned, for the caller to unlock,
+// detach it and ask again.
+func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder string, ttlSec int, claim bootClaim) (*leaseEntry, *staleAttachment, *daemon.Error) {
 	if e := s.admitConfigDevice(remote, d); e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	if e := s.prepRefusal(d.ID); e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	device := d.ID
 	maxTTL := s.leaseMaxInfo(d)
 	window, we := leaseWindow(device, ttlSec, maxTTL)
 	if we != nil {
-		return nil, we
+		return nil, nil, we
 	}
 	// A running emulator is reserved under its AVD too (avdKey): a
 	// selector booting that AVD, or a teardown shutting it down.
@@ -1922,23 +1987,42 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 	ending := s.leases.ending[device] || k != "" && s.leases.ending[k]
 	s.leases.mu.Unlock()
 	if reserved {
-		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is booting for another lease", device).
+		return nil, nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is booting for another lease", device).
 			WithDetails("heldBy", daemon.HeldByBoot)
 	}
 	if ending {
-		return nil, beingReleasedErr(device)
+		return nil, nil, beingReleasedErr(device)
 	}
 	if owner := s.cfg.FindDeviceOwner(device); owner != nil {
 		e := daemon.Errorf(daemon.CodeDeviceInUse, "device %s is attached to daemon %q (pid %d)", device, owner.Name, owner.Info.PID)
-		return nil, e.WithDetails("heldBy", daemon.HeldByDaemon, "owner", owner.Name, "ownerPid", owner.Info.PID)
+		return nil, nil, e.WithDetails("heldBy", daemon.HeldByDaemon, "owner", owner.Name, "ownerPid", owner.Info.PID)
 	}
 	// A drain or a reset refuses only an Apple device nothing holds: one a
 	// lease or reservation holds says whose it is, as grant would.
 	if e := s.coreDeviceRefusal(d); e != nil {
 		if ce := s.leases.conflict(device, k, window); ce != nil {
-			return nil, ce
+			return nil, nil, ce
 		}
-		return nil, e
+		return nil, nil, e
+	}
+	// A session left on the device is looked at only when the grant would
+	// go ahead: a lease or reservation in the way is grant's to name.
+	if s.leases.conflict(device, k, window) == nil {
+		s.leases.mu.Lock()
+		stale, owner := s.attachmentLocked(device)
+		tearing := s.leases.tearing[owner]
+		s.leases.mu.Unlock()
+		switch {
+		case stale != nil:
+			stale.by = "for " + holder // it has no id until it is granted
+			return nil, stale, nil
+		case tearing:
+			return nil, nil, beingReleasedErr(device)
+		case owner != nil:
+			// Another device's lease: this serial ran the leased AVD.
+			return nil, nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s still has an attachment for another lease", device).
+				WithDetails("heldBy", daemon.HeldByLease, "holder", owner.holder)
+		}
 	}
 	e, ge := s.leases.grant(device, k, holder, time.Time{}, window, maxTTL, claim == claimBooted)
 	if ge != nil {
@@ -1947,7 +2031,7 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 		if old := s.leases.expiredOn(d); old != nil {
 			go s.endLeaseLocked(old, endExpired)()
 		}
-		return nil, ge
+		return nil, nil, ge
 	}
 	e.cloud = d.Provider != ""
 	e.sharedAtGrant.Store(s.sharedInfo(d))
@@ -1956,7 +2040,7 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 		// yet is dropped: the new holder's session wakes the phone.
 		s.prep.cancelWake(device)
 	}
-	return e, nil
+	return e, nil, nil
 }
 
 // leaseWindow is the window a lease request gets: ttlSec seconds, or with
@@ -2064,6 +2148,8 @@ func (s *Server) leaseSelect(r *http.Request, sel daemon.LeaseSelector, cloud *c
 	// A candidate whose maximum window is shorter than ttlSec is skipped; when
 	// that leaves none, the answer is USAGE naming the maximum.
 	var tooLong, reservedIn *daemon.Error
+	detaches := 0
+list:
 	for {
 		var me *daemon.Error
 		if matches, me = s.selectorMatches(r, sel); me != nil {
@@ -2094,7 +2180,17 @@ func (s *Server) leaseSelect(r *http.Request, sel daemon.LeaseSelector, cloud *c
 				}
 				continue
 			}
-			e, le := s.leaseDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, ttlSec, claimNone)
+			e, stale, le := s.leaseDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, ttlSec, claimNone)
+			if stale != nil {
+				if detaches++; detaches > grantTries {
+					continue
+				}
+				// Detached outside leaseMu; then the matches are listed
+				// and checked again.
+				s.leaseMu.Unlock()
+				s.detachStale(stale)
+				continue list
+			}
 			if le == nil {
 				s.leaseMu.Unlock()
 				return e, nil
@@ -2549,6 +2645,7 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	forwards := e.takeForwardsLocked()
 	key := e.tableKey()
 	s.leases.beginEndingLocked(key, e.avd)
+	s.leases.tearing[e] = true
 	// The teardown of the lease before this one on the device, when it is
 	// still running (this one started as that one ended): this teardown
 	// waits for it, so the two never detach or shut down side by side.
@@ -2574,6 +2671,7 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 		defer func() {
 			s.leases.mu.Lock()
 			s.leases.doneEndingLocked(key, e.avd)
+			delete(s.leases.tearing, e)
 			if s.leases.torn[key] == e.torn {
 				delete(s.leases.torn, key)
 			}
@@ -2747,6 +2845,11 @@ func (s *Server) sweepLeases() {
 	// before them have ended: their teardowns may still run, and dev()
 	// holds the new lease's requests until they are done.
 	started, missed := s.leases.startDue(s.removing, s.reservationStart)
+	stale := s.staleStarts
+	s.staleStarts = nil
+	if len(stale) > 0 {
+		s.teardowns.add()
+	}
 	// A missed reservation that held the shutdown of a device an earlier
 	// lease booted passes it on, as a cancel does: to a lease that has
 	// started (one may have in this very sweep) or one starting soon, else
@@ -2765,6 +2868,17 @@ func (s *Server) sweepLeases() {
 		teardowns = append(teardowns, s.shutDownBooted(e, endExpired))
 	}
 	s.leaseMu.Unlock()
+	if len(stale) > 0 {
+		// As a teardown, a detach never holds up the sweep. The
+		// reservations it kept waiting start once it is done.
+		go func() {
+			for _, st := range stale {
+				s.detachStale(st)
+			}
+			s.teardowns.done()
+			s.sweepLeases()
+		}()
+	}
 	// Written after unlocking: file I/O never holds up a lease call.
 	if err := s.queueLeases(len(started)+len(missed) > 0).wait(); err != nil {
 		logger.Warn("persisting lease sweep: %v", err)

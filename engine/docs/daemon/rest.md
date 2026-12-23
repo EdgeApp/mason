@@ -375,7 +375,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | `trafficShapingReason` | for calls with `needsAddress` that cannot shape the phone now, why: `preparing (<step>)`, `not ready: <reason>`, or the phone's reason for having no address (`no Wi-Fi IPv4 address; join the test network`; `no Wi-Fi IPv4 address read yet` when it has none); omitted otherwise |
 | `portForward` | Mason's engine: `true` when the device's node can open a forward listener the device reaches: a physical Android phone or iPhone with a known Wi-Fi `address.ipv4` (an iPhone has one only when its node has `engine.wda`), a simulator or emulator on the node, or a browser on the node. Omitted when false. A top-level field, never under `capabilities` ([Forwards](#forwards-masons-engine)) |
 | `portForwardReason` | Mason's engine, when `portForward` is false: `cloud device`, `TV`, `computer device` or `no known address`; omitted otherwise |
-| `available` | hub only: `true` for a ready device that is neither leased nor attached (here or by another daemon), nor still being released after its lease ended |
+| `available` | hub only: `true` for a ready device that is neither leased nor attached (for a lease here, or by another daemon; a session no lease owns is detached by the next grant), nor still being released after its lease ended |
 | `maxSec` | hub only: the longest lease window the device takes (`--lease-max`; default 28800, 8 hours) |
 | `available` | on a plain daemon: `true` for a ready device that is attached by no daemon (an AVD that is not running is never available) |
 | `machine` | the machine the device is attached to: its host name (`os.Hostname()`). For a cloud device, the machine whose daemon or hub holds its session |

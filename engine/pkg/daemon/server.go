@@ -488,6 +488,9 @@ func (s *Server) Run(ctx context.Context) error {
 		logger.Info("sessions import no environment from this daemon (pass-env: %s)", strings.Join(s.cfg.PassEnv, ","))
 	}
 	s.logDeviceConfig()
+	if s.deps.Serving != nil {
+		s.deps.Serving(ctx, s)
+	}
 	if s.cfg.Mesh != nil {
 		if err := s.cfg.Mesh.Start(ctx, s.info); err != nil {
 			e := asError(err)
@@ -1004,6 +1007,37 @@ func (s *Server) DetachLease(lease <-chan struct{}) {
 			s.closeAttachment(a)
 		}
 	}
+}
+
+// AttachmentLease is the lease window (WithLeaseWindow) device id was
+// attached under, nil when it was attached under none; ok is false when id
+// is not attached.
+func (s *Server) AttachmentLease(id string) (lease <-chan struct{}, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.attached[id]
+	if a == nil {
+		return nil, false
+	}
+	return a.lease, true
+}
+
+// DetachStale detaches device id when it is still attached under lease, as
+// AttachmentLease reported it: an attachment made since is left alone. It
+// reports whether it detached one.
+func (s *Server) DetachStale(id string, lease <-chan struct{}) bool {
+	s.mu.Lock()
+	seen := s.attached[id]
+	s.mu.Unlock()
+	if seen == nil || seen.lease != lease {
+		return false
+	}
+	a := s.takeAttachedIf(seen)
+	if a == nil {
+		return false
+	}
+	s.closeAttachment(a)
+	return true
 }
 
 func (s *Server) closeAttachment(a *attached) {

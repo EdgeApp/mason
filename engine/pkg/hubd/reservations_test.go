@@ -9,10 +9,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
@@ -902,5 +904,71 @@ func TestReservations_LeaseEndSaysWhetherItStarted(t *testing.T) {
 	slices.Sort(got[1:])
 	if want := []string{"lease.expired:mock-1:true", "lease.expired:mock-1:true", "lease.expired:mock-2:false", "lease.released:mock-1:false"}; !slices.Equal(got, want) {
 		t.Fatalf("lease ends %v, want %v", got, want)
+	}
+}
+
+// A reservation that starts while the lease before it is still torn down
+// leaves that lease's session to the teardown, and is usable after it.
+func TestReservations_StartLeavesTheEndingLeasesAttachment(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{})
+	ctx := context.Background()
+	old, finish := env.stubbornStep(60)
+	next := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", StartAt: old.expires.UTC().Format(time.RFC3339), TTLSec: 60})
+	env.clock.advance(60 * time.Second)
+	env.s.sweepLeases()
+	env.s.sweepLeases()
+	if !env.attachedUnder("mock-1", old.ended) {
+		t.Fatal("the start detached the ending lease's session")
+	}
+	env.remote.SetLease("mock-1", next.ID)
+	if _, err := env.remote.Attach(ctx, "mock-1", daemon.AttachConfig{Platform: "mock"}); !isCode(err, daemon.CodeDeviceInUse) {
+		t.Fatalf("before the teardown is done: %v", err)
+	}
+	if env.lastEventIndex("lease.granted", "mock-1") > env.lastEventIndex("lease.scheduled", "mock-1") {
+		t.Fatal("the reservation was announced before the teardown was done")
+	}
+	finish()
+	waitFor(t, func() bool {
+		return env.lastEventIndex("lease.granted", "mock-1") > env.lastEventIndex("lease.expired", "mock-1") && !env.s.leases.tearingDown("mock-1")
+	})
+	if _, err := env.remote.Attach(ctx, "mock-1", daemon.AttachConfig{Platform: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stale session on a reservation's device at its start is detached by
+// the sweep, with neither the lease table nor leaseMu locked, and the
+// reservation then starts on a clean device.
+func TestReservations_StartDetachesAStaleAttachment(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{})
+	ctx := context.Background()
+	open := env.s.deps.NewDriver
+	env.s.deps.NewDriver = func(ctx context.Context, id string, cfg daemon.AttachConfig) (core.Driver, daemon.DriverInfo, func(), error) {
+		d, info, cleanup, err := open(ctx, id, cfg)
+		return d, info, func() {
+			// Deadlocks, failing the waits below, when the detach holds one.
+			env.s.leaseMu.Lock()
+			env.s.leases.mu.Lock()
+			env.s.leases.mu.Unlock() //nolint:staticcheck // taken only to show they are free
+			env.s.leaseMu.Unlock()
+			cleanup()
+		}, err
+	}
+	res := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", StartAt: env.at(30 * time.Second), TTLSec: 60})
+	window := env.plant("mock-1")
+	env.sweep()
+	if !env.attachedUnder("mock-1", window) {
+		t.Fatal("detached before the reservation's start")
+	}
+	env.clock.advance(30 * time.Second)
+	env.s.sweepLeases()
+	waitFor(t, func() bool { return env.s.leases.isLive(res.ID) })
+	waitFor(t, func() bool { return atomic.LoadInt32(&env.cleanups) == 1 })
+	env.remote.SetLease("mock-1", res.ID)
+	if _, err := env.remote.Attach(ctx, "mock-1", daemon.AttachConfig{Platform: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.remote.Command(ctx, "mock-1", "tapOn", "x", true); err != nil {
+		t.Fatal(err)
 	}
 }

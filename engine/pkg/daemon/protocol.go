@@ -558,7 +558,8 @@ type DeviceInfo struct {
 	// started, by start: holder and window, never the lease id.
 	Reservations []DeviceLease `json:"reservations,omitempty"`
 	// Available is true on a hub for a ready device that is neither leased
-	// nor attached.
+	// nor attached for a lease (an attachment no lease owns is detached by
+	// the next grant).
 	Available bool `json:"available,omitempty"`
 	// MaxSec, on a hub, is the longest lease window the device takes.
 	MaxSec int `json:"maxSec,omitempty"`
