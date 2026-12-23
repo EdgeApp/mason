@@ -12,8 +12,10 @@ import {
 import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
+import { proofLog } from '../test/proofLog.js'
 import { MASTER_SESSION_COOKIE } from './auth.js'
 import { ProviderError } from './cloud/digitalocean.js'
+import { SpaceClient } from './cloud/spaces.js'
 import { localOperator, type Role } from './roles.js'
 import type { Master } from './runtime.js'
 
@@ -644,6 +646,93 @@ describe('The test storage API', function () {
         ).json,
       ),
       ['api-label'],
+    )
+  })
+  it('E4 a Space create rides out a dropped bucket PUT and a 500 key create, and four 500s are a clean 502', async () => {
+    const show = (reply: { status: number; json: Json }): string =>
+      `${reply.status} ${JSON.stringify(reply.json, (field, value) =>
+        field === 'secretAccessKey' ? '<secret>' : value,
+      )}`
+    spaces.dropNext.set('CreateBucket', { count: 1, after: false })
+    cloud.createSpacesKeyFaults = ['500']
+    const calls = cloud.spacesCalls.length
+    proofLog(
+      'faults',
+      "FakeSpaces.dropNext CreateBucket {count: 1, after: false}; FakeCloud.createSpacesKeyFaults ['500']",
+    )
+    const made = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-retry',
+    })
+    proofLog(
+      'POST /api/v2/test-storage {"region":"sfo3","name":"api-retry"}',
+      show(made),
+    )
+    assert.equal(made.status, 201, JSON.stringify(made.json))
+    const created = asTestSpaceCreated(made.json)
+    assert.equal(spaces.dropNext.get('CreateBucket')!.count, 0)
+    assert.deepEqual(cloud.createSpacesKeyFaults, [])
+    proofLog(
+      'faults left after the create',
+      `dropNext CreateBucket count ${spaces.dropNext.get('CreateBucket')!.count} (the dropped PUT was sent again); createSpacesKeyFaults ${JSON.stringify(cloud.createSpacesKeyFaults)} (the 500 key create was tried again)`,
+    )
+    const keyCalls = cloud.spacesCalls.slice(calls)
+    proofLog('DigitalOcean Spaces key calls', keyCalls.join('\n'))
+    assert.deepEqual(
+      keyCalls.filter((call) => call.startsWith('create ')),
+      [
+        `create mason-tss-${master().masterId}-api-retry-setup`,
+        `create mason-tss-${master().masterId}-api-retry-setup`,
+        `create mason-ts-${master().masterId}-api-retry`,
+      ],
+    )
+    // The Space works with its key.
+    const client = new SpaceClient(
+      { endpoint: spaces.endpoint, region: created.region },
+      {
+        accessKeyId: created.accessKeyId,
+        secretAccessKey: created.secretAccessKey,
+      },
+      spaces.fetch,
+    )
+    await client.put('api-retry', 'proof.txt', Buffer.from('retried'))
+    const read = (await client.get('api-retry', 'proof.txt')).toString()
+    proofLog('PUT then GET api-retry/proof.txt with the key', read)
+    assert.equal(read, 'retried')
+    // Four 500s on the bucket PUT: the retries end, and the create is undone.
+    spaces.failNext.set('CreateBucket', 4)
+    const failed = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-retry-fails',
+    })
+    proofLog(
+      'POST /api/v2/test-storage {"region":"sfo3","name":"api-retry-fails"} (failNext CreateBucket 4)',
+      show(failed),
+    )
+    assert.equal(failed.status, 502)
+    assert.equal(
+      failed.json.error,
+      'Test Space api-retry-fails could not be made: Could not make Space api-retry-fails: InternalError',
+    )
+    assert.equal(spaces.failNext.get('CreateBucket'), 0)
+    const left = {
+      bucket: spaces.buckets.has('api-retry-fails'),
+      keys: [...spaces.keys.values()]
+        .map((key) => key.name)
+        .filter((name) => name.includes('api-retry-fails')),
+    }
+    proofLog('What api-retry-fails left', JSON.stringify(left))
+    assert.deepEqual(left, { bucket: false, keys: [] })
+    const deleted = await asPerson(
+      'mona',
+      'GET',
+      '/api/v2/test-storage/api-retry-fails',
+    )
+    assert.equal(deleted.json.state, 'deleted')
+    assert.equal(deleted.json.deleteReason, 'failedCreate')
+    proofLog(
+      'GET /api/v2/test-storage/api-retry-fails',
+      `${deleted.status} state=${deleted.json.state} deleteReason=${deleted.json.deleteReason}`,
     )
   })
 })

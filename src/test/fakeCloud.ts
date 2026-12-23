@@ -698,6 +698,21 @@ export class FakeCloud implements CloudProvider {
   otherSpaces: FakeSpaces[] = []
   /** Spaces key calls, in order. */
   readonly spacesCalls: string[] = []
+  /**
+   * Faults of the next `createSpacesKey` calls, one consumed by each call,
+   * thrown as `DigitalOcean.call` reports them: `drop-before` and
+   * `drop-after` are an unreachable DigitalOcean (`unavailable`), before
+   * the key is made or after; `500` is `unavailable` with no key made;
+   * `403` is `auth`; `ok` lets that call through.
+   */
+  createSpacesKeyFaults: Array<
+    'drop-before' | 'drop-after' | '500' | '403' | 'ok'
+  > = []
+  /**
+   * With the unit rig's fake clock: a faulted `createSpacesKey` advances
+   * the clock 60 s before it throws, as a call that ran to its timeout.
+   */
+  hang = false
   async spacesKeys(): Promise<Array<{ id: string; name: string }>> {
     return [...(this.spaces?.keys ?? new Map()).entries()].map(
       ([id, key]: [string, FakeSpacesKey]) => ({ id, name: key.name }),
@@ -709,6 +724,29 @@ export class FakeCloud implements CloudProvider {
   ): Promise<{ id: string; secret: string }> {
     if (this.spaces == null) throw new ProviderError('No Spaces', 'missing')
     this.spacesCalls.push(`create ${name}`)
+    const fault = this.createSpacesKeyFaults.shift()
+    if (fault != null && fault !== 'ok') {
+      if (this.hang) await this.clock.wait(60_000)
+      if (fault === 'drop-before')
+        throw new ProviderError(
+          'DigitalOcean is unreachable: fetch failed',
+          'unavailable',
+        )
+      if (fault === '500')
+        throw new ProviderError(
+          'DigitalOcean POST /spaces/keys: 500 Server Error',
+          'unavailable',
+          undefined,
+          500,
+        )
+      if (fault === '403')
+        throw new ProviderError(
+          'DigitalOcean POST /spaces/keys: 403 You are not authorized to perform this operation',
+          'auth',
+          undefined,
+          403,
+        )
+    }
     // DigitalOcean grants a key only on a bucket that exists, in any region.
     const regions = [this.spaces, ...this.otherSpaces]
     if (
@@ -731,6 +769,11 @@ export class FakeCloud implements CloudProvider {
       secret,
       grants: all ? 'all' : grants.map((grant) => grant.bucket),
     })
+    if (fault === 'drop-after')
+      throw new ProviderError(
+        'DigitalOcean is unreachable: fetch failed',
+        'unavailable',
+      )
     return { id, secret }
   }
   async deleteSpacesKey(id: string): Promise<void> {

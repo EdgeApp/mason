@@ -5286,7 +5286,13 @@ path, as https://example.com`).
 - 502 `Test Space <name> could not be made: <the provider's sentence>`: a
   DigitalOcean failure after the name was reserved, setting its CORS
   included. Whatever was made is removed again, and the row ends `deleted`
-  with reason `failedCreate`.
+  with reason `failedCreate`. A transient failure is retried first: a
+  request to DigitalOcean's API or to Spaces that gets no answer
+  (`fetch failed`, a timeout), a 5xx or a 429 is tried 4 times, 2, 4 and
+  8 s apart (a DigitalOcean `Retry-After` is waited instead), while the create is
+  within 120 s of its request, so the 502 comes only after the retries
+  and before the Go CLI's 270 s wait. Another region's answer to whether
+  it holds the name is not retried. A refusal (a 4xx) is a 502 at once.
 
 **A Space** in the list and the read has no key id and no secret:
 `{ "name", "region", "endpoint", "bucketUrl", "owner", "ownerLabel",

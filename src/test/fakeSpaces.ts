@@ -49,9 +49,22 @@ export class FakeSpaces {
   pageSize = 1000
   /**
    * Faults: an operation name (`DeleteBucket`, `AbortMultipartUpload`,
-   * `ListObjectsV2`, …) and how many more times it answers 500.
+   * `ListObjectsV2`, …) and how many more times it answers 500
+   * `InternalError`, or `{ count, status, code }` to answer another status
+   * and S3 code (a 503, a 4xx).
    */
-  readonly failNext = new Map<string, number>()
+  readonly failNext = new Map<
+    string,
+    number | { count: number; status?: number; code?: string }
+  >()
+  /**
+   * Dropped answers: an operation name and how many more of its requests
+   * have their socket destroyed with no answer, which `fetch` reports as
+   * `fetch failed`. With `after: false` the request is dropped before it
+   * takes effect; with `after: true` it takes effect (a bucket is made) and
+   * only its answer is lost.
+   */
+  readonly dropNext = new Map<string, { count: number; after: boolean }>()
   /**
    * The calls a test reads the order of: `DeleteBucket <name>` here, and
    * `DeleteKey <key name>` from `FakeCloud`.
@@ -264,10 +277,36 @@ export class FakeSpaces {
     const object = rest.map(decodeURIComponent).join('/')
     const operation = FakeSpaces.operation(method, object, url)
     if (operation === 'DeleteBucket') this.calls.push(`DeleteBucket ${bucket}`)
-    const failures = this.failNext.get(operation) ?? 0
+    const drop = this.dropNext.get(operation)
+    if (drop != null && drop.count > 0) {
+      this.dropNext.set(operation, { ...drop, count: drop.count - 1 })
+      if (!drop.after) {
+        req.socket.destroy()
+        return
+      }
+      // The request takes effect; whatever it answers never leaves.
+      res.writeHead = ((): ServerResponse => {
+        req.socket.destroy()
+        return res
+      }) as ServerResponse['writeHead']
+      res.end = ((): ServerResponse => {
+        req.socket.destroy()
+        return res
+      }) as ServerResponse['end']
+    }
+    const fault = this.failNext.get(operation) ?? 0
+    const failures = typeof fault === 'number' ? fault : fault.count
     if (failures > 0) {
-      this.failNext.set(operation, failures - 1)
-      return this.error(res, 500, 'InternalError')
+      if (typeof fault === 'number') this.failNext.set(operation, fault - 1)
+      else this.failNext.set(operation, { ...fault, count: failures - 1 })
+      return typeof fault === 'number'
+        ? this.error(res, 500, 'InternalError')
+        : this.error(
+            res,
+            fault.status ?? 500,
+            fault.code ??
+              (fault.status == null ? 'InternalError' : String(fault.status)),
+          )
     }
     const allowed = key.grants === 'all' || key.grants.includes(bucket!)
     const objects = this.buckets.get(bucket!)

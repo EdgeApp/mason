@@ -7,7 +7,8 @@ import type { Dispatcher } from 'undici'
 import { signV4 } from '../../shared/aws/sigv4.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 import { FakeSpaces } from '../../test/fakeSpaces.js'
-import { settled, withSetupKey } from './spaceKeys.js'
+import { ProviderError } from './digitalocean.js'
+import { settled, transient, withSetupKey } from './spaceKeys.js'
 import {
   isSpaceName,
   parseSpaceUrl,
@@ -217,7 +218,10 @@ describe('DigitalOcean Spaces', () => {
     await space.put('usage-e2e', 'one', Buffer.alloc(1))
     await space.put('usage-e2e', 'ten', Buffer.alloc(10))
     await space.put('usage-e2e', 'hundred', Buffer.alloc(100))
-    assert.deepEqual(await space.usage('usage-e2e'), { objects: 3, bytes: 111 })
+    assert.deepEqual(await space.usage('usage-e2e'), {
+      objects: 3,
+      bytes: 111,
+    })
     assert.deepEqual(
       (await space.keys('usage-e2e')).sort((a, b) => a.size - b.size),
       [
@@ -1011,6 +1015,157 @@ describe('DigitalOcean Spaces', () => {
       assert.deepEqual({ tries, waits }, { tries: 2, waits: 0 })
       // Without a wait it sleeps; a request that works at once never does.
       assert.equal(await settled(async () => 7), 7)
+    })
+
+    it('U16 transient retries a dropped request, a 5xx or 429, a timeout and an unavailable or rate-limited provider at 2, 4 and 8 s, and throws anything else at once', async () => {
+      const waited: number[] = []
+      const wait = async (ms: number): Promise<void> => {
+        waited.push(ms)
+      }
+      const timeout = (): Error => {
+        const error = new Error('The operation was aborted due to timeout')
+        error.name = 'TimeoutError'
+        return error
+      }
+      const passing: Array<[string, Error]> = [
+        ['fetch failed', new TypeError('fetch failed')],
+        ['500', new SpaceError(500, 'InternalError', 'broken')],
+        ['503', new SpaceError(503, 'SlowDown', 'slow')],
+        ['429', new SpaceError(429, 'TooManyRequests', 'busy')],
+        ['timeout', new DOMException('timed out', 'TimeoutError')],
+        ['timeout error', timeout()],
+        [
+          'unavailable',
+          new ProviderError('DigitalOcean is unreachable', 'unavailable'),
+        ],
+        ['rate', new ProviderError('DigitalOcean: 429', 'rate')],
+      ]
+      for (const [what, failure] of passing) {
+        waited.length = 0
+        let tries = 0
+        const answer = await transient(async () => {
+          if (++tries < 4) throw failure
+          return what
+        }, wait)
+        assert.equal(answer, what)
+        assert.deepEqual(
+          { tries, waited },
+          { tries: 4, waited: [2_000, 4_000, 8_000] },
+          what,
+        )
+        // After the 4th try, the last failure is thrown.
+        tries = 0
+        await assert.rejects(
+          transient(async () => {
+            tries++
+            throw failure
+          }, wait),
+          (error) => {
+            assert.equal(error, failure)
+            return true
+          },
+        )
+        assert.equal(tries, 4, what)
+      }
+      const refused: unknown[] = [
+        new SpaceError(403, 'AccessDenied', 'refused'),
+        new SpaceError(404, 'NoSuchBucket', 'gone'),
+        new ProviderError('DigitalOcean: 403', 'auth'),
+        new TypeError('x is not a function'),
+        new Error('plain'),
+      ]
+      for (const failure of refused) {
+        waited.length = 0
+        let tries = 0
+        await assert.rejects(
+          transient(async () => {
+            tries++
+            throw failure
+          }, wait),
+          (error) => error === failure,
+        )
+        assert.deepEqual({ tries, waited }, { tries: 1, waited: [] })
+      }
+      // A hint is waited instead of the backoff, by the deadline.
+      let clock = 0
+      const ticking = async (ms: number): Promise<void> => {
+        waited.push(ms)
+        clock += ms
+      }
+      const rate = (ms?: number): ProviderError =>
+        new ProviderError('DigitalOcean: 429', 'rate', undefined, 429, ms)
+      waited.length = 0
+      let tries = 0
+      const told: string[] = []
+      assert.equal(
+        await transient(
+          async () => {
+            if (++tries === 1) throw rate(30_000)
+            if (tries === 2) throw rate(500)
+            return 'hinted'
+          },
+          ticking,
+          {
+            now: () => clock,
+            deadline: 100_000,
+            retrying: (error, ms) =>
+              told.push(`${(error as Error).message} ${ms}`),
+          },
+        ),
+        'hinted',
+      )
+      // A hint under a second is no wait: the backoff is.
+      assert.deepEqual(waited, [30_000, 4_000])
+      assert.deepEqual(told, [
+        'DigitalOcean: 429 30000',
+        'DigitalOcean: 429 4000',
+      ])
+      // A hint past the deadline ends the retries.
+      waited.length = 0
+      clock = 0
+      tries = 0
+      await assert.rejects(
+        transient(
+          async () => {
+            tries++
+            throw rate(200_000)
+          },
+          ticking,
+          { now: () => clock, deadline: 100_000 },
+        ),
+        /429/,
+      )
+      assert.deepEqual({ tries, waited }, { tries: 1, waited: [] })
+      // Without a deadline, a hint over 60 s ends them too, and one within it is waited.
+      tries = 0
+      await assert.rejects(
+        transient(async () => {
+          tries++
+          throw rate(61_000)
+        }, ticking),
+        /429/,
+      )
+      assert.equal(tries, 1)
+      // A backoff that would end past the deadline is not started.
+      waited.length = 0
+      clock = 0
+      tries = 0
+      await assert.rejects(
+        transient(
+          async () => {
+            tries++
+            clock += 1_000
+            throw new TypeError('fetch failed')
+          },
+          ticking,
+          { now: () => clock, deadline: 7_000 },
+        ),
+        /fetch failed/,
+      )
+      // Tries end at 1 s and 4 s; a third would wait until 8 s, past 7 s.
+      assert.deepEqual({ tries, waited }, { tries: 2, waited: [2_000] })
+      // Without a wait it sleeps; a request that works at once never does.
+      assert.equal(await transient(async () => 7), 7)
     })
   })
 })
