@@ -1091,13 +1091,13 @@ curl -s -H "$H" $C/resetDeviceEmulation -d '{"keys":["timezone"]}'
 curl -s -H "$H" -X POST $C/resetDeviceEmulation # everything; data: {"mediaFeatures":{}}
 ```
 
-| key | values | browser | Android | other devices |
+| key | values | browser | Android | iOS |
 | --- | --- | --- | --- | --- |
 | `timezone` | an IANA zone, spelled as in the time zone database | `Date` and `Intl` | the device's time zone, with automatic detection off; Android 12 and later | `UNSUPPORTED` |
 | `locale` | a BCP 47 tag (`en_GB` is read as `en-GB`) | `Intl`, `navigator.language(s)` and `Accept-Language` | one app's language ([below](#device-emulation-on-android)); Android 13 and later | `UNSUPPORTED` |
-| `mediaFeatures`: `prefers-reduced-motion` | `reduce`, `no-preference` | CSS and `matchMedia` | the three animation scales, 0 or 1 | `UNSUPPORTED` |
-| `mediaFeatures`: `prefers-contrast` | `more`, `less`, `custom`, `no-preference` | CSS and `matchMedia` | `more` and `no-preference`: high-contrast text, and from Android 14 the contrast level | `UNSUPPORTED` |
-| `mediaFeatures`: `prefers-color-scheme` | `dark`, `light` | CSS and `matchMedia` | the night mode | `UNSUPPORTED` |
+| `mediaFeatures`: `prefers-reduced-motion` | `reduce`, `no-preference` | CSS and `matchMedia` | the three animation scales, 0 or 1 | Reduce Motion |
+| `mediaFeatures`: `prefers-contrast` | `more`, `less`, `custom`, `no-preference` | CSS and `matchMedia` | `more` and `no-preference`: high-contrast text, and from Android 14 the contrast level | `more` and `no-preference`: Increase Contrast |
+| `mediaFeatures`: `prefers-color-scheme` | `dark`, `light` | CSS and `matchMedia` | the night mode | the light or dark appearance |
 | `mediaFeatures`: `forced-colors` | `active`, `none` | CSS and `matchMedia` | `UNSUPPORTED` | `UNSUPPORTED` |
 | `media` | `screen`, `print` | the CSS media type | `UNSUPPORTED` | `UNSUPPORTED` |
 | `touch` | `{enabled, maxTouchPoints}`, 1 to 16 points, 5 by default | `navigator.maxTouchPoints`, `pointer` and `hover`; `enabled: false` reports no touch | `UNSUPPORTED` | `UNSUPPORTED` |
@@ -1112,8 +1112,9 @@ curl -s -H "$H" -X POST $C/resetDeviceEmulation # everything; data: {"mediaFeatu
 - A bad value, a `null`, an unknown key or a set that names nothing is
   `USAGE`, and so is an `appId` without a `locale` or a flow variable that
   expands to nothing. A set that names a key the device cannot emulate is
-  `UNSUPPORTED`, and lists each one. Neither changes anything.
-- On the browser and Android, `setDarkMode` and `toggleDarkMode` set
+  `UNSUPPORTED`, and lists each one. Neither changes anything. An Apple TV,
+  the computer device and Appium take no key.
+- On the browser, Android and iOS, `setDarkMode` and `toggleDarkMode` set
   `prefers-color-scheme` in the same state: they combine with the other
   keys, are answered by `getDeviceEmulation` and are undone by a reset and
   by the end of the session.
@@ -1165,6 +1166,33 @@ does a device that does not answer within 8 s at the end of the session.
   the time zone and the media features; it takes a language into
   `navigator.languages`, not into `Intl`, and can keep it after a reset until
   it is started again.
+
+#### Device emulation on iOS
+
+It changes the device's own settings, so every app sees them, on the page or
+screen already open. The first change of a key reads what the device had;
+`resetDeviceEmulation` and the end of the session write that back. An engine
+that is killed leaves them, and so does a device that does not answer within
+8 s at the end of the session: on a phone that `devicectl` reaches slowly (over
+the network, say), call `resetDeviceEmulation`, which waits 20 s, before the
+session ends.
+
+- A simulator takes them through `simctl`, with either driver. A physical
+  iPhone or iPad takes them through `devicectl`, which needs an Xcode whose
+  `devicectl device settings appearance` has the options, and a device that
+  supports it; otherwise the call is `UNSUPPORTED` and quotes `devicectl`. A
+  phone that cannot be reached, or is locked, fails the call like any other
+  error.
+- `setDarkMode`, `toggleDarkMode`, `assertDarkMode` and `assertLightMode`
+  work on a physical iPhone or iPad the same way. An Apple TV simulator takes
+  these four, and its appearance is put back too; a physical Apple TV
+  answers `UNSUPPORTED`.
+- `devicectl` tells light from dark, not that the appearance is Automatic. A
+  phone set to Automatic is put back to the appearance it had, not to
+  Automatic.
+- When the device refuses one key, or the call is cut short (a `runFlow`
+  timeout, a client that disconnects), it fails and the keys it had already
+  changed go back to what they were, within 20 s.
 
 ### A pointer or a key held between commands
 

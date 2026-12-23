@@ -281,7 +281,7 @@ there instead.
 locale and more, and resolves, as `resetDeviceEmulation` and
 `getDeviceEmulation` do, with the emulation in force
 (`DeviceEmulationState`) in `data`. The browser takes every key,
-Android some of them, as the device's own settings; a call that names a key
+Android and iOS some of them, as the device's own settings; a call that names a key
 the device cannot emulate rejects with `UNSUPPORTED`
 ([the keys](rest.md#device-emulation)):
 

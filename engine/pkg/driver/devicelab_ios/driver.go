@@ -22,6 +22,10 @@ type Driver struct {
 	// In-flight --record capture (simulators only)
 	recording *simulator.Recording
 
+	// maestro-d: setDeviceEmulation, setDarkMode and toggleDarkMode
+	// (emulation.go).
+	core.IOSEmulation
+
 	// foreground runs GetState's app-state lookups (maestro-d).
 	foreground core.ForegroundProbe
 
@@ -68,12 +72,14 @@ type Driver struct {
 // runner. The RunnerHandle (returned by Setup) is held so Close can stop
 // the underlying xcodebuild process when the flow ends.
 func NewDriver(client *Client, info *core.PlatformInfo, udid string, runner *RunnerHandle) *Driver {
-	return &Driver{
+	d := &Driver{
 		client: client,
 		info:   info,
 		udid:   udid,
 		runner: runner,
 	}
+	d.EmulationDevice = d.emulationDevice
+	return d
 }
 
 // SetAppID lets the CLI tell the driver which bundle to send on every
@@ -198,9 +204,14 @@ func (d *Driver) currentBundleID() string { return d.appID } //nolint:unused
 // it to one second — which must shorten how long we keep looking, not cut
 // off an XCUITest snapshot or tap mid-flight.
 func (d *Driver) callTimeout() (context.Context, context.CancelFunc) {
+	return d.callTimeoutFrom(d.parentContext())
+}
+
+// callTimeoutFrom is callTimeout for a call that ends with parent.
+func (d *Driver) callTimeoutFrom(parent context.Context) (context.Context, context.CancelFunc) {
 	ms := d.findTimeout
 	if ms < 10_000 {
 		ms = 10_000
 	}
-	return context.WithTimeout(d.parentContext(), time.Duration(ms)*time.Millisecond)
+	return context.WithTimeout(parent, time.Duration(ms)*time.Millisecond)
 }

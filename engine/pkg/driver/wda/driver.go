@@ -87,6 +87,10 @@ type Driver struct {
 	// Last viewport read from WDA's /window/size; see orientedSize.
 	viewport viewportCache
 
+	// maestro-d: setDeviceEmulation, setDarkMode and toggleDarkMode
+	// (emulation.go).
+	core.IOSEmulation
+
 	// foreground runs GetState's foreground-app lookups (maestro-d).
 	foreground core.ForegroundProbe
 
@@ -146,7 +150,7 @@ const (
 
 // NewDriver creates a new WDA driver.
 func NewDriver(client *Client, info *core.PlatformInfo, udid string) *Driver {
-	return &Driver{
+	d := &Driver{
 		client: client,
 		info:   info,
 		udid:   udid,
@@ -168,6 +172,8 @@ func NewDriver(client *Client, info *core.PlatformInfo, udid string) *Driver {
 		alertAction:  "",
 		warnedFields: make(map[string]bool),
 	}
+	d.EmulationDevice = d.emulationDevice
+	return d
 }
 
 // PrepareForFlow implements core.FlowAware. Called once before EnsureSession,
@@ -583,13 +589,13 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	case *flow.KeyboardVisibleStep: // maestro-d (devicesteps.go)
 		result = d.keyboardVisibleResult()
 	case *flow.SetDarkModeStep:
-		result = d.setDarkMode(s)
+		result = d.SetDarkMode(s.Enabled) // maestro-d: core.IOSEmulation
 	case *flow.ToggleDarkModeStep:
-		result = d.toggleDarkMode(s)
+		result = d.ToggleDarkMode()
 	case *flow.AssertDarkModeStep:
-		result = d.assertDarkMode(s)
+		result = d.AssertDarkMode(true)
 	case *flow.AssertLightModeStep:
-		result = d.assertLightMode(s)
+		result = d.AssertDarkMode(false)
 	case *flow.SetAirplaneModeStep:
 		result = d.setAirplaneMode(s)
 	case *flow.ToggleAirplaneModeStep:

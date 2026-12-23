@@ -11,8 +11,11 @@
 //   cd engine && MASON_CLI_BIN=$PWD/../dist/engine/bin/mason \
 //     [MASON_E2E_SCRATCH=<scratch directory, default $TMPDIR/mason-device-emulation-e2e>] \
 //     [MASON_E2E_HTTP_PORT=<a free port, default 7522>] \
-//     node e2e/deviceEmulation.e2e.ts --surface browser|android [--device <id>] \
-//     [--driver uiautomator2|devicelab] [--only E1,E2,…]
+//     [MAESTRO_D_TEAM_ID=<WebDriverAgent signing team, for a physical iPhone>] \
+//     [MAESTRO_D_WDA_BUNDLE_ID=<the bundle id its WebDriverAgent is signed as>] \
+//     [MASON_E2E_PAGE_HOST=<this machine's address the iPhone can reach>] \
+//     node e2e/deviceEmulation.e2e.ts --surface browser|android|ios [--device <id>] \
+//     [--driver uiautomator2|wda|devicelab] [--only E1,E2,…]
 //
 // The page the script serves shows what it sees of every emulated setting,
 // live, and the Accept-Language it was requested with.
@@ -40,15 +43,25 @@
 // toggleDarkMode alone, then runs a flow that fails with `mason test` and no
 // daemon.
 //
+// On iOS (--surface ios, by UDID), with the page in Safari and the device's
+// own settings read with simctl or devicectl in the same way:
+//
+// E7 runs on a booted simulator, with --driver wda or devicelab, and E8 on
+// a physical iPhone, with wda; the one the device is not for is left out.
+// Each feature is set on the page already open. A call that names a key iOS
+// does not have is UNSUPPORTED and changes nothing. setDarkMode and
+// toggleDarkMode share the state. A reset, a detach and the end of a local
+// run that fails each restore the device.
+//
 // Every action is printed as a `$ ` line followed by what it returned, so
 // the output is the scenario's log; the page's address is printed as
 // <host>. The script exits 1 at the end when any scenario failed.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
-import { tmpdir } from 'node:os'
+import { homedir, networkInterfaces, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
@@ -79,7 +92,9 @@ const scratch =
 const restAddress = `127.0.0.1:${process.env.MASON_E2E_HTTP_PORT ?? '7522'}`
 const surface = arg('surface') ?? ''
 const device = arg('device') ?? (surface === 'browser' ? 'web-1' : '')
-const driver = arg('driver') ?? 'uiautomator2'
+const driver = arg('driver') ?? (surface === 'ios' ? 'wda' : 'uiautomator2')
+const teamId = process.env.MAESTRO_D_TEAM_ID
+const wdaBundleId = process.env.MAESTRO_D_WDA_BUNDLE_ID
 const only = arg('only')
   ?.split(',')
   .map((s) => s.trim())
@@ -197,6 +212,24 @@ draw()
 setInterval(draw, 250)
 </script></body></html>`
 
+/** The page's address: a physical iPhone needs one on the network. */
+function pageAddress(): string {
+  if (surface !== 'ios' || simulator) return '127.0.0.1'
+  const address =
+    process.env.MASON_E2E_PAGE_HOST ??
+    Object.values(networkInterfaces())
+      .flat()
+      .find(
+        (a) =>
+          a?.family === 'IPv4' &&
+          !a.internal &&
+          !a.address.startsWith('169.254.'),
+      )?.address
+  if (address === undefined)
+    throw new Error('the page needs an address on the network')
+  return address
+}
+
 async function servePage(): Promise<void> {
   server = createServer((req, res) => {
     if (req.method === 'POST') {
@@ -211,11 +244,12 @@ async function servePage(): Promise<void> {
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end(pageHTML(req.headers['accept-language'] ?? ''))
   })
+  const address = pageAddress()
   await new Promise<void>((resolve) => {
-    server.listen(0, '127.0.0.1', resolve)
+    server.listen(0, address, resolve)
   })
   const addr = server.address()
-  pageHost = `127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+  pageHost = `${address}:${typeof addr === 'object' && addr ? addr.port : 0}`
   pageURL = `http://${pageHost}/`
 }
 
@@ -481,6 +515,52 @@ env:
   },
 }
 
+// --- a local run -------------------------------------------------------------
+
+/**
+ * Runs a flow that fails with `mason test` and no daemon. emulated answers
+ * what the device shows once the flow's emulation is on it.
+ */
+async function localRunFails(
+  flow: string,
+  emulated: () => Promise<string | undefined>,
+): Promise<void> {
+  const argv = ['--platform', surface, '--device', device, '--driver', driver]
+  const signing = [
+    ...(teamId === undefined ? [] : ['--team-id', teamId]),
+    ...(wdaBundleId === undefined ? [] : ['--wda-bundle-id', wdaBundleId]),
+  ]
+  const rest = ['test', '--output', scratch, flow]
+  show(`mason ${[...argv, ...rest].join(' ')}`)
+  const started = run(bin, [...argv, ...signing, ...rest], { cwd: scratch })
+  const flowRun = started.then(
+    () => 0,
+    (err: { code?: number; stdout?: string }) => {
+      console.log(redact((err.stdout ?? '').trim()))
+      return err.code ?? -1
+    },
+  )
+  let ended = false
+  void flowRun.finally(() => (ended = true))
+  let during: string | undefined
+  try {
+    while (!ended) {
+      during = (await emulated()) ?? during
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+  } finally {
+    // A read that failed must not leave the run on the device beside the
+    // next scenario. The interrupt has it put the device back.
+    if (!ended) started.child.kill('SIGINT')
+    await flowRun
+  }
+  console.log(`  during the run: ${during ?? 'nothing emulated'}`)
+  const code = await flowRun
+  console.log(`  exit ${code}`)
+  assert.equal(code, 1, 'the flow did not fail')
+  assert.notEqual(during, undefined, 'the run never emulated anything')
+}
+
 // --- Android -----------------------------------------------------------------
 
 const CHROME = 'com.android.chrome'
@@ -540,7 +620,7 @@ async function attachAndroid(): Promise<void> {
   dev = await mason.attach(options)
 }
 
-async function detachAndroid(): Promise<void> {
+async function detachSession(): Promise<void> {
   show('dev.detach()')
   await dev.detach()
   dev = undefined
@@ -605,7 +685,7 @@ const androidScenarios: Record<string, () => Promise<void>> = {
         'prefers-reduced-motion': 'no-preference',
         'prefers-contrast': 'no-preference',
       })
-      await detachAndroid()
+      await detachSession()
     } finally {
       await adb('reverse', '--remove', `tcp:${port}`)
     }
@@ -617,7 +697,7 @@ const androidScenarios: Record<string, () => Promise<void>> = {
     await attachAndroid()
     await step('setDeviceEmulation', { ...androidKeys, appId: CHROME })
     assert.deepEqual(await readSettings('emulated'), androidEmulated)
-    await detachAndroid()
+    await detachSession()
     assert.deepEqual(await readSettings('after the session'), first)
 
     await attachAndroid()
@@ -626,7 +706,7 @@ const androidScenarios: Record<string, () => Promise<void>> = {
     const night = 'night mode'
     const toggled = await readSettings('after toggleDarkMode')
     assert.notEqual(toggled[night], first[night])
-    await detachAndroid()
+    await detachSession()
     assert.deepEqual(await readSettings('after the session'), first)
 
     // A local run: no daemon, no session.
@@ -643,34 +723,209 @@ const androidScenarios: Record<string, () => Promise<void>> = {
     timeout: 5000
 `,
     )
-    const argv = ['--platform', 'android', '--device', device]
-    argv.push('--driver', driver, 'test', '--output', scratch, flow)
-    show(`mason ${argv.join(' ')}`)
-    const flowRun = run(bin, argv, { cwd: scratch }).then(
-      () => 0,
-      (err: { code?: number; stdout?: string }) => {
-        console.log(redact((err.stdout ?? '').trim()))
-        return err.code ?? -1
-      },
-    )
-    let ended = false
-    void flowRun.finally(() => (ended = true))
-    let during: string[] = []
-    while (!ended) {
-      const now = [
-        await adb('shell', androidReads.timezone),
-        await adb('shell', androidReads[night]),
-      ]
-      if (now[0] === 'Asia/Tokyo' && now[1] !== first[night]) during = now
-      await new Promise((resolve) => setTimeout(resolve, 200))
-    }
-    console.log(`  during the run: ${during.join(', ')}`)
-    const code = await flowRun
-    console.log(`  exit ${code}`)
-    assert.equal(code, 1, 'the flow did not fail')
-    assert.equal(during.length, 2, 'the run never emulated anything')
+    await localRunFails(flow, async () => {
+      const zone = await adb('shell', androidReads.timezone)
+      const mode = await adb('shell', androidReads[night])
+      return zone === 'Asia/Tokyo' && mode !== first[night]
+        ? `${zone}, ${mode}`
+        : undefined
+    })
     assert.deepEqual(await readSettings('after the local run'), first)
   },
+}
+
+// --- iOS ---------------------------------------------------------------------
+
+const SAFARI = 'com.apple.mobilesafari'
+/** Whether --device is a simulator, read before the first scenario. */
+let simulator = false
+
+async function xcrun(...args: string[]): Promise<string> {
+  return (await run('xcrun', args)).stdout.trim()
+}
+
+async function isSimulator(): Promise<boolean> {
+  const list = JSON.parse(await xcrun('simctl', 'list', 'devices', '-j')) as {
+    devices: Record<string, { udid: string }[]>
+  }
+  return Object.values(list.devices)
+    .flat()
+    .some((d) => d.udid === device)
+}
+
+/** The device's own settings; a phone's are everything devicectl reports. */
+async function readIOS(): Promise<Record<string, unknown>> {
+  if (!simulator) {
+    const file = path.join(scratch, 'appearance.json')
+    await xcrun(
+      ...['devicectl', 'device', 'info', 'appearance', '--device', device],
+      ...['--json-output', file, '-q'],
+    )
+    const { result } = JSON.parse(await readFile(file, 'utf8'))
+    return result
+  }
+  const motion = ['com.apple.Accessibility', 'ReduceMotionEnabled']
+  return {
+    reduceMotion: await xcrun(
+      ...['simctl', 'spawn', device, 'defaults', 'read', ...motion],
+    ).catch(() => 'not set'),
+    increaseContrast: await xcrun('simctl', 'ui', device, 'increase_contrast'),
+    userInterfaceStyle: await xcrun('simctl', 'ui', device, 'appearance'),
+  }
+}
+
+async function showIOS(label: string): Promise<Record<string, unknown>> {
+  show(
+    simulator
+      ? `simctl ui, simctl spawn defaults read, ${label}`
+      : `devicectl device info appearance, ${label}`,
+  )
+  // The devicelab runner leaves the simulator shut down.
+  if (simulator) await xcrun('simctl', 'bootstatus', device, '-b')
+  const settings = await readIOS()
+  const shown = { ...settings }
+  delete shown.deviceIdentifier
+  print(shown)
+  return settings
+}
+
+/** Attaches, and checks in the daemon's log which driver started. */
+async function attachIOS(): Promise<void> {
+  const log = path.join(
+    process.env.MASON_DAEMON_HOME ?? path.join(homedir(), '.mason', 'daemon'),
+    ...['run', DAEMON, 'daemon.log'],
+  )
+  const from = (await readFile(log, 'utf8')).length
+  const options = { device, platform: 'ios', driver, appId: SAFARI }
+  show(`mason.attach(${JSON.stringify(options)})`)
+  dev = await mason.attach({ ...options, teamId, wdaBundleId })
+  const added = (await readFile(log, 'utf8')).slice(from)
+  const started = [
+    ...(added.includes('Launching devicelab-ios-runner') ? ['devicelab'] : []),
+    ...(added.includes('Building WDA for device') ? ['wda'] : []),
+  ]
+  console.log(`  driver started: ${started.join(', ')}`)
+  assert.deepEqual(started, [driver])
+}
+
+async function emulateIOS(): Promise<void> {
+  const first = await showIOS('before the session')
+  const dark = first.userInterfaceStyle === 'dark'
+  const scheme = dark ? 'light' : 'dark'
+  const every = {
+    mediaFeatures: {
+      'prefers-reduced-motion': 'reduce',
+      'prefers-contrast': 'more',
+      'prefers-color-scheme': scheme,
+    },
+  }
+  const defaults: Reading = {
+    'prefers-reduced-motion': 'no-preference',
+    'prefers-contrast': 'no-preference',
+    'prefers-color-scheme': dark ? 'dark' : 'light',
+  }
+  await attachIOS()
+  told = undefined
+  await step('launchApp', SAFARI)
+  await step('openLink', `${pageURL}?tell`)
+  await pageTells('with nothing emulated', defaults)
+  assert.deepEqual(await step('getDeviceEmulation'), NOTHING)
+
+  // One at a time, on the page already open.
+  const set: Record<string, string> = {}
+  for (const [feature, value] of Object.entries(every.mediaFeatures)) {
+    set[feature] = value
+    assert.deepEqual(
+      await step('setDeviceEmulation', { mediaFeatures: { [feature]: value } }),
+      { mediaFeatures: set },
+    )
+    await pageTells('without a reload', { ...defaults, ...set })
+  }
+  const emulated = await showIOS('emulated')
+  assert.notDeepEqual(emulated, first)
+  const shot = path.join(
+    scratch,
+    simulator ? `ios-simulator-${driver}-emulated.png` : 'iphone-emulated.png',
+  )
+  show(`dev.screenshot() > ${path.basename(shot)}`)
+  await writeFile(shot, await dev.screenshot())
+
+  const one = await stepFails(
+    'setDeviceEmulation',
+    {
+      timezone: 'Asia/Tokyo',
+      mediaFeatures: { 'prefers-contrast': 'no-preference' },
+    },
+    'UNSUPPORTED',
+  )
+  assert.match(one, /cannot emulate timezone;/)
+  const all = await stepFails(
+    'setDeviceEmulation',
+    { ...everyKey, media: 'print' },
+    'UNSUPPORTED',
+  )
+  for (const key of ['timezone', 'locale', 'media', 'touch', 'safeAreaInsets'])
+    assert.ok(all.includes(key), `${key} is not named`)
+  assert.match(all, /forced-colors/)
+  assert.deepEqual(await step('getDeviceEmulation'), every)
+  assert.deepEqual(await showIOS('after the refusals'), emulated)
+
+  const motionReset = without(every.mediaFeatures, 'prefers-reduced-motion')
+  assert.deepEqual(
+    await step('resetDeviceEmulation', { keys: ['prefers-reduced-motion'] }),
+    { mediaFeatures: motionReset },
+  )
+  await pageTells('with reduced motion reset', {
+    ...(motionReset as Reading),
+    'prefers-reduced-motion': 'no-preference',
+  })
+  await step('setDarkMode', false)
+  await step('assertLightMode')
+  await pageTells('after setDarkMode false', { 'prefers-color-scheme': 'light' })
+  await step('toggleDarkMode')
+  await step('assertDarkMode')
+  await pageTells('after toggleDarkMode', { 'prefers-color-scheme': 'dark' })
+  assert.deepEqual(await step('getDeviceEmulation'), {
+    mediaFeatures: { ...motionReset, 'prefers-color-scheme': 'dark' },
+  })
+  assert.deepEqual(await step('resetDeviceEmulation'), NOTHING)
+  await pageTells('reset', defaults)
+  assert.deepEqual(await showIOS('reset'), first)
+
+  await step('setDeviceEmulation', every)
+  await step('toggleDarkMode')
+  assert.notDeepEqual(await showIOS('emulated again'), first)
+  await detachSession()
+  assert.deepEqual(await showIOS('after the session'), first)
+
+  // A local run: no daemon, no session.
+  const flow = path.join(scratch, 'local-run-ios.yaml')
+  await writeFile(
+    flow,
+    `appId: ${SAFARI}
+---
+- setDeviceEmulation:
+    mediaFeatures:
+      prefers-contrast: more
+- toggleDarkMode
+- extendedWaitUntil:
+    visible: a text no screen shows
+    timeout: 8000
+`,
+  )
+  await localRunFails(flow, async () => {
+    const now = await readIOS()
+    return ['true', 'enabled'].includes(String(now.increaseContrast)) &&
+      now.userInterfaceStyle === scheme
+      ? `contrast ${String(now.increaseContrast)}, ${String(now.userInterfaceStyle)}`
+      : undefined
+  })
+  assert.deepEqual(await showIOS('after the local run'), first)
+}
+
+const iosScenarios: Record<string, () => Promise<void>> = {
+  E7: emulateIOS,
+  E8: emulateIOS,
 }
 
 // --- main --------------------------------------------------------------------
@@ -678,6 +933,7 @@ const androidScenarios: Record<string, () => Promise<void>> = {
 const surfaces: Record<string, Record<string, () => Promise<void>>> = {
   browser: browserScenarios,
   android: androidScenarios,
+  ios: iosScenarios,
 }
 
 async function main(): Promise<void> {
@@ -687,6 +943,10 @@ async function main(): Promise<void> {
   for (const id of only ?? [])
     if (scenarios[id] === undefined) throw new Error(`no scenario ${id}`)
   if (device === '') throw new Error('--device <id> is required')
+  if (surface === 'ios') {
+    simulator = await isSimulator()
+    delete iosScenarios[simulator ? 'E8' : 'E7']
+  }
   await mkdir(scratch, { recursive: true, mode: 0o700 })
   token = randomBytes(24).toString('hex')
   const client = await import(

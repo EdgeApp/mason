@@ -524,6 +524,10 @@ func emulationResult(step flow.StepType, message string, err error) *CommandResu
 	if errors.As(err, &unsupported) {
 		return UnsupportedResult(unsupported.Msg)
 	}
+	var no *errIOSNoAppearance
+	if errors.As(err, &no) {
+		return UnsupportedResult(fmt.Sprintf("%s: this device does not support it: %v", step, err))
+	}
 	if err != nil {
 		err = fmt.Errorf("%s: %w", step, err)
 		return ErrorResult(err, err.Error())
