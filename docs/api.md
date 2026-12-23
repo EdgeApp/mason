@@ -6059,7 +6059,15 @@ export const request: TestMachineRequest = {
   platforms route's `cpuClass` is; `addressPairName` or `addressPairLabel`,
   the pool pair to give the machine or a label a free one must carry
   (section 21, A machine made with a pair); `fromSnapshot`, a snapshot to
-  make the machine from (section 22), with which `platform` is optional.
+  make the machine from (section 22), with which `platform` is optional;
+  `readyTimeoutSeconds`, how long each droplet may take to pass the
+  readiness probe once the provider reports it running, a whole number from
+  60 to `testMachines.maxReadyTimeoutSeconds` (default 900), and when absent
+  300 or that cap if lower; `replaceAttempts`, how many times an unready
+  machine is replaced under the same id (below), a whole number from 0 to
+  `testMachines.maxReplaceAttempts` (default 2), and when absent 2 or that
+  cap if lower. A value past a cap is 400 naming the cap
+  (`replaceAttempts is a whole number from 0 to 2`).
   Any other field, and each bad value, is 400 with a sentence naming it.
 - **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
   that the answer is 413 `The init script is over 1 MiB`. The route reads
@@ -6187,14 +6195,56 @@ A VM host machine runs the route check; a fixture machine runs none, so
 its passes are the handshakes alone. A failed handshake or check starts the
 count again after 5 s and becomes the machine's last failure (`the
 readiness check exited 1: <the start of its output>`, or the handshake's
-error), which a `stuck:` reason names. The init script runs on the third
-pass's connection, so it runs only on a machine whose network has passed.
+error), which an `unready:` or `stuck:` reason names. The init script runs
+on the third pass's connection, so it runs only on a machine whose network
+has passed.
+
+**Replacing an unready machine.** Each droplet has `readyTimeoutSeconds`
+to pass the probe, counted from when the provider first reports it
+running: `active` with its address known (a VM host's first boot, while the
+host still reports the VM `new`, is not counted), or for an outbound machine
+the provider's answer to the create. A droplet taken from a listing after a
+lost create answer (below) is counted the same way: one listed with its
+address but still `new` has its address recorded, and its window started,
+only once it is active. With an address pair it is counted from
+when the pair is assigned, which can take minutes on a new droplet. A
+droplet that has not passed by then (a third pass that ends later counts as
+none, and starts no init script) is replaced under the same id while the
+machine has replacements left: the master closes its connection, puts an assigned address pair back to
+`pending` (section 21), destroys the droplet at the provider, and has the
+provider make the machine again with the same name, first-boot script, host
+key, master key, tags and leased public address, in the same pool and size.
+It holds its one place in the pool's maximum throughout, and is replaced
+though the pool was since removed or its maximum lowered. Callers see no new id; the
+answer's `attempt` (absent on the first droplet) is 2 on the second, 3 on
+the third. Each replacement is in the master's log (`Test machine <id>:
+attempt <n> did not pass the readiness probe in <s> s (<last failure>);
+replacing it`) and the audit log (`testMachine.replace`, by `master
+replace`). A machine with `replaceAttempts` spent is destroyed with reason
+`unready: <last failure> (after <n> attempts)` (`1 attempt` when it had
+one), by `master unready`. A pair detach or provider destroy that fails for
+now at a replacement (a 429, a 5xx, no answer, a VM host that is offline, a
+droplet or address DigitalOcean says has a pending event, an unassign that
+takes longer than 90 s) is tried again with the waits a create's retries have (below), while the next
+try starts within 15 minutes of the replacement's start; each is in the
+master's log. Any other failure, or one past those 15 minutes, destroys the
+machine `unready: <error>`. A destroy ends the wait at once, and so does the
+master stopping, after which no new droplet is asked for. A master restart ends a
+machine's replacements, since nothing stored can rebuild its first-boot
+script: a machine the restarted master resumes gets a full window from the
+restart, and past it is destroyed `unready:` whatever replacements it had
+left. A VM host's machine may still be in its first boot then, which the
+restarted master cannot tell: its window starts when it first answers with
+the pinned host key, and until then it has the 15 minutes of a `stuck:`
+reap. An `initializing` or `init-failed` machine is never replaced. The
+machine's TTL and its spend run from its creation, so the discarded
+droplets' time is billed as the machine's own.
 
 **States.**
 
 | State | Meaning |
 | --- | --- |
-| `creating` | The provider is making it, or it has not yet passed the readiness probe: three fresh SSH connections with the pinned host key, each running the network check. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. |
+| `creating` | The provider is making it, or it has not yet passed the readiness probe: three fresh SSH connections with the pinned host key, each running the network check. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. A droplet past `readyTimeoutSeconds` is replaced while the machine stays `creating`. |
 | `initializing` | The init script runs, as root under a login shell. |
 | `ready` | It passed the readiness probe, and its script (if any) exited 0. |
 | `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays, for you to look into, until its TTL ends or its pool retires it: after its idle minutes, or at its hours. |
@@ -6218,8 +6268,14 @@ machine whose create failed with a 5xx, or that a restart found `creating`
 with no droplet recorded, destroys such a droplet too. Any other provider error, or
 a retry that would start past the window, destroys the machine with reason
 `create-failed: <error>`, followed by ` (after <n> attempts)` when more
-than one ran; no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
-key never matched the pinned key` when only the key was wrong). Once a
+than one ran. Each replacement's create is retried the same way, within 15
+minutes of the old droplet's destroy, and so is one the provider refuses
+for the account's limit (a 422 naming a limit or quota) or a VM host for
+room, which another VM can take once the old one is destroyed. On a first
+create either ends the machine at once. A droplet that has not passed the
+probe in time is replaced or destroyed `unready:` (above), with `the host
+key never matched the pinned key` as its last failure when only the key was
+wrong. Once a
 machine has answered, a connection that meets another host key destroys it
 with reason `host-key-mismatch`. The monitor's own visits (below) are the
 exception: one that meets another host key is that reading's
@@ -6249,8 +6305,9 @@ dropped.
 The script is deleted then; only its SHA-256 (`initSha256`) stays. Rows are
 never deleted, so an id is never reused. Each create and destroy is in the
 audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
-`reaper ttl`, `reaper idle`, `reaper hours`, `reaper stuck`, `reaper orphan`
-or `master create-failed`).
+`reaper ttl`, `reaper idle`, `reaper hours`, `reaper stuck`, `reaper orphan`,
+`master create-failed` or `master unready`), and each replacement
+(`testMachine.replace`, by `master replace`).
 
 ### The monitor
 
@@ -6334,8 +6391,16 @@ on: time the next call by a clock, not by `idleEndsAt`. A machine that is not
 ### The reaper and spend
 
 Every 30 s the master's reaper destroys machines past their TTL (reason
-`ttl`) and machines `creating` for 15 minutes (`stuck`). It destroys a machine
-idle for its pool's `testerIdleMinutes`, once a fresh reading says it is idle
+`ttl`) and machines `creating` for 15 minutes (`stuck: <the last
+failure>`). The stuck reap is a backstop: it counts the 15 minutes from the
+request and from the provider's latest answer, never while the provider is
+making a droplet, and for a droplet the provider reports running only once
+its ready deadline has also passed by 180 s, so a replacement or an
+`unready:` destroy always comes first. A machine the provider never reports
+running (no address in 15 minutes) is reaped `stuck: the provider has not
+started it`.
+
+It destroys a machine idle for its pool's `testerIdleMinutes`, once a fresh reading says it is idle
 still (`idle: 30 minutes with no SSH traffic, CPU below 0.5% and outbound below
 2 kbps`); one that cannot be read is kept. And it destroys a machine up for
 its pool's `testerMaxHours`, even in use (`hours: up for 8 hours`), counted
@@ -6458,12 +6523,17 @@ export const split: CloudBudget = {
 
 `PUT /api/v2/settings/testMachines` (`settings.change` and
 `testMachines.manage`) takes `{regions?, maxTtlMinutes?,
-snapshotTtlHours?}`: `regions`, the regions that win a tie of price and
+snapshotTtlHours?, maxReadyTimeoutSeconds?, maxReplaceAttempts?}`:
+`regions`, the regions that win a tie of price and
 size, first first; `maxTtlMinutes`, the longest
 TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
 `snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
 (default 168, seven days), read at each use of the snapshot (see
-[section 22](#22-snapshots-of-test-machines)). A write stores the area whole:
+[section 22](#22-snapshots-of-test-machines)); `maxReadyTimeoutSeconds`, the
+longest `readyTimeoutSeconds` a create may ask for, 60 to 900 (default
+900); `maxReplaceAttempts`, the most `replaceAttempts` a create may ask
+for, 0 to 5 (default 2). A create that leaves either out gets its default
+(300 s, 2) capped by these. A write stores the area whole:
 a field left out is absent, and its default applies. Where test machines
 are made is the pools' `tester` label (section 9), so `accounts` is 400
 `testMachines.accounts is not a setting: label a pool tester`.
@@ -7059,8 +7129,16 @@ droplet. Once the droplet's address is known, before the first SSH attempt
 and the init script, the master reads the reserved IP from DigitalOcean,
 assigns it to the droplet and records the claim; one DigitalOcean has on
 another droplet, or a provider error, destroys the machine as
-`create-failed: <the sentence>`. The init script then runs with the pair in
-its environment:
+`create-failed: <the sentence>`. When an unready droplet is replaced
+(section 20), the master first unassigns the reserved IP from the old
+droplet and puts the claim back to `pending` with no droplet (one
+`addressPair.detach` audit row, target `<name> <machine>`, by `master
+replace`; half-hourly state, not a settings edit); once the new droplet's
+address is known, before its first SSH attempt, the IP is assigned to it as
+above. A detach that fails for now is tried again for up to 15 minutes, as
+section 20 says; any other failure, or one past them, destroys the machine
+`unready: <the sentence>`.
+The init script then runs with the pair in its environment:
 
 ```sh
 env MASON_ADDRESS_NAME='pair-1.example.com' MASON_ADDRESS_IP='203.0.113.10' bash -l -c '/root/.mason-init'
@@ -7074,7 +7152,9 @@ does not change it.
 machine's create transaction beside the `pending` claim (a refusal writes
 neither), and goes into the VM's network as it is made, so there is no
 assign step: once the VM is up, the claim is `assigned` with no provider
-call. The init script gets `MASON_ADDRESS_NAME`, `MASON_ADDRESS_IP` and
+call. A replacement puts its claim back to `pending` with no provider call,
+and the address goes into the new VM through the same lease. The init
+script gets `MASON_ADDRESS_NAME`, `MASON_ADDRESS_IP` and
 `MASON_PUBLIC_IP`, the last two the same address. Its destroy closes the
 claim without asking DigitalOcean, and the lease is released once the VM
 is gone; the next request for the name then gets the same address on a new
@@ -7173,11 +7253,12 @@ up: the master unassigns the IP (DigitalOcean also drops it with the
 droplet) and closes the claim with the reason's word: `ttl`, `stuck`,
 `create-failed`, `host-key-mismatch`, or `destroy` for anything else. Every
 step that changes where one pair is assigned (a claim, the assign at
-create, a release, a destroy's release) runs one at a time under that
+create, a replacement's detach, a release, a destroy's release) runs one at a time under that
 pair's lock, so a claim of a pair whose release is still unassigning it
-waits for it. Each claim and release is one `addressPair.claim` or
-`addressPair.release` audit row (target `<name> <machine>`), half-hourly state
-rather than a settings edit.
+waits for it. Each claim, release and detach is one `addressPair.claim`,
+`addressPair.release` or `addressPair.detach` audit row (target `<name>
+<machine>`), half-hourly state rather than a settings edit. An `unready:`
+destroy releases with `destroy`.
 
 ### Reconciliation and the DNS fix
 

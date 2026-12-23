@@ -22,7 +22,9 @@ import {
 import { PAIR_LABEL } from '../addresses/settings.js'
 import { Conflict, NotFound } from '../api.js'
 import {
+  isPendingEvent,
   isTransient,
+  isUnassignLate,
   type MachineSpec,
   type ProviderError,
 } from '../cloud/digitalocean.js'
@@ -65,7 +67,11 @@ import {
   type PlatformOffer,
 } from './providers.js'
 import {
+  DEFAULT_MAX_READY_TIMEOUT_SECONDS,
+  DEFAULT_MAX_REPLACE_ATTEMPTS,
   DEFAULT_MAX_TTL_MINUTES,
+  DEFAULT_READY_TIMEOUT_SECONDS,
+  DEFAULT_REPLACE_ATTEMPTS,
   type TestMachinesSetting,
 } from './settings.js'
 import type { ReapSource } from './reaper.js'
@@ -208,6 +214,8 @@ export interface MachineRow {
   from_snapshot: string | null
   /** The pool it was made in, whose maximum it counts toward; null for one made before pools made them. */
   pool: string | null
+  /** Which droplet of the machine this is: 1, one more each replacement. */
+  attempt: number
   created_at: number
   ready_at: number | null
   expires_at: number
@@ -240,6 +248,7 @@ const VIEW_COLUMNS = [
   'init_exit',
   'from_snapshot',
   'pool',
+  'attempt',
   'created_at',
   'ready_at',
   'expires_at',
@@ -258,6 +267,13 @@ const ORPHAN_SWEEP_MS = 60 * 60_000
 
 /** How long one readiness check may run before it fails. */
 const READY_CHECK_MS = 15_000
+
+/**
+ * How long past a machine's ready deadline the stuck reaper waits before it
+ * counts the machine stuck: one 60 s address poll, a 35 s pass, a 5 s wait
+ * and a 30 s reaper tick, with margin, so the replacement always comes first.
+ */
+const READY_GRACE_MS = 180_000
 
 /** The shortest provider retry hint a create retry waits; a shorter one waits the backoff. */
 const MIN_HINT_MS = 1000
@@ -439,6 +455,25 @@ export interface MachineRequest {
   addressPairLabel?: string
   /** The snapshot to make the machine from: an id, or a live snapshot's name. */
   fromSnapshot?: string
+  /**
+   * How long each attempt may take to pass the readiness probe once
+   * running; `machineRequest` always sets it, absent only in an older row.
+   */
+  readyTimeoutSeconds?: number
+  /** How many times an unready machine is replaced under the same id; as above. */
+  replaceAttempts?: number
+}
+
+/** The caps a create's ready timeout and replacements are checked against. */
+export interface ReadyCaps {
+  maxReadyTimeoutSeconds: number
+  maxReplaceAttempts: number
+}
+
+/** The caps when the setting names none. */
+export const DEFAULT_READY_CAPS: ReadyCaps = {
+  maxReadyTimeoutSeconds: DEFAULT_MAX_READY_TIMEOUT_SECONDS,
+  maxReplaceAttempts: DEFAULT_MAX_REPLACE_ATTEMPTS,
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/
@@ -459,12 +494,15 @@ const FIELDS = [
   'addressPairName',
   'addressPairLabel',
   'fromSnapshot',
+  'readyTimeoutSeconds',
+  'replaceAttempts',
 ]
 
 /** Checks a create body; every refusal is a 400 sentence, an oversized script a 413. */
 export function machineRequest(
   input: unknown,
   maxTtlMinutes: number,
+  caps: ReadyCaps = DEFAULT_READY_CAPS,
 ): MachineRequest {
   if (input == null || typeof input !== 'object' || Array.isArray(input))
     throw new Error('A test machine request is a JSON object')
@@ -584,6 +622,34 @@ export function machineRequest(
     out.addressPair = true
     out.addressPairLabel = body.addressPairLabel
   }
+  // Absent, each is its default, capped by the setting.
+  const { maxReadyTimeoutSeconds, maxReplaceAttempts } = caps
+  const timeout =
+    body.readyTimeoutSeconds ??
+    Math.min(DEFAULT_READY_TIMEOUT_SECONDS, maxReadyTimeoutSeconds)
+  if (
+    typeof timeout !== 'number' ||
+    !Number.isInteger(timeout) ||
+    timeout < 60 ||
+    timeout > maxReadyTimeoutSeconds
+  )
+    throw new Error(
+      `readyTimeoutSeconds is a whole number of seconds from 60 to ${maxReadyTimeoutSeconds}`,
+    )
+  out.readyTimeoutSeconds = timeout
+  const replace =
+    body.replaceAttempts ??
+    Math.min(DEFAULT_REPLACE_ATTEMPTS, maxReplaceAttempts)
+  if (
+    typeof replace !== 'number' ||
+    !Number.isInteger(replace) ||
+    replace < 0 ||
+    replace > maxReplaceAttempts
+  )
+    throw new Error(
+      `replaceAttempts is a whole number from 0 to ${maxReplaceAttempts}`,
+    )
+  out.replaceAttempts = replace
   return out
 }
 
@@ -618,6 +684,12 @@ export interface MachineAddresses {
    * is on its VM already); throws why it could not.
    */
   attach(id: string): Promise<void>
+  /**
+   * Before a machine's droplet is replaced: its assigned pair is taken off
+   * the old droplet and goes back to pending, for `attach` to assign to the
+   * new one; throws why it could not.
+   */
+  detach(id: string): Promise<void>
   /** `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP` for the init script, when the machine holds a pair. */
   initEnv(id: string): Record<string, string> | undefined
   /** The pair a machine holds (pending or assigned). */
@@ -713,6 +785,26 @@ export class TestMachines extends EventEmitter {
    * counted against the machine's time to answer.
    */
   private readonly madeAt = new Map<string, number>()
+  /**
+   * When the current attempt could first be probed, by machine still
+   * creating: its ready deadline runs from then. The provider reported it
+   * running (`active` with its address; an outbound machine's answer) and
+   * its address pair was assigned, or a machine in `bootUnknown` first
+   * answered.
+   */
+  private readonly readySince = new Map<string, number>()
+  /**
+   * The machines still creating that may be in their first boot though the
+   * provider reports them running: a VM host's that a restarted master
+   * resumed, whose boots under way only the master that began them knew.
+   * Until one answers with the pinned host key it is the stuck window's.
+   */
+  private readonly bootUnknown = new Set<string>()
+  /**
+   * The provider ids of droplets a replacement destroyed, by machine still
+   * creating: a later attempt's adoption never takes one of them.
+   */
+  private readonly discarded = new Map<string, Set<string>>()
   /** Why the latest attempt to reach a creating machine failed. */
   private readonly lastFailure = new Map<string, string>()
   /** Output bytes kept, by machine. */
@@ -895,6 +987,8 @@ export class TestMachines extends EventEmitter {
       ...(restore == null ? {} : { restore: restoreView(restore) }),
       ...(row.from_snapshot == null ? {} : { fromSnapshot: row.from_snapshot }),
       ...monitored?.(row),
+      // Answered once the machine was replaced, so a first attempt's answer is unchanged.
+      ...(row.attempt > 1 ? { attempt: row.attempt } : {}),
     }
   }
 
@@ -1076,6 +1170,12 @@ export class TestMachines extends EventEmitter {
     const request = machineRequest(
       input,
       setting?.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES,
+      {
+        maxReadyTimeoutSeconds:
+          setting?.maxReadyTimeoutSeconds ?? DEFAULT_MAX_READY_TIMEOUT_SECONDS,
+        maxReplaceAttempts:
+          setting?.maxReplaceAttempts ?? DEFAULT_MAX_REPLACE_ATTEMPTS,
+      },
     )
     if (!this.options.providers.any()) throw new Conflict(NO_TESTER_POOL)
     const budget = this.options.budget()
@@ -1503,8 +1603,12 @@ export class TestMachines extends EventEmitter {
    * then probes it: each pass is a fresh onward connection (authenticated
    * against the pinned host key) that runs the provider's readiness check.
    * `readyPasses` passes in a row, `readyGapMs` apart, make it ready; a
-   * failure starts the count again after `retryMs`. The last pass's
-   * connection runs the init script.
+   * failure, or a pass that ends past the attempt's deadline, starts the
+   * count again after `retryMs`. The last pass's
+   * connection runs the init script. An attempt that has not passed within
+   * the request's `readyTimeoutSeconds` of the provider reporting it running
+   * is replaced under the same id while `replaceAttempts` allow, else
+   * destroyed `unready:`.
    */
   private async bringUp(
     id: string,
@@ -1517,22 +1621,23 @@ export class TestMachines extends EventEmitter {
     let attached = false
     let passes = 0
     if (make != null) {
-      const made = await this.makeMachine(id, provider, make)
-      if (made == null) return
-      // Recorded even while the master stops, so a restart finds the machine.
-      this.db
-        .prepare(
-          'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
-        )
-        .run(made.id, made.address ?? null, made.port ?? null, id)
-      this.madeAt.set(id, this.now())
-      made.recorded()
+      const first = this.row(id)
+      if (first == null) return
+      if (!(await this.made(id, provider, make, first.created_at))) return
     }
     for (;;) {
       // A machine creating past stuckMs is the reaper's (testMachines
       // stuck); its destroy ends this loop.
       const row = this.creating(id)
       if (row == null) return
+      const deadline = this.readyDeadline(row)
+      if (deadline != null && this.now() >= deadline) {
+        if (!(await this.unready(row, provider, make))) return
+        // A new droplet: its pair is assigned and its probe counted afresh.
+        attached = false
+        passes = 0
+        continue
+      }
       if (row.reach === 'inbound' && row.address == null) {
         let setupFailed: string | undefined
         const machine = await provider
@@ -1552,11 +1657,14 @@ export class TestMachines extends EventEmitter {
           )
           return
         }
-        if (machine?.status === 'active' && machine.address != null)
+        if (machine?.status === 'active' && machine.address != null) {
           this.db
             .prepare('UPDATE test_machines SET address=?, port=? WHERE id=?')
             .run(machine.address, machine.port ?? null, id)
-        else {
+          // Running now: the attempt's ready deadline starts.
+          if (!this.readySince.has(id) && !this.bootUnknown.has(id))
+            this.readySince.set(id, this.now())
+        } else {
           if (machine != null)
             this.lastFailure.set(id, 'the provider has not started it')
           await this.sleep(retryMs)
@@ -1578,6 +1686,9 @@ export class TestMachines extends EventEmitter {
           return
         }
         if (this.creating(id) == null) return
+        // An assign can take minutes (a droplet still settling refuses it)
+        // and no probe runs meanwhile: the window starts after it.
+        if (this.readySince.has(id)) this.readySince.set(id, this.now())
       }
       const current = this.row(id)!
       const check =
@@ -1590,8 +1701,16 @@ export class TestMachines extends EventEmitter {
         failure = await this.options.onward.use(
           this.target(current),
           async (client) => {
+            // The pinned host key answered, so a first boot has ended.
+            if (!this.readySince.has(id)) this.readySince.set(id, this.now())
             const failed = await this.readiness(client, check)
-            if (failed != null || ++passes < readyPasses) return failed
+            if (failed != null) return failed
+            // Judged as the check ends: a pass past the deadline is none,
+            // and one in time stands however long the script then takes.
+            const due = this.readyDeadline(current)
+            if (due != null && this.now() >= due)
+              return 'the readiness check passed only after the ready timeout'
+            if (++passes < readyPasses) return undefined
             await this.authenticated(id, client)
             return undefined
           },
@@ -1612,6 +1731,228 @@ export class TestMachines extends EventEmitter {
       }
       await this.probeWait(id, readyGapMs)
     }
+  }
+
+  /**
+   * Has the provider make one attempt's droplet, its create retries
+   * windowed from `attemptStart`, and records the answer: the stuck window
+   * runs from now, and the ready deadline too when the answer has the
+   * machine running (`active` with an address; any answer of an outbound
+   * one's). One not running yet, as an adopted droplet can be, is recorded
+   * without its address, so `bringUp` asks until it is. False when the
+   * machine was destroyed or the master stopped.
+   */
+  private async made(
+    id: string,
+    provider: MachineProvider,
+    make: () => Promise<MadeMachine>,
+    attemptStart: number,
+  ): Promise<boolean> {
+    const made = await this.makeMachine(id, provider, make, attemptStart)
+    if (made == null) return false
+    const address = made.status === 'active' ? made.address : undefined
+    // Recorded even while the master stops, so a restart finds the machine.
+    this.db
+      .prepare(
+        'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
+      )
+      .run(
+        made.id,
+        address ?? null,
+        address == null ? null : (made.port ?? null),
+        id,
+      )
+    const now = this.now()
+    this.madeAt.set(id, now)
+    if (address != null || this.row(id)?.reach === 'outbound')
+      this.readySince.set(id, now)
+    made.recorded()
+    return true
+  }
+
+  /** The request a row stores, as far as the ready deadline reads it. */
+  private readyTerms(row: Pick<MachineRow, 'request'>): {
+    timeoutMs: number
+    replaceAttempts: number
+  } {
+    const request = JSON.parse(row.request) as Partial<MachineRequest>
+    return {
+      timeoutMs:
+        (request.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS) * 1000,
+      replaceAttempts: request.replaceAttempts ?? 0,
+    }
+  }
+
+  /** When the current attempt must have passed the probe; none until it runs. */
+  private readyDeadline(
+    row: Pick<MachineRow, 'id' | 'request'>,
+  ): number | undefined {
+    const since = this.readySince.get(row.id)
+    return since == null ? undefined : since + this.readyTerms(row).timeoutMs
+  }
+
+  /**
+   * The current attempt missed its ready deadline. With attempts left (and
+   * `make`: a restarted master cannot rebuild the user data), its droplet
+   * is taken down (`discard`), and `made` asks the provider for the next
+   * attempt's under the same id; true once its answer is recorded.
+   * Otherwise the machine is destroyed `unready:`.
+   */
+  private async unready(
+    row: MachineRow,
+    provider: MachineProvider,
+    make: (() => Promise<MadeMachine>) | undefined,
+  ): Promise<boolean> {
+    const id = row.id
+    const { timeoutMs, replaceAttempts } = this.readyTerms(row)
+    const failure =
+      this.lastFailure.get(id) ?? 'the machine never answered over SSH'
+    if (make == null || row.attempt > replaceAttempts) {
+      await this.destroy(
+        masterActor('master unready'),
+        id,
+        `unready: ${failure} (after ${row.attempt} attempt${row.attempt === 1 ? '' : 's'})`,
+      )
+      return false
+    }
+    this.options.onward.close(id)
+    // The stuck window runs from here, then from the new attempt's start:
+    // `making` does not shield the machine during a backoff of either.
+    this.madeAt.set(id, this.now())
+    this.readySince.delete(id)
+    if (!(await this.discard(row, provider))) return false
+    // Destroyed, or the master stopped, since: no create follows. Nothing
+    // is awaited from here until `makeMachine` holds a `making` entry.
+    if (this.creating(id) == null) return false
+    const start = this.now()
+    this.madeAt.set(id, start)
+    // The old droplet's failure is not the new one's.
+    this.lastFailure.delete(id)
+    this.log(
+      `Test machine ${id}: attempt ${row.attempt} did not pass the readiness probe in ${timeoutMs / 1000} s (${failure}); replacing it`,
+    )
+    return await this.made(id, provider, make, start)
+  }
+
+  /**
+   * Takes an unready attempt's droplet down for the next attempt: its pair
+   * detached, the droplet destroyed at the provider, and the row cleared
+   * and moved to the next attempt. A failure of either that passes by
+   * itself (a transient one, a droplet with another event pending, an
+   * unassign past its 90 s) is tried again as a create's is (`retryWait`),
+   * within the stuck window from now;
+   * any other, or one past the window, destroys the machine `unready:`.
+   * Each try holds a `making` entry, so a racing destroy waits for its end;
+   * one during a backoff ends the wait and destroys the droplet itself.
+   * False when the machine was destroyed or the master stopped.
+   */
+  private async discard(
+    row: MachineRow,
+    provider: MachineProvider,
+  ): Promise<boolean> {
+    const id = row.id
+    const deadline = this.now() + (this.options.stuckMs ?? 15 * 60_000)
+    for (let attempt = 1; ; attempt++) {
+      let release!: () => void
+      this.making.set(id, new Promise<void>((resolve) => (release = resolve)))
+      const done = (): void => {
+        release()
+        this.making.delete(id)
+      }
+      try {
+        // Both are safe to repeat: a detached pair is left alone, and a
+        // droplet already gone counts as destroyed.
+        await this.options.addresses?.()?.detach(id)
+        if (row.provider_id != null) await provider.destroy(row.provider_id)
+      } catch (error) {
+        done()
+        // A racing destroy's teardown, or the next start, has the droplet.
+        if (this.creating(id) == null) return false
+        const message = (error as Error).message
+        const passing =
+          isTransient(error) || isPendingEvent(error) || isUnassignLate(error)
+        const waitMs = passing
+          ? this.retryWait(error, attempt, deadline)
+          : undefined
+        if (waitMs == null) {
+          // The teardown destroys the droplet, as it does any machine's.
+          await this.destroy(
+            masterActor('master unready'),
+            id,
+            `unready: ${message}`,
+          )
+          return false
+        }
+        this.lastFailure.set(id, message)
+        this.log(
+          `Test machine ${id}: taking down the droplet of attempt ${row.attempt} failed: ${message}; trying again in ${waitMs / 1000} s`,
+        )
+        await this.backoff(id, waitMs)
+        if (this.creating(id) == null) return false
+        continue
+      }
+      try {
+        return this.discardedRow(row)
+      } finally {
+        done()
+      }
+    }
+  }
+
+  /**
+   * Records that an attempt's droplet is destroyed, and moves the row to
+   * the next attempt; false, and no next attempt, when the machine was
+   * destroyed or the master stopped meanwhile. The old droplet is gone
+   * either way: a destroy that landed finds none to destroy a second time.
+   */
+  private discardedRow(row: MachineRow): boolean {
+    const id = row.id
+    if (row.provider_id != null) {
+      const discarded = this.discarded.get(id) ?? new Set<string>()
+      discarded.add(row.provider_id)
+      this.discarded.set(id, discarded)
+    }
+    return this.options.database.transaction((): boolean => {
+      this.db
+        .prepare(
+          'UPDATE test_machines SET provider_id=NULL, address=NULL, port=NULL WHERE id=?',
+        )
+        .run(id)
+      if (this.creating(id) == null) return false
+      this.db
+        .prepare('UPDATE test_machines SET attempt=attempt+1 WHERE id=?')
+        .run(id)
+      this.options.database.audit(
+        masterActor('master replace'),
+        'testMachine.replace',
+        id,
+      )
+      return true
+    })
+  }
+
+  /**
+   * How long to wait after the `attempt`-th failure of a provider call: the
+   * wait the provider asked for, else (or when that wait would end past
+   * `deadline`) min(5 s × 2^(n−1), 60 s); undefined when the next try would
+   * not start before `deadline`.
+   */
+  private retryWait(
+    error: unknown,
+    attempt: number,
+    deadline: number,
+  ): number | undefined {
+    const backoffMs = Math.min(5000 * 2 ** (attempt - 1), 60_000)
+    const hinted = (error as ProviderError).retryAfterMs
+    // A hint past the window is no reason to give up: the backoff is
+    // tried. Nor is one under a second (Retry-After 0, a past date, a
+    // reset behind the master's clock) a wait: retrying at once would
+    // hammer the rate-limited account, so the backoff is waited.
+    const waitMs =
+      hinted != null && hinted >= MIN_HINT_MS && this.now() + hinted < deadline
+        ? hinted
+        : backoffMs
+    return this.now() + waitMs < deadline ? waitMs : undefined
   }
 
   /**
@@ -1657,12 +1998,13 @@ export class TestMachines extends EventEmitter {
 
   /**
    * Has the provider make the machine, trying again after a rate limit or
-   * a provider failure: after the wait the provider asked for, else (or
-   * when that wait would end past the stuck window) min(5 s × 2^(n−1), 60 s)
-   * after the n-th attempt, while the next attempt starts inside the stuck
-   * window. Once a provider failure has been seen, each attempt first looks
+   * a provider failure (and, for a replacement, a refusal for the account's
+   * limit or a VM host's for room): it waits as `retryWait` says, while the
+   * next attempt starts inside the stuck window from `attemptStart` (the row's creation, or a replacement's
+   * start). Once a provider failure has been seen, each attempt first looks
    * for a droplet named with the machine's id under the master's tag (the
-   * answer lost after the provider made it) and adopts it, until a look
+   * answer lost after the provider made it), not one a replacement
+   * destroyed, and adopts it, until a look
    * finds none. Any other error, or one past the window, destroys the
    * machine `create-failed`. Undefined
    * when the machine was destroyed or the master stopped; else the
@@ -1672,6 +2014,7 @@ export class TestMachines extends EventEmitter {
     id: string,
     provider: MachineProvider,
     make: () => Promise<MadeMachine>,
+    attemptStart: number,
   ): Promise<(MadeMachine & { recorded: () => void }) | undefined> {
     const stuckMs = this.options.stuckMs ?? 15 * 60_000
     let lookFirst = false
@@ -1705,29 +2048,26 @@ export class TestMachines extends EventEmitter {
           lookFirst = true
           this.unanswered.add(id)
         }
-        if (isTransient(error) && row != null) {
-          const deadline = row.created_at + stuckMs
-          const backoffMs = Math.min(5000 * 2 ** (attempt - 1), 60_000)
-          const hinted = (error as ProviderError).retryAfterMs
-          // A hint past the window is no reason to give up: the backoff is
-          // tried. Nor is one under a second (Retry-After 0, a past date, a
-          // reset behind the master's clock) a wait: retrying at once would
-          // hammer the rate-limited account, so the backoff is waited.
-          const waitMs =
-            hinted != null &&
-            hinted >= MIN_HINT_MS &&
-            this.now() + hinted < deadline
-              ? hinted
-              : backoffMs
-          if (this.now() + waitMs < deadline) {
-            this.lastFailure.set(id, message)
-            this.log(
-              `Test machine ${id}: create attempt ${attempt} failed: ${message}; trying again in ${waitMs / 1000} s`,
-            )
-            await this.backoff(id, waitMs)
-            if (this.creating(id) == null) return undefined
-            continue
-          }
+        // A replacement's create follows its old droplet's destroy at once,
+        // so a refusal for the account's limit is waited out too, should the
+        // provider count that droplet until its deletion is done; and one
+        // for room, which another create on the VM host took in between.
+        const { kind } = error as ProviderError
+        const passing =
+          isTransient(error) ||
+          ((kind === 'quota' || kind === 'capacity') && (row?.attempt ?? 1) > 1)
+        const waitMs =
+          passing && row != null
+            ? this.retryWait(error, attempt, attemptStart + stuckMs)
+            : undefined
+        if (waitMs != null) {
+          this.lastFailure.set(id, message)
+          this.log(
+            `Test machine ${id}: create attempt ${attempt} failed: ${message}; trying again in ${waitMs / 1000} s`,
+          )
+          await this.backoff(id, waitMs)
+          if (this.creating(id) == null) return undefined
+          continue
         }
         await this.destroy(
           masterActor('master create-failed'),
@@ -1739,15 +2079,22 @@ export class TestMachines extends EventEmitter {
     }
   }
 
-  /** The droplet a lost create answer made, named with the machine's id under the master's tag. */
+  /**
+   * The droplet a lost create answer made, named with the machine's id
+   * under the master's tag; never one a replacement destroyed, which the
+   * provider may still list.
+   */
   private async adopted(
     id: string,
     provider: MachineProvider,
     adopting = true,
   ): Promise<MadeMachine | undefined> {
+    const discarded = this.discarded.get(id)
     const found = (
       await provider.list(`mason-tm-${this.options.masterId}`)
-    ).find((machine) => machine.name === id)
+    ).find(
+      (machine) => machine.name === id && discarded?.has(machine.id) !== true,
+    )
     if (found != null)
       this.log(
         `Test machine ${id}: ${adopting ? 'adopted' : 'destroying'} ${found.id}, made by an unanswered create`,
@@ -2078,6 +2425,9 @@ export class TestMachines extends EventEmitter {
     })
     this.lastFailure.delete(id)
     this.outputBytes.delete(id)
+    this.readySince.delete(id)
+    this.bootUnknown.delete(id)
+    this.discarded.delete(id)
   }
 
   /**
@@ -2229,23 +2579,48 @@ export class TestMachines extends EventEmitter {
       {
         kind: 'testMachines stuck',
         // Past the window since it was asked for and since the provider
-        // answered; never while the provider is still making it.
+        // answered, and past its ready deadline with a grace, so a
+        // replacement always comes first; never while the provider is
+        // still making it.
         due: (now): string[] => {
-          for (const id of this.madeAt.keys())
-            if (this.creating(id) == null) this.madeAt.delete(id)
+          // One query for every creating id, not one per tracked machine.
+          const live = new Set(
+            this.stopped
+              ? []
+              : (
+                  this.db
+                    .prepare(
+                      "SELECT id FROM test_machines WHERE state='creating'",
+                    )
+                    .all() as Array<{ id: string }>
+                ).map((row) => row.id),
+          )
+          for (const id of new Set([
+            ...this.madeAt.keys(),
+            ...this.readySince.keys(),
+            ...this.bootUnknown,
+            ...this.discarded.keys(),
+          ]))
+            if (!live.has(id)) {
+              this.madeAt.delete(id)
+              this.readySince.delete(id)
+              this.bootUnknown.delete(id)
+              this.discarded.delete(id)
+            }
           return (
             this.db
               .prepare(
-                "SELECT id FROM test_machines WHERE state='creating' AND created_at<=?",
+                "SELECT id,request FROM test_machines WHERE state='creating' AND created_at<=?",
               )
-              .all(now - stuckMs) as Array<{ id: string }>
+              .all(now - stuckMs) as Array<Pick<MachineRow, 'id' | 'request'>>
           )
+            .filter((row) => {
+              if (this.making.has(row.id)) return false
+              if ((this.madeAt.get(row.id) ?? 0) > now - stuckMs) return false
+              const deadline = this.readyDeadline(row)
+              return deadline == null || deadline + READY_GRACE_MS <= now
+            })
             .map((row) => row.id)
-            .filter(
-              (id) =>
-                !this.making.has(id) &&
-                (this.madeAt.get(id) ?? 0) <= now - stuckMs,
-            )
         },
         reap: async (id): Promise<void> => {
           await this.destroy(
@@ -2702,6 +3077,11 @@ export class TestMachines extends EventEmitter {
       // stuck window runs from now, so a machine whose create took longer
       // than the window (an image pull) is not reaped while it boots.
       this.madeAt.set(row.id, this.now())
+      // A running machine's attempt gets a full ready window from now; it
+      // is not replaced past it, since nothing stored rebuilds its droplet.
+      if (hostOf(row.account) != null) this.bootUnknown.add(row.id)
+      else if (row.address != null || row.reach === 'outbound')
+        this.readySince.set(row.id, this.now())
       this.track(this.bringUp(row.id, provider))
     }
   }

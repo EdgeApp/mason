@@ -92,6 +92,15 @@ export const isTransient = (error: unknown): boolean =>
 export const isPendingEvent = (error: unknown): boolean =>
   error instanceof ProviderError && error.code === 'pending_event'
 
+/**
+ * Whether an unassign of a reserved IP outlasted its 90 s: the IP stayed
+ * locked by another action, or the unassign itself is still running. It may
+ * be asked again, which waits for either and is done once the IP is off its
+ * droplet.
+ */
+export const isUnassignLate = (error: unknown): boolean =>
+  error instanceof ProviderError && error.code === 'unassign_timeout'
+
 /** Why a provider call failed: quota, rate limit, a region down, the token, or something else. */
 export class ProviderError extends Error {
   constructor(
@@ -1044,6 +1053,7 @@ export class DigitalOcean implements CloudProvider {
       new ProviderError(
         `DigitalOcean ${body.type} of reserved IP ${ip} did not finish in 90 s`,
         'other',
+        body.type === 'unassign' ? 'unassign_timeout' : undefined,
       )
     let action: { id: number; status: string }
     for (;;) {

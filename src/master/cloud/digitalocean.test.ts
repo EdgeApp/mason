@@ -2,7 +2,12 @@ import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { after, before, describe, it } from 'mocha'
-import { DigitalOcean, isPendingEvent, ProviderError } from './digitalocean.js'
+import {
+  DigitalOcean,
+  isPendingEvent,
+  isUnassignLate,
+  ProviderError,
+} from './digitalocean.js'
 
 // Request bodies are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1590,16 +1595,34 @@ describe('DigitalOcean reserved IPs and A records', () => {
         error instanceof ProviderError &&
         error.kind === 'other' &&
         error.message ===
-          'DigitalOcean assign of reserved IP 203.0.113.10 did not finish in 90 s',
+          'DigitalOcean assign of reserved IP 203.0.113.10 did not finish in 90 s' &&
+        !isUnassignLate(error),
     )
     assert.equal(clock - start, 90_000)
     reset()
     api.ips.get('203.0.113.11')!.lockedReads = 1000
     await assert.rejects(
       provider.unassignReservedIp('203.0.113.11'),
-      /did not finish in 90 s/,
+      (error: unknown) =>
+        /did not finish in 90 s/.test((error as Error).message) &&
+        isUnassignLate(error),
     )
     api.ips.get('203.0.113.11')!.lockedReads = 0
+    // An unassign still running after 90 s is late too, and one asked
+    // again finds the IP off its droplet.
+    api.ips.set('203.0.113.12', {
+      region: 'nyc3',
+      droplet: 42,
+      lockedReads: 0,
+    })
+    reset()
+    api.nextEnd = { end: 'never', polls: 0 }
+    await assert.rejects(
+      provider.unassignReservedIp('203.0.113.12', '42'),
+      isUnassignLate,
+    )
+    api.ips.get('203.0.113.12')!.droplet = null
+    await provider.unassignReservedIp('203.0.113.12', '42')
   })
 
   it('unassigns through an action; an IP on no droplet, or none at all, is done', async () => {
