@@ -322,6 +322,33 @@ window.__maestro = {
     return n;
   },
 
+  // _ownerIframes: the iframes between el's document and the document root
+  // iframes deep, outermost first. maestro-d
+  _ownerIframes: function(el, root) {
+    var owners = [];
+    var w = el.ownerDocument.defaultView;
+    while (w && this._iframeDepth(w) > root) {
+      owners.unshift(w.frameElement);
+      w = w.frameElement.ownerDocument.defaultView;
+    }
+    return owners;
+  },
+
+  // _scrollToMiddle: scroll el to the middle of its document, unless its
+  // window and every box that clips it show all of it. maestro-d
+  _scrollToMiddle: function(el) {
+    if (el.nodeType !== 1) el = el.parentElement;
+    var w = el.ownerDocument.defaultView, r = el.getBoundingClientRect();
+    var whole = r.left >= 0 && r.top >= 0 && r.right <= w.innerWidth && r.bottom <= w.innerHeight;
+    for (var p = this._parentElementOrShadowHost(el); whole && p; p = this._parentElementOrShadowHost(p)) {
+      if (p === p.ownerDocument.documentElement || p === p.ownerDocument.body) continue;
+      if (w.getComputedStyle(p).overflow === 'visible') continue;
+      var b = p.getBoundingClientRect();
+      whole = r.left >= b.left && r.top >= b.top && r.right <= b.right && r.bottom <= b.bottom;
+    }
+    if (!whole) el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+  },
+
   // Find elements matching selector config and return true if any are visible.
   // selectorType: "text", "id", "css", "textContains", "textRegex", "textPattern", or attribute types
   _isAnyVisible: function(selectorType, selectorValue) {
@@ -867,16 +894,24 @@ window.__maestro = {
     var pre = this.expectHitTarget(localPoint, targetElement);
     if (pre !== 'done') return { error: pre.hitTargetDescription };
 
-    var self = this;
     var token = this._hitTargetNextToken++;
+    var state = this._listenForPress(targetElement);
+    if (!state) return { error: '<target window unavailable>' };
+    this._hitTargetState[token] = state;
+    return { token: token };
+  },
+
+  // _listenForPress: the one-shot listener setupHitTargetInterceptor
+  // describes, and the state it fills; null without a window.
+  _listenForPress: function(targetElement) {
+    var self = this;
     var win = targetElement.ownerDocument && targetElement.ownerDocument.defaultView;
-    if (!win) return { error: '<target window unavailable>' };
+    if (!win) return null;
     var inFlutter = this._isInFlutterContext(targetElement);
     var state = {
       captured: false, result: undefined, target: targetElement, win: win,
       inFlutter: inFlutter
     };
-    this._hitTargetState[token] = state;
 
     var listener = function(ev) {
       if (state.captured) return;
@@ -900,7 +935,49 @@ window.__maestro = {
     state.listener = listener;
     win.addEventListener('pointerdown', listener, true);
     win.addEventListener('mousedown', listener, true);
-    return { token: token };
+    return state;
+  },
+
+  // _coveredAt: what a press at point, in el's own viewport, reaches instead
+  // of el, or ''. maestro-d
+  _coveredAt: function(el, point) {
+    var w = el.ownerDocument.defaultView;
+    if (point.x < 0 || point.y < 0 || point.x >= w.innerWidth || point.y >= w.innerHeight) {
+      return 'the edge of the view';
+    }
+    var hit = this.expectHitTarget(point, el);
+    return hit === 'done' ? '' : hit.hitTargetDescription;
+  },
+
+  // armHitTarget: setupHitTargetInterceptor for the frame switchFrame
+  // selected, with the point already in el's own viewport. The caller keeps
+  // the returned object, whose poll and dispose need nothing of the document
+  // the frame shows later. poll answers pollHitTargetResult's statuses, and
+  // 'blocked' when el is covered and nothing listens. maestro-d
+  armHitTarget: function(el, point) {
+    var covered = this._coveredAt(el, point);
+    if (covered) {
+      return {
+        poll: function() { return { status: 'blocked', hitTargetDescription: covered }; },
+        dispose: function() {}
+      };
+    }
+    // A document sandboxed without scripts runs no listener.
+    var listens = false, probe = new EventTarget();
+    probe.addEventListener('probe', function() { listens = true; });
+    probe.dispatchEvent(new Event('probe'));
+    var state = this._listenForPress(el);
+    return {
+      poll: function() {
+        if (!state.captured) return { status: 'pending', inFlutter: state.inFlutter, listens: listens };
+        if (state.result === 'done') return { status: 'done' };
+        return { status: 'failed', hitTargetDescription: state.result.hitTargetDescription };
+      },
+      dispose: function() {
+        state.win.removeEventListener('pointerdown', state.listener, true);
+        state.win.removeEventListener('mousedown', state.listener, true);
+      }
+    };
   },
 
   // pollHitTargetResult: returns the captured verify outcome for a token.
