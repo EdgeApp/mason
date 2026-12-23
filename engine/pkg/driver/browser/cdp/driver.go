@@ -952,7 +952,7 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	run := func() *core.CommandResult { return d.runStep(step) }
 	var result *core.CommandResult
 	if d.frame != nil && usesFrame(step) { // maestro-d: frame.go
-		result = d.inFrame(run)
+		result = d.inFrame(step, run)
 	} else {
 		result = run()
 	}
