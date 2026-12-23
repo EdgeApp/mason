@@ -94,6 +94,7 @@ import { TestSnapshots } from './machines/snapshots.js'
 import { vmHostMachineProvider } from './machines/vmHostProvider.js'
 import { HOST_ACCOUNT, VmHostProvider } from './cloud/vmhost.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
+import { holderInterval, HolderSessions } from './holders.js'
 import { AddressPairs } from './addresses/pairs.js'
 import { HostAddresses } from './addresses/hostAddresses.js'
 import { addressPairsArea } from './addresses/settings.js'
@@ -430,7 +431,9 @@ export class Master {
   readonly testMachines: TestMachines
   /** Snapshots of test machines: the Mason instance's, shared by every lease caller. */
   readonly testSnapshots: TestSnapshots
-  /** Ends machines past their TTL, stuck ones and orphans. */
+  /** Agents' holder sessions; one that ends takes its leases and test machines with it. */
+  readonly holders: HolderSessions
+  /** Ends machines past their TTL, stuck ones and orphans, and dead holder sessions. */
   readonly reaper: Reaper
   /** The master's onward SSH connections to test machines. */
   readonly onward: OnwardConnections
@@ -1427,7 +1430,17 @@ export class Master {
         await Promise.resolve(this.reaches.take(id)),
       addresses: (): AddressPairs => this.addressPairs,
       hostAddresses: (): HostAddresses => this.hostAddresses,
+      holderLive: (actor, id): void => {
+        this.holders.assertLive(actor, id)
+      },
       ...options.testMachines?.timings,
+    })
+    this.holders = new HolderSessions({
+      database: this.database,
+      nodes: this.nodeDevices,
+      machines: this.testMachines,
+      intervalMs: holderInterval(options.testEndpoints === true),
+      log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.addressPairs.listen(this.testMachines)
     this.cloudSpend.register(this.testMachines.spendSource())
@@ -1498,6 +1511,7 @@ export class Master {
     // After P10's sources, so a throwing address source never stops theirs.
     this.reaper.register(this.addressPairs.reapSource())
     this.reaper.register(this.hostAddresses.reapSource())
+    this.reaper.register(this.holders.reapSource())
     for (const source of this.testSnapshots.reapSources())
       this.reaper.register(source)
     this.deviceFarm = new DeviceFarm({
@@ -2059,6 +2073,7 @@ export class Master {
     this.hosts.stop()
     this.workerAuth.stop()
     clearInterval(this.expiry)
+    this.holders.stop()
     await this.reaper.stop()
     await this.conditioners.stop()
     // Before the relay and the machines end the onward connections, and

@@ -50,6 +50,8 @@ export const BACKUP_LEAVES_OUT: {
     'backup_parts',
     'master_sessions',
     'sign_in_failures',
+    'holders',
+    'holder_unreached',
     'change_log',
     'masonfiles',
   ],

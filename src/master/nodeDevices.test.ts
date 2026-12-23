@@ -42,7 +42,7 @@ import {
   PUSH_DEBOUNCE_MS,
   type PoolBrowsers,
 } from './nodeDevices.js'
-import type { NodeRecord, NodeRegistry } from './nodes.js'
+import { IN_PROCESS, type NodeRecord, type NodeRegistry } from './nodes.js'
 import { localOperator, type Actor } from './roles.js'
 import { Settings } from './settings.js'
 import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
@@ -96,6 +96,9 @@ class FakeLink {
 class FakeRegistry extends EventEmitter {
   readonly nodes = new Map<string, NodeRecord>()
   readonly links = new Map<string, FakeLink>()
+  list(): NodeRecord[] {
+    return [...this.nodes.values()]
+  }
   get(fingerprint: string): NodeRecord | undefined {
     return this.nodes.get(fingerprint)
   }
@@ -2886,6 +2889,128 @@ describe('A pool-owned node’s browsers', function () {
     })
     assert.equal(saved.total, 1)
     assert.equal('pool' in saved, false)
+    u.devices.stop()
+  })
+})
+
+describe('Ending holder sessions’ leases on the nodes', () => {
+  const ids = [`hs_${'a'.repeat(26)}`]
+  const ANSWER = { ended: ['l-1'], holders: { [ids[0]!]: 1 } }
+  const only =
+    (answer: () => unknown) =>
+    (method: string): unknown =>
+      method === 'testDevices.endHolderLeases'
+        ? answer()
+        : method === 'testDevices.seed'
+          ? { seed: null }
+          : { revision: 1, appliedAt: 1 }
+
+  it('asks every node side by side and waits for them no longer than it is told', async () => {
+    const u = unit()
+    let slowDone!: (answer: unknown) => void
+    const asked: string[] = []
+    const slow = new Promise((resolve) => (slowDone = resolve))
+    await u.connect(
+      'mldsa65:slow',
+      only(async () => {
+        asked.push('slow')
+        return await slow
+      }),
+    )
+    await u.connect(
+      'mldsa65:quick',
+      only(() => {
+        asked.push('quick')
+        return ANSWER
+      }),
+    )
+    await u.connect(
+      'mldsa65:odd',
+      only(() => ({ nothing: true })),
+    )
+    u.registry.add('mldsa65:away')
+    // The co-worker is the master's own engine, not a node of its own.
+    u.registry.add('mldsa65:inner')
+    u.registry.nodes.get('mldsa65:inner')!.host = IN_PROCESS
+    const own: unknown[] = []
+    assert.equal(u.devices.holderNodes().includes('mldsa65:master'), false)
+    assert.equal(u.devices.holderReachable('mldsa65:master'), false)
+    await u.devices.attachLocal({
+      apply: async (config) =>
+        await Promise.resolve({ revision: config.revision, appliedAt: 1 }),
+      seed: async () => await Promise.resolve({ seed: null }),
+      endLeases: async () => await Promise.resolve({}),
+      endHolderLeases: async (sub, holderIds) => {
+        own.push([sub, holderIds])
+        return await Promise.resolve({ ended: ['own-1'], holders: {} })
+      },
+    })
+    const nodes = u.devices.holderNodes()
+    assert.deepEqual(nodes, [
+      'mldsa65:master',
+      'mldsa65:slow',
+      'mldsa65:quick',
+      'mldsa65:odd',
+      'mldsa65:away',
+    ])
+    assert.deepEqual(
+      nodes.map((node) => u.devices.holderNodeName(node)),
+      ['main', 'slow', 'quick', 'odd', 'away'],
+    )
+    assert.equal(u.devices.holderNodeName('mldsa65:gone'), 'mldsa65:gone')
+    const late: string[] = []
+    const calls = nodes.map((node) => ({ node, sub: 'key:1', holderIds: ids }))
+    const started = Date.now()
+    const results = await u.devices.endHolderLeases(calls, {
+      waitMs: 60,
+      late: (result) => late.push(`${result.node} ${result.state}`),
+    })
+    const took = Date.now() - started
+    assert(took >= 55 && took < 2000, `${took} ms`)
+    assert.deepEqual(asked, ['slow', 'quick'])
+    assert.deepEqual(own, [['key:1', ids]])
+    assert.deepEqual(
+      results.map((result) => [result.state, result.ended]),
+      [
+        ['ended', ['own-1']],
+        ['ending', []],
+        ['ended', ['l-1']],
+        ['unreached', []],
+        ['unreached', []],
+      ],
+    )
+    assert.match(u.logs.join('\n'), /odd did not end the leases of 1 holder/)
+    // While the slow node works for the caller it gets no other call for it.
+    assert.deepEqual(u.devices.holderBusy('mldsa65:slow'), ['key:1'])
+    const [again] = await u.devices.endHolderLeases([calls[1]!], { waitMs: 60 })
+    assert.equal(again!.state, 'unreached')
+    assert.deepEqual(asked, ['slow', 'quick'])
+    slowDone(ANSWER)
+    await sleep(5)
+    assert.deepEqual(late, ['mldsa65:slow ended'])
+    assert.deepEqual(u.devices.holderBusy('mldsa65:slow'), [])
+    u.devices.stop()
+  })
+
+  it('returns as soon as every node answered, and at once for a stopping master', async () => {
+    const u = unit()
+    await u.connect(
+      'mldsa65:w',
+      only(() => ANSWER),
+    )
+    const call = { node: 'mldsa65:w', sub: 'key:1', holderIds: ids }
+    const started = Date.now()
+    const [quick] = await u.devices.endHolderLeases([call], { waitMs: 5000 })
+    assert.equal(quick!.state, 'ended')
+    const [stopped] = await u.devices.endHolderLeases(
+      [{ ...call, sub: 'key:2' }],
+      { waitMs: 5000, signal: AbortSignal.abort() },
+    )
+    assert(stopped != null)
+    assert(Date.now() - started < 2000)
+    assert.deepEqual(await u.devices.endHolderLeases([], { waitMs: 5000 }), [])
+    // A removed node is forgotten, its old version with it.
+    u.registry.emit('removed', 'mldsa65:w')
     u.devices.stop()
   })
 })

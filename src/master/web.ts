@@ -11,6 +11,7 @@ import { vncApi } from './cloud/vnc.js'
 import { storageApi } from './storageApi.js'
 import { testStorageApi } from './testStorageApi.js'
 import { testMachinesApi } from './testMachinesApi.js'
+import { holderHeaderGate, holdersApi } from './holdersApi.js'
 import { addressesApi } from './addressesApi.js'
 import { snapshotsApi } from './snapshotsApi.js'
 import { appleApi } from '../apple/api.js'
@@ -97,6 +98,9 @@ export function masterApp(context: MasterWebContext): express.Express {
       leases: master.browserPools.hook(),
     }),
   )
+  // A malformed holder session id is refused on every route after it; the
+  // engine's API above answers in its own shape.
+  app.use('/api/v2', holderHeaderGate)
   // Device tickets for worker pages, outside the engine's API above.
   app.use(deviceTicketRoutes(master))
   // The pages' reads, which the host answers the same from its cache.
@@ -127,6 +131,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   // Before masterApi: its 8 MB body parser reads an init script first.
   app.use(testMachinesApi(master))
   // Before masterApi, whose /api/v2 catch-all answers 404.
+  app.use(holdersApi(master))
   app.use(addressesApi(master))
   app.use(snapshotsApi(master))
   app.use(appleApi(master))

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import type { Request } from 'express'
+import { EventEmitter } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import express, { type Request } from 'express'
 import { describe, it } from 'mocha'
 import {
   isHostSessionRequest,
   isLogRead,
   isRunRead,
 } from '../master/forward.js'
-import { sessionRequestProven } from './forward.js'
+import { forwardRoutes, sessionRequestProven } from './forward.js'
+import type { HostRuntime } from './runtime.js'
 
 /** A request with these headers, as `req.get` reads them. */
 const request = (headers: Record<string, string>): Request =>
@@ -99,5 +102,66 @@ describe('the branch list a host session may forward', () => {
       '/api/v2/keys?/api/v2/projects/fixture/branches',
     ])
       assert(!isRunRead('GET', other), other)
+  })
+})
+
+describe('a forwarded request’s holder session', () => {
+  it('goes to the master with the request, and a malformed one is refused here', async () => {
+    const sent: Array<Record<string, unknown>> = []
+    const link = {
+      closed: false,
+      openStream: (
+        _name: string,
+        params: Record<string, unknown>,
+      ): EventEmitter => {
+        sent.push(params)
+        const stream = Object.assign(new EventEmitter(), {
+          end: (): void => undefined,
+        })
+        setImmediate(() => {
+          const head = { status: 201, contentType: 'application/json' }
+          stream.emit('data', Buffer.from(`${JSON.stringify(head)}\n{}`))
+          stream.emit('end')
+        })
+        return stream
+      },
+    }
+    const app = express()
+    app.use(
+      forwardRoutes({
+        options: { link: () => link },
+        online: () => true,
+      } as unknown as HostRuntime),
+    )
+    const server = app.listen(0, '127.0.0.1')
+    await new Promise((resolve) => server.once('listening', resolve))
+    try {
+      const create = async (holder?: string): Promise<globalThis.Response> =>
+        await fetch(
+          `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v2/test-machines`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer k',
+              ...(holder == null ? {} : { 'X-Mason-Holder': holder }),
+            },
+            body: '{}',
+          },
+        )
+      const holder = `hs_${'a'.repeat(26)}`
+      assert.equal((await create(holder)).status, 201)
+      assert.equal(sent[0]!.holder, holder)
+      assert.equal((await create()).status, 201)
+      assert.equal('holder' in sent[1]!, false)
+      const refused = await create('hs_BROKEN')
+      assert.equal(refused.status, 400)
+      const body = (await refused.json()) as { error: string; code: string }
+      assert.match(body.error, /^X-Mason-Holder is/)
+      assert.equal(body.code, 'USAGE')
+      assert.equal(sent.length, 2)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
   })
 })

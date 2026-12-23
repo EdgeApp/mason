@@ -18,6 +18,7 @@ import { sshCertHoursOf } from './hostSettings.js'
 import { Forbidden } from './roles.js'
 import { UNBACKED_CA } from './relay/sshCa.js'
 import type { Master } from './runtime.js'
+import { HOLDER_HEADER } from '../shared/api/holders.js'
 import type {
   TestMachine,
   TestMachineCpuClass,
@@ -204,9 +205,11 @@ export function testMachinesApi(master: Master): Router {
     express.json({ limit: '8mb' }),
     json(async (req, res): Promise<TestMachine | undefined> => {
       try {
+        // `holderHeaderGate` has refused a malformed one.
         const machine = await master.testMachines.create(
           actorOf(res),
           req.body as unknown,
+          req.get(HOLDER_HEADER),
         )
         res.status(201)
         return machine
