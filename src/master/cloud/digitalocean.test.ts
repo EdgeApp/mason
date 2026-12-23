@@ -972,6 +972,41 @@ describe('DigitalOcean provider', () => {
     }
   })
 
+  it('U16 an answer cut off part way is an unreachable DigitalOcean, and a cut-off refusal keeps its status’s kind', async () => {
+    let status = 201
+    const server = createServer((req, res) => {
+      req.resume()
+      res.writeHead(status, { 'content-length': '500' })
+      res.write('{"k', () => req.socket.destroy())
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as { port: number }
+      const cut = new DigitalOcean('dop_v1_token', `http://127.0.0.1:${port}`)
+      for (const [answered, kind, message] of [
+        [201, 'unavailable', 'DigitalOcean is unreachable: terminated'],
+        [500, 'unavailable', 'DigitalOcean POST /spaces/keys: 500'],
+        [403, 'auth', 'DigitalOcean POST /spaces/keys: 403'],
+      ] as const) {
+        status = answered
+        await assert.rejects(
+          cut.createSpacesKey('mason-host-x', []),
+          (error: unknown) => {
+            assert(error instanceof ProviderError)
+            assert.deepEqual(
+              { kind: error.kind, message: error.message },
+              { kind, message },
+            )
+            return true
+          },
+        )
+      }
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
   it('U3.4 lists the regions, sizes and images a pool may use', async () => {
     assert.deepEqual(await provider.catalog(), {
       regions: [{ slug: 'sfo3', name: 'San Francisco 3' }],

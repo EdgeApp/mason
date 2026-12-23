@@ -50,6 +50,11 @@ describe('Test storage', function () {
   /** The master's system lines for test storage's audit rows. */
   let lines: string[]
   let waits: number
+  /** Each wait's length, in order. */
+  let waited: number[]
+  /** While set, a wait advances the master's clock by its length. */
+  let advance: boolean
+  let onWait: ((signal?: AbortSignal) => Promise<void>) | undefined
   let logs: string[]
   /** While set, a request `holdWhen` matches (a check object's write by default) waits for it. */
   let hold: Promise<void> | undefined
@@ -114,8 +119,11 @@ describe('Test storage', function () {
           }
           return await route.fetch(url, init)
         }) as typeof fetch,
-        wait: async (): Promise<void> => {
+        wait: async (ms, signal): Promise<void> => {
           waits++
+          waited.push(ms)
+          if (advance) clock += ms
+          await onWait?.(signal)
         },
         regions: route.regions ?? ['sfo3'],
       },
@@ -184,6 +192,9 @@ describe('Test storage', function () {
       }),
     )
     waits = 0
+    waited = []
+    advance = false
+    onWait = undefined
     logs = []
     hold = undefined
     holdWhen = (url): boolean => /\/mason-check\//.test(url)
@@ -561,13 +572,16 @@ describe('Test storage', function () {
   })
 
   describe('rollback', () => {
+    /** The scoped key creates `failScopedKey` refused. */
+    let scopedTries = 0
     const failScopedKey = (): void => {
+      scopedTries = 0
       const original = cloud.createSpacesKey.bind(cloud)
       cloud.createSpacesKey = async (
         name,
         grants,
       ): Promise<{ id: string; secret: string }> => {
-        if (name.startsWith('mason-ts-'))
+        if (name.startsWith('mason-ts-') && ++scopedTries > 0)
           throw new ProviderError(
             'DigitalOcean POST /spaces/keys: 500 down',
             'unavailable',
@@ -586,6 +600,9 @@ describe('Test storage', function () {
         )
         return true
       })
+      // Four tries, 2, 4 and 8 s apart, before the 502.
+      assert.equal(scopedTries, 4)
+      assert.deepEqual(waited, [2_000, 4_000, 8_000])
       assert(!spaces.buckets.has('no-key'))
       assert.deepEqual(keyNames(), [])
       assert.equal(row('no-key').state, 'deleted')
@@ -672,6 +689,393 @@ describe('Test storage', function () {
       assert(spaces.buckets.has('stuck'))
       assert(audit().includes('testStorage.rollbackFailed stuck'))
       assert(logs.some((line) => line.includes('stuck could not be rolled')))
+    })
+  })
+
+  describe('transient failures', () => {
+    const tries = (name: string): number =>
+      cloud.spacesCalls.filter((call) => call === `create ${name}`).length
+
+    it('U17 a dropped bucket PUT is retried, one whose bucket was made or whose answer was cut off too; a first BucketAlreadyOwnedByYou is still 409; another region down adds no wait', async () => {
+      // Dropped before it took effect.
+      spaces.dropNext.set('CreateBucket', { count: 1, after: false })
+      const dropped = await create(mona, { name: 'drop-put' })
+      assert.equal(dropped.name, 'drop-put')
+      assert.equal(row('drop-put').state, 'ready')
+      assert(spaces.buckets.has('drop-put'))
+      assert.deepEqual(waited, [2_000])
+      assert(
+        logs.includes(
+          'Test Space drop-put: the bucket PUT failed (fetch failed); trying again in 2 s',
+        ),
+        logs.join('\n'),
+      )
+      // Its answer cut off while the body was read; the key check's too.
+      waited.length = 0
+      spaces.cutNext.set('CreateBucket', 1)
+      spaces.cutNext.set('GetObject', 1)
+      const cut = await create(mona, { name: 'cut-put' })
+      assert.equal(row('cut-put').state, 'ready')
+      assert.deepEqual(waited, [2_000, 2_000])
+      for (const failed of [
+        'the bucket PUT failed (Could not make Space cut-put: 500 (its answer was cut off))',
+        'the key check failed (Reading KEY: 500 (its answer was cut off))',
+      ])
+        assert(
+          logs
+            .map((line) => line.replace(/Reading \S+:/, 'Reading KEY:'))
+            .includes(`Test Space cut-put: ${failed}; trying again in 2 s`),
+          logs.join('\n'),
+        )
+      await client(cut).put('cut-put', 'a', Buffer.from('a'))
+      // Made, and only its answer lost: the retry's BucketAlreadyOwnedByYou is this create's bucket.
+      spaces.dropNext.set('CreateBucket', { count: 1, after: true })
+      const lost = await create(mona, { name: 'lost-answer' })
+      assert.equal(row('lost-answer').state, 'ready')
+      assert.equal(row('lost-answer').made, 1)
+      assert(spaces.buckets.has('lost-answer'))
+      assert(!audit().includes('testStorage.unmade lost-answer'))
+      await client(lost).put('lost-answer', 'a', Buffer.from('a'))
+      // On a first try it is still someone else's bucket: 409, and left alone.
+      const raced = (async (url: string | URL, init?: RequestInit) => {
+        if (init?.method === 'PUT' && String(url).endsWith('/raced-put'))
+          spaces.buckets.set('raced-put', new Map([['x', Buffer.from('x')]]))
+        return await spaces.fetch(url, init)
+      }) as typeof fetch
+      storage = make({ endpoint: () => spaces.endpoint, fetch: raced })
+      waited.length = 0
+      await assert.rejects(create(mona, { name: 'raced-put' }), (error) => {
+        assert(error instanceof Conflict)
+        assert.equal(
+          error.message,
+          'A Space named raced-put already exists in this account',
+        )
+        return true
+      })
+      assert.deepEqual(waited, [])
+      assert.equal(spaces.buckets.get('raced-put')!.size, 1)
+      assert.equal(row('raced-put').made, 0)
+      // Another region that answers 503 on every try is asked once, with no wait.
+      const nyc3 = new FakeSpaces('nyc3', spaces.keys)
+      await nyc3.start()
+      try {
+        cloud.otherSpaces = [nyc3]
+        storage = make({
+          ...FakeSpaces.route([spaces, nyc3]),
+          regions: ['sfo3', 'nyc3'],
+        })
+        nyc3.failNext.set('HeadBucket', { count: 100, status: 503 })
+        logs.length = 0
+        await create(mona, { name: 'nyc3-503', region: 'sfo3' })
+        assert.equal(row('nyc3-503').state, 'ready')
+        assert.deepEqual(waited, [])
+        assert.deepEqual(nyc3.failNext.get('HeadBucket'), {
+          count: 99,
+          status: 503,
+        })
+        assert.deepEqual(
+          logs.filter((line) => line.includes('could not say')).length,
+          1,
+        )
+      } finally {
+        await nyc3.close()
+      }
+    })
+
+    it('U17 a retried bucket PUT takes a BucketAlreadyOwnedByYou for its own only after a try that may have made it: after refusals alone it is 409, and the bucket is left alone', async () => {
+      /** Someone else makes the bucket while the create waits to retry. */
+      const racing = (name: string): void => {
+        onWait = async (): Promise<void> => {
+          spaces.buckets.set(name, new Map([['x', Buffer.from('x')]]))
+        }
+      }
+      for (const [name, status, code] of [
+        ['raced-429', 429, 'TooManyRequests'],
+        ['raced-503', 503, 'SlowDown'],
+      ] as const) {
+        waited.length = 0
+        racing(name)
+        spaces.failNext.set('CreateBucket', { count: 1, status, code })
+        await assert.rejects(create(mona, { name }), (error) => {
+          assert(error instanceof Conflict)
+          assert.equal(
+            error.message,
+            `A Space named ${name} already exists in this account`,
+          )
+          return true
+        })
+        assert.deepEqual(waited, [2_000], name)
+        assert.equal(row(name).made, 0)
+        assert.equal(row(name).state, 'deleted')
+        assert.equal(spaces.buckets.get(name)!.size, 1)
+      }
+      // A refusal whose body was cut off is one still: its status had
+      // arrived. A cut-off 409 is asked again for its code.
+      for (const status of [429, 503, 409]) {
+        const name = `raced-cut-${status}`
+        waited.length = 0
+        racing(name)
+        spaces.cutNext.set('CreateBucket', { count: 1, status })
+        await assert.rejects(create(mona, { name }), (error) => {
+          assert(error instanceof Conflict)
+          assert.equal(
+            error.message,
+            `A Space named ${name} already exists in this account`,
+          )
+          return true
+        })
+        assert.deepEqual(waited, [2_000], name)
+        assert.equal(row(name).made, 0)
+        assert.equal(row(name).state, 'deleted')
+        assert.equal(spaces.buckets.get(name)!.size, 1)
+      }
+      // Refused on every try: the rollback leaves another's bucket alone too.
+      racing('raced-last')
+      spaces.failNext.set('CreateBucket', {
+        count: 4,
+        status: 503,
+        code: 'SlowDown',
+      })
+      await assert.rejects(
+        create(mona, { name: 'raced-last' }),
+        TestStorageUpstream,
+      )
+      assert.equal(row('raced-last').made, 0)
+      assert.equal(spaces.buckets.get('raced-last')!.size, 1)
+      // A 500, 502 or 504, or a lost answer, may follow a PUT that applied;
+      // a refusal after it does not change that.
+      for (const status of [500, 502, 504]) {
+        const name = `made-${status}`
+        onWait = async (): Promise<void> => {
+          if (!spaces.buckets.has(name)) spaces.buckets.set(name, new Map())
+        }
+        spaces.failNext.set('CreateBucket', { count: 1, status })
+        await create(mona, { name })
+        assert.equal(row(name).state, 'ready')
+        assert.equal(row(name).made, 1)
+      }
+      // So may a 500 whose body was cut off.
+      onWait = async (): Promise<void> => {
+        spaces.buckets.set('made-cut-500', new Map())
+      }
+      spaces.cutNext.set('CreateBucket', 1)
+      await create(mona, { name: 'made-cut-500' })
+      assert.equal(row('made-cut-500').state, 'ready')
+      assert.equal(row('made-cut-500').made, 1)
+      // A lost answer that made it, then a cut-off 409: the third try's
+      // BucketAlreadyOwnedByYou is still this create's bucket.
+      spaces.dropNext.set('CreateBucket', { count: 1, after: true })
+      onWait = async (): Promise<void> => {
+        if (spaces.dropNext.get('CreateBucket')?.count === 0) {
+          spaces.dropNext.delete('CreateBucket')
+          spaces.cutNext.set('CreateBucket', { count: 1, status: 409 })
+        }
+      }
+      waited.length = 0
+      await create(mona, { name: 'lost-then-cut' })
+      assert.deepEqual(waited, [2_000, 4_000])
+      assert.equal(row('lost-then-cut').state, 'ready')
+      assert.equal(row('lost-then-cut').made, 1)
+      onWait = async (): Promise<void> => {
+        if (spaces.dropNext.get('CreateBucket')?.count === 0) {
+          spaces.dropNext.delete('CreateBucket')
+          spaces.failNext.set('CreateBucket', {
+            count: 1,
+            status: 503,
+            code: 'SlowDown',
+          })
+        }
+      }
+      spaces.dropNext.set('CreateBucket', { count: 1, after: true })
+      waited.length = 0
+      await create(mona, { name: 'lost-then-503' })
+      assert.deepEqual(waited, [2_000, 4_000])
+      assert.equal(row('lost-then-503').state, 'ready')
+    })
+
+    it('U17 a key check tried again leaves no check object behind', async () => {
+      // The object is written and read, and its delete fails.
+      spaces.failNext.set('DeleteObject', 1)
+      await create(mona, { name: 'check-delete' })
+      assert.deepEqual(waited, [2_000])
+      assert.deepEqual([...spaces.buckets.get('check-delete')!.keys()], [])
+      // The object is written, and the write's answer is lost.
+      waited.length = 0
+      spaces.dropNext.set('PutObject', { count: 1, after: true })
+      await create(mona, { name: 'check-put' })
+      assert.deepEqual(waited, [2_000])
+      assert.deepEqual([...spaces.buckets.get('check-put')!.keys()], [])
+    })
+
+    it('U18 a key create that answers 500 twice works on the third try; a dropped answer that made a key leaves one the delete removes by name', async () => {
+      cloud.createSpacesKeyFaults = ['500', '500']
+      await create(mona, { name: 'key-500' })
+      assert.equal(row('key-500').state, 'ready')
+      assert.equal(tries('mason-tss-m1-key-500-setup'), 3)
+      assert.deepEqual(waited, [2_000, 4_000])
+      assert(
+        logs.includes(
+          'Test Space key-500: the setup key failed (DigitalOcean POST /spaces/keys: 500 Server Error); trying again in 2 s',
+        ),
+      )
+      // The scoped key's own create, likewise.
+      cloud.createSpacesKeyFaults = ['ok', '500', '500']
+      await create(mona, { name: 'scoped-500' })
+      assert.equal(tries('mason-ts-m1-scoped-500'), 3)
+      // The first try made a key, and its answer was lost.
+      cloud.createSpacesKeyFaults = ['ok', 'drop-after']
+      const created = await create(mona, { name: 'two-keys' })
+      assert.equal(
+        keyNames().filter((name) => name === 'mason-ts-m1-two-keys').length,
+        2,
+      )
+      assert.equal(row('two-keys').key_id, created.accessKeyId)
+      await client(created).put('two-keys', 'a', Buffer.from('a'))
+      storage.delete(mona, 'two-keys')
+      await storage.teardown(row('two-keys'), 'deleted', mona)
+      assert.equal(row('two-keys').state, 'deleted')
+      assert(!keyNames().includes('mason-ts-m1-two-keys'))
+      assert(!spaces.buckets.has('two-keys'))
+    })
+
+    it('U19 four 500s roll the create back as a 502; a 403 is a 502 at once; a create whose calls all hang stops retrying at its 120 s deadline', async () => {
+      spaces.failNext.set('CreateBucket', 4)
+      await assert.rejects(create(mona, { name: 'put-500' }), (error) => {
+        assert(error instanceof TestStorageUpstream)
+        assert.equal(
+          error.message,
+          'Test Space put-500 could not be made: Could not make Space put-500: InternalError',
+        )
+        return true
+      })
+      assert.deepEqual(waited, [2_000, 4_000, 8_000])
+      assert(!spaces.buckets.has('put-500'))
+      assert.deepEqual(keyNames(), [])
+      assert.equal(row('put-500').state, 'deleted')
+      assert.equal(row('put-500').delete_reason, 'failedCreate')
+      // A refusal is not retried.
+      waited.length = 0
+      cloud.createSpacesKeyFaults = ['ok', '403']
+      await assert.rejects(create(mona, { name: 'key-403' }), (error) => {
+        assert(error instanceof TestStorageUpstream)
+        assert.match(
+          error.message,
+          /^Test Space key-403 could not be made: DigitalOcean POST \/spaces\/keys: 403 /,
+        )
+        return true
+      })
+      assert.equal(tries('mason-ts-m1-key-403'), 1)
+      assert.deepEqual(waited, [])
+      assert.equal(row('key-403').state, 'deleted')
+      // Every DigitalOcean call runs to its 60 s timeout, then fails.
+      cloud = new FakeCloud(root(), {
+        now: (): number => clock,
+        wait: async (ms): Promise<void> => {
+          clock += ms
+        },
+      })
+      cloud.spaces = spaces
+      cloud.hang = true
+      cloud.createSpacesKeyFaults = Array(20).fill('500')
+      let listings = 0
+      cloud.spacesKeys = async (): Promise<
+        Array<{ id: string; name: string }>
+      > => {
+        listings++
+        clock += 60_000
+        throw new ProviderError(
+          'DigitalOcean is unreachable: fetch failed',
+          'unavailable',
+        )
+      }
+      advance = true
+      waited.length = 0
+      const asked = clock + 1000
+      await assert.rejects(create(mona, { name: 'hangs' }), TestStorageUpstream)
+      const answered = clock - asked
+      // Tries at 0 and 62 s; a third would start at 126 s, past the deadline.
+      assert.equal(tries('mason-tss-m1-hangs-setup'), 2)
+      assert.deepEqual(waited, [2_000])
+      // The rollback's one listing, with no retries, fails by 240 s.
+      assert.equal(listings, 1)
+      assert.equal(answered, 182_000)
+      assert.equal(row('hangs').state, 'deleting')
+      assert.equal(row('hangs').delete_reason, 'failedCreate')
+    })
+
+    it('U20 a setup key retries a 5xx at create only: a failed teardown waits for its row’s backoff, one lost answer leaves no key behind, and a pass tries each Space once', async () => {
+      const makes = (name: string): number =>
+        tries(`mason-tss-m1-${name}-setup`)
+      const torn = await create(mona, { name: 'torn' })
+      assert.equal(makes('torn'), 1)
+      // The key is made and its answer lost: the teardown fails at once.
+      cloud.createSpacesKeyFaults = ['drop-after']
+      storage.delete(mona, torn.name)
+      await storage.teardown(row('torn'), 'deleted', mona)
+      assert.equal(row('torn').state, 'deleting')
+      assert.match(row('torn').error!, /DigitalOcean is unreachable/)
+      assert.equal(row('torn').next_attempt_at, clock + 60_000)
+      assert.equal(makes('torn'), 2)
+      assert.deepEqual(waited, [])
+      assert.deepEqual(keyNames(), ['mason-tss-m1-torn-setup'])
+      // The next attempt's listing finds that key: none is left.
+      clock += 60_000
+      await storage.pass()
+      assert.equal(row('torn').state, 'deleted')
+      assert.deepEqual(keyNames(), [])
+
+      // The usage pass's is tried once, and so is each due Space's.
+      for (const name of ['due-a', 'due-b']) await create(mona, { name })
+      clock += 3_600_000
+      for (const name of ['due-a', 'due-b']) {
+        database.db
+          .prepare('UPDATE test_storage SET expires_at=? WHERE name=?')
+          .run(clock, name)
+      }
+      waited.length = 0
+      cloud.createSpacesKeyFaults = ['500', '500', '500']
+      await storage.pass()
+      assert.equal(tries('mason-tsu-m1-e2e-setup'), 1)
+      assert.deepEqual([makes('due-a'), makes('due-b')], [2, 2])
+      assert.deepEqual(waited, [])
+      assert.equal(row('due-a').state, 'deleting')
+      assert.equal(row('due-b').state, 'deleting')
+
+      // The rollback's setup key gets one try: the row is left for the reaper.
+      cloud.createSpacesKeyFaults = ['ok', '403', '500']
+      await assert.rejects(
+        create(mona, { name: 'no-rollback' }),
+        TestStorageUpstream,
+      )
+      assert.equal(makes('no-rollback'), 2)
+      assert.equal(row('no-rollback').state, 'deleting')
+      assert.match(row('no-rollback').error!, /500 Server Error/)
+      assert(spaces.buckets.has('no-rollback'))
+    })
+
+    it('U21 a stop ends a create’s retry wait and starts no other try: the create is rolled back', async () => {
+      let waiting: (() => void) | undefined
+      const reached = new Promise<void>((resolve) => (waiting = resolve))
+      onWait = async (signal): Promise<void> => {
+        waiting!()
+        await new Promise<void>((resolve) =>
+          signal!.addEventListener('abort', () => resolve(), { once: true }),
+        )
+      }
+      cloud.createSpacesKeyFaults = ['500']
+      const creating = create(mona, { name: 'stopping' })
+      const failed = assert.rejects(creating, (error) => {
+        assert(error instanceof TestStorageUpstream)
+        assert.match(error.message, /500 Server Error/)
+        return true
+      })
+      await reached
+      await storage.stop()
+      await failed
+      assert.equal(tries('mason-tss-m1-stopping-setup'), 1)
+      assert.equal(row('stopping').state, 'deleted')
+      assert.equal(row('stopping').delete_reason, 'failedCreate')
+      assert.deepEqual(keyNames(), [])
     })
   })
 
@@ -2026,7 +2430,8 @@ describe('Test storage', function () {
     })
 
     it('U6.3 a cors failure at create rolls it back: keys and bucket removed, row deleted failedCreate, 502', async () => {
-      spaces.failNext.set('PutBucketCors', 1)
+      // A 500 is retried: four of them are the create's failure.
+      spaces.failNext.set('PutBucketCors', 4)
       await assert.rejects(
         create(mona, { name: 'cors-fails', cors: CORS }),
         (error) => {
@@ -2038,6 +2443,7 @@ describe('Test storage', function () {
           return true
         },
       )
+      assert.equal(spaces.failNext.get('PutBucketCors'), 0)
       assert(!spaces.buckets.has('cors-fails'))
       assert.deepEqual(keyNames(), [])
       assert.equal(row('cors-fails').state, 'deleted')

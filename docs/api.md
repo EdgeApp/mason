@@ -5645,7 +5645,22 @@ path, as https://example.com`).
 - 502 `Test Space <name> could not be made: <the provider's sentence>`: a
   DigitalOcean failure after the name was reserved, setting its CORS
   included. Whatever was made is removed again, and the row ends `deleted`
-  with reason `failedCreate`.
+  with reason `failedCreate`. A transient failure is retried first: a
+  request to DigitalOcean's API or to Spaces that gets no answer
+  (`fetch failed`, a timeout) or one cut off part way, a 5xx or a 429 is
+  tried 4 times, 2, 4 and 8 s apart (a DigitalOcean `Retry-After` is
+  waited instead, when it ends within the 120 s below), while the create is within 120 s of its request and the
+  master is not stopping, so the 502 comes only after the retries. The
+  120 s bound the retries, not the answer: when DigitalOcean starts to hang
+  part way through a create, each request left runs to its timeout, and the
+  502 can come after the 270 s `mason storage create` waits. That Space is
+  removed all the same. Another region's answer to whether it holds the
+  name is not retried. A refusal (another 4xx) is a 502 at once. When a retried
+  bucket create finds that the account already owns a bucket of that name, it
+  is taken as this create's own only if an earlier try may have made it (no
+  answer, or a 5xx other than 503); after refusals alone (a 429 or a 503,
+  also one cut off after its status) it is the 409 above, and that bucket is
+  left alone.
 
 **A Space** in the list and the read has no key id and no secret:
 `{ "name", "region", "endpoint", "bucketUrl", "owner", "ownerLabel",

@@ -407,6 +407,11 @@ export class DigitalOcean implements CloudProvider {
     signal?: AbortSignal,
   ): Promise<T> {
     signal?.throwIfAborted()
+    const unreachable = (error: unknown): ProviderError =>
+      new ProviderError(
+        `DigitalOcean is unreachable: ${(error as Error).message}`,
+        'unavailable',
+      )
     let response: Response
     try {
       response = await fetch(`${this.api}${route}`, {
@@ -423,13 +428,17 @@ export class DigitalOcean implements CloudProvider {
       })
     } catch (error) {
       signal?.throwIfAborted()
-      throw new ProviderError(
-        `DigitalOcean is unreachable: ${(error as Error).message}`,
-        'unavailable',
-      )
+      throw unreachable(error)
     }
     if (response.status === 204) return undefined as T
-    const text = await response.text()
+    let text = ''
+    try {
+      text = await response.text()
+    } catch (error) {
+      signal?.throwIfAborted()
+      // An answer cut off is no answer; a refusal's status still decides its kind.
+      if (response.ok) throw unreachable(error)
+    }
     if (response.ok) return (text === '' ? {} : JSON.parse(text)) as T
     // A refusal's body may be an edge's HTML page: its status still decides the kind.
     let parsed: { message?: string } = {}
