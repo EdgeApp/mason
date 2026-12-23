@@ -580,6 +580,14 @@ describe('The content digest of a snapshot', function () {
         'a lockout',
         "INSERT INTO sign_in_failures(key,failures,first_at) VALUES('ann',1,0)",
       ],
+      [
+        'a holder session',
+        "INSERT INTO holders(id,sub,started_at,last_seen_at) VALUES('hs_1','key:1',0,1)",
+      ],
+      [
+        'a node owed a session’s end',
+        "INSERT INTO holder_unreached VALUES('fp1','hs_1',1)",
+      ],
     ])
       assert.equal(digest(change), base, what)
     assert.deepEqual(DIGEST_LEAVES_OUT.columns, {

@@ -1667,6 +1667,12 @@ describe('Master sign-in, setup, people and permissions', function () {
       'DELETE /api/v2/snapshots/:id': 'testMachines.lease',
       'POST /api/v2/snapshots/:id/regions': 'testMachines.lease',
       'POST /api/v2/test-machines/:id/restore': 'testMachines.lease',
+      // Holder sessions: testDevices.lease or testMachines.lease
+      // (holders.test.ts checks a key with either one alone).
+      'POST /api/v2/holders/:id/heartbeat': 'testDevices.lease',
+      'GET /api/v2/holders': 'testDevices.lease',
+      'GET /api/v2/holders/:id': 'testDevices.lease',
+      'DELETE /api/v2/holders/:id': 'testDevices.lease',
       // Install apps and Devices are a signed-in person's: a key gets 401.
       'GET /api/v2/catalog/apps': 'builds.read',
       'GET /api/v2/catalog/apps/:id': 'builds.read',
