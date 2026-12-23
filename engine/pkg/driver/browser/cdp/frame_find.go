@@ -182,16 +182,13 @@ func (d *Driver) lookByFinder(page *rod.Page, sel flow.Selector, visible bool) (
 		return false, err
 	}
 	_, info, err := d.matchInFrame(sel)
-	if found := err == nil && info != nil && info.Visible; found || visible {
-		var none *noMatchError
-		if errors.As(err, &none) {
-			err = nil
-		}
-		return found && visible, err
-	}
 	var none *noMatchError
 	if err != nil && !errors.As(err, &none) {
 		return false, err
+	}
+	shown := info != nil && info.Visible
+	if visible || shown {
+		return visible && shown, nil
 	}
 	after, _, err := documentMark(page)
 	return err == nil && loaded && before == after, err
