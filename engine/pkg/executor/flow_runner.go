@@ -621,6 +621,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executePointerStep(step)
 	case *flow.PointerDownStep, *flow.PointerMoveStep, *flow.PointerUpStep, *flow.KeyDownStep, *flow.KeyUpStep: // maestro-d: held between steps (pointerhold.go)
 		result = fr.executePointerHoldStep(step)
+	case *flow.SwitchFrameStep: // maestro-d: the frame later steps work in (switchframe.go)
+		result = fr.executeSwitchFrameStep(s)
 	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
 		result = fr.executeJavascriptDialogStep(step)
 
@@ -1805,6 +1807,9 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	case *flow.PointerDownStep, *flow.PointerMoveStep, *flow.PointerUpStep, *flow.KeyDownStep, *flow.KeyUpStep: // maestro-d: held between steps (pointerhold.go)
 		fr.script.ExpandStep(step)
 		result = fr.executePointerHoldStep(step)
+	case *flow.SwitchFrameStep: // maestro-d: the frame later steps work in (switchframe.go)
+		fr.script.ExpandStep(step)
+		result = fr.executeSwitchFrameStep(s)
 	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
 		fr.script.ExpandStep(step)
 		result = fr.executeJavascriptDialogStep(step)
@@ -2064,7 +2069,7 @@ func (fr *FlowRunner) captureArtifacts(cmdIdx int, timing string) report.Command
 
 	// Capture hierarchy on failure
 	if timing == "after" {
-		if data, err := fr.driver.Hierarchy(); err == nil && len(data) > 0 {
+		if data, err := fr.failureHierarchy(); err == nil && len(data) > 0 { // maestro-d
 			path, saveErr := fr.flowWriter.SaveViewHierarchy(cmdIdx, data)
 			if saveErr == nil {
 				artifacts.ViewHierarchy = path

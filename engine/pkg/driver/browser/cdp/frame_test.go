@@ -1,0 +1,505 @@
+//go:build !windows
+
+package cdp
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/go-rod/rod/lib/proto"
+)
+
+func TestMatchFrameURL(t *testing.T) {
+	for _, c := range []struct {
+		url, pattern string
+		want         bool
+	}{
+		{"https://a.test/x", "https://a.test/x", true},
+		{"https://a.test/x?y=1", "https://a.test/x", false},
+		{"https://a.test/x", "a.test", false},
+		{"https://a.test/x", "*a.test*", true},
+		{"https://a.test/x", "https://a.test/*", true},
+		{"https://a.test/x", "*/x", true},
+		{"https://a.test/x", "*/y", false},
+		{"https://a.test/x/y/z", "https://*/y/*", true},
+		{"https://a.test/x/y/z", "https://*/z/*/y*", false},
+		{"https://a.test/x", "https://a.test/x*x", false}, // the ends never overlap
+		{"https://a.test/ab", "https://a.test/?b", false},
+		{"https://a.test/x?q=1", "https://a.test/x?q=*", true},
+		{"https://axtest/x", "https://a.test/*", false},
+		{"https://b.test/x", "https://a*", false},
+		{"anything", "*", true},
+	} {
+		if got := matchFrameURL(c.url, c.pattern); got != c.want {
+			t.Errorf("matchFrameURL(%q, %q) = %v", c.url, c.pattern, got)
+		}
+	}
+}
+
+func TestFrameURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://me:secret@a.test/x?token=t#f": "https://a.test/x",
+		"data:text/html,<p>secret":             "data:…",
+		"about:srcdoc":                         "about:srcdoc",
+		"":                                     "no URL yet",
+		"https://a.test/" + strings.Repeat("x", 300): "https://a.test/" + strings.Repeat("x", 185) + "…",
+	} {
+		if got := frameURL(raw); got != want {
+			t.Errorf("frameURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// Every step type is known to work in the selected frame or on the page.
+func TestUsesFrame(t *testing.T) {
+	el := flow.Selector{ID: "x"}
+	point := flow.Selector{Point: "10,10"}
+	inFrame := []flow.Step{
+		&flow.TapOnStep{Selector: el}, &flow.DoubleTapOnStep{Selector: el}, &flow.LongPressOnStep{Selector: el},
+		&flow.HoverOnStep{Selector: el}, &flow.HoldOnStep{Selector: el}, &flow.InputTextStep{Text: "t", Selector: el},
+		&flow.AssertVisibleStep{}, &flow.AssertNotVisibleStep{}, &flow.WaitUntilStep{}, &flow.CopyTextFromStep{},
+		&flow.WaitForAnimationToEndStep{}, &flow.UploadFileStep{}, &flow.ScrollStep{}, &flow.ScrollUntilVisibleStep{},
+		&flow.EvalBrowserScriptStep{}, &flow.RunBrowserScriptStep{},
+		&flow.SwipeStep{Direction: "UP"}, &flow.SwipeStep{Selector: &el, Start: "1,1"},
+		&flow.DragAndDropStep{From: el, To: point}, &flow.DragAndDropStep{From: point, To: el},
+	}
+	onPage := []flow.Step{
+		&flow.TapOnStep{Selector: point}, &flow.DoubleTapOnStep{Selector: point}, &flow.LongPressOnStep{Selector: point},
+		&flow.HoverOnStep{Selector: point}, &flow.HoldOnStep{Selector: point}, &flow.InputTextStep{Text: "t"},
+		&flow.SwipeStep{Start: "1,1", End: "2,2"}, &flow.SwipeStep{EndY: 4},
+		&flow.DragAndDropStep{From: point, To: point}, &flow.TapOnPointStep{},
+	}
+	covered := map[string]bool{}
+	for want, steps := range map[bool][]flow.Step{true: inFrame, false: onPage} {
+		for _, s := range steps {
+			covered[fmt.Sprintf("%T", s)] = true
+			if usesFrame(s) != want {
+				t.Errorf("usesFrame(%T %+v) = %v", s, s, !want)
+			}
+		}
+	}
+	// The rest of the step types, by name: a new one is added here once it
+	// is decided.
+	page := strings.Fields(`tapOnPoint back hideKeyboard openNotifications acceptAlert dismissAlert inputRandom
+		inputRandomEmail inputRandomNumber inputRandomPersonName inputRandomText eraseText pasteText setClipboard
+		assertTrue assertCondition assertNoDefectsWithAI assertWithAI extractTextWithAI launchApp stopApp killApp
+		clearState clearKeychain setPermissions setLocation setOrientation setAirplaneMode toggleAirplaneMode
+		setDarkMode toggleDarkMode assertDarkMode assertLightMode travel openLink openBrowser repeat retry runFlow
+		runScript runShell evalScript evalWebViewScript runWebViewScript getConsoleLogs clearConsoleLogs
+		assertNoJSErrors setCookies getCookies saveAuthState loadAuthState waitForDownload grantPermissions
+		resetPermissions openTab switchTab closeTab mockNetwork blockNetwork setNetworkConditions waitForRequest
+		clearNetworkMocks takeScreenshot assertScreenshot startRecording stopRecording addMedia removeMedia pressKey
+		defineVariables setTrafficShape resetTrafficShape setStatusBar keyboardVisible startSampler stopSampler
+		setDisplayDensity resetDisplayDensity setTextSize resetTextSize setDeviceEmulation resetDeviceEmulation
+		getDeviceEmulation dragPath pointerDown pointerMove pointerUp keyDown keyUp moveMouse clickOn scrollAt
+		javascriptDialog answerJavascriptDialog switchFrame`)
+	either := strings.Fields(`tapOn doubleTapOn longPressOn hoverOn holdOn inputText dragAndDrop swipe assertVisible
+		assertNotVisible extendedWaitUntil waitUntil copyTextFrom waitForAnimationToEnd uploadFile scroll
+		scrollUntilVisible evalBrowserScript runBrowserScript`)
+	for _, st := range flow.StepTypes() {
+		if !slices.Contains(page, string(st)) && !slices.Contains(either, string(st)) {
+			t.Errorf("%s is neither a frame step nor a page step", st)
+		}
+	}
+}
+
+func TestStepWait_SwitchFrame(t *testing.T) {
+	d := &Driver{findTimeoutMs: 7000}
+	for _, c := range []struct {
+		step *flow.SwitchFrameStep
+		want time.Duration
+	}{
+		{bySelector(flow.Selector{CSS: "iframe"}), 9 * time.Second},
+		{within(frameStep(func(s *flow.SwitchFrameStep) { s.URL = "x" }), 1500), 3500 * time.Millisecond},
+		{toTop(), 0},
+	} {
+		if got := d.stepWait(c.step); got != c.want {
+			t.Errorf("stepWait(%s) = %s, want %s", c.step.Describe(), got, c.want)
+		}
+	}
+}
+
+const embedPage = `<h1>Embed</h1><button id="b" onclick="this.textContent='pressed'">Press</button>`
+
+func TestSwitchFrame_Selects(t *testing.T) {
+	forEachFrameBrowser(t, func(t *testing.T, b *frameBrowser) {
+		b.serve("/embed", embedPage)
+		b.serve("/nest", `nest<iframe id="inner" src="{deep}/embed?deep"></iframe><iframe src="/embed?sibling"></iframe>`)
+
+		b.at(t, "by URL", func(t *testing.T) {
+			b.open(`<iframe src="/embed?mine"></iframe><iframe sandbox="allow-scripts" src="{embed}/embed?x=1#h"></iframe>`)
+			ok(t, b.SwitchFrame(b.byURL("{embed}/embed?x=1#h")))
+			b.isAt("{embed}/embed?x=1#h")
+			if b.ownsProcess() != b.isolated {
+				t.Fatalf("own process = %v", b.ownsProcess())
+			}
+			if got := b.value(`return window.origin + ' ' + typeof window.__maestro`); got != "null object" {
+				t.Errorf("sandboxed frame: %q", got)
+			}
+			ok(t, b.SwitchFrame(b.byURL("{embed}/*?x=*")))
+			b.isAt("{embed}/embed?x=1#h")
+			ok(t, b.SwitchFrame(b.byURL("{top}/embed?mine"))) // from inside another
+			b.isAt("{top}/embed?mine")
+			ok(t, b.SwitchFrame(toTop()))
+			b.isAt("{top}/page")
+			if left := b.sessionsLeft(); len(left) != 0 {
+				t.Errorf("sessions left on %v", left)
+			}
+		})
+
+		b.at(t, "nested", func(t *testing.T) {
+			b.open(`<iframe name="outer" src="{embed}/nest"></iframe>`)
+			ok(t, b.SwitchFrame(b.byURL("{deep}/embed?deep")))
+			b.isAt("{deep}/embed?deep")
+			if n := len(b.frame.levels); n != 2 {
+				t.Errorf("%d levels", n)
+			}
+			ok(t, b.SwitchFrame(b.byURL("{embed}/embed?sibling"))) // in the embed's own process
+			b.isAt("{embed}/embed?sibling")
+			ok(t, b.SwitchFrame(toTop()))
+			ok(t, b.SwitchFrame(bySelector(flow.Selector{Name: "outer"})))
+			b.isAt("{embed}/nest")
+			ok(t, b.SwitchFrame(bySelector(flow.Selector{ID: "inner"})))
+			b.isAt("{deep}/embed?deep")
+			b.failure(b.SwitchFrame(within(bySelector(flow.Selector{Name: "outer"}), 300)), "no frame matches", "{embed}/nest")
+			b.isAt("{deep}/embed?deep")
+		})
+
+		b.at(t, "by selector", func(t *testing.T) {
+			b.open(`<iframe src="/embed?no"></iframe>
+				<iframe class="c" id="i" name="n" title="Card form" data-testid="t" src="{embed}/embed?yes"></iframe>
+				<iframe aria-label="Seat map" title="Card form too" src="{embed}/embed?label"></iframe>`)
+			for _, sel := range []flow.Selector{{CSS: "body > iframe.c"}, {ID: "i"}, {Name: "n"}, {Title: "Card form"}, {TestID: "t"}, {Text: "card FORM"}} {
+				ok(t, b.SwitchFrame(toTop()))
+				ok(t, b.SwitchFrame(bySelector(sel)))
+				b.isAt("{embed}/embed?yes")
+			}
+			ok(t, b.SwitchFrame(toTop()))
+			ok(t, b.SwitchFrame(bySelector(flow.Selector{Text: "seat map"})))
+			b.isAt("{embed}/embed?label")
+			ok(t, b.SwitchFrame(toTop()))
+			b.failure(b.SwitchFrame(bySelector(flow.Selector{CSS: "iframe["})), `"iframe[" is not a CSS selector`)
+			b.failure(b.SwitchFrame(within(withIndex(bySelector(flow.Selector{CSS: "iframe"}), 3), 300)), "index 3 is out of range: 3 frames match")
+		})
+
+		b.at(t, "srcdoc, sandbox and shadow root", func(t *testing.T) {
+			b.open(`<iframe id="doc" srcdoc="<title>inline</title><p>hi"></iframe><iframe id="still" sandbox="" src="{embed}/embed"></iframe><div id="host"></div>
+				<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<iframe id="shadowed" src="{embed}/embed?shadow"></iframe>'</script>`)
+			ok(t, b.SwitchFrame(b.byURL("about:srcdoc")))
+			if got := b.value(`return document.title`); got != "inline" {
+				t.Errorf("srcdoc title %q", got)
+			}
+			ok(t, b.SwitchFrame(toTop()))
+			ok(t, b.SwitchFrame(bySelector(flow.Selector{ID: "still"})))
+			if got := b.value(`return await 1 + document.querySelector('h1').textContent + typeof window.__maestro`); got != "1Embedobject" {
+				t.Errorf("a frame without scripts: %q", got)
+			}
+			ok(t, b.SwitchFrame(toTop()))
+			ok(t, b.SwitchFrame(bySelector(flow.Selector{ID: "shadowed"})))
+			b.isAt("{embed}/embed?shadow")
+		})
+
+		b.at(t, "lazy", func(t *testing.T) {
+			b.open(`<div style="height:9000px"></div><iframe id="lazy" loading="lazy" src="{embed}/embed?lazy"></iframe>`)
+			ok(t, b.SwitchFrame(bySelector(flow.Selector{ID: "lazy"})))
+			b.isAt("{embed}/embed?lazy")
+		})
+
+		b.at(t, "late and slow", func(t *testing.T) {
+			b.handle("/slow", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, "<title>slow</title><p>first")
+				w.(http.Flusher).Flush()
+				time.Sleep(700 * time.Millisecond)
+				fmt.Fprint(w, `<p id="end">end`)
+			})
+			late := `<script>setTimeout(() => { const f = document.createElement('iframe'); f.id = 'late'; f.src = '{embed}/slow'; document.body.append(f) }, 500)</script>`
+			for _, step := range []*flow.SwitchFrameStep{b.byURL("{embed}/slow"), bySelector(flow.Selector{ID: "late"})} {
+				b.open(late)
+				ok(t, b.SwitchFrame(step))
+				if got := b.value(`return document.readyState + !!document.getElementById('end')`); got != "completetrue" {
+					t.Errorf("%s: %q", step.Describe(), got)
+				}
+			}
+			b.handle("/endless", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, "<p>start")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			})
+			b.serve("/host", `<script>onload = () => { const f = document.createElement('iframe'); f.src = '{embed}/endless'; document.body.append(f) }</script>`)
+			ok(t, b.Execute(b.link("{top}/host")))
+			b.failure(b.SwitchFrame(within(b.byURL("{embed}/endless"), 1000)), "the frame {embed}/endless did not finish loading within 1s (loading)")
+			b.isAt("{top}/host")
+		})
+
+		b.at(t, "several matches", func(t *testing.T) {
+			b.serve("/two", `<iframe src="/embed?a"></iframe><iframe src="/embed?b"></iframe>`)
+			b.open(`<div id="host"><iframe src="/embed?4"></iframe></div><iframe src="{embed}/two?token=secret"></iframe>
+				<iframe src="/embed?5"></iframe>
+				<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<iframe src="{deep}/embed?0"></iframe><slot></slot>'</script>`)
+			// Depth first, across processes and a shadow root.
+			for i, want := range []string{"{deep}/embed?0", "{top}/embed?4", "{embed}/two?token=secret", "{embed}/embed?a", "{embed}/embed?b", "{top}/embed?5"} {
+				ok(t, b.SwitchFrame(withIndex(b.byURL("*"), i)))
+				b.isAt(want)
+			}
+			msg := b.failure(b.SwitchFrame(b.byURL("*")), "6 frames match", "0: {deep}/embed", "2: {embed}/two", "5: {top}/embed")
+			if strings.Contains(msg, "secret") {
+				t.Errorf("a token in %s", msg)
+			}
+			b.isAt("{top}/embed?5") // a failed switch keeps the selection
+			b.failure(b.SwitchFrame(within(withIndex(b.byURL("{embed}/embed*"), 2), 300)), "index 2 is out of range: 2 frames match")
+			ok(t, b.SwitchFrame(toTop()))
+			b.failure(b.SwitchFrame(bySelector(flow.Selector{CSS: "iframe"})), "4 frames match", "0: {deep}/embed", "3: {top}/embed")
+			ok(t, b.SwitchFrame(withIndex(bySelector(flow.Selector{CSS: "iframe"}), 1)))
+			b.isAt("{top}/embed?4")
+		})
+
+		b.at(t, "timeouts", func(t *testing.T) {
+			b.open("no frames")
+			b.failure(b.SwitchFrame(within(b.byURL("{embed}/none?token=secret"), 300)), "no frame matches URL {embed}/none within 300ms; the page has no frames")
+			many := strings.Repeat(`<iframe src="/embed?token=secret"></iframe>`, 23)
+			b.open(many)
+			msg := b.failure(b.SwitchFrame(within(b.byURL(strings.Replace(b.url("{embed}/x"), "://", "://me:secret@", 1)), 500)), "the page's frames are:\n  {top}/embed\n", "and 3 more")
+			if strings.Contains(msg, "secret") {
+				t.Errorf("a secret in %s", msg)
+			}
+			b.failure(b.SwitchFrame(bySelector(flow.Selector{CSS: "iframe"})), "23 frames match", "19: {top}/embed\n  and 3 more")
+		})
+
+		b.at(t, "another tab", func(t *testing.T) {
+			b.open(`<iframe src="{embed}/embed?both"></iframe><iframe src="{embed}/embed?first"></iframe>`)
+			first := b.page
+			b.serve("/second", `<iframe src="{embed}/embed?both"></iframe>`)
+			openTab(t, b.Driver, b.url("{top}/second"), "")
+			ok(t, b.SwitchFrame(b.byURL("{embed}/embed?both"))) // one match, this tab's
+			b.failure(b.SwitchFrame(within(b.byURL("{embed}/embed?first"), 500)), "no frame matches")
+			ok(t, b.Execute(closeStep()))
+			if b.page != first {
+				t.Fatal("not back on the first tab")
+			}
+		})
+
+		b.at(t, "dialogs", func(t *testing.T) {
+			b.open(`<iframe src="{embed}/embed"></iframe>`)
+			b.holdAlert()
+			ok(t, b.SwitchFrame(b.byURL("{embed}/embed")))
+			b.isAt("{embed}/embed")
+			b.handle("/late", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, "<p>start")
+				w.(http.Flusher).Flush()
+				time.Sleep(600 * time.Millisecond)
+				fmt.Fprint(w, "<script>alert('from the frame')</script><p>end")
+			})
+			b.serve("/host", `<script>onload = () => { setTimeout(() => alert('from the page'), 300); const f = document.createElement('iframe'); f.src = '{embed}/late'; document.body.append(f) }</script>`)
+			ok(t, b.Execute(b.link("{top}/host")))
+			ok(t, b.SwitchFrame(b.byURL("{embed}/late")))
+			b.isAt("{embed}/late")
+		})
+
+		if b.isolated {
+			b.at(t, "a busy frame", func(t *testing.T) {
+				b.serve("/busy", `<script>setTimeout(() => { for (const end = Date.now() + 8000; Date.now() < end;); }, 50)</script>`)
+				b.open(`<iframe src="{deep}/busy"></iframe><iframe src="{embed}/embed"></iframe>`)
+				time.Sleep(200 * time.Millisecond)
+				start := time.Now()
+				ok(t, b.SwitchFrame(b.byURL("{embed}/embed")))
+				if took := time.Since(start); took > 4*time.Second {
+					t.Errorf("the busy frame held the step up for %s", took)
+				}
+			})
+		}
+	})
+}
+
+func TestSwitchFrame_Follows(t *testing.T) {
+	forEachFrameBrowser(t, func(t *testing.T, b *frameBrowser) {
+		b.serve("/a", "a")
+		b.serve("/b", "b")
+		b.serve("/nest", `<iframe src="{deep}/a"></iframe>`)
+
+		b.at(t, "navigations", func(t *testing.T) {
+			b.open(`<iframe id="f" src="{embed}/a"></iframe>`)
+			ok(t, b.SwitchFrame(b.byURL("{embed}/a")))
+			for i, to := range []string{"{embed}/b", "{deep}/a", "{top}/b", "{top}/a", "{embed}/b", "{embed}/a?again", "{top}/b"} {
+				if i%2 == 0 { // itself, else by the page
+					ok(t, b.script(b.url(`setTimeout(() => { location.href = '`+to+`' }, 0)`)))
+				} else {
+					b.inPage(b.url(`() => { document.getElementById('f').src = '` + to + `' }`))
+				}
+				b.eventually("the frame is followed to "+to, func() bool {
+					r := b.script(`return location.href + ' ' + typeof window.__maestro`)
+					return r.Success && r.Data == b.url(to)+" object"
+				})
+			}
+			ok(t, b.SwitchFrame(toTop()))
+			if left := b.sessionsLeft(); len(left) != 0 {
+				t.Errorf("sessions left on %v", left)
+			}
+		})
+
+		b.at(t, "removed", func(t *testing.T) {
+			for _, url := range []string{"{embed}/nest", "{deep}/a"} { // it, and the one around it
+				b.open(`page text<iframe id="f" src="{embed}/nest"></iframe>`)
+				ok(t, b.SwitchFrame(b.byURL(url)))
+				b.inPage(`() => document.getElementById('f').remove()`)
+				r := b.script(`return 1`)
+				b.failure(r, "the selected frame ("+url+") is gone: the page removed it; select another with switchFrame, or return to the page with switchFrame: {top: true}")
+				if !errors.Is(r.Error, core.ErrFrameGone) {
+					t.Errorf("not ErrFrameGone: %v", r.Error)
+				}
+				if _, err := b.Hierarchy(); !errors.Is(err, core.ErrFrameGone) {
+					t.Errorf("Hierarchy: %v", err)
+				}
+				if text := treeText(t, b.PageHierarchy); !strings.Contains(text, "page text") {
+					t.Errorf("PageHierarchy without the frame: %s", text)
+				}
+				b.failure(b.SwitchFrame(bySelector(flow.Selector{CSS: "iframe"})), "is gone")
+				ok(t, b.SwitchFrame(toTop()))
+				b.isAt("{top}/page")
+			}
+			// Removed by the step itself.
+			b.open(`<iframe id="f" src="{embed}/a"></iframe><script>onmessage = () => document.getElementById('f').remove()</script>`)
+			ok(t, b.SwitchFrame(b.byURL("{embed}/a")))
+			if r := b.script(`parent.postMessage(1, '*'); await new Promise(() => {})`); r.Success {
+				t.Error("a script outlived its frame")
+			}
+			b.failure(b.script(`return 1`), "is gone")
+		})
+
+		b.at(t, "ends", func(t *testing.T) {
+			b.serve("/other", "other")
+			step := func(st flow.StepType) flow.BaseStep { return flow.BaseStep{StepType: st} }
+			enter := func() {
+				t.Helper()
+				b.open(`<iframe src="{embed}/a"></iframe>`)
+				ok(t, b.SwitchFrame(b.byURL("{embed}/a")))
+			}
+			for _, c := range []struct {
+				step flow.Step
+				at   string
+			}{
+				{b.link("{top}/other"), "{top}/other"},
+				{&flow.OpenBrowserStep{BaseStep: step(flow.StepOpenBrowser), URL: b.url("{top}/other")}, "{top}/other"},
+				{&flow.LaunchAppStep{BaseStep: step(flow.StepLaunchApp), AppID: b.url("{top}/other")}, "{top}/other"},
+				{&flow.BackStep{BaseStep: step(flow.StepBack)}, ""},
+				{&flow.StopAppStep{BaseStep: step(flow.StepStopApp)}, "about:blank"},
+				{&flow.KillAppStep{BaseStep: step(flow.StepKillApp)}, "about:blank"},
+			} {
+				enter()
+				ok(t, b.Execute(c.step))
+				if b.frame != nil {
+					t.Fatalf("%s left the frame selected", c.step.Type())
+				}
+				if c.at != "" {
+					b.isAt(c.at)
+				}
+			}
+			enter()
+			openTab(t, b.Driver, b.url("{top}/other"), "second")
+			b.isAt("{top}/other")
+			enter()
+			ok(t, b.Execute(&flow.SwitchTabStep{BaseStep: step(flow.StepSwitchTab), Index: 0}))
+			if b.frame != nil {
+				t.Error("switchTab left the frame selected")
+			}
+			enter()
+			ok(t, b.Execute(closeStep()))
+			if b.frame != nil {
+				t.Error("closeTab left the frame selected")
+			}
+			if b.isolated {
+				enter()
+				if r := b.Execute(b.link("file:///etc/hosts")); r.Success {
+					t.Fatal("a web-only browser opened a file")
+				}
+				b.isAt("{embed}/a") // a refused step changes nothing
+			}
+		})
+
+		b.at(t, "hierarchy", func(t *testing.T) {
+			b.serve("/words", "frame words")
+			b.open(`page words<iframe src="{embed}/words"></iframe>`)
+			if both, err := b.PageHierarchy(); err != nil || len(both) != len(must(b.Hierarchy())) {
+				t.Errorf("with no frame selected the two differ (%v)", err)
+			}
+			ok(t, b.SwitchFrame(b.byURL("{embed}/words")))
+			read := func() {
+				t.Helper()
+				if text := treeText(t, b.Hierarchy); !strings.Contains(text, "frame words") || strings.Contains(text, "page words") {
+					t.Errorf("Hierarchy: %s", text)
+				}
+				if text := treeText(t, b.PageHierarchy); !strings.Contains(text, "frame words") || !strings.Contains(text, "page words") {
+					t.Errorf("PageHierarchy: %s", text)
+				}
+			}
+			read()
+			// While a dialog is held the read is bounded: it answers, or
+			// says which dialog holds the page.
+			wait := heldDialogReadTimeout
+			heldDialogReadTimeout = 500 * time.Millisecond
+			defer func() { heldDialogReadTimeout = wait }()
+			b.holdAlert()
+			start := time.Now()
+			if data, err := b.Hierarchy(); err != nil && !strings.Contains(err.Error(), "while a alert dialog is open") || err == nil && len(data) == 0 {
+				t.Errorf("held: %d bytes, %v", len(data), err)
+			}
+			if took := time.Since(start); took > 4*time.Second {
+				t.Errorf("held: %s", took)
+			}
+			ok(t, b.AnswerJavascriptDialog(answerStep(true, "")))
+			read()
+		})
+
+		b.at(t, "no answer", func(t *testing.T) {
+			b.open(`<iframe src="{embed}/a"></iframe>`)
+			ok(t, b.SwitchFrame(b.byURL("{embed}/a")))
+			b.config.StallTimeout = 700 * time.Millisecond
+			defer func() { b.config.StallTimeout = 0 }()
+			ok(t, b.script(`setTimeout(() => { for (const end = Date.now() + 4000; Date.now() < end;); }, 50)`))
+			time.Sleep(200 * time.Millisecond)
+			start := time.Now()
+			b.failure(b.script(`return 1`), "the selected frame ({embed}/a): no answer within 700ms")
+			if _, err := b.Hierarchy(); err == nil || !strings.Contains(err.Error(), "no answer within 700ms") {
+				t.Errorf("Hierarchy: %v", err)
+			}
+			if took := time.Since(start); took > 3*time.Second {
+				t.Errorf("took %s", took)
+			}
+			b.eventually("the frame answers again", func() bool { return b.script(`return 1`).Success })
+		})
+	})
+}
+
+func must(data []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+// treeText is the names in an accessibility tree.
+func treeText(t *testing.T, read func() ([]byte, error)) string {
+	t.Helper()
+	data, err := read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nodes []*proto.AccessibilityAXNode
+	if err := json.Unmarshal(data, &nodes); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, n := range nodes {
+		if n.Name != nil {
+			names = append(names, n.Name.Value.Str())
+		}
+	}
+	return strings.Join(names, "|")
+}

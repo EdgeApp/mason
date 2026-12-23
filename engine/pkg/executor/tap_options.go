@@ -103,11 +103,11 @@ func needsPreSettle(step flow.Step) bool {
 	}
 }
 
-// waitForSettle polls Hierarchy() until two consecutive snapshots match,
+// waitForSettle polls pageHierarchy (switchframe.go) until two consecutive snapshots match,
 // or the timeout is reached. Returns the final hierarchy snapshot.
 // If timeoutMs <= 0, returns the current hierarchy without polling.
 func (fr *FlowRunner) waitForSettle(timeoutMs int) []byte {
-	hierarchy, err := fr.driver.Hierarchy()
+	hierarchy, err := fr.pageHierarchy()
 	if err != nil {
 		logger.Debug("waitForSettle: Hierarchy() error: %v", err)
 		return nil
@@ -119,7 +119,7 @@ func (fr *FlowRunner) waitForSettle(timeoutMs int) []byte {
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 	for time.Now().Before(deadline) {
 		time.Sleep(settleInterval)
-		next, err := fr.driver.Hierarchy()
+		next, err := fr.pageHierarchy()
 		if err != nil {
 			logger.Debug("waitForSettle: Hierarchy() error: %v", err)
 			return hierarchy

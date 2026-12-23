@@ -149,6 +149,11 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		return msDuration(orDefault(timeout, defaultWaitForRequestMs))
 	case *flow.WaitForAnimationToEndStep:
 		return msDuration(orDefault(timeout, defaultAnimationTimeoutMs))
+	case *flow.SwitchFrameStep:
+		if s.Top {
+			return 0
+		}
+		return d.calculateTimeout(s.IsOptional(), timeout) + frameSwapWait
 	case *flow.JavascriptDialogStep:
 		return msDuration(s.EffectiveTimeoutMs())
 	case *flow.HoldOnStep:

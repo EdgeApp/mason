@@ -1139,6 +1139,16 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "distance", Type: "float64", Doc: "Fraction of screen (0-1) for direction swipes; 0 = default"},
 		{Key: "waitToSettleTimeoutMs", Type: "int", Doc: ""},
 	}},
+	"switchFrame": {Name: "switchFrame", Scalar: "url", BareField: "url", ValueLess: false, Compound: false, FreeForm: false, Doc: "Selects an iframe of the current browser tab, cross-origin, sandboxed or nested ones included, and waits up to timeout for it to attach and finish loading. url (the bare form) is the frame's whole URL, or a pattern when it holds *, and finds a frame at any depth; selector (one of css, id, testId, name, title, or text for its aria-label or title) names an <iframe> element of the document selected now; index picks one of several matches, which otherwise fail; top: true returns to the page. Until then, or until openLink, openBrowser, launchApp, stopApp, killApp, back, openTab, switchTab or closeTab, the steps that find an element, scroll or run a script, and the hierarchy, work in the frame; points, screenshots, keys, cookies and network stay the page's. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "url", Type: "string", Doc: "The frame's URL, or a pattern with * over the whole URL"},
+		{Key: "selector", Type: "Selector", Doc: "The <iframe> element: css, id, testId, name, title or text"},
+		{Key: "index", Type: "*int", Doc: "Which match, from 0 in document order, when there are several"},
+		{Key: "top", Type: "bool", Doc: "true returns to the page's top document"},
+	}},
 	"switchTab": {Name: "switchTab", Scalar: "tabLabel", BareField: "tabLabel", ValueLess: false, Compound: false, FreeForm: false, Doc: "Switches to another browser tab.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},

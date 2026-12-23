@@ -169,6 +169,7 @@ func (d *Driver) frameSource() frameSource {
 // under viewMu, and moves a running screencast (a recording's, a
 // viewer's) to it.
 func (d *Driver) setPage(page *rod.Page) {
+	d.leaveFrame() // frame.go
 	d.viewMu.Lock()
 	d.page = page
 	d.viewMu.Unlock()
