@@ -400,7 +400,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | `portForwardReason` | Mason's engine, when `portForward` is false: `cloud device`, `TV`, `computer device` or `no known address`; omitted otherwise |
 | `forwardTargets` | Mason's engine: the kinds of target a [forward toward the device](#forwards-masons-engine) may name: `["tcp", "localabstract"]` on Android, `["tcp"]` on an iPhone, iPad or iOS simulator, `["devtools"]` on a browser. It depends on the kind of device alone, so a phone with no known address lists them beside `portForward` false. Omitted when there are none |
 | `forwardTargetsReason` | Mason's engine, when `forwardTargets` is omitted: `cloud device`, `TV` or `computer device` |
-| `available` | hub only: `true` for a ready device that is neither leased nor attached (here or by another daemon), nor still being released after its lease ended |
+| `available` | hub only: `true` for a ready device that is neither leased nor attached (for a lease here, or by another daemon; a session no lease owns is detached by the next grant), nor still being released after its lease ended |
 | `maxSec` | hub only: the longest lease window the device takes (`--lease-max`; default 28800, 8 hours) |
 | `available` | on a plain daemon: `true` for a ready device that is attached by no daemon (an AVD that is not running is never available) |
 | `machine` | the machine the device is attached to: its host name (`os.Hostname()`). For a cloud device, the machine whose daemon or hub holds its session |
