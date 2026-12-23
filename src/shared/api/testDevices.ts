@@ -221,12 +221,50 @@ export interface DeviceHold {
  * WebDriverAgent did not work; `reason` says why) or `ready` (leasable;
  * `reason` says why it has no address). `retryAt` (RFC 3339) is the next
  * attempt for a `failed` phone or a `ready` one without an address.
+ * `since` (RFC 3339) is when it entered its state: for `preparing` and
+ * `failed`, when it stopped being ready (a retry that fails again keeps
+ * it); for `ready`, when it became ready.
  */
 export interface DevicePrep {
   state: string
   step?: string
   reason?: string
   retryAt?: string
+  since?: string
+  /**
+   * The healing under way: an iPhone's USB recovery after its preparation
+   * failed on its destination, and its machine's CoreDevice reset; on every
+   * other iPhone of the machine, the reset alone while the machine drains
+   * for it or runs it.
+   */
+  recovery?: DeviceRecovery
+}
+
+/** An iPhone's USB recovery and its machine's CoreDevice reset (times RFC 3339). */
+export interface DeviceRecovery {
+  usbAttempts?: number
+  lastUsbAttemptAt?: string
+  nextUsbAttemptAt?: string
+  coreDeviceReset?: CoreDeviceReset
+}
+
+/**
+ * A machine's restart of CoreDeviceService: `wanted` (it waits for the
+ * machine's Apple devices to be idle), `draining` (new leases of them are
+ * refused until it runs, or until `drainEndsAt`) or `resetting`, for the
+ * iPhones in `devices`; `blockedBy` are the Apple devices in use that kept
+ * it from running at the last check.
+ */
+export interface CoreDeviceReset {
+  state: string
+  devices: string[]
+  wantedSince?: string
+  dueAt?: string
+  drainAt?: string
+  drainEndsAt?: string
+  blockedBy?: string[]
+  lastResetAt?: string
+  lastResetError?: string
 }
 
 /** A phone's own Wi-Fi IPv4 address (and, on Android, its MAC there), read at `readAt` from `source`. */
@@ -583,6 +621,28 @@ const asDeviceHold = asObject<DeviceHold>({
   expiresAt: asOptional(asString),
 })
 
+const asCoreDeviceReset = asObject<CoreDeviceReset>({
+  state: asString,
+  devices: asArray(asString),
+  wantedSince: asOptional(asString),
+  dueAt: asOptional(asString),
+  drainAt: asOptional(asString),
+  drainEndsAt: asOptional(asString),
+  blockedBy: asOptional(asArray(asString)),
+  lastResetAt: asOptional(asString),
+  lastResetError: asOptional(asString),
+})
+
+/** A malformed `recovery` is dropped, never the `prep` that carries it. */
+const asDeviceRecovery = asMaybe(
+  asObject<DeviceRecovery>({
+    usbAttempts: asOptional(asNumber),
+    lastUsbAttemptAt: asOptional(asString),
+    nextUsbAttemptAt: asOptional(asString),
+    coreDeviceReset: asOptional(asCoreDeviceReset),
+  }),
+)
+
 /** A malformed `prep` or `address` is dropped, never the device that carries it. */
 export const asDevicePrep = asMaybe(
   asObject<DevicePrep>({
@@ -590,6 +650,8 @@ export const asDevicePrep = asMaybe(
     step: asOptional(asString),
     reason: asOptional(asString),
     retryAt: asOptional(asString),
+    since: asOptional(asString),
+    recovery: asDeviceRecovery,
   }),
 )
 

@@ -1107,7 +1107,8 @@ func (s *Server) ensureAttached(ctx context.Context, id string, cfg *AttachConfi
 		if a := s.attached[id]; a != nil {
 			s.mu.Unlock()
 			if a.lease != leaseEnded(ctx) {
-				return nil, false, Errorf(CodeDeviceInUse, "device %s still has an attachment for another lease", id)
+				return nil, false, Errorf(CodeDeviceInUse, "device %s still has an attachment for another lease", id).
+					WithDetails("heldBy", HeldByLease)
 			}
 			return a, true, nil
 		}

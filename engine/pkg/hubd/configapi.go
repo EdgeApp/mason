@@ -218,6 +218,7 @@ func (s *Server) prepareRemoval(cfg *netshape.Config, id string, force bool) (*d
 	}
 	var entries []*leaseEntry
 	var windows []string
+	heldBy := daemon.HeldByReservation
 	// When both identities are known, the recorded AVD takes precedence
 	// over a serial which another emulator may since have reused.
 	for _, l := range s.leases.list() {
@@ -237,9 +238,13 @@ func (s *Server) prepareRemoval(cfg *netshape.Config, id string, force bool) (*d
 		}
 		entries = append(entries, e)
 		windows = append(windows, fmt.Sprintf("%s (%s to %s)", daemon.HolderName(l.Holder), l.StartsAt, l.ExpiresAt))
+		if !e.pending() {
+			heldBy = daemon.HeldByLease
+		}
 	}
 	if !force && len(windows) > 0 {
-		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is in use by %s", id, strings.Join(windows, ", "))
+		e := daemon.Errorf(daemon.CodeDeviceInUse, "device %s is in use by %s", id, strings.Join(windows, ", "))
+		return nil, e.WithDetails("heldBy", heldBy)
 	}
 	s.leases.mu.Lock()
 	s.leases.removed.prune(s.leases.now())

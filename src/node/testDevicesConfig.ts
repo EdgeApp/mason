@@ -51,6 +51,7 @@ import {
   type TestDevicesSeedAnswer,
   asDeviceAddress,
   asDevicePrep,
+  type DevicePrep,
   asWdaBuildRequest,
   type WdaBuildAnswer,
   type WdaBuildRequest,
@@ -1710,6 +1711,19 @@ function definedOnly<T extends object>(value: T | undefined): T | undefined {
   ) as T
 }
 
+/** An engine's `prep`, cleaned, its fields left out when undefined at every depth. */
+function cleanPrep(raw: unknown): DevicePrep | undefined {
+  const prep = definedOnly(asDevicePrep(raw))
+  const recovery = definedOnly(prep?.recovery)
+  if (prep == null || recovery == null) return prep
+  const reset = definedOnly(recovery.coreDeviceReset)
+  return {
+    ...prep,
+    recovery:
+      reset == null ? recovery : { ...recovery, coreDeviceReset: reset },
+  }
+}
+
 const asListedHold = asObject({
   holder: asOptional(asString),
   label: asOptional(asString),
@@ -1750,7 +1764,7 @@ export function ownDevices(
           return hold == null ? [] : [hold]
         })
       : []
-    const prep = definedOnly(asDevicePrep(entry.prep))
+    const prep = cleanPrep(entry.prep)
     const address = definedOnly(asDeviceAddress(entry.address))
     out.push({
       id,

@@ -178,9 +178,37 @@ Each listing entry of a prepared phone carries `prep` and `address`:
 
 | `prep.state` | Leasable | |
 | --- | --- | --- |
-| `preparing` | No: 409 `device <id> is preparing (<step>)` | `step` is `webdriveragent` or `address` |
-| `failed` | No: 409 `device <id> is not ready: <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
+| `preparing` | No: 409 `device <id> is preparing (<step>; no lease holds it)` | `step` is `webdriveragent` or `address` |
+| `failed` | No: 409 `device <id> is not ready (no lease holds it): <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
 | `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
+
+`prep.since` (RFC 3339) is when the phone entered its state: for
+`preparing` and `failed`, when it stopped being ready, which a retry that
+fails again keeps; for `ready`, when it became ready. A state restored from
+`prepared.json` at the engine's start has none.
+
+Every `DEVICE_IN_USE` says what holds the device in `details.heldBy`, and
+when it began in `details.since` where the engine knows:
+
+| `heldBy` | Held by | `since` |
+| --- | --- | --- |
+| `lease` | A lease (`details.holder`, `startsAt`, `expiresAt`), or another lease's or session's attachment; a config removal's started grant | — |
+| `reservation` | A reservation whose window the request overlaps; a config removal's grants when none has started | — |
+| `release` | A lease that ended or expired and is still being released | — |
+| `boot` | A boot for another lease | — |
+| `daemon` | Another daemon's attachment (`details.owner`, `ownerPid`) | — |
+| `preparation` | Preparation: `preparing` or `failed` (`details.prep`) | `prep.since` |
+| `probe-hold` | A read of the phone's address | When the read took the phone |
+| `usb-recovery` | A USB recovery (below) | When the recovery took the phone |
+| `coredevice-reset` | The machine's CoreDevice reset (below; `details.coreDeviceReset`) | When the reset started, or the drain's `drainAt` |
+
+Only `lease` and `reservation` are a holder's: the other refusals say "no
+lease holds it" in their message, so a client tells a phone that is not
+ready from one someone holds without reading the lease list. A Retry of a
+phone in use answers as a lease of it would, and a Retry or an address
+read while a preparation runs answers `is preparing` (`preparation`). A
+selector's refusal, which is about several devices, carries
+`details.candidates` instead.
 
 A phone whose shaping calls need its address (`needsAddress`, a UDM
 conditioner's) lists `trafficShaping` only while it is `ready` with an
@@ -188,8 +216,12 @@ address; otherwise `trafficShapingReason` gives the state or the reason
 ([network](network.md#where-the-call-is-made)).
 
 A selector lease passes over a phone that is not `ready`. A reservation
-whose start comes while its phone is `preparing` waits for it, up to 2
-minutes, then ends unstarted; one whose phone is `failed` ends at once.
+whose start comes while its phone is `preparing` waits for it: while the
+preparation waits behind another phone's for its platform's lane, then up
+to 2 minutes from when it has the lane (or from the start, when that is
+later), then ends unstarted; one whose phone is `failed` ends at once, and
+one on a machine that drains for a CoreDevice reset or runs one waits for
+it (CoreDevice reset, below).
 
 **Re-reads and probe holds.** Every 60 s the hub reads the address again of
 each idle `ready` phone whose address is 30 minutes old, or that has none
@@ -227,7 +259,12 @@ masond's conditioner relay calls it at each `setTrafficShape`. Only the
 admin socket may (403 on the front socket); an iPhone is 400 `device <id>'s
 address is read again only on Android; an iPhone's is read while it is
 idle`, since its read needs a WebDriverAgent session; a read already
-running on the phone is 409. A hub that prepares nothing answers 404.
+running on the phone is 409: on a leased phone `device <id> is leased by
+…` (`heldBy` `lease`, with `details.holder`), as any refusal of a leased
+device; during a preparation `device <id> is preparing …`
+(`preparation`); otherwise `device <id> is having its address read by
+another request; try again` (`probe-hold`). A hub that prepares nothing
+answers 404.
 
 `MASON_ENGINE_ADDRESS_STALE_SEC` and `MASON_ENGINE_PREPARE_RETRY_SEC`
 (whole seconds, at least 30) shorten the 30 minutes and the 5 minutes for
@@ -298,7 +335,7 @@ listing that fails or does not answer is no drop), 1.5 s more, and
 prepares it again at once. Throughout, the phone is under a recovery hold:
 its listing shows it `preparing` (`webdriveragent`) with no address
 whatever its record holds, the tick does not retry it, Retry and a lease
-get 409 `device <id> is re-enumerating on USB`, a reservation by id is
+get 409 `device <id> is re-enumerating on USB (no lease holds it)`, a reservation by id is
 taken (one that starts at once gets that 409), each answered so even
 while usbmux does not list the phone, never `DEVICE_NOT_FOUND`, a
 reservation whose start comes waits for the hold and then for the
@@ -307,11 +344,13 @@ for a phone still unlisted as the hold ends, up to 30 s more for the
 listing that lists it again and prepares it, and then the reservation
 starts), and a reappearance is left to the recovery. One
 phone is recovered at a time per worker, at least 30 s apart. Attempt 2 may
-run 5 minutes after attempt 1 and attempt 3 15 minutes after attempt 2,
-each only after preparation failed on the destination again (the
-5-minute retry is deferred past the next attempt meanwhile); after three
-the phone keeps the 5-minute retry, and attempts start afresh only once it
-has been gone from the listings for more than 30 s. A phone still unlisted
+run 5 minutes after attempt 1, attempt 3 15 minutes after attempt 2, and
+each later one 30 minutes after the one before, each only after
+preparation failed on the destination again (the 5-minute retry is
+deferred past attempts 2 and 3 meanwhile, never past a later one). Once
+the third has not made the phone ready its machine wants a CoreDevice
+reset (below). The episode ends when the phone is ready, and attempts start
+afresh only once it has been gone from the listings for more than 30 s. A phone still unlisted
 when its recovery ends left during it, and is slow to come back: its
 episode ends only after 10 minutes gone, so one that comes back later and
 fails again goes on with its attempt count instead of starting at attempt
@@ -320,7 +359,10 @@ leased, attached, busy, owned by another daemon, preparing or being read is
 left alone (one in use is looked at again 30 s later), and so is one usbmux
 lists on the network only (5 minutes later) or whose screen capture is kept
 running between leases, which re-enumerating would end and whose loss can
-drop the Mac's other iPhones off usbmux. Only the macOS ARM64 release
+drop the Mac's other iPhones off usbmux. Only a phone below iOS 27 keeps
+its capture that way: one on iOS 27 or later captures through its
+CoreDevice display stream, never QuickTime, and keeps nothing once its
+stream stops ([streaming](streaming.md#iphones-and-ipads)). Only the macOS ARM64 release
 carries `mason-usb-reenumerate`; elsewhere the engine checks for it before
 an attempt, logs once that recovery is not available on the host, counts no
 attempt and prepares nothing, and the phone keeps the 5-minute retry.
@@ -329,14 +371,124 @@ The engine's log follows a recovery with `prepare <id>:` lines:
 `re-enumerating USB after <reason> (attempt <n>)`, `USB re-enumerated
 (plain open)` or `(seized)` (or `USB re-enumeration failed: <exit
 meaning>`), `usbmux did not list it again within 15s` when it does not come
-back, `preparing again after USB re-enumeration`, and `USB recovery stopped
-after 3 attempts`; a phone in use as the hold ends logs `in use after USB
+back, and `preparing again after USB re-enumeration`; a phone in use as the hold ends logs `in use after USB
 re-enumeration; it is prepared again once it is idle` for a record a
 reappearance made, or `…; its failed preparation is retried at <time>` for
 its failed record; a phone passed over logs `USB recovery waits: the phone
 is in use`, `USB recovery skipped: a screen capture is kept running for it`
 or `USB recovery skipped: usbmux does not list it over USB` once per
 episode, and `USB recovery is not available on this host (<why>)` once.
+
+**CoreDevice reset.** When an iPhone's third USB recovery attempt has not
+made it ready (a preparation after that attempt's hold failed on its
+destination), its engine wants to restart CoreDeviceService, the per-user service behind
+`devicectl` and Xcode's device connections that a wedged phone can leave
+answering `Failed to allocate RSD device`. A failure on a state a restart
+cannot fix (the phone locked or not trusted, Developer Mode off: the
+states that keep the 5-minute retry) wants none, and ends a want the
+phone had. The want lasts until every
+iPhone that wants it is `ready` (by the 5-minute retry, a Retry, a later
+USB attempt or a reset), is no longer shared (nothing would prepare it
+after a reset), is listed not ready for more than 30 s (10 minutes when
+that began during its recovery; a phone left untrusted, or rebooted and
+not yet unlocked, needs a person, and only a later preparation that fails
+on its destination wants the reset again), or its USB recovery episode
+ends (gone from the listings for more than 30 s, or 10 minutes when it
+left during its recovery); a phone listed not ready for a moment, or not
+listed again as a USB attempt ends, keeps wanting it, with the want's
+start, gap and drain time; a
+host that cannot re-enumerate never wants one. The
+60-second tick runs it, before its own retries, once it is due (when it
+became wanted, or 30 minutes after the last reset began; the gap doubles
+for each reset that has not ended the want, to 1 hour, 2 hours, then every
+4 hours, and is 30 minutes again once the want ends) and
+every Apple device of the machine (each iPhone, iPad and Apple TV listed as
+a device, shared or not, and one the latest listing missed that a lease,
+boot or teardown holds and the last listing that showed it listed as one;
+Android phones, browsers, simulators and emulators do not count) is idle: not leased, attached, busy, booting,
+being torn down or owned by another daemon, with no preparation, read,
+wake or USB recovery running on it, and no reservation of it starting
+within 2 minutes. A screen capture kept between leases does not count:
+nobody holds it, and the restart only makes the next stream dial again.
+While the reset is due, the tick does not retry an iPhone that wants it
+every 5 minutes (the reset prepares it again), so the retries of several
+such phones, one after another on the iOS lane, never keep it off: the
+machine is idle again within one preparation.
+The engine then runs `pkill -U <uid> -x CoreDeviceService` for its own
+user's service, never another logged-in user's (launchd starts it again
+on demand; pkill finding none is fine), waits up to 90 s for `xcrun devicectl list devices`
+to answer, and prepares every idle iPhone of the machine again, the
+healthy ones too, whether or not the restart worked: one after another,
+those with a reservation first (the earliest start first), then the
+others. An iPhone that
+appears during the reset is left to it (`listed during the CoreDevice
+reset; the reset prepares it`) and listed `preparing` (`webdriveragent`)
+meanwhile, and one in use as it ends logs `in use as
+the CoreDevice reset ended; its address is read once it is idle`; an
+Android phone that appears then is prepared at once.
+
+While the reset runs, a lease of any of the machine's Apple devices is 409
+`device <id>: CoreDevice is being reset on this machine (no lease holds
+it); try again in a minute`, a Retry of one of its iPhones is 409 the same (an Android phone's Retry runs), the tick prepares, reads and wakes
+nothing, USB recovery waits, and a reservation's start waits for it; a
+reservation then waits for the preparation that follows, while it waits
+for the lane and then up to 2 minutes from the latest of the reset's end
+and the preparation's turn on the lane (a reservation of an Android phone
+is not moved by the reset). If no idle gap comes within 2 hours of the reset's
+being due and what keeps it off is something a drain can end (a lease,
+attach, boot, teardown, another daemon or a reservation; never the hub's
+own preparations, reads, wakes or USB recoveries, which end by themselves),
+the machine drains: a new lease of an Apple device of it, by id
+or by selector, is 409 `device <id>: this machine is draining for a
+CoreDevice reset for <iPhones>, whose USB recovery has not made it ready;
+its Apple devices take no new lease until the reset has run (it waits for
+<devices>, in use) or until <drainEndsAt>`, naming the `blockedBy`
+devices when the engine knows them (a device a lease, reservation, boot,
+teardown or another daemon holds is refused as held by it, `lease` with
+its `holder` for one, so `coredevice-reset` always means no lease holds
+it), and a
+reservation whose start comes waits; running leases (and their renewals)
+go on, and the reset runs once the last has ended, reservations
+notwithstanding. A drain lasts at most 2 hours: when a lease that keeps
+renewing (named in `blockedBy`) has not let the reset run by then, the
+drain ends, new leases are taken again, and the log says `the drain for the
+CoreDevice reset for <iPhones> ends after 2h0m0s: <devices> stayed in use;
+…`. A phone's episode drains the machine once: when the reset after a
+drain has not made it ready, or the drain ended without it, the next reset
+waits for an idle gap however long that takes. An engine's restart forgets
+the want with the episodes.
+
+Every listed iPhone with an episode or under the reset carries
+`prep.recovery`, and each refusal above carries the reset in
+`details.coreDeviceReset`; the error stays `DEVICE_IN_USE`:
+
+```json
+"prep": {"state": "failed", "step": "webdriveragent", "reason": "…Timed out waiting for all destinations…", "retryAt": "2026-12-21T12:05:00Z",
+  "recovery": {"usbAttempts": 3, "lastUsbAttemptAt": "2026-12-21T12:00:00Z", "nextUsbAttemptAt": "2026-12-21T12:30:00Z",
+    "coreDeviceReset": {"state": "draining", "devices": ["00008120-…"], "wantedSince": "2026-12-21T12:00:00Z",
+      "dueAt": "2026-12-21T12:00:00Z", "drainAt": "2026-12-21T14:00:00Z", "drainEndsAt": "2026-12-21T16:00:00Z",
+      "blockedBy": ["00008110-…"]}}}
+```
+
+`coreDeviceReset.state` is `wanted`, `draining` or `resetting`; `dueAt`
+is the earliest it may run, `drainAt` the earliest the machine drains,
+if something a drain can end is in the way then (while draining, when it
+began; absent once every iPhone it is for has drained the machine) and `drainEndsAt`, while draining, when the drain gives up;
+`blockedBy` names the Apple devices in use (leased, attached, booting,
+being torn down or another daemon's) that kept the last check from
+running it; `lastResetAt` and `lastResetError` describe the last reset. A healthy
+iPhone carries `recovery` only while the machine drains or resets; an
+Apple TV, which has no `prep`, is listed unavailable then, and an Android
+phone never carries the reset. The log follows
+it with `prepare:` lines: `CoreDevice reset wanted for <iPhones>: 3 USB
+recovery attempts have not made it ready; …`, `CoreDevice reset waits for
+this machine's Apple devices to be idle: <why>` (once per wait),
+`draining this machine for the CoreDevice reset for <iPhones>: …`,
+`CoreDevice reset for <iPhones>[ after draining the machine]: restarting
+CoreDeviceService`, `CoreDevice reset: devicectl answers again after <d>`
+or `CoreDevice reset failed after <d>: <why>; …`, `preparing <n> iPhones
+again after the CoreDevice reset`, and `CoreDevice reset no longer wanted:
+every iPhone that wanted it is ready or gone`.
 
 **Mock devices.** `MAESTRO_D_MOCK_DEVICE_PROPS` may give a mock an
 `address` (listed with `source` `mock`) and a fixed `prep`

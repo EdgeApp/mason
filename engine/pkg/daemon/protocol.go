@@ -51,8 +51,10 @@ const (
 	// CodeDeviceExternal: refusing to shut down a device the daemon did not
 	// boot without force. Exit 5 / HTTP 409.
 	CodeDeviceExternal Code = "DEVICE_EXTERNAL"
-	// CodeDeviceInUse: another daemon has the device attached. Exit 5 /
-	// HTTP 409; details name the owner.
+	// CodeDeviceInUse: something holds the device: a lease or reservation,
+	// another daemon's attachment, or the hub's own preparation or recovery
+	// of it. Exit 5 / HTTP 409; details.heldBy names which (HeldBy*), and
+	// details.since when it began, where the hub knows.
 	CodeDeviceInUse Code = "DEVICE_IN_USE"
 	// CodeDeviceNotFound: no such device is connected or booted. Exit 4 /
 	// HTTP 404.
@@ -622,6 +624,77 @@ type DevicePrep struct {
 	Step    string `json:"step,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	RetryAt string `json:"retryAt,omitempty"`
+	// Since is when the device entered its state, RFC 3339: for preparing
+	// and failed, when it stopped being ready (a retry that fails again
+	// keeps it); for ready, when it became ready. Empty when the hub has
+	// not seen the change (a state restored at start).
+	Since string `json:"since,omitempty"`
+	// Recovery is the healing under way: an iPhone's USB recovery after
+	// its preparation failed on its destination, and the CoreDevice reset
+	// of its machine; on every other iPhone of the machine, the reset
+	// alone while the machine drains for it or runs it.
+	Recovery *DeviceRecovery `json:"recovery,omitempty"`
+}
+
+// DeviceRecovery is an iPhone's USB recovery (USBAttempts made so far in
+// its episode, the last at LastUSBAttemptAt and the next no sooner than
+// NextUSBAttemptAt, RFC 3339) and its machine's CoreDevice reset.
+type DeviceRecovery struct {
+	USBAttempts      int              `json:"usbAttempts,omitempty"`
+	LastUSBAttemptAt string           `json:"lastUsbAttemptAt,omitempty"`
+	NextUSBAttemptAt string           `json:"nextUsbAttemptAt,omitempty"`
+	CoreDeviceReset  *CoreDeviceReset `json:"coreDeviceReset,omitempty"`
+}
+
+// HeldBy values: what holds a device, in a DEVICE_IN_USE refusal's
+// details.heldBy. Only lease and reservation are a holder's; every other
+// one is the hub's own work on the device, or another daemon's, and no
+// lease holds the device then.
+const (
+	HeldByLease           = "lease"
+	HeldByReservation     = "reservation"
+	HeldByRelease         = "release"
+	HeldByBoot            = "boot"
+	HeldByDaemon          = "daemon"
+	HeldByPreparation     = "preparation"
+	HeldByProbe           = "probe-hold"
+	HeldByUSBRecovery     = "usb-recovery"
+	HeldByCoreDeviceReset = "coredevice-reset"
+)
+
+// CoreDeviceReset states (CoreDeviceReset.State).
+const (
+	ResetWanted    = "wanted"
+	ResetDraining  = "draining"
+	ResetResetting = "resetting"
+)
+
+// CoreDeviceReset is a machine's restart of CoreDeviceService, wanted
+// once an iPhone's third USB recovery attempt has not healed it and until
+// every such iPhone is ready or gone. State is wanted (it waits for the
+// machine's Apple devices to be idle), draining (none was idle by DrainAt:
+// new leases of them are refused until it runs, or until DrainEndsAt) or
+// resetting. Devices are the iPhones it is for; BlockedBy the Apple
+// devices in use (leased, attached, booting, being torn down or another
+// daemon's) that kept the last check from running it. Times are RFC 3339:
+// WantedSince, DueAt (the earliest it may run: 30 minutes after the last,
+// then 1 hour, 2 hours and 4 hours after each later one that has not
+// ended the want), DrainAt (the earliest the machine drains, if a lease,
+// attach, boot, teardown or reservation keeps it off then, never the
+// hub's own work; while draining, when it began; absent once every iPhone
+// it is for has drained the machine), DrainEndsAt (while draining: when the drain gives up and
+// the reset waits for an idle gap), and the last reset's LastResetAt, with
+// LastResetError when it failed.
+type CoreDeviceReset struct {
+	State          string   `json:"state"`
+	Devices        []string `json:"devices"`
+	WantedSince    string   `json:"wantedSince"`
+	DueAt          string   `json:"dueAt,omitempty"`
+	DrainAt        string   `json:"drainAt,omitempty"`
+	DrainEndsAt    string   `json:"drainEndsAt,omitempty"`
+	BlockedBy      []string `json:"blockedBy,omitempty"`
+	LastResetAt    string   `json:"lastResetAt,omitempty"`
+	LastResetError string   `json:"lastResetError,omitempty"`
 }
 
 // DeviceAddress is the IPv4 address a phone has on its Wi-Fi network,

@@ -357,6 +357,70 @@ export interface DevicePrep {
   reason?: string
   /** RFC 3339: the next attempt, for a `failed` phone or a `ready` one without an address. */
   retryAt?: string
+  /**
+   * RFC 3339: when it entered its state. For `preparing` and `failed`, when
+   * it stopped being ready (a retry that fails again keeps it); for `ready`,
+   * when it became ready.
+   */
+  since?: string
+  /**
+   * The healing under way: an iPhone's USB recovery after its preparation
+   * failed on its destination, and its machine's CoreDevice reset; on every
+   * other iPhone of the machine, the reset alone while the machine drains
+   * for it or runs it.
+   */
+  recovery?: DeviceRecovery
+}
+
+/** An iPhone's USB recovery and its machine's CoreDevice reset. */
+export interface DeviceRecovery {
+  /** USB re-enumerations made in this episode. */
+  usbAttempts?: number
+  /** RFC 3339. */
+  lastUsbAttemptAt?: string
+  /** RFC 3339: the next attempt, no sooner. */
+  nextUsbAttemptAt?: string
+  coreDeviceReset?: CoreDeviceReset
+}
+
+/**
+ * A machine's restart of CoreDeviceService. It is wanted once an iPhone's
+ * third USB recovery attempt has not made it ready, and until every such
+ * iPhone is ready or gone. `wanted`: it waits for the machine's Apple
+ * devices to be idle. `draining`: none was idle by `drainAt`, so new leases
+ * of them are refused (`DEVICE_IN_USE`, with this in
+ * `details.coreDeviceReset`) until it runs, or until `drainEndsAt`.
+ * `resetting`: it is running.
+ */
+export interface CoreDeviceReset {
+  state: 'wanted' | 'draining' | 'resetting' | string
+  /** The iPhones it is for. */
+  devices: string[]
+  /** RFC 3339. */
+  wantedSince?: string
+  /**
+   * RFC 3339: the earliest it may run: 30 minutes after the last reset, then
+   * 1 hour, 2 hours and every 4 hours after each later one that has not
+   * ended the want.
+   */
+  dueAt?: string
+  /**
+   * RFC 3339: the earliest the machine drains if it has not run, should a
+   * lease, attach, boot, teardown or reservation keep it off then (never
+   * the hub's own preparations); while draining, when it began; absent
+   * once every iPhone it is for has drained it.
+   */
+  drainAt?: string
+  /** RFC 3339, while draining: when the drain gives up and it waits for an idle gap. */
+  drainEndsAt?: string
+  /**
+   * The machine's Apple devices in use (leased, attached, booting, being
+   * torn down or another daemon's) that kept it from running at the last check.
+   */
+  blockedBy?: string[]
+  /** RFC 3339. */
+  lastResetAt?: string
+  lastResetError?: string
 }
 
 /** A phone's Wi-Fi IPv4 address and, on Android, the MAC it uses there. */

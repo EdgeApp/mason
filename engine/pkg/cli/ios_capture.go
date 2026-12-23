@@ -3,9 +3,10 @@ package cli
 // maestro-d addition. This file is not part of upstream maestro-runner.
 // Step 0 of CreateIOSDriver: a physical iPhone's or iPad's screen capture.
 // On iOS 27 or later it is the device's CoreDevice display stream
-// (pkg/capture/coredevice), which touches nothing on USB. Below 27, with
-// no version, or when the CoreDevice route is not ready on a USB device,
-// it is the QuickTime channel (pkg/capture/quicktime), which starts before
+// (pkg/capture/coredevice), which touches nothing on USB; a route that is
+// not ready at the attach is tried again by the next stream, never
+// replaced by QuickTime. Below 27 or with no version it is the QuickTime
+// channel (pkg/capture/quicktime), which starts before
 // anything else touches the device, because starting it re-enumerates the
 // device on USB and drops every usbmux connection (WebDriverAgent's
 // included). Capture runs only when RunConfig.ScreenCapture asks for it:
@@ -95,8 +96,13 @@ type keptCaptures struct {
 }
 
 type keptCapture struct {
-	dev  iosCaptureDevice
-	stop func() // cancels the watch that ends it when it is lost
+	dev iosCaptureDevice
+	// stop cancels the watch that ends it when it is lost or its stream
+	// stops; done is set once take or end has had it. Both are under
+	// keptCaptures.mu: the watch can fire (and end it) before OnState has
+	// returned stop to put.
+	stop func()
+	done bool
 }
 
 // put keeps dev running for udid's next attach. It ends dev's subscribers
@@ -119,13 +125,30 @@ func (k *keptCaptures) put(udid string, dev iosCaptureDevice) bool {
 	}
 	k.m[udid] = kc
 	k.mu.Unlock()
-	kc.stop = sess.OnState(func(st capture.State, reason string) {
-		if st == capture.StateLost || st == capture.StateUnavailable {
+	stop := sess.OnState(func(st capture.State, reason string) {
+		switch {
+		case st == capture.StateLost || st == capture.StateUnavailable:
 			logger.Info("capture %s: the kept capture ended (%s)", udid, reason)
-			// Close waits for the source's Run, which is calling this.
-			go k.end(udid, kc)
+		case st == capture.StateIdle:
+			// An on-demand stream stopped once nobody watched it: an
+			// attach would not reuse it, and a kept capture keeps the
+			// hub's USB recovery off the phone.
+			logger.Info("capture %s: the kept capture's stream stopped; nothing is kept", udid)
+		default:
+			return
 		}
+		// Close waits for the source's Run, which is calling this.
+		go k.end(udid, kc)
 	})
+	k.mu.Lock()
+	if kc.done {
+		// Taken or ended before OnState returned: its watch goes too.
+		k.mu.Unlock()
+		stop()
+	} else {
+		kc.stop = stop
+		k.mu.Unlock()
+	}
 	if sess.Mode() == capture.AlwaysOn {
 		logger.Info("capture %s: kept running for the next attach (stopping it would re-enumerate the Mac's USB iOS devices)", udid)
 	} else {
@@ -151,12 +174,13 @@ func (k *keptCaptures) take(udid string) iosCaptureDevice {
 	k.mu.Lock()
 	kc := k.m[udid]
 	delete(k.m, udid)
+	stop := kc.finishLocked()
 	k.mu.Unlock()
 	if kc == nil {
 		return nil
 	}
-	if kc.stop != nil {
-		kc.stop()
+	if stop != nil {
+		stop()
 	}
 	if st, _ := kc.dev.Session().State(); st != capture.StateCapturing {
 		kc.dev.Close()
@@ -165,17 +189,35 @@ func (k *keptCaptures) take(udid string) iosCaptureDevice {
 	return kc.dev
 }
 
-// end forgets and closes kc when it is still udid's kept capture.
+// end forgets and closes kc unless take or end already had it (an attach
+// that took it owns it).
 func (k *keptCaptures) end(udid string, kc *keptCapture) {
 	k.mu.Lock()
+	if kc.done {
+		k.mu.Unlock()
+		return
+	}
 	if k.m[udid] == kc {
 		delete(k.m, udid)
 	}
+	stop := kc.finishLocked()
 	k.mu.Unlock()
-	if kc.stop != nil {
-		kc.stop()
+	if stop != nil {
+		stop()
 	}
 	kc.dev.Close()
+}
+
+// finishLocked marks kc (nil: none) taken or ended and returns its watch's
+// cancel, nil when put has not set it yet (put cancels it then) or it was
+// already returned. The caller holds keptCaptures.mu.
+func (kc *keptCapture) finishLocked() func() {
+	if kc == nil {
+		return nil
+	}
+	stop := kc.stop
+	kc.stop, kc.done = nil, true
+	return stop
 }
 
 // startIOSCapture is CreateIOSDriver's step 0. It returns nil when the
@@ -223,26 +265,25 @@ func startIOSCapture(cfg *RunConfig, udid string, isSimulator bool) *iosCapture 
 			}
 		}
 	}
-	announced := false
 	if iosMajor(version) >= iosCoreDeviceMajor && (class == "iPhone" || class == "iPad") {
 		printSetupStep("Starting screen capture...")
-		announced = true
 		dev := iosCoreDeviceOpen(udid)
 		res := dev.Wait(context.Background())
+		// The display stream is on demand: its source dials the device
+		// again for each run, so a route that is not ready now is tried
+		// again by the next stream or recording. The session is kept
+		// either way, and QuickTime is never opened: its always-on capture
+		// would be kept between leases, and stopping it re-enumerates the
+		// Mac's USB iOS devices.
+		c.dev = dev
 		if res.Err == nil {
-			c.dev = dev
 			logger.Info("capture %s: CoreDevice display stream (iOS %s)", udid, version)
 			printSetupSuccess("Screen capture started (match: " + res.Match + ")")
 			return c
 		}
-		dev.Close()
-		if !onUSB {
-			c.err = res.Err
-			logger.Warn("capture %s: %v; the device attaches without screen capture", udid, res.Err)
-			printSetupWarning("Screen capture unavailable: " + res.Err.Error())
-			return c
-		}
-		logger.Info("capture %s: CoreDevice route not ready (%s); using the QuickTime channel", udid, coreDeviceReason(res.Err))
+		logger.Warn("capture %s: CoreDevice route not ready (%s); the device attaches without a running capture, and the next stream tries the display stream again", udid, coreDeviceReason(res.Err))
+		printSetupWarning("Screen capture not ready: " + coreDeviceReason(res.Err) + "; the next stream tries again")
+		return c
 	}
 	if !onUSB {
 		c.err = &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "not connected over USB"}
@@ -257,9 +298,7 @@ func startIOSCapture(cfg *RunConfig, udid string, isSimulator bool) *iosCapture 
 		return c
 	}
 
-	if !announced {
-		printSetupStep("Starting screen capture...")
-	}
+	printSetupStep("Starting screen capture...")
 	c.dev = iosCaptureOpen(udid, values.Value.DeviceName)
 	res := c.dev.Wait(context.Background())
 	if res.Err != nil {

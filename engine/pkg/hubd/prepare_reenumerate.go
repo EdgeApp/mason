@@ -10,9 +10,11 @@ package hubd
 // listing looks for such a phone (considerRecovery) without calling usbmux
 // and without the lease lock unless one is due. One phone is recovered at a
 // time per worker, usbRecoveryGap apart. A phone's attempts form an
-// episode: attempt 2 waits usbAttemptGap[1] after attempt 1, attempt 3
-// usbAttemptGap[2] after attempt 2, and none follows the third until the
-// phone has been gone from the listings for more than usbAbsentEnd, or
+// episode: attempt 2 waits 5 minutes after attempt 1, attempt 3 15
+// minutes after attempt 2, and each later one 30 minutes (usbGap). Once
+// the third has not healed it, its machine wants a CoreDevice reset
+// (prepare_coredevice.go). The episode ends when the phone is ready, or
+// has been gone from the listings for more than usbAbsentEnd, or
 // usbAbsentAfterRecovery when it left during its own recovery. A
 // phone that is leased, attached, busy, owned by another daemon, running or
 // probing, on the network only, or holding a kept screen capture is left
@@ -63,12 +65,25 @@ const (
 	// lookup can miss a phone that is there, and the next listing prepares
 	// it.
 	usbRelistWait = 30 * time.Second
-	// usbAttemptsMax is how many attempts an episode makes.
+	// usbAttemptsMax is how many attempts an episode makes before its
+	// machine wants a CoreDevice reset; attempts go on after it, usbGapLate
+	// apart.
 	usbAttemptsMax = 3
+	// usbGapLate is the gap after each attempt from the third on.
+	usbGapLate = 30 * time.Minute
 )
 
-// usbAttemptGap is how long after attempt n started attempt n+1 may run.
+// usbAttemptGap is how long after attempt n started attempt n+1 may run,
+// for the first two.
 var usbAttemptGap = [usbAttemptsMax]time.Duration{1: 5 * time.Minute, 2: 15 * time.Minute}
+
+// usbGap is how long after attempt n (n >= 1) started attempt n+1 may run.
+func usbGap(n int) time.Duration {
+	if n < usbAttemptsMax {
+		return usbAttemptGap[n]
+	}
+	return usbGapLate
+}
 
 // The relisting wait's bounds, the ones waitForRelisting in
 // pkg/cli/ios_capture.go uses; variables for tests.
@@ -175,6 +190,7 @@ type usbEpisode struct {
 	attempts    int       // counted attempts
 	lastAttempt time.Time // when the last counted attempt started
 	inFlight    bool      // a recovery runs: the recovery hold
+	heldSince   time.Time // when the recovery hold began
 	// device is the phone as the listing showed it when the hold began:
 	// a reservation by id takes it while usbmux does not list the phone.
 	device      daemon.DeviceInfo
@@ -182,12 +198,29 @@ type usbEpisode struct {
 	// absentInRecovery says the absence began during a recovery hold:
 	// it ends the episode after usbAbsentAfterRecovery.
 	absentInRecovery bool
+	// notReadySince is when the listings began listing the phone not
+	// ready (untrusted, or rebooted and locked); notReadyInRecovery says
+	// that began during a recovery hold. Past absentEnd's spell for it the
+	// phone no longer wants a CoreDevice reset (wantsReset).
+	notReadySince      time.Time
+	notReadyInRecovery bool
 	// relistBy is set when the recovery ended with the phone unlisted: until
 	// then a reservation whose start has come waits for a listing to record
 	// the phone, and then for its preparation.
-	relistBy  time.Time
-	stopped   bool      // no more attempts in this episode
-	skipUntil time.Time // passed over until then
+	relistBy time.Time
+	stopped  bool // no attempts in this episode: the host cannot re-enumerate
+	// wantsReset is set once a preparation failed on its destination after
+	// its usbAttemptsMax attempt's hold ended, and cleared by a failure on
+	// anything else (a locked or untrusted phone), by the phone's no
+	// longer being shared, or by its being listed not ready for longer
+	// than a re-enumeration takes: its phone wants a CoreDevice reset
+	// while its record, if it has one, is not ready. resets counts the resets run
+	// while it wanted one; drained is set once one ran after a drain, which no
+	// later reset of this episode starts again (prepare_coredevice.go).
+	wantsReset bool
+	resets     int
+	drained    bool
+	skipUntil  time.Time // passed over until then
 	// Logged once per episode.
 	unsupportedLogged, keptLogged, notUSBLogged, busyLogged bool
 }
@@ -195,7 +228,14 @@ type usbEpisode struct {
 // absentEnd is how long the episode's phone may be gone from the
 // listings before the episode ends.
 func (ep *usbEpisode) absentEnd() time.Duration {
-	if ep.absentInRecovery {
+	return spellEnd(ep.absentInRecovery)
+}
+
+// spellEnd is how long a phone may be gone from the listings, or listed
+// not ready, before that counts: usbAbsentEnd, or usbAbsentAfterRecovery
+// when it began during a recovery hold.
+func spellEnd(inRecovery bool) time.Duration {
+	if inRecovery {
 		return usbAbsentAfterRecovery
 	}
 	return usbAbsentEnd
@@ -223,9 +263,19 @@ func (p *preparer) usbHeldLocked(id string) bool {
 
 // usbHeld reports whether a recovery holds id.
 func (p *preparer) usbHeld(id string) bool {
+	_, held := p.usbHeldSince(id)
+	return held
+}
+
+// usbHeldSince is when the recovery that holds id began, and whether one
+// holds it.
+func (p *preparer) usbHeldSince(id string) (time.Time, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.usbHeldLocked(id)
+	if !p.usbHeldLocked(id) {
+		return time.Time{}, false
+	}
+	return p.episodes[id].heldSince, true
 }
 
 // awaitingRelist reports whether a reservation on id whose start has come
@@ -260,15 +310,16 @@ func (p *preparer) readyLocked(id string) {
 
 // failedRetryLocked is when the tick retries id's failed preparation,
 // failed at now: now plus p.retry, or, for a destination failure that
-// follows a counted attempt of an episode that goes on, the next attempt's
+// follows attempt 1 or 2 of an episode that goes on, the next attempt's
 // earliest time plus p.retry, so the recovery and its restart run first.
-// The caller holds p.mu.
+// From the third attempt on the 5-minute retry is never deferred. The
+// caller holds p.mu.
 func (p *preparer) failedRetryLocked(id string, now time.Time, destination bool) time.Time {
 	ep := p.episodes[id]
-	if !destination || ep == nil || ep.attempts == 0 || ep.stopped {
+	if !destination || ep == nil || ep.attempts == 0 || ep.attempts >= usbAttemptsMax || ep.stopped {
 		return now.Add(p.retry)
 	}
-	next := ep.lastAttempt.Add(usbAttemptGap[ep.attempts])
+	next := ep.lastAttempt.Add(usbGap(ep.attempts))
 	if next.Before(now) {
 		next = now
 	}
@@ -297,15 +348,14 @@ func (p *preparer) usbDueLocked(id string, rec *prepState, now time.Time) bool {
 	}
 	// Attempt n+1: its gap has passed and preparation failed again since
 	// attempt n.
-	return ep.attempts < usbAttemptsMax && !now.Before(ep.lastAttempt.Add(usbAttemptGap[ep.attempts])) &&
-		!rec.failedAt.Before(ep.lastAttempt)
+	return !now.Before(ep.lastAttempt.Add(usbGap(ep.attempts))) && !rec.failedAt.Before(ep.lastAttempt)
 }
 
 // gateLocked reports whether the worker may start a recovery at now: none
 // runs and the last started at least usbRecoveryGap ago. The caller holds
 // p.mu.
 func (p *preparer) gateLocked(now time.Time) bool {
-	return !p.recovering && (p.lastRecovery.IsZero() || now.Sub(p.lastRecovery) >= usbRecoveryGap)
+	return !p.recovering && !p.cd.resetting && (p.lastRecovery.IsZero() || now.Sub(p.lastRecovery) >= usbRecoveryGap)
 }
 
 // considerRecovery runs after a complete listing devs: it follows each
@@ -313,10 +363,11 @@ func (p *preparer) gateLocked(now time.Time) bool {
 // phone. It calls no usbmux, and takes s.leaseMu only for a phone the
 // in-memory checks find due.
 func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
-	listed := map[string]bool{}
+	listed, ready := map[string]bool{}, map[string]bool{}
 	var phones []daemon.DeviceInfo
 	for _, d := range devs {
 		listed[d.ID] = true
+		ready[d.ID] = d.Ready
 		if d.Platform == "ios" && d.Kind == "device" && d.Ready && p.s.preparable(d) {
 			phones = append(phones, d)
 		}
@@ -328,6 +379,12 @@ func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
 	}
 	var due []candidate
 	p.mu.Lock()
+	if p.cd.resetting {
+		// The reset can drop phones off the listings for a moment: no
+		// absence counts, and nothing is recovered, until it is done.
+		p.mu.Unlock()
+		return
+	}
 	for id, ep := range p.episodes {
 		switch {
 		case listed[id]:
@@ -336,8 +393,11 @@ func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
 			ep.absentSince, ep.absentInRecovery = now, ep.inFlight
 		case !ep.inFlight && now.Sub(ep.absentSince) > ep.absentEnd():
 			delete(p.episodes, id)
+			continue
 		}
+		p.followNotReadyLocked(id, ep, listed[id] && !ready[id], now)
 	}
+	p.cdRefreshLocked(now)
 	if p.gateLocked(now) {
 		for _, d := range phones {
 			if rec := p.recs[d.ID]; p.usbDueLocked(d.ID, rec, now) {
@@ -374,6 +434,26 @@ func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
 	}
 }
 
+// followNotReadyLocked follows id's spell of being listed not ready
+// (notReady): one that outlasts a re-enumeration (spellEnd) ends its want
+// of a CoreDevice reset, as unsharing it does. A phone left untrusted, or
+// rebooted and not yet unlocked, needs a person, not a restart of
+// CoreDeviceService; nothing prepares it while it is not ready, so only a
+// later preparation that fails on its destination wants the reset again.
+// The caller holds p.mu and refreshes the reset's state.
+func (p *preparer) followNotReadyLocked(id string, ep *usbEpisode, notReady bool, now time.Time) {
+	switch {
+	case !notReady:
+		ep.notReadySince, ep.notReadyInRecovery = time.Time{}, false
+	case ep.notReadySince.IsZero():
+		ep.notReadySince, ep.notReadyInRecovery = now, ep.inFlight
+	case ep.wantsReset && !ep.inFlight && now.Sub(ep.notReadySince) > spellEnd(ep.notReadyInRecovery):
+		ep.wantsReset = false
+		logger.Info("prepare %s: listed not ready since %s (not trusted, or locked since a reboot); it no longer wants a CoreDevice reset, until a preparation fails on its destination again",
+			id, ep.notReadySince.UTC().Format(time.RFC3339))
+	}
+}
+
 // startRecovery checks due phone d, as the listing shows it, again under
 // s.leaseMu and p.mu and, when it is still due and idle, puts it under the
 // recovery hold and starts its recovery. A phone that is not idle is
@@ -402,7 +482,7 @@ func (p *preparer) startRecovery(d daemon.DeviceInfo, now time.Time) {
 		}
 		return
 	}
-	ep.inFlight, ep.device, p.recovering, p.lastRecovery = true, d, true, now
+	ep.inFlight, ep.heldSince, ep.device, p.recovering, p.lastRecovery = true, now, d, true, now
 	p.runs.add()
 	go p.recover(id, ep, rec.reason)
 }
@@ -444,11 +524,6 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 	ep.attempts++
 	ep.lastAttempt = p.now()
 	attempt := ep.attempts
-	if attempt >= usbAttemptsMax {
-		// Stopped before the call: the restart can fail at once, and its
-		// failure must see the episode stopped.
-		ep.stopped = true
-	}
 	p.mu.Unlock()
 	logger.Info("prepare %s: re-enumerating USB after %s (attempt %d)", id, reason, attempt)
 	res, err := p.reenumerate(p.ctx, id)
@@ -463,9 +538,6 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		p.waitRelisted(id, before)
 	}
 	p.restart(id, ep)
-	if attempt >= usbAttemptsMax {
-		logger.Info("prepare %s: USB recovery stopped after %d attempts", id, usbAttemptsMax)
-	}
 }
 
 // waitRelisted waits, at most usbRelistMax, for usbmux to list id over USB
@@ -529,7 +601,7 @@ func (p *preparer) endWithoutAttempt(id string, ep *usbEpisode) {
 		p.startLocked(id, rec, false)
 		return
 	}
-	p.inUseLocked(id, rec)
+	p.inUseLocked(id, rec, "its USB recovery")
 }
 
 // restart ends the recovery hold and prepares id again: the registry is
@@ -573,6 +645,7 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 		if rec != nil && (rec.state == "" || rec.state == daemon.PrepFailed && !rec.running) {
 			delete(p.recs, id)
 			logger.Info("prepare %s: not listed after USB re-enumeration; it is prepared when it is listed again", id)
+			p.cdRefreshLocked(p.now())
 		}
 	case !idle:
 		switch {
@@ -580,7 +653,7 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 			// The listing that lists it next records it in use.
 			logger.Info("prepare %s: in use after USB re-enumeration; it is recorded when it is listed again", id)
 		case rec.state == "":
-			p.inUseLocked(id, rec)
+			p.inUseLocked(id, rec, "its USB recovery")
 			logger.Info("prepare %s: in use after USB re-enumeration; it is prepared again once it is idle", id)
 		case rec.state == daemon.PrepFailed:
 			// Its failed record waits for its retry, which an attempt
@@ -600,9 +673,11 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 }
 
 // inUseLocked gives a record a reappearance made during a recovery hold
-// the form appear gives a phone in use: ready, its address read once it is
-// idle. The caller holds p.mu.
-func (p *preparer) inUseLocked(id string, rec *prepState) {
+// or a CoreDevice reset the form appear gives a phone in use: ready, its
+// address read once it is idle. ended says what ended ("its USB recovery",
+// "the CoreDevice reset") for the log. The caller holds p.mu.
+func (p *preparer) inUseLocked(id string, rec *prepState, ended string) {
 	rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepReady, "", "", p.now(), nil
-	logger.Info("prepare %s: in use as its USB recovery ended; its address is read once it is idle", id)
+	logger.Info("prepare %s: in use as %s ended; its address is read once it is idle", id, ended)
+	p.cdRefreshLocked(p.now())
 }

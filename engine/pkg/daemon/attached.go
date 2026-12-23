@@ -77,7 +77,7 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 	}
 	if owner := s.cfg.FindDeviceOwner(id); owner != nil {
 		e := Errorf(CodeDeviceInUse, "device %s is attached to daemon %q (pid %d)", id, owner.Name, owner.Info.PID)
-		return nil, e.WithDetails("owner", owner.Name, "ownerPid", owner.Info.PID)
+		return nil, e.WithDetails("heldBy", HeldByDaemon, "owner", owner.Name, "ownerPid", owner.Info.PID)
 	}
 
 	reportDir := cfg.OutputDir

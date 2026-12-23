@@ -197,10 +197,10 @@ func TestRemoteDevicesPrepAndLeaseReasons(t *testing.T) {
 	if out, _, code := runApp(t, app, "devices", "--target", "t", "--json"); code != 0 || !strings.Contains(out, `"prep": {`) || !strings.Contains(out, `"ipv4": "10.10.5.10"`) {
 		t.Errorf("devices --json: exit %d\n%s", code, out)
 	}
-	if _, errOut, code := runApp(t, app, "lease", "--target", "t", "--device", "mock-failed"); code == 0 || !strings.Contains(errOut, "device mock-failed is not ready: developer profile not trusted") {
+	if _, errOut, code := runApp(t, app, "lease", "--target", "t", "--device", "mock-failed"); code == 0 || !strings.Contains(errOut, "device mock-failed is not ready (no lease holds it): developer profile not trusted") {
 		t.Errorf("lease mock-failed: exit %d %q", code, errOut)
 	}
-	if _, errOut, code := runApp(t, app, "lease", "--target", "t", "--device", "mock-preparing"); code == 0 || !strings.Contains(errOut, "device mock-preparing is preparing (address)") {
+	if _, errOut, code := runApp(t, app, "lease", "--target", "t", "--device", "mock-preparing"); code == 0 || !strings.Contains(errOut, "device mock-preparing is preparing (address; no lease holds it)") {
 		t.Errorf("lease mock-preparing: exit %d %q", code, errOut)
 	}
 	if _, _, code := runApp(t, app, "lease", "--target", "t", "--device", "mock-ready", "--no-attach"); code != 0 {

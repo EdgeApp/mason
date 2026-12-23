@@ -350,6 +350,22 @@ func TestIOSCapture_CoreDeviceIdleClosedAtDetach(t *testing.T) {
 	}
 }
 
+// An attach whose CoreDevice route was not ready keeps nothing at detach:
+// no QuickTime capture is running to keep, so nothing stands in the way of
+// the hub's USB recovery of the phone.
+func TestIOSCapture_CoreDeviceNotReadyKeepsNothing(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.version = "27.0"
+	f.cd.res = capture.StartResult{At: time.Now(), Err: &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "CoreDevice: no answer from the device's display service within 10s"}}
+	f.cd.sess = capture.NewSession(onDemandSource{})
+	t.Cleanup(f.cd.sess.Close)
+	_, cleanup := attachPhone(t, capturePhone, true)
+	cleanup()
+	if HasKeptCapture(capturePhone) || f.log.count("cd-close") != 1 || f.log.count("open") != 0 {
+		t.Fatalf("kept %t, calls %s", HasKeptCapture(capturePhone), f.log)
+	}
+}
+
 // A CoreDevice session streaming at detach ends its subscribers and is
 // kept; the next attach reuses it without opening anything.
 func TestIOSCapture_CoreDeviceStreamingKept(t *testing.T) {
@@ -397,6 +413,43 @@ func TestIOSCapture_CoreDeviceStreamingKept(t *testing.T) {
 	}
 }
 
+// A kept CoreDevice capture whose stream stops once nobody watches it (the
+// session's 10 s linger) is dropped and closed, so it no longer stands in
+// the way of the hub's USB recovery of the phone.
+func TestIOSCapture_CoreDeviceKeptDroppedWhenIdle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out the capture session's 10 s linger")
+	}
+	f := newCaptureFixture(t)
+	f.version = "27.0"
+	f.cd.sess = capture.NewSession(onDemandSource{})
+	t.Cleanup(f.cd.sess.Close)
+	driver, cleanup := attachPhone(t, capturePhone, true)
+	sess, err := core.Unwrap(driver).(core.Capturer).Capture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Subscribe(capture.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, sess, capture.StateCapturing)
+	cleanup()
+	if !HasKeptCapture(capturePhone) {
+		t.Fatal("the streaming capture was not kept")
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for HasKeptCapture(capturePhone) || f.log.count("cd-close") == 0 {
+		if time.Now().After(deadline) {
+			st, _ := sess.State()
+			t.Fatalf("still kept %t in state %v, calls %s", HasKeptCapture(capturePhone), st, f.log)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if f.log.count("cd-close") != 1 || f.log.count("open") != 0 {
+		t.Fatalf("calls %s", f.log)
+	}
+}
+
 func waitState(t *testing.T, s *capture.Session, want capture.State) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -409,5 +462,57 @@ func waitState(t *testing.T, s *capture.Session, want capture.State) {
 			t.Fatalf("state %v, want %v", st, want)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A detach's put and an attach's take of one phone's kept capture can run
+// at once: they share the capture's watch under the lock (go test -race),
+// every watch is cancelled once take has the capture, and a capture an
+// attach took is never closed by a watch that fires late.
+func TestIOSCapture_KeptPutRacesTake(t *testing.T) {
+	k := &keptCaptures{m: map[string]*keptCapture{}}
+	sess := capture.NewSession(idleSource{})
+	if err := sess.Start(capture.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	dev := &fakeCaptureDevice{log: &captureLog{}, sess: sess}
+	for range 200 {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			k.put(capturePhone, dev)
+		}()
+		// Take it the moment put has stored it, while put may still be
+		// registering its watch.
+		for k.take(capturePhone) == nil && !returned(&wg) {
+		}
+		wg.Wait()
+		k.take(capturePhone)
+	}
+	if k.has(capturePhone) {
+		t.Fatal("a capture is still kept")
+	}
+	// A watch left behind would end (and close) the capture as it is lost.
+	sess.Close()
+	time.Sleep(100 * time.Millisecond)
+	if n := dev.log.count("capture-close"); n != 0 {
+		t.Fatalf("closed %d times by a watch take should have cancelled", n)
+	}
+}
+
+// returned reports whether wg is done; it waits a moment first, so a spin
+// on take does not starve put.
+func returned(wg *sync.WaitGroup) bool {
+	ch := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+	select {
+	case <-ch:
+		return true
+	case <-time.After(time.Microsecond):
+		return false
 	}
 }

@@ -537,8 +537,10 @@ func TestIOSCapture_VersionFromDevicectl(t *testing.T) {
 	}
 }
 
-// A USB device whose CoreDevice route is not ready (no tunnel, a service
-// that refuses) falls back to QuickTime, and the log says why.
+// A device on iOS 27 or later whose CoreDevice route is not ready at the
+// attach (no tunnel, a service that refuses) attaches with its on-demand
+// CoreDevice session and no running capture: QuickTime is never opened,
+// and the log and the attach's output say why.
 func TestIOSCapture_CoreDeviceNotReadyOnUSB(t *testing.T) {
 	for _, reason := range []string{"CoreDevice: no CoreDevice tunnel to " + capturePhone + ": remoted holds no tunnel connection", "CoreDevice: the device does not offer the primary display's stream"} {
 		f := newCaptureFixture(t)
@@ -548,23 +550,90 @@ func TestIOSCapture_CoreDeviceNotReadyOnUSB(t *testing.T) {
 		var err error
 		var calls, log string
 		out, _ := captureOutput(t, func() { sess, err, calls, log = attachLogged(t, f) })
-		if err != nil || sess != f.dev.sess {
+		if err != nil || sess != f.cd.sess {
 			t.Fatalf("Capture %v %v", sess, err)
 		}
-		if !strings.HasPrefix(calls, "list values cd-open cd-wait cd-close open wait relist") {
+		if calls != "list values cd-open cd-wait build start device-info" {
 			t.Fatalf("calls %s", calls)
 		}
-		if !strings.Contains(log, "CoreDevice route not ready ("+strings.TrimPrefix(reason, "CoreDevice: ")+"); using the QuickTime channel") {
+		why := strings.TrimPrefix(reason, "CoreDevice: ")
+		if !strings.Contains(log, "CoreDevice route not ready ("+why+"); the device attaches without a running capture") || strings.Contains(log, "QuickTime") {
 			t.Fatalf("log\n%s", log)
 		}
-		if n := strings.Count(out, "Starting screen capture"); n != 1 {
-			t.Fatalf("announced %d times:\n%s", n, out)
+		if n := strings.Count(out, "Starting screen capture"); n != 1 || !strings.Contains(out, "Screen capture not ready: "+why) {
+			t.Fatalf("output:\n%s", out)
 		}
 	}
 }
 
-// A device on the network only: CoreDevice when ready; otherwise the
-// CoreDevice reason, never QuickTime. Below 27 it is not on USB, as before.
+// The first stream after an attach whose CoreDevice route was not ready
+// tries the display stream again, and so does each one after a failure:
+// the device is never moved to QuickTime.
+func TestIOSCapture_CoreDeviceNotReadyRetriedByNextStream(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.version = "27.3"
+	f.cd.res = capture.StartResult{At: time.Now(), Err: &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "CoreDevice: no answer from the device's display service within 10s"}}
+	src := &retrySource{failures: 1}
+	f.cd.sess = capture.NewSession(src)
+	t.Cleanup(f.cd.sess.Close)
+	sess, err, _, _ := attachLogged(t, f)
+	if err != nil || sess != f.cd.sess {
+		t.Fatalf("Capture %v %v", sess, err)
+	}
+	sub, err := sess.Subscribe(capture.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range sub.Packets() {
+	}
+	if capture.ReasonOf(sub.Err(), "") != capture.ReasonCaptureLost {
+		t.Fatalf("first stream: %v", sub.Err())
+	}
+	sub, err = sess.Subscribe(capture.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	waitState(t, sess, capture.StateCapturing)
+	for deadline := time.Now().Add(2 * time.Second); src.count() < 2 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st, _ := sess.State(); src.count() != 2 || st != capture.StateCapturing || f.log.count("open") != 0 {
+		t.Fatalf("runs %d, state %v, calls %s", src.count(), st, f.log)
+	}
+}
+
+// retrySource is an on-demand source whose first runs fail, as a display
+// service that does not answer yet; later runs capture until cancelled.
+type retrySource struct {
+	mu       sync.Mutex
+	failures int
+	runs     int
+}
+
+func (*retrySource) Mode() capture.Mode { return capture.OnDemand }
+func (*retrySource) FPSControl() bool   { return false }
+func (s *retrySource) Run(ctx context.Context, _ capture.Options, _ func(capture.Packet)) error {
+	s.mu.Lock()
+	s.runs++
+	fail := s.runs <= s.failures
+	s.mu.Unlock()
+	if fail {
+		return &capture.Unavailable{Reason: capture.ReasonCaptureLost, Message: "no CoreDevice tunnel"}
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (s *retrySource) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runs
+}
+
+// A device on the network only takes CoreDevice, ready or not (a route not
+// ready is tried again by the next stream), never QuickTime. Below 27 it is
+// not on USB, as before.
 func TestIOSCapture_NetworkOnly(t *testing.T) {
 	f := newCaptureFixture(t)
 	f.entries = f.entries[:1]
@@ -578,11 +647,11 @@ func TestIOSCapture_NetworkOnly(t *testing.T) {
 	g.entries = g.entries[:1]
 	g.ctlInfo = wda.DevicectlDevice{Model: "iPad14,3", OSVersion: "27.2"}
 	g.cd.res = capture.StartResult{At: time.Now(), Err: &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "CoreDevice: no answer from the device's display service within 10s"}}
-	_, err, calls, _ = attachLogged(t, g)
-	if capture.ReasonOf(err, "") != capture.ReasonNoCaptureDevice || !strings.Contains(err.Error(), "no answer from the device's display service") {
-		t.Fatalf("not ready: %v", err)
+	sess, err, calls, _ = attachLogged(t, g)
+	if err != nil || sess != g.cd.sess {
+		t.Fatalf("not ready: %v %v", sess, err)
 	}
-	if calls != "list ctl-info cd-open cd-wait cd-close build start device-info" {
+	if calls != "list ctl-info cd-open cd-wait build start device-info" {
 		t.Fatalf("not ready: calls %s", calls)
 	}
 

@@ -259,7 +259,7 @@ on-demand capture stopping because nobody watches is not published.
 | `uiautomator2`, `devicelab` (Android devices and emulators) | [scrcpy-server](#android), on demand: H.264 at up to the requested `fps`, AAC audio on Android 11 and later |
 | `mock` | an embedded 640×360 H.264 clip with AAC audio, looped at the requested `fps` (`FPS` is a ceiling); used by the tests and the viewer's checks |
 | `wda`, a physical iPhone or iPad on iOS 27 or later on a macOS host, over USB or a network tunnel | The device's CoreDevice display stream ([below](#coredevice-display-stream-ios-27-and-later)): its own H.264 at the panel's size, about 50–60 fps while the screen changes and for about 7 s after, then nothing while it is still (`X-Maestro-Fps: device`; `fps` is advisory), and its audio as stereo AAC-ELD at 48 kHz (`mp4a.40.39`). On demand: it runs while a stream or recording needs it, and 10 s after the last one |
-| `wda`, a physical iPhone or iPad below iOS 27 (or whose CoreDevice route is not ready) on a macOS host, over USB | Apple's QuickTime screen-capture channel through the capture helper ([below](#iphones-and-ipads)): the device's own H.264 at about 60 fps (`X-Maestro-Fps: device`; `fps` is advisory) and LPCM audio as the device delivers it (48 kHz, 2 channels, 16-bit integer as `ipcm` or 32-bit float as `fpcm`). Always on while the device is attached |
+| `wda`, a physical iPhone or iPad below iOS 27 on a macOS host, over USB | Apple's QuickTime screen-capture channel through the capture helper ([below](#iphones-and-ipads)): the device's own H.264 at about 60 fps (`X-Maestro-Fps: device`; `fps` is advisory) and LPCM audio as the device delivers it (48 kHz, 2 channels, 16-bit integer as `ipcm` or 32-bit float as `fpcm`). Always on while the device is attached |
 | `wda`, an iOS simulator | `CAPTURE_UNAVAILABLE` `simulator`; `--record` still records through `simctl io recordVideo`, and the recording steps stay unsupported |
 | `wda` on tvOS; `devicelab` (iOS simulators), `appium` | `CAPTURE_UNAVAILABLE` `unsupported-platform` |
 | `cdp` (web) | the page's screencast encoded by FFmpeg, on demand: H.264 at the requested `fps`, no audio ([below](#the-browsers-stream)); `CAPTURE_UNAVAILABLE` `unsupported-platform` without FFmpeg. The recording steps record the screencast's frames themselves ([Recording the browser](#recording-the-browser)) |
@@ -393,16 +393,26 @@ iPhone or iPad:
   touches USB, the capture helper never starts, and the stream runs only
   while a stream or a recording needs it.
 - **Below iOS 27, or with no version: the QuickTime channel**, as below.
-  A USB device on iOS 27 whose CoreDevice route is not ready (no tunnel,
-  no display service) takes it too, and the log says
-  `capture <udid>: CoreDevice route not ready (…); using the QuickTime
-  channel`. A device that is not on USB has no QuickTime route: when its
-  CoreDevice route is not ready, the attach answers `no-capture-device`
-  with the reason.
 
-A CoreDevice capture that is lost after the attach never turns into a
-QuickTime one, which would re-enumerate the device under WebDriverAgent;
-the next stream or recording starts the display stream again.
+A device on iOS 27 or later never takes the QuickTime channel, over USB
+or not. When its CoreDevice route is not ready at the attach (no tunnel,
+no display service, no answer within 10 s), the device attaches without a
+running capture, the attach prints `Screen capture not ready: <reason>;
+the next stream tries again`, and the log says `capture <udid>: CoreDevice
+route not ready (…); the device attaches without a running capture, and
+the next stream tries the display stream again`. Each stream or recording
+then dials the display service again: one that still finds no route ends
+`capture-lost` with the reason, and the one after it tries again. A
+CoreDevice capture lost after the attach is started again the same way.
+A QuickTime capture would be kept running between leases, since stopping
+it re-enumerates the Mac's USB iOS devices, and a kept capture keeps the
+hub's [USB recovery](hub.md#device-preparation-masons-engine) off the
+phone.
+
+A CoreDevice capture still streaming when the device is detached is kept
+for the next attach while its stream runs, and dropped once the stream
+stops, 10 s after its last viewer or recording ends (the log says
+`capture <udid>: the kept capture's stream stopped; nothing is kept`).
 
 On the QuickTime route, attaching over USB starts the device's screen
 capture before anything else touches the device, and keeps it running
@@ -705,7 +715,7 @@ statuses.
 | `helper-failed` "did not connect" | "capture helper relaunched within 10 s" | another helper is being torn down; attach again after a few seconds |
 | `helper-failed` "did not start capturing within 15 s" | `capture <udid>: device found` without `capturing` | unlock the device and wake its screen; the capture sends nothing while the display is off |
 | `no-capture-device` "not connected over USB" | — | below iOS 27, connect the device with a cable: the QuickTime route needs USB |
-| `no-capture-device` "CoreDevice: no CoreDevice tunnel to …" | `xcrun devicectl list devices` does not show it `connected` | unlock the device and keep it near the Mac; on USB the attach uses the QuickTime route instead |
+| `capture-lost` "no CoreDevice tunnel to …" (the attach printed `Screen capture not ready`) | `xcrun devicectl list devices` does not show it `connected` | unlock the device and keep it near the Mac, then open the stream again |
 | `no-capture-device` "CoreDevice: … does not offer com.apple.coredevice.displayservice" | — | mount the developer disk image: open Xcode's Devices window with the device connected, or attach once with WebDriverAgent installing |
 | `no-capture-device` "CoreDevice: no answer from the device's display service within 10s" | `devicectl` calls slow | `pkill -x CoreDeviceService`, then attach again ([one handshake per device](#coredevice-display-stream-ios-27-and-later)) |
 | `capture-lost` "another client (Xcode Device Hub) took the device's screen stream" | — | close the Device Hub's screen view for the device, then open the stream again |

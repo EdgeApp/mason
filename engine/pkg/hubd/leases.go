@@ -277,7 +277,8 @@ func leaseExpiredErr(e *leaseEntry) *daemon.Error {
 // beingReleasedErr is DEVICE_IN_USE for a device whose ended lease is
 // still being torn down.
 func beingReleasedErr(device string) *daemon.Error {
-	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease ended); try again shortly", device)
+	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease ended); try again shortly", device).
+		WithDetails("heldBy", daemon.HeldByRelease)
 }
 
 // pending counts work that must finish before the hub stops (the lease
@@ -579,10 +580,10 @@ func overlapErr(device string, c *leaseEntry) *daemon.Error {
 	if c.pending() {
 		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is reserved by %s from %s until %s; ask for a window that ends by %s",
 			device, daemon.HolderName(c.holder), starts, expires, starts).
-			WithDetails("holder", c.holder, "startsAt", starts, "expiresAt", expires, "nextStartsAt", starts)
+			WithDetails("heldBy", daemon.HeldByReservation, "holder", c.holder, "startsAt", starts, "expiresAt", expires, "nextStartsAt", starts)
 	}
 	return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is leased by %s until %s", device, daemon.HolderName(c.holder), expires).
-		WithDetails("holder", c.holder, "startsAt", starts, "expiresAt", expires)
+		WithDetails("heldBy", daemon.HeldByLease, "holder", c.holder, "startsAt", starts, "expiresAt", expires)
 }
 
 // notStartedErr is LEASE_NOT_STARTED for a request under reservation e.
@@ -601,6 +602,28 @@ func (t *leaseTable) reservations(device string) []daemon.DeviceLease {
 		out = append(out, daemon.DeviceLease{Holder: e.holder, Label: e.label, Description: e.description, StartsAt: e.starts.UTC().Format(time.RFC3339),
 			ExpiresAt: e.expires.UTC().Format(time.RFC3339)})
 	}
+	return out
+}
+
+// heldDevices are the keys of the devices a started lease holds, a boot
+// reserves or a teardown is ending, sorted.
+func (t *leaseTable) heldDevices() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	set := map[string]bool{}
+	for _, m := range []map[string]bool{t.booting, t.ending} {
+		for k := range m {
+			set[k] = true
+		}
+	}
+	for k := range t.byDevice {
+		set[k] = true
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -720,16 +743,8 @@ func (t *leaseTable) grant(device, avd, holder string, starts time.Time, ttl, ma
 	}
 	expires := starts.Add(ttl)
 	pending := starts.After(now)
-	if !pending && t.expiredOnLocked(device, avd, now) != nil {
-		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease expired); try again shortly", device)
-	}
-	if avd != "" {
-		if c := t.overlapLocked(avd, starts, expires, nil); c != nil {
-			return nil, overlapErr(device, c)
-		}
-	}
-	if c := t.overlapLocked(device, starts, expires, nil); c != nil {
-		return nil, overlapErr(device, c)
+	if ce := t.conflictLocked(device, avd, now, starts, expires); ce != nil {
+		return nil, ce
 	}
 	e := &leaseEntry{id: uuid.New().String(), device: device, holder: holder, ttl: ttl, max: maxTTL, starts: starts,
 		expires: expires, booted: booted, avd: avd, ended: make(chan struct{})}
@@ -741,6 +756,36 @@ func (t *leaseTable) grant(device, avd, holder string, starts time.Time, ttl, ma
 		t.byDevice[device] = e
 	}
 	return e, nil
+}
+
+// conflictLocked is the refusal grant gives a lease of device (and avd)
+// from starts to expires at now: its expired lease still being released
+// (a lease taken now), or a lease or reservation it overlaps; nil when
+// none holds it. The caller holds t.mu.
+func (t *leaseTable) conflictLocked(device, avd string, now, starts, expires time.Time) *daemon.Error {
+	if !starts.After(now) && t.expiredOnLocked(device, avd, now) != nil {
+		return daemon.Errorf(daemon.CodeDeviceInUse, "device %s is being released (its lease expired); try again shortly", device).
+			WithDetails("heldBy", daemon.HeldByRelease)
+	}
+	if avd != "" {
+		if c := t.overlapLocked(avd, starts, expires, nil); c != nil {
+			return overlapErr(device, c)
+		}
+	}
+	if c := t.overlapLocked(device, starts, expires, nil); c != nil {
+		return overlapErr(device, c)
+	}
+	return nil
+}
+
+// conflict is conflictLocked for a lease of device taken now for ttl,
+// granting nothing.
+func (t *leaseTable) conflict(device, avd string, ttl time.Duration) *daemon.Error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	starts := now.Truncate(time.Second)
+	return t.conflictLocked(device, avd, now, starts, starts.Add(ttl))
 }
 
 // scheduleLocked adds reservation e to its device's reservations, which
@@ -1827,7 +1872,8 @@ func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, tt
 			}
 		}
 	}
-	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s: its expired lease is still ending; try again", device)
+	return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s: its expired lease is still ending; try again", device).
+		WithDetails("heldBy", daemon.HeldByRelease)
 }
 
 // leaseDeviceLocked grants the lease with Server.leaseMu held: a window
@@ -1858,14 +1904,23 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder stri
 	ending := s.leases.ending[device] || k != "" && s.leases.ending[k]
 	s.leases.mu.Unlock()
 	if reserved {
-		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is booting for another lease", device)
+		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is booting for another lease", device).
+			WithDetails("heldBy", daemon.HeldByBoot)
 	}
 	if ending {
 		return nil, beingReleasedErr(device)
 	}
 	if owner := s.cfg.FindDeviceOwner(device); owner != nil {
 		e := daemon.Errorf(daemon.CodeDeviceInUse, "device %s is attached to daemon %q (pid %d)", device, owner.Name, owner.Info.PID)
-		return nil, e.WithDetails("owner", owner.Name, "ownerPid", owner.Info.PID)
+		return nil, e.WithDetails("heldBy", daemon.HeldByDaemon, "owner", owner.Name, "ownerPid", owner.Info.PID)
+	}
+	// A drain or a reset refuses only an Apple device nothing holds: one a
+	// lease or reservation holds says whose it is, as grant would.
+	if e := s.coreDeviceRefusal(d); e != nil {
+		if ce := s.leases.conflict(device, k, window); ce != nil {
+			return nil, ce
+		}
+		return nil, e
 	}
 	e, ge := s.leases.grant(device, k, holder, time.Time{}, window, maxTTL, claim == claimBooted)
 	if ge != nil {

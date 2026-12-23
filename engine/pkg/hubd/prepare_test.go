@@ -136,7 +136,7 @@ func (e *prepEnv) settled() {
 	}
 }
 
-func (e *prepEnv) wantRefused(id, msg string) {
+func (e *prepEnv) wantRefused(id, msg string) *daemon.Error {
 	e.t.Helper()
 	_, err := e.remote.AcquireLease(context.Background(), daemon.LeaseRequest{Device: id, TTLSec: 60})
 	de := wantErrCode(e.t, err, daemon.CodeDeviceInUse)
@@ -144,6 +144,17 @@ func (e *prepEnv) wantRefused(id, msg string) {
 		e.t.Fatalf("message %q, want %q", de.Message, msg)
 	}
 	e.t.Logf("lease %s: %d %s", id, daemon.CodeDeviceInUse.HTTPStatus(), de.Message)
+	return de
+}
+
+// wantHeld fails unless refusal de says heldBy holds its device, since
+// since ("": no since).
+func wantHeld(t *testing.T, de *daemon.Error, heldBy, since string) {
+	t.Helper()
+	got, _ := de.Details["since"].(string)
+	if de.Details["heldBy"] != heldBy || got != since {
+		t.Fatalf("held by %v since %q, want %s since %q", de.Details["heldBy"], got, heldBy, since)
+	}
 }
 
 // logPrep logs id's prep and address as the listing shows them.
@@ -193,14 +204,14 @@ func TestPrepare_IOSWebDriverAgentThenAddress(t *testing.T) {
 		t.Fatalf("new iPhone %+v %+v", d.Prep, d)
 	}
 	<-inWDA
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is preparing (webdriveragent)")
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is preparing (webdriveragent; no lease holds it)")
 	sel, err := env.remote.AcquireLease(context.Background(), daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "ios"}, TTLSec: 60})
 	if err != nil || sel.Lease.Device != "SIM-UP" {
 		t.Fatalf("selector: %+v %v", sel, err)
 	}
 	close(wdaGo)
 	env.waitPrep("IPHONE-1", func(p *daemon.DevicePrep) bool { return p != nil && p.Step == daemon.PrepStepAddress })
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is preparing (address)")
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is preparing (address; no lease holds it)")
 	close(addrGo)
 	d = env.waitPrep("IPHONE-1", isState(daemon.PrepReady))
 	if d.Address == nil || d.Address.IPv4 != iphoneIP || d.Address.MAC != "" || d.Address.Source != "wda" || d.Prep.Reason != "" || d.Prep.RetryAt != "" || !d.Available {
@@ -232,7 +243,12 @@ func TestPrepare_IOSWebDriverAgentFailureRetries(t *testing.T) {
 		t.Fatalf("failed iPhone %+v", d.Prep)
 	}
 	env.logPrep("WebDriverAgent fails", "IPHONE-1")
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready: developer profile not trusted")
+	failedSince := d.Prep.Since
+	if failedSince == "" {
+		t.Fatal("no since on the failed iPhone")
+	}
+	de := env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready (no lease holds it): developer profile not trusted")
+	wantHeld(t, de, daemon.HeldByPreparation, failedSince)
 	// Not retried at 4 minutes; at 5, from WebDriverAgent, and still failing.
 	env.settled()
 	n := env.sessions.Load()
@@ -249,8 +265,8 @@ func TestPrepare_IOSWebDriverAgentFailureRetries(t *testing.T) {
 	if env.sessions.Load() != n+1 {
 		t.Fatal("not retried at 5 minutes")
 	}
-	if d := env.device("IPHONE-1"); d.Prep.State != daemon.PrepFailed || d.Prep.RetryAt != env.at(5*time.Minute) {
-		t.Fatalf("still failing %+v", d.Prep)
+	if d := env.device("IPHONE-1"); d.Prep.State != daemon.PrepFailed || d.Prep.RetryAt != env.at(5*time.Minute) || d.Prep.Since != failedSince {
+		t.Fatalf("still failing %+v, since %s", d.Prep, failedSince)
 	}
 	env.logPrep("at 5 minutes, retried from WebDriverAgent", "IPHONE-1")
 	// A reconnect retries at once, and a working WebDriverAgent makes it ready.
@@ -322,7 +338,7 @@ func TestPrepare_IOSWithoutAppleTeam(t *testing.T) {
 		t.Fatalf("prepare: %d %v", code, e)
 	}
 	env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready: developer profile not trusted")
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready (no lease holds it): developer profile not trusted")
 }
 
 func TestPrepare_FailureReasonIsOneLine(t *testing.T) {
@@ -546,10 +562,15 @@ func TestPrepare_NeverReadWhileInUse(t *testing.T) {
 	if env.sessions.Load() != sessions {
 		t.Fatal("read a busy phone")
 	}
-	if code, e, _ := postPrepare(t, env.front("admin", permsManage), "PIXEL-1"); code != http.StatusConflict || e.Message != "device PIXEL-1 is in use" {
+	// A Retry says what holds the phone, as a lease's refusal does.
+	code, e, _ := postPrepare(t, env.front("admin", permsManage), "PIXEL-1")
+	if code != http.StatusConflict || !strings.HasPrefix(e.Message, "device PIXEL-1 is leased by ") || e.Details["heldBy"] != daemon.HeldByLease || e.Details["holder"] != l.Lease.Holder {
 		t.Fatalf("prepare on a leased phone: %d %v", code, e)
 	}
-	_ = l
+	code, e, _ = postPrepare(t, env.front("admin", permsManage), "IPHONE-1")
+	if code != http.StatusConflict || e.Message != "device IPHONE-1 is attached to another session" || e.Details["heldBy"] != daemon.HeldByLease {
+		t.Fatalf("prepare on an attached phone: %d %v", code, e)
+	}
 }
 
 func TestPrepare_LeaseEndReadsBeforeRelease(t *testing.T) {
@@ -731,7 +752,7 @@ func TestPrepare_HoldBoundedAndWDAFailureOnReRead(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		close(fail)
 	}()
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready: WebDriverAgent refused the session")
+	env.wantRefused("IPHONE-1", "device IPHONE-1 is not ready (no lease holds it): WebDriverAgent refused the session")
 }
 
 func TestPrepare_ReReadBoundStartsWithItsLane(t *testing.T) {
@@ -757,7 +778,8 @@ func TestPrepare_ReReadBoundStartsWithItsLane(t *testing.T) {
 		t.Fatal("no hold while the read waits for its lane")
 	}
 	start := time.Now()
-	env.wantRefused("IPHONE-1", "device IPHONE-1 is having its address read; try again")
+	de := env.wantRefused("IPHONE-1", "device IPHONE-1 is having its address read (no lease holds it); try again")
+	wantHeld(t, de, daemon.HeldByProbe, env.at(0))
 	if took := time.Since(start); took < probeHoldMax || took > 5*time.Second {
 		lane.Unlock()
 		t.Fatalf("the lease request waited %v", took)
@@ -976,8 +998,8 @@ func TestPrepare_MockProps(t *testing.T) {
 		d.Prep == nil || d.Prep.State != daemon.PrepFailed || d.Available {
 		t.Fatalf("mock-1 %+v %+v", d.Prep, d.Address)
 	}
-	env.wantRefused("mock-1", "device mock-1 is not ready: developer profile not trusted")
-	env.wantRefused("mock-2", "device mock-2 is preparing (address)")
+	env.wantRefused("mock-1", "device mock-1 is not ready (no lease holds it): developer profile not trusted")
+	env.wantRefused("mock-2", "device mock-2 is preparing (address; no lease holds it)")
 	env.s.deps.MockProps = func(id string) (daemon.MockProps, bool) { return daemon.MockProps{}, id == "mock-1" || id == "mock-2" }
 	if d := env.device("mock-2"); d.Address != nil || d.Prep != nil || !d.Available {
 		t.Fatalf("mock-2 without props %+v", d)
@@ -1043,7 +1065,7 @@ func TestPrepare_PrepareAgainWhileRunningIsInUse(t *testing.T) {
 		return wlan0Out, nil
 	})
 	env.device("PIXEL-1")
-	if code, e, _ := postPrepare(t, env.local, "PIXEL-1"); code != http.StatusConflict || e.Message != "device PIXEL-1 is in use" {
+	if code, e, _ := postPrepare(t, env.local, "PIXEL-1"); code != http.StatusConflict || e.Message != "device PIXEL-1 is preparing (address; no lease holds it)" || e.Details["heldBy"] != daemon.HeldByPreparation {
 		t.Fatalf("during preparation: %d %v", code, e)
 	}
 	close(block)
@@ -1196,7 +1218,7 @@ func TestPrepare_ReadAddressNow(t *testing.T) {
 	env.waitPrep("PIXEL-1", isState(daemon.PrepReady))
 	env.waitPrep("IPHONE-1", isState(daemon.PrepReady))
 	env.settled()
-	env.lease(env.remote, daemon.LeaseRequest{Device: "PIXEL-1", TTLSec: 7200})
+	l := env.lease(env.remote, daemon.LeaseRequest{Device: "PIXEL-1", TTLSec: 7200})
 	env.setADB(func(ctx context.Context, serial string) (string, error) {
 		return "3: wlan0    inet 10.10.8.105/24 brd 10.10.8.255 scope global wlan0\n72:cc:33:14:94:ad\n", nil
 	})
@@ -1205,7 +1227,7 @@ func TestPrepare_ReadAddressNow(t *testing.T) {
 	if code != http.StatusOK || e != nil || d.Address == nil || d.Address.IPv4 != "10.10.8.105" || d.Address.MAC != "72:cc:33:14:94:ad" || d.Address.ReadAt != env.at(0) || d.Lease == nil {
 		t.Fatalf("read now: %d %v %+v %+v", code, e, d.Address, d.Lease)
 	}
-	t.Logf("read now during a lease: %d address %+v", code, *d.Address)
+	t.Logf("read now during a lease (holder %s): %d address %+v", l.Lease.Holder, code, *d.Address)
 	if listed := env.device("PIXEL-1"); listed.Address == nil || listed.Address.IPv4 != "10.10.8.105" {
 		t.Fatalf("listing %+v", listed.Address)
 	}
@@ -1248,13 +1270,53 @@ func TestPrepare_ReadAddressNow(t *testing.T) {
 		defer env.s.prep.mu.Unlock()
 		return env.s.prep.recs["PIXEL-1"].running
 	})
-	if code, e, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address"); code != http.StatusConflict || e.Code != daemon.CodeDeviceInUse {
+	// A second read on the leased phone names the lease that holds it,
+	// never "no lease holds it".
+	if code, e, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address"); code != http.StatusConflict || e.Code != daemon.CodeDeviceInUse ||
+		e.Details["heldBy"] != daemon.HeldByLease || e.Details["holder"] != l.Lease.Holder ||
+		!strings.HasPrefix(e.Message, "device PIXEL-1 is leased by") || strings.Contains(e.Message, "no lease holds it") {
+		close(block)
+		t.Fatalf("during a read on a leased phone: %d %v", code, e)
+	}
+	close(block)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("blocked read: %d", code)
+	}
+	env.settled()
+	// With no lease, it says another address read runs.
+	if _, err := env.remote.ReleaseLease(context.Background(), l.Lease.ID); err != nil {
+		t.Fatal(err)
+	}
+	env.settled()
+	block = make(chan struct{})
+	go func() {
+		code, _, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address")
+		done <- code
+	}()
+	waitFor(t, func() bool {
+		env.s.prep.mu.Lock()
+		defer env.s.prep.mu.Unlock()
+		return env.s.prep.recs["PIXEL-1"].running
+	})
+	if code, e, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address"); code != http.StatusConflict || e.Details["heldBy"] != daemon.HeldByProbe ||
+		e.Message != "device PIXEL-1 is having its address read by another request; try again" {
+		close(block)
 		t.Fatalf("during a read: %d %v", code, e)
 	}
 	close(block)
 	if code := <-done; code != http.StatusOK {
 		t.Fatalf("blocked read: %d", code)
 	}
+	env.settled()
+	// During a preparation it says the phone is preparing.
+	block = make(chan struct{})
+	if code, e, _ := postPrepare(t, env.local, "PIXEL-1"); code != http.StatusOK {
+		t.Fatalf("retry: %d %v", code, e)
+	}
+	if code, e, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address"); code != http.StatusConflict || !strings.HasPrefix(e.Message, "device PIXEL-1 is preparing") || e.Details["heldBy"] != daemon.HeldByPreparation {
+		t.Fatalf("during a preparation: %d %v", code, e)
+	}
+	close(block)
 	env.settled()
 }
 

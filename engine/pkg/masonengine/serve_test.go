@@ -968,7 +968,9 @@ func TestServe_PreparesSharedPhones(t *testing.T) {
 		t.Fatalf("prepare without manage: %+v", a)
 	}
 	manage := e.header("key:1", "admin", daemon.PermTestDevicesRead, daemon.PermTestDevicesManage)
-	if a := e.call(e.opts.FrontSocket, "POST", "/v1/devices/R5CTPREP01/prepare", manage, nil); a.status != 409 || a.message() != "device R5CTPREP01 is in use" {
+	// A Retry of a leased phone names its lease, as a lease of it would.
+	if a := e.call(e.opts.FrontSocket, "POST", "/v1/devices/R5CTPREP01/prepare", manage, nil); a.status != 409 ||
+		!strings.HasPrefix(a.message(), "device R5CTPREP01 is leased by key:7 until ") {
 		t.Fatalf("prepare a leased phone: %+v", a)
 	}
 	if a := e.admin("POST", "/v1/devices/mock-1/prepare", nil); a.status != 400 || a.message() != "device mock-1 is not prepared" {
