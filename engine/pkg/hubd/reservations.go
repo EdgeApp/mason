@@ -151,7 +151,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	holder, label := leaseHolder(daemon.CallerFrom(r.Context()), req.Holder)
+	holder, label, _ := leaseHolder(daemon.CallerFrom(r.Context()), req.Holder)
 	var entry *leaseEntry
 	if req.Device != "" {
 		d, de := s.reservable(r, req.Device)
@@ -160,7 +160,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if start.IsZero() {
-			entry, e = s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, holder, req.TTLSec, claimNone)
+			entry, e = s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, leaseOwner{holder: holder}, req.TTLSec, claimNone)
 		} else {
 			s.leaseMu.Lock()
 			entry, e = s.reserveDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, start, req.TTLSec)
@@ -268,7 +268,7 @@ func (s *Server) reserveDeviceLocked(remote bool, d daemon.DeviceInfo, holder st
 	if we != nil {
 		return nil, we
 	}
-	e, ge := s.leases.grant(d.ID, "", holder, start, window, maxTTL, false)
+	e, ge := s.leases.grant(d.ID, "", leaseOwner{holder: holder}, start, window, maxTTL, false)
 	if ge == nil {
 		e.sharedAtGrant.Store(s.sharedInfo(d))
 	}
@@ -339,7 +339,7 @@ func (s *Server) reserveFirst(remote bool, matches []daemon.DeviceInfo, holder s
 		var le *daemon.Error
 		if start.IsZero() {
 			var st *staleAttachment
-			if e, st, le = s.leaseDeviceLocked(remote, d, holder, ttlSec, claimNone); st != nil {
+			if e, st, le = s.leaseDeviceLocked(remote, d, leaseOwner{holder: holder}, ttlSec, claimNone); st != nil {
 				return nil, st, tooLong
 			}
 		} else {

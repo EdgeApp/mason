@@ -67,14 +67,18 @@ func withMasonVersion(v string) clusterOpt {
 // testVerify reads the test front socket's principals: sub|role|perms.
 func testVerify(_ []byte, node, header string, _ time.Time) (*daemon.Principal, error) {
 	parts := strings.Split(header, "|")
-	if len(parts) != 3 {
+	if len(parts) != 3 && len(parts) != 4 {
 		return nil, fmt.Errorf("bad test principal %q", header)
 	}
 	perms := []string{}
 	if parts[2] != "" {
 		perms = strings.Split(parts[2], ",")
 	}
-	return &daemon.Principal{Sub: parts[0], Role: parts[1], Perms: perms, Node: node}, nil
+	p := &daemon.Principal{Sub: parts[0], Role: parts[1], Perms: perms, Node: node}
+	if len(parts) == 4 {
+		p.HolderID = parts[3]
+	}
+	return p, nil
 }
 
 // principalHeader is a test principal with perms.

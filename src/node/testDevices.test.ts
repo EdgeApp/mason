@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import {
   createServer,
   request as httpRequest,
+  type IncomingHttpHeaders,
   type IncomingMessage,
   type Server,
 } from 'node:http'
@@ -70,6 +71,7 @@ async function frontSocket(dir: string): Promise<{
   socket: string
   seen: string[]
   principals: string[]
+  headers: IncomingHttpHeaders[]
   server: Server
 }> {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -78,9 +80,11 @@ async function frontSocket(dir: string): Promise<{
   mkdirSync(path.dirname(socket), { recursive: true, mode: 0o700 })
   const seen: string[] = []
   const principals: string[] = []
+  const headers: IncomingHttpHeaders[] = []
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`)
     principals.push(String(req.headers['x-mason-principal']))
+    headers.push(req.headers)
     req.resume()
     req.on('end', () =>
       res
@@ -94,7 +98,7 @@ async function frontSocket(dir: string): Promise<{
     )
   })
   await new Promise<void>((resolve) => server.listen(socket, resolve))
-  return { socket, seen, principals, server }
+  return { socket, seen, principals, headers, server }
 }
 
 describe('/api/v2/test-devices: the proxy on its own', function () {
@@ -277,6 +281,46 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
     }
     await fetch(`${base}${PREFIX}/devices`)
     assert.equal(payload().label, undefined)
+  })
+
+  it('signs X-Mason-Holder as the principal’s hid and strips it; a malformed one is 400 and reaches no engine', async () => {
+    actor = { role: 'developer', label: 'key:7' }
+    engine = running()
+    const id = 'hs_0123456789abcdefghijklmnop'
+    const payload = (): Principal =>
+      JSON.parse(
+        Buffer.from(
+          front.principals.at(-1)!.split('.')[1]!,
+          'base64url',
+        ).toString(),
+      ) as Principal
+    for (const method of ['GET', 'POST']) {
+      const reply = await fetch(`${base}${PREFIX}/leases`, {
+        method,
+        headers: { 'X-Mason-Holder': id },
+      })
+      assert.equal(reply.status, 200)
+      assert.equal(payload().hid, id)
+      assert.equal(front.headers.at(-1)!['x-mason-holder'], undefined)
+    }
+    await fetch(`${base}${PREFIX}/leases`)
+    assert.equal('hid' in payload(), false)
+    const before = front.seen.length
+    for (const bad of ['', 'hs_short', id.toUpperCase(), `${id}, ${id}`]) {
+      const reply = await fetch(`${base}${PREFIX}/leases`, {
+        headers: { 'X-Mason-Holder': bad },
+      })
+      assert.equal(reply.status, 400, bad)
+      assert.equal(reply.headers.get('x-maestro-error-code'), 'USAGE')
+      const { ok, error } = (await reply.json()) as {
+        ok: boolean
+        error: { code: string; message: string }
+      }
+      assert.equal(ok, false)
+      assert.equal(error.code, 'USAGE')
+      assert.match(error.message, /X-Mason-Holder/)
+    }
+    assert.equal(front.seen.length, before)
   })
 
   it('gates each request on testDevices.*: read to list, lease to use, lease or manage to end, manage to prepare', async () => {
@@ -1161,6 +1205,8 @@ async function scriptedFront(dir: string): Promise<{
   socket: string
   queue: Scripted[]
   seen: Array<{ method: string; url: string; id?: string; body: string }>
+  /** The holder session each request's principal was signed with. */
+  hids: Array<string | undefined>
   server: Server
 }> {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1173,6 +1219,7 @@ async function scriptedFront(dir: string): Promise<{
     id?: string
     body: string
   }> = []
+  const hids: Array<string | undefined> = []
   const server = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
@@ -1184,7 +1231,14 @@ async function scriptedFront(dir: string): Promise<{
         ...(typeof id === 'string' ? { id } : {}),
         body: Buffer.concat(chunks).toString('utf8'),
       })
-      assert(req.headers['x-mason-principal'] != null)
+      const header = String(req.headers['x-mason-principal'])
+      hids.push(
+        (
+          JSON.parse(
+            Buffer.from(header.split('.')[1]!, 'base64url').toString(),
+          ) as Principal
+        ).hid,
+      )
       if (req.method !== 'POST' || req.url !== '/v1/leases') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end('{"ok":true}')
@@ -1228,7 +1282,7 @@ async function scriptedFront(dir: string): Promise<{
     })
   })
   await new Promise<void>((resolve) => server.listen(socket, resolve))
-  return { socket, queue, seen, server }
+  return { socket, queue, seen, hids, server }
 }
 
 const envelope = (
@@ -1443,6 +1497,28 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
         undefined,
         JSON.stringify(select),
       )
+  })
+
+  it('a buffered lease carries the holder session on every try, a waiter’s later ones included', async () => {
+    actor = { role: 'developer', label: 'key:d' }
+    const id = 'hs_0123456789abcdefghijklmnop'
+    front.hids.length = 0
+    const send = async (body: string): Promise<Response> =>
+      await fetch(`${base}${PREFIX}/leases`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Mason-Holder': id },
+        body,
+      })
+    assert.equal((await send('{"device":"d"}')).status, 404)
+    const waited = send('{"select":{"platform":"web","waitSec":60}}')
+    await waiting()
+    front.queue.push({
+      status: 200,
+      body: { ok: true, lease: { id: 'l1' } },
+    })
+    await tick(3)
+    assert.equal((await waited).status, 200)
+    assert.deepEqual(front.hids, [id, id, id])
   })
 
   it('forwards every other lease once and byte for byte, but for a waitSec it strips; reservations and a body over 1 MB stream through', async () => {

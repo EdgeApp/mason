@@ -11,6 +11,8 @@ import { actorPermissions, allow } from '../permissions.js'
 import { Forbidden, type Actor } from '../roles.js'
 import {
   callerOf,
+  holderOf,
+  HOLDER_USAGE,
   principalFor,
   subject,
   TEST_DEVICES_PREFIX,
@@ -170,11 +172,17 @@ export function serveForwardSession(
       refuseUpgrade(socket, 503, 'The device engine is not running')
       return
     }
+    const holder = holderOf(req)
+    if (holder.malformed) {
+      refuseUpgrade(socket, 400, HOLDER_USAGE)
+      return
+    }
     const caller = callerOf(
       req,
       (req.socket.remoteAddress ?? '').replace(/^::ffff:/, ''),
       actor,
       sub,
+      holder.id,
     )
     const upstream = request({
       socketPath: engine.paths.front,

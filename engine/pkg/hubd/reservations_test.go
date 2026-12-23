@@ -972,3 +972,27 @@ func TestReservations_StartDetachesAStaleAttachment(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A reservation is a hand-off: made under a holder session it records
+// none, and the lease it starts is claimed and renewed under another.
+func TestReservations_RecordNoHolderID(t *testing.T) {
+	env := frontHubEnv(t)
+	ctx := t.Context()
+	a, b := env.under("key:7", holderA), env.under("key:7", holderB)
+	later := env.mustReserve(a, daemon.ReservationRequest{Device: "mock-1", StartAt: env.at(time.Minute), TTLSec: 600})
+	now := env.mustReserve(a, daemon.ReservationRequest{Device: "mock-2", StartAt: env.at(0), TTLSec: 600})
+	if later.HolderID != "" || now.HolderID != "" || later.Holder != "key:7" {
+		t.Fatalf("reservations %+v %+v", later, now)
+	}
+	env.clock.advance(time.Minute)
+	env.sweep()
+	for _, l := range []daemon.Lease{later, now} {
+		b.SetLease(l.Device, l.ID)
+		if _, err := b.Attach(ctx, l.Device, daemon.AttachConfig{Platform: "mock"}); err != nil {
+			t.Fatalf("claim %s: %v", l.Device, err)
+		}
+		if r, err := b.RenewLease(ctx, l.ID, 600); err != nil || r.Lease.HolderID != "" {
+			t.Fatalf("renew %s: %+v %v", l.Device, r, err)
+		}
+	}
+}

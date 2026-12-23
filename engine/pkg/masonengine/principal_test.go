@@ -235,3 +235,32 @@ func TestPrincipal_ClientLabelTable(t *testing.T) {
 		}
 	}
 }
+
+// A holder session's id verifies as signed; a malformed one is dropped, not
+// refused.
+func TestPrincipal_HolderID(t *testing.T) {
+	g, key := readGolden(t)
+	now := time.Unix(g.Now, 0)
+	const good = "hs_0123456789abcdefghijklmnop"
+	for hid, want := range map[string]string{
+		good:                  good,
+		"":                    "",
+		"hs_short":            "",
+		good + "x":            "",
+		strings.ToUpper(good): "",
+		"x" + good:            "",
+		good + "\n":           "",
+	} {
+		p := g.Payload
+		p.HolderID = hid
+		got, err := VerifyPrincipal(key, p.Node, SignPrincipal(key, p), now)
+		if err != nil || got.HolderID != want {
+			t.Errorf("hid %q: %+v %v", hid, got, err)
+		}
+	}
+	// As masond writes it.
+	raw, err := json.Marshal(daemon.Principal{HolderID: good})
+	if err != nil || !strings.HasSuffix(string(raw), `"exp":0,"hid":"`+good+`"}`) {
+		t.Fatalf("%s %v", raw, err)
+	}
+}

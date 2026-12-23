@@ -16,7 +16,7 @@ import (
 // hub's --cloud-max-devices, or the limit its master pushed (BUSY when
 // full, launches in progress included). The device is reserved from its
 // launch until the lease is granted, so no other request takes it.
-func (s *Server) leaseCloud(r *http.Request, sel daemon.LeaseSelector, cloud *cloudprov.CloudSpec, holder string, ttlSec int) (*leaseEntry, *daemon.Error) {
+func (s *Server) leaseCloud(r *http.Request, sel daemon.LeaseSelector, cloud *cloudprov.CloudSpec, by leaseOwner, ttlSec int) (*leaseEntry, *daemon.Error) {
 	if e := daemon.RequireCloudPerm(r); e != nil {
 		return nil, e
 	}
@@ -57,7 +57,7 @@ func (s *Server) leaseCloud(r *http.Request, sel daemon.LeaseSelector, cloud *cl
 		s.cloudLaunching--
 		s.leaseMu.Unlock()
 	}()
-	allocation, e := s.LaunchCloudAllocation(r.Context(), spec, holder, func(id string) {
+	allocation, e := s.LaunchCloudAllocation(r.Context(), spec, by.holder, func(id string) {
 		// Reserved before it is listed: nothing else leases it first.
 		s.leases.mu.Lock()
 		s.leases.booting[id] = true
@@ -94,7 +94,7 @@ func (s *Server) leaseCloud(r *http.Request, sel daemon.LeaseSelector, cloud *cl
 	}
 	// The device is bound to the lease as it is granted, under leaseMu: a
 	// lease ended at once (the hub stopping) still releases it.
-	entry, le := s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, holder, ttlSec, claimReserved, func(e *leaseEntry) {
+	entry, le := s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, by, ttlSec, claimReserved, func(e *leaseEntry) {
 		e.cloudDone = make(chan struct{})
 		e.releaseCloud = func() *cloudprov.DeviceMinutes {
 			return allocation.Release(true)

@@ -525,7 +525,7 @@ func TestRestoredAVDExpiresBeforeNextGrant(t *testing.T) {
 	if !env.s.leases.releasing(device) || !env.s.leases.reserved(device) {
 		t.Fatal("expired grant must reserve its discovered device until teardown")
 	}
-	if _, err := env.s.leases.grant(device.ID, avdKey(device), "next", time.Time{}, time.Minute, time.Hour, false); err == nil || err.Code != daemon.CodeDeviceInUse {
+	if _, err := env.s.leases.grant(device.ID, avdKey(device), leaseOwner{holder: "next"}, time.Time{}, time.Minute, time.Hour, false); err == nil || err.Code != daemon.CodeDeviceInUse {
 		t.Fatalf("unsettled grant admitted a successor: %v", err)
 	}
 	res, err := env.local.AcquireLease(t.Context(), daemon.LeaseRequest{Device: device.ID})
@@ -1297,5 +1297,37 @@ func TestOfflineConfigRefusesBadJournal(t *testing.T) {
 				t.Fatalf("quarantined: %v", matches)
 			}
 		})
+	}
+}
+
+// A lease's holder session is in the journal: the hub that restarts from
+// it refuses the key's other sessions as before.
+func TestLeaseState_HolderIDSurvivesARestart(t *testing.T) {
+	env := frontHubEnv(t)
+	ctx := t.Context()
+	scoped := env.lease(env.under("key:7", holderA), daemon.LeaseRequest{Device: "mock-1"}).Lease
+	open := env.lease(env.front("key:7", permsUse), daemon.LeaseRequest{Device: "mock-2"}).Lease
+	saved := stateOnDisk(t, env.s.Server)
+	for _, rec := range saved.Leases {
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A lease under no session is journaled as before there were any.
+		if want := rec.ID == scoped.ID; strings.Contains(string(raw), `"holderId":"`+holderA+`"`) != want || strings.Contains(string(raw), "holderId") != want {
+			t.Fatalf("journal record %s", raw)
+		}
+	}
+	env = frontHubEnv(t)
+	loadRestartState(t, env, saved)
+	b := env.under("key:7", holderB)
+	if de := wantErrCode(t, errOnly(b.RenewLease(ctx, scoped.ID, 60)), daemon.CodeForbidden); de.Details["holderId"] != holderA {
+		t.Fatalf("details %v", de.Details)
+	}
+	if r, err := env.under("key:7", holderA).RenewLease(ctx, scoped.ID, 60); err != nil || r.Lease.HolderID != holderA {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if _, err := b.RenewLease(ctx, open.ID, 60); err != nil {
+		t.Fatal(err)
 	}
 }
