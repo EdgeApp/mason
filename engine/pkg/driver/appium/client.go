@@ -568,6 +568,20 @@ func (c *Client) TouchPath(startX, startY, holdMs int, legs [][3]int) error {
 
 // SendKeys sends text to the active element.
 func (c *Client) SendKeys(text string) error {
+	err := c.TypeKeys(text)
+	if err != nil {
+		// Fallback: Appium element value endpoint
+		_, err = c.post(c.sessionPath()+"/appium/element/active/value", map[string]interface{}{
+			"text": text,
+		})
+	}
+	return err
+}
+
+// TypeKeys sends text as key events, in one request that names no element.
+// Unlike SendKeys it has no second route, which could type again what a
+// refused request had already typed.
+func (c *Client) TypeKeys(text string) error {
 	// Build key actions
 	var keyActions []map[string]interface{}
 	for _, ch := range text {
@@ -586,12 +600,6 @@ func (c *Client) SendKeys(text string) error {
 			},
 		},
 	})
-	if err != nil {
-		// Fallback: Appium element value endpoint
-		_, err = c.post(c.sessionPath()+"/appium/element/active/value", map[string]interface{}{
-			"text": text,
-		})
-	}
 	return err
 }
 

@@ -384,11 +384,74 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 
 // Text input
 
+// typingParts returns the requests text is typed in. On iOS that is its first
+// character alone, then the rest (core.FirstCharacterAlone), except in a picker
+// wheel or a slider, which WebDriverAgent sets from the whole value: they get
+// the text as given in one request, and so does Android. elementID is empty
+// when the text goes to whatever has keyboard focus.
+func (d *Driver) typingParts(elementID, text string) []string {
+	if d.platform != "ios" {
+		return []string{text}
+	}
+	if elementID != "" {
+		// An element whose type cannot be read counts as a text field.
+		class, _ := d.client.GetElementAttribute(elementID, "type")
+		if class == "XCUIElementTypePickerWheel" || class == "XCUIElementTypeSlider" {
+			return []string{text}
+		}
+	}
+	return core.FirstCharacterAlone(text)
+}
+
+// typeIntoElement types parts, the first into the element and the rest into
+// the active element: WebDriverAgent taps an element that does not report
+// focus on every request to it, so a second request to the same element could
+// move the caret, or go back to the first box of a code entry, mid-text. typed
+// is core.TypeParts': once the first part is in, typing again by another route
+// would type it twice.
+func (d *Driver) typeIntoElement(elementID string, parts []string) (typed bool, err error) {
+	return core.TypeParts(parts, func(part string) error {
+		return d.client.ElementSendKeys(elementID, part)
+	}, d.typeIntoActiveElement)
+}
+
+// typeIntoActiveElement types text on iOS, in one request, into the element
+// that has keyboard focus now. It goes as key events, which name no element,
+// only when nothing was typed because no element reports focus or the one that
+// did went stale. Any other refusal is returned: part of the text may be in.
+func (d *Driver) typeIntoActiveElement(text string) error {
+	if active, err := d.client.GetActiveElement(); err == nil && active != "" {
+		if err := d.client.ElementSendKeys(active, text); !isStaleElement(err) {
+			return err
+		}
+	}
+	return d.client.TypeKeys(text)
+}
+
+// sendKeys sends text, in its typingParts, as key events to whatever has
+// keyboard focus. On iOS each part has one route: a refused one may be in.
+// Empty text sends nothing there: WebDriverAgent refuses a request without keys.
+func (d *Driver) sendKeys(text string) error {
+	send := d.client.SendKeys
+	if d.platform == "ios" {
+		if text == "" {
+			return nil
+		}
+		send = d.client.TypeKeys
+	}
+	_, err := core.TypeParts(d.typingParts("", text), send, send)
+	return err
+}
+
 // textField adapts an Appium element id to the shape core verifies against.
-func (d *Driver) textField(elementID string) core.TextField {
+// parts is the text typed into it, which a retype sends the same way.
+func (d *Driver) textField(elementID string, parts []string) core.TextField {
 	return core.TextFieldFuncs(
 		func() (string, error) { return d.client.GetElementText(elementID) },
-		func(text string) error { return d.client.ElementSendKeys(elementID, text) },
+		func(string) error {
+			_, err := d.typeIntoElement(elementID, parts)
+			return err
+		},
 		func() error { return d.client.ClearElement(elementID) },
 	)
 }
@@ -414,20 +477,22 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 			// only thing separating a driver reporting an empty field's hint
 			// from a keystroke lost to a janky frame.
 			before, _ := d.client.GetElementText(info.ID)
-			err := d.client.ElementSendKeys(info.ID, text)
-			if err != nil && isStaleElement(err) {
+			parts := d.typingParts(info.ID, text)
+			typed, err := d.typeIntoElement(info.ID, parts)
+			if !typed && isStaleElement(err) {
 				// Redrawn between the find and the typing: find it again,
 				// once.
 				if again, findErr := d.findElement(step.Selector, timeout); findErr == nil && again != nil && again.ID != "" {
 					info = again
 					before, _ = d.client.GetElementText(info.ID)
-					err = d.client.ElementSendKeys(info.ID, text)
+					parts = d.typingParts(info.ID, text)
+					_, err = d.typeIntoElement(info.ID, parts)
 				}
 			}
 			if err != nil {
 				return errorResult(err, "Failed to input text")
 			}
-			note := core.ConfirmTypedText(d.textField(info.ID), text, before, logger.Warn)
+			note := core.ConfirmTypedText(d.textField(info.ID, parts), strings.Join(parts, ""), before, logger.Warn)
 			return successResult(fmt.Sprintf("Input text: %s%s", text, note), info)
 		}
 	}
@@ -436,6 +501,7 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 	// verification a no-op, which is the right answer for blind key events.
 	var verified core.TextField
 	var beforeText string
+	typedText := text // as sent: composed on iOS
 
 	if d.platform == "ios" {
 		// On iOS, use ElementSendKeys (POST /element/{id}/value) which internally
@@ -451,8 +517,9 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		if elemID != "" {
 			d.waitForKeyboardFocus(elemID)
 			before, _ := d.client.GetElementText(elemID)
-			err := d.client.ElementSendKeys(elemID, text)
-			if err != nil && isStaleElement(err) {
+			parts := d.typingParts(elemID, text)
+			typed, err := d.typeIntoElement(elemID, parts)
+			if !typed && isStaleElement(err) {
 				// XCUITest answers "stale element reference … is not present
 				// in the current view anymore" when the field was redrawn
 				// after the tap (every React Native sign-in, Safari's address
@@ -463,22 +530,24 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 				elemID = d.findFocusedElementID()
 				if elemID != "" {
 					before, _ = d.client.GetElementText(elemID)
-					err = d.client.ElementSendKeys(elemID, text)
+					parts = d.typingParts(elemID, text)
+					typed, err = d.typeIntoElement(elemID, parts)
 				}
-				if elemID == "" || (err != nil && isStaleElement(err)) {
+				if elemID == "" || (!typed && isStaleElement(err)) {
 					elemID = ""
-					err = d.typeIOSKeys(text)
+					err = d.sendKeys(text)
 				}
 			}
 			if err != nil {
 				return errorResult(err, "Failed to input text")
 			}
 			if elemID != "" {
-				verified = d.textField(elemID)
+				verified = d.textField(elemID, parts)
 				beforeText = before
+				typedText = strings.Join(parts, "")
 			}
-		} else if err := d.typeIOSKeys(text); err != nil {
-			// Final fallback: "mobile: keys" types into the focused element.
+		} else if err := d.sendKeys(text); err != nil {
+			// Final fallback: key events go to whatever has keyboard focus.
 			return errorResult(err, "Failed to input text")
 		}
 	} else {
@@ -494,9 +563,10 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		typed := false
 		if elemID, err := d.client.GetActiveElement(); err == nil && elemID != "" {
 			before, _ := d.client.GetElementText(elemID)
-			if err := d.client.ElementSendKeys(elemID, text); err == nil {
+			parts := d.typingParts(elemID, text)
+			if _, err := d.typeIntoElement(elemID, parts); err == nil {
 				typed = true
-				verified = d.textField(elemID)
+				verified = d.textField(elemID, parts)
 				beforeText = before
 			}
 		}
@@ -507,17 +577,8 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		}
 	}
 
-	note := core.ConfirmTypedText(verified, text, beforeText, logger.Warn)
+	note := core.ConfirmTypedText(verified, typedText, beforeText, logger.Warn)
 	return successResult(fmt.Sprintf("Input text: %s%s", text, note), nil)
-}
-
-// typeIOSKeys types text into whatever has keyboard focus, through
-// XCUITest's "mobile: keys": no element reference, so nothing goes stale.
-func (d *Driver) typeIOSKeys(text string) error {
-	_, err := d.client.ExecuteMobile("keys", map[string]interface{}{
-		"keys": strings.Split(text, ""),
-	})
-	return err
 }
 
 // isStaleElement reports whether err is WebDriver's "stale element
@@ -606,10 +667,10 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 
 				if clearErr := d.client.ClearElement(activeElemID); clearErr == nil {
 					if remaining != "" {
-						if sendErr := d.client.SendKeys(remaining); sendErr == nil {
+						if sendErr := d.sendKeys(remaining); sendErr == nil {
 							return successResult(fmt.Sprintf("Erased %d characters", chars), nil)
 						}
-						// SendKeys failed, fall through to delete key approach
+						// Typing failed, fall through to delete key approach
 					} else {
 						// Remaining text is empty, Clear() already did the job
 						return successResult(fmt.Sprintf("Erased %d characters", chars), nil)
@@ -1066,8 +1127,12 @@ func (d *Driver) pasteText(step *flow.PasteTextStep) *core.CommandResult {
 	if err != nil {
 		return errorResult(err, "Failed to get clipboard")
 	}
+	if text == "" && d.platform == "ios" {
+		return errorResult(fmt.Errorf("clipboard read back empty"),
+			"Clipboard read back empty: nothing was copied, or iOS refused the read because another app is in front")
+	}
 
-	if err := d.client.SendKeys(text); err != nil {
+	if err := d.sendKeys(text); err != nil {
 		return errorResult(err, "Failed to paste text")
 	}
 
@@ -1287,7 +1352,7 @@ func (d *Driver) inputRandom(step *flow.InputRandomStep) *core.CommandResult {
 		text = randomString(length)
 	}
 
-	if err := d.client.SendKeys(text); err != nil {
+	if err := d.sendKeys(text); err != nil {
 		return errorResult(err, "Failed to input random text")
 	}
 

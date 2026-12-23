@@ -85,24 +85,28 @@ func RedactText(s string) string {
 
 // RedactIn replaces every occurrence of each secret in s, raw or as it
 // appears inside a Go-quoted (%q) string, by its RedactText placeholder.
-// Secrets shorter than MinScrubLen are left alone: replacing a one-letter
-// value would garble every message it happens to occur in, and such a
-// value is never a credential.
+// Where two secrets start at the same place, the one given first is replaced.
+// Secrets are replaced whatever their length, so callers leave out values
+// shorter than MinScrubLen.
 func RedactIn(s string, secrets ...string) string {
+	var pairs []string
 	for _, sec := range secrets {
-		if len([]rune(sec)) < MinScrubLen || s == "" {
+		if sec == "" {
 			continue
 		}
 		ph := RedactText(sec)
-		s = strings.ReplaceAll(s, sec, ph)
-		if q := strconv.Quote(sec); len(q) > 2 && q[1:len(q)-1] != sec {
-			s = strings.ReplaceAll(s, q[1:len(q)-1], ph)
+		pairs = append(pairs, sec, ph)
+		if q := strconv.Quote(sec); q[1:len(q)-1] != sec {
+			pairs = append(pairs, q[1:len(q)-1], ph)
 		}
 	}
-	return s
+	// One pass, so no secret is looked for inside another's placeholder.
+	return strings.NewReplacer(pairs...).Replace(s)
 }
 
-// MinScrubLen is the shortest secret RedactIn replaces inside free text.
+// MinScrubLen is the shortest typed text worth scrubbing from free text:
+// replacing a one-letter value would garble every message it happens to occur
+// in, and such a value is never a credential. Part of a longer text can be.
 const MinScrubLen = 4
 
 // redactedKeys are the JSON fields that carry typed or pasted text:

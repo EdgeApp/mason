@@ -2,6 +2,7 @@ package flutter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -181,8 +182,8 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 			d.inner.SetFindTimeout(innerGraceTimeout)
 			result = d.inner.Execute(step)
 			d.inner.SetFindTimeout(d.findTimeoutMs)
-			if result.Success {
-				return result
+			if result.Success || errors.Is(result.Error, core.ErrPartlyTyped) {
+				return result // typing the text again would type the start twice
 			}
 			// Inner truly can't see it → use Flutter coordinates
 			return d.executeFlutterResult(step, fr)
@@ -582,8 +583,13 @@ func isElementFindingStep(step flow.Step) bool {
 }
 
 // isElementNotFoundError checks if a command result indicates an element-not-found error.
+// A text that is partly typed never is one, whatever its driver's error says:
+// its element was found, and running the step again would type the start twice.
 func isElementNotFoundError(result *core.CommandResult) bool {
 	if result.Error == nil && result.Message == "" {
+		return false
+	}
+	if errors.Is(result.Error, core.ErrPartlyTyped) {
 		return false
 	}
 

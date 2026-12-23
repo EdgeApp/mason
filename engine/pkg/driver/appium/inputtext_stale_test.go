@@ -1,7 +1,6 @@
 package appium
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,9 +11,9 @@ import (
 )
 
 // fakeStaleServer is an XCUITest server whose element "old" went stale:
-// typing into it answers "stale element reference". focused is the id a
-// hasKeyboardFocus query finds ("" finds nothing). It records each typing
-// request: an element's /value path, or the mobile: script.
+// typing into it answers "stale element reference". focused is the active
+// element, and the id a hasKeyboardFocus query finds ("" for none). It records
+// each typing request: an element's /value path, or "key events".
 func fakeStaleServer(t *testing.T, focused string) (*httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -32,15 +31,11 @@ func fakeStaleServer(t *testing.T, focused string) (*httptest.Server, *[]string)
 			mu.Lock()
 			typed = append(typed, p)
 			mu.Unlock()
-		case strings.HasSuffix(p, "/execute/sync"):
-			var body struct {
-				Script string `json:"script"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+		case strings.HasSuffix(p, "/actions"):
 			mu.Lock()
-			typed = append(typed, body.Script)
+			typed = append(typed, "key events")
 			mu.Unlock()
-		case strings.HasSuffix(p, "/element") && r.Method == http.MethodPost:
+		case strings.HasSuffix(p, "/element") && r.Method == http.MethodPost, strings.HasSuffix(p, "/element/active"):
 			if focused == "" {
 				w.WriteHeader(http.StatusNotFound)
 				writeJSON(w, map[string]interface{}{"value": map[string]interface{}{"error": "no such element", "message": "none"}})
@@ -67,8 +62,8 @@ func TestInputTextIOSRetriesStaleElement(t *testing.T) {
 	if !r.Success {
 		t.Fatalf("inputText failed: %v", r.Error)
 	}
-	if len(*typed) != 1 || !strings.HasSuffix((*typed)[0], "/element/fresh/value") {
-		t.Fatalf("typed = %v, want one retry into the re-found element", *typed)
+	if len(*typed) != 2 || !strings.HasSuffix((*typed)[0], "/element/fresh/value") || (*typed)[1] != (*typed)[0] {
+		t.Fatalf("typed = %v, want one retry into the re-found element, in two parts", *typed)
 	}
 	if d.lastTappedElementID != "" {
 		t.Errorf("the stale id is still remembered: %q", d.lastTappedElementID)
@@ -84,8 +79,8 @@ func TestInputTextIOSStaleWithNoFocusTypesKeys(t *testing.T) {
 	if !r.Success {
 		t.Fatalf("inputText failed: %v", r.Error)
 	}
-	if len(*typed) != 1 || (*typed)[0] != "mobile: keys" {
-		t.Fatalf("typed = %v, want mobile: keys", *typed)
+	if strings.Join(*typed, ",") != "key events,key events" {
+		t.Fatalf("typed = %v, want key events for each part", *typed)
 	}
 }
 
@@ -97,8 +92,8 @@ func TestInputTextIOSStaleTwiceTypesKeys(t *testing.T) {
 	if r := d.inputText(&flow.InputTextStep{Text: "hello"}); !r.Success {
 		t.Fatalf("inputText failed: %v", r.Error)
 	}
-	if len(*typed) != 1 || (*typed)[0] != "mobile: keys" {
-		t.Fatalf("typed = %v, want mobile: keys", *typed)
+	if strings.Join(*typed, ",") != "key events,key events" {
+		t.Fatalf("typed = %v, want key events for each part", *typed)
 	}
 }
 

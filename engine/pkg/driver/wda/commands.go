@@ -390,12 +390,15 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		unicodeWarning = " (warning: non-ASCII characters may not input correctly)"
 	}
 
+	class := ""
+
 	// If selector provided, find the element and type directly into it
 	if !step.Selector.IsEmpty() {
 		info, err := d.findElement(step.Selector, step.IsOptional(), step.TimeoutMs)
 		if err != nil {
 			return errorResult(err, fmt.Sprintf("Element not found: %s", selectorDesc(step.Selector)))
 		}
+		class = info.Class
 		// If we have element ID, send keys directly to the element.
 		//
 		// A failure here is not fatal: the resolved element may not accept keys
@@ -403,9 +406,20 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		// and WDA rejects send-keys on a non-text element — while the field
 		// inside it types perfectly well once focused. So fall through to the
 		// tap-and-type path rather than failing the step outright (#143).
+		//
+		// Only the first part names the element. WebDriverAgent taps an element
+		// that does not report focus on every request to it, which would move
+		// the caret, or go back to the first box of a code entry, mid-text. Once
+		// the first part is in, falling back would type it twice.
 		if info.ID != "" {
-			if err := d.client.ElementSendKeys(info.ID, text, d.typingFrequency); err == nil {
+			typed, err := core.TypeParts(d.typingParts(class, text), func(part string) error {
+				return d.client.ElementSendKeys(info.ID, part, d.typingFrequency)
+			}, d.sendTypedKeys)
+			if err == nil {
 				return successResult(fmt.Sprintf("Entered text: %s%s", text, unicodeWarning), info)
+			}
+			if typed {
+				return errorResult(err, "Input text failed")
 			}
 		}
 		// Fallback: tap to focus first
@@ -430,11 +444,34 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 			" — the text would have been typed with nothing focused; check that the preceding tap focused a text field")
 	}
 
-	if err := d.client.SendKeys(text, d.typingFrequency); err != nil {
+	if err := d.typeText(class, text); err != nil {
 		return errorResult(err, "Input text failed")
 	}
 
 	return successResult(fmt.Sprintf("Entered text: %s%s", text, unicodeWarning), nil)
+}
+
+// typingParts returns the requests text is typed in: its first character
+// alone, then the rest (core.FirstCharacterAlone). An Apple TV gets the text as
+// given in one request, and so do a picker wheel and a slider, which
+// WebDriverAgent sets from the whole value. class is the element's type, empty
+// when it is not known.
+func (d *Driver) typingParts(class, text string) []string {
+	if d.isTV || class == "XCUIElementTypePickerWheel" || class == "XCUIElementTypeSlider" {
+		return []string{text}
+	}
+	return core.FirstCharacterAlone(text)
+}
+
+// typeText types text, in its typingParts, into whatever has keyboard focus.
+func (d *Driver) typeText(class, text string) error {
+	_, err := core.TypeParts(d.typingParts(class, text), d.sendTypedKeys, d.sendTypedKeys)
+	return err
+}
+
+// sendTypedKeys sends one request of keys at the session's typing frequency.
+func (d *Driver) sendTypedKeys(text string) error {
+	return d.client.SendKeys(text, d.typingFrequency)
 }
 
 // waitForTypingTarget polls up to about a second for evidence that typed keys
@@ -531,10 +568,10 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 
 				if clearErr := d.client.ElementClear(elemID); clearErr == nil {
 					if remaining != "" {
-						if sendErr := d.client.SendKeys(remaining, d.typingFrequency); sendErr == nil {
+						if sendErr := d.typeText("", remaining); sendErr == nil {
 							return successResult(fmt.Sprintf("Erased %d characters", chars), nil)
 						}
-						// SendKeys failed, fall through to delete key approach
+						// Typing failed, fall through to delete key approach
 					} else {
 						// Remaining text is empty, Clear() already did the job
 						return successResult(fmt.Sprintf("Erased %d characters", chars), nil)
@@ -627,7 +664,7 @@ func (d *Driver) inputRandom(step *flow.InputRandomStep) *core.CommandResult {
 		text = randomString(length)
 	}
 
-	if err := d.client.SendKeys(text, d.typingFrequency); err != nil {
+	if err := d.typeText("", text); err != nil {
 		return errorResult(err, "Input random text failed")
 	}
 
