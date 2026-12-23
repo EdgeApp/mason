@@ -30,7 +30,7 @@ export interface DeviceFarmMaster {
 /**
  * Starts a master on a fresh database with two `aws` accounts, `df` and
  * `df2`, and a DigitalOcean one, `do`, and its fake engine attached as
- * serve.ts attaches the master's own.
+ * serve.ts attaches the master's own (Device Farm, then browser pools).
  */
 export async function deviceFarmMaster(
   options: {
@@ -103,6 +103,7 @@ export async function deviceFarmMaster(
   )
   if (options.noEngine !== true) {
     master.deviceFarm.attach(engine)
+    master.browserPools.attach(engine)
     engine.start()
   }
   return {

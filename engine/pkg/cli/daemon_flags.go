@@ -110,6 +110,8 @@ type leaseOpts struct {
 	// idleRelease and appiumVersion tune a cloud lease's launch.
 	idleRelease   string
 	appiumVersion string
+	// wait is lease's --wait, sent as select.waitSec; nil when not given.
+	wait *int
 }
 
 // packOpts are pack's flow-bundle switches.

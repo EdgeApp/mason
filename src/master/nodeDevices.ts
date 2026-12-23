@@ -30,6 +30,7 @@ import {
   type NodeDevice,
   type NodeDeviceInput,
   type NodeDevicesApplied,
+  type BrowserCounts,
   type NodeBrowsersView,
   type NodeDevicesView,
   type PushedDevice,
@@ -442,6 +443,18 @@ const asSeedAnswer = asObject({
   devices: asOptional(asArray((v: unknown) => v as SeedDevice)),
 })
 
+/** The browsers of a node a browser pool owns, as `NodeDevices` pushes them. */
+export interface PoolBrowsers {
+  /** The pool's name, which the node's browsers view names. */
+  pool: string
+  /** Each set's count, pushed in place of the node's own settings. */
+  counts: BrowserCounts
+  /** The longest lease its engine may grant, under the cluster's. */
+  leaseMaxSeconds?: number
+  /** How far ahead a reservation may start, under the cluster's. */
+  reservationLeadSeconds?: number
+}
+
 /** A link's answer as the applied state. */
 const asAppliedAnswer = asObject({
   revision: (v: unknown): number => Number(v),
@@ -537,6 +550,22 @@ export class NodeDevices {
       shapedOnChanged?: () => void
       /** `IPHONE_GONE_MS`; a test shortens it. */
       iphoneGoneMs?: number
+      /**
+       * The browsers of a node a browser pool owns, read at each push
+       * (`push` true) and for its view: its pool's counts (zero once the
+       * pool is gone, while it drains or near its end) in place of the
+       * node's own settings, and caps on its leases and reservations;
+       * undefined for any other node.
+       */
+      poolBrowsers?: (
+        fingerprint: string,
+        push?: boolean,
+      ) => PoolBrowsers | undefined
+      /**
+       * A node reported a finished probe (`ok`, `noBrowser`, `failed`),
+       * once each: a report that repeats its last one does not call it.
+       */
+      probed?: (fingerprint: string, probe: BrowserProbe) => void
     },
   ) {}
 
@@ -1055,7 +1084,10 @@ export class NodeDevices {
     })
     const wda = this.options.wda?.(fingerprint)
     const engine = this.engineSettings(fingerprint)
-    const browsers = effectiveCounts(defaultSettings(engine.browsers))
+    const owned = this.options.poolBrowsers?.(fingerprint, true)
+    const browsers = effectiveCounts(
+      owned == null ? defaultSettings(engine.browsers) : owned.counts,
+    )
     const stored = this.secrets()
     const secrets: PushedSecrets = {}
     const screen = stored.screens[fingerprint]
@@ -1096,8 +1128,17 @@ export class NodeDevices {
       revision,
       devices,
       engine: {
-        leaseMaxSeconds,
-        reservationLeadSeconds: setting.reservationLeadHours * 3600,
+        leaseMaxSeconds:
+          owned?.leaseMaxSeconds == null
+            ? leaseMaxSeconds
+            : Math.min(leaseMaxSeconds, owned.leaseMaxSeconds),
+        reservationLeadSeconds:
+          owned?.reservationLeadSeconds == null
+            ? setting.reservationLeadHours * 3600
+            : Math.min(
+                setting.reservationLeadHours * 3600,
+                owned.reservationLeadSeconds,
+              ),
         ...(wda == null ? {} : { wda }),
         installAppHosts: [...setting.installAppHosts],
         ...(setting.aiMaxBudgetUsdPerCall == null
@@ -1129,11 +1170,28 @@ export class NodeDevices {
 
   /** Pushes now, one push at a time per node; a node that is away waits for its link. */
   async push(fingerprint: string): Promise<void> {
+    await this.pushQueued(fingerprint)
+  }
+
+  /**
+   * Pushes now, as `push` does, and answers whether the node applied this
+   * push: true only when it answered this push's revision with no error
+   * (a warning names only a file it left in place, so the rest applied).
+   * A node that is not ready, has no open link or waits for its features
+   * is not pushed, and a push it refused or never answered is recorded:
+   * each is false.
+   */
+  async pushApplied(fingerprint: string): Promise<boolean> {
+    return await this.pushQueued(fingerprint)
+  }
+
+  private async pushQueued(fingerprint: string): Promise<boolean> {
     const previous = this.inFlight.get(fingerprint) ?? Promise.resolve()
+    let applied = false
     // The push runs however the one before it ended: a failure there is
     // that caller's to see, not this push's to skip.
     const run = async (): Promise<void> => {
-      await this.pushNow(fingerprint)
+      applied = await this.pushNow(fingerprint)
     }
     const next = previous.then(run, run)
     this.inFlight.set(fingerprint, next)
@@ -1143,19 +1201,21 @@ export class NodeDevices {
       if (this.inFlight.get(fingerprint) === next)
         this.inFlight.delete(fingerprint)
     }
+    return applied
   }
 
-  private async pushNow(fingerprint: string): Promise<void> {
+  /** One push; true when the node applied its revision. */
+  private async pushNow(fingerprint: string): Promise<boolean> {
     if (
       this.stopped ||
       !this.ready.has(fingerprint) ||
       this.featuresWait.has(fingerprint)
     )
-      return
+      return false
     const own = fingerprint === this.options.fingerprint
     const link = own ? undefined : this.options.registry.link(fingerprint)
-    if (!own && link == null) return
-    if (own && this.local == null) return
+    if (!own && link == null) return false
+    if (own && this.local == null) return false
     const revision = (this.revisions.get(fingerprint) ?? 0) + 1
     this.revisions.set(fingerprint, revision)
     try {
@@ -1180,6 +1240,7 @@ export class NodeDevices {
         ...(answer.warning == null ? {} : { error: answer.warning }),
       })
       this.options.pushed?.(fingerprint)
+      return answer.revision === revision
     } catch (error) {
       if (error instanceof LinkError && error.code === 'not_allowed') {
         const version = this.options.registry.get(fingerprint)?.version ?? '?'
@@ -1187,9 +1248,9 @@ export class NodeDevices {
           fingerprint,
           `This node runs Mason ${version}; its configuration applies after it is upgraded`,
         )
-        return
+        return false
       }
-      if (error instanceof LinkError && error.code === 'closed') return
+      if (error instanceof LinkError && error.code === 'closed') return false
       // Any other answer comes from a node that takes the push: the
       // older-node notice gives way to the error.
       this.notices.delete(fingerprint)
@@ -1198,6 +1259,7 @@ export class NodeDevices {
         at: this.now(),
         error: (error as Error)?.message ?? String(error),
       })
+      return false
     }
   }
 
@@ -1277,8 +1339,18 @@ export class NodeDevices {
       this.finishedProbes.delete(fingerprint)
     } else {
       this.browserProbes.set(fingerprint, probe)
-      if (probe.state !== 'checking')
+      if (probe.state !== 'checking') {
+        const last = this.finishedProbes.get(fingerprint)
         this.finishedProbes.set(fingerprint, probe)
+        if (last == null || JSON.stringify(last) !== JSON.stringify(probe))
+          try {
+            this.options.probed?.(fingerprint, probe)
+          } catch (error) {
+            this.options.log(
+              `Recording ${fingerprint}'s browser probe failed: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+      }
     }
     const seen =
       this.iphones.get(fingerprint) ??
@@ -1458,15 +1530,25 @@ export class NodeDevices {
     )
   }
 
+  /** A node's last finished probe this master has seen, not `checking`. */
+  finishedProbe(fingerprint: string): BrowserProbe | undefined {
+    return this.finishedProbes.get(fingerprint)
+  }
+
   /** `GET /api/v2/nodes/:fingerprint/browsers`. */
   browsersView(fingerprint: string): NodeBrowsersView {
     const node = this.target(fingerprint)
     const probe = this.browserProbes.get(fingerprint) ?? null
-    const sets = defaultSettings(this.engineSettings(fingerprint).browsers)
+    const owned = this.options.poolBrowsers?.(fingerprint)
+    const sets =
+      owned == null
+        ? defaultSettings(this.engineSettings(fingerprint).browsers)
+        : defaultSettings(owned.counts)
     const supported = supportedSets(probe)
     const notice = this.notices.get(fingerprint)
     return {
       node,
+      ...(owned == null ? {} : { pool: owned.pool }),
       probe,
       sets,
       supported,
@@ -1491,6 +1573,13 @@ export class NodeDevices {
     body: unknown,
   ): NodeBrowsersView {
     const node = this.target(fingerprint)
+    // Its pool's counts are pushed in place of its own: they are changed there.
+    const owned = this.options.poolBrowsers?.(fingerprint)
+    if (owned != null)
+      throw new NodeDevicesRefusal(
+        `${node.name} takes its browsers from the ${owned.pool} pool; change the pool`,
+        409,
+      )
     const probe = this.browserProbes.get(fingerprint) ?? null
     let sets: ReturnType<typeof browsersInput>
     try {

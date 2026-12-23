@@ -180,6 +180,10 @@ interface EventFollower {
   request: ClientRequest | undefined
   retry: unknown
   stopped: boolean
+  /** The mesh's merged stream, which cannot be resumed, in place of this hub's own. */
+  mesh?: true
+  /** Called each time the stream connects. */
+  onOpen?: () => void
 }
 
 /** A start that said `FAILED` and has not exited this long after is stopped. */
@@ -513,8 +517,33 @@ export class EngineSupervisor {
    * within the same process. Returns the stop.
    */
   events(onEvent: (event: EngineEvent) => void): () => void {
-    const follower: EventFollower = {
+    return this.addFollower({ onEvent })
+  }
+
+  /**
+   * Follows the whole mesh's events, `GET /v1/events` on the admin socket
+   * (no `scope=local`): the merged stream of every linked hub, each event
+   * naming its device by qualified id. It cannot be resumed, so a dropped
+   * stream connects again from now; `onOpen` is called at each connect,
+   * the first included, so the caller can read what it missed. Returns
+   * the stop.
+   */
+  meshEvents(
+    onEvent: (event: EngineEvent) => void,
+    onOpen?: () => void,
+  ): () => void {
+    return this.addFollower({
       onEvent,
+      mesh: true,
+      ...(onOpen == null ? {} : { onOpen }),
+    })
+  }
+
+  private addFollower(
+    given: Pick<EventFollower, 'onEvent' | 'mesh' | 'onOpen'>,
+  ): () => void {
+    const follower: EventFollower = {
+      ...given,
       pid: undefined,
       last: undefined,
       request: undefined,
@@ -553,10 +582,15 @@ export class EngineSupervisor {
         socketPath: this.paths.admin,
         method: 'GET',
         path:
-          resume == null
-            ? '/v1/events?scope=local&after=0'
-            : '/v1/events?scope=local',
-        headers: resume == null ? {} : { 'Last-Event-ID': resume },
+          follower.mesh === true
+            ? '/v1/events'
+            : resume == null
+              ? '/v1/events?scope=local&after=0'
+              : '/v1/events?scope=local',
+        headers:
+          resume == null || follower.mesh === true
+            ? {}
+            : { 'Last-Event-ID': resume },
       },
       (res) => {
         res.setEncoding('utf8')
@@ -565,6 +599,14 @@ export class EngineSupervisor {
           res.on('end', done)
           return
         }
+        if (follower.onOpen != null)
+          try {
+            follower.onOpen()
+          } catch (error) {
+            this.log(
+              `engine: the event stream's open was not handled: ${(error as Error).message}`,
+            )
+          }
         res.on('data', (chunk: string) => {
           rest += chunk
           let end: number
@@ -577,7 +619,8 @@ export class EngineSupervisor {
               if (line.startsWith('id: ')) id = line.slice(4)
               else if (line.startsWith('data: ')) data += line.slice(6)
             if (data === '') continue
-            if (id != null && follower.pid === pid) follower.last = id
+            if (id != null && follower.pid === pid && follower.mesh !== true)
+              follower.last = id
             try {
               follower.onEvent(JSON.parse(data) as EngineEvent)
             } catch (error) {

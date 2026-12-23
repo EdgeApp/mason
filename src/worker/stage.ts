@@ -12,6 +12,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
@@ -218,6 +219,56 @@ export interface WorkerOptions {
    * nothing (undefined) on macOS, whose clones get a new serial number.
    */
   identityReset?: () => { ok: boolean; output: string } | undefined
+}
+
+/**
+ * What a retiring machine's scrub removes, as full paths: in the worker's
+ * data directory its identity, pairing and stage directories; in `home`'s
+ * `Library/Keychains` the Mason keychains; and in `tmpdir` each of the
+ * engine's per-lease browser profile roots (`mason-browsers-*`, `ProfileRoot`
+ * in engine/pkg/browsers/devices.go) that `uid` owns, so no lease's profile
+ * reaches the snapshot. On Linux `tmpdir` is the shared /tmp, so another
+ * account's root is not this worker's to remove. The engine's Chromium
+ * download in `home`'s `.maestro-d/browsers` is no target: a machine made
+ * from the snapshot offers browsers without downloading it again.
+ */
+export function scrubTargets(options: {
+  dataDir: string
+  home: string
+  tmpdir: string
+  /** The worker's user; `process.getuid()` by default. */
+  uid?: number
+}): string[] {
+  const { dataDir, home, tmpdir, uid = process.getuid?.() } = options
+  const targets = [
+    ...[
+      'identity.key',
+      'identity.pub',
+      'tls.crt',
+      'tls.key',
+      'pairing.json',
+      'pairing-file.json',
+      'master.json',
+      'assigned.json',
+    ].map((name) => path.join(dataDir, name)),
+    ...['checkouts', 'workspaces', 'sources', 'tmp', 'logs', 'keychains'].map(
+      (name) => path.join(dataDir, name),
+    ),
+  ]
+  const keychains = path.join(home, 'Library', 'Keychains')
+  if (existsSync(keychains))
+    for (const name of readdirSync(keychains))
+      if (/^mason-.*\.keychain(-db)?$/.test(name))
+        targets.push(path.join(keychains, name))
+  if (existsSync(tmpdir))
+    for (const name of readdirSync(tmpdir)) {
+      if (!name.startsWith('mason-browsers-')) continue
+      const root = path.join(tmpdir, name)
+      const stat = lstatSync(root, { throwIfNoEntry: false })
+      if (stat?.isDirectory() === true && (uid == null || stat.uid === uid))
+        targets.push(root)
+    }
+  return targets
 }
 
 /**
@@ -932,8 +983,9 @@ export class WorkerRuntime {
 
   /**
    * Before a cloud machine is snapshotted: removes its identity, pairing,
-   * stage directories and Mason keychains, keeps its tools and caches, takes
-   * no further stage, and reports anything that would not go.
+   * stage directories, Mason keychains and the engine's browser profile
+   * roots (`scrubTargets`), keeps its tools and caches, takes no further
+   * stage, and reports, by full path, what went and anything that would not.
    */
   scrub(options: { clone?: boolean } = {}): {
     removed: string[]
@@ -942,39 +994,18 @@ export class WorkerRuntime {
     this.stopped = true
     for (const controller of this.controllers.values())
       controller.abort(new Error('The machine is retiring'))
-    const targets = [
-      ...[
-        'identity.key',
-        'identity.pub',
-        'tls.crt',
-        'tls.key',
-        'pairing.json',
-        'pairing-file.json',
-        'master.json',
-        'assigned.json',
-      ].map((name) => this.path(name)),
-      ...['checkouts', 'workspaces', 'sources', 'tmp', 'logs', 'keychains'].map(
-        (name) => this.path(name),
-      ),
-    ]
-    const keychains = path.join(
-      process.env.HOME ?? '/nonexistent',
-      'Library',
-      'Keychains',
-    )
-    if (existsSync(keychains))
-      for (const name of readdirSync(keychains))
-        if (/^mason-.*\.keychain(-db)?$/.test(name))
-          targets.push(path.join(keychains, name))
+    const targets = scrubTargets({
+      dataDir: this.options.dir,
+      home: process.env.HOME ?? '/nonexistent',
+      tmpdir: os.tmpdir(),
+    })
     const removed: string[] = []
     for (const target of targets) {
       if (!existsSync(target)) continue
       rmSync(target, { recursive: true, force: true })
-      removed.push(path.basename(target))
+      removed.push(target)
     }
-    const remaining = targets
-      .filter((target) => existsSync(target))
-      .map((target) => path.basename(target))
+    const remaining = targets.filter((target) => existsSync(target))
     // A clone of a Linux guest needs a machine ID of its own.
     const reset =
       options.clone === true

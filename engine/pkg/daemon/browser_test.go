@@ -52,14 +52,21 @@ func TestLeaseSelector_Features(t *testing.T) {
 	}
 }
 
-// U21: IsZero names every field, and WithoutPlatform clears only the
-// platform.
+// U21: IsZero names every field but WaitSec, which picks no device, and
+// WithoutPlatform clears only the platform.
 func TestLeaseSelector_IsZero(t *testing.T) {
 	if !(LeaseSelector{}).IsZero() || (LeaseSelector{Features: []string{"gpu"}}).IsZero() {
 		t.Fatal("IsZero")
 	}
+	wait := 0
+	if !(LeaseSelector{WaitSec: &wait}).IsZero() {
+		t.Fatal("IsZero with WaitSec set")
+	}
 	v := reflect.ValueOf(&LeaseSelector{}).Elem()
 	for i := range v.NumField() {
+		if v.Type().Field(i).Name == "WaitSec" {
+			continue
+		}
 		var sel LeaseSelector
 		f := reflect.ValueOf(&sel).Elem().Field(i)
 		switch f.Kind() {

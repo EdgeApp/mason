@@ -2,6 +2,7 @@ import {
   BROWSER_COUNT_MAX,
   BROWSER_FEATURE_NAMES,
   BROWSER_SET_FEATURES,
+  BROWSER_SET_LABELS,
   BROWSER_SETS,
   type BrowserFeature,
   type BrowserProbe,
@@ -16,6 +17,9 @@ export class BrowsersRefusal extends Error {}
 
 /** Every set's browser count, 0 to 16; 0 is off. */
 export type BrowserSettings = BrowserCounts
+
+/** A pool machine with less life than this left offers no browser. */
+export const END_OF_LIFE_MS = 10 * 60_000
 
 /** A whole number of browsers a set may hold: 0 (off) to 16. */
 const isCount = (value: unknown): value is number =>
@@ -92,10 +96,96 @@ export function withdrawnSets(
   }))
 }
 
+/**
+ * The browsers of counts that serve a set: its own, and those of every
+ * more capable set whose features cover it, as the engine places a lease
+ * on the least capable free one. Above 0, the counts offer the set.
+ */
+export function servingCount(counts: BrowserCounts, set: BrowserSet): number {
+  const needs = BROWSER_SET_FEATURES[set]
+  let total = 0
+  for (const other of BROWSER_SETS)
+    if (needs.every((feature) => BROWSER_SET_FEATURES[other].includes(feature)))
+      total += counts[other]
+  return total
+}
+
+/**
+ * Takes up to `need` browsers serving a set out of `counts`, the least
+ * capable first, as the engine places a lease; returns how many it took.
+ */
+export function takeBrowsers(
+  counts: BrowserCounts,
+  set: BrowserSet,
+  need: number,
+): number {
+  const needs = BROWSER_SET_FEATURES[set]
+  let taken = 0
+  for (const other of BROWSER_SETS) {
+    if (taken >= need) break
+    if (
+      !needs.every((feature) => BROWSER_SET_FEATURES[other].includes(feature))
+    )
+      continue
+    const take = Math.min(counts[other], need - taken)
+    counts[other] -= take
+    taken += take
+  }
+  return taken
+}
+
 /** A list in a sentence: "a", "a and b", "a, b and c". */
-function sentenceList(items: string[]): string {
+export function sentenceList(items: string[]): string {
   if (items.length <= 1) return items[0] ?? ''
   return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
+}
+
+/** The features of sets, each once, least capable set's first. */
+export const featuresOf = (sets: BrowserSet[]): BrowserFeature[] => [
+  ...new Set(sets.flatMap((set) => BROWSER_SET_FEATURES[set])),
+]
+
+/** Sets' names in a sentence: "Generic and GPU". */
+export const setNames = (sets: BrowserSet[]): string =>
+  sentenceList(sets.map((set) => BROWSER_SET_LABELS[set]))
+
+/** Features' names in a sentence: "GPU and video decode". */
+export const featureNames = (features: BrowserFeature[]): string =>
+  sentenceList(features.map((feature) => BROWSER_FEATURE_NAMES[feature]))
+
+/**
+ * A browser pool's warning for a set it asks browsers of that its probe
+ * record (`supported`) does not support: the sheet's notice and its save's
+ * answer.
+ */
+export function probeWarning(
+  name: string,
+  set: BrowserSet,
+  supported: BrowserSet[],
+): string {
+  const browsers = `its ${BROWSER_SET_LABELS[set]} browsers will not be offered`
+  if (supported.length === 0)
+    return `The ${name} pool’s machines last found no browser, so ${browsers}`
+  const has = featuresOf(supported)
+  const lacks = BROWSER_SET_FEATURES[set].filter(
+    (feature) => !has.includes(feature),
+  )
+  return `The ${name} pool’s machines last offered ${setNames(supported)} only (no ${featureNames(lacks)}), so ${browsers}`
+}
+
+/**
+ * A saved browser pool's warnings: one for each set it asks browsers of
+ * that its probe record does not support. None before any record.
+ */
+export function probeWarnings(
+  name: string,
+  counts: BrowserCounts,
+  supported: BrowserSet[] | undefined,
+): string[] {
+  if (supported == null) return []
+  return BROWSER_SETS.filter(
+    (set) => counts[set] > 0 && !supported.includes(set),
+  ).map((set) => probeWarning(name, set, supported))
 }
 
 /**

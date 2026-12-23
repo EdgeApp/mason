@@ -23,10 +23,12 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
@@ -492,6 +494,44 @@ var featureFlag = dflag{Name: "feature", Kind: common.Slice,
 		return nil
 	}}
 
+// maxLeaseWait is --wait's longest: a Mason master's own limit on
+// select.waitSec.
+const maxLeaseWait = 30 * time.Minute
+
+// leaseWaitFlag is lease's --wait: how long a selector lease waits on a Mason
+// master for a browser pool machine to offer a matching browser.
+var leaseWaitFlag = dflag{Name: "wait", Kind: common.String,
+	Usage: "Mason master: how long a browser lease waits for a pool machine to offer a matching browser, from 0 (do not wait) to 30m (the master's default 10m); a hub ignores it",
+	Apply: func(o *daemonOpts, v string) error {
+		sec, err := leaseWaitSeconds(v)
+		if err != nil {
+			return err
+		}
+		o.lease.wait = &sec
+		return nil
+	}}
+
+// leaseWaitSeconds reads --wait: a duration (90s, 10m) or seconds, from 0
+// to 30m, rounded to the second.
+func leaseWaitSeconds(v string) (int, error) {
+	v = strings.TrimSpace(v)
+	var d time.Duration
+	if n, err := strconv.Atoi(v); err == nil {
+		// Checked before it is a duration, which a huge count would wrap.
+		if n < 0 || n > int(maxLeaseWait/time.Second) {
+			return 0, daemon.Errorf(daemon.CodeUsage, "--wait %q: from 0 to 30m", v)
+		}
+		d = time.Duration(n) * time.Second
+	} else if d, err = time.ParseDuration(v); err != nil {
+		return 0, daemon.Errorf(daemon.CodeUsage, "--wait %q: want a duration (90s, 10m) or seconds", v)
+	}
+	d = d.Round(time.Second)
+	if d < 0 || d > maxLeaseWait {
+		return 0, daemon.Errorf(daemon.CodeUsage, "--wait %q: from 0 to 30m", v)
+	}
+	return int(d / time.Second), nil
+}
+
 var leaseDescriptionFlag = common.StringFlag("description", "What the lease is for (up to 200 characters in listings)", nil,
 	func(o *daemonOpts, v string) { o.lease.description = v })
 
@@ -517,6 +557,7 @@ var leaseFlags = common.FlagSet(daemonSelectFlags, daemonSpawnFlags[:1], common.
 	common.StringFlag("appium-version", "Cloud: Appium 2 or 3 (default 3 on iOS 27 and later, else 2)", nil,
 		func(o *daemonOpts, v string) { o.lease.appiumVersion = v }),
 	ttlFlag("The lease's window: a duration (8h, 90m) or seconds (default the hub's, 8h or the device's maximum); using the lease never extends it"),
+	leaseWaitFlag,
 	leaseDescriptionFlag,
 	common.StringFlag("holder", "Who holds the lease, as listings show it (default user@host)", nil,
 		func(o *daemonOpts, v string) { o.lease.holder = v }),
@@ -541,8 +582,15 @@ lease on its own: without one, the hub answers LEASE_REQUIRED. Given
 --device while this client already holds a live lease on it, lease prints
 that one; --json prints the lease id for REST.
 
+Through a Mason master, a browser lease (--feature, or --platform web)
+that finds no free matching browser waits while the master starts a
+machine of a browser pool that offers one: up to --wait (default 10m;
+--wait 0 answers at once), printing "Waiting: <reason>" on stderr as the
+reason changes. --wait applies only to a selector lease.
+
   maestro-d lease --device <udid> --target-hub=hub.lan
-  maestro-d lease --platform ios --kind simulator --ttl 2h --target-hub=hub.lan --json`, leaseFlags),
+  maestro-d lease --platform ios --kind simulator --ttl 2h --target-hub=hub.lan --json
+  maestro-d lease --feature gpu --wait 15m --target-hub=hub.lan`, leaseFlags),
 	SkipFlagParsing: true,
 	Action:          withArgs(leaseFlags, runLease),
 }
@@ -551,6 +599,9 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 	o.lease.sel.Platform = o.Attach.Platform
 	if o.Device != "" && !o.lease.sel.WithoutPlatform().IsZero() {
 		return daemon.Errorf(daemon.CodeUsage, "lease: give --device or a selector (--kind, --name, --os, --hub, --feature, --boot), not both")
+	}
+	if o.Device != "" && o.lease.wait != nil {
+		return daemon.Errorf(daemon.CodeUsage, "--wait applies to a selector lease")
 	}
 	if o.Device == "" && o.lease.sel.IsZero() {
 		return daemon.Errorf(daemon.CodeUsage, "lease: give --device ID, or a selector: --platform, --kind, --name, --os, --hub, --feature")
@@ -606,6 +657,7 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		req.Device = id
 	} else {
 		sel := o.lease.sel
+		sel.WaitSec = o.lease.wait
 		req.Select = &sel
 		if strings.EqualFold(sel.Location, daemon.LocationCloud) {
 			spec, err := leaseCloudSpec(o)
@@ -623,7 +675,7 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		cfg := o.Attach
 		req.Attach = &cfg
 	}
-	res, err := c.AcquireLease(ctx, req)
+	res, err := acquireLease(ctx, c, req)
 	if err != nil {
 		return err
 	}
@@ -643,6 +695,79 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		rememberAttach(key, l.ID, o.Attach)
 	}
 	return printLease(o, l, info)
+}
+
+// leaseWaitNotFound is the code a Mason master's waits route answers for a
+// request id with no waiter (src/node/testDevices.ts).
+const leaseWaitNotFound daemon.Code = "NOT_FOUND"
+
+// leaseWaitPoll is how often a selector lease asks the master what it
+// waits on.
+var leaseWaitPoll = 5 * time.Second
+
+// acquireLease sends req under a request id of its own, kept across the
+// client's retries, so a retry after a dropped connection joins the lease
+// a Mason master already holds. For a selector lease, while the request
+// is open, it asks the master every leaseWaitPoll what the lease waits on
+// (GET /v1/leases/waits/{id}) and prints "Waiting: <reason>" on stderr
+// when the reason changes. It stops asking at the answer, and at any
+// refusal but NOT_FOUND or an unreachable daemon: a target that is not a
+// master has no such route. A NOT_FOUND never stops it while the request
+// is open: before any reason the master's first try is still running, and
+// after one a retry under the same id may not have reached its new wait
+// yet.
+func acquireLease(ctx context.Context, c *daemon.Client, req daemon.LeaseRequest) (*daemon.LeaseResult, error) {
+	id := uuid.New().String()
+	if req.Select == nil {
+		return c.AcquireLeaseKeyed(ctx, req, id)
+	}
+	pollCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pollLeaseWait(pollCtx, c, id)
+	}()
+	res, err := c.AcquireLeaseKeyed(ctx, req, id)
+	stop()
+	<-done
+	return res, err
+}
+
+// pollLeaseWait prints what the lease under request id waits on, as the
+// reason changes, until ctx ends or the master no longer answers it.
+func pollLeaseWait(ctx context.Context, c *daemon.Client, id string) {
+	t := time.NewTicker(leaseWaitPoll)
+	defer t.Stop()
+	last := ""
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		w, err := c.LeaseWait(ctx, id)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if isCode(err, daemon.CodeDaemonUnavailable) || isCode(err, daemon.CodePeerUnavailable) {
+				continue
+			}
+			// NOT_FOUND: the lease has no waiter at this moment (the
+			// master's first try is still running, or a retry under the
+			// same id has not reached its wait yet). The request is still
+			// open, so keep asking; acquireLease stops the polls when it
+			// answers.
+			if isCode(err, leaseWaitNotFound) {
+				continue
+			}
+			return
+		}
+		if w.Reason != "" && w.Reason != last {
+			last = w.Reason
+			common.Progress("Waiting: %s", w.Reason)
+		}
+	}
 }
 
 // featuresAreWeb gives a --feature selector with no --platform platform

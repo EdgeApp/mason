@@ -7,6 +7,7 @@ import type { Identity } from '../node/identity.js'
 import type { Link, MethodTable, Stream } from '../link/link.js'
 import { parseAddress } from '../link/network.js'
 import type {
+  BrowserCounts,
   DiscoveredDevice,
   PushedConditioner,
   WdaBuildRequest,
@@ -77,6 +78,7 @@ import {
   Pools,
   providerLabel,
   type CloudSetting,
+  type DrainAnswer,
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
@@ -161,7 +163,7 @@ import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
 import { MeshCa } from './meshCa.js'
-import { ClusterMesh, MeshRefusal, relayed } from './mesh.js'
+import { ClusterMesh, MeshRefusal, testMachineOf } from './mesh.js'
 import { MeshRelay, meshRelayMethods } from './meshRelay.js'
 import type {
   MeshMemberView,
@@ -178,7 +180,8 @@ import type { SystemLogTail } from '../node/systemLog.js'
 import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
-import { NodeDevices } from './nodeDevices.js'
+import { NodeDevices, type PoolBrowsers } from './nodeDevices.js'
+import { BrowserPools } from './browserPools.js'
 import {
   allowConditionerList,
   ConditionerRegistry,
@@ -415,6 +418,7 @@ export class Master {
   /** The workers' key replicas: `worker.sync`, and pushes on change. */
   readonly workerAuth: WorkerAuth
   readonly pools: Pools
+  readonly browserPools: BrowserPools
   /** The providers test machines are made in, in order. */
   readonly machineProviders: MachineProviders
   /** The pool of DNS/IP address pairs test machines can be given. */
@@ -513,7 +517,7 @@ export class Master {
         if (host.startsWith('nomac:') || host.startsWith('vm:'))
           return async (): Promise<Duplex> =>
             await this.pools.tunnel(host, port)
-        const machine = relayed({ host })
+        const machine = testMachineOf({ host })
         return machine == null
           ? undefined
           : async (): Promise<Duplex> => await this.relay.forward(machine, port)
@@ -883,8 +887,14 @@ export class Master {
       ...cloudArea(
         () => this.cloudAccounts.all(),
         (fingerprint) => this.vmHosts.named(fingerprint),
+        // Read at save time, once the pools are built.
+        (pool, browsers) => this.pools.liveMachines(pool, browsers),
       ),
-      changed: (): void => this.deviceFarm.changed(),
+      // Device Farm's push first, as before browser pools.
+      changed: (): void => {
+        this.deviceFarm.changed()
+        this.browserPools.cloudChanged()
+      },
     })
     this.settings.register(
       'testStorage',
@@ -1088,6 +1098,17 @@ export class Master {
       },
       shapedOnChanged: (): void => {
         this.conditioners.syncChanged()
+      },
+      // A browser pool machine's node offers its pool's browsers, none
+      // while it drains or near its end, with its leases capped to end
+      // before it does.
+      poolBrowsers: (fingerprint, push): PoolBrowsers | undefined =>
+        this.browserPools.poolBrowsers(fingerprint, push),
+      // A pool machine's finished probe is its pool's record.
+      probed: (fingerprint, probe): void => {
+        this.pools.recordProbe(fingerprint, probe)
+        // A wait whose every pool the record now rules out fails at once.
+        this.browserPools.want()
       },
       log: (line): void => (options.log ?? console.log)(line),
     })
@@ -1309,9 +1330,20 @@ export class Master {
         this.cloudAccounts.get(account)?.key,
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
-      // A machine held for a stage's Apple signing is in use, too.
+      // A machine held for a stage's Apple signing is in use, too, and so
+      // is a browser pool machine with a lease, or one the mesh view
+      // cannot vouch for.
       busy: (fingerprint): boolean =>
-        this.scheduler.busy(fingerprint) || this.scheduler.held(fingerprint),
+        this.scheduler.busy(fingerprint) ||
+        this.scheduler.held(fingerprint) ||
+        this.browserPools.holds(fingerprint),
+      // A browser pool machine drains before it retires.
+      drain: async (fingerprint): Promise<DrainAnswer> =>
+        await this.browserPools.drain(fingerprint),
+      browsers: (
+        fingerprint,
+      ): { offered: BrowserCounts; leased: BrowserCounts } | undefined =>
+        this.browserPools.machineBrowsers(fingerprint),
       vmHost: (fingerprint): RemoteVmHost | undefined =>
         this.vmHosts.get(fingerprint),
       vmHostBackend: (fingerprint): string | undefined =>
@@ -1331,6 +1363,16 @@ export class Master {
       },
       log: (line): void => console.log(line),
       afterPass: (): void => this.deviceFarm.gate(),
+      // The node is a pool's now: its browsers come from the pool.
+      paired: (fingerprint): void => {
+        if (this.stopped) return
+        this.nodeDevices.schedulePush(fingerprint)
+        // Its browsers are read soon.
+        this.browserPools.paired()
+        // A probe its engine reported before its row named it a pool's.
+        const probe = this.nodeDevices.finishedProbe(fingerprint)
+        if (probe != null) this.pools.recordProbe(fingerprint, probe)
+      },
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
@@ -1342,6 +1384,17 @@ export class Master {
       },
     })
     this.cloudSpend.register(this.pools.spendSource())
+    // The browsers of the pools' machines, and the leases waiting for one;
+    // serve.ts attaches the master's engine.
+    this.browserPools = new BrowserPools({
+      pools: this.pools,
+      registry: this.registry,
+      nodeDevices: this.nodeDevices,
+      now: (): number => this.database.now(),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      // A waiting lease's caller is read again before each try.
+      actorNow: (actor): Actor | undefined => this.keys.current(actor),
+    })
     // A pool machine's events reach the stages and setups waiting on its pool.
     this.pools.events.add((event) => {
       this.scheduler.poolEvent(event)
@@ -1422,6 +1475,12 @@ export class Master {
       forward: async (machine, port): Promise<Duplex> =>
         await this.relay.forward(machine, port),
       machines: this.testMachines,
+      vms: {
+        tunnel: async (host, port): Promise<Duplex> =>
+          await this.pools.tunnel(host, port),
+        hostOf: (host): string | undefined => this.pools.vmHostOf(host),
+      },
+      registry: this.registry,
       ...(options.meshPort == null ? {} : { meshPort: options.meshPort }),
       ...(options.meshHost == null ? {} : { meshHost: options.meshHost }),
       log: (line): void => (this.options.log ?? console.log)(line),
@@ -1988,6 +2047,9 @@ export class Master {
 
   async stop(): Promise<void> {
     this.stopped = true
+    // Before the pools and Device Farm stop: no pass asks it for a
+    // refresh after this, and it awaits no engine read.
+    this.browserPools.stop()
     // A team setup that finishes may start the app IDs' setups.
     while (this.appleSetups.size > 0) await Promise.all([...this.appleSetups])
     await this.forwarder.close()
@@ -2397,7 +2459,7 @@ export class Master {
         // a live machine the caller may reach.
         let machine: string | undefined
         try {
-          machine = relayed(parseAddress(address))
+          machine = testMachineOf(parseAddress(address))
         } catch {
           // The pairing itself reports an address that does not parse.
         }

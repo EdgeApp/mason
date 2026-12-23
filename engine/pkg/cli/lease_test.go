@@ -701,3 +701,346 @@ func TestTargetNode_UnknownNode(t *testing.T) {
 		t.Errorf("lease --platform: exit %d %q, select %v", code, errOut, sel)
 	}
 }
+
+// leaseMaster is an httptest Mason master for a browser lease: it holds a
+// selector lease's POST for hold, or until its waits route has answered
+// every one of reasons, and answers GET leases/waits/<id> with the next
+// reason ("" none yet, "503" a restarting engine, "404" no waiter at that
+// moment), unless noWaits, when
+// that route is a daemon's "no route" (or notFound: the master's 404).
+type leaseMaster struct {
+	url, pin string
+	hold     time.Duration
+	reasons  []string
+	noWaits  bool
+	notFound bool
+	// drop cuts the connection of the first POST leases.
+	drop bool
+
+	mu      sync.Mutex
+	posts   []nodeRequest
+	waits   []string
+	served  int
+	dropped bool
+}
+
+func newLeaseMaster(t *testing.T, m *leaseMaster) *leaseMaster {
+	t.Helper()
+	reply := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		path := strings.TrimPrefix(r.URL.Path, nodePrefix)
+		ok := daemon.Envelope{OK: true}
+		switch {
+		case r.Method == http.MethodGet && path == "/status":
+			reply(w, daemon.StatusResult{Envelope: ok, Daemon: daemon.Info{Name: "scratch", Hub: "scratch"}})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/devices/"):
+			id := strings.TrimPrefix(path, "/devices/")
+			reply(w, daemon.DeviceResult{Envelope: ok, Device: daemon.DeviceInfo{ID: id, Platform: "web", Kind: "browser", Ready: true}})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/leases/waits/"):
+			m.mu.Lock()
+			m.waits = append(m.waits, strings.TrimPrefix(path, "/leases/waits/"))
+			reason := ""
+			if m.served < len(m.reasons) {
+				reason = m.reasons[m.served]
+			}
+			m.served++
+			m.mu.Unlock()
+			switch {
+			case m.noWaits:
+				daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "%s", daemon.NoRouteMessage(r.Method, "/v1"+path)))
+			case m.notFound:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"ok":false,"error":{"code":"NOT_FOUND","message":"No browser lease of yours waits under that request id"}}`)
+			case reason == "503":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case reason == "404":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"ok":false,"error":{"code":"NOT_FOUND","message":"No browser lease of yours waits under that request id"}}`)
+			default:
+				reply(w, map[string]any{"ok": true, "wait": map[string]any{"set": "gpu", "reason": reason, "pool": "do-browsers",
+					"waitedSec": 5, "deadline": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}})
+			}
+		case r.Method == http.MethodPost && path == "/leases":
+			m.mu.Lock()
+			m.posts = append(m.posts, nodeRequest{r.Method, r.URL.Path, r.Header.Clone(), body})
+			drop := m.drop && !m.dropped
+			m.dropped = m.dropped || drop
+			m.mu.Unlock()
+			if drop {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+				return
+			}
+			var req daemon.LeaseRequest
+			_ = json.Unmarshal(body, &req)
+			if req.Select != nil {
+				end := time.Now().Add(m.hold)
+				for time.Now().Before(end) || m.servedCount() < len(m.reasons) {
+					if time.Since(end) > 10*time.Second {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			device := req.Device
+			if device == "" {
+				device = "browser-gpu-1@m-1"
+			}
+			reply(w, daemon.LeaseResult{Envelope: ok, Lease: daemon.Lease{ID: "L-1", Device: device, Holder: "key:1",
+				ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+				Device: &daemon.DeviceInfo{ID: device, Platform: "web", Kind: "browser", Ready: true, Attached: true}})
+		default:
+			daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "unexpected %s %s", r.Method, r.URL.Path))
+		}
+	}))
+	t.Cleanup(hs.Close)
+	m.url = hs.URL
+	m.pin = tlspin.Of(hs.Certificate().RawSubjectPublicKeyInfo)
+	return m
+}
+
+func (m *leaseMaster) servedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.served
+}
+
+// sent is every POST leases body and its X-Maestro-Request-Id, and every
+// id the waits route was asked for.
+func (m *leaseMaster) sent() (bodies [][]byte, ids, waits []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.posts {
+		bodies = append(bodies, p.body)
+		ids = append(ids, p.header.Get(daemon.HeaderRequestID))
+	}
+	return bodies, ids, slices.Clone(m.waits)
+}
+
+// leaseMasterApp is mason with --target scratch at m.
+func leaseMasterApp(t *testing.T, m *leaseMaster) func(args ...string) (string, string, int) {
+	t.Helper()
+	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
+	app := NewApp(meshBrand(&meshEntry{url: m.url, pin: m.pin}))
+	// NewApp sets the process's brand: put maestro-d's back for the tests after.
+	t.Cleanup(func() { NewApp(MaestroD) })
+	return func(args ...string) (string, string, int) {
+		return runApp(t, app, append([]string{"lease", "--target", "scratch"}, args...)...)
+	}
+}
+
+func fastLeaseWaitPoll(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := leaseWaitPoll
+	leaseWaitPoll = d
+	t.Cleanup(func() { leaseWaitPoll = old })
+}
+
+// A master that holds the lease 6 s is asked what it waits on at 5 s,
+// under the lease's own request id, and the CLI prints the reason; the
+// lease then lands. --wait 15m is sent as select.waitSec 900.
+func TestLeaseWait_MasterHoldsTheLease(t *testing.T) {
+	m := newLeaseMaster(t, &leaseMaster{hold: 6 * time.Second, reasons: []string{"Starting 1 do-browsers machine"}})
+	lease := leaseMasterApp(t, m)
+	out, errOut, code := lease("--feature", "gpu", "--wait", "15m")
+	if code != 0 || !strings.Contains(out, "browser-gpu-1@m-1 leased") {
+		t.Fatalf("exit %d %q %q", code, out, errOut)
+	}
+	if strings.Count(errOut, "Waiting: ") != 1 || !strings.Contains(errOut, "Waiting: Starting 1 do-browsers machine\n") {
+		t.Errorf("stderr %q", errOut)
+	}
+	bodies, ids, waits := m.sent()
+	if len(bodies) != 1 || ids[0] == "" || len(waits) != 1 || waits[0] != ids[0] {
+		t.Fatalf("posts %d ids %v waits %v", len(bodies), ids, waits)
+	}
+	if sel := selectorOf(t, bodies[0]); sel["waitSec"] != float64(900) || sel["platform"] != "web" {
+		t.Errorf("select %v", sel)
+	}
+}
+
+// A reason is printed once, when it changes; a poll with no reason yet,
+// and one the restarting engine answers 503, print nothing and the polls
+// go on.
+func TestLeaseWait_PrintsEachNewReason(t *testing.T) {
+	fastLeaseWaitPoll(t, 20*time.Millisecond)
+	m := newLeaseMaster(t, &leaseMaster{reasons: []string{"", "503", "Starting 1 pve-browsers machine",
+		"Starting 1 pve-browsers machine", "Waiting for a pve-browsers machine to start"}})
+	lease := leaseMasterApp(t, m)
+	_, errOut, code := lease("--platform", "web", "--json")
+	want := "Waiting: Starting 1 pve-browsers machine\nWaiting: Waiting for a pve-browsers machine to start\n"
+	if code != 0 || !strings.Contains(errOut, want) || strings.Count(errOut, "Waiting: ") != 2 {
+		t.Errorf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+// --wait sends select.waitSec in seconds, 0 included; without --wait the
+// body has no waitSec key, so the master applies its default.
+func TestLeaseWait_SendsWaitSecOnlyWhenGiven(t *testing.T) {
+	m := newLeaseMaster(t, &leaseMaster{})
+	lease := leaseMasterApp(t, m)
+	for _, c := range []struct {
+		wait string
+		want string
+	}{{"0", `"waitSec":0`}, {"0s", `"waitSec":0`}, {"90", `"waitSec":90`}, {"1m30s", `"waitSec":90`}, {"30m", `"waitSec":1800`}, {"", ""}} {
+		args := []string{"--feature", "gpu"}
+		if c.wait != "" {
+			args = append(args, "--wait", c.wait)
+		}
+		if _, _, code := lease(args...); code != 0 {
+			t.Fatalf("--wait %q: exit %d", c.wait, code)
+		}
+		bodies, _, _ := m.sent()
+		body := string(bodies[len(bodies)-1])
+		if c.want == "" && strings.Contains(body, "waitSec") || c.want != "" && !strings.Contains(body, c.want) {
+			t.Errorf("--wait %q sent %s", c.wait, body)
+		}
+	}
+}
+
+// --wait out of range, not a duration, or with --device is USAGE, before
+// any lease request.
+func TestLeaseWait_Refusals(t *testing.T) {
+	m := newLeaseMaster(t, &leaseMaster{})
+	lease := leaseMasterApp(t, m)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--feature", "gpu", "--wait", "31m"}, `--wait "31m": from 0 to 30m`},
+		{[]string{"--feature", "gpu", "--wait", "1801"}, `--wait "1801": from 0 to 30m`},
+		// A count that would wrap a duration to under a second.
+		{[]string{"--feature", "gpu", "--wait", "18446744074"}, `--wait "18446744074": from 0 to 30m`},
+		{[]string{"--feature", "gpu", "--wait=-1"}, `--wait "-1": from 0 to 30m`},
+		{[]string{"--feature", "gpu", "--wait=-1s"}, `--wait "-1s": from 0 to 30m`},
+		{[]string{"--feature", "gpu", "--wait", "soon"}, `--wait "soon": want a duration (90s, 10m) or seconds`},
+		{[]string{"--device", "browser-gpu-1@m-1", "--wait", "1m"}, "--wait applies to a selector lease"},
+		{[]string{"--device", "browser-gpu-1@m-1", "--wait", "0"}, "--wait applies to a selector lease"},
+		{[]string{"--wait", "1m"}, "give --device ID, or a selector"},
+	} {
+		_, errOut, code := lease(c.args...)
+		if code != 2 || !strings.Contains(errOut, c.want) {
+			t.Errorf("%v: exit %d %q", c.args, code, errOut)
+		}
+	}
+	if bodies, _, _ := m.sent(); len(bodies) != 0 {
+		t.Errorf("%d lease requests were sent", len(bodies))
+	}
+}
+
+// A lease by device goes under a request id too, and never asks the
+// waits route.
+func TestLeaseWait_DeviceLeaseHasAnIDAndNoPolls(t *testing.T) {
+	fastLeaseWaitPoll(t, 10*time.Millisecond)
+	m := newLeaseMaster(t, &leaseMaster{})
+	lease := leaseMasterApp(t, m)
+	if _, errOut, code := lease("--device", "browser-gpu-1@m-1"); code != 0 {
+		t.Fatalf("exit %d %q", code, errOut)
+	}
+	bodies, ids, waits := m.sent()
+	if len(bodies) != 1 || ids[0] == "" || len(waits) != 0 || strings.Contains(string(bodies[0]), "waitSec") {
+		t.Errorf("bodies %q ids %v waits %v", bodies, ids, waits)
+	}
+}
+
+// A connection dropped while the master holds the lease is sent again
+// under the same request id, which the waits route is asked for too.
+func TestLeaseWait_DroppedConnectionKeepsTheID(t *testing.T) {
+	fastLeaseWaitPoll(t, 100*time.Millisecond)
+	m := newLeaseMaster(t, &leaseMaster{drop: true, hold: 700 * time.Millisecond, reasons: []string{"Starting 1 do-browsers machine"}})
+	lease := leaseMasterApp(t, m)
+	out, errOut, code := lease("--feature", "gpu", "--wait", "5m")
+	if code != 0 || !strings.Contains(out, "leased") || !strings.Contains(errOut, "Waiting: Starting 1 do-browsers machine") {
+		t.Fatalf("exit %d %q %q", code, out, errOut)
+	}
+	bodies, ids, waits := m.sent()
+	if len(bodies) != 2 || ids[0] == "" || ids[0] != ids[1] || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatalf("ids %v bodies %q", ids, bodies)
+	}
+	for _, w := range waits {
+		if w != ids[0] {
+			t.Errorf("waits asked for %q, the lease went as %q", w, ids[0])
+		}
+	}
+	// Two leases take two ids.
+	if _, _, code := lease("--feature", "gpu"); code != 0 {
+		t.Fatalf("second lease: exit %d", code)
+	}
+	if _, ids, _ := m.sent(); len(ids) != 3 || ids[2] == ids[0] {
+		t.Errorf("ids %v", ids)
+	}
+}
+
+// A target that is not a master answers the waits route "no route": the
+// CLI asks once, prints nothing, and the lease still lands.
+func TestLeaseWait_StopsWithoutTheWaitsRoute(t *testing.T) {
+	fastLeaseWaitPoll(t, 20*time.Millisecond)
+	m := newLeaseMaster(t, &leaseMaster{noWaits: true, hold: 400 * time.Millisecond})
+	lease := leaseMasterApp(t, m)
+	out, errOut, code := lease("--feature", "gpu")
+	_, _, waits := m.sent()
+	if code != 0 || !strings.Contains(out, "leased") || strings.Contains(errOut, "Waiting") || len(waits) != 1 {
+		t.Errorf("exit %d %q %q, %d waits reads", code, out, errOut, len(waits))
+	}
+}
+
+// A NOT_FOUND before any reason is the master's first try still running,
+// with no waiter yet: the polls go on, printing nothing, until the lease
+// answers.
+func TestLeaseWait_NotFoundBeforeAReasonKeepsAsking(t *testing.T) {
+	fastLeaseWaitPoll(t, 20*time.Millisecond)
+	m := newLeaseMaster(t, &leaseMaster{notFound: true, hold: 400 * time.Millisecond})
+	lease := leaseMasterApp(t, m)
+	out, errOut, code := lease("--feature", "gpu")
+	_, _, waits := m.sent()
+	if code != 0 || !strings.Contains(out, "leased") || strings.Contains(errOut, "Waiting") || len(waits) < 3 {
+		t.Errorf("exit %d %q %q, %d waits reads", code, out, errOut, len(waits))
+	}
+}
+
+// A NOT_FOUND after a reason (a retry under the same id that has not
+// reached its new wait yet) does not stop the polls while the lease is
+// open: a later reason is printed too.
+func TestLeaseWait_NotFoundAfterAReasonKeepsAsking(t *testing.T) {
+	fastLeaseWaitPoll(t, 20*time.Millisecond)
+	m := newLeaseMaster(t, &leaseMaster{reasons: []string{"Starting 1 do-browsers machine", "404", "404",
+		"Waiting for a do-browsers machine to start"}})
+	lease := leaseMasterApp(t, m)
+	out, errOut, code := lease("--feature", "gpu", "--wait", "5m")
+	want := "Waiting: Starting 1 do-browsers machine\nWaiting: Waiting for a do-browsers machine to start\n"
+	if code != 0 || !strings.Contains(out, "leased") || !strings.Contains(errOut, want) {
+		t.Errorf("exit %d %q, stderr %q", code, out, errOut)
+	}
+}
+
+// lease --help describes --wait; reserve takes no --wait.
+func TestLeaseWait_Help(t *testing.T) {
+	t.Cleanup(func() { NewApp(MaestroD) })
+	for _, b := range []Brand{MaestroD, masonBrand} {
+		help := appHelp(t, b, "lease")
+		for _, want := range []string{"--wait", "from 0 (do not wait) to 30m", `printing "Waiting: <reason>" on stderr`, "--wait applies only to a selector lease"} {
+			if !strings.Contains(help, want) {
+				t.Errorf("%s lease --help lacks %q", b.Name, want)
+			}
+		}
+		if help := appHelp(t, b, "reserve"); strings.Contains(help, "--wait") {
+			t.Errorf("%s reserve --help names --wait", b.Name)
+		}
+	}
+}
+
+// The selector's IsZero and String ignore WaitSec.
+func TestLeaseSelector_WaitSecIsNotAChoice(t *testing.T) {
+	zero := 0
+	sel := daemon.LeaseSelector{WaitSec: &zero}
+	if !sel.IsZero() || sel.String() != "{}" {
+		t.Errorf("IsZero %v String %q", sel.IsZero(), sel.String())
+	}
+}

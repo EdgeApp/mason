@@ -114,14 +114,14 @@ export class FakeResizeObserver {
     this.targets.clear()
     resizeObservers.delete(this)
   }
-  /** Reports `target` at `height` px to this observer, if it watches it. */
-  trigger(target: Element, height = 0): void {
+  /** Reports `target` at `height` (and `width`) px to this observer, if it watches it. */
+  trigger(target: Element, height = 0, width = 0): void {
     if (!this.targets.has(target)) return
     const entry = {
       target,
-      contentRect: { height, width: 0, x: 0, y: 0, top: 0, left: 0 },
-      borderBoxSize: [{ blockSize: height, inlineSize: 0 }],
-      contentBoxSize: [{ blockSize: height, inlineSize: 0 }],
+      contentRect: { height, width, x: 0, y: 0, top: 0, left: 0 },
+      borderBoxSize: [{ blockSize: height, inlineSize: width }],
+      contentBoxSize: [{ blockSize: height, inlineSize: width }],
       devicePixelContentBoxSize: [],
     } as unknown as ResizeObserverEntry
     this.callback([entry], this as unknown as ResizeObserver)
@@ -131,9 +131,14 @@ export class FakeResizeObserver {
 /** Every live FakeResizeObserver. */
 export const resizeObservers = new Set<FakeResizeObserver>()
 
-/** Reports `target` at `height` px to every observer watching it. */
-export function triggerResize(target: Element, height: number): void {
-  for (const observer of [...resizeObservers]) observer.trigger(target, height)
+/** Reports `target` at `height` (and `width`) px to every observer watching it. */
+export function triggerResize(
+  target: Element,
+  height: number,
+  width = 0,
+): void {
+  for (const observer of [...resizeObservers])
+    observer.trigger(target, height, width)
 }
 
 /** Puts the shared stub back on the window and globalThis. */

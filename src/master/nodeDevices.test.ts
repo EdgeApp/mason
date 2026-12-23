@@ -40,6 +40,7 @@ import {
   NodeDevices,
   NodeDevicesRefusal,
   PUSH_DEBOUNCE_MS,
+  type PoolBrowsers,
 } from './nodeDevices.js'
 import type { NodeRecord, NodeRegistry } from './nodes.js'
 import { localOperator, type Actor } from './roles.js'
@@ -157,7 +158,11 @@ const conditionerOption: ConstructorParameters<
 }
 
 function unit(
-  options: { wda?: ConstructorParameters<typeof NodeDevices>[0]['wda'] } = {},
+  options: {
+    wda?: ConstructorParameters<typeof NodeDevices>[0]['wda']
+    poolBrowsers?: ConstructorParameters<typeof NodeDevices>[0]['poolBrowsers']
+    probed?: ConstructorParameters<typeof NodeDevices>[0]['probed']
+  } = {},
 ): Unit {
   const database = new MasterDatabase(
     new DatabaseSync(path.join(root('nd-unit-'), 'master.sqlite')),
@@ -200,6 +205,10 @@ function unit(
       shapedOnChanges.count++
     },
     ...(options.wda == null ? {} : { wda: options.wda }),
+    ...(options.poolBrowsers == null
+      ? {}
+      : { poolBrowsers: options.poolBrowsers }),
+    ...(options.probed == null ? {} : { probed: options.probed }),
   })
   holder.devices = devices
   devices.listen()
@@ -2603,5 +2612,280 @@ describe('Node device configuration on the master', function () {
       )
       setFakeBrowsers(home('w1'), undefined)
     })
+  })
+})
+
+describe('A pool-owned node’s browsers', function () {
+  this.timeout(30_000)
+  const ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const PROBE = {
+    state: 'ok',
+    source: 'chrome',
+    browser: 'Chrome/158.0.7300.0',
+    gpu: false,
+    videoDecode: false,
+    hevc: false,
+    checkedAt: '2026-12-18T12:00:00Z',
+  }
+  /** A unit whose `mldsa65:m1` is the pool's while `owned` names it. */
+  const owning = (): { u: Unit; owned: Map<string, PoolBrowsers> } => {
+    const owned = new Map<string, PoolBrowsers>()
+    const u = unit({ poolBrowsers: (fingerprint) => owned.get(fingerprint) })
+    return { u, owned }
+  }
+
+  it('hands on each finished probe once: not a checking one, not a report that repeats it, and a throw is logged', async () => {
+    const probed: string[] = []
+    let fail = false
+    const u = unit({
+      probed: (fingerprint, probe): void => {
+        if (fail) throw new Error('the database is locked')
+        probed.push(`${fingerprint} ${probe.state} ${probe.checkedAt}`)
+      },
+    })
+    const link = await u.connect('mldsa65:m1')
+    const report = (browsers?: unknown): void =>
+      u.devices.methods().events['testDevices.discovered']!(
+        { devices: [], ...(browsers == null ? {} : { browsers }) },
+        link as unknown as Link,
+      )
+    report({ ...PROBE, state: 'checking', checkedAt: undefined })
+    assert.deepEqual(probed, [])
+    report(PROBE)
+    report(PROBE)
+    // A check that runs beside the last result is not a new probe.
+    report({ ...PROBE, state: 'checking' })
+    report(PROBE)
+    assert.deepEqual(probed, [`mldsa65:m1 ok ${PROBE.checkedAt}`])
+    assert.equal(
+      u.devices.finishedProbe('mldsa65:m1')?.checkedAt,
+      PROBE.checkedAt,
+    )
+    // The next finished probe, whatever it found.
+    const later = { ...PROBE, checkedAt: '2026-12-18T12:05:00Z' }
+    report(later)
+    const failed = {
+      ...PROBE,
+      state: 'failed',
+      browser: undefined,
+      error: 'Chrome crashed',
+      checkedAt: '2026-12-18T12:10:00Z',
+    }
+    report(failed)
+    assert.deepEqual(probed, [
+      `mldsa65:m1 ok ${PROBE.checkedAt}`,
+      `mldsa65:m1 ok ${later.checkedAt}`,
+      `mldsa65:m1 failed ${failed.checkedAt}`,
+    ])
+    // A report with no probe forgets it: the next one is handed on again.
+    report()
+    assert.equal(u.devices.finishedProbe('mldsa65:m1'), undefined)
+    report(failed)
+    assert.equal(probed.length, 4)
+    // A throw is logged, and the report is still taken.
+    fail = true
+    report(later)
+    assert(
+      u.logs.includes(
+        "Recording mldsa65:m1's browser probe failed: the database is locked",
+      ),
+      u.logs.join('\n'),
+    )
+    assert.equal(u.devices.browsersView('mldsa65:m1').probe?.state, 'ok')
+    u.devices.stop()
+  })
+
+  it('pushes its pool’s counts in place of its own, and its view names the pool', async () => {
+    const { u, owned } = owning()
+    const link = await u.connect('mldsa65:m1')
+    // Its own settings, saved before a pool owned it, stay stored.
+    u.devices.setBrowsers(manager, 'mldsa65:m1', { sets: { generic: 3 } })
+    owned.set('mldsa65:m1', {
+      pool: 'pve-browsers',
+      counts: { ...ZERO, generic: 2, gpu: 1 },
+    })
+    u.devices.methods().events['testDevices.discovered']!(
+      { devices: [], browsers: PROBE },
+      link as unknown as Link,
+    )
+    const config = u.devices.configFor('mldsa65:m1', 3)
+    assert.deepEqual(config.browsers, { ...ZERO, generic: 2, gpu: 1 })
+    // The cluster's lease cap, with no cap of the pool's.
+    assert.equal(config.engine.leaseMaxSeconds, 28800)
+    const view = u.devices.browsersView('mldsa65:m1')
+    assert.equal(view.pool, 'pve-browsers')
+    assert.deepEqual(view.sets, { ...ZERO, generic: 2, gpu: 1 })
+    // Its engine withdraws the GPU browser its probe does not detect.
+    assert.equal(view.total, 2)
+    assert.deepEqual(view.withdrawn, [
+      { set: 'gpu', count: 1, missing: ['gpu'] },
+    ])
+    assert.equal(u.devices.view('mldsa65:m1').browsers, 2)
+    // As the page reads it.
+    assert.equal(
+      asNodeBrowsersView(JSON.parse(JSON.stringify(view))).pool,
+      'pve-browsers',
+    )
+    // The push itself carries them.
+    u.devices.schedulePush('mldsa65:m1')
+    await sleep(PUSH_DEBOUNCE_MS + 150)
+    assert.deepEqual(u.pushes(link).at(-1)!.browsers, {
+      ...ZERO,
+      generic: 2,
+      gpu: 1,
+    })
+    // A pool's cap lowers the cluster's, never raises it.
+    owned.set('mldsa65:m1', {
+      ...owned.get('mldsa65:m1')!,
+      leaseMaxSeconds: 600,
+    })
+    assert.equal(
+      u.devices.configFor('mldsa65:m1', 4).engine.leaseMaxSeconds,
+      600,
+    )
+    owned.set('mldsa65:m1', {
+      ...owned.get('mldsa65:m1')!,
+      leaseMaxSeconds: 100_000,
+    })
+    assert.equal(
+      u.devices.configFor('mldsa65:m1', 5).engine.leaseMaxSeconds,
+      28800,
+    )
+    // No longer the pool's: its own settings come back.
+    owned.delete('mldsa65:m1')
+    assert.deepEqual(u.devices.configFor('mldsa65:m1', 6).browsers, {
+      ...ZERO,
+      generic: 3,
+    })
+    assert.equal('pool' in u.devices.browsersView('mldsa65:m1'), false)
+    u.devices.stop()
+  })
+
+  it('caps a pool node’s leases at its pool’s cap and its reservations at a 60 s lead, under the cluster’s, and asks for its counts as a push only when it pushes', async () => {
+    const asked: Array<[string, boolean]> = []
+    const u = unit({
+      poolBrowsers: (fingerprint, push) => {
+        asked.push([fingerprint, push === true])
+        return fingerprint === 'mldsa65:m1'
+          ? {
+              pool: 'pve-browsers',
+              counts: { ...ZERO, generic: 2 },
+              leaseMaxSeconds: 7200 - 480,
+              reservationLeadSeconds: 60,
+            }
+          : undefined
+      },
+    })
+    const link = await u.connect('mldsa65:m1')
+    await sleep(PUSH_DEBOUNCE_MS + 150)
+    const pushed = u.pushes(link).at(-1)!
+    assert.equal(pushed.engine.leaseMaxSeconds, 6720)
+    assert.equal(pushed.engine.reservationLeadSeconds, 60)
+    // Its view reads the counts, not as a push.
+    asked.length = 0
+    u.devices.browsersView('mldsa65:m1')
+    assert.deepEqual(asked, [['mldsa65:m1', false]])
+    asked.length = 0
+    u.devices.configFor('mldsa65:m1', 9)
+    assert.deepEqual(asked, [['mldsa65:m1', true]])
+    // Another node keeps the cluster's lead.
+    assert.equal(
+      u.devices.configFor('mldsa65:w', 1).engine.reservationLeadSeconds,
+      86400,
+    )
+    u.devices.stop()
+  })
+
+  it('answers pushApplied true only when the node applied this push’s revision', async () => {
+    let mode: 'apply' | 'stale' | 'refuse' | 'closed' | 'old' = 'apply'
+    const u = unit()
+    // Not linked, so not ready: nothing is pushed.
+    assert.equal(await u.devices.pushApplied('mldsa65:m1'), false)
+    const link = await u.connect('mldsa65:m1', (method, params) => {
+      if (method !== 'testDevices.config')
+        return method === 'testDevices.seed' ? { seed: null } : { ended: [] }
+      const revision = (params as TestDevicesConfig).revision
+      if (mode === 'refuse') throw new Error('the config did not validate')
+      if (mode === 'closed') throw new LinkError('closed', 'closed')
+      if (mode === 'old')
+        throw new LinkError('testDevices.config is not allowed', 'not_allowed')
+      return {
+        revision: mode === 'stale' ? revision - 1 : revision,
+        appliedAt: 1234,
+        ...(mode === 'apply' ? { warning: 'computer.json was left' } : {}),
+      }
+    })
+    await sleep(PUSH_DEBOUNCE_MS + 150)
+    const before = u.pushes(link).length
+    assert.equal(await u.devices.pushApplied('mldsa65:m1'), true)
+    // It pushes at once, not after the debounce.
+    assert.equal(u.pushes(link).length, before + 1)
+    for (const answer of ['stale', 'refuse', 'closed', 'old'] as const) {
+      mode = answer
+      assert.equal(await u.devices.pushApplied('mldsa65:m1'), false, answer)
+    }
+    // A refused push is recorded as the node's applied error.
+    mode = 'refuse'
+    await u.devices.pushApplied('mldsa65:m1')
+    assert.equal(
+      u.devices.browsersView('mldsa65:m1').applied?.error,
+      'the config did not validate',
+    )
+    // No open link.
+    mode = 'apply'
+    u.registry.links.delete('mldsa65:m1')
+    assert.equal(await u.devices.pushApplied('mldsa65:m1'), false)
+    u.devices.stop()
+  })
+
+  it('withdraws every browser once its pool is gone (zero counts), still naming the pool', async () => {
+    const { u, owned } = owning()
+    await u.connect('mldsa65:m1')
+    owned.set('mldsa65:m1', { pool: 'gone', counts: { ...ZERO } })
+    const config = u.devices.configFor('mldsa65:m1', 1)
+    // No browsers block: the engine's config.json lists none.
+    assert.equal(config.browsers, undefined)
+    const view = u.devices.browsersView('mldsa65:m1')
+    assert.deepEqual([view.pool, view.total, view.sets], ['gone', 0, ZERO])
+    u.devices.stop()
+  })
+
+  it('refuses a PUT of its browsers with 409, saving nothing; another node keeps its PUT', async () => {
+    const { u, owned } = owning()
+    const link = await u.connect('mldsa65:m1')
+    await u.connect('mldsa65:w')
+    owned.set('mldsa65:m1', {
+      pool: 'pve-browsers',
+      counts: { ...ZERO, generic: 2 },
+    })
+    const pushes = u.pushes(link).length
+    assert.throws(
+      () =>
+        u.devices.setBrowsers(manager, 'mldsa65:m1', {
+          sets: { generic: 1 },
+        }),
+      (error: unknown) =>
+        error instanceof NodeDevicesRefusal &&
+        error.status === 409 &&
+        error.message ===
+          'm1 takes its browsers from the pve-browsers pool; change the pool',
+    )
+    assert.equal(
+      u.database.db
+        .prepare(
+          "SELECT count(*) n FROM audit WHERE target='mldsa65:m1/browsers'",
+        )
+        .get()!.n,
+      0,
+    )
+    await sleep(PUSH_DEBOUNCE_MS + 150)
+    assert.equal(u.pushes(link).length, pushes)
+    // A node no pool owns.
+    const saved = u.devices.setBrowsers(manager, 'mldsa65:w', {
+      sets: { generic: 1 },
+    })
+    assert.equal(saved.total, 1)
+    assert.equal('pool' in saved, false)
+    u.devices.stop()
   })
 })

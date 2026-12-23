@@ -563,6 +563,16 @@ describe('Motion pieces', () => {
       value(ghost, 'animation'),
       'm-fade-out var(--m-dur-instant) var(--m-ease-exit) forwards',
     )
+    // Put back as a ghost, content already on screen replays none of the
+    // fade-ins inside it (an .m-arrive value, a nested swap, a nested
+    // Resize's child, under Reduce Motion too), while a nested ghost fades.
+    assert.equal(
+      declared(
+        '.m-resize > [data-ghost] .m-arrive:not([data-ghost]), .m-resize > [data-ghost] .m-swap:not([data-ghost]), .m-resize > [data-ghost] .m-resize > :not([data-ghost])',
+        'animation',
+      ),
+      'none',
+    )
     assert.equal(declared('.m-grow, .m-resize', 'transition', REDUCED), 'none')
     // The snapped height clips a taller ghost while it fades out.
     assert.equal(

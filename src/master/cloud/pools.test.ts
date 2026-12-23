@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   writeFileSync,
@@ -25,16 +26,42 @@ import {
   type CloudProvider,
 } from './digitalocean.js'
 import {
+  ALLOW_CHROMIUM_USERNS,
   cloudArea,
+  INSTALL_BROWSER_LIBS,
   INSTALL_GIT,
+  isBrowserPool,
   Pools,
+  probeRuledOut,
   providerLabel,
   refusalBackoff,
   type CloudSetting,
+  type DrainAnswer,
+  type LiveMachines,
   type PoolAnswer,
   type PoolEvent,
+  type PoolSetting,
   type PoolsOptions,
+  type VmHostLookup,
 } from './pools.js'
+import { probeWarnings } from '../nodeBrowsers.js'
+import {
+  asPool,
+  asPoolRequest,
+  asPools,
+  asPoolSaveAnswer,
+  type PoolRequest,
+} from '../../shared/api/nodes.js'
+import {
+  asLeaseWait,
+  asLeaseWaitAnswer,
+  asNodeBrowsersView,
+  BROWSER_SETS,
+  leaseWaitPath,
+  type BrowserProbe,
+  type BrowserSet,
+} from '../../shared/api/testDevices.js'
+import type { VmHostFacts } from '../../shared/api/vmHosts.js'
 import { FakeVmHost } from '../../test/fakeVmHost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import {
@@ -58,6 +85,7 @@ import {
 } from '../../test/deviceFarmMaster.js'
 import { fakeCloudPushes } from '../../test/fakeEngine.js'
 import { inventoryPlatform } from '../updates.js'
+import { BrowserPools, type BrowserPoolsEngine } from '../browserPools.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1536,6 +1564,301 @@ export async function work(ctx: Stage) {
         .map((account) => ({ ...account, key: { keep: true } })),
     })
   })
+
+  it('a browser pool machine pairs with no stage slots, offers its pool’s browsers, is pushed again on a pool edit, and keeps its role while it lives', async () => {
+    const master = c.master.master!
+    const settings = master.settings
+    // Standing alone too: the DigitalOcean account the suite adds first.
+    if (master.cloudAccounts.get('do') == null)
+      await settings.set(admin, 'cloudAccounts', {
+        accounts: [
+          ...master.cloudAccounts
+            .all()
+            .map((account) => ({ ...account, key: { keep: true } })),
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: TOKEN,
+          },
+        ],
+      })
+    const stored = (master.settings.value('cloud') ?? { pools: [] }) as Json
+    const ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+    const web = (browsers?: Record<string, number>): Json => ({
+      ...pool({ name: 'web', type: undefined, labels: undefined }),
+      ...(browsers == null ? {} : { browsers }),
+    })
+    const save = async (pools: Json[]): Promise<void> => {
+      await settings.set(admin, 'cloud', { ...stored, pools })
+    }
+    // Each push the runtime schedules, by node.
+    const pushed: string[] = []
+    const schedulePush = master.nodeDevices.schedulePush.bind(
+      master.nodeDevices,
+    )
+    master.nodeDevices.schedulePush = (fingerprint: string): void => {
+      pushed.push(fingerprint)
+      schedulePush(fingerprint)
+    }
+    const pushApplied = master.nodeDevices.pushApplied.bind(master.nodeDevices)
+    try {
+      await save([...stored.pools, web({ generic: 2 })])
+      // No demand starts a browser pool's machine before the lease hook:
+      // start one as it will.
+      const inner = master.pools as unknown as {
+        create: (pool: Json, installer: Json) => Promise<void>
+      }
+      await inner.create(master.pools.pool('web'), {
+        repository: 'EdgeApp/mason',
+        version,
+      })
+      assert.match(cloud.created.at(-1)!.userData, /libnss3/)
+      const row = await wait(
+        () =>
+          master.pools
+            .machines('web')
+            .find((machine) => machine.state === 'ready'),
+        30_000,
+        'the web machine paired',
+      )
+      const fp = row.fingerprint!
+      assert.equal(row.browsers, 1)
+      assert.equal(master.registry.get(fp)!.slots, 0)
+      // Pushed once its row names it the pool's.
+      assert(pushed.includes(fp), JSON.stringify(pushed))
+      assert.equal(master.pools.ownerOf(fp), 'web')
+      assert.deepEqual(master.pools.browserNodes(), [fp])
+      assert.deepEqual(master.nodeDevices.configFor(fp, 1).browsers, {
+        ...ZERO,
+        generic: 2,
+      })
+      assert.equal(master.nodeDevices.browsersView(fp).pool, 'web')
+      // A build pool's machines are no pool's for browsers.
+      for (const machine of master.pools.machines('linux-cloud'))
+        if (machine.fingerprint != null)
+          assert.equal(master.pools.ownerOf(machine.fingerprint), undefined)
+      // The node's own PUT is 409.
+      const put = await c.api('PUT', `/api/v2/nodes/${fp}/browsers`, {
+        sets: { generic: 1 },
+      })
+      assert.equal(put.status, 409, put.text)
+      assert.match(put.json.error, /takes its browsers from the web pool/)
+      // A pool edit pushes the ready browser machine, and no other node.
+      pushed.length = 0
+      await save([...stored.pools, web({ generic: 3 })])
+      assert.deepEqual(pushed, [fp])
+      assert.deepEqual(master.nodeDevices.configFor(fp, 2).browsers, {
+        ...ZERO,
+        generic: 3,
+      })
+      // Removed while it lives: zero counts, still the pool's.
+      pushed.length = 0
+      await save(stored.pools)
+      assert.deepEqual(pushed, [fp])
+      assert.equal(master.nodeDevices.configFor(fp, 3).browsers, undefined)
+      assert.equal(master.pools.ownerOf(fp), 'web')
+      assert.equal(master.nodeDevices.browsersView(fp).pool, 'web')
+      // Added back as a build pool: refused; as a browser pool: taken.
+      await assert.rejects(save([...stored.pools, web()]), {
+        message:
+          'Pool web: it has 1 live machines; wait for them to retire before changing whether it offers browsers',
+      })
+      await save([...stored.pools, web({ generic: 1 })])
+      assert.equal(master.nodeDevices.configFor(fp, 4).browsers?.generic, 1)
+      // Its retire drains it first: this fake machine's node does not
+      // apply the drain push, so the retire is put off and it stays.
+      await master.pools.retire(row, 'Idle for 5 minutes')
+      assert.equal(master.pools.ownerOf(fp), 'web')
+      assert.equal(
+        master.pools.machines('web').find((one) => one.id === row.id)?.state,
+        'ready',
+      )
+      // Applied, it retires.
+      master.nodeDevices.pushApplied = async (): Promise<boolean> =>
+        await Promise.resolve(true)
+      await master.pools.retire(row, 'Idle for 5 minutes')
+      assert.equal(master.pools.ownerOf(fp), undefined)
+    } finally {
+      master.nodeDevices.schedulePush = schedulePush
+      master.nodeDevices.pushApplied = pushApplied
+      await settings.set(admin, 'cloud', stored)
+    }
+  })
+
+  it('records a browser pool machine’s probe from its reports and at pairing, lists it, warns on a save, and prunes it on a size change', async () => {
+    const master = c.master.master!
+    const settings = master.settings
+    if (master.cloudAccounts.get('do') == null)
+      await settings.set(admin, 'cloudAccounts', {
+        accounts: [
+          ...master.cloudAccounts
+            .all()
+            .map((account) => ({ ...account, key: { keep: true } })),
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: TOKEN,
+          },
+        ],
+      })
+    const stored = (master.settings.value('cloud') ?? { pools: [] }) as Json
+    const body = (browsers: Record<string, number>, size?: string): Json => {
+      const web: Json = {
+        ...pool({ name: 'probed', ...(size == null ? {} : { size }) }),
+        browsers,
+      }
+      delete web.type
+      delete web.labels
+      return web
+    }
+    const machine = (fingerprint: string): number =>
+      Number(
+        master.database.db
+          .prepare(
+            "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES('probed','ready','s-1vcpu-1gb','ubuntu-24-04-x64',0,?,1)",
+          )
+          .run(fingerprint).lastInsertRowid,
+      )
+    const record = (): Json =>
+      master.database.db
+        .prepare("SELECT * FROM pool_browser_probes WHERE pool='probed'")
+        .get()
+    const listed = async (): Promise<Json> =>
+      (await c.api('GET', '/api/v2/cloud/pools', undefined, c.admin)).json.find(
+        (entry: Json) => entry.name === 'probed',
+      )
+    const ok = {
+      state: 'ok',
+      source: 'chromium',
+      browser: 'Chrome/131.0.6778.86',
+      gpu: false,
+      videoDecode: false,
+      hevc: false,
+      checkedAt: '2026-12-13T00:05:00.000Z',
+    }
+    // Each probe the runtime hands the pools.
+    const recorded: string[] = []
+    const recordProbe = master.pools.recordProbe.bind(master.pools)
+    master.pools.recordProbe = (fingerprint, probe): void => {
+      recorded.push(`${fingerprint} ${probe.state}`)
+      recordProbe(fingerprint, probe)
+    }
+    const rows: number[] = []
+    try {
+      const added = await c.api(
+        'POST',
+        '/api/v2/cloud/pools',
+        body({ generic: 2, gpu: 1 }),
+        c.admin,
+      )
+      assert.equal(added.status, 201, added.text)
+      // No record yet: nothing to warn of.
+      assert.equal(added.json.warnings, undefined)
+      assert.equal((await listed()).browserProbe, undefined)
+      rows.push(machine('fp-probed-1'))
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: { ...ok, state: 'checking' },
+      })
+      assert.deepEqual(recorded, [])
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: ok,
+      })
+      // A report that repeats the finished probe records nothing again.
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: ok,
+      })
+      assert.deepEqual(recorded, ['fp-probed-1 ok'])
+      assert.deepEqual((await listed()).browserProbe, {
+        supported: ['generic'],
+        browser: 'Chrome/131.0.6778.86',
+        at: Date.parse(ok.checkedAt),
+      })
+      // A save that asks for GPU answers the warning, and still saves.
+      const put = await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 2, gpu: 1 }),
+        c.admin,
+      )
+      assert.equal(put.status, 200, put.text)
+      assert.deepEqual(put.json.warnings, [
+        'The probed pool’s machines last offered Generic only (no GPU), so its GPU browsers will not be offered',
+      ])
+      assert.deepEqual(asPoolSaveAnswer(put.json).warnings, put.json.warnings)
+      const generic = await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 3 }),
+        c.admin,
+      )
+      assert.equal(generic.status, 200, generic.text)
+      assert(!('warnings' in generic.json), generic.text)
+      // Another size: the cloud change prunes the record.
+      const bigger = await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 3, gpu: 1 }, 's-2vcpu-4gb'),
+        c.admin,
+      )
+      assert.equal(bigger.status, 200, bigger.text)
+      assert.equal(bigger.json.warnings, undefined)
+      assert.equal(record(), undefined)
+      assert.equal((await listed()).browserProbe, undefined)
+      // Back to the machines' size; a node that reported its probe before
+      // its row named it the pool's is recorded once it pairs.
+      await c.api(
+        'PUT',
+        '/api/v2/cloud/pools/probed',
+        body({ generic: 3 }),
+        c.admin,
+      )
+      recorded.length = 0
+      master.nodeDevices.discovered('fp-probed-2', {
+        devices: [],
+        browsers: { ...ok, gpu: true },
+      })
+      assert.deepEqual(recorded, ['fp-probed-2 ok'])
+      assert.equal(record(), undefined)
+      rows.push(machine('fp-probed-2'))
+      const options = (master.pools as unknown as { options: PoolsOptions })
+        .options
+      options.paired!('fp-probed-2')
+      assert.deepEqual(recorded, ['fp-probed-2 ok', 'fp-probed-2 ok'])
+      assert.deepEqual((await listed()).browserProbe.supported, [
+        'generic',
+        'gpu',
+      ])
+      // A node with no finished probe records nothing at pairing.
+      options.paired!('fp-probed-3')
+      assert.equal(recorded.length, 2)
+      // A recording that throws is logged; the report is still taken.
+      master.pools.recordProbe = (): void => {
+        throw new Error('the database is locked')
+      }
+      master.nodeDevices.discovered('fp-probed-1', {
+        devices: [],
+        browsers: { ...ok, checkedAt: '2026-12-13T00:09:00.000Z' },
+      })
+      assert.equal(
+        master.nodeDevices.finishedProbe('fp-probed-1')?.checkedAt,
+        '2026-12-13T00:09:00.000Z',
+      )
+    } finally {
+      master.pools.recordProbe = recordProbe
+      for (const id of rows)
+        master.database.db
+          .prepare("UPDATE cloud_machines SET state='destroyed' WHERE id=?")
+          .run(id)
+      await settings.set(admin, 'cloud', stored)
+    }
+    // The pool removed: its record goes with it.
+    assert.equal(record(), undefined)
+  })
 })
 
 describe('Pool machines older than the master', function () {
@@ -2808,7 +3131,9 @@ describe('Pool machine events', () => {
     }
     let paired = 0
     let atAssign: string[] = []
+    const pairedCalls: string[] = []
     const pools = new Pools({
+      paired: (fingerprint: string) => pairedCalls.push(fingerprint),
       master,
       registry: {
         get: (fingerprint: string) => ({ name: fingerprint }),
@@ -2870,6 +3195,8 @@ describe('Pool machine events', () => {
     // Paired before assign gives the node its type, so the waiting stage,
     // placed on it at once, still hears it.
     assert(atAssign.includes(`paired as ${name} in 0 s`), atAssign.join('\n'))
+    // A build pool machine's pairing is no browser pool's: nothing is called.
+    assert.deepEqual(pairedCalls, [])
     // Retired: retiring, then destroyed.
     await pools.retire(row(1), 'It was idle for 10 minutes')
     assert.deepEqual(texts(1).slice(4), [
@@ -3322,5 +3649,1959 @@ describe('Pools matched to an entry by selector', () => {
       u.pools.machines('proxmox-a').map((row) => row.state),
       ['ready'],
     )
+  })
+})
+
+describe('Browser pools: the setting', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const account = {
+    id: 'do',
+    name: 'DigitalOcean',
+    provider: 'digitalocean',
+    key: 'dop_v1_' + 'a'.repeat(64),
+  } as never
+  /** pve's facts: set up, with template 9001; any other host is gone. */
+  const hosts: VmHostLookup = (fingerprint) =>
+    fingerprint === 'pve-fp'
+      ? {
+          name: 'pve',
+          facts: {
+            backend: 'proxmox',
+            setUp: true,
+            maxCpus: 8,
+            subscribableGb: 32,
+            freeDiskGb: 400,
+            images: [
+              {
+                id: '9001',
+                label: 'Ubuntu 24.04',
+                os: 'linux',
+                ref: 'mason-ubuntu-2404',
+                minDiskGb: 3.5,
+                pulled: true,
+              },
+            ],
+          } as unknown as VmHostFacts,
+        }
+      : undefined
+  const cloudPool = {
+    name: 'p',
+    account: 'do',
+    region: 'sfo3',
+    size: 's-1vcpu-2gb',
+    image: 'ubuntu-24-04-x64',
+  }
+  const pvePool = {
+    name: 'p',
+    account: 'host:pve-fp',
+    image: '9001',
+    cpus: 1,
+    memoryGb: 2,
+    diskGb: 20,
+  }
+  type Saved = CloudSetting['pools'][0]
+  /** Saves pools through the `cloud` area over a stored set, with a live-machines stub. */
+  const save = (
+    pools: Array<Record<string, unknown>>,
+    stored?: Saved[],
+    live: LiveMachines = () => 0,
+  ): Saved[] =>
+    (
+      cloudArea(() => [account], hosts, live).validate(
+        { pools },
+        stored == null ? undefined : { pools: stored },
+        { actor: admin, now: 0 },
+      ) as unknown as CloudSetting
+    ).pools
+  const one = (
+    pool: Record<string, unknown>,
+    stored?: Saved,
+    live?: LiveMachines,
+  ): Saved => save([pool], stored == null ? undefined : [stored], live)[0]!
+
+  it('keeps counts from 0 to 16 for every set, a missing set 0, and refuses any other count', () => {
+    for (const count of [0, 1, 16])
+      assert.deepEqual(
+        one({ ...cloudPool, browsers: { generic: 1, gpu: count } }).browsers,
+        { ...ALL_ZERO, generic: 1, gpu: count },
+      )
+    assert.deepEqual(one({ ...pvePool, browsers: { hevc: 3 } }).browsers, {
+      ...ALL_ZERO,
+      hevc: 3,
+    })
+    for (const count of [17, -1, 1.5, '2'])
+      assert.throws(
+        () => one({ ...cloudPool, browsers: { gpu: count } }),
+        { message: 'Pool p: browsers.gpu is a whole number from 0 to 16' },
+        String(count),
+      )
+    assert.throws(() => one({ ...cloudPool, browsers: 5 }), {
+      message:
+        'Pool p: browsers is a count for each browser set: generic, gpu, videoDecode, hevc',
+    })
+  })
+
+  it('refuses a key that is not a set, and stores no browsers when every count is 0', () => {
+    assert.throws(() => one({ ...cloudPool, browsers: { webgl: 1 } }), {
+      message:
+        'Pool p: browsers.webgl is not a browser set; the sets are generic, gpu, videoDecode, hevc',
+    })
+    for (const browsers of [ALL_ZERO, {}, null]) {
+      const made = one({ ...cloudPool, browsers })
+      assert.equal('browsers' in made, false)
+      assert.equal(isBrowserPool(made), false)
+      // A build pool, with a build pool's defaults.
+      assert.deepEqual([made.type, made.labels], ['cloud', ['builder']])
+    }
+  })
+
+  it('refuses a builder or setup label on a browser pool', () => {
+    for (const labels of [['builder'], ['setup'], ['chrome', 'setup']])
+      for (const pool of [cloudPool, pvePool])
+        assert.throws(
+          () => one({ ...pool, labels, browsers: { generic: 2 } }),
+          {
+            message:
+              'Pool p: a pool with browsers runs no builds; remove the builder and setup labels',
+          },
+        )
+    assert.deepEqual(
+      one({ ...cloudPool, labels: ['chrome'], browsers: { generic: 2 } })
+        .labels,
+      ['chrome'],
+    )
+  })
+
+  it('gives a browser pool no labels and the browsers type unless it was a browser pool already', () => {
+    const read = (pool: Saved): unknown => [pool.type, pool.labels]
+    // New, on each path.
+    const made = one({ ...pvePool, browsers: { generic: 2 } })
+    assert.deepEqual(read(made), ['browsers', []])
+    assert.equal(isBrowserPool(made), true)
+    assert.deepEqual(read(one({ ...cloudPool, browsers: { generic: 2 } })), [
+      'browsers',
+      [],
+    ])
+    // A stored build pool turned browser pool: its type and labels go.
+    const build = one({ ...pvePool, type: 'linux', labels: ['builder'] })
+    assert.deepEqual(read(build), ['linux', ['builder']])
+    assert.deepEqual(read(one({ ...pvePool, browsers: { gpu: 1 } }, build)), [
+      'browsers',
+      [],
+    ])
+    // A stored browser pool keeps its type; labels left out are none.
+    const named = one({
+      ...cloudPool,
+      type: 'chrome',
+      labels: ['web'],
+      browsers: { generic: 2 },
+    })
+    assert.deepEqual(read(named), ['chrome', ['web']])
+    assert.deepEqual(read(one({ ...cloudPool, browsers: { gpu: 1 } }, named)), [
+      'chrome',
+      [],
+    ])
+    // A given type is kept.
+    assert.deepEqual(
+      read(one({ ...cloudPool, type: 'web', browsers: { gpu: 1 } }, named)),
+      ['web', []],
+    )
+  })
+
+  it('refuses a switch between build and browser pool while machines live, asking for the rows of the new role', () => {
+    const calls: Array<[string, boolean]> = []
+    const live =
+      (n: number): LiveMachines =>
+      (pool, browsers) => {
+        calls.push([pool, browsers])
+        return n
+      }
+    const build = one(cloudPool)
+    const browser = one({ ...cloudPool, browsers: { generic: 2 } })
+    const refusal = {
+      message:
+        'Pool p: it has 1 live machines; wait for them to retire before changing whether it offers browsers',
+    }
+    // Build to browser, and back.
+    assert.throws(
+      () => one({ ...cloudPool, browsers: { generic: 2 } }, build, live(1)),
+      refusal,
+    )
+    assert.throws(() => one(cloudPool, browser, live(1)), refusal)
+    assert.deepEqual(calls, [
+      ['p', true],
+      ['p', false],
+    ])
+    // With none live, both are allowed.
+    assert.equal(
+      isBrowserPool(
+        one({ ...cloudPool, browsers: { generic: 2 } }, build, live(0)),
+      ),
+      true,
+    )
+    assert.equal(isBrowserPool(one(cloudPool, browser, live(0))), false)
+    // A pool with no stored entry asks with its role, and is refused when
+    // rows of the other role live.
+    calls.length = 0
+    assert.throws(
+      () => one({ ...cloudPool, browsers: { generic: 2 } }, undefined, live(1)),
+      refusal,
+    )
+    assert.throws(() => one(cloudPool, undefined, live(1)), refusal)
+    assert.deepEqual(calls, [
+      ['p', true],
+      ['p', false],
+    ])
+    // A stored pool that keeps its role is not asked about.
+    calls.length = 0
+    one({ ...cloudPool, maxNodes: 2 }, build, live(5))
+    one({ ...cloudPool, browsers: { gpu: 1 } }, browser, live(5))
+    assert.deepEqual(calls, [])
+    // A save names the pool that cannot change, among the rest.
+    assert.throws(
+      () =>
+        save(
+          [
+            { ...cloudPool, name: 'q' },
+            { ...cloudPool, browsers: { generic: 1 } },
+          ],
+          [{ ...build, name: 'q' }, build],
+          (pool) => (pool === 'p' ? 3 : 0),
+        ),
+      {
+        message:
+          'Pool p: it has 3 live machines; wait for them to retire before changing whether it offers browsers',
+      },
+    )
+  })
+
+  it('counts a pool’s live machines as the rows a browser pool would change, and none for a build pool', () => {
+    const u = unitPools([{ name: 'p', type: 'on-prem', provider: 'proxmox' }])
+    u.machine('p')
+    u.starting('p')
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('p','destroyed','s-1vcpu-1gb',0)",
+      )
+      .run()
+    u.machine('q')
+    assert.equal(u.pools.liveMachines('p', true), 2)
+    assert.equal(u.pools.liveMachines('p', false), 0)
+    assert.equal(u.pools.liveMachines('none', true), 0)
+  })
+
+  it('takes a kept host pool’s counts from the input, not the stored pool', () => {
+    // pve2 is gone: only a pool kept as stored saves.
+    const stored = {
+      ...one({ ...pvePool, browsers: { generic: 2 } }),
+      account: 'host:pve2-fp',
+    }
+    const kept = { ...pvePool, account: 'host:pve2-fp' }
+    assert.deepEqual(one({ ...kept, browsers: { gpu: 1 } }, stored).browsers, {
+      ...ALL_ZERO,
+      gpu: 1,
+    })
+    // Left out, it is a build pool again (none of its machines live),
+    // with the labels given, and a new pool's type, not `browsers`.
+    const build = one({ ...kept, labels: [] }, stored)
+    assert.equal(isBrowserPool(build), false)
+    assert.equal(build.type, 'on-prem')
+    assert.deepEqual(build.labels, [])
+    // Given no type and no labels either, it takes a new pool's: a VM
+    // host's builds and runs setup, a cloud account's builds.
+    const fresh = one(kept, stored)
+    assert.equal(fresh.type, 'on-prem')
+    assert.deepEqual(fresh.labels, ['builder', 'setup'])
+    const cloudStored = one({ ...cloudPool, browsers: { generic: 1 } })
+    const cloudBuild = one(cloudPool, cloudStored)
+    assert.notEqual(cloudBuild.type, 'browsers')
+    assert.deepEqual(cloudBuild.labels, ['builder'])
+    // A build pool keeps its own type and labels.
+    const own = { ...stored, browsers: undefined, type: 'gpu', labels: ['x'] }
+    const again = one(kept, own)
+    assert.deepEqual([again.type, again.labels], ['gpu', ['x']])
+    // A stored build pool's kept shape takes counts too.
+    assert.deepEqual(
+      one(
+        { ...kept, browsers: { hevc: 1 } },
+        { ...stored, browsers: undefined },
+      ).browsers,
+      { ...ALL_ZERO, hevc: 1 },
+    )
+  })
+
+  it('skips a browser pool in poolsFor and setupAnswer, before a matching build pool that still starts', async () => {
+    const u = unitPools([
+      {
+        name: 'browsers',
+        type: 'on-prem',
+        provider: 'proxmox',
+        // Stored by hand: a save refuses setup on a browser pool.
+        labels: ['setup'],
+        browsers: { ...ALL_ZERO, generic: 2 },
+      },
+      {
+        name: 'builds',
+        type: 'on-prem',
+        provider: 'proxmox',
+        labels: ['setup'],
+      },
+    ])
+    assert.deepEqual(
+      u.pools.poolsFor({ type: 'on-prem' }).map((pool) => pool.name),
+      ['builds'],
+    )
+    assert.deepEqual(u.pools.poolsFor({ type: 'browsers' }), [])
+    assert.equal(u.pools.setupAnswer()?.pool, 'builds')
+    assert.equal(u.pools.demand({ type: 'on-prem' })?.pool, 'builds')
+    await Promise.resolve()
+    assert.equal(u.created.includes('browsers'), false)
+    assert.equal(u.created.includes('builds'), true)
+  })
+
+  it('lists each pool’s browsers', () => {
+    const u = unitPools([
+      {
+        name: 'browsers',
+        type: 'browsers',
+        provider: 'proxmox',
+        browsers: { ...ALL_ZERO, gpu: 3 },
+      },
+      { name: 'builds', type: 'on-prem', provider: 'proxmox' },
+    ])
+    const listed = u.pools.listing()
+    assert.deepEqual(listed[0]!.browsers, { ...ALL_ZERO, gpu: 3 })
+    assert.equal('browsers' in listed[1]!, false)
+    // As the page reads it.
+    assert.deepEqual(asPools(JSON.parse(JSON.stringify(listed)))[0]!.browsers, {
+      ...ALL_ZERO,
+      gpu: 3,
+    })
+  })
+
+  it('passes a request body’s browsers through as the form sends it', () => {
+    assert.deepEqual(poolInput({ ...pvePool, browsers: { generic: 2 } }), {
+      ...pvePool,
+      browsers: { generic: 2 },
+    })
+  })
+
+  it('reads every new optional field in the shared types, and an old answer without them', () => {
+    const old = {
+      name: 'p',
+      type: 'on-prem',
+      account: 'host:pve-fp',
+      region: 'local',
+      size: '1c-2g-20d',
+      image: '9001',
+      labels: [],
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+      machines: [{ id: 1, state: 'ready' }],
+    }
+    const read = asPool(old)
+    assert.equal(read.browsers, undefined)
+    assert.equal(read.browserProbe, undefined)
+    assert.equal(read.machines[0]!.browsers, undefined)
+    assert.equal(asPoolSaveAnswer(old).warnings, undefined)
+    const full = {
+      ...old,
+      browsers: { ...ALL_ZERO, generic: 2 },
+      browserProbe: {
+        supported: ['generic'],
+        browser: 'Chrome/158.0.7300.0',
+        at: 1,
+      },
+      machines: [
+        {
+          id: 1,
+          state: 'ready',
+          browsers: {
+            offered: { ...ALL_ZERO, generic: 2 },
+            leased: { ...ALL_ZERO, generic: 1 },
+          },
+        },
+      ],
+      warnings: ['The p pool’s machines last offered Generic only'],
+    }
+    const answer = asPoolSaveAnswer(full)
+    assert.deepEqual(answer.browsers, full.browsers)
+    assert.deepEqual(answer.browserProbe, full.browserProbe)
+    assert.deepEqual(answer.machines[0]!.browsers, full.machines[0]!.browsers)
+    assert.deepEqual(answer.warnings, full.warnings)
+    assert.throws(() =>
+      asPool({ ...old, browserProbe: { supported: ['webgl'], at: 1 } }),
+    )
+    // A browser pool's request leaves type and labels out.
+    const request: PoolRequest = {
+      account: 'host:pve-fp',
+      name: 'p',
+      image: '9001',
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+      browsers: { generic: 2 },
+    }
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(asPoolRequest(request))),
+      request,
+    )
+    assert.deepEqual(
+      asPoolRequest({ ...request, type: 'linux', labels: ['builder'] }).labels,
+      ['builder'],
+    )
+    // A pool machine's node names its pool; another node's view does not.
+    const view = {
+      node: {
+        fingerprint: 'fp-m1',
+        name: 'm-1',
+        role: 'worker',
+        connected: true,
+      },
+      probe: null,
+      sets: { ...ALL_ZERO, generic: 2 },
+      supported: ['generic'],
+      withdrawn: [],
+      total: 2,
+      applied: null,
+      pending: false,
+    }
+    assert.equal(asNodeBrowsersView(view).pool, undefined)
+    assert.equal(
+      asNodeBrowsersView({ ...view, pool: 'pve-browsers' }).pool,
+      'pve-browsers',
+    )
+    const wait = {
+      set: 'gpu',
+      reason: 'Starting 1 pve-browsers machine',
+      pool: 'pve-browsers',
+      waitedSec: 3,
+      deadline: '2026-12-18T20:00:00.000Z',
+    }
+    assert.deepEqual(asLeaseWait(wait), wait)
+    assert.deepEqual(asLeaseWaitAnswer({ ok: true, wait }).wait, wait)
+    assert.equal(asLeaseWait({ ...wait, pool: undefined }).pool, undefined)
+    assert.throws(() => asLeaseWait({ ...wait, set: 'webgl' }))
+    assert.equal(
+      leaseWaitPath('e2/1'),
+      '/api/v2/test-devices/leases/waits/e2%2F1',
+    )
+  })
+})
+
+describe('Browser pools: pool-owned machines', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  /** Adds a machine row: its pool, state, node and whether it is a browser machine. */
+  const row = (
+    u: UnitPools,
+    pool: string,
+    state: string,
+    fingerprint: string | null,
+    browsers: 0 | 1,
+  ): void => {
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-1gb',0,?,?)",
+      )
+      .run(pool, state, fingerprint, browsers)
+  }
+
+  it('counts the live rows whose role differs, names a browser machine’s pool, and lists the ready ones', () => {
+    const u = unitPools([
+      {
+        name: 'web',
+        type: 'browsers',
+        provider: 'proxmox',
+        browsers: { ...ALL_ZERO, generic: 2 },
+      },
+      { name: 'linux', type: 'linux', provider: 'proxmox' },
+    ])
+    row(u, 'web', 'ready', 'fp-web-1', 1)
+    row(u, 'web', 'pairing', null, 1)
+    row(u, 'web', 'destroyed', 'fp-web-old', 1)
+    row(u, 'linux', 'ready', 'fp-linux-1', 0)
+    row(u, 'linux', 'destroyed', 'fp-linux-old', 0)
+    // A row of the other role is one a save would change.
+    assert.equal(u.pools.liveMachines('web', true), 0)
+    assert.equal(u.pools.liveMachines('web', false), 2)
+    assert.equal(u.pools.liveMachines('linux', true), 1)
+    assert.equal(u.pools.liveMachines('linux', false), 0)
+    assert.equal(u.pools.ownerOf('fp-web-1'), 'web')
+    // A destroyed browser machine, and a build machine, are no pool's.
+    assert.equal(u.pools.ownerOf('fp-web-old'), undefined)
+    assert.equal(u.pools.ownerOf('fp-linux-1'), undefined)
+    assert.deepEqual(u.pools.browserNodes(), ['fp-web-1'])
+    // Its pool removed: it is still the pool's, until it retires.
+    u.setting.pools = u.setting.pools.filter((pool) => pool.name !== 'web')
+    assert.equal(u.pools.ownerOf('fp-web-1'), 'web')
+    assert.deepEqual(u.pools.browserNodes(), ['fp-web-1'])
+  })
+
+  it('takes a removed pool back only with the role its live machines have, through cloudArea and the runtime’s closure', () => {
+    const u = unitPools([])
+    row(u, 'web', 'ready', 'fp-web-1', 1)
+    row(u, 'linux', 'ready', 'fp-linux-1', 0)
+    const account = {
+      id: 'do',
+      name: 'DigitalOcean',
+      provider: 'digitalocean',
+      key: 'dop_v1_' + 'a'.repeat(64),
+    } as never
+    const area = cloudArea(
+      () => [account],
+      undefined,
+      (pool, browsers) => u.pools.liveMachines(pool, browsers),
+    )
+    const base = {
+      account: 'do',
+      region: 'sfo3',
+      size: 's-1vcpu-2gb',
+      image: 'ubuntu-24-04-x64',
+    }
+    // Neither pool is stored any more: both were removed while their machines live.
+    const save = (pool: Record<string, unknown>): unknown =>
+      area.validate({ pools: [pool] }, { pools: [] }, { actor: admin, now: 0 })
+    const refusal = (name: string): { message: string } => ({
+      message: `Pool ${name}: it has 1 live machines; wait for them to retire before changing whether it offers browsers`,
+    })
+    save({ ...base, name: 'web', browsers: { generic: 2 } })
+    assert.throws(() => save({ ...base, name: 'web' }), refusal('web'))
+    save({ ...base, name: 'linux' })
+    assert.throws(
+      () => save({ ...base, name: 'linux', browsers: { generic: 1 } }),
+      refusal('linux'),
+    )
+  })
+
+  it('installs Chrome’s libraries on a Linux browser pool machine’s first boot only, after git', () => {
+    const u = unitPools([])
+    const installer = { repository: 'EdgeApp/mason', version: '2.12.0' }
+    const browser = u.pools.userData(installer, '{}', 1, true)
+    assert(
+      browser.startsWith(
+        `#!/bin/bash\nset -euo pipefail\n${INSTALL_GIT}\n${INSTALL_BROWSER_LIBS}\n${ALLOW_CHROMIUM_USERNS}\nif [ "$(readlink`,
+      ),
+      browser,
+    )
+    // A browser machine still runs a worker with the pool's slots, 1–64.
+    assert.match(browser, / --slots 1\n/)
+    for (const build of [
+      u.pools.userData(installer, '{}', 1),
+      u.pools.userData(installer, '{}', 1, false),
+    ]) {
+      assert(!build.includes('libnss3'))
+      assert(!build.includes('mason-chromium'))
+      assert(
+        build.startsWith(
+          `#!/bin/bash\nset -euo pipefail\n${INSTALL_GIT}\nif [ "$(readlink`,
+        ),
+      )
+    }
+    assert(!u.pools.macUserData(installer, '{}', 1).includes('libnss3'))
+    assert(!u.pools.nomacUserData(installer, '{}', 1).includes('libnss3'))
+  })
+
+  it('installs the apt list, with the sound library the release names, or the dnf list, name for name; skips what is installed, waits for the dpkg lock, and tries the list update again', () => {
+    const bin = mkdtempSync(path.join(os.tmpdir(), 'mason-browser-libs-'))
+    const calls = path.join(bin, 'calls')
+    const tool = (name: string, status = 0): void => {
+      writeFileSync(
+        path.join(bin, name),
+        `#!/bin/sh\necho "${name} $*" >> ${calls}\nexit ${status}\n`,
+      )
+      chmodSync(path.join(bin, name), 0o755)
+    }
+    const boot = (expected = 0): string[] => {
+      writeFileSync(calls, '')
+      const done = spawnSync(
+        '/bin/bash',
+        ['-c', `set -euo pipefail\n${INSTALL_BROWSER_LIBS}`],
+        { env: { PATH: bin }, encoding: 'utf8' },
+      )
+      assert.equal(done.status, expected, done.stderr)
+      return readFileSync(calls, 'utf8').trim().split('\n')
+    }
+    const APT =
+      'libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libgtk-3-0 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 libcairo2 fonts-liberation fonts-noto-color-emoji'
+    const DNF =
+      'nss atk at-spi2-atk cups-libs libdrm mesa-libgbm gtk3 libxkbcommon libXcomposite libXdamage libXfixes libXrandr pango cairo alsa-lib liberation-fonts google-noto-color-emoji-fonts'
+    const LOCK = '-o DPkg::Lock::Timeout=300'
+    // Fedora.
+    tool('dnf')
+    assert.deepEqual(boot(), [`dnf install -y -q ${DNF}`])
+    // A Fedora machine that has them installs nothing.
+    tool('rpm')
+    assert.deepEqual(boot(), [`rpm -q ${DNF}`])
+    // Ubuntu 24.04 and Debian 13 have libasound2t64.
+    tool('apt-get')
+    tool('apt-cache')
+    assert.deepEqual(boot(), [
+      `apt-get ${LOCK} update -q`,
+      'apt-cache show libasound2t64',
+      `apt-get ${LOCK} install -y -q ${APT} libasound2t64`,
+    ])
+    // Debian 12 does not.
+    tool('apt-cache', 100)
+    assert.deepEqual(
+      boot().at(-1),
+      `apt-get ${LOCK} install -y -q ${APT} libasound2`,
+    )
+    // A clone of the pool's snapshot has them: no update, no install. On
+    // Ubuntu 24.04 and Debian 13 several are t64 packages that dpkg -s
+    // does not find under the old names, so the shared objects are read
+    // from the linker cache, and only the fonts asked of dpkg.
+    const SOS = [
+      'libnss3.so',
+      'libatk-1.0.so.0',
+      'libatk-bridge-2.0.so.0',
+      'libcups.so.2',
+      'libdrm.so.2',
+      'libgbm.so.1',
+      'libgtk-3.so.0',
+      'libxkbcommon.so.0',
+      'libXcomposite.so.1',
+      'libXdamage.so.1',
+      'libXfixes.so.3',
+      'libXrandr.so.2',
+      'libpango-1.0.so.0',
+      'libcairo.so.2',
+      'libasound.so.2',
+    ]
+    const cache = (sos: string[]): void => {
+      writeFileSync(
+        path.join(bin, 'ldconfig'),
+        `#!/bin/sh\nprintf '%d libs found in cache\\n' ${sos.length}\n${sos
+          .map(
+            (so) =>
+              `printf '\\t${so} (libc6,x86-64) => /lib/x86_64-linux-gnu/${so}\\n'`,
+          )
+          .join('\n')}\n`,
+      )
+      chmodSync(path.join(bin, 'ldconfig'), 0o755)
+    }
+    const FONTS = 'fonts-liberation fonts-noto-color-emoji'
+    writeFileSync(
+      path.join(bin, 'dpkg'),
+      `#!/bin/sh\necho "dpkg $*" >> ${calls}\ncase "$*" in *libgtk-3-0*|*libatk1.0-0*|*libcups2*) exit 1;; esac\n`,
+    )
+    chmodSync(path.join(bin, 'dpkg'), 0o755)
+    cache(SOS)
+    assert.deepEqual(boot(), [`dpkg -s ${FONTS}`])
+    // One shared object missing, or the fonts: the update and the install.
+    cache(SOS.filter((so) => so !== 'libgtk-3.so.0'))
+    assert.equal(
+      boot().at(-1),
+      `apt-get ${LOCK} install -y -q ${APT} libasound2`,
+    )
+    cache(SOS)
+    tool('dpkg', 1)
+    assert.equal(
+      boot().at(-1),
+      `apt-get ${LOCK} install -y -q ${APT} libasound2`,
+    )
+    // A list update that fails is tried again 15 s later, up to 10 times.
+    tool('dpkg', 1)
+    tool('sleep')
+    const counter = path.join(bin, 'updates')
+    writeFileSync(counter, '0\n')
+    writeFileSync(
+      path.join(bin, 'apt-get'),
+      `#!/bin/sh\necho "apt-get $*" >> ${calls}\nif [ "$3" = update ]; then read n < ${counter}; n=$((n + 1)); echo $n > ${counter}; [ "$n" -ge 3 ] || exit 100; fi\n`,
+    )
+    assert.deepEqual(
+      boot().filter((line) => !line.startsWith('dpkg')),
+      [
+        `apt-get ${LOCK} update -q`,
+        'sleep 15',
+        `apt-get ${LOCK} update -q`,
+        'sleep 15',
+        `apt-get ${LOCK} update -q`,
+        'apt-cache show libasound2t64',
+        `apt-get ${LOCK} install -y -q ${APT} libasound2`,
+      ],
+    )
+    // Ten failed updates end the first boot.
+    tool('apt-get', 100)
+    const failed = boot(1)
+    assert.equal(
+      failed.filter((line) => line === `apt-get ${LOCK} update -q`).length,
+      10,
+    )
+    assert(!failed.some((line) => line.includes('install')), failed.join('\n'))
+  })
+
+  it('gives the engine’s Chromium download the user namespace Ubuntu’s AppArmor withholds, only where it does', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'mason-chromium-userns-'))
+    const bin = path.join(root, 'bin')
+    const knob = path.join(root, 'restrict')
+    const profiles = path.join(root, 'apparmor.d')
+    mkdirSync(bin)
+    mkdirSync(profiles)
+    const calls = path.join(root, 'calls')
+    writeFileSync(
+      path.join(bin, 'apparmor_parser'),
+      `#!/bin/sh\necho "apparmor_parser $*" >> ${calls}\n`,
+    )
+    chmodSync(path.join(bin, 'apparmor_parser'), 0o755)
+    const script = ALLOW_CHROMIUM_USERNS.replace(
+      '/proc/sys/kernel/apparmor_restrict_unprivileged_userns',
+      knob,
+    ).replaceAll('/etc/apparmor.d', profiles)
+    const boot = (): string[] => {
+      writeFileSync(calls, '')
+      const done = spawnSync(
+        '/bin/bash',
+        ['-c', `set -euo pipefail\n${script}`],
+        {
+          env: { PATH: `${bin}:/bin:/usr/bin` },
+          encoding: 'utf8',
+        },
+      )
+      assert.equal(done.status, 0, done.stderr)
+      return readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean)
+    }
+    // No AppArmor restriction (Debian, Fedora, or no AppArmor): nothing.
+    assert.deepEqual(boot(), [])
+    writeFileSync(knob, '0\n')
+    assert.deepEqual(boot(), [])
+    assert.deepEqual(readdirSync(profiles), [])
+    // Ubuntu 24.04: the profile, loaded.
+    writeFileSync(knob, '1\n')
+    const profile = path.join(profiles, 'mason-chromium')
+    assert.deepEqual(boot(), [`apparmor_parser -r ${profile}`])
+    const text = readFileSync(profile, 'utf8')
+    assert.match(
+      text,
+      /^profile mason-chromium \/var\/lib\/mason\/\.maestro-d\/browsers\/\*\/chrome flags=\(unconfined\) \{\n {2}userns,\n/m,
+    )
+  })
+})
+
+describe('Browser pools: the probe record', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const CHECKED = '2026-12-13T00:05:00.000Z'
+  /** A finished probe: what it found, ended at `checkedAt`. */
+  const probe = (
+    state: BrowserProbe['state'],
+    found: Partial<Pick<BrowserProbe, 'gpu' | 'videoDecode' | 'hevc'>> = {},
+    checkedAt = CHECKED,
+  ): BrowserProbe => ({
+    state,
+    ...(state === 'ok' || state === 'checking'
+      ? { source: 'chromium', browser: 'Chrome/131.0.6778.86' }
+      : {}),
+    gpu: false,
+    videoDecode: false,
+    hevc: false,
+    ...found,
+    checkedAt,
+  })
+  /** Pools with one browser pool `web` and its machine `fp-web` on the pool's image and size. */
+  const browserPools = (
+    browsers: Record<string, number> = { generic: 2 },
+  ): UnitPools => {
+    const u = unitPools([
+      {
+        name: 'web',
+        type: 'browsers',
+        provider: 'digitalocean',
+        browsers: { ...ALL_ZERO, ...browsers },
+      },
+      { name: 'linux', type: 'linux', provider: 'digitalocean' },
+    ])
+    machine(u, 'web', 'fp-web')
+    return u
+  }
+  /** A machine row of a pool, ready, on an image and size (the pool's by default). */
+  const machine = (
+    u: UnitPools,
+    pool: string,
+    fingerprint: string,
+    extra: { image?: string; size?: string; browsers?: 0 | 1 } = {},
+  ): void => {
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES(?,'ready',?,?,0,?,?)",
+      )
+      .run(
+        pool,
+        extra.size ?? 's-1vcpu-1gb',
+        extra.image ?? 'ubuntu-24-04-x64',
+        fingerprint,
+        extra.browsers ?? 1,
+      )
+  }
+  const web = (u: UnitPools): PoolSetting => u.pools.pool('web')!
+  const records = (u: UnitPools): Json[] =>
+    u.master.db
+      .prepare('SELECT * FROM pool_browser_probes ORDER BY pool')
+      .all()
+      .map((row) => ({ ...row }))
+
+  it('records a pool machine’s finished probe, and not a checking one', () => {
+    const u = browserPools()
+    assert.equal(u.pools.browserSupport(web(u)), undefined)
+    u.pools.recordProbe('fp-web', probe('checking'))
+    assert.deepEqual(records(u), [])
+    u.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    assert.deepEqual(records(u), [
+      {
+        pool: 'web',
+        image: 'ubuntu-24-04-x64',
+        size: 's-1vcpu-1gb',
+        supported: '["generic","gpu"]',
+        browser: 'Chrome/131.0.6778.86',
+        at: Date.parse(CHECKED),
+      },
+    ])
+    assert.deepEqual(u.pools.browserSupport(web(u)), ['generic', 'gpu'])
+    // The latest finished probe replaces it: one that found no browser
+    // supports nothing.
+    const later = '2026-12-13T00:06:00.000Z'
+    u.pools.recordProbe('fp-web', probe('noBrowser', {}, later))
+    assert.deepEqual(u.pools.browserSupport(web(u)), [])
+    assert.equal(records(u)[0].browser, null)
+    // One that failed (no launch answered) is no record: the last stays.
+    u.pools.recordProbe(
+      'fp-web',
+      probe('failed', {}, '2026-12-13T00:07:00.000Z'),
+    )
+    assert.equal(records(u)[0].at, Date.parse(later))
+    assert.deepEqual(u.pools.browserSupport(web(u)), [])
+    // An older probe (a node reporting again after a restart) leaves it.
+    u.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    assert.deepEqual(u.pools.browserSupport(web(u)), [])
+    // A probe with no end time is recorded at the master's time.
+    const untimed = browserPools()
+    untimed.pools.recordProbe('fp-web', {
+      ...probe('ok'),
+      checkedAt: undefined,
+    })
+    assert.equal(records(untimed)[0].at, Date.UTC(2026, 11, 13))
+    assert.deepEqual(untimed.pools.browserSupport(web(untimed)), ['generic'])
+  })
+
+  it('a failed probe leaves a pool open; one that found no browser rules it out only while a machine made before it lives, so a later lease starts one to probe again', () => {
+    const u = browserPools()
+    const at = Date.parse(CHECKED)
+    // A failed probe first: no record, and every lease is tried.
+    u.pools.recordProbe('fp-web', probe('failed'))
+    assert.deepEqual(records(u), [])
+    assert.equal(u.pools.ruledOut(web(u), 'generic'), undefined)
+    // No browser found, while the machine that found it lives: ruled out.
+    u.pools.recordProbe('fp-web', probe('noBrowser'))
+    assert.equal(
+      u.pools.ruledOut(web(u), 'generic'),
+      "The web pool's machines found no browser",
+    )
+    // That machine retires: the pool is tried again.
+    u.master.db
+      .prepare(
+        "UPDATE cloud_machines SET state='destroyed' WHERE fingerprint=?",
+      )
+      .run('fp-web')
+    assert.equal(u.pools.browserSupport(web(u)), undefined)
+    assert.equal(u.pools.ruledOut(web(u), 'generic'), undefined)
+    // A machine started for it after the record does not revive the record.
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES('web','creating','s-1vcpu-1gb','ubuntu-24-04-x64',?,'fp-web-2',1)",
+      )
+      .run(at + 60_000)
+    assert.equal(u.pools.ruledOut(web(u), 'generic'), undefined)
+    // Its own probe decides: no browser again rules the pool out.
+    u.pools.recordProbe(
+      'fp-web-2',
+      probe('noBrowser', {}, new Date(at + 120_000).toISOString()),
+    )
+    assert.equal(
+      u.pools.ruledOut(web(u), 'generic'),
+      "The web pool's machines found no browser",
+    )
+    // A record that supports a set is kept with no machine live.
+    u.pools.recordProbe(
+      'fp-web-2',
+      probe('ok', {}, new Date(at + 180_000).toISOString()),
+    )
+    u.master.db.prepare("UPDATE cloud_machines SET state='destroyed'").run()
+    assert.deepEqual(u.pools.browserSupport(web(u)), ['generic'])
+  })
+
+  it('records nothing from a machine of another image or size, a build machine, another node, or a removed pool', () => {
+    const u = browserPools()
+    machine(u, 'web', 'fp-old-image', { image: 'debian-12-x64' })
+    machine(u, 'web', 'fp-old-size', { size: 's-2vcpu-4gb' })
+    machine(u, 'linux', 'fp-linux', { browsers: 0 })
+    for (const fingerprint of [
+      'fp-old-image',
+      'fp-old-size',
+      'fp-linux',
+      'fp-none',
+    ])
+      u.pools.recordProbe(fingerprint, probe('ok'))
+    assert.deepEqual(records(u), [])
+    u.setting.pools = u.setting.pools.filter((pool) => pool.name !== 'web')
+    u.pools.recordProbe('fp-web', probe('ok'))
+    assert.deepEqual(records(u), [])
+  })
+
+  it('prunes a record when its pool changes image or size or is removed, on a pass too', async () => {
+    const u = browserPools()
+    u.pools.recordProbe('fp-web', probe('ok'))
+    // An edit that keeps the image and size keeps the record.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, maxNodes: 3 } : pool,
+    )
+    u.pools.pruneProbes()
+    assert.equal(records(u).length, 1)
+    // Another size: the record no longer shows, and is pruned.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, size: 's-2vcpu-4gb' } : pool,
+    )
+    assert.equal(u.pools.browserSupport(web(u)), undefined)
+    u.pools.pruneProbes()
+    assert.deepEqual(records(u), [])
+    // Another image, through a pass.
+    machine(u, 'web', 'fp-web-2', { size: 's-2vcpu-4gb' })
+    u.pools.recordProbe('fp-web-2', probe('ok'))
+    assert.equal(records(u).length, 1)
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, image: 'debian-12-x64' } : pool,
+    )
+    await u.pools.tick()
+    assert.deepEqual(records(u), [])
+    // Removed.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, image: 'ubuntu-24-04-x64' } : pool,
+    )
+    u.pools.recordProbe('fp-web-2', probe('ok'))
+    assert.equal(records(u).length, 1)
+    u.setting.pools = u.setting.pools.filter((pool) => pool.name !== 'web')
+    u.pools.pruneProbes()
+    assert.deepEqual(records(u), [])
+    // Nothing to prune is no write.
+    u.pools.pruneProbes()
+  })
+
+  it('rules a pool out for a set with each of the three reasons, never an empty feature list, and tries it before any record', () => {
+    const u = browserPools({ generic: 2, gpu: 1 })
+    // No record yet: every set its counts offer is tried.
+    for (const set of BROWSER_SETS)
+      assert.equal(u.pools.ruledOut(web(u), set), undefined)
+    // Generic only: a GPU request is ruled out; generic is not.
+    u.pools.recordProbe('fp-web', probe('ok'))
+    assert.equal(
+      u.pools.ruledOut(web(u), 'gpu'),
+      "The web pool's machines offer Generic only (no GPU)",
+    )
+    assert.equal(u.pools.ruledOut(web(u), 'generic'), undefined)
+    assert.equal(
+      u.pools.ruledOut(web(u), 'videoDecode'),
+      undefined,
+      'its own counts do not offer video decode',
+    )
+    // GPU only, against a generic request: its GPU browsers need GPU.
+    const gpu = browserPools({ gpu: 1 })
+    gpu.pools.recordProbe('fp-web', probe('ok'))
+    assert.equal(
+      gpu.pools.ruledOut(web(gpu), 'generic'),
+      "The web pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack",
+    )
+    // Two sets asked, neither supported: both named, each feature once.
+    const both = browserPools({ gpu: 1, hevc: 1 })
+    both.pools.recordProbe('fp-web', probe('ok'))
+    assert.equal(
+      both.pools.ruledOut(web(both), 'gpu'),
+      "The web pool's machines offer no browsers: its GPU and GPU + video decode + HEVC browsers need GPU, video decode and HEVC, which its machines lack",
+    )
+    // A GPU machine with no video decode, against a video decode request.
+    const video = browserPools({ gpu: 1, videoDecode: 1 })
+    video.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    assert.equal(
+      video.pools.ruledOut(web(video), 'videoDecode'),
+      "The web pool's machines offer GPU only (no video decode)",
+    )
+    // A more capable supported set serves a less capable request.
+    assert.equal(video.pools.ruledOut(web(video), 'generic'), undefined)
+    assert.equal(video.pools.ruledOut(web(video), 'gpu'), undefined)
+    // No browser found.
+    u.pools.recordProbe(
+      'fp-web',
+      probe('noBrowser', {}, '2026-12-13T01:00:00.000Z'),
+    )
+    for (const set of ['generic', 'gpu'] as const)
+      assert.equal(
+        u.pools.ruledOut(web(u), set),
+        "The web pool's machines found no browser",
+      )
+    // A build pool is never ruled out.
+    assert.equal(u.pools.ruledOut(u.pools.pool('linux')!, 'generic'), undefined)
+  })
+
+  it('never writes an empty feature list in a reason or a warning, for any counts and record', () => {
+    const records: Array<BrowserSet[] | undefined> = [
+      undefined,
+      [],
+      ['generic'],
+      ['generic', 'gpu'],
+      ['generic', 'gpu', 'videoDecode'],
+      [...BROWSER_SETS],
+    ]
+    for (let mask = 1; mask < 16; mask++) {
+      const counts = { ...ALL_ZERO }
+      BROWSER_SETS.forEach((set, i) => {
+        if ((mask & (1 << i)) !== 0) counts[set] = 1
+      })
+      for (const supported of records) {
+        const texts = [
+          ...BROWSER_SETS.map((set) =>
+            probeRuledOut('p', counts, supported, set),
+          ),
+          ...probeWarnings('p', counts, supported),
+        ].filter((text): text is string => text != null)
+        for (const text of texts) {
+          assert(!text.includes('(no )'), text)
+          assert(!text.includes('need ,'), text)
+          assert(!/need {2}|its {2}/.test(text), text)
+        }
+      }
+    }
+  })
+
+  it('warns of each asked set the record does not support, and of none otherwise', () => {
+    const u = browserPools({ generic: 2, gpu: 1, hevc: 1 })
+    assert.deepEqual(u.pools.saveWarnings(web(u)), [])
+    u.pools.recordProbe('fp-web', probe('ok'))
+    assert.deepEqual(u.pools.saveWarnings(web(u)), [
+      'The web pool’s machines last offered Generic only (no GPU), so its GPU browsers will not be offered',
+      'The web pool’s machines last offered Generic only (no GPU, video decode and HEVC), so its GPU + video decode + HEVC browsers will not be offered',
+    ])
+    u.pools.recordProbe(
+      'fp-web',
+      probe('noBrowser', {}, '2026-12-13T01:00:00.000Z'),
+    )
+    assert.deepEqual(u.pools.saveWarnings(web(u)), [
+      'The web pool’s machines last found no browser, so its Generic browsers will not be offered',
+      'The web pool’s machines last found no browser, so its GPU browsers will not be offered',
+      'The web pool’s machines last found no browser, so its GPU + video decode + HEVC browsers will not be offered',
+    ])
+    const all = browserPools({ generic: 1, hevc: 1 })
+    all.pools.recordProbe(
+      'fp-web',
+      probe('ok', { gpu: true, videoDecode: true, hevc: true }),
+    )
+    assert.deepEqual(all.pools.saveWarnings(web(all)), [])
+    assert.deepEqual(u.pools.saveWarnings(u.pools.pool('linux')!), [])
+  })
+
+  it('lists each browser pool’s current record, and none for a build pool or a stale record', () => {
+    const u = browserPools()
+    machine(u, 'linux', 'fp-linux', { browsers: 0 })
+    const listed = (): Json =>
+      Object.fromEntries(
+        u.pools.listing().map((pool) => [pool.name, pool.browserProbe]),
+      )
+    assert.deepEqual(listed(), { web: undefined, linux: undefined })
+    u.pools.recordProbe('fp-web', probe('ok', { gpu: true }))
+    // A record under a build pool's name, as one turned back would leave.
+    u.master.db
+      .prepare(
+        "INSERT INTO pool_browser_probes(pool,image,size,supported,browser,at) VALUES('linux','ubuntu-24-04-x64','s-1vcpu-1gb','[\"generic\"]',NULL,1)",
+      )
+      .run()
+    const answer = listed()
+    assert.deepEqual(answer, {
+      web: {
+        supported: ['generic', 'gpu'],
+        browser: 'Chrome/131.0.6778.86',
+        at: Date.parse(CHECKED),
+      },
+      linux: undefined,
+    })
+    assert.deepEqual(asPools(u.pools.listing())[0]!.browserProbe, answer.web)
+    // Another image: the record is stale and no longer listed.
+    u.setting.pools = u.setting.pools.map((pool) =>
+      pool.name === 'web' ? { ...pool, image: 'debian-12-x64' } : pool,
+    )
+    assert.equal(listed().web, undefined)
+    // A malformed stored list reads as no set, not a crash.
+    u.master.db
+      .prepare(
+        "UPDATE pool_browser_probes SET supported='not json', image='debian-12-x64' WHERE pool='web'",
+      )
+      .run()
+    assert.deepEqual(listed().web.supported, [])
+  })
+})
+
+describe('Browser pools: demand', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  /** A browser pool on a VM host (no budget), with its counts and room. */
+  const pool = (
+    name: string,
+    browsers: Partial<Record<BrowserSet, number>>,
+    extra: Partial<UnitPool> = {},
+  ): UnitPool => ({
+    name,
+    type: 'browsers',
+    provider: 'proxmox',
+    maxNodes: 4,
+    browsers: { ...ALL_ZERO, ...browsers },
+    ...extra,
+  })
+  /** A browser pool machine row of a pool, in a state, with its node, made `age` ms ago (now). */
+  const machine = (
+    u: UnitPools,
+    name: string,
+    state: string,
+    fingerprint: string | null = null,
+    age = 0,
+  ): void => {
+    u.master.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,state,size,image,created_at,fingerprint,browsers) VALUES(?,?,'s-1vcpu-1gb',?,?,?,1)",
+      )
+      .run(
+        name,
+        state,
+        u.pools.pool(name)!.image,
+        u.master.now() - age,
+        fingerprint,
+      )
+  }
+  const none = (): boolean => false
+  /** `waiting` leases of a set, all allowed a paid start unless `paid` says how many. */
+  const asking = (
+    set: BrowserSet,
+    waiting: number,
+    paid = waiting,
+  ): Partial<Record<BrowserSet, { waiting: number; paidWaiting: number }>> => ({
+    [set]: { waiting, paidWaiting: paid },
+  })
+
+  it('starts nothing for no waiter', () => {
+    const u = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(u.pools.browserDemand({}, none), {})
+    assert.deepEqual(
+      u.pools.browserDemand({ generic: { waiting: 0, paidWaiting: 0 } }, none),
+      {},
+    )
+    assert.deepEqual(u.created, [])
+  })
+
+  it('starts enough machines for the waiters at the per-machine count, and counts those coming once', () => {
+    // 4 waiting on generic: 2 start 2.
+    const four = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(four.pools.browserDemand(asking('generic', 4), none), {
+      generic: { pool: 'web', reason: 'Starting 2 web machines' },
+    })
+    assert.deepEqual(four.created, ['web', 'web'])
+    // 5 waiting on gpu: 4 start 2; a sixth, with those 2 coming, starts none.
+    const five = unitPools([pool('web', { gpu: 4 })])
+    five.pools.browserDemand(asking('gpu', 5), none)
+    assert.deepEqual(five.created, ['web', 'web'])
+    machine(five, 'web', 'creating')
+    machine(five, 'web', 'pairing')
+    assert.deepEqual(five.pools.browserDemand(asking('gpu', 6), none), {
+      gpu: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    })
+    assert.deepEqual(five.created, ['web', 'web'])
+    // One machine reads in the singular.
+    const one = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(one.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+  })
+
+  it('counts a ready machine as coming until the view lists its browsers', () => {
+    const u = unitPools([pool('web', { generic: 2 })])
+    machine(u, 'web', 'ready', 'fp-web-1')
+    // A retiring or destroyed one never comes.
+    machine(u, 'web', 'retiring', 'fp-web-2')
+    machine(u, 'web', 'destroyed', 'fp-web-3')
+    assert.deepEqual(u.pools.browserDemand(asking('generic', 2), none), {
+      generic: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    })
+    assert.deepEqual(u.created, [])
+    // Listed, its browsers are the view's: free ones were tried, leased
+    // ones serve no one, so a machine starts.
+    const listed = (fingerprint: string): boolean => fingerprint === 'fp-web-1'
+    assert.deepEqual(u.pools.browserDemand(asking('generic', 2), listed), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+    assert.deepEqual(u.created, ['web'])
+  })
+
+  it('does not count a ready machine its retire has claimed as coming: it starts one beside it, or says the pool is at its limit', () => {
+    /** A ready, unlisted machine claimed by its retire, as a drain holds it. */
+    const draining = (u: UnitPools, fingerprint: string): void => {
+      machine(u, 'web', 'ready', fingerprint)
+      const { id } = u.master.db
+        .prepare('SELECT id FROM cloud_machines WHERE fingerprint=?')
+        .get(fingerprint) as { id: number }
+      ;(u.pools as unknown as { retiring: Set<number> }).retiring.add(id)
+    }
+    // Its drain pushed 0, so the view lists none of its browsers, yet none
+    // is coming: a lease starts a machine beside it.
+    const room = unitPools([pool('web', { generic: 2 }, { maxNodes: 2 })])
+    draining(room, 'fp-web-1')
+    assert.deepEqual(room.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+    assert.deepEqual(room.created, ['web'])
+    // It is still live until it retires: at the limit, the waiter reads so.
+    const full = unitPools([pool('web', { generic: 2 }, { maxNodes: 1 })])
+    draining(full, 'fp-web-1')
+    assert.deepEqual(full.pools.browserDemand(asking('generic', 1), none), {
+      generic: {
+        pool: 'web',
+        reason: 'The web pool is at its 1-machine limit',
+      },
+    })
+    assert.deepEqual(full.created, [])
+  })
+
+  it('does not count a machine in its last 10 minutes as coming: an idle one 8 minutes from its end starts a machine for its waiter', () => {
+    // maxHoursPerNode 4: made 3 h 52 min ago, 8 minutes are left. It is
+    // pushed no browser, so the view lists none, yet none is coming.
+    const u = unitPools([pool('web', { generic: 2 }, { maxNodes: 2 })])
+    machine(u, 'web', 'ready', 'fp-web-1', 4 * 3_600_000 - 8 * 60_000)
+    assert.deepEqual(u.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Starting 1 web machine' },
+    })
+    assert.deepEqual(u.created, ['web'])
+    // Eleven minutes from its end it still offers browsers, and is coming.
+    const early = unitPools([pool('web', { generic: 2 }, { maxNodes: 2 })])
+    machine(early, 'web', 'ready', 'fp-web-1', 4 * 3_600_000 - 11 * 60_000)
+    assert.deepEqual(early.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'Waiting for a web machine to start' },
+    })
+    assert.deepEqual(early.created, [])
+  })
+
+  it('overflows past a pool at its maxNodes to the next, with the limit reason when nothing takes the rest', () => {
+    const u = unitPools([
+      pool('small', { generic: 1 }, { maxNodes: 2 }),
+      pool('big', { generic: 1 }, { maxNodes: 4 }),
+    ])
+    // The small pool's one live machine leaves room for one more.
+    machine(u, 'small', 'ready', 'fp-small-1')
+    assert.deepEqual(
+      u.pools.browserDemand(asking('generic', 5), (fingerprint) =>
+        fingerprint.startsWith('fp-'),
+      ),
+      { generic: { pool: 'big', reason: 'Starting 4 big machines' } },
+    )
+    assert.deepEqual(u.created, ['small', 'big', 'big', 'big', 'big'])
+    // Every pool full: the first limit holds the rest back.
+    const full = unitPools([
+      pool('small', { generic: 1 }, { maxNodes: 1 }),
+      pool('big', { generic: 1 }, { maxNodes: 1 }),
+    ])
+    assert.deepEqual(full.pools.browserDemand(asking('generic', 3), none), {
+      generic: {
+        pool: 'small',
+        reason: 'The small pool is at its 1-machine limit',
+      },
+    })
+    assert.deepEqual(full.created, ['small', 'big'])
+  })
+
+  it('walks the most capable set first: a more capable pool serves a less capable set, and each starting browser is counted once', () => {
+    // hevc: 1 serves gpu waiters.
+    const hevc = unitPools([pool('hevc', { hevc: 1 })])
+    assert.deepEqual(hevc.pools.browserDemand(asking('gpu', 2), none), {
+      gpu: { pool: 'hevc', reason: 'Starting 2 hevc machines' },
+    })
+    assert.deepEqual(hevc.created, ['hevc', 'hevc'])
+    // gpu: 2 with 2 gpu and 2 generic waiters: gpu starts one and counts
+    // on both its browsers, so generic sees none coming and starts one.
+    const mixed = unitPools([pool('web', { gpu: 2 })])
+    assert.deepEqual(
+      mixed.pools.browserDemand(
+        {
+          generic: { waiting: 2, paidWaiting: 2 },
+          gpu: { waiting: 2, paidWaiting: 2 },
+        },
+        none,
+      ),
+      {
+        gpu: { pool: 'web', reason: 'Starting 1 web machine' },
+        generic: { pool: 'web', reason: 'Starting 2 web machines' },
+      },
+    )
+    assert.deepEqual(mixed.created, ['web', 'web'])
+    // A machine started for gpu has a spare generic browser: one generic
+    // waiter counts on it.
+    const spare = unitPools([pool('web', { generic: 1, gpu: 1 })])
+    assert.deepEqual(
+      spare.pools.browserDemand(
+        {
+          generic: { waiting: 1, paidWaiting: 1 },
+          gpu: { waiting: 1, paidWaiting: 1 },
+        },
+        none,
+      ),
+      {
+        gpu: { pool: 'web', reason: 'Starting 1 web machine' },
+        generic: { pool: 'web', reason: 'Starting 1 web machine' },
+      },
+    )
+    assert.deepEqual(spare.created, ['web'])
+    // A pool whose counts do not offer the set is not asked.
+    const generic = unitPools([pool('web', { generic: 2 })])
+    assert.deepEqual(generic.pools.browserDemand(asking('gpu', 1), none), {})
+    assert.deepEqual(generic.created, [])
+  })
+
+  it('takes the effective counts: a pool its probe rules out starts nothing, with the record’s reason, and the next pool serves', () => {
+    const probe = (gpu: boolean): BrowserProbe => ({
+      state: 'ok',
+      source: 'chromium',
+      browser: 'Chrome/131.0.6778.86',
+      gpu,
+      videoDecode: false,
+      hevc: false,
+      checkedAt: '2026-12-13T00:05:00.000Z',
+    })
+    const u = unitPools([pool('tart-gpu', { gpu: 1 })])
+    machine(u, 'tart-gpu', 'ready', 'fp-tart-1')
+    u.pools.recordProbe('fp-tart-1', probe(false))
+    assert.deepEqual(
+      u.pools.browserDemand(asking('generic', 1), () => true),
+      {
+        generic: {
+          pool: 'tart-gpu',
+          reason:
+            "The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack",
+        },
+      },
+    )
+    assert.deepEqual(u.created, [])
+    // A second pool with no record yet is tried.
+    const two = unitPools([
+      pool('tart-gpu', { gpu: 1 }),
+      pool('pve-gpu', { gpu: 1 }),
+    ])
+    machine(two, 'tart-gpu', 'ready', 'fp-tart-1')
+    two.pools.recordProbe('fp-tart-1', probe(false))
+    assert.deepEqual(
+      two.pools.browserDemand(asking('gpu', 1), () => true),
+      {
+        gpu: { pool: 'pve-gpu', reason: 'Starting 1 pve-gpu machine' },
+      },
+    )
+    assert.deepEqual(two.created, ['pve-gpu'])
+  })
+
+  it('answers the gate’s reason: backoff, a spent budget, an offline host, an unreconciled host and a pending installer', () => {
+    const backoff = unitPools([pool('web', { generic: 1 })])
+    backoff.backOff('web', 'The provider refused: out of capacity')
+    assert.deepEqual(backoff.pools.browserDemand(asking('generic', 1), none), {
+      generic: { pool: 'web', reason: 'The provider refused: out of capacity' },
+    })
+    const budget = unitPools(
+      [pool('do-web', { generic: 1 }, { provider: 'digitalocean' })],
+      { monthlyBudget: 0 },
+    )
+    assert.deepEqual(budget.pools.browserDemand(asking('generic', 1), none), {
+      generic: {
+        pool: 'do-web',
+        reason: 'The monthly cloud budget of $0 is spent',
+      },
+    })
+    const offline = unitPools([pool('web', { generic: 1 })])
+    offline.offline.add('web-host')
+    assert.deepEqual(offline.pools.browserDemand(asking('generic', 1), none), {
+      generic: {
+        pool: 'web',
+        reason: "The web pool's VM host web-host is offline",
+      },
+    })
+    const unreconciled = unitPools([pool('web', { generic: 1 })])
+    unreconciled.unreconcile('host:web-host')
+    assert.deepEqual(
+      unreconciled.pools.browserDemand(asking('generic', 1), none),
+      {
+        generic: {
+          pool: 'web',
+          reason: "Waiting to reconcile the web pool's VM host web-host",
+        },
+      },
+    )
+    const installer = unitPools([pool('web', { generic: 1 })])
+    installer.release({ reason: 'Checking the 2.8.0 release', pending: true })
+    assert.deepEqual(
+      installer.pools.browserDemand(asking('generic', 1), none),
+      {
+        generic: { pool: 'web', reason: 'Checking the 2.8.0 release' },
+      },
+    )
+    for (const u of [backoff, budget, offline, unreconciled, installer])
+      assert.deepEqual(u.created, [])
+  })
+
+  it('starts a paid machine only for the paid waiters left; the others wait on a VM host pool or are told why', () => {
+    const paid = unitPools([
+      pool('do-web', { generic: 1 }, { provider: 'digitalocean' }),
+    ])
+    assert.deepEqual(paid.pools.browserDemand(asking('generic', 3, 1), none), {
+      generic: {
+        pool: 'do-web',
+        reason:
+          'Starting a do-web machine needs the testDevices.cloud permission',
+      },
+    })
+    assert.deepEqual(paid.created, ['do-web'])
+    // None paid: nothing starts.
+    const unpaid = unitPools([
+      pool('do-web', { generic: 1 }, { provider: 'digitalocean' }),
+    ])
+    assert.deepEqual(
+      unpaid.pools.browserDemand(asking('generic', 2, 0), none),
+      {
+        generic: {
+          pool: 'do-web',
+          reason:
+            'Starting a do-web machine needs the testDevices.cloud permission',
+        },
+      },
+    )
+    assert.deepEqual(unpaid.created, [])
+    // A VM host pool after it takes every waiter.
+    const both = unitPools([
+      pool('do-web', { generic: 1 }, { provider: 'digitalocean' }),
+      pool('pve-web', { generic: 2 }),
+    ])
+    assert.deepEqual(both.pools.browserDemand(asking('generic', 3, 1), none), {
+      generic: { pool: 'pve-web', reason: 'Starting 1 pve-web machine' },
+    })
+    assert.deepEqual(both.created, ['do-web', 'pve-web'])
+  })
+
+  it('poolGate holds the checks demandPool made before its start, and demandPool answers as before', () => {
+    const u = unitPools([{ name: 'linux', type: 'linux', provider: 'proxmox' }])
+    const linux = u.pools.pool('linux')!
+    assert.equal(u.pools.poolGate(linux), undefined)
+    u.offline.add('linux-host')
+    assert.deepEqual(u.pools.poolGate(linux), {
+      reason: "The linux pool's VM host linux-host is offline",
+      serving: false,
+    })
+    assert.deepEqual(u.pools.demand({ type: 'linux' }), {
+      pool: 'linux',
+      reason: "The linux pool's VM host linux-host is offline",
+      serving: false,
+      skipped: [],
+    })
+  })
+})
+
+describe('Browser pools: retire', () => {
+  const ALL_ZERO = { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 }
+  const HOUR = 3_600_000
+  /** A browser pool and a build pool on one DigitalOcean account, and a NoMac browser pool. */
+  const POOLS = [
+    {
+      name: 'web',
+      type: 'browsers',
+      provider: 'digitalocean',
+      account: 'do',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'ubuntu-24-04-x64',
+      labels: [],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 10,
+      maxHoursPerNode: 4,
+      browsers: { ...ALL_ZERO, generic: 2 },
+    },
+    {
+      name: 'linux',
+      type: 'linux-cloud',
+      provider: 'digitalocean',
+      account: 'do',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'ubuntu-24-04-x64',
+      labels: [],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 10,
+      maxHoursPerNode: 4,
+    },
+    {
+      name: 'mac',
+      type: 'browsers',
+      provider: 'nomac',
+      account: 'do',
+      region: '',
+      size: 'm4',
+      image: 'macos',
+      labels: [],
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 10,
+      maxHoursPerNode: 24,
+      browsers: { ...ALL_ZERO, generic: 1 },
+    },
+  ]
+  const rig = (): {
+    pools: Pools
+    setting: CloudSetting
+    clock: { now: number }
+    busy: Set<string>
+    /** The nodes with no open link. */
+    unlinked: Set<string>
+    drains: string[]
+    answer: { value: DrainAnswer | Error }
+    destroyed: string[]
+    logs: string[]
+    machine: (
+      pool: string,
+      extra?: { browsers?: 0 | 1; readyAgo?: number; createdAgo?: number },
+    ) => { id: number; fingerprint: string }
+    state: (id: number) => string | undefined
+    lastUsed: (id: number) => number | null
+    options: PoolsOptions
+    master: MasterDatabase
+  } => {
+    const clock = { now: Date.UTC(2026, 11, 19) }
+    const master = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const setting = {
+      monthlyBudget: 100,
+      pools: structuredClone(POOLS),
+    } as unknown as CloudSetting
+    const busy = new Set<string>()
+    const unlinked = new Set<string>()
+    const drains: string[] = []
+    const answer: { value: DrainAnswer | Error } = { value: 'withdrawn' }
+    const destroyed: string[] = []
+    const logs: string[] = []
+    const provider = {
+      powerOff: async () => await Promise.resolve(),
+      snapshot: async (id: string) =>
+        await Promise.resolve({ id: `snap-${id}`, sizeGb: 1 }),
+      deleteSnapshot: async () => await Promise.resolve(),
+      destroy: async (id: string) => {
+        await Promise.resolve()
+        destroyed.push(id)
+      },
+      priceHourly: async () => await Promise.resolve(0),
+    } as unknown as CloudProvider
+    const options = {
+      master,
+      masterId: 'abc',
+      registry: {
+        link: (fingerprint: string) =>
+          unlinked.has(fingerprint)
+            ? undefined
+            : {
+                request: async (): Promise<unknown> =>
+                  await Promise.resolve({ removed: [], remaining: [] }),
+              },
+        get: (fingerprint: string) => ({ meshName: `hub-${fingerprint}` }),
+        remove: () => undefined,
+      },
+      setting: () => setting,
+      accountKey: (account: string) => `token-${account}`,
+      provider: () => provider,
+      busy: (fingerprint: string) => busy.has(fingerprint),
+      drain: async (fingerprint: string): Promise<DrainAnswer> => {
+        drains.push(fingerprint)
+        await Promise.resolve()
+        if (answer.value instanceof Error) throw answer.value
+        return answer.value
+      },
+      browsers: (fingerprint: string) =>
+        fingerprint.startsWith('fp-web')
+          ? {
+              offered: { ...ALL_ZERO, generic: 2 },
+              leased: { ...ALL_ZERO, generic: 1 },
+            }
+          : undefined,
+      log: (line: string) => logs.push(line),
+    } as unknown as PoolsOptions
+    const pools = new Pools(options)
+    let count = 0
+    const machine = (
+      pool: string,
+      extra: { browsers?: 0 | 1; readyAgo?: number; createdAgo?: number } = {},
+    ): { id: number; fingerprint: string } => {
+      count++
+      const fingerprint = `fp-${pool}-${count}`
+      const browsers = extra.browsers ?? (pool === 'linux' ? 0 : 1)
+      const created = clock.now - (extra.createdAgo ?? extra.readyAgo ?? 0)
+      const id = Number(
+        master.db
+          .prepare(
+            "INSERT INTO cloud_machines(pool,account,provider_id,fingerprint,size,state,image,created_at,ready_at,last_used,browsers) VALUES(?,'do',?,?,'s-1vcpu-1gb','ready','ubuntu-24-04-x64',?,?,?,?)",
+          )
+          .run(
+            pool,
+            `vm-${pool}-${count}`,
+            fingerprint,
+            created,
+            clock.now - (extra.readyAgo ?? 0),
+            clock.now,
+            browsers,
+          ).lastInsertRowid,
+      )
+      return { id, fingerprint }
+    }
+    const row = (id: number): { state: string; last_used: number | null } =>
+      master.db
+        .prepare('SELECT state,last_used FROM cloud_machines WHERE id=?')
+        .get(id) as { state: string; last_used: number | null }
+    return {
+      pools,
+      setting,
+      clock,
+      busy,
+      unlinked,
+      drains,
+      answer,
+      destroyed,
+      logs,
+      machine,
+      state: (id) => row(id)?.state,
+      lastUsed: (id) => row(id)?.last_used ?? null,
+      options,
+      master,
+    }
+  }
+
+  it('drains an idle browser machine before it retires: the drain line, then the retire, then destroyed', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const build = r.machine('linux')
+    r.clock.now += 11 * 60_000
+    await r.pools.tick()
+    // Only the browser machine is drained; the build machine retires as before.
+    assert.deepEqual(r.drains, [web.fingerprint])
+    assert.deepEqual(r.destroyed.sort(), ['vm-linux-2', 'vm-web-1'])
+    assert.equal(r.state(web.id), 'destroyed')
+    assert.equal(r.state(build.id), 'destroyed')
+    const draining = r.logs.indexOf(
+      `Draining web machine ${web.id}: its browsers are withdrawn`,
+    )
+    const retiring = r.logs.indexOf(
+      `Retiring web machine ${web.id}: Idle for 10 minutes`,
+    )
+    assert(draining >= 0 && retiring > draining, r.logs.join('\n'))
+  })
+
+  it('starts the drains of N retiring browser machines off the pass, all at once, so the pass waits on none of them', async () => {
+    const r = rig()
+    const webs = [r.machine('web'), r.machine('web'), r.machine('web')]
+    const build = r.machine('linux')
+    r.clock.now += 11 * 60_000
+    // Each drain holds until the test lets it answer, as a real one waits
+    // 2 s past the engine's config cache.
+    const held: Array<() => void> = []
+    ;(r.options as { drain: PoolsOptions['drain'] }).drain = async (
+      fingerprint,
+    ): Promise<DrainAnswer> => {
+      r.drains.push(fingerprint)
+      await new Promise<void>((resolve) => held.push(resolve))
+      return 'withdrawn'
+    }
+    let passes = 0
+    ;(r.options as { afterPass?: () => void }).afterPass = (): void => {
+      passes++
+    }
+    // A pass that waited on a held drain would never end: give up after 1 s.
+    const passed = async (count: number): Promise<void> => {
+      const deadline = Date.now() + 1000
+      while (passes < count) {
+        if (Date.now() > deadline) {
+          for (const release of held) release()
+          assert.fail(`pass ${count} waited on the drains`)
+        }
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+    const first = r.pools.tick()
+    await passed(1)
+    // The pass is over with every drain started and none answered.
+    assert.deepEqual(
+      [...r.drains].sort(),
+      webs.map((web) => web.fingerprint).sort(),
+    )
+    assert.equal(held.length, webs.length)
+    for (const web of webs) assert.equal(r.state(web.id), 'ready')
+    // The build machine retired in the pass itself.
+    assert.equal(r.state(build.id), 'destroyed')
+    // A pass while the drain lane runs starts no second drain.
+    const second = r.pools.tick()
+    await passed(2)
+    assert.equal(r.drains.length, webs.length)
+    for (const release of held) release()
+    await Promise.all([first, second])
+    for (const web of webs) assert.equal(r.state(web.id), 'destroyed')
+    assert.deepEqual(
+      r.destroyed.filter((id) => id.startsWith('vm-web')).sort(),
+      webs.map((_, index) => `vm-web-${index + 1}`),
+    )
+  })
+
+  it("logs what each retire's scrub removed, by full path, and nothing when it removed nothing", async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const build = r.machine('linux')
+    const paths = [
+      '/var/lib/mason/.mason/identity.key',
+      '/tmp/mason-browsers-e4marker',
+    ]
+    const registry = r.options.registry as unknown as {
+      link: (fingerprint: string) => unknown
+    }
+    const link = registry.link
+    registry.link = (fingerprint): unknown =>
+      fingerprint === web.fingerprint
+        ? {
+            request: async (): Promise<unknown> =>
+              await Promise.resolve({ removed: paths, remaining: [] }),
+          }
+        : link(fingerprint)
+    r.clock.now += 11 * 60_000
+    await r.pools.tick()
+    assert(
+      r.logs.includes(`Machine ${web.id} scrub removed ${paths.join(', ')}`),
+      r.logs.join('\n'),
+    )
+    assert(r.logs.includes(`Machine ${build.id} scrub removed nothing`))
+    assert.equal(r.state(web.id), 'destroyed')
+  })
+
+  it('a machine with no link drains at once with the no-link line and retires', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    r.answer.value = 'noLink'
+    await r.pools.retire(r.pools.machines()[0]!, 'Idle for 10 minutes')
+    assert(
+      r.logs.includes(
+        `Draining web machine ${web.id}: it has no link, so it has no lease to wait for`,
+      ),
+    )
+    assert.equal(r.state(web.id), 'destroyed')
+  })
+
+  it('puts the retire off when the drain push is not applied, the leases cannot be read or the drain throws, and cancels it when a lease landed; the row stays ready', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const cases: Array<[DrainAnswer | Error, string]> = [
+      ['unapplied', 'put off: its drain push was not applied'],
+      ['unread', 'put off: its leases could not be read'],
+      [
+        new Error('the engine is gone'),
+        'put off: its leases could not be read',
+      ],
+      ['leased', 'cancelled: a lease landed while it drained'],
+    ]
+    for (const [answer, line] of cases) {
+      r.answer.value = answer
+      await r.pools.retire(r.pools.machines()[0]!, 'Idle for 10 minutes')
+      assert(
+        r.logs.includes(`Retire of web machine ${web.id} ${line}`),
+        r.logs.join('\n'),
+      )
+      assert.equal(r.state(web.id), 'ready')
+    }
+    assert.deepEqual(r.destroyed, [])
+    assert(!r.logs.some((line) => line.startsWith('Retiring web')))
+    // The next pass tries again, and goes on once the drain does.
+    r.clock.now += 11 * 60_000
+    r.answer.value = 'withdrawn'
+    await r.pools.tick()
+    assert.equal(r.state(web.id), 'destroyed')
+  })
+
+  it('leaves a machine that left ready while it drained as it is', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    const drain = r.options.drain!
+    ;(r.options as { drain: PoolsOptions['drain'] }).drain = async (
+      fingerprint,
+    ): Promise<DrainAnswer> => {
+      const answer = await drain(fingerprint)
+      // A second retire of the same machine meanwhile does nothing.
+      await r.pools.retire(r.pools.machines()[0]!, 'again')
+      r.master.db
+        .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+        .run(web.id)
+      return answer
+    }
+    await r.pools.retire(r.pools.machines()[0]!, 'Idle for 10 minutes')
+    assert.deepEqual(r.drains, [web.fingerprint])
+    assert.deepEqual(r.destroyed, [])
+    assert(!r.logs.some((line) => line.startsWith('Retiring web')))
+  })
+
+  it('retires a busy browser machine at its hard limit, whatever its drain answers, and still skips a busy build machine', async () => {
+    for (const [answer, line] of [
+      ['unapplied', 'its drain push was not applied'],
+      ['leased', 'a lease landed while it drained'],
+      ['unread', 'its leases could not be read'],
+    ] as Array<[DrainAnswer, string]>) {
+      const r = rig()
+      const web = r.machine('web', { readyAgo: 4 * HOUR })
+      const build = r.machine('linux', { readyAgo: 5 * HOUR })
+      const young = r.machine('web', { readyAgo: 3 * HOUR })
+      for (const one of [web, build, young]) r.busy.add(one.fingerprint)
+      r.answer.value = answer
+      await r.pools.tick()
+      assert(
+        r.logs.includes(
+          `Retire of web machine ${web.id} goes on at its 4-hour limit: ${line}`,
+        ),
+        r.logs.join('\n'),
+      )
+      assert(r.logs.includes(`Retiring web machine ${web.id}: Up for 4 hours`))
+      assert.equal(r.state(web.id), 'destroyed')
+      // A busy build machine past its hours, and a younger browser machine, stay.
+      assert.equal(r.state(build.id), 'ready')
+      assert.equal(r.state(young.id), 'ready')
+      assert.equal(r.lastUsed(build.id), r.clock.now)
+      assert.deepEqual(r.drains, [web.fingerprint])
+    }
+  })
+
+  it('retires a VM host lane’s browser machine at its hard limit while busy, and skips a busy one before it', async () => {
+    const r = rig()
+    const web = r.machine('web', { readyAgo: 4 * HOUR })
+    r.busy.add(web.fingerprint)
+    const inner = r.pools as unknown as {
+      retireIfDue: (id: number) => Promise<void>
+    }
+    const early = r.machine('web', { readyAgo: HOUR })
+    r.busy.add(early.fingerprint)
+    await inner.retireIfDue(early.id)
+    assert.equal(r.state(early.id), 'ready')
+    await inner.retireIfDue(web.id)
+    assert.equal(r.state(web.id), 'destroyed')
+    assert(r.logs.includes(`Retiring web machine ${web.id}: Up for 4 hours`))
+  })
+
+  it('ends a browser machine’s life at ready_at plus its hours, a NoMac one at created_at plus its session, and none for a build machine or a gone pool', () => {
+    const r = rig()
+    const web = r.machine('web', { readyAgo: HOUR, createdAgo: HOUR + 300_000 })
+    const mac = r.machine('mac', {
+      readyAgo: HOUR,
+      createdAgo: HOUR + 600_000,
+    })
+    const build = r.machine('linux')
+    assert.equal(r.pools.endOf(web.fingerprint), r.clock.now - HOUR + 4 * HOUR)
+    // NoMac's session is at most 8 hours, from its creation.
+    assert.equal(
+      r.pools.endOf(mac.fingerprint),
+      r.clock.now - HOUR - 600_000 + 8 * HOUR,
+    )
+    assert.equal(r.pools.endOf(build.fingerprint), undefined)
+    assert.equal(r.pools.endOf('fp-nobody'), undefined)
+    r.setting.pools = r.setting.pools.filter((pool) => pool.name !== 'web')
+    assert.equal(r.pools.endOf(web.fingerprint), undefined)
+  })
+
+  it('retires a busy NoMac browser machine at its session’s end, before its pool’s 24 hours', async () => {
+    const r = rig()
+    const mac = r.machine('mac', {
+      readyAgo: 8 * HOUR - 600_000,
+      createdAgo: 8 * HOUR,
+    })
+    r.busy.add(mac.fingerprint)
+    await r.pools.tick()
+    assert(r.logs.includes(`Retiring mac machine ${mac.id}: Up for 8 hours`))
+    assert.equal(r.state(mac.id), 'destroyed')
+  })
+
+  it('lists offered and leased browsers for a ready browser machine only', () => {
+    const r = rig()
+    r.machine('web')
+    r.machine('linux')
+    const listing = r.pools.listing()
+    const web = listing.find((pool) => pool.name === 'web')!
+    const linux = listing.find((pool) => pool.name === 'linux')!
+    assert.deepEqual(web.machines[0]!.browsers, {
+      offered: { ...ALL_ZERO, generic: 2 },
+      leased: { ...ALL_ZERO, generic: 1 },
+    })
+    assert.equal('browsers' in linux.machines[0]!, false)
+  })
+
+  it('a node whose link has been closed longer than ttlMinutes is no longer held by unreachable, and retires at its idle time with the no-link drain', async () => {
+    const r = rig()
+    const web = r.machine('web')
+    r.unlinked.add(web.fingerprint)
+    // The master engine's reads name the machine's hub unreachable.
+    const hub = `hub-${web.fingerprint}`
+    let reads = 0
+    const engine: BrowserPoolsEngine = {
+      status: () => ({ state: 'running' }),
+      admin: async (_method, requestPath) => {
+        reads++
+        await Promise.resolve()
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            [requestPath.startsWith('/v1/devices') ? 'devices' : 'leases']: [],
+            unreachable: [{ hub, error: 'dial failed' }],
+          }),
+        }
+      },
+      meshEvents: (_onEvent, onOpen) => {
+        onOpen?.()
+        return () => {}
+      },
+    }
+    const pushes: string[] = []
+    const bp = new BrowserPools({
+      pools: r.pools,
+      registry: r.options.registry,
+      nodeDevices: {
+        schedulePush: (fingerprint): number => pushes.push(fingerprint),
+        pushApplied: async (): Promise<boolean> => await Promise.resolve(true),
+      },
+      now: (): number => r.clock.now,
+      log: (line): number => r.logs.push(line),
+    })
+    ;(r.options as { busy: PoolsOptions['busy'] }).busy = (
+      fingerprint,
+    ): boolean => bp.holds(fingerprint)
+    ;(r.options as { drain: PoolsOptions['drain'] }).drain = async (
+      fingerprint,
+    ): Promise<DrainAnswer> => await bp.drain(fingerprint)
+    bp.attach(engine)
+    await until(() => bp.view().at != null)
+    assert.equal(reads, 2)
+    assert(bp.view().unreachable.has(hub))
+    // Unreachable, with its link closed only now: it is held, so used now.
+    assert.equal(bp.holds(web.fingerprint), true)
+    await r.pools.tick()
+    assert.equal(r.state(web.id), 'ready')
+    const used = r.lastUsed(web.id)
+    assert.equal(used, r.clock.now)
+    // Its link stays closed past the pool's ttlMinutes: no longer held,
+    // and no longer used, so it retires idle ttlMinutes after that.
+    r.clock.now += 10 * 60_000 + 1
+    assert.equal(bp.holds(web.fingerprint), false)
+    await r.pools.tick()
+    assert.equal(r.state(web.id), 'destroyed')
+    assert(
+      r.logs.includes(
+        `Draining web machine ${web.id}: it has no link, so it has no lease to wait for`,
+      ),
+    )
+    // holds reads nothing of the engine.
+    assert.equal(reads, 2)
+    bp.stop()
   })
 })

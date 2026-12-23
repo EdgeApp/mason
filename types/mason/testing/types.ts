@@ -705,6 +705,14 @@ export interface LeaseSelector {
    * so naming any picks a browser: the least capable match in the mesh.
    */
   features?: Array<'gpu' | 'videoDecode' | 'hevc'>
+  /**
+   * A lease's wait on a Mason master, in whole seconds from 0 to 1800
+   * (default 600 there): a browser lease that finds no free matching
+   * browser waits this long for a browser pool machine to offer one. 0
+   * answers at once. Lease-only, and read only by a master, which removes
+   * it before the lease reaches its engine; a hub ignores it.
+   */
+  waitSec?: number
 }
 
 /** Options for opening a driver on a device (`mason daemon attach`). */

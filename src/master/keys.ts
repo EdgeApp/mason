@@ -381,6 +381,45 @@ export class MasterKeys {
   }
 
   /**
+   * An actor as it stands now, for a request that outlives its
+   * authentication (a browser lease that waits): a key's from its row and
+   * its creator's current role, undefined once the key is revoked,
+   * expired or gone, or its creator disabled or removed; an account's, or
+   * a host session's, with the account's current role, undefined once it
+   * is disabled or removed. Any other actor (the local operator) is as it
+   * was.
+   */
+  current(actor: Actor): Actor | undefined {
+    const match = /^(key|account|host):(.+)$/.exec(actor.label)
+    if (match == null) return actor
+    if (match[1] === 'key') {
+      const key = this.get(match[2]!)
+      if (
+        key == null ||
+        key.revoked ||
+        (key.expiresAt != null && key.expiresAt <= this.master.now())
+      )
+        return undefined
+      try {
+        return this.actor(key)
+      } catch {
+        return undefined
+      }
+    }
+    const id = Number(match[2])
+    const row = Number.isSafeInteger(id)
+      ? (this.db
+          .prepare('SELECT role,disabled,removed_at FROM accounts WHERE id=?')
+          .get(id) as
+          | { role: string; disabled: number; removed_at: number | null }
+          | undefined)
+      : undefined
+    if (row == null || Number(row.disabled) !== 0 || row.removed_at != null)
+      return undefined
+    return { ...actor, role: asRole(row.role) }
+  }
+
+  /**
    * The actor an authenticated key acts as: no higher than its creator's
    * current role, and nothing once the creator is disabled or removed.
    * Keys with no creator (the local operator's, imported ones) act as their
