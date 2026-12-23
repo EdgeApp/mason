@@ -1091,17 +1091,17 @@ curl -s -H "$H" $C/resetDeviceEmulation -d '{"keys":["timezone"]}'
 curl -s -H "$H" -X POST $C/resetDeviceEmulation # everything; data: {"mediaFeatures":{}}
 ```
 
-| key | values | browser | other devices |
-| --- | --- | --- | --- |
-| `timezone` | an IANA zone, spelled as in the time zone database | `Date` and `Intl` | `UNSUPPORTED` |
-| `locale` | a BCP 47 tag (`en_GB` is read as `en-GB`) | `Intl`, `navigator.language(s)` and `Accept-Language` | `UNSUPPORTED` |
-| `mediaFeatures`: `prefers-reduced-motion` | `reduce`, `no-preference` | CSS and `matchMedia` | `UNSUPPORTED` |
-| `mediaFeatures`: `prefers-contrast` | `more`, `less`, `custom`, `no-preference` | CSS and `matchMedia` | `UNSUPPORTED` |
-| `mediaFeatures`: `prefers-color-scheme` | `dark`, `light` | CSS and `matchMedia` | `UNSUPPORTED` |
-| `mediaFeatures`: `forced-colors` | `active`, `none` | CSS and `matchMedia` | `UNSUPPORTED` |
-| `media` | `screen`, `print` | the CSS media type | `UNSUPPORTED` |
-| `touch` | `{enabled, maxTouchPoints}`, 1 to 16 points, 5 by default | `navigator.maxTouchPoints`, `pointer` and `hover`; `enabled: false` reports no touch | `UNSUPPORTED` |
-| `safeAreaInsets` | `{top, bottom, left, right}` in whole CSS pixels, 0 when left out | `env(safe-area-inset-*)`; a Chrome without the override answers `UNSUPPORTED` | `UNSUPPORTED` |
+| key | values | browser | Android | other devices |
+| --- | --- | --- | --- | --- |
+| `timezone` | an IANA zone, spelled as in the time zone database | `Date` and `Intl` | the device's time zone, with automatic detection off; Android 12 and later | `UNSUPPORTED` |
+| `locale` | a BCP 47 tag (`en_GB` is read as `en-GB`) | `Intl`, `navigator.language(s)` and `Accept-Language` | one app's language ([below](#device-emulation-on-android)); Android 13 and later | `UNSUPPORTED` |
+| `mediaFeatures`: `prefers-reduced-motion` | `reduce`, `no-preference` | CSS and `matchMedia` | the three animation scales, 0 or 1 | `UNSUPPORTED` |
+| `mediaFeatures`: `prefers-contrast` | `more`, `less`, `custom`, `no-preference` | CSS and `matchMedia` | `more` and `no-preference`: high-contrast text, and from Android 14 the contrast level | `UNSUPPORTED` |
+| `mediaFeatures`: `prefers-color-scheme` | `dark`, `light` | CSS and `matchMedia` | the night mode | `UNSUPPORTED` |
+| `mediaFeatures`: `forced-colors` | `active`, `none` | CSS and `matchMedia` | `UNSUPPORTED` | `UNSUPPORTED` |
+| `media` | `screen`, `print` | the CSS media type | `UNSUPPORTED` | `UNSUPPORTED` |
+| `touch` | `{enabled, maxTouchPoints}`, 1 to 16 points, 5 by default | `navigator.maxTouchPoints`, `pointer` and `hover`; `enabled: false` reports no touch | `UNSUPPORTED` | `UNSUPPORTED` |
+| `safeAreaInsets` | `{top, bottom, left, right}` in whole CSS pixels, 0 when left out | `env(safe-area-inset-*)`; a Chrome without the override answers `UNSUPPORTED` | `UNSUPPORTED` | `UNSUPPORTED` |
 
 - A key that is named replaces its value and every other key stays;
   `mediaFeatures` merges feature by feature, `touch` and `safeAreaInsets`
@@ -1113,7 +1113,7 @@ curl -s -H "$H" -X POST $C/resetDeviceEmulation # everything; data: {"mediaFeatu
   `USAGE`, and so is an `appId` without a `locale` or a flow variable that
   expands to nothing. A set that names a key the device cannot emulate is
   `UNSUPPORTED`, and lists each one. Neither changes anything.
-- On the browser, `setDarkMode` and `toggleDarkMode` set
+- On the browser and Android, `setDarkMode` and `toggleDarkMode` set
   `prefers-color-scheme` in the same state: they combine with the other
   keys, are answered by `getDeviceEmulation` and are undone by a reset and
   by the end of the session.
@@ -1138,6 +1138,33 @@ current by `switchTab` or `closeTab`. Its limits:
 - A tab that is not current and does not answer (a script in a loop, an open
   dialog) is left alone after at most 2 s, and brought up to date when it is
   made current.
+
+#### Device emulation on Android
+
+It works over adb, without root, and changes the device's own settings, so
+every app sees them. The first change of a key reads what the device had;
+`resetDeviceEmulation` and the end of the session write that back, a setting
+that was not there included. An engine that is killed leaves them, and so
+does a device that does not answer within 8 s at the end of the session.
+
+- `locale` is one app's language, as Android's per-app language setting has
+  it: the app `appId` names, else the one the session last launched, else the
+  session's own. With none of them the call is `USAGE`. The answer names it as
+  `appId`. One app holds the locale at a time: naming another puts the
+  earlier app's own languages back first.
+- Android drops an app's language when the app's data is cleared or it is
+  installed again, so set `locale` after `clearState`. The engine does not
+  notice: `getDeviceEmulation` goes on naming the locale until it is set
+  again or reset.
+- `timezone` turns automatic time zone detection off, and its reset turns it
+  on again if it was on.
+- When the device refuses one key, or the call is cut short (a `runFlow`
+  timeout, a client that disconnects), it fails and the keys it had already
+  changed go back to what they were, within 20 s.
+- How an app shows a setting is its own choice. Chrome's open page follows
+  the time zone and the media features; it takes a language into
+  `navigator.languages`, not into `Intl`, and can keep it after a reset until
+  it is started again.
 
 ### A pointer or a key held between commands
 

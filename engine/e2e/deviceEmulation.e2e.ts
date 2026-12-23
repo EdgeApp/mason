@@ -11,7 +11,8 @@
 //   cd engine && MASON_CLI_BIN=$PWD/../dist/engine/bin/mason \
 //     [MASON_E2E_SCRATCH=<scratch directory, default $TMPDIR/mason-device-emulation-e2e>] \
 //     [MASON_E2E_HTTP_PORT=<a free port, default 7522>] \
-//     node e2e/deviceEmulation.e2e.ts --surface browser [--device <id>] [--only E1,E2,…]
+//     node e2e/deviceEmulation.e2e.ts --surface browser|android [--device <id>] \
+//     [--driver uiautomator2|devicelab] [--only E1,E2,…]
 //
 // The page the script serves shows what it sees of every emulated setting,
 // live, and the Accept-Language it was requested with.
@@ -26,6 +27,18 @@
 // answer USAGE and change nothing.
 // E3 runs the same set, get and reset through the CLI, REST, the client and
 // a flow: all answer the same data.
+//
+// On an Android phone (--surface android, by adb serial; adb on the PATH),
+// with the page in Chrome, reached through adb reverse. The script reads the
+// phone's own settings with adb before the first step, and fails when any
+// differs at the end:
+//
+// E5 sets every key Android has, checks each setting and the page, checks
+// that a call which also names touch is UNSUPPORTED and changes nothing,
+// resets one key, then all.
+// E6 detaches without a reset, after a set of every key and after
+// toggleDarkMode alone, then runs a flow that fails with `mason test` and no
+// daemon.
 //
 // Every action is printed as a `$ ` line followed by what it returned, so
 // the output is the scenario's log; the page's address is printed as
@@ -65,7 +78,8 @@ const scratch =
   path.join(tmpdir(), 'mason-device-emulation-e2e')
 const restAddress = `127.0.0.1:${process.env.MASON_E2E_HTTP_PORT ?? '7522'}`
 const surface = arg('surface') ?? ''
-const device = arg('device') ?? 'web-1'
+const device = arg('device') ?? (surface === 'browser' ? 'web-1' : '')
+const driver = arg('driver') ?? 'uiautomator2'
 const only = arg('only')
   ?.split(',')
   .map((s) => s.trim())
@@ -106,21 +120,28 @@ async function step(name: string, params?: unknown): Promise<unknown> {
   return data
 }
 
+function without(state: Emulation, key: string): Emulation {
+  return Object.fromEntries(Object.entries(state).filter(([k]) => k !== key))
+}
+
 async function stepFails(
   name: string,
   params: unknown,
   code: string,
-): Promise<void> {
+): Promise<string> {
   show(`dev.${name}(${JSON.stringify(params)})`)
+  let message = ''
   await assert.rejects(
     async () => await dev[name](params),
     (err: unknown) => {
       const e = err as { code?: string; message?: string }
-      console.log(redact(`  rejected ${e.code ?? '?'}: ${e.message ?? ''}`))
+      message = e.message ?? ''
+      console.log(redact(`  rejected ${e.code ?? '?'}: ${message}`))
       return isMasonError(err, code)
     },
     `${name} did not fail with ${code}`,
   )
+  return message
 }
 
 // --- the page ----------------------------------------------------------------
@@ -162,8 +183,15 @@ function read() {
     'safe-area insets': getComputedStyle(document.getElementById('insets')).padding,
   }
 }
+let drawn = ''
 function draw() {
-  document.getElementById('t').innerHTML = Object.entries(read()).map(([k, v]) => '<tr><td>' + k + '</td><td><b>' + v + '</b></td></tr>').join('')
+  const rows = Object.entries(read()).map(([k, v]) => '<tr><td>' + k + '</td><td><b>' + v + '</b></td></tr>').join('')
+  if (rows === drawn) return
+  document.getElementById('t').innerHTML = drawn = rows
+  // What a phone's page shows, for a script that cannot read the page. The
+  // second frame starts once the first, with these rows, has been painted.
+  const body = JSON.stringify(read())
+  if (location.search === '?tell') requestAnimationFrame(() => requestAnimationFrame(() => fetch('/reading', { method: 'POST', body })))
 }
 draw()
 setInterval(draw, 250)
@@ -171,6 +199,15 @@ setInterval(draw, 250)
 
 async function servePage(): Promise<void> {
   server = createServer((req, res) => {
+    if (req.method === 'POST') {
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        told = JSON.parse(body) as Reading
+        res.end()
+      })
+      return
+    }
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end(pageHTML(req.headers['accept-language'] ?? ''))
   })
@@ -183,6 +220,20 @@ async function servePage(): Promise<void> {
 }
 
 type Reading = Record<string, string | number>
+
+/** The last reading a page opened with ?tell sent. */
+let told: Reading | undefined
+
+/** Waits until the phone's page reads everything want names. */
+async function pageTells(label: string, want: Reading): Promise<void> {
+  show(`the page, ${label}`)
+  for (let i = 0; i < 100; i++) {
+    if (Object.entries(want).every(([k, v]) => told?.[k] === v)) break
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  print(told)
+  assert.deepEqual({ ...told, ...want }, told)
+}
 
 async function readPage(label: string): Promise<Reading> {
   show(`the page, ${label}`)
@@ -276,7 +327,7 @@ const browserScenarios: Record<string, () => Promise<void>> = {
       show(`dev.screenshot() > ${path.basename(shot)}`)
       await writeFile(shot, await dev.screenshot())
 
-      const { timezone: _, ...rest } = everyState
+      const rest = without(everyState, 'timezone')
       assert.deepEqual(
         await step('resetDeviceEmulation', { keys: ['timezone'] }),
         rest,
@@ -430,10 +481,203 @@ env:
   },
 }
 
+// --- Android -----------------------------------------------------------------
+
+const CHROME = 'com.android.chrome'
+
+async function adb(...args: string[]): Promise<string> {
+  return (await run('adb', ['-s', device, ...args])).stdout.trim()
+}
+
+/** The settings the emulation writes, as adb reads them. */
+const androidReads: Record<string, string> = {
+  timezone: 'getprop persist.sys.timezone',
+  'automatic timezone': 'cmd time_zone_detector is_auto_detection_enabled',
+  locale: `cmd locale get-app-locales ${CHROME}`,
+  window_animation_scale: 'settings get global window_animation_scale',
+  transition_animation_scale: 'settings get global transition_animation_scale',
+  animator_duration_scale: 'settings get global animator_duration_scale',
+  high_text_contrast_enabled: 'settings get secure high_text_contrast_enabled',
+  contrast_level: 'settings get secure contrast_level',
+  'night mode': 'cmd uimode night',
+}
+
+async function readSettings(label: string): Promise<Reading> {
+  show(`adb shell, ${label}`)
+  const reading: Reading = {}
+  for (const [name, cmd] of Object.entries(androidReads)) {
+    reading[name] = await adb('shell', cmd)
+    console.log(`  ${cmd}  ->  ${reading[name]}`)
+  }
+  return reading
+}
+
+const androidKeys = {
+  timezone: 'Asia/Tokyo',
+  locale: 'de-DE',
+  mediaFeatures: {
+    'prefers-reduced-motion': 'reduce',
+    'prefers-contrast': 'more',
+    'prefers-color-scheme': 'dark',
+  },
+}
+const androidState: Emulation = { ...androidKeys, appId: CHROME }
+const androidEmulated: Reading = {
+  timezone: 'Asia/Tokyo',
+  'automatic timezone': 'false',
+  locale: `Locales for ${CHROME} for user 0 are [de-DE]`,
+  window_animation_scale: '0',
+  transition_animation_scale: '0',
+  animator_duration_scale: '0',
+  high_text_contrast_enabled: '1',
+  contrast_level: '1.0',
+  'night mode': 'Night mode: yes',
+}
+
+async function attachAndroid(): Promise<void> {
+  const options = { device, platform: 'android', driver, appId: CHROME }
+  show(`mason.attach(${JSON.stringify(options)})`)
+  dev = await mason.attach(options)
+}
+
+async function detachAndroid(): Promise<void> {
+  show('dev.detach()')
+  await dev.detach()
+  dev = undefined
+}
+
+const androidScenarios: Record<string, () => Promise<void>> = {
+  E5: async () => {
+    const first = await readSettings('before the session')
+    const { port } = new URL(pageURL)
+    await adb('reverse', `tcp:${port}`, `tcp:${port}`)
+    try {
+      await attachAndroid()
+      await step('launchApp', CHROME)
+      assert.deepEqual(await step('getDeviceEmulation'), NOTHING)
+      // No appId: the locale goes to the app just launched.
+      assert.deepEqual(
+        await step('setDeviceEmulation', androidKeys),
+        androidState,
+      )
+      assert.deepEqual(await readSettings('emulated'), androidEmulated)
+      told = undefined
+      await step('openLink', `${pageURL}?tell`)
+      await pageTells('emulated', {
+        'time zone': 'Asia/Tokyo',
+        'prefers-reduced-motion': 'reduce',
+        'prefers-contrast': 'more',
+        'prefers-color-scheme': 'dark',
+      })
+      assert.match(String(told?.['navigator.languages']), /^de-DE,/)
+      const shot = path.join(scratch, `android-${driver}-emulated.png`)
+      show(`dev.screenshot() > ${path.basename(shot)}`)
+      await writeFile(shot, await dev.screenshot())
+
+      const refusal = await stepFails(
+        'setDeviceEmulation',
+        { timezone: 'Europe/Paris', touch: { enabled: true } },
+        'UNSUPPORTED',
+      )
+      assert.match(refusal, /cannot emulate touch;/)
+      assert.deepEqual(await step('getDeviceEmulation'), androidState)
+      assert.deepEqual(
+        await readSettings('after the refusal'),
+        androidEmulated,
+      )
+
+      const rest = without(androidState, 'timezone')
+      assert.deepEqual(
+        await step('resetDeviceEmulation', { keys: ['timezone'] }),
+        rest,
+      )
+      assert.deepEqual(await readSettings('with timezone reset'), {
+        ...androidEmulated,
+        timezone: first.timezone,
+        'automatic timezone': first['automatic timezone'],
+      })
+      assert.deepEqual(await step('resetDeviceEmulation'), NOTHING)
+      assert.deepEqual(await readSettings('reset'), first)
+      // Chrome starts its screen again when its language changes.
+      await step('openLink', `${pageURL}?tell`)
+      await pageTells('reset', {
+        'time zone': first.timezone,
+        'prefers-reduced-motion': 'no-preference',
+        'prefers-contrast': 'no-preference',
+      })
+      await detachAndroid()
+    } finally {
+      await adb('reverse', '--remove', `tcp:${port}`)
+    }
+    assert.deepEqual(await readSettings('after the session'), first)
+  },
+
+  E6: async () => {
+    const first = await readSettings('before the session')
+    await attachAndroid()
+    await step('setDeviceEmulation', { ...androidKeys, appId: CHROME })
+    assert.deepEqual(await readSettings('emulated'), androidEmulated)
+    await detachAndroid()
+    assert.deepEqual(await readSettings('after the session'), first)
+
+    await attachAndroid()
+    await step('toggleDarkMode')
+    await step('getDeviceEmulation')
+    const night = 'night mode'
+    const toggled = await readSettings('after toggleDarkMode')
+    assert.notEqual(toggled[night], first[night])
+    await detachAndroid()
+    assert.deepEqual(await readSettings('after the session'), first)
+
+    // A local run: no daemon, no session.
+    const flow = path.join(scratch, 'local-run.yaml')
+    await writeFile(
+      flow,
+      `appId: ${CHROME}
+---
+- setDeviceEmulation:
+    timezone: Asia/Tokyo
+- toggleDarkMode
+- extendedWaitUntil:
+    visible: a text no screen shows
+    timeout: 5000
+`,
+    )
+    const argv = ['--platform', 'android', '--device', device]
+    argv.push('--driver', driver, 'test', '--output', scratch, flow)
+    show(`mason ${argv.join(' ')}`)
+    const flowRun = run(bin, argv, { cwd: scratch }).then(
+      () => 0,
+      (err: { code?: number; stdout?: string }) => {
+        console.log(redact((err.stdout ?? '').trim()))
+        return err.code ?? -1
+      },
+    )
+    let ended = false
+    void flowRun.finally(() => (ended = true))
+    let during: string[] = []
+    while (!ended) {
+      const now = [
+        await adb('shell', androidReads.timezone),
+        await adb('shell', androidReads[night]),
+      ]
+      if (now[0] === 'Asia/Tokyo' && now[1] !== first[night]) during = now
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    console.log(`  during the run: ${during.join(', ')}`)
+    const code = await flowRun
+    console.log(`  exit ${code}`)
+    assert.equal(code, 1, 'the flow did not fail')
+    assert.equal(during.length, 2, 'the run never emulated anything')
+    assert.deepEqual(await readSettings('after the local run'), first)
+  },
+}
+
 // --- main --------------------------------------------------------------------
 
 const surfaces: Record<string, Record<string, () => Promise<void>>> = {
   browser: browserScenarios,
+  android: androidScenarios,
 }
 
 async function main(): Promise<void> {
@@ -442,6 +686,7 @@ async function main(): Promise<void> {
     throw new Error(`--surface ${Object.keys(surfaces).join('|')} is required`)
   for (const id of only ?? [])
     if (scenarios[id] === undefined) throw new Error(`no scenario ${id}`)
+  if (device === '') throw new Error('--device <id> is required')
   await mkdir(scratch, { recursive: true, mode: 0o700 })
   token = randomBytes(24).toString('hex')
   const client = await import(

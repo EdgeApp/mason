@@ -23,8 +23,9 @@ maestro-d launchApp co.edgesecure.app --clearState
 maestro-d setLocation --latitude 37.77 --longitude -122.41
 maestro-d setStatusBar demo --time 9:41 --battery 100   # live puts it back; UNSUPPORTED on a physical iPhone or iPad
 maestro-d setTextSize accessibilityLarge             # iOS Dynamic Type; resetTextSize goes back to the starting size
-maestro-d setDeviceEmulation --timezone Asia/Tokyo --mediaFeatures '{"prefers-reduced-motion": "reduce"}'   # the browser; other devices answer UNSUPPORTED
+maestro-d setDeviceEmulation --timezone Asia/Tokyo --mediaFeatures '{"prefers-reduced-motion": "reduce"}'   # the browser and Android; iOS answers UNSUPPORTED
 maestro-d setDeviceEmulation --touch.enabled true --safeAreaInsets.bottom 34
+maestro-d setDeviceEmulation --locale de-DE --appId com.example.app   # Android 13+: one app's language
 maestro-d getDeviceEmulation --json | jq .data
 maestro-d resetDeviceEmulation --keys '[timezone]'   # or bare: everything
 maestro-d keyboardVisible --json | jq .data.visible

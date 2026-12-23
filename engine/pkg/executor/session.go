@@ -497,7 +497,7 @@ func (s *Session) runFlowLocked(ctx context.Context, f flow.Flow, opts *TestFlow
 		}()
 		if opts != nil {
 			mode = opts.Artifacts
-			result, fr.subCommands, testReport = s.runTestCase(ctx, f, idx, *opts)
+			result, fr.subCommands, testReport = s.runTestCase(fr.ctx, f, idx, *opts) // maestro-d: enterStep's context
 		} else {
 			result = s.runFlowSteps(f)
 		}
@@ -759,6 +759,7 @@ func (s *Session) enterStep(ctx context.Context) func() {
 	if ctx == nil {
 		ctx = s.baseCtx
 	}
+	ctx = core.WithSessionContext(ctx, s.baseCtx) // maestro-d: a rollback ends with the session (core/deviceemulation.go)
 	s.fr.ctx = ctx
 	s.fr.driver.SetContext(ctx)
 	return func() {

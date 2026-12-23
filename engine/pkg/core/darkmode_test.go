@@ -5,11 +5,11 @@ import (
 	"testing"
 )
 
-func TestAndroidDarkModeCommand(t *testing.T) {
-	if got := AndroidDarkModeCommand(true); got != "cmd uimode night yes" {
+func TestAndroidNightModeValue(t *testing.T) {
+	if got := AndroidNightModeValue(true); got != "yes" {
 		t.Errorf("enabled → %q", got)
 	}
-	if got := AndroidDarkModeCommand(false); got != "cmd uimode night no" {
+	if got := AndroidNightModeValue(false); got != "no" {
 		t.Errorf("disabled → %q", got)
 	}
 }
@@ -30,6 +30,8 @@ func TestParseAndroidNightMode(t *testing.T) {
 		// only claim this query supports is "not currently forced dark".
 		{"auto is not forced dark", "Night mode: auto", false, false},
 		{"custom is not forced dark", "Night mode: custom", false, false},
+		{"a custom schedule is not forced dark", "Night mode: custom_schedule", false, false},
+		{"the bedtime schedule is not forced dark", "Night mode: custom_bedtime", false, false},
 		{"unparseable is an error, not a guess", "Night mode: banana", false, true},
 		{"empty is an error", "", false, true},
 	}
@@ -49,6 +51,23 @@ func TestParseAndroidNightMode(t *testing.T) {
 				t.Errorf("ParseAndroidNightMode(%q) = %v, want %v", tt.output, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAndroidNightModeName(t *testing.T) {
+	for output, want := range map[string]string{
+		"Night mode: yes\n":             "yes",
+		"no":                            "no",
+		"Night mode: auto":              "auto",
+		"Night mode: custom_schedule\n": "custom_schedule",
+		"Night mode: custom_bedtime":    "custom_bedtime",
+		"Night mode: solar":             "solar",
+		"Night mode: ":                  "",
+		"":                              "",
+	} {
+		if got, err := AndroidNightModeName(output); got != want || (err != nil) != (want == "") {
+			t.Errorf("AndroidNightModeName(%q) = %q, %v", output, got, err)
+		}
 	}
 }
 

@@ -1004,14 +1004,14 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "enabled", Type: "any", Doc: ""},
 	}},
-	"setDeviceEmulation": {Name: "setDeviceEmulation", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current; any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with the browser's setDarkMode and toggleDarkMode.", Fields: []FieldSpec{
+	"setDeviceEmulation": {Name: "setDeviceEmulation", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current. Android takes prefers-reduced-motion, prefers-contrast (more, no-preference), prefers-color-scheme, timezone (Android 12 and later) and an app's locale (Android 13 and later), as the device's own settings. Any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with setDarkMode and toggleDarkMode there.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "timezone", Type: "string", Doc: "IANA time zone (America/New_York); ${VAR} allowed"},
-		{Key: "locale", Type: "string", Doc: "BCP 47 language tag (en-GB): Intl, navigator.language(s) and Accept-Language; ${VAR} allowed"},
-		{Key: "appId", Type: "string", Doc: "The app a per-app locale goes to (default: the app under test), refused without a locale; ${VAR} allowed. The browser has none and ignores it"},
+		{Key: "locale", Type: "string", Doc: "BCP 47 language tag (en-GB): on the browser Intl, navigator.language(s) and Accept-Language, on Android one app's language; ${VAR} allowed"},
+		{Key: "appId", Type: "string", Doc: "The app Android's locale goes to (default: the app last launched, else the session's), refused without a locale; ${VAR} allowed. The browser ignores it"},
 		{Key: "mediaFeatures", Type: "map[string]string", Doc: "Media features by name: prefers-reduced-motion (reduce, no-preference), prefers-contrast (more, less, custom, no-preference), prefers-color-scheme (dark, light), forced-colors (active, none); ${VAR} allowed in a value"},
 		{Key: "media", Type: "string", Doc: "CSS media type: screen or print; ${VAR} allowed"},
 		{Key: "touch", Type: "*TouchEmulation", Doc: "Touch screen: {enabled, maxTouchPoints} (maxTouchPoints 1–16, default 5)"},

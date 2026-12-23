@@ -280,8 +280,10 @@ there instead.
 `setDeviceEmulation` emulates reduced motion, contrast, a time zone, a
 locale and more, and resolves, as `resetDeviceEmulation` and
 `getDeviceEmulation` do, with the emulation in force
-(`DeviceEmulationState`) in `data`. The browser takes every key; other
-devices reject with `UNSUPPORTED` ([the keys](rest.md#device-emulation)):
+(`DeviceEmulationState`) in `data`. The browser takes every key,
+Android some of them, as the device's own settings; a call that names a key
+the device cannot emulate rejects with `UNSUPPORTED`
+([the keys](rest.md#device-emulation)):
 
 ```js
 await dev.setDeviceEmulation({

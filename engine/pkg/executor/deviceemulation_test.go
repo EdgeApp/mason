@@ -354,3 +354,108 @@ func TestDeviceEmulation_ExpandsOnEveryRoute(t *testing.T) {
 		t.Errorf("repeat = %+v, calls %q", out, got)
 	}
 }
+
+// nightPhone is a phone whose only setting is its night mode. The write of
+// "yes" lasts until its context ends, and with hang set every later one does.
+type nightPhone struct {
+	*mock.Driver
+	core.AndroidEmulation
+	mu      sync.Mutex
+	ctx     context.Context
+	night   string
+	hang    bool
+	writing chan struct{} // told of each write that lasts
+}
+
+func newNightPhone() *nightPhone {
+	p := &nightPhone{Driver: mock.New(mock.Config{Platform: "android"}), night: "no", writing: make(chan struct{}, 9)}
+	p.EmulationDevice = func() core.AndroidEmulationDevice {
+		return core.AndroidEmulationDevice{Shell: p, APILevel: "35", App: func() string { return "" }, Context: func() context.Context {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.ctx
+		}}
+	}
+	return p
+}
+
+func (p *nightPhone) SetContext(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ctx = ctx
+}
+
+func (p *nightPhone) Shell(cmd string) (string, error) {
+	return p.ShellContext(context.Background(), cmd)
+}
+
+func (p *nightPhone) ShellContext(ctx context.Context, cmd string) (string, error) {
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	_, value, write := strings.Cut(cmd, "night '")
+	value, _, _ = strings.Cut(value, "'")
+	p.mu.Lock()
+	lasts := write && (value == "yes" || p.hang)
+	if write {
+		p.night = value
+	}
+	night := p.night
+	p.mu.Unlock()
+	if lasts {
+		p.writing <- struct{}{}
+		<-ctx.Done()
+	}
+	return "Night mode: " + night, ctx.Err()
+}
+
+const setDark = "setDeviceEmulation: {mediaFeatures: {prefers-color-scheme: dark}}"
+
+// A runFlow's timeout ends the set it cuts, and not the undo of that set.
+func TestDeviceEmulation_RunFlowTimeoutRollsBack(t *testing.T) {
+	p := newNightPhone()
+	s := textSizeSession(t, p, nil)
+	out := s.Execute(context.Background(), mustStep(t, "runFlow:\n    timeout: 50\n    commands:\n      - "+setDark))
+	if out.Success || strings.Contains(out.Message, "put back") || p.night != "no" || !p.DeviceEmulation().IsZero() {
+		t.Errorf("runFlow = %+v, night %s, state %s", out, p.night, p.DeviceEmulation())
+	}
+}
+
+// The session's end waits for the step under way, so it ends a rollback that
+// hangs, on every route a step takes.
+func TestDeviceEmulation_SessionEndCutsARollback(t *testing.T) {
+	for route, run := range map[string]func(s *Session, ctx context.Context){
+		"Execute": func(s *Session, ctx context.Context) { s.Execute(ctx, mustStep(t, setDark)) },
+		"RunTestFlow": func(s *Session, ctx context.Context) {
+			s.RunTestFlow(ctx, mustFlow(t, "appId: a.b\n---\n- "+setDark+"\n"), TestFlowOptions{Artifacts: ArtifactNever})
+		},
+	} {
+		p := newNightPhone()
+		p.hang = true
+		base, end := context.WithCancel(context.Background())
+		s, err := NewSession(base, p, RunnerConfig{OutputDir: t.TempDir()}, SessionConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); run(s, ctx) }()
+		<-p.writing // the set
+		cancel()
+		<-p.writing // its rollback
+		start := time.Now()
+		end()
+		<-done
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("%s: the rollback held the session's end for %s", route, took)
+		}
+		p.mu.Lock()
+		p.hang = false
+		p.mu.Unlock()
+		s.Cleanup(context.Background())
+		s.Close()
+		if p.night != "no" {
+			t.Errorf("%s: the end left night %s", route, p.night)
+		}
+	}
+}

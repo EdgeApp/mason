@@ -249,9 +249,7 @@ func (pr *ParallelRunner) Run(ctx context.Context, flows []flow.Flow) (*RunResul
 
 	// Cleanup all workers after tests complete
 	// This ensures cleanup happens synchronously after all work is done
-	for i := range pr.workers {
-		pr.workers[i].Cleanup()
-	}
+	CleanupWorkers(pr.workers)
 	// Give cleanup a moment to complete (socket/port release)
 	time.Sleep(100 * time.Millisecond)
 
@@ -263,6 +261,21 @@ func (pr *ParallelRunner) Run(ctx context.Context, flows []flow.Flow) (*RunResul
 
 	// Build result using the same logic as single-device runner
 	return pr.buildRunResult(results, wallClockDuration), nil
+}
+
+// CleanupWorkers runs every worker's cleanup side by side and waits for them
+// all (maestro-d). Each works on its own device, and may wait for that
+// device to take its settings back.
+func CleanupWorkers(workers []DeviceWorker) {
+	var wg sync.WaitGroup
+	for _, w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Cleanup()
+		}()
+	}
+	wg.Wait()
 }
 
 // buildRunResult aggregates flow results into a run result.

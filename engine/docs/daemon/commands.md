@@ -97,7 +97,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`setClipboard`](#setclipboard) | `text` | Sets the clipboard to a specific text value. |
 | [`setCookies`](#setcookies) | — | Sets browser cookies via CDP. |
 | [`setDarkMode`](#setdarkmode) | `enabled` | Switches the system UI between dark and light appearance. |
-| [`setDeviceEmulation`](#setdeviceemulation) | — | Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current; any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with the browser's setDarkMode and toggleDarkMode. |
+| [`setDeviceEmulation`](#setdeviceemulation) | — | Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current. Android takes prefers-reduced-motion, prefers-contrast (more, no-preference), prefers-color-scheme, timezone (Android 12 and later) and an app's locale (Android 13 and later), as the device's own settings. Any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with setDarkMode and toggleDarkMode there. |
 | [`setDisplayDensity`](#setdisplaydensity) | `density` | Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED. |
 | [`setLocation`](#setlocation) | — | Sets device location. |
 | [`setNetworkConditions`](#setnetworkconditions) | — | Simulates network throttling or offline mode. |
@@ -2212,7 +2212,7 @@ await m.setDarkMode({ enabled: '<enabled>', … })
 
 ## `setDeviceEmulation`
 
-Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current; any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with the browser's setDarkMode and toggleDarkMode.
+Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current. Android takes prefers-reduced-motion, prefers-contrast (more, no-preference), prefers-color-scheme, timezone (Android 12 and later) and an app's locale (Android 13 and later), as the device's own settings. Any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with setDarkMode and toggleDarkMode there.
 
 ```sh
 maestro-d setDeviceEmulation --key value […]
@@ -2228,8 +2228,8 @@ await m.setDeviceEmulation({ … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `timezone` | `string` | IANA time zone (America/New_York); ${VAR} allowed |
-| `locale` | `string` | BCP 47 language tag (en-GB): Intl, navigator.language(s) and Accept-Language; ${VAR} allowed |
-| `appId` | `string` | The app a per-app locale goes to (default: the app under test), refused without a locale; ${VAR} allowed. The browser has none and ignores it |
+| `locale` | `string` | BCP 47 language tag (en-GB): on the browser Intl, navigator.language(s) and Accept-Language, on Android one app's language; ${VAR} allowed |
+| `appId` | `string` | The app Android's locale goes to (default: the app last launched, else the session's), refused without a locale; ${VAR} allowed. The browser ignores it |
 | `mediaFeatures` | `DeviceMediaFeaturesInput` | Media features by name: prefers-reduced-motion (reduce, no-preference), prefers-contrast (more, less, custom, no-preference), prefers-color-scheme (dark, light), forced-colors (active, none); ${VAR} allowed in a value |
 | `media` | `string` | CSS media type: screen or print; ${VAR} allowed |
 | `touch` | `TouchEmulation` | Touch screen: {enabled, maxTouchPoints} (maxTouchPoints 1–16, default 5) |

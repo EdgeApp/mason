@@ -2033,11 +2033,7 @@ func executeAppiumParallel(cfg *RunConfig, count int, flows []flow.Flow) (*execu
 	}
 
 	// Register all worker cleanups for signal handler
-	allCleanup := func() {
-		for _, w := range workers {
-			w.Cleanup()
-		}
-	}
+	allCleanup := func() { executor.CleanupWorkers(workers) }
 	cleanupMu.Lock()
 	activeCleanup = allCleanup
 	cleanupMu.Unlock()
@@ -2613,11 +2609,7 @@ func executeParallel(cfg *RunConfig, deviceIDs []string, flows []flow.Flow) (*ex
 	}
 
 	// Register all worker cleanups for signal handler
-	allCleanup := func() {
-		for _, w := range workers {
-			w.Cleanup()
-		}
-	}
+	allCleanup := func() { executor.CleanupWorkers(workers) }
 	cleanupMu.Lock()
 	activeCleanup = allCleanup
 	cleanupMu.Unlock()

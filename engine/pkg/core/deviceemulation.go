@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 // DeviceEmulator is a driver that can emulate user preferences and device
@@ -42,6 +45,97 @@ type DeviceEmulator interface {
 // ErrSessionEnding is the failure of a step that would change the device's
 // emulation once EndDeviceEmulation has run.
 var ErrSessionEnding = errors.New("the session is ending")
+
+// emulationWriteGrace is how long the session's end waits for the write a
+// step has under way, and again once it has cut that write short.
+var emulationWriteGrace = 2 * time.Second
+
+// emulationGate closes a phone's emulation to its steps when the session
+// ends, and keeps the end's writes behind the one a step has under way: a
+// write that finished after them would undo the restore.
+type emulationGate struct {
+	// mu guards the fields below and those of the emulation that embeds the
+	// gate, and is never held across a device call.
+	mu      sync.Mutex
+	ended   bool
+	writing *emulationWrite // the step's write under way, if any
+}
+
+// emulationWrite is a device write whose answer is awaited.
+type emulationWrite struct {
+	cut  context.CancelFunc
+	done chan struct{}
+}
+
+// ready fails once the session's end has run.
+func (g *emulationGate) ready() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ended {
+		return ErrSessionEnding
+	}
+	return nil
+}
+
+// beginWrite opens a step's write, which runs on the context it answers and
+// calls finish when the device has answered. A step makes one at a time.
+func (g *emulationGate) beginWrite(ctx context.Context) (wctx context.Context, finish func(), err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ended {
+		return nil, nil, ErrSessionEnding
+	}
+	wctx, cut := context.WithCancel(ctx)
+	w := &emulationWrite{cut: cut, done: make(chan struct{})}
+	g.writing = w
+	return wctx, func() { cut(); close(w.done) }, nil
+}
+
+// settle waits until w has returned, cutting it short after
+// emulationWriteGrace. One that does not return even then is left behind.
+func (w *emulationWrite) settle(ctx context.Context) {
+	if w == nil {
+		return
+	}
+	for range 2 {
+		select {
+		case <-w.done:
+			return
+		case <-time.After(emulationWriteGrace):
+		case <-ctx.Done():
+		}
+		w.cut()
+	}
+	logger.Warn("device emulation: a write is still running at the session's end, and may land after the restore")
+}
+
+// emulationRollbackBound bounds all the calls that put back what a failed
+// step had already changed.
+var emulationRollbackBound = 20 * time.Second
+
+// sessionContextKey is the context value of WithSessionContext.
+type sessionContextKey struct{}
+
+// WithSessionContext is ctx, a step's context, with the context of the
+// session it runs in: a rollback outlives the first and not the second.
+func WithSessionContext(ctx, session context.Context) context.Context {
+	return context.WithValue(ctx, sessionContextKey{}, session)
+}
+
+// rollbackContext is the context a failed step undoes its writes on. The
+// step may have failed because step, its own context, ended (a runFlow
+// timeout, a client that went away), so the undo outlives that, within
+// emulationRollbackBound. It ends with the session, whose end waits for the
+// step and then restores every key itself.
+func rollbackContext(step context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(step), emulationRollbackBound)
+	session, ok := step.Value(sessionContextKey{}).(context.Context)
+	if !ok {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(session, cancel)
+	return ctx, func() { stop(); cancel() }
+}
 
 // UnsupportedEmulationMessage is setDeviceEmulation's refusal of keys the
 // device cannot emulate.
