@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import express, { Router } from 'express'
 import { LinkError, type Link } from '../link/link.js'
 import {
@@ -92,6 +93,8 @@ export interface LocalTestDevices {
   apply(config: TestDevicesConfig): Promise<unknown>
   seed(): Promise<unknown>
   endLeases(devices: string[]): Promise<unknown>
+  /** Ends a caller's leases under these holder sessions. */
+  endHolderLeases?(sub: string, holderIds: string[]): Promise<unknown>
   /** Builds WebDriverAgent for the engine's shared iPhones (`testDevices.wdaBuild`). */
   wdaBuild?(request: WdaBuildRequest): Promise<unknown>
   /** Probes the engine's browser again (`testDevices.browserCheck`). */
@@ -472,6 +475,33 @@ const asAppliedAnswer = asObject({
  * master's own engine is configured under the master's fingerprint, in
  * process.
  */
+/** How long a node may take to end a call's leases: each lease's teardown runs first. */
+const HOLDER_CALL_TIMEOUT_MS = 300_000
+
+/** One node's part of a reap: a caller's holder sessions whose leases it ends. */
+export interface HolderCall {
+  node: string
+  sub: string
+  holderIds: string[]
+}
+
+/**
+ * Where a call stands: `ended`, its node answered; `ending`, its node is
+ * still ending the leases; `unreached`, the node got no call or failed.
+ */
+export interface HolderCallResult extends HolderCall {
+  state: 'ended' | 'ending' | 'unreached'
+  /** The lease ids ended. */
+  ended: string[]
+  /** How many leases each session had there. */
+  holders: Record<string, number>
+}
+
+const asHolderCallAnswer = asObject({
+  ended: asArray(asString),
+  holders: asObject(asNumber),
+})
+
 export class NodeDevices {
   private local: LocalTestDevices | undefined
   private readonly revisions = new Map<string, number>()
@@ -513,6 +543,10 @@ export class NodeDevices {
   private readonly featuresWait = new Map<string, NodeJS.Timeout>()
   /** Nodes whose seed was settled on their current link: pushes may go. */
   private readonly ready = new Set<string>()
+  /** The callers each node is ending holder sessions' leases for now: it gets no second call for one. */
+  private readonly holderCalls = new Map<string, Set<string>>()
+  /** Nodes whose masond is too old to end a holder session's leases, until each reconnects. */
+  private readonly oldNodes = new Set<string>()
   private listening = false
   private stopped = false
   constructor(
@@ -582,6 +616,8 @@ export class NodeDevices {
     this.listening = true
     const registry = this.options.registry
     registry.on('connected', (fingerprint: string, link: Link) => {
+      // It may be back with a newer version.
+      this.oldNodes.delete(fingerprint)
       void this.linkUp(fingerprint, link)
     })
     registry.on('disconnected', (fingerprint: string) => {
@@ -631,6 +667,7 @@ export class NodeDevices {
     this.shapedOn.delete(fingerprint)
     clearTimeout(this.featuresWait.get(fingerprint))
     this.featuresWait.delete(fingerprint)
+    this.oldNodes.delete(fingerprint)
     this.browserProbes.delete(fingerprint)
     this.finishedProbes.delete(fingerprint)
     this.iphones.delete(fingerprint)
@@ -1968,6 +2005,126 @@ export class NodeDevices {
     })
     this.schedulePush(fingerprint)
     return this.view(fingerprint)
+  }
+
+  /** The nodes that may hold leases: the master's own engine, and every paired node, connected or not. */
+  holderNodes(): string[] {
+    const own = this.options.fingerprint
+    return [
+      ...(this.local?.endHolderLeases == null ? [] : [own]),
+      ...this.options.registry
+        .list()
+        .filter((node) => node.host !== IN_PROCESS && node.fingerprint !== own)
+        .map((node) => node.fingerprint),
+    ]
+  }
+
+  /** A node's name, for an answer that names it. */
+  holderNodeName(fingerprint: string): string {
+    return fingerprint === this.options.fingerprint
+      ? this.options.own().name
+      : (this.options.registry.get(fingerprint)?.name ?? fingerprint)
+  }
+
+  /** How a node is asked to end holder sessions' leases; undefined while it is away, or too old. */
+  private holderSender(
+    fingerprint: string,
+  ): ((sub: string, holderIds: string[]) => Promise<unknown>) | undefined {
+    if (this.oldNodes.has(fingerprint)) return undefined
+    if (fingerprint === this.options.fingerprint) {
+      const local = this.local
+      if (local?.endHolderLeases == null) return undefined
+      return async (sub, holderIds) =>
+        await local.endHolderLeases!(sub, holderIds)
+    }
+    const link = this.options.registry.link(fingerprint)
+    if (link == null) return undefined
+    return async (sub, holderIds) =>
+      await link.request(
+        'testDevices.endHolderLeases',
+        { sub, holderIds },
+        HOLDER_CALL_TIMEOUT_MS,
+      )
+  }
+
+  /** Whether a node can be asked now. */
+  holderReachable(fingerprint: string): boolean {
+    return this.holderSender(fingerprint) != null
+  }
+
+  /** The callers a node is ending leases for now. */
+  holderBusy(fingerprint: string): string[] {
+    return [...(this.holderCalls.get(fingerprint) ?? [])]
+  }
+
+  /**
+   * Asks the nodes, in parallel, to end holder sessions' leases, and waits
+   * for them at most `waitMs`. A call still running then is left running
+   * (`ending`), and `late` hears its end. A node that is away, too old, or
+   * already busy with the same caller gets no call (`unreached`).
+   */
+  async endHolderLeases(
+    calls: HolderCall[],
+    options: {
+      waitMs: number
+      signal?: AbortSignal
+      late?: (result: HolderCallResult) => void
+    },
+  ): Promise<HolderCallResult[]> {
+    let waiting = true
+    const run = async (
+      result: HolderCallResult,
+      send: (sub: string, holderIds: string[]) => Promise<unknown>,
+      busy: Set<string>,
+    ): Promise<void> => {
+      const { node, sub, holderIds } = result
+      try {
+        const answer = asHolderCallAnswer(await send(sub, holderIds))
+        Object.assign(result, answer, { state: 'ended' })
+      } catch (error) {
+        result.state = 'unreached'
+        if (error instanceof LinkError && error.code === 'not_allowed')
+          this.oldNodes.add(node)
+        this.options.log(
+          `testDevices: ${this.holderNodeName(node)} did not end the leases of ${holderIds.length} holder session(s): ${(error as Error)?.message ?? String(error)}`,
+        )
+      } finally {
+        busy.delete(sub)
+      }
+      if (!waiting) options.late?.(result)
+    }
+    const running: Array<Promise<void>> = []
+    const results = calls.map(({ node, sub, holderIds }): HolderCallResult => {
+      const result: HolderCallResult = {
+        node,
+        sub,
+        holderIds,
+        state: 'unreached',
+        ended: [],
+        holders: {},
+      }
+      const send = this.holderSender(node)
+      const busy = this.holderCalls.get(node) ?? new Set<string>()
+      this.holderCalls.set(node, busy)
+      if (send != null && !busy.has(sub)) {
+        busy.add(sub)
+        result.state = 'ending'
+        running.push(run(result, send, busy))
+      }
+      return result
+    })
+    if (running.length > 0) {
+      const done = new AbortController()
+      const signals = [done.signal, options.signal].filter((s) => s != null)
+      // The delay rejects when the calls are done first, or on `signal`.
+      const enough = delay(options.waitMs, undefined, {
+        signal: AbortSignal.any(signals),
+      }).catch(() => undefined)
+      await Promise.race([Promise.all(running), enough])
+      done.abort()
+    }
+    waiting = false
+    return results
   }
 
   /**

@@ -289,6 +289,8 @@ export interface TestMachine {
   restore?: TestMachineRestore
   /** The snapshot (`ts-…`) the machine was made from, absent when none. */
   fromSnapshot?: string
+  /** The holder session (`hs_…`) it was made under: that session's end destroys it. */
+  holder?: string
 }
 
 /** A restore of a test machine in place, as the machine's answer carries it. */
@@ -389,6 +391,7 @@ export const asTestMachine = asObject<TestMachine>({
     }),
   ),
   fromSnapshot: asOptional(asString),
+  holder: asOptional(asString),
 })
 
 export const asTestMachines = asArray(asTestMachine)

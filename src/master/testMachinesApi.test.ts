@@ -16,6 +16,12 @@ import type { MachineProvider, PlatformCatalog } from './machines/providers.js'
 import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 import { FakeMachine } from '../test/fakeMachine.js'
+import { FakeCloud } from '../test/fakeCloud.js'
+import {
+  fakeEndedLeases,
+  fakeEngineBinary,
+  setFakeAdminListing,
+} from '../test/fakeEngine.js'
 import { Recorded } from '../test/relayRig.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import ssh2 from 'ssh2'
@@ -1214,5 +1220,253 @@ describe('The test-machine routes', function () {
     await api('DELETE', `/api/v2/test-machines/${id}`)
     await until(id, 'destroyed')
     assert.equal((await trade(id)).status, 409)
+  })
+})
+
+describe('A holder session’s test machines', function () {
+  this.timeout(120_000)
+  const machine = new FakeMachine()
+  const A = `hs_${'a'.repeat(26)}`
+  const B = `hs_${'b'.repeat(26)}`
+  let provider: InProcessProvider
+  let cloud: FakeCloud
+  let c: Cluster
+  let clock = Date.now()
+  let sub: string
+  const keys: Record<string, string> = {}
+  before(async () => {
+    await machine.start()
+    provider = new InProcessProvider(machine)
+    const dir = root('holder-machines-')
+    cloud = new FakeCloud(dir)
+    cloud.addReservedIp('203.0.113.10', 'nyc3')
+    cloud.domains_.add('example.com')
+    cloud.addRecord('example.com', 'pair-1', '203.0.113.10')
+    c = await cluster(path.join(dir, 'cluster'), {
+      workers: [{ name: 'w1' }],
+      engine: { binary: fakeEngineBinary(path.join(dir, 'bin')) },
+      masterOptions: {
+        now: () => clock,
+        cloud: { provider: () => cloud },
+        // Only the cases' own passes reap, on the fake clock.
+        testMachines: { fixture: provider, reaperMs: 3_600_000 },
+      },
+    })
+    const master = c.master.master!
+    for (const name of ['lease', 'other'])
+      keys[name] = master.keys.create(localOperator, {
+        name,
+        role: 'manager',
+        permissions: ['testMachines.lease', 'testDevices.lease'],
+      }).token
+    sub = `key:${master.keys.list().find((key) => key.name === 'lease')!.id}`
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        {
+          id: 'do-test',
+          name: 'do-test',
+          provider: 'digitalocean',
+          key: TOKENS['do-test'],
+        },
+      ],
+    })
+    const added = await c.api('POST', '/api/v2/addresses', {
+      names: ['pair-1.example.com'],
+    })
+    assert(added.status < 300, added.text)
+    for (const node of [c.master, c.workers.get('w1')!])
+      await c.until(
+        () => node.engine!.status().state === 'running',
+        30_000,
+        'the engines to run',
+      )
+    for (const node of NODES)
+      setFakeAdminListing(home(node), {
+        leases: [
+          { id: `${node}-a`, holder: sub, holderId: A },
+          { id: `${node}-b`, holder: sub, holderId: B },
+          { id: `${node}-none`, holder: sub },
+        ],
+      })
+  })
+  after(async () => {
+    await c?.close()
+    await cloud?.close()
+    await machine.close()
+  })
+  const NODES = ['master', 'w1']
+  const home = (node: string): string => path.join(c.root, `${node}-daemon`)
+  /** A request under a holder session. */
+  const call = async (
+    method: string,
+    route: string,
+    options: { holder?: string; key?: string; body?: unknown } = {},
+  ): Promise<{ status: number; json: Json }> => {
+    const reply = await pinnedFetch(
+      c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:') + route,
+      {
+        method,
+        headers: {
+          Authorization: `Bearer ${options.key ?? keys.lease}`,
+          'Content-Type': 'application/json',
+          ...(options.holder == null
+            ? {}
+            : { 'X-Mason-Holder': options.holder }),
+        },
+        ...(options.body == null ? {} : { body: JSON.stringify(options.body) }),
+      },
+      c.master.identity.pin,
+    )
+    return { status: reply.status, json: await reply.json() }
+  }
+  const create = async (
+    holder?: string,
+    key?: string,
+  ): Promise<{ status: number; json: Json }> =>
+    await call('POST', '/api/v2/test-machines', {
+      ...(holder == null ? {} : { holder }),
+      ...(key == null ? {} : { key }),
+      body: {
+        platform: { os: 'ubuntu', version: '>=24.04' },
+        region: 'fixture',
+        ttlMinutes: 60,
+        purpose: 'holders',
+      },
+    })
+  const beat = async (holder: string): Promise<number> =>
+    (await call('POST', `/api/v2/holders/${holder}/heartbeat`)).status
+  const until = async (id: string, want: string): Promise<Json> => {
+    const end = Date.now() + 20_000
+    for (;;) {
+      const { json } = await call('GET', `/api/v2/test-machines/${id}`)
+      if (json.state === want) return json
+      if (Date.now() > end) throw new Error(`${id} is ${json.state}`)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+
+  it('E3 a session that misses two beats loses its machine, the pair on it and its leases on every node', async () => {
+    const master = c.master.master!
+    assert.equal(await beat(A), 200)
+    const made = await create(A)
+    assert.equal(made.status, 201, JSON.stringify(made.json))
+    assert.equal(asTestMachine(made.json).holder, A)
+    const id = made.json.id as string
+    await until(id, 'ready')
+    const plain = await create()
+    assert.equal('holder' in plain.json, false)
+    await until(plain.json.id, 'ready')
+    // The pair pool is a DigitalOcean account's: the machine is moved there.
+    master.database.db
+      .prepare(
+        "UPDATE test_machines SET provider='digitalocean',account='do-test',region='nyc3',provider_id='601' WHERE id=?",
+      )
+      .run(id)
+    const claim = await call('POST', `/api/v2/test-machines/${id}/address`, {
+      body: {},
+    })
+    assert.equal(claim.status, 200, JSON.stringify(claim.json))
+    clock += 120_000
+    await master.reaper.tick()
+    assert.equal((await until(id, 'ready')).holder, A)
+    for (const node of NODES) assert.deepEqual(fakeEndedLeases(home(node)), [])
+    clock += 1_000
+    await master.reaper.tick()
+    const gone = await until(id, 'destroyed')
+    assert.equal(gone.reason, 'holder gone')
+    assert.equal('addressPair' in gone, false)
+    assert(cloud.deleted.includes('601'))
+    await c.until(
+      () => master.addressPairs.claimOf(id) == null,
+      5000,
+      'the pair to be free',
+    )
+    assert.equal(
+      master.database.db
+        .prepare(
+          'SELECT release_via FROM address_assignments WHERE machine=? ORDER BY id DESC',
+        )
+        .get(id)?.release_via,
+      'destroy',
+    )
+    for (const node of NODES)
+      assert.deepEqual(fakeEndedLeases(home(node)), [`${node}-a`], node)
+    const session = await call('GET', `/api/v2/holders/${A}`)
+    assert.equal(session.json.holder.endedVia, 'missed')
+    assert.equal(await beat(A), 410)
+    // A machine made under no session keeps its own time to live.
+    assert.equal(
+      (await call('GET', `/api/v2/test-machines/${plain.json.id}`)).json.state,
+      'ready',
+    )
+  })
+
+  it('E3 a session ended by its client is reaped at once, and answers what it ended', async () => {
+    assert.equal(await beat(B), 200)
+    const made = await create(B)
+    assert.equal(made.status, 201)
+    const { status, json } = await call('DELETE', `/api/v2/holders/${B}`)
+    assert.equal(status, 200)
+    assert.deepEqual(
+      { ...json.ended, leases: json.ended.leases.sort() },
+      {
+        leases: ['master-b', 'w1-b'],
+        machines: [made.json.id],
+        ending: [],
+        unreached: [],
+      },
+    )
+    assert.equal(json.holder.endedVia, 'end')
+    await until(made.json.id, 'destroyed')
+    const later = await call('POST', `/api/v2/holders/${B}/heartbeat`)
+    assert.equal(later.status, 410)
+    assert.equal(later.json.code, 'HOLDER_ENDED')
+  })
+
+  it('makes no machine under a session that is ended, another key’s, unknown or malformed', async () => {
+    const C = `hs_${'c'.repeat(26)}`
+    assert.equal(await beat(C), 200)
+    for (const [holder, key] of [
+      [A, keys.lease],
+      [C, keys.other],
+      [`hs_${'z'.repeat(26)}`, keys.lease],
+    ] as const) {
+      const refused = await create(holder, key)
+      assert.equal(refused.status, 409, holder)
+      assert.equal(
+        refused.json.error,
+        `holder session ${holder} is not live for this key`,
+      )
+    }
+    const malformed = await create('hs_nope')
+    assert.equal(malformed.status, 400)
+    assert.equal(malformed.json.code, 'USAGE')
+  })
+
+  it('makes no machine when its session ends while the providers are asked', async () => {
+    const D = `hs_${'d'.repeat(26)}`
+    assert.equal(await beat(D), 200)
+    const platforms = provider.platforms
+    provider.platforms = async (): Promise<PlatformCatalog> => {
+      await call('DELETE', `/api/v2/holders/${D}`)
+      return await platforms()
+    }
+    // The catalog kept from the case before is let go.
+    clock += 3_600_000
+    await beat(D)
+    try {
+      const refused = await create(D)
+      assert.equal(refused.status, 409, JSON.stringify(refused.json))
+    } finally {
+      provider.platforms = platforms
+    }
+    assert.equal(
+      c.master
+        .master!.database.db.prepare(
+          'SELECT count(*) n FROM test_machines WHERE holder=?',
+        )
+        .get(D)?.n,
+      0,
+    )
   })
 })

@@ -220,7 +220,13 @@ export const DIGEST_LEAVES_OUT: {
 } = {
   // The backup's own record, and what a restore clears: sessions and
   // lockouts belong to the master that made them.
-  tables: ['backup_runs', 'master_sessions', 'sign_in_failures'],
+  tables: [
+    'backup_runs',
+    'master_sessions',
+    'sign_in_failures',
+    'holders',
+    'holder_unreached',
+  ],
   rows: {
     meta: {
       column: 'key',
@@ -1788,6 +1794,10 @@ export async function restoreBackup(options: {
       db.exec(
         "DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key')",
       )
+      // Holder sessions too: a stale beat would reap a live client's work.
+      // A backup from before schema 60 has none.
+      if (Number(schema.value) >= 60)
+        db.exec('DELETE FROM holders; DELETE FROM holder_unreached')
     } finally {
       db.close()
     }
