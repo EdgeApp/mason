@@ -12,6 +12,7 @@ import type {
 } from '../../shared/api/vmHosts.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { distroByTemplate } from '../../vmhost/proxmoxCatalog.js'
+import { readinessCommand } from './bootstrap.js'
 import { isLts } from './catalog.js'
 import type {
   Capabilities,
@@ -238,5 +239,8 @@ export function vmHostMachineProvider(
           }))
         : [],
     tunnel: (id, port): Duplex => vms.tunnel(id, port),
+    // A VM has no metadata service: its default route only.
+    readinessCheck: (platform): string =>
+      readinessCommand({ os: platform.os }),
   }
 }

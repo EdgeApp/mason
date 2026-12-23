@@ -247,6 +247,17 @@ export async function cluster(
       tickMs: 100,
       graceMs: 1000,
       ...options.masterOptions,
+      // A machine's readiness passes 100 ms apart and its retries every
+      // 200 ms, so a suite's bring-up fits its waits; a suite's own
+      // timings win key by key.
+      testMachines: {
+        ...options.masterOptions?.testMachines,
+        timings: {
+          readyGapMs: 100,
+          retryMs: 200,
+          ...options.masterOptions?.testMachines?.timings,
+        },
+      },
     },
   }
   const masterPrint = options.print ?? quiet

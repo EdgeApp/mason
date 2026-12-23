@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { connect, createServer, type Socket } from 'node:net'
@@ -43,6 +43,7 @@ import {
   type MachineRow,
   type TestMachinesOptions,
 } from './machines.js'
+import { readinessCommand } from './bootstrap.js'
 import {
   MachineProviders,
   type MachineProvider,
@@ -104,6 +105,7 @@ class FakeProvider implements MachineProvider {
   /** A create waits for this before it answers: a slow image pull. */
   createWaits: Promise<void> | undefined
   createError: Error | undefined
+  readinessCheck?: MachineProvider['readinessCheck']
   address: string | undefined = '127.0.0.1'
   port: number
   constructor(readonly machine: FakeMachine) {
@@ -1157,7 +1159,7 @@ describe('Test machines', function () {
       )
     })
 
-    it('retries a host key that is not yet the pinned one every 5 s, then initializes', async () => {
+    it('retries a host key that is not yet the pinned one every 5 s, then passes three checks 5 s apart and initializes', async () => {
       let start = 0
       const r = await rig({
         onSleep: (clock) => {
@@ -1171,7 +1173,7 @@ describe('Test machines', function () {
         body({ initScript: '#!/bin/bash\necho up\n' }),
       )
       await until(() => state(r, id).state === 'ready', 'ready')
-      assert.equal(r.clock.now - start, 30_000)
+      assert.equal(r.clock.now - start, 40_000)
       assert.equal(output(r, id), 'up\n')
     })
 
@@ -1397,6 +1399,340 @@ describe('Test machines', function () {
         r.machines.connect(id, async () => await Promise.resolve(1)),
         /is not ready/,
       )
+    })
+  })
+
+  describe('the readiness probe', () => {
+    /** The check the tests' provider answers: it passes while `probe-ok` is on the machine. */
+    const CHECK = 'cat /root/probe-ok'
+    const ok = (r: Rig): string => path.join(r.machine.dir, 'probe-ok')
+    const checked = (r: Rig, command = CHECK): number =>
+      r.machine.commands.filter((ran) => ran === command).length
+    const platform = { os: 'ubuntu', version: '24.04', arch: 'x64' }
+
+    /** Each SSH connection a fake machine authenticates, by when it came. */
+    const connectionTimes = (machine: FakeMachine): number[] => {
+      const times: number[] = []
+      let count = machine.connections
+      Object.defineProperty(machine, 'connections', {
+        get: (): number => count,
+        set: (value: number): void => {
+          count = value
+          times.push(Date.now())
+        },
+      })
+      return times
+    }
+
+    it('U1 is creating until three passes, each on its own connection running the check, then ready', async () => {
+      let id = ''
+      const seen: string[] = []
+      const r = await rig({
+        onSleep: () => {
+          if (id !== '') seen.push(state(r, id).state)
+        },
+      })
+      const calls: Array<[object, string | undefined]> = []
+      r.provider.readinessCheck = (asked, address): string => {
+        calls.push([asked, address])
+        return CHECK
+      }
+      writeFileSync(ok(r), 'ok\n')
+      ;({ id } = await r.machines.create(lease, body()))
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.equal(r.machine.connections, 3)
+      assert.equal(checked(r), 3)
+      // Two 5 s gaps, and ready_at written after the third pass only.
+      assert.deepEqual(seen, ['creating', 'creating'])
+      assert.equal(state(r, id).ready_at, state(r, id).created_at + 10_000)
+      assert.deepEqual(calls, [
+        [platform, '127.0.0.1'],
+        [platform, '127.0.0.1'],
+        [platform, '127.0.0.1'],
+      ])
+    })
+
+    it('U2 a check that fails on the second pass starts the count again: ready after three in a row', async () => {
+      let sleeps = 0
+      const r: Rig = await rig({
+        onSleep: () => {
+          sleeps++
+          if (sleeps === 1) rmSync(ok(r))
+          if (sleeps === 2) writeFileSync(ok(r), 'ok\n')
+        },
+      })
+      r.provider.readinessCheck = (): string => CHECK
+      writeFileSync(ok(r), 'ok\n')
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      // Pass, fail, then three passes: five checks on five connections.
+      assert.equal(checked(r), 5)
+      assert.equal(r.machine.connections, 5)
+      // A gap, the 5 s retry, then two gaps.
+      assert.equal(sleeps, 4)
+      assert.equal(state(r, id).ready_at, state(r, id).created_at + 20_000)
+    })
+
+    it('U2 a check that keeps failing is the last failure: the stuck reason names its exit and output', async () => {
+      const r = await rig({ retryMs: 60_000 })
+      r.provider.readinessCheck = (): string => CHECK
+      const { id } = await r.machines.create(lease, body())
+      await until(
+        () => r.clock.now - state(r, id).created_at >= 20 * 60_000,
+        'twenty minutes of failed checks',
+      )
+      assert.equal(state(r, id).state, 'creating')
+      await reapStuck(r)
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      assert.match(
+        state(r, id).reason!,
+        /^stuck: the readiness check exited 1: cat: .*probe-ok: No such file or directory$/,
+      )
+      assert.equal(state(r, id).ready_at, null)
+    })
+
+    it('U3 a handshake that fails between passes starts the count again, and is the last failure while it fails', async () => {
+      let sleeps = 0
+      const r: Rig = await rig({
+        onSleep: () => {
+          sleeps++
+          if (sleeps === 1) r.machine.down = true
+          if (sleeps === 2) r.machine.down = false
+        },
+      })
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      // One pass, a refused connection, then three passes.
+      assert.equal(r.machine.connections, 4)
+      assert.equal(checked(r, 'true'), 4)
+      assert.equal(state(r, id).ready_at, state(r, id).created_at + 20_000)
+
+      let downAfter = 0
+      const s: Rig = await rig({
+        retryMs: 60_000,
+        onSleep: () => {
+          downAfter++
+          if (downAfter === 1) s.machine.down = true
+        },
+      })
+      const stuck = await s.machines.create(lease, body())
+      await until(
+        () => s.clock.now - state(s, stuck.id).created_at >= 20 * 60_000,
+        'twenty minutes of refused connections',
+      )
+      await reapStuck(s)
+      await until(() => state(s, stuck.id).state === 'destroyed', 'destroyed')
+      assert.equal(s.machine.connections, 1)
+      assert.match(state(s, stuck.id).reason!, /^stuck: /)
+      assert.doesNotMatch(state(s, stuck.id).reason!, /readiness check/)
+    })
+
+    it('U4 with an init script, the probe passes first, then initializing, then the script on the third pass’s connection', async () => {
+      let id = ''
+      const seen: string[] = []
+      const r = await rig({
+        onSleep: () => {
+          if (id !== '') seen.push(state(r, id).state)
+        },
+      })
+      r.provider.readinessCheck = (): string => CHECK
+      writeFileSync(ok(r), 'ok\n')
+      ;({ id } = await r.machines.create(
+        lease,
+        body({ initScript: '#!/bin/bash\necho up\n' }),
+      ))
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.deepEqual(seen, ['creating', 'creating'])
+      assert.equal(output(r, id), 'up\n')
+      assert.equal(state(r, id).init_exit, 0)
+      // The script ran on the third pass's connection: no fourth one.
+      assert.equal(r.machine.connections, 3)
+      const upload = r.machine.commands.findIndex((ran) =>
+        ran.includes('cat > /root/.mason-init'),
+      )
+      assert.equal(upload, 3)
+      assert.deepEqual(r.machine.commands.slice(0, 3), [CHECK, CHECK, CHECK])
+    })
+
+    it('U4 a check that never passes never runs the init script', async () => {
+      const r = await rig({ retryMs: 60_000 })
+      r.provider.readinessCheck = (): string => CHECK
+      const { id } = await r.machines.create(
+        lease,
+        body({ initScript: '#!/bin/bash\necho up\n' }),
+      )
+      await until(
+        () => r.clock.now - state(r, id).created_at >= 20 * 60_000,
+        'twenty minutes of failed checks',
+      )
+      await reapStuck(r)
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      assert(r.machine.commands.length > 1)
+      assert(r.machine.commands.every((ran) => ran === CHECK))
+      assert.equal(output(r, id), '')
+      assert.equal(state(r, id).init_exit, null)
+    })
+
+    it('U5 an outbound machine runs the check three times over its kept link', async () => {
+      const r: Rig = await rig({
+        outbound: (): { origin: string; pin: string } => ({
+          origin: 'https://master.example:9300',
+          pin: 'pin',
+        }),
+        outboundStream: async (): Promise<Socket> => {
+          const socket = connect(r.machine.port, '127.0.0.1')
+          await new Promise((resolve) => socket.once('connect', resolve))
+          return socket
+        },
+      })
+      r.provider.offers = [offer({ reach: 'outbound' })]
+      r.provider.readinessCheck = (): string => CHECK
+      writeFileSync(ok(r), 'ok\n')
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.equal(state(r, id).reach, 'outbound')
+      assert.equal(checked(r), 3)
+      assert.equal(r.machine.connections, 1)
+    })
+
+    it('U5 a provider with no readiness check passes on the handshakes alone', async () => {
+      const r = await rig()
+      assert.equal(r.provider.readinessCheck, undefined)
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.equal(r.machine.connections, 3)
+      assert.deepEqual(r.machine.commands, ['true', 'true', 'true'])
+    })
+
+    it('U5b each machine waits its own gap: another machine’s destroy or agent leaves it running', async () => {
+      const r = await rig({ sleep: undefined, readyGapMs: 200, retryMs: 200 })
+      const fleet = await Promise.all(
+        [0, 1, 2].map(async () => {
+          const machine = new FakeMachine()
+          await machine.start()
+          return machine
+        }),
+      )
+      try {
+        const byName = new Map<string, FakeMachine>()
+        const times = new Map<FakeMachine, number[]>(
+          fleet.map((machine) => [machine, connectionTimes(machine)]),
+        )
+        let made = 0
+        r.provider.create = async (spec): Promise<ProviderMachine> => {
+          const machine = fleet[made++]!
+          byName.set(spec.name, machine)
+          machine.bootstrap(spec.userData)
+          return await Promise.resolve({
+            id: `p-${made}`,
+            name: spec.name,
+            status: 'active',
+            tags: spec.tags,
+            address: '127.0.0.1',
+            port: machine.port,
+          })
+        }
+        const a = await r.machines.create(lease, body())
+        const b = await r.machines.create(lease, body())
+        const c = await r.machines.create(lease, body())
+        const timesOf = (id: string): number[] =>
+          times.get(byName.get(id)!) ?? []
+        await until(
+          () => timesOf(a.id).length >= 1 && timesOf(b.id).length >= 1,
+          'the first passes',
+        )
+        // Inside both gaps: another machine goes, and an unrelated agent connects.
+        r.machines.outboundConnected('tm-unrelated')
+        await r.machines.destroy(lease, c.id)
+        await r.machines.settled(c.id)
+        r.machines.outboundConnected('tm-unrelated')
+        await until(
+          () =>
+            state(r, a.id).state === 'ready' &&
+            state(r, b.id).state === 'ready',
+          'both ready',
+        )
+        for (const id of [a.id, b.id]) {
+          const at = timesOf(id)
+          assert.equal(at.length, 3, id)
+          for (let pass = 1; pass < at.length; pass++)
+            assert(
+              at[pass]! - at[pass - 1]! >= 195,
+              `${id}: ${at[pass]! - at[pass - 1]!} ms between passes`,
+            )
+        }
+        assert.equal(state(r, c.id).state, 'destroyed')
+      } finally {
+        await r.machines.stop()
+        for (const machine of fleet) await machine.close()
+      }
+    })
+
+    it('U5b the machine’s own agent connecting, its destroy, and a stop each end its wait at once', async () => {
+      const r = await rig({ sleep: undefined, readyGapMs: 60_000 })
+      const { id } = await r.machines.create(lease, body())
+      const started = Date.now()
+      while (state(r, id).state !== 'ready') {
+        r.machines.outboundConnected(id)
+        await delay(20)
+        assert(Date.now() - started < 5000, 'the wait was not cut short')
+      }
+      assert.equal(r.machine.connections, 3)
+
+      const d = await rig({ sleep: undefined, readyGapMs: 60_000 })
+      const going = await d.machines.create(lease, body())
+      await until(() => d.machine.connections === 1, 'the first pass')
+      await delay(20)
+      await d.machines.destroy(lease, going.id)
+      await d.machines.settled(going.id)
+      assert.equal(state(d, going.id).state, 'destroyed')
+      assert.equal(d.machine.connections, 1)
+
+      const s = await rig({ sleep: undefined, readyGapMs: 60_000 })
+      const stopping = await s.machines.create(lease, body())
+      await until(() => s.machine.connections === 1, 'the first pass')
+      await delay(20)
+      const before = Date.now()
+      await s.machines.stop()
+      assert(Date.now() - before < 5000)
+      assert.equal(state(s, stopping.id).state, 'creating')
+    })
+
+    it('U6 asks the provider’s check with the row’s platform and address, at a create and after a restart', async () => {
+      const r = await rig({ retryMs: 60_000 })
+      const calls: Array<[object, string | undefined]> = []
+      r.provider.readinessCheck = (asked, address): string => {
+        calls.push([asked, address])
+        return 'false'
+      }
+      const { id } = await r.machines.create(lease, body())
+      await until(() => calls.length >= 1, 'a check')
+      await r.machines.stop()
+      assert.deepEqual(calls[0], [platform, '127.0.0.1'])
+      assert.equal(state(r, id).state, 'creating')
+      // A restarted master has the row only: no offer.
+      const options = (r.machines as unknown as { options: TestMachinesOptions })
+        .options
+      const restarted = new TestMachines({
+        ...options,
+        onward: new OnwardConnections(),
+      })
+      const after: Array<[object, string | undefined]> = []
+      r.provider.readinessCheck = (asked, address): string => {
+        after.push([asked, address])
+        return 'true'
+      }
+      try {
+        restarted.start()
+        await until(() => state(r, id).state === 'ready', 'ready')
+      } finally {
+        await restarted.stop()
+      }
+      assert.deepEqual(after, [
+        [platform, '127.0.0.1'],
+        [platform, '127.0.0.1'],
+        [platform, '127.0.0.1'],
+      ])
     })
   })
 
@@ -1928,6 +2264,11 @@ describe('Test machines', function () {
         }),
       })
       cloud.provider = r.provider
+      // DigitalOcean's check, which the fake machine answers as a droplet would.
+      r.machine.overrides.set(
+        readinessCommand({ os: 'ubuntu', metadataAddress: '127.0.0.1' }),
+        'pass',
+      )
       const { id } = await r.machines.create(lease, body())
       await until(() => state(r, id).state === 'ready', 'ready')
       assert.equal(state(r, id).account, 'do-a')

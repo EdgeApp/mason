@@ -51,12 +51,12 @@ export class FakeMachine {
   /** How many SSH connections were made. */
   connections = 0
   /**
-   * Commands that do not run as given: `fail` exits 1; `hang` never ends
+   * Commands that do not run as given: `pass` exits 0; `fail` exits 1; `hang` never ends
    * until its channel is closed; `deaf` never ends and never answers its
    * channel's signal or close, as a dead peer or a `sync` in
    * uninterruptible sleep under OpenSSH does.
    */
-  readonly overrides = new Map<string, 'fail' | 'hang' | 'deaf'>()
+  readonly overrides = new Map<string, 'pass' | 'fail' | 'hang' | 'deaf'>()
   /** Refuses every new connection, as a machine that is off does. */
   down = false
   port = 0
@@ -173,8 +173,8 @@ export class FakeMachine {
           const override = this.overrides.get(info.command)
           if (override != null) {
             const stream = acceptExec()
-            if (override === 'fail') {
-              stream.exit(1)
+            if (override === 'pass' || override === 'fail') {
+              stream.exit(override === 'pass' ? 0 : 1)
               stream.end()
             } else if (override === 'deaf') {
               // Answers nothing more on this channel: no exit, no close.

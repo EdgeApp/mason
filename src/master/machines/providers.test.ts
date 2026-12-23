@@ -7,6 +7,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import { readinessCommand } from './bootstrap.js'
 import { resolve } from './catalog.js'
 import {
   machineProvider,
@@ -290,6 +291,16 @@ describe('Test-machine providers', () => {
       'price s-1',
       'list mason-tm',
     ])
+    // The droplet's route, and its metadata service against the row's address.
+    const platform = { os: 'ubuntu', version: '24.04', arch: 'x64' }
+    assert.equal(
+      wrapped.readinessCheck?.(platform, '203.0.113.5'),
+      readinessCommand({ os: 'ubuntu', metadataAddress: '203.0.113.5' }),
+    )
+    assert.equal(
+      wrapped.readinessCheck?.(platform, undefined),
+      readinessCommand({ os: 'ubuntu' }),
+    )
     const bare = machineProvider({} as CloudProvider, 'b')
     await assert.rejects(
       bare.platforms(),

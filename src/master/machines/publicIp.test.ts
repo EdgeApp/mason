@@ -34,6 +34,7 @@ import { OnwardConnections } from '../relay/onward.js'
 import { localOperator, type Actor } from '../roles.js'
 import { Settings } from '../settings.js'
 import type { RemoteVmHost } from '../vmhosts.js'
+import { readinessCommand } from './bootstrap.js'
 import { resolve, type Resolved } from './catalog.js'
 import { MachineRefusal, TestMachines, type SnapshotUse } from './machines.js'
 import {
@@ -154,6 +155,8 @@ afterEach(async () => {
 async function rig(options: { pairs?: boolean } = {}): Promise<Rig> {
   const machine = new FakeMachine()
   await machine.start()
+  // The VM's route check, which the fake machine answers as a VM would.
+  machine.overrides.set(readinessCommand({ os: 'ubuntu' }), 'pass')
   const fake = new FakeVmHost(root())
   fake.kind = 'proxmox'
   fake.firstBoot = 'first-boot 0\n'

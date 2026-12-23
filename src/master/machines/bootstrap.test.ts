@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { describe, it } from 'mocha'
+import {
+  chmodSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { after, describe, it } from 'mocha'
 import { bootstrapFile } from '../../test/fakeMachine.js'
 import { sshKeyPair } from '../relay/onward.js'
 import {
   bootstrapScript,
   machineTags,
   macosBootstrapScript,
+  METADATA_IPV4_URL,
+  readinessCommand,
   SSHD_DROP_IN,
 } from './bootstrap.js'
 
@@ -205,5 +217,95 @@ describe('The bootstrap script', () => {
       'mason-tm-abc',
       'ci',
     ])
+  })
+})
+
+describe('The readiness check', () => {
+  const dirs: string[] = []
+  after(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+  const grep = spawnSync('/bin/bash', ['-c', 'command -v grep'], {
+    encoding: 'utf8',
+  }).stdout.trim()
+
+  /** Runs a check under bash with only `grep` and the given stub tools on PATH. */
+  const run = (
+    command: string,
+    tools: Record<string, string>,
+  ): { status: number | null; out: string; err?: string } => {
+    const dir = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT ?? tmpdir()), 'probe-'),
+    )
+    dirs.push(dir)
+    symlinkSync(grep, path.join(dir, 'grep'))
+    for (const [name, body] of Object.entries(tools)) {
+      writeFileSync(path.join(dir, name), `#!/bin/bash\n${body}\n`)
+      chmodSync(path.join(dir, name), 0o755)
+    }
+    const ran = spawnSync('/bin/bash', ['-c', command], {
+      env: { PATH: dir },
+      encoding: 'utf8',
+    })
+    // The check's own words are on stdout; stderr is the tools'.
+    return { status: ran.status, out: ran.stdout, err: ran.stderr }
+  }
+  const route = { ip: 'echo "default via 10.0.0.1 dev eth0"' }
+  const noRoute = { ip: 'exit 0' }
+  /** A curl that answers `address` only to the metadata request the check makes. */
+  const curl = (address: string): string =>
+    `[ "$*" = "-fsS --max-time 5 ${METADATA_IPV4_URL}" ] || exit 99; printf %s ${address}`
+  const wget = (address: string): string =>
+    `[ "$*" = "-qO- -T 5 ${METADATA_IPV4_URL}" ] || exit 99; printf %s ${address}`
+  const linux = readinessCommand({
+    os: 'ubuntu',
+    metadataAddress: '203.0.113.5',
+  })
+
+  it('U6 checks a default route on Linux and on macOS', () => {
+    const plain = readinessCommand({ os: 'ubuntu' })
+    assert.match(plain, /^ip -4 route show default \| grep -q \./)
+    assert.doesNotMatch(plain, /169\.254/)
+    assert.equal(run(plain, route).status, 0)
+    assert.deepEqual(
+      { ...run(plain, noRoute), err: undefined },
+      { status: 1, out: 'no default route\n', err: undefined },
+    )
+    const mac = readinessCommand({ os: 'macos' })
+    assert.match(mac, /^route -n get default >\/dev\/null/)
+    assert.equal(run(mac, { route: 'exit 0' }).status, 0)
+    assert.equal(run(mac, { route: 'exit 1' }).status, 1)
+  })
+
+  it('U6 compares the metadata service’s public IPv4 to the address, with curl', () => {
+    assert.equal(run(linux, { ...route, curl: curl('203.0.113.5') }).status, 0)
+    const other = run(linux, { ...route, curl: curl('198.51.100.7') })
+    assert.equal(other.status, 1)
+    assert.equal(
+      other.out,
+      'the metadata service answered 198.51.100.7, not 203.0.113.5\n',
+    )
+    const timedOut = run(linux, {
+      ...route,
+      curl: 'echo "curl: (28) Operation timed out after 5000 milliseconds" >&2; exit 28',
+    })
+    assert.equal(timedOut.status, 1)
+    assert.match(timedOut.err!, /timed out/)
+    assert.equal(
+      run(linux, { ...noRoute, curl: curl('203.0.113.5') }).status,
+      1,
+    )
+  })
+
+  it('U6 falls back to wget, and skips the metadata step with neither tool', () => {
+    assert.equal(run(linux, { ...route, wget: wget('203.0.113.5') }).status, 0)
+    assert.equal(run(linux, { ...route, wget: wget('198.51.100.7') }).status, 1)
+    const neither = run(linux, route)
+    assert.equal(neither.status, 0)
+    assert.equal(neither.out, 'no curl or wget; metadata not checked\n')
+    assert.throws(
+      () => readinessCommand({ os: 'ubuntu', metadataAddress: "1.2.3.4'; true" }),
+      /is not an IP address/,
+    )
   })
 })

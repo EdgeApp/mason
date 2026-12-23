@@ -7,6 +7,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import { readinessCommand } from './bootstrap.js'
 import { cpuClassOf } from './catalog.js'
 import type { TestMachinesSetting } from './settings.js'
 
@@ -90,6 +91,15 @@ export interface MachineProvider {
    * which fails while the host is still making the VM.
    */
   destroyNamed?(name: string): Promise<void>
+  /**
+   * The command a machine must exit 0 from on each fresh onward
+   * connection before it is ready (`readinessCommand`), for the row's
+   * platform and address; none makes the handshake alone the check.
+   */
+  readinessCheck?(
+    platform: { os: string; version: string; arch: string },
+    address: string | undefined,
+  ): string | undefined
 }
 
 /** A cloud provider as test machines use it: every offer is inbound. */
@@ -117,6 +127,13 @@ export function machineProvider(
     },
     priceHourly: async (size): Promise<number> => await cloud.priceHourly(size),
     list: async (tag): Promise<ProviderMachine[]> => await cloud.list(tag),
+    // The droplet's route, and its metadata service's public IPv4 against
+    // the address the master dials.
+    readinessCheck: (platform, address): string =>
+      readinessCommand({
+        os: platform.os,
+        ...(address == null ? {} : { metadataAddress: address }),
+      }),
   }
 }
 

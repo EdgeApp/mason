@@ -163,6 +163,9 @@ const ORPHAN_LIST_MS = 5 * 60_000
  */
 const ORPHAN_SWEEP_MS = 60 * 60_000
 
+/** How long one readiness check may run before it fails. */
+const READY_CHECK_MS = 15_000
+
 /** The shortest provider retry hint a create retry waits; a shorter one waits the backoff. */
 const MIN_HINT_MS = 1000
 
@@ -482,6 +485,10 @@ export interface TestMachinesOptions {
   log?: (line: string) => void
   /** How long between attempts to reach a machine being made: 5 s. */
   retryMs?: number
+  /** How many readiness checks in a row a machine passes before it is ready: 3. */
+  readyPasses?: number
+  /** How long between those passes: 5 s. */
+  readyGapMs?: number
   /** How long a machine may stay creating: 15 minutes. */
   stuckMs?: number
   /** How long an init script may run: 60 minutes. */
@@ -540,6 +547,11 @@ export class TestMachines extends EventEmitter {
   private readonly sleepers = new Set<() => void>()
   /** Each create backoff's wake, by machine: only its destroy or a stop cuts it short. */
   private readonly backoffs = new Map<string, () => void>()
+  /**
+   * Each readiness probe's wait, by machine: only its destroy, its own
+   * agent connecting or a stop cuts it short.
+   */
+  private readonly probeWaits = new Map<string, () => void>()
   /**
    * Machines a create may have made unanswered (a 5xx, or a restart before
    * the answer): their teardown looks for the droplet by name.
@@ -602,6 +614,28 @@ export class TestMachines extends EventEmitter {
       }
       const timer = setTimeout(wake, ms)
       this.backoffs.set(id, wake)
+    })
+  }
+
+  /**
+   * A readiness probe's wait, between passes or after a failure: a timer
+   * of its own, as a backoff's, which other machines' destroys and agents
+   * leave running.
+   */
+  private async probeWait(id: string, ms: number): Promise<void> {
+    if (this.stopped) return
+    if (this.options.sleep != null) {
+      await this.options.sleep(ms)
+      return
+    }
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer)
+        if (this.probeWaits.get(id) === wake) this.probeWaits.delete(id)
+        resolve()
+      }
+      const timer = setTimeout(wake, ms)
+      this.probeWaits.set(id, wake)
     })
   }
 
@@ -1159,8 +1193,11 @@ export class TestMachines extends EventEmitter {
   /**
    * Has the provider make the machine (unless `make` is none: a restarted
    * master's machine the provider already made), waits for its address,
-   * then reaches it over the onward connection every `retryMs` until it
-   * authenticates against the pinned host key, then runs its init script.
+   * then probes it: each pass is a fresh onward connection (authenticated
+   * against the pinned host key) that runs the provider's readiness check.
+   * `readyPasses` passes in a row, `readyGapMs` apart, make it ready; a
+   * failure starts the count again after `retryMs`. The last pass's
+   * connection runs the init script.
    */
   private async bringUp(
     id: string,
@@ -1168,7 +1205,10 @@ export class TestMachines extends EventEmitter {
     make?: () => Promise<MadeMachine>,
   ): Promise<void> {
     const retryMs = this.options.retryMs ?? 5000
+    const readyPasses = this.options.readyPasses ?? 3
+    const readyGapMs = this.options.readyGapMs ?? 5000
     let attached = false
+    let passes = 0
     if (make != null) {
       const made = await this.makeMachine(id, provider, make)
       if (made == null) return
@@ -1232,20 +1272,79 @@ export class TestMachines extends EventEmitter {
         }
         if (this.creating(id) == null) return
       }
+      const current = this.row(id)!
+      const check =
+        provider.readinessCheck?.(
+          { os: current.os, version: current.version, arch: current.arch },
+          current.address ?? undefined,
+        ) ?? 'true'
+      let failure: string | undefined
       try {
-        await this.options.onward.use(
-          this.target(this.row(id)!),
+        failure = await this.options.onward.use(
+          this.target(current),
           async (client) => {
+            const failed = await this.readiness(client, check)
+            if (failed != null || ++passes < readyPasses) return failed
             await this.authenticated(id, client)
+            return undefined
           },
         )
-        this.lastFailure.delete(id)
-        return
       } catch (error) {
         if (!(error instanceof OnwardError)) throw error
-        this.lastFailure.set(id, error.message)
-        await this.sleep(retryMs)
+        failure = error.message
       }
+      if (failure != null) {
+        passes = 0
+        this.lastFailure.set(id, failure)
+        await this.probeWait(id, retryMs)
+        continue
+      }
+      if (passes >= readyPasses) {
+        this.lastFailure.delete(id)
+        return
+      }
+      await this.probeWait(id, readyGapMs)
+    }
+  }
+
+  /**
+   * Runs a readiness check on a probe's connection: undefined when it
+   * exited 0, else why it failed (its exit and the start of its output).
+   */
+  private async readiness(
+    client: SshClient,
+    check: string,
+  ): Promise<string | undefined> {
+    let output = ''
+    let guard: NodeJS.Timeout | undefined
+    try {
+      const ran = await Promise.race([
+        this.exec(
+          client,
+          check,
+          undefined,
+          (text) => {
+            if (output.length < 200) output += text
+          },
+          READY_CHECK_MS,
+        ),
+        // A channel that never closes (a dead peer) still ends the check.
+        new Promise<{ timedOut: true }>((resolve) => {
+          guard = setTimeout(
+            () => resolve({ timedOut: true }),
+            READY_CHECK_MS + 1000,
+          )
+        }),
+      ])
+      if (ran.timedOut)
+        return `the readiness check ran past ${READY_CHECK_MS / 1000} s`
+      if (ran.exit === 0) return undefined
+      const shown = output.slice(0, 200).trim()
+      return `the readiness check ${ran.exit == null ? 'ended with no exit status' : `exited ${ran.exit}`}${shown === '' ? '' : `: ${shown}`}`
+    } catch (error) {
+      return `the readiness check could not run: ${(error as Error).message}`
+    } finally {
+      clearTimeout(guard)
     }
   }
 
@@ -1590,6 +1689,7 @@ export class TestMachines extends EventEmitter {
       )
       .run(id, `machine ${id} is not connected`)
     for (const wake of [...this.sleepers]) wake()
+    this.probeWaits.get(id)?.()
   }
 
   /** An outbound machine's agent went away: a ready machine's reason says so. */
@@ -1611,6 +1711,7 @@ export class TestMachines extends EventEmitter {
     this.options.onward.close(id)
     for (const wake of [...this.sleepers]) wake()
     this.backoffs.get(id)?.()
+    this.probeWaits.get(id)?.()
     // A machine the provider is still making is destroyed once it answers.
     await this.making.get(id)
     const row = this.row(id)!
@@ -2191,6 +2292,7 @@ export class TestMachines extends EventEmitter {
     this.stopped = true
     for (const wake of [...this.sleepers]) wake()
     for (const wake of [...this.backoffs.values()]) wake()
+    for (const wake of [...this.probeWaits.values()]) wake()
     this.options.onward.closeAll()
     await Promise.all([...this.tasks])
   }

@@ -5711,7 +5711,9 @@ one; it is absent before that (a create's answer, which comes before the
 provider is asked, has none) and for a machine with outbound reach, which
 the master never dials. A VM host machine's `address` is the public address
 it leased, from its create's answer on, and absent without one. A held
-pair's reserved IP is `addressPair.ip`, not `address`. The init script of a
+pair's reserved IP is `addressPair.ip`, not `address`. Read the machine's
+public IPv4 from this answer's `address` (or `addressPair.ip` for a held
+pair), not from a metadata service on the machine. The init script of a
 machine with a leased address runs with `MASON_PUBLIC_IP=<address>` in its
 environment, beside a pair's `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP`
 (section 21).
@@ -5757,18 +5759,42 @@ the id to `/etc/mason-machine`, and writes
 `KbdInteractiveAuthentication no` and `PermitRootLogin prohibit-password`.
 The machine is named by its id and tagged `mason-tm`, `mason-tm-<master>`
 and its labels. Then the master reaches it over SSH as root, checking the
-host key against the one it made. A machine the master cannot dial (an
-outbound reach, below) dials the master instead: its script also writes
-`/etc/mason/reach.json` and starts the `mason-machine-agent` unit, and the
-machine stays `creating` until the agent has connected.
+host key against the one it made, and probes it (below). A machine the
+master cannot dial (an outbound reach, below) dials the master instead: its
+script also writes `/etc/mason/reach.json` and starts the
+`mason-machine-agent` unit, and the machine stays `creating` until the
+agent has connected.
+
+**The readiness probe.** A machine is `ready` only once it has passed a
+readiness check three times in a row, 5 s apart. Each pass is a fresh SSH
+connection from the master to the machine, the path the relay's sessions
+take: a new TCP connection, key exchange and authentication against the
+pinned host key (an outbound machine's passes share its agent's link). On
+that connection the master runs a short network check, which must exit 0
+within 15 s:
+
+- a default route (`ip -4 route show default` on Linux, `route -n get
+  default` on macOS);
+- on a DigitalOcean droplet, also the metadata service's public IPv4
+  (`curl`, else `wget`, to
+  `http://169.254.169.254/metadata/v1/interfaces/public/0/ipv4/address`),
+  which must be the `address` the master dialled. An image with neither
+  tool skips this step.
+
+A VM host machine runs the route check; a fixture machine runs none, so
+its passes are the handshakes alone. A failed handshake or check starts the
+count again after 5 s and becomes the machine's last failure (`the
+readiness check exited 1: <the start of its output>`, or the handshake's
+error), which a `stuck:` reason names. The init script runs on the third
+pass's connection, so it runs only on a machine whose network has passed.
 
 **States.**
 
 | State | Meaning |
 | --- | --- |
-| `creating` | The provider is making it, or it does not answer SSH with the pinned host key yet. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. |
+| `creating` | The provider is making it, or it has not yet passed the readiness probe: three fresh SSH connections with the pinned host key, each running the network check. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. |
 | `initializing` | The init script runs, as root under a login shell. |
-| `ready` | It answered, and its script (if any) exited 0. |
+| `ready` | It passed the readiness probe, and its script (if any) exited 0. |
 | `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays until its TTL. |
 | `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 22): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
 | `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |

@@ -182,3 +182,35 @@ export function asLabels(input: unknown): string[] {
 export function machineTags(masterId: string, labels: string[]): string[] {
   return [...new Set(['mason-tm', `mason-tm-${masterId}`, ...labels])]
 }
+
+/** Where a droplet's metadata service answers its own public IPv4. */
+export const METADATA_IPV4_URL =
+  'http://169.254.169.254/metadata/v1/interfaces/public/0/ipv4/address'
+
+/**
+ * A test machine's readiness check, which the master runs on each fresh
+ * onward connection before it calls the machine ready: a default route
+ * (`ip` on Linux, `route` on macOS), then, with `metadataAddress`, the
+ * metadata service's public IPv4 (curl, else wget), which must be that
+ * address. An image with neither tool skips that step and says so.
+ */
+export function readinessCommand(input: {
+  os: string
+  metadataAddress?: string
+}): string {
+  const route =
+    input.os === 'macos'
+      ? "route -n get default >/dev/null || { echo 'no default route'; exit 1; }"
+      : "ip -4 route show default | grep -q . || { echo 'no default route'; exit 1; }"
+  if (input.metadataAddress == null) return route
+  if (!/^[0-9a-fA-F.:]+$/.test(input.metadataAddress))
+    throw new Error(`${input.metadataAddress} is not an IP address`)
+  const want = input.metadataAddress
+  return [
+    route,
+    `if command -v curl >/dev/null 2>&1; then got=$(curl -fsS --max-time 5 ${METADATA_IPV4_URL}) || exit 1`,
+    `elif command -v wget >/dev/null 2>&1; then got=$(wget -qO- -T 5 ${METADATA_IPV4_URL}) || exit 1`,
+    "else echo 'no curl or wget; metadata not checked'; exit 0; fi",
+    `[ "$got" = '${want}' ] || { echo "the metadata service answered $got, not ${want}"; exit 1; }`,
+  ].join('\n')
+}
