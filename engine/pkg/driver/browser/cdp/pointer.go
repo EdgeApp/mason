@@ -27,6 +27,17 @@ func (d *Driver) pointerTarget(sel flow.Selector, timeoutMs int) (float64, float
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("element not found: %s: %w", sel.Describe(), err)
 	}
+	if d.frame != nil {
+		r, err := d.reveal(elem)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		p, err := r.place.point(sel.Point)
+		if err == nil {
+			err = d.aim(p, elem)
+		}
+		return p.X, p.Y, info, err
+	}
 	// The element's box once scrolled into view, in viewport pixels.
 	_ = elem.ScrollIntoView()
 	b := info.Bounds

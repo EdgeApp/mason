@@ -982,7 +982,11 @@ func (d *Driver) elementInfo(elem *rod.Element) *core.ElementInfo {
 		info.Text = text
 	}
 
-	if shape, err := elem.Shape(); err == nil && shape != nil && len(shape.Quads) > 0 {
+	if d.frame != nil { // maestro-d
+		if box, err := d.pageBox(elem); err == nil {
+			info.Bounds = box.bounds()
+		}
+	} else if shape, err := elem.Shape(); err == nil && shape != nil && len(shape.Quads) > 0 {
 		box := shape.Box()
 		info.Bounds = core.Bounds{
 			X:      int(box.X),
