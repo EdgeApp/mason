@@ -733,15 +733,12 @@ func TestBrowsers_WithdrawnWhileLeased(t *testing.T) {
 	if !slices.Equal(ids, []string{"browser-gpu-1:ready", "browser-gpu-3:withdrawn"}) {
 		t.Fatalf("listing after the count went down: %v", ids)
 	}
-	updated := 0
-	for _, ev := range env.s.Events().Recent("", 0) {
-		if ev.Type == "device.updated" && daemon.IsBrowserID(ev.Device) {
-			updated++
-		}
-	}
-	if updated == 0 {
-		t.Fatal("no device.updated for the browsers")
-	}
+	// The config change publishes on its own goroutine (publishBrowserList).
+	waitFor(t, func() bool {
+		return slices.ContainsFunc(env.s.Events().Recent("", 0), func(ev daemon.Event) bool {
+			return ev.Type == "device.updated" && daemon.IsBrowserID(ev.Device)
+		})
+	})
 	if _, err := env.local.ReleaseLease(ctx, res.Lease.ID); err != nil {
 		t.Fatal(err)
 	}
