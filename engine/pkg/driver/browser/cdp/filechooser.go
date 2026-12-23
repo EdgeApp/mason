@@ -74,6 +74,22 @@ func (d *Driver) watchFileChoosers(page *rod.Page) {
 	go wait()
 }
 
+// sessionPage is the page whose session the selected frame's document is in:
+// the frame's own, that of the nearest frame above it with one, or the tab.
+func (d *Driver) sessionPage() *rod.Page {
+	if page := d.frameSessions[d.doc().TargetID]; page != nil {
+		return page
+	}
+	return d.page
+}
+
+// forgetFileChoosers drops the state of a session that ended.
+func (d *Driver) forgetFileChoosers(id proto.TargetTargetID) {
+	d.choosers.mu.Lock()
+	defer d.choosers.mu.Unlock()
+	delete(d.choosers.pages, id)
+}
+
 // chooserMark is how many choosers page has opened, for awaitChooser.
 func (d *Driver) chooserMark(page *rod.Page) int {
 	t := &d.choosers

@@ -1309,6 +1309,11 @@ func (d *Driver) screenshotBounds(elem *rod.Element) (core.Bounds, error) {
 	var bounds core.Bounds
 	err := withContentLayout(d.page, func() error {
 		var err error
+		if d.frame != nil { // maestro-d
+			box, err := d.pageBox(elem)
+			bounds = box.covering()
+			return err
+		}
 		bounds, err = elementBounds(elem)
 		return err
 	})
