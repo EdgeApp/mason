@@ -90,8 +90,8 @@ func (e *elementNotFoundError) Unwrap() error { return e.err }
 // crossOriginHint returns a human-readable suffix listing how many cross-origin
 // iframes the most recent JS-side traversal had to skip, or an empty string if
 // none were skipped (or the helper was never invoked). Same-origin iframe
-// traversal is automatic; cross-origin / OOPIF support requires CDP-level
-// frame enumeration which is not yet implemented (see issue #65).
+// traversal is automatic; a cross-origin frame is searched once switchFrame
+// selects it (frame.go).
 func (d *Driver) crossOriginHint() string {
 	obj, err := d.evalRetry(rod.Eval(`() => (window.__maestro && window.__maestro.getLastCrossOriginSkips && window.__maestro.getLastCrossOriginSkips()) || 0`))
 	if err != nil || obj == nil {
@@ -105,7 +105,7 @@ func (d *Driver) crossOriginHint() string {
 	if n > 1 {
 		plural = "iframes"
 	}
-	return fmt.Sprintf(" (skipped %d cross-origin %s — full OOPIF support not implemented yet)", n, plural)
+	return fmt.Sprintf(" (skipped %d cross-origin %s; select one with switchFrame)", n, plural)
 }
 
 // findElementOnce performs a single attempt to find an element (no polling).

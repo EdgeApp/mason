@@ -287,7 +287,8 @@ func isStepType(key string) bool {
 		StepHoverOn, StepHoldOn, StepDragPath, // maestro-d
 		StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp, // maestro-d
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
-		StepJavascriptDialog, StepAnswerJavascriptDialog: // maestro-d
+		StepJavascriptDialog, StepAnswerJavascriptDialog, // maestro-d
+		StepSwitchFrame: // maestro-d
 		return true
 	}
 	return false
@@ -862,6 +863,16 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 		}
 		s.StepType = stepType
 		return validatedPointerHoldStep(&s, valueNode, sourcePath)
+
+	case StepSwitchFrame: // maestro-d (switchframe_step.go); the executor validates it, once its variables are expanded
+		var s SwitchFrameStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.URL = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
 
 	case StepJavascriptDialog: // maestro-d (jsdialog_steps.go)
 		var s JavascriptDialogStep

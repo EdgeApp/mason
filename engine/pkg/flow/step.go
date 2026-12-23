@@ -104,6 +104,9 @@ const (
 	StepSwitchTab StepType = "switchTab"
 	StepCloseTab  StepType = "closeTab"
 
+	// The frame later steps work in (web-only, maestro-d: switchframe_step.go)
+	StepSwitchFrame StepType = "switchFrame"
+
 	// JavaScript dialogs (web-only, maestro-d: jsdialog_steps.go)
 	StepJavascriptDialog       StepType = "javascriptDialog"
 	StepAnswerJavascriptDialog StepType = "answerJavascriptDialog"

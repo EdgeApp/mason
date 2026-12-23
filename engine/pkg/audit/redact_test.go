@@ -488,6 +488,7 @@ var stepExamples = map[flow.StepType]string{
 	flow.StepKeyUp:                  "keyUp: shift",
 	flow.StepJavascriptDialog:       "javascriptDialog: {type: confirm, output: DIALOG}",
 	flow.StepAnswerJavascriptDialog: "answerJavascriptDialog: {accept: true, promptText: later}",
+	flow.StepSwitchFrame:            "switchFrame: {selector: {css: iframe}, index: 1, timeout: 5000}",
 	flow.StepHoverOn:                "hoverOn: {id: menu}",
 	flow.StepHoldOn:                 "holdOn: {id: btn, duration: 500}",
 	flow.StepDragPath:               `dragPath: {points: ["10%,10%", "50%,50%"]}`,

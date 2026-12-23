@@ -1293,6 +1293,7 @@ func (d *Driver) killApp(step *flow.KillAppStep) *core.CommandResult {
 
 // navigateBlank navigates to about:blank (shared by stopApp/killApp).
 func (d *Driver) navigateBlank() *core.CommandResult {
+	d.leaveFrame() // maestro-d: frame.go
 	if err := d.page.Navigate("about:blank"); err != nil {
 		return errorResult(err, "Failed to navigate to about:blank")
 	}
@@ -1713,7 +1714,7 @@ func (d *Driver) evalBrowserScript(step *flow.EvalBrowserScriptStep) *core.Comma
 	// and Page.Eval sets AwaitPromise=true, so await works inside the script.
 	js := fmt.Sprintf("async () => { %s }", step.Script)
 
-	obj, err := d.page.Eval(js)
+	obj, err := d.doc().Eval(js)
 	if err != nil {
 		return errorResult(fmt.Errorf("evalBrowserScript: %w", err), "")
 	}
@@ -1749,7 +1750,7 @@ func (d *Driver) runBrowserScript(step *flow.RunBrowserScriptStep) *core.Command
 
 	js := fmt.Sprintf("async () => { %s%s }", envSetup, string(data))
 
-	obj, err := d.page.Eval(js)
+	obj, err := d.doc().Eval(js)
 	if err != nil {
 		return errorResult(fmt.Errorf("runBrowserScript: %w", err), "")
 	}

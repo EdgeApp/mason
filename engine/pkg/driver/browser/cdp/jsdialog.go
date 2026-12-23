@@ -263,6 +263,7 @@ func heldDialogError(what string, info *core.JavascriptDialogInfo, err error) er
 // answer. what names the navigation, done is the message of one that
 // finished and failed the message of one that failed.
 func (d *Driver) navigateHoldingDialogs(page *rod.Page, what, done, failed string, navigate func(*rod.Page) error) *core.CommandResult {
+	d.leaveFrame() // frame.go
 	d.watchDialogs(page)
 	t := &d.dialogs
 	t.mu.Lock()
