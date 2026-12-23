@@ -5,9 +5,14 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/device"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 	"github.com/urfave/cli/v2"
 )
@@ -99,12 +104,69 @@ func collectDevices(platform string, includeShutdown bool) []DeviceEntry {
 	return append(android(), entries...) // maestro-d
 }
 
-func androidEntries() []DeviceEntry {
-	found, err := listAndroidDevices() // maestro-d: with name, model and Android version
-	if err != nil {
-		return nil
+// maestro-d: discoveryKeepFor is how long a discovery tool's last good
+// answer stands in while the tool fails, as it does on a loaded host.
+const discoveryKeepFor = 10 * time.Minute
+
+// discoveryNow is time.Now, swappable in tests.
+var discoveryNow = time.Now
+
+// listIOSSimulators is simulator.ListIOSSimulators, swappable in tests.
+var listIOSSimulators = simulator.ListIOSSimulators
+
+// discoveryMemo remembers one discovery tool's last good answer.
+type discoveryMemo[T any] struct {
+	tool    string
+	mu      sync.Mutex
+	at      time.Time // when the answer was read; zero without one
+	answer  T
+	failing bool // a failure since then was logged
+}
+
+// recall takes a reading of the tool: a good one is remembered and returned,
+// an empty one included, and a failed one returns the last good answer
+// while it is not older than discoveryKeepFor. ok is false when there is
+// none.
+func (m *discoveryMemo[T]) recall(answer T, err error) (_ T, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := discoveryNow()
+	if err == nil {
+		if m.failing {
+			logger.Info("discovery: %s answers again", m.tool)
+		}
+		m.at, m.answer, m.failing = now, answer, false
+		return answer, true
 	}
-	entries := make([]DeviceEntry, 0, len(found))
+	if m.at.IsZero() || now.Sub(m.at) > discoveryKeepFor {
+		var none T
+		return none, false
+	}
+	if !m.failing {
+		m.failing = true
+		logger.Warn("discovery: %s failed (%v); listing its result from %s", m.tool, err, m.at.Format(time.RFC3339))
+	}
+	return m.answer, true
+}
+
+// The iPhones are remembered as entries, not UDIDs, so standing in for a
+// failing usbmuxd asks neither it nor devicectl about each phone.
+var (
+	adbMemo     = &discoveryMemo[[]device.DeviceWithProps]{tool: "adb"}
+	simctlMemo  = &discoveryMemo[[]simulator.SimulatorDevice]{tool: "simctl"}
+	usbmuxdMemo = &discoveryMemo[[]DeviceEntry]{tool: "usbmuxd"}
+)
+
+// androidEntries lists what adb sees. confirmed is false when adb failed,
+// whether or not its last answer stands in: only a live answer tells which
+// AVDs are not running.
+func androidEntries() (entries []DeviceEntry, confirmed bool) {
+	found, err := listAndroidDevices() // maestro-d: with name, model and Android version
+	found, ok := adbMemo.recall(found, err)
+	if !ok {
+		return nil, false
+	}
+	entries = make([]DeviceEntry, 0, len(found))
 	for _, d := range found {
 		entries = append(entries, DeviceEntry{
 			Platform: "android",
@@ -115,13 +177,14 @@ func androidEntries() []DeviceEntry {
 		})
 		applyAndroidProps(&entries[len(entries)-1], d) // maestro-d
 	}
-	return entries
+	return entries, err == nil
 }
 
 func simulatorEntries(includeShutdown bool) []DeviceEntry {
 	simulator.WarmModels() // maestro-d: start reading device types beside the device list
-	sims, err := simulator.ListIOSSimulators()
-	if err != nil {
+	sims, err := listIOSSimulators()
+	sims, ok := simctlMemo.recall(sims, err) // maestro-d
+	if !ok {
 		return nil
 	}
 	var entries []DeviceEntry
@@ -155,7 +218,8 @@ func simulatorEntries(includeShutdown bool) []DeviceEntry {
 func physicalIOSEntries() []DeviceEntry {
 	udids, err := listPhysicalIOSUDIDs()
 	if err != nil {
-		return nil
+		last, _ := usbmuxdMemo.recall(nil, err) // maestro-d
+		return slices.Clone(last)
 	}
 	entries := make([]DeviceEntry, 0, len(udids))
 	for _, udid := range udids {
@@ -180,7 +244,8 @@ func physicalIOSEntries() []DeviceEntry {
 		}
 		entries = append(entries, entry)
 	}
-	return entries
+	usbmuxdMemo.recall(entries, nil) // maestro-d
+	return slices.Clone(entries)
 }
 
 // formatDeviceTable renders entries grouped by platform. Kept free of I/O so

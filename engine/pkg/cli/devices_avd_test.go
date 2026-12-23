@@ -23,7 +23,7 @@ func TestAVDEntries_NamesRunningAndListsShutDown(t *testing.T) {
 		{Platform: "android", Kind: "emulator", ID: "emulator-5556", State: "offline"},
 		{Platform: "android", Kind: "device", ID: "R58M", State: "device", Ready: true},
 	}
-	got := avdEntries(entries, true)
+	got := avdEntries(entries, true, true)
 	if len(got) != 4 {
 		t.Fatalf("entries = %+v", got)
 	}
@@ -47,7 +47,7 @@ func TestAVDStateWhenADBIsUnavailable(t *testing.T) {
 		{[]DeviceEntry{{Platform: "android", ID: "emulator-5554", State: "device", Ready: true}}, "Unknown"},
 		{[]DeviceEntry{}, "Shutdown"},
 	} {
-		rows := avdEntries(tc.entries, true)
+		rows := avdEntries(tc.entries, tc.entries != nil, true)
 		if row := rows[len(rows)-1]; row.State != tc.state || row.ID != "avd:maybe-running" {
 			t.Fatalf("with entries %+v: %+v", tc.entries, row)
 		}
@@ -56,7 +56,7 @@ func TestAVDStateWhenADBIsUnavailable(t *testing.T) {
 
 func TestAVDEntries_WithoutShutdown(t *testing.T) {
 	calls := withAVDs(t, map[string]string{"emulator-5554": "pix"}, []string{"pix", "other"})
-	got := avdEntries([]DeviceEntry{{Platform: "android", ID: "emulator-5554"}, {Platform: "android", ID: "emulator-5556"}}, false)
+	got := avdEntries([]DeviceEntry{{Platform: "android", ID: "emulator-5554"}, {Platform: "android", ID: "emulator-5556"}}, true, false)
 	if len(got) != 2 || got[0].Name != "pix" {
 		t.Errorf("entries = %+v", got)
 	}
@@ -67,7 +67,7 @@ func TestAVDEntries_WithoutShutdown(t *testing.T) {
 
 func TestAVDEntries_NoEmulatorsNoAdb(t *testing.T) {
 	calls := withAVDs(t, nil, nil)
-	got := avdEntries([]DeviceEntry{{Platform: "android", Kind: "device", ID: "R58M"}}, true)
+	got := avdEntries([]DeviceEntry{{Platform: "android", Kind: "device", ID: "R58M"}}, true, true)
 	if len(got) != 1 || *calls != 0 {
 		t.Errorf("entries = %+v, adb calls %d", got, *calls)
 	}
@@ -107,7 +107,7 @@ func TestAVDHardwareProfile(t *testing.T) {
 		}
 	}
 	withAVDs(t, map[string]string{"emulator-5554": "bench"}, []string{"bench", "spare"})
-	found := avdEntries([]DeviceEntry{{ID: "emulator-5554", Platform: "android", Kind: "emulator", Model: "sdk_gphone64_arm64"}}, true)
+	found := avdEntries([]DeviceEntry{{ID: "emulator-5554", Platform: "android", Kind: "emulator", Model: "sdk_gphone64_arm64"}}, true, true)
 	if len(found) != 2 || found[1].State != "Shutdown" || found[0].Model != "sdk_gphone64_arm64" || found[0].Name != "bench" || found[0].DeviceType != "pixel_8" || found[1].DeviceType != "pixel_8" {
 		t.Fatal(found)
 	}

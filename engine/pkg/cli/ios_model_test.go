@@ -16,6 +16,7 @@ import (
 // missing UDID fails GetDevice), and valuesErr fails GetValues.
 func withLockdown(t *testing.T, list []string, values map[string]goios.AllValuesType, valuesErr error) {
 	t.Helper()
+	forgetDiscovery(t)
 	prevList, prevGet, prevValues := goiosListDevices, goiosGetDevice, goiosGetValues
 	t.Cleanup(func() { goiosListDevices, goiosGetDevice, goiosGetValues = prevList, prevGet, prevValues })
 	goiosListDevices = func() (goios.DeviceList, error) {

@@ -115,6 +115,41 @@ func TestCachedTVs(t *testing.T) {
 	}
 }
 
+// TestCachedTVs_KeepsForDiscoveryKeepFor: a TV stays listed as long as the
+// other tools' devices do while devicectl fails, and an empty answer
+// clears it.
+func TestCachedTVs_KeepsForDiscoveryKeepFor(t *testing.T) {
+	var fail error
+	tvs := []wdadriver.DevicectlTV{{UDID: "tv-1", Paired: true, Reachable: true}}
+	prev := listDevicectlTVs
+	listDevicectlTVs = func() ([]wdadriver.DevicectlTV, error) { return tvs, fail }
+	resetTVCache(t)
+	t.Cleanup(func() { listDevicectlTVs = prev; resetTVCache(t) })
+	start := time.Unix(1000, 0)
+	clock := start
+	tvCache.now = func() time.Time { return clock }
+	want := func(at time.Duration, n int) {
+		t.Helper()
+		clock = start.Add(at)
+		if got := physicalTVEntries(nil, true); len(got) != n {
+			t.Errorf("after %v: %+v, want %d", at, got, n)
+		}
+	}
+	want(0, 1)
+	fail = errors.New("devicectl timed out")
+	want(time.Minute+time.Second, 1)
+	want(discoveryKeepFor-time.Second, 1)
+	want(discoveryKeepFor+tvListFresh, 0)
+
+	fail = nil
+	start = clock.Add(tvListFresh)
+	want(0, 1)
+	tvs = nil
+	want(tvListFresh, 0)
+	fail = errors.New("devicectl timed out")
+	want(3*tvListFresh, 0)
+}
+
 // TestCachedTVs_SingleFlight: while one caller waits on a slow devicectl,
 // the others take the last answer at once instead of queueing.
 func TestCachedTVs_SingleFlight(t *testing.T) {
