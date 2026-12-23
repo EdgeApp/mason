@@ -1,0 +1,446 @@
+package cdp
+
+// maestro-d addition. This file is not part of upstream maestro-runner.
+// switchFrame: the iframe of the current tab that later steps work in.
+//
+// The selection is the ids of the frames from the outermost one down to the
+// selected one, which stay the same through every navigation of a frame.
+// Each step that uses the frame follows it first (followFrame): the ids are
+// resolved again to the frames' present documents. A frame's document is
+// reached in one of two ways. A frame in its parent's process is opened from
+// its <iframe> element, on the parent's session. A frame in a process of its
+// own (site isolation, which a hub's browsers have on) is a target, whose id
+// is the frame's, with a session of its own. A navigation can move a frame
+// from one to the other.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/proto"
+)
+
+const (
+	// frameSwapWait is how long a frame that is between two processes, in
+	// neither, is waited for.
+	frameSwapWait = 2 * time.Second
+	framePoll     = 50 * time.Millisecond
+)
+
+// errFrameSwapping is a frame that has no document to open just now.
+var errFrameSwapping = errors.New("the frame has no document yet")
+
+// selectedFrame is the frame later steps work in.
+type selectedFrame struct {
+	url    string       // of its document when it was selected
+	levels []frameLevel // from the outermost frame to the selected one
+}
+
+func (f *selectedFrame) ids() []proto.PageFrameID {
+	ids := make([]proto.PageFrameID, len(f.levels))
+	for i, l := range f.levels {
+		ids[i] = l.id
+	}
+	return ids
+}
+
+func (f *selectedFrame) last() frameLevel { return f.levels[len(f.levels)-1] }
+
+// frameLevel is one frame's document as it was last opened.
+type frameLevel struct {
+	id     proto.PageFrameID
+	parent *rod.Page // the document the <iframe> element is in
+	owner  proto.DOMBackendNodeID
+	// document is the frame's document in its parent's process, 0 when the
+	// frame has a process of its own.
+	document proto.DOMBackendNodeID
+	page     *rod.Page
+	release  context.CancelFunc // ends page's context; nil for a page of its own process
+}
+
+func (l frameLevel) drop() {
+	if l.release != nil {
+		l.release()
+	}
+}
+
+// doc is the document steps work in: the selected frame's, else the tab's.
+func (d *Driver) doc() *rod.Page {
+	if d.frame != nil {
+		return d.frame.last().page
+	}
+	return d.page
+}
+
+// selectFrame makes levels the selection, or, when there are none, the
+// tab's document, and ends what the selection before it held.
+func (d *Driver) selectFrame(levels []frameLevel, url string) {
+	old := d.frame
+	d.frame = nil
+	if len(levels) > 0 {
+		d.frame = &selectedFrame{url: url, levels: levels}
+	}
+	if old != nil {
+		dropReplaced(old.levels, levels)
+	}
+	d.dropFrameSessions()
+}
+
+// leaveFrame returns to the tab's document.
+func (d *Driver) leaveFrame() {
+	if d.frame != nil {
+		d.selectFrame(nil, "")
+	}
+}
+
+// dropReplaced ends the pages of old that now does not use.
+func dropReplaced(old, now []frameLevel) {
+	for i, l := range old {
+		if i >= len(now) || now[i].page != l.page {
+			l.drop()
+		}
+	}
+}
+
+// dropFrameSessions detaches the frame sessions the selection does not use.
+func (d *Driver) dropFrameSessions() {
+	used := map[proto.TargetTargetID]bool{}
+	if d.frame != nil {
+		for _, l := range d.frame.levels {
+			if l.document == 0 {
+				used[l.page.TargetID] = true
+			}
+		}
+	}
+	for id, page := range d.frameSessions {
+		if used[id] {
+			continue
+		}
+		delete(d.frameSessions, id)
+		d.browser.RemoveState(id)
+		if page.GetContext().Err() == nil {
+			detachSession(d.browser, page.SessionID)
+		}
+	}
+}
+
+// frameError explains a step that cannot work in the selected frame.
+func (d *Driver) frameError(err error) error {
+	where := frameURL(d.frame.url)
+	if errors.Is(err, core.ErrFrameGone) {
+		return fmt.Errorf("the selected frame (%s) is gone: %w; select another with switchFrame, or return to the page with switchFrame: {top: true}", where, core.ErrFrameGone)
+	}
+	return fmt.Errorf("the selected frame (%s): %w", where, err)
+}
+
+// inFrame runs a step in the selected frame's present document.
+func (d *Driver) inFrame(run func() *core.CommandResult) (result *core.CommandResult) {
+	if err := d.followFrame(); err != nil {
+		return errorResult(err, err.Error())
+	}
+	defer func() {
+		if err := frameLost(recover()); err != nil {
+			if follow := d.followFrame(); follow != nil {
+				err = follow
+			} else {
+				err = d.frameError(err)
+			}
+			result = errorResult(err, err.Error())
+		}
+	}()
+	return run()
+}
+
+// frameLost turns the panic of a call whose frame lost its document into an
+// error: go-rod reads the content document of the frame's element unchecked.
+// Any other panic goes on.
+func frameLost(p any) error {
+	if p == nil {
+		return nil
+	}
+	if err, ok := p.(runtime.Error); ok && strings.Contains(err.Error(), "nil pointer") {
+		return errFrameSwapping
+	}
+	panic(p)
+}
+
+// followFrame resolves the selection to the frames' present documents. Its
+// calls end at the stall limit, or sooner while a dialog holds the page.
+func (d *Driver) followFrame() error {
+	if d.frame == nil {
+		return nil
+	}
+	limit := d.stallLimit()
+	held := d.openDialog(d.page)
+	if held != nil {
+		limit = heldDialogReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(d.page.GetContext(), limit)
+	defer cancel()
+	levels, err := d.resolveFrame(ctx, d.frame.ids(), d.frame.levels)
+	if err != nil {
+		dropReplaced(levels, d.frame.levels)
+		if ctx.Err() != nil && d.page.GetContext().Err() == nil {
+			err = fmt.Errorf("no answer within %s: %w", limit, ctx.Err())
+		}
+		return heldDialogError("follow the frame", held, d.frameError(err))
+	}
+	old := d.frame.levels
+	d.frame.levels = levels
+	dropReplaced(old, levels)
+	d.dropFrameSessions()
+	return nil
+}
+
+// resolveFrame opens the documents of ids, from the tab down, keeping the
+// levels of last whose document is the same. A frame between two processes
+// is waited for. On an error the levels it did open are returned with it.
+func (d *Driver) resolveFrame(ctx context.Context, ids []proto.PageFrameID, last []frameLevel) ([]frameLevel, error) {
+	deadline := time.Now().Add(frameSwapWait)
+	for {
+		levels, err := d.tryFrame(ctx, ids, last)
+		if err == nil || errors.Is(err, core.ErrFrameGone) || ctx.Err() != nil || time.Now().After(deadline) {
+			return levels, err
+		}
+		dropReplaced(levels, last)
+		if !sleepContext(ctx, framePoll) {
+			return nil, err
+		}
+	}
+}
+
+// tryFrame is one attempt of resolveFrame.
+func (d *Driver) tryFrame(ctx context.Context, ids []proto.PageFrameID, last []frameLevel) (levels []frameLevel, err error) {
+	defer func() {
+		if lost := frameLost(recover()); lost != nil {
+			err = lost
+		}
+	}()
+	parent := d.page
+	for i, id := range ids {
+		var same *frameLevel
+		if i < len(last) && last[i].id == id && last[i].parent == parent {
+			same = &last[i]
+		}
+		level, err := d.openFrame(ctx, parent, id, same)
+		if err != nil {
+			return levels, err
+		}
+		levels = append(levels, level)
+		parent = level.page
+	}
+	// The registered helper does not run in a sandbox without scripts, and
+	// a document that was open before the session has none.
+	if level := levels[len(levels)-1]; len(last) != len(levels) || last[len(last)-1].page != level.page || level.document == 0 {
+		if err := ensureHelper(ctx, level.page); err != nil {
+			return levels, err
+		}
+	}
+	return levels, nil
+}
+
+// ensureHelper gives page's document the page helper when it has none.
+func ensureHelper(ctx context.Context, page *rod.Page) error {
+	page, done := boundPage(ctx, page)
+	defer done()
+	has, err := page.Eval(`() => !!window.__maestro`)
+	if err != nil || has.Value.Bool() {
+		return err
+	}
+	_, err = page.Eval("() => { " + jsHelperCode + " }")
+	return err
+}
+
+// boundPage is page with its calls ended by ctx as well as by its session.
+func boundPage(ctx context.Context, page *rod.Page) (*rod.Page, context.CancelFunc) {
+	own, cancel := context.WithCancel(page.GetContext())
+	stop := context.AfterFunc(ctx, cancel)
+	return page.Context(own), func() { stop(); cancel() }
+}
+
+// openFrame opens the document of frame id, whose element is in parent's
+// document, or answers same when that is still its document.
+func (d *Driver) openFrame(ctx context.Context, parent *rod.Page, id proto.PageFrameID, same *frameLevel) (frameLevel, error) {
+	asked, done := boundPage(ctx, parent)
+	defer done()
+	owner, err := proto.DOMGetFrameOwner{FrameID: id}.Call(asked)
+	if err != nil {
+		if strings.Contains(err.Error(), "Frame with the given id") {
+			return frameLevel{}, core.ErrFrameGone
+		}
+		return frameLevel{}, err
+	}
+	node, err := proto.DOMDescribeNode{BackendNodeID: owner.BackendNodeID, Pierce: true}.Call(asked)
+	if err != nil {
+		return frameLevel{}, err
+	}
+	level := frameLevel{id: id, parent: parent, owner: owner.BackendNodeID}
+	if node.Node.ContentDocument == nil {
+		level.page, err = d.openTarget(ctx, proto.TargetTargetID(id))
+		return level, err
+	}
+	level.document = node.Node.ContentDocument.BackendNodeID
+	if same != nil && same.owner == level.owner && same.document == level.document {
+		return *same, nil
+	}
+
+	// go-rod's clones keep the context they were made from, so the page is
+	// opened on one that ends with ctx only until it is open.
+	own, cancel := context.WithCancel(parent.GetContext())
+	stop := context.AfterFunc(ctx, cancel)
+	el, err := parent.Context(own).ElementFromNode(&proto.DOMNode{BackendNodeID: level.owner})
+	if err == nil {
+		level.page, err = el.Frame()
+	}
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		cancel()
+		return frameLevel{}, err
+	}
+	level.release = cancel
+	return level, nil
+}
+
+// openTarget is the page of a frame in a process of its own. A session is
+// attached once and used while it lives, with the page helper registered for
+// its later documents.
+func (d *Driver) openTarget(ctx context.Context, id proto.TargetTargetID) (*rod.Page, error) {
+	if page := d.frameSessions[id]; page != nil {
+		if page.GetContext().Err() == nil {
+			return page, nil
+		}
+		delete(d.frameSessions, id)
+		d.browser.RemoveState(id)
+	}
+	// The session's context is the attach's, which must outlive ctx.
+	own, cancel := context.WithCancel(d.browser.GetContext())
+	stop := context.AfterFunc(ctx, cancel)
+	page, err := d.browser.Context(own).PageFromTarget(id)
+	if err == nil {
+		_, err = page.EvalOnNewDocument(jsHelperCode)
+	}
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if page != nil {
+			d.browser.RemoveState(id)
+			detachSession(d.browser, page.SessionID)
+		}
+		cancel()
+		if ctx.Err() == nil && strings.Contains(err.Error(), "No target with given id") {
+			return nil, errFrameSwapping
+		}
+		return nil, err
+	}
+	context.AfterFunc(page.GetContext(), cancel) // own ends with the session
+	if d.frameSessions == nil {
+		d.frameSessions = map[proto.TargetTargetID]*rod.Page{}
+	}
+	d.frameSessions[id] = page
+	return page, nil
+}
+
+// sleepContext waits for t and reports whether ctx is still alive.
+func sleepContext(ctx context.Context, t time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(t):
+		return true
+	}
+}
+
+// usesFrame reports whether step works in the selected frame. Every other
+// step works on the tab: at a point of its viewport, at whatever has the
+// focus, or on something that is the tab's or the browser's.
+func usesFrame(step flow.Step) bool {
+	switch s := step.(type) {
+	case *flow.TapOnStep:
+		return !s.Selector.IsEmpty()
+	case *flow.DoubleTapOnStep:
+		return !s.Selector.IsEmpty()
+	case *flow.LongPressOnStep:
+		return !s.Selector.IsEmpty()
+	case *flow.HoverOnStep:
+		return !s.Selector.IsEmpty()
+	case *flow.HoldOnStep:
+		return !s.Selector.IsEmpty()
+	case *flow.InputTextStep:
+		return !s.Selector.IsEmpty()
+	case *flow.DragAndDropStep:
+		return !s.From.IsEmpty() || !s.To.IsEmpty()
+	case *flow.SwipeStep:
+		if s.Selector != nil && !s.Selector.IsEmpty() {
+			return true
+		}
+		return s.Start == "" && s.End == "" && s.StartX == 0 && s.StartY == 0 && s.EndX == 0 && s.EndY == 0
+	case *flow.AssertVisibleStep, *flow.AssertNotVisibleStep, *flow.WaitUntilStep, *flow.CopyTextFromStep,
+		*flow.WaitForAnimationToEndStep, *flow.UploadFileStep, *flow.ScrollStep, *flow.ScrollUntilVisibleStep,
+		*flow.EvalBrowserScriptStep, *flow.RunBrowserScriptStep:
+		return true
+	}
+	return false
+}
+
+// frameURL is a frame's URL as a message names it: without its query,
+// fragment and user info, and cut short, since a data: URL holds the page.
+func frameURL(raw string) string {
+	const longest = 200
+	u := RedactedURL(raw)
+	if u == "" {
+		return "no URL yet"
+	}
+	if strings.HasPrefix(u, "data:") {
+		return "data:…"
+	}
+	if r := []rune(u); len(r) > longest {
+		return string(r[:longest]) + "…"
+	}
+	return u
+}
+
+// matchFrameURL reports whether url is pattern, or fits it when pattern
+// holds *, which stands for any run of characters. Unlike matchURLPattern it
+// is anchored at both ends.
+func matchFrameURL(url, pattern string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return url == pattern
+	}
+	rest, ok := strings.CutPrefix(url, parts[0])
+	if !ok {
+		return false
+	}
+	for _, part := range parts[1 : len(parts)-1] {
+		i := strings.Index(rest, part)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(part):]
+	}
+	return strings.HasSuffix(rest, parts[len(parts)-1])
+}
+
+// frameHierarchy is the accessibility tree of one level's document.
+func (d *Driver) frameHierarchy(level frameLevel) ([]*proto.AccessibilityAXNode, error) {
+	page, held := level.page, d.openDialog(d.page)
+	limit := d.stallLimit()
+	if held != nil {
+		limit = heldDialogReadTimeout
+	}
+	res, err := proto.AccessibilityGetFullAXTree{FrameID: level.id}.Call(page.Timeout(limit))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get AX tree: %w", heldDialogError("hierarchy", held, d.frameError(err)))
+	}
+	return res.Nodes, nil
+}
