@@ -11,10 +11,12 @@
 // device on the Mac, so the switch happens once per process, before any
 // of its WebDriverAgent connections exist.
 //
-// The helper talks protocol 1 over a unix socket the Host listens on: a
+// The helper talks protocol 2 over a unix socket the Host listens on: a
 // control connection, then one connection per device; each frame is a
 // 16-byte little-endian header (type u8, flags u8, reserved u16, pts_us
-// i64, len u32) and its payload (protocol.go).
+// i64, len u32) and its payload (protocol.go). The helper reports the
+// capture devices it sees and opens the one it is told to; which one is a
+// phone's is decided here (identity.go).
 //
 // On anything but darwin, Open answers capture.Unavailable{not-macos}.
 package quicktime

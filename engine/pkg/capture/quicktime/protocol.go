@@ -1,6 +1,6 @@
 package quicktime
 
-// protocol.go: the helper socket protocol, version 1. It is pure Go and
+// protocol.go: the helper socket protocol, version 2. It is pure Go and
 // builds everywhere, so its decoding is tested on every platform.
 
 import (
@@ -15,7 +15,7 @@ import (
 )
 
 // ProtocolVersion is the helper protocol this package speaks.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // Frame types.
 const (
@@ -41,7 +41,24 @@ const (
 	stateUnavailable       = "unavailable"
 	stateDeviceFound       = "device-found"
 	stateCapturing         = "capturing"
+	stateDevices           = "devices" // the capture devices the helper sees, while watched
+	stateClosed            = "closed"  // the answer to opClose: the phone's session has stopped
 )
+
+// Control operations.
+const (
+	opWatch   = "watch"   // report the capture devices: at once, then at each change
+	opUnwatch = "unwatch" // stop reporting them
+	opOpen    = "open"    // open the capture device ID for UDID
+	opClose   = "close"   // stop UDID's capture session; nothing else stops one
+)
+
+// controlOp is one JSON line the Host writes on the control connection.
+type controlOp struct {
+	Op   string `json:"op"`
+	UDID string `json:"udid,omitempty"`
+	ID   string `json:"id,omitempty"`
+}
 
 // Core Audio's AudioStreamBasicDescription flags the Go side reads.
 const (
@@ -63,12 +80,13 @@ type status struct {
 	State    string `json:"state"`
 	Reason   string `json:"reason,omitempty"`
 	Message  string `json:"message,omitempty"`
-	Match    string `json:"match,omitempty"`
 	UDID     string `json:"udid,omitempty"`
 	PID      int    `json:"pid,omitempty"`
 	Version  string `json:"version,omitempty"`
 	Protocol int    `json:"protocol,omitempty"`
 	Camera   string `json:"camera,omitempty"` // the permission mode's answer
+	// Devices is the whole list of a devices status.
+	Devices []captureDevice `json:"devices,omitempty"`
 }
 
 // readFrame reads one frame. Its payload is freshly allocated.

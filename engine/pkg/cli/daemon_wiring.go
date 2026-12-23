@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -258,7 +259,11 @@ func daemonNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) (c
 		}
 		rc.Capabilities = caps
 	}
+	rc.Context = ctx
 	driver, cleanup, err := CreateDriver(rc)
+	if errors.Is(err, errAttachInterrupted) {
+		return nil, daemon.DriverInfo{}, nil, daemon.WrapErr(daemon.CodeInterrupted, err)
+	}
 	if err != nil {
 		return nil, daemon.DriverInfo{}, nil, err
 	}

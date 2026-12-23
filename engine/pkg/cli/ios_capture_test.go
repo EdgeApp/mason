@@ -18,6 +18,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/capture/quicktime"
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -224,9 +225,12 @@ func newCaptureFixture(t *testing.T, simulators ...string) *captureFixture {
 		v.Value.DeviceClass, v.Value.DeviceName, v.Value.ProductVersion = f.class, "iPhone13Pro", f.version
 		return v, f.valuesErr
 	}
-	iosCaptureOpen = func(udid, name string) iosCaptureDevice {
+	iosCaptureOpen = func(phone quicktime.Phone) iosCaptureDevice {
 		f.log.add("open")
-		f.opened = append(f.opened, udid+"/"+name)
+		f.opened = append(f.opened, phone.UDID+"/"+phone.LockdownName)
+		if phone.Names == nil {
+			t.Error("opened with no name lookup")
+		}
 		return f.dev
 	}
 	newIOSWDARunner = func(udid, team, bundle string) iosWDARunner { return f.runner }
@@ -403,6 +407,76 @@ func TestIOSCapture_Skipped(t *testing.T) {
 				t.Fatalf("Capture: %v, want %s", err, tc.reason)
 			}
 		})
+	}
+}
+
+// waitingCapture is a capture whose Wait blocks until its context ends, as
+// one that is still searching for its phone does.
+type waitingCapture struct {
+	*fakeCaptureDevice
+	waiting chan struct{}
+	found   bool
+}
+
+func (d *waitingCapture) Wait(ctx context.Context) quicktime.Result {
+	d.log.add("wait")
+	close(d.waiting)
+	<-ctx.Done()
+	return quicktime.Result{Found: d.found, At: iosCaptureNow(), Err: &capture.Unavailable{Reason: capture.ReasonHelperFailed, Message: ctx.Err().Error()}}
+}
+
+// U2: daemonNewDriver gives the capture start its context. When that ends
+// there, the attach answers INTERRUPTED: no app is installed and
+// WebDriverAgent does not start. A phone that may have been re-enumerated is
+// still waited for first.
+func TestIOSCapture_AttachEndsDuringStart(t *testing.T) {
+	for _, tc := range []struct {
+		found bool
+		calls string
+	}{
+		{false, "list values open wait capture-close"},
+		{true, "list values open wait capture-close relist"},
+	} {
+		f := newCaptureFixture(t)
+		dev := &waitingCapture{fakeCaptureDevice: f.dev, waiting: make(chan struct{}), found: tc.found}
+		iosCaptureOpen = func(quicktime.Phone) iosCaptureDevice {
+			f.log.add("open")
+			return dev
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-dev.waiting
+			cancel()
+		}()
+		driver, _, cleanup, err := daemonNewDriver(ctx, capturePhone, daemon.AttachConfig{Platform: "ios", AppFile: "/nonexistent/App.app"})
+		var de *daemon.Error
+		if !errors.As(err, &de) || de.Code != daemon.CodeInterrupted || driver != nil || cleanup != nil {
+			t.Fatalf("found %v: driver %v, err %v", tc.found, driver, err)
+		}
+		if got := f.log.String(); got != tc.calls {
+			t.Fatalf("found %v: calls %q, want %q", tc.found, got, tc.calls)
+		}
+	}
+}
+
+// U2: a capture that fails on its own does not end the attach, and neither
+// does a context that ends after the capture started.
+func TestIOSCapture_ContextEndsAfterStart(t *testing.T) {
+	f := newCaptureFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	iosCaptureOpen = func(quicktime.Phone) iosCaptureDevice {
+		cancel()
+		return f.dev
+	}
+	cfg := captureCfg(capturePhone)
+	cfg.Context = ctx
+	_, cleanup, err := CreateIOSDriver(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if f.log.count("start") != 1 {
+		t.Fatalf("calls %s", f.log)
 	}
 }
 

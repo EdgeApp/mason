@@ -234,9 +234,9 @@ tells it from `DAEMON_UNAVAILABLE`'s 503.
 | `simulator` | an iOS simulator | — |
 | `not-macos` | iOS capture needs a macOS host | run the daemon on the Mac the device is plugged into |
 | `camera-permission` | macOS denied the capture helper Camera access, or nobody approved the prompt within 120 s | [Camera approval](#camera-approval) |
-| `no-capture-device` | the device's capture source was not found: it is not connected over USB (Wi-Fi or a CoreDevice network link only), or it did not appear within 10 s | [troubleshooting](#troubleshooting-ios-capture) |
-| `ambiguous-device-name` | two iOS devices on the Mac share a name, and macOS does not say which capture device has which UDID ([finding the capture source](#the-capture-helper)) | rename one |
-| `helper-failed` | the capture helper did not build, start or connect, or the device did not start capturing within 15 s | [troubleshooting](#troubleshooting-ios-capture) |
+| `no-capture-device` | the device's capture source was not found: it is not connected over USB (Wi-Fi or a CoreDevice network link only), it did not appear within 10 s, or nothing confirmed that the one with its name is its own ([finding the capture source](#the-capture-helper)) | [troubleshooting](#troubleshooting-ios-capture) |
+| `ambiguous-device-name` | another iOS device on the Mac has the device's name, or may have it because it is a default one (`iPhone`, `iPad`), and macOS does not say which capture device has which UDID ([finding the capture source](#the-capture-helper)) | rename the device |
+| `helper-failed` | the capture helper did not build, start or connect, or the device did not start capturing within 15 s of its capture device being opened | [troubleshooting](#troubleshooting-ios-capture) |
 | `android-too-old` | Android below SDK 21 | — |
 | `scrcpy-failed` | the Android capture server failed (its last log line is in the message) | see the daemon log's `[scrcpy <serial>]` lines |
 | `capture-lost` | the capture stopped while the device was attached (on iOS the helper exited or the device's connection broke; the device re-enumerated, so WebDriverAgent is gone too) | detach and attach again |
@@ -514,18 +514,35 @@ most one helper, shared by all of its iOS devices. It starts with the
 process's first iPhone attach and exits with the process; detaching a
 device stops only that device's capture.
 
-**Finding the device's capture source.** The helper looks among the
-Mac's external capture devices whose model is `iOS Device`, every 250 ms
-for up to 10 s. It would take one whose unique ID, without dashes, is the
-UDID (the device's USB serial number), but macOS does not give one: an
-iPhone's capture device has a UUID of its own as its unique ID, which no
-CoreMediaIO device property, IOKit USB entry or lockdown value of the
-device repeats, and which no UUID derivation of the UDID gives. So the
-helper matches by name: the one capture device named like the device
-(Settings → General → About → Name), and the daemon logs
-`capture <udid>: capturing (match: name)`. Two USB iOS devices with the
-same name on one Mac both answer `ambiguous-device-name` after 10 s; give
-each its own name.
+**Finding the device's capture source.** macOS gives an iPhone's capture
+device a UUID of its own as its unique ID, which no CoreMediaIO device
+property, IOKit USB entry or lockdown value of the device repeats, and
+which no UUID derivation of the UDID gives. The helper reports the Mac's
+external capture devices whose model is `iOS Device`, their IDs and names,
+and the engine decides which one is the phone's:
+
+| the daemon logs | matched when |
+| --- | --- |
+| `capturing (match: serial)` | a capture device's unique ID, without dashes, is the UDID (macOS does not give one today) |
+| `capturing (match: name)` | the phone is the only USB iOS device the open has seen, exactly one capture device is listed, and it has the phone's name |
+| `capturing (match: name)` | several devices are present, the phone's name is not a default one, `devicectl` names every USB iOS device the open has seen and no other has that name, and exactly one capture device has it |
+
+- The name is the current one, from `xcrun devicectl list devices`
+  (lockdown's when `devicectl` does not answer within 3 s), so a phone
+  renamed in Settings → General → About → Name is found under its new name.
+- A default name (`iPhone`, `iPad`, `iPhone (2)`) matches only a phone that
+  is alone: any other phone may have it too.
+- The names are compared once the list has settled: unchanged for 2 s, with
+  usbmux listing this phone and every USB device it listed when the open
+  began, and a capture device for each. The search ends 10 s after the
+  helper is ready, settled or not.
+- A result that is not clear fails the capture, and the engine never
+  guesses: a phone whose own capture device is missing is not given another
+  phone's. Two phones with one name both answer `ambiguous-device-name`;
+  give each its own.
+- The failure names the phone, what was searched, whether usbmux lists it,
+  and every other USB iOS device and capture device seen, those that left
+  marked `(gone)`.
 
 **Signing.** The helper is signed with `MAESTRO_D_CAPTURE_SIGN_IDENTITY`
 when set, else the first `Apple Development:` identity
@@ -564,7 +581,7 @@ and accepts it itself ([Asking ahead](#asking-ahead)):
 ### Asking ahead
 
 The helper has a permission mode, `MaestroDCapture --socket <path>
---protocol 1 --permission status|request`: after its hello it sends one
+--protocol 2 --permission status|request`: after its hello it sends one
 status, `{"state": "permission", "camera": "authorized" | "not-determined"
 | "denied" | "restricted"}`, and exits. In `request` mode, while macOS has
 not decided, it first sends `{"state": "waiting-permission"}` and asks, so
@@ -624,8 +641,12 @@ Turning it off again (the helper exiting) does the same. So the attach
 order is:
 
 1. Start the capture: launch the helper if the process has none, open
-   the device, and wait until it captures (15 s, plus up to 120 s while
-   the helper is built and launched or the Camera prompt is open).
+   the device, and wait until it captures. Each phase has its own limit:
+   120 s for the helper to be built and launched and the Camera prompt to
+   be answered, 10 s to find the device's capture source, and 15 s from
+   opening it to its first frame. An attach that is cancelled meanwhile (its
+   lease ended, its client left) closes the capture and answers
+   `INTERRUPTED`; no app is installed and WebDriverAgent does not start.
 2. When the device re-enumerated (the helper found its capture device),
    wait until usbmuxd lists it again, and at least 1.5 s.
 3. Install the app, build and start WebDriverAgent, as before.
@@ -713,7 +734,7 @@ statuses.
 | `camera-permission` | "approve camera access" | approve the prompt at the Mac's screen; if it was denied, System Settings → Privacy & Security → Camera, or `tccutil reset Camera app.edge.maestro-d.capture` |
 | `helper-failed` "build the capture helper" | `swiftc:` or `codesign:` errors | install Xcode's command-line tools; unlock the login keychain that holds the signing identity, or set `MAESTRO_D_CAPTURE_SIGN_IDENTITY=-` |
 | `helper-failed` "did not connect" | "capture helper relaunched within 10 s" | another helper is being torn down; attach again after a few seconds |
-| `helper-failed` "did not start capturing within 15 s" | `capture <udid>: device found` without `capturing` | unlock the device and wake its screen; the capture sends nothing while the display is off |
+| `helper-failed` "did not start capturing within 15s" | `capture <udid>: device found` without `capturing` | unlock the device and wake its screen; the capture sends nothing while the display is off |
 | `no-capture-device` "not connected over USB" | — | below iOS 27, connect the device with a cable: the QuickTime route needs USB |
 | `capture-lost` "no CoreDevice tunnel to …" (the attach printed `Screen capture not ready`) | `xcrun devicectl list devices` does not show it `connected` | unlock the device and keep it near the Mac, then open the stream again |
 | `no-capture-device` "CoreDevice: … does not offer com.apple.coredevice.displayservice" | — | mount the developer disk image: open Xcode's Devices window with the device connected, or attach once with WebDriverAgent installing |
@@ -721,7 +742,9 @@ statuses.
 | `capture-lost` "another client (Xcode Device Hub) took the device's screen stream" | — | close the Device Hub's screen view for the device, then open the stream again |
 | `capture-lost` "the device sent nothing for 20s" | — | the tunnel dropped: unlock the device, check `xcrun devicectl list devices`; the next stream starts again |
 | `helper-failed` "the device refused the display stream: … (9022)" | — | the device's camera or microphone is in use by another app or client; close it |
-| `no-capture-device` "did not appear within 10 s" | — | unlock the device, trust the Mac, reconnect the cable |
-| `ambiguous-device-name` | — | give each device a unique name (Settings → General → About → Name) |
+| `no-capture-device` "usbmux lists it: no" | — | reconnect the cable; unlock the device and trust the Mac |
+| `no-capture-device` "none has that name" or "none is listed" | "capture devices seen:" in the message | the device's own capture source did not appear within 10 s: unlock the device, trust the Mac, reconnect the cable |
+| `no-capture-device` "devicectl does not name USB device …" or "did not confirm the name" | `xcrun devicectl list devices` | pair the named device with this Mac (trust it in Xcode's Devices window) or unplug it, or get `devicectl` answering, then attach again |
+| `ambiguous-device-name` | the other devices named in the message | give the device a unique name, not `iPhone` or `iPad` (Settings → General → About → Name) |
 | `capture-lost` | "capture helper pid … exited" | detach and attach again; another process starting or stopping capture on the Mac also causes it ([one per Mac](#one-capture-enabled-process-per-mac)) |
 | `no-frames` (stream) | — | wake the device's screen |

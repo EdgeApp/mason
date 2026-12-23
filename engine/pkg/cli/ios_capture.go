@@ -61,7 +61,7 @@ var (
 	iosCaptureGOOS = runtime.GOOS
 	iosListDevices = goios.ListDevices
 	iosGetValues   = goios.GetValues
-	iosCaptureOpen = func(udid, name string) iosCaptureDevice { return quicktime.Open(udid, name) }
+	iosCaptureOpen = func(phone quicktime.Phone) iosCaptureDevice { return quicktime.Open(phone) }
 	iosCaptureNow  = time.Now
 	iosCaptureWait = time.Sleep
 	// iosCoreDeviceOpen opens a device's CoreDevice display stream.
@@ -85,7 +85,14 @@ type iosCapture struct {
 	err  error            // why the device has no capture, or nil
 	kept bool             // the driver owns it (bind)
 	keep bool             // its end parks dev in iosKept instead of closing it
+	// interrupted is why the attach ends here: its context ended before the
+	// capture started. nil otherwise.
+	interrupted error
 }
+
+// errAttachInterrupted is CreateIOSDriver's answer to an attach whose
+// context (RunConfig.Context) ended while its screen capture started.
+var errAttachInterrupted = errors.New("cancelled while its screen capture started")
 
 // iosKept holds the captures kept running between attachments, by UDID.
 var iosKept = &keptCaptures{m: map[string]*keptCapture{}}
@@ -299,12 +306,21 @@ func startIOSCapture(cfg *RunConfig, udid string, isSimulator bool) *iosCapture 
 	}
 
 	printSetupStep("Starting screen capture...")
-	c.dev = iosCaptureOpen(udid, values.Value.DeviceName)
-	res := c.dev.Wait(context.Background())
+	c.dev = iosCaptureOpen(quicktime.Phone{UDID: udid, LockdownName: values.Value.DeviceName, Names: wdadriver.DevicectlNames})
+	ctx := cfg.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res := c.dev.Wait(ctx)
 	if res.Err != nil {
 		c.err = res.Err
 		c.dev.Close()
 		c.dev = nil
+	}
+	if res.Err != nil && ctx.Err() != nil {
+		c.interrupted = errAttachInterrupted
+		logger.Info("capture %s: the attach ended while its screen capture started: %v", udid, ctx.Err())
+	} else if res.Err != nil {
 		logger.Warn("capture %s: %v; the device attaches without screen capture", udid, res.Err)
 		printSetupWarning("Screen capture unavailable: " + res.Err.Error())
 	} else {
@@ -379,6 +395,14 @@ func waitForRelisting(udid string, at time.Time) {
 	if rest := iosRelistSettle - iosCaptureNow().Sub(at); rest > 0 {
 		iosCaptureWait(rest)
 	}
+}
+
+// ended is why the attach stops after step 0, or nil.
+func (c *iosCapture) ended() error {
+	if c == nil {
+		return nil
+	}
+	return c.interrupted
 }
 
 // session is the capture session, or nil.

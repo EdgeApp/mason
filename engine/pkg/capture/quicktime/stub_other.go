@@ -13,7 +13,7 @@ type Device struct{ err error }
 
 // Open answers capture.Unavailable{not-macos}: the QuickTime channel
 // exists only on macOS.
-func Open(udid, name string) *Device {
+func Open(Phone) *Device {
 	return &Device{err: &capture.Unavailable{Reason: capture.ReasonNotMacOS,
 		Message: "iOS screen capture needs a macOS host with the device connected over USB"}}
 }

@@ -3,8 +3,10 @@ package quicktime
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +72,7 @@ func TestProtocol_FrameTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(statusFrame(status{State: stateCapturing, Match: "serial", UDID: "u"}))
+	write(statusFrame(status{State: stateCapturing, UDID: "u"}))
 	write(frame{typ: frameVideoConfig, pts: time.Second, payload: videoConfigPayload(format)})
 	write(frame{typ: frameVideoSample, flags: flagSync, pts: time.Second, payload: frames[0].Data})
 	write(frame{typ: frameVideoSample, pts: time.Second + 16*time.Millisecond, payload: frames[1].Data})
@@ -83,7 +85,7 @@ func TestProtocol_FrameTypes(t *testing.T) {
 		t.Fatalf("status frame: %+v %v", f, err)
 	}
 	st, err := parseStatus(f.payload)
-	if err != nil || st.State != stateCapturing || st.Match != "serial" || st.UDID != "u" {
+	if err != nil || st.State != stateCapturing || st.UDID != "u" {
 		t.Fatalf("status: %+v %v", st, err)
 	}
 	if _, ok, err := packetOf(f); ok || err != nil {
@@ -267,5 +269,33 @@ func TestProtocol_PlanarAudioIsInterleaved(t *testing.T) {
 	}
 	if p, _, _ := d.packet(frame{typ: frameAudioSample, payload: planes[:20]}); !bytes.Equal(p.Data, planes[:20]) {
 		t.Errorf("interleaved sample changed: %x", p.Data)
+	}
+}
+
+// U2: the control operations' lines, and the devices and closed statuses.
+func TestProtocol_ControlLines(t *testing.T) {
+	for _, tc := range []struct {
+		op   controlOp
+		want string
+	}{
+		{controlOp{Op: opWatch}, `{"op":"watch"}`},
+		{controlOp{Op: opUnwatch}, `{"op":"unwatch"}`},
+		{controlOp{Op: opOpen, UDID: "u", ID: "c"}, `{"op":"open","udid":"u","id":"c"}`},
+		{controlOp{Op: opClose, UDID: "u"}, `{"op":"close","udid":"u"}`},
+	} {
+		if b, err := json.Marshal(tc.op); err != nil || string(b) != tc.want {
+			t.Errorf("got %s, %v; want %s", b, err, tc.want)
+		}
+	}
+	st, err := parseStatus([]byte(`{"state":"devices","devices":[{"id":"11111111-2222","name":"iPhone"},{"id":"3","name":"Bench"}]}`))
+	want := []captureDevice{{"11111111-2222", "iPhone"}, {"3", "Bench"}}
+	if err != nil || st.State != stateDevices || !slices.Equal(st.Devices, want) {
+		t.Errorf("devices: %+v, %v", st, err)
+	}
+	if st, err := parseStatus([]byte(`{"state":"devices","devices":[]}`)); err != nil || len(st.Devices) != 0 {
+		t.Errorf("no devices: %+v, %v", st, err)
+	}
+	if st, err := parseStatus([]byte(`{"state":"closed","udid":"u"}`)); err != nil || st.State != stateClosed || st.UDID != "u" {
+		t.Errorf("closed: %+v, %v", st, err)
 	}
 }

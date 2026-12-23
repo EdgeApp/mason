@@ -137,9 +137,9 @@ func twoPhoneFixture(t *testing.T) (*captureFixture, *fakeUSB, map[string]*usbPh
 		phones[udid] = newUSBPhone(t, f, usb, udid)
 		f.entries = append(f.entries, goios.DeviceEntry{Properties: goios.DeviceProperties{SerialNumber: udid, ConnectionType: "USB"}})
 	}
-	iosCaptureOpen = func(udid, name string) iosCaptureDevice {
-		f.log.add("open:" + udid)
-		return phones[udid].dev
+	iosCaptureOpen = func(phone quicktime.Phone) iosCaptureDevice {
+		f.log.add("open:" + phone.UDID)
+		return phones[phone.UDID].dev
 	}
 	newIOSWDARunner = func(udid, team, bundle string) iosWDARunner { return phones[udid].runner }
 	t.Cleanup(func() {

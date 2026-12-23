@@ -581,6 +581,11 @@ type RunConfig struct {
 	// it is, in place of AppID's expansion (web only).
 	StartURL *string
 
+	// maestro-d: Context is the attach's; when it ends while the screen
+	// capture of a physical iPhone below iOS 27 starts, CreateIOSDriver
+	// stops there. nil, as `test` leaves it, never ends.
+	Context context.Context
+
 	// Device
 	Platform string
 	Devices  []string // Device UDIDs (can be comma-separated or multiple from --parallel)

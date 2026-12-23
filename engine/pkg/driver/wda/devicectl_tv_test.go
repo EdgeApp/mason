@@ -1,7 +1,9 @@
 package wda
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,5 +222,49 @@ func TestKnownTV_FromLookup(t *testing.T) {
 	}
 	if _, ok := KnownTV("phone-1"); ok {
 		t.Fatal("a phone is a known TV")
+	}
+}
+
+// DevicectlNames names every physical device, TVs and phones alike, and
+// leaves out simulators and records with no UDID or name.
+func TestDevicectlNames(t *testing.T) {
+	fakeDevicectl(t, devicectlTVList)
+	got, err := DevicectlNames(context.Background())
+	want := map[string]string{"tv-1": "Lab TV", "tv-2": "Hall TV", "tv-4": "Away", "tv-3": "Den", "phone-1": "Phone"}
+	if err != nil || !maps.Equal(got, want) {
+		t.Fatalf("got %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestDevicectlNames_Fails(t *testing.T) {
+	fakeDevicectl(t, "")
+	if got, err := DevicectlNames(context.Background()); err == nil || got != nil {
+		t.Fatalf("a failing devicectl named %v", got)
+	}
+	fakeDevicectl(t, "not json")
+	if got, err := DevicectlNames(context.Background()); err == nil || got != nil {
+		t.Fatalf("bad JSON named %v", got)
+	}
+}
+
+func TestDevicectlNames_ContextEnds(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	late, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stop()
+	if _, err := DevicectlNames(late); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline: %v", err)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start := time.Now()
+	if _, err := DevicectlNames(ended); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: %v", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("a cancelled lookup took %v", took)
 	}
 }
