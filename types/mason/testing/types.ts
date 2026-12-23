@@ -855,6 +855,66 @@ export interface TextSizeResult {
   appId?: string
 }
 
+/** The media features `setDeviceEmulation` takes, each with its values. */
+export interface DeviceMediaFeatures {
+  'prefers-reduced-motion'?: 'reduce' | 'no-preference'
+  'prefers-contrast'?: 'more' | 'less' | 'custom' | 'no-preference'
+  'prefers-color-scheme'?: 'dark' | 'light'
+  'forced-colors'?: 'active' | 'none'
+}
+
+/** What `resetDeviceEmulation` can reset; `mediaFeatures` is all of them. */
+export type DeviceEmulationKey =
+  | 'timezone'
+  | 'locale'
+  | 'media'
+  | 'touch'
+  | 'safeAreaInsets'
+  | 'mediaFeatures'
+  | keyof DeviceMediaFeatures
+
+/** A string that holds a flow variable, such as `${SCHEME}`. */
+export type WithVariable = `${string}\${${string}}${string}`
+
+/** `DeviceMediaFeatures` as `setDeviceEmulation` takes them: a value may hold a flow variable. */
+export type DeviceMediaFeaturesInput = {
+  [Feature in keyof DeviceMediaFeatures]:
+    | DeviceMediaFeatures[Feature]
+    | WithVariable
+}
+
+/** An emulated touch screen, or with `enabled: false` a device without one. */
+export interface TouchEmulation {
+  enabled: boolean
+  /** 1–16, 5 by default; not answered while `enabled` is false. */
+  maxTouchPoints?: number
+}
+
+/** `env(safe-area-inset-*)` in CSS pixels; one left out is 0. */
+export interface SafeAreaInsets {
+  top?: number
+  bottom?: number
+  left?: number
+  right?: number
+}
+
+/**
+ * What `setDeviceEmulation`, `resetDeviceEmulation` and
+ * `getDeviceEmulation` answer, in the step's `data`: the emulation this
+ * session has in force, `setDarkMode`'s included. `{mediaFeatures: {}}`
+ * means the device is as the session found it.
+ */
+export interface DeviceEmulationState {
+  timezone?: string
+  locale?: string
+  /** The app a per-app `locale` is set for. */
+  appId?: string
+  mediaFeatures: DeviceMediaFeatures
+  media?: 'screen' | 'print'
+  touch?: TouchEmulation
+  safeAreaInsets?: SafeAreaInsets
+}
+
 /** What `keyboardVisible` answers, in the step's `data`. */
 export interface KeyboardVisibleResult {
   visible: boolean

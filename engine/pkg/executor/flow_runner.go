@@ -611,6 +611,10 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeDensityStep(step)
 	case *flow.SetTextSizeStep, *flow.ResetTextSizeStep: // maestro-d: iOS Dynamic Type, undone at the session's end (devicesteps.go)
 		result = fr.executeTextSizeStep(step)
+	case *flow.SetDeviceEmulationStep, *flow.ResetDeviceEmulationStep, *flow.GetDeviceEmulationStep: // maestro-d: undone at the session's end (deviceemulation.go)
+		result = fr.executeDeviceEmulationStep(step)
+	case *flow.SetDarkModeStep, *flow.ToggleDarkModeStep: // maestro-d: part of the same emulation
+		result = fr.executeDarkModeStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
@@ -1789,6 +1793,10 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeDensityStep(step)
 	case *flow.SetTextSizeStep, *flow.ResetTextSizeStep: // maestro-d: iOS Dynamic Type, undone at the session's end (devicesteps.go)
 		result = fr.executeTextSizeStep(step)
+	case *flow.SetDeviceEmulationStep, *flow.ResetDeviceEmulationStep, *flow.GetDeviceEmulationStep: // maestro-d: undone at the session's end (deviceemulation.go)
+		result = fr.executeDeviceEmulationStep(step)
+	case *flow.SetDarkModeStep, *flow.ToggleDarkModeStep: // maestro-d: part of the same emulation
+		result = fr.executeDarkModeStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)

@@ -1,12 +1,14 @@
 package wda
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 )
 
 // DevicectlTV is a physical Apple TV that CoreDevice knows on this host.
@@ -35,7 +37,7 @@ func (tv DevicectlTV) Ready() bool { return tv.Paired && tv.Reachable }
 // device. It fails when devicectl is missing or does not answer within
 // timeout.
 func ListDevicectlTVs(timeout time.Duration) ([]DevicectlTV, error) {
-	data, err := runDevicectlJSON(timeout, "list", "devices")
+	data, err := core.RunDevicectlJSON(context.Background(), timeout, "list", "devices")
 	if err != nil {
 		return nil, err
 	}

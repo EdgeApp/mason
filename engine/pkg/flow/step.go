@@ -133,6 +133,11 @@ const (
 	StepSetTextSize   StepType = "setTextSize"
 	StepResetTextSize StepType = "resetTextSize"
 
+	// maestro-d: device emulation (device_emulation.go)
+	StepSetDeviceEmulation   StepType = "setDeviceEmulation"
+	StepResetDeviceEmulation StepType = "resetDeviceEmulation"
+	StepGetDeviceEmulation   StepType = "getDeviceEmulation"
+
 	// maestro-d: pointer gestures (pointer_steps.go)
 	StepHoverOn  StepType = "hoverOn"
 	StepHoldOn   StepType = "holdOn"

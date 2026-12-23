@@ -2303,26 +2303,23 @@ func (d *Driver) initPage(page *rod.Page) error {
 	return err
 }
 
-// openTab opens a new browser tab.
+// openTab opens a new browser tab. The tab is set up while it is still
+// blank, so its first document and that document's request already have the
+// viewport, the JS helper and the emulation in force. When any part fails
+// the new tab is closed and the current one stays current (maestro-d).
 func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 	if step.URL != "" {
 		if err := d.checkNavigation(step.URL); err != nil {
 			return errorResult(err, fmt.Sprintf("Refused to open a tab on %s", RedactedURL(step.URL)))
 		}
 	}
-	page, err := d.browser.Page(proto.TargetCreateTarget{URL: step.URL})
+	page, err := d.browser.Page(proto.TargetCreateTarget{})
 	if err != nil {
 		return errorResult(fmt.Errorf("openTab: %w", err), "")
 	}
-
-	if err := d.initPage(page); err != nil {
-		return errorResult(fmt.Errorf("openTab: failed to init page: %w", err), "")
-	}
-
-	if step.URL != "" {
-		page.MustWaitLoad()
-		p := page.Timeout(5 * time.Second)
-		_ = p.WaitDOMStable(300*time.Millisecond, 0)
+	if err := d.setUpTab(page, step.URL); err != nil {
+		d.abandonTab(page)
+		return errorResult(fmt.Errorf("openTab: %w", err), "")
 	}
 
 	if step.TabLabel != "" {
@@ -2333,6 +2330,74 @@ func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Opened new tab%s", labelSuffix(step.TabLabel)), nil)
 }
 
+// setUpTab prepares a blank tab and takes it to url, if any. maestro-d
+func (d *Driver) setUpTab(page *rod.Page, url string) error {
+	if err := d.initPage(page); err != nil {
+		return fmt.Errorf("failed to init page: %w", err)
+	}
+	if err := d.emulateTab(page); err != nil {
+		return err
+	}
+	if url == "" {
+		return nil
+	}
+	if err := page.Navigate(url); err != nil {
+		return err
+	}
+	if err := waitTabLoad(page); err != nil {
+		return err
+	}
+	_ = page.Timeout(5*time.Second).WaitDOMStable(300*time.Millisecond, 0)
+	return nil
+}
+
+// tabLoadWaits is how many documents in a row waitTabLoad waits for. A page
+// that goes on replacing itself is open all the same.
+const tabLoadWaits = 20
+
+// waitTabLoad waits for the load of page, which has just been navigated. A
+// script that sends the page elsewhere before its load event, as a login
+// redirect does, ends the wait with an error: the next document is then
+// waited for. It fails only when the page is gone. maestro-d
+func waitTabLoad(page *rod.Page) error {
+	var err error
+	for range tabLoadWaits {
+		if err = page.WaitLoad(); err == nil {
+			return nil
+		}
+		// The browser answers this one, for a page that closed itself too.
+		if _, gone := page.Info(); gone != nil {
+			return fmt.Errorf("the page closed while it loaded: %w", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	log.Printf("[browser] openTab: gave up waiting for the page's load: %v", err)
+	return nil
+}
+
+// abandonTab closes a tab openTab could not set up, and gives the current
+// tab back what the new one took. maestro-d
+func (d *Driver) abandonTab(page *rod.Page) {
+	if err := page.Timeout(otherTabWait).Close(); err != nil {
+		log.Printf("[browser] openTab: closing the failed tab: %v", err)
+	}
+	d.forgetDialogs(page)
+	d.emulation.forget(page)
+	d.returnEmulation()
+}
+
+// makeCurrent makes page the current tab, with the emulation in force. A
+// tab that cannot take it leaves the current one current. maestro-d
+func (d *Driver) makeCurrent(page *rod.Page) error {
+	d.watchDialogs(page)
+	if err := d.emulateTab(page); err != nil {
+		d.returnEmulation()
+		return fmt.Errorf("switchTab: %w", err)
+	}
+	d.setPage(page)
+	return nil
+}
+
 // switchTab switches to another browser tab by label, index, or URL pattern.
 func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 	// By label
@@ -2341,8 +2406,9 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 		if !ok {
 			return errorResult(fmt.Errorf("switchTab: no tab with label %q", step.TabLabel), "")
 		}
-		d.setPage(page)
-		d.watchDialogs(d.page)
+		if err := d.makeCurrent(page); err != nil {
+			return errorResult(err, "")
+		}
 		return successResult(fmt.Sprintf("Switched to tab %q", step.TabLabel), nil)
 	}
 
@@ -2357,8 +2423,9 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 		if step.Index < 0 || step.Index >= len(pages) {
 			return errorResult(fmt.Errorf("switchTab: index %d out of range (have %d tabs)", step.Index, len(pages)), "")
 		}
-		d.setPage(pages[step.Index])
-		d.watchDialogs(d.page)
+		if err := d.makeCurrent(pages[step.Index]); err != nil {
+			return errorResult(err, "")
+		}
 		return successResult(fmt.Sprintf("Switched to tab index %d", step.Index), nil)
 	}
 
@@ -2369,8 +2436,9 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 			continue
 		}
 		if matchURLPattern(info.URL, step.URL) {
-			d.setPage(p)
-			d.watchDialogs(d.page)
+			if err := d.makeCurrent(p); err != nil {
+				return errorResult(err, "")
+			}
 			return successResult(fmt.Sprintf("Switched to tab matching %q", step.URL), nil)
 		}
 	}
@@ -2390,6 +2458,16 @@ func (d *Driver) closeTab() *core.CommandResult {
 
 	current := d.page
 
+	// maestro-d: the tab goes first, and the next one gets the emulation
+	// after it: a closing tab takes the time zone and locale it set from
+	// the tabs of its process (emulation.go).
+	// One that closed itself (window.close()) is already gone.
+	if err := current.Close(); err != nil && current.GetContext().Err() == nil {
+		return errorResult(fmt.Errorf("closeTab: %w", err), "")
+	}
+	d.forgetDialogs(current) // maestro-d: jsdialog.go
+	d.emulation.forget(current)
+
 	// Remove from labels
 	for label, p := range d.tabLabels {
 		if p == current {
@@ -2406,13 +2484,27 @@ func (d *Driver) closeTab() *core.CommandResult {
 			break
 		}
 	}
-
-	if err := current.Close(); err != nil {
-		return errorResult(fmt.Errorf("closeTab: %w", err), "")
+	// A failure from here on, a stall included, must not read as a tab that
+	// is still open: a caller that tries again would close the next one.
+	if d.emulation.inForce() {
+		did := "the tab was closed and " + d.pageName() + " is current"
+		d.stall.setDid(did)
+		if err := d.emulateTab(d.page); err != nil {
+			return errorResult(fmt.Errorf("closeTab: %s, but it did not take the emulation in force: %w", did, err), "")
+		}
 	}
-	d.forgetDialogs(current) // maestro-d: jsdialog.go
 
 	return successResult("Closed tab", nil)
+}
+
+// pageName names the current tab in a message, by its URL. The browser
+// answers it, so a busy tab does not hold it up. maestro-d
+func (d *Driver) pageName() string {
+	info, err := d.page.Info()
+	if err != nil {
+		return "the next tab"
+	}
+	return RedactedURL(info.URL)
 }
 
 // matchURLPattern checks if a URL matches a simple glob pattern (supports *).
@@ -2742,15 +2834,14 @@ func (d *Driver) waitForActionable(elem *rod.Element, timeoutMs int) error {
 
 // On the web there is no device appearance to switch. What a page actually
 // responds to is the prefers-color-scheme media feature, so these commands
-// drive that: setDarkMode overrides the feature for this page via
-// Emulation.setEmulatedMedia, and the assertions read back what the page
+// drive that: setDarkMode overrides the feature through the device emulation
+// (emulation.go), and the assertions read back what the page
 // currently sees through window.matchMedia.
 //
 // Reading the effective value rather than remembering what was set means
 // assertDarkMode is meaningful without a preceding setDarkMode — it reports the
 // browser's own preference, which for headless Chrome is light unless the
 // launch flags say otherwise.
-const colorSchemeFeature = "prefers-color-scheme"
 
 // colorSchemeValue is the media-feature value for a dark-mode boolean.
 func colorSchemeValue(enabled bool) string {
@@ -2760,19 +2851,11 @@ func colorSchemeValue(enabled bool) string {
 	return "light"
 }
 
-// applyDarkMode overrides prefers-color-scheme for the page.
-//
-// setEmulatedMedia replaces the whole override rather than merging into it, so
-// the call has to carry every feature that should stay in force. Only
-// prefers-color-scheme is managed here, and Media is deliberately left empty:
-// that disables any media *type* override (print/screen), which this command
-// never sets and must not clobber into something else.
+// applyDarkMode overrides prefers-color-scheme for the page, as one key of
+// the device emulation (emulation.go): the other keys in force stay, and
+// resetDeviceEmulation takes it back.
 func (d *Driver) applyDarkMode(enabled bool) *core.CommandResult {
-	err := proto.EmulationSetEmulatedMedia{
-		Features: []*proto.EmulationMediaFeature{
-			{Name: colorSchemeFeature, Value: colorSchemeValue(enabled)},
-		},
-	}.Call(d.page)
+	err := d.changeEmulation(flow.DeviceEmulation{MediaFeatures: map[string]string{flow.FeatureColorScheme: colorSchemeValue(enabled)}})
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to set dark mode: %v", err))
 	}
@@ -2780,6 +2863,9 @@ func (d *Driver) applyDarkMode(enabled bool) *core.CommandResult {
 }
 
 func (d *Driver) toggleDarkMode() *core.CommandResult {
+	if err := d.emulationReady(d.page); err != nil {
+		return errorResult(err, fmt.Sprintf("Failed to set dark mode: %v", err))
+	}
 	current, err := d.currentDarkMode()
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to read dark mode: %v", err))

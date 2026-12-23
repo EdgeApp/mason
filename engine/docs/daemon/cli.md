@@ -23,6 +23,11 @@ maestro-d launchApp co.edgesecure.app --clearState
 maestro-d setLocation --latitude 37.77 --longitude -122.41
 maestro-d setStatusBar demo --time 9:41 --battery 100   # live puts it back; UNSUPPORTED on a physical iPhone or iPad
 maestro-d setTextSize accessibilityLarge             # iOS Dynamic Type; resetTextSize goes back to the starting size
+maestro-d setDeviceEmulation --timezone Asia/Tokyo --mediaFeatures '{"prefers-reduced-motion": "reduce"}'   # the browser and Android; iOS takes mediaFeatures only
+maestro-d setDeviceEmulation --touch.enabled true --safeAreaInsets.bottom 34
+maestro-d setDeviceEmulation --locale de-DE --appId com.example.app   # Android 13+: one app's language
+maestro-d getDeviceEmulation --json | jq .data
+maestro-d resetDeviceEmulation --keys '[timezone]'   # or bare: everything
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
@@ -67,7 +72,7 @@ Rules:
 - **No value at all** is allowed where YAML allows it: `launchApp`,
   `stopApp`, `killApp`, `clearState` (the attach `--app-id`),
   `takeScreenshot`, `scroll`, `eraseText`, `waitForAnimationToEnd`,
-  `stopRecording`. Anything else without a value or field is `USAGE`.
+  `stopRecording`, `resetDeviceEmulation`. Anything else without a value or field is `USAGE`.
 - **Nested fields** use dots: `--childOf.id container`,
   `--visible.text "Loading"` (for `extendedWaitUntil`).
 - **Lists and maps** are JSON or YAML in one argument:

@@ -12,33 +12,47 @@ import (
 // are the same four, so the string handling lives here and each driver keeps
 // only its own transport.
 
-// AndroidDarkModeCommand returns the shell command that sets night mode.
-func AndroidDarkModeCommand(enabled bool) string {
+// AndroidNightModeValue is the night mode `cmd uimode night` takes for dark or
+// light.
+func AndroidNightModeValue(enabled bool) string {
 	if enabled {
-		return "cmd uimode night yes"
+		return "yes"
 	}
-	return "cmd uimode night no"
+	return "no"
 }
 
 // AndroidDarkModeQuery is the shell command that reports the current mode.
 const AndroidDarkModeQuery = "cmd uimode night"
 
-// ParseAndroidNightMode reads the output of `cmd uimode night`, which prints a
-// line like "Night mode: yes".
-//
-// Accepts the bare value too, since the command has answered both ways across
-// Android versions, and treats "auto"/"custom" as light: those are schedule
-// modes where the effective appearance depends on the time of day, so the only
-// honest answer from this query alone is "not currently forced dark".
-func ParseAndroidNightMode(output string) (bool, error) {
-	value := strings.TrimSpace(output)
-	if idx := strings.LastIndex(value, ":"); idx >= 0 {
-		value = strings.TrimSpace(value[idx+1:])
+// AndroidNightModeName reads the mode's name out of `cmd uimode night`, which
+// prints a line like "Night mode: yes", or on some versions the bare name.
+// Any name is accepted. `cmd uimode night <name>` takes each one back but
+// "unknown", which it prints for a mode it has no name for.
+func AndroidNightModeName(output string) (string, error) {
+	name := strings.TrimSpace(output)
+	if idx := strings.LastIndex(name, ":"); idx >= 0 {
+		name = strings.TrimSpace(name[idx+1:])
 	}
-	switch strings.ToLower(value) {
+	if name == "" {
+		return "", fmt.Errorf("unrecognized night mode %q", strings.TrimSpace(output))
+	}
+	return name, nil
+}
+
+// ParseAndroidNightMode reports whether `cmd uimode night` answered dark.
+//
+// It treats "auto" and the custom schedules as light: the effective appearance
+// depends on the time of day there, so the only honest answer from this query
+// alone is "not currently forced dark".
+func ParseAndroidNightMode(output string) (bool, error) {
+	name, err := AndroidNightModeName(output)
+	if err != nil {
+		return false, err
+	}
+	switch strings.ToLower(name) {
 	case "yes", "true", "1":
 		return true, nil
-	case "no", "false", "0", "auto", "custom", "auto_custom", "unknown":
+	case "no", "false", "0", "auto", "custom", "auto_custom", "custom_schedule", "custom_bedtime", "unknown":
 		return false, nil
 	default:
 		return false, fmt.Errorf("unrecognized night mode %q", strings.TrimSpace(output))

@@ -146,7 +146,7 @@ func CreateAndroidDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		}
 	}
 
-	return driver, cleanup, nil
+	return driver, endEmulation(driver, cleanup), nil // maestro-d: a local run's emulation ends with it
 }
 
 // portraitAfter runs cleanup (which stops the on-device instrumentation),

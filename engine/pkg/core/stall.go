@@ -27,6 +27,9 @@ type StallError struct {
 	// Captured says what was captured, as the error's last clause ("the
 	// screen and window state were captured").
 	Captured string
+	// Did is what the command had already done when it stalled ("the tab was
+	// closed and … is current").
+	Did string
 }
 
 func (e *StallError) Error() string {
@@ -38,6 +41,9 @@ func (e *StallError) Error() string {
 		msg = fmt.Sprintf("browser command %s stalled for %s waiting behind %s", e.Step, roundStall(e.Elapsed), e.Behind)
 	default:
 		msg = fmt.Sprintf("browser command %s stalled for %s", e.Step, roundStall(e.Elapsed))
+	}
+	if e.Did != "" {
+		msg += "; " + e.Did
 	}
 	if e.Captured != "" {
 		msg += "; " + e.Captured

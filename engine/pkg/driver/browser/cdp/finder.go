@@ -41,10 +41,15 @@ func transientEvalErr(err error) bool {
 // the eval). The injected JS helper persists across navigations via
 // EvalOnNewDocument, so the retry re-runs against the fresh context.
 func (d *Driver) evalRetry(opts *rod.EvalOptions) (*proto.RuntimeRemoteObject, error) {
-	obj, err := d.page.Evaluate(opts)
+	return evalPageRetry(d.page, opts)
+}
+
+// evalPageRetry is evalRetry on a page that need not be the current one.
+func evalPageRetry(page *rod.Page, opts *rod.EvalOptions) (*proto.RuntimeRemoteObject, error) {
+	obj, err := page.Evaluate(opts)
 	if err != nil && transientEvalErr(err) {
 		time.Sleep(50 * time.Millisecond)
-		return d.page.Evaluate(opts)
+		return page.Evaluate(opts)
 	}
 	return obj, err
 }

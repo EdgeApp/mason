@@ -1034,7 +1034,7 @@ The response is a **step result**:
 | `skipped` | the step's `platform` did not match the device |
 | `optional`, `error` | the step failed but was optional: `ok` stays true |
 | `element` | the element a selector resolved to, when there was one |
-| `data` | command output where there is one: the copied text for `copyTextFrom`, the typed text for `inputRandom*`, the script's value for `evalWebViewScript`, the recording's path relative to the report directory for `startRecording` and `stopRecording` (`recordings/<name>.mp4`; on the browser `stopRecording` gives `{path, durationMs, frames}`), `{visible, state?, frame?, bottomInset?}` for `keyboardVisible` (`state`, `frame` and `bottomInset` on Android only), `{size, previous, scope, appId?}` for `setTextSize` and `resetTextSize`, the sampler for `startSampler` and `stopSampler`, and the verdict for the [AI checks](#ai-checks) |
+| `data` | command output where there is one: the copied text for `copyTextFrom`, the typed text for `inputRandom*`, the script's value for `evalWebViewScript`, the recording's path relative to the report directory for `startRecording` and `stopRecording` (`recordings/<name>.mp4`; on the browser `stopRecording` gives `{path, durationMs, frames}`), `{visible, state?, frame?, bottomInset?}` for `keyboardVisible` (`state`, `frame` and `bottomInset` on Android only), `{size, previous, scope, appId?}` for `setTextSize` and `resetTextSize`, the emulation in force for `setDeviceEmulation`, `resetDeviceEmulation` and `getDeviceEmulation` ([below](#device-emulation)), the sampler for `startSampler` and `stopSampler`, and the verdict for the [AI checks](#ai-checks) |
 | `artifacts` | screenshot / hierarchy paths relative to `reportDir` |
 | `outputs` | for a remote or client-named call, the files its output fields wrote (`outputs/<path>`, relative to `reportDir`); see [outputs](#outputs) |
 | `subSteps` | nested results for `repeat`, `retry`, `runFlow` |
@@ -1077,6 +1077,122 @@ samples all three; an iOS simulator samples cpu and memory; frames on iOS
 and any kind on a physical iPhone or iPad answer `UNSUPPORTED`. A second
 `startSampler` of a kind already running is `USAGE`, and `stopSampler` of
 one that is not running fails the step. Detaching stops every sampler.
+
+### Device emulation
+
+`setDeviceEmulation` emulates user preferences and device settings,
+`resetDeviceEmulation` puts them back and `getDeviceEmulation` reads what is
+in force. All three answer that state as `data`:
+
+```sh
+curl -s -H "$H" $C/setDeviceEmulation -d '{"timezone":"America/New_York","mediaFeatures":{"prefers-reduced-motion":"reduce"}}'
+curl -s -H "$H" -X POST $C/getDeviceEmulation   # data: {"timezone":"America/New_York","mediaFeatures":{"prefers-reduced-motion":"reduce"}}
+curl -s -H "$H" $C/resetDeviceEmulation -d '{"keys":["timezone"]}'
+curl -s -H "$H" -X POST $C/resetDeviceEmulation # everything; data: {"mediaFeatures":{}}
+```
+
+| key | values | browser | Android | iOS |
+| --- | --- | --- | --- | --- |
+| `timezone` | an IANA zone, spelled as in the time zone database | `Date` and `Intl` | the device's time zone, with automatic detection off; Android 12 and later | `UNSUPPORTED` |
+| `locale` | a BCP 47 tag (`en_GB` is read as `en-GB`) | `Intl`, `navigator.language(s)` and `Accept-Language` | one app's language ([below](#device-emulation-on-android)); Android 13 and later | `UNSUPPORTED` |
+| `mediaFeatures`: `prefers-reduced-motion` | `reduce`, `no-preference` | CSS and `matchMedia` | the three animation scales, 0 or 1 | Reduce Motion |
+| `mediaFeatures`: `prefers-contrast` | `more`, `less`, `custom`, `no-preference` | CSS and `matchMedia` | `more` and `no-preference`: high-contrast text, and from Android 14 the contrast level | `more` and `no-preference`: Increase Contrast |
+| `mediaFeatures`: `prefers-color-scheme` | `dark`, `light` | CSS and `matchMedia` | the night mode | the light or dark appearance |
+| `mediaFeatures`: `forced-colors` | `active`, `none` | CSS and `matchMedia` | `UNSUPPORTED` | `UNSUPPORTED` |
+| `media` | `screen`, `print` | the CSS media type | `UNSUPPORTED` | `UNSUPPORTED` |
+| `touch` | `{enabled, maxTouchPoints}`, 1 to 16 points, 5 by default | `navigator.maxTouchPoints`, `pointer` and `hover`; `enabled: false` reports no touch | `UNSUPPORTED` | `UNSUPPORTED` |
+| `safeAreaInsets` | `{top, bottom, left, right}` in whole CSS pixels, 0 when left out | `env(safe-area-inset-*)`; a Chrome without the override answers `UNSUPPORTED` | `UNSUPPORTED` | `UNSUPPORTED` |
+
+- A key that is named replaces its value and every other key stays;
+  `mediaFeatures` merges feature by feature, `touch` and `safeAreaInsets`
+  are replaced whole.
+- `resetDeviceEmulation` takes `keys`: any key above or one media feature's
+  name. Without `keys` it resets everything; an empty list is `USAGE`. A key
+  that is not set is no error.
+- A bad value, a `null`, an unknown key or a set that names nothing is
+  `USAGE`, and so is an `appId` without a `locale` or a flow variable that
+  expands to nothing. A set that names a key the device cannot emulate is
+  `UNSUPPORTED`, and lists each one. Neither changes anything. An Apple TV,
+  the computer device and Appium take no key.
+- On the browser, Android and iOS, `setDarkMode` and `toggleDarkMode` set
+  `prefers-color-scheme` in the same state: they combine with the other
+  keys, are answered by `getDeviceEmulation` and are undone by a reset and
+  by the end of the session.
+- In the answer `mediaFeatures` is always there and another key only while
+  it is set. The emulation ends with the session. A local `test` run (one
+  with no target) is one session per device: its flows share the emulation,
+  and its end undoes it.
+
+On the browser the emulation covers the current tab, across navigations,
+each tab `openTab` opens (its first request included) and each tab made
+current by `switchTab` or `closeTab`. Its limits:
+
+- It reaches the page and its same-site frames. In a browser leased from a
+  hub, a cross-site frame keeps the browser's own values, except
+  `Accept-Language`.
+- `Accept-Language` and `ontouchstart` change with the next document; every
+  other value changes on the open page. After a reset of `touch` in a
+  headless browser on a Linux host without a mouse, `pointer` and `hover`
+  are `none` until the next document too.
+- A tab that is not current may show the browser's own time zone and locale
+  until it is made current again.
+- A tab that is not current and does not answer (a script in a loop, an open
+  dialog) is left alone after at most 2 s, and brought up to date when it is
+  made current.
+
+#### Device emulation on Android
+
+It works over adb, without root, and changes the device's own settings, so
+every app sees them. The first change of a key reads what the device had;
+`resetDeviceEmulation` and the end of the session write that back, a setting
+that was not there included. An engine that is killed leaves them, and so
+does a device that does not answer within 8 s at the end of the session.
+
+- `locale` is one app's language, as Android's per-app language setting has
+  it: the app `appId` names, else the one the session last launched, else the
+  session's own. With none of them the call is `USAGE`. The answer names it as
+  `appId`. One app holds the locale at a time: naming another puts the
+  earlier app's own languages back first.
+- Android drops an app's language when the app's data is cleared or it is
+  installed again, so set `locale` after `clearState`. The engine does not
+  notice: `getDeviceEmulation` goes on naming the locale until it is set
+  again or reset.
+- `timezone` turns automatic time zone detection off, and its reset turns it
+  on again if it was on.
+- When the device refuses one key, or the call is cut short (a `runFlow`
+  timeout, a client that disconnects), it fails and the keys it had already
+  changed go back to what they were, within 20 s.
+- How an app shows a setting is its own choice. Chrome's open page follows
+  the time zone and the media features; it takes a language into
+  `navigator.languages`, not into `Intl`, and can keep it after a reset until
+  it is started again.
+
+#### Device emulation on iOS
+
+It changes the device's own settings, so every app sees them, on the page or
+screen already open. The first change of a key reads what the device had;
+`resetDeviceEmulation` and the end of the session write that back. An engine
+that is killed leaves them, and so does a device that does not answer within
+8 s at the end of the session: on a phone that `devicectl` reaches slowly (over
+the network, say), call `resetDeviceEmulation`, which waits 20 s, before the
+session ends.
+
+- A simulator takes them through `simctl`, with either driver. A physical
+  iPhone or iPad takes them through `devicectl`, which needs an Xcode whose
+  `devicectl device settings appearance` has the options, and a device that
+  supports it; otherwise the call is `UNSUPPORTED` and quotes `devicectl`. A
+  phone that cannot be reached, or is locked, fails the call like any other
+  error.
+- `setDarkMode`, `toggleDarkMode`, `assertDarkMode` and `assertLightMode`
+  work on a physical iPhone or iPad the same way. An Apple TV simulator takes
+  these four, and its appearance is put back too; a physical Apple TV
+  answers `UNSUPPORTED`.
+- `devicectl` tells light from dark, not that the appearance is Automatic. A
+  phone set to Automatic is put back to the appearance it had, not to
+  Automatic.
+- When the device refuses one key, or the call is cut short (a `runFlow`
+  timeout, a client that disconnects), it fails and the keys it had already
+  changed go back to what they were, within 20 s.
 
 ### A pointer or a key held between commands
 

@@ -166,5 +166,5 @@ func createDevicelabIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 
 	// Silence unused-import warnings if logger doesn't appear elsewhere.
 	_ = strings.ToLower
-	return driver, cleanup, nil
+	return driver, endEmulation(driver, cleanup), nil // maestro-d: a local run's emulation ends with it
 }

@@ -83,13 +83,13 @@ func (d *Driver) executeStep(step flow.Step) *core.CommandResult {
 	case *flow.OpenLinkStep:
 		return d.handleOpenLink(s)
 	case *flow.SetDarkModeStep:
-		return d.setDarkMode(s)
+		return d.SetDarkMode(s.Enabled) // maestro-d: core.IOSEmulation
 	case *flow.ToggleDarkModeStep:
-		return d.toggleDarkMode(s)
+		return d.ToggleDarkMode()
 	case *flow.AssertDarkModeStep:
-		return d.assertDarkModeIs(true)
+		return d.AssertDarkMode(true)
 	case *flow.AssertLightModeStep:
-		return d.assertDarkModeIs(false)
+		return d.AssertDarkMode(false)
 	case *flow.SetLocationStep:
 		return d.handleSetLocation(s)
 	case *flow.AddMediaStep:
@@ -1446,53 +1446,32 @@ func bytesEqual(a, b []byte) bool { //nolint:unused
 // `simctl ui appearance` implementation was simulator-only and reported that
 // iOS had no way to do it on a device, which was simply wrong.
 
-func (d *Driver) setDarkMode(step *flow.SetDarkModeStep) *core.CommandResult {
-	ctx, cancel := d.callTimeout()
+func (d *Driver) writeDarkMode(ctx context.Context, dark bool) error {
+	ctx, cancel := d.callTimeoutFrom(ctx)
 	defer cancel()
 	data, err := d.client.Call(ctx, Command{
 		Command:    CmdSetAppearance,
-		Appearance: core.IOSAppearanceValue(step.Enabled),
+		Appearance: core.IOSAppearanceValue(dark),
 	})
 	if err != nil {
-		return core.ErrorResult(err, fmt.Sprintf("Failed to set dark mode: %v", err))
+		return err
 	}
 	// The runner reports the appearance that actually took effect. Trust that
 	// over the request: a set that silently did not apply would otherwise let a
 	// flow carry on in the wrong appearance.
-	if got, perr := appearanceToDark(data); perr == nil && got != step.Enabled {
-		err := fmt.Errorf("requested %s mode but the device is in %s mode",
-			core.DarkModeStateName(step.Enabled), core.DarkModeStateName(got))
-		return core.ErrorResult(err, err.Error())
+	if got, perr := appearanceToDark(data); perr == nil && got != dark {
+		return fmt.Errorf("requested %s mode but the device is in %s mode",
+			core.DarkModeStateName(dark), core.DarkModeStateName(got))
 	}
-	return core.SuccessResult(fmt.Sprintf("Set %s mode", core.DarkModeStateName(step.Enabled)), nil)
+	return nil
 }
 
-func (d *Driver) toggleDarkMode(_ *flow.ToggleDarkModeStep) *core.CommandResult {
-	current, err := d.currentDarkMode()
-	if err != nil {
-		return core.ErrorResult(err, err.Error())
-	}
-	return d.setDarkMode(&flow.SetDarkModeStep{Enabled: !current})
-}
-
-func (d *Driver) assertDarkModeIs(want bool) *core.CommandResult {
-	got, err := d.currentDarkMode()
-	if err != nil {
-		return core.ErrorResult(err, err.Error())
-	}
-	if got != want {
-		assertErr := core.DarkModeAssertionError(want, got)
-		return core.ErrorResult(assertErr, assertErr.Error())
-	}
-	return core.SuccessResult(fmt.Sprintf("Device is in %s mode", core.DarkModeStateName(want)), nil)
-}
-
-func (d *Driver) currentDarkMode() (bool, error) {
-	ctx, cancel := d.callTimeout()
+func (d *Driver) readDarkMode(ctx context.Context) (bool, error) {
+	ctx, cancel := d.callTimeoutFrom(ctx)
 	defer cancel()
 	data, err := d.client.Call(ctx, Command{Command: CmdAppearance})
 	if err != nil {
-		return false, fmt.Errorf("failed to read appearance: %w", err)
+		return false, err
 	}
 	return appearanceToDark(data)
 }

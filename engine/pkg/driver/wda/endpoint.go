@@ -16,8 +16,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,6 +24,7 @@ import (
 
 	goios "github.com/danielpaulus/go-ios/ios"
 	"github.com/danielpaulus/go-ios/ios/forward"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -323,40 +322,11 @@ var devicectlInfoTimeout = 10 * time.Second
 // DevicectlDeviceInfo reads udid's details from devicectl. It works for
 // devices usbmuxd does not list.
 func DevicectlDeviceInfo(udid string) (DevicectlDevice, error) {
-	data, err := runDevicectlJSON(devicectlInfoTimeout, "device", "info", "details", "--device", udid)
+	data, err := core.RunDevicectlJSON(context.Background(), devicectlInfoTimeout, "device", "info", "details", "--device", udid)
 	if err != nil {
 		return DevicectlDevice{}, err
 	}
 	return parseDevicectlDetails(data)
-}
-
-// runDevicectlJSON runs `xcrun devicectl <args> --json-output <tmp> -q`
-// and returns the JSON it wrote. devicectl hangs on a locked device, one
-// still pairing, or a wedged CoreDevice, so the call is bounded by timeout.
-func runDevicectlJSON(timeout time.Duration, args ...string) ([]byte, error) {
-	f, err := os.CreateTemp("", "maestro-d-devicectl-*.json")
-	if err != nil {
-		return nil, err
-	}
-	path := f.Name()
-	_ = f.Close()
-	defer func() { _ = os.Remove(path) }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	what := "devicectl " + strings.Join(args, " ")
-	cmd := exec.CommandContext(ctx, "xcrun", append(append([]string{"devicectl"}, args...), "--json-output", path, "-q")...)
-	// A child that outlives xcrun and holds its output open must not keep
-	// CombinedOutput waiting past the timeout.
-	cmd.WaitDelay = 500 * time.Millisecond
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("%s timed out after %v", what, timeout)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %s", what, err, strings.TrimSpace(string(out)))
-	}
-	return os.ReadFile(path)
 }
 
 // parseDevicectlDetails reads devicectl's --json-output for one device.

@@ -848,7 +848,9 @@ func TestE2E_Leases(t *testing.T) {
 	// cancels one reservation and release --device the rest.
 	t.Run("reserve-claim", func(t *testing.T) {
 		e.okEnv(hub, "release", "--all")
-		start := time.Now().Add(4 * time.Second).UTC().Truncate(time.Second).Add(time.Second)
+		// The four commands below must all answer before the start; each is a
+		// process of its own and can take seconds on a loaded machine.
+		start := time.Now().Add(20 * time.Second).UTC().Truncate(time.Second).Add(time.Second)
 		l := leaseOf(e.okEnv(hub, "reserve", "--device", "mock-1", "--start-at", start.Format(time.RFC3339), "--ttl", "1m", "--json").stdout)
 		if l.State != daemon.LeaseScheduled || !strings.Contains(leaseFile(e.home), `"startsAt"`) {
 			t.Fatalf("reserve: %+v\n%s", l, leaseFile(e.home))

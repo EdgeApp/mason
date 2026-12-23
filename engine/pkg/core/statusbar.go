@@ -6,9 +6,11 @@ package core
 // is asked.
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Status bar modes, as setStatusBar names them (flow.StatusBarDemo,
@@ -25,7 +27,15 @@ const StatusBarPhysicalIOSMessage = "UNSUPPORTED: status bar override on a physi
 // RunXcrun runs xcrun with args on this host and returns its combined
 // output. A variable so tests see the command line instead.
 var RunXcrun = func(args ...string) ([]byte, error) {
-	return exec.Command("xcrun", args...).CombinedOutput()
+	return RunXcrunContext(context.Background(), args...)
+}
+
+// RunXcrunContext is RunXcrun for a call that ends with ctx.
+var RunXcrunContext = func(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "xcrun", args...)
+	// A child that outlives xcrun must not hold the output open past ctx.
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd.CombinedOutput()
 }
 
 // AndroidStatusBarCommands are the device shell commands that put System

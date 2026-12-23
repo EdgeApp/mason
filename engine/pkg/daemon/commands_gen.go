@@ -446,6 +446,12 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "output", Type: "string", Doc: "Variable name to store JSON result"},
 	}},
+	"getDeviceEmulation": {Name: "getDeviceEmulation", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+	}},
 	"grantPermissions": {Name: "grantPermissions", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
@@ -842,6 +848,13 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "while", Type: "Condition", Doc: ""},
 		{Key: "commands", Type: "[]Step", Doc: "Steps to repeat"},
 	}},
+	"resetDeviceEmulation": {Name: "resetDeviceEmulation", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Puts settings setDeviceEmulation, setDarkMode or toggleDarkMode changed back to what the device had before the session: the keys named, or every key. A key that is not set, or that the device cannot emulate, is no error. It answers the emulation still in force.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "keys", Type: "[]string", Doc: "What to reset (default: everything): timezone, locale, media, touch, safeAreaInsets, mediaFeatures (all of them) or one media feature's name; ${VAR} allowed"},
+	}},
 	"resetDisplayDensity": {Name: "resetDisplayDensity", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Puts an Android device's display density back to its physical one (wm density reset).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
@@ -990,6 +1003,19 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "enabled", Type: "any", Doc: ""},
+	}},
+	"setDeviceEmulation": {Name: "setDeviceEmulation", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Emulates user preferences and device settings until resetDeviceEmulation or the end of the session, which puts back what the device had: a key that is named replaces its value and every other key stays. The browser takes every key, on the current tab and each tab made current. Android takes prefers-reduced-motion, prefers-contrast (more, no-preference), prefers-color-scheme, timezone (Android 12 and later) and an app's locale (Android 13 and later), as the device's own settings. An iPhone, an iPad and their simulators take prefers-reduced-motion, prefers-contrast (more, no-preference) and prefers-color-scheme, as the device's own settings. Any other device answers UNSUPPORTED. A call naming a key the device cannot emulate answers UNSUPPORTED listing each one and changes nothing. It answers the emulation in force, as getDeviceEmulation does, and shares its state with setDarkMode and toggleDarkMode there.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "timezone", Type: "string", Doc: "IANA time zone (America/New_York); ${VAR} allowed"},
+		{Key: "locale", Type: "string", Doc: "BCP 47 language tag (en-GB): on the browser Intl, navigator.language(s) and Accept-Language, on Android one app's language; ${VAR} allowed"},
+		{Key: "appId", Type: "string", Doc: "The app Android's locale goes to (default: the app last launched, else the session's), refused without a locale; ${VAR} allowed. The browser ignores it"},
+		{Key: "mediaFeatures", Type: "map[string]string", Doc: "Media features by name: prefers-reduced-motion (reduce, no-preference), prefers-contrast (more, less, custom, no-preference), prefers-color-scheme (dark, light), forced-colors (active, none); ${VAR} allowed in a value"},
+		{Key: "media", Type: "string", Doc: "CSS media type: screen or print; ${VAR} allowed"},
+		{Key: "touch", Type: "*TouchEmulation", Doc: "Touch screen: {enabled, maxTouchPoints} (maxTouchPoints 1–16, default 5)"},
+		{Key: "safeAreaInsets", Type: "*SafeAreaInsets", Doc: "env(safe-area-inset-*) in CSS pixels: {top, bottom, left, right}, one left out is 0"},
 	}},
 	"setDisplayDensity": {Name: "setDisplayDensity", Scalar: "density", BareField: "density", ValueLess: false, Compound: false, FreeForm: false, Doc: "Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

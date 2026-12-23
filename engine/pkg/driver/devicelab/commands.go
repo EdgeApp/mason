@@ -2482,18 +2482,6 @@ func (d *Driver) runWebViewScript(step *flow.RunWebViewScriptStep) *core.Command
 // Dark mode (Maestro #2507)
 // ============================================================================
 
-func (d *Driver) setDarkMode(step *flow.SetDarkModeStep) *core.CommandResult {
-	return d.applyDarkMode(step.Enabled)
-}
-
-func (d *Driver) toggleDarkMode(_ *flow.ToggleDarkModeStep) *core.CommandResult {
-	current, err := d.currentDarkMode()
-	if err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to read dark mode: %v", err))
-	}
-	return d.applyDarkMode(!current)
-}
-
 func (d *Driver) assertDarkMode(_ *flow.AssertDarkModeStep) *core.CommandResult {
 	return d.assertDarkModeIs(true)
 }
@@ -2524,16 +2512,6 @@ func (d *Driver) currentDarkMode() (bool, error) {
 		return false, err
 	}
 	return core.ParseAndroidNightMode(output)
-}
-
-func (d *Driver) applyDarkMode(enabled bool) *core.CommandResult {
-	if d.device == nil {
-		return errorResult(fmt.Errorf("device not configured"), "setDarkMode requires device access")
-	}
-	if _, err := d.device.Shell(core.AndroidDarkModeCommand(enabled)); err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to set dark mode: %v", err))
-	}
-	return successResult(fmt.Sprintf("Set %s mode", core.DarkModeStateName(enabled)), nil)
 }
 
 // LocateElement finds an element with its real bounds. Visibility checks take a

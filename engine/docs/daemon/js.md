@@ -277,6 +277,26 @@ both with `UNSUPPORTED`. `setStatusBar({mode: 'demo'})` rejects with
 `supportsStatusBar(info)`) tells ahead, so a rig can mask the status bar
 there instead.
 
+`setDeviceEmulation` emulates reduced motion, contrast, a time zone, a
+locale and more, and resolves, as `resetDeviceEmulation` and
+`getDeviceEmulation` do, with the emulation in force
+(`DeviceEmulationState`) in `data`. The browser takes every key,
+Android and iOS some of them, as the device's own settings; a call that names a key
+the device cannot emulate rejects with `UNSUPPORTED`
+([the keys](rest.md#device-emulation)):
+
+```js
+await dev.setDeviceEmulation({
+  timezone: 'America/New_York',
+  locale: 'en-GB',
+  mediaFeatures: { 'prefers-reduced-motion': 'reduce', 'forced-colors': 'active' },
+  touch: { enabled: true },
+  safeAreaInsets: { top: 59, bottom: 34 },
+})
+await dev.resetDeviceEmulation({ keys: ['timezone', 'forced-colors'] })
+const { data } = await dev.resetDeviceEmulation() // {mediaFeatures: {}}
+```
+
 On the browser a press can span several calls. `pointerDown`,
 `pointerMove` and `pointerUp` keep the pointer down between them, so the
 calls in between read the page mid-drag; `keyDown` and `keyUp` hold a key

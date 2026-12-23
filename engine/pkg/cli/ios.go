@@ -196,8 +196,8 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		clientBuildDir = built.BuildDir()
 	}
 	driver, cleanup := configuredIOSDriver(client, platformInfo, cfg, runner.IsTV(), runner.Cleanup, iosRestartFunc(runner), clientBuildDir)
-	cleanup = capt.bind(driver, cleanup) // maestro-d: cleanup ends WDA, then the capture session
-	return driver, cleanup, nil
+	cleanup = capt.bind(driver, cleanup)              // maestro-d: cleanup ends WDA, then the capture session
+	return driver, endEmulation(driver, cleanup), nil // maestro-d: a local run's emulation ends with it
 }
 
 // iosRestartFunc is the WDA driver's restart hook over runner: it restarts

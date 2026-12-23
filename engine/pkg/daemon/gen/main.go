@@ -90,15 +90,21 @@ var commandOverrides = map[string]func(*Command){
 	},
 	// A string in Go so a flow can write ${DPI}; a number from JavaScript.
 	"setDisplayDensity": func(c *Command) {
-		for i := range c.Fields {
-			if c.Fields[i].Key == "density" {
-				c.Fields[i].TSType = "number | string"
-			}
-		}
+		setTSType(c, "density", "number | string")
 	},
 	// Decoded by a helper (flow/trafficshape.go), which the AST walk does
 	// not follow: it takes a map of its fields, each optional.
 	"setTrafficShape": func(c *Command) { c.ValueLess = false },
+	// Decoded by helpers too (flow/device_emulation.go). The reset may be
+	// bare, and takes keys.
+	"setDeviceEmulation": func(c *Command) {
+		c.ValueLess = false
+		setTSType(c, "mediaFeatures", "DeviceMediaFeaturesInput")
+	},
+	"resetDeviceEmulation": func(c *Command) {
+		c.ValueLess = false
+		setTSType(c, "keys", "(DeviceEmulationKey | WithVariable)[]")
+	},
 	// Nested steps are tagged `yaml:"-"` and read by hand in the parser.
 	"repeat": func(c *Command) {
 		c.Fields = append(c.Fields, nestedField("commands", "Steps to repeat"))
@@ -113,6 +119,16 @@ var commandOverrides = map[string]func(*Command){
 			nestedField("elseCommands", "Inline fallback steps when `when` is false"),
 		)
 	},
+}
+
+// setTSType names the TypeScript type of one field, where the Go type says
+// less than a caller needs.
+func setTSType(c *Command, key, ts string) {
+	for i := range c.Fields {
+		if c.Fields[i].Key == key {
+			c.Fields[i].TSType = ts
+		}
+	}
 }
 
 func nestedField(key, doc string) Field {
@@ -675,6 +691,8 @@ func tsType(goType string) string {
 		return "AIThresholds"
 	case "Regions", "*Regions": // maestro-d
 		return "ScreenshotRegions"
+	case "TouchEmulation", "SafeAreaInsets": // maestro-d
+		return goType
 	case "map[string]string":
 		return "Record<string, string>"
 	case "[]string":
@@ -785,7 +803,7 @@ func renderGoSource(cmds []Command) []byte {
 func renderTS(cmds []Command, types string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	fmt.Fprintf(&b, "import type { AIThresholds, Condition, ScreenshotRegions, Selector, Step } from '%s'\n\n", types)
+	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
 	for _, c := range cmds {
 		tn := paramsTypeName(c.Name)
 		if c.Doc != "" {

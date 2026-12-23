@@ -108,6 +108,10 @@ type Driver struct {
 	// mid-flow death can be explained rather than surfacing as "not found".
 	currentAppID string
 
+	// maestro-d: setDeviceEmulation, setDarkMode and toggleDarkMode
+	// (emulation.go).
+	core.AndroidEmulation
+
 	// foreground runs GetState's foreground-app lookups (maestro-d).
 	foreground core.ForegroundProbe
 
@@ -185,11 +189,13 @@ var lazyRetryEnabled = func() bool {
 
 // New creates a new DeviceLab driver.
 func New(client DeviceLabClient, info *core.PlatformInfo, device ShellExecutor) *Driver {
-	return &Driver{
+	d := &Driver{
 		client: client,
 		info:   info,
 		device: device,
 	}
+	d.EmulationDevice = d.emulationDevice
+	return d
 }
 
 // WaitForSettle delegates to the on-device agent's tree-comparison settle detection.
@@ -592,9 +598,9 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	case *flow.ToggleAirplaneModeStep:
 		result = d.toggleAirplaneMode(s)
 	case *flow.SetDarkModeStep:
-		result = d.setDarkMode(s)
+		result = d.SetDarkMode(s.Enabled) // maestro-d: core.AndroidEmulation
 	case *flow.ToggleDarkModeStep:
-		result = d.toggleDarkMode(s)
+		result = d.ToggleDarkMode()
 	case *flow.AssertDarkModeStep:
 		result = d.assertDarkMode(s)
 	case *flow.AssertLightModeStep:
