@@ -1,6 +1,7 @@
 package device
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -8,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/execbound"
 )
 
 // fakeADB answers `adb devices -l` with list and `adb -s <serial> shell …`
@@ -545,5 +548,16 @@ func TestListDevicesWithPropsWrapperChildStillCompletes(t *testing.T) {
 	}
 	if n := reads.Load(); n != 1 {
 		t.Errorf("read %d times, want 1 (the read is complete)", n)
+	}
+}
+
+func TestListDevicesWithPropsGivesUpOnAHungADB(t *testing.T) {
+	withFakeLookPath(t, func(string) (string, error) { return "adb", nil })
+	withFakeExec(t, func(string, ...string) *exec.Cmd { return exec.Command("sleep", "5") })
+	prev := execbound.ListingTimeout
+	execbound.ListingTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { execbound.ListingTimeout = prev })
+	if _, err := ListDevicesWithProps(); !errors.Is(err, execbound.ErrTimeout) {
+		t.Errorf("err = %v", err)
 	}
 }

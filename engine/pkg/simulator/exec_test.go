@@ -1,9 +1,13 @@
 package simulator
 
 import (
+	"errors"
 	"os/exec"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/execbound"
 )
 
 func fakeExec(stdout string) func(name string, args ...string) *exec.Cmd {
@@ -223,3 +227,36 @@ func TestShutdownSimulator_Success(t *testing.T) {
 // That makes a clean "error" path hard to exercise without more elaborate
 // mocking (would need CheckBootStatus to succeed and report Booted=true
 // throughout the deadline window). Skipping.
+
+// hangingTools makes every tool hang, past a shortened listing bound.
+func hangingTools(t *testing.T) {
+	t.Helper()
+	withFakeExec(t, func(string, ...string) *exec.Cmd { return exec.Command("sleep", "5") })
+	prev := execbound.ListingTimeout
+	execbound.ListingTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { execbound.ListingTimeout = prev })
+}
+
+// A simctl that hangs confirms no shutdown: a boot duty that ended on it
+// would leave the simulator running.
+func TestShutdownSimulator_HungSimctlConfirmsNothing(t *testing.T) {
+	withFakeLookPath(t, func(string) (string, error) { return "/usr/bin/xcrun", nil })
+	hangingTools(t)
+	withFakeExec(t, func(_ string, args ...string) *exec.Cmd {
+		if slices.Contains(args, "shutdown") {
+			return exec.Command("false")
+		}
+		return exec.Command("sleep", "5")
+	})
+	if err := ShutdownSimulator("AAAA-1111", 1500*time.Millisecond); err == nil {
+		t.Error("confirmed by a simctl that never answered")
+	}
+}
+
+func TestListSimulatorsGivesUpOnAHungSimctl(t *testing.T) {
+	withFakeLookPath(t, func(string) (string, error) { return "/usr/bin/xcrun", nil })
+	hangingTools(t)
+	if _, err := ListIOSSimulators(); !errors.Is(err, execbound.ErrTimeout) {
+		t.Errorf("err = %v", err)
+	}
+}

@@ -55,6 +55,7 @@ func daemonDeps() daemon.Deps {
 		InstallSystemImage: emulator.InstallSystemImage,
 		DeleteSimulator:    simulator.DeleteSimulator,
 		DeleteAVD:          emulator.DeleteAVD,
+		DeviceChanged:      forgetDiscovered,
 		InstallApp:         daemonInstallApp,
 		UninstallApp:       daemonUninstallApp,
 		DeviceShell:        daemonDeviceShell,

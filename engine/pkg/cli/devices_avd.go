@@ -5,6 +5,9 @@ package cli
 // be booted, shared and deleted by name.
 
 import (
+	"maps"
+	"sync"
+
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/emulator"
 )
@@ -25,22 +28,57 @@ var (
 	}
 )
 
+// avdNames are the AVDs of the running emulators by serial, as adb last
+// told them.
+var avdNames struct {
+	mu       sync.Mutex
+	bySerial map[string]string
+}
+
+// namesBySerial asks adb for the AVD names of the running emulators serials.
+// While it fails (confirmed is false) its last answer stands in, as its
+// device list does, and it is asked nothing more. A serial whose name it did
+// not say, though it lists it, keeps the name it had; one it does not list
+// loses it, since the next emulator there may be another AVD's.
+func namesBySerial(serials []string, confirmed bool) map[string]string {
+	var names map[string]string
+	complete := false
+	if confirmed && len(serials) > 0 {
+		names, complete = runningAVDsBySerial() // seconds on a loaded host: no lock held
+	}
+	avdNames.mu.Lock()
+	defer avdNames.mu.Unlock()
+	if confirmed {
+		if !complete && names != nil {
+			for _, serial := range serials {
+				if last := avdNames.bySerial[serial]; last != "" && names[serial] == "" {
+					names[serial] = last
+				}
+			}
+		}
+		avdNames.bySerial = names
+	}
+	return maps.Clone(avdNames.bySerial)
+}
+
 // avdEntries names each running emulator after its AVD and, with
 // includeShutdown, appends every AVD that is not running as avd:<name>. A
-// running AVD is listed once, under its serial.
-func avdEntries(entries []DeviceEntry, includeShutdown bool) []DeviceEntry {
+// running AVD is listed once, under its serial. confirmed is androidEntries':
+// without a live answer from adb, any AVD may be running.
+func avdEntries(entries []DeviceEntry, confirmed, includeShutdown bool) []DeviceEntry {
 	running := map[string]bool{}
-	// androidEntries returns nil when adb discovery failed, and an empty
-	// non-nil slice when adb confirmed there are no transports.
-	complete := entries != nil
-	var bySerial map[string]string
+	complete := confirmed
+	var serials []string
+	for _, e := range entries {
+		if e.Platform == "android" && emulator.IsEmulator(e.ID) {
+			serials = append(serials, e.ID)
+		}
+	}
+	bySerial := namesBySerial(serials, confirmed)
 	for i := range entries {
 		e := &entries[i]
 		if e.Platform != "android" || !emulator.IsEmulator(e.ID) {
 			continue
-		}
-		if bySerial == nil {
-			bySerial = runningAVDsBySerial()
 		}
 		if name := bySerial[e.ID]; name != "" {
 			e.Name = name

@@ -5,9 +5,15 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/device"
+	"github.com/devicelab-dev/maestro-runner/pkg/execbound"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 	"github.com/urfave/cli/v2"
 )
@@ -99,12 +105,132 @@ func collectDevices(platform string, includeShutdown bool) []DeviceEntry {
 	return append(android(), entries...) // maestro-d
 }
 
-func androidEntries() []DeviceEntry {
-	found, err := listAndroidDevices() // maestro-d: with name, model and Android version
-	if err != nil {
-		return nil
+// maestro-d: discoveryKeepFor is how long a discovery tool's last good
+// answer stands in while the tool fails, as it does on a loaded host.
+const discoveryKeepFor = 10 * time.Minute
+
+// discoveryNow is time.Now, swappable in tests.
+var discoveryNow = time.Now
+
+// listIOSSimulators is simulator.ListIOSSimulators, swappable in tests.
+var listIOSSimulators = simulator.ListIOSSimulators
+
+// discoveryMemo remembers one discovery tool's last good answer.
+type discoveryMemo[T any] struct {
+	tool    string
+	mu      sync.Mutex
+	at      time.Time // when the answer was read; zero without one
+	answer  T
+	failing bool // a failure since then was logged
+	// seq orders the readings and forgets as they begin; from is the
+	// reading the answer is of.
+	seq, from reading
+	forgets   []forgotten[T]
+}
+
+// reading is one question to a tool, from begin.
+type reading uint64
+
+// forgotten is a forget, for a reading that began before it and ends after.
+type forgotten[T any] struct {
+	seq    reading
+	at     time.Time
+	change func(T) T
+}
+
+// begin is called before the tool is asked.
+func (m *discoveryMemo[T]) begin() reading {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seq++
+	return m.seq
+}
+
+// recall takes what the tool answered reading r: a good answer is returned
+// and, without what was forgotten since r began, remembered, an empty one
+// included, unless a later reading's already is. A failed one returns the
+// last good answer while it is not older than discoveryKeepFor. ok is false
+// when there is none.
+func (m *discoveryMemo[T]) recall(r reading, answer T, err error) (_ T, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := discoveryNow()
+	if err == nil {
+		if r < m.from {
+			return answer, true
+		}
+		if m.failing {
+			logger.Info("discovery: %s answers again", m.tool)
+		}
+		kept := answer
+		for _, f := range m.forgets {
+			if f.seq > r {
+				kept = f.change(kept)
+			}
+		}
+		m.at, m.answer, m.failing, m.from = now, kept, false, r
+		return answer, true
 	}
-	entries := make([]DeviceEntry, 0, len(found))
+	if m.at.IsZero() || now.Sub(m.at) > discoveryKeepFor {
+		var none T
+		return none, false
+	}
+	if !m.failing {
+		m.failing = true
+		logger.Warn("discovery: %s failed (%v); listing its result from %s", m.tool, err, m.at.Format(time.RFC3339))
+	}
+	return m.answer, true
+}
+
+// forget drops what change removes from the remembered answer, and from
+// that of every reading under way. No reading of adb or simctl lasts
+// forgetsFor.
+func (m *discoveryMemo[T]) forget(change func(T) T) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.answer = change(m.answer)
+	m.seq++
+	now := time.Now()
+	m.forgets = slices.DeleteFunc(m.forgets, func(f forgotten[T]) bool { return now.Sub(f.at) > forgetsFor })
+	m.forgets = append(m.forgets, forgotten[T]{m.seq, now, change})
+}
+
+const forgetsFor = 5 * time.Minute
+
+// forgetDiscovered drops simulator or emulator id from the remembered
+// answers: it was booted, stopped, created or deleted here since, and a
+// tool that fails now would have it listed as it was.
+func forgetDiscovered(id string) {
+	adbMemo.forget(func(all []device.DeviceWithProps) []device.DeviceWithProps {
+		return slices.DeleteFunc(slices.Clone(all), func(d device.DeviceWithProps) bool { return d.Serial == id })
+	})
+	simctlMemo.forget(func(all []simulator.SimulatorDevice) []simulator.SimulatorDevice {
+		return slices.DeleteFunc(slices.Clone(all), func(s simulator.SimulatorDevice) bool { return s.UDID == id })
+	})
+	avdNames.mu.Lock()
+	defer avdNames.mu.Unlock()
+	delete(avdNames.bySerial, id)
+}
+
+// The iPhones are remembered as entries, not UDIDs, so standing in for a
+// failing usbmuxd asks neither it nor devicectl about each phone.
+var (
+	adbMemo     = &discoveryMemo[[]device.DeviceWithProps]{tool: "adb"}
+	simctlMemo  = &discoveryMemo[[]simulator.SimulatorDevice]{tool: "simctl"}
+	usbmuxdMemo = &discoveryMemo[[]DeviceEntry]{tool: "usbmuxd"}
+)
+
+// androidEntries lists what adb sees. confirmed is false when adb failed,
+// whether or not its last answer stands in: only a live answer tells which
+// AVDs are not running.
+func androidEntries() (entries []DeviceEntry, confirmed bool) {
+	r := adbMemo.begin()
+	found, err := listAndroidDevices() // maestro-d: with name, model and Android version
+	found, ok := adbMemo.recall(r, found, err)
+	if !ok {
+		return nil, false
+	}
+	entries = make([]DeviceEntry, 0, len(found))
 	for _, d := range found {
 		entries = append(entries, DeviceEntry{
 			Platform: "android",
@@ -115,13 +241,19 @@ func androidEntries() []DeviceEntry {
 		})
 		applyAndroidProps(&entries[len(entries)-1], d) // maestro-d
 	}
-	return entries
+	return entries, err == nil
 }
 
+// maestro-d: simulatorEntries lists simctl's simulators. Only a live answer
+// tells that one is shut down (a boot duty ends on that state), so while
+// simctl fails the remembered ones that were are listed Unknown.
 func simulatorEntries(includeShutdown bool) []DeviceEntry {
-	simulator.WarmModels() // maestro-d: start reading device types beside the device list
-	sims, err := simulator.ListIOSSimulators()
-	if err != nil {
+	simulator.WarmModels()  // maestro-d: start reading device types beside the device list
+	r := simctlMemo.begin() // maestro-d
+	sims, err := listIOSSimulators()
+	confirmed := err == nil
+	sims, ok := simctlMemo.recall(r, sims, err) // maestro-d
+	if !ok {
 		return nil
 	}
 	var entries []DeviceEntry
@@ -130,6 +262,10 @@ func simulatorEntries(includeShutdown bool) []DeviceEntry {
 		if !booted && !includeShutdown {
 			continue
 		}
+		state := s.State
+		if !booted && !confirmed {
+			state = "Unknown" // maestro-d
+		}
 		entries = append(entries, DeviceEntry{
 			Platform:  "ios",
 			Kind:      "simulator",
@@ -137,7 +273,7 @@ func simulatorEntries(includeShutdown bool) []DeviceEntry {
 			Name:      s.Name,
 			Model:     simulator.ModelIdentifier(s.DeviceType), // maestro-d
 			OSVersion: s.OSVersion,
-			State:     s.State,
+			State:     state,
 			Ready:     booted,
 		})
 	}
@@ -152,10 +288,99 @@ func simulatorEntries(includeShutdown bool) []DeviceEntry {
 	return entries
 }
 
+// maestro-d: physicalIOSEntries lists what usbmuxd sees, for
+// execbound.ListingTimeout at most. Nothing stops a read of its socket that
+// hangs, so none is started beside one for iosReadRetry: usbmuxd counts as
+// failing until then. A read that only took long is remembered when it does: the
+// phones are read one by one, and many of them on a loaded host take longer
+// than the bound every time.
 func physicalIOSEntries() []DeviceEntry {
+	r := usbmuxdMemo.begin()
+	entries, err := boundedIOSRead(r)
+	entries, _ = usbmuxdMemo.recall(r, entries, err)
+	return slices.Clone(entries)
+}
+
+// lateIOSReads counts the reads that outlived their bound and still run, and
+// says when the next may start beside them.
+var lateIOSReads struct {
+	mu    sync.Mutex
+	n     int
+	hangs int // in a row; reads that hang at the same time are one
+	retry time.Time
+}
+
+// iosReadRetry is how long a read that hangs keeps others from starting: one
+// that never ends must not hide the iPhones for good. It doubles with each
+// hang in a row, up to maxIOSReadRetry, since every such read is left behind.
+const (
+	iosReadRetry    = 5 * time.Minute
+	maxIOSReadRetry = time.Hour
+)
+
+func boundedIOSRead(r reading) (entries []DeviceEntry, err error) {
+	lateIOSReads.mu.Lock()
+	hung := lateIOSReads.n > 0 && discoveryNow().Before(lateIOSReads.retry)
+	lateIOSReads.mu.Unlock()
+	if hung {
+		return nil, execbound.ErrTimeout
+	}
+	done := make(chan struct{})
+	// All under lateIOSReads.mu, so that a read ends either in time or late.
+	var found []DeviceEntry
+	var failed error
+	var ended, late bool
+	go func() {
+		defer close(done)
+		entries, err := caughtIOSRead()
+		lateIOSReads.mu.Lock()
+		defer lateIOSReads.mu.Unlock()
+		found, failed, ended = entries, err, true
+		if !late {
+			return
+		}
+		lateIOSReads.n--
+		lateIOSReads.hangs, lateIOSReads.retry = 0, time.Time{}
+		if err == nil {
+			usbmuxdMemo.recall(r, entries, nil)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(execbound.ListingTimeout):
+	}
+	lateIOSReads.mu.Lock()
+	defer lateIOSReads.mu.Unlock()
+	if ended {
+		if failed == nil {
+			lateIOSReads.hangs, lateIOSReads.retry = 0, time.Time{}
+		}
+		return found, failed
+	}
+	late = true
+	lateIOSReads.n++
+	if now := discoveryNow(); !now.Before(lateIOSReads.retry) {
+		lateIOSReads.retry = now.Add(min(iosReadRetry<<min(lateIOSReads.hangs, 8), maxIOSReadRetry))
+		lateIOSReads.hangs++
+	}
+	return nil, execbound.ErrTimeout
+}
+
+// caughtIOSRead is readIOSEntries with a panic as its error: in a goroutine
+// of its own one would end the daemon, not just this listing.
+func caughtIOSRead() (entries []DeviceEntry, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			entries, err = nil, fmt.Errorf("panicked: %v", r)
+		}
+	}()
+	return readIOSEntries()
+}
+
+func readIOSEntries() ([]DeviceEntry, error) {
 	udids, err := listPhysicalIOSUDIDs()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	entries := make([]DeviceEntry, 0, len(udids))
 	for _, udid := range udids {
@@ -180,7 +405,7 @@ func physicalIOSEntries() []DeviceEntry {
 		}
 		entries = append(entries, entry)
 	}
-	return entries
+	return entries, nil
 }
 
 // formatDeviceTable renders entries grouped by platform. Kept free of I/O so
