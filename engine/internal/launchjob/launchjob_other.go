@@ -18,3 +18,6 @@ func Start(context.Context, Spec) (*Process, error) { return nil, ErrUnavailable
 
 // Loaded is false.
 func Loaded(string) bool { return false }
+
+// Responsible is 0: only macOS holds a process responsible for another.
+func Responsible(int) int { return 0 }

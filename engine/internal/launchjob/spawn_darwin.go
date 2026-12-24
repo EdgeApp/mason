@@ -190,6 +190,17 @@ func dupAbove(fd, low int) (int, error) {
 	return int(r), nil
 }
 
+// Responsible answers the pid of the process that macOS holds responsible
+// for what pid does under a privacy grant, or 0 when macOS does not say.
+func Responsible(pid int) int {
+	fn := lookup("responsibility_get_pid_responsible_for_pid")
+	if fn == 0 {
+		return 0
+	}
+	r, _, _ := syscall_syscall(fn, uintptr(pid), 0, 0)
+	return max(0, int(int32(r)))
+}
+
 func setFileLimit(n uint64) error {
 	var lim syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {

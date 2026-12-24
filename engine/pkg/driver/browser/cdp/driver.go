@@ -335,7 +335,8 @@ func New(cfg Config) (*Driver, error) {
 
 // startBrowser launches bin and connects to it. A web-only browser gets a
 // loopback guard (webguard.go) and speaks CDP over a pipe (pipe.go); any
-// other browser is go-rod's launch, with its DevTools port. maestro-d
+// other browser has a DevTools port. On a Mac that coalesces this process's
+// timers either one runs in a launchd job (browserjob.go). maestro-d
 func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, profileLauncher, *webGuard, error) {
 	if !cfg.WebOnly {
 		l, controlURL, err := launchBrowser(func() *launcher.Launcher {
@@ -460,39 +461,41 @@ var (
 	launchAttempts = 3
 )
 
-// launchBrowser starts a browser from a fresh newLauncher() and returns the
-// launcher with its control URL. A launch that outlasts launchTimeout is
-// killed (go-rod kills it when the context ends), its temporary profile is
-// removed when owned, and the launch is made again, up to launchAttempts in
-// all; any other launch error is returned at once.
-func launchBrowser(newLauncher func() *launcher.Launcher, ownsProfile bool) (*launcher.Launcher, string, error) {
-	for attempt := 1; ; attempt++ {
-		l := newLauncher()
-		ctx, cancel := context.WithTimeout(context.Background(), launchTimeout)
-		controlURL, err := l.Context(ctx).Launch()
-		cancel()
-		if err == nil {
-			return l, controlURL, nil
-		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			// Chrome never started, so there is nothing to kill or wait for.
-			if ownsProfile {
-				removeProfileDir(l)
+// launchBrowser starts a browser with a DevTools port (launchRetrying) and
+// returns it with its control URL. Outside a launchd job it is go-rod's own
+// launch.
+func launchBrowser(newLauncher func() *launcher.Launcher, ownsProfile bool) (profileLauncher, string, error) {
+	var browser profileLauncher
+	var controlURL string
+	err := launchRetrying(newLauncher, ownsProfile, "DevTools URL", func(ctx context.Context, l *launcher.Launcher, inJob bool) error {
+		if inJob {
+			b, u, err := startPortBrowser(ctx, l)
+			if err != nil {
+				return err
 			}
-			return nil, "", fmt.Errorf("failed to launch browser: %w", err)
+			browser, controlURL = b, u
+			return nil
 		}
-		// go-rod has killed the stalled browser; wait for it to exit
-		// before the profile goes.
-		if ownsProfile {
+		// ctx runs from here, but go-rod looks at it only while it waits
+		// for a started browser's address. Its waits for its lock (port
+		// 2978) and for its leakless guard to start the browser use up the
+		// same time unchecked, and so does its question to a browser that
+		// has printed its address; each can hold the launch.
+		u, err := l.Context(ctx).Launch()
+		if errors.Is(err, context.DeadlineExceeded) && ownsProfile {
+			// go-rod has killed the stalled browser; wait for it to exit
+			// before the profile goes. No other error is waited for: the
+			// browser did not start, exited, or answered with an error, and
+			// after that last one it may still run.
 			cleanupProfile(l)
 		}
-		if attempt >= launchAttempts {
-			return nil, "", fmt.Errorf("failed to launch browser: no DevTools URL within %s in %d attempts: %w",
-				launchTimeout, attempt, err)
-		}
-		log.Printf("[browser] Browser printed no DevTools URL within %s (attempt %d of %d); launching again",
-			launchTimeout, attempt, launchAttempts)
+		browser, controlURL = l, u
+		return err
+	})
+	if err != nil {
+		return nil, "", err
 	}
+	return browser, controlURL, nil
 }
 
 // writeChromePref writes a Chrome Preferences file that disables password manager

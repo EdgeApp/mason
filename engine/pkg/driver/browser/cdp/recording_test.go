@@ -3,12 +3,15 @@ package cdp
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,11 +107,11 @@ func probe(t *testing.T, path string) (float64, int) {
 func TestFrameRecording_EncodesFramesWithTheirTiming(t *testing.T) {
 	needFFmpeg(t)
 	var frames [][]byte
-	// 60 frames 15 ms apart: closer than FFmpeg's default 40 ms tick.
+	// 60 frames 35 ms apart: closer than FFmpeg's default 40 ms tick.
 	for i := 0; i < 60; i++ {
 		frames = append(frames, testJPEG(t, 320, 240, i*5))
 	}
-	src := &fakeFrames{frames: frames, gap: 15 * time.Millisecond}
+	src := &fakeFrames{frames: frames, gap: 35 * time.Millisecond}
 	d := &Driver{viewportW: 321, viewportH: 240, frames: src}
 	if err := d.StartFrameRecording(); err != nil {
 		t.Fatal(err)
@@ -120,21 +123,21 @@ func TestFrameRecording_EncodesFramesWithTheirTiming(t *testing.T) {
 		t.Fatalf("second start: %v", err)
 	}
 	dir := d.rec.dir
-	// The frames span 0.885 s from the first; the last lasts until the stop.
-	time.Sleep(1200 * time.Millisecond)
+	// The frames span 2.065 s from the first; the last lasts until the stop.
+	time.Sleep(2400 * time.Millisecond)
 	dest := filepath.Join(t.TempDir(), "web.mp4")
 	stats, err := d.StopFrameRecording(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !src.stopped || stats.Frames != 60 || stats.Duration < 1100*time.Millisecond || stats.Duration > 2*time.Second {
+	if !src.stopped || stats.Frames != 60 || stats.Duration < 2300*time.Millisecond || stats.Duration > 3200*time.Millisecond {
 		t.Fatalf("stopped %v, stats %+v", src.stopped, stats)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("the frames' directory is left: %v", err)
 	}
 	dur, n := probe(t, dest)
-	if dur < 1.0 || dur > 2.1 || n < 60 {
+	if dur < 2.2 || dur > 3.3 || n < 60 {
 		t.Fatalf("ffprobe: duration %.2f s, %d frames", dur, n)
 	}
 	if _, err := d.StopFrameRecording(dest); err == nil || err.Error() != "no recording is running" {
@@ -265,6 +268,163 @@ func TestFrameRecording_DiscardedOnClose(t *testing.T) {
 	d.discardRecording(true)
 	if _, err := os.Stat(dir); !src.stopped || d.rec != nil || !os.IsNotExist(err) {
 		t.Fatalf("stopped %v, rec %v, dir %v", src.stopped, d.rec, err)
+	}
+}
+
+// record gives a recording frames drawn at these times, each holding its own
+// index, stops it, and answers the times it kept.
+func record(t *testing.T, at []time.Duration) []time.Duration {
+	t.Helper()
+	start := time.Unix(1000, 0)
+	r := &webRecording{dir: t.TempDir()}
+	for i, d := range at {
+		r.add([]byte(strconv.Itoa(i)), start.Add(d))
+	}
+	r.flush()
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	var kept []time.Duration
+	last := -1
+	for _, f := range r.frames {
+		d := f.at.Sub(start)
+		data, err := os.ReadFile(filepath.Join(r.dir, f.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		i, err := strconv.Atoi(string(data))
+		if err != nil || at[i] != d {
+			t.Fatalf("%s holds frame %s, not the one drawn at %s", f.file, data, d)
+		}
+		if i <= last {
+			t.Fatalf("frame %d after frame %d", i, last)
+		}
+		last = i
+		kept = append(kept, d)
+	}
+	return kept
+}
+
+// C9: a recording keeps at most 30 frames a second, by the frames' own
+// times, and none is lost at 30 or fewer.
+func TestFrameRecording_KeepsAtMost30FramesASecond(t *testing.T) {
+	every := func(n int, gap time.Duration, jitter ...time.Duration) []time.Duration {
+		var at []time.Duration
+		for i := range n {
+			d := time.Second + time.Duration(i)*gap
+			if len(jitter) > 0 {
+				d += jitter[i%len(jitter)]
+			}
+			at = append(at, d)
+		}
+		return at
+	}
+	const ms = time.Millisecond
+	last := func(at []time.Duration) time.Duration { return at[len(at)-1] }
+
+	fast := every(600, time.Second/60)
+	if kept := record(t, fast); len(kept) < 300 || len(kept) > 302 || last(kept) != last(fast) {
+		t.Errorf("60 fps for 10 s: kept %d frames, the last at %s", len(kept), last(kept))
+	}
+	for name, at := range map[string][]time.Duration{
+		"30 fps":                  every(300, time.Second/30),
+		"30 fps, uneven":          every(300, time.Second/30, 12*ms, -12*ms, 0, -12*ms, 12*ms, 5*ms),
+		"30 fps, early then late": every(300, time.Second/30, append(make([]time.Duration, 100), 12*ms, 12*ms, -12*ms, -12*ms)...),
+		"7.9 fps":                 every(79, 10*time.Second/79),
+	} {
+		if kept := record(t, at); len(kept) != len(at) {
+			t.Errorf("%s: kept %d of %d frames", name, len(kept), len(at))
+		}
+	}
+
+	// The clock is set back, or a frame over a second late has the time it
+	// came: only a frame held just then may go.
+	for _, back := range []time.Duration{10 * time.Second, 900 * ms} {
+		at := every(60, time.Second/30)
+		for _, d := range every(300, time.Second/30) {
+			at = append(at, d+last(at[:60])-time.Second-back)
+		}
+		if kept := record(t, at); len(kept) < len(at)-1 {
+			t.Errorf("30 fps, the clock set back by %s: kept %d of %d frames", back, len(kept), len(at))
+		}
+		for i := range 60 { // 60 fps from there: the bound holds on
+			at = append(at, last(at)+time.Duration(i%2+16)*ms)
+		}
+		if kept := record(t, at); len(kept) > 360+32 {
+			t.Errorf("60 fps after that: kept %d of %d frames", len(kept), len(at))
+		}
+	}
+
+	// Two frames are kept at once; the next has room 33.3 ms after the first.
+	for name, tc := range map[string]struct{ at, want []time.Duration }{
+		"written when room opened before the next": {[]time.Duration{0, 5 * ms, 10 * ms, 100 * ms}, []time.Duration{0, 5 * ms, 10 * ms, 100 * ms}},
+		"replaced by a newer one":                  {[]time.Duration{0, 5 * ms, 10 * ms, 20 * ms, 100 * ms}, []time.Duration{0, 5 * ms, 20 * ms, 100 * ms}},
+		"written at the stop":                      {[]time.Duration{0, 5 * ms, 10 * ms, 20 * ms}, []time.Duration{0, 5 * ms, 20 * ms}},
+	} {
+		if kept := record(t, tc.at); !slices.Equal(kept, tc.want) {
+			t.Errorf("a held frame is %s: kept %v, want %v", name, kept, tc.want)
+		}
+	}
+}
+
+// The held frame is in the video, and counted.
+func TestFrameRecording_StopWritesTheHeldFrame(t *testing.T) {
+	needFFmpeg(t)
+	frame := testJPEG(t, 50, 50, 0)
+	d := &Driver{viewportW: 50, viewportH: 50, frames: &fakeFrames{frames: [][]byte{frame, frame, frame}, gap: 5 * time.Millisecond}}
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if stats, err := d.StopFrameRecording(filepath.Join(t.TempDir(), "x.mp4")); err != nil || stats.Frames != 3 {
+		t.Fatalf("stats %+v, %v", stats, err)
+	}
+}
+
+// C9: the preset is asked for only of an FFmpeg that lists libx264.
+func TestEncodeMP4_Preset(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake FFmpeg is a shell script")
+	}
+	old := encodersWait
+	t.Cleanup(func() { encodersWait = old })
+	for _, tc := range []struct {
+		name, encoders string
+		wait           time.Duration
+		preset         bool
+	}{
+		{"libx264", "echo ' V....D libx264              libx264 H.264 / AVC (codec h264)'", time.Minute, true},
+		{"mpeg4 only", "echo ' V.S..D mpeg4                MPEG-4 part 2'", time.Minute, false},
+		{"libx264rgb only", "echo ' V....D libx264rgb           libx264 H.264 RGB (codec h264)'", time.Minute, false},
+		{"the list fails", "echo ' V....D libx264 '; exit 1", time.Minute, false},
+		{"the list hangs", "echo ' V....D libx264 '; exec sleep 600", 300 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encodersWait = tc.wait
+			dir := t.TempDir()
+			ffmpeg, dump, dest := filepath.Join(dir, "ffmpeg"), filepath.Join(dir, "args"), filepath.Join(dir, "x.mp4")
+			// It refuses -preset unless it lists libx264, as FFmpeg does.
+			body := fmt.Sprintf(`#!/bin/sh
+case "$*" in *-encoders*) %s; exit;; esac
+echo "$*" > %q
+case "$*" in *-preset*) [ %v = true ] || { echo "Unrecognized option 'preset'." >&2; exit 8; };; esac
+for out; do :; done
+echo video > "$out"
+`, tc.encoders, dump, tc.preset)
+			if err := os.WriteFile(ffmpeg, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := encodeMP4(ffmpeg, "list", dest, 50, 50); err != nil {
+				t.Fatal(err)
+			}
+			args, _ := os.ReadFile(dump)
+			if got := strings.Contains(string(args), " -preset veryfast "); got != tc.preset {
+				t.Errorf("preset %v, want %v: %s", got, tc.preset, args)
+			}
+			if data, err := os.ReadFile(dest); err != nil || string(data) != "video\n" {
+				t.Errorf("the recording: %q, %v", data, err)
+			}
+		})
 	}
 }
 

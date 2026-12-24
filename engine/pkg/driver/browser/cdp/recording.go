@@ -3,12 +3,13 @@ package cdp
 // maestro-d addition. This file is not part of upstream maestro-runner.
 // Recording the browser's screen (core.FrameRecorder). startRecording
 // starts the page's CDP screencast (Page.startScreencast) at the viewport's
-// size and writes each JPEG frame to a temporary directory with the time it
-// was drawn; stopRecording stops it and has FFmpeg encode the frames into
-// an MP4, each shown for as long as it was on screen. The frames come from
-// the driver's shared screencast (screencast.go), so a live stream
-// (capture.go) may run beside the recording. The executor runs the
-// steps (pkg/executor/recording.go) and names the file. See
+// size and writes its JPEG frames, at most 30 a second, to a temporary
+// directory, each with the time it was drawn; stopRecording stops it and has
+// FFmpeg encode the frames into an MP4, each shown for as long as it was on
+// screen. The frames come from the driver's shared screencast
+// (screencast.go), so a live stream (capture.go) may run beside the
+// recording. The executor runs the steps (pkg/executor/recording.go) and
+// names the file. See
 // docs/daemon/streaming.md#recording-the-browser.
 
 import (
@@ -112,12 +113,63 @@ type webRecording struct {
 	mu     sync.Mutex
 	frames []recordedFrame
 	err    error // the first frame that could not be written
+
+	room   time.Time // from when a frame may be kept, by the frames' own times
+	held   []byte    // the newest frame that came before there was room, or nil
+	heldAt time.Time
 }
 
-// add writes a frame to the recording's directory.
+// maxRecordedFPS bounds a recording's frames, and so its disk use and its
+// encode, whatever rate the page is drawn at.
+const maxRecordedFPS = 30
+
+const recordedInterval = time.Second / maxRecordedFPS
+
+// add keeps a frame when the allowance of maxRecordedFPS has room for it. A
+// frame that comes too soon is held instead: it is written, at its own time,
+// if room opens before the next one comes, else the next one replaces it.
+// The allowance runs one frame ahead, so a page drawn at 30 frames a second
+// loses none when they come unevenly. It runs no further ahead than that, so
+// a frame from well before there is room says that the clock was set back:
+// the allowance starts again from it.
 func (r *webRecording) add(jpeg []byte, at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.room.Sub(at) > 2*recordedInterval {
+		r.room, r.held = at, nil
+	}
+	if r.held != nil && !r.room.After(at) {
+		r.take(r.room)
+		r.flush()
+	}
+	if r.room.After(at) {
+		r.held, r.heldAt = jpeg, at
+		return
+	}
+	r.take(at)
+	r.write(jpeg, at)
+}
+
+// take uses up the allowance of one frame kept at now, which is not before
+// room.
+func (r *webRecording) take(now time.Time) {
+	if ahead := r.room.Add(recordedInterval); ahead.After(now) {
+		r.room = ahead
+		return
+	}
+	r.room = now
+}
+
+// flush writes the held frame, if there is one.
+func (r *webRecording) flush() {
+	if r.held != nil {
+		r.write(r.held, r.heldAt)
+		r.held = nil
+	}
+}
+
+// write puts a frame in the recording's directory.
+func (r *webRecording) write(jpeg []byte, at time.Time) {
 	if r.err != nil {
 		return
 	}
@@ -260,6 +312,7 @@ func (d *Driver) StopFrameRecording(dest string) (core.RecordingStats, error) {
 	stopErr := r.stop(true)
 	defer func() { _ = os.RemoveAll(r.dir) }()
 	r.mu.Lock()
+	r.flush() // the page's last picture
 	frames, werr := r.frames, r.err
 	r.mu.Unlock()
 	switch {
@@ -318,18 +371,46 @@ var encode = encodeMP4
 // (FFmpeg's default MP4 encoder) of w×h, frames scaled to fit and padded,
 // with the script's frame timing (MP4 keeps variable frame rates). There
 // are no B-frames: with them FFmpeg reorders a variable-rate stream's
-// decode times and the MP4 loses most of its length.
+// decode times and the MP4 loses most of its length. With libx264 it takes
+// the veryfast preset, a third of the default's CPU time for a file of about
+// the same size.
 func encodeMP4(ffmpeg, list, dest string, w, h int) error {
 	vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=yuv420p", w, h, w, h)
 	tmp := dest + ".part"
-	cmd := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-		"-f", "concat", "-safe", "0", "-i", list,
-		"-vf", vf, "-bf", "0", "-movflags", "+faststart", "-f", "mp4", tmp)
+	args := []string{"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "concat", "-safe", "0", "-i", list, "-vf", vf, "-bf", "0"}
+	if hasLibx264(ffmpeg) {
+		args = append(args, "-preset", "veryfast")
+	}
+	cmd := exec.Command(ffmpeg, append(args, "-movflags", "+faststart", "-f", "mp4", tmp)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return os.Rename(tmp, dest)
+}
+
+// encodersWait bounds FFmpeg's listing of its encoders.
+var encodersWait = 5 * time.Second
+
+// hasLibx264 reports whether FFmpeg lists the libx264 encoder. An FFmpeg
+// with no encoder that has a preset refuses the option and encodes nothing.
+func hasLibx264(ffmpeg string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), encodersWait)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		// Flags, name, description; libx264rgb's description names libx264.
+		if f := strings.Fields(line); len(f) > 1 && f[1] == "libx264" {
+			return true
+		}
+	}
+	return false
 }
 
 // discardRecording stops a recording left running when the driver closes,

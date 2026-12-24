@@ -908,15 +908,6 @@ func startReal(t *testing.T, s Spec) *job {
 	return j
 }
 
-func responsibleFor(t *testing.T, pid int) int {
-	fn := lookup("responsibility_get_pid_responsible_for_pid")
-	if fn == 0 {
-		t.Fatal("no responsibility_get_pid_responsible_for_pid")
-	}
-	r, _, _ := syscall_syscall(fn, uintptr(pid), 0, 0)
-	return int(int32(r))
-}
-
 func TestLaunchdRunsTheCommandInteractive(t *testing.T) {
 	needLaunchd(t)
 	self, err := os.Executable()
@@ -942,7 +933,7 @@ func TestLaunchdRunsTheCommandInteractive(t *testing.T) {
 	if median >= coalescedFrom {
 		t.Errorf("the command's timers are coalesced: median %v", median)
 	}
-	if got := responsibleFor(t, j.pid); got != j.pid {
+	if got := Responsible(j.pid); got != j.pid {
 		t.Errorf("pid %d is responsible for the command, want itself, %d", got, j.pid)
 	}
 	if group, err := syscall.Getpgid(j.pid); err != nil || group != j.supervisor {

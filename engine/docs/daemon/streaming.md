@@ -188,13 +188,19 @@ same artifacts route.
   and writes each frame with the time the browser drew it to
   `$TMPDIR/maestro-d-web-recording-<id>/`. Chrome sends a frame only
   when the page changes, so a still page is one long frame.
+- A recording keeps at most 30 frames a second, however fast the page is
+  drawn, and always the page's last picture. A minute of full-rate video at
+  1280×800 is up to 1,800 frames, about 130 MB in `$TMPDIR` until the stop.
+  On a Mac, a page that plays at a few frames a second is
+  [timer coalescing](README.md#browsers-and-macos-timer-coalescing).
 - `stopRecording` stops the screencast and has FFmpeg encode the frames
   into an H.264 MP4 (FFmpeg's default MP4 encoder; MPEG-4 Part 2 in a
-  build without libx264) of the viewport's size, rounded down to even,
+  build without libx264; libx264 runs with the `veryfast` preset) of the
+  viewport's size, rounded down to even,
   each frame shown until the next was drawn and the last until the stop.
   Its `data` adds the video's length and frame count:
-  `{"path": "recordings/<name>.mp4", "durationMs": 5004, "frames": 287}`.
-  The message reads `Saved recording <path> (5.0 s, 287 frames)`.
+  `{"path": "recordings/<name>.mp4", "durationMs": 5004, "frames": 150}`.
+  The message reads `Saved recording <path> (5.0 s, 150 frames)`.
 - FFmpeg is the one on the daemon's `PATH`, else `/opt/homebrew/bin/ffmpeg`,
   `/usr/local/bin/ffmpeg` or `/usr/bin/ffmpeg` (a daemon launchd starts has
   a short `PATH`). With none, `startRecording` fails before recording:
@@ -206,8 +212,11 @@ same artifacts route.
 - The page runs one screencast, which the recording shares with a live
   stream: either may start first, and stopping one leaves the other
   running.
-- A recording left running is encoded when the flow or session ends;
-  closing the web session without one discards its frames.
+- A recording left running is encoded when the flow or session ends.
+  `mason daemon stop` waits 30 s for that; give a long recording more with
+  `--timeout`. The daemon finishes the file even when the command stops
+  waiting. A flow that is interrupted, as by Ctrl-C in `mason test`, closes
+  the browser before the flow ends, and the recording's frames are discarded.
 - `--record` does not record the browser.
 
 ## Errors
