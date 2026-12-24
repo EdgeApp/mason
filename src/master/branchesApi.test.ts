@@ -319,10 +319,10 @@ describe('the master’s mirror lists a repository’s branches', function () {
         error instanceof MirrorUnavailable &&
         /still fetching fixtures\/mirror/.test(error.message),
     )
-    await until(async () => gitRunningIn(dir))
+    await until(async () => gitRunningIn(dir, 'fetch'))
     await clock.advance(BRANCHES_FETCH_MS)
     await first
-    assert(gitRunningIn(dir), 'the clone runs on')
+    assert(gitRunningIn(dir, 'fetch'), 'the clone runs on')
     assert(existsSync(dir), 'its mirror is kept')
 
     // A read while it runs waits on the same clone, and lists what it made.
@@ -350,7 +350,7 @@ describe('the master’s mirror lists a repository’s branches', function () {
     )
     const dir = mirrors.dir('p', repo.url)
     const ensured = mirrors.ensure('p', repo.url, { branch: 'a-newest' })
-    await until(async () => gitRunningIn(dir))
+    await until(async () => gitRunningIn(dir, 'fetch'))
     // The mirror exists but holds no branch yet: a read waits, then refuses.
     const first = assert.rejects(
       mirrors.branches('p', repo.url),
@@ -530,10 +530,17 @@ function countListings(mirrors: Mirrors): () => number {
   return () => count
 }
 
-/** Whether a git process works in `dir` (its `-C` argument). */
-function gitRunningIn(dir: string): boolean {
+/**
+ * Whether a git process works in `dir` (its `-C` argument), or with
+ * `command`, one running that git command there. A new mirror runs `init`
+ * and `config` before its fetch: a git seen then may be gone a moment later,
+ * with the fetch not yet started.
+ */
+function gitRunningIn(dir: string, command?: string): boolean {
+  const pattern =
+    command == null ? `git -C ${dir} ` : `git -C ${dir} --git-dir=. ${command} `
   try {
-    return execFileSync('pgrep', ['-f', `git -C ${dir} `]).length > 0
+    return execFileSync('pgrep', ['-f', pattern]).length > 0
   } catch {
     return false
   }
