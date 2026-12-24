@@ -5,6 +5,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -130,7 +131,9 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
     [session, status, read.reload, nav, openPalette, setMeta],
   )
 
-  useEffect(() => {
+  // ⌘K works from the commit that draws the shell: a passive effect may run
+  // a tick later, and a key pressed in between would be lost.
+  useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (!opensPalette(event)) return
       event.preventDefault()
