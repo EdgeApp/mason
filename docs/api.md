@@ -4638,13 +4638,29 @@ in a minute`. The
 want ends once every iPhone that wanted it is `ready`, no longer shared,
 listed not ready for more than 30 seconds (untrusted, or locked since a
 reboot; a later failure on its destination wants it again), or gone for
-longer than its USB recovery episode lasts. A phone's
+longer than its USB recovery episode lasts.
+
+The reset is also wanted, with no USB attempt first, when the machine's
+CoreDevice looks wedged: at least half of its Apple devices, rounded up and
+never fewer than 2, have failed on their destination (a preparation, an
+address read or a wake) within 10 minutes. Their USB recovery and their
+5-minute retry wait for the reset, and the machine drains as soon as the
+reset is due, with no 2 hours' wait, because its Apple devices cannot be
+used anyway; the refusal says `this machine is draining for a CoreDevice
+reset: this machine's CoreDevice looks wedged (<devices>)`. The reset
+still runs only once they are idle, and the gap between resets and its
+doubling apply. A device leaves the wedge when it works again, fails for
+a reason a restart cannot fix, is no longer shared or is listed not ready
+for more than 30 seconds, and the wedge ends when fewer than that half
+still fail. A phone's
 `prep.recovery` carries its `usbAttempts`, `lastUsbAttemptAt` and
 `nextUsbAttemptAt`, and, while it wants the reset or its machine drains or
 resets, `coreDeviceReset` (`state` `wanted`, `draining` or `resetting`,
 the `devices` it is for, `wantedSince`, `dueAt`, `drainAt`, `drainEndsAt`,
 `blockedBy` (the Apple devices in use that keep it from running),
-`lastResetAt`, `lastResetError`); the refusals carry it as `details.coreDeviceReset`. See
+`wedge` (while the machine's CoreDevice looks wedged, the devices that
+failed on their destination together), `lastResetAt`, `lastResetError`);
+the refusals carry it as `details.coreDeviceReset`. See
 the engine's `engine/docs/daemon/hub.md` (CoreDevice reset). A
 Wi-Fi-paired iPhone stays listed over the network when unplugged, so
 unplugging alone does not start its attempts over. A phone that is

@@ -416,12 +416,15 @@ func (p *preparer) shareChanged(d daemon.DeviceInfo, shared bool) {
 
 // unshareLocked ends the want of a CoreDevice reset of id, which is no
 // longer shared: nothing prepares it after a reset. Its episode stays; a
-// later failure once it is shared again wants the reset again. The caller
-// holds p.mu and refreshes the reset's state.
+// later failure once it is shared again wants the reset again. Its
+// destination failure is forgotten, so it leaves the wedge
+// (prepare_wedge.go). The caller holds p.mu and refreshes the reset's
+// state.
 func (p *preparer) unshareLocked(id string) {
 	if ep := p.episodes[id]; ep != nil {
 		ep.wantsReset = false
 	}
+	p.noteSuccessLocked(id)
 }
 
 // drop forgets id's record, cancelling a run in flight and ending its hold.
@@ -553,6 +556,13 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 			// one a restart of CoreDeviceService can fix.
 			ep.wantsReset = dest
 		}
+		// The same holds for the wedge: a destination failure counts
+		// toward it, any other ends the phone's part in it.
+		if dest {
+			p.noteDestFailLocked(id, now)
+		} else {
+			p.noteSuccessLocked(id)
+		}
 		logger.Warn("prepare %s: failed: WebDriverAgent does not work: %s; retried at %s", id, res.wdaErr.Error(), rec.retryAt.UTC().Format(time.RFC3339))
 	case res.address != nil:
 		setSince(rec, daemon.PrepReady, now)
@@ -560,12 +570,14 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 		rec.address, rec.readAt = res.address, now
 		rec.address.ReadAt = now.UTC().Format(time.RFC3339)
 		p.readyLocked(id)
+		p.noteSuccessLocked(id)
 		logger.Info("prepare %s: ready, address %s%s (%s)", id, res.address.IPv4, macNote(res.address.MAC), res.address.Source)
 	default:
 		// A stale address could name another device: none is kept.
 		setSince(rec, daemon.PrepReady, now)
 		rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepReady, "", res.reason, now.Add(p.retry), nil
 		p.readyLocked(id)
+		p.noteSuccessLocked(id)
 		logger.Info("prepare %s: ready without an address: %s; read again at %s", id, res.reason, rec.retryAt.UTC().Format(time.RFC3339))
 	}
 	p.cdRefreshLocked(now)
@@ -1087,6 +1099,18 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 			logger.Info("prepare %s: the idle tick skips its next %d wake(s)", id, rec.wakeSkips)
 		} else {
 			rec.wakeFailures, rec.wakeSkips = 0, 0
+		}
+		// The wake's session counts toward the CoreDevice wedge, as a
+		// preparation's does: a destination failure is noted (the record
+		// stays as it was), and a session that worked clears the note.
+		switch {
+		case res.wdaErr == nil:
+			if p.noteSuccessLocked(id) {
+				p.cdRefreshLocked(p.now())
+			}
+		case destinationFailure(res.wdaErr.Error()):
+			p.noteDestFailLocked(id, p.now())
+			p.cdRefreshLocked(p.now())
 		}
 	}
 	p.mu.Unlock()

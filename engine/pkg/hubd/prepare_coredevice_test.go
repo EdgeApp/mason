@@ -174,6 +174,9 @@ func TestCoreDeviceReset_RunsWhenIdleAndHeals(t *testing.T) {
 // leaves the list, and the last one's healing ends it before any reset.
 func TestCoreDeviceReset_EveryPhoneMustHeal(t *testing.T) {
 	env, f, r := newCDEnv(t)
+	// Five Apple devices: two failing phones do not wedge the machine
+	// (prepare_wedge.go), so this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	logged := captureLog(t)
 	exhaust(t, env, f, "IPHONE-1", 1)
 	exhaust(t, env, f, "IPHONE-2", 0)
@@ -794,6 +797,9 @@ func TestCoreDeviceReset_DrainEndsAfterTwoHours(t *testing.T) {
 // no drain: nothing a drain can end was in the way.
 func TestCoreDeviceReset_RetriesWaitForTheDueReset(t *testing.T) {
 	env, f, r := newCDEnv(t)
+	// Five Apple devices: two failing phones do not wedge the machine
+	// (prepare_wedge.go), so this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	logged := captureLog(t)
 	exhaust(t, env, f, "IPHONE-1", 0)
 	exhaust(t, env, f, "IPHONE-2", 0)

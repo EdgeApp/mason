@@ -673,10 +673,13 @@ const (
 
 // CoreDeviceReset is a machine's restart of CoreDeviceService, wanted
 // once an iPhone's third USB recovery attempt has not healed it and until
-// every such iPhone is ready or gone. State is wanted (it waits for the
+// every such iPhone is ready or gone, and while the machine's CoreDevice
+// looks wedged: at least half of its Apple devices, and never fewer than
+// 2, failed on their destination within 10 minutes (Wedge lists them,
+// and the drain starts at DueAt). State is wanted (it waits for the
 // machine's Apple devices to be idle), draining (none was idle by DrainAt:
 // new leases of them are refused until it runs, or until DrainEndsAt) or
-// resetting. Devices are the iPhones it is for; BlockedBy the Apple
+// resetting. Devices are the Apple devices it is for; BlockedBy the Apple
 // devices in use (leased, attached, booting, being torn down or another
 // daemon's) that kept the last check from running it. Times are RFC 3339:
 // WantedSince, DueAt (the earliest it may run: 30 minutes after the last,
@@ -695,6 +698,7 @@ type CoreDeviceReset struct {
 	DrainAt        string   `json:"drainAt,omitempty"`
 	DrainEndsAt    string   `json:"drainEndsAt,omitempty"`
 	BlockedBy      []string `json:"blockedBy,omitempty"`
+	Wedge          []string `json:"wedge,omitempty"`
 	LastResetAt    string   `json:"lastResetAt,omitempty"`
 	LastResetError string   `json:"lastResetError,omitempty"`
 }

@@ -328,12 +328,15 @@ func (p *preparer) failedRetryLocked(id string, now time.Time, destination bool)
 
 // usbDueLocked reports whether rec's phone may be recovered at now by its
 // record and episode alone: failed on its destination at least
-// usbFailedAge ago, nothing running, and its episode neither stopped,
+// usbFailedAge ago, nothing running, not a member of a latched CoreDevice
+// wedge (prepare_wedge.go), and its episode neither stopped,
 // passed over, in flight nor waiting out its backoff. The caller holds
 // p.mu.
 func (p *preparer) usbDueLocked(id string, rec *prepState, now time.Time) bool {
 	if rec == nil || rec.state != daemon.PrepFailed || !rec.destination || rec.running || rec.probing ||
-		now.Sub(rec.failedAt) < usbFailedAge {
+		now.Sub(rec.failedAt) < usbFailedAge || p.wedgeMemberLocked(id) {
+		// A wedge member waits for the CoreDevice reset: a re-enumeration
+		// would prepare it again before the reset ran.
 		return false
 	}
 	ep := p.episodes[id]
@@ -397,6 +400,7 @@ func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
 		}
 		p.followNotReadyLocked(id, ep, listed[id] && !ready[id], now)
 	}
+	p.followDestNotReadyLocked(listed, ready, now)
 	p.cdRefreshLocked(now)
 	if p.gateLocked(now) {
 		for _, d := range phones {

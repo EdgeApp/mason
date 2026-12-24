@@ -458,6 +458,43 @@ drain has not made it ready, or the drain ended without it, the next reset
 waits for an idle gap however long that takes. An engine's restart forgets
 the want with the episodes.
 
+**A wedged CoreDevice.** The engine also notes, for each Apple device of
+its machine, its latest destination failure: a preparation's, an address
+read's under a probe hold (the read at the end of a lease, among others)
+and a wake's session's. When at least half of the machine's Apple devices,
+rounded up and never fewer than 2, have failed on their destination
+within 10 minutes, the machine's CoreDevice looks wedged and the reset is
+wanted at once for those devices, with no USB attempt first. The count is
+of the Apple devices the latest listing lists, every iPhone with a
+record, and an unplugged one whose failure is still noted, so a machine
+whose phones were swapped keeps a threshold it can reach: 2 of up to 4
+devices, 3 of 5 or 6. The log says `prepare: this machine's CoreDevice
+looks wedged: <devices> failed on their destination within 10m0s; a
+CoreDevice reset is wanted now, and the machine drains once it is due`. A
+device that fails on its destination while the wedge is latched joins it.
+USB recovery and the 5-minute retry of the wedge's members wait for the
+reset, which prepares them again. The machine drains as soon as the reset
+is due (at once for a first reset, then after the gap and its doubling),
+whatever keeps it busy, with no 2 hours' wait first, since its Apple
+devices cannot be used anyway: a new lease of one is 409 `device <id>:
+this machine is draining for a CoreDevice reset: this machine's
+CoreDevice looks wedged (<devices>); its Apple devices take no new lease
+until the reset has run …`, and the reset still runs only once they are
+idle. That drain also lasts 2 hours at most, once for each due period:
+the reset that runs allows another. A wake never makes a phone `failed`;
+its failure only counts. A device leaves the wedge, and its failure is
+forgotten, when it works again (a preparation or a read that makes it
+`ready`, a wake whose session works), fails for a reason a restart cannot
+fix, is no longer shared, is listed not ready for more than 30 s (10
+minutes when that began during its USB recovery), or is listed as
+something other than an Apple device; once a reset has run, a device with
+no preparation record leaves it too, since nothing prepares it again. The
+wedge ends when fewer than the threshold of its devices remain (`this
+machine's CoreDevice no longer looks wedged: …`). Devices that still fail
+after a reset keep it latched, and so keep the want, its gap and the gap's
+doubling. While it is latched `coreDeviceReset.wedge` lists its devices,
+`devices` includes them, and `drainAt` is `dueAt` until the drain starts.
+
 Every listed iPhone with an episode or under the reset carries
 `prep.recovery`, and each refusal above carries the reset in
 `details.coreDeviceReset`; the error stays `DEVICE_IN_USE`:
@@ -476,7 +513,8 @@ if something a drain can end is in the way then (while draining, when it
 began; absent once every iPhone it is for has drained the machine) and `drainEndsAt`, while draining, when the drain gives up;
 `blockedBy` names the Apple devices in use (leased, attached, booting,
 being torn down or another daemon's) that kept the last check from
-running it; `lastResetAt` and `lastResetError` describe the last reset. A healthy
+running it; `wedge`, while the machine's CoreDevice looks wedged, the
+devices that latched it or joined it; `lastResetAt` and `lastResetError` describe the last reset. A healthy
 iPhone carries `recovery` only while the machine drains or resets; an
 Apple TV, which has no `prep`, is listed unavailable then, and an Android
 phone never carries the reset. The log follows

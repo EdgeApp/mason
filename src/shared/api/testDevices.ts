@@ -254,8 +254,10 @@ export interface DeviceRecovery {
  * A machine's restart of CoreDeviceService: `wanted` (it waits for the
  * machine's Apple devices to be idle), `draining` (new leases of them are
  * refused until it runs, or until `drainEndsAt`) or `resetting`, for the
- * iPhones in `devices`; `blockedBy` are the Apple devices in use that kept
- * it from running at the last check.
+ * Apple devices in `devices`; `blockedBy` are the Apple devices in use that
+ * kept it from running at the last check; `wedge`, while the machine's
+ * CoreDevice looks wedged, the Apple devices that failed on their
+ * destination together.
  */
 export interface CoreDeviceReset {
   state: string
@@ -265,6 +267,7 @@ export interface CoreDeviceReset {
   drainAt?: string
   drainEndsAt?: string
   blockedBy?: string[]
+  wedge?: string[]
   lastResetAt?: string
   lastResetError?: string
 }
@@ -631,6 +634,7 @@ const asCoreDeviceReset = asObject<CoreDeviceReset>({
   drainAt: asOptional(asString),
   drainEndsAt: asOptional(asString),
   blockedBy: asOptional(asArray(asString)),
+  wedge: asOptional(asArray(asString)),
   lastResetAt: asOptional(asString),
   lastResetError: asOptional(asString),
 })

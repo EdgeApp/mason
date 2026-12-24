@@ -388,16 +388,18 @@ export interface DeviceRecovery {
 
 /**
  * A machine's restart of CoreDeviceService. It is wanted once an iPhone's
- * third USB recovery attempt has not made it ready, and until every such
- * iPhone is ready or gone. `wanted`: it waits for the machine's Apple
- * devices to be idle. `draining`: none was idle by `drainAt`, so new leases
- * of them are refused (`DEVICE_IN_USE`, with this in
- * `details.coreDeviceReset`) until it runs, or until `drainEndsAt`.
- * `resetting`: it is running.
+ * third USB recovery attempt has not made it ready, until every such
+ * iPhone is ready or gone, and while the machine's CoreDevice looks wedged:
+ * at least half of its Apple devices, and never fewer than 2, failed on
+ * their destination within 10 minutes (`wedge`). `wanted`: it waits for the
+ * machine's Apple devices to be idle. `draining`: none was idle by
+ * `drainAt` (for a wedge, as soon as it is due), so new leases of them are
+ * refused (`DEVICE_IN_USE`, with this in `details.coreDeviceReset`) until
+ * it runs, or until `drainEndsAt`. `resetting`: it is running.
  */
 export interface CoreDeviceReset {
   state: 'wanted' | 'draining' | 'resetting' | string
-  /** The iPhones it is for. */
+  /** The Apple devices it is for. */
   devices: string[]
   /** RFC 3339. */
   wantedSince?: string
@@ -421,6 +423,12 @@ export interface CoreDeviceReset {
    * torn down or another daemon's) that kept it from running at the last check.
    */
   blockedBy?: string[]
+  /**
+   * While the machine's CoreDevice looks wedged: the Apple devices that
+   * failed on their destination together, or since. It is wanted for them
+   * with no USB recovery attempt first.
+   */
+  wedge?: string[]
   /** RFC 3339. */
   lastResetAt?: string
   lastResetError?: string
