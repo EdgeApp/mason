@@ -311,8 +311,11 @@ and a hub token) moves like this:
 - The hub address becomes a target, and the hub token a Mason API key with
   `testDevices.read` and `testDevices.lease` (section 3).
 - Capability matching reads each device's capabilities as the master's node
-  configuration sets them, and an `installApp.allowHosts` list in a hub's
-  `config.json` becomes the cluster's install hosts (`installAppHosts`).
+  configuration sets them, plus the features a physical phone or tablet has
+  by its kind (`microphone` and `push` on an iPhone or iPad, `microphone` on
+  an Android device) unless its `capabilities` name them in
+  `withoutFeatures`. An `installApp.allowHosts` list in a hub's `config.json`
+  becomes the cluster's install hosts (`installAppHosts`).
 - Downloading a Mason build and installing it becomes
   `mason test --build <run id|branch>`, or `GET /api/v2/builds/:id/download`
   then `mason install`.

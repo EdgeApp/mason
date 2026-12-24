@@ -86,7 +86,8 @@ type Device struct {
 	Description string        `json:"-"`
 	LeaseMax    time.Duration `json:"-"`
 	// Capabilities is config.json's capabilities for the device: any JSON
-	// value, kept as written. maestro-d gives it no meaning.
+	// value, kept as written here. The daemon adds a physical device's
+	// features to what it answers (daemon.deriveCapabilities).
 	Capabilities json.RawMessage `json:"-"`
 	Set          *Call           `json:"setTrafficShape,omitempty"`
 	Reset        *Call           `json:"resetTrafficShape,omitempty"`

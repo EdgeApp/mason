@@ -324,8 +324,11 @@ export interface DeviceInfo {
   description?: string
   /**
    * Arbitrary JSON the device's host gives it in its config.json
-   * (`hubDevices[].capabilities`), returned exactly as written. maestro-d
-   * gives it no meaning; each installation defines its own convention.
+   * (`hubDevices[].capabilities`), returned as written, but for the features
+   * the host adds to a physical phone's or tablet's `features`: `microphone`
+   * and `push` on iOS, `microphone` on Android, each unless
+   * `withoutFeatures` names it. The rest is the installation's own
+   * convention.
    */
   capabilities?: unknown
   /**

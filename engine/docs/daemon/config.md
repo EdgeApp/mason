@@ -12,7 +12,7 @@ Device listings include descriptions, capabilities and shaping support.
     {
       "id": "00008110-EXAMPLE0001",
       "description": "Lab iPhone 13 Pro, landscape stand",
-      "capabilities": { "example": { "class": "ios-phone", "features": ["camera"] } },
+      "capabilities": { "class": "ios-phone", "features": ["camera"] },
       "trafficShaping": {
         "setTrafficShape": {
           "method": "POST",
@@ -75,8 +75,43 @@ Each entry is one device of this host:
 | --- | --- | --- |
 | `id` | required | The device's id, as `maestro-d devices` lists it: a UDID, an adb serial or `avd:<name>`. `avd:<name>` also names that AVD while it runs under an emulator serial, and an Android boot or create of that bare name (a boot with no platform is Android when only an AVD has the name) |
 | `description` | optional | Free text, returned as `description` |
-| `capabilities` | optional | Any JSON value, returned as `capabilities` exactly as written (key order, number literals and all). maestro-d gives it no meaning: each installation defines its own convention, and a test runner matches devices against it |
+| `capabilities` | optional | Any JSON value, returned as `capabilities` as written (key order, number literals and all), with the [features Mason adds](#features-mason-adds) to a physical phone or tablet. The rest has no meaning to maestro-d: each installation defines its own convention, and a test runner matches devices against it |
 | `trafficShaping` | optional | The device's `setTrafficShape` and `resetTrafficShape` calls, both required when the key is there ([the calls](network.md#a-call)), and optional `needsAddress: true` when the calls shape the phone by the Wi-Fi address Mason's engine reads ([network](network.md#where-the-call-is-made)) |
+
+### Features Mason adds
+
+A physical phone or tablet has some features by its kind, so its host adds
+them to the `features` array of its `capabilities`:
+
+| Device | Features added |
+| --- | --- |
+| iPhone, iPad (platform `ios`, kind `device`) | `microphone`, `push` |
+| Android (platform `android`, kind `device`) | `microphone` |
+| Simulator, emulator, Apple TV, browser, cloud device, computer | none |
+
+An iPhone configured with `{"class": "ios-phone", "features": ["gpu"]}` is
+listed with `{"class": "ios-phone", "features": ["gpu", "microphone",
+"push"]}`. A feature already in `features` is not added again, and an object
+with no `features` gets one. Only the object's top level is read: a
+`features` or `withoutFeatures` nested under another key is left alone and
+has no effect. Nothing else in the object changes. A device
+with no `capabilities`, or whose `capabilities` is not an object or has a
+`features` that is not an array, is listed as configured.
+
+To keep an added feature off a device, name it in `withoutFeatures`:
+
+```json
+{ "class": "ios-phone", "features": ["gpu"], "withoutFeatures": ["push"] }
+```
+
+This iPhone is listed with `gpu` and `microphone`. `withoutFeatures` stays in
+the listing, and it only stops what Mason adds: a feature named in `features`
+is always listed.
+
+Every adb serial that does not start with `emulator-` has kind `device`,
+since a phone on wireless adb is a `host:port` too. Give an Android TV, or an
+emulator reached as `host:port`, `"withoutFeatures": ["microphone"]` when it
+has no microphone.
 
 ### Sharing
 

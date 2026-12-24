@@ -111,7 +111,9 @@ func ConfigDescription(cfg *netshape.Config, d DeviceInfo) string {
 // ApplyDeviceConfig sets, from the device config, each device's
 // description, capabilities and trafficShaping (whether this host can shape it now). Each
 // comes from the first of the device's entries that has one (see
-// configEntries), as the session's shaper picks its calls. For calls that
+// configEntries), as the session's shaper picks its calls. The capabilities
+// also list the features a physical device has by its kind
+// (deriveCapabilities). For calls that
 // need the phone's Wi-Fi address, trafficShaping is reported only while
 // ShapingBlocked finds nothing, and trafficShapingReason says what it
 // found; this is a listing report, and the calls are made regardless. A config that
@@ -148,6 +150,7 @@ func (s *Server) ApplyDeviceConfig(devs []DeviceInfo) {
 				dev.Capabilities = e.Capabilities
 			}
 		}
+		dev.Capabilities = deriveCapabilities(*dev, dev.Capabilities)
 		if needsAddress {
 			prep, addr := dev.Prep, dev.Address
 			if prep == nil && addr == nil && prepSource != nil {
