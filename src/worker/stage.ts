@@ -499,6 +499,8 @@ export class WorkerRuntime {
     clearInterval(this.helperTimer)
     for (const controller of this.controllers.values())
       controller.abort(new Error('The worker is stopping'))
+    const { vmHost } = this.options
+    if (vmHost != null && 'close' in vmHost) vmHost.close()
     // Stopped runs finish writing their journal before the database closes.
     await Promise.allSettled([...this.executions])
     await this.flushing

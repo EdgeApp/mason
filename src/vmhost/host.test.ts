@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import {
   existsSync,
   mkdtempSync,
@@ -8,13 +9,22 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { createServer, type AddressInfo, type Server } from 'node:net'
+import {
+  connect,
+  createServer,
+  type AddressInfo,
+  type Server,
+  type Socket,
+} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { after, describe, it } from 'mocha'
 import ssh2 from 'ssh2'
 import { sshKeyPair } from '../master/relay/onward.js'
 import { FakeTart } from '../test/fakeTart.js'
+import { SilentPeer } from '../test/silentPeer.js'
+import type { SystemRun } from '../worker/system/index.js'
 import { CapacityError } from './capacity.js'
 import {
   canHostVms,
@@ -23,6 +33,7 @@ import {
   VmHost,
   type VmHostOptions,
 } from './host.js'
+import { TartCli } from './tart.js'
 
 const root = (): string =>
   mkdtempSync(path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'vmhost-'))
@@ -67,6 +78,8 @@ class FakeSshd {
   scriptCode = 0
   /** A command whose connection is dropped as it starts, as by a VM that dies. */
   dropOn: string | undefined
+  /** A command that never ends. */
+  hangOn: string | undefined
   private server: ssh2.Server
   port = 0
 
@@ -106,6 +119,8 @@ class FakeSshd {
               client.end()
               return
             }
+            if (this.hangOn != null && info.command.includes(this.hangOn))
+              return
             let input = ''
             stream.on('data', (chunk: Buffer) => {
               input += chunk.toString()
@@ -1012,6 +1027,300 @@ describe('a Mac as a VM host', () => {
       vmhost.provision('mason-d', 'sleep 60\n'),
       /The SSH connection closed before the script ended/,
     )
+  })
+
+  it('lets a process exit after the VM it ran scripts in is gone without closing its side', async function () {
+    this.timeout(60_000)
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    const vm = new SilentPeer(sshd.port)
+    await vm.listen()
+    servers.push(sshd, vm)
+    // As src/test/vmHostExit.ts under tsx, or its compiled file.
+    const here = fileURLToPath(import.meta.url)
+    const ext = path.extname(here)
+    const child = spawn(
+      process.execPath,
+      [
+        ...(ext === '.ts' ? ['--import', 'tsx'] : []),
+        path.join(path.dirname(here), '..', 'test', `vmHostExit${ext}`),
+        root(),
+        String(vm.port),
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    )
+    let hung = false
+    let timer: NodeJS.Timeout | undefined
+    let out = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString()
+      timer ??= setTimeout(() => {
+        hung = true
+        child.kill('SIGKILL')
+      }, 5000)
+    })
+    const code = await new Promise<number | null>((resolve) =>
+      child.once('close', resolve),
+    )
+    clearTimeout(timer)
+    assert.equal(out, 'deleted\n')
+    assert.equal(hung, false, 'still running 5 s after its VM was deleted')
+    assert.equal(code, 0)
+    // The first login, then a connection for each script.
+    assert.equal(vm.connections, 3)
+  })
+
+  it('ends a running script and a login when it closes, and starts no other', async () => {
+    const made = async (port: number): Promise<VmHost> => {
+      const { host: vmhost } = host(undefined, {
+        ssh: { port, host: () => '127.0.0.1', attempts: 5 },
+      })
+      await vmhost.create({
+        name: 'mason-x',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      })
+      return vmhost
+    }
+    const until = async (check: () => boolean): Promise<void> => {
+      while (!check()) await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    const vm = new SilentPeer(sshd.port)
+    await vm.listen()
+    servers.push(sshd, vm)
+    sshd.hangOn = 'bash -s'
+    const running = await made(vm.port)
+    const script = assert.rejects(
+      running.provision('mason-x', 'sleep 60\n'),
+      /The SSH connection closed before the script ended/,
+    )
+    await until(() => sshd.commands.includes('bash -s'))
+    running.close()
+    await script
+    await vm.released()
+    await assert.rejects(
+      running.provision('mason-x', 'true\n'),
+      /Mason is stopping/,
+    )
+    assert.equal(vm.connections, 2)
+    // A VM still booting: the port is open and nothing answers.
+    let logins = 0
+    const silent = createServer((socket) => {
+      logins++
+      socket.on('error', () => undefined)
+    })
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+    servers.push(silent)
+    const booting = await made((silent.address() as AddressInfo).port)
+    const login = assert.rejects(
+      booting.provision('mason-x', 'true\n'),
+      /Mason is stopping/,
+    )
+    await until(() => logins === 1)
+    booting.close()
+    await login
+    assert.equal(logins, 1)
+  })
+
+  it('turns password login off on the next script when a stop cut that short', async () => {
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const {
+      host: vmhost,
+      tart,
+      dir,
+    } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 5 },
+    })
+    await vmhost.create({
+      name: 'mason-k',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    const off = (): string[] =>
+      sshd.commands.filter((command) =>
+        command.includes('PasswordAuthentication no'),
+      )
+    sshd.hangOn = 'PasswordAuthentication no'
+    const cut = assert.rejects(
+      vmhost.provision('mason-k', 'true\n'),
+      /The SSH connection closed before the script ended/,
+    )
+    while (off().length === 0)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    vmhost.close()
+    await cut
+    sshd.hangOn = undefined
+    const { host: next } = host(tart, {
+      dir,
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 5 },
+    })
+    assert.equal((await next.provision('mason-k', 'true\n')).code, 0)
+    assert.equal(off().length, 2)
+    await next.provision('mason-k', 'true\n')
+    assert.equal(off().length, 2)
+  })
+
+  it('ends a script whose VM closed its side while input is still queued', async () => {
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    sshd.hangOn = 'bash -s'
+    // The way to the VM, which stops taking bytes and ends its side once
+    // the script is on its way.
+    let way: Socket | undefined
+    const vm = createServer({ allowHalfOpen: true }, (socket) => {
+      let taken = 0
+      const up = connect(sshd.port, '127.0.0.1')
+      for (const side of [socket, up]) side.on('error', () => undefined)
+      socket.on('data', (data) => {
+        up.write(data)
+        taken += data.length
+        if (taken < 100_000 || way != null) return
+        way = socket
+        socket.pause()
+        socket.end()
+      })
+      socket.on('end', () => socket.destroy())
+      up.on('data', (data) => socket.write(data))
+      socket.on('close', () => up.destroy())
+    })
+    await new Promise<void>((resolve) => vm.listen(0, '127.0.0.1', resolve))
+    servers.push(sshd, vm)
+    const { host: vmhost } = host(undefined, {
+      ssh: {
+        port: (vm.address() as AddressInfo).port,
+        host: () => '127.0.0.1',
+        attempts: 5,
+      },
+    })
+    await vmhost.create({
+      name: 'mason-q',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    const cut = assert.rejects(
+      vmhost.provision('mason-q', 'x'.repeat(1_000_000)),
+      /The SSH connection closed before the script ended/,
+    )
+    while (way == null) await new Promise((resolve) => setTimeout(resolve, 5))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    vmhost.close()
+    try {
+      await Promise.race([
+        cut,
+        new Promise((_resolve, reject) => {
+          setTimeout(
+            () => reject(new Error('The script is still open')),
+            5_000,
+          ).unref()
+        }),
+      ])
+    } finally {
+      way.destroy()
+    }
+  })
+
+  it('installs one key for scripts that start together on a new VM', async () => {
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const { host: vmhost } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 5 },
+    })
+    await vmhost.create({
+      name: 'mason-t',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    const results = await Promise.all([
+      vmhost.provision('mason-t', 'one\n'),
+      vmhost.provision('mason-t', 'two\n'),
+    ])
+    assert.deepEqual(
+      results.map((result) => result.code),
+      [0, 0],
+    )
+    assert.deepEqual([...sshd.scripts].sort(), ['one\n', 'two\n'])
+    assert.equal(
+      sshd.commands.filter((command) => command.includes('authorized_keys'))
+        .length,
+      1,
+    )
+  })
+
+  it('dials nothing for a caller that gave up already', async () => {
+    let made = 0
+    const vnc = createServer((socket) => {
+      made++
+      socket.destroy()
+    })
+    await new Promise<void>((resolve) => vnc.listen(0, '127.0.0.1', resolve))
+    servers.push(vnc)
+    const { tart, host: vmhost } = host()
+    tart.vncPort = (vnc.address() as AddressInfo).port
+    await vmhost.create({
+      name: 'mason-g',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await assert.rejects(
+      vmhost.tunnel('mason-g', 0, true, AbortSignal.abort()),
+      { name: 'AbortError' },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(made, 0)
+  })
+
+  it('ends the wait for a VM’s address when it closes', async () => {
+    const tart = new FakeTart()
+    // `tart ip --wait` of a VM with no address yet ends only when killed.
+    let waiting = false
+    let booting = false
+    const cli = new TartCli({
+      run: async (program, args, options): ReturnType<SystemRun> => {
+        if (!booting || args[0] !== 'ip')
+          return await tart.run(program, args, options)
+        waiting = true
+        return await new Promise((resolve) =>
+          options?.signal?.addEventListener('abort', () =>
+            resolve({ code: 127, stdout: '', stderr: '' }),
+          ),
+        )
+      },
+      program: (): string => 'tart',
+      spawn: tart.spawn,
+      sleep: async (): Promise<void> => undefined,
+      softnet: (): boolean => true,
+    })
+    const { host: vmhost } = host(tart, { tart: cli })
+    await vmhost.create({
+      name: 'mason-w',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    booting = true
+    const provision = assert.rejects(
+      vmhost.provision('mason-w', 'true\n'),
+      /Mason is stopping/,
+    )
+    while (!waiting) await new Promise((resolve) => setTimeout(resolve, 5))
+    vmhost.close()
+    await provision
   })
 
   it('U2.19 reads this computer’s cores, memory and disk under Tart’s home', () => {

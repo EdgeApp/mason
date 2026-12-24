@@ -132,10 +132,15 @@ export class TartCli {
     )()
   }
 
-  private async tart(args: string[], timeoutMs = 10 * 60_000): Promise<string> {
+  private async tart(
+    args: string[],
+    timeoutMs = 10 * 60_000,
+    signal?: AbortSignal,
+  ): Promise<string> {
     const result = await this.options.run(this.program, args, {
       env: this.env() as Record<string, string>,
       timeoutMs,
+      ...(signal == null ? {} : { signal }),
     })
     if (result.code !== 0) {
       const output = `${result.stderr}\n${result.stdout}`.trim()
@@ -234,11 +239,17 @@ export class TartCli {
     )
   }
 
-  async ip(name: string, waitSeconds = 120): Promise<string> {
+  /** A VM's address, waiting for it to have one; an abort ends the wait. */
+  async ip(
+    name: string,
+    waitSeconds = 120,
+    signal?: AbortSignal,
+  ): Promise<string> {
     return (
       await this.tart(
         ['ip', name, '--wait', String(waitSeconds)],
         (waitSeconds + 15) * 1000,
+        signal,
       )
     ).trim()
   }
