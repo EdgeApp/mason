@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: A Tart VM's first boot no longer fails now and then with `Cannot parse privateKey: Malformed OpenSSH private key`. About one in 256 of the SSH key pairs Mason made for a new VM could not be read back, and as password login was already off by then, nothing could log in to that VM again. Such a pair is now made again before it is installed.
+- fixed: An edit of `config.json` no longer fails with `readlink …/config.json: invalid argument`, and is no longer lost, when another process creates the file at the same moment.
 
 ## 2.13.1 (2026-12-24)
 
