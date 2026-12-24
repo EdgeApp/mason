@@ -13,6 +13,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'mocha'
 import ssh2 from 'ssh2'
+import { sshKeyPair } from '../master/relay/onward.js'
 import { FakeTart } from '../test/fakeTart.js'
 import { CapacityError } from './capacity.js'
 import {
@@ -70,7 +71,7 @@ class FakeSshd {
   port = 0
 
   constructor() {
-    const hostKey = ssh2.utils.generateKeyPairSync('ed25519').private
+    const hostKey = sshKeyPair().private
     this.server = new ssh2.Server({ hostKeys: [hostKey] }, (client) => {
       client.on('authentication', (ctx) => {
         if (ctx.username !== 'admin') return ctx.reject()
@@ -874,6 +875,42 @@ describe('a Mac as a VM host', () => {
     })
     assert.equal(sshd.commands.at(-1), 'bash -s')
     assert.equal(sshd.commands.length, 4)
+  })
+
+  it('installs a key it can log in with when the generator first writes an unreadable one', async () => {
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const { host: vmhost } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 2 },
+    })
+    await vmhost.create({
+      name: 'mason-k',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    // One of the generator's own bad pairs: about one in 256.
+    const real = ssh2.utils.generateKeyPairSync
+    let bad = real('ed25519')
+    while (!(ssh2.utils.parseKey(bad.private) instanceof Error))
+      bad = real('ed25519')
+    let calls = 0
+    ssh2.utils.generateKeyPairSync = ((
+      ...args: Parameters<typeof real>
+    ): ReturnType<typeof real> =>
+      calls++ === 0 ? bad : real(...args)) as typeof real
+    try {
+      assert.deepEqual(await vmhost.provision('mason-k', 'true\n'), {
+        code: 0,
+        output: 'ran as admin\n',
+      })
+    } finally {
+      ssh2.utils.generateKeyPairSync = real
+    }
+    assert.equal(calls, 2)
+    assert.equal(sshd.passwordOn, false)
   })
 
   it('U2.18 restarts sshd the macOS way, and gives up on a login that is refused or never answers', async () => {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: A Tart VM's first boot no longer fails now and then with `Cannot parse privateKey: Malformed OpenSSH private key`. About one in 256 of the SSH key pairs Mason made for a new VM could not be read back, and as password login was already off by then, nothing could log in to that VM again. Such a pair is now made again before it is installed.
+
 ## 2.13.1 (2026-12-24)
 
 - added: On Android with the default uiautomator2 driver, the text, the accessible names and the `id`s of a web page are found, tapped, typed into, counted and scrolled to like native ones, and are in the hierarchy: in Chrome 158 or later, which shows UiAutomator an empty view, and in an app's WebView that allows debugging. While such a page cannot be read, a check that something is not visible fails. An app's WebView that does not allow debugging is not covered, nor, in split screen, a page in the half of an app that is not in focus: nothing in it is found, and such a check passes over it. See `engine/CHANGELOG.md` (#65).
