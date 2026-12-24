@@ -24,12 +24,24 @@ package hubd
 // with no preparation record (nothing prepares it after the reset), when a
 // reset has run. The wedge ends once fewer than the threshold of its
 // members remain.
+//
+// An attach (a lease's, or the attach route's) that fails on its
+// destination counts the same (noteAttach). It also takes the device out
+// of the pool until the reset: an iPhone with a preparation record has the
+// record failed on its destination, as a preparation would, and an Apple
+// device with none (an Apple TV) is marked (attachMark). A mark wants the
+// reset, lists the device failed and refuses its leases DEVICE_ERROR. The
+// reset, an attach of it that works, a manager's Retry (retryMark), its
+// being unshared, or a listing that shows it as another kind clears it.
+// Nothing on the attach path lists devices: the device is known as an
+// Apple device from memory (appleLocked).
 
 import (
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -208,4 +220,212 @@ func (p *preparer) pruneNotAppleLocked(other map[string]bool) {
 			p.noteSuccessLocked(id)
 		}
 	}
+	for id := range p.cd.marks {
+		if rec := p.recs[id]; other[id] && (rec == nil || rec.platform != "ios") {
+			delete(p.cd.marks, id)
+		}
+	}
+}
+
+// attachMark is an Apple device with no preparation record whose attach
+// failed on its destination: xcodebuild's reason, when, and whether its
+// want of the reset has drained the machine once (as an episode's
+// drained).
+type attachMark struct {
+	reason  string
+	at      time.Time
+	drained bool
+}
+
+// markedLocked reports whether id carries an attach mark. The caller holds
+// p.mu.
+func (p *preparer) markedLocked(id string) bool {
+	return p.cd.marks[id] != nil
+}
+
+// noteAttach follows an attach of device id that answered ae (nil: it
+// worked). On an Apple device of the machine, known from memory alone, a
+// working attach forgets its destination failure and its mark; one that
+// failed on its destination is noted toward the wedge and takes the device
+// out of the pool until the reset (failAttachLocked); a DEVICE_ERROR a
+// restart cannot fix forgets its destination failure. A lease that ended
+// or a cancelled attach says nothing of the device. It lists nothing and
+// does no I/O under p.mu: it runs before the attach answers.
+func (p *preparer) noteAttach(id string, ae *daemon.Error) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.appleLocked(id) {
+		return
+	}
+	now := p.now()
+	changed := false
+	switch {
+	case ae == nil:
+		changed = p.noteSuccessLocked(id)
+		if p.markedLocked(id) {
+			delete(p.cd.marks, id)
+			changed = true
+			logger.Info("prepare %s: an attach works again; its attach mark is cleared", id)
+		}
+	case ae.Code != daemon.CodeDeviceError:
+		return
+	case destinationFailure(ae.Message):
+		p.noteDestFailLocked(id, now)
+		p.failAttachLocked(id, ae.Message, now)
+		changed = true
+	default:
+		changed = p.noteSuccessLocked(id)
+	}
+	if changed {
+		p.cdRefreshLocked(now)
+	}
+}
+
+// failAttachLocked takes Apple device id, whose attach failed on its
+// destination with msg at now, out of the pool: a record that nothing runs
+// on fails as a preparation's failure does (USB recovery and the 5-minute
+// retry follow), a record with a run in flight is left to the run, and a
+// device with no record is marked. The caller holds p.mu and refreshes the
+// reset's state.
+func (p *preparer) failAttachLocked(id, msg string, now time.Time) {
+	rec := p.recs[id]
+	switch {
+	case rec != nil && (rec.running || rec.probing):
+		return
+	case rec != nil:
+		setSince(rec, daemon.PrepFailed, now)
+		rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepFailed, daemon.PrepStepWDA, oneLineReason(msg), p.failedRetryLocked(id, now, true), nil
+		rec.destination, rec.failedAt = true, now
+		if ep := p.episodes[id]; ep != nil && !ep.inFlight && (ep.attempts >= usbAttemptsMax || ep.notUSB) {
+			ep.wantsReset = true
+		}
+		logger.Warn("prepare %s: failed: an attach's WebDriverAgent did not start on its destination: %s; retried at %s",
+			id, oneLineReason(msg), rec.retryAt.UTC().Format(time.RFC3339))
+		p.runs.add()
+		go func() {
+			defer p.runs.done()
+			p.persist(id)
+		}()
+	default:
+		if p.cd.marks == nil {
+			p.cd.marks = map[string]*attachMark{}
+		}
+		p.cd.marks[id] = &attachMark{reason: oneLineReason(msg), at: now}
+		logger.Warn("prepare %s: an attach failed on its destination; it takes no lease until this machine's CoreDevice reset has run or an attach of it works", id)
+	}
+}
+
+// markPrepLocked is the prep a marked device with no record is listed with:
+// failed (webdriveragent) since its attach failed, with xcodebuild's
+// reason; nil when id has no mark. The caller holds p.mu.
+func (p *preparer) markPrepLocked(id string) *daemon.DevicePrep {
+	m := p.cd.marks[id]
+	if m == nil {
+		return nil
+	}
+	return &daemon.DevicePrep{State: daemon.PrepFailed, Step: daemon.PrepStepWDA, Reason: m.reason, Since: rfc3339(m.at), Recovery: p.recoveryLocked(id)}
+}
+
+// markRefusal is DEVICE_ERROR for a lease of device id while it carries
+// an attach mark, with its prep and the reset in the details; nil
+// otherwise.
+func (p *preparer) markRefusal(id string) *daemon.Error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m := p.cd.marks[id]
+	if m == nil || p.recs[id] != nil {
+		return nil
+	}
+	prep := p.markPrepLocked(id)
+	e := daemon.Errorf(daemon.CodeDeviceError, "device %s: WebDriverAgent could not start on its destination at %s (%s); it takes no lease until this machine's CoreDevice reset has run",
+		id, rfc3339(m.at), m.reason).WithDetails("prep", prep)
+	if v := p.cdViewLocked(); v != nil {
+		e = e.WithDetails("coreDeviceReset", v)
+	}
+	return e
+}
+
+// retryMark is a manager's Retry (POST /v1/devices/{id}/prepare) of d,
+// a ready, shared device with an attach mark and no record: refused, as
+// prepareAgain refuses, while it is in use or a reset runs; otherwise its
+// mark and its destination failure are forgotten, and its next attach
+// decides again. handled is false for a device with no mark, which the
+// route answers as before.
+func (p *preparer) retryMark(d daemon.DeviceInfo, caller string) (handled bool, refusal *daemon.Error) {
+	if p == nil {
+		return false, nil
+	}
+	p.mu.Lock()
+	marked := p.markedLocked(d.ID) && p.recs[d.ID] == nil
+	p.mu.Unlock()
+	if !marked {
+		return false, nil
+	}
+	s := p.s
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if !s.idleLocked(d.ID) {
+		return true, s.inUseRefusalLocked(d)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.markedLocked(d.ID) || p.recs[d.ID] != nil {
+		return false, nil
+	}
+	if p.cd.resetting {
+		return true, p.cdRefusalLocked(d.ID)
+	}
+	delete(p.cd.marks, d.ID)
+	p.noteSuccessLocked(d.ID)
+	p.cdRefreshLocked(p.now())
+	logger.Info("prepare %s: its attach mark is cleared by %s; the next attach decides", d.ID, caller)
+	return true, nil
+}
+
+// clearMarksLocked forgets every attach mark: the reset they wanted has
+// run, whether or not it worked. The caller holds p.mu.
+func (p *preparer) clearMarksLocked() {
+	if len(p.cd.marks) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(p.cd.marks))
+	for id := range p.cd.marks {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	p.cd.marks = nil
+	logger.Info("prepare: the CoreDevice reset clears the attach marks of %s; their next attach decides", strings.Join(ids, ", "))
+}
+
+// injectedAttachFault is the attach error an armed attach fault answers:
+// xcodebuild's words when the destination does not come up, marked as
+// the test's.
+func injectedAttachFault(id string) *daemon.Error {
+	return daemon.Errorf(daemon.CodeDeviceError, "attach %s: WDA failed to start: %s", id,
+		"xcodebuild: error: Timed out waiting for all destinations matching the provided destination specifier to become available (injected test fault)")
+}
+
+// takeAttachFault spends one of id's armed attach faults, logging it;
+// false when it has none. It reads only the in-memory count.
+func (p *preparer) takeAttachFault(id string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.attachFaults[id]
+	if n <= 0 {
+		return false
+	}
+	n--
+	if n == 0 {
+		delete(p.attachFaults, id)
+	} else {
+		p.attachFaults[id] = n
+	}
+	logger.Warn("prepare %s: injected attach destination fault (%d left)", id, n)
+	return true
 }

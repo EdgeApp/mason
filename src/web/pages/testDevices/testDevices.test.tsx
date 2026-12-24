@@ -1096,6 +1096,55 @@ describe('Test devices', () => {
       }
     })
 
+    it('lists an Apple TV whose attach failed on its destination as not ready, with Retry for a manager and no Lease', async () => {
+      const reason =
+        'Timed out waiting for all destinations matching the provided destination specifier to become available (injected test fault)'
+      const posted: string[] = []
+      open('manager', 'master', {
+        [`${API}/devices`]: {
+          ok: true,
+          devices: [
+            {
+              id: 'tv@k',
+              hub: 'k',
+              localId: 'tv',
+              platform: 'ios',
+              kind: 'tv',
+              name: 'Lab TV',
+              ready: true,
+              available: false,
+              prep: {
+                state: 'failed',
+                step: 'webdriveragent',
+                reason,
+                since: minutesAgo(1),
+              },
+            },
+          ],
+        },
+        [`${API}/leases`]: { ok: true, leases: [] },
+        [`POST ${API}/devices/tv%40k/prepare`]: (url: string) => {
+          posted.push(url)
+          return new Response(
+            JSON.stringify({ ok: true, device: { id: 'tv@k' } }),
+          )
+        },
+      })
+      await table()
+      await until(() => row('tv@k').textContent!.includes('Not ready'))
+      assert.equal(row('tv@k').textContent!.includes(`Not ready: ${reason}`), true)
+      assert.equal(
+        within(row('tv@k')).queryByText('Not ready', { exact: true }) != null,
+        true,
+      )
+      assert.equal(screen.queryByRole('button', { name: 'Lease Lab TV' }), null)
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Retry preparing Lab TV' }),
+      )
+      await until(() => posted.length === 1, 'the retry')
+      assert.deepEqual(posted, [`${API}/devices/tv%40k/prepare`])
+    })
+
     it('reads the devices again on its own while a phone prepares, and shows each step as it comes', async () => {
       const saved = { ...prepTiming }
       prepTiming.preparingMs = 40

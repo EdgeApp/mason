@@ -52,6 +52,13 @@ package hubd
 // anyway; it lasts coreDeviceDrainMax at most, once per due period (each
 // reset that runs allows another). The gap and its doubling apply as for
 // any want.
+//
+// An Apple device whose attach failed on its destination (prepare_wedge.go:
+// an Apple TV, marked, or an iPhone, its record failed) counts toward the
+// wedge; a marked device wants the reset itself, with the per-device due
+// time and drain, and its mark ends when the reset has run. So does an
+// iPhone usbmux lists on the network only once its preparation failed on
+// its destination: no re-enumeration can reach it.
 
 import (
 	"context"
@@ -133,6 +140,10 @@ type cdState struct {
 	wedge        []string
 	wedgeDrained bool
 	destNotReady map[string]notReadySpell
+	// marks are the Apple devices with no preparation record whose attach
+	// failed on their destination (prepare_wedge.go): each wants the
+	// reset, is listed failed and takes no lease until it has run.
+	marks map[string]*attachMark
 }
 
 // appleHardware reports whether d is a physical Apple device CoreDevice
@@ -170,11 +181,12 @@ func (p *preparer) noteApple(devs []daemon.DeviceInfo) {
 }
 
 // wantingLocked are the Apple devices that want a reset, sorted: the
-// members of a latched wedge (prepare_wedge.go), and the iPhones whose
-// preparation failed on their destination after their episode's
-// usbAttemptsMax attempt, and nothing else has failed since (not during its
-// hold, while that attempt may still heal it), and their record, if they
-// have one, is not ready. The want lasts while the episode does: a record
+// members of a latched wedge and the attach-marked devices
+// (prepare_wedge.go), and the iPhones whose preparation failed on their
+// destination after their episode's usbAttemptsMax attempt (or, on the
+// network only, at once), and nothing else has failed since (not during
+// its hold, while that attempt may still heal it), and their record, if
+// they have one, is not ready. The want lasts while the episode does: a record
 // dropped for a moment (the phone listed not ready, or not listed again as
 // a USB attempt ends) keeps it, with its gap and drain deadline. A phone
 // no longer shared wants none (unshareLocked): nothing would prepare it
@@ -196,27 +208,61 @@ func (p *preparer) wantingLocked() []string {
 			ids = append(ids, id)
 		}
 	}
+	for id := range p.cd.marks {
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
 	sort.Strings(ids)
 	return ids
 }
 
 // cdCauseLocked names why the reset is wanted for ids, by group, joined
-// with "; ": the wedge while one is latched, then the iPhones whose USB
-// recovery has not made them ready. The caller holds p.mu.
+// with "; ": the wedge while one is latched, the iPhones whose USB
+// recovery has not made them ready, those usbmux lists on the network
+// only, and the devices whose attach failed on their destination. The
+// caller holds p.mu.
 func (p *preparer) cdCauseLocked(ids []string) string {
-	var parts, usb []string
+	var parts, usb, network, marked []string
 	if p.cd.wedge != nil {
 		parts = append(parts, "this machine's CoreDevice looks wedged ("+strings.Join(p.cd.wedge, ", ")+")")
 	}
 	for _, id := range ids {
-		if !p.wedgeMemberLocked(id) {
+		switch {
+		case p.wedgeMemberLocked(id):
+		case p.markedLocked(id):
+			marked = append(marked, id)
+		case p.episodes[id] != nil && p.episodes[id].notUSB:
+			network = append(network, id)
+		default:
 			usb = append(usb, id)
 		}
 	}
 	if len(usb) > 0 {
 		parts = append(parts, strings.Join(usb, ", ")+", whose USB recovery has not made it ready")
 	}
+	if len(network) > 0 {
+		parts = append(parts, strings.Join(network, ", ")+", on the network only, whose preparation failed on its destination")
+	}
+	if len(marked) > 0 {
+		parts = append(parts, strings.Join(marked, ", ")+", whose attach failed on its destination")
+	}
 	return strings.Join(parts, "; ")
+}
+
+// cdUSBOnlyLocked reports whether only USB recovery wants the reset for
+// ids: no wedge, no mark and no network-only iPhone, so its messages keep
+// the text they have always had. The caller holds p.mu.
+func (p *preparer) cdUSBOnlyLocked(ids []string) bool {
+	if p.cd.wedge != nil {
+		return false
+	}
+	for _, id := range ids {
+		if p.markedLocked(id) || p.episodes[id] != nil && p.episodes[id].notUSB {
+			return false
+		}
+	}
+	return true
 }
 
 // cdForLocked is the reset's cause as messages put it after "the
@@ -228,7 +274,7 @@ func (p *preparer) cdForLocked(ids []string, bare bool) string {
 	switch {
 	case p.cd.wedge != nil:
 		return ": " + p.cdCauseLocked(ids)
-	case bare:
+	case bare && p.cdUSBOnlyLocked(ids):
 		return " for " + strings.Join(ids, ", ")
 	}
 	return " for " + p.cdCauseLocked(ids)
@@ -257,16 +303,19 @@ func (p *preparer) cdDueLocked() time.Time {
 	return due
 }
 
-// cdUndrainedLocked reports whether an iPhone of ids, which want the
+// cdUndrainedLocked reports whether a device of ids, which want the
 // reset, has not drained the machine yet: one that is not a wedge member
-// (the wedge's own drain is wedgeDrained) and whose episode has not. The
-// caller holds p.mu.
+// (the wedge's own drain is wedgeDrained) and whose episode or attach mark
+// has not. The caller holds p.mu.
 func (p *preparer) cdUndrainedLocked(ids []string) bool {
 	for _, id := range ids {
 		if p.wedgeMemberLocked(id) {
 			continue
 		}
 		if ep := p.episodes[id]; ep != nil && !ep.drained {
+			return true
+		}
+		if m := p.cd.marks[id]; m != nil && !m.drained {
 			return true
 		}
 	}
@@ -301,10 +350,14 @@ func (p *preparer) cdRefreshLocked(now time.Time) []string {
 	case p.cd.wantedSince.IsZero():
 		p.cd.wantedSince = now
 		due := p.cdDueLocked()
-		if p.cd.wedge == nil {
+		switch {
+		case p.cdUSBOnlyLocked(ids):
 			logger.Warn("prepare: CoreDevice reset wanted for %s: %d USB recovery attempts have not made it ready; it runs once this machine's Apple devices are idle, from %s, and the machine drains at %s if they are not",
 				strings.Join(ids, ", "), usbAttemptsMax, due.UTC().Format(time.RFC3339), due.Add(coreDeviceDrainAfter).UTC().Format(time.RFC3339))
-		} else {
+		case p.cd.wedge == nil:
+			logger.Warn("prepare: CoreDevice reset wanted%s; it runs once this machine's Apple devices are idle, from %s, and the machine drains at %s if they are not",
+				p.cdForLocked(ids, false), due.UTC().Format(time.RFC3339), due.Add(coreDeviceDrainAfter).UTC().Format(time.RFC3339))
+		default:
 			logger.Warn("prepare: CoreDevice reset wanted%s; it runs once this machine's Apple devices are idle, from %s, and the machine drains from then until it has run, for %s at most",
 				p.cdForLocked(ids, false), due.UTC().Format(time.RFC3339), coreDeviceDrainMax)
 		}
@@ -333,13 +386,16 @@ func (p *preparer) cdRefreshLocked(now time.Time) []string {
 }
 
 // cdDrainEndLocked ends a drain that has lasted coreDeviceDrainMax without
-// the reset running, as if it had drained the machine: every episode of
-// ids is drained. The caller holds p.mu.
+// the reset running, as if it had drained the machine: every episode and
+// attach mark of ids is drained. The caller holds p.mu.
 func (p *preparer) cdDrainEndLocked(ids []string) {
 	p.cd.draining = false
 	for _, id := range ids {
 		if ep := p.episodes[id]; ep != nil {
 			ep.drained = true
+		}
+		if m := p.cd.marks[id]; m != nil {
+			m.drained = true
 		}
 	}
 	held := "its Apple devices"
@@ -708,6 +764,7 @@ func (p *preparer) runReset(ids []string, drained bool, start time.Time) {
 	// record leaves the wedge: nothing prepares it again to clear it.
 	p.cd.wedgeDrained = false
 	p.pruneUnpreparedLocked()
+	p.clearMarksLocked()
 	if p.ctx.Err() != nil {
 		return
 	}

@@ -156,7 +156,11 @@ func TestPrepareFault_Refusals(t *testing.T) {
 		}
 		for _, id := range []string{"PIXEL-1", "SIM-UP", "IPHONE-2"} {
 			code, de, _ := faultCall(t, env.local, method, id, `{"count": 1}`)
-			if code != http.StatusBadRequest || de.Code != daemon.CodeUsage || !strings.Contains(de.Message, "is not a shared physical iPhone") {
+			want := "is not a shared physical iPhone"
+			if method == http.MethodDelete {
+				want = "is not a shared Apple device"
+			}
+			if code != http.StatusBadRequest || de.Code != daemon.CodeUsage || !strings.Contains(de.Message, want) {
 				t.Fatalf("%s %s: %d %v", method, id, code, de)
 			}
 		}
@@ -251,4 +255,81 @@ func TestPrepareFault_PrepareRouteStillPrepares(t *testing.T) {
 		t.Fatal("the fault route prepared the phone")
 	}
 	t.Logf("POST /v1/devices/IPHONE-1/prepare/fault: %d %v", code, out)
+}
+
+// {"count": 2, "attach": true} on a shared Apple TV arms its next two
+// attaches: each fails with the injected destination failure, with no
+// driver started, and the third runs the (fake) driver. DELETE clears
+// both counts. A preparation fault on a TV, and an attach fault on an
+// Android phone, are 400; the front socket is 403.
+func TestPrepareFault_AttachFaults(t *testing.T) {
+	env, _, _ := newWedgeEnv(t)
+	ctx := context.Background()
+	code, de, out := faultCall(t, env.local, http.MethodPost, "TV-1", `{"count": 2, "attach": true}`)
+	if code != http.StatusOK || de != nil || out["ok"] != true || out["device"] != "TV-1" || out["attachFaults"] != float64(2) || out["faults"] != float64(0) {
+		t.Fatalf("arm: %d %v %v", code, de, out)
+	}
+	t.Logf("POST /v1/devices/TV-1/prepare/fault {\"count\": 2, \"attach\": true}: %d %v", code, out)
+	l := env.lease(env.local, daemon.LeaseRequest{Device: "TV-1", TTLSec: 600})
+	var started int
+	env.mu.Lock()
+	env.onAttach = func() { started++ }
+	env.mu.Unlock()
+	for i := 1; i <= 2; i++ {
+		// The first marks TV-1; the lease taken before still attaches.
+		_, err := env.local.Attach(ctx, "TV-1", *attachCfg)
+		de := wantErrCode(t, err, daemon.CodeDeviceError)
+		if want := "attach TV-1: WDA failed to start: xcodebuild: error: " + injectedAttachReason; de.Message != want {
+			t.Fatalf("attach %d: %q", i, de.Message)
+		}
+		t.Logf("attach %d: %d %s", i, daemon.CodeDeviceError.HTTPStatus(), de.Message)
+	}
+	if _, err := env.local.Attach(ctx, "TV-1", *attachCfg); err != nil {
+		t.Fatalf("third attach: %v", err)
+	}
+	env.mu.Lock()
+	n := started
+	env.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d driver starts", n)
+	}
+	if _, err := env.local.ReleaseLease(ctx, l.Lease.ID); err != nil {
+		t.Fatal(err)
+	}
+	env.tornDown()
+	// DELETE clears both, on an iPhone too.
+	faultCall(t, env.local, http.MethodPost, "IPHONE-1", `{"count": 3}`)
+	faultCall(t, env.local, http.MethodPost, "IPHONE-1", `{"count": 4, "attach": true}`)
+	code, de, out = faultCall(t, env.local, http.MethodDelete, "IPHONE-1", "")
+	if code != http.StatusOK || de != nil || out["faults"] != float64(0) || out["attachFaults"] != float64(0) {
+		t.Fatalf("delete: %d %v %v", code, de, out)
+	}
+	if f, a := env.s.prep.faultCounts("IPHONE-1"); f != 0 || a != 0 {
+		t.Fatalf("after DELETE: %d %d", f, a)
+	}
+	env.armAttach("TV-1", 1)
+	if code, _, out := faultCall(t, env.local, http.MethodDelete, "TV-1", ""); code != http.StatusOK || out["attachFaults"] != float64(0) {
+		t.Fatalf("delete on the TV: %d %v", code, out)
+	}
+	// Refusals.
+	if code, de, _ := faultCall(t, env.local, http.MethodPost, "TV-1", `{"count": 1}`); code != http.StatusBadRequest || !strings.Contains(de.Message, "is not a shared physical iPhone") {
+		t.Fatalf("preparation fault on a TV: %d %v", code, de)
+	}
+	for _, id := range []string{"PIXEL-1", "SIM-UP", "mock-1"} {
+		if code, de, _ := faultCall(t, env.local, http.MethodPost, id, `{"count": 1, "attach": true}`); code != http.StatusBadRequest || !strings.Contains(de.Message, "is not a shared Apple device") {
+			t.Fatalf("attach fault on %s: %d %v", id, code, de)
+		}
+	}
+	for _, body := range []string{`{"count": 0, "attach": true}`, `{"count": 11, "attach": true}`} {
+		if code, de, _ := faultCall(t, env.local, http.MethodPost, "TV-1", body); code != http.StatusBadRequest || de.Code != daemon.CodeUsage {
+			t.Fatalf("body %q: %d %v", body, code, de)
+		}
+	}
+	front := env.front("admin", permsManage)
+	if code, de, _ := faultCall(t, front, http.MethodPost, "TV-1", `{"count": 1, "attach": true}`); code != http.StatusForbidden || de.Code != daemon.CodeForbidden {
+		t.Fatalf("front: %d %v", code, de)
+	}
+	if _, a := env.s.prep.faultCounts("TV-1"); a != 0 {
+		t.Fatalf("a refused call armed %d", a)
+	}
 }
