@@ -83,6 +83,11 @@ func (c *Client) HasSession() bool {
 
 // request makes an HTTP request to UIAutomator2.
 func (c *Client) request(method, path string, body interface{}) ([]byte, error) {
+	return c.requestContext(context.Background(), method, path, body)
+}
+
+// requestContext is request, ended when ctx is (maestro-d).
+func (c *Client) requestContext(ctx context.Context, method, path string, body interface{}) ([]byte, error) {
 	start := time.Now()
 
 	var reqBody io.Reader
@@ -101,7 +106,7 @@ func (c *Client) request(method, path string, body interface{}) ([]byte, error) 
 		}
 	}
 
-	req, err := http.NewRequest(method, c.baseURL+path, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}

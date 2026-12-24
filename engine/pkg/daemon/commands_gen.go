@@ -971,7 +971,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "direction", Type: "string", Doc: ""},
 		{Key: "maxScrolls", Type: "int", Doc: "Legacy: max scroll attempts"},
 		{Key: "speed", Type: "int", Doc: ""},
-		{Key: "visibilityPercentage", Type: "int", Doc: ""},
+		{Key: "visibilityPercentage", Type: "int", Doc: "How much of the element must be on screen, 1 to 100; all of it by default. For an element of a web page that the uiautomator2 driver reads itself, only what is out of view in the scroll's direction counts as missing"},
 		{Key: "centerElement", Type: "bool", Doc: ""},
 		{Key: "waitToSettleTimeoutMs", Type: "int", Doc: ""},
 		{Key: "engine", Type: "string", Doc: "Engine selects the scroll backend. See ScrollStep.Engine."},

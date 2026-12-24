@@ -1,6 +1,7 @@
 package uiautomator2
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,13 @@ func (c *Client) HideKeyboard() error {
 // PressKeyCode presses a key by key code.
 func (c *Client) PressKeyCode(keyCode int) error {
 	req := KeyCodeRequest{KeyCode: keyCode}
+	_, err := c.request("POST", c.sessionPath("/appium/device/press_keycode"), req)
+	return err
+}
+
+// PressKeyChord presses a key with modifier keys held (maestro-d).
+func (c *Client) PressKeyChord(keyCode, metaState int) error {
+	req := KeyCodeRequest{KeyCode: keyCode, MetaKeys: metaState}
 	_, err := c.request("POST", c.sessionPath("/appium/device/press_keycode"), req)
 	return err
 }
@@ -202,6 +210,21 @@ func (c *Client) Source() (string, error) {
 		return "", err
 	}
 
+	source, _ := resp.Value.(string)
+	return source, nil
+}
+
+// SourceOnce is Source with one request, which ends with ctx and is not
+// tried again, whatever its error (maestro-d).
+func (c *Client) SourceOnce(ctx context.Context) (string, error) {
+	data, err := c.requestContext(ctx, "GET", c.sessionPath("/source"), nil)
+	if err != nil {
+		return "", err
+	}
+	var resp Response
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", err
+	}
 	source, _ := resp.Value.(string)
 	return source, nil
 }

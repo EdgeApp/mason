@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,6 +30,9 @@ type ParsedElement struct {
 	Children    []*ParsedElement
 	Parent      *ParsedElement // parent element for clickable lookup
 	Depth       int            // depth in hierarchy (for deepestMatchingElement)
+	WebPage     bool           // maestro-d: read from a web page (webtree.go)
+	PageNo      int            // maestro-d: which of the source's web pages, from 1
+	Cut         [4]int         // maestro-d: what of a page's element is out of sight
 }
 
 // ParsePageSource parses Android UI hierarchy XML into elements.
@@ -41,6 +45,7 @@ func ParsePageSource(xmlData string) ([]*ParsedElement, error) {
 
 	var elements []*ParsedElement
 	foundHierarchy := false
+	webPages := 0 // maestro-d
 	var parseElement func() (*ParsedElement, error)
 
 	parseElement = func() (*ParsedElement, error) {
@@ -91,6 +96,14 @@ func ParsePageSource(xmlData string) ([]*ParsedElement, error) {
 						elem.Clickable = attr.Value == "true"
 					case "scrollable":
 						elem.Scrollable = attr.Value == "true"
+					case "web-page": // maestro-d
+						if elem.WebPage = attr.Value == "true"; elem.WebPage {
+							webPages++
+							elem.PageNo = webPages
+						}
+					case "cut": // maestro-d
+						c := &elem.Cut
+						_, _ = fmt.Sscan(attr.Value, &c[0], &c[1], &c[2], &c[3])
 					}
 				}
 
@@ -146,6 +159,9 @@ func flattenElement(elem *ParsedElement, depth int) []*ParsedElement {
 	result := []*ParsedElement{elem}
 	for _, child := range elem.Children {
 		child.Parent = elem // Set parent reference
+		if elem.WebPage {   // maestro-d
+			child.WebPage, child.PageNo = true, elem.PageNo
+		}
 		result = append(result, flattenElement(child, depth+1)...)
 	}
 	return result
@@ -177,10 +193,13 @@ func parseBounds(s string) core.Bounds {
 // FilterOutOfBounds removes elements that are less than 10% visible on screen.
 // This matches Maestro's filterOutOfBounds behavior — page source XML includes
 // elements from the full accessibility tree, not just the visible viewport.
+// maestro-d: a web page's elements are kept. They are clipped to the page's
+// view, and the screen size, cached at attach, is wrong once the app has
+// turned the screen.
 func FilterOutOfBounds(elements []*ParsedElement, screenWidth, screenHeight int) []*ParsedElement {
 	result := make([]*ParsedElement, 0, len(elements))
 	for _, e := range elements {
-		if e.Bounds.VisiblePercentage(screenWidth, screenHeight) >= 0.1 {
+		if e.WebPage || e.Bounds.VisiblePercentage(screenWidth, screenHeight) >= 0.1 {
 			result = append(result, e)
 		}
 	}
@@ -513,11 +532,14 @@ func sortByDistanceXReverse(elements []*ParsedElement, refX int) {
 
 // FilterContainsDescendants returns elements that contain ALL specified descendants.
 // Each descendant selector must match at least one child within the element's bounds.
+// maestro-d: each selector is matched once per element, not once per element
+// and parent: a web page adds thousands of elements.
 func FilterContainsDescendants(elements []*ParsedElement, allElements []*ParsedElement, descendants []*flow.Selector) []*ParsedElement {
+	matches := descendantMatches(allElements, descendants)
 	var result []*ParsedElement
 
 	for _, elem := range elements {
-		if containsAllDescendants(elem, allElements, descendants) {
+		if containsAllDescendants(elem, matches) {
 			result = append(result, elem)
 		}
 	}
@@ -525,17 +547,20 @@ func FilterContainsDescendants(elements []*ParsedElement, allElements []*ParsedE
 	return result
 }
 
-func containsAllDescendants(parent *ParsedElement, allElements []*ParsedElement, descendants []*flow.Selector) bool {
-	for _, descSel := range descendants {
-		found := false
-		for _, elem := range allElements {
-			// Check if elem is inside parent and matches selector
-			if isInside(elem.Bounds, parent.Bounds) && matchesSelector(elem, *descSel) {
-				found = true
-				break
-			}
-		}
-		if !found {
+// descendantMatches lists, for each selector, the elements that match it.
+func descendantMatches(allElements []*ParsedElement, descendants []*flow.Selector) [][]*ParsedElement {
+	matches := make([][]*ParsedElement, len(descendants))
+	for i, descSel := range descendants {
+		matches[i] = FilterBySelector(allElements, *descSel)
+	}
+	return matches
+}
+
+// containsAllDescendants reports whether one of each selector's matches is
+// inside parent.
+func containsAllDescendants(parent *ParsedElement, matches [][]*ParsedElement) bool {
+	for _, elems := range matches {
+		if !slices.ContainsFunc(elems, func(elem *ParsedElement) bool { return isInside(elem.Bounds, parent.Bounds) }) {
 			return false
 		}
 	}
@@ -637,6 +662,8 @@ func FindLargestScrollable(elements []*ParsedElement) *ParsedElement {
 // If not clickable, walks up the parent chain to find the first clickable parent.
 // Returns the original element if no clickable parent is found.
 // This handles React Native pattern where text nodes aren't clickable but their containers are.
+// maestro-d: the climb ends at a web page's own element, so text in a page
+// never taps the native view around it.
 func GetClickableElement(elem *ParsedElement) *ParsedElement {
 	if elem == nil {
 		return nil
@@ -649,7 +676,7 @@ func GetClickableElement(elem *ParsedElement) *ParsedElement {
 
 	// Walk up parent chain to find clickable parent
 	parent := elem.Parent
-	for parent != nil {
+	for parent != nil && parent.WebPage == elem.WebPage {
 		if parent.Clickable {
 			return parent
 		}

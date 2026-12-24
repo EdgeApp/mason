@@ -2123,7 +2123,7 @@ await m.scrollUntilVisible({ element.text: '<element.text>', … })
 | `direction` | `string` |  |
 | `maxScrolls` | `number` | Legacy: max scroll attempts |
 | `speed` | `number` |  |
-| `visibilityPercentage` | `number` |  |
+| `visibilityPercentage` | `number` | How much of the element must be on screen, 1 to 100; all of it by default. For an element of a web page that the uiautomator2 driver reads itself, only what is out of view in the scroll's direction counts as missing |
 | `centerElement` | `boolean` |  |
 | `waitToSettleTimeoutMs` | `number` |  |
 | `engine` | `string` | Engine selects the scroll backend. See ScrollStep.Engine. |

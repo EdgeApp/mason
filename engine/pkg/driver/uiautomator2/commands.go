@@ -305,6 +305,7 @@ func (d *Driver) assertVisibleCount(step *flow.AssertVisibleStep) *core.CommandR
 	desc := step.Selector.Describe()
 	observed := -1
 	var lastErr error
+	var unread error // maestro-d: the page of the last count could not be read
 	for {
 		select {
 		case <-ctx.Done():
@@ -315,10 +316,13 @@ func (d *Driver) assertVisibleCount(step *flow.AssertVisibleStep) *core.CommandR
 				return errorResult(ctx.Err(), fmt.Sprintf("Expected %d visible matches of '%s' but no observation completed: %v", want, desc, ctx.Err()))
 			}
 			err := fmt.Errorf("expected %d visible matches of '%s', last observed %d", want, desc, observed)
+			if unread != nil && observed < want {
+				err = fmt.Errorf("%w: %w", err, unread)
+			}
 			return errorResult(err, err.Error())
 		default:
 			n, err := d.countVisibleMatches(step.Selector)
-			if err != nil {
+			if unread = unreadPage(err); err != nil && unread == nil {
 				lastErr = err
 				continue // page-source round-trip is the natural rate limit
 			}
@@ -326,19 +330,22 @@ func (d *Driver) assertVisibleCount(step *flow.AssertVisibleStep) *core.CommandR
 			if n == want {
 				return successResult(fmt.Sprintf("%d elements visible", n), nil)
 			}
+			d.restAfterPageRead(ctx) // maestro-d
 		}
 	}
 }
 
 // countVisibleMatches reads the page source once and counts displayed matches,
 // applying the same off-screen filter as the single-match page-source path.
+// maestro-d: the count comes with an error when a web page on screen could not
+// be read in full, as there may be more matches in it.
 func (d *Driver) countVisibleMatches(sel flow.Selector) (int, error) {
-	pageSource, err := d.pageSource()
+	screen, err := d.screenSource()
 	if err != nil {
 		return 0, fmt.Errorf("failed to get page source: %w", err)
 	}
 
-	allElements, err := ParsePageSource(pageSource)
+	allElements, err := ParsePageSource(screen.source)
 	if err != nil {
 		return 0, fmt.Errorf("failed to parse page source: %w", err)
 	}
@@ -347,7 +354,11 @@ func (d *Driver) countVisibleMatches(sel flow.Selector) (int, error) {
 		allElements = FilterOutOfBounds(allElements, w, h)
 	}
 
-	return CountDisplayedMatches(allElements, sel), nil
+	count := CountDisplayedMatches(allElements, sel)
+	if screen.unread != nil {
+		return count, screen.unread
+	}
+	return count, nil
 }
 
 func (d *Driver) assertNotVisible(step *flow.AssertNotVisibleStep) *core.CommandResult {
@@ -360,22 +371,32 @@ func (d *Driver) assertNotVisible(step *flow.AssertNotVisibleStep) *core.Command
 
 	deadline := time.Now().Add(time.Duration(timeout) * time.Millisecond)
 	pollInterval := 500 * time.Millisecond
+	pages := d.newPageSearch(deadline, true) // maestro-d
 
 	for {
 		// Quick check if element exists (no waiting)
-		_, info, err := d.findElementQuick(step.Selector, 0)
-		if err != nil || info == nil {
+		_, info, err := d.pollElement(step.Selector, pages)
+		if isGone(err) || (err == nil && info == nil) {
 			// Element not found = not visible = success
 			return successResult("Element is not visible", nil)
+		}
+		if ctxErr := d.parentContext().Err(); err != nil && ctxErr != nil { // maestro-d
+			return errorResult(ctxErr, fmt.Sprintf("Could not check that the element is not visible: %v", ctxErr))
 		}
 
 		// Element still visible - check if we've timed out
 		if time.Now().After(deadline) {
+			if isPaced(err) { // maestro-d: the next poll does ask the screen
+				continue
+			}
+			if err != nil { // maestro-d: nobody could tell
+				return errorResult(err, fmt.Sprintf("Could not check that the element is not visible: %v", err))
+			}
 			return errorResult(fmt.Errorf("element is visible"), "Element should not be visible but was found")
 		}
 
 		// Wait before next check
-		time.Sleep(pollInterval)
+		time.Sleep(max(pollInterval, min(d.pageReadTook, time.Second)))
 	}
 }
 
@@ -417,16 +438,23 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 	var typedInto core.TextField
 	var beforeText string
 	if !step.Selector.IsEmpty() {
-		elem, _, err := d.findElement(step.Selector, step.IsOptional(), step.TimeoutMs)
+		elem, info, err := d.findElement(step.Selector, step.IsOptional(), step.TimeoutMs)
 		if err != nil {
 			return errorResult(err, fmt.Sprintf("Element not found: %v", err))
 		}
-		before, _ := elem.Text()
-		if err := elem.SendKeys(text); err != nil {
-			return errorResult(err, fmt.Sprintf("Failed to input text: %v", err))
+		if elem != nil {
+			before, _ := elem.Text()
+			if err := elem.SendKeys(text); err != nil {
+				return errorResult(err, fmt.Sprintf("Failed to input text: %v", err))
+			}
+			typedInto, beforeText = core.TextFieldFuncs(elem.Text, elem.SendKeys, elem.Clear), before
+		} else if err := d.focusByTap(info); err != nil {
+			// maestro-d: a match with no UiAutomator element takes the focus
+			// by a tap, and the text goes to the focused element (webfocus.go)
+			return errorResult(err, err.Error())
 		}
-		typedInto, beforeText = core.TextFieldFuncs(elem.Text, elem.SendKeys, elem.Clear), before
-	} else {
+	}
+	if typedInto == nil {
 		// No selector — prefer element-scoped typing into the focused
 		// element (POST /element/{id}/value). Blind key events can silently
 		// miss WebView DOM inputs on some devices (#122 — same wire
@@ -471,6 +499,24 @@ func (d *Driver) focusedFieldBefore() (core.TextField, string) {
 	return core.TextFieldFuncs(active.Text, active.SendKeys, active.Clear), before
 }
 
+// Android's KEYCODE_MOVE_END with META_CTRL_ON puts the caret at the end of a
+// text of any number of lines.
+const (
+	keyCodeMoveEnd = 123
+	metaCtrlOn     = 0x1000
+)
+
+// holdsField reports whether the focused element is not the field itself but a
+// view around it, as a web page's is (maestro-d): clearing that erases nothing.
+// A web view's text is its page's title.
+func holdsField(active *uiautomator2.Element, text string) bool {
+	class, err := active.Attribute("className")
+	if err != nil || class == "" {
+		return false
+	}
+	return class == webViewClass || (text == "" && !isTextFieldClass(class))
+}
+
 func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 	chars := step.Characters
 	if chars <= 0 {
@@ -483,7 +529,16 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 	if err == nil {
 		// Got active element - try to read its text
 		currentText, textErr := active.Text()
-		if textErr == nil {
+		if textErr == nil && holdsField(active, currentText) { // maestro-d
+			// A delete key removes what is before the caret, which a tap put
+			// where it landed. The view may also be the keyboard's, with a
+			// native field in focus.
+			if !d.endScrollsPage() {
+				if err := d.client.PressKeyChord(keyCodeMoveEnd, metaCtrlOn); err != nil {
+					return errorResult(err, fmt.Sprintf("Failed to erase text: %v", err))
+				}
+			}
+		} else if textErr == nil {
 			textLen := len([]rune(currentText)) // Use runes for proper Unicode handling
 
 			// Case 1: Erase all text (or more than exists) - just Clear() in one shot
@@ -585,13 +640,13 @@ func (d *Driver) inputRandom(step *flow.InputRandomStep) *core.CommandResult {
 		text = randomString(length)
 	}
 
-	// Type into focused element
+	// Type into the focused element. maestro-d: by key events when it takes no
+	// text, as the view around a web page's field does not (see inputText)
 	active, err := d.client.ActiveElement()
-	if err != nil {
-		return errorResult(err, "No focused element to type into")
-	}
-	if err := active.SendKeys(text); err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to input text: %v", err))
+	if err != nil || active == nil || active.SendKeys(text) != nil {
+		if err := d.typeKeys(text); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to input text: %v", err))
+		}
 	}
 
 	return &core.CommandResult{
@@ -632,11 +687,11 @@ func (d *Driver) scroll(step *flow.ScrollStep) *core.CommandResult {
 // nothing. Any failure to establish the ancestry answers false: an
 // unverifiable tree must not block a match that the geometry accepted.
 func (d *Driver) atScrollContainerEdge(b core.Bounds, direction string) bool {
-	src, err := d.pageSource()
+	screen, err := d.screenSource()
 	if err != nil {
 		return false
 	}
-	elems, err := ParsePageSource(src)
+	elems, err := ParsePageSource(screen.source)
 	if err != nil {
 		return false
 	}
@@ -652,6 +707,29 @@ func (d *Driver) atScrollContainerEdge(b core.Bounds, direction string) bool {
 		}
 	}
 	return false
+}
+
+// findBetweenScrolls is scrollUntilVisible's look for its element, 1 s long.
+func (d *Driver) findBetweenScrolls(sel flow.Selector, pages *pageSearch) (*core.ElementInfo, error) {
+	d.warnUnsupportedFields(sel)
+	ctx, cancel := context.WithTimeout(d.parentContext(), time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	pages.begin(deadline)
+	_, info, err := d.findElementWithPages(ctx, sel, false, false, pages)
+	return info, err
+}
+
+// cutShort reports whether more of a web page's element would come into view
+// by scrolling on in direction, and less than percentage of it shows
+// (maestro-d). What is out of view past another edge does not count: scrolling
+// on would only hide more of it.
+func cutShort(info *core.ElementInfo, direction string, percentage int) bool {
+	if percentage < 1 || percentage > 100 {
+		percentage = 100
+	}
+	edge, ok := map[string]int{"left": 0, "up": 1, "right": 2, "down": 3}[direction]
+	return ok && info.InWebPage && 100-info.Cut[edge] < percentage
 }
 
 // How far from the container edge still counts as flush. Rounding between the
@@ -694,31 +772,44 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 		container = &bounds
 	}
 
+	// maestro-d: one search of the web pages on screen for all the finds
+	pages := d.newPageSearch(deadline, false)
+	pages.scrolling = true
+
 	// Height of a flush candidate awaiting confirmation, or -1 for none.
 	pendingHeight := -1
+	var unread error // maestro-d: the page of the last lookup could not be read
 
 	for i := 0; i < maxScrolls && time.Now().Before(deadline); i++ {
 		// Try to find element (short timeout - includes page source fallback)
-		_, info, err := d.findElement(step.Element, true, 1000)
+		info, err := d.findBetweenScrolls(step.Element, pages)
+		unread = unreadPage(err)
 		if err == nil && info != nil {
 			// UIAutomator's view hierarchy can include items in a ScrollView
 			// that are off-screen — and a match half-hidden behind a bottom
 			// bar is no better, because the tap that follows lands wrong.
 			// Stop only when the element meets the flow's visibility
 			// requirement (default: fully inside the viewport).
-			if core.MeetsVisibility(info.Bounds, width, height, step.VisibilityPercentage) {
+			// maestro-d: a web page's element is clipped to its view, and the
+			// cached screen size may be of another rotation. The page says
+			// itself how much of the element is out of sight.
+			if info.InWebPage || core.MeetsVisibility(info.Bounds, width, height, step.VisibilityPercentage) {
 				// Computed from a rect the hierarchy may already have clipped
 				// to the scroll container, where a sliver at the fold scores
 				// 100% (#164). A rect flush with the container's leading edge
 				// gets one confirming scroll: a sliver grows, an element
 				// resting at the end of the list does not.
-				if pendingHeight >= 0 && info.Bounds.Height <= pendingHeight {
+				size := info.Bounds.Height
+				if info.InWebPage && (direction == "left" || direction == "right") { // maestro-d
+					size = info.Bounds.Width
+				}
+				if pendingHeight >= 0 && size <= pendingHeight {
 					return successResult(fmt.Sprintf("Element found after %d scrolls", i), info)
 				}
-				if !d.atScrollContainerEdge(info.Bounds, direction) {
+				if !cutShort(info, direction, step.VisibilityPercentage) && !d.atScrollContainerEdge(info.Bounds, direction) {
 					return successResult(fmt.Sprintf("Element found after %d scrolls", i), info)
 				}
-				pendingHeight = info.Bounds.Height
+				pendingHeight = size
 			}
 		} else if err != nil && !isElementNotFoundError(err) {
 			// Real infrastructure failure — bail rather than silently looping.
@@ -738,6 +829,9 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 		time.Sleep(300 * time.Millisecond)
 	}
 
+	if unread != nil {
+		return errorResult(fmt.Errorf("element not found: %w", unread), fmt.Sprintf("Element not found after %d scrolls: %v", maxScrolls, unread))
+	}
 	return errorResult(fmt.Errorf("element not found"), fmt.Sprintf("Element not found after %d scrolls", maxScrolls))
 }
 
@@ -1885,9 +1979,44 @@ func (d *Driver) waitUntil(step *flow.WaitUntilStep) *core.CommandResult {
 		selector = step.NotVisible
 	}
 
+	// maestro-d: the step's search of the web pages on screen, why the last
+	// poll that asked the screen could not tell, and whether to ask again at
+	// the deadline: the last of all did not, or is a while old
+	deadline, _ := ctx.Deadline()
+	pages := d.newPageSearch(deadline, !waitingForVisible)
+	var unsure error
+	askAgain := false
+
 	for {
 		select {
 		case <-ctx.Done():
+			if d.parentContext().Err() == nil { // maestro-d: one last look
+				if waitingForVisible && selector.Text == "" {
+					info, err := pages.last(*selector)
+					if err == nil {
+						return successResult("Element is now visible", info)
+					}
+					if unread := unreadPage(err); unread != nil {
+						unsure = unread
+					}
+				} else if !waitingForVisible && askAgain {
+					_, info, err := d.pollElement(*selector, pages)
+					if isGone(err) || (err == nil && info == nil) {
+						return successResult("Element is no longer visible", nil)
+					}
+					unsure = err
+				}
+			}
+			if unsure != nil {
+				verb := "still visible after"
+				if waitingForVisible {
+					verb = "not visible within"
+				}
+				return errorResult(
+					fmt.Errorf("%w: %w", context.DeadlineExceeded, unsure),
+					fmt.Sprintf("Element '%s' %s %v: %v", selector.Describe(), verb, timeout, unsure),
+				)
+			}
 			// Clean, clear error message with timeout value
 			if waitingForVisible {
 				return errorResult(
@@ -1902,17 +2031,34 @@ func (d *Driver) waitUntil(step *flow.WaitUntilStep) *core.CommandResult {
 		default:
 			if waitingForVisible {
 				// Single attempt - context controls overall timeout
-				_, info, err := d.findElementOnce(*step.Visible)
+				_, info, err := d.pollElement(*step.Visible, pages)
 				if err == nil && info != nil {
 					return successResult("Element is now visible", info)
 				}
+				unsure = unreadPage(err)
 			} else {
 				// Single attempt for not visible check
-				_, info, err := d.findElementOnce(*step.NotVisible)
-				if err != nil || info == nil {
+				_, info, err := d.pollElement(*step.NotVisible, pages)
+				if isGone(err) || (err == nil && info == nil) {
 					return successResult("Element is no longer visible", nil)
 				}
+				paced := isPaced(err)
+				if !paced {
+					unsure = err
+				}
+				askAgain = paced || (err != nil && ctx.Err() == nil)
+				if err != nil {
+					// maestro-d: a server that is down answers at once. No
+					// poll before the next search could tell more.
+					pause := time.Until(pages.next)
+					if !paced {
+						pause = max(pause, minSearchInterval)
+					}
+					d.restAtLeast(ctx, pause)
+					continue
+				}
 			}
+			d.restAfterPageRead(ctx)
 			// HTTP round-trip (~100ms) is natural rate limit, no sleep needed
 		}
 	}

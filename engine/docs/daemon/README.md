@@ -84,6 +84,55 @@ curl http://127.0.0.1:7788 ──┘   (or TCP)         (one process per --daemo
   `device stop --orphans` cleans up after a daemon that died. For a stopped
   hub it skips the devices its unfinished leases and boot duties still cover.
 
+## Web pages on Android
+
+Since Chrome 158 UiAutomator sees a web page as one empty view, unless an
+accessibility service runs on the phone. With the default uiautomator2
+driver the engine reads such a page itself, over the DevTools socket that
+Chrome always has and that an app's WebView has once the app calls
+`WebView.setWebContentsDebuggingEnabled(true)`. Its elements are put at their
+place on the screen in the hierarchy, and every step finds them by `text`
+(their text, accessible name or placeholder) or `id`:
+
+- **The screen's own elements go first.** A match in a dialog or in Chrome's
+  toolbar is used before one in the page. In a page, an element with exactly
+  the `id` asked for is used before one whose `id` only contains it. Taps and
+  typing are real input at the element's place.
+- **Typed text goes in as key events**, so the phone's keyboard may capitalise
+  or autocorrect it ("typed 123" becomes "Typed 123"). A field with
+  `autocapitalize=off autocorrect=off` takes it exactly.
+- **Only the page on screen is read**: the visible tab of the browser in
+  front, or up to three WebViews of the app in front. No tab is opened,
+  closed or switched to.
+- **A page that cannot be read is not an empty one.** While one does not
+  answer (its script is busy, an `alert()` is open) or is too large to read
+  within 1 s, a step that finds nothing fails with that reason, and
+  `assertNotVisible` and `waitUntil: notVisible` do not pass. The hierarchy is
+  then the native one, with what could be read. Two browser windows side by
+  side are not read either, as nothing says which tab is in which.
+- **An app's WebView without `setWebContentsDebuggingEnabled(true)` is not
+  covered.** Most release builds are like that. The engine cannot tell its page
+  from an empty view: nothing in it is found, and `assertNotVisible` and
+  `waitUntil: notVisible` pass over it, whatever it shows.
+- **In split screen only a page of the app in focus is covered.** One in the
+  other app's half is not read: nothing in it is found, and `assertNotVisible`
+  and `waitUntil: notVisible` pass over it, whatever it shows. Tap in its half
+  first.
+- **`scrollUntilVisible`** goes on while more of the element is out of view in
+  the scroll's direction than `visibilityPercentage` allows (nothing, by
+  default). What is out of view at another edge, or cropped
+  by a box that does not scroll, does not count.
+- **Names** come from `aria-labelledby` (of controls and images),
+  `aria-label`, `alt`, `title` and an SVG's `<title>`.
+- **While a modal dialog is open** (`showModal()`), only the dialog is read.
+- **What is not read:** a frame of another origin, a closed shadow root, and
+  what is hidden, scrolled out of view or marked `aria-hidden`. Nothing in
+  these is found, and `assertNotVisible` and `waitUntil: notVisible` pass over
+  them, also when such a frame, a payment form for example, shows the text. A
+  password field gives bullets in place of its value.
+
+`evalWebViewScript` and `runWebViewScript` run in the same page.
+
 ## Files
 
 Everything lives under `~/.maestro-d/run/<name>/` (`$MAESTRO_D_HOME`

@@ -137,6 +137,15 @@ type ElementInfo struct {
 	// descendants" on iOS for RN container testIDs). Surfaced in step messages
 	// and the JSON report so users know they're relying on relaxed matching.
 	MatchNote string `json:"matchNote,omitempty"`
+	// InWebPage is an element read from a web page over DevTools (maestro-d,
+	// the uiautomator2 driver): its bounds are only the part of it in view.
+	InWebPage bool `json:"-"`
+	// PageNo is which of the hierarchy's web pages an element InWebPage is in,
+	// counted from 1 (maestro-d).
+	PageNo int `json:"-"`
+	// Cut is how much of an element InWebPage is out of view past the left,
+	// top, right and bottom edges of its bounds, in percent (maestro-d).
+	Cut [4]int `json:"-"`
 }
 
 // Bounds represents element position and size

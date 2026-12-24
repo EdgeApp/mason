@@ -1461,6 +1461,7 @@ export interface ScrollUntilVisibleParams {
   /** Legacy: max scroll attempts */
   maxScrolls?: number
   speed?: number
+  /** How much of the element must be on screen, 1 to 100; all of it by default. For an element of a web page that the uiautomator2 driver reads itself, only what is out of view in the scroll's direction counts as missing */
   visibilityPercentage?: number
   centerElement?: boolean
   waitToSettleTimeoutMs?: number

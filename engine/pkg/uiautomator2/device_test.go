@@ -1,11 +1,14 @@
 package uiautomator2
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBack(t *testing.T) {
@@ -53,6 +56,21 @@ func TestPressKeyCode(t *testing.T) {
 	err := client.PressKeyCode(KeyCodeHome)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestPressKeyChord(t *testing.T) {
+	var got KeyCodeRequest
+	client, server := newTestClientWithSession(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/appium/device/press_keycode") {
+			t.Errorf("asked for %s", r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = w.Write([]byte("{}"))
+	})
+	defer server.Close()
+	if err := client.PressKeyChord(123, 0x1000); err != nil || got != (KeyCodeRequest{KeyCode: 123, MetaKeys: 0x1000}) {
+		t.Errorf("%v, sent %+v", err, got)
 	}
 }
 
@@ -654,6 +672,48 @@ func TestScreenshotRequestError(t *testing.T) {
 	_, err := client.Screenshot()
 	if err == nil {
 		t.Error("expected error")
+	}
+}
+
+func TestSourceOnce(t *testing.T) {
+	requests := 0
+	answer := func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"value":"<hierarchy/>"}`)) }
+	client, server := newTestClientWithSession(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Method != "GET" || !strings.HasSuffix(r.URL.Path, "/source") {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		answer(w)
+	})
+	defer server.Close()
+	if source, err := client.SourceOnce(context.Background()); err != nil || source != "<hierarchy/>" {
+		t.Errorf("got %q, %v", source, err)
+	}
+
+	// The error Source reads again for is an error here.
+	answer = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"value":{"error":"unknown error","message":"Cannot set AccessibilityNodeInfo's field 'mSealed' to 'true'"}}`))
+	}
+	requests = 0
+	if _, err := client.SourceOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "mSealed") || requests != 1 {
+		t.Errorf("%d requests, %v", requests, err)
+	}
+
+	answer = func(w http.ResponseWriter) { _, _ = w.Write([]byte("invalid json")) }
+	if _, err := client.SourceOnce(context.Background()); err == nil {
+		t.Error("invalid JSON passes")
+	}
+
+	// It ends with its context.
+	release := make(chan struct{})
+	defer close(release)
+	answer = func(http.ResponseWriter) { <-release }
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := client.SourceOnce(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 5*time.Second {
+		t.Errorf("after %v: %v", time.Since(started), err)
 	}
 }
 

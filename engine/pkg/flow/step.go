@@ -349,7 +349,7 @@ type ScrollUntilVisibleStep struct {
 	Direction             string   `yaml:"direction"`
 	MaxScrolls            int      `yaml:"maxScrolls"` // Legacy: max scroll attempts
 	Speed                 int      `yaml:"speed"`
-	VisibilityPercentage  int      `yaml:"visibilityPercentage"`
+	VisibilityPercentage  int      `yaml:"visibilityPercentage"` // How much of the element must be on screen, 1 to 100; all of it by default. For an element of a web page that the uiautomator2 driver reads itself, only what is out of view in the scroll's direction counts as missing
 	CenterElement         bool     `yaml:"centerElement"`
 	WaitToSettleTimeoutMs int      `yaml:"waitToSettleTimeoutMs"`
 	// Engine selects the scroll backend. See ScrollStep.Engine.

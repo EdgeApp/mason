@@ -2,9 +2,11 @@ package uiautomator2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1384,6 +1386,131 @@ func TestEraseTextOptimizedPartialErase(t *testing.T) {
 	}
 	if sendKeysText != "captured" {
 		t.Error("expected SendKeys to be called for remaining text")
+	}
+}
+
+// Over a web page the active element is the page's view, whose Clear is
+// accepted and erases nothing. The caret goes to the field's end first, unless
+// the chord is known to scroll the page. The keyboard's view may come first in
+// the server's eyes, whichever view the app has the focus in.
+func TestEraseTextInWebPage(t *testing.T) {
+	const (
+		frame, web, edit = "android.widget.FrameLayout", "android.webkit.WebView", "android.widget.EditText"
+		withEnd, without = "[{123 4096} {67 0} {67 0} {67 0}]", "[{67 0} {67 0} {67 0}]"
+
+		// As a Pixel 6 Pro with Gboard gives them.
+		gboard = `<android.widget.FrameLayout package="com.google.android.inputmethod.latin" class="android.widget.FrameLayout" text="" resource-id="com.google.android.inputmethod.latin:id/0_resource_name_obfuscated" focusable="true" focused="true" bounds="[0,2098][1440,3120]" displayed="true"/>`
+		field  = `<android.widget.EditText package="app.edge.mason.qaapp" class="android.widget.EditText" text="https://example.com/some/long/path" focusable="true" focused="true" bounds="[0,453][1440,611]" displayed="true" hint="Native field"/>`
+		view   = `<android.webkit.WebView package="app.edge.mason.qaapp" class="android.webkit.WebView" text="" focusable="true" focused="true" bounds="[0,741][1440,2741]" displayed="true"/>`
+		inView = `<android.webkit.WebView package="app.edge.mason.qaapp" focused="false" bounds="[0,741][1440,2741]"><android.widget.EditText focused="true" bounds="[0,741][1440,800]"/></android.webkit.WebView>`
+		button = `<android.widget.Button package="app.edge.mason.qaapp" focused="true" bounds="[0,453][1440,611]"/>`
+	)
+	chrome := captured(t, "chrome159-pixel6Pro-toolbarShown")
+	for _, c := range []struct {
+		name, class, text string
+		page              string // what the page answers, "" when it cannot be asked
+		focused           string // the focused views, or a whole source
+		keys              string
+	}{
+		{"a field", frame, "", "field", chrome, withEnd},
+		{"a field in a WebView", web, "Page title", "field", view, withEnd},
+		{"no field", web, "Page title", "page", view, without},
+		{"no field, the keyboard up", frame, "", "page", gboard + view, without},
+		{"no field, by the filled view", web, "Page title", "page", inView, without},
+		{"no field in Chrome", frame, "", "page", chrome, without},
+		{"the page cannot be asked", web, "Page title", "", view, withEnd},
+		{"the page has not the focus", web, "Page title", "elsewhere", view, withEnd},
+		{"the page answers something else", web, "Page title", "odd", view, withEnd},
+		{"the source cannot be read", web, "Page title", "page", "<", withEnd},
+		{"another view has the focus", frame, "", "page", button, withEnd},
+		{"a native field under the keyboard", frame, "", "elsewhere", gboard + field, withEnd},
+		{"a native field, no web page", frame, "", "", gboard + field, withEnd},
+		{"a native field, whatever the page says", frame, "", "page", gboard + field + view, withEnd},
+		{"an empty native field", edit, "", "page", field, "[]"},
+		{"a native field", edit, "abc", "page", field, "[]"},
+		{"an editor", "com.example.Editor", "abc", "page", "", "[]"},
+	} {
+		var keys []uiautomator2.KeyCodeRequest
+		clears := 0
+		answer := func(value any) func(http.ResponseWriter, *http.Request) {
+			return func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, map[string]any{"value": value}) }
+		}
+		source := c.focused
+		if source != chrome {
+			source = `<hierarchy>` + source + `</hierarchy>`
+		}
+		server := setupMockServer(t, map[string]func(w http.ResponseWriter, r *http.Request){
+			"GET /element/active":                answer(map[string]string{"ELEMENT": "a"}),
+			"GET /element/a/text":                answer(c.text),
+			"GET /element/a/attribute/className": answer(c.class),
+			"GET /source":                        answer(source),
+			"POST /element/a/clear": func(w http.ResponseWriter, r *http.Request) {
+				clears++
+				answer(nil)(w, r)
+			},
+			"POST /appium/device/press_keycode": func(w http.ResponseWriter, r *http.Request) {
+				var key uiautomator2.KeyCodeRequest
+				_ = json.NewDecoder(r.Body).Decode(&key)
+				keys = append(keys, key)
+				answer(nil)(w, r)
+			},
+		})
+		d := New(newMockHTTPClient(server.URL).Client, nil, nil)
+		if c.page != "" {
+			p, _ := chromePhone(t, focusAt(tab("1", "visible"), c.page))
+			d.device = p
+			d.SetWebPages(p.openForward)
+		}
+		res := d.Execute(&flow.EraseTextStep{Characters: 3})
+		d.CloseWebPages()
+		server.Close()
+		if !res.Success || fmt.Sprint(keys) != c.keys || (clears > 0) != (len(keys) == 0) {
+			t.Errorf("%s: keys %v, %d clears, %+v", c.name, keys, clears, res)
+		}
+	}
+}
+
+// A focused container around the tapped point is not the field.
+func TestNativeFocus(t *testing.T) {
+	type active struct {
+		id, class string
+		box       [4]int
+	}
+	container := active{"list", "androidx.recyclerview.widget.RecyclerView", [4]int{0, 0, 1000, 2000}}
+	field := active{"field", "android.widget.EditText", [4]int{0, 100, 1000, 80}}
+	far := active{"far", "android.widget.EditText", [4]int{0, 900, 1000, 80}}
+	renamed := container
+	renamed.id = "list-again"
+	for _, c := range []struct {
+		name        string
+		before, now active
+		want        bool
+	}{
+		{"the container keeps the focus", container, container, false},
+		{"the container under another name", container, renamed, false},
+		{"the field takes it from the container", container, field, true},
+		{"the field had it", field, field, true},
+		{"another field keeps it", far, far, false},
+	} {
+		at := c.before
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var value any
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/element/active"):
+				value = map[string]string{"ELEMENT": at.id}
+			case strings.HasSuffix(r.URL.Path, "/rect"):
+				value = map[string]int{"x": at.box[0], "y": at.box[1], "width": at.box[2], "height": at.box[3]}
+			case strings.HasSuffix(r.URL.Path, "/attribute/className"):
+				value = at.class
+			}
+			writeJSON(w, map[string]any{"value": value})
+		}))
+		focused := New(newMockHTTPClient(server.URL).Client, nil, nil).nativeFocus(500, 140)
+		at = c.now
+		if got := focused(true); got != c.want {
+			t.Errorf("%s: %t", c.name, got)
+		}
+		server.Close()
 	}
 }
 

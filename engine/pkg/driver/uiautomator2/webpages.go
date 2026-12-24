@@ -58,16 +58,22 @@ const (
 	socketSilent                     // its socket did not answer
 	noneVisible                      // every page answered and none is visible
 	someUnasked                      // none visible; some did not answer or were not asked
+	noViewPage                       // no page belongs to the view
+	pageSilent                       // the view's page did not answer
+	pageTooLarge                     // the read ended at a limit
+	elementUnread                    // an element made the read throw
+	twoWindows                       // the browser shows several windows
 )
 
 // noPageError says why there is no page to use.
 type noPageError struct {
 	kind   noPageKind
-	pkg    string // the app in front
-	socket string // the silent socket
-	pages  int    // how many pages the app lists
-	tabs   bool   // the pages are a browser's tabs, asked one by one
-	err    error  // what the device or the socket answered
+	pkg    string      // the app in front
+	socket string      // the silent socket
+	pages  int         // how many pages the app lists
+	tabs   bool        // the pages are a browser's tabs, asked one by one
+	view   core.Bounds // the view that has no page of its own
+	err    error       // what the device or the socket answered
 }
 
 func (e *noPageError) Unwrap() error { return e.err }
@@ -89,21 +95,33 @@ func (e *noPageError) Error() string {
 			e.socket, e.err, e.pkg, enable)
 	case noneVisible:
 		return fmt.Sprintf("no page is visible among the %d of %s", e.pages, e.pkg)
+	case noViewPage:
+		return fmt.Sprintf("no page belongs to the view at [%d,%d][%d,%d] of %s",
+			e.view.X, e.view.Y, e.view.X+e.view.Width, e.view.Y+e.view.Height, e.pkg)
+	case pageSilent:
+		return fmt.Sprintf("the page did not answer: %v", e.err)
+	case pageTooLarge:
+		return "the page is too large to read in full"
+	case elementUnread:
+		return fmt.Sprintf("an element of the page could not be read: %v", e.err)
+	case twoWindows:
+		return fmt.Sprintf("%s has more than one window on screen, and which page is in which is not known", e.pkg)
 	default:
 		return fmt.Sprintf("no page is visible among the %d of %s, and some did not answer or were not asked", e.pages, e.pkg)
 	}
 }
 
 // webPages holds the driver's one DevTools connection: the forward to a
-// socket and a session on the page on screen, both kept for the next call.
+// socket and its sessions on the pages on screen, kept for the next call. A
+// browser has one session, on its tab, and an app at most one per view.
 type webPages struct {
 	shell core.Shell
 	open  func(ctx context.Context, socket string) (*device.SocketForward, error)
 
-	mu      sync.Mutex
-	pkg     string                // the app the session belongs to
-	forward *device.SocketForward // set while session is
-	session *webSession
+	mu       sync.Mutex
+	pkg      string                // the app the sessions belong to
+	forward  *device.SocketForward // set while there are sessions
+	sessions []*webSession
 
 	// lastTab is the last tab a look-up asked after the first of the list,
 	// and lastTabAt its place, for the app lastTabPkg.
@@ -112,12 +130,21 @@ type webPages struct {
 	// shownTab is the tab of the app shownTabPkg that was on screen when it
 	// was last asked.
 	shownTabPkg, shownTab string
+
+	// What the hierarchy's reads keep (webtree.go): the last outcome that
+	// gave no page, with the package it was found for and until when it
+	// holds, and the pages of the last read.
+	miss      pagesRead
+	missPkg   string
+	missUntil time.Time
+	lastRead  []viewRead
+	limits    readLimits
 }
 
 // SetWebPages gives the driver the way to reach the device's DevTools sockets.
 func (d *Driver) SetWebPages(open func(ctx context.Context, socket string) (*device.SocketForward, error)) {
 	d.CloseWebPages()
-	d.webPages = &webPages{shell: d.device, open: open}
+	d.webPages = &webPages{shell: d.device, open: open, limits: defaultReadLimits}
 }
 
 // CloseWebPages ends the driver's DevTools connection and its forward.
@@ -130,15 +157,15 @@ func (d *Driver) CloseWebPages() {
 	d.webPages.drop()
 }
 
-// drop ends the kept session and its forward.
+// drop ends the kept sessions and their forward.
 func (w *webPages) drop() {
-	if w.session != nil {
-		w.session.close()
+	for _, s := range w.sessions {
+		s.close()
 	}
 	if w.forward != nil {
 		closeForward(w.forward)
 	}
-	w.session, w.forward, w.pkg = nil, nil, ""
+	w.sessions, w.forward, w.pkg = nil, nil, ""
 }
 
 func closeForward(f *device.SocketForward) {
@@ -161,11 +188,61 @@ func (w *webPages) page(ctx context.Context) (*webSession, error) {
 		w.drop()
 		return nil, &noPageError{kind: frontAppUnread, err: err}
 	}
-	if w.session != nil && w.pkg == pkg && w.stillOnScreen(ctx) {
-		return w.session, nil
+	found, err := w.pagesOf(ctx, pkg, nil)
+	if err != nil {
+		return nil, err
+	}
+	return found[0].session, found[0].orNil()
+}
+
+// viewPage is the page shown in a view, or why there is none.
+type viewPage struct {
+	session *webSession
+	box     core.Bounds // where an app's WebView says it is, all of it
+	miss    *noPageError
+}
+
+func (p viewPage) orNil() error {
+	if p.miss == nil {
+		return nil
+	}
+	return p.miss
+}
+
+// pagesOf finds the pages of pkg, the app in front: the one on screen when
+// views is empty, else one for each view, at least one of which has a session.
+// Kept sessions are used again when they still are the right ones.
+func (w *webPages) pagesOf(ctx context.Context, pkg string, views []pageView) ([]viewPage, error) {
+	if len(w.sessions) > 0 && w.pkg == pkg {
+		if found := w.stillOnScreen(ctx, views); found != nil {
+			return found, nil
+		}
 	}
 	w.drop()
-	return w.lookUp(ctx, pkg)
+	return w.lookUp(ctx, pkg, views)
+}
+
+// shownPages is the pages on screen in pkg, the app in front: a browser's tab,
+// or all of an app's visible WebViews, the maxPageViews largest at most.
+func (w *webPages) shownPages(ctx context.Context, pkg string) ([]viewPage, error) {
+	found, err := w.pagesOf(ctx, pkg, nil)
+	if err != nil || found[0].session.tab {
+		return found, err
+	}
+	targets, err := pageTargets(ctx, w.forward)
+	if err != nil {
+		return nil, err
+	}
+	shown, _ := visibleWebViews(targets)
+	slices.SortStableFunc(shown, func(a, b *pageTarget) int {
+		return b.box().Width*b.box().Height - a.box().Width*a.box().Height
+	})
+	shown = shown[:min(len(shown), maxPageViews)]
+	found, any := w.openViews(ctx, w.forward, pkg, shown, nil)
+	if !any {
+		return nil, &noPageError{kind: someUnasked, pkg: pkg, pages: len(targets)}
+	}
+	return found, nil
 }
 
 // frontApp reads the package of the app in front.
@@ -187,38 +264,115 @@ func (w *webPages) frontApp(ctx context.Context) (string, error) {
 	return pkg, nil
 }
 
-// stillOnScreen reports whether the kept session's page is still the one on
-// screen: a browser's tab says so itself, and an app's WebView is chosen
-// again, as a larger one may have come up beside it.
-func (w *webPages) stillOnScreen(ctx context.Context) bool {
-	if w.session.tab {
-		visible, err := w.session.visible(ctx)
-		return err == nil && visible
+// stillOnScreen is the kept sessions' pages when they are still the ones on
+// screen, else nil: a browser's tab says so itself, and an app's WebViews are
+// chosen again, as a larger one may have come up beside the old one.
+func (w *webPages) stillOnScreen(ctx context.Context, views []pageView) []viewPage {
+	if tab := w.sessions[0]; tab.tab {
+		if visible, err := tab.visible(ctx); err != nil || !visible {
+			return nil
+		}
+		return tabPages(tab, w.pkg, views)
 	}
 	targets, err := pageTargets(ctx, w.forward)
 	if err != nil {
-		return false
+		return nil
 	}
-	view, described := largestVisibleView(targets)
-	if !described || view == nil || view.ID != w.session.id {
-		return false
+	picked, visible, _ := pickWebViews(targets, views)
+	if visible == 0 {
+		return nil
 	}
-	_, err = w.session.visible(ctx)
-	return err == nil
+	found, any := w.openViews(ctx, w.forward, w.pkg, picked, views)
+	if !any {
+		return nil
+	}
+	return found
 }
 
-// lookUp finds the page on screen in pkg, the app in front, and keeps it.
-func (w *webPages) lookUp(ctx context.Context, pkg string) (*webSession, error) {
+// tabPages gives a browser's tab to the view that shows it: the browser's own
+// page view when there is one, else the first, which is the largest. With the
+// pages of several windows on screen no view gets it: DevTools does not say
+// which window a tab is in, and a tap could land in the other one.
+func tabPages(tab *webSession, pkg string, views []pageView) []viewPage {
+	if len(views) == 0 {
+		return []viewPage{{session: tab}}
+	}
+	at := max(slices.IndexFunc(views, func(v pageView) bool { return v.browser }), 0)
+	found := make([]viewPage, len(views))
+	windows := map[int]bool{}
+	for i, v := range views {
+		found[i].miss = &noPageError{kind: noViewPage, pkg: pkg, view: v.box}
+		if v.browser {
+			windows[v.holder] = true
+		}
+	}
+	if len(windows) > 1 {
+		for i := range found {
+			found[i].miss.kind = twoWindows
+		}
+		return found
+	}
+	found[at] = viewPage{session: tab}
+	return found
+}
+
+// openViews has a session that answers on each picked page, a kept one where
+// there is one, and closes the kept ones that were not picked. any is whether
+// there is one. A kept session that does not answer gives no page at all: the
+// app is then looked up again.
+func (w *webPages) openViews(ctx context.Context, forward *device.SocketForward, pkg string, picked []*pageTarget, views []pageView) (found []viewPage, any bool) {
+	kept := w.sessions
+	w.sessions = nil
+	found = make([]viewPage, len(picked))
+	for i, target := range picked {
+		if target == nil {
+			found[i].miss = &noPageError{kind: noViewPage, pkg: pkg, view: views[i].box}
+			continue
+		}
+		found[i].box = target.box()
+		if at := slices.IndexFunc(kept, func(s *webSession) bool { return s.id == target.ID }); at >= 0 {
+			session := kept[at]
+			kept = slices.Delete(kept, at, at+1)
+			w.sessions = append(w.sessions, session)
+			if _, err := session.visible(ctx); err != nil {
+				w.sessions = append(w.sessions, kept...)
+				return nil, false
+			}
+			found[i].session, any = session, true
+			continue
+		}
+		session, _, err := askPage(ctx, forward, target.ID)
+		if err != nil {
+			found[i].miss = &noPageError{kind: someUnasked, pkg: pkg, pages: len(picked), err: err}
+			continue
+		}
+		w.sessions = append(w.sessions, session)
+		found[i].session, any = session, true
+	}
+	for _, s := range kept {
+		s.close()
+	}
+	return found, any
+}
+
+// lookUp finds the pages on screen in pkg, the app in front, and keeps them
+// (see pagesOf).
+func (w *webPages) lookUp(ctx context.Context, pkg string, views []pageView) ([]viewPage, error) {
 	out, err := core.ShellWithin(ctx, w.shell, devToolsSocketsCommand)
 	if err != nil {
 		return nil, &noPageError{kind: socketSilent, socket: "list", err: err}
 	}
 	own, unnamed := devToolsSockets(out, pkg)
+	if len(views) > 0 && !slices.ContainsFunc(views, func(v pageView) bool { return v.browser }) {
+		// An app's WebView has a socket named after its process. One without
+		// a pid is a browser's, which may be frozen and would not answer.
+		unnamed = nil
+	}
 
 	// answered is the outcome of the sockets that are the app's and listed
 	// their pages; silent is the one of a socket that did not answer.
 	var answered, silent *noPageError
-	try := func(socket string, isOwn bool) *webSession {
+	try := func(socket string, isOwn bool) []viewPage {
 		forward, err := w.open(ctx, socket)
 		if err == nil && !isOwn {
 			var owner string
@@ -243,8 +397,8 @@ func (w *webPages) lookUp(ctx context.Context, pkg string) (*webSession, error) 
 			}
 			return nil
 		}
-		session, miss := w.choose(ctx, forward, pkg, targets)
-		if session == nil {
+		found, miss := w.choose(ctx, forward, pkg, targets, views)
+		if found == nil {
 			closeForward(forward)
 			if answered != nil {
 				miss.pages += answered.pages
@@ -254,21 +408,21 @@ func (w *webPages) lookUp(ctx context.Context, pkg string) (*webSession, error) 
 			answered = miss
 			return nil
 		}
-		w.pkg, w.forward, w.session = pkg, forward, session
-		return session
+		w.pkg, w.forward = pkg, forward
+		return found
 	}
 
 	for _, socket := range own {
-		if s := try(socket, true); s != nil {
-			return s, nil
+		if found := try(socket, true); found != nil {
+			return found, nil
 		}
 	}
 	if silent != nil {
 		return nil, silent
 	}
 	for _, socket := range unnamed {
-		if s := try(socket, false); s != nil {
-			return s, nil
+		if found := try(socket, false); found != nil {
+			return found, nil
 		}
 	}
 	switch {
@@ -341,41 +495,94 @@ func (t pageTarget) view() (webViewBox, bool) {
 	return box, true
 }
 
-// largestVisibleView is the visible WebView with the largest area, nil when
-// none is visible. described is false when no target is a WebView.
-func largestVisibleView(targets []pageTarget) (largest *pageTarget, described bool) {
-	area := 0
-	for i, t := range targets {
-		box, ok := t.view()
-		if !ok {
-			continue
-		}
-		described = true
-		if box.Visible && box.Width*box.Height > area {
-			area = box.Width * box.Height
-			largest = &targets[i]
-		}
-	}
-	return largest, described
+// box is where the target's WebView is on the screen, with what is out of view.
+func (t pageTarget) box() core.Bounds {
+	view, _ := t.view()
+	return core.Bounds{X: view.ScreenX, Y: view.ScreenY, Width: view.Width, Height: view.Height}
 }
 
-// choose returns a session on the page on screen among targets, or why there
-// is none.
-func (w *webPages) choose(ctx context.Context, forward *device.SocketForward, pkg string, targets []pageTarget) (*webSession, *noPageError) {
+// visibleWebViews is the targets that are an app's WebViews on screen.
+// described is false when no target is a WebView.
+func visibleWebViews(targets []pageTarget) (shown []*pageTarget, described bool) {
+	for i, t := range targets {
+		box, ok := t.view()
+		described = described || ok
+		if box.Visible && box.Width*box.Height > 0 {
+			shown = append(shown, &targets[i])
+		}
+	}
+	return shown, described
+}
+
+// pickWebViews chooses among an app's WebViews by what they say of
+// themselves. With no views it picks the visible one with the largest area.
+// Otherwise it picks for each view the visible one that covers the most of it,
+// at least half; one view and one visible WebView belong together. picked is
+// nil where there is none. visible is how many are, and described is false
+// when no target is a WebView.
+func pickWebViews(targets []pageTarget, views []pageView) (picked []*pageTarget, visible int, described bool) {
+	picked = make([]*pageTarget, max(len(views), 1))
+	shown, described := visibleWebViews(targets)
+	boxes := make([]core.Bounds, len(shown))
+	for i, t := range shown {
+		boxes[i] = t.box()
+	}
+	best := func(measure func(core.Bounds) int, least int) *pageTarget {
+		at := -1
+		for i, box := range boxes {
+			if shown[i] != nil && measure(box) >= least {
+				at, least = i, measure(box)+1
+			}
+		}
+		if at < 0 {
+			return nil
+		}
+		target := shown[at]
+		shown[at] = nil
+		return target
+	}
+	switch {
+	case len(views) == 0:
+		picked[0] = best(func(b core.Bounds) int { return b.Width * b.Height }, 1)
+	case len(views) == 1 && len(boxes) == 1:
+		picked[0] = shown[0]
+	default:
+		for i, v := range views {
+			picked[i] = best(func(b core.Bounds) int { return overlap(b, v.box) }, (v.box.Width*v.box.Height+1)/2)
+		}
+	}
+	return picked, len(boxes), described
+}
+
+// overlap is the area two boxes share.
+func overlap(a, b core.Bounds) int {
+	w := min(a.X+a.Width, b.X+b.Width) - max(a.X, b.X)
+	h := min(a.Y+a.Height, b.Y+b.Height) - max(a.Y, b.Y)
+	return max(w, 0) * max(h, 0)
+}
+
+// choose returns the pages on screen among targets (see pagesOf), or why
+// there is none.
+func (w *webPages) choose(ctx context.Context, forward *device.SocketForward, pkg string, targets []pageTarget, views []pageView) ([]viewPage, *noPageError) {
 	miss := &noPageError{kind: noneVisible, pkg: pkg, pages: len(targets)}
-	view, described := largestVisibleView(targets)
+	picked, visible, described := pickWebViews(targets, views)
 	if !described {
-		return w.chooseTab(ctx, forward, targets, miss)
+		tab, miss := w.chooseTab(ctx, forward, targets, miss)
+		if tab == nil {
+			return nil, miss
+		}
+		w.sessions = []*webSession{tab}
+		return tabPages(tab, pkg, views), nil
 	}
-	if view == nil {
+	if visible == 0 {
 		return nil, miss
 	}
-	session, _, err := askPage(ctx, forward, view.ID)
-	if err != nil {
-		miss.kind, miss.err = someUnasked, err
-		return nil, miss
+	found, any := w.openViews(ctx, forward, pkg, picked, views)
+	if !any {
+		found[0].miss.pages = len(targets)
+		return nil, found[0].miss
 	}
-	return session, nil
+	return found, nil
 }
 
 // chooseTab asks a browser's tabs, most recently focused first, whether they

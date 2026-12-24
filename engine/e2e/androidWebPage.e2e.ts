@@ -1,6 +1,7 @@
-// Web pages on a physical Android phone, end to end: evalWebViewScript and
-// runWebViewScript in Chrome's tab on screen and in an app's WebView, driven
-// through this repository's JavaScript client (npm/maestro-d) and a hub.
+// Web pages on a physical Android phone, end to end: evalWebViewScript,
+// runWebViewScript, and queries, taps and typing by text, in Chrome's tab on
+// screen and in an app's WebView, driven through this repository's JavaScript
+// client (npm/maestro-d) and a hub.
 //
 // Like hubMesh.e2e.ts the script stands alone: Node strips its types (Node
 // 22.18 or later runs a .ts file as is), or run it with `npx tsx`. Run it on
@@ -28,6 +29,26 @@
 //       setWebContentsDebuggingEnabled.
 //   W5. On the home screen, a failure at the step's timeout with the reason;
 //       then a step whose page comes on screen 2 s after it starts.
+//   W6. In Chrome, the page's text is found, a button is tapped by its text,
+//       and the text that goes away is no longer visible. With
+//       MAESTRO_D_SCREENSHOTS=<dir>, a screenshot of the page after the tap.
+//   W7. A small target at each end of the page is tapped with the toolbar
+//       shown, hidden by scrolling, the keyboard up, the page pinch-zoomed,
+//       and in landscape.
+//   W8. A row below the fold, a match below another and by index and id, links
+//       in a heading and a paragraph, and a count.
+//   W9. Typing into a field found by its placeholder and into a password
+//       field; the hierarchy has the page's text and not the password. Text
+//       goes in after a value longer than its field, and is erased whole.
+//   W10. The test app's WebView: found and tapped by text.
+//   W11. The same steps on Android Settings, with the median time of each, to
+//       compare the build under test with another one's.
+//   W12. A page that does not answer is never "not visible", and the
+//       hierarchy is then the native one.
+//   W14. A page of 50,000 nodes, at its end. The hub's log has the time of
+//       each read ("web page: ... read in").
+//
+// W13 is hubMesh.e2e.ts on Android Settings.
 //
 // Chrome must be past its first-run screens on the phone.
 //
@@ -36,7 +57,7 @@
 // its answer, never the hub's token, and the script exits 1 when one fails.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -57,6 +78,7 @@ const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const pageFile = path.join(repoRoot, 'e2e', 'testdata', 'webPage', 'index.html')
 const chrome = 'com.android.chrome'
 const testApp = 'app.edge.mason.webviewapp'
+const settings = 'com.android.settings'
 
 function required(key: string): string {
   const value = process.env[key]
@@ -119,7 +141,14 @@ interface Bench {
   /** A directory for the run's own files. */
   dir: string
   /** The events the page posted. */
-  events: unknown[]
+  events: PageEvent[]
+}
+/** A click, as the page tells of it. */
+interface PageEvent {
+  type: string
+  page: string
+  target: string
+  trusted: boolean
 }
 
 async function evaluate(dev: MaestroDevice, script: string, timeout?: number): Promise<unknown> {
@@ -163,8 +192,8 @@ async function tabs(): Promise<Tab[]> {
 }
 
 /** Opens the fixture in a new tab of Chrome and waits until it has loaded. */
-async function openInChrome(bench: Bench, name: string): Promise<string> {
-  const url = bench.page(name)
+async function openInChrome(bench: Bench, name: string, query = ''): Promise<string> {
+  const url = bench.page(name) + query
   await answer(`openLink ${JSON.stringify({ link: url, appId: chrome })}`, async () =>
     await bench.dev.openLink({ link: url, appId: chrome }))
   const deadline = Date.now() + 20_000
@@ -178,6 +207,96 @@ async function openInChrome(bench: Bench, name: string): Promise<string> {
     await sleep(500)
   }
   return url
+}
+
+type StepName =
+  | 'assertNotVisible'
+  | 'assertScreenshot'
+  | 'assertVisible'
+  | 'eraseText'
+  | 'inputText'
+  | 'scrollUntilVisible'
+  | 'setOrientation'
+  | 'tapOn'
+/** Runs one step by its name, and returns how long it took. */
+async function step(bench: Bench, name: StepName, params: Record<string, unknown>): Promise<number> {
+  const t0 = Date.now()
+  await answer(`${name} ${JSON.stringify(params)}`, async () => await bench.dev[name](params))
+  return Date.now() - t0
+}
+
+/** Taps, and checks that the page got one real click, on the element with that id. */
+async function click(bench: Bench, target: string, params: Record<string, unknown>): Promise<void> {
+  bench.events.length = 0
+  await step(bench, 'tapOn', params)
+  for (const deadline = Date.now() + 5000; bench.events.length === 0 && Date.now() < deadline; ) await sleep(50)
+  await sleep(200)
+  const got = bench.events.map(({ target, trusted }) => ({ target, trusted }))
+  assert.deepEqual(got, [{ target, trusted: true }], `the page got ${JSON.stringify(got)}`)
+}
+
+/** The page's answer to a script that returns an object. */
+async function ask<T>(bench: Bench, script: string): Promise<T> {
+  return JSON.parse(String(await evaluate(bench.dev, script))) as T
+}
+
+/** What the page says of its visible part, once it no longer changes. */
+interface Sight {
+  scale: number
+  width: number
+  height: number
+  innerHeight: number
+}
+async function settled(bench: Bench): Promise<Sight> {
+  const read = async (): Promise<Sight> => await ask<Sight>(bench, 'return placeEdges()')
+  let last = await read()
+  for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
+    await sleep(700)
+    const now = await read()
+    if (JSON.stringify(now) === JSON.stringify(last)) return now
+    last = now
+  }
+  throw new Error('the page does not come to rest')
+}
+/** Taps the small target at each end of what is visible of the page. */
+async function clickEdges(bench: Bench): Promise<void> {
+  await click(bench, 'edge-top', { text: 'Near top' })
+  await click(bench, 'edge-bottom', { text: 'Near bottom' })
+}
+
+/** Pinches Chrome's page on screen, past the driver. */
+async function pinch(url: string, scaleFactor: number): Promise<void> {
+  const tab = (await tabs()).find(tab => tab.url === url)
+  assert.ok(tab)
+  const port = await adb('forward', 'tcp:0', 'localabstract:chrome_devtools_remote')
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${tab.id}`)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the pinch got no answer')), 20_000)
+      socket.onerror = () => reject(new Error('no connection to the page for the pinch'))
+      socket.onopen = () => {
+        const params = { x: 200, y: 300, scaleFactor, relativeSpeed: 400, gestureSourceType: 'touch' }
+        say(`$ Input.synthesizePinchGesture ${JSON.stringify(params)}`)
+        socket.send(JSON.stringify({ id: 1, method: 'Input.synthesizePinchGesture', params }))
+      }
+      socket.onmessage = event => {
+        const reply = JSON.parse(String(event.data)) as { id?: number; error?: { message: string } }
+        if (reply.id !== 1) return
+        clearTimeout(timer)
+        if (reply.error == null) resolve()
+        else reject(new Error(reply.error.message))
+      }
+    })
+  } finally {
+    socket.close()
+    await adb('forward', '--remove', `tcp:${port}`)
+  }
+}
+
+/** Starts Android's Settings at its first screen. */
+async function openSettings(): Promise<void> {
+  await shell(`am force-stop ${settings}`)
+  await shell(`am start -W -a android.settings.SETTINGS -p ${settings}`)
 }
 
 async function removeTestApp(): Promise<void> {
@@ -298,6 +417,191 @@ const scenarios: Record<string, { title: string; run: (bench: Bench) => Promise<
       ])
       assert.equal(got, 'Mason web page: later')
     }
+  },
+  W6: {
+    title: "queries and a tap by text in Chrome's page",
+    async run(bench) {
+      await openInChrome(bench, 'queries')
+      const ms = await step(bench, 'assertVisible', { text: 'No click yet' })
+      assert.ok(ms < 3000, `assertVisible took ${ms} ms`)
+      await click(bench, 'press', { text: 'Press here' })
+      await step(bench, 'assertVisible', { text: 'Clicked press' })
+      await step(bench, 'assertNotVisible', { text: 'No click yet' })
+      const shots = optional('MAESTRO_D_SCREENSHOTS')
+      if (shots != null) {
+        await mkdir(shots, { recursive: true })
+        await writeFile(path.join(shots, 'W6.png'), await bench.dev.screenshot())
+      }
+    }
+  },
+  W7: {
+    title: "a target at each end of Chrome's page",
+    async run(bench) {
+      const url = await openInChrome(bench, 'edges')
+      say('the toolbar shown')
+      const shown = await settled(bench)
+      await clickEdges(bench)
+
+      say('the toolbar hidden by scrolling')
+      for (let i = 0; i < 3; i++) await answer('scroll', async () => await bench.dev.scroll())
+      const hidden = await settled(bench)
+      assert.ok(hidden.innerHeight > shown.innerHeight, 'the toolbar is not hidden')
+      await clickEdges(bench)
+
+      say('the keyboard up')
+      await openInChrome(bench, 'edges with the keyboard')
+      await step(bench, 'inputText', { id: 'field', text: 'abc' })
+      const typing = await settled(bench)
+      assert.ok(typing.height < shown.height - 100, 'the keyboard is not up')
+      await clickEdges(bench)
+      const still = await settled(bench)
+      assert.ok(still.height < shown.height - 100, 'the keyboard went away')
+      await answer('hideKeyboard', async () => await bench.dev.hideKeyboard())
+
+      say('the page zoomed')
+      const zoomed = await openInChrome(bench, 'edges zoomed')
+      await pinch(zoomed, 2)
+      const near = await settled(bench)
+      assert.ok(near.scale > 1.5, `the page's scale is ${near.scale}`)
+      await clickEdges(bench)
+      assert.notEqual(zoomed, url)
+
+      say('landscape')
+      try {
+        await openInChrome(bench, 'edges in landscape')
+        await step(bench, 'setOrientation', { orientation: 'LANDSCAPE' })
+        await sleep(1500)
+        const wide = await settled(bench)
+        assert.ok(wide.width > wide.height, 'the page is not in landscape')
+        await clickEdges(bench)
+      } finally {
+        await step(bench, 'setOrientation', { orientation: 'PORTRAIT' })
+        await sleep(1500)
+      }
+    }
+  },
+  W8: {
+    title: 'scrolling, relations, indexes, ids and counts in a page',
+    async run(bench) {
+      await openInChrome(bench, 'finding')
+      await evaluate(bench.dev, "document.getElementById('cards').scrollIntoView()")
+      await sleep(500)
+      await step(bench, 'assertVisible', { text: 'Choose', count: '3' })
+      await click(bench, 'choose-beta', { text: 'Choose', below: { text: 'Beta' } })
+      await click(bench, 'choose-gamma', { text: 'Choose', index: '2' })
+      await click(bench, 'choose-alpha', { id: 'choose-alpha' })
+      await evaluate(bench.dev, "document.getElementById('headline').scrollIntoView({ block: 'center' })")
+      await sleep(500)
+      await click(bench, 'headline', { text: 'Read the headline' })
+      await click(bench, 'terms', { text: 'Terms of use' })
+      await step(bench, 'scrollUntilVisible', { element: { text: 'Row 45' } })
+      await click(bench, 'row-45', { text: 'Row 45' })
+    }
+  },
+  W9: {
+    title: 'typing into a page, and a password',
+    async run(bench) {
+      await openInChrome(bench, 'typing')
+      await click(bench, 'field', { text: 'Your name' })
+      await step(bench, 'inputText', { text: 'Ann Lee 42' })
+      const password = 'n0t-in-the-tree'
+      await step(bench, 'inputText', { id: 'secret', text: password })
+      const held = await ask<string[]>(bench, "return ['field', 'secret'].map(id => document.getElementById(id).value)")
+      assert.deepEqual(held, ['Ann Lee 42', password])
+      const raw = String(await bench.dev.hierarchyRaw())
+      const tree = JSON.stringify(await bench.dev.hierarchy())
+      for (const text of [raw, tree]) {
+        assert.ok(text.includes('Ann Lee 42'), "the hierarchy has not the page's text")
+        assert.ok(!text.includes(password), 'the password is in the hierarchy')
+      }
+      say(`the hierarchy (${raw.length} characters) has the page's text and not the password`)
+
+      // The tap lands in the middle of the value.
+      const long = 'somebody.with.quite.a.long.name@example.com'
+      const value = async (): Promise<unknown> => await evaluate(bench.dev, "return document.getElementById('field').value")
+      for (const type of ['text', 'email']) {
+        await evaluate(bench.dev, `Object.assign(document.getElementById('field'), ${JSON.stringify({ type, value: long })}).blur()`)
+        await step(bench, 'inputText', { id: 'field', text: '.42' })
+        assert.equal(await value(), `${long}.42`)
+        await step(bench, 'tapOn', { id: 'field' })
+        await step(bench, 'eraseText', {})
+        assert.equal((await value()) ?? '', '')
+      }
+    }
+  },
+  W10: {
+    title: "queries and a tap by text in an app's WebView",
+    async run(bench) {
+      await installTestApp()
+      await startTestApp(bench, 'app queries', true)
+      await step(bench, 'assertVisible', { text: 'No click yet' })
+      await click(bench, 'press', { text: 'Press here' })
+      await step(bench, 'assertVisible', { text: 'Clicked press' })
+      await step(bench, 'assertNotVisible', { text: 'No click yet' })
+    }
+  },
+  W11: {
+    title: 'the same steps in Settings',
+    async run(bench) {
+      const times: Record<string, number[]> = {}
+      const timed = async (label: string, name: StepName, params: Record<string, unknown>): Promise<void> => {
+        ;(times[label] ??= []).push(await step(bench, name, params))
+      }
+      for (let round = 1; round <= 5; round++) {
+        await openSettings()
+        await timed('assertVisible', 'assertVisible', { text: 'Network & internet' })
+        await timed('assertNotVisible', 'assertNotVisible', { text: 'No such setting' })
+        await timed('scrollUntilVisible', 'scrollUntilVisible', { element: { text: 'About phone' } })
+        await timed('tapOn', 'tapOn', { text: 'About phone' })
+        await timed('assertVisible after a tap', 'assertVisible', { text: 'Device name' })
+        const baseline = path.join(bench.dir, `settings-${round}.png`)
+        await sleep(1500)
+        await writeFile(baseline, await bench.dev.screenshot())
+        await timed('assertScreenshot with a mask', 'assertScreenshot', {
+          path: baseline,
+          mask: [{ text: 'Device name' }],
+          thresholdPercentage: '95'
+        })
+      }
+      const median = (all: number[]): number => all.toSorted((a, b) => a - b)[Math.floor(all.length / 2)]
+      for (const [label, all] of Object.entries(times)) say(`median of ${label}: ${median(all)} ms (${all.join(', ')})`)
+      await shell(`am force-stop ${settings}`)
+    }
+  },
+  W12: {
+    title: 'a page that does not answer',
+    async run(bench) {
+      await openInChrome(bench, 'stalled')
+      await step(bench, 'assertVisible', { text: 'No click yet' })
+      const native = String(await bench.dev.hierarchyRaw())
+      assert.ok(native.includes('No click yet'))
+      await evaluate(bench.dev, 'stall(8000)')
+      await sleep(400)
+      const stalled = await failure(async () => await step(bench, 'assertNotVisible', { text: 'No click yet', timeout: 4000 }))
+      assert.match(stalled.message, /could not be read: .*did not answer/)
+      const during = String(await bench.dev.hierarchyRaw())
+      assert.ok(during.includes('compositor_view_holder') && !during.includes('No click yet'), 'the hierarchy is not the native one')
+      say(`the hierarchy is the native tree (${during.length} characters, ${native.length} with the page)`)
+      await sleep(5000)
+      await step(bench, 'assertVisible', { text: 'No click yet' })
+    }
+  },
+  W14: {
+    title: 'a page of 50,000 nodes at its end',
+    async run(bench) {
+      await openInChrome(bench, 'large', '&nodes=50000')
+      const nodes = await evaluate(bench.dev, "return document.querySelectorAll('*').length")
+      say(`the page has ${String(nodes)} elements`)
+      await evaluate(bench.dev, 'scrollTo(0, 1e9)')
+      await sleep(1000)
+      await step(bench, 'assertVisible', { text: 'The last row' })
+      await click(bench, 'last-row', { text: 'The last row' })
+      await step(bench, 'assertNotVisible', { text: 'Nowhere in the page' })
+      await evaluate(bench.dev, 'scrollBy(0, -5 * innerHeight)')
+      await sleep(1000)
+      await step(bench, 'scrollUntilVisible', { element: { text: 'The last row' }, timeout: 60000 })
+      await click(bench, 'last-row', { text: 'The last row' })
+    }
   }
 }
 
@@ -309,7 +613,7 @@ async function main(): Promise<void> {
   const client = (await import(pathToFileURL(path.join(clientRoot, 'dist', 'esm', 'index.js')).href)) as Client
   const md = await client.MaestroD.connect({ hub, token })
   const dir = await mkdtemp(path.join(tmpdir(), 'androidWebPage-'))
-  const events: unknown[] = []
+  const events: PageEvent[] = []
   const html = await readFile(pageFile)
   const server = createServer((req, res) => {
     if (req.method === 'POST' && req.url === '/event') {
@@ -317,7 +621,7 @@ async function main(): Promise<void> {
       req.setEncoding('utf8')
       req.on('data', chunk => (body += chunk))
       req.on('end', () => {
-        events.push(JSON.parse(body))
+        events.push(JSON.parse(body) as PageEvent)
         say(`  page event ${body}`)
         res.writeHead(204).end()
       })

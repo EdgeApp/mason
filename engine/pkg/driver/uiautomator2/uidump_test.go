@@ -384,8 +384,8 @@ func TestPageSourceCallersUseTheFallback(t *testing.T) {
 			t.Errorf("lookup = %+v, %v", info, err)
 		}
 	})
-	t.Run("findElementByPageSourceOnceInternal", func(t *testing.T) {
-		info, err := newDriver(t).findElementByPageSourceOnceInternal(flow.Selector{Text: "Sounds and vibration"})
+	t.Run("searchScreen", func(t *testing.T) {
+		info, err := newDriver(t).searchScreen(flow.Selector{Text: "Sounds and vibration"}, true)
 		if err != nil || info == nil {
 			t.Errorf("lookup = %+v, %v", info, err)
 		}

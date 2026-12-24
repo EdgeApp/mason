@@ -112,6 +112,7 @@ func (s *fakeSocket) servePage(ctx context.Context, w http.ResponseWriter, r *ht
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(1 << 20) // the page's script is longer than the default
 	s.update(func() { s.conns = append(s.conns, conn) })
 	for {
 		_, data, err := conn.Read(ctx)
@@ -122,6 +123,7 @@ func (s *fakeSocket) servePage(ctx context.Context, w http.ResponseWriter, r *ht
 			ID     int `json:"id"`
 			Params struct {
 				Expression string `json:"expression"`
+				Function   string `json:"functionDeclaration"`
 			} `json:"params"`
 		}
 		if json.Unmarshal(data, &req) != nil {
@@ -140,6 +142,7 @@ func (s *fakeSocket) servePage(ctx context.Context, w http.ResponseWriter, r *ht
 				fmt.Appendf(nil, `{"id":%d,"result":{"result":{"type":"string","value":%q}}}`, req.ID, state))
 			continue
 		}
+		req.Params.Expression += req.Params.Function
 		s.update(func() { s.scripts = append(s.scripts, req.Params.Expression) })
 		if answer == nil {
 			continue
@@ -675,6 +678,58 @@ func TestPage_KeptSession(t *testing.T) {
 	}
 	d.CloseWebPages()
 	New(nil, nil, nil).CloseWebPages()
+}
+
+// An app's session is kept while its WebView goes off screen, or away.
+func TestPage_KeptWebViewHidden(t *testing.T) {
+	for name, hide := range map[string]func(*fakeSocket){
+		"hidden": func(s *fakeSocket) { s.pages[0].box = webView("1", false, 900, 900).box },
+		"gone":   func(s *fakeSocket) { s.pages = nil },
+	} {
+		page := webView("1", true, 900, 900)
+		page.answer = answers(`"ran"`)
+		p, s := shopPhone(t, page)
+		d := p.driver(t)
+		mustPage(t, d, "1")
+		shown := *page
+		show := func() { again := shown; s.pages = []*fakePage{&again} }
+		s.update(func() { hide(s) })
+		mustMiss(t, d, noneVisible)
+		if n := p.openForwards(); n != 0 {
+			t.Errorf("%s: %d forwards left", name, n)
+		}
+
+		// A script waits for the next page.
+		s.update(show)
+		mustPage(t, d, "1")
+		s.update(func() { hide(s) })
+		time.AfterFunc(500*time.Millisecond, func() { s.update(show) })
+		if res := evalWithin(d, 5000); !res.Success || res.Data != "ran" {
+			t.Errorf("%s: %+v", name, res)
+		}
+	}
+}
+
+// With two windows of a browser on screen, no page is put in either's view.
+func TestTabPages_TwoWindows(t *testing.T) {
+	top, bottom := box(0, 0, 1000, 1200), box(0, 1200, 1000, 2000)
+	window := func(at core.Bounds, inside int) string {
+		view := fmt.Sprintf(`<c class="android.widget.FrameLayout" package=%q bounds="[%d,%d][%d,%d]"/>`, chromePkg, at.X, at.Y, at.X+at.Width, at.Y+at.Height)
+		return fmt.Sprintf(`<b class="android.widget.FrameLayout" package=%q resource-id="%s:id/compositor_view_holder" bounds="[%d,%d][%d,%d]">%s</b>`,
+			chromePkg, chromePkg, at.X, at.Y, at.X+at.Width, at.Y+at.Height, strings.Repeat(view, inside))
+	}
+	page := tab("1", "visible")
+	page.answer = reads(func() pageRead { return pageOf(500, 400, textAt("Below", 0, 0, 100, 40)) })
+	p, _ := chromePhone(t, page)
+	d := p.driver(t)
+	screen := d.withPages(`<hierarchy>`+window(top, 1)+window(bottom, 1)+`</hierarchy>`, true)
+	if len(screen.pages) != 0 || screen.unread == nil || !strings.Contains(screen.unread.Error(), "more than one window") {
+		t.Errorf("two windows: %d pages, unread: %v", len(screen.pages), screen.unread)
+	}
+	// Two views of one window are no reason to doubt.
+	if screen := d.withPages(`<hierarchy>`+window(top, 2)+`</hierarchy>`, true); len(screen.pages) != 1 {
+		t.Errorf("one window: unread: %v", screen.unread)
+	}
 }
 
 // A connection whose other end announces a message no process can hold.

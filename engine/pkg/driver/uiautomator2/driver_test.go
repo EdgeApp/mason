@@ -36,10 +36,14 @@ type MockUIA2Client struct {
 	findElementFunc    func(strategy, selector string) (*uiautomator2.Element, error)
 	activeElementFunc  func() (*uiautomator2.Element, error)
 	sourceFunc         func() (string, error)
+	sourceOnceFunc     func(ctx context.Context) (string, error)
 	sendKeyActionsFunc func(text string) error
+	pressKeyFunc       func(keyCode, metaState int) error
 	screenshotFunc     func() ([]byte, error)
+	clickFunc          func(x, y int) error
 
 	// Tracking
+	findElementsCalls   int
 	clickCalls          []struct{ X, Y int }
 	doubleClickCalls    []struct{ X, Y int }
 	longClickCalls      []struct{ X, Y, Duration int }
@@ -84,6 +88,23 @@ func (m *MockUIA2Client) FindElement(strategy, selector string) (*uiautomator2.E
 	return nil, errors.New("element not found")
 }
 
+// FindElements finds by each of the selectors a ";" separates, as the server
+// does.
+func (m *MockUIA2Client) FindElements(strategy, selectors string) ([]*uiautomator2.Element, error) {
+	m.findElementsCalls++
+	var found []*uiautomator2.Element
+	for _, selector := range strings.Split(selectors, ";") {
+		element, err := m.FindElement(strategy, selector)
+		switch {
+		case err == nil:
+			found = append(found, element)
+		case !isNoSuchElement(err):
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
 func (m *MockUIA2Client) ActiveElement() (*uiautomator2.Element, error) {
 	if m.activeElementFunc != nil {
 		return m.activeElementFunc()
@@ -93,6 +114,9 @@ func (m *MockUIA2Client) ActiveElement() (*uiautomator2.Element, error) {
 
 func (m *MockUIA2Client) Click(x, y int) error {
 	m.clickCalls = append(m.clickCalls, struct{ X, Y int }{x, y})
+	if m.clickFunc != nil {
+		return m.clickFunc(x, y)
+	}
 	return m.clickErr
 }
 
@@ -142,7 +166,14 @@ func (m *MockUIA2Client) HideKeyboard() error {
 }
 
 func (m *MockUIA2Client) PressKeyCode(keyCode int) error {
+	return m.PressKeyChord(keyCode, 0)
+}
+
+func (m *MockUIA2Client) PressKeyChord(keyCode, metaState int) error {
 	m.pressKeyCalls = append(m.pressKeyCalls, keyCode)
+	if m.pressKeyFunc != nil {
+		return m.pressKeyFunc(keyCode, metaState)
+	}
 	return m.pressKeyErr
 }
 
@@ -165,6 +196,13 @@ func (m *MockUIA2Client) Source() (string, error) {
 		return m.sourceFunc()
 	}
 	return m.sourceData, m.sourceErr
+}
+
+func (m *MockUIA2Client) SourceOnce(ctx context.Context) (string, error) {
+	if m.sourceOnceFunc != nil {
+		return m.sourceOnceFunc(ctx)
+	}
+	return m.Source()
 }
 
 func (m *MockUIA2Client) GetOrientation() (string, error) {
@@ -1212,15 +1250,30 @@ func TestInputTextEmpty(t *testing.T) {
 	}
 }
 
-func TestInputRandomNoActiveElement(t *testing.T) {
-	client := &MockUIA2Client{}
-	driver := New(client, nil, nil)
-
-	step := &flow.InputRandomStep{Length: 10}
-	result := driver.Execute(step)
-
-	if result.Success {
-		t.Error("expected failure when no active element")
+// With no element that takes text, as over a web page's field, the text goes
+// in as key events.
+func TestInputRandom_KeyEvents(t *testing.T) {
+	refuses := uiautomator2.NewCachedElement("view", "", uiautomator2.ElementRect{})
+	refuses.SetSendKeysFunc(func(string) error { return errors.New("invalid element state: Cannot set the element") })
+	for name, active := range map[string]func() (*uiautomator2.Element, error){
+		"no active element": nil,
+		"it takes no text":  func() (*uiautomator2.Element, error) { return refuses, nil },
+	} {
+		typed := ""
+		client := &MockUIA2Client{activeElementFunc: active}
+		client.sendKeyActionsFunc = func(text string) error { typed += text; return nil }
+		driver := New(client, nil, nil)
+		for _, kind := range []string{"TEXT", "EMAIL", "NUMBER", "PERSON_NAME"} {
+			typed = ""
+			result := driver.Execute(&flow.InputRandomStep{DataType: kind, Length: 10})
+			if !result.Success || typed == "" || result.Data != typed {
+				t.Errorf("%s, %s: %v, typed %q, data %v", name, kind, result.Error, typed, result.Data)
+			}
+		}
+		client.sendKeyActionsFunc = func(string) error { return errors.New("no session") }
+		if result := driver.Execute(&flow.InputRandomStep{Length: 10}); result.Success {
+			t.Errorf("%s: passes with nothing typed", name)
+		}
 	}
 }
 
@@ -1251,7 +1304,7 @@ func TestExecuteAllStepTypes(t *testing.T) {
 		{"InputTextStep_empty", &flow.InputTextStep{Text: ""}, true},
 		{"EraseTextStep", &flow.EraseTextStep{Characters: 1}, false},
 		{"HideKeyboardStep", &flow.HideKeyboardStep{}, false},
-		{"InputRandomStep", &flow.InputRandomStep{Length: 5}, true},
+		{"InputRandomStep", &flow.InputRandomStep{Length: 5}, false},
 		{"ScrollStep", &flow.ScrollStep{Direction: "down"}, false},
 		{"ScrollUntilVisibleStep", &flow.ScrollUntilVisibleStep{Element: flow.Selector{Text: "btn"}}, true},
 		{"SwipeStep", &flow.SwipeStep{Direction: "up"}, false},
@@ -1955,6 +2008,10 @@ func TestInputRandomSendKeysError(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			writeJSON(w, map[string]interface{}{"value": "error"})
 		},
+		"POST /actions": func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]interface{}{"value": "actions failed"})
+		},
 	})
 	defer server.Close()
 
@@ -1965,7 +2022,7 @@ func TestInputRandomSendKeysError(t *testing.T) {
 	result := driver.Execute(step)
 
 	if result.Success {
-		t.Error("expected failure on SendKeys error")
+		t.Error("expected failure when the key events fail too")
 	}
 }
 
