@@ -612,6 +612,29 @@ describe('Snapshots of test machines', function () {
     assert.equal(r.snapshots.get(taken.id).state, 'available')
   })
 
+  it('stops waiting for a machine that takes the connection and never answers when its signal aborts', async () => {
+    const r = rig()
+    const id = await machine(r)
+    r.relay.database.db
+      .prepare("UPDATE test_machines SET state='snapshotting' WHERE id=?")
+      .run(id)
+    r.relay.fake(id).mute = true
+    r.relay.fake(id).drop()
+    r.relay.onward.close(id)
+    const stop = new AbortController()
+    const resumed = r.relay.machines.resume(id, 'ready', {
+      waitSsh: true,
+      signal: stop.signal,
+    })
+    await r.relay.until(() => r.relay.onward.has(id), 'the handshake')
+    const from = Date.now()
+    stop.abort()
+    assert.equal(await resumed, 'stopped')
+    // Not only once the handshake times out, after 20 s.
+    assert(Date.now() - from < 5000, 'the handshake went on')
+    assert.equal(machineState(r, id), 'snapshotting')
+  })
+
   it('goes on past a failing sync, one killed at its timeout and one whose channel never closes', async () => {
     const r = rig()
     const id = await machine(r)

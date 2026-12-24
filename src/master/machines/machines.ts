@@ -2061,6 +2061,9 @@ export class TestMachines extends EventEmitter {
       if (stopped()) return 'stopped'
       const row = this.row(id)
       if (row == null || !isHeld(row.state)) return 'gone'
+      // An abort ends a handshake the machine never answers.
+      const giveUp = (): void => this.options.onward.close(id)
+      options.signal?.addEventListener('abort', giveUp, { once: true })
       try {
         await this.options.onward.use(this.target(row), async () => {})
         if (stopped()) return 'stopped'
@@ -2068,6 +2071,8 @@ export class TestMachines extends EventEmitter {
       } catch (error) {
         if (stopped()) return 'stopped'
         this.lastFailure.set(id, (error as Error).message)
+      } finally {
+        options.signal?.removeEventListener('abort', giveUp)
       }
       if (this.now() >= deadline)
         return write(

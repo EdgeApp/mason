@@ -3,9 +3,11 @@ import { mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { connect, createServer, type Socket } from 'node:net'
+import { Duplex, PassThrough } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, it } from 'mocha'
 import { FakeMachine } from '../../test/fakeMachine.js'
+import { SilentPeer } from '../../test/silentPeer.js'
 import type { CloudAccount } from '../cloud/accounts.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 import {
@@ -376,6 +378,200 @@ describe('Test machines', function () {
       onward.closeAll()
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => proxy.close(resolve))
+      await machine.close()
+    }
+  })
+
+  it('lets go of a connection to a machine that is gone without closing its side', async () => {
+    const { machine, target: direct } = await onwardMachine()
+    const peer = new SilentPeer(machine.port)
+    await peer.listen()
+    const target: OnwardTarget = {
+      ...direct,
+      reach: { kind: 'inbound', host: '127.0.0.1', port: peer.port },
+    }
+    // When its last user is done, after the time it has to close.
+    const quick = new OnwardConnections({ lingerMs: 100 })
+    assert.equal(
+      await quick.use(target, async (client) => await run(client, 'echo a')),
+      'a\n',
+    )
+    await peer.released()
+    const onward = new OnwardConnections()
+    try {
+      // When the machine's connection is closed under its user.
+      const held = onward.use(
+        target,
+        async (client) =>
+          await new Promise<void>((resolve) => {
+            client.once('close', () => resolve())
+            onward.close(target.id)
+          }),
+      )
+      await held
+      await peer.released()
+      // When its login fails.
+      await assert.rejects(
+        onward.use(
+          { ...target, machineKey: sshKeyPair().private },
+          async () => {},
+        ),
+        (error: OnwardError) => error.kind === 'auth',
+      )
+      await peer.released()
+      // When all are closed, within that time.
+      await onward.use(target, async () => {})
+      onward.closeAll()
+      await peer.released()
+      assert.equal(peer.connections, 4)
+    } finally {
+      onward.closeAll()
+      peer.close()
+      await machine.close()
+    }
+  })
+
+  it('sends what is still queued for the machine once the last user is done', async () => {
+    const { machine, target: direct } = await onwardMachine()
+    let received = 0
+    const sink = createServer((socket) => {
+      socket.on('error', () => undefined)
+      socket.on('data', (data) => (received += data.length))
+    })
+    await new Promise<void>((resolve) => sink.listen(0, '127.0.0.1', resolve))
+    // The way to the machine, which can stop taking bytes.
+    let way!: Socket
+    const proxy = createServer((socket) => {
+      way = socket
+      const up = connect(machine.port, '127.0.0.1')
+      for (const side of [socket, up]) side.on('error', () => undefined)
+      socket.pipe(up).pipe(socket)
+    })
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+    const port = (server: typeof sink): number =>
+      (server.address() as { port: number }).port
+    const onward = new OnwardConnections()
+    try {
+      await onward.use(
+        {
+          ...direct,
+          reach: { kind: 'inbound', host: '127.0.0.1', port: port(proxy) },
+        },
+        async (client) => {
+          const channel = await new Promise<Duplex>((resolve, reject) =>
+            client.forwardOut(
+              '127.0.0.1',
+              0,
+              '127.0.0.1',
+              port(sink),
+              (error, opened) =>
+                error == null ? resolve(opened) : reject(error),
+            ),
+          )
+          way.pause()
+          channel.write(Buffer.alloc(1_500_000))
+          await delay(50)
+        },
+      )
+      await delay(50)
+      way.resume()
+      await until(() => received === 1_500_000, 'the whole upload')
+    } finally {
+      onward.closeAll()
+      way.destroy()
+      proxy.close()
+      sink.close()
+      await machine.close()
+    }
+  })
+
+  it('ends a connection whose machine closed only its side of the stream', async () => {
+    const { machine, target } = await onwardMachine()
+    const stream = new Duplex({
+      read: (): void => undefined,
+      write: (_chunk, _encoding, done): void => done(),
+    })
+    const onward = new OnwardConnections()
+    const used = assert.rejects(
+      onward.use(
+        { ...target, reach: { kind: 'tunnel', stream: async () => stream } },
+        async () => {},
+      ),
+      (error: OnwardError) => error.kind === 'unreachable',
+    )
+    stream.push('SSH-2.0-gone\r\n')
+    stream.push(null)
+    await until(() => stream.readableEnded, 'the machine’s end')
+    onward.close(target.id)
+    await used
+    assert.equal(stream.destroyed, true)
+    await machine.close()
+  })
+
+  it('ends a connection that is still opening when it is closed, and opens none once all are', async () => {
+    const { machine, target: direct } = await onwardMachine()
+    // A machine that takes the connection and never answers.
+    let taken = 0
+    const mute = createServer((socket) => {
+      taken++
+      socket.on('error', () => undefined)
+    })
+    await new Promise<void>((resolve) => mute.listen(0, '127.0.0.1', resolve))
+    const onward = new OnwardConnections()
+    const closed = (error: OnwardError): boolean => error.kind === 'unreachable'
+    try {
+      const shaking = assert.rejects(
+        onward.use(
+          {
+            ...direct,
+            reach: {
+              kind: 'inbound',
+              host: '127.0.0.1',
+              port: (mute.address() as { port: number }).port,
+            },
+          },
+          async () => {},
+        ),
+        closed,
+      )
+      await until(() => taken === 1, 'the handshake')
+      const from = Date.now()
+      onward.close(direct.id)
+      await shaking
+      // Not only once the handshake times out, after 20 s.
+      assert(Date.now() - from < 5000, 'the handshake went on')
+      // One whose stream comes after the close never connects.
+      let arrive!: (stream: Duplex) => void
+      const opening = assert.rejects(
+        onward.use(
+          {
+            ...direct,
+            reach: {
+              kind: 'tunnel',
+              stream: async () =>
+                await new Promise<Duplex>((resolve) => (arrive = resolve)),
+            },
+          },
+          async () => {},
+        ),
+        closed,
+      )
+      onward.close(direct.id)
+      const stream = new PassThrough()
+      arrive(stream)
+      await opening
+      assert.equal(stream.destroyed, true)
+      assert.equal(onward.has(direct.id), false)
+      // Once all are closed, no other opens.
+      onward.closeAll()
+      await assert.rejects(
+        onward.use(direct, async () => {}),
+        closed,
+      )
+      assert.equal(machine.connections, 0)
+    } finally {
+      onward.closeAll()
+      mute.close()
       await machine.close()
     }
   })
