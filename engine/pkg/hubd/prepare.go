@@ -192,8 +192,9 @@ type preparer struct {
 	mu   sync.Mutex
 	recs map[string]*prepState
 	// faults is each iPhone's preparations still to fail with an injected
-	// destination fault (prepare_fault.go), in memory only; under mu.
-	faults map[string]int
+	// destination fault, and attachFaults each Apple device's attaches
+	// (prepare_fault.go), in memory only; under mu.
+	faults, attachFaults map[string]int
 	// episodes are the iPhones' USB recovery episodes, by UDID; recovering
 	// is set while a recovery runs on this worker, and lastRecovery is when
 	// the last one started (prepare_reenumerate.go). Under mu.
@@ -417,14 +418,15 @@ func (p *preparer) shareChanged(d daemon.DeviceInfo, shared bool) {
 // unshareLocked ends the want of a CoreDevice reset of id, which is no
 // longer shared: nothing prepares it after a reset. Its episode stays; a
 // later failure once it is shared again wants the reset again. Its
-// destination failure is forgotten, so it leaves the wedge
-// (prepare_wedge.go). The caller holds p.mu and refreshes the reset's
+// destination failure and its attach mark are forgotten, so it leaves the
+// wedge (prepare_wedge.go). The caller holds p.mu and refreshes the reset's
 // state.
 func (p *preparer) unshareLocked(id string) {
 	if ep := p.episodes[id]; ep != nil {
 		ep.wantsReset = false
 	}
 	p.noteSuccessLocked(id)
+	delete(p.cd.marks, id)
 }
 
 // drop forgets id's record, cancelling a run in flight and ending its hold.
@@ -550,10 +552,11 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 		setSince(rec, daemon.PrepFailed, now)
 		rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepFailed, daemon.PrepStepWDA, oneLineReason(res.wdaErr.Error()), p.failedRetryLocked(id, now, dest), nil
 		rec.destination, rec.failedAt = dest, now
-		if ep := p.episodes[id]; ep != nil && ep.attempts >= usbAttemptsMax && !ep.inFlight {
+		if ep := p.episodes[id]; ep != nil && (ep.attempts >= usbAttemptsMax || ep.notUSB) && !ep.inFlight {
 			// Only a destination failure wants the reset: a locked or
 			// untrusted phone, or one with Developer Mode off, is not
-			// one a restart of CoreDeviceService can fix.
+			// one a restart of CoreDeviceService can fix. A phone on the
+			// network only wants it at once: no re-enumeration reaches it.
 			ep.wantsReset = dest
 		}
 		// The same holds for the wedge: a destination failure counts
@@ -1162,11 +1165,17 @@ func (p *preparer) addresses() []net.IP {
 // address, whatever its record holds: the recovery prepares it, so the
 // listing, its Retry and a lease's 409 agree. So is an iPhone that
 // appeared during a CoreDevice reset (state ""), which the reset prepares.
+// A device with no record and an attach mark is failed (webdriveragent)
+// since its attach failed, and not leasable.
 func (p *preparer) view(id string) (prep *daemon.DevicePrep, addr *daemon.DeviceAddress, leasable, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rec := p.recs[id]
 	if rec == nil {
+		if prep := p.markPrepLocked(id); prep != nil {
+			// An Apple device whose attach failed on its destination.
+			return prep, nil, false, true
+		}
 		return nil, nil, true, false
 	}
 	since := rfc3339(rec.since)
@@ -1212,10 +1221,15 @@ func (s *Server) prepOf(id string) (prep *daemon.DevicePrep, probing bool) {
 }
 
 // prepRefusal is the lease gate's answer for a device that preparation
-// keeps from a lease: 409 while it is re-enumerating on USB, preparing or
-// failed (or, in the moment a read takes its hold, being read); nil
-// otherwise.
+// keeps from a lease: DEVICE_ERROR while it carries an attach mark, 409
+// while it is re-enumerating on USB, preparing or failed (or, in the
+// moment a read takes its hold, being read); nil otherwise.
 func (s *Server) prepRefusal(id string) *daemon.Error {
+	if s.prep != nil {
+		if e := s.prep.markRefusal(id); e != nil {
+			return e
+		}
+	}
 	if e := s.usbHoldRefusal(id); e != nil {
 		return e
 	}
@@ -1407,9 +1421,10 @@ func (s *Server) reservationHold(e *leaseEntry, now time.Time) (wait bool, fail 
 }
 
 // handlePrepare serves POST /v1/devices/{id}/prepare: preparation again,
-// at once, for an idle phone in any state. A remote caller needs
+// at once, for an idle phone in any state, and for an idle device with an
+// attach mark the mark's end (retryMark). A remote caller needs
 // testDevices.manage. A phone in use or under a USB recovery hold is 409;
-// a device the hub does not prepare is 400.
+// a device the hub does not prepare, with no mark, is 400.
 func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if c := daemon.CallerFrom(r.Context()); c.Remote && !c.Principal.Has(daemon.PermTestDevicesManage) {
@@ -1431,6 +1446,21 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		}
 		daemon.WriteError(w, notFound)
 		return
+	}
+	if d.Ready && s.sharedInfo(d) {
+		// A device marked by an attach that failed on its destination:
+		// its Retry clears the mark, and its next attach decides.
+		if handled, e := s.prep.retryMark(d, daemon.DescribeCaller(daemon.CallerFrom(r.Context()))); handled {
+			if e != nil {
+				daemon.WriteError(w, e)
+				return
+			}
+			devs := []daemon.DeviceInfo{d}
+			s.annotate(devs)
+			s.ApplyDeviceConfig(devs)
+			daemon.WriteJSON(w, http.StatusOK, daemon.DeviceResult{Envelope: daemon.Envelope{OK: true}, Device: devs[0]})
+			return
+		}
 	}
 	if !d.Ready || !s.preparable(d) || !s.sharedInfo(d) {
 		daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "device %s is not prepared", id))

@@ -298,6 +298,18 @@ Only the admin socket may (403 on the front socket and on a request a peer
 forwards); a device that is not a shared physical iPhone is 400, an
 unknown one 404, and a hub that prepares nothing answers 404.
 
+With `{"count": n, "attach": true}` the same route arms the next `n`
+attaches of a shared Apple device (an iPhone, iPad or Apple TV) instead:
+each answers `DEVICE_ERROR` `attach <id>: WDA failed to start: xcodebuild:
+error: Timed out waiting for all destinations matching the provided
+destination specifier to become available (injected test fault)` with no
+driver started, logs `prepare <id>: injected attach destination fault (<n>
+left)`, and is handled as a real attach failure (CoreDevice reset, below).
+A lease's attach and `POST /v1/devices/{id}/attach` both spend one. The
+answer carries both counts, `{"ok": true, "device": "<id>", "faults": n,
+"attachFaults": m}`, and `DELETE` clears both; for an attach, or a
+`DELETE`, a device that is not a shared Apple device is 400.
+
 **USB recovery.** A shared USB iPhone that a complete listing (`GET
 /v1/devices` with no platform, the 60-second tick's own) still lists, idle
 and `failed` because xcodebuild cannot use its destination (the whole
@@ -357,7 +369,9 @@ fails again goes on with its attempt count instead of starting at attempt
 1. A phone that is
 leased, attached, busy, owned by another daemon, preparing or being read is
 left alone (one in use is looked at again 30 s later), and so is one usbmux
-lists on the network only (5 minutes later) or whose screen capture is kept
+lists on the network only (5 minutes later; no re-enumeration reaches it,
+so its destination failure wants a CoreDevice reset at once, below, until
+an attempt finds it on USB again and counts) or whose screen capture is kept
 running between leases, which re-enumerating would end and whose loss can
 drop the Mac's other iPhones off usbmux. Only a phone below iOS 27 keeps
 its capture that way: one on iOS 27 or later captures through its
@@ -495,6 +509,45 @@ after a reset keep it latched, and so keep the want, its gap and the gap's
 doubling. While it is latched `coreDeviceReset.wedge` lists its devices,
 `devices` includes them, and `drainAt` is `dueAt` until the drain starts.
 
+**Attach failures.** A lease's attach, or `POST /v1/devices/{id}/attach`,
+that fails on an Apple device's destination counts toward the wedge as a
+preparation's failure does, and takes the device out of the pool until
+the reset, so a selector does not keep handing it out. The engine knows
+the device as an Apple device from memory: nothing on the attach path
+lists devices. An iPhone with a preparation record has the record made
+`failed` (`webdriveragent`) on its destination, as a preparation's failure
+would: its leases are refused as a failed iPhone's are (409
+`DEVICE_IN_USE`, `heldBy` `preparation`, `device <id> is not ready (no
+lease holds it): <reason>`), and USB recovery and the 5-minute retry
+follow. An Apple device with no record (an Apple TV) is marked: it wants
+the reset (with the per-device due time and drain above, once per mark;
+its messages say `<id>, whose attach failed on its destination`), is
+listed with `prep` `{"state": "failed", "step": "webdriveragent",
+"reason": "<xcodebuild's reason>", "since": "<when>"}` and unavailable,
+and a lease of it, by id or as a selector's candidate, is refused
+`DEVICE_ERROR` `device <id>: WebDriverAgent could not start on its
+destination at <when> (<reason>); it takes no lease until this machine's
+CoreDevice reset has run`, with `details.prep` and
+`details.coreDeviceReset`; a reservation whose start comes on it fails.
+The log says `prepare <id>: an attach failed on its destination; it takes
+no lease until this machine's CoreDevice reset has run or an attach of it
+works`. The mark ends when the reset has run (whether the restart worked
+or not), when an attach of it works, when it is no longer shared, when a
+listing shows it as something other than an Apple device, or on a Retry:
+`POST /v1/devices/{id}/prepare` on a marked device clears its mark
+(`prepare <id>: its attach mark is cleared by <caller>; the next attach
+decides`) and answers it with no `prep`, leasable; it is refused as any
+Retry is while the device is in use or a reset runs. An attach that fails
+for another reason (a locked phone, a reason a restart cannot fix) marks
+nothing and forgets the device's destination failure; a lease that ended
+during the attach, or a cancelled attach, says nothing of the device. The
+attach itself still answers `DEVICE_ERROR` with xcodebuild's reason.
+
+**Network-only iPhones.** An iPhone usbmux lists on the network only,
+whose preparation failed on its destination, wants the reset as soon as
+its USB recovery finds it off USB, with no attempt counted; an attempt
+that finds it on USB again counts as usual and ends that want.
+
 Every listed iPhone with an episode or under the reset carries
 `prep.recovery`, and each refusal above carries the reset in
 `details.coreDeviceReset`; the error stays `DEVICE_IN_USE`:
@@ -516,7 +569,8 @@ being torn down or another daemon's) that kept the last check from
 running it; `wedge`, while the machine's CoreDevice looks wedged, the
 devices that latched it or joined it; `lastResetAt` and `lastResetError` describe the last reset. A healthy
 iPhone carries `recovery` only while the machine drains or resets; an
-Apple TV, which has no `prep`, is listed unavailable then, and an Android
+Apple TV, which has no `prep` unless its attach failed, is listed
+unavailable then, and an Android
 phone never carries the reset. The log follows
 it with `prepare:` lines: `CoreDevice reset wanted for <iPhones>: 3 USB
 recovery attempts have not made it ready; …`, `CoreDevice reset waits for

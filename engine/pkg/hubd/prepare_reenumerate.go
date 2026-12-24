@@ -209,8 +209,14 @@ type usbEpisode struct {
 	// the phone, and then for its preparation.
 	relistBy time.Time
 	stopped  bool // no attempts in this episode: the host cannot re-enumerate
+	// notUSB is set when usbmux answered without the phone on USB (it is
+	// on the network only), until an attempt finds it on USB: no
+	// re-enumeration reaches it, so a destination failure wants a
+	// CoreDevice reset at once (wantsReset).
+	notUSB bool
 	// wantsReset is set once a preparation failed on its destination after
-	// its usbAttemptsMax attempt's hold ended, and cleared by a failure on
+	// its usbAttemptsMax attempt's hold ended, or while the phone is on the
+	// network only (notUSB), and cleared by a failure on
 	// anything else (a locked or untrusted phone), by the phone's no
 	// longer being shared, or by its being listed not ready for longer
 	// than a re-enumeration takes: its phone wants a CoreDevice reset
@@ -515,6 +521,17 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		first := !ep.notUSBLogged
 		ep.notUSBLogged = true
 		ep.skipUntil = p.now().Add(usbNotUSBSkip)
+		if listErr == nil {
+			// usbmux answered without it on USB: it is on the network
+			// only, which no re-enumeration reaches, so its destination
+			// failure wants the CoreDevice reset now.
+			ep.notUSB = true
+			if rec := p.recs[id]; rec != nil && rec.state == daemon.PrepFailed && rec.destination && !ep.wantsReset {
+				ep.wantsReset = true
+				logger.Warn("prepare %s: on the network only, and its preparation failed on its destination; it wants a CoreDevice reset", id)
+				p.cdRefreshLocked(p.now())
+			}
+		}
 		p.mu.Unlock()
 		if first && listErr != nil {
 			logger.Info("prepare %s: USB recovery skipped: %v", id, listErr)
@@ -525,6 +542,12 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		return
 	}
 	p.mu.Lock()
+	if ep.notUSB {
+		// On USB again: USB recovery applies, and the reset is wanted
+		// after its usbAttemptsMax attempt, as for any USB phone.
+		ep.notUSB, ep.wantsReset = false, false
+		p.cdRefreshLocked(p.now())
+	}
 	ep.attempts++
 	ep.lastAttempt = p.now()
 	attempt := ep.attempts

@@ -4664,9 +4664,28 @@ the refusals carry it as `details.coreDeviceReset`. See
 the engine's `engine/docs/daemon/hub.md` (CoreDevice reset). A
 Wi-Fi-paired iPhone stays listed over the network when unplugged, so
 unplugging alone does not start its attempts over. A phone that is
-leased or attached, listed on the network only, or keeping a screen capture
-running is left alone. Only the macOS ARM64 release carries the program
+leased or attached, or keeping a screen capture running, is left alone. A
+phone listed on the network only, which no re-enumeration reaches, wants
+the CoreDevice reset as soon as its preparation has failed on its
+destination, with no attempt counted, until an attempt finds it on USB
+again. Only the macOS ARM64 release carries the program
 that does it (`mason-usb-reenumerate`).
+
+An attach (a lease's, or `POST /v1/devices/<id>/attach`) that fails on an
+Apple device's destination counts toward the wedge too, and takes the
+device out of the pool until the reset. An iPhone's record goes `failed`,
+so its leases are refused as any failed iPhone's (`DEVICE_IN_USE`,
+`heldBy` `preparation`). An Apple TV, which has no record, is marked: it
+is listed with `prep` `failed` (`step` `webdriveragent`, xcodebuild's
+`reason`) and unavailable, the reset is wanted for it (`<id>, whose attach
+failed on its destination`), a selector passes it over, a reservation
+starting on it fails, and a lease of it is refused `DEVICE_ERROR`
+`device <id>: WebDriverAgent could not start on its destination at <when>
+(<reason>); it takes no lease until this machine's CoreDevice reset has
+run`, with `details.prep` and `details.coreDeviceReset`. The mark ends
+when the reset has run, when an attach of it works, or on a Retry (`POST
+/api/v2/test-devices/devices/<id>/prepare`, the Devices tab's Retry),
+which clears it: the next attach decides again.
 
 The address is read again every 30 minutes while nobody drives the phone,
 and when a lease ends on a phone whose address is that old, before it can be

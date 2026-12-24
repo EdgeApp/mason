@@ -1791,7 +1791,7 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 		cfg, browserDone = overlaid, done
 	}
 	if e == nil {
-		a, err := s.AttachDevice(ctx, id, cfg)
+		a, err := s.attachNoted(ctx, id, cfg)
 		if browserDone != nil {
 			browserDone(err == nil)
 		}
@@ -1803,7 +1803,8 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 	}
 	done := make(chan result, 1)
 	go func() {
-		a, ae := s.AttachDevice(ctx, id, cfg)
+		// Noted here, so an attach that outlives its lease is still noted.
+		a, ae := s.attachNoted(ctx, id, cfg)
 		e.doneWork()
 		done <- result{a, ae}
 	}()
@@ -1822,6 +1823,27 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 		logger.Info("lease %s: %s ended while its attach ran; answered LEASE_EXPIRED, the device stays reserved until the attach unwinds", e.id, e.device)
 		return nil, ended()
 	}
+}
+
+// attachNoted is AttachDevice, with the preparer's part on a preparing
+// hub: an armed attach fault (prepare_fault.go) answers its injected
+// destination failure with no driver started, and the result is noted
+// (noteAttach), so an Apple device whose attach failed on its destination
+// leaves the pool until the CoreDevice reset. Both read memory only:
+// nothing here lists devices.
+func (s *Server) attachNoted(ctx context.Context, id string, cfg *daemon.AttachConfig) (*daemon.DeviceInfo, *daemon.Error) {
+	if s.prep == nil {
+		return s.AttachDevice(ctx, id, cfg)
+	}
+	var a *daemon.DeviceInfo
+	var ae *daemon.Error
+	if s.prep.takeAttachFault(id) {
+		ae = injectedAttachFault(id)
+	} else {
+		a, ae = s.AttachDevice(ctx, id, cfg)
+	}
+	s.prep.noteAttach(id, ae)
+	return a, ae
 }
 
 // bootClaim is what a lease request holds on a device a selector lease
