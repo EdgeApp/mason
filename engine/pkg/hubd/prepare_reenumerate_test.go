@@ -503,6 +503,9 @@ func TestUSBRecovery_KeptCaptureSkipped(t *testing.T) {
 	env, f := newUSBEnv(t)
 	logged := captureLog(t)
 	addIPhone(env, f, "IPHONE-2", 8)
+	// Two failing phones of five Apple devices do not wedge the machine
+	// (prepare_wedge.go): this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	var asked atomic.Int32
 	env.s.deps.KeptCapture = func(udid string) bool {
 		asked.Add(1)
@@ -550,6 +553,9 @@ func TestUSBRecovery_NotOnUSB(t *testing.T) {
 			env, f := newUSBEnv(t)
 			logged := captureLog(t)
 			addIPhone(env, f, "IPHONE-2", 8)
+			// Two failing phones of five Apple devices do not wedge the machine
+			// (prepare_wedge.go): this is the per-phone USB path.
+			spareAppleTVs(env, 3)
 			f.set("IPHONE-1", func(p *usbPhone) { p.conn = conn })
 			env.failOn("IPHONE-1", 2)
 			env.clock.advance(time.Second)
@@ -1580,6 +1586,9 @@ func TestUSBRecovery_HelperErrors(t *testing.T) {
 func TestUSBRecovery_OneAtATime(t *testing.T) {
 	env, f := newUSBEnv(t)
 	addIPhone(env, f, "IPHONE-2", 8)
+	// Two failing phones of five Apple devices do not wedge the machine
+	// (prepare_wedge.go): this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	env.failOn("IPHONE-1", 2)
 	env.failOn("IPHONE-2", 2)
 	entered, release := blockHelp(f)

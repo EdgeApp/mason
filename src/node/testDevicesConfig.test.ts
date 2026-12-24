@@ -641,6 +641,52 @@ describe("A node's device configuration", function () {
     )
   })
 
+  it('passes a wedged machine’s reset on with its wedge', () => {
+    const reset = {
+      state: 'draining',
+      devices: ['U1', 'U2'],
+      wantedSince: '2030-01-01T00:00:00Z',
+      dueAt: '2030-01-01T00:00:00Z',
+      drainAt: '2030-01-01T00:00:00Z',
+      drainEndsAt: '2030-01-01T02:00:00Z',
+      wedge: ['U1', 'U2'],
+    }
+    const prep = {
+      state: 'failed',
+      step: 'webdriveragent',
+      reason: 'Timed out waiting for all destinations',
+      since: '2029-12-31T23:59:00Z',
+      recovery: { coreDeviceReset: reset },
+    }
+    assert.deepEqual(
+      ownDevices(
+        [
+          { id: 'U1@w', prep },
+          {
+            id: 'U2@w',
+            prep: {
+              ...prep,
+              recovery: { coreDeviceReset: { ...reset, wedge: 'U1' } },
+            },
+          },
+        ],
+        'w',
+      ),
+      [
+        { id: 'U1', prep },
+        {
+          id: 'U2',
+          prep: {
+            state: prep.state,
+            step: prep.step,
+            reason: prep.reason,
+            since: prep.since,
+          },
+        },
+      ],
+    )
+  })
+
   it('addressNow posts the engine’s address read and answers the device it lists, or throws with the engine’s words', async () => {
     const h = await harness('address-now', {
       before: ({ home }) =>
