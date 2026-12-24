@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/devicelab-dev/maestro-runner/internal/launchjob"
 	client "github.com/devicelab-dev/maestro-runner/pkg/cli"
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
@@ -18,7 +19,10 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-func main() { os.Exit(run(os.Args, os.Getenv, os.UserHomeDir, os.Stderr)) }
+func main() {
+	launchjob.Main()
+	os.Exit(run(os.Args, os.Getenv, os.UserHomeDir, os.Stderr))
+}
 
 // homeBrand gives the engine mason's daemon home (MASON_DAEMON_HOME, else
 // ~/.mason/daemon; serve --home sets it), so the engine's run record,
