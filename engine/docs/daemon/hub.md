@@ -343,7 +343,10 @@ restart's preparation (whether the listings still list the phone or not;
 for a phone still unlisted as the hold ends, up to 30 s more for the
 listing that lists it again and prepares it, and then the reservation
 starts), and a reappearance is left to the recovery. One
-phone is recovered at a time per worker, at least 30 s apart. Attempt 2 may
+phone is recovered at a time per worker, at least 30 s apart. A recovery first
+waits, at most 1 minute, for the screen captures of iPhones that are starting
+or being learned, and others wait until the phone is back ([the USB
+gate](streaming.md#learning-a-phones-capture-device)). Attempt 2 may
 run 5 minutes after attempt 1, attempt 3 15 minutes after attempt 2, and
 each later one 30 minutes after the one before, each only after
 preparation failed on the destination again (the 5-minute retry is

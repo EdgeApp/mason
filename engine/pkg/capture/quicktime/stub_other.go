@@ -13,10 +13,13 @@ type Device struct{ err error }
 
 // Open answers capture.Unavailable{not-macos}: the QuickTime channel
 // exists only on macOS.
-func Open(udid, name string) *Device {
+func Open(Phone) *Device {
 	return &Device{err: &capture.Unavailable{Reason: capture.ReasonNotMacOS,
 		Message: "iOS screen capture needs a macOS host with the device connected over USB"}}
 }
+
+// Alone does nothing: there is no capture to keep out of the way of.
+func Alone(context.Context, string) (release func()) { return func() {} }
 
 // Session is nil: there is no capture.
 func (d *Device) Session() *capture.Session { return nil }

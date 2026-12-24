@@ -5,11 +5,12 @@ package hubd
 //
 // A phone whose preparation failed on its destination (destinationFailure)
 // at least usbFailedAge ago is re-enumerated on USB by the engine that owns
-// its cable (reenumerateUSB, usb_reenumerate.go): it leaves USB, usbmux
-// lists it again, and it is prepared again at once. A complete device
-// listing looks for such a phone (considerRecovery) without calling usbmux
+// its cable (pkg/usbreenum): it leaves USB, usbmux lists it again, and it
+// is prepared again at once. A complete device listing looks for such a phone (considerRecovery) without calling usbmux
 // and without the lease lock unless one is due. One phone is recovered at a
-// time per worker, usbRecoveryGap apart. A phone's attempts form an
+// time per worker, usbRecoveryGap apart, and with USB to itself until the
+// phone is back (aloneOnUSB): no other phone's screen capture starts, stops
+// or learns its capture device meanwhile. A phone's attempts form an
 // episode: attempt 2 waits 5 minutes after attempt 1, attempt 3 15
 // minutes after attempt 2, and each later one 30 minutes (usbGap). Once
 // the third has not healed it, its machine wants a CoreDevice reset
@@ -35,6 +36,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 const (
@@ -505,8 +507,15 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		p.endWithoutAttempt(id, ep)
 		return
 	}
-	before, onUSB, listErr := usbDeviceID(id)
+	release := p.aloneOnUSB(p.ctx, id)
+	if p.ctx.Err() != nil { // the hub stopped during the wait
+		release()
+		p.endWithoutAttempt(id, ep)
+		return
+	}
+	before, onUSB, listErr := usbreenum.DeviceID(id)
 	if !onUSB {
+		release()
 		p.mu.Lock()
 		first := !ep.notUSBLogged
 		ep.notUSBLogged = true
@@ -531,12 +540,13 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		logger.Warn("prepare %s: USB re-enumeration failed: %v", id, err)
 	} else {
 		how := "plain open"
-		if res.seized {
+		if res.Seized {
 			how = "seized"
 		}
 		logger.Info("prepare %s: USB re-enumerated (%s)", id, how)
 		p.waitRelisted(id, before)
 	}
+	release()
 	p.restart(id, ep)
 }
 
@@ -553,7 +563,7 @@ func (p *preparer) waitRelisted(id string, before int) {
 		if !p.sleep(usbPollEvery) {
 			return
 		}
-		devID, on, err := usbDeviceID(id)
+		devID, on, err := usbreenum.DeviceID(id)
 		if on && (devID != before || gone) {
 			p.sleep(usbSettle)
 			return
@@ -581,9 +591,10 @@ func (p *preparer) sleep(d time.Duration) bool {
 }
 
 // endWithoutAttempt ends the recovery hold of a phone no attempt was made
-// on (usbmux does not list it over USB, or the host cannot re-enumerate):
-// a failed record stays for the tick's retry, and a record a reappearance
-// made during the hold is prepared when the phone is idle.
+// on (usbmux does not list it over USB, the host cannot re-enumerate, or
+// the hub stopped first): a failed record stays for the tick's retry, and a
+// record a reappearance made during the hold is prepared when the phone is
+// idle.
 func (p *preparer) endWithoutAttempt(id string, ep *usbEpisode) {
 	s := p.s
 	s.leaseMu.Lock()

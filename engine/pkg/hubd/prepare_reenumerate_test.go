@@ -15,6 +15,7 @@ import (
 	goios "github.com/danielpaulus/go-ios/ios"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 // usbFake is usbmux and mason-usb-reenumerate as a recovery sees them.
@@ -22,9 +23,9 @@ type usbFake struct {
 	s      *Server
 	mu     sync.Mutex
 	phones map[string]*usbPhone
-	// lists counts listUSB calls; lockFree is, for each, whether s.leaseMu
-	// was free (TryLock) inside it; polls are each listing's view of each
-	// phone after a re-enumeration.
+	// lists counts usbreenum.ListUSB calls; lockFree is, for each, whether
+	// s.leaseMu was free (TryLock) inside it; polls are each listing's view
+	// of each phone after a re-enumeration.
 	lists    int
 	lockFree []bool
 	polls    []usbPoll
@@ -109,7 +110,7 @@ func (f *usbFake) list() (goios.DeviceList, error) {
 	return out, nil
 }
 
-func (f *usbFake) reenumerate(_ context.Context, udid string) (usbResult, error) {
+func (f *usbFake) reenumerate(_ context.Context, udid string) (usbreenum.Result, error) {
 	f.mu.Lock()
 	f.helps = append(f.helps, udid)
 	hook, err, seized := f.onHelp, f.err, f.seized
@@ -123,7 +124,7 @@ func (f *usbFake) reenumerate(_ context.Context, udid string) (usbResult, error)
 	if hook != nil {
 		hook(udid)
 	}
-	return usbResult{seized: seized}, err
+	return usbreenum.Result{Seized: seized}, err
 }
 
 func (f *usbFake) helped() int {
@@ -156,11 +157,11 @@ func newUSBEnv(t *testing.T) (*prepEnv, *usbFake) {
 	t.Helper()
 	env := readyIPhone(t)
 	f := &usbFake{s: env.s.Server, phones: map[string]*usbPhone{"IPHONE-1": {id: 7, conn: "USB"}}}
-	prevList, prevPoll, prevMax, prevSettle := listUSB, usbPollEvery, usbRelistMax, usbSettle
-	listUSB, usbPollEvery, usbRelistMax, usbSettle = f.list, time.Millisecond, 300*time.Millisecond, 40*time.Millisecond
+	prevList, prevPoll, prevMax, prevSettle := usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle
+	usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle = f.list, time.Millisecond, 300*time.Millisecond, 40*time.Millisecond
 	t.Cleanup(func() {
 		env.s.prep.runs.wait(20 * time.Second)
-		listUSB, usbPollEvery, usbRelistMax, usbSettle = prevList, prevPoll, prevMax, prevSettle
+		usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle = prevList, prevPoll, prevMax, prevSettle
 	})
 	env.s.prep.usbSupport = func() error {
 		f.mu.Lock()
@@ -592,7 +593,7 @@ func TestUSBRecovery_NotOnUSB(t *testing.T) {
 func failStopped(t *testing.T, env *prepEnv, f *usbFake) {
 	t.Helper()
 	f.mu.Lock()
-	f.unsupported = fmt.Errorf("%w: no helper", errUSBUnsupported)
+	f.unsupported = fmt.Errorf("%w: no helper", usbreenum.ErrUnsupported)
 	f.mu.Unlock()
 	env.failOn("IPHONE-1", 1)
 	failed, _ := env.recOf("IPHONE-1")
@@ -1456,6 +1457,83 @@ func TestUSBRecovery_RetryAtAfterAnAttempt(t *testing.T) {
 	env.prepareOnce()
 	if r, _ := env.recOf("IPHONE-1"); !r.retryAt.Equal(env.clock.now().Add(5 * time.Minute)) {
 		t.Fatalf("retryAt %v, want the failure plus 5 minutes", r.retryAt)
+	}
+}
+
+// A recovery has USB to itself from before its first listing until the phone is
+// back, and gives it up before the phone is prepared, also when it makes no
+// attempt.
+func TestUSBRecovery_AloneOnUSB(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *usbFake)
+		helps int
+	}{
+		{"recovered", func(*usbFake) {}, 1},
+		{"the program fails", func(f *usbFake) { f.err = errors.New("exit 6") }, 1},
+		{"not on USB", func(f *usbFake) { f.set("IPHONE-1", func(ph *usbPhone) { ph.conn = "Network" }) }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, f := newUSBEnv(t)
+			var held, turns atomic.Int32
+			env.s.deps.AloneOnUSB = func(_ context.Context, udid string) func() {
+				if udid != "IPHONE-1" {
+					t.Errorf("for %s", udid)
+				}
+				turns.Add(1)
+				held.Add(1)
+				return func() { held.Add(-1) }
+			}
+			env.failOn("IPHONE-1", 2)
+			env.clock.advance(10 * time.Second)
+			tc.setup(f)
+			lists := f.listed()
+			f.mu.Lock()
+			f.onHelp = func(string) {
+				if held.Load() != 1 {
+					t.Error("re-enumerated without USB to itself")
+				}
+			}
+			f.onList = func() {
+				if turns.Load() == 1 && f.helped() == 0 && held.Load() != 1 {
+					t.Error("listed before it had USB to itself")
+				}
+			}
+			f.mu.Unlock()
+			env.listAll()
+			env.settled()
+			if turns.Load() != 1 || held.Load() != 0 || f.helped() != tc.helps || f.listed() == lists {
+				t.Errorf("%d turns, %d held, %d re-enumerations", turns.Load(), held.Load(), f.helped())
+			}
+		})
+	}
+}
+
+// A hub that stops while a recovery waits for its turn on USB makes no attempt,
+// and its log says nothing of one.
+func TestUSBRecovery_HubStopsWhileItWaits(t *testing.T) {
+	env, f := newUSBEnv(t)
+	var held atomic.Int32
+	waiting := make(chan struct{})
+	env.s.deps.AloneOnUSB = func(ctx context.Context, _ string) func() {
+		held.Add(1)
+		close(waiting)
+		<-ctx.Done()
+		return func() { held.Add(-1) }
+	}
+	env.failOn("IPHONE-1", 1)
+	logged := captureLog(t)
+	env.clock.advance(10 * time.Second)
+	go func() { _, _ = env.local.Devices(context.Background(), "") }()
+	<-waiting
+	lists := f.listed()
+	env.s.prep.shutdown(20 * time.Second)
+	ep, _ := env.episodeOf("IPHONE-1")
+	if f.helped() != 0 || f.listed() != lists || ep.attempts != 0 || held.Load() != 0 || env.s.prep.usbHeld("IPHONE-1") {
+		t.Errorf("%d re-enumerations, %d usbmux listings, %d turns held, %+v", f.helped(), f.listed()-lists, held.Load(), ep)
+	}
+	if strings.Contains(logged(), "re-enumerat") {
+		t.Errorf("logged:\n%s", logged())
 	}
 }
 

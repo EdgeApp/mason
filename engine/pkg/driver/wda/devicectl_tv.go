@@ -48,6 +48,30 @@ func ListDevicectlTVs(timeout time.Duration) ([]DevicectlTV, error) {
 	return tvs, err
 }
 
+// DevicectlNames returns the current name of every physical device devicectl
+// knows, by UDID, from the same tunnel-free listing. A rename shows here at
+// once, while lockdown can keep answering the old name. It fails when
+// devicectl is missing or does not answer within devicectlInfoTimeout or
+// before ctx ends.
+func DevicectlNames(ctx context.Context) (map[string]string, error) {
+	data, err := core.RunDevicectlJSON(ctx, devicectlInfoTimeout, "list", "devices")
+	if err != nil {
+		return nil, err
+	}
+	records, err := parseDevicectlList(data)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]string{}
+	for _, d := range records {
+		udid, name := d.HardwareProperties.UDID, d.DeviceProperties.Name
+		if d.HardwareProperties.Reality == "physical" && udid != "" && name != "" {
+			names[udid] = name
+		}
+	}
+	return names, nil
+}
+
 // knownTVs remembers every TV a devicectl listing has returned in this
 // process, by UDID, with its name: a device listing's reading and an
 // attach's alike, so a TV is known before its attach builds WebDriverAgent.
@@ -107,9 +131,8 @@ type devicectlRecord struct {
 	} `json:"hardwareProperties"`
 }
 
-// parseDevicectlTVs reads `devicectl list devices --json-output` and keeps
-// the physical tvOS devices.
-func parseDevicectlTVs(data []byte) ([]DevicectlTV, error) {
+// parseDevicectlList reads `devicectl list devices --json-output`.
+func parseDevicectlList(data []byte) ([]devicectlRecord, error) {
 	var doc struct {
 		Result struct {
 			Devices []devicectlRecord `json:"devices"`
@@ -118,8 +141,18 @@ func parseDevicectlTVs(data []byte) ([]DevicectlTV, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("devicectl output: %w", err)
 	}
+	return doc.Result.Devices, nil
+}
+
+// parseDevicectlTVs keeps the physical tvOS devices of `devicectl list
+// devices --json-output`.
+func parseDevicectlTVs(data []byte) ([]DevicectlTV, error) {
+	records, err := parseDevicectlList(data)
+	if err != nil {
+		return nil, err
+	}
 	var tvs []DevicectlTV
-	for _, d := range doc.Result.Devices {
+	for _, d := range records {
 		hw := d.HardwareProperties
 		if hw.Platform != "tvOS" || hw.Reality != "physical" || hw.UDID == "" {
 			continue

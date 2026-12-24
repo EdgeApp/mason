@@ -1,6 +1,6 @@
 // mason-usb-reenumerate: re-enumerates one USB device, by serial, so it
-// leaves the bus and attaches again. Mason's engine runs it (pkg/hubd,
-// usb_reenumerate.go) on an iPhone whose preparation keeps failing because
+// leaves the bus and attaches again. Mason's engine runs it
+// (pkg/usbreenum) on an iPhone whose preparation keeps failing because
 // Xcode cannot find its destination while usbmux still lists it.
 //
 //   mason-usb-reenumerate <usb-serial>

@@ -10,12 +10,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/capture/quicktime"
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
@@ -61,6 +63,7 @@ func daemonDeps() daemon.Deps {
 		TVInfo:             physicalTVInfo,
 		MockProps:          daemonMockProps,
 		KeptCapture:        HasKeptCapture,
+		AloneOnUSB:         quicktime.Alone,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
 		NewRemoteDriver:    newRemoteAppiumDriver,
 	}
@@ -258,7 +261,11 @@ func daemonNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) (c
 		}
 		rc.Capabilities = caps
 	}
+	rc.Context = ctx
 	driver, cleanup, err := CreateDriver(rc)
+	if errors.Is(err, errAttachInterrupted) {
+		return nil, daemon.DriverInfo{}, nil, daemon.WrapErr(daemon.CodeInterrupted, err)
+	}
 	if err != nil {
 		return nil, daemon.DriverInfo{}, nil, err
 	}

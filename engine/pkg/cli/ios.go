@@ -101,6 +101,10 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	// maestro-d: step 0, screen capture before app install and WDA (ios_capture.go)
 	capt := startIOSCapture(cfg, udid, isSimulator)
 	defer capt.closeUnlessKept() // maestro-d: every early return ends the capture session
+	// maestro-d: the attach's context ended while the capture started
+	if err := capt.ended(); err != nil {
+		return nil, nil, err
+	}
 
 	// 1. Install app if specified
 	if cfg.AppFile != "" && !cfg.NoAppInstall {

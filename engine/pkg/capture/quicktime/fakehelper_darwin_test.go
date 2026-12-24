@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,27 +17,30 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture/fake"
+	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
 // deviceBehaviour is what the fake helper does for one device.
 type deviceBehaviour struct {
-	unavailable string // answer unavailable with this reason
-	silent      bool   // never open the device connection
-	foundOnly   bool   // send device-found, then nothing
-	match       string // "serial" (default) or "name"
-	frames      int    // video frames to send (default 30), then idle
-	floatAudio  bool   // send non-interleaved 32-bit float PCM, as some iPhone attaches do, instead of s16
-	brokenAudio bool   // with floatAudio, cut every audio sample short of a whole frame
+	unavailable string        // answer unavailable with this reason
+	silent      bool          // never open the device connection
+	foundOnly   bool          // send device-found, then nothing
+	startTakes  time.Duration // from device-found to capturing; a device opened during another's never captures, as on macOS
+	frames      int           // video frames to send (default 30), then idle
+	floatAudio  bool          // send non-interleaved 32-bit float PCM, as some iPhone attaches do, instead of s16
+	brokenAudio bool          // with floatAudio, cut every audio sample short of a whole frame
 }
 
-// fakeHelper speaks protocol 1 like MaestroDCapture: a control connection,
+// fakeHelper speaks protocol 2 like MaestroDCapture: a control connection,
 // then a connection per opened device sending the fake clip and PCM.
 type fakeHelper struct {
 	t          *testing.T
 	permission string        // "" granted, "wait" (until grant), "deny"
 	grant      chan struct{} // closed to grant a "wait" permission
 	noConnect  int32         // launches (1-based) that never connect
-	protocol   int           // hello protocol (default 1)
+	protocol   int           // hello protocol (default ProtocolVersion)
+	noClosed   bool          // never answer a close
+	noList     bool          // never answer a watch
 	behaviour  func(udid string) deviceBehaviour
 	// The permission mode: camera is the answer ("" never answers, "close"
 	// closes the connection instead); waits sends waiting-permission in
@@ -43,6 +49,9 @@ type fakeHelper struct {
 	permWaits  bool
 	skipLaunch map[int32]bool // launches (1-based) that never connect, beside noConnect
 	extras     [][]string     // each permission launch's extra arguments
+
+	// dial connects to the Host (default: its unix socket).
+	dial func(socket string) (net.Conn, error)
 
 	launches atomic.Int32
 	ops      chan controlOp
@@ -54,10 +63,20 @@ type fakeHelper struct {
 	// helper that exits closes only its own (a late exit of the previous
 	// launch must not close the next launch's connections).
 	launchOf map[string]int
+	listed   []captureDevice // the capture devices the helper sees
+	starting int             // devices between their open and capturing
+	watched  net.Conn        // the control connection watching them, or nil
+	log      []string        // every control op, as "op udid id"
 }
 
+// fakeListed are the capture devices a fake helper sees unless a test sets
+// others: IDs that match the tests' UDIDs by serial.
+var fakeListed = []captureDevice{{"A", "Phone A"}, {"B", "Phone B"}, {"C", "Phone C"}, {"D", "Phone D"},
+	{"found", "found"}, {"00008110EXAMPLE000000001", "iPhone13Pro"}}
+
 func newFakeHelper(t *testing.T) *fakeHelper {
-	return &fakeHelper{t: t, grant: make(chan struct{}), ops: make(chan controlOp, 64), conns: map[string]net.Conn{}, launchOf: map[string]int{},
+	return &fakeHelper{t: t, grant: make(chan struct{}), ops: make(chan controlOp, 64), conns: map[string]net.Conn{}, launchOf: map[string]int{}, listed: fakeListed,
+		dial:      func(socket string) (net.Conn, error) { return net.Dial("unix", socket) },
 		behaviour: func(string) deviceBehaviour { return deviceBehaviour{} }}
 }
 
@@ -90,7 +109,7 @@ func (f *fakeHelper) launchPermission(app, socket string, extra ...string) error
 
 // runPermission is MaestroDCapture --permission <mode>.
 func (f *fakeHelper) runPermission(socket string, pid int, mode string) {
-	c, err := net.Dial("unix", socket)
+	c, err := f.dial(socket)
 	if err != nil {
 		return
 	}
@@ -111,7 +130,7 @@ func (f *fakeHelper) runPermission(socket string, pid int, mode string) {
 }
 
 func (f *fakeHelper) run(socket string, pid int) {
-	c, err := net.Dial("unix", socket)
+	c, err := f.dial(socket)
 	if err != nil {
 		f.t.Errorf("fake helper: %v", err)
 		return
@@ -144,11 +163,28 @@ func (f *fakeHelper) run(socket string, pid int) {
 		case f.ops <- op:
 		default:
 		}
+		f.mu.Lock()
+		f.log = append(f.log, strings.TrimSpace(op.Op+" "+op.UDID+" "+op.ID))
+		f.mu.Unlock()
 		switch op.Op {
-		case "open":
-			go f.device(socket, op.UDID, pid)
-		case "close":
+		case opWatch:
+			if !f.noList {
+				f.mu.Lock()
+				f.watched = c
+				f.reportLocked()
+				f.mu.Unlock()
+			}
+		case opUnwatch:
+			f.mu.Lock()
+			f.watched = nil
+			f.mu.Unlock()
+		case opOpen:
+			go f.device(socket, op.UDID, op.ID, pid)
+		case opClose:
 			f.closeDevice(op.UDID)
+			if !f.noClosed {
+				_ = writeFrame(c, statusFrame(status{State: stateClosed, UDID: op.UDID}))
+			}
 		}
 	}
 	// The control connection closed: the helper exits.
@@ -160,6 +196,47 @@ func (f *fakeHelper) run(socket string, pid int) {
 		}
 	}
 	f.mu.Unlock()
+}
+
+// list changes the capture devices the helper sees.
+func (f *fakeHelper) list(devices ...captureDevice) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listed = devices
+	f.reportLocked()
+}
+
+func (f *fakeHelper) reportLocked() {
+	if f.watched != nil {
+		_ = writeFrame(f.watched, statusFrame(status{State: stateDevices, Devices: f.listed}))
+	}
+}
+
+// closed answers a close of udid, for a helper that does not do so itself.
+func (f *fakeHelper) closed(udid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_ = writeFrame(f.ctrl[0], statusFrame(status{State: stateClosed, UDID: udid}))
+}
+
+// did counts the control ops the helper got that begin with prefix.
+func (f *fakeHelper) did(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, l := range f.log {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// history is every control op the helper got, in order.
+func (f *fakeHelper) history() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.log, ", ")
 }
 
 func (f *fakeHelper) closeDevice(udid string) {
@@ -182,12 +259,18 @@ func (f *fakeHelper) kill() {
 	}
 }
 
-func (f *fakeHelper) device(socket, udid string, launch int) {
+func (f *fakeHelper) device(socket, udid, id string, launch int) {
+	f.mu.Lock()
+	listed := slices.ContainsFunc(f.listed, func(d captureDevice) bool { return d.ID == id })
+	f.mu.Unlock()
 	b := f.behaviour(udid)
+	if !listed { // MaestroDCapture looks once
+		b = deviceBehaviour{unavailable: capture.ReasonNoCaptureDevice}
+	}
 	if b.silent {
 		return
 	}
-	c, err := net.Dial("unix", socket)
+	c, err := f.dial(socket)
 	if err != nil {
 		return
 	}
@@ -206,14 +289,23 @@ func (f *fakeHelper) device(socket, udid string, launch int) {
 	if b.foundOnly {
 		return
 	}
+	if b.startTakes > 0 {
+		f.mu.Lock()
+		overlaps := f.starting > 0
+		f.starting++
+		f.mu.Unlock()
+		time.Sleep(b.startTakes)
+		f.mu.Lock()
+		f.starting--
+		f.mu.Unlock()
+		if overlaps {
+			return
+		}
+	}
 	format, frames, err := fake.ParseClip(fake.Clip())
 	if err != nil {
 		f.t.Error(err)
 		return
-	}
-	match := b.match
-	if match == "" {
-		match = "serial"
 	}
 	n := b.frames
 	if n == 0 {
@@ -226,7 +318,7 @@ func (f *fakeHelper) device(socket, udid string, launch int) {
 	audioChunk := 48000 / 60 * 2 * bits / 8 // one 60 fps frame of 48 kHz stereo
 	if !send(frame{typ: frameAudioConfig, payload: audioConfigPayload(48000, 2, bits, aflags)}) ||
 		!send(frame{typ: frameVideoConfig, payload: videoConfigPayload(format)}) ||
-		!send(statusFrame(status{State: stateCapturing, Match: match})) {
+		!send(statusFrame(status{State: stateCapturing})) {
 		return
 	}
 	for k := 0; k < n; k++ {
@@ -270,13 +362,17 @@ func testHost(t *testing.T, f *fakeHelper) *Host {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(tmp) })
-	shortWaits(t, 2*time.Second, 5*time.Second)
+	shortWaits(t, 5*time.Second, 2*time.Second)
 	h := newHost(hostConfig{
 		app:            func() (string, error) { return "/fake/MaestroDCapture.app", nil },
 		launch:         f.launch,
 		tmpDir:         func() string { return tmp },
 		now:            time.Now,
 		sleep:          func(time.Duration) {},
+		usb:            func() (map[string]int, error) { return map[string]int{"A": 1}, nil },
+		canLearn:       func() error { return usbreenum.ErrUnsupported },
+		lockUSB:        func() (func(), time.Time, error) { return lockUSB(filepath.Join(tmp, "usb", usbLockFile)) },
+		memory:         func() string { return filepath.Join(tmp, memoryFile) },
 		connectTimeout: 2 * time.Second,
 	})
 	t.Cleanup(func() {
@@ -290,10 +386,11 @@ func testHost(t *testing.T, f *fakeHelper) *Host {
 	return h
 }
 
-func shortWaits(t *testing.T, ready, extended time.Duration) {
-	oldReady, oldExt := readyWait, extendedWait
-	readyWait, extendedWait = ready, extended
-	t.Cleanup(func() { readyWait, extendedWait = oldReady, oldExt })
+// shortWaits shortens the start and opening phases.
+func shortWaits(t *testing.T, start, open time.Duration) {
+	oldStart, oldOpen := startWait, openWait
+	startWait, openWait = start, open
+	t.Cleanup(func() { startWait, openWait = oldStart, oldOpen })
 }
 
 // audioPayload is an interleaved stereo chunk as the helper sends it: as is,

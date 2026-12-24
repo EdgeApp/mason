@@ -82,7 +82,7 @@ func receives(t *testing.T, s *capture.Session) {
 	}
 }
 
-// U40: a fake helper speaking protocol 1 drives a whole session to a file
+// U40: a fake helper speaking protocol 2 drives a whole session to a file
 // ffprobe reads as h264 with ipcm audio; non-interleaved float samples (Q9)
 // come out interleaved as fpcm, read as pcm_f32le.
 func TestHost_CaptureToMP4(t *testing.T) {
@@ -97,7 +97,7 @@ func TestHost_BrokenAudioSampleDropsAudio(t *testing.T) {
 	f.behaviour = func(string) deviceBehaviour { return deviceBehaviour{frames: 90, floatAudio: true, brokenAudio: true} }
 	h := testHost(t, f)
 	log := logTo(t)
-	d := h.Open("00008110-EXAMPLE000000001", "iPhone13Pro")
+	d := h.Open(Phone{UDID: "00008110-EXAMPLE000000001", LockdownName: "iPhone13Pro"})
 	defer d.Close()
 	mustCapture(t, d)
 	sub, err := d.Session().Subscribe(capture.Options{Audio: true})
@@ -133,7 +133,7 @@ func captureToMP4(t *testing.T, floatAudio bool, codec, tag string) {
 	f.behaviour = func(string) deviceBehaviour { return deviceBehaviour{frames: 90, floatAudio: floatAudio} }
 	h := testHost(t, f)
 	log := logTo(t)
-	d := h.Open("00008110-EXAMPLE000000001", "iPhone13Pro")
+	d := h.Open(Phone{UDID: "00008110-EXAMPLE000000001", LockdownName: "iPhone13Pro"})
 	defer d.Close()
 	res := mustCapture(t, d)
 	if res.Match != "serial" {
@@ -190,23 +190,16 @@ func captureToMP4(t *testing.T, floatAudio bool, codec, tag string) {
 // new helper and captures.
 func TestHost_SharedHelperAndLoss(t *testing.T) {
 	f := newFakeHelper(t)
-	f.behaviour = func(udid string) deviceBehaviour {
-		if udid == "B" {
-			return deviceBehaviour{match: "name", frames: 100000}
-		}
-		return deviceBehaviour{frames: 100000}
-	}
+	f.behaviour = func(string) deviceBehaviour { return deviceBehaviour{frames: 100000} }
 	h := testHost(t, f)
-	a := h.Open("A", "Phone A")
-	b := h.Open("B", "Phone B")
+	a := h.Open(Phone{UDID: "A", LockdownName: "Phone A"})
+	b := h.Open(Phone{UDID: "B", LockdownName: "Phone B"})
 	mustCapture(t, a)
-	if res := mustCapture(t, b); res.Match != "name" {
-		t.Fatalf("B match %q", res.Match)
-	}
+	mustCapture(t, b)
 	if n := f.launches.Load(); n != 1 {
 		t.Fatalf("%d helper launches for two devices, want 1", n)
 	}
-	if dup := h.Open("A", "Phone A"); capture.ReasonOf(dup.Wait(context.Background()).Err, "") != capture.ReasonHelperFailed || dup.Session() != nil {
+	if dup := h.Open(Phone{UDID: "A", LockdownName: "Phone A"}); capture.ReasonOf(dup.Wait(context.Background()).Err, "") != capture.ReasonHelperFailed || dup.Session() != nil {
 		t.Fatal("a second capture of one device in one process is refused")
 	} else {
 		dup.Close()
@@ -219,7 +212,7 @@ func TestHost_SharedHelperAndLoss(t *testing.T) {
 		t.Fatalf("B after A closed: %v", st)
 	}
 
-	c := h.Open("C", "Phone C")
+	c := h.Open(Phone{UDID: "C", LockdownName: "Phone C"})
 	mustCapture(t, c)
 	f.kill()
 	for _, d := range []*Device{b, c} {
@@ -230,7 +223,7 @@ func TestHost_SharedHelperAndLoss(t *testing.T) {
 	b.Close()
 	c.Close()
 
-	d := h.Open("D", "Phone D")
+	d := h.Open(Phone{UDID: "D", LockdownName: "Phone D"})
 	defer d.Close()
 	mustCapture(t, d)
 	if n := f.launches.Load(); n != 2 {
@@ -249,7 +242,7 @@ func TestHost_DeviceConnectionEnds(t *testing.T) {
 		return deviceBehaviour{frames: 100000}
 	}
 	h := testHost(t, f)
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	mustCapture(t, d)
 	f.closeDevice("A")
@@ -260,7 +253,7 @@ func TestHost_DeviceConnectionEnds(t *testing.T) {
 		t.Fatalf("last error %v", d.Session().LastError())
 	}
 
-	e := h.Open("found", "found")
+	e := h.Open(Phone{UDID: "found", LockdownName: "found"})
 	defer e.Close()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -288,7 +281,7 @@ func TestHost_UnavailableReasons(t *testing.T) {
 		f := newFakeHelper(t)
 		f.behaviour = func(string) deviceBehaviour { return deviceBehaviour{unavailable: reason} }
 		h := testHost(t, f)
-		d := h.Open("A", "A")
+		d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 		res := d.Wait(context.Background())
 		var u *capture.Unavailable
 		if !errors.As(res.Err, &u) || u.Reason != reason || res.Found {
@@ -305,14 +298,14 @@ func TestHost_UnavailableReasons(t *testing.T) {
 	}
 }
 
-// U39: waiting-permission extends the wait beyond readyWait until access
-// is granted.
+// U39: the start phase waits for Camera access, whatever the opening
+// phase's limit is.
 func TestHost_WaitingPermissionExtends(t *testing.T) {
 	f := newFakeHelper(t)
 	f.permission = "wait"
 	h := testHost(t, f)
-	shortWaits(t, 100*time.Millisecond, 3*time.Second)
-	d := h.Open("A", "A")
+	shortWaits(t, 5*time.Second, 2*time.Second)
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	time.AfterFunc(400*time.Millisecond, func() { close(f.grant) })
 	start := time.Now()
@@ -327,9 +320,9 @@ func TestHost_WaitingPermissionTimesOut(t *testing.T) {
 	f := newFakeHelper(t)
 	f.permission = "wait"
 	h := testHost(t, f)
-	shortWaits(t, 50*time.Millisecond, 300*time.Millisecond)
+	shortWaits(t, 300*time.Millisecond, 50*time.Millisecond)
 	log := logTo(t)
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	res := d.Wait(context.Background())
 	if capture.ReasonOf(res.Err, "") != capture.ReasonCameraPermission || !strings.Contains(res.Err.Error(), "camera access for MaestroDCapture was not approved") {
 		t.Fatalf("%+v", res)
@@ -349,7 +342,7 @@ func TestHost_CameraDenied(t *testing.T) {
 	f.permission = "deny"
 	h := testHost(t, f)
 	for i := 1; i <= 2; i++ {
-		d := h.Open("A", "A")
+		d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 		res := d.Wait(context.Background())
 		if capture.ReasonOf(res.Err, "") != capture.ReasonCameraPermission {
 			t.Fatalf("open %d: %+v", i, res)
@@ -374,13 +367,13 @@ func TestHost_CameraDenied(t *testing.T) {
 	}
 }
 
-// U39: a device the helper never opens times out after readyWait.
-func TestHost_NoCaptureWithinReadyWait(t *testing.T) {
+// U39: a device the helper never opens times out after openWait.
+func TestHost_NoCaptureWithinOpenWait(t *testing.T) {
 	f := newFakeHelper(t)
 	f.behaviour = func(string) deviceBehaviour { return deviceBehaviour{silent: true} }
 	h := testHost(t, f)
-	shortWaits(t, 150*time.Millisecond, 3*time.Second)
-	d := h.Open("A", "A")
+	shortWaits(t, 3*time.Second, 150*time.Millisecond)
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	res := d.Wait(context.Background())
 	if capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed || !strings.Contains(res.Err.Error(), "did not start capturing") {
@@ -388,7 +381,7 @@ func TestHost_NoCaptureWithinReadyWait(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	e := h.Open("B", "B")
+	e := h.Open(Phone{UDID: "B", LockdownName: "B"})
 	defer e.Close()
 	if res := e.Wait(ctx); capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed {
 		t.Fatalf("cancelled wait: %+v", res)
@@ -398,7 +391,7 @@ func TestHost_NoCaptureWithinReadyWait(t *testing.T) {
 // U37: the open(1) command line.
 func TestLaunchArgs(t *testing.T) {
 	got := strings.Join(launchArgs("/c/MaestroDCapture.app", "/t/maestro-d-cap-501/42.sock"), " ")
-	want := "-n -g -j -a /c/MaestroDCapture.app --args --socket /t/maestro-d-cap-501/42.sock --protocol 1"
+	want := "-n -g -j -a /c/MaestroDCapture.app --args --socket /t/maestro-d-cap-501/42.sock --protocol 2"
 	if got != want {
 		t.Fatalf("got %q", got)
 	}
@@ -492,7 +485,7 @@ func TestHost_HelperNeverConnects(t *testing.T) {
 	f.noConnect = 1
 	h := testHost(t, f)
 	h.cfg.connectTimeout = 100 * time.Millisecond
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	res := d.Wait(context.Background())
 	if capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed || !strings.Contains(res.Err.Error(), "did not connect") {
@@ -506,7 +499,7 @@ func TestHost_HelperNeverConnects(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	_ = writeFrame(c, statusFrame(status{State: stateHello, Protocol: 1, PID: 9}))
+	_ = writeFrame(c, statusFrame(status{State: stateHello, Protocol: ProtocolVersion, PID: 9}))
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := c.Read(make([]byte, 1)); err == nil {
 		t.Fatal("a control connection with no helper waiting is kept")
@@ -519,7 +512,7 @@ func TestHost_QuickRelaunch(t *testing.T) {
 	f := newFakeHelper(t)
 	f.noConnect = 1
 	h := testHost(t, f)
-	shortWaits(t, 2*time.Second, 30*time.Second) // the fake clock jumps 7 s
+	shortWaits(t, 30*time.Second, 2*time.Second) // the fake clock jumps 7 s
 	h.cfg.connectTimeout = 100 * time.Millisecond
 	base := time.Unix(1_800_000_000, 0)
 	var mu sync.Mutex
@@ -534,7 +527,7 @@ func TestHost_QuickRelaunch(t *testing.T) {
 	h.mu.Unlock()
 	writeLastLaunch(h.dir, base.Add(-3*time.Second))
 
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	mustCapture(t, d)
 	if n := f.launches.Load(); n != 2 {
@@ -560,7 +553,7 @@ func TestHost_QuickRelaunchOnce(t *testing.T) {
 	_ = h.listenLocked()
 	h.mu.Unlock()
 	writeLastLaunch(h.dir, time.Now())
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	if res := d.Wait(context.Background()); capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed {
 		t.Fatalf("%+v", res)
@@ -574,27 +567,27 @@ func TestHost_LaunchAndBuildFailures(t *testing.T) {
 	f := newFakeHelper(t)
 	h := testHost(t, f)
 	h.cfg.app = func() (string, error) { return "", errors.New("swiftc: boom") }
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	if res := d.Wait(context.Background()); capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed || !strings.Contains(res.Err.Error(), "boom") {
 		t.Fatalf("build: %+v", res)
 	}
 	d.Close()
 	h.cfg.app = func() (string, error) { return "/x.app", nil }
 	h.cfg.launch = func(string, string) error { return errors.New("open failed") }
-	d = h.Open("A", "A")
+	d = h.Open(Phone{UDID: "A", LockdownName: "A"})
 	if res := d.Wait(context.Background()); capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed || !strings.Contains(res.Err.Error(), "open failed") {
 		t.Fatalf("launch: %+v", res)
 	}
 	d.Close()
 }
 
-// A helper of another protocol version is refused.
+// A helper of another protocol version, such as the first one, is refused.
 func TestHost_ProtocolMismatch(t *testing.T) {
 	f := newFakeHelper(t)
-	f.protocol = 2
+	f.protocol = 1
 	h := testHost(t, f)
 	h.cfg.connectTimeout = 200 * time.Millisecond
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	if res := d.Wait(context.Background()); capture.ReasonOf(res.Err, "") != capture.ReasonHelperFailed {
 		t.Fatalf("%+v", res)
@@ -607,21 +600,18 @@ func TestHost_CloseWhileLaunching(t *testing.T) {
 	release := make(chan struct{})
 	h := testHost(t, f)
 	h.cfg.app = func() (string, error) { <-release; return "/x.app", nil }
-	a := h.Open("A", "A")
-	b := h.Open("B", "B")
+	a := h.Open(Phone{UDID: "A", LockdownName: "A"})
+	b := h.Open(Phone{UDID: "B", LockdownName: "B"})
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		h.mu.Lock()
-		n := 0
-		if h.helper != nil {
-			n = len(h.helper.pending)
-		}
+		waiting := a.src.helper != nil && b.src.helper != nil
 		h.mu.Unlock()
-		if n == 2 {
+		if waiting {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("opens not queued")
+			t.Fatal("the opens do not wait for the helper")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

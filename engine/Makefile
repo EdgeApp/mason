@@ -47,7 +47,7 @@ build: usb-reenumerate
 	$(GOBUILD) $(LDFLAGS) -o ./ ./cmd/...
 
 # mason-usb-reenumerate, the macOS helper mason-engine runs beside itself to
-# re-enumerate a USB iPhone (pkg/hubd/usb_reenumerate.go). It needs IOKit,
+# re-enumerate a USB iPhone (pkg/usbreenum). It needs IOKit,
 # so on any other OS there is nothing to build. kIOMainPortDefault makes
 # macOS 12 the minimum.
 usb-reenumerate:
@@ -127,7 +127,7 @@ COVER_BASE?=origin/master
 # The server and command tests drive one another through the package boundary.
 # Instrument this group together so those calls count in the package they exercise.
 COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/browsers/... ./pkg/cli/... ./pkg/hub/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/... ./pkg/masonengine/... ./pkg/audit/...
-COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/... ./internal/testhome/... ./tools/testisolation/... ./pkg/logger/...
+COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/usbreenum/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/... ./internal/testhome/... ./tools/testisolation/... ./pkg/logger/...
 cover-changed:
 	@rm -rf .cover && mkdir -p .cover/bin
 	$(GOTEST) -race -timeout 30m -coverprofile=coverage.out -covermode=atomic $(filter-out $(COVER_SHARED_PKGS),$(COVER_PKGS))

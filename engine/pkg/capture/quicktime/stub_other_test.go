@@ -11,7 +11,7 @@ import (
 
 // U45: off macOS a device never captures, and says why.
 func TestStub_NotMacOS(t *testing.T) {
-	d := Open("00008110-EXAMPLE000000001", "iPhone")
+	d := Open(Phone{UDID: "00008110-EXAMPLE000000001", LockdownName: "iPhone"})
 	if d.Session() != nil {
 		t.Fatal("stub has no session")
 	}
@@ -20,4 +20,5 @@ func TestStub_NotMacOS(t *testing.T) {
 		t.Fatalf("stub result: %+v", res)
 	}
 	d.Close()
+	Alone(context.Background(), "00008110-EXAMPLE000000001")()
 }

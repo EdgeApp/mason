@@ -3,11 +3,13 @@
 // launches it; see docs/daemon/streaming.md).
 //
 // It turns on CoreMediaIO's kCMIOHardwarePropertyAllowScreenCaptureDevices
-// (the QuickTime screen-capture channel), opens each device maestro-d asks
-// for as an AVCaptureSession, and sends the device's own H.264 samples and
-// LPCM audio, undecoded, over a unix socket.
+// (the QuickTime screen-capture channel), reports the capture devices that
+// appear, opens the one maestro-d names for a phone as an AVCaptureSession,
+// and sends the device's own H.264 samples and LPCM audio, undecoded, over a
+// unix socket. Which capture device is which phone's is maestro-d's decision
+// (pkg/capture/quicktime/identity.go).
 //
-// Usage: MaestroDCapture --socket <path> --protocol 1 [--permission status|request]
+// Usage: MaestroDCapture --socket <path> --protocol 2 [--permission status|request]
 //
 // With --permission the helper only reports, or asks for, its Camera
 // permission: after its hello it sends {"state":"permission","camera":
@@ -17,11 +19,21 @@
 // switches the screen-capture devices on and never opens a device, so the
 // USB iPhones on the Mac are not re-enumerated.
 //
-// Protocol 1. The first connection is the control connection: the helper
-// sends hello{protocol, pid, version}, then Camera statuses; maestro-d
-// writes JSON lines {"op":"open","udid","name"} and {"op":"close","udid"}.
+// Protocol 2. The first connection is the control connection: the helper
+// sends hello{protocol, pid, version}, then Camera statuses, and ready once
+// capture mode is on. After ready, maestro-d writes JSON lines:
+//   {"op":"watch"}, {"op":"unwatch"}  start and stop reporting the capture
+//     devices: {"state":"devices","devices":[{"id","name"}]}, the whole
+//     list, at once and then at each change
+//   {"op":"open","udid","id"}  open the capture device with that uniqueID
+//   {"op":"close","udid"}      stop that phone's session; answered with
+//     {"state":"closed","udid"} once it has stopped, or at once without one
 // Each open gets a connection of its own: hello{udid}, statuses
-// (device-found, capturing{match}, unavailable{reason}), then media.
+// (device-found, capturing, unavailable{reason}), then media. When the open
+// fails, the device is lost or that connection ends, the helper sends no more
+// media and closes the connection, but only close (or the helper's exit)
+// stops the session: stopping one can drop other phones off USB, so
+// maestro-d chooses when.
 // Every frame is a 16-byte little-endian header (type u8, flags u8,
 // reserved u16, pts_us i64, len u32) and its payload:
 //   1 status       JSON
@@ -36,8 +48,8 @@ import CoreMedia
 import CoreMediaIO
 import Foundation
 
-let helperVersion = "1"
-let protocolVersion = 1
+let helperVersion = "2"
+let protocolVersion = 2
 
 // MARK: - Socket connection
 
@@ -191,10 +203,6 @@ if !permissionMode.isEmpty {
 
 // MARK: - Device capture
 
-func normalizedID(_ s: String) -> String {
-  s.replacingOccurrences(of: "-", with: "").lowercased()
-}
-
 func iOSCaptureDevices() -> [AVCaptureDevice] {
   let types: [AVCaptureDevice.DeviceType]
   if #available(macOS 14.0, *) {
@@ -204,6 +212,45 @@ func iOSCaptureDevices() -> [AVCaptureDevice] {
   }
   return AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .muxed, position: .unspecified)
     .devices.filter { $0.modelID == "iOS Device" }
+}
+
+/// Reports the capture devices to maestro-d while it watches them.
+final class DeviceWatch {
+  private let queue = DispatchQueue(label: "app.edge.maestro-d.capture.watch")
+  private var timer: DispatchSourceTimer?
+  private var sent: [[String: String]]?
+  private let send: ([[String: String]]) -> Void
+
+  init(send: @escaping ([[String: String]]) -> Void) { self.send = send }
+
+  func start() {
+    queue.async {
+      if self.timer != nil { return }
+      self.sent = nil
+      let t = DispatchSource.makeTimerSource(queue: self.queue)
+      t.schedule(deadline: .now(), repeating: .milliseconds(100))
+      t.setEventHandler { [weak self] in self?.report() }
+      self.timer = t
+      t.resume()
+    }
+  }
+
+  func stop() {
+    queue.async {
+      self.timer?.cancel()
+      self.timer = nil
+    }
+  }
+
+  /// Sends the list when it changed. It is sorted: AVFoundation's order is
+  /// not a change.
+  private func report() {
+    let list = iOSCaptureDevices().map { ["id": $0.uniqueID, "name": $0.localizedName] }
+      .sorted { ($0["id"] ?? "") < ($1["id"] ?? "") }
+    if list == sent { return }
+    sent = list
+    send(list)
+  }
 }
 
 /// The avcC atom of an H.264 format description: from its sample
@@ -262,82 +309,59 @@ func appendLE<T: FixedWidthInteger>(_ d: inout Data, _ v: T) {
   withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) }
 }
 
-/// Devices being captured, by UDID; touched on the main queue only.
+/// Opened devices, by UDID, until maestro-d closes them; touched on the main
+/// queue only.
 var devices: [String: DeviceCapture] = [:]
 
 final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
   let udid: String
-  let name: String
+  let id: String
   let conn: Conn
   let queue = DispatchQueue(label: "app.edge.maestro-d.capture.device")
   private let stateLock = NSLock()
-  private var stopped = false
+  private var muted = false
   private var session: AVCaptureSession?
   private var observers: [NSObjectProtocol] = []
-  private var match = ""
   private var videoFormat: CMFormatDescription?
   private var audioFormat: CMFormatDescription?
   private var sentCapturing = false
 
-  init?(udid: String, name: String) {
+  init?(udid: String, id: String) {
     guard let conn = Conn(path: socketPath) else { return nil }
     self.udid = udid
-    self.name = name
+    self.id = id
     self.conn = conn
     super.init()
   }
 
-  var isStopped: Bool {
+  /// Nothing more is sent to maestro-d.
+  var isMuted: Bool {
     stateLock.lock()
     defer { stateLock.unlock() }
-    return stopped
+    return muted
   }
 
   func start() {
     conn.status(["state": "hello", "udid": udid])
-    // maestro-d closing this connection stops the capture.
+    // maestro-d closing this connection ends the media, not the session.
     let fd = conn.fd
     Thread { [weak self] in
       var b = [UInt8](repeating: 0, count: 256)
       while read(fd, &b, b.count) > 0 {}
-      self?.stop()
+      self?.mute()
     }.start()
-    queue.async { self.discover() }
+    queue.async { self.begin() }
   }
 
-  /// Finds the device's capture device: by USB serial (its unique ID is
-  /// the UDID), else by a unique name; every 250 ms for up to 10 s.
-  private func discover() {
-    let deadline = Date().addingTimeInterval(10)
-    let want = normalizedID(udid)
-    var named = 0
-    while !isStopped {
-      let found = iOSCaptureDevices()
-      if let d = found.first(where: { normalizedID($0.uniqueID) == want }) {
-        begin(d, match: "serial")
-        return
-      }
-      let byName = found.filter { $0.localizedName == name }
-      named = byName.count
-      if named == 1 {
-        begin(byName[0], match: "name")
-        return
-      }
-      if Date() >= deadline { break }
-      Thread.sleep(forTimeInterval: 0.25)
+  /// Opens the capture device maestro-d chose, on the device's queue.
+  private func begin() {
+    if isMuted { return }
+    guard let device = iOSCaptureDevices().first(where: { $0.uniqueID == id }) else {
+      fail("no-capture-device", "capture device \(id) is no longer listed")
+      return
     }
-    if isStopped { return }
-    if named >= 2 {
-      fail("ambiguous-device-name", "two iOS devices are named \(name); rename one")
-    } else {
-      fail("no-capture-device", "no capture device for \(udid) (\(name)) appeared within 10 s; is it connected over USB and unlocked?")
-    }
-  }
-
-  private func begin(_ device: AVCaptureDevice, match: String) {
-    self.match = match
-    conn.status(["state": "device-found", "udid": udid, "match": match,
-                 "message": "\(device.localizedName), capture device \(device.uniqueID), matched by \(match)"])
+    conn.status(["state": "device-found", "udid": udid,
+                 "message": "\(device.localizedName), capture device \(id)"])
     let s = AVCaptureSession()
     guard let input = try? AVCaptureDeviceInput(device: device), s.canAddInput(input) else {
       fail("helper-failed", "cannot open the capture device of \(udid)")
@@ -358,10 +382,10 @@ final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     if s.canAddOutput(audio) { s.addOutput(audio) }
     let center = NotificationCenter.default
     observers.append(center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: device, queue: nil) { [weak self] _ in
-      self?.stop()
+      self?.mute()
     })
     observers.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: s, queue: nil) { [weak self] _ in
-      self?.stop()
+      self?.mute()
     })
     session = s
     s.startRunning()
@@ -369,15 +393,15 @@ final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
   private func fail(_ reason: String, _ message: String) {
     conn.status(["state": "unavailable", "udid": udid, "reason": reason, "message": message])
-    stop()
+    mute()
   }
 
   func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
-    if isStopped { return }
+    if isMuted { return }
     guard let fd = CMSampleBufferGetFormatDescription(sb) else { return }
     let pts = microseconds(CMSampleBufferGetPresentationTimeStamp(sb))
     let ok = output is AVCaptureAudioDataOutput ? sendAudio(sb, fd, pts) : sendVideo(sb, fd, pts)
-    if !ok { stop() }
+    if !ok { mute() }
   }
 
   private func sendVideo(_ sb: CMSampleBuffer, _ fd: CMFormatDescription, _ pts: Int64) -> Bool {
@@ -397,7 +421,7 @@ final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
     if !sentCapturing {
       sentCapturing = true
-      if !conn.status(["state": "capturing", "udid": udid, "match": match]) { return false }
+      if !conn.status(["state": "capturing", "udid": udid]) { return false }
     }
     guard let data = blockBytes(sb) else { return true }
     let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
@@ -421,59 +445,60 @@ final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     return conn.send(type: 5, pts: pts, payload: data)
   }
 
-  /// Stops the capture and closes the device's connection; maestro-d sees
-  /// the connection end.
-  func stop() {
+  /// Sends nothing more and closes the device's connection; maestro-d sees
+  /// the connection end. The session keeps running until close.
+  func mute() {
     stateLock.lock()
-    if stopped {
+    if muted {
       stateLock.unlock()
       return
     }
-    stopped = true
+    muted = true
     stateLock.unlock()
-    for o in observers { NotificationCenter.default.removeObserver(o) }
+    queue.async { self.conn.close() }
+  }
+
+  /// Stops the session, then calls done.
+  func close(_ done: @escaping () -> Void) {
+    mute()
     queue.async {
+      for o in self.observers { NotificationCenter.default.removeObserver(o) }
+      self.observers.removeAll()
       self.session?.stopRunning()
       self.session = nil
-      self.conn.close()
-    }
-    let udid = self.udid
-    DispatchQueue.main.async {
-      if devices[udid] === self { devices[udid] = nil }
+      done()
     }
   }
 }
 
 // MARK: - Control
 
-var ready = false
-var pending: [(udid: String, name: String)] = []
+let watch = DeviceWatch { control.status(["state": "devices", "devices": $0]) }
 
-func openDevice(udid: String, name: String) {
-  if let old = devices[udid] { old.stop() }
-  guard let d = DeviceCapture(udid: udid, name: name) else { return }
-  devices[udid] = d
-  d.start()
-}
-
-func handle(op: String, udid: String, name: String) {
+func handle(op: String, udid: String, id: String) {
   switch op {
+  case "watch":
+    watch.start()
+  case "unwatch":
+    watch.stop()
   case "open":
-    if ready {
-      openDevice(udid: udid, name: name)
-    } else {
-      pending.append((udid, name))
-    }
+    // maestro-d closes a phone's last session before it opens another.
+    guard devices[udid] == nil, let d = DeviceCapture(udid: udid, id: id) else { return }
+    devices[udid] = d
+    d.start()
   case "close":
-    pending.removeAll { $0.udid == udid }
-    devices[udid]?.stop()
+    let closed = { _ = control.status(["state": "closed", "udid": udid]) }
+    if let d = devices.removeValue(forKey: udid) {
+      d.close(closed)
+    } else {
+      closed()
+    }
   default:
     break
   }
 }
 
-/// Camera access is granted: switch the screen-capture devices on, once,
-/// and open what maestro-d asked for meanwhile.
+/// Camera access is granted: switch the screen-capture devices on, once.
 func becomeReady() {
   var prop = CMIOObjectPropertyAddress(
     mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyAllowScreenCaptureDevices),
@@ -487,10 +512,7 @@ func becomeReady() {
                     "message": "kCMIOHardwarePropertyAllowScreenCaptureDevices: status \(st)"])
     exit(1)
   }
-  ready = true
   control.status(["state": "ready"])
-  for p in pending { openDevice(udid: p.udid, name: p.name) }
-  pending.removeAll()
 }
 
 func denied() {
@@ -510,9 +532,10 @@ Thread {
       let line = buf.subdata(in: buf.startIndex..<nl)
       buf.removeSubrange(buf.startIndex...nl)
       guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-            let op = obj["op"] as? String, let udid = obj["udid"] as? String else { continue }
-      let name = obj["name"] as? String ?? ""
-      DispatchQueue.main.async { handle(op: op, udid: udid, name: name) }
+            let op = obj["op"] as? String else { continue }
+      let udid = obj["udid"] as? String ?? ""
+      let id = obj["id"] as? String ?? ""
+      DispatchQueue.main.async { handle(op: op, udid: udid, id: id) }
     }
   }
 }.start()

@@ -71,7 +71,7 @@ func ctxFor(t *testing.T, d time.Duration) context.Context {
 // is unchanged without extra arguments.
 func TestLaunchArgs_Permission(t *testing.T) {
 	got := strings.Join(launchArgs("/c/MaestroDCapture.app", "/t/s.sock", "--permission", "request"), " ")
-	want := "-n -g -j -a /c/MaestroDCapture.app --args --socket /t/s.sock --protocol 1 --permission request"
+	want := "-n -g -j -a /c/MaestroDCapture.app --args --socket /t/s.sock --protocol 2 --permission request"
 	if got != want {
 		t.Fatalf("got %q", got)
 	}
@@ -85,7 +85,7 @@ func TestLaunchArgs_Permission(t *testing.T) {
 	if err := launchHelper("/c/App.app", "/s.sock", "--permission", "status"); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(calls[0]); calls[0][n-2] != "--permission" || calls[0][n-1] != "status" || calls[0][n-3] != "1" {
+	if n := len(calls[0]); calls[0][n-2] != "--permission" || calls[0][n-1] != "status" || calls[0][n-3] != "2" {
 		t.Fatalf("calls %v", calls)
 	}
 }
@@ -281,7 +281,7 @@ func TestHost_RelaunchWindowAfterPermission(t *testing.T) {
 	f.camera = "authorized"
 	f.skipLaunch = map[int32]bool{2: true} // the capture's first launch
 	h := testHost(t, f)
-	shortWaits(t, 2*time.Second, 30*time.Second)
+	shortWaits(t, 30*time.Second, 2*time.Second)
 	h.cfg.connectTimeout = 100 * time.Millisecond
 	p := newPermTest(t, f)
 	p.cfg.tmpDir = h.cfg.tmpDir
@@ -301,7 +301,7 @@ func TestHost_RelaunchWindowAfterPermission(t *testing.T) {
 	var slept []time.Duration
 	h.cfg.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
 	h.cfg.sleep = func(d time.Duration) { mu.Lock(); slept = append(slept, d); clock = clock.Add(d); mu.Unlock() }
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	mustCapture(t, d)
 	mu.Lock()
@@ -320,7 +320,7 @@ func TestHost_DeniedNotifies(t *testing.T) {
 	f := newFakeHelper(t)
 	f.permission = "deny"
 	h := testHost(t, f)
-	d := h.Open("A", "A")
+	d := h.Open(Phone{UDID: "A", LockdownName: "A"})
 	defer d.Close()
 	if res := d.Wait(context.Background()); capture.ReasonOf(res.Err, "") != capture.ReasonCameraPermission {
 		t.Fatalf("%+v", res)
