@@ -280,6 +280,28 @@ func TestEditDeviceErrors(t *testing.T) {
 	}
 }
 
+// A config another writer creates while its path is resolved is found, not
+// refused for being no symbolic link.
+func TestResolveConfigPathWhileCreated(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1000 {
+		path := filepath.Join(dir, fmt.Sprintf("%d.json", i))
+		created := make(chan error, 1)
+		go func() { created <- os.WriteFile(path, nil, 0o600) }()
+		for range 20 {
+			if got, err := ResolveConfigPath(path); err != nil || got != path {
+				t.Fatalf("file %d: %q, %v", i, got, err)
+			}
+		}
+		if err := <-created; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestConcurrentDeviceWrites(t *testing.T) {
 	const childEnv = "MAESTRO_TEST_CONFIG_WRITER"
 	const count = 12

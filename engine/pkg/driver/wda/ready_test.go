@@ -153,25 +153,30 @@ func TestWaitWDAReady_TimeoutIsRetryableAndNamesLastFailure(t *testing.T) {
 }
 
 // statusAfter answers GET /status 503 until delay has passed since it was
-// made, then 200 ready; it reports whether stdout held "WebDriverAgent
+// first asked, then 200 ready, so a slow setup before Start takes nothing
+// off the wait; it reports whether stdout held "WebDriverAgent
 // started" when the first 200 went out.
 type statusAfter struct {
 	srv          *httptest.Server
 	stdout       string
 	mu           sync.Mutex
+	asked        time.Time
 	first200     time.Time
 	startedAt200 bool
 }
 
 func newStatusAfter(t *testing.T, delay time.Duration, stdout string) *statusAfter {
 	s := &statusAfter{stdout: stdout}
-	made := time.Now()
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if time.Since(made) < delay {
+		s.mu.Lock()
+		if s.asked.IsZero() {
+			s.asked = time.Now()
+		}
+		if time.Since(s.asked) < delay {
+			s.mu.Unlock()
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		s.mu.Lock()
 		if s.first200.IsZero() {
 			s.first200 = time.Now()
 			out, _ := os.ReadFile(s.stdout)

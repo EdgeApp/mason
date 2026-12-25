@@ -166,7 +166,10 @@ describe('UDM conditioners', () => {
       'The UDM conditioners could not be read: The database is locked',
     )
     fail = false
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    // The section's own Retry: the Storage card's read, which has no reply
+    // here, may have failed by now and shows one too.
+    const section = screen.getByRole('region', { name: 'UDM conditioners' })
+    fireEvent.click(within(section).getByRole('button', { name: 'Retry' }))
     await screen.findByRole('article', { name: 'UDM lab' })
     assert.ok(app.node.requests.includes(`GET ${PATHS.conditioners}`))
   })

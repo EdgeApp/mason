@@ -1286,32 +1286,49 @@ export async function work(ctx: Stage) {
         20_000,
         'the pool is empty',
       )
-      const old = `${tag}-linux-local-2026-02-02t00-00-00-000z`
-      fake.add({ name: old, snapshot: true, state: 'stopped' })
-      pools()
-        .db.prepare(
-          'INSERT INTO cloud_snapshots(pool,account,provider_id,size_gb,version,image,created_at) VALUES(?,?,?,?,?,?,?)',
+      const ofUbuntu = (day: string): string => {
+        const name = `${tag}-linux-local-2026-02-${day}t00-00-00-000z`
+        fake.add({ name, snapshot: true, state: 'stopped' })
+        pools()
+          .db.prepare(
+            'INSERT INTO cloud_snapshots(pool,account,provider_id,size_gb,version,image,created_at) VALUES(?,?,?,?,?,?,?)',
+          )
+          .run('linux-local', account, name, 20, version, 'ubuntu', 1)
+        return name
+      }
+      const dropped = (name: string): boolean =>
+        !fake.vms.has(name) &&
+        !(pools().view().snapshots as Json[]).some(
+          (row) => row.provider_id === name,
         )
-        .run('linux-local', account, old, 20, version, 'ubuntu', 1)
+      // Two things drop it, whichever comes first: a pass's sweep, and the
+      // start of the pool's next machine. Each is seen on its own.
+      const swept = ofUbuntu('02')
       await setPools({ image: 'debian' })
+      const p = pools()
       try {
+        const line = `Deleted the linux-local snapshot ${swept}: its pool now starts from debian`
+        await c.until(
+          () => (logs.includes(line) ? true : undefined),
+          20_000,
+          'a pass drops the snapshot',
+        )
+        assert(dropped(swept))
+        // No sweep now: the next machine finds the old snapshot there.
+        p.dropGoneSnapshots = async (): Promise<void> => undefined
+        const found = ofUbuntu('03')
         assert.equal((await finish(await run())).status, 'succeeded')
         const made = fake.created.at(-1)!
         assert.deepEqual([made.from, made.image], [undefined, 'debian'])
-        assert(!fake.vms.has(old))
+        assert(dropped(found))
         assert(
-          logs.some((line) =>
-            line.includes(
-              'Deleted the linux-local snapshot of ubuntu: the pool now starts from debian',
-            ),
-          ),
-        )
-        assert(
-          !(pools().view().snapshots as Json[]).some(
-            (row) => row.provider_id === old,
+          logs.includes(
+            'Deleted the linux-local snapshot of ubuntu: the pool now starts from debian',
           ),
         )
       } finally {
+        // The class's own again.
+        delete p.dropGoneSnapshots
         await setPools()
       }
     })

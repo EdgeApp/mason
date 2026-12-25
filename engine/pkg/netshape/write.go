@@ -251,6 +251,11 @@ func ResolveConfigPath(path string) (string, error) {
 			return filepath.Join(parent, name), nil
 		}
 		if err != nil {
+			// Another writer may have created the file since EvalSymlinks
+			// missed it: it is there now, and no link.
+			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
 			return "", err
 		}
 		if !filepath.IsAbs(target) {

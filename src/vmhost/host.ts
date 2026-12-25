@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import ssh2 from 'ssh2'
+import { sshKeyPair } from '../master/relay/onward.js'
 import {
   CapacityError,
   checkFits,
@@ -815,7 +816,7 @@ export class VmHost {
     if (existsSync(keyFile))
       client = await this.connect(host, { privateKey: readFileSync(keyFile) })
     else {
-      const keys = ssh2.utils.generateKeyPairSync('ed25519')
+      const keys = sshKeyPair()
       const first = await this.connect(host, { password: IMAGE_PASSWORD })
       try {
         await this.exec(
