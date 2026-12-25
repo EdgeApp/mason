@@ -23,7 +23,8 @@
 // next lease of that browser has none of them.
 //
 // B10 leases a browser on B through A and resizes it with setViewport: a tap
-// past its first width lands, and the screenshot has the new size.
+// past its first width lands, and the screenshot has the new size. An attach
+// of it that names launch flags is FORBIDDEN.
 //
 // The test page is served from this machine, whose own addresses a remote
 // caller's browser device never reaches, so the hubs start with the test
@@ -834,6 +835,16 @@ scenario('B10', async () => {
   assert.equal(png, '1440x900')
   await call(`${m.id}.release()`, async () => await m.release())
   delete held.viewport
+  await callFails(
+    `lease({device: '${m.id}', attach: {extra: {browserArgs: ['--mute-audio']}}})`,
+    async () => {
+      await md.lease({
+        device: m.id,
+        attach: { extra: { browserArgs: ['--mute-audio'] } },
+      })
+    },
+    'FORBIDDEN',
+  )
 })
 
 // --- main --------------------------------------------------------------------
