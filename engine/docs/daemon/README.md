@@ -188,6 +188,75 @@ The Android drivers trace nothing by default. With
 report directory, truncated at 50 MB, with typed and pasted text replaced
 by `<redacted N chars>`.
 
+## Browsers and macOS timer coalescing
+
+macOS coalesces the timers of every process started from a launchd agent that
+names no `ProcessType`, which is how many agents and scripts run: a 16 ms
+sleep there takes about 80 ms, or 140 once the Mac is idle or locked. Chrome
+paces its frames with such timers, so video in a page plays at a few frames a
+second, and so does whatever records or streams that page.
+
+A daemon times a few such sleeps before it starts a browser. Two of 45 ms or
+more mean coalesced timers, which it then remembers; seven shorter ones mean
+normal timers, and it checks again, for about 0.14 s, before the next browser.
+When the timers are coalesced, it starts each local browser (a `--platform
+web` attach, a hub's browser device) in a transient launchd job of its own
+with `ProcessType` `Interactive`, which is free of it. Every other daemon
+starts Chrome directly: one started from a terminal whose timers are normal, a
+Mason node, and every daemon on Linux or Windows.
+
+```sh
+launchctl list | grep app.mason.browser-job   # one line per browser in a job
+```
+
+The daemon's log names each job. A job ends with its browser: at the detach,
+when the daemon stops, and when the daemon crashes.
+
+**When the job cannot run.** Nobody is logged in to the Mac's desktop (a
+daemon started over SSH, a CI host), the daemon runs as root, or launchd or
+the browser fails in the job. The browser is then launched directly, at the
+low frame rate. One failure, such as a slow start on a busy Mac, does not
+change where the next browser runs, however many browsers were starting at
+that moment; after two launches in a row whose job failed, the daemon
+launches every later one directly. The log names each failed job, and says
+once per daemon when no job could be tried:
+
+```
+[browser] macOS is coalescing this daemon's timers, so video in its browsers plays at a few frames a second; the browser could not run in a launchd job: <reason>. Launching it directly
+```
+
+When the daemon stops using jobs it says so once, in the same words, with
+`Launching it and every later one directly` at the end.
+
+**Privacy prompts name the browser.** With a direct launch, macOS holds the
+terminal or agent that started the daemon responsible for what Chrome does
+under a privacy grant. In a job Chrome is responsible for itself, so macOS
+asks in its name ("Google Chrome for Testing", "Chromium", "Google Chrome")
+and lists it under that name in System Settings, Privacy & Security. A grant
+the terminal or agent holds does not carry over. This covers:
+
+- Local Network: a page's requests to hosts on the LAN;
+- Camera and Microphone (`getUserMedia`);
+- Screen Recording (`getDisplayMedia`);
+- files in Desktop, Documents and Downloads (`uploadFile`, a `file:` page).
+
+The first use asks, and the page's request waits until somebody answers on
+that Mac's screen. The microphone asks twice the first time, once for the
+browser's executable by its path and once for its bundle id
+(`com.google.chrome.for.testing`); Downloads asks once. An answer lasts across
+browser restarts, until that Chrome binary changes: Chrome for Testing and
+Chromium are not signed by a developer macOS knows, so a new version asks
+again. A browser device uses none of these grants.
+
+**To keep Chrome out of a job**, for instance on a Mac where it must use the
+grants of what started the daemon, start the daemon with
+`MAESTRO_D_BROWSER_JOB=off`. Its browsers then keep the low frame rate.
+
+Chrome itself can draw a page only once a second for about 4 s, starting
+about 2 s after it loads, whatever its timers. Another automation client's
+launches did this on one Mac; the daemon's own, measured beside them, did not.
+A frame rate measured in the first seconds of a page is best taken again.
+
 ## Errors and exit codes
 
 One table serves all three surfaces. The CLI exits with the code, the REST

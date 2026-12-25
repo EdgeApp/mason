@@ -5,7 +5,11 @@ package main
 import (
 	"os"
 
+	"github.com/devicelab-dev/maestro-runner/internal/launchjob"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason"
 )
 
-func main() { os.Exit(mason.Main(os.Args, os.Environ())) }
+func main() {
+	launchjob.Main()
+	os.Exit(mason.Main(os.Args, os.Environ()))
+}

@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -164,14 +165,19 @@ func TestWebOnlyLaunchesWithoutLeakless(t *testing.T) {
 // inheriting the engine's.
 func TestWebOnlyBrowserEnvIsAllowlisted(t *testing.T) {
 	setEnvSentinels(t)
-	bin, dump := envDumpingBrowser(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	l := browserLauncher(Config{Headless: true, WebOnly: true, UserDataDir: t.TempDir()}, bin)
-	if _, err := startPipeBrowser(ctx, l); err == nil {
-		t.Fatal("a browser that exited started")
+	useFakeJobs(t)
+	bin := ""
+	for _, inJob := range []bool{false, true} {
+		var dump string
+		bin, dump = envDumpingBrowser(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		l := browserLauncher(Config{Headless: true, WebOnly: true, UserDataDir: t.TempDir()}, bin)
+		if _, err := startPipeBrowser(ctx, l, inJob); err == nil {
+			t.Fatal("a browser that exited started")
+		}
+		wantAllowlistedEnv(t, fmt.Sprintf("a web-only browser (in a job: %v)", inJob), dump)
 	}
-	wantAllowlistedEnv(t, "a web-only browser", dump)
 	if l := browserLauncher(Config{Headless: true}, bin); l.Has(flags.Env) {
 		t.Errorf("a local launch's environment is cut: %v", l.Flags)
 	}

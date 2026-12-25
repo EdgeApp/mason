@@ -297,17 +297,20 @@ func TestStartPipeBrowser_FailedStartCarriesItsOutput(t *testing.T) {
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, err := startPipeBrowser(ctx, launcher.New().Bin(bin).UserDataDir(filepath.Join(dir, "profile")))
-	if err == nil {
-		t.Fatal("a browser that exited started")
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, "before it answered") || !strings.Contains(msg, "No usable sandbox!") {
-		t.Fatalf("the error lost the browser's reason: %v", err)
-	}
-	if strings.Contains(msg, "noise line 0\n") || len(msg) > pipeOutputTail+200 {
-		t.Fatalf("the error kept more than the tail: %d bytes", len(msg))
+	useFakeJobs(t)
+	for _, inJob := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := startPipeBrowser(ctx, launcher.New().Bin(bin).UserDataDir(filepath.Join(dir, "profile")), inJob)
+		if err == nil {
+			t.Fatal("a browser that exited started")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "before it answered") || !strings.Contains(msg, "No usable sandbox!") {
+			t.Fatalf("in a job %v: the error lost the browser's reason: %v", inJob, err)
+		}
+		if strings.Contains(msg, "noise line 0\n") || len(msg) > pipeOutputTail+200 {
+			t.Fatalf("in a job %v: the error kept more than the tail: %d bytes", inJob, len(msg))
+		}
 	}
 }
