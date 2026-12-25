@@ -20,6 +20,7 @@ import {
 import { Forbidden, type Actor } from '../roles.js'
 import type { Master } from '../runtime.js'
 import { PoolMachineMissing, type Pools } from './pools.js'
+import { requestPath } from '../relay/requestPath.js'
 
 /** The VNC WebSocket's path, and its password's: `/api/v2/vnc/<pool>/<machine>`. */
 export const VNC_PATH = /^\/api\/v2\/vnc\/([^/]+)\/([^/]+)$/
@@ -101,7 +102,7 @@ export function serveVnc(
 ): { close(): void } {
   const sockets = sshSockets(options.pingMs)
   const upgrade: UpgradeListener = (req, socket, head) => {
-    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    const pathname = requestPath(req)
     const match = VNC_PATH.exec(pathname)
     if (match == null) return
     let pool: string

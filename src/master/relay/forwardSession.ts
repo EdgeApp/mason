@@ -18,6 +18,7 @@ import {
   type TestDevicesEngine,
 } from '../../node/testDevices.js'
 import { PRINCIPAL_HEADER } from '../../node/principal.js'
+import { requestPath } from './requestPath.js'
 import { bearer, refuseUpgrade, type UpgradeListener } from './websocket.js'
 
 /** The forward broker's session: `/api/v2/test-devices/forwards/session`. */
@@ -138,8 +139,7 @@ export function serveForwardSession(
   checks.unref()
   const pending = new Set<ClientRequest>()
   const upgrade: UpgradeListener = (req, socket, head) => {
-    const pathname = new URL(req.url ?? '/', 'http://node').pathname
-    if (!isForwardSessionPath(pathname)) return
+    if (!isForwardSessionPath(requestPath(req))) return
     const token = bearer(req.headers.authorization)
     const key = token == null ? undefined : options.keys.authenticate(token)
     if (key == null) {
