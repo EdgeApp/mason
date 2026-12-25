@@ -17,6 +17,7 @@
 - fixed: When the first script in a Tart VM was cut off before the image's password login was turned off, the next one left it on. It now turns it off first (EdgeApp/mason#104).
 - fixed: Video in a browser that a local `mason daemon` opens on macOS plays as fast whatever started the daemon, headless or headed, and its recording and live stream carry those frames. macOS coalesces the timers of a daemon started from a launchd agent with no `ProcessType`, as agent sessions are, which held such pages to a few frames a second; the engine now runs the browser in a transient Interactive launchd job. In a job macOS asks for Local Network, Camera, Microphone, Screen Recording and protected folders in Chrome's own name, so the first use asks again. A job that cannot run falls back to a direct launch with a logged warning, and `MAESTRO_D_BROWSER_JOB=off` in the daemon's environment always launches directly. A daemon whose timers are normal, a Mason node included, launches Chrome as before. See `engine/docs/daemon/README.md`, "Browsers and macOS timer coalescing" (EdgeApp/mason#66).
 - changed: A browser recording keeps at most 30 frames a second, and is encoded with libx264's `veryfast` preset where FFmpeg has it (EdgeApp/mason#66).
+- fixed: Renaming a device puts the keyboard's focus back on its Rename button every time. On a slow machine it could be lost.
 
 ## 2.13.1 (2026-12-24)
 
