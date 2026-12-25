@@ -158,6 +158,9 @@ type Driver struct {
 	// (netlog_record.go)
 	netlog   *networkLog
 	recorder *networkRecorder
+	// maestro-d: locating is the page LocateElement searches while it runs
+	// (findPage): the current one, bounded and ended by its crash.
+	locating *rod.Page
 
 	// Console capture
 	consoleLogs []ConsoleEntry
@@ -336,7 +339,7 @@ func New(cfg Config) (*Driver, error) {
 
 	// Navigate to initial URL if provided
 	if cfg.URL != "" {
-		if err := d.navigateAndWait(page, func() error { return page.Navigate(cfg.URL) }); err != nil {
+		if err := d.navigateAndWait(page, func(p *rod.Page) error { return p.Navigate(cfg.URL) }); err != nil {
 			_ = d.Close()
 			// maestro-d: the start URL may hold a password or a token.
 			return nil, fmt.Errorf("failed to navigate to %s: %w", RedactedURL(cfg.URL), err)
@@ -934,10 +937,24 @@ func (t *networkTracker) waitForIdle(timeout, quietPeriod time.Duration) bool {
 }
 
 // navigateAndWait observes only this navigation, including asynchronous loads
-// that keep running after the page's load event and DOM stabilization.
-func (d *Driver) navigateAndWait(page *rod.Page, navigate func() error) (err error) {
+// that keep running after the page's load event and DOM stabilization. It ends
+// when the tab crashes. On a tab that crashed before, it navigates first and
+// observes from there: Chrome answers Network.enable only once a page is there.
+func (d *Driver) navigateAndWait(page *rod.Page, navigate func(*rod.Page) error) (err error) {
+	watch := d.netlog.crashes(page.TargetID)
+	tab := page
+	ctx, cancel := watch.until(tab.GetContext())
+	defer cancel()
+	page = tab.Context(ctx)
+	defer func() { err = watch.explain(err) }()
+	if watch.crashed {
+		if err = navigate(page); err != nil {
+			return err
+		}
+		watch.navigated()
+	}
 	tracker := newNetworkTracker()
-	observation, err := d.observeNetwork(page, page.GetContext(),
+	observation, err := d.observeNetwork(tab, ctx,
 		func(e *proto.NetworkRequestWillBeSent) {
 			url := ""
 			if e.Request != nil {
@@ -952,10 +969,15 @@ func (d *Driver) navigateAndWait(page *rod.Page, navigate func() error) (err err
 		return err
 	}
 	defer func() { err = errors.Join(err, observation.close()) }()
-	if err = navigate(); err != nil {
-		return err
+	if !watch.crashed {
+		if err = navigate(page); err != nil {
+			return err
+		}
 	}
 	d.waitForPageReady(page, tracker)
+	if watch.again() {
+		return errTabCrashed
+	}
 	return nil
 }
 
@@ -1164,9 +1186,9 @@ func (d *Driver) Screenshot() ([]byte, error) {
 	if err := d.stalledRead("screenshot"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
-	page, held := d.readPage()
+	page, held, done := d.readPage(0)
 	data, err := pageScreenshot(page)
-	return data, heldDialogError("screenshot", held, err)
+	return data, heldDialogError("screenshot", held, done(err))
 }
 
 // pageScreenshot captures the whole page as a PNG and leaves the page's device
@@ -1259,11 +1281,14 @@ func withContentLayout(page *rod.Page, fn func() error) error {
 	}
 	saved := proto.EmulationSetDeviceMetricsOverride{}
 	hasSaved := page.LoadState(&saved)
-	whole := contentLayout(saved, int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height))
-	if err := page.SetViewport(&whole); err != nil {
-		return err
-	}
+	// maestro-d: a read that ran out of time (readPage) still puts the page
+	// back, also one that did while it sent the override: Chrome may have it.
 	defer func() {
+		if errors.Is(page.GetContext().Err(), context.DeadlineExceeded) {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(page.GetContext()), layoutRestoreWait)
+			defer cancel()
+			page = page.Context(ctx)
+		}
 		if !hasSaved {
 			_ = proto.EmulationClearDeviceMetricsOverride{}.Call(page)
 			return
@@ -1271,6 +1296,10 @@ func withContentLayout(page *rod.Page, fn func() error) error {
 		restored := restoredLayout(saved, was[0].Int(), was[1].Int(), was[2].Num())
 		_ = page.SetViewport(&restored)
 	}()
+	whole := contentLayout(saved, int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height))
+	if err := page.SetViewport(&whole); err != nil {
+		return err
+	}
 	return fn()
 }
 
@@ -1283,15 +1312,17 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 	if err := d.stalledRead("locate element"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
+	// The find may take its own timeout, whatever pageReadTimeout is.
+	page, held, done := d.readPage(d.calculateTimeout(isOptional(sel.Optional), 0))
+	d.locating = page
+	defer func() { d.locating = nil }()
 	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		info.Bounds, err = screenshotBounds(page, elem)
 	}
-	bounds, err := d.screenshotBounds(elem)
-	if err != nil {
-		return nil, err
+	if err = done(err); err != nil {
+		return nil, heldDialogError("locate element", held, err)
 	}
-	info.Bounds = bounds
 	return info, nil
 }
 
@@ -1301,9 +1332,10 @@ func (d *Driver) ScreenshotSize() (int, int, error) {
 	if err := d.stalledRead("screenshot size"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return 0, 0, err
 	}
-	metrics, err := proto.PageGetLayoutMetrics{}.Call(d.page)
-	if err != nil {
-		return 0, 0, err
+	page, held, done := d.readPage(0)
+	metrics, err := proto.PageGetLayoutMetrics{}.Call(page)
+	if err = done(err); err != nil {
+		return 0, 0, heldDialogError("screenshot size", held, err)
 	}
 	if metrics.CSSContentSize == nil {
 		return 0, 0, errors.New("failed to get css content size")
@@ -1314,9 +1346,9 @@ func (d *Driver) ScreenshotSize() (int, int, error) {
 // screenshotBounds measures elem in the layout a screenshot is taken in
 // (withContentLayout), so the page is not scrolled and fixed elements sit where
 // the capture shows them. An element in an iframe is placed in the top frame.
-func (d *Driver) screenshotBounds(elem *rod.Element) (core.Bounds, error) {
+func screenshotBounds(page *rod.Page, elem *rod.Element) (core.Bounds, error) {
 	var bounds core.Bounds
-	err := withContentLayout(d.page, func() error {
+	err := withContentLayout(page, func() error {
 		var err error
 		bounds, err = elementBounds(elem)
 		return err
@@ -1349,9 +1381,9 @@ func (d *Driver) Hierarchy() ([]byte, error) {
 	if err := d.stalledRead("hierarchy"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
-	page, held := d.readPage()
+	page, held, done := d.readPage(0)
 	result, err := proto.AccessibilityGetFullAXTree{}.Call(page)
-	if err != nil {
+	if err = done(err); err != nil {
 		return nil, fmt.Errorf("failed to get AX tree: %w", heldDialogError("hierarchy", held, err))
 	}
 	return json.Marshal(result.Nodes)

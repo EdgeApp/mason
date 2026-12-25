@@ -46,6 +46,9 @@ type networkObservation struct {
 // observeNetwork registers before the caller dispatches its action. Each caller
 // owns its listener; overlapping callers share the page's enabled Network domain.
 func (d *Driver) observeNetwork(page *rod.Page, ctx context.Context, callbacks ...interface{}) (*networkObservation, error) {
+	if d.netlog.crashes(page.TargetID).crashed { // maestro-d: Network.enable would hang
+		return nil, errTabCrashed
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	// PageFromSession is deliberately used only for protocol calls and events.
 	// Its context comes from Browser; it has no initialized DOM/helper state.
@@ -114,9 +117,20 @@ func (d *Driver) releaseIdleNetworkScopes() error {
 		if scope.consumers != 0 {
 			continue
 		}
+		watch := d.netlog.crashes(scope.page.TargetID)
+		if watch.crashed { // maestro-d: Network.disable would hang
+			scope.needsEnable = true
+			continue
+		}
 		if scope.page.GetContext().Err() == nil {
-			client := scope.page.Browser().Context(ctx).PageFromSession(id)
-			if err := (proto.NetworkDisable{}).Call(client); err != nil {
+			call, done := watch.until(ctx)
+			err := proto.NetworkDisable{}.Call(scope.page.Browser().Context(call).PageFromSession(id))
+			done()
+			if watch.again() { // maestro-d: as above
+				scope.needsEnable = true
+				continue
+			}
+			if err != nil {
 				// A lost reply leaves Rod's enable cache uncertain. A future
 				// consumer must explicitly establish events again before listening.
 				scope.needsEnable = true

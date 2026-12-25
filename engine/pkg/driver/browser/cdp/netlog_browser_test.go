@@ -6,6 +6,7 @@ package cdp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,7 +18,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/go-rod/rod/lib/proto"
 )
 
 // logSite serves the pages of these tests. "OTHER" in a page is the site's
@@ -120,6 +123,10 @@ func logSite(t *testing.T) *httptest.Server {
 	})
 	return srv
 }
+
+// crashTold bounds the wait for Chrome to tell of a crash. On a slow Linux
+// machine that has taken 7 s and more.
+const crashTold = 30 * time.Second
 
 const otherTestSite = "other.test"
 
@@ -497,5 +504,65 @@ func TestNetworkLogBrowserBusySocket(t *testing.T) {
 	}
 	if frames != 100 {
 		t.Errorf("%d frames logged, want 100", frames)
+	}
+}
+
+// crashTab crashes the page of d's tab.
+func crashTab(t *testing.T, d *Driver) {
+	t.Helper()
+	go func() { _ = proto.PageCrash{}.Call(d.page.Timeout(5 * time.Second)) }() // gets no answer
+	for start := time.Now(); !d.netlog.crashes(d.page.TargetID).crashed; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > crashTold {
+			t.Fatal("the tab did not crash")
+		}
+	}
+}
+
+// On a crashed tab clearState and launchApp with clearState fail at once and
+// clear nothing, also after a navigation that loaded no page. Once openLink
+// has opened one, the same step works and clears.
+func TestClearStateOfACrashedTab(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	open := func(path string) *core.CommandResult {
+		return d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: srv.URL + path})
+	}
+	state := func() string {
+		t.Helper()
+		return js(t, d, `() => [localStorage.a, sessionStorage.b, document.cookie].join()`)
+	}
+	for name, step := range clearSteps(srv.URL + "/?launched") {
+		js(t, d, `() => { localStorage.a = '1'; sessionStorage.b = '2'; document.cookie = 'c=3' }`)
+		time.Sleep(time.Second) // the page hands its session storage to the browser now and then
+		crashTab(t, d)
+		fails := func(when string) {
+			t.Helper()
+			start := time.Now()
+			if r := d.Execute(step); r.Success || !errors.Is(r.Error, errClearCrashed) || time.Since(start) > 2*time.Second {
+				t.Errorf("%s %s: %+v after %s", name, when, r, time.Since(start))
+			}
+		}
+		fails("on a crashed tab")
+		if r := open("/nothing"); r.Success {
+			t.Error("openLink of a page that answers 204 succeeded")
+		}
+		fails("after a 204")
+		if r := open("/"); !r.Success {
+			t.Fatalf("openLink on the crashed tab: %v", r.Error)
+		}
+		if got := state(); got != "1,2,c=3" {
+			t.Errorf("%s that failed left %q", name, got)
+		}
+		if r := d.Execute(step); !r.Success {
+			t.Fatalf("%s after openLink: %v", name, r.Error)
+		}
+		if got := state(); got != ",," {
+			t.Errorf("%s after openLink left %q", name, got)
+		}
+	}
+	// launchApp without clearState brings the tab back.
+	crashTab(t, d)
+	if r := d.Execute(&flow.LaunchAppStep{BaseStep: flow.BaseStep{StepType: flow.StepLaunchApp}, AppID: srv.URL + "/"}); !r.Success {
+		t.Errorf("launchApp on the crashed tab: %v", r.Error)
 	}
 }

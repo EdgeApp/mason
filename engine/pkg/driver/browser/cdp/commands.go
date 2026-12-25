@@ -1274,7 +1274,9 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	}
 
 	if step.ClearState {
-		d.clearAllState()
+		if err := d.clearAllState(); err != nil {
+			return errorResult(err, "Failed to clear browser state")
+		}
 	}
 
 	return d.navigateHoldingDialogs(d.page, "the navigation to "+shown, fmt.Sprintf("Navigated to %s", shown), fmt.Sprintf("Failed to navigate to %s", shown),
@@ -1293,32 +1295,54 @@ func (d *Driver) killApp(step *flow.KillAppStep) *core.CommandResult {
 
 // navigateBlank navigates to about:blank (shared by stopApp/killApp).
 func (d *Driver) navigateBlank() *core.CommandResult {
+	watch := d.netlog.crashes(d.page.TargetID) // maestro-d: a crashed tab works again after it (crash.go)
 	if err := d.page.Navigate("about:blank"); err != nil {
 		return errorResult(err, "Failed to navigate to about:blank")
+	}
+	if watch.crashed {
+		watch.navigated()
 	}
 	return successResult("Navigated to about:blank", nil)
 }
 
 // clearState clears cookies, storage, and cache.
 func (d *Driver) clearState(step *flow.ClearStateStep) *core.CommandResult {
-	d.clearAllState()
+	if err := d.clearAllState(); err != nil {
+		return errorResult(err, "Failed to clear browser state")
+	}
 	return successResult("Cleared browser state", nil)
 }
 
 // clearAllState clears cookies, local/session storage, and cache.
-func (d *Driver) clearAllState() {
-	if err := d.page.SetCookies(nil); err != nil {
+// maestro-d: a tab that crashed has no page to clear, so nothing is done
+// there, and a crash meanwhile ends it.
+func (d *Driver) clearAllState() error {
+	watch := d.netlog.crashes(d.page.TargetID)
+	if watch.crashed {
+		return errClearCrashed
+	}
+	ctx, cancel := watch.until(d.page.GetContext())
+	defer cancel()
+	page := d.page.Context(ctx)
+	if err := page.SetCookies(nil); err != nil {
 		log.Printf("[browser] clearState: failed to clear cookies: %v", err)
 	}
 
-	d.page.MustEval(`() => {
+	_, err := page.Eval(`() => {
 		try { localStorage.clear(); } catch(e) {}
 		try { sessionStorage.clear(); } catch(e) {}
 	}`)
+	if err != nil && !watch.again() {
+		return err
+	}
 
-	if err := (proto.NetworkClearBrowserCache{}).Call(d.page); err != nil {
+	if err := (proto.NetworkClearBrowserCache{}).Call(page); err != nil {
 		log.Printf("[browser] clearState: failed to clear cache: %v", err)
 	}
+	if watch.again() {
+		return errClearCrashed
+	}
+	return nil
 }
 
 // copyTextFrom copies text from an element.
@@ -1713,7 +1737,7 @@ func (d *Driver) evalBrowserScript(step *flow.EvalBrowserScriptStep) *core.Comma
 	// and Page.Eval sets AwaitPromise=true, so await works inside the script.
 	js := fmt.Sprintf("async () => { %s }", step.Script)
 
-	obj, err := d.page.Eval(js)
+	obj, err := d.evalScript(js) // maestro-d: a crash of the tab ends it (crash.go)
 	if err != nil {
 		return errorResult(fmt.Errorf("evalBrowserScript: %w", err), "")
 	}
@@ -1749,7 +1773,7 @@ func (d *Driver) runBrowserScript(step *flow.RunBrowserScriptStep) *core.Command
 
 	js := fmt.Sprintf("async () => { %s%s }", envSetup, string(data))
 
-	obj, err := d.page.Eval(js)
+	obj, err := d.evalScript(js) // maestro-d: a crash of the tab ends it (crash.go)
 	if err != nil {
 		return errorResult(fmt.Errorf("runBrowserScript: %w", err), "")
 	}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: A crashed browser tab no longer blocks its device. `openLink`, `openBrowser` and `launchApp` bring the tab back. `clearState`, alone or in `launchApp`, fails at once there and says to open a page first. They all used to stall for 70 s. A step that failed on such a tab, or on a page that hangs, held the device until the daemon stopped, because its screenshot had no time limit: a crashed tab is not asked for one now, and any screenshot or hierarchy read ends after 60 s. A crash also ends a browser script that names no timeout (EdgeApp/mason#77).
+
 ## 2.14.0 (2026-12-25)
 
 - added: A lease can forward TCP ports, so an app on a leased device reaches a service on the lessee's machine (a JavaScript bundler, say). `POST`, `GET` and `DELETE /api/v2/test-devices/devices/{id}/forwards[/{fid}]` (engine `/v1/devices/{id}/forwards…`), under the lease and with `testDevices.lease`, open, list and close a forward: the device's node listens on `deviceHost:devicePort`, and each connection the device makes is carried through the master to `127.0.0.1:<port>` on the lessee's machine. A forward is plain TCP, and no node parses or logs what it carries. A lease holds up to 6 at once; every end of the lease closes them. A physical phone's listener accepts only the phone's own address, and a simulator's, emulator's or browser's loopback listener only connections from that device's own processes, or that a leased browser's network guard makes for it; that guard lets the browser reach exactly its lease's forward ports. See `engine/docs/daemon/rest.md`, `network.md` and `hub.md`, and `docs/api.md` (Port forwarding).

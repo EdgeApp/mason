@@ -239,14 +239,29 @@ func (d *Driver) openDialog(page *rod.Page) *core.JavascriptDialogInfo {
 	return t.pages[page.TargetID].open
 }
 
-// readPage is the page for a screenshot or hierarchy read: bounded while
-// a dialog is held, so the read fails instead of hanging.
-func (d *Driver) readPage() (*rod.Page, *core.JavascriptDialogInfo) {
-	page := d.page
-	if info := d.openDialog(page); info != nil {
-		return page.Timeout(heldDialogReadTimeout), info
+// readPage is the page for a read outside the stall watchdog (stalledRead):
+// bounded, by pageReadTimeout past the read's own wait, more tightly while a
+// dialog is held, and ended by the tab's crash, so the read fails instead of
+// hanging. done ends the read and says why it failed.
+func (d *Driver) readPage(wait time.Duration) (page *rod.Page, held *core.JavascriptDialogInfo, done func(error) error) {
+	limit := wait + pageReadTimeout
+	if held = d.openDialog(d.page); held != nil {
+		limit = heldDialogReadTimeout
 	}
-	return page, nil
+	watch := d.netlog.crashes(d.page.TargetID)
+	ctx, stop := context.WithTimeout(d.page.GetContext(), limit)
+	ctx, cancel := watch.until(ctx)
+	if watch.crashed { // since stalledRead looked
+		cancel()
+	}
+	return d.page.Context(ctx), held, func(err error) error {
+		defer stop()
+		defer cancel()
+		if err != nil && watch.crashed {
+			return errTabCrashed
+		}
+		return watch.explain(err)
+	}
 }
 
 // heldDialogError explains a read that failed while a dialog was held.
@@ -275,7 +290,7 @@ func (d *Driver) navigateHoldingDialogs(page *rod.Page, what, done, failed strin
 	nav := &pendingNavigation{what: what, done: make(chan struct{}), cancel: cancel}
 	go func() {
 		defer close(nav.done)
-		nav.err = d.navigateAndWait(np, func() error { return navigate(np) })
+		nav.err = d.navigateAndWait(np, navigate)
 	}()
 
 	finished := func() *core.CommandResult {
