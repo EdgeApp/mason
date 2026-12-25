@@ -1329,7 +1329,28 @@ macOS the state is CDP's alone and there is no screen capture.
 #### The browser's viewport
 
 A `web` session opens its pages at its own viewport: the attach's
-`extra.windowSize`, which `setOrientation` turns. Another DevTools client on
+`extra.windowSize`, until `setViewport` gives it another or `setOrientation`
+turns it:
+
+```sh
+curl -s -H "$H" -H 'Content-Type: application/json' \
+  -d '{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}' \
+  $D/v1/devices/web-1/commands/setViewport
+```
+
+| key | |
+| --- | --- |
+| `width`, `height` | required: whole CSS pixels, 1 to 10000 |
+| `deviceScaleFactor` | device pixels per CSS pixel, above 0 and at most 5; left out, the browser's own |
+| `mobile` | `true` lays pages out as a phone's browser does (the viewport meta tag, overlay scrollbars); left out, `false`. Touch is [`setDeviceEmulation`](#device-emulation)'s |
+
+Each call states the whole viewport, and any other value or key is `USAGE`
+and changes nothing. It resizes the current tab at once, and every tab opened
+or switched to later, across navigations, to the end of the session. A caller
+that leased the browser can use it like any command. A device that is not a
+browser answers `UNSUPPORTED`.
+
+Another DevTools client on
 the same page (a test harness's own CDP session, say) can resize it with
 `Emulation.setDeviceMetricsOverride`, and the session follows:
 
@@ -1343,8 +1364,8 @@ the same page (a test harness's own CDP session, say) can resize it with
   own viewport back, ratio and mobile layout included. Until then the page
   has the size of the browser's window.
 - A tab `openTab` makes has the session's own viewport. A window the page
-  opened itself keeps the size it opened with until `setOrientation`, whose
-  sides are then the session's.
+  opened itself keeps the size it opened with until `setViewport` or
+  `setOrientation`, whose sides are then the session's.
 - `GET /v1/devices/{id}/state` (its `orientation`) and `…/info` (its screen
   size) do not read the page: they answer what the last command found.
 - Commands that do not need the page's size (cookies, location,

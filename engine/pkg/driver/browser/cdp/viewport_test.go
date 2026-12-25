@@ -584,6 +584,33 @@ func TestSetOrientation_OnTheSessionsOwnViewport(t *testing.T) {
 	})
 }
 
+// setViewport's size becomes the session's own, and one the page does not
+// take changes nothing.
+func TestSetViewport_TheSessionsOwn(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.take()
+	mustOK(t, "setViewport", d.Execute(setViewportStep(1440, 900, 2, true)))
+	wantCalls(t, f, "set 1440x900 r2 mtrue")
+	wantView(t, d, 1440, 900)
+	mustOK(t, "the same again", d.Execute(setViewportStep(1440, 900, 2, true)))
+	wantCalls(t, f, "clear; set 1440x900 r2 mtrue")
+	if d.own != (viewport{1440, 900, 2, true}) {
+		t.Errorf("own = %+v", d.own)
+	}
+
+	shortReads(t, 60*time.Millisecond, 20*time.Millisecond)
+	f.with(func() { f.stubborn = true })
+	r := d.Execute(setViewportStep(800, 600, 0, false))
+	if r.Success || !strings.Contains(r.Error.Error(), "800x600") || !strings.Contains(r.Error.Error(), "1440x900") {
+		t.Errorf("%+v", r)
+	}
+	if d.own != (viewport{1440, 900, 2, true}) {
+		t.Errorf("own after a failure = %+v", d.own)
+	}
+	wantView(t, d, 1440, 900)
+}
+
 // A capture lays a tall page out at its content's size with the metrics the
 // tab holds, and puts them back; one it could not put back is, at the next
 // follow.
