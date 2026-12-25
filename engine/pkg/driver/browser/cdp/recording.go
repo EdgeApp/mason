@@ -178,7 +178,7 @@ func (d *Driver) setPage(page *rod.Page) {
 }
 
 // resizeScreencast restarts a running screencast (a recording's, a
-// viewer's) at the viewport's new size after setOrientation.
+// viewer's) at the viewport's new size (setView, orient).
 func (d *Driver) resizeScreencast(w, h int) {
 	if err := d.screencast().resize(w, h); err != nil {
 		logger.Info("browser screencast: cannot restart at %dx%d: %v", w, h, err)
@@ -228,8 +228,11 @@ func (d *Driver) StartFrameRecording() error {
 	if err != nil {
 		return err
 	}
-	r := &webRecording{dir: dir, w: max(2, d.viewportW&^1), h: max(2, d.viewportH&^1)}
-	stop, err := d.screencast().start(d.viewportW, d.viewportH, r.add)
+	// maestro-d: the video has the page's size as it is now (viewport.go).
+	d.follow(d.page, viewportReadWait)
+	w, h := d.view()
+	r := &webRecording{dir: dir, w: max(2, w&^1), h: max(2, h&^1)}
+	stop, err := d.screencast().start(w, h, r.add)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return fmt.Errorf("start the browser's screencast: %w", err)

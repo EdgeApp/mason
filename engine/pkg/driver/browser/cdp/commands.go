@@ -502,7 +502,8 @@ func (d *Driver) tapOnPoint(step *flow.TapOnPointStep) *core.CommandResult {
 
 	// A point in viewport pixels ("x, y") or percent ("x%, y%").
 	if step.Point != "" {
-		px, py, err := core.ParsePointCoords(step.Point, d.viewportW, d.viewportH)
+		w, h := d.view()
+		px, py, err := core.ParsePointCoords(step.Point, w, h)
 		if err != nil {
 			return errorResult(err, "Failed to parse point coordinates")
 		}
@@ -832,7 +833,8 @@ func (d *Driver) inputRandom(step *flow.InputRandomStep) *core.CommandResult {
 
 // viewportCenter returns the center point of the viewport.
 func (d *Driver) viewportCenter() proto.Point {
-	return proto.NewPoint(float64(d.viewportW)/2, float64(d.viewportH)/2)
+	w, h := d.view()
+	return proto.NewPoint(float64(w)/2, float64(h)/2)
 }
 
 // scroll scrolls the page in the given direction.
@@ -923,9 +925,10 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 					inIframe = v.Value.Bool()
 				}
 			}
-			boundsKnown := info.Bounds.Width > 0 && info.Bounds.Height > 0 && d.viewportW > 0 && d.viewportH > 0
+			w, h := d.view()
+			boundsKnown := info.Bounds.Width > 0 && info.Bounds.Height > 0 && w > 0 && h > 0
 			if inIframe || !boundsKnown ||
-				core.MeetsVisibility(info.Bounds, d.viewportW, d.viewportH, step.VisibilityPercentage) {
+				core.MeetsVisibility(info.Bounds, w, h, step.VisibilityPercentage) {
 				return successResult(
 					fmt.Sprintf("Element visible after %d scrolls", i),
 					info,
@@ -982,7 +985,8 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 // element and uses its center.
 func (d *Driver) resolveDragEnd(sel flow.Selector, timeoutMs int) (float64, float64, *core.ElementInfo, error) {
 	if sel.Point != "" && sel.IsEmpty() {
-		x, y, err := parseCSSPoint(sel.Point, d.viewportW, d.viewportH)
+		w, h := d.view()
+		x, y, err := parseCSSPoint(sel.Point, w, h)
 		return x, y, nil, err
 	}
 	_, info, err := d.findElement(sel, false, timeoutMs)
@@ -1106,7 +1110,8 @@ func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 // anchored on a from:/selector element. A non-nil result is the step's failure.
 func (d *Driver) swipeCoords(step *flow.SwipeStep) (startX, startY, endX, endY float64, desc string, res *core.CommandResult) {
 	if step.Start != "" || step.End != "" {
-		sx, sy, ex, ey, err := core.SwipePointCoords(step.Start, step.End, d.viewportW, d.viewportH)
+		w, h := d.view()
+		sx, sy, ex, ey, err := core.SwipePointCoords(step.Start, step.End, w, h)
 		if err != nil {
 			return 0, 0, 0, 0, "", errorResult(err, "Invalid swipe coordinates")
 		}
@@ -1359,12 +1364,9 @@ func (d *Driver) setClipboard(step *flow.SetClipboardStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Set clipboard: %s", step.Text), nil)
 }
 
-// orient swaps the viewport's sides for orientation when they do not fit
-// it, and returns them. maestro-d: both sides change at once, under
-// viewMu, for a stream's reader (capture.go), and a running screencast
-// restarts at the new size (screencast.go).
-func (d *Driver) orient(orientation string) (w, h int) {
-	w, h = d.viewportW, d.viewportH
+// orientSides is w×h with its sides swapped when they do not fit
+// orientation.
+func orientSides(w, h int, orientation string) (int, int) {
 	switch strings.ToUpper(orientation) {
 	case "LANDSCAPE", "LANDSCAPE_LEFT", "LANDSCAPE_RIGHT":
 		if w < h {
@@ -1375,6 +1377,16 @@ func (d *Driver) orient(orientation string) (w, h int) {
 			w, h = h, w
 		}
 	}
+	return w, h
+}
+
+// orient turns the current view of a driver with no page and returns its
+// sides. maestro-d: both sides change at once, under viewMu, for a stream's
+// reader (capture.go), and a running screencast restarts at the new size
+// (screencast.go).
+func (d *Driver) orient(orientation string) (w, h int) {
+	w, h = d.view()
+	w, h = orientSides(w, h, orientation)
 	d.viewMu.Lock()
 	d.viewportW, d.viewportH = w, h
 	d.viewMu.Unlock()
@@ -1382,15 +1394,19 @@ func (d *Driver) orient(orientation string) (w, h int) {
 	return w, h
 }
 
-// setOrientation changes viewport dimensions to simulate orientation.
+// setOrientation turns the session's own viewport to simulate orientation,
+// keeping its pixel ratio and mobile layout. maestro-d: the sides are the
+// session's own, never a size another DevTools client or a window the page
+// opened gave the current tab (viewport.go).
 func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
-	w, h := d.orient(step.Orientation)
-	err := d.page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
-		Width:  w,
-		Height: h,
-	})
-	if err != nil {
-		return errorResult(err, "Failed to set orientation")
+	if d.page == nil {
+		d.orient(step.Orientation)
+	} else {
+		v := d.own
+		v.W, v.H = orientSides(v.W, v.H, step.Orientation)
+		if err := d.setOwn(v); err != nil {
+			return errorResult(err, "Failed to set orientation")
+		}
 	}
 
 	return successResult(fmt.Sprintf("Set orientation: %s", step.Orientation), nil)
@@ -1561,7 +1577,7 @@ func (d *Driver) waitForAnimationToEnd(step *flow.WaitForAnimationToEndStep) *co
 
 // takeScreenshot captures a full-page screenshot.
 func (d *Driver) takeScreenshot(step *flow.TakeScreenshotStep) *core.CommandResult {
-	data, err := pageScreenshot(d.page)
+	data, err := d.pageScreenshot(d.page)
 	if err != nil {
 		return errorResult(err, "Failed to take screenshot")
 	}
@@ -2290,12 +2306,10 @@ func (d *Driver) resetPermissions() *core.CommandResult {
 	return successResult("Reset all permissions", nil)
 }
 
-// initPage sets viewport and injects JS helpers on a new page.
+// initPage gives a new page the session's own viewport and injects the JS
+// helpers.
 func (d *Driver) initPage(page *rod.Page) error {
-	if err := page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
-		Width:  d.viewportW,
-		Height: d.viewportH,
-	}); err != nil {
+	if err := d.sizeNewTab(page); err != nil { // maestro-d: viewport.go
 		return err
 	}
 	_, err := page.EvalOnNewDocument(jsHelperCode)
@@ -2327,6 +2341,7 @@ func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 	}
 
 	d.setPage(page)
+	d.showOwn(page) // maestro-d: viewport.go
 	return successResult(fmt.Sprintf("Opened new tab%s", labelSuffix(step.TabLabel)), nil)
 }
 
@@ -2383,6 +2398,7 @@ func (d *Driver) abandonTab(page *rod.Page) {
 	}
 	d.forgetDialogs(page)
 	d.emulation.forget(page)
+	d.forgetView(page)
 	d.returnEmulation()
 }
 
@@ -2395,6 +2411,7 @@ func (d *Driver) makeCurrent(page *rod.Page) error {
 		return fmt.Errorf("switchTab: %w", err)
 	}
 	d.setPage(page)
+	d.follow(page, leaveReadWait) // the size of the tab made current (viewport.go)
 	return nil
 }
 
@@ -2467,6 +2484,7 @@ func (d *Driver) closeTab() *core.CommandResult {
 	}
 	d.forgetDialogs(current) // maestro-d: jsdialog.go
 	d.emulation.forget(current)
+	d.forgetView(current)
 
 	// Remove from labels
 	for label, p := range d.tabLabels {
@@ -2481,6 +2499,7 @@ func (d *Driver) closeTab() *core.CommandResult {
 		if p != current {
 			d.setPage(p)
 			d.watchDialogs(p)
+			d.follow(p, leaveReadWait) // maestro-d: viewport.go
 			break
 		}
 	}
