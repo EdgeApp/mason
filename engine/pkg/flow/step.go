@@ -137,6 +137,7 @@ const (
 	StepSetDeviceEmulation   StepType = "setDeviceEmulation"
 	StepResetDeviceEmulation StepType = "resetDeviceEmulation"
 	StepGetDeviceEmulation   StepType = "getDeviceEmulation"
+	StepSetViewport          StepType = "setViewport"
 
 	// maestro-d: pointer gestures (pointer_steps.go)
 	StepHoverOn  StepType = "hoverOn"

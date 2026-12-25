@@ -613,6 +613,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeTextSizeStep(step)
 	case *flow.SetDeviceEmulationStep, *flow.ResetDeviceEmulationStep, *flow.GetDeviceEmulationStep: // maestro-d: undone at the session's end (deviceemulation.go)
 		result = fr.executeDeviceEmulationStep(step)
+	case *flow.SetViewportStep: // maestro-d: the browser only (viewport.go)
+		result = fr.executeSetViewportStep(s)
 	case *flow.SetDarkModeStep, *flow.ToggleDarkModeStep: // maestro-d: part of the same emulation
 		result = fr.executeDarkModeStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
@@ -1795,6 +1797,8 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeTextSizeStep(step)
 	case *flow.SetDeviceEmulationStep, *flow.ResetDeviceEmulationStep, *flow.GetDeviceEmulationStep: // maestro-d: undone at the session's end (deviceemulation.go)
 		result = fr.executeDeviceEmulationStep(step)
+	case *flow.SetViewportStep: // maestro-d: the browser only (viewport.go)
+		result = fr.executeSetViewportStep(s)
 	case *flow.SetDarkModeStep, *flow.ToggleDarkModeStep: // maestro-d: part of the same emulation
 		result = fr.executeDarkModeStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)

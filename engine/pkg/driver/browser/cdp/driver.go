@@ -1017,6 +1017,8 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		result = d.setClipboard(s)
 
 	// Device control
+	case *flow.SetViewportStep: // maestro-d: viewport.go
+		result = d.setViewport(s)
 	case *flow.SetOrientationStep:
 		result = d.setOrientation(s)
 	case *flow.OpenLinkStep:

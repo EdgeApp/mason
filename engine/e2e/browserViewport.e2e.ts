@@ -23,12 +23,16 @@
 // whole page at ratio 2, and the page is still 1440x900 after it.
 // V4 records and streams across a resize: both keep the size they started
 // at, and the next recording and stream have the new one.
+// V5 resizes the page with setViewport from the client, REST, the CLI and a
+// flow, each followed by the tap and the screenshot. A bad value answers
+// USAGE and changes nothing.
 //
 // Every action is printed as a `$ ` line followed by what it returned. The
 // script leaves resized-page.png and recording-across-resize.mp4 in the
 // scratch directory, and exits 1 at the end when any scenario failed.
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -56,6 +60,8 @@ if (bin === '') throw new Error('MASON_CLI_BIN is required')
 const scratch =
   process.env.MASON_E2E_SCRATCH ??
   path.join(tmpdir(), 'mason-browser-viewport-e2e')
+let restAddress = ''
+const token = randomBytes(24).toString('hex')
 const only = arg('only')
   ?.split(',')
   .map((s) => s.trim())
@@ -119,6 +125,17 @@ async function servePage(): Promise<void> {
   pageURL = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
 }
 
+/** A port nothing listens on, for the daemon's REST listener. */
+async function freePort(): Promise<number> {
+  const probe = createServer()
+  await new Promise<void>((resolve) => {
+    probe.listen(0, '127.0.0.1', resolve)
+  })
+  const addr = probe.address()
+  await new Promise((resolve) => probe.close(resolve))
+  return typeof addr === 'object' && addr ? addr.port : 0
+}
+
 // --- the session -------------------------------------------------------------
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -155,6 +172,23 @@ async function readPage(): Promise<string> {
   const { data } = await dev.evalBrowserScript({ script: 'return size()' })
   console.log(`  the page: ${data}`)
   return data
+}
+
+/** Posts a command to the daemon's REST API and answers its result. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function rest(command: string, body: string): Promise<any> {
+  const res = await fetch(
+    `http://${restAddress}/v1/devices/${DEVICE}/commands/${command}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body,
+    },
+  )
+  return await res.json()
 }
 
 /** Taps a point and answers the tap the page saw, or the refusal. */
@@ -397,6 +431,64 @@ const scenarios: Record<string, () => Promise<void>> = {
     })
     assert.equal(await videoSize(next), '1440x900')
   },
+
+  V5: async () => {
+    await attach('390x844')
+    const viewport = { width: 1440, height: 900 }
+    const cli = async (...args: string[]): Promise<void> => {
+      const argv = [DEVICE, ...args, '-n', DAEMON]
+      show(`mason device ${argv.join(' ')}`)
+      console.log(`  ${(await run(bin, ['device', ...argv])).stdout.trim()}`)
+    }
+    const flow = path.join(scratch, 'set-viewport.yaml')
+    await writeFile(
+      flow,
+      'url: about:blank\n---\n- setViewport:\n    width: 1440\n    height: 900\n',
+    )
+    const surfaces: Record<string, () => Promise<unknown>> = {
+      client: async () => {
+        show(`dev.setViewport(${JSON.stringify(viewport)})`)
+        await dev.setViewport(viewport)
+      },
+      REST: async () => {
+        const body = JSON.stringify(viewport)
+        show(`POST /v1/devices/${DEVICE}/commands/setViewport ${body}`)
+        const answer = await rest('setViewport', body)
+        assert.equal(answer.ok, true, JSON.stringify(answer))
+      },
+      CLI: async () => {
+        await cli('setViewport', '--width', '1440', '--height', '900')
+      },
+      flow: async () => {
+        await cli('run', flow)
+      },
+    }
+    for (const [name, resize] of Object.entries(surfaces)) {
+      say(name)
+      await dev.setViewport({ width: 390, height: 844 })
+      await dev.openLink(pageURL)
+      assert.equal(await readPage(), '390x844 at ratio 1')
+      await resize()
+      assert.equal(await readPage(), '1440x900 at ratio 1')
+      assert.equal(await tap('1171, 100'), '1171,100')
+      assert.equal(await screenshot(`set-viewport-${name}.png`), '1440x900')
+    }
+    say('bad values')
+    for (const body of [
+      '{"width": 0, "height": 900}',
+      '{"width": 390.5, "height": 844}',
+      '{"width": 390}',
+      '{"width": 390, "height": 844, "deviceScaleFactor": 6}',
+      '{"width": 390, "height": 844, "scale": 2}',
+      '"390x844"',
+    ]) {
+      show(`POST /v1/devices/${DEVICE}/commands/setViewport ${body}`)
+      const { error } = await rest('setViewport', body)
+      console.log(`  ${error?.code}: ${error?.message}`)
+      assert.equal(error?.code, 'USAGE')
+    }
+    assert.equal(await readPage(), '1440x900 at ratio 1')
+  },
 }
 
 // --- main --------------------------------------------------------------------
@@ -411,10 +503,16 @@ async function main(): Promise<void> {
     ).href
   )
   await servePage()
+  restAddress = `127.0.0.1:${await freePort()}`
   let failures = 0
   try {
     show(`Mason.connect({ name: '${DAEMON}' })`)
-    mason = await client.Mason.connect({ hub: false, name: DAEMON })
+    mason = await client.Mason.connect({
+      hub: false,
+      name: DAEMON,
+      http: restAddress,
+      token,
+    })
     if (!mason.started)
       throw new Error(`a daemon named ${DAEMON} is already running; stop it`)
     for (const [id, body] of Object.entries(scenarios)) {
