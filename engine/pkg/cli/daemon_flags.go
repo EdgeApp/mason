@@ -323,6 +323,16 @@ var (
 			func(a *daemon.AttachConfig, v string) { extra(a, "browser", v) }),
 		attachStr("window-size", "Browser window size WIDTHxHEIGHT (web)", nil,
 			func(a *daemon.AttachConfig, v string) { extra(a, "windowSize", v) }),
+		dflag{Name: "browser-arg", Kind: common.Slice, Usage: browserArgUsage,
+			Apply: func(o *daemonOpts, v string) error {
+				if err := checkBrowserArgs([]string{v}); err != nil {
+					return err
+				}
+				args, _ := o.Attach.Extra["browserArgs"].([]string)
+				extra(&o.Attach, "browserArgs", append(args, v))
+				o.markAttach("browser-arg")
+				return nil
+			}},
 		attachStr("user-data-dir", "Browser profile directory (web)", nil,
 			func(a *daemon.AttachConfig, v string) { extra(a, "userDataDir", v) }),
 		attachBool("android-tcp-forward", "Use adb TCP forwarding instead of the default transport (android)", nil,

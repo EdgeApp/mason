@@ -123,7 +123,7 @@ A remote caller drives devices but not the host. These are refused with
 - A [flow bundle](#flow-bundles) manifest with a name or hash that could
   leave its directory.
 - An attach with `platform: web` (or a browser driver), `outputDir`,
-  `flowDir`, `extra.userDataDir` or `extra.browser`, or an `appFile` that
+  `flowDir`, `extra.userDataDir`, `extra.browser` or `extra.browserArgs`, or an `appFile` that
   is a host path rather than an uploaded `blob:` ref.
 - An Appium attach: `driver: appium` (any case), `appiumUrl`, or any
   `extra.capsFile`, even a `blob:` ref. Appium capabilities can name host
@@ -628,6 +628,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `discardReports` | `--discard-reports` | delete the daemon-owned report directory at detach; by default it stays and the housekeeping sweep deletes it 3 days after its last write |
 | `flowDir` | | directory relative paths in steps resolve against |
 | `extra` | | any other `test` flag by its long name, e.g. `{"caps": "…", "headed": true}` |
+| `extra.browserArgs` | `--browser-arg` (repeatable) | web, from a local caller only: a list of extra flags for the browser, each `--name` or `--name=value`, applied after the driver's own; `enable-features` and `disable-features` are added to its lists. Anything else, and a flag the driver sets itself (`--user-data-dir`, `--headless`, `--remote-debugging-*`), is `USAGE` |
 | `extra.stallTimeoutMs` | | web: how long a browser command may run past its own waits before it is answered as a stall, with the screen and the window's state captured ([stalls](#browser-stalls)); default 60000 |
 | `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device |
 
@@ -635,7 +636,7 @@ Answers `{"ok": true, "device": {…}}`. Errors: `DEVICE_NOT_FOUND`,
 `DEVICE_IN_USE`, `DEVICE_ERROR` (driver would not start — the message has
 the driver's own error), and for a [remote caller](#remote-callers)
 `FORBIDDEN` on `web`, `outputDir`, `flowDir`, `extra.userDataDir`,
-`extra.browser`, a host-path `appFile`, or Appium (`driver: appium`,
+`extra.browser`, `extra.browserArgs`, a host-path `appFile`, or Appium (`driver: appium`,
 `appiumUrl`, `extra.capsFile`). A `blob:` ref in `appFile` (or, from a
 local caller, `extra.capsFile`) that is malformed is `FORBIDDEN`, and one
 the daemon was never sent is `USAGE`.
