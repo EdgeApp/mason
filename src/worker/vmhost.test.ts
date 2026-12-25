@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { mock } from 'node:test'
+import { PassThrough, type Duplex } from 'node:stream'
 import { describe, it } from 'mocha'
 import { Link, LinkError } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
@@ -122,6 +123,56 @@ async function until(check: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
+
+describe("a worker's stop", () => {
+  it('closes its VM host', async () => {
+    const close = mock.method(VmHost.prototype, 'close')
+    try {
+      await worker().runtime.stop()
+      assert.equal(close.mock.callCount(), 1)
+    } finally {
+      close.mock.restore()
+    }
+  })
+})
+
+describe('a tunnel whose link closes while its VM is dialled', () => {
+  it('ends the dial, and a socket that comes after all', async () => {
+    const { runtime, master } = worker()
+    let signal: AbortSignal | undefined
+    let connect!: (socket: Duplex) => void
+    const tunnel = mock.method(
+      VmHost.prototype,
+      'tunnel',
+      async (
+        _name: string,
+        _port: number,
+        _vnc?: boolean,
+        given?: AbortSignal,
+      ): Promise<Duplex> => {
+        signal = given
+        return await new Promise<Duplex>((resolve) => (connect = resolve))
+      },
+    )
+    try {
+      const stream = master.openStream('vmhost.tunnel', {
+        name: 'mason-t',
+        port: 22,
+      })
+      stream.on('abort', () => undefined)
+      await until(() => signal != null)
+      assert.equal(signal!.aborted, false)
+      stream.abort('Stream closed')
+      await until(() => signal!.aborted)
+      const socket = new PassThrough()
+      connect(socket)
+      await until(() => socket.destroyed)
+    } finally {
+      tunnel.mock.restore()
+      await runtime.stop()
+    }
+  })
+})
 
 describe('vmhost requests in flight', () => {
   it('are counted once however often the worker hands out its methods', async () => {

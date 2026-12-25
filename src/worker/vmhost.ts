@@ -341,15 +341,26 @@ export function vmHostMethods(service: VmHostService): Required<
         const near = streamDuplex(stream)
         near.on('error', () => undefined)
         const vnc = field(params, 'vnc') === true
+        // A stream that ends meanwhile (its link closed) ends the dial too:
+        // a VM that is gone never answers it.
+        const dial = new AbortController()
+        const giveUp = (): void => dial.abort()
+        near.once('close', giveUp)
         let socket: Duplex
         try {
           socket = await host().tunnel(
             text(params, 'name'),
             vnc ? 0 : whole(params, 'port', 1, 65535),
             vnc,
+            dial.signal,
           )
         } catch (error) {
           stream.abort((error as Error).message)
+          return
+        }
+        near.off('close', giveUp)
+        if (near.destroyed) {
+          socket.destroy()
           return
         }
         near.on('error', () => socket.destroy())

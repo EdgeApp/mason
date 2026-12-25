@@ -1529,10 +1529,20 @@ export class ProxmoxHost {
     return { port: 0, password }
   }
 
-  private async dial(host: string, port: number): Promise<Duplex> {
+  private async dial(
+    host: string,
+    port: number,
+    signal?: AbortSignal,
+  ): Promise<Duplex> {
     if (this.options.dial != null) return await this.options.dial(host, port)
+    // Node opens the connection even when the signal is aborted already.
+    signal?.throwIfAborted()
     return await new Promise<Duplex>((resolve, reject) => {
-      const socket = connect({ host, port })
+      const socket = connect({
+        host,
+        port,
+        ...(signal == null ? {} : { signal }),
+      })
       socket.once('connect', () => {
         socket.removeListener('error', reject)
         resolve(socket)
@@ -1544,15 +1554,21 @@ export class ProxmoxHost {
   /**
    * A byte stream to a port of one of Mason's VMs, at the address its guest
    * agent reports, or with `vnc` to its console through a new `vncproxy`.
+   * An abort ends a dial to the VM still unanswered.
    */
-  async tunnel(name: string, port: number, vnc = false): Promise<Duplex> {
+  async tunnel(
+    name: string,
+    port: number,
+    vnc = false,
+    signal?: AbortSignal,
+  ): Promise<Duplex> {
     const vm = await this.own(name)
     if (!vnc) {
       if (!Number.isInteger(port) || port < 1 || port > 65535)
         throw new Error('Invalid port')
       const ip = await this.ip(vm.vmid)
       if (ip == null) throw new Error(`${name} has no address yet`)
-      return await this.dial(ip, port)
+      return await this.dial(ip, port, signal)
     }
     const { password } = await this.vnc(name)
     const { config, api } = this.setUp()

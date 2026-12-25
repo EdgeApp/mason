@@ -7,7 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, createServer, type AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
@@ -1388,6 +1388,33 @@ describe('Proxmox VM host', () => {
     const socket = await h.tunnel('mason-t-1', 9310)
     socket.destroy()
     assert.deepEqual(dialled, ['192.168.100.200:9310'])
+    // A caller that gives up while the address is read: nothing is dialled.
+    let made = 0
+    const vm = createServer((socket) => {
+      made++
+      socket.destroy()
+    })
+    await new Promise<void>((resolve) => vm.listen(0, '127.0.0.1', resolve))
+    const giveUp = new AbortController()
+    const late = host()
+    Object.assign(late, {
+      ip: async (): Promise<string> => {
+        giveUp.abort()
+        return await Promise.resolve('127.0.0.1')
+      },
+    })
+    await assert.rejects(
+      late.tunnel(
+        'mason-t-1',
+        (vm.address() as AddressInfo).port,
+        false,
+        giveUp.signal,
+      ),
+      { name: 'AbortError' },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(made, 0)
+    vm.close()
     await assert.rejects(h.tunnel('mason-t-1', 0), /Invalid port/)
     await assert.rejects(h.tunnel('refmanager', 22), /not a Mason VM/)
     await assert.rejects(h.tunnel('mason-other', 22), /did not make/)

@@ -59,6 +59,8 @@ export class FakeMachine {
   readonly overrides = new Map<string, 'fail' | 'hang' | 'deaf'>()
   /** Refuses every new connection, as a machine that is off does. */
   down = false
+  /** Takes every new connection and never answers it, as a hung machine does. */
+  mute = false
   port = 0
   private listener: NetServer | undefined
   private readonly image = sshKeyPair()
@@ -83,6 +85,7 @@ export class FakeMachine {
       this.sockets.add(socket)
       socket.on('close', () => this.sockets.delete(socket))
       socket.on('error', () => undefined)
+      if (this.mute) return
       const key =
         this.pinned != null && !this.held
           ? this.pinned.hostKey

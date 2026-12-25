@@ -9,7 +9,7 @@ import {
   statfsSync,
   writeFileSync,
 } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, type Socket } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
@@ -154,6 +154,9 @@ const asideName = (name: string): string =>
 const IMAGE_USER = 'admin'
 const IMAGE_PASSWORD = 'admin'
 
+/** A VM's key: `key.new` until password login is off, then `key`. */
+const KEYS = ['key', 'key.new']
+
 /** Where Tart keeps its VMs: TART_HOME, else ~/.tart. */
 export const tartHome = (): string =>
   process.env.TART_HOME ?? path.join(os.homedir(), '.tart')
@@ -208,13 +211,49 @@ export class VmHost {
   private readonly starting = new Map<string, LedgerVm>()
   /** Each running VM's VNC server, from its `tart run` output; never stored elsewhere. */
   private readonly vncs = new Map<string, { port: number; password: string }>()
+  /** VMs whose key is being installed. */
+  private readonly keying = new Map<string, Promise<void>>()
+  /** SSH connections to VMs that are open or logging in. */
+  private readonly clients = new Map<ssh2.Client, Socket>()
+  /** Aborted by `close`. */
+  private readonly stopping = new AbortController()
 
   constructor(private readonly options: VmHostOptions) {
     mkdirSync(options.dir, { recursive: true, mode: 0o700 })
   }
 
+  /**
+   * Ends every SSH connection to a VM, with the script it runs, and starts
+   * no other: this node is stopping.
+   */
+  close(): void {
+    this.stopping.abort()
+    for (const client of this.clients.keys()) this.drop(client)
+  }
+
+  /**
+   * Ends a connection at once. ssh2's `end()` waits for the VM to close its
+   * side, which a deleted one never does, and the socket would keep this
+   * process running; its `destroy()` does nothing once either side has
+   * ended. So the socket itself is destroyed.
+   */
+  private drop(client: ssh2.Client): void {
+    this.clients.get(client)?.destroy()
+  }
+
+  private needRunning(): void {
+    if (this.stopping.signal.aborted) throw new Error('Mason is stopping')
+  }
+
   private file(name: string, ext: string): string {
     return path.join(this.options.dir, `${name}.${ext}`)
+  }
+
+  /** Gives a copy of a VM's disk the keys its account accepts. */
+  private copyKeys(from: string, to: string): void {
+    for (const ext of KEYS)
+      if (existsSync(this.file(from, ext)))
+        copyFileSync(this.file(from, ext), this.file(to, ext))
   }
   private now(): number {
     return this.options.now?.() ?? Date.now()
@@ -404,8 +443,7 @@ export class VmHost {
           mode: 0o600,
         })
         // A clone of a snapshot keeps the snapshot's key: its sshd takes no password.
-        if (spec.from != null && existsSync(this.file(spec.from, 'key')))
-          copyFileSync(this.file(spec.from, 'key'), this.file(name, 'key'))
+        if (spec.from != null) this.copyKeys(spec.from, name)
         rmSync(this.file(name, 'log'), { force: true })
         this.starting.set(name, {
           name,
@@ -458,7 +496,7 @@ export class VmHost {
     await this.options.tart.rename(name, aside)
     this.vncs.delete(name)
     rmSync(this.file(name, 'log'), { force: true })
-    for (const ext of ['json', 'key'])
+    for (const ext of ['json', ...KEYS])
       if (existsSync(this.file(name, ext)))
         renameSync(this.file(name, ext), this.file(aside, ext))
   }
@@ -487,7 +525,7 @@ export class VmHost {
   private async putBack(name: string): Promise<void> {
     const aside = asideName(name)
     await this.options.tart.rename(aside, name)
-    for (const ext of ['json', 'key'])
+    for (const ext of ['json', ...KEYS])
       if (existsSync(this.file(aside, ext)))
         renameSync(this.file(aside, ext), this.file(name, ext))
   }
@@ -714,7 +752,7 @@ export class VmHost {
       )
         throw error
     })
-    for (const ext of ['json', 'key', 'log'])
+    for (const ext of ['json', ...KEYS, 'log'])
       rmSync(this.file(name, ext), { force: true })
   }
 
@@ -746,8 +784,7 @@ export class VmHost {
       } satisfies VmRecord),
       { mode: 0o600 },
     )
-    if (existsSync(this.file(name, 'key')))
-      copyFileSync(this.file(name, 'key'), this.file(snapshot, 'key'))
+    this.copyKeys(name, snapshot)
     const config = await this.options.tart.get(snapshot)
     return { name: snapshot, diskGb: config.Disk }
   }
@@ -770,9 +807,15 @@ export class VmHost {
   /**
    * A byte stream to a port of one of this host's VMs, at its IP, or with
    * `vnc` to that VM's VNC server on the host's loopback. Nothing else is
-   * reachable through it.
+   * reachable through it. An abort ends a dial still unanswered, as one to
+   * a VM that is gone.
    */
-  async tunnel(name: string, port: number, vnc = false): Promise<Duplex> {
+  async tunnel(
+    name: string,
+    port: number,
+    vnc = false,
+    signal?: AbortSignal,
+  ): Promise<Duplex> {
     this.own(name)
     let host: string
     let target: number
@@ -782,11 +825,17 @@ export class VmHost {
     } else {
       if (!Number.isInteger(port) || port < 1 || port > 65535)
         throw new Error('Invalid port')
-      host = await this.options.tart.ip(name, 10)
+      host = await this.options.tart.ip(name, 10, signal)
       target = port
     }
+    // Node opens the connection even when the signal is aborted already.
+    signal?.throwIfAborted()
     return await new Promise<Duplex>((resolve, reject) => {
-      const socket = connect({ host, port: target })
+      const socket = connect({
+        host,
+        port: target,
+        ...(signal == null ? {} : { signal }),
+      })
       socket.once('connect', () => {
         socket.removeListener('error', reject)
         resolve(socket)
@@ -799,50 +848,40 @@ export class VmHost {
    * Runs a script in a VM over SSH, as the image's `admin` account (with
    * `sudo` for `asRoot`). The first connection uses the image's password,
    * installs a key of this VM's own and turns password login off; later
-   * ones (and clones of its snapshot) use the key.
+   * ones (and clones of its snapshot) use the key. One cut short before
+   * password login is off is finished by the next.
    */
   async provision(
     name: string,
     script: string,
     options: { asRoot?: boolean } = {},
   ): Promise<ProvisionResult> {
-    const record = this.own(name)
-    const ip = await this.options.tart.ip(name, 180)
+    this.own(name)
+    this.needRunning()
+    const ip = await this.options.tart
+      .ip(name, 180, this.stopping.signal)
+      .catch((error: unknown) => {
+        this.needRunning()
+        throw error
+      })
     const host = (this.options.ssh?.host ?? ((value: string): string => value))(
       ip,
     )
     const keyFile = this.file(name, 'key')
-    let client: ssh2.Client
-    if (existsSync(keyFile))
-      client = await this.connect(host, { privateKey: readFileSync(keyFile) })
-    else {
-      const keys = sshKeyPair()
-      const first = await this.connect(host, { password: IMAGE_PASSWORD })
-      try {
-        await this.exec(
-          first,
-          `mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\\n' '${keys.public}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`,
+    if (!existsSync(keyFile)) {
+      // Scripts that start together share one setup of the key.
+      let keying = this.keying.get(name)
+      if (keying == null) {
+        keying = this.installKey(name, host).finally(() =>
+          this.keying.delete(name),
         )
-        writeFileSync(keyFile, keys.private, { mode: 0o600 })
-        const restart =
-          record.os === 'darwin'
-            ? 'launchctl kickstart -k system/com.openssh.sshd'
-            : '(systemctl reload ssh || systemctl reload sshd || true)'
-        const off = await this.exec(
-          first,
-          `sudo -n sh -c 'printf "PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n" > /etc/ssh/sshd_config.d/00-mason.conf && ${restart}'`,
-        )
-        if (off.code !== 0)
-          throw new Error(
-            `Could not turn password login off in ${name}: ${off.output.trim()}`,
-          )
-      } finally {
-        first.end()
+        this.keying.set(name, keying)
       }
-      client = await this.connect(host, {
-        privateKey: readFileSync(keyFile),
-      })
+      await keying
     }
+    const client = await this.connect(host, {
+      privateKey: readFileSync(keyFile),
+    })
     try {
       return await this.exec(
         client,
@@ -850,10 +889,51 @@ export class VmHost {
         script,
       )
     } finally {
-      client.end()
+      this.drop(client)
     }
   }
 
+  /** Installs a VM's own key and turns password login off. */
+  private async installKey(name: string, host: string): Promise<void> {
+    const pending = this.file(name, 'key.new')
+    const installed = existsSync(pending)
+    const first = await this.connect(
+      host,
+      installed
+        ? { privateKey: readFileSync(pending) }
+        : { password: IMAGE_PASSWORD },
+    )
+    try {
+      if (!installed) {
+        const keys = sshKeyPair()
+        await this.exec(
+          first,
+          `mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\\n' '${keys.public}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`,
+        )
+        writeFileSync(pending, keys.private, { mode: 0o600 })
+      }
+      const restart =
+        this.own(name).os === 'darwin'
+          ? 'launchctl kickstart -k system/com.openssh.sshd'
+          : '(systemctl reload ssh || systemctl reload sshd || true)'
+      const off = await this.exec(
+        first,
+        `sudo -n sh -c 'printf "PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n" > /etc/ssh/sshd_config.d/00-mason.conf && ${restart}'`,
+      )
+      if (off.code !== 0)
+        throw new Error(
+          `Could not turn password login off in ${name}: ${off.output.trim()}`,
+        )
+      renameSync(pending, this.file(name, 'key'))
+    } finally {
+      this.drop(first)
+    }
+  }
+
+  /**
+   * Logs in to a VM, trying again while it boots. `drop` ends the
+   * connection.
+   */
   private async connect(
     host: string,
     auth: { password: string } | { privateKey: Buffer },
@@ -861,29 +941,42 @@ export class VmHost {
     const attempts = this.options.ssh?.attempts ?? 60
     let last: Error | undefined
     for (let attempt = 0; attempt < attempts; attempt++) {
+      this.needRunning()
       try {
         return await new Promise<ssh2.Client>((resolve, reject) => {
           const client = new ssh2.Client()
+          const sock = connect({ host, port: this.options.ssh?.port ?? 22 })
+          this.clients.set(client, sock)
           let ready = false
           // Every error is heard, never thrown: a handshake that times out
           // is followed by "Connection lost before handshake", and an error
           // once logged in ends the script's stream (see exec).
           client.on('error', (error) => {
-            if (ready) return
-            client.end()
-            reject(error)
+            sock.destroy()
+            if (!ready) reject(error)
+          })
+          client.once('close', () => {
+            this.clients.delete(client)
+            reject(new Error('The SSH connection closed before the login'))
           })
           client.once('ready', () => {
             ready = true
             resolve(client)
           })
-          client.connect({
-            host,
-            port: this.options.ssh?.port ?? 22,
-            username: IMAGE_USER,
-            readyTimeout: this.options.ssh?.connectTimeoutMs ?? 20_000,
-            ...auth,
-          })
+          // A key ssh2 refuses throws before it listens to the socket.
+          sock.on('error', () => undefined)
+          try {
+            client.connect({
+              sock,
+              username: IMAGE_USER,
+              readyTimeout: this.options.ssh?.connectTimeoutMs ?? 20_000,
+              ...auth,
+            })
+          } catch (error) {
+            this.clients.delete(client)
+            sock.destroy()
+            throw error
+          }
         })
       } catch (error) {
         last = error as Error
