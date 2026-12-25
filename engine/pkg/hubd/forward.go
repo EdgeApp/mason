@@ -78,6 +78,9 @@ type forwardState struct {
 	// routeAddr is the node's address on the route to a physical device's
 	// address.
 	routeAddr func(dev net.IP) (net.IP, error)
+	// sessions are the brokers' forward sessions this engine carries
+	// (forward_session.go).
+	sessions forwardSessions
 }
 
 // initForwards sets the port pool from --forward-ports, else
@@ -692,6 +695,8 @@ func (s *Server) forwardRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/devices/{id}/forwards", s.forwardRoute(s.handleCreateForward))
 	mux.HandleFunc("GET /v1/devices/{id}/forwards", s.forwardRoute(s.handleListForwards))
 	mux.HandleFunc("DELETE /v1/devices/{id}/forwards/{fid}", s.forwardRoute(s.handleDeleteForward))
+	mux.HandleFunc("POST /v1/devices/{id}/forwards/{fid}/connect", s.forwardRoute(s.handleConnectForward))
+	mux.HandleFunc("GET /v1/forwards/session", s.handleForwardSession)
 }
 
 func (s *Server) handleCreateForward(w http.ResponseWriter, r *http.Request, e *leaseEntry) {
@@ -823,6 +828,19 @@ func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request, e *l
 func noForward(e *leaseEntry, fid string) *daemon.Error {
 	return daemon.Errorf(daemon.CodeDeviceNotFound, "lease %s on %s has no forward %s", e.id, e.device, fid).
 		WithDetails("forward", fid)
+}
+
+// leaseForward is the forward r names of lease e, or DEVICE_NOT_FOUND.
+func (s *Server) leaseForward(w http.ResponseWriter, r *http.Request, e *leaseEntry) (*forward, bool) {
+	fid := r.PathValue("fid")
+	s.leases.mu.Lock()
+	f := e.fwd.byID[fid]
+	s.leases.mu.Unlock()
+	if f == nil {
+		daemon.WriteError(w, noForward(e, fid))
+		return nil, false
+	}
+	return f, true
 }
 
 func (s *Server) handleDeleteForward(w http.ResponseWriter, r *http.Request, e *leaseEntry) {

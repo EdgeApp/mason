@@ -734,7 +734,8 @@ capability set as its `config.json`'s `browsers` block asks for
 ## Port forwarding (Mason's engine)
 
 Mason's engine (`mason-engine serve`) lets a lease forward TCP ports: an
-app on the leased device connects to a port on the device's node
+app on the leased device connects to a port on the device's node, and the
+connection is carried to a service on the lessee's machine
 ([rest.md](rest.md#forwards-masons-engine) has the routes,
 [network.md](network.md#port-forwarding-listeners-masons-engine) the
 listeners). `maestro-d-hub` shares the lease code and opens forwards the
@@ -769,8 +770,13 @@ version), and the entry keeps it per peer. A peer whose `hello` lacks it
 runs an engine that predates forwarding. The entry checks it on both
 paths: a selector passes over that peer's devices, and a lease naming one
 of them is refused `CAPABILITY_UNAVAILABLE` ("<device>'s node runs a Mason
-without port forwarding"). A device on the entry's own node always
-passes. So an older node never grants a lease that cannot forward. It is a
+without port forwarding"). Both paths check too that the entry can dial
+the peer, which a forward's stream needs ([below](#routing)): a selector
+passes over the devices of a peer it cannot, and names that peer when
+nothing else matches (`DEVICE_NOT_FOUND`); a lease naming one of them, or
+a selector naming the peer, is `PEER_UNAVAILABLE` with `details.reason:
+"peer-not-dialable"`. A device on the entry's own node always passes. So
+an older node never grants a lease that cannot forward. `forward` is a
 flag, not a version comparison, because development builds carry the
 released version string and peers link across one minor version.
 
@@ -796,6 +802,13 @@ memory:
   stream and the listener whether it went out or not. So a broker that stops reading delays a
   `release` answer by about 1 s at most, whatever the number of forwards.
   A suspended lease's closes count toward the hub stop's 10 s wait.
+
+**Transport.** The lessee's forward broker (`mason forward`, Mason's
+docs/api.md) opens one WebSocket to the master; the master's engine
+bridges each forward's stream to `/v1/devices/{id}/forwards/{fid}/connect`
+on the owner, which runs a yamux session over it and opens one stream per
+connection its listener accepts, each starting with the line `{}`, which the broker answers. The connect is
+a long-lived bulk exchange (Routing, below).
 
 ## Routing
 
@@ -869,9 +882,10 @@ memory:
 - Uploads over 1 MiB, artifacts, screenshots, screen streams and event
   streams travel on a short-lived link of their own, so a large APK never
   delays another device's `tapOn` or the pings. At most 4 transfers run at
-  once per peer; event streams and screen streams, which last as long as
-  their client, do not count against that, so open streams never hold up
-  a download. A hub that dialed in gets
+  once per peer; event streams, screen streams and forward connects
+  (`/forwards/{fid}/connect`), which last as long as their client, do not
+  count against that, so open streams never hold up a download. A hub
+  that dialed in gets
   them only once a test link to its address opens; until then (a hub behind
   NAT), and for a minute after one fails, they go on the control link at
   once. Only addresses a hub has dialed are passed on to its peers. Such a
@@ -886,6 +900,13 @@ memory:
   `details.hub`, its message saying the peer is not dialable for screen
   streams. Stream from that peer's hub directly, or give it an address
   this hub can reach (`--advertise`).
+- **Forward connects need a bulk link too.** A forward's
+  `POST …/forwards/{fid}/connect` is sent to the owner at once with no
+  read-ahead of its body, full duplex, and its answer is flushed after
+  every read, so each byte a device or a lessee sends reaches the other
+  side without waiting for more. Like a screen stream it never falls back
+  to the control link: to a peer this hub cannot dial it is
+  `PEER_UNAVAILABLE` with `details.reason: "peer-not-dialable"`.
 - If the owner's link is down, the request fails `PEER_UNAVAILABLE` (503,
   exit 3) with `details.hub`; so does one in flight when its link drops.
   Clients retry it with the same request id, so it runs at most once.

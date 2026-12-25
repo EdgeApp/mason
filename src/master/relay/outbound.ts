@@ -5,7 +5,9 @@ import { createWebSocketStream } from 'ws'
 import type { MachineRow, TestMachines } from '../machines/machines.js'
 import { OnwardError } from './onward.js'
 import { isVncPath } from '../cloud/vnc.js'
+import { isForwardSessionPath } from './forwardSession.js'
 import {
+  bearer,
   isSshPath,
   refuseUpgrade,
   sshSockets,
@@ -21,14 +23,17 @@ export const isReachPath = (pathname: string): boolean =>
 
 /**
  * The upgrade paths `/live` leaves to their own handlers: on the master the
- * SSH path, the outbound reach and screen sharing, on a host the SSH path
- * only (a host has neither of the others, so their paths are refused with
- * 404 like any other).
+ * SSH path, the outbound reach, screen sharing and the forward broker's
+ * session, on a host the SSH path only (a host has none of the others, so
+ * their paths are refused with 404 like any other).
  */
 export const liveOthers = (master: boolean): ((pathname: string) => boolean) =>
   master
     ? (pathname): boolean =>
-        isSshPath(pathname) || isReachPath(pathname) || isVncPath(pathname)
+        isSshPath(pathname) ||
+        isReachPath(pathname) ||
+        isVncPath(pathname) ||
+        isForwardSessionPath(pathname)
     : isSshPath
 
 /** The sentence a client meets while a machine's agent is away. */
@@ -115,10 +120,6 @@ export class OutboundReaches extends EventEmitter {
 
 const sha256 = (text: string): Buffer =>
   createHash('sha256').update(text).digest()
-
-/** The token of an `Authorization: Bearer` header. */
-const bearer = (header: string | undefined): string | undefined =>
-  header == null ? undefined : /^Bearer (\S+)$/.exec(header)?.[1]
 
 /** Whether a token is the one whose SHA-256 the row keeps, compared in fixed time. */
 function tokenMatches(row: MachineRow | undefined, token: string): boolean {

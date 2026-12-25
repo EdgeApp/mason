@@ -17,6 +17,7 @@ import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
 import { meshRelayOpen } from '../master/meshRelay.js'
 import { serveSsh } from '../master/relay/websocket.js'
 import { liveOthers, serveReach } from '../master/relay/outbound.js'
+import { serveForwardSession } from '../master/relay/forwardSession.js'
 import { serveVnc } from '../master/cloud/vnc.js'
 import {
   applyPendingRestore,
@@ -895,6 +896,15 @@ export async function startNode(
       if (master != null) {
         const vnc = serveVnc(server, { keys: master.keys, pools: master.pools })
         cleanup.push(() => vnc.close())
+      }
+      // A forward broker's session goes through to the master's engine.
+      if (master != null) {
+        const forwards = serveForwardSession(server, {
+          keys: master.keys,
+          engine: (): EngineSupervisor | undefined => engine,
+          changes: master.database.listeners,
+        })
+        cleanup.push(() => forwards.close())
       }
       // An outbound machine's agent opens its link on the master's listener.
       if (master != null) {

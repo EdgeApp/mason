@@ -564,6 +564,8 @@ func TestForward_RouteRefusals(t *testing.T) {
 	if len(f.Label) != 64 {
 		t.Fatalf("label %d", len(f.Label))
 	}
+	code, e, _ = fwdCall(t, alice, http.MethodPost, "/v1/devices/SIM-UP/forwards/nope/connect", sim.Lease.ID, nil)
+	wantCode(t, "connect to no forward", code, e, http.StatusNotFound, daemon.CodeDeviceNotFound)
 	code, e, _ = fwdCall(t, alice, http.MethodGet, "/v1/devices/NOPE/forwards", sim.Lease.ID, nil)
 	wantCode(t, "an unknown device", code, e, http.StatusNotFound, daemon.CodeDeviceNotFound)
 }

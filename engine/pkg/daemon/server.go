@@ -199,6 +199,10 @@ type Server struct {
 	listeners    []net.Listener
 	servers      []*http.Server
 	info         Info
+	// front is the front socket's handler behind its principal check, for
+	// requests the daemon serves itself as a caller it has verified
+	// (ServeAsPrincipal).
+	front atomic.Pointer[http.Handler]
 }
 
 // New creates a server. Call Run to serve.
@@ -276,6 +280,7 @@ func (s *Server) listenerHandler(kind listenerKind) http.Handler {
 		h = s.cfg.Mesh.Handler(h, kind.tcp())
 	}
 	if kind == listenFront {
+		s.front.Store(&h)
 		return s.frontAuth(h)
 	}
 	return stripPrincipal(h)

@@ -839,7 +839,7 @@ curl -s -H "$H" -X POST $D/v1/leases -d '{"select":{"platform":"ios","kind":"sim
 | `holder` | who holds it, as listings show; default the caller's address |
 | `description` | optional purpose shown with the lease or reservation. The hub strips control characters, trims surrounding whitespace, and keeps up to 200 Unicode characters |
 | `attach` | an attach body ([`POST …/attach`](#post-v1devicesidattach)); the device is attached in the same call, and a failed attach ends the lease. Without it the device is only reserved |
-| `require` | Mason's engine: a list of capabilities the device must have; the one value is `"portForward"` (any other is `USAGE`). A selector passes over devices without it, and over devices whose node's engine predates forwarding; a lease naming such a device is `CAPABILITY_UNAVAILABLE` with the node's sentence ("<device> cannot forward ports: cloud device", "<device>'s node runs a Mason without port forwarding"). With `"location": "cloud"` it is refused before any cloud launch. The node keeps it with the lease across a restart; the lease answer does not list it. Only a lease granted with it may use the [forward routes](#forwards-masons-engine) |
+| `require` | Mason's engine: a list of capabilities the device must have; the one value is `"portForward"` (any other is `USAGE`). A selector passes over devices without it, and over devices whose node's engine predates forwarding; a lease naming such a device is `CAPABILITY_UNAVAILABLE` with the node's sentence ("<device> cannot forward ports: cloud device", "<device>'s node runs a Mason without port forwarding"). A selector passes over the devices of a node the entry cannot dial too, and a lease naming one is `PEER_UNAVAILABLE` with `details.reason: "peer-not-dialable"`. With `"location": "cloud"` it is refused before any cloud launch. The node keeps it with the lease across a restart; the lease answer does not list it. Only a lease granted with it may use the [forward routes](#forwards-masons-engine) |
 | `select.location`, `select.provider`, `select.osVersionMin`, `select.osVersionMax`, `cloud` | `osVersionMin`/`osVersionMax` bound the OS of any device, as `GET /v1/devices` filters do. `provider` and `cloud` apply only with `"location": "cloud"` (otherwise `USAGE`), which launches a cloud device for the lease instead: `platform` (required), `name` (the model: exact name, catalog id or regexp), `osVersion` (the version or a prefix, as above) or the range, and `provider` (default `devicefarm`) pick it; `cloud` takes `idleReleaseSec`, `appiumVersion`, `caps`, `appId` and `bootTimeoutSec`, but no app (install it under the lease). In a mesh it goes to the hub `select.hub` names, else the hub you ask when it has the provider, else the first linked hub by name that has it, and that hub's answer is final. The hub holds at most `--cloud-max-devices` (`BUSY` beyond), the window is at most 9000 s, and the device belongs to the lease: it is listed `available: false`, the lease's end releases it (`device.released`, `lease-end`), and its idle release or the session cap ends the lease (`lease.expired`, then `LEASE_EXPIRED`) |
 
 ```json
@@ -974,7 +974,9 @@ A forward lets a lessee's local TCP service (a JavaScript bundler, say)
 be reached from the leased device: the device's node listens on a port,
 and every connection the device makes to it is carried to the lessee's
 machine. Mason's engine serves these routes, and so does `maestro-d-hub`,
-which shares its lease code. They live on the node that owns the device and are routed there like every
+which shares its lease code; only
+[`GET /v1/forwards/session`](#get-v1forwardssession) needs Mason's master
+in front of it. They live on the node that owns the device and are routed there like every
 `/v1/devices/{id}/…` route. Each needs the lease in
 `X-Maestro-Lease`, and the lease must have been granted with
 `require: ["portForward"]` ([`POST /v1/leases`](#post-v1leases));
@@ -993,7 +995,8 @@ the node for the device and answers the forward:
 ```
 
 The app on the device connects to `deviceHost:devicePort`. `attached` is
-true while the lessee's end has the forward's stream open; until then the listener
+true while the lessee's forward broker has the forward's stream open
+([connect](#post-v1devicesidforwardsfidconnect)); until then the listener
 accepts each connection and closes it at once, so the app sees a refused
 connection rather than a hang.
 
@@ -1021,6 +1024,48 @@ The lease's forwards on the device:
 
 Closes the forward: its listener, its connections and its stream.
 Answers `{ok: true, id}`.
+
+### `POST /v1/devices/{id}/forwards/{fid}/connect`
+
+The forward's stream, opened by the master's engine, not by clients. The
+request body and the answer are one full-duplex byte stream: an inner
+[yamux](https://github.com/hashicorp/yamux) session on which the node is
+the client and opens one stream per connection its listener accepts,
+each starting with the line `{}`. The broker answers with `{}` once its
+local port has taken the connection, or with
+`{"refused":{"code":"…","message":"…"}}`, on which the node closes the
+device's connection both ways; the device's bytes do not wait for that
+answer. Once one direction of a connection has ended, the other ends
+after 5 minutes without a byte. When the stream or the forward ends in the
+middle of a connection, the device's connection is reset, not closed.
+When the lessee's service itself resets a connection, the device sees it
+closed: the stream between them carries no reset. The owning node checks
+that the caller holds the lease, as on every leased route. Through the
+mesh it travels on a bulk link of its own, flushed after every read and
+not counted against the 4 transfers per peer ([hub.md](hub.md#routing));
+to an owner that cannot be dialed it is `PEER_UNAVAILABLE` with
+`details.reason: "peer-not-dialable"`.
+
+When the lease ends, or the forward is deleted, the node opens a last
+inner stream whose only line is `{"ended":"lease-ended"}` or
+`{"ended":"removed"}`, and closes the stream; the line is written under a
+1 s deadline, after which the stream closes whether it went out or not.
+
+### `GET /v1/forwards/session`
+
+On the master's engine only: the WebSocket a forward broker opens through
+the master (Mason's `GET /api/v2/test-devices/forwards/session`), whose
+bytes the master passes through unchanged. It carries an outer yamux
+session: one stream per forward, whose first line is the header
+`{"forward":"<fid>","device":"<id@node>","lease":"<lease id>"}`. The
+engine bridges each stream to that forward's
+[connect](#post-v1devicesidforwardsfidconnect) on the owning node, with
+the caller re-signed as the principal. A connect that is refused for good
+(no such forward, or a lease the caller does not hold) ends the stream as
+a lease's end does; one refused for now (`PEER_UNAVAILABLE`, or a node the
+mesh does not know yet) ends it with a last inner stream whose only line
+is `{"refused":{"code":"…","message":"…"}}`, and the broker opens it again
+later.
 
 ## Steps
 

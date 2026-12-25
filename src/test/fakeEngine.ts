@@ -14,6 +14,7 @@ import {
   createServer,
   type IncomingMessage,
   type Server,
+  type ServerOptions,
   type ServerResponse,
 } from 'node:http'
 import path from 'node:path'
@@ -37,7 +38,9 @@ import { fileURLToPath } from 'node:url'
  * `mock-1` and `mock-2`, `POST /v1/leases` with a lease held by the
  * principal and labelled with the body's `holder`, `GET /v1/events` with one event and then holds it open, and
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
- * holds it open (a request that closes early is recorded). Any other
+ * holds it open (a request that closes early is recorded). It takes a
+ * WebSocket upgrade, and holds it open, only while
+ * `acceptFakeSessions` says so; else that is a request too. Any other
  * request is answered with the size and SHA-256 of the body it sent.
  *
  * The admin socket answers `PUT /v1/hub/cluster`, the rename preview's
@@ -129,6 +132,17 @@ export function holdFakeAdminLeases(home: string, hold: boolean): void {
   mkdirSync(home, { recursive: true })
   const file = path.join(home, 'fake-engine-admin-leases-hold')
   if (hold) writeFileSync(file, '')
+  else rmSync(file, { force: true })
+}
+
+/**
+ * Makes the fake engine's front socket accept WebSocket upgrades, each held
+ * open and silent; false answers them as any other request again.
+ */
+export function acceptFakeSessions(home: string, accept: boolean): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-accept-sessions')
+  if (accept) writeFileSync(file, '')
   else rmSync(file, { force: true })
 }
 
@@ -997,9 +1011,10 @@ function flag(argv: string[], name: string): string | undefined {
 async function listen(
   socket: string,
   handler: Parameters<typeof createServer>[1],
+  options: ServerOptions = {},
 ): Promise<Server> {
   rmSync(socket, { force: true })
-  const server = createServer(handler)
+  const server = createServer(options, handler)
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(socket, resolve)
@@ -1306,9 +1321,27 @@ async function serve(argv: string[]): Promise<void> {
       }, delay)
     }),
   )
-  servers.push(
-    await listen(front, frontHandler(home, principalKey, flag(argv, '--name'))),
+  const sessions = await listen(
+    front,
+    frontHandler(home, principalKey, flag(argv, '--name')),
+    {
+      shouldUpgradeCallback: () =>
+        existsSync(path.join(home, 'fake-engine-accept-sessions')),
+    },
   )
+  sessions.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1')
+      .update(
+        `${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`,
+      )
+      .digest('base64')
+    socket.on('error', () => undefined)
+    socket.resume()
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+  })
+  servers.push(sessions)
   if (mode === 'silent') return
   process.stdout.write(
     `READY socket=${admin} front=${front} pid=${process.pid}\n`,

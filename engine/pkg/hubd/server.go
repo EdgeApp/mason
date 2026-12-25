@@ -178,7 +178,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.browsers != nil {
 		s.browsers.Close()
 	}
-	return s.stopLeases(false)
+	err := s.stopLeases(false)
+	// The suspended leases' forwards sent their ended frames over the
+	// brokers' sessions; now those close.
+	s.fwd.sessions.closeAll()
+	return err
 }
 
 func (s *Server) DeviceStopped(ctx context.Context, deleted bool, ids ...string) *daemon.Error {

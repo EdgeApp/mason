@@ -4061,8 +4061,10 @@ mason release --target lab/bravo --device df-2fd5de78@main
 
 A lease can forward TCP ports, so an app on a leased device reaches a
 service on the lessee's machine (a JavaScript bundler, say): the device's
-node listens on a port that only the device reaches. A forward is plain
-TCP: HTTP, WebSocket or any other protocol works.
+node listens on a port, and each connection the device makes to it is
+carried, through the master, to `127.0.0.1:<port>` on the lessee's
+machine. A forward is plain TCP: HTTP, WebSocket or any other protocol
+works, and no node parses or logs the bytes it carries.
 
 **Which devices.** Each device in `GET devices` carries `portForward:
 true` when its node can forward for it: a physical phone with a known
@@ -4078,9 +4080,12 @@ team in Settings → Apple). No page shows these fields.
 over devices without it, and over devices on a node whose Mason predates
 forwarding; a lease naming such a device is 501 `CAPABILITY_UNAVAILABLE`
 ("<device> cannot forward ports: cloud device", "<device>'s node runs a
-Mason without port forwarding"); with `location: "cloud"` it is refused
-before anything is launched. The node keeps the requirement with the
-lease across an engine restart; the lease answer does not list it.
+Mason without port forwarding"). A node the master cannot dial carries no
+forward either: a selector passes over its devices too, and a lease naming
+one is 503 `PEER_UNAVAILABLE` with `reason` `peer-not-dialable`. With
+`location: "cloud"` the lease is refused before anything is launched. The
+node keeps the requirement with the lease across an engine restart; the
+lease answer does not list it.
 
 ```sh
 curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
@@ -4108,8 +4113,8 @@ node with no free port left is 503 `NO_FORWARD_PORT`. Every end of the
 lease (release, expiry, removal, a failed attach, the device stopped or
 deleted) closes its forwards; a node restart drops them, and a restored
 lease has none. The engine's reference (`engine/docs/daemon/rest.md`,
-`network.md` and `hub.md`) has the listeners and the checks on who may
-connect.
+`network.md` and `hub.md`) has the listeners, the checks on who may
+connect, and the mesh.
 
 **The node's port range.** `masond master [--worker] --forward-ports
 <lo>-<hi>` and `masond worker --forward-ports <lo>-<hi>` set the ports the
@@ -4118,6 +4123,30 @@ writes it into the installed service's arguments. Without it the engine's
 default, `41000-41999`, applies. A range that is not two integers with
 1024 ≤ lo ≤ hi ≤ 65535 is refused at start. The flag is the only way to
 set it: the engine's `MASON_FORWARD_PORTS` is not passed through.
+
+**`GET /api/v2/test-devices/forwards/session`**, on the master, is a
+WebSocket upgrade that carries every forward of one broker. It takes an
+API key (`Authorization: Bearer`), and needs `testDevices.lease`; the
+broker pins the master's certificate by its SPKI, as the CLI does. The
+master checks the key and the permission, again whenever a key or an
+account changes and every 25 s, and ends the session once the key is
+revoked, expires or loses a permission the session was opened with. An
+engine that does not answer the upgrade within 15 s is 502. The master
+passes the WebSocket's bytes unchanged to its own
+engine (`/v1/forwards/session`), which carries the multiplexing: one
+stream per forward, each starting with a header line
+`{"forward":"<fid>","device":"<id@node>","lease":"<lease id>"}`, bridged
+to the device's node with the caller as the principal; the node checks
+that the caller holds the lease. When the lease ends, or the forward is
+deleted, the node opens one last inner stream whose only line is
+`{"ended":"lease-ended"}` or `{"ended":"removed"}`. A forward whose
+stream cannot be carried now (its node cannot be dialed, say) gets
+`{"refused":{"code":"…","message":"…"}}` there instead, and may be opened
+again later. Every other inner stream is one connection: it starts with
+the line `{}`, and the broker answers it with `{}` once its local port has
+taken the connection, or with a `refused` line, on which the node closes
+the device's connection. The `/api/v2/test-devices` proxy carries no
+upgrades, so this is the only way in.
 
 ### Audit and system logs
 
