@@ -349,7 +349,7 @@ type ScrollUntilVisibleStep struct {
 	Direction             string   `yaml:"direction"`
 	MaxScrolls            int      `yaml:"maxScrolls"` // Legacy: max scroll attempts
 	Speed                 int      `yaml:"speed"`
-	VisibilityPercentage  int      `yaml:"visibilityPercentage"`
+	VisibilityPercentage  int      `yaml:"visibilityPercentage"` // How much of the element must be on screen, 1 to 100; all of it by default. For an element of a web page that the uiautomator2 driver reads itself, only what is out of view in the scroll's direction counts as missing
 	CenterElement         bool     `yaml:"centerElement"`
 	WaitToSettleTimeoutMs int      `yaml:"waitToSettleTimeoutMs"`
 	// Engine selects the scroll backend. See ScrollStep.Engine.
@@ -817,16 +817,27 @@ type RunBrowserScriptStep struct {
 	Output   string            `yaml:"output"` // Variable name to store the return value
 }
 
-// EvalWebViewScriptStep executes JavaScript in a mobile WebView via CDP.
-// Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView
-// context of a native Android app.
+// EvalWebViewScriptStep executes JavaScript in the web page on screen of an
+// Android device over DevTools and returns the script's result.
+// With the default uiautomator2 driver the script runs in the tab on screen
+// when a browser such as Chrome is in front, and else in the largest visible
+// WebView of the app in front, which must call
+// WebView.setWebContentsDebuggingEnabled(true). It waits for a page until
+// the step's timeout (10 s by default, the script included), then fails with
+// the reason. No tab is closed. Objects and arrays come back as JSON text,
+// strings, numbers and booleans as plain text, and nothing or null as empty
+// text. The devicelab driver uses the WebView it is already connected to,
+// fails at once without one, gives the script 10 s, and returns objects and
+// arrays in Go's print format.
 type EvalWebViewScriptStep struct {
 	BaseStep `yaml:",inline"`
-	Script   string `yaml:"script"` // JS code to execute in the WebView
+	Script   string `yaml:"script"` // JS code to execute in the page, the body of an async function: return its result
 	Output   string `yaml:"output"` // Variable name to store the return value
 }
 
-// RunWebViewScriptStep loads and executes a JS file in a mobile WebView via CDP.
+// RunWebViewScriptStep loads a JS file and executes it in the web page on
+// screen of an Android device over DevTools, where evalWebViewScript runs its
+// script, with the same wait, timeout and result formats.
 type RunWebViewScriptStep struct {
 	BaseStep `yaml:",inline"`
 	File     string            `yaml:"file"`   // Path to JS file

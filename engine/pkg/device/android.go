@@ -4,6 +4,7 @@ package device
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 // AndroidDevice manages an Android device connection via ADB.
@@ -229,10 +231,15 @@ func (d *AndroidDevice) Shell(cmd string) (string, error) {
 // maestro-d: ShellContext is Shell whose adb process is killed when ctx
 // ends, so a call against a hung adb does not outlive its caller's deadline.
 func (d *AndroidDevice) ShellContext(ctx context.Context, command string) (string, error) {
-	cmd := execCommandContext(ctx, d.adbPath, d.adbArgs("shell", command)...)
+	return d.adbContext(ctx, "shell", command)
+}
+
+// adbContext is adb whose process is killed when ctx ends (maestro-d).
+func (d *AndroidDevice) adbContext(ctx context.Context, args ...string) (string, error) {
+	cmd := execCommandContext(ctx, d.adbPath, d.adbArgs(args...)...)
 	// A killed adb can leave a child holding its output open; don't wait on it.
 	cmd.WaitDelay = time.Second
-	out, err := d.runADB(cmd, []string{"shell", command})
+	out, err := d.runADB(cmd, args)
 	return string(out), err
 }
 
@@ -420,6 +427,103 @@ func (d *AndroidDevice) RemoveTCPForward(localPort int) error {
 // CDPSocketPath returns the local Unix socket path for CDP WebView forwarding.
 func (d *AndroidDevice) CDPSocketPath() string {
 	return fmt.Sprintf("/tmp/cdp-%s.sock", d.serial)
+}
+
+// maestro-d: SocketForward is a local endpoint forwarded to a socket on the
+// device.
+type SocketForward struct {
+	Network string // "unix" or "tcp"
+	Address string // the socket's path, or host:port
+
+	remove func() error
+}
+
+// NewSocketForward returns a forward at network and address that remove ends.
+func NewSocketForward(network, address string, remove func() error) *SocketForward {
+	return &SocketForward{Network: network, Address: address, remove: remove}
+}
+
+// Close removes the forward and, for a Unix socket, its file.
+func (f *SocketForward) Close() error {
+	if f.remove == nil {
+		return nil
+	}
+	return f.remove()
+}
+
+// forwardRemoveLimit bounds the adb command that removes a SocketForward.
+var forwardRemoveLimit = time.Second
+
+// OpenSocketForward forwards a local endpoint to the device's abstract
+// socket: the Unix socket CDPSocketPath, or, with tcp, a free TCP port
+// (Windows, AWS Device Farm and --android-tcp-forward, where adb cannot
+// forward a Unix socket). A file left at CDPSocketPath by a process that was
+// killed goes first, with adb's forward to it: adb would otherwise re-point
+// that forward without making the file again. The adb commands end with ctx,
+// and the one that removes the forward within forwardRemoveLimit.
+func (d *AndroidDevice) OpenSocketForward(ctx context.Context, socket string, tcp bool) (*SocketForward, error) {
+	open := func(local string) error {
+		_, err := d.adbContext(ctx, "forward", local, "localabstract:"+socket)
+		return err
+	}
+	remove := func(ctx context.Context, local string) error {
+		ctx, cancel := context.WithTimeout(ctx, forwardRemoveLimit)
+		defer cancel()
+		_, err := d.adbContext(ctx, "forward", "--remove", local)
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: %w", errForwardKept, err)
+		}
+		return err
+	}
+	if tcp {
+		port, err := findFreePort(portRangeStart, portRangeEnd)
+		if err != nil {
+			return nil, err
+		}
+		local := fmt.Sprintf("tcp:%d", port)
+		if err := open(local); err != nil {
+			return nil, err
+		}
+		return NewSocketForward("tcp", fmt.Sprintf("127.0.0.1:%d", port), func() error {
+			return remove(context.Background(), local)
+		}), nil
+	}
+	path := d.CDPSocketPath()
+	local := "localfilesystem:" + path
+	// The file of a forward adb may still have stays, so that the next open
+	// removes both.
+	removeBoth := func(ctx context.Context) (adbErr, fileErr error) {
+		if adbErr = remove(ctx, local); errors.Is(adbErr, errForwardKept) {
+			return nil, adbErr
+		}
+		return adbErr, removeSocketFile(path)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		adbErr, err := removeBoth(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if adbErr != nil {
+			logger.Debug("no forward to remove for the stale socket %s: %v", path, adbErr)
+		}
+	}
+	if err := open(local); err != nil {
+		return nil, err
+	}
+	return NewSocketForward("unix", path, func() error {
+		return errors.Join(removeBoth(context.Background()))
+	}), nil
+}
+
+// errForwardKept is an adb that did not say in time that a forward is gone.
+var errForwardKept = errors.New("adb did not remove the forward in time")
+
+// removeSocketFile removes a socket's file; one already gone is no error.
+func removeSocketFile(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove socket file: %w", err)
+	}
+	return nil
 }
 
 // DefaultSocketPath returns the default Unix socket path for this device.

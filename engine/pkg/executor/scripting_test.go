@@ -2,13 +2,16 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/report"
 )
 
 func TestNewScriptEngine(t *testing.T) {
@@ -2542,5 +2545,99 @@ func TestScriptEngine_ExpandStep_DeviceControlFields(t *testing.T) {
 	se.ExpandStep(clip)
 	if clip.Text != "hello" {
 		t.Errorf("setClipboard not expanded: %q", clip.Text)
+	}
+}
+
+// The driver opens the file, so it has to be the one beside the flow.
+func TestScriptEngine_ExpandStep_WebViewScriptFile(t *testing.T) {
+	se := NewScriptEngine()
+	defer se.Close()
+	dir := t.TempDir()
+	se.SetFlowDir(dir)
+	se.SetVariable("NAME", "extract-data")
+	se.SetVariable("NOTHING", "")
+	absolute := filepath.Join(dir, "elsewhere.js")
+	for file, want := range map[string]string{
+		"scripts/extract-data.js": filepath.Join(dir, "scripts", "extract-data.js"),
+		"scripts/${NAME}.js":      filepath.Join(dir, "scripts", "extract-data.js"),
+		absolute:                  absolute,
+		"${NOTHING}":              "",
+		"":                        "",
+	} {
+		step := &flow.RunWebViewScriptStep{File: file, Env: map[string]string{"KEY": "${NAME}"}}
+		se.ExpandStep(step)
+		if step.File != want || step.Env["KEY"] != "extract-data" {
+			t.Errorf("%q: file %q, want %q; env %v", file, step.File, want, step.Env)
+		}
+	}
+	se.SetFlowDir("")
+	step := &flow.RunWebViewScriptStep{File: "${NOTHING}"}
+	if se.ExpandStep(step); step.File != "" {
+		t.Errorf("an empty path with no flow directory: file %q", step.File)
+	}
+}
+
+// The runner expands a step more than once, and a flow may be started by a
+// path relative to the working directory: each time the driver gets the file
+// beside the flow that names it.
+func TestFlowRunner_WebViewScriptFile_RelativeFlow(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	for name, text := range map[string]string{
+		"flows/scripts/x.js":      "return 1",
+		"flows/more/scripts/y.js": "return 2",
+		"flows/more/sub.yaml":     "appId: a\n---\n- runWebViewScript: scripts/y.js\n- repeat:\n    times: 2\n    commands:\n      - runWebViewScript: scripts/y.js\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x, y := filepath.Join(dir, "flows/scripts/x.js"), filepath.Join(dir, "flows/more/scripts/y.js")
+	for _, c := range []struct {
+		name, steps string
+		fails       int // how many of the first scripts fail
+		want        []string
+	}{
+		{"top level", "- runWebViewScript: scripts/x.js\n", 0, []string{x}},
+		{"repeat", "- repeat:\n    times: 3\n    commands:\n      - runWebViewScript: scripts/x.js\n", 0, []string{x, x, x}},
+		{"retry", "- retry:\n    maxRetries: 3\n    commands:\n      - runWebViewScript: scripts/x.js\n", 2, []string{x, x, x}},
+		{"runFlow", "- runFlow: more/sub.yaml\n- runWebViewScript: scripts/x.js\n", 0, []string{y, y, y, x}},
+		{"runFlow in a repeat", "- repeat:\n    times: 2\n    commands:\n      - runFlow: more/sub.yaml\n      - runWebViewScript: scripts/x.js\n", 0, []string{y, y, y, x, y, y, y, x}},
+		{"retry of a file", "- retry:\n    maxRetries: 3\n    file: more/sub.yaml\n", 2, []string{y, y, y, y, y}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := os.WriteFile("flows/a.yaml", []byte("appId: a\n---\n"+c.steps), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := flow.ParseFile("flows/a.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var opened []string
+			driver := &mockDriver{executeFunc: func(step flow.Step) *core.CommandResult {
+				s, ok := step.(*flow.RunWebViewScriptStep)
+				if !ok {
+					return &core.CommandResult{Success: true}
+				}
+				opened = append(opened, s.File)
+				if len(opened) <= c.fails {
+					return &core.CommandResult{Error: errors.New("no page yet")}
+				}
+				return &core.CommandResult{Success: true}
+			}}
+			result, err := New(driver, RunnerConfig{OutputDir: t.TempDir(), Artifacts: ArtifactNever}).Run(context.Background(), []flow.Flow{*f})
+			if err != nil || result.Status != report.StatusPassed {
+				t.Errorf("%v, %+v", err, result)
+			}
+			if !slices.Equal(opened, c.want) {
+				t.Errorf("the driver opens %q, want %q", opened, c.want)
+			}
+		})
 	}
 }

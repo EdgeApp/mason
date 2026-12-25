@@ -3,6 +3,7 @@ package uiautomator2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -29,6 +30,7 @@ type screenshotExecutor interface {
 type UIA2Client interface {
 	// Element finding
 	FindElement(strategy, selector string) (*uiautomator2.Element, error)
+	FindElements(strategy, selector string) ([]*uiautomator2.Element, error) // maestro-d
 	ActiveElement() (*uiautomator2.Element, error)
 
 	// Timeouts
@@ -48,11 +50,13 @@ type UIA2Client interface {
 	Back() error
 	HideKeyboard() error
 	PressKeyCode(keyCode int) error
+	PressKeyChord(keyCode, metaState int) error // maestro-d
 	SendKeyActions(text string) error
 
 	// Device state
 	Screenshot() ([]byte, error)
 	Source() (string, error)
+	SourceOnce(ctx context.Context) (string, error) // maestro-d: one request, not retried
 	GetOrientation() (string, error)
 	SetOrientation(orientation string) error
 	GetClipboard() (string, error)
@@ -85,6 +89,11 @@ type Driver struct {
 	// maestro-d: the device's screen capture session and the --record
 	// recording on it (recording.go)
 	screen capture.DriverCapture
+
+	// maestro-d: the web page on screen, over DevTools (webpages.go)
+	webPages *webPages
+	// pageReadTook is how long the last search's page read took (webtree.go).
+	pageReadTook time.Duration
 
 	// currentAppID is the package launched by the last launchApp, used to
 	// detect a mid-flow crash/termination so a failing step reports "app
@@ -180,6 +189,9 @@ func (d *Driver) SetWaitForIdleTimeout(ms int) error {
 // Execute runs a single step and returns the result.
 func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
+	if d.webPages != nil {
+		d.webPages.forgetMiss() // maestro-d
+	}
 
 	var result *core.CommandResult
 	switch s := step.(type) {
@@ -278,6 +290,12 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	case *flow.TravelStep:
 		result = d.travel(s)
 
+	// maestro-d: scripts in the web page on screen (webscript.go)
+	case *flow.EvalWebViewScriptStep:
+		result = d.evalWebViewScript(s)
+	case *flow.RunWebViewScriptStep:
+		result = d.runWebViewScript(s)
+
 	// Wait commands
 	case *flow.WaitUntilStep:
 		result = d.waitUntil(s)
@@ -327,12 +345,16 @@ func (d *Driver) Screenshot() ([]byte, error) {
 }
 
 // Hierarchy captures the UI hierarchy as XML.
+// maestro-d: with the web pages on screen in it, as far as they can be read.
 func (d *Driver) Hierarchy() ([]byte, error) {
-	source, err := d.pageSource()
-	if err != nil {
-		return nil, err
+	screen, err := d.screenSource()
+	if err != nil && screen.source == "" {
+		return nil, err // a call cancelled over a page still has the native tree
 	}
-	return []byte(source), nil
+	if screen.unread != nil {
+		log.Printf("[uiautomator2] warning: hierarchy: %v", screen.unread)
+	}
+	return []byte(screen.source), nil
 }
 
 // GetState returns the current device/app state.
@@ -467,6 +489,10 @@ func (d *Driver) findElementForTapWithContext(ctx context.Context, sel flow.Sele
 				}
 				// Still not found - keep polling
 				lastErr = existsErr
+				if unread := unreadPage(err); unread != nil { // maestro-d
+					lastErr = unread
+				}
+				d.restAfterPageRead(ctx)
 				continue
 			}
 
@@ -476,6 +502,7 @@ func (d *Driver) findElementForTapWithContext(ctx context.Context, sel flow.Sele
 				return nil, info, nil
 			}
 			lastErr = err
+			d.restAfterPageRead(ctx) // maestro-d
 		}
 	}
 }
@@ -541,6 +568,13 @@ func (d *Driver) findElementWithOptions(sel flow.Selector, optional bool, stepTi
 // Single polling loop - context controls the timeout.
 // Set fastMode=true for visibility checks (1 HTTP call), false for full info (3 HTTP calls).
 func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, preferClickable bool, fastMode bool) (*uiautomator2.Element, *core.ElementInfo, error) {
+	deadline, _ := ctx.Deadline()
+	return d.findElementWithPages(ctx, sel, preferClickable, fastMode, d.newPageSearch(deadline, false))
+}
+
+// findElementWithPages is findElementWithContext with the step's search of
+// the web pages on screen, beside the native polls (maestro-d, pagesearch.go).
+func (d *Driver) findElementWithPages(ctx context.Context, sel flow.Selector, preferClickable bool, fastMode bool, pages *pageSearch) (*uiautomator2.Element, *core.ElementInfo, error) {
 	// Handle relative selectors via page source (position calculation required)
 	if sel.HasRelativeSelector() {
 		return d.findElementRelativeWithContext(ctx, sel)
@@ -573,12 +607,18 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 	for {
 		select {
 		case <-ctx.Done():
+			// maestro-d: not for a cancelled call. One whose own time is up, as
+			// in a runFlow with a timeout, still gets it.
+			if err := d.parentContext().Err(); errors.Is(err, context.Canceled) && d.webPages != nil {
+				return nil, nil, err
+			}
 			// UiAutomator strategies exhausted - try page source ONCE as final fallback
-			if sel.Text != "" {
-				_, info, err := d.findElementByPageSourceOnce(sel)
-				if err == nil {
-					return nil, info, nil
-				}
+			info, err := pages.last(sel)
+			if err == nil {
+				return nil, info, nil
+			}
+			if unread := unreadPage(err); unread != nil {
+				return nil, nil, fmt.Errorf("element '%s' not found: %w", sel.Describe(), unread)
 			}
 			if lastErr != nil {
 				return nil, nil, fmt.Errorf("%s: %w", ctx.Err(), lastErr)
@@ -598,6 +638,9 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 				return elem, info, nil
 			}
 			lastErr = err
+			if info, err := pages.find(sel); err == nil { // maestro-d
+				return nil, info, nil
+			}
 			// HTTP round-trip (~100ms) is natural rate limit, no sleep needed
 		}
 	}
@@ -623,21 +666,19 @@ func (d *Driver) calculateTimeout(optional bool, stepTimeoutMs int) time.Duratio
 }
 
 // findElementOnce finds an element with a single attempt (no polling).
-// Used by waitUntil which has its own polling loop with context.
+// Used by checkKeyboardBlocking, which has its own sampling loop.
 func (d *Driver) findElementOnce(sel flow.Selector) (*uiautomator2.Element, *core.ElementInfo, error) {
-	// Handle relative selectors with single page source fetch
-	if sel.HasRelativeSelector() {
-		return d.findElementRelativeOnce(sel)
-	}
+	return d.pollElement(sel, d.newPageSearch(time.Now(), false))
+}
 
-	// Handle size selectors with single page source fetch
-	if sel.Width > 0 || sel.Height > 0 {
-		return d.findElementByPageSourceOnce(sel)
-	}
-
-	// Handle index selectors with single page source fetch (need all matches to pick Nth)
-	if sel.HasNonZeroIndex() {
-		return d.findElementByPageSourceOnce(sel)
+// pollElement is one attempt of a step that polls. maestro-d: pages is the
+// step's search of the web pages on screen (pagesearch.go). For a step that
+// waits for the element to be gone, isGone tells what the error means.
+func (d *Driver) pollElement(sel flow.Selector, pages *pageSearch) (*uiautomator2.Element, *core.ElementInfo, error) {
+	// Relative, size and index selectors take a single page source fetch
+	if needsSource(sel) {
+		info, err := d.searchScreen(sel, pages.notVisible)
+		return nil, info, err
 	}
 
 	strategies, err := buildSelectors(sel, 0)
@@ -651,21 +692,27 @@ func (d *Driver) findElementOnce(sel flow.Selector) (*uiautomator2.Element, *cor
 		return elem, info, nil
 	}
 
-	// For text-based selectors, try page source as fallback
+	// For text-based selectors, try page source as fallback; for an id, a
+	// web page on screen
+	var pageErr error
 	if sel.Text != "" {
-		_, info, err := d.findElementByPageSourceOnce(sel)
-		if err == nil {
-			return nil, info, nil
-		}
+		info, pageErr = d.searchScreen(sel, pages.notVisible)
+	} else {
+		info, pageErr = pages.find(sel)
 	}
-
+	if pageErr == nil {
+		return nil, info, nil
+	}
+	if !isGone(pageErr) {
+		return nil, nil, pageErr
+	}
+	// maestro-d: queries that failed say nothing about the screen. For a text
+	// the source has the answer all the same, when it could be read.
+	isSearched := sel.Text != "" && errors.Is(pageErr, errNoPageMatch)
+	if pages.notVisible && !isSearched && !isNoSuchElement(err) {
+		return nil, nil, &notGoneError{reason: fmt.Errorf("the screen could not be searched: %w", err)}
+	}
 	return nil, nil, err
-}
-
-// findElementQuick finds an element without polling (single attempt).
-// Deprecated: Use findElementOnce instead. Kept for backward compatibility.
-func (d *Driver) findElementQuick(sel flow.Selector, timeoutMs int) (*uiautomator2.Element, *core.ElementInfo, error) {
-	return d.findElementOnce(sel)
 }
 
 // tryFindElementFast attempts to find element using given strategies (single attempt).
@@ -798,137 +845,20 @@ func (d *Driver) findElementRelativeWithContext(ctx context.Context, sel flow.Se
 				return nil, info, nil
 			}
 			lastErr = err
+			d.restAfterPageRead(ctx) // maestro-d
 			// HTTP round-trip is natural rate limit, no sleep needed
 		}
 	}
 }
 
-// findElementRelativeOnce performs a single attempt to find element with relative selector.
-// No polling - returns immediately whether found or not.
-func (d *Driver) findElementRelativeOnce(sel flow.Selector) (*uiautomator2.Element, *core.ElementInfo, error) {
-	info, err := d.resolveRelativeSelector(sel)
-	if err != nil {
-		return nil, nil, err
-	}
-	return nil, info, nil
-}
-
 // resolveRelativeSelector resolves a relative selector with a single page source fetch.
-// This is the core logic extracted from findElementRelative for reuse.
 func (d *Driver) resolveRelativeSelector(sel flow.Selector) (*core.ElementInfo, error) {
-	// Get anchor selector and filter type
-	anchorSelector, filterType := getRelativeFilter(sel)
-
-	// Build base selector for filtering
-	baseSel := flow.Selector{
-		Text:      sel.Text,
-		ID:        sel.ID,
-		Width:     sel.Width,
-		Height:    sel.Height,
-		Tolerance: sel.Tolerance,
-		Enabled:   sel.Enabled,
-		Selected:  sel.Selected,
-		Focused:   sel.Focused,
-		Checked:   sel.Checked,
-	}
-
-	// Get page source
-	pageSource, err := d.pageSource()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get page source: %w", err)
-	}
-
-	// Parse all elements
-	allElements, err := ParsePageSource(pageSource)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse page source: %w", err)
-	}
-
-	// Filter out off-screen elements before resolving relative selectors
-	if w, h, err := d.screenSize(); err == nil {
-		allElements = FilterOutOfBounds(allElements, w, h)
-	}
-
-	// Filter by base selector to get target candidates
-	var candidates []*ParsedElement
-	if baseSel.Text != "" || baseSel.ID != "" || baseSel.Width > 0 || baseSel.Height > 0 {
-		candidates = FilterBySelector(allElements, baseSel)
-	} else {
-		candidates = allElements
-	}
-
-	// Find all anchor candidates from page source
-	// If anchor selector itself has a relative selector, resolve it recursively
-	var anchors []*ParsedElement
-	if anchorSelector != nil {
-		_, anchorFilterType := getRelativeFilter(*anchorSelector)
-		if anchorFilterType != filterNone {
-			// Anchor has nested relative selector - resolve recursively
-			_, anchorInfo, err := d.findElementRelativeWithElements(*anchorSelector, allElements)
-			if err == nil && anchorInfo != nil {
-				anchors = []*ParsedElement{{
-					Text:      anchorInfo.Text,
-					Bounds:    anchorInfo.Bounds,
-					Enabled:   anchorInfo.Enabled,
-					Displayed: anchorInfo.Visible,
-				}}
-			}
-		} else {
-			// Simple anchor - use FilterBySelector
-			anchors = FilterBySelector(allElements, *anchorSelector)
-		}
-	}
-
-	// Try each anchor candidate to find matches
-	var matchingCandidates []*ParsedElement
-	if len(anchors) > 0 {
-		for _, anchor := range anchors {
-			filtered := applyRelativeFilter(candidates, anchor, filterType)
-			if len(filtered) > 0 {
-				matchingCandidates = filtered
-				break
-			}
-		}
-		candidates = matchingCandidates
-	} else if anchorSelector != nil {
-		return nil, fmt.Errorf("anchor element not found")
-	}
-
-	// Apply containsDescendants filter
-	if len(sel.ContainsDescendants) > 0 {
-		candidates = FilterContainsDescendants(candidates, allElements, sel.ContainsDescendants)
-	}
-
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no elements match relative criteria")
-	}
-
-	// Prioritize clickable elements
-	candidates = SortClickableFirst(candidates)
-
-	var selected *ParsedElement
-	if sel.Index == "" && (filterType == filterBelow || filterType == filterAbove || filterType == filterLeftOf || filterType == filterRightOf) {
-		// Directional filters sort candidates by distance. Pick the closest
-		// (first) element to match Maestro's .firstOrNull() behavior.
-		selected = candidates[0]
-	} else {
-		selected = SelectByIndex(candidates, sel.Index)
-	}
-
-	// If element isn't clickable, try to find a clickable parent
-	// This handles React Native pattern where text nodes aren't clickable but containers are
-	clickableElem := GetClickableElement(selected)
-
-	return &core.ElementInfo{
-		Text:    selected.Text,
-		Bounds:  clickableElem.Bounds,
-		Enabled: selected.Enabled,
-		Visible: selected.Displayed,
-	}, nil
+	return d.searchScreen(sel, false)
 }
 
 // findElementRelativeWithElements resolves a relative selector using pre-parsed elements.
 // Used for recursive resolution of nested relative selectors without refetching page source.
+// maestro-d: anchors, holders and the match are chosen in pagematch.go.
 func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements []*ParsedElement) (*uiautomator2.Element, *core.ElementInfo, error) {
 	// Get anchor selector and filter type
 	anchorSelector, filterType := getRelativeFilter(sel)
@@ -967,11 +897,12 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 					Bounds:    anchorInfo.Bounds,
 					Enabled:   anchorInfo.Enabled,
 					Displayed: anchorInfo.Visible,
+					WebPage:   anchorInfo.InWebPage,
 				}}
 			}
 		} else {
-			// Simple anchor - use FilterBySelector
-			anchors = FilterBySelector(allElements, *anchorSelector)
+			// Simple anchor
+			anchors = anchorsFor(allElements, *anchorSelector)
 		}
 	}
 
@@ -980,6 +911,9 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 	if len(anchors) > 0 {
 		for _, anchor := range anchors {
 			filtered := applyRelativeFilter(candidates, anchor, filterType)
+			if filterType == filterContainsChild {
+				filtered = holdersOf(candidates, anchor)
+			}
 			if len(filtered) > 0 {
 				matchingCandidates = filtered
 				break
@@ -992,83 +926,24 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 
 	// Apply containsDescendants filter
 	if len(sel.ContainsDescendants) > 0 {
-		candidates = FilterContainsDescendants(candidates, allElements, sel.ContainsDescendants)
+		candidates = holdersOfAll(candidates, allElements, sel.ContainsDescendants)
 	}
 
 	if len(candidates) == 0 {
 		return nil, nil, fmt.Errorf("no elements match relative criteria")
 	}
 
-	// Prioritize clickable elements
-	candidates = SortClickableFirst(candidates)
-
-	var selected *ParsedElement
-	if sel.Index == "" && (filterType == filterBelow || filterType == filterAbove || filterType == filterLeftOf || filterType == filterRightOf) {
-		// Directional filters sort candidates by distance. Pick the closest
-		// (first) element to match Maestro's .firstOrNull() behavior.
-		selected = candidates[0]
-	} else {
-		selected = SelectByIndex(candidates, sel.Index)
-	}
-
-	// If element isn't clickable, try to find a clickable parent
-	// This handles React Native pattern where text nodes aren't clickable but containers are
-	clickableElem := GetClickableElement(selected)
-
-	info := &core.ElementInfo{
-		Text:    selected.Text,
-		Bounds:  clickableElem.Bounds,
-		Enabled: selected.Enabled,
-		Visible: selected.Displayed,
-	}
-
-	return nil, info, nil
+	// Directional filters sort candidates by distance. Pick the closest
+	// one to match Maestro's .firstOrNull() behavior.
+	nearest := filterType == filterBelow || filterType == filterAbove || filterType == filterLeftOf || filterType == filterRightOf
+	return nil, matchInfo(selectMatch(candidates, sel, nearest)), nil
 }
 
 // findElementByPageSourceOnce performs a single page source search without polling.
 // Used as a fallback when UiAutomator selectors don't find the element (e.g., hint text).
 func (d *Driver) findElementByPageSourceOnce(sel flow.Selector) (*uiautomator2.Element, *core.ElementInfo, error) {
-	pageSource, err := d.pageSource()
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get page source: %w", err)
-	}
-
-	allElements, err := ParsePageSource(pageSource)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to parse page source: %w", err)
-	}
-
-	// Filter out off-screen elements — page source XML includes elements
-	// from the full accessibility tree, not just the visible viewport.
-	if w, h, err := d.screenSize(); err == nil {
-		allElements = FilterOutOfBounds(allElements, w, h)
-	}
-
-	candidates := FilterBySelector(allElements, sel)
-	candidates = SortClickableFirst(candidates)
-
-	if len(candidates) == 0 {
-		return nil, nil, fmt.Errorf("no elements match selector")
-	}
-
-	selected := SelectByIndex(candidates, sel.Index)
-
-	// If element isn't clickable, try to find a clickable parent
-	// This handles React Native pattern where text nodes aren't clickable but containers are
-	clickableElem := GetClickableElement(selected)
-
-	info := &core.ElementInfo{
-		Text: selected.Text,
-		Bounds: core.Bounds{
-			X:      clickableElem.Bounds.X,
-			Y:      clickableElem.Bounds.Y,
-			Width:  clickableElem.Bounds.Width,
-			Height: clickableElem.Bounds.Height,
-		},
-		Enabled: selected.Enabled,
-		Visible: selected.Displayed,
-	}
-	return nil, info, nil
+	info, err := d.searchScreen(sel, false)
+	return nil, info, err
 }
 
 // findElementByPageSourceWithContext finds an element using page source with context-based timeout.
@@ -1083,58 +958,15 @@ func (d *Driver) findElementByPageSourceWithContext(ctx context.Context, sel flo
 			}
 			return nil, nil, fmt.Errorf("element '%s' not found: %w", sel.Describe(), ctx.Err())
 		default:
-			info, err := d.findElementByPageSourceOnceInternal(sel)
+			info, err := d.searchScreen(sel, false)
 			if err == nil {
 				return nil, info, nil
 			}
 			lastErr = err
+			d.restAfterPageRead(ctx) // maestro-d
 			// HTTP round-trip is natural rate limit, no sleep needed
 		}
 	}
-}
-
-// findElementByPageSourceOnceInternal performs a single page source search.
-// Returns ElementInfo on success, error on failure.
-func (d *Driver) findElementByPageSourceOnceInternal(sel flow.Selector) (*core.ElementInfo, error) {
-	pageSource, err := d.pageSource()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get page source: %w", err)
-	}
-
-	allElements, err := ParsePageSource(pageSource)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse page source: %w", err)
-	}
-
-	// Filter out off-screen elements
-	if w, h, err := d.screenSize(); err == nil {
-		allElements = FilterOutOfBounds(allElements, w, h)
-	}
-
-	candidates := FilterBySelector(allElements, sel)
-	candidates = SortClickableFirst(candidates)
-
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no elements match selector")
-	}
-
-	selected := SelectByIndex(candidates, sel.Index)
-
-	// If element isn't clickable, try to find a clickable parent
-	// This handles React Native pattern where text nodes aren't clickable but containers are
-	clickableElem := GetClickableElement(selected)
-
-	return &core.ElementInfo{
-		Text: selected.Text,
-		Bounds: core.Bounds{
-			X:      clickableElem.Bounds.X,
-			Y:      clickableElem.Bounds.Y,
-			Width:  clickableElem.Bounds.Width,
-			Height: clickableElem.Bounds.Height,
-		},
-		Enabled: selected.Enabled,
-		Visible: selected.Displayed,
-	}, nil
 }
 
 // LocatorStrategy represents a single locator strategy with its value.

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The page e2e/androidWebPage.e2e.ts serves. ?name= sets its title and
+     heading, and ?nodes= adds a list of that many nodes with a button after
+     it. It posts each click it receives to the script's server, by the id of
+     what was clicked, and shows the last one in large text. -->
+<title>Mason web page</title>
+<style>
+  body { font: 18px/1.5 system-ui, sans-serif; margin: 24px; color: #111; background: #fff; }
+  #last { font-size: 36px; font-weight: 700; height: 60px; white-space: nowrap; }
+  button { font: inherit; padding: 12px 20px; }
+  input { font: inherit; display: block; width: 90%; margin: 8px 0; padding: 8px; }
+  .row { height: 56px; border-bottom: 1px solid #ccc; list-style: none; }
+  .edge { position: absolute; padding: 0; margin: 0; border: 1px solid; background: #fd6; white-space: nowrap; }
+</style>
+</head>
+<body>
+<h1 id="name"></h1>
+<p id="last">No click yet</p>
+<button id="press">Press here</button>
+<input id="field" placeholder="Your name" autocomplete="off">
+<input id="secret" type="password" placeholder="Password" autocomplete="new-password">
+<section id="cards">
+  <h2 id="alpha">Alpha</h2><button id="choose-alpha">Choose</button>
+  <h2 id="beta">Beta</h2><button id="choose-beta">Choose</button>
+  <h2 id="gamma">Gamma</h2><button id="choose-gamma">Choose</button>
+</section>
+<h3><a id="headline" href="#headline">Read the headline</a></h3>
+<p id="paragraph">By signing up you agree to the <a id="terms" href="#terms">Terms of use</a> of this page.</p>
+<ul id="rows" style="padding: 0"></ul>
+<div id="long"></div>
+<button id="edge-top" class="edge" hidden>Near top</button>
+<button id="edge-bottom" class="edge" hidden>Near bottom</button>
+<script>
+  const query = new URLSearchParams(location.search)
+  const name = query.get('name')
+  if (name) document.title = `Mason web page: ${name}`
+  document.getElementById('name').textContent = document.title
+
+  let rows = ''
+  for (let i = 1; i <= 60; i++) rows += `<li class="row" id="row-${i}"><span>Row ${i}</span></li>`
+  document.getElementById('rows').innerHTML = rows
+
+  const nodes = Number(query.get('nodes') ?? 0)
+  if (nodes > 0) {
+    // Each line is five nodes: the div, the span, its text, the b and its text.
+    let lines = ''
+    for (let i = 1; i <= nodes / 5; i++) lines += `<div><span>Line <b>${i}</b></span></div>`
+    document.getElementById('long').innerHTML = lines + '<button id="last-row">The last row</button>'
+  }
+
+  /** Puts the two small targets at the ends of what is visible of the page. */
+  function placeEdges() {
+    const { pageLeft, pageTop, width, height, scale } = visualViewport
+    const size = 26 / scale
+    for (const [id, top] of [['edge-top', pageTop + 3 / scale], ['edge-bottom', pageTop + height - size - 3 / scale]]) {
+      const target = document.getElementById(id)
+      target.hidden = false
+      target.style.cssText = `left: ${pageLeft + width / 2}px; top: ${top}px; height: ${size}px; font-size: ${16 / scale}px; line-height: 1`
+    }
+    return { scale, width, height, innerHeight, pageTop }
+  }
+  // A click on one leaves the focus, and with it the keyboard, where it is.
+  addEventListener('mousedown', event => {
+    if (event.target.closest('.edge')) event.preventDefault()
+  })
+
+  /** Keeps the page's main thread busy, from a moment after the call. */
+  function stall(ms) {
+    setTimeout(() => {
+      for (const end = Date.now() + ms; Date.now() < end; );
+    }, 200)
+  }
+
+  addEventListener('click', event => {
+    const target = event.target.closest('[id]')?.id ?? event.target.tagName.toLowerCase()
+    document.getElementById('last').textContent = `Clicked ${target}`
+    fetch('/event', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'click', page: name, target, trusted: event.isTrusted })
+    })
+  }, true)
+</script>
+</body>
+</html>

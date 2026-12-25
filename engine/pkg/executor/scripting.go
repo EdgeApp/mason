@@ -902,6 +902,16 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 	case *flow.RunBrowserScriptStep:
 		se.expandEnvMap(s.Env)
 	case *flow.RunWebViewScriptStep:
+		// maestro-d: the driver opens the file, so it gets the path the flow
+		// means, as for addMedia. A step is expanded more than once, and each
+		// pass of a repeat or retry expands it again: an absolute path stays
+		// as it is. An empty one stays empty, which the driver refuses.
+		if s.File = se.ExpandVariables(s.File); s.File != "" {
+			s.File = se.ResolvePath(s.File)
+			if abs, err := filepath.Abs(s.File); err == nil {
+				s.File = abs
+			}
+		}
 		se.expandEnvMap(s.Env)
 	case *flow.DefineVariablesStep:
 		se.expandEnvMap(s.Env)

@@ -41,7 +41,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`eraseText`](#erasetext) | `characters` | Erases text. |
 | [`evalBrowserScript`](#evalbrowserscript) | `script` | Executes JavaScript in the browser page context (web only). Unlike EvalScriptStep which runs in Maestro's internal JS engine, this runs directly in the browser via CDP, with access to window, document, DOM, etc. |
 | [`evalScript`](#evalscript) | `script` | Evaluates JavaScript. |
-| [`evalWebViewScript`](#evalwebviewscript) | `script` | Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app. |
+| [`evalWebViewScript`](#evalwebviewscript) | `script` | Executes JavaScript in the web page on screen of an Android device over DevTools and returns the script's result. With the default uiautomator2 driver the script runs in the tab on screen when a browser such as Chrome is in front, and else in the largest visible WebView of the app in front, which must call WebView.setWebContentsDebuggingEnabled(true). It waits for a page until the step's timeout (10 s by default, the script included), then fails with the reason. No tab is closed. Objects and arrays come back as JSON text, strings, numbers and booleans as plain text, and nothing or null as empty text. The devicelab driver uses the WebView it is already connected to, fails at once without one, gives the script 10 s, and returns objects and arrays in Go's print format. |
 | [`extendedWaitUntil`](#extendedwaituntil) | — | Waits for a condition. |
 | [`extractTextWithAI`](#extracttextwithai) | — | Uses AI to extract text from screen. |
 | [`getConsoleLogs`](#getconsolelogs) | `output` | Retrieves captured browser console logs as JSON. |
@@ -88,7 +88,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`runFlow`](#runflow) | `file` | Runs another flow. |
 | [`runScript`](#runscript) | `script` | Runs a script. |
 | [`runShell`](#runshell) | `command` | Runs a command on the machine driving the test — the host, not the device. That is what makes it useful: it is the escape hatch for adb, simctl, xcrun and the rest of the platform tooling a flow occasionally needs and the runner deliberately does not wrap. |
-| [`runWebViewScript`](#runwebviewscript) | `file` | Loads and executes a JS file in a mobile WebView via CDP. |
+| [`runWebViewScript`](#runwebviewscript) | `file` | Loads a JS file and executes it in the web page on screen of an Android device over DevTools, where evalWebViewScript runs its script, with the same wait, timeout and result formats. |
 | [`saveAuthState`](#saveauthstate) | `path` | Saves cookies + localStorage + sessionStorage to a JSON file. |
 | [`scroll`](#scroll) | `direction` | Scrolls the screen. |
 | [`scrollAt`](#scrollat) | — | Turns the computer's scroll wheel at a point. |
@@ -872,7 +872,7 @@ await m.evalScript({ script: '<script>', … })
 
 ## `evalWebViewScript`
 
-Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app.
+Executes JavaScript in the web page on screen of an Android device over DevTools and returns the script's result. With the default uiautomator2 driver the script runs in the tab on screen when a browser such as Chrome is in front, and else in the largest visible WebView of the app in front, which must call WebView.setWebContentsDebuggingEnabled(true). It waits for a page until the step's timeout (10 s by default, the script included), then fails with the reason. No tab is closed. Objects and arrays come back as JSON text, strings, numbers and booleans as plain text, and nothing or null as empty text. The devicelab driver uses the WebView it is already connected to, fails at once without one, gives the script 10 s, and returns objects and arrays in Go's print format.
 
 ```sh
 maestro-d evalWebViewScript <script>
@@ -889,7 +889,7 @@ await m.evalWebViewScript({ script: '<script>', … })
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
-| `script` | `string` | JS code to execute in the WebView |
+| `script` | `string` | JS code to execute in the page, the body of an async function: return its result |
 | `output` | `string` | Variable name to store the return value |
 
 ## `extendedWaitUntil`
@@ -2014,7 +2014,7 @@ await m.runShell({ command: '<command>', … })
 
 ## `runWebViewScript`
 
-Loads and executes a JS file in a mobile WebView via CDP.
+Loads a JS file and executes it in the web page on screen of an Android device over DevTools, where evalWebViewScript runs its script, with the same wait, timeout and result formats.
 
 ```sh
 maestro-d runWebViewScript <file>
@@ -2123,7 +2123,7 @@ await m.scrollUntilVisible({ element.text: '<element.text>', … })
 | `direction` | `string` |  |
 | `maxScrolls` | `number` | Legacy: max scroll attempts |
 | `speed` | `number` |  |
-| `visibilityPercentage` | `number` |  |
+| `visibilityPercentage` | `number` | How much of the element must be on screen, 1 to 100; all of it by default. For an element of a web page that the uiautomator2 driver reads itself, only what is out of view in the scroll's direction counts as missing |
 | `centerElement` | `boolean` |  |
 | `waitToSettleTimeoutMs` | `number` |  |
 | `engine` | `string` | Engine selects the scroll backend. See ScrollStep.Engine. |

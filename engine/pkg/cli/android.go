@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +39,16 @@ func useAndroidTCPForward(cfg *RunConfig) bool {
 		return true
 	}
 	return false
+}
+
+// maestro-d: devToolsOpener returns how the uiautomator2 driver reaches a
+// DevTools socket on the device: open, over TCP where adb cannot forward a
+// Unix socket.
+func devToolsOpener(cfg *RunConfig, open func(ctx context.Context, socket string, tcp bool) (*device.SocketForward, error)) func(context.Context, string) (*device.SocketForward, error) {
+	tcp := useAndroidTCPForward(cfg) || runtime.GOOS == "windows"
+	return func(ctx context.Context, socket string) (*device.SocketForward, error) {
+		return open(ctx, socket, tcp)
+	}
 }
 
 // CreateAndroidDriver creates an Android driver based on cfg.Driver type.
@@ -287,9 +299,11 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 	}
 	driver := uia2driver.New(client, platformInfo, dev)
 	driver.SetSessionRecovery(uia2RecoveryHook(client, caps, cfg, uia2RestartFunc(dev, uia2Cfg)))
+	driver.SetWebPages(devToolsOpener(cfg, dev.OpenSocketForward)) // maestro-d
 
 	// Cleanup function (silent)
 	cleanup := func() {
+		driver.CloseWebPages() // maestro-d
 		if err := client.Close(); err != nil {
 			logger.Debug("failed to close client during cleanup: %v", err)
 		}
