@@ -149,6 +149,10 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		return msDuration(orDefault(timeout, defaultWaitForDownloadMs))
 	case *flow.WaitForRequestStep:
 		return msDuration(orDefault(timeout, defaultWaitForRequestMs))
+	case *flow.WaitForResponseStep:
+		return msDuration(s.EffectiveTimeoutMs())
+	case *flow.WaitForNetworkIdleStep:
+		return msDuration(s.EffectiveTimeoutMs())
 	case *flow.WaitForAnimationToEndStep:
 		return msDuration(orDefault(timeout, defaultAnimationTimeoutMs))
 	case *flow.JavascriptDialogStep:

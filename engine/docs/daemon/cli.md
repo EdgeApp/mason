@@ -74,7 +74,7 @@ Rules:
   `takeScreenshot`, `scroll`, `eraseText`, `waitForAnimationToEnd`,
   `startRecording`, `stopRecording`, `setTrafficShape`,
   `resetDeviceEmulation`, `assertNoDefectsWithAI`, `getNetworkLog`,
-  `pointerUp`, and the commands that take no value
+  `waitForNetworkIdle`, `pointerUp`, and the commands that take no value
   (`back`, `clearNetworkLog`, …). Anything else without a value or field is
   `USAGE`.
 - **True or false fields** need no value for true: `--clearState` is

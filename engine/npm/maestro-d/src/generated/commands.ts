@@ -2000,6 +2000,23 @@ export interface WaitForDownloadParams {
   assertFilename?: string
 }
 
+/** Waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED. */
+export interface WaitForNetworkIdleParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** How long the network must be quiet, in ms (default 500); less than the timeout */
+  idleMs?: number
+  /** How many requests may still run (default 0) */
+  maxInflight?: number
+  /** URL patterns of requests that do not count */
+  ignore?: string[]
+  /** Variable that receives the data as JSON */
+  output?: string
+}
+
 /** Waits for a specific network request to be made. */
 export interface WaitForRequestParams {
   optional?: boolean
@@ -2011,6 +2028,29 @@ export interface WaitForRequestParams {
   /** Optional: match specific HTTP method */
   method?: string
   /** Variable name to store request body */
+  output?: string
+  /** A request already in the network log from this seq (getNetworkLog's nextSeq) on counts too, with its body cut as the log's is */
+  since?: number | string
+}
+
+/** Waits for the response to a request of the current browser tab, its frames and workers, and answers {request, response}, or {request, failed}, as getNetworkLog's entries. With since, the request must be at or after it, so one already answered counts; without, any response that arrives after the step starts. A request that fails, also after its headers came, does not satisfy outcome response: the step waits on for a retry, and names the failures when it times out (default 30000 ms). The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. */
+export interface WaitForResponseParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** The request's URL pattern, as mockNetwork's url */
+  url?: string
+  /** Only this HTTP method */
+  method?: string
+  /** The first seq the request may have (getNetworkLog's nextSeq) */
+  since?: number | string
+  /** response (the default), failed, or any */
+  outcome?: 'response' | 'failed' | 'any'
+  /** Wait for the response to end, and answer its body; needs the attach's extra.networkLog.bodies */
+  body?: boolean
+  /** Variable that receives the data as JSON */
   output?: string
 }
 
@@ -2148,7 +2188,9 @@ export const COMMANDS = {
   uploadFile: { name: 'uploadFile', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets files on a file input element.', files: { path: { kind: 'path' }, paths: { kind: 'path' } } },
   waitForAnimationToEnd: { name: 'waitForAnimationToEnd', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Waits for animations.' },
   waitForDownload: { name: 'waitForDownload', scalar: 'saveTo', bareField: 'saveTo', valueLess: false, compound: false, doc: 'Waits for a browser download to complete.', files: { saveTo: { kind: 'output' } } },
+  waitForNetworkIdle: { name: 'waitForNetworkIdle', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED.' },
   waitForRequest: { name: 'waitForRequest', scalar: 'url', bareField: 'url', valueLess: false, compound: false, doc: 'Waits for a specific network request to be made.' },
+  waitForResponse: { name: 'waitForResponse', scalar: 'url', bareField: 'url', valueLess: false, compound: false, doc: 'Waits for the response to a request of the current browser tab, its frames and workers, and answers {request, response}, or {request, failed}, as getNetworkLog\'s entries. With since, the request must be at or after it, so one already answered counts; without, any response that arrives after the step starts. A request that fails, also after its headers came, does not satisfy outcome response: the step waits on for a retry, and names the failures when it times out (default 30000 ms). The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.' },
 } as const satisfies Record<string, CommandSpec>
 
 export type CommandName = keyof typeof COMMANDS
@@ -2268,5 +2310,7 @@ export interface CommandParams {
   uploadFile: UploadFileParams
   waitForAnimationToEnd: WaitForAnimationToEndParams
   waitForDownload: WaitForDownloadParams
+  waitForNetworkIdle: WaitForNetworkIdleParams
   waitForRequest: WaitForRequestParams
+  waitForResponse: WaitForResponseParams
 }

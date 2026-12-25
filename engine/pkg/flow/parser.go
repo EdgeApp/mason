@@ -288,7 +288,7 @@ func isStepType(key string) bool {
 		StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp, // maestro-d
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
 		StepJavascriptDialog, StepAnswerJavascriptDialog, // maestro-d
-		StepGetNetworkLog, StepClearNetworkLog: // maestro-d
+		StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle: // maestro-d
 		return true
 	}
 	return false
@@ -890,6 +890,30 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 		s.StepType = stepType
 		return &s, nil
 
+	case StepWaitForResponse: // maestro-d (network_steps.go)
+		var s WaitForResponseStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.URL = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateWaitForResponse(&s, false); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepWaitForNetworkIdle: // maestro-d (network_steps.go)
+		var s WaitForNetworkIdleStep
+		if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateWaitForNetworkIdle(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
 	case StepClearNetworkLog: // maestro-d (network_steps.go)
 		var s ClearNetworkLogStep
 		if !isNoValue(valueNode) { // only the fields every step has
@@ -1211,6 +1235,9 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 		if valueNode.Kind == yaml.ScalarNode {
 			s.URL = valueNode.Value
 		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateWaitForRequest(&s, false); err != nil { // maestro-d
 			return nil, wrapParseError(sourcePath, valueNode.Line, err)
 		}
 		s.StepType = StepWaitForRequest

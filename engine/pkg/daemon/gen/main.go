@@ -97,6 +97,13 @@ var commandOverrides = map[string]func(*Command){
 		setTSType(c, "since", "number | string")
 		setTSType(c, "types", "NetworkLogEntryType[]")
 	},
+	"waitForRequest": func(c *Command) {
+		setTSType(c, "since", "number | string")
+	},
+	"waitForResponse": func(c *Command) {
+		setTSType(c, "since", "number | string")
+		setTSType(c, "outcome", "'response' | 'failed' | 'any'")
+	},
 	// Decoded by a helper (flow/trafficshape.go), which the AST walk does
 	// not follow: it takes a map of its fields, each optional.
 	"setTrafficShape": func(c *Command) { c.ValueLess = false },

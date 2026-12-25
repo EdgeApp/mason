@@ -32,6 +32,17 @@ func (netDriver) ClearNetworkLog(*flow.ClearNetworkLogStep) *core.CommandResult 
 	return &core.CommandResult{Success: true, Data: &core.NetworkLogPosition{NextSeq: 2}}
 }
 
+func (netDriver) WaitForResponse(*flow.WaitForResponseStep, int) *core.CommandResult {
+	return &core.CommandResult{Success: true, Message: "Response matched", Data: &core.NetworkResponseResult{
+		Request: json.RawMessage(`{"seq":1,"url":"https://example.test/?token=` + netToken + `","headers":{"Cookie":"` + netCookie + `"},"postData":"` + netBody + `"}`)}}
+}
+
+func (netDriver) WaitForNetworkIdle(*flow.WaitForNetworkIdleStep) *core.CommandResult {
+	return &core.CommandResult{Success: true, Data: &core.NetworkIdleResult{NextSeq: 2}}
+}
+
+func (netDriver) KeepsNetworkBodies() bool { return true }
+
 // S9: an entry's credentials are in the answer, and in no audit record and
 // no log line.
 func TestNetworkLogStaysWithTheCaller(t *testing.T) {
@@ -48,7 +59,8 @@ func TestNetworkLogStaysWithTheCaller(t *testing.T) {
 	defer log.SetOutput(prev)
 	env.attach("mock-1")
 	for step, args := range map[string]map[string]any{
-		"getNetworkLog": {"output": "LOG"},
+		"getNetworkLog":   {"output": "LOG"},
+		"waitForResponse": {"url": "*", "output": "RES"},
 	} {
 		a := env.fdo(http.MethodPost, "/v1/devices/mock-1/commands/"+step, args)
 		for _, secret := range []string{netCookie, netToken, netBody} {

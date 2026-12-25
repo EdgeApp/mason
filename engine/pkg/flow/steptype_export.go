@@ -115,5 +115,5 @@ var stepTypeOrder = []StepType{
 	StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp,
 	StepMoveMouse, StepClickOn, StepScrollAt,
 	StepJavascriptDialog, StepAnswerJavascriptDialog,
-	StepGetNetworkLog, StepClearNetworkLog,
+	StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle,
 }

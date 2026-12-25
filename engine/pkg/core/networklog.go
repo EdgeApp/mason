@@ -22,6 +22,13 @@ type NetworkLogger interface {
 	GetNetworkLog(step *flow.GetNetworkLogStep, limit int) *CommandResult
 	// ClearNetworkLog answers a *NetworkLogPosition.
 	ClearNetworkLog(step *flow.ClearNetworkLogStep) *CommandResult
+	// WaitForResponse answers a *NetworkResponseResult, without the bodies
+	// that would take it over limit bytes.
+	WaitForResponse(step *flow.WaitForResponseStep, limit int) *CommandResult
+	// WaitForNetworkIdle answers a *NetworkIdleResult.
+	WaitForNetworkIdle(step *flow.WaitForNetworkIdleStep) *CommandResult
+	// KeepsNetworkBodies reports whether the log keeps response bodies.
+	KeepsNetworkBodies() bool
 }
 
 // NetworkLogResult is getNetworkLog's data.
@@ -42,6 +49,23 @@ func (r *NetworkLogResult) Size() int {
 		n += len(e)
 	}
 	return n
+}
+
+// NetworkResponseResult is waitForResponse's data: Response, or Failed.
+type NetworkResponseResult struct {
+	Request  json.RawMessage `json:"request"`
+	Response json.RawMessage `json:"response,omitempty"`
+	Failed   json.RawMessage `json:"failed,omitempty"`
+}
+
+// Size is the entries' length in bytes of JSON.
+func (r *NetworkResponseResult) Size() int { return len(r.Request) + len(r.Response) + len(r.Failed) }
+
+// NetworkIdleResult is waitForNetworkIdle's data.
+type NetworkIdleResult struct {
+	IdleMs   int   `json:"idleMs"`
+	Inflight int   `json:"inflight"`
+	NextSeq  int64 `json:"nextSeq"`
 }
 
 // NetworkLogPosition is clearNetworkLog's data.

@@ -1029,6 +1029,24 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 		s.Point = se.ExpandVariables(s.Point)
 	case *flow.JavascriptDialogStep: // maestro-d: the browser's dialogs
 		s.DialogType = se.ExpandVariables(s.DialogType)
+	case *flow.WaitForRequestStep: // maestro-d
+		if s.Since == "" { // as it was before the network log
+			s.URL = se.ExpandVariables(s.URL)
+			s.Method = se.ExpandVariables(s.Method)
+			break
+		}
+		s.URL = se.expandFilter(s.URL)
+		s.Method = se.expandFilter(s.Method)
+		s.Since = se.expandChecked(s.Since)
+	case *flow.WaitForResponseStep: // maestro-d
+		s.URL = se.expandFilter(s.URL)
+		s.Method = se.expandFilter(s.Method)
+		s.Since = se.expandChecked(s.Since)
+		s.Outcome = se.expandChecked(s.Outcome)
+	case *flow.WaitForNetworkIdleStep: // maestro-d
+		for i, p := range s.Ignore {
+			s.Ignore[i] = se.expandFilter(p)
+		}
 	case *flow.GetNetworkLogStep: // maestro-d: the browser's network log
 		s.Since = se.expandChecked(s.Since)
 		s.URL = se.expandFilter(s.URL)

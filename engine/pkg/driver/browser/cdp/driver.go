@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -161,6 +162,7 @@ type Driver struct {
 	// maestro-d: locating is the page LocateElement searches while it runs
 	// (findPage): the current one, bounded and ended by its crash.
 	locating *rod.Page
+	stepCtx  atomic.Pointer[context.Context] // SetContext's
 
 	// Console capture
 	consoleLogs []ConsoleEntry
@@ -1429,8 +1431,17 @@ func (d *Driver) SetWaitForIdleTimeout(ms int) error {
 	return nil
 }
 
-// SetContext is a no-op for browser — Rod waits use their own timeouts.
-func (d *Driver) SetContext(ctx context.Context) {}
+// SetContext sets the context of the steps to come. Rod waits use their own
+// timeouts; the waits on the network log end with it. maestro-d
+func (d *Driver) SetContext(ctx context.Context) { d.stepCtx.Store(&ctx) }
+
+// stepContext is the context SetContext set last. maestro-d
+func (d *Driver) stepContext() context.Context {
+	if ctx := d.stepCtx.Load(); ctx != nil && *ctx != nil {
+		return *ctx
+	}
+	return context.Background()
+}
 
 // successResult creates a success result.
 func successResult(msg string, elem *core.ElementInfo) *core.CommandResult {

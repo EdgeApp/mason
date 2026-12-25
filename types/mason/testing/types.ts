@@ -1090,6 +1090,25 @@ export interface NetworkLogResult {
   more?: true
 }
 
+/**
+ * What `waitForResponse` answers, in the step's `data`: the request with its
+ * response, or with `failed` when `outcome` is `failed` or `any`.
+ */
+export interface NetworkResponseResult {
+  request: NetworkRequestEntry
+  response?: NetworkResponseEntry
+  failed?: NetworkFailedEntry
+}
+
+/** What `waitForNetworkIdle` answers, in the step's `data`. */
+export interface NetworkIdleResult {
+  idleMs: number
+  /** Requests still running, at most the step's `maxInflight`. */
+  inflight: number
+  /** The `since` that reads on from here. */
+  nextSeq: number
+}
+
 /** A browser attach's `extra.networkLog`: what its network log keeps. */
 export interface NetworkLogOptions {
   /** Keep response bodies (default false). */

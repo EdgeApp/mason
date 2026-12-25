@@ -239,6 +239,16 @@ type netRecord struct {
 
 func (r *netRecord) hop() *netHop { return r.hops[len(r.hops)-1] }
 
+// hopOf is the hop whose response e is.
+func (r *netRecord) hopOf(e *netEntry) *netHop {
+	for _, h := range r.hops {
+		if h.response == e {
+			return h
+		}
+	}
+	return nil
+}
+
 // netFrame is a live frame: its place in the tree and the document in it.
 type netFrame struct {
 	id       string
@@ -656,6 +666,24 @@ func (l *networkLog) tabLocked(target string) *netTab {
 	return t
 }
 
+// watchedTab is the tab a wait is on, and why it is over before it starts,
+// if it is: the log, the browser or the tab ended. It makes no tab: one that
+// ended gets a stand-in, which no request has. mu is held.
+func (l *networkLog) watchedTab(target string) (tab *netTab, over error) {
+	t := l.tabs[target]
+	switch {
+	case l.gone != nil:
+		over = l.gone
+	case t == nil:
+		over = errTabClosed
+	case t.crashed:
+		over = errTabCrashed
+	default:
+		return t, nil
+	}
+	return &netTab{id: target}, over
+}
+
 // label names a tab for all its entries, past ones included.
 func (l *networkLog) label(target, label string) {
 	if l == nil || label == "" {
@@ -1063,4 +1091,121 @@ func (e *netEntry) copy() netEntry {
 		c.TabLabel = e.rec.tab.label
 	}
 	return c
+}
+
+// ---- the idle watch ----
+
+// idleWatch counts a tab's requests in flight, leaving out those ignore
+// matches. Each request is matched once, as it enters the set.
+type idleWatch struct {
+	log         *networkLog
+	tab         *netTab
+	ignore      []string
+	maxInflight int
+	idle        time.Duration // how long the quiet must last
+
+	counted map[*netRecord]bool
+	quiet   time.Time // since when at most maxInflight were in flight
+	done    bool      // the quiet had lasted when the watch ended
+	watchSignal
+	matches int // how many requests were matched against ignore
+}
+
+// watchIdle starts a watch on target's tab, whose quiet time counts from
+// now. It ends with unwatch.
+func (l *networkLog) watchIdle(target string, ignore []string, maxInflight int, idle time.Duration) *idleWatch {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tab, over := l.watchedTab(target)
+	w := &idleWatch{log: l, tab: tab, ignore: ignore, maxInflight: maxInflight, idle: idle,
+		counted: map[*netRecord]bool{}, quiet: l.now(), watchSignal: newWatchSignal()}
+	w.over = over
+	for el := l.live.Front(); el != nil; el = el.Next() {
+		if rec := el.Value.(*netRecord); rec.inflight {
+			w.flight(rec, true)
+		}
+	}
+	l.watch(w, over)
+	return w
+}
+
+// watch tells w of what comes, unless it was over before it began. mu is held.
+func (l *networkLog) watch(w networkWatch, over error) {
+	if over == nil {
+		l.watches[w] = struct{}{}
+	}
+}
+
+func (l *networkLog) unwatch(w networkWatch) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.watches, w)
+}
+
+func (w *idleWatch) recorded(*netRecord, *netEntry) {}
+
+func (w *idleWatch) flight(rec *netRecord, in bool) {
+	if rec.tab != w.tab {
+		return
+	}
+	if !in {
+		if !w.counted[rec] {
+			return
+		}
+		delete(w.counted, rec)
+		if len(w.counted) == w.maxInflight {
+			w.quiet = w.log.now()
+			w.signal()
+		}
+		return
+	}
+	w.matches++
+	for _, p := range w.ignore {
+		if matchURLPattern(rec.url, p) {
+			return
+		}
+	}
+	w.counted[rec] = true
+	if len(w.counted) == w.maxInflight+1 {
+		w.signal()
+	}
+}
+
+func (w *idleWatch) ended(tab *netTab, why error) bool {
+	if !w.endedFor(tab, w.tab, why) {
+		return false
+	}
+	left, partial := w.left()
+	w.done = left == 0 && partial == nil
+	return true
+}
+
+// left is how much longer the quiet must last, negative while there is none,
+// and why requests may be missing: then a quiet log says nothing. mu is held.
+func (w *idleWatch) left() (left time.Duration, partial error) {
+	partial = w.log.partialLocked(w.tab.id)
+	if len(w.counted) > w.maxInflight {
+		return -1, partial
+	}
+	return max(0, w.idle-w.log.now().Sub(w.quiet)), partial
+}
+
+// state is the number in flight, whether the quiet has lasted, and why the
+// watch is over, if its tab or the log ended: then done is as it was at that
+// moment. again, when not zero, is when to ask again if nothing changes.
+func (w *idleWatch) state() (inflight int, done bool, again time.Duration, partial, over error) {
+	w.log.mu.Lock()
+	defer w.log.mu.Unlock()
+	inflight = len(w.counted)
+	if w.over != nil {
+		return inflight, w.done, 0, nil, w.over
+	}
+	left, partial := w.left()
+	switch {
+	case partial != nil:
+		return inflight, false, partialPoll, partial, nil
+	case left < 0:
+		return inflight, false, 0, nil, nil
+	}
+	return inflight, left == 0, left, nil, nil
 }

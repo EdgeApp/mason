@@ -89,3 +89,74 @@ func TestGetNetworkLogBuildStep(t *testing.T) {
 		}
 	}
 }
+
+// W15
+func TestNetworkWaitParsing(t *testing.T) {
+	step := func(y string) Step {
+		t.Helper()
+		s, err := parseOne(t, y)
+		if err != nil {
+			t.Fatalf("%s: %v", y, err)
+		}
+		return s
+	}
+	r := step(`waitForResponse: {url: "*/api", method: POST, since: 1.5e+03, outcome: any, body: true, timeout: 7000, output: RES}`).(*WaitForResponseStep)
+	if r.Type() != StepWaitForResponse || r.URL != "*/api" || r.Method != "POST" || r.Since != "1500" || r.Outcome != "any" || !r.Body ||
+		r.Output != "RES" || r.EffectiveTimeoutMs() != 7000 || r.Describe() != "waitForResponse: */api" {
+		t.Errorf("waitForResponse %+v", r)
+	}
+	if r := step("waitForResponse: '*/api'").(*WaitForResponseStep); r.URL != "*/api" || r.EffectiveTimeoutMs() != DefaultNetworkWaitMs {
+		t.Errorf("scalar %+v", r)
+	}
+	step(`waitForResponse: {url: a, since: "${MARK}", outcome: "${OUTCOME}"}`)
+	step("waitForResponse: {url: a, since: $MARK, outcome: $OUTCOME}")
+	step("waitForRequest: {url: a, since: $MARK}")
+	if r := step("waitForRequest: {url: a, since: 12}").(*WaitForRequestStep); r.Since != "12" {
+		t.Errorf("waitForRequest %+v", r)
+	}
+	for _, y := range []string{"waitForNetworkIdle", "waitForNetworkIdle:", "waitForNetworkIdle: {}"} {
+		if i := step(y).(*WaitForNetworkIdleStep); i.Type() != StepWaitForNetworkIdle || i.EffectiveIdleMs() != DefaultNetworkIdleMs || i.EffectiveTimeoutMs() != DefaultNetworkWaitMs || i.Describe() != "waitForNetworkIdle" {
+			t.Errorf("%s: %+v", y, i)
+		}
+	}
+	i := step(`waitForNetworkIdle: {idleMs: 0, maxInflight: 2, ignore: ["*/poll"], timeout: 100, output: IDLE}`).(*WaitForNetworkIdleStep)
+	if i.EffectiveIdleMs() != 0 || i.MaxInflight != 2 || len(i.Ignore) != 1 || i.EffectiveTimeoutMs() != 100 || i.Output != "IDLE" {
+		t.Errorf("waitForNetworkIdle %+v", i)
+	}
+	for y, want := range map[string]string{
+		"waitForResponse: {method: GET}":            "needs a url",
+		"waitForResponse: {url: a, outcome: maybe}": "outcome must be response, failed or any",
+		"waitForResponse: {url: a, since: -1}":      "waitForResponse",
+		"waitForResponse: [a]":                      "",
+		"waitForRequest: {url: a, since: soon}":     "waitForRequest",
+		"waitForNetworkIdle: {idleMs: -1}":          "idleMs must be 0 or more",
+		"waitForNetworkIdle: {maxInflight: -1}":     "maxInflight must be 0 or more",
+		"waitForNetworkIdle: [a]":                   "",
+		"waitForNetworkIdle: {timeout: 300}":        "idleMs (500; default 500) must be less than its timeout (300;",
+		"waitForNetworkIdle: {idleMs: 30000}":       "less than its timeout (30000;",
+	} {
+		if _, err := parseOne(t, y); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error %v, want %q", y, err, want)
+		}
+	}
+}
+
+// Once expanded, no field may still hold a variable.
+func TestNetworkStepsExpandedHoldNoVariable(t *testing.T) {
+	for _, v := range []string{"${json(MARKK).nextSeq}", "${MARK}", "$MARK"} {
+		for name, check := range map[string]func(expanded bool) error{
+			"getNetworkLog since":     func(x bool) error { return ValidateGetNetworkLog(&GetNetworkLogStep{Since: v}, x) },
+			"getNetworkLog types":     func(x bool) error { return ValidateGetNetworkLog(&GetNetworkLogStep{Types: []string{v}}, x) },
+			"waitForRequest since":    func(x bool) error { return ValidateWaitForRequest(&WaitForRequestStep{Since: v}, x) },
+			"waitForResponse since":   func(x bool) error { return ValidateWaitForResponse(&WaitForResponseStep{URL: "a", Since: v}, x) },
+			"waitForResponse outcome": func(x bool) error { return ValidateWaitForResponse(&WaitForResponseStep{URL: "a", Outcome: v}, x) },
+		} {
+			if err := check(false); err != nil {
+				t.Errorf("%s %s before it is expanded: %v", name, v, err)
+			}
+			if err := check(true); err == nil || !strings.Contains(err.Error(), v) {
+				t.Errorf("%s %s after: %v", name, v, err)
+			}
+		}
+	}
+}

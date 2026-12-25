@@ -79,6 +79,13 @@ func checkFilter(step, field, v string) error {
 	return nil
 }
 
+func checkURLAndMethod(step, url, method string) error {
+	if err := checkFilter(step, "url", url); err != nil {
+		return err
+	}
+	return checkFilter(step, "method", method)
+}
+
 // normalizeSince reads a seq in digits or in the exponent form BuildStep
 // gives a JSON number from 1,000,000 up, and answers it in digits.
 func normalizeSince(v string, expanded bool) (string, error) {
@@ -101,4 +108,124 @@ func normalizeSince(v string, expanded bool) (string, error) {
 func ParseSince(v string) int64 {
 	n, _ := strconv.ParseInt(v, 10, 64)
 	return n
+}
+
+// Outcomes waitForResponse waits for.
+const (
+	OutcomeResponse = "response"
+	OutcomeFailed   = "failed"
+	OutcomeAny      = "any"
+)
+
+// DefaultNetworkWaitMs is how long the network waits run when the step names no timeout, and DefaultNetworkIdleMs how long waitForNetworkIdle's quiet time is.
+const (
+	DefaultNetworkWaitMs = 30000
+	DefaultNetworkIdleMs = 500
+)
+
+// WaitForResponseStep waits for the response to a request of the current browser tab, its frames and workers, and answers {request, response}, or {request, failed}, as getNetworkLog's entries. With since, the request must be at or after it, so one already answered counts; without, any response that arrives after the step starts. A request that fails, also after its headers came, does not satisfy outcome response: the step waits on for a retry, and names the failures when it times out (default 30000 ms). The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.
+type WaitForResponseStep struct {
+	BaseStep `yaml:",inline"`
+	URL      string `yaml:"url"`     // The request's URL pattern, as mockNetwork's url
+	Method   string `yaml:"method"`  // Only this HTTP method
+	Since    string `yaml:"since"`   // The first seq the request may have (getNetworkLog's nextSeq)
+	Outcome  string `yaml:"outcome"` // response (the default), failed, or any
+	Body     bool   `yaml:"body"`    // Wait for the response to end, and answer its body; needs the attach's extra.networkLog.bodies
+	Output   string `yaml:"output"`  // Variable that receives the data as JSON
+}
+
+// Describe names the pattern.
+func (s *WaitForResponseStep) Describe() string { return "waitForResponse: " + s.URL }
+
+// EffectiveTimeoutMs is how long the step waits.
+func (s *WaitForResponseStep) EffectiveTimeoutMs() int { return networkWaitMs(s.TimeoutMs) }
+
+// WaitForNetworkIdleStep waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED.
+type WaitForNetworkIdleStep struct {
+	BaseStep    `yaml:",inline"`
+	IdleMs      *int     `yaml:"idleMs"`      // How long the network must be quiet, in ms (default 500); less than the timeout
+	MaxInflight int      `yaml:"maxInflight"` // How many requests may still run (default 0)
+	Ignore      []string `yaml:"ignore"`      // URL patterns of requests that do not count
+	Output      string   `yaml:"output"`      // Variable that receives the data as JSON
+}
+
+// Describe names the step.
+func (s *WaitForNetworkIdleStep) Describe() string { return "waitForNetworkIdle" }
+
+// EffectiveTimeoutMs is how long the step waits.
+func (s *WaitForNetworkIdleStep) EffectiveTimeoutMs() int { return networkWaitMs(s.TimeoutMs) }
+
+// EffectiveIdleMs is how long the network must be quiet.
+func (s *WaitForNetworkIdleStep) EffectiveIdleMs() int {
+	if s.IdleMs != nil {
+		return *s.IdleMs
+	}
+	return DefaultNetworkIdleMs
+}
+
+func networkWaitMs(timeout int) int {
+	if timeout > 0 {
+		return timeout
+	}
+	return DefaultNetworkWaitMs
+}
+
+// ValidateWaitForRequest checks the fields of a step with since and writes
+// since as plain digits; expanded is as ValidateGetNetworkLog's.
+func ValidateWaitForRequest(s *WaitForRequestStep, expanded bool) error {
+	if s.Since != "" {
+		if err := checkURLAndMethod("waitForRequest", s.URL, s.Method); err != nil {
+			return err
+		}
+	}
+	since, err := normalizeSince(s.Since, expanded)
+	if err != nil {
+		return fmt.Errorf("waitForRequest %w", err)
+	}
+	s.Since = since
+	return nil
+}
+
+// ValidateWaitForResponse checks the step's fields and writes since as
+// plain digits; expanded is as ValidateGetNetworkLog's.
+func ValidateWaitForResponse(s *WaitForResponseStep, expanded bool) error {
+	if s.URL == "" {
+		return fmt.Errorf("waitForResponse needs a url")
+	}
+	if err := checkURLAndMethod("waitForResponse", s.URL, s.Method); err != nil {
+		return err
+	}
+	switch s.Outcome {
+	case "", OutcomeResponse, OutcomeFailed, OutcomeAny:
+	default:
+		if !holdsVariable(s.Outcome, expanded) {
+			return fmt.Errorf("waitForResponse outcome must be response, failed or any, got %q", s.Outcome)
+		}
+	}
+	since, err := normalizeSince(s.Since, expanded)
+	if err != nil {
+		return fmt.Errorf("waitForResponse %w", err)
+	}
+	s.Since = since
+	return nil
+}
+
+// ValidateWaitForNetworkIdle checks the step's patterns and numbers. The quiet
+// time counts from the step's start, so it must end before the timeout.
+func ValidateWaitForNetworkIdle(s *WaitForNetworkIdleStep) error {
+	for _, p := range s.Ignore {
+		if err := checkFilter("waitForNetworkIdle", "ignore", p); err != nil {
+			return err
+		}
+	}
+	if s.EffectiveIdleMs() < 0 {
+		return fmt.Errorf("waitForNetworkIdle idleMs must be 0 or more, got %d", *s.IdleMs)
+	}
+	if s.MaxInflight < 0 {
+		return fmt.Errorf("waitForNetworkIdle maxInflight must be 0 or more, got %d", s.MaxInflight)
+	}
+	if idle, timeout := s.EffectiveIdleMs(), s.EffectiveTimeoutMs(); idle >= timeout {
+		return fmt.Errorf("waitForNetworkIdle idleMs (%d; default %d) must be less than its timeout (%d; default %d)", idle, DefaultNetworkIdleMs, timeout, DefaultNetworkWaitMs)
+	}
+	return nil
 }

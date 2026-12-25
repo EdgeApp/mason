@@ -23,6 +23,31 @@ type logDriver struct {
 	steps  []*flow.GetNetworkLogStep
 	limits []int
 	clears int
+
+	bodies    bool
+	responses []flow.WaitForResponseStep
+	idles     []flow.WaitForNetworkIdleStep
+	requests  []flow.WaitForRequestStep
+}
+
+func (h *logDriver) KeepsNetworkBodies() bool { return h.bodies }
+
+func (h *logDriver) WaitForResponse(s *flow.WaitForResponseStep, limit int) *core.CommandResult {
+	h.responses, h.limits = append(h.responses, *s), append(h.limits, limit)
+	return &core.CommandResult{Success: true, Data: &core.NetworkResponseResult{Request: json.RawMessage(`{"seq":1}`), Response: json.RawMessage(h.entry)}}
+}
+
+func (h *logDriver) WaitForNetworkIdle(s *flow.WaitForNetworkIdleStep) *core.CommandResult {
+	h.idles = append(h.idles, *s)
+	return &core.CommandResult{Success: true, Data: &core.NetworkIdleResult{IdleMs: s.EffectiveIdleMs(), NextSeq: 3}}
+}
+
+func (h *logDriver) Execute(step flow.Step) *core.CommandResult {
+	if s, ok := step.(*flow.WaitForRequestStep); ok {
+		h.requests = append(h.requests, *s)
+		return &core.CommandResult{Success: true, Data: "body"}
+	}
+	return h.mockDriver.Execute(step)
 }
 
 func (h *logDriver) GetNetworkLog(s *flow.GetNetworkLogStep, limit int) *core.CommandResult {
@@ -81,7 +106,7 @@ func TestNetworkLog_Output(t *testing.T) {
 // S7
 func TestNetworkLog_Unsupported(t *testing.T) {
 	s := deviceSession(t, &mockDriver{platformFunc: platform("android", false)}, SessionConfig{})
-	for _, y := range []string{"getNetworkLog", "clearNetworkLog"} {
+	for _, y := range []string{"getNetworkLog", "clearNetworkLog", "waitForResponse: a", "waitForNetworkIdle"} {
 		out := s.Execute(context.Background(), mustStep(t, y))
 		if out.Success || out.Error == nil || !strings.Contains(out.Error.Message, "only the browser") {
 			t.Errorf("%s: %+v", y, out.Error)
@@ -225,5 +250,266 @@ func TestNetworkLog_InATestFlow(t *testing.T) {
 	}
 	if len(h.steps) != 2 || h.steps[0].URL != "*/api" || h.steps[1].Since != "4" || h.clears != 1 {
 		t.Errorf("steps %+v, clears %d", h.steps, h.clears)
+	}
+}
+
+// W15: variables expand at the top level and nested, and what they expand to
+// is checked.
+func TestNetworkWaits_Variables(t *testing.T) {
+	h := newLogDriver(`{"status":201}`, 1)
+	s := deviceSession(t, wrappedDriver{h}, SessionConfig{Env: map[string]string{"API": "*/api", "MARK": "7", "WORD": "word", "HOW": "any", "M": "POST"}})
+	for _, y := range []string{
+		"waitForRequest:\n  url: ${API}\n  method: ${M}\n  since: ${MARK}",
+		"waitForResponse:\n  url: ${API}\n  method: ${M}\n  since: ${MARK}\n  outcome: ${HOW}\n  output: RES",
+		"waitForNetworkIdle:\n  ignore: ['${API}']\n  output: IDLE",
+	} {
+		mustRun(t, s, y)
+		mustRun(t, s, "runFlow:\n  commands:\n    - "+strings.ReplaceAll(y, "\n", "\n      "))
+	}
+	if len(h.requests) != 2 || len(h.responses) != 2 || len(h.idles) != 2 {
+		t.Fatalf("%d, %d and %d waits", len(h.requests), len(h.responses), len(h.idles))
+	}
+	for i := range 2 {
+		if r := h.requests[i]; r.URL != "*/api" || r.Method != "POST" || r.Since != "7" {
+			t.Errorf("waitForRequest %d: %+v", i, r)
+		}
+		if r := h.responses[i]; r.URL != "*/api" || r.Method != "POST" || r.Since != "7" || r.Outcome != "any" {
+			t.Errorf("waitForResponse %d: %+v", i, r)
+		}
+		if r := h.idles[i]; r.Ignore[0] != "*/api" {
+			t.Errorf("waitForNetworkIdle %d: %+v", i, r)
+		}
+	}
+	mustRun(t, s, "assertTrue: ${json(RES).response.status === 201 && json(IDLE).nextSeq === 3}")
+	for y, want := range map[string]string{
+		"waitForRequest:\n  url: a\n  since: ${WORD}":    "waitForRequest",
+		"waitForResponse:\n  url: a\n  since: ${WORD}":   "waitForResponse",
+		"waitForResponse:\n  url: a\n  outcome: ${WORD}": "outcome must be",
+		"waitForResponse:\n  url: a\n  body: true":       "extra.networkLog",
+	} {
+		if out := s.Execute(context.Background(), mustStep(t, y)); out.Success || !strings.Contains(out.Error.Message, want) {
+			t.Errorf("%s: %+v", y, out.Error)
+		}
+	}
+	// A variable or expression that gives a url, method or ignore pattern
+	// nothing to match by is refused, whatever is round it.
+	mustRun(t, s, "defineVariables:\n  EMPTY: ''\n  BLANK: ' '\n  STARS: '**'\n  INNER: $EMPTY\n  SET: api")
+	ran := len(h.steps) + len(h.requests) + len(h.responses) + len(h.idles)
+	for _, unset := range []string{"${UNSET}", "$EMPTY", "${UNSET} ${EMPTY}", "*${UNSET}*", "*$EMPTY",
+		"*/${UNSET}*", "*://${EMPTY}/*", "*/api/$EMPTY", "*/${SET}/${UNSET}", "*/$BLANK/*", "*/${STARS}/x", "*/${INNER}",
+		"*/${SET ? null : 1}/*", "*/${output.none}*"} {
+		for y, want := range map[string]string{
+			"getNetworkLog:\n  url: X":                           "getNetworkLog url is blank",
+			"waitForRequest:\n  url: X\n  since: 1":              "waitForRequest url is blank",
+			"waitForRequest:\n  url: a\n  method: X\n  since: 1": "waitForRequest method is blank",
+			"waitForResponse:\n  url: X":                         "waitForResponse url is blank",
+			"waitForResponse:\n  url: a\n  method: X":            "waitForResponse method is blank",
+			"waitForNetworkIdle:\n  ignore: ['*/poll', X]":       "waitForNetworkIdle ignore is blank",
+		} {
+			y = strings.Replace(y, "X", "'"+unset+"'", 1)
+			for _, y := range []string{y, "runFlow:\n  commands:\n    - " + strings.ReplaceAll(y, "\n", "\n      ")} {
+				out := s.Execute(context.Background(), mustStep(t, y))
+				if out.Success || !strings.Contains(out.Error.Message, want) {
+					t.Errorf("%s: %+v", y, out.Error)
+				}
+				if !strings.HasPrefix(y, "runFlow") && !out.Success && out.Code != codeUsage {
+					t.Errorf("%s: code %s", y, out.Code)
+				}
+			}
+		}
+	}
+	if n := len(h.steps) + len(h.requests) + len(h.responses) + len(h.idles); n != ran {
+		t.Errorf("%d steps with a blank filter reached the driver", n-ran)
+	}
+	mustRun(t, s, "getNetworkLog:\n  url: 'x?$filter=1'")
+	if got := h.steps[len(h.steps)-1].URL; got != "x?$filter=1" {
+		t.Errorf("a url with a $ of its own: %q", got)
+	}
+	// A name not set after a bare $ cannot be told from that; it stays, and
+	// matches nothing.
+	for written, want := range map[string]string{"*/$UNSET*": "*/$UNSET*", "*/$SET?$top=1": "*/api?$top=1", "*/${UNSET || SET}*": "*/api*"} {
+		mustRun(t, s, "waitForNetworkIdle:\n  ignore: ['"+written+"']")
+		if got := h.idles[len(h.idles)-1].Ignore[0]; got != want {
+			t.Errorf("%s: %q, want %q", written, got, want)
+		}
+	}
+	mustRun(t, s, "getNetworkLog:\n  url: '*'") // asterisks alone, as written
+	mustRun(t, s, "waitForNetworkIdle:\n  ignore: ['*']")
+	// Without since the step is as it was before the log.
+	mustRun(t, s, "waitForRequest:\n  url: a\n  method: ${UNSET}")
+	h.bodies = true
+	mustRun(t, s, "waitForResponse:\n  url: a\n  body: true")
+	idle := -1
+	if out := s.Execute(context.Background(), &flow.WaitForNetworkIdleStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForNetworkIdle}, IdleMs: &idle}); out.Success {
+		t.Error("idleMs -1 ran")
+	}
+}
+
+// W17: waitForResponse takes from the call's share of network data.
+func TestNetworkWaits_ShareTheAnswer(t *testing.T) {
+	h := newLogDriver(`"`+strings.Repeat("x", 1000)+`"`, 1)
+	s := deviceSession(t, h, SessionConfig{})
+	step := mustStep(t, "waitForResponse: a")
+	s.ExecuteAll(context.Background(), []flow.Step{step, step}, false)
+	if len(h.limits) != 2 || h.limits[0] != core.MaxNetworkData || h.limits[1] != core.MaxNetworkData-1002-len(`{"seq":1}`) {
+		t.Errorf("limits %v", h.limits)
+	}
+}
+
+// S6, W15: a loop runs the same steps again, and each pass reads its own
+// mark.
+func TestNetworkSteps_ExpandAgainInALoop(t *testing.T) {
+	h := newLogDriver(`{"seq":1}`, 1)
+	s := deviceSession(t, h, SessionConfig{})
+	mustRun(t, s, `repeat:
+  times: 2
+  commands:
+    - evalScript: ${output.n = (output.n || 0) + 1}
+    - getNetworkLog: {since: "${output.n}", url: "*/${output.n}"}
+    - waitForRequest: {url: "*/${output.n}", since: "${output.n}"}
+    - waitForResponse: {url: "*/${output.n}", since: "${output.n}"}
+    - waitForNetworkIdle: {ignore: ["*/${output.n}"]}`)
+	if len(h.steps) != 2 || len(h.requests) != 2 || len(h.responses) != 2 || len(h.idles) != 2 {
+		t.Fatalf("%d, %d, %d and %d steps", len(h.steps), len(h.requests), len(h.responses), len(h.idles))
+	}
+	for i, want := range []string{"1", "2"} {
+		if got := h.steps[i]; got.Since != want || got.URL != "*/"+want {
+			t.Errorf("getNetworkLog %s: %+v", want, got)
+		}
+		if got := h.requests[i]; got.Since != want || got.URL != "*/"+want {
+			t.Errorf("waitForRequest %s: %+v", want, got)
+		}
+		if got := h.responses[i]; got.Since != want || got.URL != "*/"+want {
+			t.Errorf("waitForResponse %s: %+v", want, got)
+		}
+		if got := h.idles[i]; got.Ignore[0] != "*/"+want {
+			t.Errorf("waitForNetworkIdle %s: %+v", want, got)
+		}
+	}
+}
+
+// A field whose variable does not resolve, or expands to nothing, is refused,
+// at the top level, nested and in a test flow; $NAME expands as ${NAME} does.
+func TestNetworkSteps_UnresolvedVariablesAreRefused(t *testing.T) {
+	h := newLogDriver(`{"seq":1}`, 1)
+	s := deviceSession(t, h, SessionConfig{Env: map[string]string{"MARK": "7", "LOG": `{"nextSeq":7}`, "EMPTY": "", "KIND": "request", "HOW": "any"}})
+	for _, v := range []string{"${json(MARKK).nextSeq}", "${MARKK}", "${json(LOG).nextseq}", "$MARKK", "$EMPTY"} {
+		for _, y := range []string{
+			"getNetworkLog: {since: '" + v + "'}",
+			"getNetworkLog: {types: ['" + v + "']}",
+			"waitForRequest: {url: a, since: '" + v + "'}",
+			"waitForResponse: {url: a, since: '" + v + "'}",
+			"waitForResponse: {url: a, outcome: '" + v + "'}",
+		} {
+			if out := s.Execute(context.Background(), mustStep(t, y)); out.Success || !strings.Contains(out.Error.Message, v) {
+				t.Errorf("%s: %+v", y, out.Error)
+			}
+			if out := s.Execute(context.Background(), mustStep(t, "runFlow:\n  commands:\n    - "+y)); out.Success {
+				t.Errorf("%s ran in a nested flow", y)
+			}
+			f, err := flow.Parse([]byte("appId: a\n---\n- "+y+"\n"), "log.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out := s.RunTestFlow(context.Background(), *f, TestFlowOptions{}); out.Success {
+				t.Errorf("%s ran in a test flow", y)
+			}
+		}
+	}
+	if len(h.steps)+len(h.requests)+len(h.responses) != 0 {
+		t.Fatalf("the driver was asked: %+v %+v %+v", h.steps, h.requests, h.responses)
+	}
+	mustRun(t, s, "getNetworkLog: {since: $MARK, types: [$KIND]}")
+	mustRun(t, s, "waitForRequest: {url: a, since: $MARK}")
+	mustRun(t, s, "waitForResponse: {url: a, since: $MARK, outcome: $HOW}")
+	if h.steps[0].Since != "7" || h.steps[0].Types[0] != "request" || h.requests[0].Since != "7" || h.responses[0].Since != "7" || h.responses[0].Outcome != "any" {
+		t.Errorf("$NAME: %+v %+v %+v", h.steps, h.requests, h.responses)
+	}
+}
+
+// The body waitForRequest takes from the network log stays out of runShell's
+// environment; without since it is there, as it always was.
+func TestWaitForRequest_OutputAndTheShell(t *testing.T) {
+	s := deviceSession(t, newLogDriver(`{}`, 0), SessionConfig{})
+	for since, inShell := range map[string]bool{"": true, ", since: 1": false} {
+		y := "waitForRequest: {url: a, output: BODY" + since + "}"
+		for _, run := range []string{y, "runFlow:\n  commands:\n    - " + y} {
+			s.fr.script.UnsetVariable("BODY")
+			mustRun(t, s, run)
+			if _, ok := s.fr.script.shellVariables()["BODY"]; ok != inShell || s.fr.script.GetVariable("BODY") != "body" {
+				t.Errorf("%s: in the shell %t, value %q", run, ok, s.fr.script.GetVariable("BODY"))
+			}
+		}
+	}
+}
+
+// A value that itself holds a ${NAME} is expanded once, at the top level of a
+// test flow as when nested.
+func TestNetworkSteps_ExpandOnce(t *testing.T) {
+	h := newLogDriver(`{"seq":1}`, 1)
+	s := deviceSession(t, h, SessionConfig{})
+	const want = "*/items?${filter}"
+	s.SetVar("API", want)
+	s.SetVar("filter", "WRONG")
+	steps := "- getNetworkLog: {url: '${API}'}\n- waitForRequest: {url: '${API}'}\n- waitForResponse: {url: '${API}'}\n- waitForNetworkIdle: {ignore: ['${API}']}\n"
+	f, err := flow.Parse([]byte("appId: a\n---\n"+steps+"- runFlow:\n    commands:\n      "+strings.ReplaceAll(strings.TrimSpace(steps), "\n", "\n      ")+"\n"), "log.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := s.RunTestFlow(context.Background(), *f, TestFlowOptions{}); !out.Success {
+		t.Fatalf("%+v", out.Error)
+	}
+	if len(h.steps) != 2 || len(h.requests) != 2 || len(h.responses) != 2 || len(h.idles) != 2 {
+		t.Fatalf("%d, %d, %d and %d steps", len(h.steps), len(h.requests), len(h.responses), len(h.idles))
+	}
+	for i, where := range []string{"at the top level", "nested"} {
+		for name, got := range map[string]string{"getNetworkLog": h.steps[i].URL, "waitForRequest": h.requests[i].URL, "waitForResponse": h.responses[i].URL, "waitForNetworkIdle": h.idles[i].Ignore[0]} {
+			if got != want {
+				t.Errorf("%s %s: %s", name, where, got)
+			}
+		}
+	}
+}
+
+// Steps whose data is in no answer have the whole limit each, however many
+// ran before them: in a test case, in a loop and in a local run.
+func TestNetworkLog_StepsOutsideTheAnswerAreNotCharged(t *testing.T) {
+	const loop = "- getNetworkLog\n- repeat:\n    times: 3\n    commands:\n      - getNetworkLog\n      - waitForResponse: a\n- retry:\n    maxRetries: 1\n    commands:\n      - getNetworkLog\n- getNetworkLog\n"
+	for name, run := range map[string]func(*testing.T, *logDriver, flow.Flow){
+		"a test case": func(t *testing.T, h *logDriver, f flow.Flow) {
+			if out := deviceSession(t, h, SessionConfig{}).RunTestFlow(context.Background(), f, TestFlowOptions{}); !out.Success {
+				t.Fatalf("%+v", out.Error)
+			}
+		},
+		"a step list's loops": func(t *testing.T, h *logDriver, f flow.Flow) {
+			for i, out := range deviceSession(t, h, SessionConfig{}).ExecuteAll(context.Background(), f.Steps[1:3], false) {
+				if !out.Success {
+					t.Fatalf("step %d: %+v", i, out.Error)
+				}
+			}
+		},
+		"a local run": func(t *testing.T, h *logDriver, f flow.Flow) {
+			res, err := New(h, RunnerConfig{OutputDir: t.TempDir()}).Run(context.Background(), []flow.Flow{f})
+			if err != nil || res.PassedFlows != 1 {
+				t.Fatalf("%+v, %v", res, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newLogDriver(`{"pad":"`+strings.Repeat("x", 3<<20)+`"}`, 2)
+			f, err := flow.Parse([]byte("appId: a\n---\n"+loop), "log.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, h, *f)
+			if len(h.limits) < 7 {
+				t.Fatalf("%d reads", len(h.limits))
+			}
+			for i, limit := range h.limits {
+				if limit != core.MaxNetworkData {
+					t.Errorf("read %d may answer %d bytes", i, limit)
+				}
+			}
+		})
 	}
 }

@@ -2745,6 +2745,10 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 		return errorResult(fmt.Errorf("waitForRequest: url is required"), "")
 	}
 
+	if step.Since != "" { // maestro-d: netlog_wait.go
+		return d.waitForRequestSince(step)
+	}
+
 	timeoutMs := step.TimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = 30000
@@ -2761,6 +2765,9 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 			return false
 		}
 		if matchMethod != "" && e.Request.Method != matchMethod {
+			return false
+		}
+		if matchMethod == "" && isPreflight(e.Request.Method, e.Request.Headers) { // maestro-d: netlog_record.go
 			return false
 		}
 		doneCh <- e.Request.PostData

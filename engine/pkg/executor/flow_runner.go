@@ -570,12 +570,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 
 	// WaitForRequest - execute and store output variable (request body)
 	case *flow.WaitForRequestStep:
-		result = fr.driver.Execute(step)
-		if result.Success && s.Output != "" {
-			if val, ok := result.Data.(string); ok {
-				fr.script.SetVariable(s.Output, val)
-			}
-		}
+		result = fr.executeWaitForRequest(s) // maestro-d: networklog.go, output included
 
 	// CopyTextFrom - delegate to driver and sync copied text to script engine
 	case *flow.CopyTextFromStep:
@@ -625,7 +620,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executePointerHoldStep(step)
 	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
 		result = fr.executeJavascriptDialogStep(step)
-	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep: // maestro-d: the browser's network log (networklog.go)
+	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep, *flow.WaitForResponseStep, *flow.WaitForNetworkIdleStep: // maestro-d: the browser's network log (networklog.go)
 		result = fr.executeNetworkLogStep(step)
 
 	// PasteText - use in-memory copiedText first, clipboard as fallback
@@ -1812,7 +1807,7 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
 		fr.script.ExpandStep(step)
 		result = fr.executeJavascriptDialogStep(step)
-	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep: // maestro-d: the browser's network log (networklog.go)
+	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep, *flow.WaitForResponseStep, *flow.WaitForNetworkIdleStep: // maestro-d: the browser's network log (networklog.go)
 		step = fr.script.expandedNetworkStep(step)
 		result = fr.executeNetworkLogStep(step)
 	case *flow.EvalBrowserScriptStep:
@@ -1864,13 +1859,8 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.WaitForRequestStep:
-		fr.script.ExpandStep(step)
-		result = fr.driver.Execute(step)
-		if result.Success && s.Output != "" {
-			if val, ok := result.Data.(string); ok {
-				fr.script.SetVariable(s.Output, val)
-			}
-		}
+		step = fr.script.expandedNetworkStep(step) // maestro-d
+		result = fr.executeWaitForRequest(step.(*flow.WaitForRequestStep))
 	case *flow.CopyTextFromStep:
 		// Expand variables before driver execution
 		fr.script.ExpandStep(step)

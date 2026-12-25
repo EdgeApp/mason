@@ -1380,10 +1380,41 @@ curl -s -H "$H" -X POST $C/getNetworkLog -d '{"url": "*/api/*", "types": ["reque
   `since` that reads on. `{"entries": false}` answers only `nextSeq`: a mark
   to take before an action.
 - One HTTP answer holds at most 8 MB of entries, over all its steps; past
-  that `more` is true. `dropped` counts entries from `since` on that the log
+  that `more` is true, and `waitForResponse` leaves out the response's body
+  (`bodyError` says so), then the request's (`postDataTruncated`); its URLs
+  and headers are always answered. `dropped` counts entries from `since` on that the log
   had let go.
 - `clearNetworkLog` empties the log and answers `{"nextSeq"}`; `seq` goes on
   from there.
+- `waitForResponse` waits for the response to a request of the current tab,
+  its frames and workers that matches `url` (and `method`), and answers
+  `{"request", "response"}`. With `since` the request must be at or after it,
+  so one already answered counts; without, any response that arrives after the
+  step starts. A request that fails does not end it, not even one that broke
+  off after its headers, since a page may retry: the timeout's error counts
+  and names the failures. A response whose request the page itself canceled
+  counts. Without `body` the step answers when the headers arrive, so a
+  response still running then (`finished: false`) can break off later.
+  `"outcome": "failed"` waits for a failure and `"any"` for either; both
+  answer a failure as `{"request", "failed"}`. `"body": true` waits for the
+  response's end and its body, and needs the attach's `bodies`; a body the
+  log never keeps (a redirect, an image, a stream) is a `bodyError` at once.
+- `waitForRequest` takes `since` too. Its data is then the request body as the
+  log has it, cut at `maxPayloadBytes`, and the step's message says so.
+- `waitForResponse` and `waitForRequest` pass over a CORS preflight, the
+  `OPTIONS` the browser sends to the same URL before some cross-origin
+  requests, unless `method` is `OPTIONS`. `getNetworkLog` has it.
+- A `url`, `method` or `ignore` pattern of these steps is `USAGE` when a
+  `${…}` or a set `$NAME` in it expands to nothing, blanks or only asterisks,
+  whatever the rest of the pattern is.
+  (`waitForRequest` without `since` takes an empty `method` as any.)
+- `waitForNetworkIdle` waits until at most `maxInflight` (0) requests of the
+  current tab, its frames and workers have been running for `idleMs` (500),
+  counted from the step's start, and answers `{"idleMs", "inflight",
+  "nextSeq"}`. An `idleMs` that is not less than the step's `timeout` is
+  `USAGE`. WebSockets and event streams do not count, nor do requests
+  that match an `ignore` pattern. At the timeout it fails, naming up to 5 of
+  the requests still running without their query.
 - The log keeps the newest 10,000 entries and 32 MB, cuts `postData` and
   WebSocket payloads at 64 KB, and marks what it cut (`…Truncated`). The
   attach's [`extra.networkLog`](#post-v1devicesidattach) sets these. With `bodies: true` it
@@ -1391,12 +1422,39 @@ curl -s -H "$H" -X POST $C/getNetworkLog -d '{"url": "*/api/*", "types": ["reque
   each; one it could not read has `bodyError`.
 - **Entries hold credentials** (cookies, `Authorization`, bodies) as sent.
   They go to the caller only: never into a report, a log or an audit record,
-  and a variable their `output` set is not in `runShell`'s environment.
+  and a variable their `output` set is not in `runShell`'s environment. That
+  holds for `waitForRequest` with `since`; without it the variable is there.
+
+A tab that crashed or closed, or a browser that is gone, is not quiet:
+`waitForNetworkIdle`, `waitForResponse` and `waitForRequest` with `since` fail
+at once and say so, also in the middle of a wait: only what Chrome told before
+the crash or the close counts. Chrome can report the requests that a crash, or
+the close of a tab, cut off a few milliseconds before the crash or the close
+itself, so a wait for a failure, a body or a very short quiet can still be
+answered in that moment. The next wait then fails with "the tab crashed" or
+"the tab or the browser closed". A crashed tab works again once
+`openLink`, `openBrowser` or `launchApp` loads a page in it (a download or a
+204 loads none), and `getNetworkLog` still reads what was recorded. Until then
+its failed steps have no screenshot or hierarchy, and a step that needs the
+page (a tap, `back`) can run into the stall limit. `clearState`, alone or in
+`launchApp`, fails there at once and clears nothing: open a page of the site
+with `openLink` first, then do it again.
+
+When the browser could not turn the recording on, the steps say so instead of
+taking the log for silent: all of them fail when nothing is recorded. When one
+frame, worker or tab is not, `getNetworkLog` fails (`{"entries": false}` does
+not) until that one is gone or recorded, `waitForNetworkIdle` does not count
+its tab as quiet, and the timeout of `waitForResponse` and `waitForRequest`
+names it.
 
 Its limits: a request a page makes while it is being left (a `sendBeacon` in a
 `pagehide` handler) may be missing, so check such a request at the server; a
 WebSocket's `source` is its page's or worker's, and one in an iframe may read
-`page`; past 10,000 requests running at once the oldest is no longer followed. While
+`page`; past 10,000 requests running at once the oldest is no longer followed;
+the script of a worker the page terminated counts as running until the server
+answers it, because the browser goes on asking for it; so does a `fetch`
+answered with `Cache-Control: no-store` whose body the page never reads, while
+the page stays: name it in `ignore`, or read the body. While
 `setNetworkConditions` is in force, a page may see an `online` and an
 `offline` event when a frame or popup of its closes.
 

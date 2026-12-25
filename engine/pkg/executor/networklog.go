@@ -30,6 +30,28 @@ func (fr *FlowRunner) executeNetworkLogStep(step flow.Step) *core.CommandResult 
 			fr.setNetworkOutput(s.Output, data)
 		}
 		return res
+	case *flow.WaitForResponseStep:
+		if err := flow.ValidateWaitForResponse(s, true); err != nil {
+			return errorResult(&UsageError{Err: err})
+		}
+		if s.Body && !h.KeepsNetworkBodies() {
+			return errorResult(&UsageError{Err: fmt.Errorf("waitForResponse with body: true needs a session that keeps response bodies: attach with extra.networkLog {bodies: true}")})
+		}
+		res := h.WaitForResponse(s, fr.networkDataLeft())
+		if data, ok := res.Data.(*core.NetworkResponseResult); ok && res.Success {
+			fr.tookNetworkData(data.Size())
+			fr.setNetworkOutput(s.Output, data)
+		}
+		return res
+	case *flow.WaitForNetworkIdleStep:
+		if err := flow.ValidateWaitForNetworkIdle(s); err != nil {
+			return errorResult(&UsageError{Err: err})
+		}
+		res := h.WaitForNetworkIdle(s)
+		if res.Success {
+			fr.setNetworkOutput(s.Output, res.Data)
+		}
+		return res
 	case *flow.ClearNetworkLogStep:
 		return h.ClearNetworkLog(s)
 	}
@@ -44,6 +66,16 @@ func (se *ScriptEngine) expandedNetworkStep(step flow.Step) flow.Step {
 	case *flow.GetNetworkLogStep:
 		c := *s
 		c.Types = slices.Clone(s.Types)
+		step = &c
+	case *flow.WaitForRequestStep:
+		c := *s
+		step = &c
+	case *flow.WaitForResponseStep:
+		c := *s
+		step = &c
+	case *flow.WaitForNetworkIdleStep:
+		c := *s
+		c.Ignore = slices.Clone(s.Ignore)
 		step = &c
 	}
 	se.ExpandStep(step)
@@ -76,6 +108,25 @@ func (se *ScriptEngine) expandFilter(written string) string {
 		return " "
 	}
 	return v
+}
+
+// executeWaitForRequest checks since, now that its variables are expanded, and
+// stores the request's body in output. With since the body is the network
+// log's, so runShell's command does not see it, as with the log's own steps;
+// without, the variable is as it was before the log.
+func (fr *FlowRunner) executeWaitForRequest(s *flow.WaitForRequestStep) *core.CommandResult {
+	if err := flow.ValidateWaitForRequest(s, true); err != nil {
+		return errorResult(&UsageError{Err: err})
+	}
+	res := fr.driver.Execute(s)
+	if body, ok := res.Data.(string); ok && res.Success && s.Output != "" {
+		if s.Since != "" {
+			fr.script.setPrivateVariable(s.Output, body)
+		} else {
+			fr.script.SetVariable(s.Output, body)
+		}
+	}
+	return res
 }
 
 // networkDataLeft is how much network data the step may answer: what the

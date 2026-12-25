@@ -1137,6 +1137,65 @@ func TestNetworkLogCeilings(t *testing.T) {
 	}
 }
 
+// R21, and the idle watch.
+func TestNetworkLogIdleWatch(t *testing.T) {
+	g := newLogRig(t, NetworkLogConfig{}, nil)
+	now := time.Unix(100, 0)
+	g.l.now = func() time.Time { return now }
+	g.fetch("before")
+	w := g.l.watchIdle("T1", []string{"*/poll*"}, 0, time.Minute)
+	defer g.l.unwatch(w)
+	state := func(n int, quiet bool, since time.Time) {
+		t.Helper()
+		want := time.Duration(0)
+		if quiet {
+			want = time.Minute - now.Sub(since)
+		}
+		if gotN, done, left, partial, over := w.state(); gotN != n || done || left != want || partial != nil || over != nil {
+			t.Errorf("state = %d, %v, %v, %v, %v; want %d, %v left", gotN, done, left, partial, over, n, want)
+		}
+	}
+	state(1, false, now)
+	now = now.Add(time.Second)
+	g.finish("s1", "before")
+	state(0, true, now)
+	<-w.changed
+	g.fetch("poll1")
+	state(0, true, now)
+	g.finish("s1", "poll1")
+	// One that starts and ends between two looks restarts the quiet time.
+	now = now.Add(time.Second)
+	g.fetch("short")
+	g.finish("s1", "short")
+	state(0, true, now)
+	// Another tab's does not count.
+	g.attach("", "s2", "T2", "page")
+	g.send("s2", "other", "http://x/", "Fetch", "T2", "L", "")
+	state(0, true, now)
+	w.matches = 0
+	for i := range maxLiveRecords - 1 {
+		g.fetch(fmt.Sprint("m", i))
+	}
+	if w.matches != maxLiveRecords-1 {
+		t.Errorf("%d requests were matched %d times", maxLiveRecords-1, w.matches)
+	}
+	// One more than is followed: the oldest goes, and is not counted.
+	g.fetch("over1")
+	g.fetch("over2")
+	if n, _, _, _, _ := w.state(); n != maxLiveRecords {
+		t.Errorf("%d counted, want %d", n, maxLiveRecords)
+	}
+	g.detach("", "s1")
+	if _, _, _, _, over := w.state(); over == nil {
+		t.Error("the watch outlives its tab")
+	}
+	closed := g.l.watchIdle("T2", nil, 0, time.Minute)
+	g.l.close()
+	if _, _, _, _, over := closed.state(); over == nil {
+		t.Error("the watch outlives the log")
+	}
+}
+
 func TestNetworkLogRead(t *testing.T) {
 	g := newLogRig(t, NetworkLogConfig{}, nil)
 	g.l.label("T1", "main")

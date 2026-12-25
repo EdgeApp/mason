@@ -387,6 +387,28 @@ func TestNetworkLogBrowserBodies(t *testing.T) {
 	}
 }
 
+// The waits answer a cross-origin POST, not the preflight Chrome sends first.
+func TestNetworkWaitBrowserPassesOverAPreflight(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/", NetworkLog: NetworkLogConfig{Bodies: true}})
+	other := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	js(t, d, `u => { setTimeout(() => fetch(u, {method: 'POST', body: '{}', headers: {'Content-Type': 'application/json'}}), 300); return '' }`, other+"/cors")
+	s := response("*/cors", 10_000)
+	s.Body = true
+	if w := readWait(t, d.WaitForResponse(s, core.MaxNetworkData)); w.Request.Method != "POST" || w.Response.Status != 201 || w.Response.Body == nil || *w.Response.Body != "made" {
+		t.Errorf("live: %+v %+v", w.Request, w.Response)
+	}
+	s = response("*/cors", 10_000)
+	s.Since = "0"
+	if w := readWait(t, d.WaitForResponse(s, core.MaxNetworkData)); w.Response.Status != 201 {
+		t.Errorf("since: %+v", w.Response)
+	}
+	s.Method = "OPTIONS"
+	if w := readWait(t, d.WaitForResponse(s, core.MaxNetworkData)); w.Response.Status != 204 {
+		t.Errorf("the preflight by its method: %+v", w.Response)
+	}
+}
+
 func TestNetworkLogBrowserNoBodies(t *testing.T) {
 	srv := logSite(t)
 	d := logDriver(t, Config{URL: srv.URL + "/"})
@@ -533,6 +555,244 @@ func TestNetworkLogBrowserStepsAcceptADialog(t *testing.T) {
 	}
 }
 
+// W16: a confirm() that opens after a tap returned, whose answer sends the
+// request: both waits accept it.
+func TestNetworkWaitBrowserAcceptsADialog(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	const ask = `() => { setTimeout(() => { if (confirm('send?')) fetch('/json?asked', {method: 'POST'}) }, 200) }`
+	js(t, d, ask)
+	w := readWait(t, d.WaitForResponse(&flow.WaitForResponseStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForResponse, TimeoutMs: 15000}, URL: "*/json?asked", Method: "POST"}, core.MaxNetworkData))
+	if w.Response == nil || w.Response.Status != 200 {
+		t.Errorf("waitForResponse: %+v", w)
+	}
+	mark := d.netlog.position()
+	js(t, d, ask)
+	if r := d.WaitForNetworkIdle(idleStep(1000, 15000)); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if found, _, _, _ := d.netlog.snapshot(networkFilter{since: mark, types: []string{"response"}, url: "*/json?asked"}, 1<<40); len(found) != 1 {
+		t.Errorf("%d answers after waitForNetworkIdle, want 1", len(found))
+	}
+}
+
+// W18: requests a page left running do not count once it is gone.
+func TestNetworkWaitBrowserIdleAfterLeaving(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	const pending = `() => { fetch('/hang?plain').catch(() => {}); fetch('/hang?keep', {method: 'POST', keepalive: true, body: 'k'}).catch(() => {}); navigator.sendBeacon('/hang?beacon', 'b') }`
+	inFrame := `() => new Promise(done => { const f = document.createElement('iframe'); f.src = '/frame?w18'; f.onload = () => { f.contentWindow.fetch('/hang?inframe').catch(() => {}); done() }; document.body.append(f) })`
+	for _, to := range []string{"same origin", "another origin", "about:blank", "reload"} {
+		for how, start := range map[string]string{"page": pending, "iframe": inFrame} {
+			// Its own site: Chrome opens six connections to a host at most,
+			// and the ones left hanging here would hold up the next round.
+			srv := logSite(t)
+			if err := d.page.Navigate(srv.URL + "/?" + how); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.page.WaitLoad(); err != nil {
+				t.Fatal(err)
+			}
+			mark := d.netlog.position()
+			js(t, d, start)
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				found, _, _, _ := d.netlog.snapshot(networkFilter{since: mark, types: []string{"request"}, url: "*/hang*"}, 1<<40)
+				if len(found) == map[string]int{"page": 3, "iframe": 1}[how] {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: %d pending requests", how, len(found))
+				}
+			}
+			var err error
+			switch to {
+			case "same origin":
+				err = d.page.Navigate(srv.URL + "/?next")
+			case "another origin":
+				err = d.page.Navigate(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/")
+			case "reload":
+				err = d.page.Reload()
+			default:
+				err = d.page.Navigate(to)
+			}
+			if err != nil {
+				t.Fatalf("%s left for %s: %v", how, to, err)
+			}
+			if r := d.WaitForNetworkIdle(idleStep(300, 10000)); !r.Success {
+				t.Errorf("%s left for %s: %v", how, to, r.Error)
+			}
+		}
+	}
+	if err := d.page.Navigate(srv.URL + "/?last"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.page.WaitLoad(); err != nil {
+		t.Fatal(err)
+	}
+	js(t, d, `() => { fetch('/hang?mine').catch(() => {}) }`)
+	r := d.WaitForNetworkIdle(idleStep(300, 1500))
+	if r.Success || !strings.Contains(r.Error.Error(), "still running: 1 request: GET "+srv.URL+"/hang") {
+		t.Errorf("the new page's own request: %v", r.Error)
+	}
+}
+
+// W18: what a page drops while it still loads does not count, on that page
+// already: a frame it removed and a worker it terminated.
+func TestNetworkWaitBrowserIdleAfterRemoving(t *testing.T) {
+	srv := logSite(t)
+	other := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	frame := func(src string, ms int) string {
+		return fmt.Sprintf(`() => { const f = document.createElement('iframe'); f.src = '%s'; document.body.append(f); setTimeout(() => f.remove(), %d) }`, src, ms)
+	}
+	cases := []struct{ name, script, url string }{
+		{"a frame still loading", frame("/part?type=text/html", 500), "/part"},
+		{"a frame of another site still loading", frame(other+"/part?type=text/html", 500), "/part"},
+		{"a worker terminated at once", `() => { new Worker('/quick.js').terminate() }`, "/quick.js"},
+		{"a worker made again", `() => { new Worker('/quick.js').terminate(); new Worker('/quick.js') }`, "/quick.js"},
+		{"a worker whose script still loads", `() => { const w = new Worker('/part?type=text/javascript'); setTimeout(() => w.terminate(), 500) }`, "/part"},
+	}
+	for ms := 2; ms < 10; ms++ {
+		cases = append(cases, struct{ name, script, url string }{fmt.Sprintf("a frame removed after %d ms", ms), frame("/frame?quick", ms), "/frame"})
+	}
+	for _, c := range cases {
+		mark := d.netlog.position()
+		js(t, d, c.script)
+		if r := d.WaitForNetworkIdle(idleStep(800, 10000)); !r.Success {
+			t.Errorf("%s: %v", c.name, r.Error)
+		}
+		// Removed within a few ms, a frame may never have asked.
+		found, _, _, _ := d.netlog.snapshot(networkFilter{since: mark, types: []string{"request"}, url: "*" + c.url + "*"}, 1<<40)
+		if len(found) == 0 && c.url != "/frame" {
+			t.Errorf("%s: no request was made", c.name)
+		}
+	}
+}
+
+// The waits on a tab that crashed and on a browser that was killed fail
+// saying so. So do the reads of a crashed tab, and a page that crashes ends
+// openLink; a crashed tab that navigates works again.
+func TestNetworkWaitBrowserCrashes(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	wait := func(name string, end func()) *core.CommandResult {
+		t.Helper()
+		done := make(chan *core.CommandResult, 1)
+		go func() { done <- logWaits(d, 3*int(crashTold/time.Millisecond))[name]() }()
+		time.Sleep(300 * time.Millisecond)
+		end()
+		select {
+		case r := <-done:
+			return r
+		case <-time.After(crashTold):
+			t.Fatalf("%s did not end", name)
+			return nil
+		}
+	}
+	check := func(want string, end func()) {
+		t.Helper()
+		for _, name := range []string{"waitForNetworkIdle", "waitForResponse", "waitForRequest"} {
+			if r := wait(name, end); r.Success || !strings.Contains(r.Error.Error(), want) {
+				t.Errorf("%s: %v %v, want %q", name, r.Message, r.Error, want)
+			}
+			end = func() {} // the later ones start on what is dead already
+		}
+	}
+	check("the tab crashed", func() {
+		go func() { _ = d.page.Timeout(2 * time.Second).Navigate("chrome://crash") }()
+	})
+	soon := func(what string, end func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { defer close(done); end() }()
+		select {
+		case <-done:
+		case <-time.After(crashTold):
+			t.Fatalf("%s did not end", what)
+		}
+	}
+	open := func(url string) (r *core.CommandResult) {
+		t.Helper()
+		soon("openLink "+url, func() {
+			r = d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url})
+		})
+		return r
+	}
+	reads := func() {
+		t.Helper()
+		for name, read := range deadReads(d) {
+			soon(name, func() {
+				if err := read(); !errors.Is(err, errTabCrashed) {
+					t.Errorf("%s of a crashed tab: %v", name, err)
+				}
+			})
+		}
+	}
+	reads()
+	if r := open(srv.URL + "/nothing"); r.Success {
+		t.Error("openLink of a page that answers 204 succeeded")
+	}
+	reads() // no page came, so the tab is still dead
+	if r := d.WaitForNetworkIdle(idleStep(300, 5000)); r.Success || !errors.Is(r.Error, errTabCrashed) {
+		t.Errorf("waitForNetworkIdle after a 204: %+v", r)
+	}
+	if r := open(srv.URL + "/?first"); !r.Success {
+		t.Fatalf("openLink on the crashed tab: %v", r.Error)
+	}
+	if r := open("chrome://crash"); r.Success {
+		t.Error("openLink of a page that crashes succeeded")
+	}
+	reads()
+	if r := open(srv.URL + "/?again"); !r.Success {
+		t.Fatalf("openLink on the tab crashed again: %v", r.Error)
+	}
+	soon("the screenshot", func() {
+		if _, err := d.Screenshot(); err != nil {
+			t.Errorf("a screenshot after the navigation: %v", err)
+		}
+	})
+	if r := d.WaitForNetworkIdle(idleStep(300, 10000)); !r.Success {
+		t.Errorf("after a navigation: %v", r.Error)
+	}
+	check("the browser is gone", d.launcher.Kill)
+	if found, _, _, _ := d.netlog.snapshot(networkFilter{url: "*?again"}, 1<<40); len(found) == 0 {
+		t.Error("the log of a dead browser cannot be read")
+	}
+}
+
+// A frame of another site that crashes with a request running: the request is
+// over, and the tab goes quiet. A wait of the tab goes on.
+func TestNetworkWaitBrowserFrameCrashes(t *testing.T) {
+	// What runs in the frame, and its own document, which the page's session
+	// told.
+	for path, running := range map[string]string{"/hanging": "/hang?frame", "/part?type=text/html": "/part"} {
+		t.Run(path, func(t *testing.T) { frameCrash(t, path, running) })
+	}
+}
+
+func frameCrash(t *testing.T, path, running string) {
+	d, _, other := isolatedDriver(t, "/")
+	js(t, d, `src => { const f = document.createElement('iframe'); f.src = src; document.body.append(f) }`, other+path)
+	kind := "request"
+	if running == "/part" {
+		kind = "response" // sent once it commits
+	}
+	target := proto.TargetTargetID(logged(t, d, kind, running).rec.frame)
+	frame, err := proto.TargetAttachToTarget{TargetID: target, Flatten: true}.Call(d.browser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := d.WaitForNetworkIdle(idleStep(100, 500)); r.Success || !strings.Contains(r.Error.Error(), strings.Split(running, "?")[0]) {
+		t.Fatalf("before the crash: %+v", r)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), crashTold)
+	defer cancel()
+	go func() { _, _ = d.browser.Call(ctx, string(frame.SessionID), "Page.crash", nil) }() // gets no answer
+	if r := d.WaitForNetworkIdle(idleStep(300, int(crashTold/time.Millisecond))); !r.Success {
+		t.Errorf("after it: %v", r.Error)
+	}
+}
+
 // crashTab crashes the page of d's tab.
 func crashTab(t *testing.T, d *Driver) {
 	t.Helper()
@@ -541,6 +801,56 @@ func crashTab(t *testing.T, d *Driver) {
 		if time.Since(start) > crashTold {
 			t.Fatal("the tab did not crash")
 		}
+	}
+}
+
+// The tab crashes in the middle of each wait, on requests of the page, of a
+// frame of another site and of a worker. The crash is the answer, or what it
+// cut off, which Chrome can tell first; the next step fails either way.
+func TestNetworkWaitBrowserCrashInTheMiddle(t *testing.T) {
+	d, base, other := isolatedDriver(t, "/", NetworkLogConfig{Bodies: true})
+	limit := int(2 * crashTold / time.Millisecond)
+	const frame = `src => { const f = document.createElement('iframe'); f.src = src; document.body.append(f) }`
+	respond := func(url, outcome string, body bool) func() *core.CommandResult {
+		s := response(url, limit)
+		s.Since, s.Outcome, s.Body = "1", outcome, body
+		return d.respondsTo(s)
+	}
+	for _, c := range []struct {
+		name, script, arg, kind, url string // the entry of url there is before the wait
+		run                          func() *core.CommandResult
+	}{
+		{"a body of the page", `() => { fetch('/part?type=text/plain&page') }`, "", "response", "&page", respond("*&page", "", true)},
+		{"a body of a frame", frame, other + "/partial", "response", "&frame", respond("*&frame", "", true)},
+		{"a body of a worker", `() => { new Worker(URL.createObjectURL(new Blob(["fetch('" + location.origin + "/part?type=text/plain&worker')"]))) }`, "",
+			"response", "&worker", respond("*&worker", "", true)},
+		{"a failure", frame, other + "/hang?doc", "request", "/hang?doc", respond("*/hang?doc", flow.OutcomeAny, false)},
+		{"idle", frame, other + "/hang?idle", "request", "/hang?idle", func() *core.CommandResult { return d.WaitForNetworkIdle(idleStep(0, limit)) }},
+		{"a request", `() => { fetch('/hang?request') }`, "", "request", "/hang?request", func() *core.CommandResult {
+			return d.waitForRequest(&flow.WaitForRequestStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForRequest, TimeoutMs: limit}, URL: "*/none", Since: "1"})
+		}},
+	} {
+		if c.arg == "" {
+			js(t, d, c.script)
+		} else {
+			js(t, d, c.script, c.arg)
+		}
+		logged(t, d, c.kind, c.url)
+		done := make(chan *core.CommandResult, 1)
+		go func() { done <- c.run() }()
+		time.Sleep(700 * time.Millisecond) // past extraInfoWait
+		crashTab(t, d)
+		// Nothing the crash cuts off is a request.
+		if r := <-done; r.Success && c.name == "a request" || !r.Success && !errors.Is(r.Error, errTabCrashed) {
+			t.Errorf("%s: %v %v, want %v", c.name, r.Message, r.Error, errTabCrashed)
+		}
+		if r := c.run(); r.Success || !errors.Is(r.Error, errTabCrashed) {
+			t.Errorf("%s: the next step: %v %v, want %v", c.name, r.Message, r.Error, errTabCrashed)
+		}
+		if r := d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: base + "/"}); !r.Success {
+			t.Fatalf("%s: openLink after it: %v", c.name, r.Error)
+		}
+		d.netlog.clear()
 	}
 }
 

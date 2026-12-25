@@ -350,4 +350,28 @@ describe('Network log', () => {
     assert.deepEqual(sent[1], { since: 1234567, types: ['request'] })
     md.close()
   })
+
+  test('the waits send their options and return data as an object', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const pair = { request: { seq: 7 }, response: { seq: 8, status: 201 } }
+    answers.waitForResponse = { data: pair }
+    answers.waitForNetworkIdle = {
+      data: { idleMs: 500, inflight: 0, nextSeq: 9 },
+    }
+    const wait = { url: '*/api', since: 7, outcome: 'any', body: true }
+    assert.deepEqual((await dev.waitForResponse(wait)).data, pair)
+    assert.equal((await dev.waitForNetworkIdle()).data.nextSeq, 9)
+    await dev.waitForNetworkIdle({ idleMs: 100, ignore: ['*/poll'] })
+    const sent = (name) =>
+      requests
+        .filter((r) => r.url.endsWith(`/commands/${name}`))
+        .map((r) => r.body)
+    assert.deepEqual(sent('waitForResponse'), [wait])
+    assert.deepEqual(sent('waitForNetworkIdle')[1], {
+      idleMs: 100,
+      ignore: ['*/poll'],
+    })
+    md.close()
+  })
 })
