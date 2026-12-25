@@ -935,6 +935,29 @@ describe('The ⌘K palette', () => {
     )
   })
 
+  it('answers ⌘K from the moment the shell draws the page', async () => {
+    // The key is pressed as the page's h1 is inserted, before React runs any
+    // later work: a shell that listened only after drawing would miss it.
+    let pressed = false
+    const observer = new MutationObserver(() => {
+      const h1 = document.querySelector('h1')
+      if (pressed || h1?.textContent !== 'Projects & apps') return
+      pressed = true
+      fireEvent.keyDown(document, { key: 'k', metaKey: true })
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    try {
+      renderApp({ path: '/projects' })
+      await page('Projects & apps')
+    } finally {
+      observer.disconnect()
+    }
+    assert(pressed)
+    await screen.findByRole('combobox', {
+      name: 'Search projects, app IDs, runs, commits and branches',
+    })
+  })
+
   it('groups the five kinds, moves with ↑ and ↓ (wrapping), and opens the selected one on Enter', async () => {
     const app = renderApp({
       path: '/projects',

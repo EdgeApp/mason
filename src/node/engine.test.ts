@@ -1624,15 +1624,17 @@ const wait = setInterval(() => {
   if (status.state !== 'running') return
   clearInterval(wait)
   console.log('engine ' + status.pid)
-  // The restore path leaves this way, without the node's cleanup.
-  if (process.argv[2] === 'exit') setTimeout(() => process.exit(75), 50)
+  // The restore path leaves this way, without the node's cleanup, once the
+  // test has seen the engine alive.
+  if (process.argv[2] === 'exit')
+    process.stdin.once('data', () => process.exit(75))
 }, 20)
 `,
         )
         const child = spawnProcess(
           process.execPath,
           [script, ...(how === 'exit 75' ? ['exit'] : [])],
-          { stdio: ['ignore', 'pipe', 'inherit'] },
+          { stdio: ['pipe', 'pipe', 'inherit'] },
         )
         let out = ''
         child.stdout.setEncoding('utf8')
@@ -1648,6 +1650,7 @@ const wait = setInterval(() => {
         )
         assert(alive(pid))
         if (how === 'SIGKILL') child.kill('SIGKILL')
+        else child.stdin.write('exit\n')
         const [code, signal] = (await once(child, 'exit')) as [
           number | null,
           string | null,
