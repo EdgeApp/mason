@@ -1085,6 +1085,16 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "jitterMs", Type: "float64", Doc: "Latency jitter in milliseconds"},
 		{Key: "direction", Type: "string", Doc: "download, upload or both (default both); ${VAR} allowed"},
 	}},
+	"setViewport": {Name: "setViewport", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Resizes the browser's pages: the current tab at once and every tab opened or switched to after it, across navigations, until the next setViewport or setOrientation or the end of the session. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "width", Type: "int", Doc: "CSS pixels, 1 to 10000"},
+		{Key: "height", Type: "int", Doc: "CSS pixels, 1 to 10000"},
+		{Key: "deviceScaleFactor", Type: "float64", Doc: "Device pixels per CSS pixel, above 0 and at most 5 (default: the browser's own)"},
+		{Key: "mobile", Type: "bool", Doc: "Lay pages out as a phone's browser does: the viewport meta tag and overlay scrollbars (default false); touch is setDeviceEmulation's"},
+	}},
 	"startRecording": {Name: "startRecording", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
