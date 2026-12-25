@@ -298,6 +298,15 @@ await dev.resetDeviceEmulation({ keys: ['timezone', 'forced-colors'] })
 const { data } = await dev.resetDeviceEmulation() // {mediaFeatures: {}}
 ```
 
+`setViewport` resizes a browser session's pages, on a leased browser too; other
+devices reject it with `UNSUPPORTED` ([the browser's
+viewport](rest.md#the-browsers-viewport)):
+
+```js
+await dev.setViewport({ width: 1440, height: 900 })
+await dev.setViewport({ width: 390, height: 844, deviceScaleFactor: 3, mobile: true })
+```
+
 On the browser a press can span several calls. `pointerDown`,
 `pointerMove` and `pointerUp` keep the pointer down between them, so the
 calls in between read the page mid-drag; `keyDown` and `keyUp` hold a key

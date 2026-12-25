@@ -578,6 +578,79 @@ func TestViewport_Popups(t *testing.T) {
 	}
 }
 
+func setViewportStep(w, h int, ratio float64, mobile bool) *flow.SetViewportStep {
+	return &flow.SetViewportStep{BaseStep: flow.BaseStep{StepType: flow.StepSetViewport}, Width: w, Height: h, DeviceScaleFactor: ratio, Mobile: mobile}
+}
+
+// S4 to S7: the step resizes the page, and the size is the session's own.
+func TestViewport_SetViewport(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	set := func(t *testing.T, w, h int, ratio float64, mobile bool) {
+		t.Helper()
+		mustOK(t, "setViewport", d.Execute(setViewportStep(w, h, ratio, mobile)))
+	}
+	t.Run("reflows the page", func(t *testing.T) {
+		freshTab(t, d, url+"/")
+		wantScript(t, d, "matchMedia('(min-width: 1000px)').matches + ' ' + document.body.offsetWidth", "false 390")
+		set(t, 1440, 900, 0, false)
+		wantScript(t, d, sizeAndRatio, "1440x900 r1")
+		wantScript(t, d, "matchMedia('(min-width: 1000px)').matches + ' ' + document.body.offsetWidth", "true 1440")
+		mustOK(t, "tapOnPoint", tapAt(d, "1171, 100"))
+		wantScript(t, d, "taps.join()", "down 1171,100,1171,100")
+		wantPNG(t, d, "1440x900")
+	})
+	t.Run("ratio and mobile, and back to the defaults", func(t *testing.T) {
+		freshTab(t, d, url+"/wide")
+		set(t, 390, 844, 2.625, true)
+		wantScript(t, d, "devicePixelRatio + ' ' + innerWidth + ' ' + outerWidth", "2.625 980 390")
+		wantView(t, d, 390, 844)
+		set(t, 390, 844, 0, false)
+		wantScript(t, d, sizeAndRatio, "390x844 r1")
+		wantPNG(t, d, "390x844")
+	})
+	t.Run("a new document and a new tab", func(t *testing.T) {
+		freshTab(t, d, url+"/")
+		first := d.page
+		set(t, 1024, 700, 2, false)
+		mustOK(t, "openLink", d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url + "/tall"}))
+		wantScript(t, d, "first + ' r' + devicePixelRatio", "1024 r2")
+		freshTab(t, d, url+"/")
+		wantScript(t, d, "first + ' ' + "+sizeAndRatio, "1024 1024x700 r2")
+		set(t, 800, 600, 0, false)
+		if err := d.makeCurrent(first); err != nil {
+			t.Fatal(err)
+		}
+		wantScript(t, d, sizeAndRatio, "800x600 r1")
+	})
+	for _, detach := range []bool{false, true} {
+		t.Run(fmt.Sprintf("over another client, detach=%t", detach), func(t *testing.T) {
+			freshTab(t, d, url+"/")
+			other := otherSession(t, d, d.page)
+			resizeAs(t, other, 1440, 900, 1, false)
+			set(t, 800, 600, 0, false)
+			wantScript(t, d, sizeAndRatio, "800x600 r1")
+			// The other client's hold may already be gone from the page, so
+			// letGo's change of size may not come.
+			if detach {
+				_ = proto.TargetDetachFromTarget{SessionID: other.SessionID}.Call(d.browser)
+			} else {
+				_ = proto.EmulationClearDeviceMetricsOverride{}.Call(other)
+			}
+			time.Sleep(300 * time.Millisecond)
+			anyStep(t, d)
+			wantScript(t, d, sizeAndRatio, "800x600 r1")
+
+			set(t, 390, 844, 2, true)
+			other = otherSession(t, d, d.page)
+			resizeAs(t, other, 1440, 900, 1, false)
+			letGo(t, d, other, detach)
+			anyStep(t, d)
+			wantScript(t, d, sizeAndRatio+" + ' ' + outerWidth", "390x844 r2 390")
+			wantPNG(t, d, "780x1688")
+		})
+	}
+}
+
 // F14: a busy page holds up neither the steps that do not need it nor a step
 // that leaves it.
 func TestViewport_ABusyPage(t *testing.T) {
