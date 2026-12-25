@@ -192,6 +192,9 @@ same artifacts route.
   into an H.264 MP4 (FFmpeg's default MP4 encoder; MPEG-4 Part 2 in a
   build without libx264) of the viewport's size, rounded down to even,
   each frame shown until the next was drawn and the last until the stop.
+  A page resized during the recording is fitted into the size it started
+  at, between black bars; a recording started after the resize has the
+  new size.
   Its `data` adds the video's length and frame count:
   `{"path": "recordings/<name>.mp4", "durationMs": 5004, "frames": 287}`.
   The message reads `Saved recording <path> (5.0 s, 287 frames)`.
@@ -304,15 +307,16 @@ through the same route, CLI and JavaScript call as a phone:
   last frame, so a still page does not leave it without frames.
 - **The tab.** The stream shows the current tab: `openTab`, `switchTab`
   and `closeTab` move its screencast, and the recording's with it, to
-  the tab they leave current. `setOrientation` restarts it at the new
-  viewport's size, so a recording started after it is not scaled up from
-  the old one.
-- **Rotation.** A stream's FFmpeg keeps the size the stream started at.
-  Unlike a phone's, a running stream does not change size in-band: after
-  `setOrientation` it shows the rotated page fitted into the old frame,
-  between black bars. FFmpeg starts again at the new size once every
-  viewer has left and the capture session's 10 s linger has run out;
-  a viewer that joins after that sees the rotated page full-frame.
+  the tab they leave current.
+- **Resizing and rotation.** A stream's FFmpeg keeps the size the stream
+  started at. Unlike a phone's, a running stream does not change size
+  in-band: after `setOrientation`, or after another DevTools client
+  resized the page ([which size the page
+  has](rest.md#the-browsers-viewport)), it shows the resized page fitted
+  into the old frame, between black bars. FFmpeg starts again at the new
+  size once every viewer has left and the capture session's 10 s linger
+  has run out; a viewer that joins after that sees the page full-frame,
+  and one that joins before it gets the old size.
 - **FFmpeg.** It is found as the recording finds it (`PATH`, then
   `/opt/homebrew/bin/ffmpeg`, `/usr/local/bin/ffmpeg`, `/usr/bin/ffmpeg`)
   on the host the browser runs on. Without it the stream answers

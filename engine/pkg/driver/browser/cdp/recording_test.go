@@ -298,6 +298,26 @@ func TestFrameTime(t *testing.T) {
 	}
 }
 
+// A frame that a later drawn one overtook is left out, and a clock that was
+// set back does not stop the frames.
+func TestFrameOrder(t *testing.T) {
+	var o frameOrder
+	for i, tc := range []struct {
+		at   proto.TimeSinceEpoch // 0 is a frame without a time
+		want bool
+	}{
+		{1000, true}, {1000.5, true}, {1000.2, false}, {1000.4, false}, {1000.5, true}, {0, true}, {1000.3, false},
+		{1000.6, true}, {900, true}, {900.1, true}, {900, false},
+	} {
+		if got := o.next(&proto.PageScreencastFrameMetadata{Timestamp: tc.at}); got != tc.want {
+			t.Errorf("frame %d, drawn at %v: next = %t", i, tc.at, got)
+		}
+	}
+	if !o.next(nil) {
+		t.Error("a frame without metadata was left out")
+	}
+}
+
 func TestRecordingStepsRunInTheExecutor(t *testing.T) {
 	d := &Driver{}
 	for _, step := range []flow.Step{&flow.StartRecordingStep{BaseStep: flow.BaseStep{StepType: flow.StepStartRecording}}, &flow.StopRecordingStep{BaseStep: flow.BaseStep{StepType: flow.StepStopRecording}}} {

@@ -1,0 +1,925 @@
+package cdp
+
+// maestro-d: following the page's viewport (viewport.go) in a real Chromium.
+// The other client is a second DevTools session on the page (otherSession),
+// as a test harness's puppeteer has. Each test function has one browser, and
+// each subtest a tab of its own.
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/internal/testhome"
+	"github.com/devicelab-dev/maestro-runner/pkg/capture"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/proto"
+)
+
+// viewportPage notes the size its first script saw, its taps and the resize
+// and orientation events it got.
+const viewportPage = `<!DOCTYPE html><html><head>%s<style>body,p{margin:0}body{background:#eef}</style>
+<script>
+window.first = innerWidth; window.taps = []; window.events = []; window.moves = [];
+addEventListener('click', e => taps.push(e.clientX + ',' + e.clientY));
+addEventListener('mousemove', e => moves.push(e.clientX + ',' + e.clientY));
+addEventListener('mousedown', e => taps.push('down ' + e.clientX + ',' + e.clientY));
+addEventListener('resize', () => events.push('resize'));
+screen.orientation.addEventListener('change', () => events.push('orientation'));
+</script></head><body>%s</body></html>`
+
+const deviceWidth = `<meta name="viewport" content="width=device-width">`
+
+// initialScale is the usual tag. A page wider than the screen then reports a
+// page scale of 1 beside a layout wider than the screen.
+const initialScale = `<meta name="viewport" content="width=device-width,initial-scale=1">`
+
+// viewportServer serves viewportPage: / fits, /tall is 3000 px high, /wide
+// has no viewport meta tag, /over400 and /over2500 have content that wide,
+// /scroll shows scrollbars, and /quirks is a tall page without a doctype.
+func viewportServer(t *testing.T) string {
+	t.Helper()
+	pages := map[string]string{
+		"/":         fmt.Sprintf(viewportPage, deviceWidth, `<p id="p">Page</p>`),
+		"/tall":     fmt.Sprintf(viewportPage, deviceWidth, `<div style="height:3000px"><p id="p">Tall</p><div id="mark" style="position:absolute;top:2500px;left:20px;width:100px;height:40px;background:#c33">Mark</div></div>`),
+		"/wide":     fmt.Sprintf(viewportPage, "", `<p id="p">No meta</p>`),
+		"/over400":  fmt.Sprintf(viewportPage, initialScale, `<div style="width:400px;height:50px">Over</div>`),
+		"/over2500": fmt.Sprintf(viewportPage, initialScale, `<div style="width:2500px;height:50px">Over</div>`),
+		"/scroll":   fmt.Sprintf(viewportPage, `<style>html{overflow:scroll}::-webkit-scrollbar{width:15px;height:15px}</style>`, `<p id="p">Bars</p>`),
+	}
+	pages["/quirks"] = strings.TrimPrefix(pages["/tall"], "<!DOCTYPE html>")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/file" {
+			w.Header().Set("Content-Disposition", `attachment; filename="report.txt"`)
+			_, _ = w.Write([]byte("report"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(pages[r.URL.Path]))
+	}))
+	t.Cleanup(ts.Close)
+	return ts.URL
+}
+
+func viewportBrowser(t *testing.T, w, h int) (*Driver, string) {
+	t.Helper()
+	url := viewportServer(t)
+	d, err := New(Config{Headless: true, URL: url + "/", ViewportW: w, ViewportH: h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	d.SetFindTimeout(3000)
+	return d, url
+}
+
+func otherSession(t *testing.T, d *Driver, page *rod.Page) *rod.Page {
+	t.Helper()
+	attached, err := proto.TargetAttachToTarget{TargetID: page.TargetID, Flatten: true}.Call(d.browser)
+	if err != nil {
+		t.Fatalf("attach a second session: %v", err)
+	}
+	return d.browser.PageFromSession(attached.SessionID)
+}
+
+func resizeAs(t *testing.T, p *rod.Page, w, h int, ratio float64, mobile bool) {
+	t.Helper()
+	if err := (proto.EmulationSetDeviceMetricsOverride{Width: w, Height: h, DeviceScaleFactor: ratio, Mobile: mobile}).Call(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// letGo ends the other client's hold on the page: it clears its metrics, or
+// detaches. It returns once the page has fallen from the size it had and
+// stays where it fell: that takes Chromium up to about 90 ms, through sizes in
+// between.
+func letGo(t *testing.T, d *Driver, other *rod.Page, detach bool) {
+	t.Helper()
+	time.Sleep(100 * time.Millisecond) // the other client's size is on the page
+	was := script(t, d, `innerWidth + 'x' + innerHeight`)
+	var err error
+	if detach {
+		err = proto.TargetDetachFromTarget{SessionID: other.SessionID}.Call(d.browser)
+	} else {
+		err = proto.EmulationClearDeviceMetricsOverride{}.Call(other)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, steady := was, 0
+	for range 400 {
+		now := script(t, d, `innerWidth + 'x' + innerHeight`)
+		if now != last {
+			last, steady = now, 0
+		} else if steady++; now != was && steady >= 20 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the page stayed at %s", was)
+}
+
+// script reads the current page without going through a step.
+func script(t *testing.T, d *Driver, js string) string {
+	t.Helper()
+	res, err := d.page.Timeout(10 * time.Second).Eval(`() => String(` + js + `)`)
+	if err != nil {
+		t.Fatalf("%s: %v", js, err)
+	}
+	return res.Value.Str()
+}
+
+const sizeAndRatio = `innerWidth + 'x' + innerHeight + ' r' + devicePixelRatio`
+
+func wantScript(t *testing.T, d *Driver, js, want string) {
+	t.Helper()
+	if got := script(t, d, js); got != want {
+		t.Errorf("%s = %s, want %s", js, got, want)
+	}
+}
+
+func wantPNG(t *testing.T, d *Driver, want string) {
+	t.Helper()
+	for name, take := range map[string]func() ([]byte, error){
+		"Screenshot": d.Screenshot,
+		"takeScreenshot": func() ([]byte, error) {
+			r := d.Execute(&flow.TakeScreenshotStep{BaseStep: flow.BaseStep{StepType: flow.StepTakeScreenshot}})
+			data, _ := r.Data.([]byte)
+			return data, r.Error
+		},
+	} {
+		data, err := take()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("%dx%d", cfg.Width, cfg.Height); got != want {
+			t.Errorf("%s is %s, want %s", name, got, want)
+		}
+	}
+}
+
+func tapAt(d *Driver, point string) *core.CommandResult {
+	return d.Execute(&flow.TapOnPointStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOnPoint}, Point: point})
+}
+
+// anyStep is a step that uses the page, and so follows it.
+func anyStep(t *testing.T, d *Driver) {
+	t.Helper()
+	mustOK(t, "tapOnPoint", tapAt(d, "5, 5"))
+}
+
+// freshTab opens url in a tab of its own.
+func freshTab(t *testing.T, d *Driver, url string) {
+	t.Helper()
+	mustOK(t, "openTab", d.Execute(&flow.OpenTabStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenTab}, URL: url}))
+}
+
+func openPage(t *testing.T, d *Driver, url string) {
+	t.Helper()
+	mustOK(t, "openLink", d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url}))
+}
+
+// ownViewport resizes the session itself.
+func ownViewport(t *testing.T, d *Driver, v viewport) {
+	t.Helper()
+	if err := d.setOwn(v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// F1, F2, F8 and F18: another client's resize reaches the points and the
+// screenshots of the steps that follow it.
+func TestViewport_AnotherClientsResize(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+
+	t.Run("wider", func(t *testing.T) {
+		resizeAs(t, otherSession(t, d, d.page), 1440, 900, 1, false)
+		mustOK(t, "tapOnPoint", tapAt(d, "1171, 100"))
+		wantScript(t, d, "innerWidth", "1440")
+		wantScript(t, d, "taps.join()", "down 1171,100,1171,100")
+		wantPNG(t, d, "1440x900")
+		if s, i := d.GetState(), d.GetPlatformInfo(); s.Orientation != "landscape" || i.ScreenWidth != 1440 || i.ScreenHeight != 900 {
+			t.Errorf("state %s, info %dx%d", s.Orientation, i.ScreenWidth, i.ScreenHeight)
+		}
+	})
+	t.Run("narrower", func(t *testing.T) {
+		ownViewport(t, d, viewport{W: 1920, H: 1080})
+		freshTab(t, d, url+"/")
+		wantPNG(t, d, "1920x1080")
+		resizeAs(t, otherSession(t, d, d.page), 390, 844, 1, false)
+		wantPNG(t, d, "390x844")
+		if r := tapAt(d, "1171, 100"); r.Success || !strings.Contains(r.Error.Error(), "(0-390)") {
+			t.Errorf("a tap past the page: %+v", r)
+		}
+	})
+	t.Run("every pointer step", func(t *testing.T) {
+		ownViewport(t, d, viewport{W: 390, H: 844})
+		at := flow.Selector{Point: "1171, 100"}
+		steps := map[string]func() *core.CommandResult{
+			"hoverOn": func() *core.CommandResult {
+				return d.HoverOn(&flow.HoverOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoverOn}, Selector: at})
+			},
+			"dragPath": func() *core.CommandResult {
+				return d.DragPath(&flow.DragPathStep{BaseStep: flow.BaseStep{StepType: flow.StepDragPath}, Points: []string{"1171, 100", "1200, 120"}, DurationMs: 50})
+			},
+			"pointerMove": func() *core.CommandResult {
+				return d.PointerMove(&flow.PointerMoveStep{BaseStep: flow.BaseStep{StepType: flow.StepPointerMove}, Point: "1171, 100"})
+			},
+			"pointerDown": func() *core.CommandResult {
+				return d.PointerDown(&flow.PointerDownStep{BaseStep: flow.BaseStep{StepType: flow.StepPointerDown}, Point: "1171, 100"})
+			},
+			"swipe": func() *core.CommandResult {
+				return d.Execute(&flow.SwipeStep{BaseStep: flow.BaseStep{StepType: flow.StepSwipe}, Start: "1171, 100", End: "1171, 60", Duration: 50})
+			},
+			"dragAndDrop": func() *core.CommandResult {
+				return d.Execute(&flow.DragAndDropStep{BaseStep: flow.BaseStep{StepType: flow.StepDragAndDrop}, From: at, To: flow.Selector{Point: "1200, 120"}, HoldDuration: 20, Duration: 50})
+			},
+			"tapOn": func() *core.CommandResult {
+				return d.Execute(&flow.TapOnStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOn}, Selector: at})
+			},
+			"longPress": func() *core.CommandResult {
+				return d.Execute(&flow.TapOnPointStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOnPoint}, Point: "1171, 100", DurationMs: 30})
+			},
+		}
+		for name, step := range steps {
+			freshTab(t, d, url+"/")
+			resizeAs(t, otherSession(t, d, d.page), 1440, 900, 1, false)
+			mustOK(t, name, step())
+			if name == "pointerDown" {
+				mustOK(t, "pointerUp", d.PointerUp(&flow.PointerUpStep{BaseStep: flow.BaseStep{StepType: flow.StepPointerUp}, Point: "1180, 100"}))
+			}
+			if got := script(t, d, "moves.concat(taps).join(' ')"); !strings.Contains(got, "1171,100") {
+				t.Errorf("%s: the page saw %q", name, got)
+			}
+		}
+		freshTab(t, d, url+"/")
+		resizeAs(t, otherSession(t, d, d.page), 1440, 900, 1, false)
+		mustOK(t, "scroll", d.Execute(&flow.ScrollStep{BaseStep: flow.BaseStep{StepType: flow.StepScroll}, Direction: "DOWN"}))
+		if got := script(t, d, "moves.join(' ')"); !strings.Contains(got, "720,450") {
+			t.Errorf("scroll moved the pointer to %q, not the middle of the page", got)
+		}
+	})
+}
+
+// F3: the page goes back to the session's own viewport when the other client
+// clears its metrics or detaches.
+func TestViewport_LetGo(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	for _, detach := range []bool{false, true} {
+		for _, adopted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("detach=%t/adopted=%t", detach, adopted), func(t *testing.T) {
+				freshTab(t, d, url+"/")
+				other := otherSession(t, d, d.page)
+				resizeAs(t, other, 1440, 900, 1, false)
+				if adopted {
+					anyStep(t, d)
+				}
+				letGo(t, d, other, detach)
+				anyStep(t, d)
+				wantScript(t, d, sizeAndRatio, "390x844 r1")
+				wantPNG(t, d, "390x844")
+			})
+		}
+		t.Run(fmt.Sprintf("detach=%t/ratio and mobile", detach), func(t *testing.T) {
+			ownViewport(t, d, viewport{390, 844, 2, true})
+			defer ownViewport(t, d, viewport{W: 390, H: 844})
+			freshTab(t, d, url+"/")
+			other := otherSession(t, d, d.page)
+			resizeAs(t, other, 1440, 900, 1, false)
+			letGo(t, d, other, detach)
+			anyStep(t, d)
+			wantScript(t, d, sizeAndRatio+` + ' ' + outerWidth`, "390x844 r2 390")
+			wantPNG(t, d, "780x1688")
+		})
+	}
+	t.Run("a new document", func(t *testing.T) {
+		for name, step := range map[string]flow.Step{
+			"openLink":  &flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url + "/tall"},
+			"launchApp": &flow.LaunchAppStep{BaseStep: flow.BaseStep{StepType: flow.StepLaunchApp}, AppID: url + "/tall"},
+		} {
+			freshTab(t, d, url+"/")
+			other := otherSession(t, d, d.page)
+			resizeAs(t, other, 1440, 900, 1, false)
+			letGo(t, d, other, false)
+			mustOK(t, name, d.Execute(step))
+			wantScript(t, d, "first", "390")
+		}
+	})
+	t.Run("setOrientation on an adopted size", func(t *testing.T) {
+		defer ownViewport(t, d, viewport{W: 390, H: 844})
+		freshTab(t, d, url+"/")
+		other := otherSession(t, d, d.page)
+		resizeAs(t, other, 1440, 900, 1, false)
+		anyStep(t, d)
+		mustOK(t, "setOrientation", d.Execute(&flow.SetOrientationStep{BaseStep: flow.BaseStep{StepType: flow.StepSetOrientation}, Orientation: "LANDSCAPE"}))
+		wantScript(t, d, sizeAndRatio, "844x390 r1")
+		letGo(t, d, other, false)
+		anyStep(t, d)
+		wantScript(t, d, sizeAndRatio, "844x390 r1")
+		freshTab(t, d, url+"/")
+		wantScript(t, d, sizeAndRatio, "844x390 r1")
+	})
+}
+
+// F4 to F7: the page's ratio, mobile layout and height reach the capture,
+// and the page sees nothing of it.
+func TestViewport_CapturesKeepThePagesLayout(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	layout := sizeAndRatio + ` + ' ' + screen.width + 'x' + screen.height + ' ' + screen.orientation.type + ' ' + outerWidth`
+	// A tall desktop page is captured at its layout's width: the viewport's
+	// less the 15 px scrollbar, which the capture does not show.
+	for _, tc := range []struct {
+		path   string
+		w, h   int
+		ratio  float64
+		mobile bool
+		png    string
+	}{
+		{"/", 1440, 900, 2, false, "2880x1800"},
+		{"/", 390, 844, 3, true, "1170x2532"},
+		{"/tall", 1440, 900, 2, false, "2850x6000"},
+		{"/tall", 390, 844, 3, true, "1170x9000"},
+		{"/tall", 1024, 700, 1, false, "1009x3000"},
+	} {
+		t.Run(fmt.Sprintf("%s %dx%d r%g mobile=%t", tc.path, tc.w, tc.h, tc.ratio, tc.mobile), func(t *testing.T) {
+			freshTab(t, d, url+tc.path)
+			resizeAs(t, otherSession(t, d, d.page), tc.w, tc.h, tc.ratio, tc.mobile)
+			time.Sleep(200 * time.Millisecond)
+			before := script(t, d, layout)
+			_ = script(t, d, "events.length = 0")
+			wantPNG(t, d, tc.png)
+			if _, err := d.LocateElement(flow.Selector{CSS: "#p"}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			wantScript(t, d, layout, before)
+			if got := script(t, d, "events.join()"); got != "" && tc.path == "/" {
+				t.Errorf("the page got %s", got)
+			}
+		})
+	}
+	t.Run("a mask on a tall page", func(t *testing.T) {
+		freshTab(t, d, url+"/tall")
+		resizeAs(t, otherSession(t, d, d.page), 1024, 700, 1, false)
+		info, err := d.LocateElement(flow.Selector{CSS: "#mark"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (core.Bounds{X: 20, Y: 2500, Width: 100, Height: 40}); info.Bounds != want {
+			t.Errorf("bounds %+v, want %+v", info.Bounds, want)
+		}
+		if w, h, err := d.ScreenshotSize(); err != nil || w != 1009 || h != 3000 {
+			t.Errorf("screenshot size %dx%d (%v)", w, h, err)
+		}
+	})
+	t.Run("mobile without a viewport meta tag", func(t *testing.T) {
+		freshTab(t, d, url+"/wide")
+		resizeAs(t, otherSession(t, d, d.page), 390, 844, 3, true)
+		time.Sleep(200 * time.Millisecond)
+		anyStep(t, d)
+		wantView(t, d, 390, 844)
+		wantScript(t, d, "innerWidth", "980")
+	})
+	t.Run("mobile with content wider than the screen", func(t *testing.T) {
+		freshTab(t, d, url+"/")
+		resizeAs(t, otherSession(t, d, d.page), 390, 844, 3, true)
+		anyStep(t, d)
+		openPage(t, d, url+"/over400")
+		for range 2 {
+			anyStep(t, d)
+			wantView(t, d, 390, 844)
+			wantScript(t, d, "outerWidth + ' ' + innerWidth + ' ' + matchMedia('(max-width: 399px)').matches", "390 400 true")
+		}
+		wantPNG(t, d, "1170x2532")
+	})
+	t.Run("a zoomed page with a scrollbar", func(t *testing.T) {
+		freshTab(t, d, url+"/tall")
+		other := otherSession(t, d, d.page)
+		resizeAs(t, other, 1000, 700, 1, false)
+		anyStep(t, d)
+		for _, scale := range []float64{2, 1} {
+			if err := (proto.EmulationSetPageScaleFactor{PageScaleFactor: scale}).Call(other); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			for range 2 {
+				anyStep(t, d)
+				wantView(t, d, 1000, 700)
+				wantScript(t, d, sizeAndRatio, "1000x700 r1")
+			}
+		}
+	})
+	// Less its scrollbars, the page is as large as its window.
+	t.Run("scrollbars near the window's size", func(t *testing.T) {
+		freshTab(t, d, url+"/tall")
+		other := otherSession(t, d, d.page)
+		resizeAs(t, other, 1200, 800, 1, false)
+		anyStep(t, d)
+		win := d.tabs[d.page.TargetID].window
+		for _, tc := range []struct {
+			path          string
+			wider, higher int
+			zoom          float64
+		}{
+			{"/tall", 15, 0, 1}, {"/tall", 14, -1, 1}, {"/tall", 15, 0, 2}, {"/scroll", 15, 15, 1},
+			{"/quirks", 15, 0, 1}, {"/quirks", 15, 15, 1},
+		} {
+			w, h := win.w+tc.wider, win.h+tc.higher
+			want := fmt.Sprintf("%dx%d r1", w, h)
+			openPage(t, d, url+tc.path)
+			resizeAs(t, other, w, h, 1, false)
+			if err := (proto.EmulationSetPageScaleFactor{PageScaleFactor: tc.zoom}).Call(other); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			for range 2 {
+				anyStep(t, d)
+				wantView(t, d, w, h)
+				wantScript(t, d, sizeAndRatio, want)
+			}
+			resizeAs(t, other, 1200, 800, 1, false)
+			anyStep(t, d)
+		}
+	})
+	t.Run("scrollbars", func(t *testing.T) {
+		freshTab(t, d, url+"/scroll")
+		resizeAs(t, otherSession(t, d, d.page), 1000, 700, 1, false)
+		anyStep(t, d)
+		wantView(t, d, 1000, 700)
+		wantPNG(t, d, "1000x700")
+	})
+}
+
+// F9 and F17.
+func TestViewport_Tabs(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	freshTab(t, d, url+"/")
+	first := d.page
+	resizeAs(t, otherSession(t, d, d.page), 1440, 900, 1, false)
+	anyStep(t, d)
+	freshTab(t, d, url+"/")
+	wantScript(t, d, sizeAndRatio, "390x844 r1")
+	wantScript(t, d, "first", "390")
+	wantView(t, d, 390, 844)
+	second := d.page
+	if err := d.makeCurrent(first); err != nil {
+		t.Fatal(err)
+	}
+	wantView(t, d, 1440, 900)
+	mustOK(t, "tapOnPoint", tapAt(d, "1171, 100"))
+	mustOK(t, "setOrientation", d.Execute(&flow.SetOrientationStep{BaseStep: flow.BaseStep{StepType: flow.StepSetOrientation}, Orientation: "LANDSCAPE"}))
+	if err := d.makeCurrent(second); err != nil {
+		t.Fatal(err)
+	}
+	wantScript(t, d, sizeAndRatio, "844x390 r1")
+	wantView(t, d, 844, 390)
+
+	t.Run("the window's own size", func(t *testing.T) {
+		w, h := script(t, d, "outerWidth"), script(t, d, "outerHeight")
+		var win pageSize
+		if _, err := fmt.Sscan(w, &win.w); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Sscan(h, &win.h); err != nil {
+			t.Fatal(err)
+		}
+		size := fmt.Sprintf("%dx%d", win.w, win.h)
+		freshTab(t, d, url+"/")
+		resizeAs(t, otherSession(t, d, d.page), win.w, win.h, 1, false)
+		anyStep(t, d)
+		wantPNG(t, d, size)
+		if tab := d.tabs[d.page.TargetID]; tab.sent.Mobile {
+			t.Error("taken for a mobile page")
+		}
+		ownViewport(t, d, viewport{W: win.w, H: win.h})
+		anyStep(t, d)
+		wantPNG(t, d, size)
+		if tab := d.tabs[d.page.TargetID]; tab.sent.Mobile || tab.adopted {
+			t.Errorf("%+v", tab)
+		}
+	})
+}
+
+// openPageWindow has the page open a window of its own and makes it current.
+func openPageWindow(t *testing.T, d *Driver, url string, before func(*rod.Page)) {
+	t.Helper()
+	known := map[proto.TargetTargetID]bool{}
+	pages, err := d.browser.Pages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pages {
+		known[p.TargetID] = true
+	}
+	if _, err := (proto.RuntimeEvaluate{Expression: fmt.Sprintf(`window.open(%q, '_blank', 'width=500,height=378'); 0`, url), UserGesture: true}).Call(d.page); err != nil {
+		t.Fatal(err)
+	}
+	for range 300 {
+		pages, err := d.browser.Pages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range pages {
+			if known[p.TargetID] {
+				continue
+			}
+			if res, err := p.Eval(`() => document.readyState + location.href`); err != nil || res.Value.Str() != "complete"+url {
+				continue
+			}
+			if before != nil {
+				before(p)
+			}
+			if err := d.makeCurrent(p); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the popup did not open")
+}
+
+// F10: windows the page opened itself.
+func TestViewport_Popups(t *testing.T) {
+	d, url := viewportBrowser(t, 1280, 800)
+	reset := func(t *testing.T) {
+		ownViewport(t, d, viewport{W: 1280, H: 800})
+		freshTab(t, d, url+"/")
+	}
+	turn := func(t *testing.T, to string) {
+		t.Helper()
+		mustOK(t, "setOrientation", d.Execute(&flow.SetOrientationStep{BaseStep: flow.BaseStep{StepType: flow.StepSetOrientation}, Orientation: to}))
+	}
+	t.Run("keeps its size", func(t *testing.T) {
+		reset(t)
+		openPageWindow(t, d, url+"/tall", nil)
+		size := script(t, d, `innerWidth + 'x' + innerHeight`)
+		if size == "1280x800" {
+			t.Fatal("the popup was given the session's viewport")
+		}
+		if r := tapAt(d, "1171, 100"); r.Success {
+			t.Error("a tap past the popup succeeded")
+		}
+		wantPNG(t, d, script(t, d, "document.documentElement.clientWidth")+"x3000")
+		wantScript(t, d, `innerWidth + 'x' + innerHeight`, size)
+		if tab := d.tabs[d.page.TargetID]; tab.sent != nil {
+			t.Errorf("the capture left metrics: %+v", tab.sent)
+		}
+		resizeAs(t, otherSession(t, d, d.page), 700, 600, 0, false)
+		wantPNG(t, d, "685x3000")
+		wantScript(t, d, `innerWidth + 'x' + innerHeight`, "700x600")
+	})
+	for _, tc := range []struct {
+		v   viewport
+		png string
+	}{{viewport{390, 844, 3, true}, "1170x2532"}, {viewport{1440, 900, 2, false}, "2880x1800"}} {
+		t.Run("emulated before it is current "+tc.png, func(t *testing.T) {
+			reset(t)
+			openPageWindow(t, d, url+"/", func(p *rod.Page) {
+				resizeAs(t, otherSession(t, d, p), tc.v.W, tc.v.H, tc.v.Ratio, tc.v.Mobile)
+				time.Sleep(200 * time.Millisecond)
+			})
+			wantPNG(t, d, tc.png)
+		})
+	}
+	for _, how := range []string{"setOwn", "setOrientation", "setOwn while emulated"} {
+		for _, detach := range []bool{false, true} {
+			t.Run(fmt.Sprintf("sized by the driver: %s, detach=%t", how, detach), func(t *testing.T) {
+				reset(t)
+				openPageWindow(t, d, url+"/", nil)
+				want := "1024x700"
+				switch how {
+				case "setOrientation":
+					turn(t, "LANDSCAPE")
+					want = "1280x800"
+				case "setOwn while emulated":
+					resizeAs(t, otherSession(t, d, d.page), 390, 844, 2, true)
+					fallthrough
+				default:
+					ownViewport(t, d, viewport{W: 1024, H: 700})
+				}
+				wantScript(t, d, sizeAndRatio, want+" r1")
+				other := otherSession(t, d, d.page)
+				resizeAs(t, other, 1440, 900, 1, false)
+				letGo(t, d, other, detach)
+				anyStep(t, d)
+				wantScript(t, d, sizeAndRatio, want+" r1")
+				wantPNG(t, d, want)
+			})
+		}
+	}
+	for _, tc := range []struct {
+		to       string
+		emulated bool
+		want     string
+	}{{"LANDSCAPE", false, "1280x800 r1"}, {"LANDSCAPE", true, "1280x800 r1"}, {"PORTRAIT", false, "800x1280 r1"}} {
+		t.Run(fmt.Sprintf("%s reaches the other tabs, emulated=%t", tc.to, tc.emulated), func(t *testing.T) {
+			for _, leave := range []string{"closeTab", "switchTab"} {
+				reset(t)
+				first := d.page
+				openPageWindow(t, d, url+"/", nil)
+				if tc.emulated {
+					resizeAs(t, otherSession(t, d, d.page), 390, 844, 1, false)
+				}
+				turn(t, tc.to)
+				wantScript(t, d, sizeAndRatio, tc.want)
+				if leave == "closeTab" {
+					mustOK(t, "closeTab", d.Execute(&flow.CloseTabStep{BaseStep: flow.BaseStep{StepType: flow.StepCloseTab}}))
+				}
+				if err := d.makeCurrent(first); err != nil {
+					t.Fatal(err)
+				}
+				wantScript(t, d, sizeAndRatio, tc.want)
+				freshTab(t, d, url+"/")
+				wantScript(t, d, sizeAndRatio, tc.want)
+			}
+		})
+	}
+}
+
+// F14: a busy page holds up neither the steps that do not need it nor a step
+// that leaves it.
+func TestViewport_ABusyPage(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	busy := func(ms int) {
+		if _, err := (proto.RuntimeEvaluate{Expression: fmt.Sprintf(`setTimeout(() => { for (const t = Date.now(); Date.now() - t < %d;); }, 0); 0`, ms)}).Call(d.page); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, step := range []flow.Step{
+		&flow.GetCookiesStep{BaseStep: flow.BaseStep{StepType: flow.StepGetCookies}},
+		&flow.SetLocationStep{BaseStep: flow.BaseStep{StepType: flow.StepSetLocation}, Latitude: "1", Longitude: "2"},
+		&flow.ResetPermissionsStep{BaseStep: flow.BaseStep{StepType: flow.StepResetPermissions}},
+	} {
+		freshTab(t, d, url+"/")
+		busy(3000)
+		start := time.Now()
+		mustOK(t, fmt.Sprintf("%T", step), d.Execute(step))
+		if took := time.Since(start); took > 1500*time.Millisecond {
+			t.Errorf("%T waited %s for the page", step, took)
+		}
+	}
+	// A download the page starts as soon as it stops being busy is caught.
+	freshTab(t, d, url+"/")
+	if _, err := (proto.RuntimeEvaluate{Expression: `setTimeout(() => { for (const t = Date.now(); Date.now() - t < 1000;); location.href = '/file' }, 0); 0`}).Call(d.page); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "waitForDownload", d.Execute(&flow.WaitForDownloadStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForDownload, TimeoutMs: 15000}, SaveTo: t.TempDir(), AssertFilename: "report.txt"}))
+
+	// Leaving a page waits for its loop to end, as before; following it adds
+	// at most its two short reads.
+	freshTab(t, d, url+"/")
+	other := otherSession(t, d, d.page)
+	resizeAs(t, other, 1440, 900, 1, false)
+	letGo(t, d, other, false)
+	busy(3000)
+	start := time.Now()
+	mustOK(t, "openLink", d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url + "/tall"}))
+	if took := time.Since(start); took > 6*time.Second {
+		t.Errorf("openLink away from a busy page took %s", took)
+	}
+	wantScript(t, d, sizeAndRatio, "390x844 r1")
+
+	// A wait on a page that misses the read ends by itself, not as a stall:
+	// 2.5 s busy and 5 s of waiting, within 2 s for the read, 5 s and 2 s.
+	freshTab(t, d, url+"/")
+	d.config.StallTimeout = 2 * time.Second
+	busy(2500)
+	gone := flow.Selector{Text: "Never there"}
+	r := d.Execute(&flow.WaitUntilStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitUntil, TimeoutMs: 5000}, Visible: &gone})
+	if r.Success || stallOf(r) != nil || d.stuckName() != "" {
+		t.Errorf("waitUntil on a busy page: %+v, stuck %q", r, d.stuckName())
+	}
+}
+
+// F11: a recording and a stream keep the size they started with, and one
+// started after the resize has the new size.
+func TestViewport_RecordingAndStreamAcrossAResize(t *testing.T) {
+	if _, err := findFFmpeg(); err != nil {
+		t.Skip(err)
+	}
+	ffprobe := requireFFprobe(t)
+	d, url := viewportBrowser(t, 390, 844)
+	dir := t.TempDir()
+	repaint := func() { // any colour but a green one
+		_ = script(t, d, `document.body.style.background = '#f' + Math.floor(Math.random() * 256).toString(16).padStart(2, '0')`)
+	}
+	stop := func(name string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if _, err := d.StopFrameRecording(path); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(ffprobe, "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatal(err)
+	}
+	repaint()
+	waitFrame(t, d, "any", func(image.Image, time.Time) bool { return true })
+	resizeAs(t, otherSession(t, d, d.page), 1440, 900, 1, false)
+	anyStep(t, d)
+	since, err := strconv.ParseFloat(script(t, d, `(() => {
+		const now = performance.timeOrigin + performance.now();
+		document.body.style.background = '#0f0';
+		document.body.style.height = '900px';
+		return now;
+	})()`), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turned := time.UnixMicro(int64(since * 1000))
+	waitFrame(t, d, "one of the green page", func(img image.Image, at time.Time) bool {
+		return at.After(turned) && isGreen(img, img.Bounds().Dx()/2, img.Bounds().Dy()/2)
+	})
+	if got := stop("across.mp4"); got != "390x844" {
+		t.Errorf("the recording across the resize is %s", got)
+	}
+	// Its last frame: the 1440x900 page fitted between black bars.
+	last := filepath.Join(dir, "last.png")
+	ffmpeg, _ := findFFmpeg()
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-sseof", "-0.3", "-i", filepath.Join(dir, "across.mp4"), "-vf", "reverse", "-frames:v", "1", last).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	img := readPNG(t, last)
+	if !isGreen(img, 20, 422) || !isGreen(img, 370, 422) || isGreen(img, 195, 100) || isGreen(img, 195, 740) {
+		t.Errorf("the resized page is not fitted whole into the frame: %s has %s", keepPicture(t, last),
+			colours(img, image.Pt(20, 422), image.Pt(370, 422), image.Pt(195, 100), image.Pt(195, 740)))
+	}
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatal(err)
+	}
+	repaint()
+	waitFrame(t, d, "any", func(image.Image, time.Time) bool { return true })
+	if got := stop("after.mp4"); got != "1440x900" {
+		t.Errorf("the recording after the resize is %s", got)
+	}
+
+	freshTab(t, d, url+"/")
+	session, err := d.Capture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := func() (*capture.Subscriber, string) {
+		t.Helper()
+		sub, err := session.Subscribe(capture.Options{FPS: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		for {
+			select {
+			case p, ok := <-sub.Packets():
+				if !ok {
+					t.Fatal(sub.Err())
+				}
+				if p.Kind == capture.VideoConfig {
+					// The rest is read, so the stream never waits on it.
+					go func() {
+						for range sub.Packets() {
+						}
+					}()
+					return sub, fmt.Sprintf("%dx%d", p.Video.Width, p.Video.Height)
+				}
+			case <-ctx.Done():
+				t.Fatal("no video within 20 s")
+			}
+		}
+	}
+	one, size := watch()
+	if size != "390x844" {
+		t.Errorf("the stream is %s", size)
+	}
+	resizeAs(t, otherSession(t, d, d.page), 1440, 900, 1, false)
+	anyStep(t, d)
+	two, size := watch()
+	if size != "390x844" {
+		t.Errorf("a viewer that joined after the resize got %s", size)
+	}
+	one.Close()
+	two.Close()
+	select {
+	case <-session.RunDone():
+	case <-time.After(20 * time.Second):
+		t.Fatal("the stream did not go idle")
+	}
+	three, size := watch()
+	defer three.Close()
+	if size != "1440x900" {
+		t.Errorf("the next stream is %s", size)
+	}
+}
+
+// waitFrame waits until ok accepts the running recording's last frame, given
+// with the time it was drawn. When none comes, it keeps the last one.
+func waitFrame(t *testing.T, d *Driver, want string, ok func(image.Image, time.Time) bool) {
+	t.Helper()
+	d.recMu.Lock()
+	r := d.rec
+	d.recMu.Unlock()
+	start, seen, name := time.Now(), 0, ""
+	var img image.Image
+	var at time.Time
+	for time.Since(start) < 20*time.Second {
+		r.mu.Lock()
+		n, err := len(r.frames), r.err
+		if n > 0 {
+			name, at = filepath.Join(r.dir, r.frames[n-1].file), r.frames[n-1].at
+		}
+		r.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > seen {
+			seen = n
+			frame, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if img, err = jpeg.Decode(bytes.NewReader(frame)); err != nil {
+				t.Fatal(err)
+			}
+			if ok(img, at) {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if img == nil {
+		t.Fatalf("the recording got no frame, want %s", want)
+	}
+	size := img.Bounds().Size()
+	t.Fatalf("the recording got no frame like %s: the last of %d, drawn at %s, is %s, %v, with %s",
+		want, seen, at.Format(time.StampMilli), keepPicture(t, name), size, colours(img, size.Div(2)))
+}
+
+// keepPicture copies a failed test's picture out of the test home, which is
+// removed when the tests end, and returns where it is.
+func keepPicture(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.CreateTemp(filepath.Dir(os.Getenv(testhome.EnvRoot)), "maestro-d-viewport-test-*"+filepath.Ext(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	return f.Name()
+}
+
+func isGreen(img image.Image, x, y int) bool {
+	r, g, b, _ := img.At(x, y).RGBA()
+	return g > 0xc000 && r < 0x5000 && b < 0x5000
+}
+
+// colours lists the colours of img at points.
+func colours(img image.Image, points ...image.Point) string {
+	var out []string
+	for _, p := range points {
+		r, g, b, _ := img.At(p.X, p.Y).RGBA()
+		out = append(out, fmt.Sprintf("#%02x%02x%02x at %d,%d", r>>8, g>>8, b>>8, p.X, p.Y))
+	}
+	return strings.Join(out, ", ")
+}
+
+func readPNG(t *testing.T, path string) image.Image {
+	t.Helper()
+	out, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}

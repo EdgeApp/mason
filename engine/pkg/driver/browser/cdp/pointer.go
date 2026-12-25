@@ -20,7 +20,8 @@ const dragPathMaxPx = 10
 // an element's point: (default its centre).
 func (d *Driver) pointerTarget(sel flow.Selector, timeoutMs int) (float64, float64, *core.ElementInfo, error) {
 	if sel.IsEmpty() {
-		x, y, err := core.ParsePointCoords(sel.Point, d.viewportW, d.viewportH)
+		w, h := d.view()
+		x, y, err := core.ParsePointCoords(sel.Point, w, h)
 		return float64(x), float64(y), nil, err
 	}
 	elem, info, err := d.findElement(sel, isOptional(sel.Optional), timeoutMs)
@@ -57,7 +58,8 @@ func (d *Driver) hoverOn(step *flow.HoverOnStep) *core.CommandResult {
 // point in moves of at most dragPathMaxPx pixels, paced by the step's
 // duration, and releases at the last.
 func (d *Driver) dragPath(step *flow.DragPathStep) *core.CommandResult {
-	path, err := core.ParsePath(step.Points, d.viewportW, d.viewportH)
+	w, h := d.view()
+	path, err := core.ParsePath(step.Points, w, h)
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("dragPath: %v", err))
 	}

@@ -123,12 +123,23 @@ type Driver struct {
 	clipboard     string
 	viewportW     int
 	viewportH     int
-	// maestro-d: viewMu guards page, viewportW and viewportH against a
-	// reader on another goroutine (a viewer's stream, capture.go): the
-	// steps that change them (setOrientation, openTab, switchTab,
-	// closeTab) write them under it, and that reader takes a snapshot
-	// (pageView). The flow's own goroutine reads them as before.
+	// maestro-d: viewportW and viewportH are the current view, the page's
+	// size as last followed (viewport.go). viewMu guards them and page:
+	// a viewer's goroutine (capture.go) reads all three and may follow the
+	// page too. The size is read through view and pageView only; the flow's
+	// own goroutine, the only one that changes page, reads page as before.
 	viewMu sync.RWMutex
+	// maestro-d: own is the session's own viewport, and tabs what each tab
+	// was last sent. followMu, a one-slot channel so that waiting for it can
+	// end, guards both. ownRatio, the browser's own pixel ratio, and
+	// tabFrame, how much larger a tab's window is than its content, are
+	// learned once, on the first tab.
+	own        viewport
+	tabs       map[proto.TargetTargetID]*tabView
+	followOnce sync.Once
+	followMu   chan struct{}
+	ownRatio   float64
+	tabFrame   *pageSize
 
 	// Dialog handling (maestro-d: jsdialog.go)
 	dialogs dialogTracker
@@ -274,17 +285,6 @@ func New(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("failed to create page: %w", err)
 	}
 
-	// Set viewport
-	err = page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
-		Width:  cfg.ViewportW,
-		Height: cfg.ViewportH,
-	})
-	if err != nil {
-		_ = browser.Close()
-		abandon()
-		return nil, fmt.Errorf("failed to set viewport: %w", err)
-	}
-
 	// Inject JS helper (persists across navigations)
 	_, err = page.EvalOnNewDocument(jsHelperCode)
 	if err != nil {
@@ -303,9 +303,16 @@ func New(cfg Config) (*Driver, error) {
 		findTimeoutMs: defaultFindTimeoutMs,
 		viewportW:     cfg.ViewportW,
 		viewportH:     cfg.ViewportH,
+		own:           viewport{W: cfg.ViewportW, H: cfg.ViewportH}, // maestro-d
 		stopCh:        make(chan struct{}),
 		tabLabels:     make(map[string]*rod.Page),
 		warnedFields:  make(map[string]bool),
+	}
+
+	// maestro-d: the session's viewport (viewport.go)
+	if err := d.firstView(page); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("failed to set viewport: %w", err)
 	}
 
 	prepareStallCapture(cfg.Headless) // maestro-d: build the window helper ahead of a stall
@@ -941,7 +948,8 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 // execute runs a single step.
 func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
-	defer d.beginStep(step)() // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
+	defer d.beginStep(step)()         // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
+	followed := d.followForStep(step) // maestro-d: the page's size may have changed (viewport.go)
 
 	var result *core.CommandResult
 	switch s := step.(type) {
@@ -1128,6 +1136,7 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		}
 	}
 
+	followed(result) // maestro-d
 	result.Duration = time.Since(start)
 	return result
 }
@@ -1138,26 +1147,23 @@ func (d *Driver) Screenshot() ([]byte, error) {
 		return nil, err
 	}
 	page, held := d.readPage()
-	data, err := pageScreenshot(page)
+	d.follow(page, viewportReadWait) // maestro-d: viewport.go; not while a dialog is held
+	data, err := d.pageScreenshot(page)
 	return data, heldDialogError("screenshot", held, err)
 }
 
-// pageScreenshot captures the whole page as a PNG and leaves the page's device
-// metrics as it found them.
+// pageScreenshot captures the whole page as a PNG, at the page's current
+// width, and leaves its device metrics as it found them (withContentLayout,
+// viewport.go). The caller has followed the page's viewport: a capture uses
+// the metrics this driver's session last sent, not the ones another DevTools
+// client set.
 //
-// Rod's full-page capture (page.Screenshot(true, …)) lays the page out at its
-// content size and then sets back the metrics this driver last sent, or
-// clears them. Chromium keeps one set of device metrics per page, which the
-// last CDP client to set them wins. So a test harness that resized or rescaled
-// the page on its own CDP session (a phone width, a pixel ratio of 2) found it
-// back at the attach size after every screenshot. Its own session could not
-// put it back either: Chromium skips a session's override when it equals
-// the one that session sent last.
-//
-// See withContentLayout for how the page is laid out for the capture.
-func pageScreenshot(page *rod.Page) ([]byte, error) {
+// Rod's full-page capture (page.Screenshot(true, …)) sets back the metrics
+// this driver last sent, or clears them, and so undid what another client
+// had set.
+func (d *Driver) pageScreenshot(page *rod.Page) ([]byte, error) {
 	var data []byte
-	err := withContentLayout(page, func() error {
+	err := d.withContentLayout(page, func() error {
 		shot, err := proto.PageCaptureScreenshot{}.Call(page)
 		if err != nil {
 			return err
@@ -1180,71 +1186,11 @@ func contentFits(metrics *proto.PageGetLayoutMetricsResult) bool {
 }
 
 // contentLayout is the device metrics that lay the page out at its content
-// size (width, height), keeping the rest of the metrics this driver last
-// sent (saved).
-func contentLayout(saved proto.EmulationSetDeviceMetricsOverride, width, height int) proto.EmulationSetDeviceMetricsOverride {
-	whole := saved
+// size (width, height), keeping the rest of the metrics the tab holds.
+func contentLayout(held proto.EmulationSetDeviceMetricsOverride, width, height int) proto.EmulationSetDeviceMetricsOverride {
+	whole := held
 	whole.Width, whole.Height = width, height
 	return whole
-}
-
-// restoredLayout is the device metrics that put the page back as it was
-// (width x height CSS pixels at pixel ratio ratio, as the page itself reported
-// them before the capture), keeping the rest of the metrics this driver last
-// sent (saved). The page's own figures are used, not saved's, because another
-// CDP client may have set them since.
-func restoredLayout(saved proto.EmulationSetDeviceMetricsOverride, width, height int, ratio float64) proto.EmulationSetDeviceMetricsOverride {
-	restored := saved
-	restored.Width, restored.Height = width, height
-	restored.DeviceScaleFactor = ratio
-	return restored
-}
-
-// withContentLayout runs fn with the page laid out as a whole-page screenshot
-// shows it: at its content size, unscrolled, with fixed elements where the
-// capture shows them.
-//
-// When the content fits the layout viewport (a fixed-height app screen, the
-// usual case), the page already is that layout, and fn runs with the device
-// metrics untouched. Otherwise the metrics are set to the content size for
-// fn, and then set back to the size and pixel ratio the page had before. Only
-// the mobile flag and screen size come from this driver's last metrics,
-// since a page cannot report them. A driver that never set metrics clears
-// them afterwards, as Rod does.
-func withContentLayout(page *rod.Page, fn func() error) error {
-	metrics, err := proto.PageGetLayoutMetrics{}.Call(page)
-	if err != nil {
-		return err
-	}
-	if metrics.CSSContentSize == nil {
-		return errors.New("failed to get css content size")
-	}
-	if contentFits(metrics) {
-		return fn()
-	}
-	before, err := page.Eval(`() => [innerWidth, innerHeight, devicePixelRatio]`)
-	if err != nil {
-		return err
-	}
-	was := before.Value.Arr()
-	if len(was) != 3 {
-		return fmt.Errorf("page size: got %d values", len(was))
-	}
-	saved := proto.EmulationSetDeviceMetricsOverride{}
-	hasSaved := page.LoadState(&saved)
-	whole := contentLayout(saved, int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height))
-	if err := page.SetViewport(&whole); err != nil {
-		return err
-	}
-	defer func() {
-		if !hasSaved {
-			_ = proto.EmulationClearDeviceMetricsOverride{}.Call(page)
-			return
-		}
-		restored := restoredLayout(saved, was[0].Int(), was[1].Int(), was[2].Num())
-		_ = page.SetViewport(&restored)
-	}()
-	return fn()
 }
 
 // LocateElement finds sel's element with its bounds where a screenshot shows
@@ -1256,6 +1202,7 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 	if err := d.stalledRead("locate element"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
+	d.follow(d.page, viewportReadWait) // maestro-d: viewport.go
 	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
 	if err != nil {
 		return nil, err
@@ -1274,6 +1221,7 @@ func (d *Driver) ScreenshotSize() (int, int, error) {
 	if err := d.stalledRead("screenshot size"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return 0, 0, err
 	}
+	d.follow(d.page, viewportReadWait) // maestro-d: viewport.go
 	metrics, err := proto.PageGetLayoutMetrics{}.Call(d.page)
 	if err != nil {
 		return 0, 0, err
@@ -1289,7 +1237,7 @@ func (d *Driver) ScreenshotSize() (int, int, error) {
 // the capture shows them. An element in an iframe is placed in the top frame.
 func (d *Driver) screenshotBounds(elem *rod.Element) (core.Bounds, error) {
 	var bounds core.Bounds
-	err := withContentLayout(d.page, func() error {
+	err := d.withContentLayout(d.page, func() error {
 		var err error
 		bounds, err = elementBounds(elem)
 		return err
@@ -1330,10 +1278,11 @@ func (d *Driver) Hierarchy() ([]byte, error) {
 	return json.Marshal(result.Nodes)
 }
 
-// GetState returns the current browser state.
+// GetState returns the current browser state. Its orientation is the view's
+// as last followed: it never waits on the page.
 func (d *Driver) GetState() *core.StateSnapshot {
 	orientation := "portrait"
-	if d.viewportW > d.viewportH {
+	if w, h := d.view(); w > h {
 		orientation = "landscape"
 	}
 	return &core.StateSnapshot{
@@ -1342,14 +1291,16 @@ func (d *Driver) GetState() *core.StateSnapshot {
 	}
 }
 
-// GetPlatformInfo returns platform information.
+// GetPlatformInfo returns platform information, with the view's size as last
+// followed.
 func (d *Driver) GetPlatformInfo() *core.PlatformInfo {
+	w, h := d.view()
 	return &core.PlatformInfo{
 		Platform:     "web",
 		DeviceName:   "Chrome",
 		IsSimulator:  true,
-		ScreenWidth:  d.viewportW,
-		ScreenHeight: d.viewportH,
+		ScreenWidth:  w,
+		ScreenHeight: h,
 	}
 }
 
