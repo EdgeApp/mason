@@ -26,6 +26,8 @@
 // V5 resizes the page with setViewport from the client, REST, the CLI and a
 // flow, each followed by the tap and the screenshot. A bad value answers
 // USAGE and changes nothing.
+// V6 opens the page with --browser-arg twice: the page has the user agent and the
+// window size it names. The profile's flag is USAGE.
 //
 // Every action is printed as a `$ ` line followed by what it returned. The
 // script leaves resized-page.png and recording-across-resize.mp4 in the
@@ -488,6 +490,35 @@ const scenarios: Record<string, () => Promise<void>> = {
       assert.equal(error?.code, 'USAGE')
     }
     assert.equal(await readPage(), '1440x900 at ratio 1')
+  },
+
+  V6: async () => {
+    // A command on a device that is not attached attaches it first.
+    const openWith = async (...args: string[]): Promise<string> => {
+      const argv = ['device', DEVICE, 'openLink', pageURL, '-p', 'web', ...args]
+      show(`mason ${argv.join(' ')} -n ${DAEMON}`)
+      try {
+        return (await run(bin, [...argv, '-n', DAEMON])).stdout.trim()
+      } catch (err) {
+        const { code, stderr } = err as { code: number; stderr: string }
+        return `exit ${code}: ${stderr.trim()}`
+      }
+    }
+    const refused = await openWith('--browser-arg=--user-data-dir=/x')
+    console.log(`  ${refused}`)
+    assert.match(refused, /^exit 2: .*--user-data-dir/)
+    const opened = await openWith(
+      '--browser-arg=--user-agent=Viewport/1.0',
+      '--browser-arg=--window-size=1440,900',
+    )
+    console.log(`  ${opened}`)
+    assert.match(opened, /openLink/)
+    dev = await mason.attach({ device: DEVICE })
+    const { data } = await dev.evalBrowserScript({
+      script: "return navigator.userAgent + ', outerWidth ' + outerWidth",
+    })
+    console.log(`  the page: ${data}`)
+    assert.equal(data, 'Viewport/1.0, outerWidth 1440')
   },
 }
 

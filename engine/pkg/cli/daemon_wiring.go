@@ -261,6 +261,11 @@ func daemonNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) (c
 		}
 		rc.Capabilities = caps
 	}
+	args, err := attachBrowserArgs(cfg.Extra) // maestro-d
+	if err != nil {
+		return nil, daemon.DriverInfo{}, nil, err
+	}
+	rc.BrowserArgs = args
 	rc.Context = ctx
 	driver, cleanup, err := CreateDriver(rc)
 	if errors.Is(err, errAttachInterrupted) {

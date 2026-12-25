@@ -661,7 +661,8 @@ export interface AttachOptions {
   /** Base directory for relative paths in steps. */
   flowDir?: string
   /**
-   * Driver-specific extras: headed, browser, windowSize, userDataDir, androidTcpForward, capsFile, newCommandTimeout.
+   * Driver-specific extras: headed, browser, windowSize, browserArgs, userDataDir, androidTcpForward, capsFile, newCommandTimeout.
+   * browserArgs is a list of flags for the browser, each `--name` or `--name=value`; a remote caller cannot set it.
    * A hub refuses capsFile, driver appium and appiumUrl as FORBIDDEN: Appium attaches only over the unix socket.
    */
   extra?: Record<string, unknown>
