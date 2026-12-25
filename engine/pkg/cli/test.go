@@ -188,6 +188,7 @@ Examples:
 			Usage:   "Browser viewport as WxH, e.g. 390x844 (web only, default 1280x800). Lets one suite run against phone, tablet and desktop breakpoints.",
 			EnvVars: []string{"MAESTRO_WINDOW_SIZE"},
 		},
+		browserArgFlag, // maestro-d
 
 		// Driver settings
 		&cli.IntFlag{
@@ -558,6 +559,9 @@ type RunConfig struct {
 	Browser     string // chrome, chromium, or path to binary (web only)
 	UserDataDir string // Persistent Chrome profile directory (web only)
 	WindowSize  string // Browser viewport as WxH (web only, empty = 1280x800)
+	// maestro-d: BrowserArgs are extra flags for the browser, each --name or
+	// --name=value (web only).
+	BrowserArgs []string
 	// StallTimeout is how long a browser command may run past its own
 	// waits before it is a stall (web only; zero = the driver's 60 s).
 	StallTimeout time.Duration
@@ -749,6 +753,10 @@ func runTest(c *cli.Context) error {
 	if err != nil {
 		return common.FinishErr(err, false)
 	}
+	browserArgs := browserArgsOf(c) // maestro-d
+	if err := checkBrowserArgs(browserArgs); err != nil {
+		return common.FinishErr(err, false)
+	}
 	if remote != nil {
 		target := remote.targetFlag()
 		if videoMode != videoNever {
@@ -763,6 +771,9 @@ func runTest(c *cli.Context) error {
 			if c.IsSet(flag) {
 				return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--%s is unavailable with test %s", flag, target), false)
 			}
+		}
+		if len(browserArgs) > 0 {
+			return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--browser-arg is unavailable with test %s", target), false)
 		}
 	}
 
@@ -856,6 +867,7 @@ func runTest(c *cli.Context) error {
 		Browser:            getString("browser"),
 		UserDataDir:        getString("user-data-dir"),
 		WindowSize:         getString("window-size"),
+		BrowserArgs:        browserArgs,
 		Platform:           getString("platform"),
 		Devices:            parseDevices(getString("device")),
 		Verbose:            getBool("verbose"),

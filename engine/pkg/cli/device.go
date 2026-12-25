@@ -224,6 +224,7 @@ func buildDeviceRunConfig(c *cli.Context) (*RunConfig, error) {
 		Browser:            getString("browser"),
 		UserDataDir:        getString("user-data-dir"),
 		WindowSize:         getString("window-size"),
+		BrowserArgs:        browserArgsOf(c),
 		Platform:           getString("platform"),
 		Devices:            parseDevices(getString("device")),
 		Driver:             getString("driver"),
