@@ -604,6 +604,81 @@ describe('Master web API: the pages’ reads', function () {
     }
   })
 
+  it('U13.26i GET /api/v2/projects/:slug/masonfile with no kept copy reads the file the commit has from the mirror', async () => {
+    const runtime = master.master!
+    const db = runtime.database.db
+    const read = async (slug: string, commit: string): Promise<Reply> =>
+      await get(
+        `/api/v2/projects/${slug}/masonfile?commit=${commit}`,
+        as('developer'),
+      )
+    // The copy a run kept, and the same text once a restore has left it out.
+    const commits = (
+      await get('/api/v2/projects/reads/masonfile/commits', as('developer'))
+    ).json as Array<{ sha: string; branch: string }>
+    const built = commits.find((commit) => commit.branch === 'master')!.sha
+    const before = (await read('reads', built)).json
+    const key = `${runtime.projects.get('reads').id}:${built}`
+    const row = db.prepare('SELECT * FROM masonfiles WHERE key=?').get(key)!
+    db.prepare('DELETE FROM masonfiles WHERE key=?').run(key)
+    try {
+      assert.deepEqual((await read('reads', built)).json, before)
+    } finally {
+      db.prepare(
+        `INSERT INTO masonfiles(${Object.keys(row).join(',')}) VALUES(${Object.keys(
+          row,
+        )
+          .map(() => '?')
+          .join(',')})`,
+      ).run(...Object.values(row))
+    }
+
+    const repo = f.c.repo('fixtures/names')
+    const js = repo.commit({ 'Masonfile.js': '// js' })
+    const both = repo.commit({ 'Masonfile.ts': '// ts' })
+    const neither = repo.commit({
+      'Masonfile.ts': null,
+      'Masonfile.js': null,
+      'ci/build.ts': '// entry',
+    })
+    for (const [slug, entrypoint] of [
+      ['named', undefined],
+      ['entered', 'ci/build.ts'],
+    ] as const)
+      runtime.saveProject(localOperator, slug, {
+        repository: repo.url,
+        rules: [{ pattern: '**', mode: 'request' }],
+        ...(entrypoint == null ? {} : { entrypoint }),
+      })
+    for (const [slug, commit, file, text] of [
+      ['named', js, 'Masonfile.js', '// js'],
+      ['named', both, 'Masonfile.ts', '// ts'],
+      ['entered', neither, 'ci/build.ts', '// entry'],
+    ] as const) {
+      const reply = await read(slug, commit)
+      assert.deepEqual(shape(asMasonfileText, reply.json), {
+        commit,
+        file,
+        text,
+      })
+    }
+    for (const [slug, commit, error] of [
+      [
+        'named',
+        neither,
+        'Neither Masonfile.ts nor Masonfile.js is in that commit.',
+      ],
+      ['entered', js, 'ci/build.ts is not in that commit.'],
+    ] as const) {
+      const reply = await read(slug, commit)
+      assert.deepEqual([reply.status, reply.json], [404, { error }])
+    }
+    // A commit the mirror cannot fetch says so, not that it has no Masonfile.
+    const unknown = await read('named', '0'.repeat(40))
+    assert.equal(unknown.status, 404)
+    assert.doesNotMatch(unknown.json.error, /is(?: not)? in that commit/)
+  })
+
   it('GET /api/v2/account: the person’s own record; a key has none', async () => {
     await matrix('/api/v2/account', roles)
     const account = shape(

@@ -3,8 +3,6 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
-  createHmac,
-  hkdfSync,
   randomBytes,
 } from 'node:crypto'
 import {
@@ -18,9 +16,23 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { privateDirectory } from '../config.js'
 import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
+import {
+  assembleParts,
+  BadBackup,
+  decodeManifest,
+  encodeManifest,
+  integrityError,
+  isBadBackup,
+  MANIFEST_FILE,
+  runDigest,
+  splitSnapshot,
+  type BackupManifest,
+  type BackupPart,
+} from './backupParts.js'
 import { restoreIdentity } from './identity.js'
 import type { MasterDatabase } from './database.js'
 import { generateSshKey, githubRepositoryName, gitReason } from './github.js'
@@ -176,20 +188,21 @@ export function seal(key: Buffer, plain: Buffer): Buffer {
 /** Decrypts a snapshot; a wrong key or a changed byte fails authentication. */
 export function open(key: Buffer, sealed: Buffer): Buffer {
   if (sealed.length < MAGIC.length + 28 || !sealed.subarray(0, 8).equals(MAGIC))
-    throw new Error('Not a Mason backup')
+    throw new BadBackup('Not a Mason backup')
   const nonce = sealed.subarray(8, 20)
   const tag = sealed.subarray(sealed.length - 16)
   const decipher = createDecipheriv('aes-256-gcm', key, nonce)
   decipher.setAAD(AAD)
   decipher.setAuthTag(tag)
+  // GCM's last block is empty: `final` only authenticates.
+  const plain = decipher.update(sealed.subarray(20, sealed.length - 16))
   try {
-    return Buffer.concat([
-      decipher.update(sealed.subarray(20, sealed.length - 16)),
-      decipher.final(),
-    ])
+    decipher.final()
   } catch {
-    throw new Error('The backup key does not open this backup')
+    plain.fill(0)
+    throw new BadBackup('The backup key does not open this backup')
   }
+  return plain
 }
 
 /** Reads a backup key as an administrator stores it. */
@@ -204,145 +217,18 @@ export function parseBackupKey(text: string): Buffer {
 export const formatBackupKey = (key: Buffer): string =>
   KEY_PREFIX + key.toString('base64url')
 
-/**
- * What the content digest leaves out: the backup's own bookkeeping, what a
- * restore clears, columns that only record when something was last looked
- * at, and what a worker reports of itself; an idle master rewrites them, and
- * a newly paired worker's first report adds them, without changing what a
- * restore brings back.
- */
-export const DIGEST_LEAVES_OUT: {
-  tables: readonly string[]
-  rows: Readonly<
-    Record<string, { column: string; values: readonly (string | null)[] }>
-  >
-  columns: Readonly<Record<string, readonly string[]>>
-} = {
-  // The backup's own record, and what a restore clears: sessions and
-  // lockouts belong to the master that made them.
-  tables: ['backup_runs', 'master_sessions', 'sign_in_failures'],
-  rows: {
-    meta: {
-      column: 'key',
-      values: ['backup_reminded_at', 'backup_due_at', 'backup_untried_key'],
-    },
-    // A worker that is not quarantined has nothing in its row but what it
-    // reports, so its first report after pairing changes nothing; a
-    // quarantine set or cleared does.
-    worker_inventory: { column: 'quarantine', values: [null] },
-  },
-  columns: {
-    // Written on every repository poll.
-    automatic_branches: ['last_checked'],
-    // Written on every reconnect.
-    nodes: ['last_seen'],
-    // Rewritten whole on every connect and report; its free disk is exact
-    // bytes, and the worker reports it again on its next connect.
-    worker_inventory: ['inventory', 'updated'],
-    // A test Space's size, measured every hour; a restored master measures
-    // again on its first pass.
-    test_storage: ['bytes', 'measured_at'],
-    // What a UDM conditioner's 60 s health poll rewrites.
-    conditioners: ['last_seen', 'version', 'interfaces', 'last_error'],
-  },
+/** A day's backup in `daily/`: a directory of parts, or one file with the whole database. */
+const DAILY = /^daily\/(\d{4}-\d{2}-\d{2})(?:\.enc)?$/
+/** At most this many files or index entries are named in one git command. */
+const GIT_BATCH = 200
+function batches<T>(list: readonly T[]): T[][] {
+  const out: T[][] = []
+  for (let at = 0; at < list.length; at += GIT_BATCH)
+    out.push(list.slice(at, at + GIT_BATCH))
+  return out
 }
-
-const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`
-
-/**
- * A keyed HMAC-SHA-256 of a snapshot's rows: every table in name order,
- * its name and columns, then every row in primary-key order (all columns
- * for a table with no declared key, whose rowids `VACUUM` may renumber),
- * each value as a type tag and a length-prefixed byte string. The key is
- * derived from the backup key, so the digest tells nothing about the data.
- */
-export function contentDigest(file: string, key: Buffer): string {
-  const hmac = createHmac(
-    'sha256',
-    Buffer.from(
-      hkdfSync('sha256', key, Buffer.alloc(0), 'mason-backup-digest-v1', 32),
-    ),
-  )
-  const length = Buffer.alloc(8)
-  const feed = (tag: number, bytes: Uint8Array): void => {
-    length.writeBigUInt64BE(BigInt(bytes.length))
-    hmac.update(Buffer.from([tag]))
-    hmac.update(length)
-    hmac.update(bytes)
-  }
-  const text = (value: string): void => feed(3, Buffer.from(value, 'utf8'))
-  const db = new DatabaseSync(file, { readOnly: true })
-  try {
-    const tables = (
-      db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
-        )
-        .all() as Array<{ name: string }>
-    )
-      .map((row) => row.name)
-      .filter((name) => !DIGEST_LEAVES_OUT.tables.includes(name))
-    for (const table of tables) {
-      const info = db
-        .prepare(`PRAGMA table_info(${quoted(table)})`)
-        .all() as Array<{ name: string; pk: number }>
-      const leftOut = DIGEST_LEAVES_OUT.columns[table] ?? []
-      const columns = info
-        .map((column) => column.name)
-        .filter((name) => !leftOut.includes(name))
-      const keys = info
-        .filter((column) => column.pk > 0)
-        .sort((a, b) => a.pk - b.pk)
-        .map((column) => column.name)
-      const order = keys.length > 0 ? keys : columns
-      const rows = DIGEST_LEAVES_OUT.rows[table]
-      text(table)
-      feed(1, Buffer.from(String(columns.length)))
-      for (const column of columns) text(column)
-      const select = db.prepare(
-        `SELECT ${columns.map(quoted).join(',')} FROM ${quoted(table)}` +
-          (rows == null
-            ? ''
-            : ` WHERE NOT (${rows.values.map(() => `${quoted(rows.column)} IS ?`).join(' OR ')})`) +
-          ` ORDER BY ${order.map(quoted).join(',')}`,
-      )
-      select.setReadBigInts(true)
-      select.setReturnArrays(true)
-      for (const row of select.iterate(...(rows?.values ?? [])) as Iterable<
-        unknown[]
-      >)
-        for (const value of row) {
-          if (value == null) feed(0, Buffer.alloc(0))
-          else if (typeof value === 'bigint')
-            feed(1, Buffer.from(value.toString()))
-          else if (typeof value === 'number') {
-            const real = Buffer.alloc(8)
-            real.writeDoubleBE(value)
-            feed(2, real)
-          } else if (typeof value === 'string') text(value)
-          else feed(4, value as Uint8Array)
-        }
-      // Ends the table, so its rows never run into the next table's name.
-      feed(5, Buffer.alloc(0))
-    }
-  } finally {
-    db.close()
-  }
-  return hmac.digest('hex')
-}
-
-/** A daily snapshot's file name. */
-const DAILY_FILE = /^\d{4}-\d{2}-\d{2}\.enc$/
 /** Commits of the backup branch each backup fetches, without their files. */
 export const CLONE_DEPTH = 5
-
-/** The `YYYY-MM-DD.enc` files of a `daily/` directory, oldest first. */
-function dailyFiles(daily: string): string[] {
-  if (!existsSync(daily)) return []
-  return readdirSync(daily)
-    .filter((name) => DAILY_FILE.test(name))
-    .sort()
-}
 
 const dayOf = (time: number): string =>
   new Date(time).toISOString().slice(0, 10)
@@ -441,6 +327,26 @@ function refusedByRemote(error: unknown): boolean {
 /** A backup carrying a change that was not pushed; its message is git's reason. */
 export class BackupFailed extends Error {}
 
+/** A part as the branch holds it, which `backup_parts` records. */
+interface PushedPart {
+  path: string
+  digest: string
+  /** Its git blob. */
+  blob: string
+  /** The SHA-256 of the sealed file, which the manifest names. */
+  sha256: string
+}
+
+/** What one backup pushes. */
+interface BackupContents {
+  key: Buffer
+  /** When the backup started, which its manifest says. */
+  createdAt: number
+  parts: readonly BackupPart[]
+  /** The parts sealed so far, which a retry of the push uses again. */
+  sealed: Map<string, Buffer>
+}
+
 /** A change that failed on the snapshot copy, before anything was pushed. */
 class MutationFailed extends Error {
   constructor(override readonly cause: unknown) {
@@ -449,9 +355,11 @@ class MutationFailed extends Error {
 }
 
 /**
- * The encrypted backup: a `VACUUM INTO` snapshot sealed with
- * AES-256-GCM under the backup key, committed as `latest.enc` and
- * `daily/YYYY-MM-DD.enc` to the backup repository and pushed from a
+ * The encrypted backup: a `VACUUM INTO` snapshot split into parts
+ * (`backupParts.ts`), each sealed with AES-256-GCM under the backup key,
+ * committed under `latest/` and `daily/YYYY-MM-DD/` to the backup
+ * repository. A part whose rows did not change keeps the file the branch
+ * already has, so a push uploads only what changed. It is pushed from a
  * throwaway shallow clone that is deleted after the push. The first
  * backup of each month replaces the branch with one orphan commit and
  * force-pushes it, refusing when the branch holds a commit the master did
@@ -509,7 +417,7 @@ export class Backups {
       git?: Git
       /** Push attempts with each credential (the deploy key, then the GitHub connection) before it is given up. */
       attempts?: number
-      /** The content digest; tests replace it. */
+      /** The digest of the whole contents; tests replace it. */
       digest?: (file: string, key: Buffer) => string
       /** The timers scheduled backups wait on; `setTimeout` by default. */
       timers?: BackupTimers
@@ -1039,6 +947,7 @@ export class Backups {
     if (setting == null) throw new Error('Backups are not configured')
     let work: string | undefined
     let id: number
+    const startedAt = this.now()
     try {
       privateDirectory(this.options.scratch)
       work = mkdtempSync(path.join(this.options.scratch, 'backup-'))
@@ -1048,7 +957,7 @@ export class Backups {
           .prepare(
             "INSERT INTO backup_runs(started_at,status) VALUES(?,'running')",
           )
-          .run(this.now()).lastInsertRowid,
+          .run(startedAt).lastInsertRowid,
       )
     } catch (error) {
       // No run could be recorded (a full scratch disk, a locked database):
@@ -1068,11 +977,12 @@ export class Backups {
     }
     let attempts = 0
     let failure: Error | undefined
-    let plain: Buffer | undefined
+    const parts: BackupPart[] = []
     let digest: string | undefined
     let unchanged = false
     try {
-      ;({ plain, digest } = this.snapshot(work, mutate))
+      const key = this.key()
+      digest = await this.snapshot(work, key, parts, mutate)
       const attempt = (): void => {
         attempts++
       }
@@ -1105,12 +1015,19 @@ export class Backups {
         }
       }
       if (!unchanged) {
-        const sealed = seal(this.key(), plain)
-        // The branch's head as this master last pushed or saw it.
+        const contents: BackupContents = {
+          key,
+          createdAt: startedAt,
+          parts,
+          sealed: new Map(),
+        }
+        // The branch's head as this master last pushed or saw it. A run
+        // with no digest says nothing of who wrote the branch: a restore
+        // leaves one for the backup it opened, without checking its authors.
         const known = (
           this.db
             .prepare(
-              "SELECT commit_sha FROM backup_runs WHERE status IN ('succeeded','unchanged') AND commit_sha IS NOT NULL ORDER BY id DESC LIMIT 1",
+              "SELECT commit_sha FROM backup_runs WHERE status IN ('succeeded','unchanged') AND commit_sha IS NOT NULL AND content_digest IS NOT NULL ORDER BY id DESC LIMIT 1",
             )
             .get() as { commit_sha: string } | undefined
         )?.commit_sha
@@ -1118,22 +1035,25 @@ export class Backups {
           setting,
           work,
           async (access) =>
-            await this.commit(setting, access.url, access.env, sealed, known),
+            await this.commit(setting, access.url, access.env, contents, known),
           attempt,
         )
-        this.db
-          .prepare(
-            "UPDATE backup_runs SET status='succeeded',finished_at=?,kind=?,commit_sha=?,attempts=?,auth=?,content_digest=? WHERE id=?",
-          )
-          .run(
-            this.now(),
-            pushed.value.kind,
-            pushed.value.commit,
-            attempts,
-            pushed.auth,
-            digest ?? null,
-            id,
-          )
+        this.options.master.transaction(() => {
+          this.db
+            .prepare(
+              "UPDATE backup_runs SET status='succeeded',finished_at=?,kind=?,commit_sha=?,attempts=?,auth=?,content_digest=? WHERE id=?",
+            )
+            .run(
+              this.now(),
+              pushed.value.kind,
+              pushed.value.commit,
+              attempts,
+              pushed.auth,
+              digest ?? null,
+              id,
+            )
+          this.recordParts(pushed.value.parts)
+        })
       }
     } catch (error) {
       // The change failed on the copy: not a failed backup, so no run is kept.
@@ -1154,7 +1074,7 @@ export class Backups {
           id,
         )
     } finally {
-      plain?.fill(0)
+      for (const part of parts) part.plain.fill(0)
       this.dropWork(work)
       // Runs beyond the last hundred are not kept, but for the last push,
       // whose digest and commit the next backup compares against.
@@ -1292,14 +1212,19 @@ export class Backups {
   }
 
   /**
-   * A consistent snapshot, with `mutate` applied to the copy, and its
-   * content digest (none when the digest fails, which counts as changed);
-   * the plaintext file is removed at once.
+   * Takes a consistent snapshot, with `mutate` applied to the copy, and adds
+   * its parts to `parts`; the plaintext file is removed at once. The
+   * snapshot is taken in the caller's turn, and the event loop runs while
+   * the copy is read, so an edit made meanwhile waits for the next backup.
+   * Returns the content digest, undefined when a test's own fails, which
+   * counts as changed.
    */
-  private snapshot(
+  private async snapshot(
     work: string,
+    key: Buffer,
+    parts: BackupPart[],
     mutate?: BackupMutation,
-  ): { plain: Buffer; digest: string | undefined } {
+  ): Promise<string | undefined> {
     const file = path.join(work, 'snapshot.sqlite')
     this.db.prepare('VACUUM INTO ?').run(file)
     try {
@@ -1317,16 +1242,26 @@ export class Backups {
           copy.close()
         }
       }
-      let digest: string | undefined
+      for await (const part of splitSnapshot(file, key)) parts.push(part)
+      if (this.options.digest == null) return runDigest(parts, key)
       try {
-        digest = (this.options.digest ?? contentDigest)(file, this.key())
+        return this.options.digest(file, key)
       } catch {
-        digest = undefined
+        return undefined
       }
-      return { plain: readFileSync(file), digest }
     } finally {
       rmSync(file, { force: true })
     }
+  }
+
+  /** Records the parts of the push that just succeeded, in place of the last one's. */
+  private recordParts(parts: readonly PushedPart[]): void {
+    this.db.exec('DELETE FROM backup_parts')
+    const insert = this.db.prepare(
+      'INSERT INTO backup_parts(path,digest,blob,sha256) VALUES(?,?,?,?)',
+    )
+    for (const part of parts)
+      insert.run(part.path, part.digest, part.blob, part.sha256)
   }
 
   private gitBase(): NodeJS.ProcessEnv {
@@ -1421,24 +1356,24 @@ export class Backups {
   /**
    * Pushes one backup from a throwaway clone: a shallow fetch of the
    * branch's last `CLONE_DEPTH` commits without their files, a tree built in
-   * the index from the branch's tree with `latest.enc` and today's daily
-   * file replaced, a commit and a push. The clone is deleted whether the
+   * the index from the branch's tree with `latest/` and today's directory
+   * replaced, a commit and a push. The clone is deleted whether the
    * push succeeded or not, so nothing of the repository stays on disk.
    */
   private async commit(
     setting: BackupSetting,
     url: string,
     env: NodeJS.ProcessEnv,
-    sealed: Buffer,
+    contents: BackupContents,
     known: string | undefined,
-  ): Promise<{ kind: string; commit: string }> {
+  ): Promise<{ kind: string; commit: string; parts: PushedPart[] }> {
     const git = timed(this.options.git ?? realGit)
     this.dropLegacyClone()
     privateDirectory(this.options.scratch)
     const repo = mkdtempSync(path.join(this.options.scratch, 'backup-clone-'))
     this.ownWork.add(repo)
     try {
-      return await this.commitIn(repo, git, setting, url, env, sealed, known)
+      return await this.commitIn(repo, git, setting, url, env, contents, known)
     } finally {
       this.dropWork(repo)
     }
@@ -1464,7 +1399,12 @@ export class Backups {
       remote,
     )
     if (listed.split('\n').some((line) => line.startsWith('?'))) return
-    if (!(await g('ls-tree', remote)).includes(' blob ')) return
+    if (
+      !(
+        await g('ls-tree', '-r', remote, '--', 'latest', 'latest.enc')
+      ).includes(' blob ')
+    )
+      return
     this.filterWarned = true
     ;(this.options.log ?? console.log)(
       'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the snapshots in its last commits; allow it on the server with git config uploadpack.allowFilter true',
@@ -1515,9 +1455,9 @@ export class Backups {
     setting: BackupSetting,
     url: string,
     env: NodeJS.ProcessEnv,
-    sealed: Buffer,
+    contents: BackupContents,
     known: string | undefined,
-  ): Promise<{ kind: string; commit: string }> {
+  ): Promise<{ kind: string; commit: string; parts: PushedPart[] }> {
     await git(['init', '-q'], { cwd: repo, env })
     // Commits carry the master's clock, which also decides each month's orphan.
     const date = `@${Math.floor(this.now() / 1000)} +0000`
@@ -1604,37 +1544,58 @@ export class Backups {
     // Start from the branch's files, or none, in the index alone: the
     // snapshots it names stay on the remote.
     await g('read-tree', ...(remote == null ? ['--empty'] : [remote]))
-    writeFileSync(path.join(repo, 'latest.enc'), sealed, { mode: 0o600 })
-    const blob = (await g('hash-object', '-w', 'latest.enc')).trim()
+    const pushed = await this.stored(g, repo, contents, remote)
     const today = dayOf(this.now())
-    // Keep 30 days back from today's file, and, when the window's first
-    // day has no file of its own, the newest file before them: it holds the
+    // One line per day: the branch's files grow with their parts, its days do not.
+    const days =
+      remote == null
+        ? []
+        : (await g('ls-tree', '--name-only', remote, 'daily/'))
+            .split('\n')
+            .filter((name) => DAILY.test(name))
+            .map((name) => ({ name, day: DAILY.exec(name)![1]! }))
+    // Keep 30 days back from today's backup, and, when the window's first
+    // day has none of its own, the newest one before them: it holds the
     // contents for the quiet days the window starts with.
     const oldest = dayOf(this.now() - DAILY_DAYS * DAY)
-    const files = (await g('ls-files', '--', 'daily/'))
-      .split('\n')
-      .map((line) => line.slice('daily/'.length))
-      .filter((name) => DAILY_FILE.test(name))
-      .sort()
-    const older = files.filter((name) => name.slice(0, 10) < oldest)
-    const covered = files.includes(`${oldest}.enc`)
-    const dropped = (covered ? older : older.slice(0, -1)).map(
-      (name) => `daily/${name}`,
+    const covering = days.some(({ day }) => day === oldest)
+      ? oldest
+      : days
+          .map(({ day }) => day)
+          .filter((day) => day < oldest)
+          .sort()
+          .at(-1)
+    const expired = days
+      .filter(({ day }) => day < oldest && day !== covering)
+      .map(({ name }) => name)
+    // What goes is named by directory, so a table that shrank or a day of
+    // many parts leaves nothing behind.
+    if (remote != null)
+      await g(
+        'rm',
+        '-r',
+        '-q',
+        '-f',
+        '--cached',
+        '--ignore-unmatch',
+        '--',
+        'latest',
+        'latest.enc',
+        `daily/${today}`,
+        `daily/${today}.enc`,
+        ...expired,
+      )
+    const entries = ['latest', `daily/${today}`].flatMap((place) =>
+      pushed.files.map(({ path: name, blob }) => [
+        '--cacheinfo',
+        `100644,${blob},${place}/${name}`,
+      ]),
     )
-    // One index update: the snapshot as latest.enc and today's file, and
-    // the files past the window gone.
-    await g(
-      'update-index',
-      '--add',
-      '--cacheinfo',
-      `100644,${blob},latest.enc`,
-      '--cacheinfo',
-      `100644,${blob},daily/${today}.enc`,
-      ...(dropped.length === 0 ? [] : ['--force-remove', '--', ...dropped]),
-    )
+    for (const batch of batches(entries))
+      await g('update-index', '--add', ...batch.flat())
     const message = `Mason backup ${new Date(this.now()).toISOString()}`
     // A month's new history has no parent to tell git that the remote holds
-    // the daily files it carries. Pushed thin from a shallow clone, it is
+    // the backups it carries. Pushed thin from a shallow clone, it is
     // sent against the head's tree (git marks the trees of a shallow push's
     // remote tips as already there), so those files are neither sent nor
     // fetched; the head is made the clone's shallow edge for that, also when
@@ -1646,7 +1607,7 @@ export class Backups {
     // a day the head already holds. That base comes from the head with its
     // files, into a side repository this clone borrows objects from: one
     // fetched lazily for the push would be refused on protocol v0.
-    if (orphan && remote != null && files.includes(`${today}.enc`)) {
+    if (orphan && remote != null && days.some(({ day }) => day === today)) {
       const tip = path.join(repo, '.git', 'tip')
       await g('init', '-q', '--bare', tip)
       await g(
@@ -1688,15 +1649,267 @@ export class Backups {
       url,
       `${commit}:refs/heads/${setting.branch}`,
     )
-    return { kind: orphan ? 'orphan' : 'commit', commit }
+    return { kind: orphan ? 'orphan' : 'commit', commit, parts: pushed.parts }
+  }
+
+  /**
+   * Every part as a blob of the clone or of the branch, and the manifest
+   * that names them. A part keeps the branch's blob when the last push
+   * recorded it with the same digest and the head still has that blob at
+   * its path; any other is sealed and stored. So a new repository, a
+   * replaced branch, another key or a lost record seals it again.
+   */
+  private async stored(
+    g: (...args: string[]) => Promise<string>,
+    repo: string,
+    contents: BackupContents,
+    remote: string | undefined,
+  ): Promise<{
+    parts: PushedPart[]
+    files: Array<{ path: string; blob: string }>
+  }> {
+    const held = new Map<string, string>()
+    if (remote != null)
+      for (const line of (await g('ls-tree', '-r', remote, 'latest/')).split(
+        '\n',
+      )) {
+        const [, blob, name] = /^\d+ blob (\w+)\tlatest\/(.+)$/.exec(line) ?? []
+        if (blob != null) held.set(name!, blob)
+      }
+    const recorded = new Map(
+      (
+        this.db
+          .prepare('SELECT path,digest,blob,sha256 FROM backup_parts')
+          .all() as unknown as PushedPart[]
+      ).map((part) => [part.path, part]),
+    )
+    const store = async (files: readonly Buffer[]): Promise<string[]> => {
+      const blobs: string[] = []
+      for (const batch of batches(files)) {
+        const names = batch.map((_, index) => `part-${index}`)
+        for (const [index, bytes] of batch.entries())
+          writeFileSync(path.join(repo, names[index]!), bytes, { mode: 0o600 })
+        blobs.push(
+          ...(await g('hash-object', '-w', '--no-filters', '--', ...names))
+            .trim()
+            .split('\n'),
+        )
+      }
+      return blobs
+    }
+    const parts = new Map<string, PushedPart>()
+    const changed: Array<{ part: BackupPart; sealed: Buffer }> = []
+    for (const part of contents.parts) {
+      const last = recorded.get(part.path)
+      if (last?.digest === part.digest && held.get(part.path) === last.blob) {
+        parts.set(part.path, last)
+        continue
+      }
+      let sealed = contents.sealed.get(part.path)
+      if (sealed == null) {
+        // The first backup seals every part: others get a turn between them.
+        await setImmediate()
+        sealed = seal(contents.key, part.plain)
+        contents.sealed.set(part.path, sealed)
+      }
+      changed.push({ part, sealed })
+    }
+    const blobs = await store(changed.map(({ sealed }) => sealed))
+    for (const [index, { part, sealed }] of changed.entries())
+      parts.set(part.path, {
+        path: part.path,
+        digest: part.digest,
+        blob: blobs[index]!,
+        sha256: createHash('sha256').update(sealed).digest('hex'),
+      })
+    const manifest = encodeManifest({
+      createdAt: contents.createdAt,
+      parts: contents.parts.map(({ path: name, table }) => ({
+        path: name,
+        table,
+        sha256: parts.get(name)!.sha256,
+      })),
+    })
+    const [blob] = await store([seal(contents.key, manifest)])
+    return {
+      parts: [...parts.values()],
+      files: [...parts.values(), { path: MANIFEST_FILE, blob: blob! }],
+    }
   }
 }
 
 /**
- * Rebuilds a master database from its backup: clones the branch, opens
- * `latest.enc` or, with a date, the newest daily snapshot on or before it
- * with the key, checks the database, and writes it to `target`. `source`
- * names the file it opened.
+ * The backup to restore, of those at the clone's head: the newest, or with a
+ * date the newest day on or before it. Each is a directory of parts
+ * (`latest`, `daily/YYYY-MM-DD`) or one file with the whole database
+ * (`latest.enc`, `daily/YYYY-MM-DD.enc`). Both are named where the branch
+ * has both: a master older than the parts writes its file and leaves the
+ * directory, so only their times tell which is the later.
+ */
+async function backupSources(
+  g: (...args: string[]) => Promise<string>,
+  date: string | undefined,
+): Promise<{ directory?: string; whole?: string }> {
+  const names = (
+    await g(
+      'ls-tree',
+      '--name-only',
+      'HEAD',
+      '--',
+      'latest',
+      'latest.enc',
+      'daily/',
+    )
+  ).split('\n')
+  let name = 'latest'
+  if (date != null) {
+    // A day with no change has no backup: the newest earlier one holds it.
+    const day = names
+      .map((entry) => DAILY.exec(entry)?.[1])
+      .filter((day) => day != null && day <= date)
+      .sort()
+      .at(-1)
+    if (day == null) throw new Error(`No backup on or before ${date}`)
+    name = `daily/${day}`
+  }
+  const [directory, whole] = [name, `${name}.enc`].map((entry) =>
+    names.includes(entry) ? entry : undefined,
+  )
+  if (directory == null && whole == null)
+    throw new Error('The backup branch has no backup')
+  return { directory, whole }
+}
+
+/** When the whole-file backup `file` started: its own run is its newest. */
+function wholeFileTime(file: string): number {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const run = db
+      .prepare('SELECT started_at FROM backup_runs ORDER BY id DESC LIMIT 1')
+      .get()
+    return Number(run?.started_at ?? 0)
+  } finally {
+    db.close()
+  }
+}
+
+/** Reads one file of the split backup in `dir`. */
+function partFile(dir: string, name: string): Buffer {
+  try {
+    return readFileSync(path.join(dir, name))
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    throw new BadBackup(`The backup is missing ${name}`)
+  }
+}
+
+/** The parts a manifest names, each checked and opened as it is asked for and overwritten after. */
+function* openedParts(
+  dir: string,
+  key: Buffer,
+  manifest: BackupManifest,
+): Generator<Pick<BackupPart, 'path' | 'plain'>, void, undefined> {
+  for (const part of manifest.parts) {
+    const sealed = partFile(dir, part.path)
+    if (createHash('sha256').update(sealed).digest('hex') !== part.sha256)
+      throw new BadBackup(`${part.path} does not match its manifest`)
+    const plain = open(key, sealed)
+    try {
+      yield { path: part.path, plain }
+    } finally {
+      plain.fill(0)
+    }
+  }
+}
+
+/**
+ * Checks a restored database and makes it the restored master's: without
+ * the old one's sessions and schedule, with a new change log, and with the
+ * backup it came from as its last run. The migrations have not run, so it
+ * may have any older schema. Returns how many rows the main tables hold.
+ *
+ * `commit` is the branch's head; `createdAt` is when a split backup
+ * started, and undefined for a whole-file one, which holds its own run.
+ */
+function finishRestore(
+  file: string,
+  commit: string,
+  createdAt: number | undefined,
+): Record<string, number> {
+  const db = new DatabaseSync(file)
+  try {
+    const report = db
+      .prepare('PRAGMA integrity_check')
+      .all()
+      .map((row) => String(row.integrity_check))
+      .join('; ')
+    if (report !== 'ok') throw integrityError(report)
+    const schema = db
+      .prepare("SELECT value FROM meta WHERE key='master_schema'")
+      .get() as { value: string } | undefined
+    if (schema == null) throw new BadBackup('Not a Mason master database')
+    if (Number(schema.value) > MASTER_SCHEMA)
+      throw new Error('The backup is from a newer Mason version')
+    const tables: Record<string, number> = {}
+    for (const table of ['accounts', 'projects', 'apps', 'builds', 'api_keys'])
+      tables[table] = Number(
+        (db.prepare(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number })
+          .n,
+      )
+    // Sessions belong to the master that made them, and so does its
+    // schedule: a due backup in a snapshot is for edits the snapshot
+    // holds, and an untried deploy key in it pushed the snapshot.
+    db.exec(
+      "BEGIN; DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key'); DELETE FROM change_log",
+    )
+    // The log starts at a revision above any a host holds from the old
+    // master, so every host is sent a snapshot and no number means two
+    // changes. No host knows the entity, so none is sent this row.
+    const now = Date.now()
+    db.prepare(
+      "INSERT INTO change_log(revision,entity,key,operation,at) VALUES(?,'restore','*','put',?)",
+    ).run(now, now)
+    // A whole-file backup's own run is its newest, still running as the
+    // snapshot was taken. Neither run gets a digest: the next backup pushes,
+    // and checks who wrote every commit.
+    if (createdAt == null)
+      db.prepare(
+        "UPDATE backup_runs SET status='succeeded',finished_at=started_at,commit_sha=? WHERE id=(SELECT MAX(id) FROM backup_runs) AND status='running'",
+      ).run(commit)
+    else
+      db.prepare(
+        "INSERT INTO backup_runs(started_at,finished_at,status,commit_sha) VALUES(?,?,'succeeded',?)",
+      ).run(createdAt, createdAt, commit)
+    db.exec('COMMIT')
+    return tables
+  } finally {
+    db.close()
+  }
+}
+
+/** A bad backup a restore passed over, and restored the other layout's instead. */
+export interface PassedOver {
+  /** The directory of parts or the whole file, as `latest.enc`. */
+  source: string
+  reason: string
+}
+
+/** What tells an administrator of the backup a restore passed over. */
+export const passedOverNotice = (
+  source: string,
+  passedOver: PassedOver,
+): string =>
+  `Passed over ${passedOver.source}: ${passedOver.reason}. ${source} was restored instead and may be the older of the two.`
+
+/**
+ * Rebuilds a master database from its backup: clones the branch, opens the
+ * newest backup or, with a date, the newest daily one on or before it with
+ * the key, checks the database, and writes it to `target`. `source` names
+ * the directory of parts or the whole file it opened. Where the branch has
+ * both, the later of those that open is restored, and `passedOver` is the
+ * one that did not: tell the administrator, with `passedOverNotice`. A
+ * failure that does not show a bad backup ends the restore.
  */
 export async function restoreBackup(options: {
   repository: string
@@ -1711,6 +1924,7 @@ export async function restoreBackup(options: {
   file: string
   source: string
   tables: Record<string, number>
+  passedOver?: PassedOver
 }> {
   const key = parseBackupKey(options.key)
   const repository = asRepository(options.repository)
@@ -1726,12 +1940,14 @@ export async function restoreBackup(options: {
       HOME: process.env.HOME,
       GIT_TERMINAL_PROMPT: '0',
     }
+    const repo = path.join(work, 'repo')
     await git(
       [
         'clone',
         '-q',
         '--depth',
         '1',
+        '--no-checkout',
         '--branch',
         branch,
         '--',
@@ -1740,59 +1956,91 @@ export async function restoreBackup(options: {
       ],
       { cwd: work, env },
     )
-    let source = 'latest.enc'
-    if (options.date != null) {
-      // A day with no change has no file: the newest earlier one holds it.
-      const date = options.date
-      const day = dailyFiles(path.join(work, 'repo', 'daily'))
-        .filter((name) => name.slice(0, 10) <= date)
-        .at(-1)
-      if (day == null) throw new Error(`No backup on or before ${date}`)
-      source = `daily/${day}`
-    }
-    const sealedFile = path.join(work, 'repo', source)
-    if (!existsSync(sealedFile))
-      throw new Error('The backup branch has no latest.enc')
-    const plain = open(key, readFileSync(sealedFile))
-    const restored = path.join(work, 'restored.sqlite')
-    writeFileSync(restored, plain, { mode: 0o600 })
-    plain.fill(0)
-    const db = new DatabaseSync(restored)
-    const tables: Record<string, number> = {}
-    try {
-      const check = db.prepare('PRAGMA integrity_check').get() as {
-        integrity_check: string
+    const g = async (...args: string[]): Promise<string> =>
+      await git(args, { cwd: repo, env })
+    const { directory, whole } = await backupSources(g, options.date)
+    // Only the backup to open is written out, not every day's.
+    await g(
+      'checkout',
+      '-q',
+      'HEAD',
+      '--',
+      ...[directory, whole].filter((name) => name != null),
+    )
+    const commit = (await g('rev-parse', 'HEAD')).trim()
+    const failures: PassedOver[] = []
+    /**
+     * Runs a step of opening `source`. Only a bad backup is passed over:
+     * after any other failure, as a full disk or a backup from a newer
+     * Mason, the restore ends, since the other backup may be the older.
+     */
+    const attempt = <T>(source: string, step: () => T): T | undefined => {
+      try {
+        return step()
+      } catch (error) {
+        if (!isBadBackup(error)) throw error
+        failures.push({ source, reason: (error as Error).message })
+        return undefined
       }
-      if (check.integrity_check !== 'ok')
-        throw new Error('The restored database is damaged')
-      const schema = db
-        .prepare("SELECT value FROM meta WHERE key='master_schema'")
-        .get() as { value: string } | undefined
-      if (schema == null) throw new Error('Not a Mason master database')
-      if (Number(schema.value) > MASTER_SCHEMA)
-        throw new Error('The backup is from a newer Mason version')
-      for (const table of [
-        'accounts',
-        'projects',
-        'apps',
-        'builds',
-        'api_keys',
-      ])
-        tables[table] = Number(
-          (db.prepare(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number })
-            .n,
-        )
-      // Sessions belong to the master that made them, and so does its
-      // schedule: a due backup in a snapshot is for edits the snapshot
-      // holds, and an untried deploy key in it pushed the snapshot.
-      db.exec(
-        "DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key')",
-      )
-    } finally {
-      db.close()
     }
-    renameSync(restored, options.target)
-    return { file: options.target, source, tables }
+    const opened: Array<{
+      source: string
+      file: string
+      createdAt: number
+      finish: () => Record<string, number>
+    }> = []
+    if (directory != null)
+      attempt(directory, () => {
+        const parts = path.join(repo, directory)
+        const file = path.join(work, 'parts.sqlite')
+        const manifest = decodeManifest(
+          open(key, partFile(parts, MANIFEST_FILE)),
+        )
+        const { createdAt } = manifest
+        const finish = (): Record<string, number> => {
+          // SQLite would make the file with the process's own mode.
+          writeFileSync(file, '', { mode: 0o600 })
+          assembleParts(openedParts(parts, key, manifest), file)
+          return finishRestore(file, commit, createdAt)
+        }
+        opened.push({ source: directory, file, createdAt, finish })
+      })
+    if (whole != null)
+      attempt(whole, () => {
+        const file = path.join(work, 'whole.sqlite')
+        const plain = open(key, readFileSync(path.join(repo, whole)))
+        writeFileSync(file, plain, { mode: 0o600 })
+        plain.fill(0)
+        opened.push({
+          source: whole,
+          file,
+          // Only compared with the directory's.
+          createdAt: directory == null ? 0 : wholeFileTime(file),
+          finish: () => finishRestore(file, commit, undefined),
+        })
+      })
+    // The later first; of two of one time, the directory.
+    opened.sort((a, b) => b.createdAt - a.createdAt)
+    for (const { source, file, finish } of opened) {
+      const tables = attempt(source, finish)
+      if (tables == null) continue
+      renameSync(file, options.target)
+      const [passedOver] = failures
+      return {
+        file: options.target,
+        source,
+        tables,
+        ...(passedOver == null ? {} : { passedOver }),
+      }
+    }
+    const reasons = new Set(failures.map(({ reason }) => reason))
+    throw new Error(
+      reasons.size === 1
+        ? failures[0]!.reason
+        : failures
+            .map(({ source, reason }) => `${source}: ${reason}`)
+            .join('; '),
+    )
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

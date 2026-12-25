@@ -21,6 +21,7 @@ import { serveVnc } from '../master/cloud/vnc.js'
 import {
   applyPendingRestore,
   PENDING_RESTORE,
+  passedOverNotice,
   restoreBackup,
 } from '../master/backup.js'
 import { version } from '../version.js'
@@ -832,13 +833,20 @@ export async function startNode(
                 log(
                   'Restored the master from its backup; it restarts with that data',
                 )
+                const { passedOver } = restored
+                if (passedOver != null)
+                  log(passedOverNotice(restored.source, passedOver))
                 ;(
                   options.onRestore ??
                   ((): void => {
                     setTimeout(() => process.exit(75), 200).unref()
                   })
                 )()
-                return { restored: restored.tables, restart: true }
+                return {
+                  restored: restored.tables,
+                  restart: true,
+                  ...(passedOver == null ? {} : { passedOver }),
+                }
               },
             })
           : hostApp({

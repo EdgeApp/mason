@@ -2241,21 +2241,47 @@ the builds in it; one location takes new builds. All routes check
 
 ## 11. Backups
 
-The master pushes encrypted snapshots of its database to a git repository.
-It keeps no clone of that repository: each backup fetches the branch's last
-5 commits without their files (`--depth 5 --filter=blob:none`) into a
-directory in its scratch space, commits `latest.enc` and today's
-`daily/YYYY-MM-DD.enc`, pushes, and deletes the directory, whether the push
-succeeded or not. When those 5 commits do not reach the last head the
+The master pushes encrypted snapshots of its database to a git repository,
+each as many small files, so a backup uploads only what changed since the
+last one. A snapshot is a directory:
+
+| File                                | What it holds                                                                                                                                  |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manifest.enc`                      | The time of the backup, and every other file with its SHA-256.                                                                                 |
+| `schema.enc`                        | The tables' and indexes' definitions, with no rows.                                                                                            |
+| `tables/<table>.enc`                | A table's rows, when they fit in 256 KiB. An empty table has no file.                                                                          |
+| `tables/<table>/<first>-<last>.enc` | A larger table's rows from one row ID to another, up to 256 KiB (a longer row is a file by itself). New rows leave the files before them alone. |
+
+Each file is encrypted with the backup key. `latest/` is the newest snapshot
+and `daily/YYYY-MM-DD/` the last one of each day. One commit holds all of a
+backup's files, which are of one moment. A file whose rows did not change
+keeps its git blob, and the days share it. Left out is what a restored
+master makes again: sign-in sessions and lockouts, the change log that hosts
+follow, the copies of runs' Masonfiles (a restored master reads one from the
+project's repository), and what a worker reports of itself on connecting.
+The reports of quarantined workers stay, and so do those of every node that
+can host VMs, with or without one: every Proxmox node, and every Mac with
+Apple silicon that is not itself a VM, Tart installed or not. Only a small
+part of such a report counts towards the 256 KiB, so
+`tables/worker_inventory.enc` can be larger, by the size of the reports. The
+first backup after an upgrade that migrates the database uploads every file
+once. An older master kept a whole snapshot in one file, `latest.enc` or
+`daily/YYYY-MM-DD.enc`. Those still restore; the first backup in parts
+removes `latest.enc`, and the older days stay until their 30 days are over.
+
+The master keeps no clone of that repository: each backup fetches the
+branch's last 5 commits without their files (`--depth 5 --filter=blob:none`)
+into a directory in its scratch space, commits the snapshot, pushes, and
+deletes the directory, whether the push succeeded or not. When those 5 commits do not reach the last head the
 master pushed or saw, it fetches the whole history, still without files,
 so every commit on the branch is checked to be its own. A `backup-repo`
 clone an older master left in the data directory is deleted, and so are
 work directories and clones a master that stopped mid-backup left in
 scratch. The repository must allow partial clone, as GitHub does; a
 self-hosted bare repository needs `git config uploadpack.allowFilter true`,
-and without it each backup downloads the snapshots in those commits (the
+and without it each backup downloads the files in those commits (the
 master logs this once). The first backup of each month starts a new history
-that carries the last 30 days' daily files. It pushes them as a thin pack
+that carries the last 30 days' daily snapshots. It pushes them as a thin pack
 against the branch's head, so it neither downloads nor sends them again,
 and it replaces the branch only if no one pushed to it since the master
 checked it.
@@ -2314,10 +2340,10 @@ has no account (a key with no creator). `GET /api/v2/backups` and
 | `lastFailure`   | The newest failed backup: `at` and `error`, git's reason.                                                                               |
 
 Before a backup seals anything it takes a keyed digest of the snapshot's rows
-(HMAC-SHA-256 under a key derived from the backup key; the backup runs
-themselves, columns that only record when something was last looked at,
-such as a node's last connection, and what a worker reports of itself are
-left out). A backup whose digest matches the last push's pushes nothing: it
+(HMAC-SHA-256 under a key derived from the backup key), one for each file and
+one over them all. They cover what the snapshot holds, except columns that
+only record when something was last looked at, such as a node's last
+connection, and a VM host's changing figures, such as its free memory. A backup whose digest matches the last push's pushes nothing: it
 checks with `git ls-remote`, through the same deploy key or GitHub connection
 a push uses, that the branch still ends at that push, and is recorded as
 unchanged. A revoked key or a removed repository therefore still fails the
@@ -3076,10 +3102,13 @@ runs pinned, newest first, each `{ sha, branch }` (the host lists those it
 holds a copy for). **`GET /api/v2/projects/:slug/masonfile?commit=`**
 answers `{ commit, file, text }` for that commit, the newest without one.
 The master reads the copy it kept when a run pinned the commit, then its
-mirror (a Masonfile too large to keep comes from the mirror); the host
-answers from its copies only. 404 says why there is none: the project
-builds from a script, no run has a commit yet, the host is still copying
-it or has none, or the file is not in that commit.
+mirror (a Masonfile too large to keep comes from the mirror). With no copy,
+as after a restore, it asks the mirror for the project's `entrypoint`, or
+without one for `Masonfile.ts`, then `Masonfile.js`; `file` names the one it
+found. The host answers from its copies only. 404 says why there is none:
+the project builds from a script, no run has a commit yet, the host is still
+copying it or has none, the mirror cannot fetch the commit, or no such file
+is in it.
 
 On both nodes a disabled project answers 404 on each of these routes. A
 key scoped to branches reads only the runs, branches, artifacts and
@@ -3211,7 +3240,16 @@ forwarded requests.
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                                                                                         |
 | `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201.                                                                          |
-| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: `latest.enc`, or with `date` (`YYYY-MM-DD`) the newest daily snapshot on or before that day. 202. |
+| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: the newest, or with `date` (`YYYY-MM-DD`) the newest daily snapshot on or before that day. 202. |
+
+A branch can hold a snapshot in both layouts (section 11), as after an older
+master ran again: the later is restored. One that does not open, because it
+is damaged or under another key, is passed over for the other, which may be
+the older. The answer then has `passedOver`, `{ "source", "reason" }`, and
+the first-run page, the master's log and `mason setup --restore` say the
+same. When neither opens, nothing is restored. Nor is anything when the
+restore fails for another reason, as a full disk, or a backup from a newer
+Mason: it answers that error and does not try the other.
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not

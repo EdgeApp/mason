@@ -494,6 +494,48 @@ describe('First-run setup', () => {
     ])
   })
 
+  it('says which backup a restore passed over, and leaves for sign-in only when asked', async () => {
+    const app = renderApp({
+      path: '/?restore',
+      node: fresh,
+      replies: {
+        'POST /api/setup/restore': {
+          status: 202,
+          body: {
+            restored: { accounts: 1 },
+            restart: true,
+            passedOver: {
+              source: 'latest.enc',
+              reason: 'The backup key does not open this backup',
+            },
+          },
+        },
+      },
+    })
+    await heading('Restore this master')
+    await fill('Setup code', '123456')
+    await fill('Backup repository', 'git@github.com:o/b.git')
+    await userEvent.upload(
+      screen.getByLabelText('Backup key file'),
+      new File(['KEY'], 'k.key'),
+    )
+    await press('Restore')
+    await heading('This master is restored')
+    // The swapped card is announced: focus is on its heading.
+    await until(
+      () => document.activeElement?.textContent === 'This master is restored',
+      'focus on the new heading',
+    )
+    screen.getByText('Passed over latest.enc')
+    screen.getByText(
+      'The backup key does not open this backup. The other backup beside it was restored instead and may be the older of the two.',
+    )
+    assert.equal(screen.queryByRole('button', { name: 'Restore' }), null)
+    assert.deepEqual(app.left, [])
+    await press('Sign in')
+    assert.deepEqual(app.left, ['/sign-in'])
+  })
+
   it('says why a restore failed, and goes back to creating an account', async () => {
     renderApp({
       path: '/?restore',

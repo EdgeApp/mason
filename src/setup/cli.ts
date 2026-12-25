@@ -12,6 +12,7 @@ import {
 import {
   applyPendingRestore,
   EARLIER_DUE,
+  passedOverNotice,
   PENDING_RESTORE,
   restoreBackup,
 } from '../master/backup.js'
@@ -205,6 +206,8 @@ async function restoreCommand(
         .map(([table, count]) => `${count} ${table}`)
         .join(', ')}.`,
     )
+    if (restored.passedOver != null)
+      io.out(passedOverNotice(restored.source, restored.passedOver))
     const identity = /as master (\S+)$/.exec(started)?.[1]
     io.out(
       identity == null

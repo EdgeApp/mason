@@ -25,13 +25,12 @@ import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import {
   Backups,
-  contentDigest,
-  DIGEST_LEAVES_OUT,
-  open,
   parseBackupKey,
   restoreBackup,
   type BackupSetting,
 } from './backup.js'
+import { BACKUP_LEAVES_OUT, contentDigest } from './backupParts.js'
+import { pushedDatabase } from '../test/splitBackup.js'
 import { MeshCa } from './meshCa.js'
 import { detachedLogHost } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
@@ -120,7 +119,6 @@ const HOURLY = [
   'build_publications',
   'build_reservations',
   'builds',
-  'change_log',
   'cloud_machines',
   'cloud_snapshots',
   'device_build_requests',
@@ -134,7 +132,6 @@ const HOURLY = [
   'job_stages',
   'job_steps',
   'jobs',
-  'masonfiles',
   'mesh_certificates',
   'meta',
   'oauth_transactions',
@@ -148,6 +145,8 @@ const HOURLY = [
   'sessions',
   'sqlite_sequence',
   'stashes',
+  // Its rows for quarantined workers and for nodes that report `vmHost`;
+  // any other worker reports its row again on its next connect.
   'worker_inventory',
   'xcode_mirrors',
   'test_machines',
@@ -161,7 +160,12 @@ const HOURLY = [
   'pool_browser_probes',
 ]
 /** The backup's own record. */
-const BOOKKEEPING = ['backup_runs']
+const BOOKKEEPING = ['backup_parts', 'backup_runs']
+/**
+ * Left out: a master rebuilds them. The log of changes starts anew with the
+ * restore's own row, and a run's Masonfile is read from its repository.
+ */
+const REBUILT = ['change_log', 'masonfiles']
 /** Emptied by a restore: sessions and lockouts belong to the master that made them. */
 const CLEARED_ON_RESTORE = ['master_sessions', 'sign_in_failures']
 /** Every settings area a running master registers. */
@@ -205,6 +209,7 @@ const LISTS: Record<string, string[]> = {
   configuration: CONFIGURATION,
   hourly: HOURLY,
   bookkeeping: BOOKKEEPING,
+  'left out': REBUILT,
   'cleared on restore': CLEARED_ON_RESTORE,
 }
 
@@ -226,7 +231,7 @@ const columnsOf = (db: DatabaseSync, table: string): string[] =>
   ).map((row) => row.name)
 /** A table's rows in a stable order, without the columns the digest leaves out. */
 const rowsOf = (db: DatabaseSync, table: string): unknown[] => {
-  const leftOut = DIGEST_LEAVES_OUT.columns[table] ?? []
+  const leftOut = BACKUP_LEAVES_OUT.columns[table] ?? []
   const columns = columnsOf(db, table).filter((name) => !leftOut.includes(name))
   const list = columns.map((name) => `"${name}"`).join(',')
   return db
@@ -299,11 +304,14 @@ describe('Backup coverage of the 1.x master schema', function () {
         LOG_TABLES.filter((table) => tables.includes(table)),
         [],
       )
-      for (const table of DIGEST_LEAVES_OUT.tables)
+      for (const table of BACKUP_LEAVES_OUT.tables)
         assert(tables.includes(table), table)
-      for (const [table, rows] of Object.entries(DIGEST_LEAVES_OUT.rows))
-        assert(columnsOf(database.db, table).includes(rows.column), table)
-      for (const [table, columns] of Object.entries(DIGEST_LEAVES_OUT.columns))
+      for (const table of [...BOOKKEEPING, ...REBUILT, ...CLEARED_ON_RESTORE])
+        assert(BACKUP_LEAVES_OUT.tables.includes(table), table)
+      // Each condition names columns the table has.
+      for (const [table, condition] of Object.entries(BACKUP_LEAVES_OUT.rows))
+        database.db.prepare(`SELECT 1 FROM "${table}" WHERE ${condition}`).all()
+      for (const [table, columns] of Object.entries(BACKUP_LEAVES_OUT.columns))
         for (const column of columns)
           assert(
             columnsOf(database.db, table).includes(column),
@@ -391,12 +399,15 @@ describe('Backup coverage of the 1.x master schema', function () {
       await cloud?.close()
       await spaces.close()
     })
-    const digest = (): string => {
+    const digest = async (): Promise<string> => {
       const master = c.master.master!
       const file = path.join(c.root, `digest-${Math.random()}.sqlite`)
       master.database.db.prepare('VACUUM INTO ?').run(file)
       try {
-        return contentDigest(file, parseBackupKey(master.backups.keyText()))
+        return await contentDigest(
+          file,
+          parseBackupKey(master.backups.keyText()),
+        )
       } finally {
         rmSync(file, { force: true })
       }
@@ -751,8 +762,34 @@ describe('Backup coverage of the 1.x master schema', function () {
           'testDevices.read',
           'testDevices.lease',
         ])
-        for (const table of CLEARED_ON_RESTORE)
-          assert.deepEqual(rowsOf(restored.db, table), [], table)
+        // What is left out restores empty, but for the restore's own rows:
+        // the change log's first, and the run of the backup it opened.
+        assert.deepEqual(
+          BACKUP_LEAVES_OUT.tables.filter(
+            (table) => rowsOf(restored.db, table).length > 0,
+          ),
+          ['backup_runs', 'change_log'],
+        )
+        assert.deepEqual(
+          restored.db
+            .prepare('SELECT entity,key,operation FROM change_log')
+            .all()
+            .map((row) => ({ ...row })),
+          [{ entity: 'restore', key: '*', operation: 'put' }],
+        )
+        assert.deepEqual(
+          restored.db
+            .prepare('SELECT status,commit_sha,content_digest FROM backup_runs')
+            .all()
+            .map((row) => ({ ...row })),
+          [
+            {
+              status: 'succeeded',
+              commit_sha: head(),
+              content_digest: null,
+            },
+          ],
+        )
         // The restored CA still verifies the certificate issued before it.
         const ca = restored.db
           .prepare('SELECT certificate FROM mesh_ca')
@@ -800,7 +837,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       await new Promise((resolve) => setTimeout(resolve, 300))
       await master.backups.backup()
       const pushed = head()
-      const before = digest()
+      const before = await digest()
       const inventory = (): string =>
         (
           db
@@ -835,7 +872,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       } as unknown as Parameters<typeof master.scheduler.connected>[1])
       assert.notEqual(inventory(), reported)
       assert.notDeepEqual(lastChecked(), checked)
-      assert.equal(digest(), before)
+      assert.equal(await digest(), before)
       // A newly paired worker backs up before its first report: a master
       // with no report yet from w1 digests the same as one with it.
       const row = db
@@ -849,7 +886,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       db.prepare('DELETE FROM worker_inventory WHERE fingerprint=?').run(
         c.fingerprint('w1'),
       )
-      assert.equal(digest(), before)
+      assert.equal(await digest(), before)
       db.prepare(
         'INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES(?,?,?,?)',
       ).run(row.fingerprint, row.inventory, row.quarantine, row.updated)
@@ -885,7 +922,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       ).run()
       const status = await master.backups.backup()
       assert.equal(status.lastSuccess!.at, clock, JSON.stringify(status))
-      assert.deepEqual(daily(), [...earlier, `daily/${dayOf(clock)}.enc`])
+      assert.deepEqual(daily(), [...earlier, `daily/${dayOf(clock)}`])
       const target = path.join(c.root, 'dated.sqlite')
       const restore = async (
         date: string,
@@ -920,7 +957,7 @@ describe('Backup coverage of the 1.x master schema', function () {
         marked: false,
       })
       assert.deepEqual(await restore(dayOf(clock)), {
-        source: `daily/${dayOf(clock)}.enc`,
+        source: `daily/${dayOf(clock)}`,
         marked: true,
       })
       const first = earlier[0]!.slice('daily/'.length, 'daily/'.length + 10)
@@ -985,22 +1022,8 @@ describe('Backup coverage of the 1.x master schema', function () {
       from.prepare('SELECT 1 FROM project_secrets WHERE name=?').get(name) !=
       null
     /** The newest pushed snapshot, opened with the backup key. */
-    const pushedSnapshot = (): DatabaseSync => {
-      const file = path.join(c.root, `pushed-${Math.random()}.sqlite`)
-      writeFileSync(
-        file,
-        open(
-          parseBackupKey(c.master.master!.backups.keyText()),
-          execFileSync('git', [
-            '--git-dir',
-            bare,
-            'show',
-            'backups:latest.enc',
-          ]),
-        ),
-      )
-      return new DatabaseSync(file)
-    }
+    const pushedSnapshot = (): DatabaseSync =>
+      pushedDatabase(bare, 'backups', c.master.master!.backups.keyText())
 
     it('U13.22g a project-secret change pushes before it saves, and is refused with nothing saved when the push fails', async () => {
       await quiet()
@@ -1154,20 +1177,7 @@ describe('Backup coverage of the 1.x master schema', function () {
         branch: 'backups',
       })
       await backups.backup()
-      const file = path.join(c.root, `unbacked-pushed-${Date.now()}.sqlite`)
-      writeFileSync(
-        file,
-        open(
-          parseBackupKey(backups.keyText()),
-          execFileSync('git', [
-            '--git-dir',
-            freshBare,
-            'show',
-            'backups:latest.enc',
-          ]),
-        ),
-      )
-      const snapshot = new DatabaseSync(file)
+      const snapshot = pushedDatabase(freshBare, 'backups', backups.keyText())
       try {
         assert.equal(
           (
@@ -1256,11 +1266,11 @@ describe('Backup coverage of the 1.x master schema', function () {
         for (const [step, run, scheduled] of steps) {
           await quiet()
           clock += 120_000
-          const before = digest()
+          const before = await digest()
           await run()
           assert.equal(live().length, scheduled, step)
-          if (scheduled === 0) assert.equal(digest(), before, step)
-          else assert.notEqual(digest(), before, step)
+          if (scheduled === 0) assert.equal(await digest(), before, step)
+          else assert.notEqual(await digest(), before, step)
         }
       } finally {
         await fake.stop()

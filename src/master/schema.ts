@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 59
+export const MASTER_SCHEMA = 60
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1120,6 +1120,16 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     CREATE TABLE IF NOT EXISTS pool_browser_probes (
       pool TEXT PRIMARY KEY, image TEXT NOT NULL, size TEXT NOT NULL,
       supported TEXT NOT NULL, browser TEXT, at INTEGER NOT NULL
+    ) STRICT;`)
+  },
+  // 60: the parts of the last backup pushed (`backupParts.ts`), each with
+  // its rows' digest, its git blob and the sealed file's SHA-256: the next
+  // backup uploads only the parts whose digest changed.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS backup_parts (
+      path TEXT PRIMARY KEY, digest TEXT NOT NULL, blob TEXT NOT NULL,
+      sha256 TEXT NOT NULL
     ) STRICT;`)
   },
 ]

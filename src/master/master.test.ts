@@ -1933,6 +1933,38 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 60 adds backup_parts to a schema 59 database, and replaying it keeps its rows', () => {
+    const file = path.join(root, 'migration-60.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db.exec(`
+      DROP TABLE backup_parts;
+      INSERT INTO backup_runs(started_at,status) VALUES(1,'succeeded');
+      UPDATE meta SET value='59' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 60)
+    const schema = (): unknown =>
+      db.prepare("SELECT value FROM meta WHERE key='master_schema'").get()!
+        .value
+    assert.equal(schema(), String(MASTER_SCHEMA))
+    const count = (table: string): unknown =>
+      db.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n
+    // Empty, so the first backup after the upgrade seals every part.
+    assert.equal(count('backup_parts'), 0)
+    assert.equal(count('backup_runs'), 1)
+    const insert = db.prepare(
+      "INSERT INTO backup_parts(path,digest,blob,sha256) VALUES('schema.enc','d','b','s')",
+    )
+    insert.run()
+    assert.throws(() => insert.run(), /UNIQUE/)
+    db.exec("UPDATE meta SET value='59' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(schema(), String(MASTER_SCHEMA))
+    assert.equal(count('backup_parts'), 1)
+    db.close()
+  })
+
   it('U5.8 migration 48 adds test_snapshot_transfers to a schema 47 database, keeps its snapshots, and runs again as a no-op', () => {
     const file = path.join(root, 'migration-48.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))

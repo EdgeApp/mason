@@ -63,6 +63,8 @@ import {
   fakeEngineBinary,
   fakeEngineStarts,
 } from '../test/fakeEngine.js'
+import { canHostVms } from '../vmhost/host.js'
+import { isProxmoxNode } from '../vmhost/proxmox.js'
 
 let root: string
 const cli = new URL('../cli.js', import.meta.url).pathname
@@ -754,6 +756,17 @@ describe('Configuration-free nodes', function () {
       })
       // The save that made the deploy key backs up on Back up now.
       assert.equal(master.backups.status().nextAt, undefined)
+      // The master's own worker reports itself as it starts, and what VMs
+      // it can host once it has looked, which a backup holds: both come first.
+      const hosts = canHostVms() || isProxmoxNode()
+      const reported = (): boolean => {
+        const own = master.scheduler.inventoryOf(node.identity.fingerprint)
+        return own != null && (!hosts || own.vmHost != null)
+      }
+      const deadline = Date.now() + 8000
+      while (!reported() && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      assert(reported())
       const pushed = (await master.backups.backup()).lastSuccess!
       const at = new Date(pushed.at).toISOString()
       const sha = pushed.commit.slice(0, 8)

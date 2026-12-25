@@ -467,6 +467,20 @@ export class Changes {
     )
   }
 
+  /**
+   * How many changes a host at revision `from` lacks at revision `to`. They
+   * are counted, as a restored master's log starts far above the old one's.
+   */
+  behind(from: number, to: number): number {
+    return Number(
+      this.master.db
+        .prepare(
+          'SELECT COUNT(*) n FROM change_log WHERE revision>? AND revision<=?',
+        )
+        .get(from, to)!.n,
+    )
+  }
+
   /** The projection of one entity, as a host would store it. */
   projection(entity: string, key: string): Projected | undefined {
     return this.project(entity, key)

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { controlRequest } from '../node/control.js'
 import type { RunningNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { version } from '../version.js'
+import { Changes } from './changes.js'
 import {
   clusterCheck,
   formatCheck,
   type ClusterReport,
 } from './clusterCheck.js'
+import { MasterDatabase } from './database.js'
 import type { Master } from './runtime.js'
 
 describe('Cluster check', function () {
@@ -97,7 +100,10 @@ describe('Cluster check', function () {
       ['updating', status(false)],
     ])
     const fake = {
-      changes: { revision: () => 10 },
+      changes: {
+        revision: () => 10,
+        behind: (from: number, to: number) => to - from,
+      },
       registry: {
         list: () =>
           [...links.keys()].map((name) => ({
@@ -128,6 +134,62 @@ describe('Cluster check', function () {
       },
     )
     assert(!report.green)
+  })
+
+  it('U19.1 counts the changes a host lacks on a restored master, whose log starts far above the host', async () => {
+    const database = new MasterDatabase(new DatabaseSync(':memory:'))
+    // What a restore leaves: one row, at the time of the restore.
+    const restoredAt = Date.UTC(2026, 11, 24)
+    database.db.exec('DELETE FROM change_log')
+    database.db
+      .prepare(
+        "INSERT INTO change_log(revision,entity,key,operation,at) VALUES(?,'restore','*','put',?)",
+      )
+      .run(restoredAt, restoredAt)
+    database.change('account', 1)
+    database.change('account', 1)
+    const revisions = new Map([
+      ['new', 0],
+      ['old', 5000],
+      ['one behind', restoredAt + 1],
+      ['synced', restoredAt + 2],
+    ])
+    const fake = {
+      changes: new Changes(database, (_area, value) => value),
+      registry: {
+        list: () =>
+          [...revisions.keys()].map((name) => ({
+            name,
+            role: 'host',
+            fingerprint: name,
+            host: '192.0.2.1',
+            version,
+          })),
+        link: (name: string) => ({
+          request: async (): Promise<unknown> => {
+            // A change made while the host answers is not one it lacks.
+            database.change('account', 1)
+            return {
+              revision: revisions.get(name),
+              outbox: 0,
+              refused: 0,
+              version,
+            }
+          },
+        }),
+      },
+    } as unknown as Master
+    const report = await clusterCheck(fake, 50)
+    assert.deepEqual(
+      report.nodes.map((node) => [node.name, node.cache!.lag, node.problems]),
+      [
+        ['new', 3, ['is 3 changes behind']],
+        ['old', 3, ['is 3 changes behind']],
+        ['one behind', 1, ['is 1 changes behind']],
+        ['synced', 0, []],
+      ],
+    )
+    database.db.close()
   })
 
   it('U19.1 reports lag, outbox depth, refused messages, versions, unlinked nodes and hosts that do not answer', async () => {
@@ -165,7 +227,10 @@ describe('Cluster check', function () {
       ['worker', {}],
     ])
     const fake = {
-      changes: { revision: () => 10 },
+      changes: {
+        revision: () => 10,
+        behind: (from: number, to: number) => to - from,
+      },
       registry: {
         list: () => [
           node('lagging', 'host'),
