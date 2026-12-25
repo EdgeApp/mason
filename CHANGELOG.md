@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.13.2 (2026-12-25)
+
 - fixed: A Tart VM's first boot no longer fails now and then with `Cannot parse privateKey: Malformed OpenSSH private key`. About one in 256 of the SSH key pairs Mason made for a new VM could not be read back, and as password login was already off by then, nothing could log in to that VM again. Such a pair is now made again before it is installed.
 - fixed: An edit of `config.json` no longer fails with `readlink …/config.json: invalid argument`, and is no longer lost, when another process creates the file at the same moment.
 - fixed: A master or worker that had run a script over SSH in a Tart VM since deleted (a pool machine's scrub), or a master that had reached a test machine since deleted, no longer stays running after SIGTERM. Mason no longer waits for the machine to close its side: a connection ends with its script, or, to a test machine, within 30 s of its last use, and a node that stops ends every one still open at once, and any connection or tunnel still being opened (EdgeApp/mason#104).
