@@ -24,6 +24,9 @@ import (
 // host refuses a CLI it does not accept with 426 (src/shared/cliVersion.ts).
 const VersionHeader = "X-Mason-Cli-Version"
 
+// TestDevicesPrefix is where a node serves its engine's /v1 routes.
+const TestDevicesPrefix = "/api/v2/test-devices"
+
 // CheckPin validates a curl-style pin, sha256//<base64 SHA-256 of the SPKI>.
 func CheckPin(pin string) error { return tlspin.Check(pin) }
 

@@ -561,6 +561,8 @@ var leaseFlags = common.FlagSet(daemonSelectFlags, daemonSpawnFlags[:1], common.
 	leaseDescriptionFlag,
 	common.StringFlag("holder", "Who holds the lease, as listings show it (default user@host)", nil,
 		func(o *daemonOpts, v string) { o.lease.holder = v }),
+	common.BoolFlag("forward", "Lease a device whose node can forward ports (require portForward), so the lease may carry `mason forward add`", nil,
+		func(o *daemonOpts, v bool) { o.lease.forward = v }),
 	{Name: "attach", Kind: common.Bool, Value: "true", Usage: "Attach the device once leased (default true; --no-attach only reserves it)",
 		Apply: func(o *daemonOpts, v string) error {
 			o.lease.noAttach = v == "false"
@@ -623,6 +625,9 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 	}
 	key := leaseKey(c, o)
 	req := daemon.LeaseRequest{TTLSec: o.lease.ttl, Holder: o.holder(), Description: o.lease.description}
+	if o.lease.forward {
+		req.Require = []string{daemon.RequirePortForward}
+	}
 	if o.Device != "" {
 		if emulatorTarget(o.Device) {
 			held, err := targetLeaseRecord(key, o.Device)
@@ -632,7 +637,7 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 			if held != nil && startedRecord(*held) {
 				live, err := resolveGrant(ctx, c, o, *held)
 				if err == nil {
-					return printLease(o, live, nil)
+					return printHeldLease(ctx, c, o, live)
 				}
 				if !isCode(err, daemon.CodeLeaseExpired) {
 					return err
@@ -648,7 +653,7 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		if rec := findLease(key, id); rec != nil && startedRecord(*rec) {
 			if res, err := c.Lease(ctx, rec.ID); err == nil {
 				refreshLease(key, res.Lease)
-				return printLease(o, res.Lease, nil)
+				return printHeldLease(ctx, c, o, res.Lease)
 			} else if !isCode(err, daemon.CodeLeaseExpired) {
 				return err
 			}
@@ -811,6 +816,24 @@ func leaseCloudSpec(o *daemonOpts) (*cloudprov.CloudSpec, error) {
 func startedRecord(r leaseRecord) bool {
 	started, _ := r.startedAt(time.Now())
 	return started
+}
+
+// printHeldLease prints l, a lease this client already held, as the lease
+// asked for. With --forward it must have been granted with it, which its
+// node's forward routes tell: another cannot forward, and leasing again
+// while it stands would change nothing.
+func printHeldLease(ctx context.Context, c *daemon.Client, o *daemonOpts, l daemon.Lease) error {
+	if o.lease.forward {
+		_, err := c.Forwards(ctx, l.Device, l.ID)
+		if isCode(err, daemon.CodeCapabilityUnavailable) {
+			return daemon.Errorf(daemon.CodeCapabilityUnavailable, "you already hold lease %s on %s, taken without --forward: release it first, then lease again", l.ID, l.Device).
+				WithDetails("device", l.Device, "lease", l.ID)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return printLease(o, l, nil)
 }
 
 func printLease(o *daemonOpts, l daemon.Lease, info *daemon.DeviceInfo) error {

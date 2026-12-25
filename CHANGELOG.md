@@ -7,6 +7,7 @@
 - added: New error codes `CAPABILITY_UNAVAILABLE` (501, exit 2), `FORWARD_LIMIT` (409, exit 5) and `NO_FORWARD_PORT` (503, exit 3), in the engine, `@edge.app/mason`, `@edge.app/mason-types` and maestro-d's JavaScript client.
 - added: `masond master|worker --forward-ports <lo>-<hi>` sets the ports a node's forwards listen on, passed to its engine as `mason-engine serve --forward-ports` (environment `MASON_FORWARD_PORTS`) and written into the installed service; the default is `41000-41999`.
 - added: `GET /api/v2/test-devices/forwards/session` on the master, a WebSocket upgrade (API key, `testDevices.lease`) that carries every forward of one lessee's broker, multiplexed with yamux by the engines; the master passes its bytes through unchanged, and ends the session once its key is revoked, expires or loses a permission it was opened with.
+- added: `mason forward add|ls|rm|status` adds, lists and removes forwards through a broker on the lessee's machine (`mason forward broker`): one per OS user, master (with its pin) and API key, started on demand under a lock, with its socket and log in `~/.mason/forward/`. It removes a forward whose owning process has exited (checked every 10 s), reconnects with backoff, drops forwards whose lease has ended, and exits after 60 s with none; stopped by a signal, it removes the forwards it holds.
 
 ## 2.13.2 (2026-12-25)
 

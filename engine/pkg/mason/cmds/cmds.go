@@ -166,5 +166,6 @@ func Commands(version string) []*cli.Command {
 		machineAgentCommand(version),
 		addressCommand(version),
 		snapshotCommand(version),
+		forwardCommand(version),
 	}
 }

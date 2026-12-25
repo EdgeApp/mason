@@ -112,6 +112,8 @@ type leaseOpts struct {
 	appiumVersion string
 	// wait is lease's --wait, sent as select.waitSec; nil when not given.
 	wait *int
+	// forward is lease's --forward: require portForward.
+	forward bool
 }
 
 // packOpts are pack's flow-bundle switches.

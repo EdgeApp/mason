@@ -751,7 +751,7 @@ iPhone has an address only when its node has `engine.wda`). These are
 top-level fields set by the owner, never part of `capabilities`.
 
 **Leasing for it.** A lease asks for the capability with `require:
-["portForward"]`:
+["portForward"]` (`lease --forward` on the CLI):
 
 - a selector passes over devices without it;
 - a lease naming one is refused `CAPABILITY_UNAVAILABLE` with the owner's
