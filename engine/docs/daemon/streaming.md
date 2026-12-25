@@ -310,7 +310,7 @@ through the same route, CLI and JavaScript call as a phone:
   the tab they leave current.
 - **Resizing and rotation.** A stream's FFmpeg keeps the size the stream
   started at. Unlike a phone's, a running stream does not change size
-  in-band: after `setOrientation`, or after another DevTools client
+  in-band: after `setOrientation` or `setViewport`, or after another DevTools client
   resized the page ([which size the page
   has](rest.md#the-browsers-viewport)), it shows the resized page fitted
   into the old frame, between black bars. FFmpeg starts again at the new
