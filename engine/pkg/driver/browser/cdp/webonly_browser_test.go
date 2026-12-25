@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/netguard"
 )
 
 // fakeWebHost serves the test's pages as if from a web host: the guard
@@ -169,6 +170,46 @@ func TestWebOnlyBrowserReachesNoDevTools(t *testing.T) {
 	}
 	if !strings.Contains(got, `"web":"loaded"`) {
 		t.Fatalf("the page could not fetch its own web host: %s", got)
+	}
+}
+
+// A leased browser's guard has the lease's scope from the browser's
+// profile, so the browser opens its lease's forward on loopback, and no
+// other port there.
+func TestWebOnlyBrowserReachesItsForward(t *testing.T) {
+	serve := func(text string) (link string, port int) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!DOCTYPE html><html><body>%s</body></html>`, text)
+		}))
+		t.Cleanup(ts.Close)
+		return ts.URL + "/", ts.Listener.Addr().(*net.TCPAddr).Port
+	}
+	forward, port := serve("dev server")
+	other, _ := serve("another service")
+	const lease = "lease-guard-scope"
+	netguard.AllowForward(lease, port)
+	defer netguard.RemoveForward(lease, port)
+
+	d, err := New(Config{Headless: true, WebOnly: true, UserDataDir: filepath.Join(t.TempDir(), lease)})
+	if err != nil {
+		t.Fatalf("launch a web-only browser: %v", err)
+	}
+	defer d.Close()
+	d.SetFindTimeout(5000)
+	open := func(link string) (bool, string) {
+		r := d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: link})
+		text, err := d.page.Eval(`() => document.body ? document.body.innerText : ""`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Success, text.Value.Str()
+	}
+	if ok, text := open(forward); !ok || !strings.Contains(text, "dev server") {
+		t.Fatalf("the lease's forward: opened %v, shows %q", ok, text)
+	}
+	if ok, text := open(other); ok || strings.Contains(text, "another service") {
+		t.Fatalf("another port on loopback: opened %v, shows %q", ok, text)
 	}
 }
 

@@ -996,6 +996,138 @@ describe('mason-engine supervision', function () {
     })
   })
 
+  describe('--forward-ports', () => {
+    it('U47 masond master --worker and worker --forward-ports parse, reach the engine’s serve arguments and the installed service’s; a malformed range is refused; without it the engine gets none', async () => {
+      const master = parseRoleCommand('master', [
+        '--worker',
+        '--forward-ports',
+        '42000-42099',
+      ])
+      assert.equal(master.options.forwardPorts, '42000-42099')
+      assert.deepEqual(master.serviceArgs, [
+        '--forward-ports',
+        '42000-42099',
+        '--worker',
+      ])
+      const worker = parseRoleCommand('worker', [
+        '--forward-ports',
+        '1024-65535',
+        '--install',
+      ])
+      assert.equal(worker.options.forwardPorts, '1024-65535')
+      assert.deepEqual(worker.serviceArgs, ['--forward-ports', '1024-65535'])
+      assert.equal(
+        parseRoleCommand('worker', ['--forward-ports', '41000-41000']).options
+          .forwardPorts,
+        '41000-41000',
+      )
+      const none = parseRoleCommand('worker', [])
+      assert.equal(none.options.forwardPorts, undefined)
+      assert.deepEqual(none.serviceArgs, [])
+      for (const bad of [
+        '42000',
+        '42000-',
+        '-42099',
+        'a-b',
+        '42000:42099',
+        '42099-42000',
+        '1023-2000',
+        '60000-65536',
+        '0-100',
+        ' 42000-42099',
+        '42000-42099-42100',
+        '420000-420001',
+      ])
+        assert.throws(
+          () => parseRoleCommand('worker', ['--forward-ports', bad]),
+          /--forward-ports must be a range <lo>-<hi> with 1024 ≤ lo ≤ hi ≤ 65535/,
+          bad,
+        )
+      assert.throws(
+        () => parseRoleCommand('worker', ['--forward-ports']),
+        /--forward-ports needs a value/,
+      )
+      assert.throws(
+        () =>
+          parseRoleCommand('worker', [
+            '--forward-ports',
+            '42000-42099',
+            '--forward-ports',
+            '43000-43099',
+          ]),
+        /--forward-ports may be given once/,
+      )
+      assert.throws(
+        () => parseRoleCommand('host', ['--forward-ports', '42000-42099']),
+        /--forward-ports is for a master or a worker/,
+      )
+
+      // The supervisor adds --forward-ports only when given.
+      const withRange = fakeSpawn()
+      const ranged = new EngineSupervisor(
+        path.join(root, 'ranged'),
+        {
+          binary: '/opt/mason-engine',
+          spawn: withRange,
+          env: {},
+          forwardPorts: '42000-42099',
+        },
+        () => undefined,
+      )
+      ranged.start()
+      assert.deepEqual(withRange.children[0]!.args.slice(-2), [
+        '--forward-ports',
+        '42000-42099',
+      ])
+      await ranged.stop()
+      const without = fakeSpawn()
+      const plain = new EngineSupervisor(
+        path.join(root, 'unranged'),
+        { binary: '/opt/mason-engine', spawn: without, env: {} },
+        () => undefined,
+      )
+      plain.start()
+      assert(!without.children[0]!.args.includes('--forward-ports'))
+      await plain.stop()
+
+      // A node started from the parsed options passes it to its engine.
+      for (const [name, parsed] of [
+        ['master', master],
+        ['worker', worker],
+        ['none', none],
+      ] as const) {
+        const spawn = fakeSpawn()
+        const node = await startNode(
+          {
+            ...parsed.options,
+            data: path.join(root, `forward-${name}`),
+            port: 0,
+            linkPort: 0,
+            meshPort: 0,
+            listen: '127.0.0.1',
+            ...(parsed.options.role === 'worker'
+              ? { webPlain: true, webOrigin: 'https://w.example.test' }
+              : {}),
+            engine: {
+              binary: '/opt/mason-engine',
+              env: isolatedEngineEnv(root, name),
+              spawn,
+            },
+          },
+          () => undefined,
+        )
+        try {
+          const args = (await until(() => spawn.children[0]))!.args
+          const at = args.indexOf('--forward-ports')
+          if (name === 'none') assert.equal(at, -1)
+          else assert.equal(args[at + 1], parsed.options.forwardPorts, name)
+        } finally {
+          await node.close()
+        }
+      }
+    })
+  })
+
   describe('restarts', () => {
     it('backs off 1 s, 2 s, 4 s … to 60 s, jittered, and resets after 60 s running', async () => {
       assert.deepEqual(

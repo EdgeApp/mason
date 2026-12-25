@@ -19,13 +19,18 @@ import (
 // web address served. A page's own navigation to those schemes is
 // Chrome's to refuse, as it refuses any web page. A host on the browser's
 // own host is refused too: localhost, *.localhost, and an address
-// netguard.BlockedAt refuses (loopback, unspecified, the host's own
+// netguard.ReasonAt refuses (loopback, unspecified, the host's own
 // interface addresses, link-local 169.254.0.0/16 and fe80::/10, and the
 // cloud metadata addresses netguard lists; the hub's own test switch
 // netguard.EnvAllowHostPorts aside). The services
 // there trust their own host (webguard.go, which refuses every connection
 // the page itself makes to one, by any name).
-func WebOnlyURL(raw string) error {
+func WebOnlyURL(raw string) error { return webOnlyURL("", raw) }
+
+// webOnlyURL is WebOnlyURL for the browser guarded under scope, which also
+// opens 127.0.0.1 at the ports of its own lease's port forwards
+// (netguard.AllowForward), as its guard lets its connections.
+func webOnlyURL(scope, raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if strings.EqualFold(trimmed, "about:blank") {
 		return nil
@@ -46,7 +51,7 @@ func WebOnlyURL(raw string) error {
 		if u.Host == "" {
 			return fmt.Errorf("this browser opens only http and https addresses: %q has no host", redactedURL(u))
 		}
-		if refusedHost(u.Hostname(), urlPort(u)) {
+		if refusedHost(scope, u.Hostname(), urlPort(u)) {
 			return fmt.Errorf("this browser does not open %q: a remote caller's browser device reaches nothing on its own host, its link-local network, a cloud metadata address or a listed device", redactedURL(u))
 		}
 		return nil
@@ -90,21 +95,22 @@ func urlPort(u *url.URL) int {
 }
 
 // refusedHost reports whether host, at port, names an address a web-only
-// browser may not reach: one netguard.BlockedAt refuses (a zoned IPv6
+// browser guarded under scope may not reach: one netguard.ReasonAtScope refuses (a zoned IPv6
 // literal by its address), localhost, or a name under .localhost (which
 // Chrome resolves to loopback itself).
-func refusedHost(host string, port int) bool {
+func refusedHost(scope, host string, port int) bool {
 	if ip := netguard.ParseHost(host); ip != nil {
-		return netguard.BlockedAt(ip, port)
+		return netguard.ReasonAtScope(scope, ip, port) != ""
 	}
 	h := strings.TrimSuffix(strings.ToLower(host), ".")
 	return h == "localhost" || strings.HasSuffix(h, ".localhost")
 }
 
-// checkNavigation is WebOnlyURL when the driver is web-only, else nil.
+// checkNavigation is webOnlyURL under the browser's own guard scope when
+// the driver is web-only, else nil.
 func (d *Driver) checkNavigation(raw string) error {
 	if !d.config.WebOnly {
 		return nil
 	}
-	return WebOnlyURL(raw)
+	return webOnlyURL(guardScope(d.config.UserDataDir), raw)
 }

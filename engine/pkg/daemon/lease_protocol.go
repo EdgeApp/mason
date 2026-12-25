@@ -3,6 +3,8 @@ package daemon
 // Wire types and conventions shared by hub clients, the mesh and the hub.
 import (
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -136,6 +138,96 @@ type LeaseRequest struct {
 	// Appium version, capabilities, app id. Apps are installed after the
 	// lease, through the install route.
 	Cloud *cloudprov.CloudSpec `json:"cloud,omitempty"`
+	// Require names capabilities the device must have: RequirePortForward
+	// is the one there is. A selector skips devices without them; a
+	// device named by id without them is refused CAPABILITY_UNAVAILABLE.
+	Require []string `json:"require,omitempty"`
+}
+
+// RequirePortForward is the lease requirement that lets the lease carry
+// port forwards (DeviceInfo.PortForward; `mason lease --forward`).
+const RequirePortForward = "portForward"
+
+// CheckRequire refuses a requirement this engine does not know, USAGE.
+func CheckRequire(req []string) *Error {
+	for _, r := range req {
+		if r != RequirePortForward {
+			return Errorf(CodeUsage, "leases: require %q is not a capability; the one there is is %q", r, RequirePortForward).
+				WithDetails("field", "require")
+		}
+	}
+	return nil
+}
+
+// Requires reports whether req names capability c.
+func Requires(req []string, c string) bool { return slices.Contains(req, c) }
+
+// CloudCannotForward refuses a lease that asks for a cloud device and
+// requires portForward, before anything is launched for it.
+func CloudCannotForward() *Error {
+	return Errorf(CodeCapabilityUnavailable, "lease: a cloud device cannot forward ports; "+
+		"leave out require portForward (mason lease --forward) or select.location cloud").WithDetails("field", "require")
+}
+
+// DefaultForwardPorts is the range a hub's port forwards listen in
+// unless --forward-ports or EnvForwardPorts says otherwise: inside Linux's
+// ephemeral range (allocation skips a port in use), clear of
+// WebDriverAgent's (8100-9099) and UIAutomator2's (6001-7001).
+const DefaultForwardPorts = "41000-41999"
+
+// EnvForwardPorts names the forward port range in the engine's
+// environment, below --forward-ports.
+const EnvForwardPorts = "MASON_FORWARD_PORTS"
+
+// ParsePortRange reads "<lo>-<hi>": 1024 <= lo <= hi <= 65535.
+func ParsePortRange(v string) (lo, hi int, err *Error) {
+	a, b, ok := strings.Cut(strings.TrimSpace(v), "-")
+	l, e1 := strconv.Atoi(strings.TrimSpace(a))
+	h, e2 := strconv.Atoi(strings.TrimSpace(b))
+	if !ok || e1 != nil || e2 != nil || l < 1024 || h > 65535 || l > h {
+		return 0, 0, Errorf(CodeUsage, "forward ports %q: want <lo>-<hi>, 1024 <= lo <= hi <= 65535", v)
+	}
+	return l, h, nil
+}
+
+// ForwardRequest is the body of POST /v1/devices/{id}/forwards.
+type ForwardRequest struct {
+	// Label names the forward for its holder (64 characters at most).
+	Label string `json:"label,omitempty"`
+}
+
+// Forward is one port forward of a lease: the node listens on
+// DeviceHost:DevicePort, where the leased device reaches it, and carries
+// each connection to the holder's broker. Attached is true while the
+// broker's stream for it is open.
+type Forward struct {
+	ID         string `json:"id"`
+	Device     string `json:"device"`
+	DeviceHost string `json:"deviceHost"`
+	DevicePort int    `json:"devicePort"`
+	Label      string `json:"label,omitempty"`
+	CreatedAt  string `json:"createdAt"`
+	Attached   bool   `json:"attached"`
+}
+
+// ForwardResult answers POST /v1/devices/{id}/forwards: the forward's
+// fields beside ok.
+type ForwardResult struct {
+	Envelope
+	Forward
+}
+
+// ForwardsResult answers GET /v1/devices/{id}/forwards: the lease's
+// forwards.
+type ForwardsResult struct {
+	Envelope
+	Forwards []Forward `json:"forwards"`
+}
+
+// ForwardDeleted answers DELETE /v1/devices/{id}/forwards/{fid}.
+type ForwardDeleted struct {
+	Envelope
+	ID string `json:"id"`
 }
 
 // RenewRequest is the body of POST /v1/leases/{lid}/renew.

@@ -39,6 +39,9 @@ type Server struct {
 	// browsers is the hub's browser pool (browsers.go); nil without one.
 	browsers     *browsers.Pool
 	browserLocal browserState
+
+	// fwd is the hub's port forwarding (forward.go).
+	fwd forwardState
 }
 
 func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) {
@@ -49,6 +52,7 @@ func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) 
 	s.removing = make(map[string]bool)
 	s.sharedIDs = make(map[string]bool)
 	s.shareSeen = make(map[string]shareAnswer)
+	s.initForwards()
 	if cfg.PrepareDevices {
 		s.prep = newPreparer(s)
 		s.guardDeviceAddrs(true)
@@ -122,6 +126,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/leases/{lid}", s.handleGetLease)
 	mux.HandleFunc("POST /v1/leases/{lid}/renew", s.handleRenewLease)
 	mux.HandleFunc("DELETE /v1/leases/{lid}", s.handleReleaseLease)
+	s.forwardRoutes(mux)
 	if s.prep != nil {
 		mux.HandleFunc("POST /v1/devices/{id}/prepare", s.handlePrepare)
 		mux.HandleFunc("POST /v1/devices/{id}/address", s.handleReadAddress)

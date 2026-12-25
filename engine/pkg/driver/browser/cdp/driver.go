@@ -352,7 +352,7 @@ func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, profi
 		}
 		return browser, l, nil, nil
 	}
-	guard, err := startWebGuard()
+	guard, err := startWebGuard(guardScope(cfg.UserDataDir))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("start the browser's loopback guard: %w", err)
 	}

@@ -597,6 +597,12 @@ func (rt *router) routeAcquisition(w http.ResponseWriter, r *http.Request, fwd s
 			return
 		}
 		obj["device"] = mustJSON(qualify(local, hub))
+		if !reserve && requiresForward(obj) && rt.m.lacksForward(hub) {
+			// maestro-d: the owner's engine predates port forwarding, and
+			// would grant the lease without it.
+			writeError(w, 0, forwardUnsupported(qualify(local, hub)))
+			return
+		}
 		if bare && keyed {
 			// The bare name can resolve elsewhere after a restart. Pin this
 			// dispatch before the peer can grant the lease or reservation.
@@ -622,6 +628,30 @@ func (rt *router) routeAcquisition(w http.ResponseWriter, r *http.Request, fwd s
 	default:
 		rt.serveLocal(w, withBody(r, body))
 	}
+}
+
+// requiresForward reports whether a lease body requires portForward.
+func requiresForward(obj map[string]json.RawMessage) bool {
+	var req []string
+	if raw := obj["require"]; raw == nil || json.Unmarshal(raw, &req) != nil {
+		return false
+	}
+	return daemon.Requires(req, daemon.RequirePortForward)
+}
+
+// lacksForward reports whether peer is linked and its hello did not say
+// it carries port forwards: an engine that predates them. A peer that is
+// not linked is left to the request, which answers PEER_UNAVAILABLE.
+func (m *Mesh) lacksForward(peer string) bool {
+	l, e := m.link(peer)
+	return e == nil && !l.forward
+}
+
+// forwardUnsupported is the entry's refusal of a lease that requires
+// portForward on device, whose node runs an engine without it.
+func forwardUnsupported(device string) *daemon.Error {
+	return daemon.Errorf(daemon.CodeCapabilityUnavailable, "%s's node runs a Mason without port forwarding", device).
+		WithDetails("device", device, "reason", "node-predates-forwarding")
 }
 
 func mustJSON(v any) []byte {
@@ -680,6 +710,13 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 		obj["select"] = mustJSON(sel)
 		return mustJSON(obj)
 	}
+	forward := !reserve && requiresForward(obj)
+	if forward && strings.EqualFold(rawString(sel["location"]), daemon.LocationCloud) {
+		// maestro-d: a cloud device cannot forward ports, so a lease that
+		// requires it launches none.
+		writeError(w, 0, daemon.CloudCannotForward())
+		return
+	}
 	if !reserve && strings.EqualFold(rawString(sel["location"]), daemon.LocationCloud) {
 		// maestro-d: a cloud launch has no features; refused here too, so
 		// an owner on an older engine never launches one without them.
@@ -705,7 +742,17 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 	}
 	hubs := []string{m.cfg.Name}
 	for _, l := range m.linked() {
+		if forward && !l.forward {
+			// maestro-d: its engine predates port forwarding; its devices
+			// are not candidates for a lease that requires it.
+			continue
+		}
 		hubs = append(hubs, l.peer)
+	}
+	if selHub != "" && selHub != m.cfg.Name && forward && m.lacksForward(selHub) {
+		writeError(w, 0, daemon.Errorf(daemon.CodeCapabilityUnavailable, "hub %s runs a Mason without port forwarding", selHub).
+			WithDetails("hub", selHub, "reason", "node-predates-forwarding"))
+		return
 	}
 	if selHub != "" {
 		var only []string

@@ -99,6 +99,8 @@ export interface EngineOptions {
   masonVersion?: string
   /** Called at each READY, after the engine runs; masond pushes the cluster from here. */
   onReady?: () => void
+  /** `--forward-ports <lo>-<hi>`: the engine's range for lease-scoped port forwards; the engine's default without it. */
+  forwardPorts?: string
   /** `--audit-dir`: where the engine spools its audit records (masond passes `<data>/engine/audit`). */
   auditDir?: string
 }
@@ -362,6 +364,7 @@ export class EngineSupervisor {
   /** The masond socket the engine's relay transport dials, `meshRelaySocket(dir)`. */
   private readonly meshRelay: string
   private readonly masonVersion: string | undefined
+  private readonly forwardPorts: string | undefined
   private readonly onReady: (() => void) | undefined
   private readonly followers = new Set<EventFollower>()
   private readonly auditDir: string | undefined
@@ -386,6 +389,7 @@ export class EngineSupervisor {
     this.meshListen = options.meshListen
     this.meshRelay = meshRelaySocket(dir)
     this.masonVersion = options.masonVersion
+    this.forwardPorts = options.forwardPorts
     this.onReady = options.onReady
     this.auditDir = options.auditDir
   }
@@ -771,6 +775,9 @@ export class EngineSupervisor {
         ? []
         : ['--mason-version', this.masonVersion]),
       ...(this.auditDir == null ? [] : ['--audit-dir', this.auditDir]),
+      ...(this.forwardPorts == null
+        ? []
+        : ['--forward-ports', this.forwardPorts]),
     ]
     let child: ChildProcess
     try {

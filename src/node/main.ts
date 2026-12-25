@@ -157,6 +157,7 @@ const usage = `Usage:
 Options: --data <dir> --port <n> --link-port <n> --mesh-port <n> --listen <address> --link-listen <address>
   --web-cert <file> --web-key <file> --web-plain --web-origin <https origin> (a worker)
   --new-key --test-endpoints --slots <n>
+  --forward-ports <lo>-<hi> (a master or worker: its range for lease-scoped port forwards)
   --install [--user <name>] --uninstall
 Every other command (keys, projects, runs, nodes, cluster check, backup, …) is run by mason.`
 

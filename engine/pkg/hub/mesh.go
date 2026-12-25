@@ -119,6 +119,9 @@ type Config struct {
 	// exactly one peer did, so the next request for it skips this hub's
 	// live discovery and the fan-out.
 	PeerIDCacheFor time.Duration
+	// noForward makes this hub's hello say nothing of port forwards, as
+	// an engine that predates them: tests only.
+	noForward bool
 }
 
 func (c *Config) defaults() {
@@ -758,11 +761,11 @@ func (m *Mesh) hello() Frame {
 	if m.cfg.Cluster {
 		// A cluster node's address and peers come from the pushed list.
 		return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-			MasonVersion: m.cfg.MasonVersion, Instance: m.instance, Cloud: m.cloudList()}
+			MasonVersion: m.cfg.MasonVersion, Instance: m.instance, Cloud: m.cloudList(), Forward: !m.cfg.noForward}
 	}
 	advertise, port, useTLS := m.identity()
 	return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-		Instance: m.instance, Addr: advertise, Port: port, TLS: useTLS, Peers: m.peerRefs(), Cloud: m.cloudList()}
+		Instance: m.instance, Addr: advertise, Port: port, TLS: useTLS, Peers: m.peerRefs(), Cloud: m.cloudList(), Forward: !m.cfg.noForward}
 }
 
 // cloudList is the cloud providers this hub announces.
@@ -910,6 +913,7 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 		return nil, daemon.Errorf(daemon.CodeHubVersion, "hub %s speaks API %s, this hub %s", f.Name, f.APIVersion, m.apiVersion)
 	}
 	l.peer, l.instance, l.cloud, l.machine = f.Name, f.Instance, f.Cloud, f.Machine
+	l.forward = f.Forward
 	l.dialable.Store(true)
 	go l.readLoop()
 	go l.pingLoop(m.cfg.PingEvery, m.cfg.PingTimeout, m.cfg.MissedPongs)
@@ -1226,6 +1230,7 @@ func (m *Mesh) acceptLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	l.instance, l.cloud, l.machine = f.Instance, f.Cloud, f.Machine
+	l.forward = f.Forward
 	if f.Addr != "" {
 		if a, err := advertisedAddr(f.Addr, f.Port, f.TLS); err == nil {
 			l.addr = a

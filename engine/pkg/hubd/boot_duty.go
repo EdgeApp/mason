@@ -260,6 +260,22 @@ func (s *Server) resolvedDevice(e *leaseEntry) string {
 	return e.duty().runningSerial(s.Registry().Live("android"))
 }
 
+// restoredKey is the lease table key to look device id up under for a
+// request that sends credential: id itself, except under an emulator lease
+// restored after a restart (restored is true), which is held under its AVD,
+// since the emulator may be back on another serial. id must then be the
+// serial that AVD runs on now, else DEVICE_NOT_FOUND.
+func (s *Server) restoredKey(id, credential string) (key string, restored bool, _ *daemon.Error) {
+	e := s.leases.lookup(credential)
+	if e == nil || !e.restoredAVD() {
+		return id, false, nil
+	}
+	if id != s.resolvedDevice(e) {
+		return "", true, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s is not the verified binding of lease %s", id, e.id)
+	}
+	return e.tableKey(), true, nil
+}
+
 func (d bootDuty) runningSerial(devices []daemon.DeviceInfo) string {
 	info, ok := d.resolve(devices)
 	if !ok || !info.Ready || !daemon.IsEmulatorSerial(info.ID) {

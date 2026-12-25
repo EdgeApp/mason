@@ -26,6 +26,9 @@ type leaseRecord struct {
 	daemon.Lease
 	AVD    string `json:"avd,omitempty"`
 	Shared bool   `json:"shared,omitempty"`
+	// Require is what the lease was granted with (require portForward), so
+	// a durable lease restored after a restart keeps it.
+	Require []string `json:"require,omitempty"`
 }
 
 type leaseFile struct {
@@ -54,7 +57,7 @@ func (t *leaseTable) snapshot() leaseFile {
 	f.BootDuties = t.duties.all()
 	for _, e := range t.byID {
 		if e.durable {
-			f.Leases = append(f.Leases, leaseRecord{Lease: e.view(), AVD: e.avd, Shared: e.sharedAtGrant.Load()})
+			f.Leases = append(f.Leases, leaseRecord{Lease: e.view(), AVD: e.avd, Shared: e.sharedAtGrant.Load(), Require: slices.Clone(e.require)})
 		}
 	}
 	sort.Slice(f.Leases, func(i, j int) bool {
@@ -242,6 +245,7 @@ func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
 	}
 	e.awaitingAttach.Store(e.restored)
 	e.sharedAtGrant.Store(r.Shared)
+	e.require = slices.Clone(r.Require)
 	// Its acquire or reserve was recorded before the restart: its end is
 	// recorded as any other's.
 	e.recorded = true

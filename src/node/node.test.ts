@@ -1219,6 +1219,66 @@ describe('Configuration-free nodes', function () {
     )
   })
 
+  it('U47 writes --forward-ports into the installed service’s arguments for master --worker and worker', () => {
+    const system = fakeSystem({
+      env: { SUDO_USER: 'builder' },
+      users: { builder: { uid: 501, gid: 20, home: '/srv/builder' } },
+    })
+    const master = parseRoleCommand('master', [
+      '--worker',
+      '--forward-ports',
+      '42000-42099',
+      '--install',
+    ])
+    const plist = system.files.get(
+      installService(
+        {
+          role: 'master',
+          coWorker: true,
+          program: ['mason'],
+          args: master.serviceArgs,
+        },
+        system,
+      ).file,
+    )!.content
+    assert.match(
+      plist,
+      /<string>master<\/string>\s*<string>--worker<\/string>\s*<string>--data<\/string>\s*<string>[^<]+<\/string>\s*<string>--forward-ports<\/string>\s*<string>42000-42099<\/string>/,
+    )
+    const linux = fakeSystem({
+      platform: 'linux',
+      env: { SUDO_USER: 'deploy' },
+      users: { deploy: { uid: 1000, gid: 1000, home: '/srv/deploy' } },
+    })
+    const worker = parseRoleCommand('worker', [
+      '--forward-ports',
+      '42000-42099',
+      '--install',
+    ])
+    const unit = installService(
+      {
+        role: 'worker',
+        program: ['/opt/mason/bin/mason'],
+        args: worker.serviceArgs,
+      },
+      linux,
+    )
+    assert.match(
+      linux.files.get(unit.file)!.content,
+      /^ExecStart=\/opt\/mason\/bin\/mason worker --data \/srv\/deploy\/.mason --forward-ports 42000-42099$/m,
+    )
+    // Without the flag the service gets none.
+    const plain = installService(
+      {
+        role: 'worker',
+        program: ['/opt/mason/bin/mason'],
+        args: parseRoleCommand('worker', ['--install']).serviceArgs,
+      },
+      linux,
+    )
+    assert.doesNotMatch(linux.files.get(plain.file)!.content, /forward-ports/)
+  })
+
   it('installs a systemd service on Linux, creating the mason user when only root exists', () => {
     const users = { deploy: { uid: 1000, gid: 1000, home: '/home/deploy' } }
     const sudo = fakeSystem({

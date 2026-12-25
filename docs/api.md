@@ -4057,6 +4057,68 @@ mason screenshot screen.png --target lab/bravo --device df-2fd5de78@main
 mason release --target lab/bravo --device df-2fd5de78@main
 ```
 
+### Port forwarding
+
+A lease can forward TCP ports, so an app on a leased device reaches a
+service on the lessee's machine (a JavaScript bundler, say): the device's
+node listens on a port that only the device reaches. A forward is plain
+TCP: HTTP, WebSocket or any other protocol works.
+
+**Which devices.** Each device in `GET devices` carries `portForward:
+true` when its node can forward for it: a physical phone with a known
+Wi-Fi address, a simulator or emulator on the node, or a browser on the
+node. Otherwise `portForward` is left out and `portForwardReason` is
+`cloud device`, `TV`, `computer device` or `no known address`. A physical
+iPhone has an address only when its node can run WebDriverAgent (an Apple
+team in Settings → Apple). No page shows these fields.
+
+**Leasing for it.** A lease asks for the capability with `"require":
+["portForward"]`; a reservation takes no
+`require`, and the lease it starts cannot forward ports. A selector passes
+over devices without it, and over devices on a node whose Mason predates
+forwarding; a lease naming such a device is 501 `CAPABILITY_UNAVAILABLE`
+("<device> cannot forward ports: cloud device", "<device>'s node runs a
+Mason without port forwarding"); with `location: "cloud"` it is refused
+before anything is launched. The node keeps the requirement with the
+lease across an engine restart; the lease answer does not list it.
+
+```sh
+curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"select": {"platform": "android", "kind": "emulator"}, "require": ["portForward"], "holder": "metro"}'
+```
+
+**The routes.** Under the lease's `X-Maestro-Lease`, with
+`testDevices.lease`, and only for a lease granted with `require:
+["portForward"]` (else 501 `CAPABILITY_UNAVAILABLE`):
+
+| Request | Answer |
+| --- | --- |
+| `POST devices/<id>/forwards` with `{label?}` (at most 64 characters) | `{ok, id, device, deviceHost, devicePort, label?, createdAt, attached}` |
+| `GET devices/<id>/forwards` | `{ok, forwards: [{id, device, deviceHost, devicePort, label?, createdAt, attached}]}`, the lease's forwards on the device |
+| `DELETE devices/<id>/forwards/<fid>` | `{ok, id}`; the listener and its connections close |
+
+The app connects to `deviceHost:devicePort` (`10.0.2.2` on an Android
+emulator, `127.0.0.1` on a simulator or a browser, the node's LAN address
+for a physical phone). `attached` is true while the lessee's broker has
+the forward's stream open; until then a connection is accepted and closed
+at once. A lease holds up to 6 forwards at once; a seventh is 409
+`FORWARD_LIMIT` ("<device> already has 6 forwards on this lease"), and a
+node with no free port left is 503 `NO_FORWARD_PORT`. Every end of the
+lease (release, expiry, removal, a failed attach, the device stopped or
+deleted) closes its forwards; a node restart drops them, and a restored
+lease has none. The engine's reference (`engine/docs/daemon/rest.md`,
+`network.md` and `hub.md`) has the listeners and the checks on who may
+connect.
+
+**The node's port range.** `masond master [--worker] --forward-ports
+<lo>-<hi>` and `masond worker --forward-ports <lo>-<hi>` set the ports the
+node's forwards listen on; masond passes the range to its engine and
+writes it into the installed service's arguments. Without it the engine's
+default, `41000-41999`, applies. A range that is not two integers with
+1024 ≤ lo ≤ hi ≤ 65535 is refused at start. The flag is the only way to
+set it: the engine's `MASON_FORWARD_PORTS` is not passed through.
+
 ### Audit and system logs
 
 Every device step is recorded once, by the engine that owns the device:

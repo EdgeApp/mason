@@ -87,6 +87,21 @@ export function webOrigin(value: string): string {
   return url.origin
 }
 
+/**
+ * `--forward-ports <lo>-<hi>`: the node's range for lease-scoped port
+ * forwards, integers with 1024 ≤ lo ≤ hi ≤ 65535.
+ */
+export function forwardPorts(value: string): string {
+  const match = /^(\d{1,5})-(\d{1,5})$/.exec(value)
+  const lo = Number(match?.[1])
+  const hi = Number(match?.[2])
+  if (match == null || lo < 1024 || hi > 65535 || lo > hi)
+    throw new Error(
+      '--forward-ports must be a range <lo>-<hi> with 1024 ≤ lo ≤ hi ≤ 65535, such as 41000-41999',
+    )
+  return `${lo}-${hi}`
+}
+
 const roleValued = [
   '--data',
   '--port',
@@ -100,6 +115,7 @@ const roleValued = [
   '--user',
   '--slots',
   '--pairing-file',
+  '--forward-ports',
 ] as const
 const roleSwitches = [
   '--web-plain',
@@ -164,6 +180,12 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     const value = single(args, flag)
     if (value != null) options[key] = value
   }
+  const forward = single(args, '--forward-ports')
+  if (forward != null) {
+    if (role === 'host')
+      throw new Error('--forward-ports is for a master or a worker')
+    options.forwardPorts = forwardPorts(forward)
+  }
   const slots = single(args, '--slots')
   if (slots != null) {
     if (!/^\d+$/.test(slots) || Number(slots) < 1 || Number(slots) > 64)
@@ -196,6 +218,7 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     '--web-key',
     '--web-origin',
     '--slots',
+    '--forward-ports',
   ])
     for (const value of args.values.get(name) ?? [])
       serviceArgs.push(name, value)

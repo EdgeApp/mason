@@ -167,3 +167,40 @@ func TestURLPort(t *testing.T) {
 		}
 	}
 }
+
+// U15: openLink and the other navigations reach 127.0.0.1 at the browser's
+// own lease's forward port, as its connections do (TestWebGuardForwardAllow),
+// and nothing else on the host.
+func TestCheckNavigationForwardAllow(t *testing.T) {
+	netguard.AllowForward("lease-nav", 41240)
+	driver := func(dir string) *Driver { return &Driver{config: Config{WebOnly: true, UserDataDir: dir}} }
+	own, other, none := driver("/p/browsers/lease-nav"), driver("/p/browsers/lease-two"), driver("")
+	if err := own.checkNavigation("http://127.0.0.1:41240/index.html?x=1"); err != nil {
+		t.Errorf("the lease's own forward: %v", err)
+	}
+	for _, c := range []struct {
+		d   *Driver
+		url string
+	}{
+		{own, "http://127.0.0.1:41241/"},
+		{own, "http://127.0.0.1/"},
+		{own, "http://localhost:41240/"},
+		{own, "http://[::1]:41240/"},
+		{own, "http://169.254.169.254:41240/"},
+		{own, "file:///etc/hosts"},
+		{other, "http://127.0.0.1:41240/"},
+		{none, "http://127.0.0.1:41240/"},
+	} {
+		if err := c.d.checkNavigation(c.url); err == nil {
+			t.Errorf("%q in %q was opened", c.url, c.d.config.UserDataDir)
+		}
+	}
+	// A start URL is checked before its lease has a forward: never allowed.
+	if err := WebOnlyURL("http://127.0.0.1:41240/"); err == nil {
+		t.Error("WebOnlyURL allowed a forward's port")
+	}
+	netguard.RemoveForward("lease-nav", 41240)
+	if err := own.checkNavigation("http://127.0.0.1:41240/"); err == nil {
+		t.Error("the allow outlived its forward")
+	}
+}

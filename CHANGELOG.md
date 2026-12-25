@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- added: A lease can forward TCP ports, so an app on a leased device reaches a service on the lessee's machine (a JavaScript bundler, say). `POST`, `GET` and `DELETE /api/v2/test-devices/devices/{id}/forwards[/{fid}]` (engine `/v1/devices/{id}/forwards…`), under the lease and with `testDevices.lease`, open, list and close a forward: the device's node listens on `deviceHost:devicePort`. A lease holds up to 6 at once; every end of the lease closes them. A physical phone's listener accepts only the phone's own address, and a simulator's, emulator's or browser's loopback listener only connections from that device's own processes, or that a leased browser's network guard makes for it; that guard lets the browser reach exactly its lease's forward ports. See `engine/docs/daemon/rest.md`, `network.md` and `hub.md`, and `docs/api.md` (Port forwarding).
+- added: Each device lists `portForward: true` when its node can forward for it, or `portForwardReason` (`cloud device`, `TV`, `computer device`, `no known address`). A lease (not a reservation) takes `require: ["portForward"]`: a selector passes over devices without it and over nodes whose Mason predates forwarding (told by a new `forward` flag in the mesh `hello`), a lease naming one is refused, and the lease keeps `require` across a restart. Only such a lease may add forwards.
+- added: New error codes `CAPABILITY_UNAVAILABLE` (501, exit 2), `FORWARD_LIMIT` (409, exit 5) and `NO_FORWARD_PORT` (503, exit 3), in the engine, `@edge.app/mason`, `@edge.app/mason-types` and maestro-d's JavaScript client.
+- added: `masond master|worker --forward-ports <lo>-<hi>` sets the ports a node's forwards listen on, passed to its engine as `mason-engine serve --forward-ports` (environment `MASON_FORWARD_PORTS`) and written into the installed service; the default is `41000-41999`.
+
 ## 2.13.2 (2026-12-25)
 
 - fixed: A Tart VM's first boot no longer fails now and then with `Cannot parse privateKey: Malformed OpenSSH private key`. About one in 256 of the SSH key pairs Mason made for a new VM could not be read back, and as password login was already off by then, nothing could log in to that VM again. Such a pair is now made again before it is installed.

@@ -8,8 +8,10 @@
 // phone's UIAutomator port, a phone's WebDriverAgent on its Wi-Fi
 // address, a browser's DevTools port, a cloud instance's credentials. A remote caller's browser device
 // (pkg/driver/browser/cdp's web guard) and a remote caller's session
-// JavaScript http (pkg/jsengine) both refuse them, through Blocked and
-// Control.
+// JavaScript http (pkg/jsengine) both refuse them: the browser through
+// ReasonAtScope, which also lets it reach its own lease's port forwards,
+// 127.0.0.1 at the ports AllowForward names; the JavaScript through Blocked
+// and Control, which know no such exception.
 //
 // The check is on the IP actually dialed: a name that resolves to one of
 // these addresses (DNS rebinding included), or a redirect to one, is
@@ -17,10 +19,12 @@
 //
 // EnvAllowHostPorts, in the hub process's own environment, is a test
 // switch that exempts listed ports of the host's own addresses and
-// loopback (ReasonAt, Control); nothing a caller sends sets it.
+// loopback (ReasonAt, Control); nothing a caller sends sets it. The engine
+// calls AllowForward, for a forward of the lease that holds the browser.
 package netguard
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -280,9 +284,134 @@ func ReasonAt(ip net.IP, port int) string {
 	return r
 }
 
-// BlockedAt reports whether a remote caller may not connect to ip at
-// port (ReasonAt).
-func BlockedAt(ip net.IP, port int) bool { return ReasonAt(ip, port) != "" }
+// forwards are the port forwards' allows (AllowForward): by scope, the
+// ports of 127.0.0.1 that scope's guarded browser may reach.
+var forwards struct {
+	mu    sync.Mutex
+	ports map[string]map[int]int
+	// dialed holds, by scope and forward port, the local ports of the
+	// connections that scope's guard made to it and its listener has not
+	// taken yet (ForwardDialed, TakeForwardDial).
+	dialed map[forwardDial]struct{}
+	// news is closed, and replaced, when dialed gains an entry.
+	news chan struct{}
+}
+
+// forwardDial is one connection a guard made to a forward's listener.
+type forwardDial struct {
+	scope      string
+	port, from int
+}
+
+// AllowForward lets the browser guarded under scope (its lease, whose
+// profile directory the hub names after it) reach 127.0.0.1:port: the
+// node's listener of one of that lease's port forwards (Mason's engine,
+// hubd/forward.go). Nothing else on loopback, and no other browser,
+// gains anything. Each call is undone by one RemoveForward.
+func AllowForward(scope string, port int) {
+	if scope == "" {
+		return
+	}
+	forwards.mu.Lock()
+	defer forwards.mu.Unlock()
+	if forwards.ports == nil {
+		forwards.ports = map[string]map[int]int{}
+	}
+	if forwards.ports[scope] == nil {
+		forwards.ports[scope] = map[int]int{}
+	}
+	forwards.ports[scope][port]++
+}
+
+// RemoveForward undoes one AllowForward.
+func RemoveForward(scope string, port int) {
+	forwards.mu.Lock()
+	defer forwards.mu.Unlock()
+	ports := forwards.ports[scope]
+	if ports == nil {
+		return
+	}
+	if ports[port]--; ports[port] <= 0 {
+		delete(ports, port)
+		for d := range forwards.dialed {
+			if d.scope == scope && d.port == port {
+				delete(forwards.dialed, d)
+			}
+		}
+	}
+	if len(ports) == 0 {
+		delete(forwards.ports, scope)
+	}
+}
+
+// forwardAllowed reports whether scope may reach ip:port through a port
+// forward: ip exactly 127.0.0.1 and port one of scope's forwards.
+func forwardAllowed(scope string, ip net.IP, port int) bool {
+	if scope == "" || ip == nil || !ip.Equal(net.IPv4(127, 0, 0, 1)) {
+		return false
+	}
+	forwards.mu.Lock()
+	defer forwards.mu.Unlock()
+	return forwards.ports[scope][port] > 0
+}
+
+// ForwardDialed records that scope's guard connected to 127.0.0.1:port
+// from local port from, when port is one of scope's forwards. A guarded
+// browser's connections are made by its guard, in this process, so the
+// forward's listener cannot know them by the browser's own processes: it
+// takes the ones recorded here (TakeForwardDial).
+func ForwardDialed(scope string, port, from int) {
+	forwards.mu.Lock()
+	defer forwards.mu.Unlock()
+	if scope == "" || forwards.ports[scope][port] <= 0 {
+		return
+	}
+	if forwards.dialed == nil {
+		forwards.dialed = map[forwardDial]struct{}{}
+	}
+	forwards.dialed[forwardDial{scope, port, from}] = struct{}{}
+	if forwards.news != nil {
+		close(forwards.news)
+		forwards.news = nil
+	}
+}
+
+// TakeForwardDial reports whether scope's guard made the connection to
+// 127.0.0.1:port from local port from, once: a record is used up. The
+// listener may accept a connection before its guard has recorded it, so
+// it waits for the record until ctx ends.
+func TakeForwardDial(ctx context.Context, scope string, port, from int) bool {
+	d := forwardDial{scope, port, from}
+	for {
+		forwards.mu.Lock()
+		if _, ok := forwards.dialed[d]; ok {
+			delete(forwards.dialed, d)
+			forwards.mu.Unlock()
+			return true
+		}
+		if forwards.news == nil {
+			forwards.news = make(chan struct{})
+		}
+		news := forwards.news
+		forwards.mu.Unlock()
+		select {
+		case <-news:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// ReasonAtScope is ReasonAt for the browser guarded under scope: it also
+// reaches 127.0.0.1 at the ports of its own lease's port forwards
+// (AllowForward).
+func ReasonAtScope(scope string, ip net.IP, port int) string {
+	r := ReasonAt(ip, port)
+	if r == reasonLoopback && forwardAllowed(scope, ip, port) {
+		return ""
+	}
+	return r
+}
 
 // ParseHost is host as an IP when it is an address literal, with any
 // "%zone" and IPv6 brackets dropped; nil for a name.
@@ -295,7 +424,7 @@ func ParseHost(host string) net.IP {
 }
 
 // Control is a net.Dialer Control hook that refuses a connection to an
-// address BlockedAt refuses. It runs on the address the dialer connects to, after
+// address ReasonAt refuses. It runs on the address the dialer connects to, after
 // name resolution, so every name and every redirect is covered.
 func Control(_, address string, _ syscall.RawConn) error {
 	host, port, err := net.SplitHostPort(address)

@@ -57,6 +57,10 @@ type Config struct {
 	// ReservationLead, on a hub, is how far ahead a reservation may start
 	// (--reservation-lead; default DefaultReservationLead).
 	ReservationLead time.Duration
+	// ForwardPorts, on a hub, is the range its port forwards listen in,
+	// "<lo>-<hi>" (mason-engine serve --forward-ports; default
+	// MASON_FORWARD_PORTS, else DefaultForwardPorts).
+	ForwardPorts string
 	// CloudMaxDevices, on a hub, is how many cloud devices it holds at
 	// most (--cloud-max-devices).
 	CloudMaxDevices int

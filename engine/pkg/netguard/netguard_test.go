@@ -293,3 +293,103 @@ func TestAllowHostPortsReadOnce(t *testing.T) {
 		t.Fatalf("read again: %q", r)
 	}
 }
+
+// U15: a port forward allows exactly 127.0.0.1:<port> to its own lease's
+// browser, until it is removed; every other loopback and host address,
+// and every other lease, stays refused.
+func TestAllowForward(t *testing.T) {
+	lo := net.IPv4(127, 0, 0, 1)
+	if ReasonAtScope("lease-a", lo, 41000) == "" {
+		t.Fatal("loopback allowed before any forward")
+	}
+	AllowForward("lease-a", 41000)
+	AllowForward("", 41000) // no scope allows nothing
+	if r := ReasonAtScope("lease-a", lo, 41000); r != "" {
+		t.Fatalf("the forward's port: %s", r)
+	}
+	for _, c := range []struct {
+		scope string
+		ip    net.IP
+		port  int
+	}{
+		{"lease-a", lo, 41001},
+		{"lease-a", net.IPv4(127, 0, 0, 2), 41000},
+		{"lease-a", net.ParseIP("::1"), 41000},
+		{"lease-a", net.IPv4(0, 0, 0, 0), 41000},
+		{"lease-a", net.IPv4(169, 254, 169, 254), 41000},
+		{"lease-b", lo, 41000},
+		{"", lo, 41000},
+	} {
+		if ReasonAtScope(c.scope, c.ip, c.port) == "" {
+			t.Errorf("%s %s:%d allowed", c.scope, c.ip, c.port)
+		}
+	}
+	// ReasonAt, which session JavaScript uses, never sees a forward.
+	if ReasonAt(lo, 41000) == "" {
+		t.Error("ReasonAt allowed a forward's port")
+	}
+	// Two forwards on one port (a port reused after a close raced its
+	// removal) need two removals.
+	AllowForward("lease-a", 41000)
+	RemoveForward("lease-a", 41000)
+	if ReasonAtScope("lease-a", lo, 41000) != "" {
+		t.Error("one of two allows removed both")
+	}
+	RemoveForward("lease-a", 41000)
+	if ReasonAtScope("lease-a", lo, 41000) == "" {
+		t.Error("the allow outlived its forward")
+	}
+	RemoveForward("lease-a", 41000) // a removal too many is a no-op
+	RemoveForward("lease-z", 1)
+	if forwards.ports["lease-a"] != nil {
+		t.Errorf("the scope stayed: %v", forwards.ports)
+	}
+}
+
+// U15: a forward's listener takes a connection its own lease's guard made,
+// once, even when the record comes after the connection; never another
+// scope's, port's or caller's, nor one recorded before the forward ended.
+func TestTakeForwardDial(t *testing.T) {
+	now, cancel := context.WithCancel(t.Context())
+	cancel()
+	ForwardDialed("lease-d", 41300, 50000) // no such forward yet
+	AllowForward("lease-d", 41300)
+	if TakeForwardDial(now, "lease-d", 41300, 50000) {
+		t.Fatal("took a connection recorded before the forward")
+	}
+	ForwardDialed("lease-d", 41300, 50001)
+	ForwardDialed("", 41300, 50002)
+	ForwardDialed("lease-e", 41300, 50003)
+	for _, c := range []struct {
+		scope      string
+		port, from int
+	}{{"lease-e", 41300, 50001}, {"lease-d", 41301, 50001}, {"lease-d", 41300, 50009}, {"", 41300, 50002}, {"lease-e", 41300, 50003}} {
+		if TakeForwardDial(now, c.scope, c.port, c.from) {
+			t.Errorf("took %+v", c)
+		}
+	}
+	if !TakeForwardDial(now, "lease-d", 41300, 50001) {
+		t.Fatal("refused the guard's own connection")
+	}
+	if TakeForwardDial(now, "lease-d", 41300, 50001) {
+		t.Fatal("one record took two connections")
+	}
+	// The listener asks first; other records do not end its wait.
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	got := make(chan bool, 1)
+	go func() { got <- TakeForwardDial(ctx, "lease-d", 41300, 50005) }()
+	time.Sleep(20 * time.Millisecond)
+	ForwardDialed("lease-d", 41300, 50004)
+	time.Sleep(20 * time.Millisecond)
+	ForwardDialed("lease-d", 41300, 50005)
+	if !<-got {
+		t.Fatal("a record made after the question was missed")
+	}
+	RemoveForward("lease-d", 41300)
+	AllowForward("lease-d", 41300)
+	defer RemoveForward("lease-d", 41300)
+	if TakeForwardDial(now, "lease-d", 41300, 50004) {
+		t.Fatal("a record outlived its forward")
+	}
+}

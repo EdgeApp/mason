@@ -655,7 +655,10 @@ capability set as its `config.json`'s `browsers` block asks for
   device, whoever the caller. The profile's own site storage is not
   capped.
 - **Loopback and LAN reach.** A browser device reaches nothing on its
-  own host, its link-local network or a cloud metadata address. The hub
+  own host, its link-local network or a cloud metadata address, with one
+  exception: the port forwards of its own lease
+  ([below](#port-forwarding-masons-engine)), at `127.0.0.1:<devicePort>`
+  exactly. No other lease's browser reaches them. The hub
   drives it over a CDP pipe, so it has no DevTools port, and every
   connection its pages make (frames, workers, WebSockets, downloads) goes
   through a guard on the hub that resolves the name itself and refuses
@@ -680,7 +683,9 @@ capability set as its `config.json`'s `browsers` block asks for
 
   `http://127.0.0.1:…`, `http://localhost:…`, the host's own LAN address,
   `http://169.254.169.254/…` and a name that resolves to any of them all
-  fail, and a start URL or `openLink` naming one is refused outright. The
+  fail, and a start URL or `openLink` naming one is refused outright
+  (`openLink` opens `127.0.0.1` at a forward's port of its lease; a start
+  URL never does, since the browser starts before it has a forward). The
   services there trust their own host or their network position: a
   simulator's or phone's WebDriverAgent (a simulator's listens on
   `127.0.0.1` only), a UIAutomator port, a daemon's tokenless loopback
@@ -697,7 +702,8 @@ capability set as its `config.json`'s `browsers` block asks for
   a host whose LAN neighbours' services every mesh member may see, or
   keep those services behind their own authentication or firewall. A
   page served from the hub's own machine is out of reach of a remote
-  caller's browser: serve it from another machine (the test switch
+  caller's browser: serve it from another machine, or through a port
+  forward of the lease (the test switch
   `MAESTRO_D_BROWSER_ALLOW_HOST_PORTS`, under config.md's `browsers`, is
   for end-to-end tests only). The same guard covers a remote caller's
   session JavaScript `http`. A remote caller's
@@ -724,6 +730,72 @@ capability set as its `config.json`'s `browsers` block asks for
   /v1/devices/{id}/stream` from any hub of the mesh: the page's screencast
   encoded to H.264 by FFmpeg on the browser's hub
   ([streaming.md](streaming.md#the-browsers-stream)).
+
+## Port forwarding (Mason's engine)
+
+Mason's engine (`mason-engine serve`) lets a lease forward TCP ports: an
+app on the leased device connects to a port on the device's node
+([rest.md](rest.md#forwards-masons-engine) has the routes,
+[network.md](network.md#port-forwarding-listeners-masons-engine) the
+listeners). `maestro-d-hub` shares the lease code and opens forwards the
+same way, its port range from `MASON_FORWARD_PORTS` or the default
+41000-41999.
+
+**Which devices.** Each listing entry carries `portForward: true` when its
+node can open a listener the device reaches: a physical phone with a
+known Wi-Fi address, a simulator or emulator on the node, or a browser on
+the node. Otherwise `portForward` is left out and `portForwardReason` says
+why: `cloud device`, `TV`, `computer device` or `no known address` (an
+iPhone has an address only when its node has `engine.wda`). These are
+top-level fields set by the owner, never part of `capabilities`.
+
+**Leasing for it.** A lease asks for the capability with `require:
+["portForward"]`:
+
+- a selector passes over devices without it;
+- a lease naming one is refused `CAPABILITY_UNAVAILABLE` with the owner's
+  sentence ("<device> cannot forward ports: cloud device");
+- with `location: "cloud"` it is refused at the entry before any cloud
+  launch;
+- the lease keeps `require` in `leases.json`, so a lease restored after a
+  restart keeps it too.
+
+Only a lease granted with `require: ["portForward"]` may use the forward
+routes; any other is `CAPABILITY_UNAVAILABLE`.
+
+**Older nodes.** An engine that can forward says so in the `hello` that
+opens each mesh link (`"forward": true`, beside its version and API
+version), and the entry keeps it per peer. A peer whose `hello` lacks it
+runs an engine that predates forwarding. The entry checks it on both
+paths: a selector passes over that peer's devices, and a lease naming one
+of them is refused `CAPABILITY_UNAVAILABLE` ("<device>'s node runs a Mason
+without port forwarding"). A device on the entry's own node always
+passes. So an older node never grants a lease that cannot forward. It is a
+flag, not a version comparison, because development builds carry the
+released version string and peers link across one minor version.
+
+**Six per lease.** A lease holds up to 6 forwards at once
+(`FORWARD_LIMIT` beyond), each with its own port, stream and connections;
+closing one leaves the others open.
+
+**Lifetime.** A forward lives inside its lease and only in the owner's
+memory:
+
+- Every end of the lease closes its forwards first, before the teardown
+  waits for work in flight: released, expired, removed, attach failed,
+  device stopped, device deleted, cloud released. Each listener closes and
+  its connections drop. Forward connections are not lease work, so that
+  wait never waits on them.
+- A hub stop suspends durable leases rather than ending them, and closes
+  their forwards too; a lease restored at the next start has none, and
+  the lessee's broker, finding that the node no longer lists the forward,
+  drops it.
+- The closes run after the lease locks are released, one goroutine per
+  forward. Each opens a last inner stream whose only line is
+  `{"ended":"lease-ended"}`, written under a 1 s deadline, then closes the
+  stream and the listener whether it went out or not. So a broker that stops reading delays a
+  `release` answer by about 1 s at most, whatever the number of forwards.
+  A suspended lease's closes count toward the hub stop's 10 s wait.
 
 ## Routing
 

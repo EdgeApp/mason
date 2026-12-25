@@ -100,6 +100,19 @@ const (
 	// device with no traffic shaper configured on its host, or airplane
 	// mode on iOS. Exit 2 / HTTP 501.
 	CodeUnsupported Code = "UNSUPPORTED"
+	// CodeCapabilityUnavailable: the device, or the node that owns it,
+	// cannot do what the lease or request requires: a lease with
+	// require portForward on a device that cannot forward (a cloud device,
+	// a TV, a phone with no known address, a node whose engine predates
+	// forwarding), or a forward route on a lease granted without it.
+	// Exit 2 / HTTP 501.
+	CodeCapabilityUnavailable Code = "CAPABILITY_UNAVAILABLE"
+	// CodeForwardLimit: the lease already holds the most forwards a lease
+	// may (6). Exit 5 / HTTP 409.
+	CodeForwardLimit Code = "FORWARD_LIMIT"
+	// CodeNoForwardPort: the node's --forward-ports range has no free
+	// port. Exit 3 / HTTP 503.
+	CodeNoForwardPort Code = "NO_FORWARD_PORT"
 )
 
 // Codes lists every code, for tables and tests.
@@ -108,6 +121,7 @@ var Codes = []Code{
 	CodeDeviceExternal, CodeDeviceInUse, CodeDeviceNotFound, CodeDeviceNotAttached,
 	CodeInterrupted, CodeInternal, CodeForbidden, CodePeerUnavailable, CodeHubNameTaken,
 	CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted, CodeCaptureUnavailable, CodeUnsupported,
+	CodeCapabilityUnavailable, CodeForwardLimit, CodeNoForwardPort,
 }
 
 // ExitCode returns the CLI exit status for the code.
@@ -117,13 +131,14 @@ func (c Code) ExitCode() int {
 		return 0
 	case CodeCommandFailed:
 		return 1
-	case CodeUsage, CodeHubRunning, CodeDeviceNotAttached, CodeForbidden, CodeUnsupported:
+	case CodeUsage, CodeHubRunning, CodeDeviceNotAttached, CodeForbidden, CodeUnsupported, CodeCapabilityUnavailable:
 		return 2
-	case CodeDaemonUnavailable, CodePeerUnavailable:
+	case CodeDaemonUnavailable, CodePeerUnavailable, CodeNoForwardPort:
 		return 3
 	case CodeDeviceError, CodeDeviceNotFound, CodeInternal, CodeCaptureUnavailable:
 		return 4
-	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted:
+	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted,
+		CodeForwardLimit:
 		return 5
 	case CodeInterrupted:
 		return 130
@@ -142,13 +157,14 @@ func (c Code) HTTPStatus() int {
 		return http.StatusConflict
 	case CodeUsage:
 		return http.StatusBadRequest
-	case CodeDaemonUnavailable, CodePeerUnavailable, CodeCaptureUnavailable:
+	case CodeDaemonUnavailable, CodePeerUnavailable, CodeCaptureUnavailable, CodeNoForwardPort:
 		return http.StatusServiceUnavailable
 	case CodeDeviceError:
 		return http.StatusBadGateway
 	case CodeForbidden:
 		return http.StatusForbidden
-	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted:
+	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted,
+		CodeForwardLimit:
 		return http.StatusConflict
 	case CodeDeviceNotFound, CodeDeviceNotAttached:
 		return http.StatusNotFound
@@ -156,7 +172,7 @@ func (c Code) HTTPStatus() int {
 		return 499
 	case CodeInternal:
 		return http.StatusInternalServerError
-	case CodeUnsupported:
+	case CodeUnsupported, CodeCapabilityUnavailable:
 		return http.StatusNotImplemented
 	}
 	return http.StatusInternalServerError
@@ -559,6 +575,15 @@ type DeviceInfo struct {
 	// failed. TrafficShapingReason says why such a phone cannot be shaped.
 	TrafficShaping       bool   `json:"trafficShaping,omitempty"`
 	TrafficShapingReason string `json:"trafficShapingReason,omitempty"`
+	// PortForward is true when the device's node can open a listener the
+	// device reaches, so a lease may require portForward and carry
+	// forwards (hubd/forward.go): a physical phone with a known Wi-Fi
+	// IPv4, a simulator or emulator, a browser. PortForwardReason says why
+	// it cannot: a cloud device, a TV, the computer device, a phone with no
+	// known address. Set by the hub that owns the device; unlike
+	// Capabilities, never operator-written.
+	PortForward       bool   `json:"portForward,omitempty"`
+	PortForwardReason string `json:"portForwardReason,omitempty"`
 	// Location is where the device is, relative to the caller's computer:
 	// local, mesh or cloud. It is computed per request (location.go).
 	Location string `json:"location,omitempty"`

@@ -146,6 +146,11 @@ export interface NodeOptions {
   linkPort?: number
   /** The port of the engine's cluster mesh listener; `defaultPorts.mesh` by default. */
   meshPort?: number
+  /**
+   * `--forward-ports <lo>-<hi>`: the engine's range for lease-scoped port
+   * forwards; without it the engine's own default applies.
+   */
+  forwardPorts?: string
   listen?: string
   /** The link listener's address when it differs from `listen` (a host whose web port is behind a local TLS terminator). */
   linkListen?: string
@@ -659,6 +664,9 @@ export async function startNode(
           meshListen: `${meshHost.includes(':') ? `[${meshHost}]` : meshHost}:${meshPort}`,
           masonVersion: version,
           auditDir: path.join(dir, 'engine', 'audit'),
+          ...(options.forwardPorts == null
+            ? {}
+            : { forwardPorts: options.forwardPorts }),
           ...options.engine,
           onReady: (): void => {
             options.engine?.onReady?.()

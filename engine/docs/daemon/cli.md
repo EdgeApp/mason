@@ -361,6 +361,13 @@ maestro-d ps
 maestro-d stop --all
 ```
 
+**Mason's engine.** `mason-engine serve`, which masond runs on each Mason
+node, also takes `--forward-ports <lo>-<hi>` (environment
+`MASON_FORWARD_PORTS`, default `41000-41999`): the ports its port
+forwards listen on ([network](network.md#port-forwarding-listeners-masons-engine)).
+A value that is not `<lo>-<hi>` is `USAGE` at start. masond sets it from
+its own `--forward-ports`.
+
 ## Devices
 
 | command | |
