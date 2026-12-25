@@ -1,19 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { X509Certificate } from 'node:crypto'
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
 import { nodeName } from '../node/engine.js'
-import { Backups, open, parseBackupKey, type BackupSetting } from './backup.js'
+import { Backups, type BackupSetting } from './backup.js'
+import { pushedDatabase } from '../test/splitBackup.js'
 import { MasterDatabase } from './database.js'
 import { MESH_CA_PENDING, MESH_CA_UNBACKED, MeshCa } from './meshCa.js'
 import { freeMeshName } from './nodes.js'
@@ -131,17 +125,7 @@ async function setup(options: { configure?: boolean } = {}): Promise<{
     timers: fakeTimers(caTimers),
   })
   const snapshotRows = (): number => {
-    const out = mkdtempSync(path.join(dir, 'clone-'))
-    git(out, 'clone', '-q', '--branch', 'backups', bare, 'repo')
-    const file = path.join(out, 'snapshot.sqlite')
-    writeFileSync(
-      file,
-      open(
-        parseBackupKey(backups.keyText()),
-        readFileSync(path.join(out, 'repo', 'latest.enc')),
-      ),
-    )
-    const db = new DatabaseSync(file)
+    const db = pushedDatabase(bare, 'backups', backups.keyText())
     try {
       return Number(
         (db.prepare('SELECT count(*) AS n FROM mesh_ca').get() as { n: number })
@@ -149,7 +133,6 @@ async function setup(options: { configure?: boolean } = {}): Promise<{
       )
     } finally {
       db.close()
-      rmSync(out, { recursive: true, force: true })
     }
   }
   return {

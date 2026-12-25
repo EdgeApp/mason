@@ -1,12 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Request } from 'express'
@@ -17,10 +11,9 @@ import {
   BackupFailed,
   backupArea,
   Backups,
-  open,
-  parseBackupKey,
   type BackupSetting,
 } from './backup.js'
+import { pushedDatabase } from '../test/splitBackup.js'
 import { MasterDatabase } from './database.js'
 import { Projects } from './projects.js'
 import { localOperator, type Actor } from './roles.js'
@@ -165,19 +158,8 @@ describe('Secret variants: changes, views and their audit', function () {
   }
   const pushes = (): number =>
     Number(git(dir, '--git-dir', bare, 'rev-list', '--count', 'backups').trim())
-  const pushed = (): DatabaseSync => {
-    const out = mkdtempSync(path.join(dir, 'clone-'))
-    git(out, 'clone', '-q', '--branch', 'backups', bare, 'repo')
-    const file = path.join(out, 'restored.sqlite')
-    writeFileSync(
-      file,
-      open(
-        parseBackupKey(backups.keyText()),
-        readFileSync(path.join(out, 'repo', 'latest.enc')),
-      ),
-    )
-    return new DatabaseSync(file)
-  }
+  const pushed = (): DatabaseSync =>
+    pushedDatabase(bare, 'backups', backups.keyText())
   const audit = (): Json[] =>
     database.db
       .prepare('SELECT * FROM secret_audit ORDER BY id')

@@ -12,7 +12,7 @@ import {
   type VmLedgerEntry,
 } from '../../shared/api/vmHosts.js'
 import { Conflict } from '../api.js'
-import { DIGEST_LEAVES_OUT } from '../backup.js'
+import { BACKUP_LEAVES_OUT } from '../backupParts.js'
 import { MasterDatabase } from '../database.js'
 import { resolve } from '../machines/catalog.js'
 import type { MachineRequest } from '../machines/machines.js'
@@ -692,8 +692,8 @@ describe('VM hosts’ public addresses (HostAddresses)', () => {
       ).n,
       4,
     )
-    // The backup is the whole database: the leases are in it.
-    assert(!DIGEST_LEAVES_OUT.tables.includes('host_address_leases'))
+    // The leases are in the backup.
+    assert(!BACKUP_LEAVES_OUT.tables.includes('host_address_leases'))
     const copy = path.join(root, 'backup.sqlite')
     real('VACUUM INTO ?').run(copy)
     const backup = new DatabaseSync(copy)

@@ -561,9 +561,14 @@ in an encrypted backup before it is saved, so changing secrets needs backups
 configured. Every other change is backed up within 30 minutes by default
 (the `backup` setting's `debounceSeconds`): a settings change schedules it,
 and the master checks every half hour for anything else that changed (runs,
-builds); a backup with nothing new pushes nothing. Every view and change is
-audited. A host forwards an API request of at most 512 KB, a file of about
-380 KiB once in base64, so send a larger file to the master directly.
+builds). A backup is many small encrypted files: it pushes only those whose
+contents changed, and nothing when none did. A restore does not bring back
+sign-in sessions, the kept copies of runs' Masonfiles (the master's own pages
+read them from the repository again; a host shows none for runs from before
+the restore) or what most workers last reported (they report again when they
+connect). Every view and change is audited. A host forwards an API
+request of at most 512 KB, a file of about 380 KiB once in base64, so send a
+larger file to the master directly.
 
 ## Pipelines
 

@@ -1,16 +1,20 @@
+import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { seal } from '../master/backup.js'
+import { open, parseBackupKey, seal } from '../master/backup.js'
 import {
+  assembleParts,
+  decodeManifest,
   encodeManifest,
   MANIFEST_FILE,
   splitSnapshot,
@@ -147,4 +151,77 @@ export class BackupBranch {
     this.git('push', '-q', this.bare, `HEAD:refs/heads/${this.branch}`)
     return this.git('rev-parse', 'HEAD')
   }
+}
+
+/** The blobs under `place` (`latest`, `daily/YYYY-MM-DD`) at a branch's head, by their names in it. */
+export function pushedBlobs(
+  bare: string,
+  branch = 'backups',
+  place = 'latest',
+): Map<string, string> {
+  const listed = execFileSync(
+    'git',
+    ['--git-dir', bare, 'ls-tree', '-r', branch, `${place}/`],
+    { encoding: 'utf8', maxBuffer: 1 << 24 },
+  )
+  return new Map(
+    listed
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => {
+        const [entry, name] = line.split('\t')
+        return [name!.slice(place.length + 1), entry!.split(' ')[2]!]
+      }),
+  )
+}
+
+/** The contents of blobs of a repository, read with one git command. */
+function readBlobs(bare: string, blobs: readonly string[]): Buffer[] {
+  const out = execFileSync('git', ['--git-dir', bare, 'cat-file', '--batch'], {
+    input: blobs.map((blob) => `${blob}\n`).join(''),
+    maxBuffer: 1 << 28,
+  })
+  let at = 0
+  return blobs.map(() => {
+    const end = out.indexOf('\n', at)
+    const size = Number(out.toString('latin1', at, end).split(' ')[2])
+    at = end + 1 + size + 1
+    return out.subarray(end + 1, end + 1 + size)
+  })
+}
+
+/**
+ * The database a pushed split backup holds, read from the repository itself
+ * rather than through a restore: every file is one the manifest names, and
+ * nothing is migrated or cleared. `key` is as `Backups.keyText()` gives it.
+ */
+export function pushedDatabase(
+  bare: string,
+  branch: string,
+  key: string,
+  place = 'latest',
+): DatabaseSync {
+  const opened = parseBackupKey(key)
+  const blobs = pushedBlobs(bare, branch, place)
+  const contents = readBlobs(bare, [...blobs.values()])
+  const files = new Map(
+    [...blobs.keys()].map((name, i) => [name, contents[i]!]),
+  )
+  const manifest = decodeManifest(open(opened, files.get(MANIFEST_FILE)!))
+  assert.deepEqual(
+    [...files.keys()].sort(),
+    [MANIFEST_FILE, ...manifest.parts.map((part) => part.path)].sort(),
+  )
+  const dir = mkdtempSync(
+    path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'pushed-'),
+  )
+  const file = path.join(dir, 'pushed.sqlite')
+  assembleParts(
+    manifest.parts.map((part) => ({
+      path: part.path,
+      plain: open(opened, files.get(part.path)!),
+    })),
+    file,
+  )
+  return new DatabaseSync(file)
 }
