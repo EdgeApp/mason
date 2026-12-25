@@ -390,7 +390,8 @@ Attach flags map one to one onto maestro-runner's `test` flags:
 `--no-driver-install`, `--driver-start-timeout`, `--wait-for-idle-timeout`,
 `--condition-timeout`, `--step-delay`, `--typing-frequency`,
 `--command-timeout`, `--new-command-timeout`, `--alert-monitor[=false]`,
-`--headed`, `--browser`, `--window-size`, `--user-data-dir`,
+`--headed`, `--browser`, `--window-size`, `--browser-arg` (repeatable),
+`--user-data-dir`,
 `--android-tcp-forward`; and one of maestro-d's own, `--ai-keys-file FILE`:
 a JSON file `{"jevKey": "…", "anthropicKey": "…"}` (either may be left
 out), readable by its owner only (`chmod 600`; `USAGE` otherwise), whose

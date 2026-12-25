@@ -64,6 +64,11 @@ func checkRemoteAttachTo(cfg *daemon.AttachConfig, computerShared, browserShared
 				WithDetails("field", "extra."+f)
 		}
 	}
+	// A launch flag can run a program on the host or read its files.
+	if _, ok := cfg.Extra["browserArgs"]; ok {
+		return daemon.Forbidden("a remote caller cannot set extra.browserArgs (flags of a program on the daemon's host)").
+			WithDetails("field", "extra.browserArgs")
+	}
 	// Appium capabilities name host files and programs (appium:app,
 	// appium:chromedriverExecutable, …) and appiumUrl points the hub at
 	// any address it can reach, so a remote caller gets no Appium at all.

@@ -15,6 +15,7 @@
 - fixed: On a browser, taps, swipes, screenshots, recordings and streams use the size the page has now when another DevTools client, such as a test harness, resized it, and the page gets the session's own size back when that client lets go. A tap past the size the session was attached with was refused, and screenshots kept that size (EdgeApp/mason#68).
 - fixed: On a browser, a recording or stream on a busy machine no longer ends on, or jumps back to, an older picture of the page (EdgeApp/mason#68).
 - added: `setViewport` resizes a browser session's pages to a width and height, with an optional pixel ratio and mobile layout, from a flow, REST, the CLI and the JavaScript client, on a leased browser too (EdgeApp/mason#68).
+- added: `--browser-arg` (repeatable) and `extra.browserArgs` start a local browser session with extra flags, such as `--browser-arg=--user-agent=…`. A remote caller cannot set them (EdgeApp/mason#68).
 
 ## 2.13.0 (2026-12-23)
 
