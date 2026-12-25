@@ -96,6 +96,9 @@ type Config struct {
 	// CDP over a pipe, with no DevTools port (pipe.go), and reaches
 	// nothing on its host's loopback (webguard.go).
 	WebOnly bool
+	// maestro-d: NetworkLog is what the session's network log keeps
+	// (netlog.go).
+	NetworkLog NetworkLogConfig
 
 	// proxyServer is the web guard a web-only browser connects through.
 	proxyServer string
@@ -147,6 +150,14 @@ type Driver struct {
 
 	networkScopes    map[proto.TargetSessionID]*networkScope
 	networkEmulation map[proto.TargetSessionID]*networkEmulationHold
+	// maestro-d: emulationMu is held while network conditions are set or
+	// applied again, always taken before networkMu (network.go).
+	emulationMu sync.Mutex
+
+	// maestro-d: the network log (netlog.go) and what records it
+	// (netlog_record.go)
+	netlog   *networkLog
+	recorder *networkRecorder
 
 	// Console capture
 	consoleLogs []ConsoleEntry
@@ -255,11 +266,15 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	ownsProfile := cfg.UserDataDir == ""
-	browser, l, guard, err := startBrowser(cfg, chromeBin, ownsProfile)
+	browser, client, l, guard, err := startBrowser(cfg, chromeBin, ownsProfile)
 	if err != nil {
 		return nil, err
 	}
+	// maestro-d: the network log records from before the first tab opens.
+	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog)}
+	d.recorder = startRecorder(client, d.netlog, d.reapplyNetworkConditions)
 	abandon := func() {
+		d.recorder.stop()
 		abandonLaunch(l, ownsProfile)
 		if guard != nil {
 			guard.Close()
@@ -293,20 +308,18 @@ func New(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("failed to inject JS helper: %w", err)
 	}
 
-	d := &Driver{
-		browser:       browser,
-		page:          page,
-		config:        cfg,
-		launcher:      l,
-		ownsProfile:   ownsProfile,
-		guard:         guard,
-		findTimeoutMs: defaultFindTimeoutMs,
-		viewportW:     cfg.ViewportW,
-		viewportH:     cfg.ViewportH,
-		stopCh:        make(chan struct{}),
-		tabLabels:     make(map[string]*rod.Page),
-		warnedFields:  make(map[string]bool),
-	}
+	d.browser = browser
+	d.page = page
+	d.config = cfg
+	d.launcher = l
+	d.ownsProfile = ownsProfile
+	d.guard = guard
+	d.findTimeoutMs = defaultFindTimeoutMs
+	d.viewportW = cfg.ViewportW
+	d.viewportH = cfg.ViewportH
+	d.stopCh = make(chan struct{})
+	d.tabLabels = make(map[string]*rod.Page)
+	d.warnedFields = make(map[string]bool)
 
 	prepareStallCapture(cfg.Headless) // maestro-d: build the window helper ahead of a stall
 
@@ -336,25 +349,33 @@ func New(cfg Config) (*Driver, error) {
 // startBrowser launches bin and connects to it. A web-only browser gets a
 // loopback guard (webguard.go) and speaks CDP over a pipe (pipe.go); any
 // other browser has a DevTools port. On a Mac that coalesces this process's
-// timers either one runs in a launchd job (browserjob.go). maestro-d
-func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, profileLauncher, *webGuard, error) {
+// timers either one runs in a launchd job (browserjob.go). go-rod gets the
+// CDP client through recordingClient (netlog_record.go). maestro-d
+func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, *recordingClient, profileLauncher, *webGuard, error) {
 	if !cfg.WebOnly {
 		l, controlURL, err := launchBrowser(func() *launcher.Launcher {
 			return browserLauncher(cfg, bin)
 		}, ownsProfile)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
-		browser := rod.New().ControlURL(controlURL).NoDefaultDevice()
+		// maestro-d: the client Connect would make, wrapped.
+		real, err := rodcdp.StartWithURL(context.Background(), controlURL, nil)
+		if err != nil {
+			abandonLaunch(l, ownsProfile)
+			return nil, nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
+		}
+		client := newRecordingClient(real)
+		browser := rod.New().Client(client).NoDefaultDevice()
 		if err := browser.Connect(); err != nil {
 			abandonLaunch(l, ownsProfile)
-			return nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
 		}
-		return browser, l, nil, nil
+		return browser, client, l, nil, nil
 	}
 	guard, err := startWebGuard(guardScope(cfg.UserDataDir))
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("start the browser's loopback guard: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("start the browser's loopback guard: %w", err)
 	}
 	cfg.proxyServer = guard.proxyServer()
 	p, err := launchPipeBrowser(func() *launcher.Launcher {
@@ -362,15 +383,16 @@ func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, profi
 	}, ownsProfile)
 	if err != nil {
 		guard.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	browser := rod.New().Client(rodcdp.New().Start(p)).NoDefaultDevice()
+	client := newRecordingClient(rodcdp.New().Start(p))
+	browser := rod.New().Client(client).NoDefaultDevice()
 	if err := browser.Connect(); err != nil {
 		abandonLaunch(p, ownsProfile)
 		guard.Close()
-		return nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
 	}
-	return browser, p, guard, nil
+	return browser, client, p, guard, nil
 }
 
 // browserLauncher is the launcher for one attempt at starting bin. go-rod's
@@ -718,6 +740,8 @@ func (d *Driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.stopCh)
 		stuck := d.stuckName() != ""
+		d.netlog.close() // maestro-d: ends the steps that wait on it
+		d.recorder.stop()
 		d.closeCapture()           // maestro-d
 		d.discardRecording(!stuck) // maestro-d
 		// maestro-d: let go of a pointer or key a step left held, so the

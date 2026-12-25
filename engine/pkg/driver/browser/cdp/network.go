@@ -30,6 +30,9 @@ type networkScope struct {
 
 type networkEmulationHold struct {
 	stop func() bool
+	// maestro-d: what is held, for reapplyNetworkConditions.
+	page       *rod.Page
+	conditions proto.NetworkEmulateNetworkConditions
 }
 
 type networkObservation struct {
@@ -126,8 +129,10 @@ func (d *Driver) releaseIdleNetworkScopes() error {
 	return result
 }
 
-// applyNetworkConditions requires networkMu, serializing settings changes with
-// the last observer's cleanup. A failed reset must not release an active hold.
+// applyNetworkConditions requires emulationMu and networkMu, taken in that
+// order: networkMu serializes settings changes with the last observer's
+// cleanup, and emulationMu keeps reapplyNetworkConditions from sending old
+// conditions last. A failed reset must not release an active hold.
 func (d *Driver) applyNetworkConditions(page *rod.Page, conditions proto.NetworkEmulateNetworkConditions) error {
 	if err := conditions.Call(page); err != nil {
 		return err
@@ -140,7 +145,7 @@ func (d *Driver) applyNetworkConditions(page *rod.Page, conditions proto.Network
 			d.networkEmulation = make(map[proto.TargetSessionID]*networkEmulationHold)
 		}
 		if d.networkEmulation[id] == nil {
-			hold := &networkEmulationHold{}
+			hold := &networkEmulationHold{page: page}
 			d.networkEmulation[id] = hold
 			hold.stop = context.AfterFunc(page.GetContext(), func() {
 				d.networkMu.Lock()
@@ -153,9 +158,43 @@ func (d *Driver) applyNetworkConditions(page *rod.Page, conditions proto.Network
 				}
 			})
 		}
+		d.networkEmulation[id].conditions = conditions
 	} else if hold := d.networkEmulation[id]; hold != nil {
 		hold.stop()
 		delete(d.networkEmulation, id)
 	}
 	return d.releaseIdleNetworkScopes()
+}
+
+// reapplyNetworkConditions sends every tab the conditions it has in force
+// again, all within recordCallWait. The recorder calls it after a session of
+// its own ended, which clears them in that renderer process
+// (netlog_record.go). networkMu is not held while Chrome answers, so mocked
+// requests and navigations go on; a tab with a dialog open answers once the
+// dialog is. stop ends when the driver closes. maestro-d
+func (d *Driver) reapplyNetworkConditions(stop context.Context) {
+	d.emulationMu.Lock()
+	defer d.emulationMu.Unlock()
+	d.networkMu.Lock()
+	holds := make([]networkEmulationHold, 0, len(d.networkEmulation))
+	for _, hold := range d.networkEmulation {
+		holds = append(holds, *hold)
+	}
+	d.networkMu.Unlock()
+	if len(holds) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(stop, recordCallWait)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, hold := range holds {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := hold.conditions.Call(hold.page.Context(ctx)); err != nil && stop.Err() == nil && hold.page.GetContext().Err() == nil {
+				log.Printf("[browser] failed to apply the network conditions again: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

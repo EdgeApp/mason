@@ -1,0 +1,501 @@
+//go:build !windows
+
+package cdp
+
+// maestro-d: the network log of a real Chromium.
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+)
+
+// logSite serves the pages of these tests. "OTHER" in a page is the site's
+// address under another host name, which is another site to the browser.
+func logSite(t *testing.T) *httptest.Server {
+	t.Helper()
+	pages := map[string]string{
+		"/": `<!doctype html><title>log</title><body style="margin:0"><button style="width:200px;height:80px" onclick="this.textContent='tapped'">Tap</button>`,
+		"/kinds": `<!doctype html><iframe src="/frame?same"></iframe><iframe src="OTHER/frame?cross"></iframe><script>
+			new Worker('/worker.js'); new SharedWorker('/shared.js');
+			navigator.serviceWorker && navigator.serviceWorker.register('/service.js');</script>`,
+		"/frame":      `<!doctype html><script>fetch('/from'+location.search)</script>`,
+		"/popup":      `<!doctype html><script>fetch('/from?popup')</script>`,
+		"/tenframes":  `<!doctype html>` + strings.Repeat(`<iframe src="OTHER/frame?cross"></iframe>`, 10),
+		"/partial":    `<!doctype html><script>fetch('/part?type=text/plain&frame')</script>`,
+		"/hanging":    `<!doctype html><script>fetch('/hang?frame')</script>`,
+		"/worker.js":  `fetch('/from?worker')`,
+		"/shared.js":  `fetch('/from?shared')`,
+		"/service.js": `fetch('/from?service')`,
+		"/quick.js":   `fetch('/json').then(r => r.text()).then(() => postMessage(1))`,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		page, ok := pages[r.URL.Path]
+		if !ok {
+			fmt.Fprint(w, "ok")
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		if strings.HasSuffix(r.URL.Path, ".js") {
+			w.Header().Set("Content-Type", "text/javascript")
+		}
+		host, port, _ := net.SplitHostPort(r.Host)
+		other := "localhost"
+		if host != "127.0.0.1" {
+			other = "frames." + otherTestSite
+		}
+		fmt.Fprint(w, strings.ReplaceAll(page, "OTHER", "http://"+other+":"+port))
+	})
+	mux.HandleFunc("/hang", func(_ http.ResponseWriter, r *http.Request) { // answers nothing
+		_, _ = io.Copy(io.Discard, r.Body) // or the server never hears the browser hang up
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/part", func(w http.ResponseWriter, r *http.Request) { // never ends its answer
+		w.Header().Set("Content-Type", r.URL.Query().Get("type"))
+		fmt.Fprint(w, "/* */")
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/nothing", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("/json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"a":1}`)
+	})
+	mux.HandleFunc("/cors", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "content-type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, "made")
+	})
+	mux.HandleFunc("/bytes/", func(w http.ResponseWriter, r *http.Request) {
+		var mb int
+		fmt.Sscanf(r.URL.Path, "/bytes/%d", &mb)
+		w.Header().Set("Content-Type", "text/plain")
+		chunk := strings.Repeat("b", 1<<20)
+		for range mb {
+			fmt.Fprint(w, chunk)
+		}
+	})
+	mux.HandleFunc("/pixel", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		fmt.Fprint(w, `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`)
+	})
+	mux.HandleFunc("/frames", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		payload := []byte(strings.Repeat("f", 256<<10))
+		for range 100 {
+			if c.Write(ctx, websocket.MessageText, payload) != nil {
+				return
+			}
+		}
+		_, _, _ = c.Read(ctx)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		srv.CloseClientConnections() // or Close waits for what /hang holds
+		srv.Close()
+	})
+	return srv
+}
+
+const otherTestSite = "other.test"
+
+func logDriver(t *testing.T, cfg Config) *Driver {
+	t.Helper()
+	cfg.Headless = true
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("start the browser: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	d.SetFindTimeout(5000)
+	return d
+}
+
+// logged waits for an entry of type kind whose URL holds url.
+func logged(t *testing.T, d *Driver, kind, url string) netEntry {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		found, _, _, _ := d.netlog.snapshot(networkFilter{types: []string{kind}}, 1<<40)
+		for _, e := range found {
+			if strings.Contains(e.URL, url) {
+				return e
+			}
+		}
+		if time.Now().After(deadline) {
+			all, _, _, _ := d.netlog.snapshot(networkFilter{}, 1<<40)
+			for _, e := range all {
+				t.Logf("%d %s %s %s tab %d", e.Seq, e.Type, e.URL, e.Source, e.Tab)
+			}
+			t.Fatalf("no %s of %s", kind, url)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func js(t *testing.T, d *Driver, script string, args ...any) string {
+	t.Helper()
+	res, err := d.page.Timeout(20*time.Second).Eval(script, args...)
+	if err != nil {
+		t.Fatalf("%s: %v", script, err)
+	}
+	return res.Value.String()
+}
+
+// R10 and R11, on a local browser, which has site isolation off.
+func TestNetworkLogBrowserSources(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/kinds"})
+	for url, want := range map[string]string{
+		"/kinds": "page", "/from?same": "iframe", "/from?cross": "iframe", "/from?worker": "worker",
+		"/from?shared": "shared_worker", "/from?service": "service_worker",
+	} {
+		e := logged(t, d, "request", url)
+		wantTab := 1
+		if want == "shared_worker" || want == "service_worker" {
+			wantTab = 0
+		}
+		if e.Source != want || e.Tab != wantTab {
+			t.Errorf("%s: source %q, tab %d; want %q, %d", url, e.Source, e.Tab, want, wantTab)
+		}
+	}
+	js(t, d, `() => { window.open('/popup') }`)
+	for _, url := range []string{"/popup", "/from?popup"} {
+		if e := logged(t, d, "request", url); e.Source != "page" || e.Tab != 2 {
+			t.Errorf("%s: source %q, tab %d", url, e.Source, e.Tab)
+		}
+	}
+}
+
+// isolatedDriver opens path of logSite with site isolation on, as a leased
+// browser has it. base is the site's address, other that of the frames of
+// another site.
+func isolatedDriver(t *testing.T, path string, keep ...NetworkLogConfig) (d *Driver, base, other string) {
+	t.Helper()
+	srv := logSite(t)
+	name, _ := fakeWebHost(t, srv)
+	lookup := webGuardLookup
+	webGuardLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if strings.HasSuffix(host, "."+otherTestSite) {
+			host = name
+		}
+		return lookup(ctx, host)
+	}
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	base = "http://" + name + ":" + port
+	cfg := Config{WebOnly: true, URL: base + path}
+	if len(keep) > 0 {
+		cfg.NetworkLog = keep[0]
+	}
+	return logDriver(t, cfg), base, "http://frames." + otherTestSite + ":" + port
+}
+
+// R10 with site isolation on.
+func TestNetworkLogBrowserSourcesWebOnly(t *testing.T) {
+	d, base, _ := isolatedDriver(t, "/kinds")
+	for url, want := range map[string]string{"/kinds": "page", "/from?same": "iframe", "/from?cross": "iframe", "/from?worker": "worker"} {
+		if e := logged(t, d, "request", url); e.Source != want || e.Tab != 1 {
+			t.Errorf("%s: source %q, tab %d; want %q, 1", url, e.Source, e.Tab, want)
+		}
+		if e := logged(t, d, "response", url); e.Status != 200 {
+			t.Errorf("%s answered %d", url, e.Status)
+		}
+	}
+
+	// R12's last case: many frames' sessions end at once while conditions
+	// are held and a held tab has a dialog open.
+	hold := &flow.SetNetworkConditionsStep{Latency: 1, DownloadSpeed: -1, UploadSpeed: -1}
+	if r := d.setNetworkConditions(hold); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if r := d.openTab(&flow.OpenTabStep{URL: base + "/tenframes", TabLabel: "frames"}); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if r := d.setNetworkConditions(hold); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if r := d.mockNetwork(&flow.MockNetworkStep{URL: "*/mocked", Response: flow.MockResponseSpec{Body: "mock"}}); !r.Success {
+		t.Fatal(r.Error)
+	}
+	var first = d.page
+	pages, err := d.browser.Pages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pages {
+		if p.TargetID != first.TargetID {
+			if _, err := p.Eval(`() => { setTimeout(() => confirm('held'), 0) }`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	js(t, d, `() => document.querySelectorAll('iframe').forEach(f => f.remove())`)
+	start := time.Now()
+	if got := js(t, d, `() => fetch('/mocked').then(r => r.text())`); got != "mock" {
+		t.Errorf("the mocked request answered %q", got)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("a mocked request took %s while the frames ended", took)
+	}
+}
+
+// R12
+func TestNetworkLogBrowserMarksAndOffline(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	d.mockNetwork(&flow.MockNetworkStep{URL: "*/mocked", Response: flow.MockResponseSpec{Status: 202}})
+	d.blockNetwork(&flow.BlockNetworkStep{Patterns: []string{"*/blocked"}})
+	js(t, d, `() => Promise.allSettled([fetch('/mocked'), fetch('/blocked'), fetch('/plain')]).then(() => '')`)
+	if e := logged(t, d, "response", "/mocked"); !e.Mocked || e.Status != 202 {
+		t.Errorf("mocked answer: %+v", e)
+	}
+	if !logged(t, d, "request", "/mocked").Mocked || !logged(t, d, "request", "/blocked").Blocked {
+		t.Error("a request is not marked")
+	}
+	if e := logged(t, d, "failed", "/blocked"); !e.Blocked || e.BlockedReason == "" {
+		t.Errorf("blocked failure: %+v", e)
+	}
+	if e := logged(t, d, "response", "/plain"); e.Mocked {
+		t.Error("a plain answer is marked")
+	}
+
+	if r := d.setNetworkConditions(&flow.SetNetworkConditionsStep{Offline: true}); !r.Success {
+		t.Fatal(r.Error)
+	}
+	const offline = `() => fetch('/plain').then(() => 'fetched', () => 'failed').then(r => r + ' ' + navigator.onLine)`
+	if got := js(t, d, offline); got != "failed false" {
+		t.Fatalf("offline: %s", got)
+	}
+	js(t, d, `() => { window.w = window.open('about:blank') }`)
+	time.Sleep(300 * time.Millisecond)
+	js(t, d, `() => { window.w.close() }`)
+	deadline := time.Now().Add(5 * time.Second)
+	time.Sleep(300 * time.Millisecond)
+	for js(t, d, `() => navigator.onLine`) != "false" {
+		if time.Now().After(deadline) {
+			t.Fatal("the page is online after its popup closed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := js(t, d, offline); got != "failed false" {
+		t.Errorf("offline after a popup closed: %s", got)
+	}
+}
+
+// A URL that redirects to itself, mocked from its second hop on: the first
+// hop stays unmarked, whichever the log hears of first.
+func TestNetworkLogBrowserMarksARedirectToItself(t *testing.T) {
+	var d *Driver
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/me" {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, "<!doctype html><title>me</title>")
+			return
+		}
+		d.mockNetwork(&flow.MockNetworkStep{URL: "*/me", Response: flow.MockResponseSpec{Status: 202}})
+		http.Redirect(w, r, "/me", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	d = logDriver(t, Config{URL: srv.URL + "/"})
+	d.mockNetwork(&flow.MockNetworkStep{URL: "*/other", Response: flow.MockResponseSpec{Status: 200}})
+	for range 5 {
+		d.netlog.clear()
+		d.networkMu.Lock()
+		d.networkMocks = nil
+		d.networkMu.Unlock()
+		js(t, d, `() => fetch('/me').then(r => String(r.status))`)
+		logged(t, d, "response", "/me")
+		var got []netEntry
+		for deadline := time.Now().Add(5 * time.Second); len(got) < 4 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			got, _, _, _ = d.netlog.snapshot(networkFilter{url: "*/me"}, 1<<40)
+		}
+		if types(got) != "request response request response" || got[0].Mocked || got[1].Mocked || !got[2].Mocked || !got[3].Mocked || got[3].Status != 202 {
+			t.Fatalf("entries: %+v", got)
+		}
+	}
+}
+
+// R13
+func TestNetworkLogBrowserBodies(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/", NetworkLog: NetworkLogConfig{Bodies: true}})
+	js(t, d, `() => Promise.all(['/json', '/bytes/3', '/bytes/12'].map(u => fetch(u).then(r => r.text()))).then(() => '')`)
+	js(t, d, `() => new Promise(done => { const i = new Image(); i.onload = i.onerror = () => done(''); i.src = '/pixel' })`)
+	body := func(url string) netEntry {
+		t.Helper()
+		var e netEntry
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if e = logged(t, d, "response", url); e.Body != nil || e.BodyError != "" {
+				break
+			}
+		}
+		return e
+	}
+	if e := body("/json"); e.Body == nil || *e.Body != `{"a":1}` {
+		t.Errorf("a JSON body: %+v", e)
+	}
+	if e := body("/bytes/3"); e.Body == nil || len(*e.Body) != 1<<20 || !e.BodyTruncated {
+		t.Errorf("a 3 MB body: truncated %v, error %q", e.BodyTruncated, e.BodyError)
+	}
+	if e := body("/bytes/12"); e.Body != nil || e.BodyError == "" {
+		t.Errorf("a 12 MB body: %v bytes, error %q", e.Body != nil, e.BodyError)
+	}
+	if e := logged(t, d, "response", "/pixel"); e.Body != nil || e.BodyError != "" {
+		t.Errorf("an image: %+v", e)
+	}
+	// Workers ended right after their fetch leave no reader stuck.
+	js(t, d, `() => Promise.all([...Array(10)].map(() => new Promise(done => {
+		const w = new Worker('/quick.js'); w.onmessage = () => { w.terminate(); done() } }))).then(() => '')`)
+	js(t, d, `() => fetch('/json?after').then(r => r.text())`)
+	start := time.Now()
+	if e := body("/json?after"); e.Body == nil {
+		t.Errorf("a body after the workers ended: %+v", e)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("it took %s", took)
+	}
+}
+
+func TestNetworkLogBrowserNoBodies(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	js(t, d, `() => fetch('/json', {method: 'POST', body: 'sent', headers: {Authorization: 'Bearer x'}}).then(r => r.text())`)
+	if e := logged(t, d, "request", "/json"); e.PostData == nil || *e.PostData != "sent" || e.Method != "POST" || e.Headers["Authorization"] != "Bearer x" {
+		t.Errorf("request: %+v", e)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if e := logged(t, d, "response", "/json"); e.Body != nil || e.BodyError != "" || !*e.Finished {
+		t.Errorf("with bodies off: %+v", e)
+	}
+}
+
+// R14 and R20
+func TestNetworkLogBrowserTabsAndClose(t *testing.T) {
+	srv := logSite(t)
+	before := recorderGoroutines() // of a driver another test left open
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	stop := make(chan struct{})
+	read := make(chan struct{})
+	go func() { // a read beside openTab
+		defer close(read)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = d.netlog.read(networkFilter{}, maxReadBytes, true)
+			}
+		}
+	}()
+	if r := d.openTab(&flow.OpenTabStep{URL: srv.URL + "/popup", TabLabel: "second"}); !r.Success {
+		t.Fatal(r.Error)
+	}
+	close(stop)
+	<-read
+	for _, url := range []string{"/popup", "/from?popup"} {
+		if e := logged(t, d, "request", url); e.TabLabel != "second" || e.Tab != 2 {
+			t.Errorf("%s: tab %d, label %q", url, e.Tab, e.TabLabel)
+		}
+	}
+	js(t, d, `() => { setTimeout(() => alert('hello'), 0) }`)
+	if r := d.Execute(&flow.TakeScreenshotStep{BaseStep: flow.BaseStep{StepType: flow.StepTakeScreenshot}}); !r.Success {
+		t.Fatalf("a screenshot with a dialog: %v", r.Error)
+	}
+	if r := d.closeTab(); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if e := logged(t, d, "request", "/popup"); e.TabLabel != "second" {
+		t.Errorf("after closeTab the label is %q", e.TabLabel)
+	}
+	if e := logged(t, d, "request", srv.URL+"/"); e.TabLabel != "" || e.Tab != 1 {
+		t.Errorf("the first tab: %d %q", e.Tab, e.TabLabel)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	left := func() (stacks []string) {
+		for id, stack := range recorderGoroutines() {
+			if _, ok := before[id]; !ok {
+				stacks = append(stacks, stack)
+			}
+		}
+		return stacks
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(left()) > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the recorder left goroutines:\n%s", strings.Join(left(), "\n\n"))
+		}
+	}
+}
+
+// recorderGoroutines are the running goroutines of network recorders and
+// their clients, by "goroutine <id>".
+func recorderGoroutines() map[string]string {
+	buf := make([]byte, 4<<20)
+	found := map[string]string{}
+	for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(stack, "networkRecorder") || strings.Contains(stack, "newRecordingClient") {
+			id, _, _ := strings.Cut(stack, " [")
+			found[id] = stack
+		}
+	}
+	return found
+}
+
+// R19
+func TestNetworkLogBrowserBusySocket(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	limit := 5 * time.Second
+	if raceDetector { // it makes decoding the 25 MB of frames many times slower
+		limit = 30 * time.Second
+	}
+	js(t, d, `() => { window.ws = new WebSocket('ws://' + location.host + '/frames') }`)
+	start := time.Now()
+	if r := d.Execute(&flow.TapOnStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOn}, Selector: flow.Selector{Text: "Tap"}}); !r.Success {
+		t.Fatalf("a tap beside the socket: %v", r.Error)
+	}
+	if took := time.Since(start); took > limit {
+		t.Errorf("the tap took %s", took)
+	}
+	frames := 0
+	for deadline := time.Now().Add(30 * time.Second); frames < 100 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		frames = 0
+		found, _, _, _ := d.netlog.snapshot(networkFilter{types: []string{"webSocket"}}, 1<<40)
+		for _, e := range found {
+			if e.Event == "frameReceived" {
+				frames++
+				if len(*e.Payload) != DefaultNetworkLogPayload || !e.PayloadTruncated {
+					t.Fatalf("a frame of %d bytes, truncated %v", len(*e.Payload), e.PayloadTruncated)
+				}
+			}
+		}
+	}
+	if frames != 100 {
+		t.Errorf("%d frames logged, want 100", frames)
+	}
+}

@@ -2317,6 +2317,7 @@ func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 	if err != nil {
 		return errorResult(fmt.Errorf("openTab: %w", err), "")
 	}
+	d.netlog.label(string(page.TargetID), step.TabLabel) // maestro-d: netlog.go
 	if err := d.setUpTab(page, step.URL); err != nil {
 		d.abandonTab(page)
 		return errorResult(fmt.Errorf("openTab: %w", err), "")
@@ -2641,6 +2642,7 @@ func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
 	// Check blocks first
 	for _, pattern := range blocks {
 		if matchURLPattern(url, pattern) {
+			d.netlog.mark(string(e.NetworkID), url, e.RedirectedRequestID != "", false, true) // maestro-d: netlog.go
 			_ = (proto.FetchFailRequest{
 				RequestID:   e.RequestID,
 				ErrorReason: proto.NetworkErrorReasonBlockedByClient,
@@ -2664,6 +2666,7 @@ func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
 			headers = append(headers, &proto.FetchHeaderEntry{Name: k, Value: v})
 		}
 
+		d.netlog.mark(string(e.NetworkID), url, e.RedirectedRequestID != "", true, false) // maestro-d: netlog.go
 		_ = (proto.FetchFulfillRequest{
 			RequestID:       e.RequestID,
 			ResponseCode:    mock.Status,
@@ -2681,6 +2684,8 @@ func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
 
 // setNetworkConditions emulates network throttling or offline mode.
 func (d *Driver) setNetworkConditions(step *flow.SetNetworkConditionsStep) *core.CommandResult {
+	d.emulationMu.Lock() // maestro-d: before networkMu (network.go)
+	defer d.emulationMu.Unlock()
 	d.networkMu.Lock()
 	defer d.networkMu.Unlock()
 	// Convert KB/s to bytes/sec (-1 means no throttle)
@@ -2758,6 +2763,8 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 
 // clearNetworkMocks disables Fetch interception and clears all mocks and blocks.
 func (d *Driver) clearNetworkMocks() *core.CommandResult {
+	d.emulationMu.Lock() // maestro-d: before networkMu (network.go)
+	defer d.emulationMu.Unlock()
 	d.networkMu.Lock()
 	defer d.networkMu.Unlock()
 	d.networkMocks = nil
