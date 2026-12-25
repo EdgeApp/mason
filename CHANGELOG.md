@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.13.1 (2026-12-24)
+
 - added: On Android with the default uiautomator2 driver, the text, the accessible names and the `id`s of a web page are found, tapped, typed into, counted and scrolled to like native ones, and are in the hierarchy: in Chrome 158 or later, which shows UiAutomator an empty view, and in an app's WebView that allows debugging. While such a page cannot be read, a check that something is not visible fails. An app's WebView that does not allow debugging is not covered, nor, in split screen, a page in the half of an app that is not in focus: nothing in it is found, and such a check passes over it. See `engine/CHANGELOG.md` (#65).
 - added: On Android with the default uiautomator2 driver, `evalWebViewScript` and `runWebViewScript` run in the web page on screen (Chrome's tab, or the WebView of the app in front when it allows debugging) and return the script's result, objects and arrays as JSON text; they failed as an unknown step. The step waits for a page until its `timeout`, 10 s by default, then fails with the reason, and no tab is closed. See `engine/CHANGELOG.md` (#65).
 - fixed: ⌘K (Ctrl K) opens the search palette from the moment the signed-in shell is drawn. A key pressed just as a page appeared could be lost (EdgeApp/mason#123).
