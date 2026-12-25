@@ -603,7 +603,8 @@ capability set as its `config.json`'s `browsers` block asks for
   `$TMPDIR/mason-browsers-<hash of the hub's home>/<lease id>`, removed
   when the lease ends (an attach outside a lease has one of its own,
   removed at its detach). A remote caller's `extra.browser`,
-  `extra.userDataDir`, `extra.headed`, `extra.gpu` and `extra.gpuBackend`
+  `extra.browserArgs`, `extra.userDataDir`, `extra.headed`, `extra.gpu` and
+  `extra.gpuBackend`
   are `FORBIDDEN`; any other web attach stays refused. The hub's start
   removes the profiles an earlier run left. The hub uses that directory
   only when it is a real directory, of the engine's own user, with mode

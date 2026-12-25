@@ -51,6 +51,7 @@ OPTIONS:
    --browser value                                  Browser to use: chrome, chromium, or path to binary (web only) [$MAESTRO_BROWSER]
    --user-data-dir value                            Chrome user-data-dir for a persistent profile across runs (web only). Cookies / localStorage / extensions are reused. [$MAESTRO_USER_DATA_DIR]
    --window-size value                              Browser viewport as WxH, e.g. 390x844 (web only, default 1280x800). Lets one suite run against phone, tablet and desktop breakpoints. [$MAESTRO_WINDOW_SIZE]
+   --browser-arg value                              Extra flag for the browser, --browser-arg=--name or --browser-arg=--name=value (repeatable; web only, on this machine)
    --wait-for-idle-timeout value                    Wait for device idle in ms (0 = disabled, default 200) (default: 200) [$MAESTRO_WAIT_FOR_IDLE_TIMEOUT]
    --step-delay value                               Pause between steps in ms (default 0 — no delay). For pacing demos or apps whose animations outrun assertions. Flows can override with stepDelay in their config. (default: 0) [$MAESTRO_STEP_DELAY]
    --condition-timeout timeout:                     Default timeout in ms for when:/while: condition checks (default 1000). Override per condition with timeout:. (default: 1000) [$MAESTRO_CONDITION_TIMEOUT]
