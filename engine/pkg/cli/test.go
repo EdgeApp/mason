@@ -570,6 +570,9 @@ type RunConfig struct {
 	// device a remote caller attaches: navigation to http, https and
 	// about:blank only (web only).
 	WebOnly bool
+	// maestro-d: NetworkLog is extra.networkLog, what the browser's network
+	// log keeps (web only).
+	NetworkLog cdpdriver.NetworkLogConfig
 	// maestro-d: NoSystemEnv keeps the process's own environment out of
 	// the start URL's ${NAME} but for PassEnv's names: an attach on a
 	// daemon whose sessions import none of it (a hub,

@@ -108,6 +108,10 @@ const (
 	StepJavascriptDialog       StepType = "javascriptDialog"
 	StepAnswerJavascriptDialog StepType = "answerJavascriptDialog"
 
+	// The browser's network log (web-only, maestro-d: network_steps.go)
+	StepGetNetworkLog   StepType = "getNetworkLog"
+	StepClearNetworkLog StepType = "clearNetworkLog"
+
 	// Browser Network Interception (web-only)
 	StepMockNetwork          StepType = "mockNetwork"
 	StepBlockNetwork         StepType = "blockNetwork"

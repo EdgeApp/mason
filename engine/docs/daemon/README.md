@@ -278,7 +278,7 @@ throws a `MaestroError` carrying all of it.
 | `BUSY` | 5 | 409 | `--no-wait` and the device is running another step |
 | `DEVICE_IN_USE` | 5 | 409 | another daemon holds the device |
 | `DEVICE_EXTERNAL` | 5 | 409 | `device stop` on a device the daemon did not boot (use `--force`) |
-| `INTERRUPTED` | 130 | 499 | Ctrl-C / `AbortSignal`; the in-flight step is cancelled on the device |
+| `INTERRUPTED` | 130 | 499 | Ctrl-C / `AbortSignal`; the in-flight step is cancelled on the device. Also a retry of a request that ran but whose answer was [not kept](rest.md#request-ids-and-retries) |
 | `FORBIDDEN` | 2 | 403 | a remote caller (a TCP client from beyond loopback, or any TCP client of a hub) asked for the host: `runShell`, a host path, `cwd`, a web attach |
 | `PEER_UNAVAILABLE` | 3 | 503 | hub mesh: the hub that owns the device is unreachable; clients retry it |
 | `HUB_NAME_TAKEN`, `HUB_VERSION` | 5 | 409 | hub mesh: a joining hub's name is taken, or it speaks another API version |

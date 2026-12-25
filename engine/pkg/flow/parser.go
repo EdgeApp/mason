@@ -287,7 +287,8 @@ func isStepType(key string) bool {
 		StepHoverOn, StepHoldOn, StepDragPath, // maestro-d
 		StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp, // maestro-d
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
-		StepJavascriptDialog, StepAnswerJavascriptDialog: // maestro-d
+		StepJavascriptDialog, StepAnswerJavascriptDialog, // maestro-d
+		StepGetNetworkLog, StepClearNetworkLog: // maestro-d
 		return true
 	}
 	return false
@@ -874,6 +875,32 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 			return nil, wrapParseError(sourcePath, valueNode.Line, err)
 		}
 		s.StepType = stepType
+		return &s, nil
+
+	case StepGetNetworkLog: // maestro-d (network_steps.go)
+		var s GetNetworkLogStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.Output = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateGetNetworkLog(&s, false); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepClearNetworkLog: // maestro-d (network_steps.go)
+		var s ClearNetworkLogStep
+		if !isNoValue(valueNode) { // only the fields every step has
+			if valueNode.Kind == yaml.ScalarNode {
+				return nil, wrapParseError(sourcePath, valueNode.Line, fmt.Errorf("%s takes no value", stepType))
+			}
+			if err := valueNode.Decode(&s); err != nil {
+				return nil, wrapParseError(sourcePath, valueNode.Line, err)
+			}
+		}
+		s.StepType = StepClearNetworkLog
 		return &s, nil
 
 	case StepAnswerJavascriptDialog: // maestro-d (jsdialog_steps.go)

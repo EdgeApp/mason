@@ -70,6 +70,8 @@ var valueOptional = map[string]bool{
 	"setTrafficShape":       true, // every field defaults: no flags sends the unshaped shape
 	"resetDeviceEmulation":  true, // maestro-d: resets every key
 	"assertNoDefectsWithAI": true, // maestro-d: its assertion is built in, and its options default
+	"getNetworkLog":         true, // maestro-d: the whole log
+	"clearNetworkLog":       true, // maestro-d: only the fields every step has
 	"pointerUp":             true, // maestro-d: releases the held pointer where it is
 }
 

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+- added: A browser session records its network traffic: every request, response, failure and WebSocket event of its tabs, frames, workers and popups, from before the first page loads. `getNetworkLog` answers the entries (`since`, `url` and `types` choose them; `entries: false` answers only the position) and `clearNetworkLog` empties the log, in flows, `mason device`, REST and `@edge.app/mason`. The attach's `extra.networkLog` sets how much it keeps and, with `bodies: true`, adds response bodies. Entries hold credentials as sent and go only to the caller, never into reports, logs or audit records. Other devices answer `UNSUPPORTED` (EdgeApp/mason#77).
+- changed: A hub passes a step result's `data` on as the device answered it. It used to add `@<hub>` to any string in it named `device` or `lease` (EdgeApp/mason#77).
+- fixed: A true or false field of a step takes `true` or `false` from the next argument on `mason device`: `--entries false` is `--entries=false`, and `--optional false` is `--optional=false`. The word used to become the step's bare value, and the field true (EdgeApp/mason#77).
 - fixed: A crashed browser tab no longer blocks its device. `openLink`, `openBrowser` and `launchApp` bring the tab back. `clearState`, alone or in `launchApp`, fails at once there and says to open a page first. They all used to stall for 70 s. A step that failed on such a tab, or on a page that hangs, held the device until the daemon stopped, because its screenshot had no time limit: a crashed tab is not asked for one now, and any screenshot or hierarchy read ends after 60 s. A crash also ends a browser script that names no timeout (EdgeApp/mason#77).
+- changed: The answers kept for a retried request (`X-Maestro-Request-Id`) take at most 64 MB in all. A retry whose answer was let go is `INTERRUPTED`, and the request does not run again (EdgeApp/mason#77).
 
 ## 2.14.0 (2026-12-25)
 

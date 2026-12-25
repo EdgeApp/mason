@@ -90,7 +90,7 @@ func (fr *FlowRunner) executeRunShell(step *flow.RunShellStep) *core.CommandResu
 func (fr *FlowRunner) shellEnv(stepEnv map[string]string) []string {
 	env := os.Environ()
 
-	for name, value := range fr.script.Variables() {
+	for name, value := range fr.script.shellVariables() {
 		env = append(env, name+"="+value)
 	}
 	for name, value := range stepEnv {

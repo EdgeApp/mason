@@ -28,6 +28,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`blockNetwork`](#blocknetwork) | — | Blocks network requests matching URL patterns. |
 | [`clearConsoleLogs`](#clearconsolelogs) | _none_ | Clears captured browser console logs. |
 | [`clearKeychain`](#clearkeychain) | _none_ | Clears keychain. |
+| [`clearNetworkLog`](#clearnetworklog) | — | Empties the browser session's network log and answers {nextSeq}, the seq the next entry gets. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`clearNetworkMocks`](#clearnetworkmocks) | _none_ | Clears all network mocks and blocks. |
 | [`clearState`](#clearstate) | `appId` | Clears the app's data: pm clear on Android, an uninstall and reinstall on iOS. A simulator reinstalls the app it has installed; a physical iPhone or iPad reinstalls the attach's app file, else the build installApp (url and appId) last installed on it, which the device's own hub keeps. With neither it fails, naming installApp. |
 | [`clickOn`](#clickon) | `point` | Clicks a mouse button on the computer, optionally after moving to a point. |
@@ -47,6 +48,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`getConsoleLogs`](#getconsolelogs) | `output` | Retrieves captured browser console logs as JSON. |
 | [`getCookies`](#getcookies) | `output` | Retrieves browser cookies and stores them as JSON. |
 | [`getDeviceEmulation`](#getdeviceemulation) | _none_ | Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it. |
+| [`getNetworkLog`](#getnetworklog) | `output` | Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`grantPermissions`](#grantpermissions) | — | Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones. |
 | [`hideKeyboard`](#hidekeyboard) | _none_ | Hides the keyboard. |
 | [`holdOn`](#holdon) | `text` | Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS. |
@@ -538,6 +540,24 @@ await m.clearKeychain()
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 
+## `clearNetworkLog`
+
+Empties the browser session's network log and answers {nextSeq}, the seq the next entry gets. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d clearNetworkLog --key value […]
+```
+```js
+await m.clearNetworkLog({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
 ## `clearNetworkMocks`
 
 Clears all network mocks and blocks.
@@ -991,6 +1011,31 @@ await m.getDeviceEmulation()
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `getNetworkLog`
+
+Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d getNetworkLog <output>
+maestro-d getNetworkLog --output <output> [--key value …]
+```
+```js
+await m.getNetworkLog('<output>')
+await m.getNetworkLog({ output: '<output>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `since` | `number | string` | The first seq to answer (default the oldest kept) |
+| `url` | `string` | Only entries whose URL matches, as mockNetwork's url does |
+| `types` | `NetworkLogEntryType[]` | Only these entry types: request, response, failed, webSocket |
+| `entries` | `boolean` | false answers only nextSeq, to read or wait from later; takes no since, url or types |
+| `output` | `string` | Variable that receives the data as JSON |
 
 ## `grantPermissions`
 

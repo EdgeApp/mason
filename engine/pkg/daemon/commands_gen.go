@@ -244,6 +244,12 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
+	"clearNetworkLog": {Name: "clearNetworkLog", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Empties the browser session's network log and answers {nextSeq}, the seq the next entry gets. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+	}},
 	"clearNetworkMocks": {Name: "clearNetworkMocks", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Clears all network mocks and blocks.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
@@ -451,6 +457,17 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+	}},
+	"getNetworkLog": {Name: "getNetworkLog", Scalar: "output", BareField: "output", ValueLess: false, Compound: false, FreeForm: false, Doc: "Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "since", Type: "string", Doc: "The first seq to answer (default the oldest kept)"},
+		{Key: "url", Type: "string", Doc: "Only entries whose URL matches, as mockNetwork's url does"},
+		{Key: "types", Type: "[]string", Doc: "Only these entry types: request, response, failed, webSocket"},
+		{Key: "entries", Type: "*bool", Doc: "false answers only nextSeq, to read or wait from later; takes no since, url or types"},
+		{Key: "output", Type: "string", Doc: "Variable that receives the data as JSON"},
 	}},
 	"grantPermissions": {Name: "grantPermissions", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

@@ -92,6 +92,11 @@ var commandOverrides = map[string]func(*Command){
 	"setDisplayDensity": func(c *Command) {
 		setTSType(c, "density", "number | string")
 	},
+	// maestro-d: since is a string in Go for the same reason.
+	"getNetworkLog": func(c *Command) {
+		setTSType(c, "since", "number | string")
+		setTSType(c, "types", "NetworkLogEntryType[]")
+	},
 	// Decoded by a helper (flow/trafficshape.go), which the AST walk does
 	// not follow: it takes a map of its fields, each optional.
 	"setTrafficShape": func(c *Command) { c.ValueLess = false },
@@ -803,7 +808,7 @@ func renderGoSource(cmds []Command) []byte {
 func renderTS(cmds []Command, types string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
+	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, NetworkLogEntryType, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
 	for _, c := range cmds {
 		tn := paramsTypeName(c.Name)
 		if c.Doc != "" {

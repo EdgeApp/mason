@@ -168,6 +168,13 @@ that run's outcome, and a repeat of a finished one is answered from the
 cache (with `X-Maestro-Replayed: true`), so a retried `inputText` never
 types twice.
 
+The answers kept for all devices together take at most 64 MB. Past that the
+oldest over 64 KB are let go first. A repeat of an id whose answer was let go
+is `INTERRUPTED` with `details.requestId` and `X-Maestro-Replayed: true`: **the
+request ran**, only its answer is gone, and it is not run again. Look at the
+device before sending it under a new id, or a tap happens twice. A
+`getNetworkLog`, which changes nothing, is run again instead.
+
 The CLI and the JavaScript library send a fresh id on each of these calls
 over TCP and, after a reset or refused connection, `PEER_UNAVAILABLE`, or
 a 502/504 from a gateway (not the daemon's own `DEVICE_ERROR`), retry it
@@ -190,7 +197,7 @@ attaches are retried the same way.
 | `BUSY` | 409 | 5 | `?wait=false` and the device is running another step |
 | `DEVICE_IN_USE` | 409 | 5 | another daemon holds the device, or (hub) another client's lease does; `details` name the owner or the holder and `expiresAt` |
 | `DEVICE_EXTERNAL` | 409 | 5 | `DELETE` on a device the daemon did not boot, or `?delete=true` on one maestro-d did not create (use `force`) |
-| `INTERRUPTED` | 499 | 130 | the request was cancelled mid-step |
+| `INTERRUPTED` | 499 | 130 | the request was cancelled mid-step; or, with `X-Maestro-Replayed: true`, it ran and its answer was [not kept](#request-ids-and-retries) |
 | `FORBIDDEN` | 403 | 2 | a [remote caller](#remote-callers) asked for the host: `runShell`, a host path, `cwd`, a web attach, or to stop a hub |
 | `PEER_UNAVAILABLE` | 503 | 3 | hub mesh: the hub that owns the device is not linked, or its link dropped mid-request (`details.hub`); clients retry it |
 | `HUB_NAME_TAKEN` | 409 | 5 | hub mesh: a joining hub's name is the receiver's own, or one already linked from another address |
@@ -636,6 +643,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `flowDir` | | directory relative paths in steps resolve against |
 | `extra` | | any other `test` flag by its long name, e.g. `{"caps": "…", "headed": true}` |
 | `extra.stallTimeoutMs` | | web: how long a browser command may run past its own waits before it is answered as a stall, with the screen and the window's state captured ([stalls](#browser-stalls)); default 60000 |
+| `extra.networkLog` | | web: what the browser's [network log](#network-log) keeps: `{"bodies": false, "maxEntries": 10000, "maxBytes": 33554432, "maxPayloadBytes": 65536, "maxBodyBytes": 1048576}`, each optional. `maxPayloadBytes`, and with `bodies` `maxBodyBytes`, may be at most half of `maxBytes`, defaults included, so that one body does not empty the log: `bodies` with a `maxBytes` under 2 MB needs a smaller `maxBodyBytes`. A remote caller may set it. An unknown key, a wrong type or a value out of range is `USAGE` with `details.field` |
 | `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device |
 
 Answers `{"ok": true, "device": {…}}`. Errors: `DEVICE_NOT_FOUND`,
@@ -1342,6 +1350,57 @@ Detaching (or the session ending) releases a held pointer and keys before
 the browser closes. Android, iOS and every other driver answer
 `UNSUPPORTED` ("pointerDown: only the browser driver (cdp, --platform web)
 holds a pointer down between commands; the ios driver does not").
+
+### Network log
+
+A browser session (`cdp`) records the network traffic of its tabs, with
+their frames, workers and popups, from before the first page loads. Nothing
+has to run beforehand: read what a tap sent after the tap.
+
+```sh
+curl -s -H "$H" -X POST $C/getNetworkLog -d '{"url": "*/api/*", "types": ["request", "response"]}'
+```
+
+```json
+{ "entries": [
+    { "seq": 41, "time": "2026-12-24T22:36:00.344Z", "type": "request", "requestId": "812.7", "url": "https://example.com/api/items",
+      "source": "page", "tab": 1, "method": "POST", "resourceType": "Fetch", "headers": { "Cookie": "…" }, "postData": "{}" },
+    { "seq": 42, "time": "2026-12-24T22:36:00.391Z", "type": "response", "requestId": "812.7", "url": "https://example.com/api/items",
+      "source": "page", "tab": 1, "method": "POST", "status": 201, "mimeType": "application/json",
+      "headers": { "Set-Cookie": "…" }, "finished": true, "timing": { "responseMs": 46.8, "finishedMs": 47.1 } } ],
+  "nextSeq": 43, "dropped": 0 }
+```
+
+- An entry's `type` is `request`, `response`, `failed` or `webSocket`
+  (`event` `created`, `handshake`, `frameSent`, `frameReceived`, `error`,
+  `closed`). A redirect is one `requestId` with a request and a response for
+  each hop. `mocked` and `blocked` mark what `mockNetwork` answered and
+  `blockNetwork` refused.
+- `since` answers the entries from that `seq` on, and `nextSeq` is the
+  `since` that reads on. `{"entries": false}` answers only `nextSeq`: a mark
+  to take before an action.
+- One HTTP answer holds at most 8 MB of entries, over all its steps; past
+  that `more` is true. `dropped` counts entries from `since` on that the log
+  had let go.
+- `clearNetworkLog` empties the log and answers `{"nextSeq"}`; `seq` goes on
+  from there.
+- The log keeps the newest 10,000 entries and 32 MB, cuts `postData` and
+  WebSocket payloads at 64 KB, and marks what it cut (`…Truncated`). The
+  attach's [`extra.networkLog`](#post-v1devicesidattach) sets these. With `bodies: true` it
+  also keeps the bodies of documents, XHR and fetch responses, up to 1 MB
+  each; one it could not read has `bodyError`.
+- **Entries hold credentials** (cookies, `Authorization`, bodies) as sent.
+  They go to the caller only: never into a report, a log or an audit record,
+  and a variable their `output` set is not in `runShell`'s environment.
+
+Its limits: a request a page makes while it is being left (a `sendBeacon` in a
+`pagehide` handler) may be missing, so check such a request at the server; a
+WebSocket's `source` is its page's or worker's, and one in an iframe may read
+`page`; past 10,000 requests running at once the oldest is no longer followed. While
+`setNetworkConditions` is in force, a page may see an `online` and an
+`offline` event when a frame or popup of its closes.
+
+Android, iOS and every other driver answer `UNSUPPORTED`.
 
 ### AI checks
 

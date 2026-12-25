@@ -569,3 +569,32 @@ describe('a pointer and keys held between commands', () => {
     md.close()
   })
 })
+
+describe('Network log', () => {
+  test('getNetworkLog sends since as written and returns data as an object', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const log = {
+      entries: [
+        { seq: 1234567, type: 'request', url: 'https://app.example.test/' },
+      ],
+      nextSeq: 1234568,
+      dropped: 0,
+    }
+    answers.getNetworkLog = { data: log }
+    assert.deepEqual((await dev.getNetworkLog()).data, log)
+    const read = await dev.getNetworkLog({
+      since: 1234567,
+      types: ['request'],
+    })
+    assert.deepEqual(read.data, log)
+    answers.clearNetworkLog = { data: { nextSeq: 5 } }
+    assert.deepEqual((await dev.clearNetworkLog()).data, { nextSeq: 5 })
+    const sent = requests
+      .filter((r) => r.url.endsWith('/commands/getNetworkLog'))
+      .map((r) => r.body)
+    assert.equal(sent[0] ?? null, null)
+    assert.deepEqual(sent[1], { since: 1234567, types: ['request'] })
+    md.close()
+  })
+})

@@ -26,9 +26,11 @@ type FlowRunner struct {
 	indexWriter *report.IndexWriter
 	flowWriter  *report.FlowWriter
 	script      *ScriptEngine
-	depth       int // Nesting depth for runFlow reporting
-	flowIdx     int // Current flow index (0-based)
-	totalFlows  int // Total number of flows
+	depth       int  // Nesting depth for runFlow reporting
+	networkData int  // maestro-d: bytes of network data this call has answered (networklog.go)
+	answers     bool // maestro-d: the running step's data goes into the call's answer
+	flowIdx     int  // Current flow index (0-based)
+	totalFlows  int  // Total number of flows
 	// Step counters
 	stepsPassed  int
 	stepsFailed  int
@@ -623,6 +625,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executePointerHoldStep(step)
 	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
 		result = fr.executeJavascriptDialogStep(step)
+	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep: // maestro-d: the browser's network log (networklog.go)
+		result = fr.executeNetworkLogStep(step)
 
 	// PasteText - use in-memory copiedText first, clipboard as fallback
 	case *flow.PasteTextStep:
@@ -1808,6 +1812,9 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
 		fr.script.ExpandStep(step)
 		result = fr.executeJavascriptDialogStep(step)
+	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep: // maestro-d: the browser's network log (networklog.go)
+		step = fr.script.expandedNetworkStep(step)
+		result = fr.executeNetworkLogStep(step)
 	case *flow.EvalBrowserScriptStep:
 		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)

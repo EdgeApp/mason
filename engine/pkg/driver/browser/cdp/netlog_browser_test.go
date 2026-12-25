@@ -507,6 +507,32 @@ func TestNetworkLogBrowserBusySocket(t *testing.T) {
 	}
 }
 
+// S16: the log's steps accept a dialog left open, as getConsoleLogs does.
+func TestNetworkLogBrowserStepsAcceptADialog(t *testing.T) {
+	srv := logSite(t)
+	d := logDriver(t, Config{URL: srv.URL + "/"})
+	for _, step := range []flow.Step{
+		&flow.GetNetworkLogStep{BaseStep: flow.BaseStep{StepType: flow.StepGetNetworkLog}},
+		&flow.ClearNetworkLogStep{BaseStep: flow.BaseStep{StepType: flow.StepClearNetworkLog}},
+	} {
+		js(t, d, `() => { window.answer = undefined; setTimeout(() => { window.answer = confirm('held') }, 0) }`)
+		time.Sleep(200 * time.Millisecond)
+		var r *core.CommandResult
+		switch s := step.(type) {
+		case *flow.GetNetworkLogStep:
+			r = d.GetNetworkLog(s, core.MaxNetworkData)
+		case *flow.ClearNetworkLogStep:
+			r = d.ClearNetworkLog(s)
+		}
+		if !r.Success {
+			t.Fatal(r.Error)
+		}
+		if got := js(t, d, `() => window.answer`); got != "true" {
+			t.Errorf("%s left the dialog: %s", step.Type(), got)
+		}
+	}
+}
+
 // crashTab crashes the page of d's tab.
 func crashTab(t *testing.T, d *Driver) {
 	t.Helper()
