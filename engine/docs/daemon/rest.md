@@ -1298,8 +1298,8 @@ when artifacts were captured.
 #### Browser stalls
 
 On `web`, a command that has not returned within its own waits (its find
-timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load)
-plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
+timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load,
+and up to 2 s to read [the page's size](#the-browsers-viewport)) plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
 `COMMAND_FAILED` "browser command tapOn stalled for 1m17s; the screen and
 window state were captured" at once. A longer command raises its limit
 with its own `timeout`. `evalBrowserScript` and `runBrowserScript` run for
@@ -1325,6 +1325,42 @@ captured. Both are report-relative paths, fetched with
 `GET /v1/devices/{id}/artifacts/{path}`. The window list comes from the
 `MaestroDWindows` helper, built with `xcrun swiftc` on first use; away from
 macOS the state is CDP's alone and there is no screen capture.
+
+#### The browser's viewport
+
+A `web` session opens its pages at its own viewport: the attach's
+`extra.windowSize`, which `setOrientation` turns. Another DevTools client on
+the same page (a test harness's own CDP session, say) can resize it with
+`Emulation.setDeviceMetricsOverride`, and the session follows:
+
+- Before a command uses the page, it reads the page's size. Points and their
+  bounds check, swipes and scrolls, screenshots, masks, recordings and
+  streams all use the size the page has then, with its pixel ratio and
+  mobile layout. A screenshot is still the whole page, laid out at that
+  width.
+- When the other client clears its size or disconnects, the next command,
+  screenshot, recording or stream that uses the page gives it the session's
+  own viewport back, ratio and mobile layout included. Until then the page
+  has the size of the browser's window.
+- A tab `openTab` makes has the session's own viewport. A window the page
+  opened itself keeps the size it opened with until `setOrientation`, whose
+  sides are then the session's.
+- `GET /v1/devices/{id}/state` (its `orientation`) and `…/info` (its screen
+  size) do not read the page: they answer what the last command found.
+- Commands that do not need the page's size (cookies, location,
+  permissions, console and network ones, dialogs, `waitForDownload`) do not
+  read it, so a busy page does not hold them up. A page that does not answer
+  the read within 2 s, or 0.1 s before a command that leaves it, does not
+  fail the command: it runs with the last size known.
+
+Three sizes cannot be told apart from others: one that is precisely the
+content size of the browser's window is taken for the other client having let
+go; a mobile layout of precisely the window's outer size is followed as a
+desktop one; and in a headed window whose toolbars changed height after it
+opened (an infobar), a page that was let go stays at the window's size.
+
+A [recording or a stream](streaming.md#the-browsers-stream) that is running
+keeps the frame size it started with.
 
 ### `POST /v1/devices/{id}/steps` — a batch
 
@@ -1760,6 +1796,9 @@ PNG bytes (`Content-Type: image/png`), or JPEG on the
 | `image` | `jpeg` or `png` (default: `jpeg` on the computer, `png` on every other driver) |
 | `quality` | JPEG quality, 1–100 (default 80) |
 | `x`, `y`, `width`, `height` | all four or none: capture just that rectangle, in screen pixels; outside the screen is `USAGE` naming its size |
+
+On a browser the PNG is the whole page at [the size it has
+now](#the-browsers-viewport).
 
 With no query a driver's PNG is answered as before, byte for byte. Otherwise
 the computer captures just the rectangle, and any other driver's PNG is

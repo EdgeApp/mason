@@ -534,6 +534,7 @@ func (d *Driver) emulationStep(step flow.Step, change func() error) *core.Comman
 	return d.watch(step, func() *core.CommandResult {
 		start := time.Now()
 		defer d.beginStep(step)()
+		d.followForStep(step) // viewport.go
 		result := successResult("", nil)
 		if err := change(); err != nil {
 			result = fail(err)

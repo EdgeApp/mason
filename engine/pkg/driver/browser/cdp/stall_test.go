@@ -53,6 +53,8 @@ func stallDriver(t *testing.T, url string, cfg Config) *Driver {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	// A page that spins misses the read of its size before each step.
+	shortReads(t, 200*time.Millisecond, 50*time.Millisecond)
 	d.SetFindTimeout(5000)
 	t.Cleanup(func() { _ = d.Close() })
 	return d
@@ -117,7 +119,7 @@ func TestStall_StuckStepEvidenceReadsRecordingAndClose(t *testing.T) {
 	recDir := d.rec.dir
 
 	start := time.Now()
-	r := d.Execute(tapText("Freeze", 100)) // its limit: 100 ms find + 300 ms
+	r := d.Execute(tapText("Freeze", 100)) // its limit: 100 ms find + 200 ms for the page's size + 300 ms
 	took := time.Since(start)
 	se := stallOf(r)
 	if se == nil || r.Success || took > 1400*time.Millisecond {
@@ -269,26 +271,35 @@ func TestStallAfter_CountsTheStepsOwnWaits(t *testing.T) {
 		step flow.Step
 		want time.Duration
 	}{
-		{tapText("x", 90000), ms(90000) + limit},
-		{tapText("x", 0), ms(defaultFindTimeoutMs) + limit},
-		{&flow.TapOnStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOn}, Selector: flow.Selector{Text: "x", Optional: &opt}}, ms(optionalFindTimeoutMs) + limit},
-		{&flow.TapOnStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOn, TimeoutMs: 100}, Selector: flow.Selector{Text: "x"}, WaitToSettleTimeoutMs: 400, DurationMs: 50}, ms(550) + limit},
-		{&flow.HoldOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoldOn}, Selector: flow.Selector{Point: "50%,50%"}}, ms(flow.DefaultHoldMs) + limit},
-		{&flow.HoldOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoldOn}, Selector: flow.Selector{Point: "50%,50%"}, DurationMs: 1500}, ms(1500) + limit},
-		{&flow.DragPathStep{BaseStep: flow.BaseStep{StepType: flow.StepDragPath}, HoldDuration: 200}, ms(1200) + limit},
-		{&flow.HoverOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoverOn, TimeoutMs: 100}, Selector: flow.Selector{Text: "x"}, DurationMs: 700}, ms(800) + limit},
-		{&flow.DragAndDropStep{BaseStep: flow.BaseStep{StepType: flow.StepDragAndDrop, TimeoutMs: 100}, From: flow.Selector{Text: "a"}, To: flow.Selector{Text: "b"}, Duration: 1000}, ms(1200) + limit},
+		{tapText("x", 90000), viewportReadWait + ms(90000) + limit},
+		{tapText("x", 0), viewportReadWait + ms(defaultFindTimeoutMs) + limit},
+		{&flow.TapOnStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOn}, Selector: flow.Selector{Text: "x", Optional: &opt}}, viewportReadWait + ms(optionalFindTimeoutMs) + limit},
+		{&flow.TapOnStep{BaseStep: flow.BaseStep{StepType: flow.StepTapOn, TimeoutMs: 100}, Selector: flow.Selector{Text: "x"}, WaitToSettleTimeoutMs: 400, DurationMs: 50}, viewportReadWait + ms(550) + limit},
+		{&flow.HoldOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoldOn}, Selector: flow.Selector{Point: "50%,50%"}}, viewportReadWait + ms(flow.DefaultHoldMs) + limit},
+		{&flow.HoldOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoldOn}, Selector: flow.Selector{Point: "50%,50%"}, DurationMs: 1500}, viewportReadWait + ms(1500) + limit},
+		{&flow.DragPathStep{BaseStep: flow.BaseStep{StepType: flow.StepDragPath}, HoldDuration: 200}, viewportReadWait + ms(1200) + limit},
+		{&flow.HoverOnStep{BaseStep: flow.BaseStep{StepType: flow.StepHoverOn, TimeoutMs: 100}, Selector: flow.Selector{Text: "x"}, DurationMs: 700}, viewportReadWait + ms(800) + limit},
+		{&flow.DragAndDropStep{BaseStep: flow.BaseStep{StepType: flow.StepDragAndDrop, TimeoutMs: 100}, From: flow.Selector{Text: "a"}, To: flow.Selector{Text: "b"}, Duration: 1000}, viewportReadWait + ms(1200) + limit},
 		{&flow.JavascriptDialogStep{BaseStep: flow.BaseStep{StepType: flow.StepJavascriptDialog, TimeoutMs: 2500}}, ms(2500) + limit},
-		{&flow.WaitUntilStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitUntil}}, ms(defaultWaitUntilMs) + limit},
-		{&flow.WaitUntilStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitUntil, TimeoutMs: 1000}}, ms(1000) + limit},
+		{&flow.WaitUntilStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitUntil}}, viewportReadWait + ms(defaultWaitUntilMs) + limit},
+		{&flow.WaitUntilStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitUntil, TimeoutMs: 1000}}, viewportReadWait + ms(1000) + limit},
 		{&flow.WaitForDownloadStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForDownload}}, ms(defaultWaitForDownloadMs) + limit},
 		{&flow.WaitForRequestStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForRequest}}, ms(defaultWaitForRequestMs) + limit},
-		{&flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForAnimationToEnd}}, ms(defaultAnimationTimeoutMs) + limit},
-		{&flow.AssertConditionStep{Condition: flow.Condition{Visible: &flow.Selector{Text: "x"}, Timeout: 900}}, ms(defaultFindTimeoutMs+900) + limit},
-		{&flow.BackStep{BaseStep: flow.BaseStep{StepType: flow.StepBack}}, ms(pageReadyWaitMs) + limit},
+		{&flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForAnimationToEnd}}, viewportReadWait + ms(defaultAnimationTimeoutMs) + limit},
+		{&flow.AssertConditionStep{Condition: flow.Condition{Visible: &flow.Selector{Text: "x"}, Timeout: 900}}, viewportReadWait + ms(defaultFindTimeoutMs+900) + limit},
+		{&flow.BackStep{BaseStep: flow.BaseStep{StepType: flow.StepBack}}, 2*leaveReadWait + ms(pageReadyWaitMs) + limit},
 		{&flow.OpenTabStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenTab}}, ms(pageReadyWaitMs) + limit},
 		{&flow.SetCookiesStep{BaseStep: flow.BaseStep{StepType: flow.StepSetCookies}}, limit},
-		{&flow.PressKeyStep{BaseStep: flow.BaseStep{StepType: flow.StepPressKey, TimeoutMs: 250}}, ms(250) + limit},
+		// What following the page's viewport adds, by the way each step does
+		// it (viewportFollow).
+		{&flow.SwitchTabStep{}, leaveReadWait + limit},
+		{&flow.CloseTabStep{}, leaveReadWait + limit},
+		{&flow.StopAppStep{}, 2*leaveReadWait + limit},
+		{&flow.SetOrientationStep{Orientation: "LANDSCAPE"}, 2*viewportReadWait + limit},
+		{&flow.TakeScreenshotStep{}, 2*viewportReadWait + limit},
+		{&flow.AssertScreenshotStep{}, 2*viewportReadWait + limit},
+		{&flow.SetDarkModeStep{}, viewportReadWait + limit},
+		{&flow.PressKeyStep{BaseStep: flow.BaseStep{StepType: flow.StepPressKey, TimeoutMs: 250}}, viewportReadWait + ms(250) + limit},
 	} {
 		if got := d.stallAfter(tc.step); got != tc.want {
 			t.Errorf("%T %s: stallAfter %s, want %s", tc.step, tc.step.Describe(), got, tc.want)
@@ -342,7 +353,7 @@ func TestStall_ScriptRunTimeIsTheScripts(t *testing.T) {
 		t.Fatalf("runBrowserScript awaiting 1.2 s under a 300 ms limit: %+v", r)
 	}
 	bounded := &flow.EvalBrowserScriptStep{BaseStep: flow.BaseStep{StepType: flow.StepEvalBrowserScript, TimeoutMs: 200}, Script: wait}
-	if got, want := d.stallAfter(bounded), 500*time.Millisecond; got != want {
+	if got, want := d.stallAfter(bounded), 700*time.Millisecond; got != want { // 200 ms of it for the page's size
 		t.Errorf("a script's timeout: stallAfter %s, want %s", got, want)
 	}
 	start := time.Now()

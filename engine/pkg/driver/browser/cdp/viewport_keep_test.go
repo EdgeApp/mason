@@ -108,19 +108,14 @@ func TestContentFits(t *testing.T) {
 	}
 }
 
-// The capture's layout and the restore keep this driver's mobile flag and
-// screen size, and the restore takes the size and pixel ratio the page had.
-func TestContentAndRestoredLayout(t *testing.T) {
-	saved := proto.EmulationSetDeviceMetricsOverride{Width: 1024, Height: 768, Mobile: true, ScreenWidth: new(int)}
-	whole := contentLayout(saved, 390, 1100)
-	if whole.Width != 390 || whole.Height != 1100 || !whole.Mobile || whole.ScreenWidth != saved.ScreenWidth || whole.DeviceScaleFactor != 0 {
+// The capture's layout keeps the rest of the metrics the tab holds.
+func TestContentLayout(t *testing.T) {
+	held := proto.EmulationSetDeviceMetricsOverride{Width: 1024, Height: 768, DeviceScaleFactor: 2, Mobile: true, ScreenWidth: new(int)}
+	whole := contentLayout(held, 390, 1100)
+	if whole.Width != 390 || whole.Height != 1100 || !whole.Mobile || whole.ScreenWidth != held.ScreenWidth || whole.DeviceScaleFactor != 2 {
 		t.Errorf("contentLayout = %+v", whole)
 	}
-	restored := restoredLayout(saved, 390, 600, 2)
-	if restored.Width != 390 || restored.Height != 600 || restored.DeviceScaleFactor != 2 || !restored.Mobile || restored.ScreenWidth != saved.ScreenWidth {
-		t.Errorf("restoredLayout = %+v", restored)
-	}
-	if saved.Width != 1024 || saved.Height != 768 {
-		t.Errorf("saved changed: %+v", saved)
+	if held.Width != 1024 || held.Height != 768 {
+		t.Errorf("held changed: %+v", held)
 	}
 }
