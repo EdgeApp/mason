@@ -21,7 +21,9 @@ import { after, before, describe, it } from 'mocha'
 import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { startNode } from '../node/serve.js'
+import { newerPart } from '../host/runtime.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { BackupBranch } from '../test/splitBackup.js'
 import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import {
   applyPendingRestore,
@@ -41,9 +43,13 @@ import {
   seal,
   type BackupSetting,
 } from './backup.js'
+import { BACKUP_LEAVES_OUT } from './backupParts.js'
+import { BuildNumbers } from './buildNumbers.js'
+import { Changes } from './changes.js'
 import { MasterDatabase } from './database.js'
+import { MeshCa } from './meshCa.js'
 import { localOperator } from './roles.js'
-import { migrateMaster } from './schema.js'
+import { MASTER_SCHEMA, migrateMaster } from './schema.js'
 import { Settings } from './settings.js'
 
 // API responses are read field by field in assertions.
@@ -3090,6 +3096,691 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     t.clock.now += 3_600_000
     await t.backups.tick()
     assert.equal(t.commits(), pushed)
+  })
+})
+
+describe('Restores of split and whole-file backups', function () {
+  this.timeout(600_000)
+  const NOON = Date.UTC(2026, 9, 5, 12)
+  const FINGERPRINT = 'mldsa65:test'
+  const EMAIL = `master+${createHash('sha256').update(FINGERPRINT).digest('hex').slice(0, 16)}@mason.invalid`
+  type Layout = 'split' | 'whole'
+  const LAYOUTS: Layout[] = ['split', 'whole']
+
+  /** A master's database and a branch its backups are written to. */
+  class Rig {
+    readonly dir = root('backup-restore-')
+    readonly key: Buffer = randomBytes(32)
+    readonly branch = new BackupBranch(this.dir, this.key, EMAIL)
+    readonly scratch = path.join(this.dir, 'scratch')
+    readonly target = path.join(this.dir, 'target.sqlite')
+    readonly db: DatabaseSync
+    private restores = 0
+    constructor() {
+      this.db = new MasterDatabase(
+        new DatabaseSync(path.join(this.dir, 'master.sqlite')),
+        () => NOON,
+      ).db
+      this.db.exec(`
+        INSERT INTO accounts(id,name,username,password,role,created_at) VALUES(1,'Ann','ann','{}','admin',0);
+        INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'app','App','https://github.com/a/b.git','pipeline',60,0);`)
+      this.db
+        .prepare(
+          "INSERT INTO settings(area,value,updated_at,updated_by) VALUES('backup',?,0,'test')",
+        )
+        .run(
+          JSON.stringify({
+            repository: this.branch.bare,
+            branch: this.branch.branch,
+            auth: 'deployKey',
+            deployKey: { privateKey: 'unused', publicKey: 'unused' },
+          } satisfies BackupSetting),
+        )
+    }
+    email(value: string): void {
+      this.db.prepare('UPDATE accounts SET email=?').run(value)
+    }
+    async write(
+      layout: Layout,
+      createdAt: number,
+      ...places: string[]
+    ): Promise<void> {
+      if (layout === 'split')
+        await this.branch.split(this.db, createdAt, ...places)
+      else
+        await this.branch.whole(
+          this.db,
+          createdAt,
+          ...places.map((place) => `${place}.enc`),
+        )
+    }
+    /** Restores into `target`; scratch is empty after it, whatever came of it. */
+    async restore(
+      date?: string,
+      key: Buffer = this.key,
+    ): ReturnType<typeof restoreBackup> {
+      rmSync(this.target, { force: true })
+      try {
+        return await restoreBackup({
+          repository: this.branch.bare,
+          branch: this.branch.branch,
+          key: formatBackupKey(key),
+          ...(date == null ? {} : { date }),
+          target: this.target,
+          scratch: this.scratch,
+        })
+      } finally {
+        assert.deepEqual(readdirSync(this.scratch), [])
+      }
+    }
+    async refuses(message: RegExp, date?: string, key?: Buffer): Promise<void> {
+      await assert.rejects(this.restore(date, key), message)
+      assert(!existsSync(this.target))
+    }
+    /** The restored database, as it is before the master starts on it. */
+    restored(): DatabaseSync {
+      return new DatabaseSync(this.target, {
+        enableForeignKeyConstraints: false,
+      })
+    }
+    async restoredEmail(date?: string): Promise<[string, unknown]> {
+      const { source } = await this.restore(date)
+      const db = this.restored()
+      try {
+        return [source, db.prepare('SELECT email FROM accounts').get()!.email]
+      } finally {
+        db.close()
+      }
+    }
+    /** A master started on the restored database, in its own directory. */
+    start(clock = { now: NOON + DAY }): {
+      database: MasterDatabase
+      backups: Backups
+    } {
+      const dir = path.join(this.dir, `started-${this.restores++}`)
+      mkdirSync(dir, { mode: 0o700 })
+      renameSync(this.target, path.join(dir, 'master.sqlite'))
+      writeFileSync(
+        path.join(dir, 'backup.key'),
+        `${formatBackupKey(this.key)}\n`,
+        { mode: 0o600 },
+      )
+      const database = new MasterDatabase(
+        new DatabaseSync(path.join(dir, 'master.sqlite')),
+        () => clock.now,
+      )
+      const settings = new Settings(database)
+      settings.register('backup', backupArea)
+      const backups = new Backups({
+        master: database,
+        dir,
+        scratch: path.join(dir, 'scratch'),
+        setting: (): BackupSetting | undefined =>
+          settings.value('backup') as BackupSetting | undefined,
+        fingerprint: FINGERPRINT,
+        attempts: 1,
+        timers: {
+          set: (): void => undefined,
+          clear: (): void => undefined,
+        },
+      })
+      return { database, backups }
+    }
+  }
+  const rowsOf = (db: DatabaseSync, table: string): unknown[] => {
+    const select = db.prepare(`SELECT rowid,* FROM "${table}" ORDER BY rowid`)
+    select.setReadBigInts(true)
+    select.setReturnArrays(true)
+    return select.all()
+  }
+  const runsOf = (db: DatabaseSync): Json[] =>
+    db
+      .prepare(
+        'SELECT started_at,finished_at,status,commit_sha FROM backup_runs ORDER BY id',
+      )
+      .all()
+      .map((row) => ({ ...row }))
+  /** Makes the database what a master at schema 35 has where it matters here: its `backup_runs`. */
+  const toSchema35 = (db: DatabaseSync): void =>
+    db.exec(`
+      DROP TABLE backup_runs;
+      CREATE TABLE backup_runs (
+        id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+        status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed')),
+        kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+        commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1
+      ) STRICT;
+      ALTER TABLE backup_runs ADD COLUMN auth TEXT;
+      INSERT INTO backup_runs VALUES(7,1,2,'succeeded','orphan','aaa',NULL,1,'deployKey');
+      UPDATE meta SET value='35' WHERE key='master_schema';`)
+
+  it('U13.26a a split backup restores whole; a wrong key, a date before the first day and a branch with no backup are refused', async () => {
+    const rig = new Rig()
+    const audit = rig.db.prepare(
+      "INSERT INTO audit(action,target,at,via) VALUES('run.stage',?,?,'test')",
+    )
+    rig.db.exec('BEGIN')
+    for (let n = 0; n < 4000; n++) audit.run(`${n} `.repeat(60), n)
+    rig.db.exec(`COMMIT;
+      INSERT INTO change_log(entity,key,operation,at) VALUES('app','1','put',1);
+      INSERT INTO meta(key,value) VALUES('kept','é ✓');`)
+    rig.branch.commit()
+    await rig.refuses(/^Error: The backup branch has no backup$/)
+    await rig.refuses(/No backup on or before 2026-10-05/, '2026-10-05')
+    const parts = await rig.branch.split(
+      rig.db,
+      NOON,
+      'latest',
+      'daily/2026-10-05',
+    )
+    assert(parts.filter((part) => part.table === 'audit').length > 1)
+    rig.branch.commit()
+
+    const restored = await rig.restore()
+    assert.equal(restored.source, 'latest')
+    assert.equal(restored.file, rig.target)
+    assert.deepEqual(restored.tables, {
+      accounts: 1,
+      projects: 1,
+      apps: 0,
+      builds: 0,
+      api_keys: 0,
+    })
+    assert.equal(statSync(rig.target).mode & 0o777, 0o600)
+    const db = rig.restored()
+    assert.equal(
+      db.prepare('PRAGMA integrity_check').get()!.integrity_check,
+      'ok',
+    )
+    const tables = rig.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+      )
+      .all()
+      .map((row) => String(row.name))
+    for (const table of tables)
+      if (!BACKUP_LEAVES_OUT.tables.includes(table))
+        assert.deepEqual(rowsOf(db, table), rowsOf(rig.db, table), table)
+    assert.equal(rowsOf(db, 'change_log').length, 1)
+    assert.equal(rowsOf(db, 'backup_runs').length, 1)
+    db.close()
+
+    assert.equal((await rig.restore('2026-10-05')).source, 'daily/2026-10-05')
+    await rig.refuses(/No backup on or before 2026-10-04/, '2026-10-04')
+    await rig.refuses(
+      /The backup key does not open this backup/,
+      undefined,
+      randomBytes(32),
+    )
+  })
+
+  it('U13.26b a branch with both layouts restores the newest day on or before each date, and the later of a place that has both', async () => {
+    const rig = new Rig()
+    const write = async (
+      layout: Layout,
+      email: string,
+      ...places: string[]
+    ): Promise<void> => {
+      rig.email(email)
+      await rig.write(layout, NOON, ...places)
+    }
+    await write('whole', 'first', 'daily/2026-10-01')
+    await write('whole', 'third-whole', 'daily/2026-10-03')
+    await write('split', 'third-split', 'daily/2026-10-03')
+    await write('split', 'fifth', 'daily/2026-10-05')
+    await write('whole', 'seventh', 'daily/2026-10-07')
+    rig.branch.write('daily/notes.txt', 'not a day')
+    rig.branch.commit()
+    // Days alone are not a newest backup.
+    await rig.refuses(/The backup branch has no backup/)
+    for (const [date, source, email] of [
+      ['2026-10-01', 'daily/2026-10-01.enc', 'first'],
+      ['2026-10-02', 'daily/2026-10-01.enc', 'first'],
+      ['2026-10-03', 'daily/2026-10-03', 'third-split'],
+      ['2026-10-04', 'daily/2026-10-03', 'third-split'],
+      ['2026-10-06', 'daily/2026-10-05', 'fifth'],
+      ['2026-12-31', 'daily/2026-10-07.enc', 'seventh'],
+    ] as const)
+      assert.deepEqual(await rig.restoredEmail(date), [source, email], date)
+    await rig.refuses(/No backup on or before 2026-09-30/, '2026-09-30')
+    await write('whole', 'old', 'latest')
+    rig.branch.commit()
+    assert.deepEqual(await rig.restoredEmail(), ['latest.enc', 'old'])
+    await write('split', 'new', 'latest')
+    rig.branch.commit()
+    assert.deepEqual(await rig.restoredEmail(), ['latest', 'new'])
+    // An older master, rolled back to, adds its file and leaves the directory.
+    for (const [time, name, email] of [
+      [NOON + DAY, 'latest.enc', 'rolled-back'],
+      [NOON - DAY, 'latest', 'new'],
+    ] as const) {
+      rig.email('rolled-back')
+      await rig.write('whole', time, 'latest', 'daily/2026-10-05')
+      rig.branch.commit()
+      assert.deepEqual(await rig.restoredEmail(), [name, email])
+      assert.deepEqual(
+        await rig.restoredEmail('2026-10-05'),
+        time > NOON
+          ? ['daily/2026-10-05.enc', 'rolled-back']
+          : ['daily/2026-10-05', 'fifth'],
+      )
+      // The restored master's last backup is the one it came from.
+      await rig.restore()
+      const db = rig.restored()
+      assert.deepEqual(
+        runsOf(db).map((run) => [run.started_at, run.status]),
+        [[Math.max(time, NOON), 'succeeded']],
+      )
+      db.close()
+    }
+
+    // Where one of the two does not open, the other is restored, and the
+    // restore names the one it passed over.
+    const latest = path.join(rig.branch.work, 'latest')
+    const whole = `${latest}.enc`
+    const accounts = path.join(latest, 'tables/accounts.enc')
+    const passes = async (
+      source: string,
+      email: string,
+      passedOver: { source: string; reason: string } | undefined,
+      key?: Buffer,
+    ): Promise<void> => {
+      const restored = await rig.restore(undefined, key)
+      assert.equal(restored.source, source)
+      assert.deepEqual(restored.passedOver, passedOver)
+      const db = rig.restored()
+      assert.equal(db.prepare('SELECT email FROM accounts').get()!.email, email)
+      db.close()
+    }
+    const both = async (wholeAt: number): Promise<void> => {
+      rig.email('parts')
+      await rig.write('split', NOON, 'latest')
+      rig.email('file')
+      await rig.write('whole', wholeAt, 'latest')
+    }
+    await both(NOON + DAY)
+    rig.branch.commit()
+    await passes('latest.enc', 'file', undefined)
+    // A master restored without its backup.key made a new one.
+    const wrongKey = 'The backup key does not open this backup'
+    const second = randomBytes(32)
+    writeFileSync(whole, seal(second, open(rig.key, readFileSync(whole))))
+    rig.branch.commit()
+    await passes('latest', 'parts', { source: 'latest.enc', reason: wrongKey })
+    await passes(
+      'latest.enc',
+      'file',
+      { source: 'latest', reason: wrongKey },
+      second,
+    )
+    await rig.refuses(
+      /^Error: The backup key does not open this backup$/,
+      undefined,
+      randomBytes(32),
+    )
+    for (const [bytes, reason] of [
+      [Buffer.from('damaged'), 'Not a Mason backup'],
+      [seal(rig.key, Buffer.from('x'.repeat(4096))), 'file is not a database'],
+    ] as const) {
+      writeFileSync(whole, bytes)
+      rig.branch.commit()
+      await passes('latest', 'parts', { source: 'latest.enc', reason })
+    }
+    // The later one's manifest opens, and a part of it does not.
+    await both(NOON - DAY)
+    writeFileSync(accounts, 'damaged')
+    rig.branch.commit()
+    const damaged = 'tables/accounts.enc does not match its manifest'
+    await passes('latest.enc', 'file', { source: 'latest', reason: damaged })
+    writeFileSync(whole, 'damaged')
+    rig.branch.commit()
+    await rig.refuses(
+      /^Error: latest\.enc: Not a Mason backup; latest: tables\/accounts\.enc does not match its manifest$/,
+    )
+
+    // What does not show a bad backup ends the restore: the older whole
+    // file opens, and is not restored.
+    const rewrite = async (
+      name: string,
+      change: (value: Json) => void,
+    ): Promise<void> => {
+      const file = path.join(latest, name)
+      const value = JSON.parse(
+        open(rig.key, readFileSync(file)).toString(),
+      ) as Json
+      change(value)
+      const sealed = seal(rig.key, Buffer.from(JSON.stringify(value)))
+      writeFileSync(file, sealed)
+      if (name === 'manifest.enc') return
+      await rewrite('manifest.enc', (manifest) => {
+        manifest.parts.find((part: Json) => part.path === name).sha256 =
+          createHash('sha256').update(sealed).digest('hex')
+      })
+    }
+    // SQLite's own full disk, as its limit on the file's size gives it,
+    // while the tables are made and while a part's rows are.
+    const pages = (count: string): Json => ({
+      name: 'limit',
+      sql: `PRAGMA max_page_count=${count}`,
+    })
+    const big = 'x'.repeat(1024 * 1024)
+    rig.db.prepare("INSERT INTO meta(key,value) VALUES('big',?)").run(big)
+    for (const limit of [
+      (tables: Json[]): number => tables.unshift(pages('8')),
+      // Below the size it has, the limit is that size.
+      (tables: Json[]): number => tables.push(pages('1')),
+    ]) {
+      await both(NOON - DAY)
+      await rewrite('schema.enc', (schema) => limit(schema.tables))
+      rig.branch.commit()
+      await rig.refuses(/^Error: database or disk is full$/)
+    }
+    await both(NOON - DAY)
+    await rewrite('manifest.enc', (manifest) => {
+      manifest.format = 2
+    })
+    rig.branch.commit()
+    await rig.refuses(/^Error: The backup is from a newer Mason version$/)
+    await both(NOON - DAY)
+    // The same backup with nothing changed is the one restored.
+    rig.branch.commit()
+    await passes('latest', 'parts', undefined)
+  })
+
+  it('U13.26c a backup whose files are not the ones its manifest names is refused, and nothing is written', async () => {
+    const rig = new Rig()
+    const latest = path.join(rig.branch.work, 'latest')
+    const accounts = path.join(latest, 'tables/accounts.enc')
+    const projects = path.join(latest, 'tables/projects.enc')
+    const manifest = path.join(latest, 'manifest.enc')
+    const rewrite = (change: (manifest: Json) => void): void => {
+      const value = JSON.parse(
+        open(rig.key, readFileSync(manifest)).toString(),
+      ) as Json
+      change(value)
+      writeFileSync(manifest, seal(rig.key, Buffer.from(JSON.stringify(value))))
+    }
+    const damages: Array<[RegExp, () => void]> = [
+      [
+        /^Error: The backup is missing tables\/accounts\.enc$/,
+        (): void => rmSync(accounts),
+      ],
+      [
+        /^Error: The backup is missing manifest\.enc$/,
+        (): void => rmSync(manifest),
+      ],
+      [
+        /^Error: tables\/accounts\.enc does not match its manifest$/,
+        (): void => {
+          const bytes = readFileSync(accounts)
+          bytes[30] = bytes[30]! ^ 1
+          writeFileSync(accounts, bytes)
+        },
+      ],
+      [
+        /^Error: tables\/accounts\.enc does not match its manifest$/,
+        (): void => {
+          const bytes = readFileSync(accounts)
+          renameSync(projects, accounts)
+          writeFileSync(projects, bytes)
+        },
+      ],
+      [
+        /names \.\.\/\.\.\/latest\.enc, not a part/,
+        (): void =>
+          rewrite((value) => {
+            value.parts[1].path = '../../latest.enc'
+          }),
+      ],
+      [
+        /^Error: The backup is from a newer Mason version$/,
+        (): void =>
+          rewrite((value) => {
+            value.format = 2
+          }),
+      ],
+    ]
+    for (const [message, damage] of damages) {
+      await rig.branch.split(rig.db, NOON, 'latest')
+      damage()
+      rig.branch.commit()
+      await rig.refuses(message)
+    }
+    // A file the manifest does not name is ignored.
+    await rig.branch.split(rig.db, NOON, 'latest')
+    rig.branch.write('latest/tables/other.enc', 'x')
+    rig.branch.commit()
+    assert.equal((await rig.restore()).source, 'latest')
+    // What the parts make is still checked as a whole.
+    rig.db.exec("UPDATE meta SET value='99999' WHERE key='master_schema'")
+    await rig.branch.split(rig.db, NOON, 'latest')
+    rig.branch.commit()
+    await rig.refuses(/The backup is from a newer Mason version/)
+  })
+
+  it('U13.26d a branch of whole files restores, newest and by date, also from schema 35', async () => {
+    const rig = new Rig()
+    toSchema35(rig.db)
+    rig.email('old')
+    await rig.write('whole', NOON - DAY, 'daily/2026-10-04')
+    migrateMaster(rig.db)
+    rig.email('new')
+    await rig.write('whole', NOON, 'latest', 'daily/2026-10-05')
+    const head = rig.branch.commit()
+    assert.deepEqual(await rig.restoredEmail(), ['latest.enc', 'new'])
+    assert.deepEqual(await rig.restoredEmail('2026-10-05'), [
+      'daily/2026-10-05.enc',
+      'new',
+    ])
+    assert.deepEqual(await rig.restoredEmail('2026-10-04'), [
+      'daily/2026-10-04.enc',
+      'old',
+    ])
+    const { database } = rig.start()
+    assert.equal(
+      database.db
+        .prepare("SELECT value FROM meta WHERE key='master_schema'")
+        .get()!.value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(runsOf(database.db), [
+      { started_at: 1, finished_at: 2, status: 'succeeded', commit_sha: 'aaa' },
+      {
+        started_at: NOON - DAY,
+        finished_at: NOON - DAY,
+        status: 'succeeded',
+        commit_sha: head,
+      },
+    ])
+    assert.equal(
+      database.db
+        .prepare(
+          'SELECT COUNT(*) n FROM backup_runs WHERE content_digest IS NOT NULL',
+        )
+        .get()!.n,
+      0,
+    )
+  })
+
+  it('U13.26e a split backup of an older schema restores as that schema and migrates', async () => {
+    const rig = new Rig()
+    toSchema35(rig.db)
+    await rig.write('split', NOON, 'latest')
+    const head = rig.branch.commit()
+    await rig.restore()
+    const db = rig.restored()
+    assert.equal(
+      db.prepare("SELECT value FROM meta WHERE key='master_schema'").get()!
+        .value,
+      '35',
+    )
+    db.close()
+    const { database } = rig.start()
+    assert.equal(
+      database.db
+        .prepare("SELECT value FROM meta WHERE key='master_schema'")
+        .get()!.value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(
+      {
+        ...database.db
+          .prepare(
+            'SELECT started_at,status,commit_sha,content_digest FROM backup_runs',
+          )
+          .get(),
+      },
+      {
+        started_at: NOON,
+        status: 'succeeded',
+        commit_sha: head,
+        content_digest: null,
+      },
+    )
+  })
+
+  it('U13.26f a host that followed the old master is sent a snapshot it accepts, then only changes', async () => {
+    for (const layout of LAYOUTS) {
+      const rig = new Rig()
+      const reached = 40
+      const log = rig.db.prepare(
+        "INSERT INTO change_log(entity,key,operation,at) VALUES('account','1','put',?)",
+      )
+      for (let n = 0; n < reached; n++) log.run(NOON)
+      await rig.write(layout, NOON, 'latest')
+      rig.branch.commit()
+      await rig.restore()
+      const { database } = rig.start()
+      const changes = new Changes(database, (_area, value) => value)
+      for (const from of [0, reached]) {
+        const sync = changes.since(from)
+        assert.equal(sync.kind, 'snapshot', layout)
+        assert(sync.revision >= reached)
+        assert.equal(newerPart(sync, from), sync)
+      }
+      const at = changes.revision()
+      assert.deepEqual(changes.since(at), {
+        kind: 'changes',
+        revision: at,
+        changes: [],
+      })
+      database.change('account', 1)
+      const next = changes.since(at)
+      assert(next.kind === 'changes')
+      assert.deepEqual(
+        next.changes.map(({ revision, entity, key }) => [
+          revision,
+          entity,
+          key,
+        ]),
+        [[at + 1, 'account', '1']],
+      )
+      // The new log grows past the old revision: still a snapshot.
+      for (let n = 0; n < reached * 2; n++) database.change('account', 1)
+      assert.equal(changes.since(reached).kind, 'snapshot', layout)
+    }
+  })
+
+  it('U13.26g the next build number and secret id follow the backed-up ones', async () => {
+    for (const layout of LAYOUTS) {
+      const rig = new Rig()
+      const numbers = new BuildNumbers(new MasterDatabase(rig.db, () => NOON))
+      const reserve = (from: BuildNumbers, run: string): string =>
+        from.reserve(1, 'com.example.app', 'master', { format: 'N' }, run).value
+      assert.deepEqual(
+        [reserve(numbers, 'r1'), reserve(numbers, 'r2')],
+        ['1', '2'],
+      )
+      const secret = (db: DatabaseSync, name: string): number =>
+        Number(
+          db
+            .prepare(
+              "INSERT INTO project_secrets(project_id,name,kind,contents,text,bytes,updated_at) VALUES(1,?,'value','x',1,1,0)",
+            )
+            .run(name).lastInsertRowid,
+        )
+      secret(rig.db, 'A')
+      const last = secret(rig.db, 'B')
+      // Its id is not used again, though no row holds it.
+      rig.db.prepare('DELETE FROM project_secrets WHERE id=?').run(last)
+      await rig.write(layout, NOON, 'latest')
+      rig.branch.commit()
+      await rig.restore()
+      const { database } = rig.start()
+      const restored = new BuildNumbers(database)
+      assert.equal(reserve(restored, 'r2'), '2', layout)
+      assert.equal(reserve(restored, 'r3'), '3', layout)
+      assert.equal(secret(database.db, 'C'), last + 1, layout)
+    }
+  })
+
+  it('U13.26h a restored master counts as backed up; its first backup pushes, and checks who wrote every commit', async () => {
+    for (const layout of LAYOUTS) {
+      const rig = new Rig()
+      rig.db
+        .prepare(
+          "INSERT INTO mesh_ca(id,master_name,certificate,private_key,created_at) VALUES(1,'m','c','k',?)",
+        )
+        .run(NOON)
+      await rig.write(layout, NOON, 'latest', 'daily/2026-10-05')
+      const head = rig.branch.commit()
+      for (const date of [undefined, '2026-10-06']) {
+        await rig.restore(date)
+        const { database, backups } = rig.start()
+        assert.deepEqual(runsOf(database.db), [
+          {
+            started_at: NOON,
+            finished_at: NOON,
+            status: 'succeeded',
+            commit_sha: head,
+          },
+        ])
+        assert.equal(
+          database.db.prepare('SELECT content_digest FROM backup_runs').get()!
+            .content_digest,
+          null,
+        )
+        assert.equal(backups.notice(), undefined)
+        const ca = new MeshCa({
+          master: database,
+          backups,
+          fingerprint: FINGERPRINT,
+          log: (): void => undefined,
+        })
+        assert.deepEqual(ca.state(), { state: 'ready' })
+        database.db.prepare('UPDATE mesh_ca SET created_at=?').run(NOON + 1)
+        assert.equal(ca.state().state, 'unbacked')
+      }
+      // Nothing changed since the backup, and it pushes all the same.
+      await rig.restore()
+      const first = rig.start()
+      const pushed = await first.backups.backup()
+      assert.equal(pushed.backedUp, true, JSON.stringify(pushed))
+      assert.equal(pushed.lastUnchanged, undefined)
+      assert.notEqual(pushed.lastSuccess!.commit, head)
+      const { content_digest: digest } = first.database.db
+        .prepare(
+          'SELECT content_digest FROM backup_runs ORDER BY id DESC LIMIT 1',
+        )
+        .get()!
+      assert.match(String(digest), /^[0-9a-f]{64}$/)
+    }
+  })
+
+  it('U13.26h a commit by someone else is refused by the first backup after a restore, at the head and deeper than the clone', async () => {
+    for (const layout of LAYOUTS)
+      for (const deeper of [0, CLONE_DEPTH + 1]) {
+        const rig = new Rig()
+        await rig.write(layout, NOON, 'latest')
+        rig.branch.commit()
+        rig.branch.commit('someone@example.test')
+        for (let n = 0; n < deeper; n++) rig.branch.commit()
+        await rig.restore()
+        const { backups } = rig.start()
+        const refused = await backups.backup()
+        assert.equal(refused.backedUp, false, `${layout} ${deeper}`)
+        assert.match(refused.lastFailure!.error, /did not write/)
+      }
   })
 })
 

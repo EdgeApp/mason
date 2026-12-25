@@ -7,6 +7,7 @@ import type { Actor } from './roles.js'
 import type { Master } from './runtime.js'
 import { projectDetails, pushBranches } from './projectDetails.js'
 import { ProjectNotFound } from './projects.js'
+import { masonfiles } from './pushes.js'
 import { requesterName } from './requesters.js'
 import { masonfileTooLarge } from './scheduler.js'
 import type { NodeReader, ProjectRecord } from '../node/readApi.js'
@@ -344,26 +345,34 @@ export function masterReader(
     masonfileCommits: (projectId, keep) =>
       masonfileCommits(master, projectId, keep),
     // The copy kept when a run pinned the commit, else the mirror; a
-    // Masonfile too large to copy is read from the mirror.
+    // Masonfile too large to copy is read from the mirror. With no copy (a
+    // restored master has none) the commit is asked for each name Mason
+    // loads a Masonfile from.
     masonfile: async (project, commit): Promise<MasonfileText> => {
       const kept = db
         .prepare('SELECT file,text FROM masonfiles WHERE key=?')
         .get(`${project.id}:${commit}`) as
         | { file: string; text: string }
         | undefined
-      const file =
-        kept?.file ??
-        master.projects.get(project.slug).entrypoint ??
-        'Masonfile.ts'
       if (kept != null && kept.text !== masonfileTooLarge(kept.file))
-        return { commit, file, text: kept.text }
-      const text = await master.mirrors
-        .show(project.slug, project.details.repository, commit, file)
-        .catch((error: unknown) => {
-          throw new NotFound((error as Error).message)
-        })
-      if (text == null) throw new NotFound(`${file} is not in that commit.`)
-      return { commit, file, text }
+        return { commit, file: kept.file, text: kept.text }
+      const files =
+        kept == null
+          ? masonfiles(master.projects.get(project.slug))
+          : [kept.file]
+      for (const file of files) {
+        const text = await master.mirrors
+          .show(project.slug, project.details.repository, commit, file)
+          .catch((error: unknown) => {
+            throw new NotFound((error as Error).message)
+          })
+        if (text != null) return { commit, file, text }
+      }
+      throw new NotFound(
+        files.length === 1
+          ? `${files[0]} is not in that commit.`
+          : `Neither ${files.join(' nor ')} is in that commit.`,
+      )
     },
     account: (actor): AccountInfo => {
       const person = master.people.get(actor, actor.accountId!)

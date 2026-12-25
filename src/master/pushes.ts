@@ -34,7 +34,7 @@ interface Decision {
 }
 
 /** The files Mason loads a Masonfile from, in order. */
-const masonfiles = (project: Project): string[] =>
+export const masonfiles = (project: Project): string[] =>
   project.entrypoint == null
     ? ['Masonfile.ts', 'Masonfile.js']
     : [project.entrypoint]

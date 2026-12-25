@@ -21,6 +21,16 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { privateDirectory } from '../config.js'
 import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
+import {
+  assembleParts,
+  BadBackup,
+  decodeManifest,
+  integrityError,
+  isBadBackup,
+  MANIFEST_FILE,
+  type BackupManifest,
+  type BackupPart,
+} from './backupParts.js'
 import { restoreIdentity } from './identity.js'
 import type { MasterDatabase } from './database.js'
 import { generateSshKey, githubRepositoryName, gitReason } from './github.js'
@@ -176,20 +186,21 @@ export function seal(key: Buffer, plain: Buffer): Buffer {
 /** Decrypts a snapshot; a wrong key or a changed byte fails authentication. */
 export function open(key: Buffer, sealed: Buffer): Buffer {
   if (sealed.length < MAGIC.length + 28 || !sealed.subarray(0, 8).equals(MAGIC))
-    throw new Error('Not a Mason backup')
+    throw new BadBackup('Not a Mason backup')
   const nonce = sealed.subarray(8, 20)
   const tag = sealed.subarray(sealed.length - 16)
   const decipher = createDecipheriv('aes-256-gcm', key, nonce)
   decipher.setAAD(AAD)
   decipher.setAuthTag(tag)
+  // GCM's last block is empty: `final` only authenticates.
+  const plain = decipher.update(sealed.subarray(20, sealed.length - 16))
   try {
-    return Buffer.concat([
-      decipher.update(sealed.subarray(20, sealed.length - 16)),
-      decipher.final(),
-    ])
+    decipher.final()
   } catch {
-    throw new Error('The backup key does not open this backup')
+    plain.fill(0)
+    throw new BadBackup('The backup key does not open this backup')
   }
+  return plain
 }
 
 /** Reads a backup key as an administrator stores it. */
@@ -331,18 +342,12 @@ export function contentDigest(file: string, key: Buffer): string {
   return hmac.digest('hex')
 }
 
+/** A day's backup in `daily/`: a directory of parts, or one file with the whole database. */
+const DAILY = /^daily\/(\d{4}-\d{2}-\d{2})(?:\.enc)?$/
 /** A daily snapshot's file name. */
 const DAILY_FILE = /^\d{4}-\d{2}-\d{2}\.enc$/
 /** Commits of the backup branch each backup fetches, without their files. */
 export const CLONE_DEPTH = 5
-
-/** The `YYYY-MM-DD.enc` files of a `daily/` directory, oldest first. */
-function dailyFiles(daily: string): string[] {
-  if (!existsSync(daily)) return []
-  return readdirSync(daily)
-    .filter((name) => DAILY_FILE.test(name))
-    .sort()
-}
 
 const dayOf = (time: number): string =>
   new Date(time).toISOString().slice(0, 10)
@@ -1106,11 +1111,13 @@ export class Backups {
       }
       if (!unchanged) {
         const sealed = seal(this.key(), plain)
-        // The branch's head as this master last pushed or saw it.
+        // The branch's head as this master last pushed or saw it. A run
+        // with no digest says nothing of who wrote the branch: a restore
+        // leaves one for the backup it opened, without checking its authors.
         const known = (
           this.db
             .prepare(
-              "SELECT commit_sha FROM backup_runs WHERE status IN ('succeeded','unchanged') AND commit_sha IS NOT NULL ORDER BY id DESC LIMIT 1",
+              "SELECT commit_sha FROM backup_runs WHERE status IN ('succeeded','unchanged') AND commit_sha IS NOT NULL AND content_digest IS NOT NULL ORDER BY id DESC LIMIT 1",
             )
             .get() as { commit_sha: string } | undefined
         )?.commit_sha
@@ -1693,10 +1700,177 @@ export class Backups {
 }
 
 /**
- * Rebuilds a master database from its backup: clones the branch, opens
- * `latest.enc` or, with a date, the newest daily snapshot on or before it
- * with the key, checks the database, and writes it to `target`. `source`
- * names the file it opened.
+ * The backup to restore, of those at the clone's head: the newest, or with a
+ * date the newest day on or before it. Each is a directory of parts
+ * (`latest`, `daily/YYYY-MM-DD`) or one file with the whole database
+ * (`latest.enc`, `daily/YYYY-MM-DD.enc`). Both are named where the branch
+ * has both: a master older than the parts writes its file and leaves the
+ * directory, so only their times tell which is the later.
+ */
+async function backupSources(
+  g: (...args: string[]) => Promise<string>,
+  date: string | undefined,
+): Promise<{ directory?: string; whole?: string }> {
+  const names = (
+    await g(
+      'ls-tree',
+      '--name-only',
+      'HEAD',
+      '--',
+      'latest',
+      'latest.enc',
+      'daily/',
+    )
+  ).split('\n')
+  let name = 'latest'
+  if (date != null) {
+    // A day with no change has no backup: the newest earlier one holds it.
+    const day = names
+      .map((entry) => DAILY.exec(entry)?.[1])
+      .filter((day) => day != null && day <= date)
+      .sort()
+      .at(-1)
+    if (day == null) throw new Error(`No backup on or before ${date}`)
+    name = `daily/${day}`
+  }
+  const [directory, whole] = [name, `${name}.enc`].map((entry) =>
+    names.includes(entry) ? entry : undefined,
+  )
+  if (directory == null && whole == null)
+    throw new Error('The backup branch has no backup')
+  return { directory, whole }
+}
+
+/** When the whole-file backup `file` started: its own run is its newest. */
+function wholeFileTime(file: string): number {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const run = db
+      .prepare('SELECT started_at FROM backup_runs ORDER BY id DESC LIMIT 1')
+      .get()
+    return Number(run?.started_at ?? 0)
+  } finally {
+    db.close()
+  }
+}
+
+/** Reads one file of the split backup in `dir`. */
+function partFile(dir: string, name: string): Buffer {
+  try {
+    return readFileSync(path.join(dir, name))
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    throw new BadBackup(`The backup is missing ${name}`)
+  }
+}
+
+/** The parts a manifest names, each checked and opened as it is asked for and overwritten after. */
+function* openedParts(
+  dir: string,
+  key: Buffer,
+  manifest: BackupManifest,
+): Generator<Pick<BackupPart, 'path' | 'plain'>, void, undefined> {
+  for (const part of manifest.parts) {
+    const sealed = partFile(dir, part.path)
+    if (createHash('sha256').update(sealed).digest('hex') !== part.sha256)
+      throw new BadBackup(`${part.path} does not match its manifest`)
+    const plain = open(key, sealed)
+    try {
+      yield { path: part.path, plain }
+    } finally {
+      plain.fill(0)
+    }
+  }
+}
+
+/**
+ * Checks a restored database and makes it the restored master's: without
+ * the old one's sessions and schedule, with a new change log, and with the
+ * backup it came from as its last run. The migrations have not run, so it
+ * may have any older schema. Returns how many rows the main tables hold.
+ *
+ * `commit` is the branch's head; `createdAt` is when a split backup
+ * started, and undefined for a whole-file one, which holds its own run.
+ */
+function finishRestore(
+  file: string,
+  commit: string,
+  createdAt: number | undefined,
+): Record<string, number> {
+  const db = new DatabaseSync(file)
+  try {
+    const report = db
+      .prepare('PRAGMA integrity_check')
+      .all()
+      .map((row) => String(row.integrity_check))
+      .join('; ')
+    if (report !== 'ok') throw integrityError(report)
+    const schema = db
+      .prepare("SELECT value FROM meta WHERE key='master_schema'")
+      .get() as { value: string } | undefined
+    if (schema == null) throw new BadBackup('Not a Mason master database')
+    if (Number(schema.value) > MASTER_SCHEMA)
+      throw new Error('The backup is from a newer Mason version')
+    const tables: Record<string, number> = {}
+    for (const table of ['accounts', 'projects', 'apps', 'builds', 'api_keys'])
+      tables[table] = Number(
+        (db.prepare(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number })
+          .n,
+      )
+    // Sessions belong to the master that made them, and so does its
+    // schedule: a due backup in a snapshot is for edits the snapshot
+    // holds, and an untried deploy key in it pushed the snapshot.
+    db.exec(
+      "BEGIN; DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key'); DELETE FROM change_log",
+    )
+    // The log starts at a revision above any a host holds from the old
+    // master, so every host is sent a snapshot and no number means two
+    // changes. No host knows the entity, so none is sent this row.
+    const now = Date.now()
+    db.prepare(
+      "INSERT INTO change_log(revision,entity,key,operation,at) VALUES(?,'restore','*','put',?)",
+    ).run(now, now)
+    // A whole-file backup's own run is its newest, still running as the
+    // snapshot was taken. Neither run gets a digest: the next backup pushes,
+    // and checks who wrote every commit.
+    if (createdAt == null)
+      db.prepare(
+        "UPDATE backup_runs SET status='succeeded',finished_at=started_at,commit_sha=? WHERE id=(SELECT MAX(id) FROM backup_runs) AND status='running'",
+      ).run(commit)
+    else
+      db.prepare(
+        "INSERT INTO backup_runs(started_at,finished_at,status,commit_sha) VALUES(?,?,'succeeded',?)",
+      ).run(createdAt, createdAt, commit)
+    db.exec('COMMIT')
+    return tables
+  } finally {
+    db.close()
+  }
+}
+
+/** A bad backup a restore passed over, and restored the other layout's instead. */
+export interface PassedOver {
+  /** The directory of parts or the whole file, as `latest.enc`. */
+  source: string
+  reason: string
+}
+
+/** What tells an administrator of the backup a restore passed over. */
+export const passedOverNotice = (
+  source: string,
+  passedOver: PassedOver,
+): string =>
+  `Passed over ${passedOver.source}: ${passedOver.reason}. ${source} was restored instead and may be the older of the two.`
+
+/**
+ * Rebuilds a master database from its backup: clones the branch, opens the
+ * newest backup or, with a date, the newest daily one on or before it with
+ * the key, checks the database, and writes it to `target`. `source` names
+ * the directory of parts or the whole file it opened. Where the branch has
+ * both, the later of those that open is restored, and `passedOver` is the
+ * one that did not: tell the administrator, with `passedOverNotice`. A
+ * failure that does not show a bad backup ends the restore.
  */
 export async function restoreBackup(options: {
   repository: string
@@ -1711,6 +1885,7 @@ export async function restoreBackup(options: {
   file: string
   source: string
   tables: Record<string, number>
+  passedOver?: PassedOver
 }> {
   const key = parseBackupKey(options.key)
   const repository = asRepository(options.repository)
@@ -1726,12 +1901,14 @@ export async function restoreBackup(options: {
       HOME: process.env.HOME,
       GIT_TERMINAL_PROMPT: '0',
     }
+    const repo = path.join(work, 'repo')
     await git(
       [
         'clone',
         '-q',
         '--depth',
         '1',
+        '--no-checkout',
         '--branch',
         branch,
         '--',
@@ -1740,59 +1917,91 @@ export async function restoreBackup(options: {
       ],
       { cwd: work, env },
     )
-    let source = 'latest.enc'
-    if (options.date != null) {
-      // A day with no change has no file: the newest earlier one holds it.
-      const date = options.date
-      const day = dailyFiles(path.join(work, 'repo', 'daily'))
-        .filter((name) => name.slice(0, 10) <= date)
-        .at(-1)
-      if (day == null) throw new Error(`No backup on or before ${date}`)
-      source = `daily/${day}`
-    }
-    const sealedFile = path.join(work, 'repo', source)
-    if (!existsSync(sealedFile))
-      throw new Error('The backup branch has no latest.enc')
-    const plain = open(key, readFileSync(sealedFile))
-    const restored = path.join(work, 'restored.sqlite')
-    writeFileSync(restored, plain, { mode: 0o600 })
-    plain.fill(0)
-    const db = new DatabaseSync(restored)
-    const tables: Record<string, number> = {}
-    try {
-      const check = db.prepare('PRAGMA integrity_check').get() as {
-        integrity_check: string
+    const g = async (...args: string[]): Promise<string> =>
+      await git(args, { cwd: repo, env })
+    const { directory, whole } = await backupSources(g, options.date)
+    // Only the backup to open is written out, not every day's.
+    await g(
+      'checkout',
+      '-q',
+      'HEAD',
+      '--',
+      ...[directory, whole].filter((name) => name != null),
+    )
+    const commit = (await g('rev-parse', 'HEAD')).trim()
+    const failures: PassedOver[] = []
+    /**
+     * Runs a step of opening `source`. Only a bad backup is passed over:
+     * after any other failure, as a full disk or a backup from a newer
+     * Mason, the restore ends, since the other backup may be the older.
+     */
+    const attempt = <T>(source: string, step: () => T): T | undefined => {
+      try {
+        return step()
+      } catch (error) {
+        if (!isBadBackup(error)) throw error
+        failures.push({ source, reason: (error as Error).message })
+        return undefined
       }
-      if (check.integrity_check !== 'ok')
-        throw new Error('The restored database is damaged')
-      const schema = db
-        .prepare("SELECT value FROM meta WHERE key='master_schema'")
-        .get() as { value: string } | undefined
-      if (schema == null) throw new Error('Not a Mason master database')
-      if (Number(schema.value) > MASTER_SCHEMA)
-        throw new Error('The backup is from a newer Mason version')
-      for (const table of [
-        'accounts',
-        'projects',
-        'apps',
-        'builds',
-        'api_keys',
-      ])
-        tables[table] = Number(
-          (db.prepare(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number })
-            .n,
-        )
-      // Sessions belong to the master that made them, and so does its
-      // schedule: a due backup in a snapshot is for edits the snapshot
-      // holds, and an untried deploy key in it pushed the snapshot.
-      db.exec(
-        "DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key')",
-      )
-    } finally {
-      db.close()
     }
-    renameSync(restored, options.target)
-    return { file: options.target, source, tables }
+    const opened: Array<{
+      source: string
+      file: string
+      createdAt: number
+      finish: () => Record<string, number>
+    }> = []
+    if (directory != null)
+      attempt(directory, () => {
+        const parts = path.join(repo, directory)
+        const file = path.join(work, 'parts.sqlite')
+        const manifest = decodeManifest(
+          open(key, partFile(parts, MANIFEST_FILE)),
+        )
+        const { createdAt } = manifest
+        const finish = (): Record<string, number> => {
+          // SQLite would make the file with the process's own mode.
+          writeFileSync(file, '', { mode: 0o600 })
+          assembleParts(openedParts(parts, key, manifest), file)
+          return finishRestore(file, commit, createdAt)
+        }
+        opened.push({ source: directory, file, createdAt, finish })
+      })
+    if (whole != null)
+      attempt(whole, () => {
+        const file = path.join(work, 'whole.sqlite')
+        const plain = open(key, readFileSync(path.join(repo, whole)))
+        writeFileSync(file, plain, { mode: 0o600 })
+        plain.fill(0)
+        opened.push({
+          source: whole,
+          file,
+          // Only compared with the directory's.
+          createdAt: directory == null ? 0 : wholeFileTime(file),
+          finish: () => finishRestore(file, commit, undefined),
+        })
+      })
+    // The later first; of two of one time, the directory.
+    opened.sort((a, b) => b.createdAt - a.createdAt)
+    for (const { source, file, finish } of opened) {
+      const tables = attempt(source, finish)
+      if (tables == null) continue
+      renameSync(file, options.target)
+      const [passedOver] = failures
+      return {
+        file: options.target,
+        source,
+        tables,
+        ...(passedOver == null ? {} : { passedOver }),
+      }
+    }
+    const reasons = new Set(failures.map(({ reason }) => reason))
+    throw new Error(
+      reasons.size === 1
+        ? failures[0]!.reason
+        : failures
+            .map(({ source, reason }) => `${source}: ${reason}`)
+            .join('; '),
+    )
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

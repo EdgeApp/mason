@@ -17,6 +17,7 @@ import {
   asSetupReply,
   SETUP_PATH,
   SETUP_RESTORE_PATH,
+  type RestoreReply,
   type RestoreRequest,
   type SetupRequest,
 } from '../../../shared/api/index.js'
@@ -31,7 +32,12 @@ import {
 } from '../../ui/Field.js'
 import { PAGE_TITLE_ID } from '../../ui/PageHeader.js'
 import { useHasher } from '../../workers/hasher.js'
-import { focusFirstInvalid, refusal, SignedOut } from './SignedOut.js'
+import {
+  focusFirstInvalid,
+  refusal,
+  SignedOut,
+  StateCard,
+} from './SignedOut.js'
 
 /** Why a setup code cannot be right, before the master is asked. */
 export function codeProblem(code: string): string | undefined {
@@ -215,7 +221,36 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
   )
 }
 
-function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
+type PassedOver = NonNullable<RestoreReply['passedOver']>
+
+/** The restore passed over a bad backup, so what it restored may be old. */
+function RestoredOther({ source, reason }: PassedOver): JSX.Element {
+  const client = useApi()
+  return (
+    <StateCard
+      tone="warning"
+      icon="warning"
+      title={`Passed over ${source}`}
+      actions={
+        <Button variant="primary" onClick={() => client.leave('/sign-in')}>
+          Sign in
+        </Button>
+      }
+    >
+      {reason}. The other backup beside it was restored instead and may be the
+      older of the two.
+    </StateCard>
+  )
+}
+
+function Restore({
+  onCreate,
+  onPassedOver,
+}: {
+  onCreate: () => void
+  /** The master is restored, but not from the backup named. */
+  onPassedOver: (passedOver: PassedOver) => void
+}): JSX.Element {
   const client = useApi()
   const form = useSubmission()
   const [code, setCode] = useState('')
@@ -259,13 +294,14 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
         key: (await key!.text()).trim(),
         ...(date === '' ? {} : { date }),
       }
-      await client.post(SETUP_RESTORE_PATH, asRestoreReply, {
-        body,
-        csrf: false,
-        redirect: false,
-      })
+      const { passedOver } = await client.post(
+        SETUP_RESTORE_PATH,
+        asRestoreReply,
+        { body, csrf: false, redirect: false },
+      )
       // Its people come back with it: they sign in as before.
-      client.leave('/sign-in')
+      if (passedOver == null) client.leave('/sign-in')
+      else onPassedOver(passedOver)
     } catch (caught) {
       setProgress('')
       form.setBusy(false)
@@ -368,8 +404,9 @@ export function SetupPage(): JSX.Element {
   const go = (search: string): void => {
     void navigate({ pathname: location.pathname, search })
   }
-  // Switching between creating and restoring swaps the card: focus moves to
-  // the new heading, which announces it.
+  const [passedOver, setPassedOver] = useState<PassedOver | undefined>()
+  // Switching between creating and restoring, and a restore's notice, swap
+  // the card: focus moves to the new heading, which announces it.
   const first = useRef(true)
   useEffect(() => {
     if (first.current) {
@@ -377,7 +414,17 @@ export function SetupPage(): JSX.Element {
       return
     }
     document.getElementById(PAGE_TITLE_ID)?.focus()
-  }, [restoring])
+  }, [restoring, passedOver])
+  if (passedOver != null)
+    return (
+      <SignedOut
+        title="This master is restored"
+        description="It starts again with the backup’s data."
+        mark
+      >
+        <RestoredOther {...passedOver} />
+      </SignedOut>
+    )
   return (
     <SignedOut
       title={restoring ? 'Restore this master' : 'Set up this master'}
@@ -389,7 +436,7 @@ export function SetupPage(): JSX.Element {
       mark
     >
       {restoring ? (
-        <Restore onCreate={() => go('')} />
+        <Restore onCreate={() => go('')} onPassedOver={setPassedOver} />
       ) : (
         <CreateAccount onRestore={() => go('?restore')} />
       )}

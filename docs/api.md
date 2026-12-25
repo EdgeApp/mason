@@ -3076,10 +3076,13 @@ runs pinned, newest first, each `{ sha, branch }` (the host lists those it
 holds a copy for). **`GET /api/v2/projects/:slug/masonfile?commit=`**
 answers `{ commit, file, text }` for that commit, the newest without one.
 The master reads the copy it kept when a run pinned the commit, then its
-mirror (a Masonfile too large to keep comes from the mirror); the host
-answers from its copies only. 404 says why there is none: the project
-builds from a script, no run has a commit yet, the host is still copying
-it or has none, or the file is not in that commit.
+mirror (a Masonfile too large to keep comes from the mirror). With no copy,
+as after a restore, it asks the mirror for the project's `entrypoint`, or
+without one for `Masonfile.ts`, then `Masonfile.js`; `file` names the one it
+found. The host answers from its copies only. 404 says why there is none:
+the project builds from a script, no run has a commit yet, the host is still
+copying it or has none, the mirror cannot fetch the commit, or no such file
+is in it.
 
 On both nodes a disabled project answers 404 on each of these routes. A
 key scoped to branches reads only the runs, branches, artifacts and
@@ -3212,6 +3215,15 @@ forwarded requests.
 | `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                                                                                         |
 | `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201.                                                                          |
 | `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: `latest.enc`, or with `date` (`YYYY-MM-DD`) the newest daily snapshot on or before that day. 202. |
+
+A branch can hold a snapshot in both layouts (section 11), as after an older
+master ran again: the later is restored. One that does not open, because it
+is damaged or under another key, is passed over for the other, which may be
+the older. The answer then has `passedOver`, `{ "source", "reason" }`, and
+the first-run page, the master's log and `mason setup --restore` say the
+same. When neither opens, nothing is restored. Nor is anything when the
+restore fails for another reason, as a full disk, or a backup from a newer
+Mason: it answers that error and does not try the other.
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not

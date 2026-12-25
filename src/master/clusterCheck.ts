@@ -98,7 +98,7 @@ export async function clusterCheck(
         )) as HostStatus
         check.cache = {
           revision: status.revision,
-          lag: Math.max(0, revision - status.revision),
+          lag: master.changes.behind(status.revision, revision),
           outbox: status.outbox,
           refused: status.refused,
         }

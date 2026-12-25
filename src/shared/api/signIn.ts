@@ -5,7 +5,6 @@ import {
   asObject,
   asOptional,
   asString,
-  asUnknown,
   asValue,
   type Cleaner,
 } from 'cleaners'
@@ -46,6 +45,15 @@ export interface RestoreRequest {
   date?: string
 }
 
+/** What `POST /api/setup/restore` answers (202) before the master starts again. */
+export interface RestoreReply {
+  /**
+   * The bad backup it passed over, as `latest.enc`, and why. The one it
+   * restored instead may be the older.
+   */
+  passedOver?: { source: string; reason: string }
+}
+
 /** `POST /auth/invite/lookup`: whom an invitation's token is for. */
 export interface InvitationLookup {
   name: string
@@ -74,9 +82,12 @@ export const asInvitationLookup = asObject<InvitationLookup>({
   usernameRequired: asOptional(asBoolean),
 })
 
-/** `POST /auth/invite` and the restore answer only that they worked. */
+export const asRestoreReply = asObject<RestoreReply>({
+  passedOver: asOptional(asObject({ source: asString, reason: asString })),
+})
+
+/** `POST /auth/invite` answers only that it worked. */
 export const asSignedIn = asObject({ signedIn: asValue(true) })
-export const asRestoreReply: Cleaner<unknown> = asUnknown
 
 /**
  * A provider sign-in's page, where the node still answers the protocol
