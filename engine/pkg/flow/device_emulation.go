@@ -426,16 +426,19 @@ func isNull(n *yaml.Node) bool {
 	return n.ShortTag() == "!!null"
 }
 
+// emulationNullAdvice ends the refusal of a null setting.
+const emulationNullAdvice = "give it a value, or put a setting back with resetDeviceEmulation"
+
 // refuseNulls refuses a null among the values of a mapping's keys, all of
 // them when none is named: a caller that sends one to clear a setting would
-// get a success with the setting still there.
-func refuseNulls(n *yaml.Node, what string, keys ...string) error {
+// get a success with the setting still there. Its error ends with advice.
+func refuseNulls(n *yaml.Node, what, advice string, keys ...string) error {
 	if n == nil || n.Kind != yaml.MappingNode {
 		return nil
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		if isNull(n.Content[i+1]) && (len(keys) == 0 || slices.Contains(keys, n.Content[i].Value)) {
-			return fmt.Errorf("%s%s is null: give it a value, or put a setting back with resetDeviceEmulation", what, n.Content[i].Value)
+			return fmt.Errorf("%s%s is null: %s", what, n.Content[i].Value, advice)
 		}
 	}
 	return nil
@@ -456,13 +459,17 @@ func mapValue(n *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-// checkWholeNumbers refuses a fraction among a mapping's values, which
+// checkWholeNumbers refuses a fraction among a mapping's values, or those of
+// keys when it is given any, which
 // yaml.v3 would cut to a whole number without an error.
-func checkWholeNumbers(n *yaml.Node, what string) error {
+func checkWholeNumbers(n *yaml.Node, what string, keys ...string) error {
 	if n.Kind != yaml.MappingNode {
 		return nil
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
+		if len(keys) > 0 && !slices.Contains(keys, n.Content[i].Value) {
+			continue
+		}
 		var v float64
 		if err := n.Content[i+1].Decode(&v); err == nil && v != math.Trunc(v) {
 			return fmt.Errorf("%s.%s must be a whole number, got %s", what, n.Content[i].Value, n.Content[i+1].Value)
@@ -481,11 +488,11 @@ func decodeSetDeviceEmulation(s *SetDeviceEmulationStep, n *yaml.Node, sourcePat
 		if err := checkKnownKeys(n, reflect.TypeOf(*s), "setDeviceEmulation"); err != nil {
 			return err
 		}
-		if err := refuseNulls(n, "setDeviceEmulation: ", EmulationTimezone, EmulationLocale, "appId", EmulationMediaFeatures, EmulationMedia, EmulationTouch, EmulationSafeAreaInsets); err != nil {
+		if err := refuseNulls(n, "setDeviceEmulation: ", emulationNullAdvice, EmulationTimezone, EmulationLocale, "appId", EmulationMediaFeatures, EmulationMedia, EmulationTouch, EmulationSafeAreaInsets); err != nil {
 			return err
 		}
 		for _, key := range []string{EmulationMediaFeatures, EmulationTouch, EmulationSafeAreaInsets} {
-			if err := refuseNulls(mapValue(n, key), "setDeviceEmulation: "+key+"."); err != nil {
+			if err := refuseNulls(mapValue(n, key), "setDeviceEmulation: "+key+".", emulationNullAdvice); err != nil {
 				return err
 			}
 		}

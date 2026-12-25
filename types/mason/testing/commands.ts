@@ -1641,6 +1641,23 @@ export interface SetTrafficShapeParams {
   direction?: string
 }
 
+/** Resizes the browser's pages: the current tab at once and every tab opened or switched to after it, across navigations, until the next setViewport or setOrientation or the end of the session. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED. */
+export interface SetViewportParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** CSS pixels, 1 to 10000 */
+  width?: number
+  /** CSS pixels, 1 to 10000 */
+  height?: number
+  /** Device pixels per CSS pixel, above 0 and at most 5 (default: the browser's own) */
+  deviceScaleFactor?: number
+  /** Lay pages out as a phone's browser does: the viewport meta tag and overlay scrollbars (default false); touch is setDeviceEmulation's */
+  mobile?: boolean
+}
+
 /** Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report. */
 export interface StartRecordingParams {
   optional?: boolean
@@ -2102,6 +2119,7 @@ export const COMMANDS = {
   setStatusBar: { name: 'setStatusBar', scalar: 'mode', bareField: 'mode', valueLess: false, compound: false, doc: 'Puts the status bar into demo mode (a fixed clock, a full battery, full signal, no notifications) or back to live: simctl status_bar on an iOS simulator, System UI demo mode on Android. A physical iPhone, iPad or Apple TV has no override and answers UNSUPPORTED, as do the browser and the computer device; supportsStatusBar(device) in the JavaScript client tells ahead.' },
   setTextSize: { name: 'setTextSize', scalar: 'size', bareField: 'size', valueLess: false, compound: false, doc: 'Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED.' },
   setTrafficShape: { name: 'setTrafficShape', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets the device\'s whole network shape through the call its host\'s config.json configures for it.' },
+  setViewport: { name: 'setViewport', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Resizes the browser\'s pages: the current tab at once and every tab opened or switched to after it, across navigations, until the next setViewport or setOrientation or the end of the session. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED.' },
   startRecording: { name: 'startRecording', scalar: 'path', bareField: 'path', valueLess: false, compound: false, doc: 'Starts recording the screen into the session\'s recordings/<name>.mp4 on the device\'s host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file\'s path relative to the report.' },
   startSampler: { name: 'startSampler', scalar: 'kind', bareField: 'kind', valueLess: false, compound: false, doc: 'Starts sampling the app\'s cpu (percent), memory (bytes) or frames (fps) in the background until stopSampler, answering {kind, appId, intervalMs}: all three on Android, cpu and memory on an iOS simulator; anything else answers UNSUPPORTED.' },
   stopApp: { name: 'stopApp', scalar: 'appId', bareField: 'appId', valueLess: false, compound: false, doc: 'Stops an app.' },
@@ -2220,6 +2238,7 @@ export interface CommandParams {
   setStatusBar: SetStatusBarParams
   setTextSize: SetTextSizeParams
   setTrafficShape: SetTrafficShapeParams
+  setViewport: SetViewportParams
   startRecording: StartRecordingParams
   startSampler: StartSamplerParams
   stopApp: StopAppParams

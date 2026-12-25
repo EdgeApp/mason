@@ -14,6 +14,7 @@
 - changed: A backup no longer holds the change log that hosts follow, the copies of runs' Masonfiles, or what a worker reported of itself, unless it is quarantined or can host VMs (every Proxmox node, and every Mac with Apple silicon that is not itself a VM). A restored master makes them again: hosts sync from a fresh snapshot, the master's own pages read a run's Masonfile from the project's repository (a host shows none for runs from before the restore), and workers report as they connect.
 - fixed: On a browser, taps, swipes, screenshots, recordings and streams use the size the page has now when another DevTools client, such as a test harness, resized it, and the page gets the session's own size back when that client lets go. A tap past the size the session was attached with was refused, and screenshots kept that size (EdgeApp/mason#68).
 - fixed: On a browser, a recording or stream on a busy machine no longer ends on, or jumps back to, an older picture of the page (EdgeApp/mason#68).
+- added: `setViewport` resizes a browser session's pages to a width and height, with an optional pixel ratio and mobile layout, from a flow, REST, the CLI and the JavaScript client, on a leased browser too (EdgeApp/mason#68).
 
 ## 2.13.0 (2026-12-23)
 
