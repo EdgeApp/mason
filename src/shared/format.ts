@@ -33,7 +33,7 @@ function formatter(
 }
 
 /** A zone's short name: the generic one where it is short (`PT`, `ET`), else the specific one (`UTC`, `GMT+1`). */
-function zoneName(at: Date, timeZone: string | undefined): string {
+export function zoneName(at: Date, timeZone?: string): string {
   const name = (style: 'shortGeneric' | 'short'): string =>
     formatter(style, timeZone)
       .formatToParts(at)
@@ -92,6 +92,18 @@ export function absoluteTime(
   if (when.year === today.year)
     return `${MONTHS[Number(when.month) - 1]} ${Number(when.day)} ${clock}`
   return `${when.year}-${when.month}-${when.day} ${clock}`
+}
+
+/** A text with each time in it (`2026-11-07T17:12:00.000Z`) in the absolute form. */
+export function timesInZone(
+  text: string,
+  now: number,
+  timeZone?: string,
+): string {
+  return text.replace(
+    /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g,
+    (time) => absoluteTime(Date.parse(time), now, timeZone),
+  )
 }
 
 /** A relative time for lists: `now`, `5m ago`, `3h ago` within a day, then the absolute form. */

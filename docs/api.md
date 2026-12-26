@@ -3240,16 +3240,24 @@ forwarded requests.
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                                                                                         |
 | `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201.                                                                          |
-| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: the newest, or with `date` (`YYYY-MM-DD`) the newest daily snapshot on or before that day. 202. |
+| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: the newest, or with `date` (a day or a time) the newest at or before it. 202.                   |
 
-A branch can hold a snapshot in both layouts (section 11), as after an older
-master ran again: the later is restored. One that does not open, because it
-is damaged or under another key, is passed over for the other, which may be
-the older. The answer then has `passedOver`, `{ "source", "reason" }`, and
-the first-run page, the master's log and `mason setup --restore` say the
-same. When neither opens, nothing is restored. Nor is anything when the
-restore fails for another reason, as a full disk, or a backup from a newer
-Mason: it answers that error and does not try the other.
+`date` is a day (`2026-12-24`), or a date and time: `2026-12-24T10:30`, with
+optional seconds, and `Z` or an offset such as `-08:00`. Without an offset it
+is UTC. It means the end of the day, minute or second it names, so a time
+copied from `mason status` finds that backup. The backups are the branch's
+commits, and each restores whichever version of Mason wrote it. A time before
+the branch's first commit takes the newest day in that commit's `daily/` that
+had ended by then; with none, the answer names the oldest there is. The
+master's log and `mason setup --restore` name the backup they restored, as
+`2026-12-24T10:31:05.000Z (1a2b3c4d)`: its commit's time and first eight
+digits. The first-run page asks for the date and time in the browser's zone.
+
+A damaged backup, or one under another key, is refused with the reason and
+nothing is restored: an earlier one is a `date` away. A restore with a `date`
+fetches only the commits from that time on, and only that backup's files. A
+repository that does not allow partial clone (section 11) sends every version
+of the files since then instead.
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not

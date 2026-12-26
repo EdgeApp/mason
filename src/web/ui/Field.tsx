@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { Button } from './Button.js'
 import { cx } from './cx.js'
-import { Reveal } from './Grow.js'
+import { Resize, Reveal } from './Grow.js'
 import { Icon } from './Icon.js'
 
 /** What every field has around its control (DESIGN-LANGUAGE.md §12 Forms). */
@@ -212,13 +212,14 @@ export function PasswordInput(
 }
 
 export interface DateInputProps extends Frame {
+  type?: 'date' | 'time'
   value: string
   onChange: (value: string) => void
   id?: string
   name?: string
 }
 
-/** A date, `type="date"`, with its format in the help (DESIGN-LANGUAGE.md §12). */
+/** A date or a time of day, with its format in the help (DESIGN-LANGUAGE.md §12). */
 export function DateInput({
   label,
   optional,
@@ -226,6 +227,7 @@ export function DateInput({
   error,
   value,
   onChange,
+  type = 'date',
   id,
   name,
 }: DateInputProps): JSX.Element {
@@ -242,7 +244,7 @@ export function DateInput({
           id={described.id}
           name={name}
           className="m-input m-input--mono m-input--date"
-          type="date"
+          type={type}
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
           aria-invalid={described.invalid || undefined}
@@ -271,7 +273,8 @@ export interface FileInputProps extends Frame {
 /**
  * A file: a drop zone that is the file input's label, so a press or a tap
  * opens the picker and a file dropped on it is taken too. The chosen file's
- * name replaces the prompt.
+ * name replaces the prompt, and another file's name the first's: the zone's
+ * height moves as they cross-fade.
  */
 export function FileInput({
   label,
@@ -312,23 +315,40 @@ export function FileInput({
             event.preventDefault()
             setOver(true)
           }}
-          onDragLeave={() => setOver(false)}
+          onDragLeave={(event) => {
+            // Moving onto something in the zone does not leave it.
+            if (!event.currentTarget.contains(event.relatedTarget as Node))
+              setOver(false)
+          }}
           onDrop={drop}
         >
-          <Icon name={file == null ? 'upload' : 'key'} />
-          {file == null ? (
-            <span>
-              <span className="m-dropzone__choose">{choose}</span> or drop it
-              here
-            </span>
-          ) : (
-            <span>
-              <strong className="m-t-mono">{file.name}</strong>
-              {describe != null && ` · ${describe(file)}`}
-              <br />
-              <span className="m-dropzone__choose">Choose another file</span>
-            </span>
-          )}
+          <Resize>
+            <div
+              className="m-swap"
+              key={
+                file == null
+                  ? ''
+                  : `${file.name}/${file.size}/${file.lastModified}`
+              }
+            >
+              <Icon name={file == null ? 'upload' : 'key'} />
+              {file == null ? (
+                <span>
+                  <span className="m-dropzone__choose">{choose}</span> or drop
+                  it here
+                </span>
+              ) : (
+                <span>
+                  <strong className="m-t-mono">{file.name}</strong>
+                  {describe != null && ` · ${describe(file)}`}
+                  <br />
+                  <span className="m-dropzone__choose">
+                    Choose another file
+                  </span>
+                </span>
+              )}
+            </div>
+          </Resize>
           {hint != null && (
             <span className="m-t-subhead m-secondary">{hint}</span>
           )}

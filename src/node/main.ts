@@ -150,7 +150,7 @@ const usage = `Usage:
   masond status [--data <dir>] [--json]   show a node's state
   masond update [--version <x.y.z>]       install a newer release and restart the services
   masond setup --username <name> --password-stdin [--api-key-out <file>]
-  masond setup --restore --repository <url> --key-file <file> [--branch <b>] [--date YYYY-MM-DD]
+  masond setup --restore --repository <url> --key-file <file> [--branch <b>] [--date YYYY-MM-DD[THH:MM]]
   masond import --distribution <db> --builder <db> [--data <dir>]
   masond host import --distribution <db> [--storage <dir>] [--data <dir>]
   masond helper --user <name>             the privileged helper, run as root by its service

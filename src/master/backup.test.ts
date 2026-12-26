@@ -44,6 +44,7 @@ import {
   parseBackupKey,
   PENDING_RESTORE,
   restoreBackup,
+  restoreTime,
   seal,
   type BackupSetting,
 } from './backup.js'
@@ -81,6 +82,10 @@ const io = (): MainIO & { lines: string[] } => {
     program: () => [],
   }
 }
+const iso = (time: number): string => new Date(time).toISOString()
+/** How a restore names the backup it read: its commit's time and commit. */
+const sourceOf = (time: number, commit: string): string =>
+  `${iso(time)} (${commit.slice(0, 8)})`
 /** What the `backup` control command answers. */
 interface Backup {
   backedUp: boolean
@@ -285,7 +290,9 @@ describe('Encrypted git backups', function () {
     // Start the branch over so the master writes every commit again.
     git(dir, '--git-dir', bare, 'update-ref', '-d', 'refs/heads/backups')
     clock = Date.UTC(2026, 10, 6, 12)
-    assert.equal((await backups.backup()).backedUp, true)
+    const status = await backups.backup()
+    assert.equal(status.backedUp, true)
+    const pushed = sourceOf(clock, status.lastSuccess!.commit)
     assert.equal(backups.remind(), undefined)
     const key = backups.keyText()
     const target = path.join(dir, 'restored.sqlite')
@@ -297,7 +304,7 @@ describe('Encrypted git backups', function () {
       scratch: path.join(dir, 'restore-scratch'),
     })
     assert.equal(restored.tables.accounts, 1)
-    assert.equal(restored.source, 'latest')
+    assert.equal(restored.source, pushed)
     const db = new DatabaseSync(target)
     assert.equal(
       (
@@ -316,11 +323,11 @@ describe('Encrypted git backups', function () {
     }
     assert.equal(
       (await restoreBackup({ ...options, key, date: '2026-11-06' })).source,
-      'daily/2026-11-06',
+      pushed,
     )
     await assert.rejects(
       restoreBackup({ ...options, key, date: '2026-01-01' }),
-      /No backup on or before 2026-01-01/,
+      /No backup on or before 2026-01-01T23:59:59\.999Z; the oldest is of 2026-11-06T23:59:59\.999Z/,
     )
     await assert.rejects(
       restoreBackup({ ...options, key, date: 'yesterday' }),
@@ -419,101 +426,27 @@ describe('Encrypted git backups', function () {
     assert.match(lines.join('\n'), /already set up/)
   })
 
-  it('U13.18 a dated restore opens the newest daily snapshot on or before the date; pruning keeps the one covering the window', async () => {
+  it('U13.18 pruning keeps the daily snapshot that covers the window', async () => {
     // Start the branch over: daily snapshots on 10-01 and 10-05 only.
     git(dir, '--git-dir', bare, 'update-ref', '-d', 'refs/heads/backups')
-    const backupOn = async (time: number): Promise<string> => {
+    const daysAfter = async (time: number): Promise<string[]> => {
       clock = time
       edit()
       assert.equal((await backups.backup()).backedUp, true)
-      return `ann${edits}@example.test`
+      return readdirSync(path.join(clone(), 'daily')).sort()
     }
-    const first = await backupOn(Date.UTC(2026, 9, 1, 12))
-    const fifth = await backupOn(Date.UTC(2026, 9, 5, 12))
-    const key = backups.keyText()
-    const target = path.join(dir, 'dated.sqlite')
-    const options = {
-      repository: bare,
-      branch: 'backups',
-      key,
-      target,
-      scratch: path.join(dir, 'restore-scratch'),
-    }
-    const restore = async (
-      date: string,
-    ): Promise<{ source: string; email: string }> => {
-      rmSync(target, { force: true })
-      const { source } = await restoreBackup({ ...options, date })
-      const db = new DatabaseSync(target)
-      try {
-        const { email } = db
-          .prepare("SELECT email FROM accounts WHERE username='ann'")
-          .get() as { email: string }
-        return { source, email }
-      } finally {
-        db.close()
-      }
-    }
-    assert.deepEqual(await restore('2026-10-03'), {
-      source: 'daily/2026-10-01',
-      email: first,
-    })
-    assert.deepEqual(await restore('2026-10-05'), {
-      source: 'daily/2026-10-05',
-      email: fifth,
-    })
-    assert.deepEqual(await restore('2026-12-31'), {
-      source: 'daily/2026-10-05',
-      email: fifth,
-    })
-    rmSync(target, { force: true })
-    await assert.rejects(
-      restoreBackup({ ...options, date: '2026-09-30' }),
-      /No backup on or before 2026-09-30/,
-    )
-    assert(!existsSync(target))
-    await assert.rejects(
-      restoreBackup({ ...options, date: '2026-10-5' }),
-      /The date is YYYY-MM-DD/,
-    )
+    await daysAfter(Date.UTC(2026, 9, 1, 12))
+    await daysAfter(Date.UTC(2026, 9, 5, 12))
     // 60 days after the last daily: it stays beside the new one, the older go.
-    const later = await backupOn(Date.UTC(2026, 11, 4, 12))
-    const repo = clone()
-    assert.deepEqual(readdirSync(path.join(repo, 'daily')).sort(), [
+    assert.deepEqual(await daysAfter(Date.UTC(2026, 11, 4, 12)), [
       '2026-10-05',
       '2026-12-04',
     ])
-    // Every date in the 30-day window still restores.
-    assert.deepEqual(await restore('2026-11-04'), {
-      source: 'daily/2026-10-05',
-      email: fifth,
-    })
-    assert.deepEqual(await restore('2026-11-20'), {
-      source: 'daily/2026-10-05',
-      email: fifth,
-    })
-    assert.deepEqual(await restore('2026-12-04'), {
-      source: 'daily/2026-12-04',
-      email: later,
-    })
-    await assert.rejects(
-      restoreBackup({ ...options, date: '2026-10-04' }),
-      /No backup on or before 2026-10-04/,
-    )
     // A file dated the window's first day covers it: nothing older is kept.
-    const january = await backupOn(Date.UTC(2027, 0, 3, 12))
-    assert.deepEqual(readdirSync(path.join(clone(), 'daily')).sort(), [
+    assert.deepEqual(await daysAfter(Date.UTC(2027, 0, 3, 12)), [
       '2026-12-04',
       '2027-01-03',
     ])
-    assert.deepEqual(await restore('2026-12-04'), {
-      source: 'daily/2026-12-04',
-      email: later,
-    })
-    assert.deepEqual(await restore('2027-01-03'), {
-      source: 'daily/2027-01-03',
-      email: january,
-    })
   })
 })
 
@@ -900,6 +833,9 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
     assert.equal(gitMinutes(['push', 'url']), 60)
     assert.equal(gitMinutes(['clone', 'url', 'dir']), 60)
     assert.equal(gitMinutes(['ls-remote', '--heads', 'url']), 60)
+    // A restore's clone fetches the files these two write.
+    assert.equal(gitMinutes(['read-tree', '--reset', '-u', 'a:latest']), 60)
+    assert.equal(gitMinutes(['checkout', '-q', 'a', '--', 'latest.enc']), 60)
     assert.equal(gitMinutes(['-c', 'a=b', 'commit', '-qm', 'x']), 10)
     // `git init -q`, the named remote, then the one fetch.
     assert.deepEqual(
@@ -3299,7 +3235,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       named(db, name)
       await branch.whole(db, t.clock.now, ...places)
     }
-    branch.commit()
+    branch.commit({ at: t.clock.now })
     named(db, 'now')
     await backedUp(t)
     assert.deepEqual(
@@ -3579,8 +3515,9 @@ describe('Restores of split and whole-file backups', function () {
   const NOON = Date.UTC(2026, 9, 5, 12)
   const FINGERPRINT = 'mldsa65:test'
   const EMAIL = `master+${createHash('sha256').update(FINGERPRINT).digest('hex').slice(0, 16)}@mason.invalid`
-  type Layout = 'split' | 'whole'
-  const LAYOUTS: Layout[] = ['split', 'whole']
+  /** The files at the root, in a directory or in one file, as three generations of Mason wrote them. */
+  type Layout = 'root' | 'split' | 'whole'
+  const LAYOUTS: Layout[] = ['root', 'split', 'whole']
 
   /** A master's database and a branch its backups are written to. */
   class Rig {
@@ -3620,7 +3557,8 @@ describe('Restores of split and whole-file backups', function () {
       createdAt: number,
       ...places: string[]
     ): Promise<void> {
-      if (layout === 'split')
+      if (layout === 'root') await this.branch.split(this.db, createdAt, '')
+      else if (layout === 'split')
         await this.branch.split(this.db, createdAt, ...places)
       else
         await this.branch.whole(
@@ -3637,7 +3575,8 @@ describe('Restores of split and whole-file backups', function () {
       rmSync(this.target, { force: true })
       try {
         return await restoreBackup({
-          repository: this.branch.bare,
+          // A path alone would be copied whole, not fetched as from a server.
+          repository: `file://${this.branch.bare}`,
           branch: this.branch.branch,
           key: formatBackupKey(key),
           ...(date == null ? {} : { date }),
@@ -3647,6 +3586,12 @@ describe('Restores of split and whole-file backups', function () {
       } finally {
         assert.deepEqual(readdirSync(this.scratch), [])
       }
+    }
+    /** Commits one backup at the root, made at `at`, whose account has `email`. */
+    async backup(at: number, email: string): Promise<string> {
+      this.email(email)
+      await this.write('root', at)
+      return this.branch.commit({ at })
     }
     async refuses(message: RegExp, date?: string, key?: Buffer): Promise<void> {
       await assert.rejects(this.restore(date, key), message)
@@ -3729,7 +3674,7 @@ describe('Restores of split and whole-file backups', function () {
       INSERT INTO backup_runs VALUES(7,1,2,'succeeded','orphan','aaa',NULL,1,'deployKey');
       UPDATE meta SET value='35' WHERE key='master_schema';`)
 
-  it('U13.26a a split backup restores whole; a wrong key, a date before the first day and a branch with no backup are refused', async () => {
+  it('U13.26a a split backup restores whole; a wrong key, a date before the first backup and a branch with no backup are refused', async () => {
     const rig = new Rig()
     const audit = rig.db.prepare(
       "INSERT INTO audit(action,target,at,via) VALUES('run.stage',?,?,'test')",
@@ -3739,9 +3684,13 @@ describe('Restores of split and whole-file backups', function () {
     rig.db.exec(`COMMIT;
       INSERT INTO change_log(entity,key,operation,at) VALUES('app','1','put',1);
       INSERT INTO meta(key,value) VALUES('kept','é ✓');`)
-    rig.branch.commit()
-    await rig.refuses(/^Error: The backup branch has no backup$/)
-    await rig.refuses(/No backup on or before 2026-10-05/, '2026-10-05')
+    rig.branch.commit({ at: NOON })
+    for (const date of [undefined, '2026-10-05'])
+      await rig.refuses(/^Error: The backup branch has no backup$/, date)
+    await rig.refuses(
+      /^Error: No backup on or before 2026-10-04T23:59:59\.999Z; the oldest is of 2026-10-05T12:00:00\.000Z$/,
+      '2026-10-04',
+    )
     const parts = await rig.branch.split(
       rig.db,
       NOON,
@@ -3751,10 +3700,10 @@ describe('Restores of split and whole-file backups', function () {
     assert(
       parts.filter((name) => /^tables\/audit\/[^/]+$/.test(name)).length > 1,
     )
-    rig.branch.commit()
+    const source = sourceOf(NOON, rig.branch.commit({ at: NOON }))
 
     const restored = await rig.restore()
-    assert.equal(restored.source, 'latest')
+    assert.equal(restored.source, source)
     assert.equal(restored.file, rig.target)
     assert.deepEqual(restored.tables, {
       accounts: 1,
@@ -3782,189 +3731,12 @@ describe('Restores of split and whole-file backups', function () {
     assert.equal(rowsOf(db, 'backup_runs').length, 1)
     db.close()
 
-    assert.equal((await rig.restore('2026-10-05')).source, 'daily/2026-10-05')
-    await rig.refuses(/No backup on or before 2026-10-04/, '2026-10-04')
+    assert.equal((await rig.restore('2026-10-05')).source, source)
     await rig.refuses(
       /The backup key does not open this backup/,
       undefined,
       randomBytes(32),
     )
-  })
-
-  it('U13.26b a branch with both layouts restores the newest day on or before each date, and the later of a place that has both', async () => {
-    const rig = new Rig()
-    const write = async (
-      layout: Layout,
-      email: string,
-      ...places: string[]
-    ): Promise<void> => {
-      rig.email(email)
-      await rig.write(layout, NOON, ...places)
-    }
-    await write('whole', 'first', 'daily/2026-10-01')
-    await write('whole', 'third-whole', 'daily/2026-10-03')
-    await write('split', 'third-split', 'daily/2026-10-03')
-    await write('split', 'fifth', 'daily/2026-10-05')
-    await write('whole', 'seventh', 'daily/2026-10-07')
-    rig.branch.write('daily/notes.txt', 'not a day')
-    rig.branch.commit()
-    // Days alone are not a newest backup.
-    await rig.refuses(/The backup branch has no backup/)
-    for (const [date, source, email] of [
-      ['2026-10-01', 'daily/2026-10-01.enc', 'first'],
-      ['2026-10-02', 'daily/2026-10-01.enc', 'first'],
-      ['2026-10-03', 'daily/2026-10-03', 'third-split'],
-      ['2026-10-04', 'daily/2026-10-03', 'third-split'],
-      ['2026-10-06', 'daily/2026-10-05', 'fifth'],
-      ['2026-12-31', 'daily/2026-10-07.enc', 'seventh'],
-    ] as const)
-      assert.deepEqual(await rig.restoredEmail(date), [source, email], date)
-    await rig.refuses(/No backup on or before 2026-09-30/, '2026-09-30')
-    await write('whole', 'old', 'latest')
-    rig.branch.commit()
-    assert.deepEqual(await rig.restoredEmail(), ['latest.enc', 'old'])
-    await write('split', 'new', 'latest')
-    rig.branch.commit()
-    assert.deepEqual(await rig.restoredEmail(), ['latest', 'new'])
-    // An older master, rolled back to, adds its file and leaves the directory.
-    for (const [time, name, email] of [
-      [NOON + DAY, 'latest.enc', 'rolled-back'],
-      [NOON - DAY, 'latest', 'new'],
-    ] as const) {
-      rig.email('rolled-back')
-      await rig.write('whole', time, 'latest', 'daily/2026-10-05')
-      rig.branch.commit()
-      assert.deepEqual(await rig.restoredEmail(), [name, email])
-      assert.deepEqual(
-        await rig.restoredEmail('2026-10-05'),
-        time > NOON
-          ? ['daily/2026-10-05.enc', 'rolled-back']
-          : ['daily/2026-10-05', 'fifth'],
-      )
-      // The restored master's last backup is the one it came from.
-      await rig.restore()
-      const db = rig.restored()
-      assert.deepEqual(
-        runsOf(db).map((run) => [run.started_at, run.status]),
-        [[Math.max(time, NOON), 'succeeded']],
-      )
-      db.close()
-    }
-
-    // Where one of the two does not open, the other is restored, and the
-    // restore names the one it passed over.
-    const latest = path.join(rig.branch.work, 'latest')
-    const whole = `${latest}.enc`
-    const accounts = path.join(latest, 'tables/accounts.enc')
-    const passes = async (
-      source: string,
-      email: string,
-      passedOver: { source: string; reason: string } | undefined,
-      key?: Buffer,
-    ): Promise<void> => {
-      const restored = await rig.restore(undefined, key)
-      assert.equal(restored.source, source)
-      assert.deepEqual(restored.passedOver, passedOver)
-      const db = rig.restored()
-      assert.equal(db.prepare('SELECT email FROM accounts').get()!.email, email)
-      db.close()
-    }
-    const both = async (wholeAt: number): Promise<void> => {
-      rig.email('parts')
-      await rig.write('split', NOON, 'latest')
-      rig.email('file')
-      await rig.write('whole', wholeAt, 'latest')
-    }
-    await both(NOON + DAY)
-    rig.branch.commit()
-    await passes('latest.enc', 'file', undefined)
-    // A master restored without its backup.key made a new one.
-    const wrongKey = 'The backup key does not open this backup'
-    const second = randomBytes(32)
-    writeFileSync(whole, sealV1(second, open(rig.key, readFileSync(whole))))
-    rig.branch.commit()
-    await passes('latest', 'parts', { source: 'latest.enc', reason: wrongKey })
-    await passes(
-      'latest.enc',
-      'file',
-      { source: 'latest', reason: wrongKey },
-      second,
-    )
-    await rig.refuses(
-      /^Error: The backup key does not open this backup$/,
-      undefined,
-      randomBytes(32),
-    )
-    for (const [bytes, reason] of [
-      [Buffer.from('damaged'), 'Not a Mason backup'],
-      [
-        sealV1(rig.key, Buffer.from('x'.repeat(4096))),
-        'file is not a database',
-      ],
-    ] as const) {
-      writeFileSync(whole, bytes)
-      rig.branch.commit()
-      await passes('latest', 'parts', { source: 'latest.enc', reason })
-    }
-    // The later one's manifest opens, and a part of it does not.
-    await both(NOON - DAY)
-    writeFileSync(accounts, 'damaged')
-    rig.branch.commit()
-    const damaged = "The backup's files do not match its manifest"
-    await passes('latest.enc', 'file', { source: 'latest', reason: damaged })
-    writeFileSync(whole, 'damaged')
-    rig.branch.commit()
-    await rig.refuses(
-      /^Error: latest\.enc: Not a Mason backup; latest: The backup's files do not match its manifest$/,
-    )
-
-    // What does not show a bad backup ends the restore: the older whole
-    // file opens, and is not restored.
-    const rewrite = async (
-      name: string,
-      change: (value: Json) => void,
-    ): Promise<void> => {
-      const file = path.join(latest, name)
-      const value = JSON.parse(
-        open(rig.key, readFileSync(file)).toString(),
-      ) as Json
-      change(value)
-      const sealed = sealV1(rig.key, Buffer.from(JSON.stringify(value)))
-      writeFileSync(file, sealed)
-      if (name === 'manifest.enc') return
-      await rewrite('manifest.enc', (manifest) => {
-        manifest.parts.find((part: Json) => part.path === name).sha256 =
-          createHash('sha256').update(sealed).digest('hex')
-      })
-    }
-    // SQLite's own full disk, as its limit on the file's size gives it,
-    // while the tables are made and while a part's rows are.
-    const pages = (count: string): Json => ({
-      name: 'limit',
-      sql: `PRAGMA max_page_count=${count}`,
-    })
-    const big = 'x'.repeat(1024 * 1024)
-    rig.db.prepare("INSERT INTO meta(key,value) VALUES('big',?)").run(big)
-    for (const limit of [
-      (tables: Json[]): number => tables.unshift(pages('8')),
-      // Below the size it has, the limit is that size.
-      (tables: Json[]): number => tables.push(pages('1')),
-    ]) {
-      await both(NOON - DAY)
-      await rewrite('schema.enc', (schema) => limit(schema.tables))
-      rig.branch.commit()
-      await rig.refuses(/^Error: database or disk is full$/)
-    }
-    await both(NOON - DAY)
-    await rewrite('manifest.enc', (manifest) => {
-      manifest.format = 3
-    })
-    rig.branch.commit()
-    await rig.refuses(/^Error: The backup is from a newer Mason version$/)
-    await both(NOON - DAY)
-    // The same backup with nothing changed is the one restored.
-    rig.branch.commit()
-    await passes('latest', 'parts', undefined)
   })
 
   it('U13.26c a backup whose files are not the ones its manifest names is refused, and nothing is written', async () => {
@@ -4035,7 +3807,7 @@ describe('Restores of split and whole-file backups', function () {
     await rig.refuses(/The backup is from a newer Mason version/)
   })
 
-  it('U13.26d a branch of whole files restores, newest and by date, also from schema 35', async () => {
+  it('U13.26d a branch of whole files restores, newest and from its first commit’s days, also from schema 35', async () => {
     const rig = new Rig()
     toSchema35(rig.db)
     rig.email('old')
@@ -4043,14 +3815,12 @@ describe('Restores of split and whole-file backups', function () {
     migrateMaster(rig.db)
     rig.email('new')
     await rig.write('whole', NOON, 'latest', 'daily/2026-10-05')
-    const head = rig.branch.commit()
-    assert.deepEqual(await rig.restoredEmail(), ['latest.enc', 'new'])
-    assert.deepEqual(await rig.restoredEmail('2026-10-05'), [
-      'daily/2026-10-05.enc',
-      'new',
-    ])
+    const head = rig.branch.commit({ at: NOON })
+    const newest = [sourceOf(NOON, head), 'new']
+    assert.deepEqual(await rig.restoredEmail(), newest)
+    assert.deepEqual(await rig.restoredEmail('2026-10-05'), newest)
     assert.deepEqual(await rig.restoredEmail('2026-10-04'), [
-      'daily/2026-10-04.enc',
+      `daily/2026-10-04.enc (${head.slice(0, 8)})`,
       'old',
     ])
     const { database } = rig.start()
@@ -4080,40 +3850,42 @@ describe('Restores of split and whole-file backups', function () {
   })
 
   it('U13.26e a split backup of an older schema restores as that schema and migrates', async () => {
-    const rig = new Rig()
-    toSchema35(rig.db)
-    await rig.write('split', NOON, 'latest')
-    const head = rig.branch.commit()
-    await rig.restore()
-    const db = rig.restored()
-    assert.equal(
-      db.prepare("SELECT value FROM meta WHERE key='master_schema'").get()!
-        .value,
-      '35',
-    )
-    db.close()
-    const { database } = rig.start()
-    assert.equal(
-      database.db
-        .prepare("SELECT value FROM meta WHERE key='master_schema'")
-        .get()!.value,
-      String(MASTER_SCHEMA),
-    )
-    assert.deepEqual(
-      {
-        ...database.db
-          .prepare(
-            'SELECT started_at,status,commit_sha,content_digest FROM backup_runs',
-          )
-          .get(),
-      },
-      {
-        started_at: NOON,
-        status: 'succeeded',
-        commit_sha: head,
-        content_digest: null,
-      },
-    )
+    for (const layout of ['root', 'split'] as const) {
+      const rig = new Rig()
+      toSchema35(rig.db)
+      await rig.write(layout, NOON, 'latest')
+      const head = rig.branch.commit()
+      await rig.restore()
+      const db = rig.restored()
+      assert.equal(
+        db.prepare("SELECT value FROM meta WHERE key='master_schema'").get()!
+          .value,
+        '35',
+      )
+      db.close()
+      const { database } = rig.start()
+      assert.equal(
+        database.db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get()!.value,
+        String(MASTER_SCHEMA),
+      )
+      assert.deepEqual(
+        {
+          ...database.db
+            .prepare(
+              'SELECT started_at,status,commit_sha,content_digest FROM backup_runs',
+            )
+            .get(),
+        },
+        {
+          started_at: NOON,
+          status: 'succeeded',
+          commit_sha: head,
+          content_digest: null,
+        },
+      )
+    }
   })
 
   it('U13.26f a host that followed the old master is sent a snapshot it accepts, then only changes', async () => {
@@ -4200,7 +3972,7 @@ describe('Restores of split and whole-file backups', function () {
         )
         .run(NOON)
       await rig.write(layout, NOON, 'latest', 'daily/2026-10-05')
-      const head = rig.branch.commit()
+      const head = rig.branch.commit({ at: NOON })
       for (const date of [undefined, '2026-10-06']) {
         await rig.restore(date)
         const { database, backups } = rig.start()
@@ -4249,15 +4021,444 @@ describe('Restores of split and whole-file backups', function () {
       for (const deeper of [0, CLONE_DEPTH + 1]) {
         const rig = new Rig()
         await rig.write(layout, NOON, 'latest')
-        rig.branch.commit()
-        rig.branch.commit('someone@example.test')
-        for (let n = 0; n < deeper; n++) rig.branch.commit()
+        rig.branch.commit({ at: NOON })
+        rig.branch.commit({ at: NOON, email: 'someone@example.test' })
+        for (let n = 0; n < deeper; n++) rig.branch.commit({ at: NOON })
         await rig.restore()
         const { backups } = rig.start()
         const refused = await backups.backup()
         assert.equal(refused.backedUp, false, `${layout} ${deeper}`)
         assert.match(refused.lastFailure!.error, /did not write/)
       }
+  })
+
+  it('U13.30a a restore takes a day or a time: the newest backup at or before its end', async () => {
+    const rig = new Rig()
+    const at = (time: string): number => Date.parse(`2026-10-${time}Z`)
+    const [ten, eleven, half, next] = [
+      at('05T10:00:00'),
+      at('05T11:00:00'),
+      at('05T12:30:05'),
+      at('06T09:00:00'),
+    ] as const
+    const commits = new Map<number, string>()
+    for (const time of [ten, eleven, half, next])
+      commits.set(time, await rig.backup(time, iso(time)))
+    for (const [date, time] of [
+      ['2026-10-05', half],
+      ['2026-10-06', next],
+      ['2026-10-31', next],
+      ['2026-10-05T10:59Z', ten],
+      ['2026-10-05T11:00Z', eleven],
+      ['2026-10-05T11:00', eleven],
+      ['2026-10-05 11:00', eleven],
+      ['2026-10-05T11:59:59Z', eleven],
+      ['2026-10-05T03:00-08:00', eleven],
+      ['2026-10-05T12:29Z', eleven],
+      ['2026-10-05T12:30:04Z', eleven],
+      // It means the whole minute, which the backup was made in.
+      ['2026-10-05T12:30Z', half],
+      [iso(half), half],
+      [undefined, next],
+    ] as const) {
+      const source = sourceOf(time, commits.get(time)!)
+      assert.deepEqual(await rig.restoredEmail(date), [source, iso(time)], date)
+      await rig.restore(date)
+      const db = rig.restored()
+      assert.deepEqual(runsOf(db), [
+        {
+          started_at: time,
+          finished_at: time,
+          status: 'succeeded',
+          commit_sha: commits.get(time),
+        },
+      ])
+      db.close()
+    }
+  })
+
+  it('U13.30b a time that is none is refused before git runs', async () => {
+    const dir = root('backup-time-')
+    for (const date of [
+      'yesterday',
+      '2026-10-5',
+      '2026-02-31',
+      '2026-13-01',
+      '2026-10-05T25:00Z',
+      '2026-10-05T10',
+      '2026-10-05T10:00+8',
+      '2026-10-05Z',
+      '',
+    ])
+      await assert.rejects(
+        restoreBackup({
+          repository: dir,
+          key: formatBackupKey(randomBytes(32)),
+          date,
+          target: path.join(dir, 'target.sqlite'),
+          scratch: path.join(dir, 'scratch'),
+          git: async () => assert.fail(`git ran for ${date}`),
+        }),
+        /^Error: The date is YYYY-MM-DD, or a time such as 2026-12-24T10:30Z$/,
+        date,
+      )
+    assert.equal(
+      restoreTime('2028-02-29T23:59+23:59'),
+      Date.UTC(2028, 1, 29, 0, 0, 59, 999),
+    )
+  })
+
+  it('U13.30c where the clock stepped back, the later backup in the history wins', async () => {
+    const rig = new Rig()
+    for (const time of ['10:00', '11:00', '10:30', '12:00'])
+      await rig.backup(Date.parse(`2026-10-05T${time}Z`), time)
+    for (const [time, email] of [
+      ['11:00', '10:30'],
+      ['11:59', '10:30'],
+      ['10:30', '10:30'],
+      ['10:29', '10:00'],
+      ['12:00', '12:00'],
+    ] as const)
+      for (let again = 0; again < 2; again++)
+        assert.equal(
+          (await rig.restoredEmail(`2026-10-05T${time}`))[1],
+          email,
+          time,
+        )
+  })
+
+  it('U13.30d each commit restores the backup of the version that wrote it, also after a rollback', async () => {
+    const rig = new Rig()
+    const { work } = rig.branch
+    const steps: Array<[string, () => Promise<void>]> = [
+      ['whole', (): Promise<void> => rig.write('whole', NOON, 'latest')],
+      [
+        'whole beside parts',
+        async (): Promise<void> => {
+          rig.email('left behind')
+          await rig.write('split', NOON, 'latest')
+          rig.email('whole beside parts')
+          await rig.write('whole', NOON, 'latest')
+        },
+      ],
+      [
+        'parts',
+        async (): Promise<void> => {
+          rmSync(path.join(work, 'latest.enc'))
+          await rig.write('split', NOON, 'latest')
+        },
+      ],
+      ['root', (): Promise<void> => rig.write('root', NOON)],
+      ['rolled back', (): Promise<void> => rig.write('split', NOON, 'latest')],
+      ['root again', (): Promise<void> => rig.write('root', NOON)],
+    ]
+    const sources: string[] = []
+    for (const [index, [email, write]] of steps.entries()) {
+      rig.email(email)
+      await write()
+      const at = NOON + index * DAY
+      sources.push(sourceOf(at, rig.branch.commit({ at })))
+    }
+    assert.deepEqual(readdirSync(work).sort(), [
+      '.git',
+      'manifest.enc',
+      'schema.enc',
+      'tables',
+    ])
+    for (const [index, [email]] of steps.entries())
+      assert.deepEqual(
+        await rig.restoredEmail(iso(NOON + index * DAY)),
+        [sources[index], email],
+        email,
+      )
+  })
+
+  it('U13.30e a time before the first commit takes the newest day that ended by then, of those that commit carries', async () => {
+    const rig = new Rig()
+    for (const [layout, day] of [
+      ['whole', '2026-09-20'],
+      ['whole', '2026-09-22'],
+      ['split', '2026-09-22'],
+      ['split', '2026-09-25'],
+    ] as const) {
+      rig.email(`${layout} ${day}`)
+      await rig.write(layout, NOON, `daily/${day}`)
+    }
+    rig.branch.write('daily/notes.txt', 'not a day')
+    rig.email('first')
+    await rig.write('split', NOON, 'latest')
+    const first = rig.branch.commit({ at: NOON })
+    await rig.backup(NOON + DAY, 'second')
+    for (const [date, place, email] of [
+      ['2026-09-20', 'daily/2026-09-20.enc', 'whole 2026-09-20'],
+      ['2026-09-21', 'daily/2026-09-20.enc', 'whole 2026-09-20'],
+      // During a day, that day's last backup may be later than the time.
+      ['2026-09-22T15:00', 'daily/2026-09-20.enc', 'whole 2026-09-20'],
+      ['2026-09-22T23:59:59Z', 'daily/2026-09-22.enc', 'whole 2026-09-22'],
+      ['2026-09-24', 'daily/2026-09-22.enc', 'whole 2026-09-22'],
+      ['2026-10-04', 'daily/2026-09-25', 'split 2026-09-25'],
+    ] as const) {
+      assert.deepEqual(
+        await rig.restoredEmail(date),
+        [`${place} (${first.slice(0, 8)})`, email],
+        date,
+      )
+      await rig.restore(date)
+      const db = rig.restored()
+      assert.equal(runsOf(db).at(-1).commit_sha, first)
+      db.close()
+    }
+    assert.equal((await rig.restoredEmail('2026-10-05'))[1], 'first')
+    await rig.refuses(
+      /^Error: No backup on or before 2026-09-20T15:00:59\.999Z; the oldest is of 2026-09-20T23:59:59\.999Z$/,
+      '2026-09-20T15:00',
+    )
+    // Git reads a time this old as a date, not as seconds.
+    await rig.refuses(/No backup on or before 1970-01-01T/, '1970-01-01')
+    // A branch with no days: its first commit is the oldest.
+    const plain = new Rig()
+    await plain.backup(NOON, 'first')
+    await plain.backup(NOON + DAY, 'second')
+    await plain.refuses(
+      /^Error: No backup on or before 2026-10-04T23:59:59\.999Z; the oldest is of 2026-10-05T12:00:00\.000Z$/,
+      '2026-10-04',
+    )
+  })
+
+  it('U13.30f a dated restore fetches the commits from its time on and one more, from any server', async () => {
+    const rig = new Rig()
+    const { bare, work } = rig.branch
+    rig.db.exec(
+      Array.from(
+        { length: 300 },
+        (_, n) => `CREATE TABLE extra${n}(v); INSERT INTO extra${n} VALUES(1);`,
+      ).join(''),
+    )
+    const COMMITS = 60
+    const wanted = COMMITS - 10
+    const minute = (n: number): number => NOON + n * 60_000
+    // Only the wanted commit is a backup whose files match: another would be refused.
+    await rig.write('root', NOON)
+    const commits: string[] = []
+    for (let n = 0; n < COMMITS; n++) {
+      if (n === wanted) {
+        rig.email('wanted')
+        await rig.write('root', NOON)
+      } else
+        for (const name of ['manifest.enc', 'tables/accounts.enc'])
+          writeFileSync(path.join(work, name), randomBytes(100))
+      commits.push(rig.branch.commit({ at: minute(n) }))
+    }
+    const run = promisify(execFile)
+    /** The files of commits of the branch. */
+    const blobsOf = (names: readonly string[]): string[] => [
+      ...new Set(
+        names.flatMap((name) =>
+          git(bare, 'ls-tree', '-r', '--format=%(objectname)', name)
+            .trim()
+            .split('\n'),
+        ),
+      ),
+    ]
+    interface Seen {
+      calls: string[][]
+      /** Fetches git ran by itself to write the files out. */
+      lazy: number
+      commits: string[]
+      /** The files of the branch the clone holds. */
+      blobs: string[]
+    }
+    const restore = async (
+      date: string,
+      extra: Record<string, string> = {},
+      fail?: (args: string[]) => void,
+    ): Promise<Seen> => {
+      const seen: Seen = { calls: [], lazy: 0, commits: [], blobs: [] }
+      const trace = path.join(rig.dir, `trace-${Math.random()}`)
+      rmSync(rig.target, { force: true })
+      await restoreBackup({
+        repository: `file://${bare}`,
+        branch: rig.branch.branch,
+        key: formatBackupKey(rig.key),
+        date,
+        target: rig.target,
+        scratch: rig.scratch,
+        git: async (args, { cwd, env: given }): Promise<string> => {
+          seen.calls.push(args)
+          fail?.(args)
+          const env = { ...given, ...extra }
+          const writes = args[0] === 'read-tree'
+          const { stdout } = await run('git', args, {
+            cwd,
+            env: writes ? { ...env, GIT_TRACE: trace } : env,
+            maxBuffer: 1 << 24,
+          })
+          if (writes) {
+            seen.lazy = existsSync(trace)
+              ? readFileSync(trace, 'utf8')
+                  .split('\n')
+                  .filter((line) => /built-in: git fetch /.test(line)).length
+              : 0
+            seen.commits = git(cwd, 'rev-list', 'HEAD').trim().split('\n')
+            // What the clone has, without fetching what it lacks.
+            seen.blobs = git(
+              cwd,
+              'cat-file',
+              '--batch-all-objects',
+              '--batch-check=%(objecttype) %(objectname)',
+            )
+              .split('\n')
+              .filter((line) => line.startsWith('blob '))
+              .map((line) => line.slice('blob '.length))
+          }
+          return stdout
+        },
+      })
+      const db = rig.restored()
+      assert.equal(
+        db.prepare('SELECT email FROM accounts').get()!.email,
+        'wanted',
+      )
+      db.close()
+      assert.deepEqual(readdirSync(rig.scratch), [])
+      return seen
+    }
+    const config = (name: string, value: string): string =>
+      git(bare, 'config', name, value)
+    const v0 = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'protocol.version',
+      GIT_CONFIG_VALUE_0: '0',
+    }
+    const date = iso(minute(wanted))
+    const window = commits.slice(wanted - 1).reverse()
+    const clones = (seen: Seen): boolean[] =>
+      seen.calls
+        .filter(([verb]) => verb === 'clone')
+        .map((args) => args.includes('--filter=tree:0'))
+    const same = (actual: string[], expected: string[], what: string): void =>
+      assert.deepEqual(actual.sort(), expected.sort(), what)
+
+    const filtered = await restore(date)
+    assert.deepEqual(filtered.commits, window)
+    same(filtered.blobs, blobsOf([commits[wanted]!]), 'filtered')
+    assert.deepEqual(clones(filtered), [true])
+    assert(filtered.lazy >= 1 && filtered.lazy <= 2, `${filtered.lazy} fetches`)
+
+    const unfiltered = async (
+      what: string,
+      env: Record<string, string>,
+      expected: boolean[],
+    ): Promise<void> => {
+      const seen = await restore(date, env)
+      assert.deepEqual(seen.commits, window, what)
+      same(seen.blobs, blobsOf(window), what)
+      assert.deepEqual(clones(seen), expected, what)
+      assert.equal(seen.lazy, 0, what)
+    }
+    await unfiltered('v0, with filters', v0, [true, false])
+    config('uploadpackfilter.allow', 'false')
+    config('uploadpackfilter.blob:none.allow', 'true')
+    await unfiltered('blob:none alone', {}, [true, false])
+    config('uploadpack.allowFilter', 'false')
+    await unfiltered('v2, without filters', {}, [true])
+    await unfiltered('v0, without filters', v0, [true])
+    config('uploadpack.allowFilter', 'true')
+    config('uploadpackfilter.allow', 'true')
+
+    // Any other failure ends the restore.
+    let ran = 0
+    await assert.rejects(
+      restore(date, {}, () => {
+        ran++
+        throw new Error('fatal: the remote end hung up unexpectedly')
+      }),
+      /hung up unexpectedly/,
+    )
+    assert.equal(ran, 1)
+    assert.deepEqual(readdirSync(rig.scratch), [])
+
+    // At or after the head's time, the head is the answer: no more commits.
+    git(bare, 'update-ref', 'refs/heads/backups', commits[wanted]!)
+    const head = await restore(iso(minute(COMMITS)))
+    assert.deepEqual(head.commits, [commits[wanted]])
+    assert(!head.calls.some(([verb]) => verb === 'fetch'))
+    assert(head.lazy >= 1 && head.lazy <= 2, `${head.lazy} fetches`)
+    same(head.blobs, blobsOf([commits[wanted]!]), 'head')
+  })
+
+  it('U13.30g a damaged backup is refused with its reason, in either layout, and never passed over for another', async () => {
+    const wrongKey = /^Error: The backup key does not open this backup$/
+    for (const layout of ['root', 'split'] as const) {
+      const rig = new Rig()
+      const place = path.join(
+        rig.branch.work,
+        layout === 'root' ? '' : 'latest',
+      )
+      const accounts = path.join(place, 'tables/accounts.enc')
+      const projects = path.join(place, 'tables/projects.enc')
+      const damages: Array<() => void> = [
+        (): void => rmSync(accounts),
+        (): void => writeFileSync(path.join(place, 'tables/other.enc'), 'x'),
+        (): void => {
+          const bytes = readFileSync(accounts)
+          bytes[30] = bytes[30]! ^ 1
+          writeFileSync(accounts, bytes)
+        },
+        (): void => {
+          const bytes = readFileSync(accounts)
+          renameSync(projects, accounts)
+          writeFileSync(projects, bytes)
+        },
+      ]
+      for (const damage of damages) {
+        await rig.write(layout, NOON, 'latest')
+        damage()
+        rig.branch.commit({ at: NOON })
+        await rig.refuses(
+          /^Error: The backup's files do not match its manifest$/,
+        )
+      }
+      await rig.write(layout, NOON, 'latest')
+      rig.branch.commit({ at: NOON })
+      await rig.refuses(wrongKey, undefined, randomBytes(32))
+      await rig.restore()
+    }
+    // A whole file beside a good directory is the later one's.
+    const rig = new Rig()
+    await rig.write('split', NOON, 'latest')
+    await rig.write('whole', NOON, 'latest')
+    const whole = path.join(rig.branch.work, 'latest.enc')
+    const good = readFileSync(whole)
+    for (const [bytes, message] of [
+      [Buffer.from('damaged'), /^Error: Not a Mason backup$/],
+      [sealV1(randomBytes(32), open(rig.key, good)), wrongKey],
+      [
+        sealV1(rig.key, Buffer.from('x'.repeat(4096))),
+        /^Error: file is not a database$/,
+      ],
+    ] as const) {
+      writeFileSync(whole, bytes)
+      rig.branch.commit({ at: NOON })
+      await rig.refuses(message)
+    }
+  })
+
+  it('U13.30h the first backup after a dated restore goes on top of the head, and every earlier commit stays', async () => {
+    const rig = new Rig()
+    const first = await rig.backup(NOON - DAY, 'first')
+    const second = await rig.backup(NOON, 'second')
+    await rig.restore('2026-10-04')
+    const { database, backups } = rig.start()
+    assert.equal(runsOf(database.db).at(-1).commit_sha, first)
+    const pushed = await backups.backup()
+    assert.equal(pushed.backedUp, true, JSON.stringify(pushed))
+    assert.deepEqual(
+      git(rig.branch.bare, 'rev-list', rig.branch.branch).trim().split('\n'),
+      [pushed.lastSuccess!.commit, second, first],
+    )
+    assert.equal((await rig.restoredEmail())[1], 'first')
+    assert.equal((await rig.restoredEmail('2026-10-05'))[1], 'second')
   })
 })
 
@@ -4370,7 +4571,10 @@ describe('Backups on a running master', function () {
       0,
       cli.lines.join('\n'),
     )
-    assert.match(cli.lines.join('\n'), /Restored from latest: \d+ accounts/)
+    assert.match(
+      cli.lines.join('\n'),
+      /Restored from \S+Z \([0-9a-f]{8}\): \d+ accounts/,
+    )
     const db = new MasterDatabase(
       new DatabaseSync(path.join(restored, 'master.sqlite')),
     )
@@ -4485,7 +4689,8 @@ describe('Backups on a running master', function () {
         restarted++
       },
     }
-    const node = await startNode(options, () => undefined)
+    const lines: string[] = []
+    const node = await startNode(options, (line) => lines.push(line))
     const code = readFileSync(path.join(data, 'setup-code'), 'utf8').trim()
     const post = async (body: unknown): Promise<Response> =>
       await fetch(
@@ -4503,9 +4708,21 @@ describe('Backups on a running master', function () {
       )
     const key = c.master.master!.backups.keyText()
     try {
-      const done = await post({ code, repository: bare, branch: 'e2e', key })
+      const input = { code, repository: bare, branch: 'e2e', key }
+      const refused = await post({ ...input, date: '2026-02-31' })
+      assert.equal(refused.status, 400)
+      assert.match(((await refused.json()) as Json).error, /The date is/)
+      const done = await post({ ...input, date: iso(Date.now()) })
       assert.equal(done.status, 202, await done.clone().text())
       assert.equal(((await done.json()) as Json).restart, true)
+      assert(
+        lines.some((line) =>
+          /^Restored the master from \S+Z \([0-9a-f]{8}\); it restarts/.test(
+            line,
+          ),
+        ),
+        lines.join('\n'),
+      )
       assert.equal(restarted, 1)
       assert(existsSync(path.join(data, PENDING_RESTORE)))
     } finally {
@@ -4579,72 +4796,6 @@ describe('Backups on a running master', function () {
       .filter((name) => name !== '')
       .map((name) => name.slice('latest/'.length))
       .sort()
-
-  it('U13.9b a restore that passes a damaged backup over says so: mason setup --restore, and the first-run page’s answer and log', async () => {
-    const work = path.join(root('passed-over-'), 'repo')
-    git(bare, 'clone', '-q', '--branch', 'e2e', bare, work)
-    writeFileSync(path.join(work, 'latest.enc'), 'damaged')
-    git(work, 'add', '-A')
-    git(
-      work,
-      ...['-c', 'user.name=t', '-c', 'user.email=t@example.test'],
-      ...['-c', 'commit.gpgsign=false', 'commit', '-qm', 'Damaged'],
-    )
-    git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/passed-over')
-    const key = c.master.master!.backups.keyText()
-    const notice =
-      'Passed over latest.enc: Not a Mason backup. latest was restored instead and may be the older of the two.'
-    const said = await setupRestore(
-      c,
-      bare,
-      'passed-over',
-      key,
-      path.join(c.root, 'cli-passed-over'),
-    )
-    assert(said.split('\n').includes(notice), said)
-
-    const data = path.join(c.root, 'web-passed-over')
-    const lines: string[] = []
-    const node = await startNode(
-      {
-        role: 'master',
-        data,
-        port: 0,
-        listen: '127.0.0.1',
-        heartbeatMs: 0,
-        onRestore: (): void => undefined,
-      },
-      (line) => lines.push(line),
-    )
-    try {
-      const done = await fetch(
-        node.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:') +
-          '/api/setup/restore',
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            code: readFileSync(path.join(data, 'setup-code'), 'utf8').trim(),
-            repository: bare,
-            branch: 'passed-over',
-            key,
-          }),
-          // @ts-expect-error undici's dispatcher option
-          dispatcher: (await import('../node/pinnedFetch.js')).pinnedAgent(
-            node.web!.certificate!.pin,
-          ),
-        },
-      )
-      assert.equal(done.status, 202, await done.clone().text())
-      assert.deepEqual(((await done.json()) as Json).passedOver, {
-        source: 'latest.enc',
-        reason: 'Not a Mason backup',
-      })
-      assert(lines.includes(notice), lines.join('\n'))
-    } finally {
-      await node.close()
-    }
-  })
 
   it('U13.27k a restored master keeps the machines and leases of a VM host that has yet to link', async () => {
     const dir = root('backup-vmhost-')
@@ -4890,7 +5041,7 @@ export async function build(ctx: Stage) {
       rmSync(data, { recursive: true })
       assert.match(
         await setupRestore(e1, bare, 'e1', key, data),
-        /^Restored from latest: \d+ accounts/,
+        /^Restored from \S+Z \([0-9a-f]{8}\): \d+ accounts/,
       )
       await e1.restartMaster()
       const master = e1.master.master!

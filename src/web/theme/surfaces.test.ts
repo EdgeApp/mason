@@ -223,6 +223,14 @@ describe('Surfaces without outlines', () => {
       assert(forced.selectors.includes(selector), selector)
     assert.equal(forced.declarations.get('border'), '1px solid CanvasText')
   })
+
+  it('draws a revealed failure’s focus ring inside its row, clear of the Reveal’s clip', () => {
+    assert.equal(value('.m-grow__clip', 'overflow'), 'hidden')
+    assert.equal(
+      value('.m-grow .m-field__error:focus-visible', 'outline-offset'),
+      '-2px',
+    )
+  })
 })
 
 describe('Pills padded by their corner radius', () => {
