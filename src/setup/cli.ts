@@ -12,7 +12,6 @@ import {
 import {
   applyPendingRestore,
   EARLIER_DUE,
-  passedOverNotice,
   PENDING_RESTORE,
   restoreBackup,
 } from '../master/backup.js'
@@ -150,9 +149,10 @@ export async function setupCommand(
 
 /**
  * `mason setup --restore --repository <url> --key-file <file> [--branch <name>]
- * [--date YYYY-MM-DD]`: rebuilds an unconfigured, stopped master from its
- * encrypted backup (with a date, the newest daily snapshot on or before it),
- * under the data directory's lock, and names the snapshot it restored.
+ * [--date YYYY-MM-DD[THH:MM]]`: rebuilds an unconfigured, stopped master from
+ * its encrypted backup (with a date or a time, in UTC unless it has an
+ * offset, the newest at or before it), under the data directory's lock, and
+ * names the backup it restored.
  */
 async function restoreCommand(
   args: ReturnType<typeof parseArgs>,
@@ -162,7 +162,7 @@ async function restoreCommand(
   const keyFile = single(args, '--key-file')
   if (repository == null || keyFile == null || args.positional.length !== 0)
     throw new Error(
-      'Usage: mason setup --restore --repository <url> --key-file <file> [--branch <name>] [--date YYYY-MM-DD]',
+      'Usage: mason setup --restore --repository <url> --key-file <file> [--branch <name>] [--date YYYY-MM-DD[THH:MM]]',
     )
   const data = resolveDataDir(single(args, '--data'))
   const dir = prepareDataDir(data)
@@ -206,8 +206,6 @@ async function restoreCommand(
         .map(([table, count]) => `${count} ${table}`)
         .join(', ')}.`,
     )
-    if (restored.passedOver != null)
-      io.out(passedOverNotice(restored.source, restored.passedOver))
     const identity = /as master (\S+)$/.exec(started)?.[1]
     io.out(
       identity == null

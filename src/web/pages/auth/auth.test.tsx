@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
-import { afterEach, describe, it } from 'mocha'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 import { clientParameters } from '../../../auth/passwordProtocol.js'
-import { tryAgainAt } from '../../../shared/format.js'
+import { absoluteTime, tryAgainAt, zoneName } from '../../../shared/format.js'
 import { safeReturn } from '../../../shared/routes.js'
 import { FLOW_META, type SignInFlow } from '../../../shared/api/index.js'
 import { ApiClient, ApiError } from '../../api/client.js'
@@ -433,7 +440,7 @@ describe('First-run setup', () => {
       node: fresh,
       replies: {
         'POST /api/setup/restore': recording(bodies, 202, {
-          restored: 12,
+          restored: { accounts: 12 },
           restart: true,
         }),
       },
@@ -489,51 +496,225 @@ describe('First-run setup', () => {
         code: '123456',
         repository: 'git@github.com:owner/mason-backup.git',
         key: 'MASON-BACKUP-KEY',
-        date: '2026-11-01',
+        date: new Date('2026-11-01T23:59:59.999').toISOString(),
       },
     ])
   })
 
-  it('says which backup a restore passed over, and leaves for sign-in only when asked', async () => {
-    const app = renderApp({
-      path: '/?restore',
-      node: fresh,
-      replies: {
-        'POST /api/setup/restore': {
-          status: 202,
-          body: {
-            restored: { accounts: 1 },
-            restart: true,
-            passedOver: {
-              source: 'latest.enc',
-              reason: 'The backup key does not open this backup',
-            },
-          },
-        },
-      },
+  describe('U13.31 a restore to a time, in the viewer’s zone', () => {
+    const zone = process.env.TZ
+    beforeEach(() => {
+      process.env.TZ = 'America/Los_Angeles'
     })
+    afterEach(() => {
+      if (zone == null) delete process.env.TZ
+      else process.env.TZ = zone
+    })
+    /** The restore form with all but the date filled in. */
+    const form = async (
+      reply: Reply,
+    ): Promise<{
+      app: ReturnType<typeof renderApp>
+      date: HTMLInputElement
+      time: HTMLInputElement
+    }> => {
+      const app = renderApp({
+        path: '/?restore',
+        node: fresh,
+        replies: { 'POST /api/setup/restore': reply },
+      })
+      await heading('Restore this master')
+      await fill('Setup code', '123456')
+      await fill('Backup repository', 'git@github.com:o/b.git')
+      await userEvent.upload(
+        screen.getByLabelText('Backup key file'),
+        new File(['KEY'], 'k.key'),
+      )
+      return {
+        app,
+        date: screen.getByLabelText(/^Date/) as HTMLInputElement,
+        time: screen.getByLabelText(/^Time/) as HTMLInputElement,
+      }
+    }
+    const change = (field: HTMLInputElement, value: string): void => {
+      fireEvent.change(field, { target: { value } })
+    }
+    const restored = { restored: { accounts: 1 }, restart: true }
+
+    it('sends the end of the chosen day or minute, and nothing without a date', async () => {
+      for (const [date, time, sent] of [
+        // Summer time there, then standard time.
+        ['2026-07-04', '', '2026-07-05T06:59:59.999Z'],
+        ['2026-12-24', '', '2026-12-25T07:59:59.999Z'],
+        ['2026-12-24', '14:22', '2026-12-24T22:22:59.999Z'],
+        ['', '', undefined],
+      ] as const) {
+        const bodies: unknown[] = []
+        const { app, ...fields } = await form(recording(bodies, 202, restored))
+        assert.deepEqual([fields.date.type, fields.time.type], ['date', 'time'])
+        change(fields.date, date)
+        change(fields.time, time)
+        await press('Restore')
+        await until(() => app.left.length > 0, 'the restore')
+        assert.deepEqual(app.left, ['/sign-in'])
+        assert.deepEqual(bodies, [
+          {
+            code: '123456',
+            repository: 'git@github.com:o/b.git',
+            key: 'KEY',
+            ...(sent == null ? {} : { date: sent }),
+          },
+        ])
+        cleanup()
+      }
+    })
+
+    it('names the zone in both helps, on the chosen day', async () => {
+      const { date } = await form(() => assert.fail('nothing is sent'))
+      // The formatters keep the zone they were first made in, which another
+      // test of this process may have done.
+      const name = zoneName(new Date('2026-07-04T12:00:00Z'))
+      assert.notEqual(name, '')
+      const helps = (): void => {
+        screen.getByText(
+          `The newest backup of that day (${name}) or before it; without one, the latest backup.`,
+        )
+        screen.getByText(
+          `In ${name}. The newest backup at or before this time of that day.`,
+        )
+      }
+      helps()
+      change(date, '2026-07-04')
+      helps()
+      // What a browser gives when a fifth digit is typed in the year.
+      change(date, '12026-07-04')
+      assert.equal(date.value, '12026-07-04')
+      helps()
+    })
+
+    it('asks for the date of a time, until a date is chosen or the time is emptied', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      const asked = (): boolean =>
+        screen.queryByText('Choose the date too') != null
+      for (const clear of [
+        (): void => change(time, ''),
+        (): void => change(date, '2026-12-24'),
+      ]) {
+        change(time, '14:22')
+        await press('Restore')
+        assert(asked())
+        assert.equal(document.activeElement, date)
+        assert.equal(date.getAttribute('aria-invalid'), 'true')
+        clear()
+        assert(!asked())
+      }
+    })
+
+    it('keeps asking when Enter in another field moves the focus to the date', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      change(time, '14:22')
+      await userEvent.type(screen.getByLabelText('Setup code'), '{Enter}')
+      screen.getByText('Choose the date too')
+      assert.equal(document.activeElement, date)
+    })
+
+    it('shows a refusal’s times in that zone', async () => {
+      const [asked, oldest] = [
+        '2025-01-02T07:59:59.999Z',
+        '2025-06-05T12:00:00.000Z',
+      ]
+      const { date } = await form({
+        status: 400,
+        body: {
+          error: `No backup on or before ${asked}; the oldest is of ${oldest}`,
+        },
+      })
+      change(date, '2025-01-01')
+      await press('Restore')
+      const [when, first] = [asked, oldest].map((time) =>
+        absoluteTime(Date.parse(time), Date.now()),
+      )
+      await screen.findByText(
+        `No backup on or before ${when}; the oldest is of ${first}`,
+      )
+    })
+
+    it('U13.31b each change of the card’s height is in a Reveal or a Resize', async () => {
+      let answer: (reply: Response) => void = () => undefined
+      const { app } = await form(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve
+          }),
+      )
+      const status = document.querySelector('.m-formstatus')!
+      const opened = (element: Element): boolean =>
+        element.closest('.m-grow')!.hasAttribute('data-open')
+      assert.equal(status.textContent, '')
+      for (let round = 0; round < 2; round++) {
+        await press('Restore')
+        assert.equal(screen.queryByRole('alert'), null)
+        assert.equal(document.querySelector('.m-formstatus')!, status)
+        assert(
+          opened(
+            screen.getByText(
+              'Restoring: the master starts again with the backup’s data.',
+            ),
+          ),
+        )
+        await act(async () => {
+          answer(
+            new Response(JSON.stringify({ error: 'No such backup' }), {
+              status: 400,
+            }),
+          )
+        })
+        const failure = await screen.findByRole('alert')
+        assert.match(failure.textContent!, /No such backup/)
+        assert(opened(failure))
+        assert.equal(document.activeElement, failure)
+        assert.equal(document.querySelector('.m-formstatus')!, status)
+        assert.equal(status.textContent, '')
+      }
+      assert.deepEqual(app.left, [])
+    })
+  })
+
+  it('U13.31b a chosen key file swaps the drop zone’s content, icon included, and so does another', async () => {
+    renderApp({ path: '/?restore', node: fresh, replies: {} })
     await heading('Restore this master')
-    await fill('Setup code', '123456')
-    await fill('Backup repository', 'git@github.com:o/b.git')
-    await userEvent.upload(
-      screen.getByLabelText('Backup key file'),
-      new File(['KEY'], 'k.key'),
-    )
-    await press('Restore')
-    await heading('This master is restored')
-    // The swapped card is announced: focus is on its heading.
-    await until(
-      () => document.activeElement?.textContent === 'This master is restored',
-      'focus on the new heading',
-    )
-    screen.getByText('Passed over latest.enc')
-    screen.getByText(
-      'The backup key does not open this backup. The other backup beside it was restored instead and may be the older of the two.',
-    )
-    assert.equal(screen.queryByRole('button', { name: 'Restore' }), null)
-    assert.deepEqual(app.left, [])
-    await press('Sign in')
-    assert.deepEqual(app.left, ['/sign-in'])
+    const input = screen.getByLabelText('Backup key file')
+    const zone = input.closest('label')!
+    const resize = zone.querySelector(':scope > .m-resize')!
+    const swap = (): Element => {
+      const swaps = resize.querySelectorAll(':scope > .m-swap')
+      assert.equal(swaps.length, 1)
+      assert(swaps[0]!.querySelector('.m-icon'))
+      return swaps[0]!
+    }
+    const seen = [swap()]
+    assert.match(seen[0]!.textContent!, /Choose the key file or drop it here/)
+    for (const name of ['first.key', 'second.key']) {
+      await userEvent.upload(input, new File(['KEY'], name))
+      const now = swap()
+      assert(now.textContent!.includes(name))
+      assert(!seen.includes(now))
+      seen.push(now)
+      // Drawn again, the same file stays.
+      fireEvent.dragOver(zone)
+      assert.equal(swap(), now)
+    }
+    // Moving over something in the zone does not leave it.
+    const leave = (to: Element): void => {
+      const event = createEvent.dragLeave(zone)
+      // jsdom has no DragEvent, which would take it when made.
+      Object.defineProperty(event, 'relatedTarget', { value: to })
+      fireEvent(zone, event)
+    }
+    leave(swap())
+    assert.match(zone.className, /m-dropzone--over/)
+    leave(document.body)
+    assert.doesNotMatch(zone.className, /m-dropzone--over/)
   })
 
   it('says why a restore failed, and goes back to creating an account', async () => {
