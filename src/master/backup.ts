@@ -374,6 +374,14 @@ interface PushedPart {
   sha256: string
 }
 
+/** What a push changes of the parts `backup_parts` records. */
+interface PartChanges {
+  /** The parts sealed for it. */
+  sealed: readonly PushedPart[]
+  /** The recorded paths it no longer has. */
+  gone: readonly string[]
+}
+
 /** What one backup pushes. */
 interface BackupContents {
   key: Buffer
@@ -1089,7 +1097,7 @@ export class Backups {
               digest ?? null,
               id,
             )
-          this.recordParts(pushed.value.parts)
+          this.recordParts(pushed.value.changes)
         })
       }
     } catch (error) {
@@ -1291,14 +1299,15 @@ export class Backups {
     }
   }
 
-  /** Records the parts of the push that just succeeded, in place of the last one's. */
-  private recordParts(parts: readonly PushedPart[]): void {
-    this.db.exec('DELETE FROM backup_parts')
-    const insert = this.db.prepare(
-      'INSERT INTO backup_parts(path,digest,blob,sha256) VALUES(?,?,?,?)',
+  /** Records what the push that just succeeded changed: the other parts' rows stay as they are. */
+  private recordParts({ sealed, gone }: PartChanges): void {
+    const remove = this.db.prepare('DELETE FROM backup_parts WHERE path=?')
+    for (const name of gone) remove.run(name)
+    const record = this.db.prepare(
+      'INSERT OR REPLACE INTO backup_parts(path,digest,blob,sha256) VALUES(?,?,?,?)',
     )
-    for (const part of parts)
-      insert.run(part.path, part.digest, part.blob, part.sha256)
+    for (const part of sealed)
+      record.run(part.path, part.digest, part.blob, part.sha256)
   }
 
   private gitBase(): NodeJS.ProcessEnv {
@@ -1415,7 +1424,7 @@ export class Backups {
     env: NodeJS.ProcessEnv,
     contents: BackupContents,
     known: string | undefined,
-  ): Promise<{ commit: string; parts: PushedPart[] }> {
+  ): Promise<{ commit: string; changes: PartChanges }> {
     const git = timed(this.options.git ?? realGit)
     this.dropLegacyClone()
     privateDirectory(this.options.scratch)
@@ -1510,7 +1519,7 @@ export class Backups {
     env: NodeJS.ProcessEnv,
     contents: BackupContents,
     known: string | undefined,
-  ): Promise<{ commit: string; parts: PushedPart[] }> {
+  ): Promise<{ commit: string; changes: PartChanges }> {
     await git(['init', '-q'], { cwd: repo, env })
     // Commits carry the master's clock, which a dated restore goes by.
     const date = `@${Math.floor(this.now() / 1000)} +0000`
@@ -1617,7 +1626,7 @@ export class Backups {
     // first; ciphertext gains nothing from a delta anyway. Git refuses the
     // push when the branch has moved on, and the retry checks who moved it.
     await g('push', '-q', '--no-thin', url, `${commit}:${ref}`)
-    return { commit, parts: pushed.parts }
+    return { commit, changes: pushed.changes }
   }
 
   /** Fetches every commit of the branch alone; false when the server refuses that. */
@@ -1646,7 +1655,7 @@ export class Backups {
     contents: BackupContents,
     held: ReadonlyMap<string, string>,
   ): Promise<{
-    parts: PushedPart[]
+    changes: PartChanges
     files: Array<{ path: string; blob: string }>
   }> {
     const recorded = new Map(
@@ -1688,20 +1697,23 @@ export class Backups {
       changed.push({ part, sealed })
     }
     const blobs = await store(changed.map(({ sealed }) => sealed))
-    for (const [index, { part, sealed }] of changed.entries())
-      parts.set(part.path, {
-        path: part.path,
-        digest: part.digest,
-        blob: blobs[index]!,
-        sha256: createHash('sha256').update(sealed).digest('hex'),
-      })
+    const sealed = changed.map(({ part, sealed: file }, index) => ({
+      path: part.path,
+      digest: part.digest,
+      blob: blobs[index]!,
+      sha256: createHash('sha256').update(file).digest('hex'),
+    }))
+    for (const part of sealed) parts.set(part.path, part)
     const manifest = encodeManifest({
       createdAt: contents.createdAt,
       sha256: filesDigest(parts.values()),
     })
     const [blob] = await store([seal(contents.key, manifest)])
     return {
-      parts: [...parts.values()],
+      changes: {
+        sealed,
+        gone: [...recorded.keys()].filter((name) => !parts.has(name)),
+      },
       files: [...parts.values(), { path: MANIFEST_FILE, blob: blob! }],
     }
   }

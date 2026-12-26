@@ -3246,6 +3246,15 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       await backedUp(t)
       assert.equal(lineage(t.bare)[0]![1], parent)
       assert.deepEqual(rootNames(t.bare), IN_PLACE)
+      // The record follows: rows changed, added and deleted with their files.
+      assert.deepEqual(
+        new Map(recorded(t).map((row) => [row.path, row.blob])),
+        new Map(
+          [...pushedBlobs(t.bare)]
+            .filter(([name]) => name !== 'manifest.enc')
+            .sort(),
+        ),
+      )
       return changedBy(t.bare, 'backups')
     }
     await t.settings.set(localOperator, 'backup', { debounceSeconds: 300 })
@@ -3407,7 +3416,12 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     assert.equal(calledWith(t, 'update-index').length, 1)
     t.calls.length = 0
     db.exec('UPDATE many_7 SET v=0')
+    const written = (): number =>
+      Number(db.prepare('SELECT total_changes() n').get()!.n)
+    const before = written()
     await backedUp(t)
+    // The record of the other parts is not written again.
+    assert(written() - before < 20, String(written() - before))
     assert.deepEqual(changedBy(t.bare, 'backups'), [
       'M manifest.enc',
       'M tables/many_7.enc',
