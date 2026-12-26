@@ -1906,9 +1906,13 @@ async function findDay(
 const refusedFilter = (error: unknown): boolean =>
   /filter '\S+' not supported|invalid filter-spec/.test(gitText(error))
 
-/** Whether the server refused the trees and files asked for after the commits, as one reached over git's protocol v0 does. */
+/**
+ * Whether the server refused what was asked for after the commits, as one
+ * reached over git's protocol v0 does: the client knows that it would, or
+ * with `uploadpack.allowTipSHA1InWant` asks and is told.
+ */
 const refusedObjects = (error: unknown): boolean =>
-  /unadvertised object/.test(gitText(error))
+  /unadvertised object|not our ref/.test(gitText(error))
 
 /** Reads one file of the split backup in `dir`. */
 function partFile(dir: string, name: string): Buffer {
