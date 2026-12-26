@@ -88,7 +88,7 @@ async function setup(options: { configure?: boolean } = {}): Promise<{
     log: (line): void => {
       logged.push(line)
     },
-    git: async (args, { cwd, env }): Promise<string> => {
+    git: async (args, { cwd, env, input = '' }): Promise<string> => {
       if (args.includes('push')) {
         during.push?.()
         if (!failing.push) pushed++
@@ -101,7 +101,8 @@ async function setup(options: { configure?: boolean } = {}): Promise<{
         cwd,
         env,
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
       })
     },
   })
