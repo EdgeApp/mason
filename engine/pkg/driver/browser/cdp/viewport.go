@@ -1048,18 +1048,28 @@ func (d *Driver) setOwn(v viewport) (err error) {
 		}
 	}()
 	m := sentMetrics{viewport: v}
-	if tab.unsure || tab.sent != nil && tab.sent.viewport == v {
-		// Chromium skips metrics equal to the ones this session last sent.
-		if err := tab.clear(ctx, page); err != nil {
-			return err
+	held := tab.sent != nil && tab.sent.viewport == v
+	var last viewReading
+	if held && !tab.unsure && !tab.adopted {
+		if last, err = readView(ctx, page); err != nil {
+			return fmt.Errorf("the page did not answer: %w", err)
 		}
 	}
-	if err := tab.send(ctx, page, m, false); err != nil {
-		return err
-	}
-	last, err := waitView(ctx, page, func(r viewReading) bool { return r.size() == pageSize{v.W, v.H} })
-	if err != nil {
-		return fmt.Errorf("the page did not take the size %dx%d, it is at %dx%d: %w", v.W, v.H, last.W, last.H, err)
+	// A page that is at v already is left alone: clearing would take it
+	// through its window's size.
+	if last.W == 0 || !tab.asSent(last) {
+		if held || tab.unsure {
+			// Chromium skips metrics equal to the ones this session last sent.
+			if err := tab.clear(ctx, page); err != nil {
+				return err
+			}
+		}
+		if err := tab.send(ctx, page, m, false); err != nil {
+			return err
+		}
+		if last, err = waitView(ctx, page, func(r viewReading) bool { return r.size() == pageSize{v.W, v.H} }); err != nil {
+			return fmt.Errorf("the page did not take the size %dx%d, it is at %dx%d: %w", v.W, v.H, last.W, last.H, err)
+		}
 	}
 	tab.sized = true
 	d.own = v

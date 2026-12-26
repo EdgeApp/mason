@@ -468,6 +468,23 @@ func TestFollowViewport_AWindowResizedToItsPage(t *testing.T) {
 	wantCalls(t, f, "set 390x844 r1 mtrue")
 }
 
+// setViewport to what the page should have fails on a page that does not
+// answer, and leaves what the tab holds.
+func TestSetOwn_TheSameOnASilentPage(t *testing.T) {
+	shortReads(t, 60*time.Millisecond, 20*time.Millisecond)
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.with(func() { f.silent = true })
+	if err := d.setOwn(phone); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("err = %v", err)
+	}
+	f.with(func() { f.silent = false })
+	viewportReadWait = time.Second
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	wantView(t, d, 390, 844)
+}
+
 // F13: a page that does not answer, and metrics the browser refuses, leave
 // the step to run with the last view.
 func TestFollowViewport_NeverFailsAStep(t *testing.T) {
@@ -676,8 +693,12 @@ func TestSetOrientation_OnTheSessionsOwnViewport(t *testing.T) {
 		mustOK(t, "landscape", turn(d, "LANDSCAPE"))
 		wantCalls(t, f, "set 844x390 r2 mtrue")
 		wantView(t, d, 844, 390)
-		// Again: Chromium would skip the same metrics.
+		// Again: the page has it, and must not leave it on the way.
 		mustOK(t, "landscape again", turn(d, "LANDSCAPE_LEFT"))
+		wantCalls(t, f, "")
+		// The page has lost it. Chromium would skip the same metrics.
+		f.other(nil)
+		mustOK(t, "landscape once more", turn(d, "LANDSCAPE"))
 		wantCalls(t, f, "clear; set 844x390 r2 mtrue")
 	})
 	t.Run("not another client's size", func(t *testing.T) {
