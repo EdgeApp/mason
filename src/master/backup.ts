@@ -440,7 +440,7 @@ export class Backups {
   private readonly succeeded = new Set<() => void>()
   /** The work directories and clones this process made in scratch, which start() leaves alone. */
   private readonly ownWork = new Set<string>()
-  /** What the log already says of the backup repository's server. */
+  /** What the log already says of each backup repository's server. */
   private readonly noted = new Set<string>()
   constructor(
     private readonly options: {
@@ -1440,10 +1440,11 @@ export class Backups {
     }
   }
 
-  /** Logs what this repository's server costs or leaves unchecked, once. */
-  private note(line: string): void {
-    if (this.noted.has(line)) return
-    this.noted.add(line)
+  /** Logs what a repository's server costs or leaves unchecked, once for each. */
+  private note(repository: string, line: string): void {
+    const noted = `${repository}\n${line}`
+    if (this.noted.has(noted)) return
+    this.noted.add(noted)
     ;(this.options.log ?? console.log)(line)
   }
 
@@ -1456,6 +1457,7 @@ export class Backups {
   private async checkFilter(
     g: (...args: string[]) => Promise<string>,
     files: ReadonlyMap<string, string>,
+    repository: string,
   ): Promise<boolean> {
     if (files.size === 0) return false
     // Lists what the clone holds, which fetches nothing and does not walk
@@ -1468,6 +1470,7 @@ export class Backups {
     )
     if (!/^blob$/m.test(held)) return true
     this.note(
+      repository,
       'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the files of its last commits; allow it on the server with git config uploadpack.allowFilter true',
     )
     return false
@@ -1576,7 +1579,7 @@ export class Backups {
         const [, blob, name] = /^\d+ blob (\w+)\t(.+)$/.exec(line) ?? []
         if (blob != null) held.set(name!, blob)
       }
-      const filtered = await this.checkFilter(g, held)
+      const filtered = await this.checkFilter(g, held, setting.repository)
       if (
         (await shallow()) &&
         (known == null || !(await this.windowCovers(g, repo, head, known)))
@@ -1586,6 +1589,7 @@ export class Backups {
           await fetch('--depth', String(CHECKED_DEPTH), '--filter=blob:none')
           if (await shallow())
             this.note(
+              setting.repository,
               `The backup repository does not send commits alone, so those before the branch's last ${CHECKED_DEPTH} were not checked for another writer's`,
             )
         }
