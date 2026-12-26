@@ -1345,8 +1345,11 @@ curl -s -H "$H" -H 'Content-Type: application/json' \
 | `mobile` | `true` lays pages out as a phone's browser does (the viewport meta tag, overlay scrollbars); left out, `false`. Touch is [`setDeviceEmulation`](#device-emulation)'s |
 
 Each call states the whole viewport, and any other value or key is `USAGE`
-and changes nothing. It resizes the current tab at once, and every tab opened
-or switched to later, across navigations, to the end of the session. A caller
+and changes nothing. It resizes the current tab at once, every tab `openTab`
+makes later, and the other tabs the session has sized when they are next
+used, across navigations, to the end of the session. A tab or window the page
+opens itself (a `target=_blank` link) keeps its own size until `setViewport`
+or `setOrientation` runs on it. A caller
 that leased the browser can use it like any command. A device that is not a
 browser answers `UNSUPPORTED`. A page that does not take the size within 2 s
 fails the command: the session keeps the viewport it had, and a page that
