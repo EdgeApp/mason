@@ -18,7 +18,7 @@ const (
 	MaxDeviceScaleFactor = 5
 )
 
-// SetViewportStep resizes the browser's pages: the current tab at once and every tab opened or switched to after it, across navigations, until the next setViewport or setOrientation or the end of the session. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED.
+// SetViewportStep resizes the browser's pages: the current tab at once, every tab openTab makes after it, and the tabs the session already sized when they are next used, across navigations, until the next setViewport or setOrientation or the end of the session. A tab or window the page opens itself (a target=_blank link) keeps its own size until setViewport or setOrientation runs on it. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED.
 type SetViewportStep struct {
 	BaseStep          `yaml:",inline"`
 	Width             int     `yaml:"width"`             // CSS pixels, 1 to 10000
