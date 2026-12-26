@@ -1085,7 +1085,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "jitterMs", Type: "float64", Doc: "Latency jitter in milliseconds"},
 		{Key: "direction", Type: "string", Doc: "download, upload or both (default both); ${VAR} allowed"},
 	}},
-	"setViewport": {Name: "setViewport", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Resizes the browser's pages: the current tab at once and every tab opened or switched to after it, across navigations, until the next setViewport or setOrientation or the end of the session. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED.", Fields: []FieldSpec{
+	"setViewport": {Name: "setViewport", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Resizes the browser's pages: the current tab at once, every tab openTab makes after it, and the tabs the session already sized when they are next used, across navigations, until the next setViewport or setOrientation or the end of the session. A tab or window the page opens itself (a target=_blank link) keeps its own size until setViewport or setOrientation runs on it. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
