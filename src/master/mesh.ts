@@ -10,7 +10,6 @@ import {
   spkiBase64,
   verifyMeshLeaf,
 } from '../node/x509.js'
-import { semverCore } from '../shared/cliVersion.js'
 import type {
   MeshCertificateView,
   MeshMemberView,
@@ -109,25 +108,6 @@ export class MeshRefusal extends Error {
   ) {
     super(message)
   }
-}
-
-/**
- * Whether a member of Mason `peer` interoperates with this master's Mason
- * `local`, as the engine's `hub.MasonCompatible` rules: both
- * `major.minor.patch` (a pre-release ignored), the same major, minors at
- * most one apart. Returns why not, or undefined.
- */
-export function meshCompatible(
-  local: string,
-  peer: string,
-): string | undefined {
-  const l = semverCore(local)
-  if (l == null) return `unreadable version ${JSON.stringify(local)}`
-  const p = semverCore(peer)
-  if (p == null) return `unreadable version ${JSON.stringify(peer)}`
-  if (l[0] !== p[0]) return 'another major version'
-  if (Math.abs(l[1] - p[1]) > 1) return 'more than one minor version apart'
-  return undefined
 }
 
 interface CertificateRow {
@@ -886,7 +866,6 @@ export class ClusterMesh {
     for (const node of this.options.registry.list()) {
       if (node.host === IN_PROCESS || node.meshName == null) continue
       const certificate = this.current(node.fingerprint, ca)
-      const refused = meshCompatible(masonVersion, node.version)
       const viaRelay = relayed(node) != null
       members.push({
         name: node.meshName,
@@ -899,7 +878,6 @@ export class ClusterMesh {
         ...(certificate == null ? {} : { certificate }),
         connected: node.connected,
         meshReady: certificate != null,
-        ...(refused == null ? {} : { refused }),
       })
     }
     const revoked = (

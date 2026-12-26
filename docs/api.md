@@ -3868,12 +3868,14 @@ certificate.
 and every other member drops its links to it at once. A node removed while
 the master is down keeps its links until its certificate expires.
 
-**Version skew.** A member running Mason of another major version, or more
-than one minor version away, is refused: `GET /api/v2/mesh` shows it with
-`refused` (`another major version`, or `more than one minor version
-apart`), and no member links with it. Minor versions one release apart
-work together in both directions, so a cluster is upgraded one node at a
-time.
+**Version skew.** Members link with each other whatever Mason versions they
+run, so a cluster is upgraded one node at a time. `GET /api/v2/mesh` gives
+each member's `version`. A node on Mason 2.13 or earlier keeps its own rule
+until it is upgraded: it refuses mesh links with a member of another major
+version, or more than one minor version away, so its devices are missing from
+the other members' lists, and theirs from its own. Its link to the master,
+and its upgrade, do not use the mesh; once it is upgraded it links, with no
+restart of the master.
 
 **The caller across the mesh.** The node a request enters forwards the
 caller (its `sub`, role and `testDevices.*` permissions) with the request,

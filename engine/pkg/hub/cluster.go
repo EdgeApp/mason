@@ -19,9 +19,11 @@ package hub
 //   - A peer that leaves the list is forgotten at once; a revoked serial
 //     closes its link at once; every link closes at the earlier of its two
 //     certificates' notAfter.
-//   - Versions: a peer of another Mason major version, or more than one
-//     minor version away, is refused (MasonCompatible); the Maestro API
-//     version, which may change in a minor release, is not compared.
+//   - Versions: no version is compared, Mason's or the Maestro API's:
+//     members link whatever they run, and what a peer can do is read from
+//     its hello's capability flags. A node of Mason 2.13 or earlier has a
+//     version rule of its own and may answer HUB_VERSION: its dialer here
+//     stops until the peer list carries another version for it.
 //   - Every request a peer forwards carries its caller (Frame.Caller): the
 //     principal the entry node verified. The forwarded router serves it
 //     (ForwardedHandler), and the daemon's mesh kind makes it the request's
@@ -41,7 +43,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +52,8 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
-// headerMasonVersion carries the dialing node's Mason version.
+// headerMasonVersion carries the dialing node's Mason version. This
+// engine compares it with nothing; one of Mason 2.13 or earlier requires it.
 const headerMasonVersion = "X-Mason-Version"
 
 // meshURIScheme is the scheme of a mesh certificate's URI SAN:
@@ -107,54 +109,6 @@ func MeshName(c *x509.Certificate) string {
 func CAFingerprint(c *x509.Certificate) string {
 	sum := sha256.Sum256(c.Raw)
 	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// MasonCompatible reports whether a node running Mason local links with a
-// peer running peer: both read as major.minor.patch (a pre-release or
-// build suffix is ignored), the majors are equal and the minors differ by
-// at most one. Otherwise reason says why.
-func MasonCompatible(local, peer string) (ok bool, reason string) {
-	lmaj, lmin, lok := masonVersion(local)
-	if !lok {
-		return false, "unreadable version " + strconv.Quote(local)
-	}
-	pmaj, pmin, pok := masonVersion(peer)
-	if !pok {
-		return false, "unreadable version " + strconv.Quote(peer)
-	}
-	if lmaj != pmaj {
-		return false, "another major version"
-	}
-	if d := lmin - pmin; d > 1 || d < -1 {
-		return false, "more than one minor version apart"
-	}
-	return true, ""
-}
-
-func masonVersion(v string) (major, minor int, ok bool) {
-	if i := strings.IndexAny(v, "-+"); i >= 0 {
-		v = v[:i]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return 0, 0, false
-	}
-	var n [3]int
-	for i, p := range parts {
-		x, err := strconv.Atoi(p)
-		if err != nil || x < 0 || p == "" {
-			return 0, 0, false
-		}
-		n[i] = x
-	}
-	return n[0], n[1], true
-}
-
-// versionRefusal is the HUB_VERSION a node answers a peer it does not link
-// with.
-func versionRefusal(peer, peerVersion, localVersion, reason string) *daemon.Error {
-	return daemon.Errorf(daemon.CodeHubVersion, "node %s runs Mason %s; this node runs %s (%s)", peer, peerVersion, localVersion, reason).
-		WithDetails("hub", peer)
 }
 
 // clusterState is the applied cluster: immutable once made.
@@ -473,12 +427,8 @@ func canonicalSerial(s string) string {
 }
 
 // notDialed reports why this node does not dial a listed peer ("" when it
-// does). An incompatible version is named first: such a peer never links,
-// whichever side dials.
+// does).
 func (m *Mesh) notDialed(cp ClusterPeer) string {
-	if ok, reason := MasonCompatible(m.cfg.MasonVersion, cp.Version); !ok {
-		return "refused: " + reason
-	}
 	if cp.Addr == "" {
 		return "no address: it links by dialing this node"
 	}
@@ -492,17 +442,12 @@ func (m *Mesh) notDialed(cp ClusterPeer) string {
 }
 
 // downReasonLocked is why a known peer is not linked, for a merged
-// listing's unreachable entry: a cluster peer's version refusal, by this
-// node or by the peer, else the link's last reason. m.mu is held.
+// listing's unreachable entry: the peer's own version refusal
+// (HUB_VERSION, from Mason 2.13 or earlier), else the link's last reason.
+// m.mu is held.
 func (m *Mesh) downReasonLocked(p *peerState) string {
-	if m.cfg.Cluster {
-		why := m.notDialed(ClusterPeer{Name: p.name, Addr: p.addr, Version: p.version, Via: p.via})
-		if strings.HasPrefix(why, "refused: ") {
-			return why
-		}
-		if d := m.cdialers[p.name]; d != nil && d.refused != nil {
-			return "refused: " + d.refused.Message
-		}
+	if d := m.cdialers[p.name]; d != nil && d.refused != nil {
+		return "refused: " + d.refused.Message
 	}
 	return "link down: " + orUnknown(p.reason)
 }
@@ -695,11 +640,6 @@ func (m *Mesh) acceptClusterLink(w http.ResponseWriter, r *http.Request) {
 		refuse(daemon.Errorf(daemon.CodeUsage, "node %s is not in the peer list", name))
 		return
 	}
-	v := r.Header.Get(headerMasonVersion)
-	if ok, reason := MasonCompatible(m.cfg.MasonVersion, v); !ok {
-		refuse(versionRefusal(name, v, m.cfg.MasonVersion, reason))
-		return
-	}
 	if m.ctx.Err() != nil {
 		writeError(w, http.StatusServiceUnavailable, daemon.Errorf(daemon.CodePeerUnavailable, "hub %s is stopping", m.cfg.Name).
 			WithDetails("hub", m.cfg.Name))
@@ -856,10 +796,6 @@ func (m *Mesh) dialCluster(cp ClusterPeer, bulk bool) (*Link, error) {
 		l.close(websocket.StatusPolicyViolation, "not the node expected")
 		return nil, fmt.Errorf("node %s answered where node %s was dialed", f.Name, cp.Name)
 	}
-	if ok, reason := MasonCompatible(m.cfg.MasonVersion, f.MasonVersion); !ok {
-		l.close(websocket.StatusPolicyViolation, "Mason version")
-		return nil, versionRefusal(f.Name, f.MasonVersion, m.cfg.MasonVersion, reason)
-	}
 	l.instance, l.cloud, l.machine = f.Instance, f.Cloud, f.Machine
 	l.forward = f.Forward
 	l.dialable.Store(true)
@@ -873,8 +809,9 @@ func (m *Mesh) dialCluster(cp ClusterPeer, bulk bool) (*Link, error) {
 // failed dial is retried, a refused handshake included: from the dialing
 // side a refusal can be transient (the peer has not got this node in its
 // list yet, or holds an expired certificate it has since renewed). Only a
-// HUB_VERSION answer stops it, until SetCluster lists the peer with
-// another version. A repeated failure is logged once, until it changes.
+// HUB_VERSION answer, which a node of Mason 2.13 or earlier gives a
+// distant version, stops it, until SetCluster lists the peer with another
+// version. A repeated failure is logged once, until it changes.
 //
 // Both sides of a pair dial when a push lists them, and of two links the
 // one the lower name dialed is kept: the other closes, with any exchange
@@ -1084,10 +1021,7 @@ func (m *Mesh) clusterPeerStatusLocked(p *peerState, hp *daemon.HubPeer) {
 	}
 	cp := ClusterPeer{Name: p.name, Addr: p.addr, Version: p.version, Via: p.via}
 	if why := m.notDialed(cp); why != "" {
-		if strings.HasPrefix(why, "refused: ") {
-			hp.State = "refused"
-		}
-		if hp.Error == "" || hp.State == "refused" || strings.HasPrefix(why, "no transport") || strings.HasPrefix(why, "bad address") {
+		if hp.Error == "" || strings.HasPrefix(why, "no transport") || strings.HasPrefix(why, "bad address") {
 			hp.Error = why
 		}
 		return

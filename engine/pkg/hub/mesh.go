@@ -62,8 +62,8 @@ type Config struct {
 	// cluster mesh takes no Token, PeerToken, Peers, Advertise, PeerCA or
 	// Discoverer.
 	Cluster bool
-	// MasonVersion is this node's Mason version (cluster mode): peers of
-	// another major, or more than one minor version away, are refused.
+	// MasonVersion is this node's Mason version (cluster mode), which
+	// its links and status carry. A peer of any version links.
 	MasonVersion string
 	// MeshListen is the mesh listener's address (cluster mode), bound at
 	// the first SetCluster.

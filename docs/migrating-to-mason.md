@@ -405,7 +405,7 @@ with its key. See [Test machines and the SSH relay](api.md#20-test-machines-and-
 | Engine and hub: hub address | `--target-hub` and `MAESTRO_D_HUB` are not `mason` options | `--target <name>` on every testing command |
 | Mesh: discovery | No mDNS, no `--peer`, no shared peer token; `mason-engine serve` refuses `--peer`, `--peer-token-file` and `--no-mdns` | Peers come from the master over mutual TLS against the cluster CA; `mason cluster mesh` shows them |
 | Mesh: device ids | A device through a target is `<device>@<mesh name>` | `mason nodes mesh-name` renames a member; `masond <role> --mesh-port` (default 9330) |
-| Mesh: versions | A member more than one minor version away is refused | Update every node to the same release |
+| Mesh: versions | Members link whatever their Mason versions; a node on 2.13 or earlier refuses a member of another major version or more than one minor version away | Upgrade a node on 2.13 or earlier |
 | Dashboard: the page | The dashboard at `https://<host>:9400/` is gone, with the hub's flag and environment variable that set its port | The Test devices page at `/test-devices` on the master and the host |
 | Device configuration: sharing | A hub's `config.json` (shared devices, names, capabilities, shaping, lease limits, `installApp.allowHosts`) is not read; `/v1/config/devices` answers 404 | Test devices → Nodes on the master (`GET`, `PUT` and `DELETE /api/v2/nodes/<fingerprint>/devices`, `testDevices.manage`); an upgraded node seeds its configuration from its old hub's sharing once |
 | Device configuration: signing | masond takes no `--share-local` and no `MAESTRO_TEAM_ID` | WebDriverAgent is signed with the master's Apple team |

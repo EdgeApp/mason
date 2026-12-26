@@ -257,20 +257,46 @@ func TestE2E_MasonEngineMesh(t *testing.T) {
 	push(a, la, nil, peer(b, v))
 	a.waitPeer("relinked", func(p map[string]any) bool { return p["state"] == "linked" })
 
-	// Another major: b restarts as 2.0.0 and is pushed its same list.
-	b.stop()
-	b.start("2.0.0")
-	push(b, lb, nil, peer(a, v))
-	b.waitPeer("refusing a", func(p map[string]any) bool {
-		return p["state"] == "refused" && p["error"] == "refused: another major version"
-	})
-	a.waitPeer("refused by b", func(p map[string]any) bool {
-		return p["state"] == "refused" && p["error"] == "node a runs Mason 1.4.2; this node runs 2.0.0 (another major version)"
-	})
-	push(a, la, nil, peer(b, "2.0.0"))
-	a.waitPeer("not dialing b", func(p map[string]any) bool {
-		return p["state"] == "refused" && p["error"] == "refused: another major version"
-	})
+	if code, body := e.callLease(a.front(), "DELETE", "/v1/leases/"+id, a.sign("key:7", read...), id, nil); code != 200 {
+		t.Fatalf("release across: %d %v", code, body)
+	}
+
+	// Two minors, then a major apart: b restarts as each and is pushed its
+	// same list. Both read linked, a also while its own list still carries
+	// b's old version, and each leases the other's device.
+	listed := v
+	for _, version := range []string{"1.6.0", "2.0.0"} {
+		b.stop()
+		b.start(version)
+		push(b, lb, nil, peer(a, v))
+		for _, at := range []string{listed, version} {
+			push(a, la, nil, peer(b, at))
+			// b's own link tells b's new process from the one that stopped.
+			b.waitPeer("linked as "+version, func(p map[string]any) bool { return p["state"] == "linked" })
+			st := a.waitPeer("linked with b "+version, func(p map[string]any) bool { return p["state"] == "linked" })
+			if st["version"] != at {
+				t.Fatalf("a lists b at %v, not %s", st["version"], at)
+			}
+			t.Logf("a (Mason %s) reads b (Mason %s, listed as %s): %v", v, version, at, st["state"])
+		}
+		listed = version
+		for _, c := range []struct {
+			from *meshNode
+			dev  string
+		}{{a, "b-1@b"}, {b, "a-1@a"}} {
+			p := c.from.sign("key:9", read...)
+			code, body := e.call(c.from.front(), "POST", "/v1/leases", p, map[string]any{"device": c.dev, "holder": "skewed run"})
+			lease, _ := body["lease"].(map[string]any)
+			if code != 200 || lease["holder"] != "key:9" {
+				t.Fatalf("lease of %s from %s, b at %s: %d %v", c.dev, c.from.name, version, code, body)
+			}
+			id, _ := lease["id"].(string)
+			if code, body := e.callLease(c.from.front(), "DELETE", "/v1/leases/"+id, p, id, nil); code != 200 {
+				t.Fatalf("release of %s: %d %v", id, code, body)
+			}
+			t.Logf("%s leased %s as key:9 (%s) with b at Mason %s, and released it", c.from.name, c.dev, id, version)
+		}
+	}
 
 	// No UDP socket in either engine: no mDNS.
 	for _, n := range []*meshNode{a, b} {

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -156,11 +157,6 @@ func TestCluster_ListenerChecks(t *testing.T) {
 	code, body := meshGet(t, addr, "/v1/hub/link", &b.TLS, headerHub, "c", headerMasonVersion, testMasonVersion)
 	if code != 400 || codeIn(body) != daemon.CodeUsage || !strings.Contains(string(body), `is not the certificate's node \"b\"`) {
 		t.Fatalf("hub header mismatch: %d %s", code, body)
-	}
-	// Another major version.
-	code, body = meshGet(t, addr, "/v1/hub/link", &b.TLS, headerHub, "b", headerMasonVersion, "2.0.0")
-	if codeIn(body) != daemon.CodeHubVersion || !strings.Contains(string(body), "node b runs Mason 2.0.0; this node runs 1.4.2 (another major version)") {
-		t.Fatalf("other major: %d %s", code, body)
 	}
 }
 
@@ -436,11 +432,10 @@ func TestCluster_OneWayDial(t *testing.T) {
 }
 
 // A listed peer with no address, with one that does not parse (an
-// unescaped IPv6 zone included: the list is applied all the same), with a
-// via this node has no transport for, or at an incompatible version is not
-// dialed, and its status and its
-// merged listing's unreachable entry say why; an incompatible version is
-// named even when the peer has no address.
+// unescaped IPv6 zone included: the list is applied all the same) or with a
+// via this node has no transport for is not dialed, and its status and its
+// merged listing's unreachable entry say why. Its version decides nothing:
+// a peer of another major, or of an unreadable version, is dialed.
 func TestTransport_PeersNotDialed(t *testing.T) {
 	ca := hubtest.NewClusterCA(t)
 	a := startClusterHub(t, ca, "a", nil)
@@ -450,7 +445,8 @@ func TestTransport_PeersNotDialed(t *testing.T) {
 		{Name: "relayed", Addr: "https://127.0.0.1:1", Version: testMasonVersion, Via: "relay"},
 		{Name: "major", Addr: "https://127.0.0.1:1", Version: "2.0.0"},
 		{Name: "minor", Addr: "https://127.0.0.1:1", Version: "1.6.0"},
-		{Name: "minornoaddr", Version: "1.6.0"},
+		{Name: "unread", Addr: "https://127.0.0.1:1", Version: "next"},
+		{Name: "majornoaddr", Version: "2.0.0"},
 		{Name: "badaddr", Addr: "http://x:1", Version: testMasonVersion},
 		{Name: "zoned", Addr: "https://[fe80::1%en0]:9330", Version: testMasonVersion},
 	})
@@ -459,9 +455,7 @@ func TestTransport_PeersNotDialed(t *testing.T) {
 		"zoned":       {"connecting", "bad address: ", "link down: "},
 		"noaddr":      {"connecting", "no address", "link down: "},
 		"relayed":     {"connecting", "no transport relay on this node", "link down: "},
-		"major":       {"refused", "refused: another major version", "refused: another major version"},
-		"minor":       {"refused", "refused: more than one minor version apart", "refused: more than one minor version apart"},
-		"minornoaddr": {"refused", "refused: more than one minor version apart", "refused: more than one minor version apart"},
+		"majornoaddr": {"connecting", "no address", "link down: "},
 	}
 	down := map[string]string{}
 	for _, u := range a.mesh.down() {
@@ -478,61 +472,51 @@ func TestTransport_PeersNotDialed(t *testing.T) {
 		t.Logf("peer %s (via %s): %s, %q; unreachable %q", name, p.Via, p.State, p.Error, down[name])
 	}
 	a.mesh.mu.Lock()
-	n := len(a.mesh.cdialers)
+	var dialed []string
+	for name := range a.mesh.cdialers {
+		dialed = append(dialed, name)
+	}
 	a.mesh.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("%d dialers", n)
+	sort.Strings(dialed)
+	if got := strings.Join(dialed, " "); got != "major minor unread" {
+		t.Fatalf("dialed: %s", got)
 	}
 }
 
-func TestMasonCompatible(t *testing.T) {
-	for _, c := range []struct {
-		a, b   string
-		ok     bool
-		reason string
-	}{
-		{"1.4.2", "1.4.0", true, ""},
-		{"1.4.2", "1.5.0", true, ""},
-		{"1.4.2", "1.3.9", true, ""},
-		{"1.4.2", "1.6.0", false, "more than one minor version apart"},
-		{"1.4.2", "1.2.0", false, "more than one minor version apart"},
-		{"1.4.2", "2.4.2", false, "another major version"},
-		{"1.4.2", "1.4", false, `unreadable version "1.4"`},
-		{"x", "1.4.0", false, `unreadable version "x"`},
-		{"1.4.2-beta.1", "1.5.0+build", true, ""},
-		{"1.4.2", "", false, `unreadable version ""`},
-	} {
-		ok, reason := MasonCompatible(c.a, c.b)
-		if ok != c.ok || reason != c.reason {
-			t.Errorf("%s vs %s: %t %q", c.a, c.b, ok, reason)
+// Nodes link in both dial directions whatever Mason versions they run
+// (minors apart, another major, one that does not read as a version), also
+// when their Maestro API versions differ, and serve each other's devices.
+func TestCluster_AnyVersionLinks(t *testing.T) {
+	for _, version := range []string{"1.6.0", "2.0.0", "next"} {
+		for _, dir := range []string{"a dials", "b dials"} {
+			t.Run(version+" "+dir, func(t *testing.T) {
+				ca := hubtest.NewClusterCA(t)
+				a := startClusterHub(t, ca, "a", testDevices("a-"))
+				b := startClusterHub(t, ca, "b", testDevices("b-"), withMasonVersion(version))
+				b.mesh.apiVersion = "2"
+				a.bind()
+				b.bind()
+				if dir == "a dials" {
+					a.mustSet([]ClusterPeer{b.peer()})
+					b.mustSet([]ClusterPeer{{Name: "a", Version: testMasonVersion}})
+				} else {
+					b.mustSet([]ClusterPeer{a.peer()})
+					a.mustSet([]ClusterPeer{{Name: "b", Version: version}})
+				}
+				waitLinked(t, a.testHub, "b")
+				waitLinked(t, b.testHub, "a")
+				if p, _ := a.peerStatus(t, "b"); p.State != "linked" || p.Version != version || p.Error != "" {
+					t.Fatalf("a's view of b: %+v", p)
+				}
+				read := principalHeader("key:1", "testDevices.read")
+				if code, body := a.front(t, "GET", "/v1/devices/b-1@b", read, nil); code != 200 {
+					t.Fatalf("b-1@b from a: %d %s", code, body)
+				}
+				if code, body := b.front(t, "GET", "/v1/devices/a-1@a", read, nil); code != 200 {
+					t.Fatalf("a-1@a from b: %d %s", code, body)
+				}
+			})
 		}
-	}
-}
-
-// Minor versions one apart link in both dial directions, also when their
-// Maestro API versions differ.
-func TestCluster_MinorSkewLinks(t *testing.T) {
-	for _, dir := range []string{"older dials", "newer dials"} {
-		t.Run(dir, func(t *testing.T) {
-			ca := hubtest.NewClusterCA(t)
-			a := startClusterHub(t, ca, "a", testDevices("a-"))
-			b := startClusterHub(t, ca, "b", testDevices("b-"), withMasonVersion("1.5.0"))
-			b.mesh.apiVersion = "2"
-			a.bind()
-			b.bind()
-			if dir == "older dials" {
-				a.mustSet([]ClusterPeer{b.peer()})
-				b.mustSet([]ClusterPeer{{Name: "a", Version: testMasonVersion}})
-			} else {
-				b.mustSet([]ClusterPeer{a.peer()})
-				a.mustSet([]ClusterPeer{{Name: "b", Version: "1.5.0"}})
-			}
-			waitLinked(t, a.testHub, "b")
-			code, body := a.front(t, "GET", "/v1/devices/b-1@b", principalHeader("key:1", "testDevices.read"), nil)
-			if code != 200 {
-				t.Fatalf("b-1@b across the skew: %d %s", code, body)
-			}
-		})
 	}
 }
 
@@ -561,50 +545,6 @@ func asDaemonError(err error, de **daemon.Error) bool {
 	return ok
 }
 
-// The acceptor runs another major (then minor +2) while the dialer's list
-// still carries it at a compatible version: HUB_VERSION, recorded and not
-// redialed, until a push lists the new version.
-func TestCluster_VersionRefusal(t *testing.T) {
-	for _, c := range []struct{ version, reason string }{
-		{"2.0.0", "another major version"},
-		{"1.6.0", "more than one minor version apart"},
-	} {
-		t.Run(c.version, func(t *testing.T) {
-			ca := hubtest.NewClusterCA(t)
-			a := startClusterHub(t, ca, "a", nil)
-			b := startClusterHub(t, ca, "b", nil, withMasonVersion(c.version))
-			a.bind()
-			b.bind()
-			b.mustSet([]ClusterPeer{a.peer()})
-			p, _ := b.peerStatus(t, "a")
-			if p.State != "refused" || p.Error != "refused: "+c.reason {
-				t.Fatalf("b's view of a: %+v", p)
-			}
-			stale := b.peer()
-			stale.Version = testMasonVersion
-			a.mustSet([]ClusterPeer{stale})
-			want := "node a runs Mason " + testMasonVersion + "; this node runs " + c.version + " (" + c.reason + ")"
-			waitFor(t, "a's refusal record", func() bool {
-				p, _ := a.peerStatus(t, "b")
-				return p.State == "refused" && p.Error == want
-			})
-			if u := a.mesh.down(); len(u) != 1 || u[0].Error != "refused: "+want {
-				t.Fatalf("a's unreachable: %+v", u)
-			}
-			n := b.logged("refused a mesh link from a")
-			time.Sleep(500 * time.Millisecond)
-			if m := b.logged("refused a mesh link from a"); m != n {
-				t.Fatalf("a redialed: %d then %d refusals", n, m)
-			}
-			a.mustSet([]ClusterPeer{b.peer()})
-			p, _ = a.peerStatus(t, "b")
-			if p.State != "refused" || p.Error != "refused: "+c.reason {
-				t.Fatalf("a's view of b at its version: %+v", p)
-			}
-		})
-	}
-}
-
 // fakeAcceptor is a TLS server with a mesh certificate that answers every
 // link with answer, counting them.
 func fakeAcceptor(t *testing.T, leaf hubtest.MeshLeaf, answer *atomic.Pointer[daemon.Error]) (addr string, hits *atomic.Int32) {
@@ -622,6 +562,45 @@ func fakeAcceptor(t *testing.T, leaf hubtest.MeshLeaf, answer *atomic.Pointer[da
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return ln.Addr().String(), hits
+}
+
+// A node of Mason 2.13 or earlier has a version rule of its own and answers
+// a distant version HUB_VERSION: it reads refused with its own message, in
+// the status and the merged listing, and is not dialed again, at a new
+// address either, until a push lists it at another version, once it has
+// been upgraded; then it links.
+func TestCluster_ReleasedPeerRefuses(t *testing.T) {
+	ca := hubtest.NewClusterCA(t)
+	a := startClusterHub(t, ca, "a", nil)
+	b := startClusterHub(t, ca, "b", testDevices("b-"), withMasonVersion("1.7.0"))
+	b.bind()
+	b.mustSet([]ClusterPeer{{Name: "a", Version: testMasonVersion}})
+	const msg = "node a runs Mason 1.4.2; this node runs 1.2.0 (more than one minor version apart)"
+	var answer atomic.Pointer[daemon.Error]
+	answer.Store(daemon.Errorf(daemon.CodeHubVersion, msg))
+	addr, hits := fakeAcceptor(t, b.leaf, &answer)
+	a.mustSet([]ClusterPeer{{Name: "b", Addr: "https://" + addr, Version: "1.2.0"}})
+	refused := func() bool {
+		p, _ := a.peerStatus(t, "b")
+		return p.State == "refused" && p.Error == msg
+	}
+	waitFor(t, "b's refusal", refused)
+	if u := a.mesh.down(); len(u) != 1 || u[0].Error != "refused: "+msg {
+		t.Fatalf("a's unreachable: %+v", u)
+	}
+	moved := b.peer()
+	moved.Version = "1.2.0"
+	a.mustSet([]ClusterPeer{moved})
+	time.Sleep(500 * time.Millisecond)
+	if n := hits.Load(); n != 1 || !refused() {
+		p, _ := a.peerStatus(t, "b")
+		t.Fatalf("after the refusal: %d dials, %+v", n, p)
+	}
+	a.mustSet([]ClusterPeer{b.peer()})
+	waitLinked(t, a.testHub, "b")
+	if code, body := a.front(t, "GET", "/v1/devices/b-1@b", principalHeader("key:1", "testDevices.read"), nil); code != 200 {
+		t.Fatalf("b-1@b after b's upgrade: %d %s", code, body)
+	}
 }
 
 // In cluster mode only HUB_VERSION stops a dialer: a USAGE answer (the

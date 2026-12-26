@@ -64,9 +64,6 @@ func TestCluster_Helpers(t *testing.T) {
 	if st := m.clusterStatus(); st.Certificate != nil || st.Listen != "" || st.Revoked == nil {
 		t.Fatalf("empty cluster status: %+v", st)
 	}
-	if ok, _ := MasonCompatible("1.-1.0", "1.0.0"); ok {
-		t.Fatal("a negative minor")
-	}
 }
 
 // verifyPeer's checks, on a crafted connection state.
@@ -246,7 +243,6 @@ func TestCluster_DialChecksTheHello(t *testing.T) {
 	}{
 		{nil, "hello"},
 		{&Frame{T: frameHello, Name: "zed", MasonVersion: testMasonVersion}, "node zed answered where node b was dialed"},
-		{&Frame{T: frameHello, Name: "b", MasonVersion: "9.0.0"}, "node b runs Mason 9.0.0; this node runs 1.4.2 (another major version)"},
 	} {
 		addr := fakeHelloServer(t, b, c.hello)
 		if e := m.SetCluster(ClusterConfig{CA: ca.Cert, Certificate: own.TLS, Peers: []ClusterPeer{{Name: "b", Addr: addr, Version: testMasonVersion}}}); e != nil {

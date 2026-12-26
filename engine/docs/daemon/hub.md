@@ -778,7 +778,7 @@ a selector naming the peer, is `PEER_UNAVAILABLE` with `details.reason:
 "peer-not-dialable"`. A device on the entry's own node always passes. So
 an older node never grants a lease that cannot forward. `forward` is a
 flag, not a version comparison, because development builds carry the
-released version string and peers link across one minor version.
+released version string and peers link whatever Mason versions they run.
 
 **Six per lease.** A lease holds up to 6 forwards at once
 (`FORWARD_LIMIT` beyond), each with its own port, stream and connections;

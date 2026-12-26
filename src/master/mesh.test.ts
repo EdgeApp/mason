@@ -23,7 +23,6 @@ import { MasterDatabase } from './database.js'
 import {
   BACKDATE_MS,
   ClusterMesh,
-  meshCompatible,
   MeshRefusal,
   PUSH_DEBOUNCE_MS,
   PRUNE_AFTER_MS,
@@ -282,18 +281,6 @@ describe('Cluster mesh names', () => {
     })
     assert.equal((await ca.ensure())!.masterName, 'main-2')
   })
-
-  it('meshCompatible: the same major and minors one apart; otherwise why', () => {
-    assert.equal(meshCompatible('1.4.0', '1.5.2'), undefined)
-    assert.equal(meshCompatible('1.4.0', '1.3.9-beta.1'), undefined)
-    assert.equal(
-      meshCompatible('1.4.0', '1.6.0'),
-      'more than one minor version apart',
-    )
-    assert.equal(meshCompatible('1.4.0', '2.4.0'), 'another major version')
-    assert.equal(meshCompatible('1.4.0', 'next'), 'unreadable version "next"')
-    assert.equal(meshCompatible('x', '1.4.0'), 'unreadable version "x"')
-  })
 })
 
 describe('Cluster mesh certificates', () => {
@@ -512,7 +499,9 @@ describe('Cluster mesh certificates', () => {
     })
     assert.equal(status.members[1]!.addr, '')
     assert.equal(status.members[1]!.via, 'direct')
-    assert.equal(status.members[2]!.refused, 'another major version')
+    // Its version is listed, and it is not refused for it.
+    assert.equal(status.members[2]!.version, '0.1.0')
+    assert(!('refused' in status.members[2]!))
     assert.deepEqual(status.revoked, [
       {
         serial: gone.serial,
@@ -699,6 +688,8 @@ describe('Cluster mesh pushes', () => {
         meshName: 'charlie',
         host: 'fe80::1%en0',
         meshPort: 9332,
+        // Another major version: listed to every engine like the others.
+        version: '0.1.0',
       }),
     )
     const link = new FakeLink(() => ({ publicKey: key, port: 9330 }))
@@ -724,7 +715,7 @@ describe('Cluster mesh pushes', () => {
       {
         name: 'charlie',
         addr: 'https://[fe80::1%25en0]:9332',
-        version,
+        version: '0.1.0',
         via: 'direct',
       },
     ])
