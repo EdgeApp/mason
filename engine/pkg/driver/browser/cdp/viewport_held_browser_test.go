@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +53,214 @@ func TestViewport_LetGoBesideAStep(t *testing.T) {
 		anyStep(t, d)
 		if got := script(t, d, sizeAndRatio); got != "390x844 r1" {
 			t.Errorf("run %d: the page is at %s", i, got)
+		}
+	}
+}
+
+// A client that lets go of an adopted size before the page is left, by the
+// page itself or by a step, does not leave it to the new document. One that
+// still holds the page keeps it there, whichever session is the older.
+func TestViewport_LetGoThenANewDocument(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	elsewhere := viewportServer(t)
+	size := sizeAndRatio + ` + ' ' + outerWidth`
+	for _, held := range []viewport{{1440, 900, 1, false}, {412, 700, 3, true}} {
+		for _, to := range []string{url + "/", elsewhere + "/tall", url + "/wide"} {
+			for _, how := range []string{"clear", "detach", "still held"} {
+				for _, byStep := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%+v %s %s step=%t", held, to[len(to)-5:], how, byStep), func(t *testing.T) {
+						freshTab(t, d, url+"/")
+						other := otherSession(t, d, d.page)
+						resizeAs(t, other, held.W, held.H, held.Ratio, held.Mobile)
+						for range 2 {
+							anyStep(t, d)
+						}
+						if how != "still held" {
+							release(t, d, other, how == "detach")
+						}
+						if byStep {
+							openPage(t, d, to)
+						} else {
+							if _, err := (proto.RuntimeEvaluate{Expression: "document.documentElement.id = 'old'; location.href = '" + to + "'"}).Call(d.page); err != nil {
+								t.Fatal(err)
+							}
+							for range 200 {
+								if res, err := (proto.RuntimeEvaluate{Expression: "document.documentElement.id != 'old' && document.readyState == 'complete'"}).Call(d.page); err == nil && res.Result.Value.Bool() {
+									break
+								}
+								time.Sleep(20 * time.Millisecond)
+							}
+						}
+						if how == "still held" {
+							for range 2 {
+								anyStep(t, d)
+								wantView(t, d, held.W, held.H)
+							}
+							if got := script(t, d, "devicePixelRatio + ' ' + (outerWidth == innerWidth)"); held.Mobile && !strings.HasPrefix(got, "3 ") {
+								t.Errorf("the page lost its hold: %s", got)
+							}
+							return
+						}
+						anyStep(t, d)
+						wantScript(t, d, size, "390x844 r1 756")
+						wantView(t, d, 390, 844)
+						if byStep && d.own.W == 390 {
+							wantScript(t, d, "first", "390")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// A client that lets go while a step waits for a slow page.
+func TestViewport_LetGoWhileAPageLoads(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	for _, held := range []viewport{{1440, 900, 1, false}, {412, 700, 3, true}} {
+		for _, detach := range []bool{false, true} {
+			freshTab(t, d, url+"/")
+			other := otherSession(t, d, d.page)
+			resizeAs(t, other, held.W, held.H, held.Ratio, held.Mobile)
+			anyStep(t, d)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(200 * time.Millisecond)
+				release(t, d, other, detach)
+			}()
+			openPage(t, d, url+"/slow")
+			<-done
+			anyStep(t, d)
+			if got := script(t, d, sizeAndRatio); got != "390x844 r1" {
+				t.Errorf("%+v detach=%t: the page is at %s", held, detach, got)
+			}
+		}
+	}
+}
+
+// A tab behind another draws nothing: letting go of it shows only in the
+// browser's view.
+func TestViewport_LetGoOfAHiddenTab(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	switchTo := func(t *testing.T, page *rod.Page) { // as switchTab does
+		t.Helper()
+		if err := d.makeCurrent(page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What a step does to the page's size before it runs. A tap on a hidden
+	// page waits seconds for the browser.
+	step := func(t *testing.T) {
+		t.Helper()
+		if !d.follow(d.page, viewportReadWait) {
+			t.Error("the follow was missed")
+		}
+	}
+	// 700x420 is within the window.
+	for _, held := range []pageSize{{1100, 700}, {700, 420}} {
+		for _, detach := range []bool{false, true} {
+			for _, adopted := range []bool{false, true} {
+				for _, current := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%v detach=%t adopted=%t current=%t", held, detach, adopted, current), func(t *testing.T) {
+						first := d.page
+						openPage(t, d, url+"/")
+						other := otherSession(t, d, d.page)
+						var second *rod.Page
+						if current { // already hidden when it is resized
+							freshTab(t, d, url+"/")
+							second = d.page
+							switchTo(t, first)
+							wantScript(t, d, "document.visibilityState", "hidden")
+						}
+						resizeAs(t, other, held.w, held.h, 1, false)
+						if adopted {
+							for range 2 {
+								step(t)
+								wantView(t, d, held.w, held.h)
+								wantScript(t, d, sizeAndRatio, fmt.Sprintf("%dx%d r1", held.w, held.h))
+							}
+							wantPNG(t, d, fmt.Sprintf("%dx%d", held.w, held.h))
+						}
+						if !current {
+							freshTab(t, d, url+"/")
+							second = d.page
+						}
+						release(t, d, other, detach)
+						if !current {
+							switchTo(t, first)
+						}
+						for range 2 {
+							step(t)
+							wantScript(t, d, sizeAndRatio, "390x844 r1")
+							wantView(t, d, 390, 844)
+						}
+						wantPNG(t, d, "390x844")
+						switchTo(t, second)
+						mustOK(t, "closeTab", d.Execute(&flow.CloseTabStep{BaseStep: flow.BaseStep{StepType: flow.StepCloseTab}}))
+					})
+				}
+			}
+		}
+	}
+}
+
+// A client that widens the page a pixel at a time holds it.
+func TestViewport_AClientResizingByAPixel(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	freshTab(t, d, url+"/")
+	other := otherSession(t, d, d.page)
+	resizeAs(t, other, 1100, 800, 1, false)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for w := 1101; ; w++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(30 * time.Millisecond):
+				_ = proto.EmulationSetDeviceMetricsOverride{Width: w, Height: 800, DeviceScaleFactor: 1}.Call(other)
+			}
+		}
+	}()
+	for range 4 {
+		mustOK(t, "tapOnPoint", tapAt(d, "880, 100"))
+	}
+	close(stop)
+	<-done
+}
+
+// A window the page opened is left to itself once its client lets go.
+func TestViewport_LetGoOfAWindowThePageOpened(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	for _, held := range []viewport{{390, 844, 2, true}, {1440, 900, 2, false}} {
+		for _, navigate := range []bool{false, true} {
+			for _, detach := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%+v navigate=%t detach=%t", held, navigate, detach), func(t *testing.T) {
+					freshTab(t, d, url+"/")
+					openPageWindow(t, d, url+"/", nil)
+					opened := script(t, d, sizeAndRatio)
+					other := otherSession(t, d, d.page)
+					resizeAs(t, other, held.W, held.H, held.Ratio, held.Mobile)
+					anyStep(t, d)
+					wantView(t, d, held.W, held.H)
+					release(t, d, other, detach)
+					if navigate {
+						openPage(t, d, url+"/tall")
+					}
+					for range 2 {
+						anyStep(t, d)
+					}
+					wantScript(t, d, sizeAndRatio, opened)
+					_ = script(t, d, "window.resizeTo(700, 600)")
+					time.Sleep(300 * time.Millisecond)
+					wantScript(t, d, "innerWidth + ' ' + outerWidth", "700 700")
+					anyStep(t, d)
+					if w, _ := d.view(); w != 700 {
+						t.Errorf("the view is %d wide", w)
+					}
+				})
+			}
 		}
 	}
 }
