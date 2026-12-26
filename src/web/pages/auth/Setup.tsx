@@ -230,6 +230,9 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
 const endOf = (date: string, time: string): Date =>
   new Date(`${date}T${time === '' ? '23:59' : time}:59.999`)
 
+/** Whether a date field's value is a day a backup can be of: while a year is typed, a browser gives 0002, 0020, … and lets it pass 9999. */
+const isDay = (date: string): boolean => /^[2-9][0-9]{3}-/.test(date)
+
 function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
   const client = useApi()
   const form = useSubmission()
@@ -238,9 +241,8 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
   const [key, setKey] = useState<File | undefined>()
   const [date, setDate] = useState('')
   const [time, setTime] = useState('')
-  // The zone's name on the chosen day; a year past 9999 is not a day yet.
-  const day = endOf(date, '')
-  const zone = zoneName(Number.isNaN(day.getTime()) ? new Date() : day)
+  // The zone's name on the chosen day, or now until there is one.
+  const zone = zoneName(isDay(date) ? endOf(date, '') : new Date())
   const [progress, setProgress] = useState('')
   const check = (): Errors =>
     only({
@@ -250,7 +252,14 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
           ? 'Enter the backup’s git repository'
           : undefined,
       key: key == null ? 'Choose the backup key file' : undefined,
-      date: time !== '' && date === '' ? 'Choose the date too' : undefined,
+      date:
+        date === ''
+          ? time === ''
+            ? undefined
+            : 'Choose the date too'
+          : isDay(date)
+            ? undefined
+            : 'Enter a four-digit year, 2000 or later',
     })
   const blur = (field: string, value: string): void => {
     if (value === '') return
@@ -361,7 +370,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
             value={date}
             onChange={(value) => {
               setDate(value)
-              if (value !== '')
+              if (value !== '' || time === '')
                 form.setErrors((errors) => ({ ...errors, date: undefined }))
             }}
             help={`The newest backup of that day (${zone}) or before it; without one, the latest backup.`}
@@ -376,7 +385,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
             value={time}
             onChange={(value) => {
               setTime(value)
-              if (value === '')
+              if (value === '' && date === '')
                 form.setErrors((errors) => ({ ...errors, date: undefined }))
             }}
             help={`In ${zone}. The newest backup at or before this time of that day.`}

@@ -628,10 +628,35 @@ describe('First-run setup', () => {
       helps()
       change(date, '2026-07-04')
       helps()
-      // What a browser gives when a fifth digit is typed in the year.
-      change(date, '12026-07-04')
-      assert.equal(date.value, '12026-07-04')
-      helps()
+      // What a browser gives as a year is typed, and on its fifth digit.
+      for (const typed of ['0002', '0020', '0202', '2026', '12026']) {
+        change(date, `${typed}-07-04`)
+        assert.equal(date.value, `${typed}-07-04`)
+        helps()
+      }
+    })
+
+    it('refuses a year out of range at its field, until the date changes', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      const refused = (): boolean =>
+        screen.queryByText('Enter a four-digit year, 2000 or later') != null
+      for (const [year, next] of [
+        ['12026', '2026-12-20'],
+        ['0202', ''],
+        ['1999', '2000-01-01'],
+      ] as const) {
+        change(date, `${year}-12-20`)
+        await press('Restore')
+        assert(refused(), year)
+        assert.equal(document.activeElement, date)
+        assert.equal(date.getAttribute('aria-invalid'), 'true')
+        // Emptying the time does not mend the date.
+        change(time, '14:22')
+        change(time, '')
+        assert(refused(), year)
+        change(date, next)
+        assert(!refused(), next)
+      }
     })
 
     it('asks for the date of a time, until a date is chosen or the time is emptied', async () => {
