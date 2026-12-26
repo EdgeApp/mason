@@ -38,12 +38,15 @@ export function FieldFrame({
   help,
   error,
   helpMoves = false,
+  errorMoves = false,
   id,
   labelFor = true,
   children,
 }: Frame & {
   /** The help is words that change while it shows: they cross-fade, and what is below moves as they take more or fewer lines. */
   helpMoves?: boolean
+  /** The error can become another while it shows: it cross-fades in the same way. */
+  errorMoves?: boolean
   id?: string | undefined
   /** Whether the label names the control by `for` (not for a drop zone, which is its own label). */
   labelFor?: boolean
@@ -61,6 +64,12 @@ export function FieldFrame({
   const helpText = help != null && (
     <p className="m-field__help" id={helpId}>
       {help}
+    </p>
+  )
+  const errorText = (
+    <p className="m-field__error" id={errorId} role="alert">
+      <Icon name="error" />
+      {error}
     </p>
   )
   return (
@@ -83,10 +92,15 @@ export function FieldFrame({
         helpText
       )}
       <Reveal open={error != null}>
-        <p className="m-field__error" id={errorId} role="alert">
-          <Icon name="error" />
-          {error}
-        </p>
+        {errorMoves ? (
+          <Resize>
+            <div className="m-swap" key={error}>
+              {errorText}
+            </div>
+          </Resize>
+        ) : (
+          errorText
+        )}
       </Reveal>
     </div>
   )
@@ -228,9 +242,20 @@ export interface DateInputProps extends Frame {
   type?: 'date' | 'time'
   value: string
   onChange: (value: string) => void
+  /** A key was let go in it: a half-typed value changes without `onChange` (`halfTyped`). */
+  onKeyUp?: () => void
   id?: string
   name?: string
 }
+
+/**
+ * Whether the date or time field with this id holds only a part of one, or a
+ * day that its month lacks. A browser gives '' as its value then, as when it
+ * is empty, and sends no event while that stays so: ask on a submit.
+ */
+export const halfTyped = (id: string): boolean =>
+  (document.getElementById(id) as HTMLInputElement | null)?.validity
+    .badInput === true
 
 /**
  * A date or a time of day, with its format in the help (DESIGN-LANGUAGE.md
@@ -243,6 +268,7 @@ export function DateInput({
   error,
   value,
   onChange,
+  onKeyUp,
   type = 'date',
   id,
   name,
@@ -253,6 +279,7 @@ export function DateInput({
       optional={optional ?? false}
       help={help}
       helpMoves
+      errorMoves
       error={error}
       id={id}
     >
@@ -264,6 +291,7 @@ export function DateInput({
           type={type}
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
+          onKeyUp={onKeyUp}
           aria-invalid={described.invalid || undefined}
           aria-describedby={described.describedBy}
         />

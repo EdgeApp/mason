@@ -721,6 +721,100 @@ describe('First-run setup', () => {
       assert.equal(document.activeElement, date)
     })
 
+    /** Leaves a field half typed, or not: a browser then has no value, and says so in `validity` alone. */
+    const half = (field: HTMLInputElement, badInput: boolean): void => {
+      if (field.value !== '') change(field, '')
+      Object.defineProperty(field, 'validity', {
+        configurable: true,
+        value: { badInput },
+      })
+    }
+    const shown = (): Array<string | null> =>
+      screen
+        .queryAllByRole('alert')
+        // After its icon.
+        .map((alert) => alert.lastChild!.textContent)
+
+    it('refuses a half-typed time or date at its field, until it is whole or emptied', async () => {
+      const bodies: unknown[] = []
+      const { app, date, time } = await form(recording(bodies, 202, restored))
+      const wholeTime = 'Enter the whole time'
+      const wholeDate = 'Enter a complete, valid date'
+      change(date, '2026-12-24')
+      half(time, true)
+      assert.deepEqual(shown(), [])
+      await press('Restore')
+      assert.deepEqual(shown(), [wholeTime])
+      assert.equal(document.activeElement, time)
+      assert.equal(time.getAttribute('aria-invalid'), 'true')
+      // A key that leaves it half typed changes nothing; one that empties it does.
+      fireEvent.keyUp(time)
+      assert.deepEqual(shown(), [wholeTime])
+      half(time, false)
+      fireEvent.keyUp(time)
+      assert.deepEqual(shown(), [])
+      half(time, true)
+      await press('Restore')
+      assert.deepEqual(shown(), [wholeTime])
+      half(time, false)
+      change(time, '10:30')
+      assert.deepEqual(shown(), [])
+
+      // Without a time, a half-typed date would restore the latest backup.
+      change(time, '')
+      half(date, true)
+      await press('Restore')
+      assert.deepEqual(shown(), [wholeDate])
+      assert.equal(document.activeElement, date)
+      half(date, false)
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), [])
+
+      // A half-typed time asks for its date too.
+      half(time, true)
+      await press('Restore')
+      assert.deepEqual(shown(), ['Choose the date too', wholeTime])
+      assert.equal(document.activeElement, date)
+      half(time, false)
+      fireEvent.keyUp(time)
+      assert.deepEqual(shown(), [])
+      assert.equal(bodies.length, 0)
+
+      change(date, '2026-12-24')
+      change(time, '10:30')
+      await press('Restore')
+      await until(() => app.left.length > 0, 'the restore')
+      assert.equal(
+        (bodies[0] as { date: string }).date,
+        '2026-12-24T18:30:59.999Z',
+      )
+    })
+
+    it('says what is wrong with the date now, once an error shows', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      change(time, '14:22')
+      change(date, '0202-12-24')
+      await press('Restore')
+      assert.deepEqual(shown(), ['Enter a four-digit year, 2000 or later'])
+      // A key that changes nothing, as Tab on its way in, leaves it.
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), ['Enter a four-digit year, 2000 or later'])
+      half(date, true)
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), ['Enter a complete, valid date'])
+      half(date, false)
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), ['Choose the date too'])
+      assert.equal(date.getAttribute('aria-invalid'), 'true')
+      change(date, '2026-12-24')
+      assert.deepEqual(shown(), [])
+      // Emptied at once, as by a browser's own clear button.
+      change(date, '12026-12-24')
+      await press('Restore')
+      change(date, '')
+      assert.deepEqual(shown(), ['Choose the date too'])
+    })
+
     it('shows a refusal’s times in that zone', async () => {
       const [asked, oldest] = [
         '2025-01-02T07:59:59.999Z',

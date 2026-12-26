@@ -29,6 +29,7 @@ import {
   DateInput,
   FileInput,
   FormError,
+  halfTyped,
   PasswordInput,
   TextInput,
 } from '../../ui/Field.js'
@@ -233,6 +234,20 @@ const endOf = (date: string, time: string): Date =>
 /** Whether a date field's value is a day a backup can be of: while a year is typed, a browser gives 0002, 0020, … and lets it pass 9999. */
 const isDay = (date: string): boolean => /^[2-9][0-9]{3}-/.test(date)
 
+/** What is wrong with the restore's date, beside its time. */
+const dateProblem = (date: string, time: string): string | undefined => {
+  if (halfTyped('restore-date')) return 'Enter a complete, valid date'
+  if (date !== '')
+    return isDay(date) ? undefined : 'Enter a four-digit year, 2000 or later'
+  return time === '' && !halfTyped('restore-time')
+    ? undefined
+    : 'Choose the date too'
+}
+
+/** What is wrong with the restore's time: left out in silence, a half-typed one would restore another backup. */
+const timeProblem = (): string | undefined =>
+  halfTyped('restore-time') ? 'Enter the whole time' : undefined
+
 function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
   const client = useApi()
   const form = useSubmission()
@@ -254,15 +269,28 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
           ? 'Enter the backup’s git repository'
           : undefined,
       key: key == null ? 'Choose the backup key file' : undefined,
-      date:
-        date === ''
-          ? time === ''
-            ? undefined
-            : 'Choose the date too'
-          : isDay(date)
-            ? undefined
-            : 'Enter a four-digit year, 2000 or later',
+      date: dateProblem(date, time),
+      time: timeProblem(),
     })
+  /**
+   * After an edit of the date or the time, sets the errors that show to what
+   * is wrong now, and adds none. `changed`: the date did, and while its year
+   * is typed it is not told that it is out of range.
+   */
+  const recheck = (date: string, time: string, changed = false): void => {
+    const now = { date: dateProblem(date, time), time: timeProblem() }
+    form.setErrors((errors) => {
+      if (errors.date == null && errors.time == null) return errors
+      return {
+        ...errors,
+        date:
+          errors.date == null || (changed && date !== '')
+            ? undefined
+            : now.date,
+        time: errors.time == null ? undefined : now.time,
+      }
+    })
+  }
   const blur = (field: string, value: string): void => {
     if (value === '') return
     // A submit that moves the focus has just set the others.
@@ -279,6 +307,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
         ['repository', 'restore-repository'],
         ['key', 'restore-key'],
         ['date', 'restore-date'],
+        ['time', 'restore-time'],
       ])
     )
       return
@@ -372,9 +401,9 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
             value={date}
             onChange={(value) => {
               setDate(value)
-              if (value !== '' || time === '')
-                form.setErrors((errors) => ({ ...errors, date: undefined }))
+              recheck(value, time, true)
             }}
+            onKeyUp={() => recheck(date, time)}
             help={`The newest backup of that day (${zoneAt('')}) or before it; without one, the latest backup.`}
             error={form.errors.date}
           />
@@ -387,10 +416,11 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
             value={time}
             onChange={(value) => {
               setTime(value)
-              if (value === '' && date === '')
-                form.setErrors((errors) => ({ ...errors, date: undefined }))
+              recheck(date, value)
             }}
+            onKeyUp={() => recheck(date, time)}
             help={`In ${zoneAt(time)}. The newest backup at or before this time of that day.`}
+            error={form.errors.time}
           />
           <Reveal open={form.failure != null}>
             <FormError ref={form.failureRef}>{form.failure}</FormError>
