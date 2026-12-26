@@ -1914,6 +1914,22 @@ const refusedFilter = (error: unknown): boolean =>
 const refusedObjects = (error: unknown): boolean =>
   /unadvertised object|not our ref/.test(gitText(error))
 
+/**
+ * Whether a clone holds any file, as from a server that ignored its filter.
+ * It lists what the clone holds, which fetches nothing and walks no tree.
+ */
+const holdsFiles = async (
+  g: (...args: string[]) => Promise<string>,
+): Promise<boolean> =>
+  /^blob$/m.test(
+    await g(
+      'cat-file',
+      '--batch-all-objects',
+      '--unordered',
+      '--batch-check=%(objecttype)',
+    ),
+  )
+
 /** Reads one file of the split backup in `dir`. */
 function partFile(dir: string, name: string): Buffer {
   try {
@@ -2087,6 +2103,26 @@ export async function restoreBackup(options: {
         rmSync(file)
       }
     }
+    /**
+     * Replaces the clone with a repository of one commit and all its files.
+     * It names that commit alone: a filtered clone names each file it lacks,
+     * and git's own work for that grows with the square of their number.
+     */
+    const fetchWhole = async (commit: string): Promise<void> => {
+      rmSync(repo, { recursive: true, force: true })
+      const format = commit.length === 64 ? ['--object-format=sha256'] : []
+      await git(['init', '-q', ...format, 'repo'], { cwd: work, env })
+      await g(
+        'fetch',
+        '-q',
+        '--no-tags',
+        '--depth',
+        '1',
+        '--',
+        repository,
+        commit,
+      )
+    }
     /** Clones the branch and writes out the files of the backup to restore. */
     const fetchFiles = async (...filter: string[]): Promise<FoundBackup> => {
       rmSync(repo, { recursive: true, force: true })
@@ -2110,12 +2146,16 @@ export async function restoreBackup(options: {
         { cwd: work, env },
       )
       const found = await findBackup(g, time, filter, madeAt)
-      // A directory's files are fetched together this way; `checkout` would
-      // ask for each by itself.
-      if (found.place.endsWith('.enc'))
+      if (found.place.endsWith('.enc')) {
         await g('checkout', '-q', found.commit, '--', found.place)
-      else
-        await g('read-tree', '--reset', '-u', `${found.commit}:${found.place}`)
+        return found
+      }
+      // A backup at the root is all its commit holds. An earlier version's
+      // directory is about a thousand files beside others: `read-tree`
+      // fetches those together, where `checkout` would ask for each by itself.
+      if (found.place === '' && filter.length > 0 && !(await holdsFiles(g)))
+        await fetchWhole(found.commit)
+      await g('read-tree', '--reset', '-u', `${found.commit}:${found.place}`)
       return found
     }
     /**
