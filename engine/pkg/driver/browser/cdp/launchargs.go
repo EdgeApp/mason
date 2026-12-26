@@ -48,25 +48,30 @@ func CheckLaunchArgs(args []string) error {
 			return errors.New("browser argument --headless is set by the driver: show the window with --headed or extra.headed")
 		case slices.Contains(ownedLaunchFlags, name), strings.HasPrefix(name, "rod-"): // rod-: the launcher's own settings
 			return fmt.Errorf("browser argument --%s is set by the driver", name)
-		case featureList(name) && !strings.Contains(arg, "="):
-			return fmt.Errorf("browser argument --%s needs a list of features", name)
+		case listFlag(name) && !strings.Contains(arg, "="):
+			return fmt.Errorf("browser argument --%s needs a list", name)
 		}
 	}
 	return nil
 }
 
-// featureList reports whether a flag holds a list that the launcher has
-// entries of its own in.
-func featureList(name string) bool { return name == "enable-features" || name == "disable-features" }
+// listFlag reports whether a flag holds a comma-separated list that the
+// driver has entries of its own in: features, and the Blink settings that give
+// headless Chrome on Linux a mouse (finePointerSettings).
+func listFlag(name string) bool {
+	return name == "enable-features" || name == "disable-features" || name == "blink-settings"
+}
 
 // applyLaunchArgs gives l the flags args name, which CheckLaunchArgs has
-// passed. A feature list is added to the launcher's own; any other flag
-// replaces the launcher's.
+// passed. A list is added to the launcher's own, whose entries a later one
+// overrides; any other flag replaces the launcher's. Chrome's flags are in
+// lower case, and names are taken so.
 func applyLaunchArgs(l *launcher.Launcher, args []string) *launcher.Launcher {
 	for _, arg := range args {
 		name, value, hasValue := strings.Cut(strings.TrimPrefix(arg, "--"), "=")
+		name = strings.ToLower(name)
 		switch {
-		case featureList(name):
+		case listFlag(name):
 			l = l.Append(flags.Flag(name), strings.Split(value, ",")...)
 		case hasValue:
 			l = l.Set(flags.Flag(name), value)
