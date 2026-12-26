@@ -4478,6 +4478,90 @@ describe('Restores of split and whole-file backups', function () {
     config('uploadpackfilter.allow', 'true')
     config('uploadpackfilter.blob:none.allow', 'true')
 
+    // A server that offers `--depth` alone: git asks it for neither of the
+    // others, and every commit comes, with the filter it takes.
+    const server = path.join(rig.dir, 'depth-only.mjs')
+    writeFileSync(
+      server,
+      `import { spawn } from 'node:child_process'
+const hidden = process.argv[2].split(',')
+const git = spawn('git', ['upload-pack', process.argv.at(-1)], {
+  stdio: ['inherit', 'pipe', 'inherit'],
+})
+let first = true
+git.stdout.on('data', (bytes) => {
+  // Each name keeps its length, which the line's own counts.
+  let text = bytes.toString('latin1')
+  if (first)
+    for (const name of hidden)
+      text = text.replace(' ' + name + ' ', ' ' + 'x'.repeat(name.length) + ' ')
+  first = false
+  process.stdout.write(Buffer.from(text, 'latin1'))
+})
+git.on('close', (code) => { process.exitCode = code })
+`,
+    )
+    const hiding = (...names: string[]): Record<string, string> => ({
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'protocol.version',
+      GIT_CONFIG_VALUE_0: '0',
+      GIT_CONFIG_KEY_1: 'remote.origin.uploadpack',
+      GIT_CONFIG_VALUE_1: `'${process.execPath}' '${server}' ${names.join(',')}`,
+    })
+    /** How far each fetch from the branch asked to reach. */
+    const reaches = (seen: Seen): string[] =>
+      seen.calls
+        .filter(
+          ([verb, ...args]) => verb === 'fetch' && args.includes('origin'),
+        )
+        .map((args) => args[3]!.replace(/=.*/, ''))
+    const everything = [...commits].reverse()
+    for (const [names, asked] of [
+      [
+        ['deepen-since', 'deepen-relative'],
+        ['--shallow-since', '--unshallow'],
+      ],
+      [['deepen-relative'], ['--shallow-since', '--deepen', '--unshallow']],
+    ] as const) {
+      const plain = await restore(date, hiding(...names))
+      assert.deepEqual(plain.commits, everything, names[0])
+      // The filtered clone's first fetch asks for the head's listing, which
+      // v0 refuses.
+      assert.deepEqual(clones(plain), ['tree:0', ''], names[0])
+      assert.deepEqual(reaches(plain), ['--shallow-since', ...asked], names[0])
+      // One that gives any object it is asked for sends the commits alone.
+      config('uploadpack.allowAnySHA1InWant', 'true')
+      const seen = await restore(date, hiding(...names))
+      config('uploadpack.allowAnySHA1InWant', 'false')
+      assert.deepEqual(seen.commits, everything, names[0])
+      assert.deepEqual(clones(seen), ['tree:0'], names[0])
+      assert.deepEqual(reaches(seen), asked, names[0])
+      same(seen.blobs, blobsOf([commits[wanted]!]), names[0])
+    }
+    // A time before the first commit may leave none to fetch.
+    const two = new Rig()
+    for (const [at, name] of [
+      [NOON, 'first'],
+      [NOON + DAY, 'second'],
+    ] as const)
+      await two.backup(at, name)
+    await assert.rejects(
+      restoreBackup({
+        repository: `file://${two.branch.bare}`,
+        branch: two.branch.branch,
+        key: formatBackupKey(two.key),
+        date: '2026-10-04',
+        target: two.target,
+        scratch: two.scratch,
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          ...hiding('deepen-relative'),
+        },
+      }),
+      /^Error: No backup on or before 2026-10-04T/,
+    )
+
     // An administrator's git config may name a clone's remote.
     await restore(date, {
       GIT_CONFIG_COUNT: '1',

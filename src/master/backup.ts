@@ -1806,10 +1806,11 @@ type MadeAt = (commit: string, place: string) => Promise<number>
 /**
  * The newest backup of a shallow clone's branch or, with a time, the newest
  * at or before it: only the commits from that time on, and the one before
- * them, are fetched. Where the clock stepped back, the later in the history
- * is the newer. A branch that starts later than the time may still hold it:
- * a master before this layout began each month with one commit that carried
- * the days before it in `daily/`.
+ * them, are fetched, or all of them where the server cannot choose by time.
+ * Where the clock stepped back, the later in the history is the newer. A
+ * branch that starts later than the time may still hold it: a master before
+ * this layout began each month with one commit that carried the days before
+ * it in `daily/`.
  */
 async function findBackup(
   g: (...args: string[]) => Promise<string>,
@@ -1828,8 +1829,17 @@ async function findBackup(
   let found = await read('HEAD')
   if (time != null && found.time > time) {
     const seconds = Math.max(GIT_OLDEST, Math.floor(time / 1000))
-    for (const reach of [`--shallow-since=${seconds}`, '--deepen=1'])
+    const fetch = async (reach: string): Promise<void> => {
       await g('fetch', '-q', '--no-tags', reach, ...filter, 'origin')
+    }
+    try {
+      await fetch(`--shallow-since=${seconds}`)
+      await fetch('--deepen=1')
+    } catch (error) {
+      if (!refusedReach(error)) throw error
+      // Git refuses to unshallow a clone that already has every commit.
+      if (await isShallow(g)) await fetch('--unshallow')
+    }
     const commit = (
       await g('rev-list', '-1', `--min-age=${seconds}`, 'HEAD')
     ).trim()
@@ -1928,6 +1938,19 @@ const refusedFilter = (error: unknown): boolean =>
  */
 const refusedObjects = (error: unknown): boolean =>
   /unadvertised object|not our ref/.test(gitText(error))
+
+/**
+ * Whether the server cannot send commits by time, or a number of them before
+ * those a clone has; one that offers only `--depth` still sends them all.
+ */
+const refusedReach = (error: unknown): boolean =>
+  /does not support --(shallow-since|deepen)\b/.test(gitText(error))
+
+/** Whether a clone lacks commits of its branch. */
+const isShallow = async (
+  g: (...args: string[]) => Promise<string>,
+): Promise<boolean> =>
+  (await g('rev-parse', '--is-shallow-repository')).trim() === 'true'
 
 /**
  * Whether a clone holds any file, as from a server that ignored its filter.

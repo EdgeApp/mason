@@ -3262,7 +3262,7 @@ restore with a `date` fetches only the commits from that time on, and only
 that backup's files. A repository that allows `blob:none` and not `tree` sends
 those commits' directory listings too. One that does not allow partial clone
 (section 11), or is reached over git's protocol v0, sends every version of the
-files since then instead.
+files since then instead. One that cannot send commits by date sends them all.
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not
