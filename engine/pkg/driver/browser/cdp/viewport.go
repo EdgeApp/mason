@@ -96,10 +96,25 @@ type sentMetrics struct {
 type tabView struct {
 	sent    *sentMetrics // what the tab holds from this session, nil for none
 	adopted bool         // sent is another client's size
-	unsure  bool         // the last send had no answer
+	unsure  bool         // this session's metrics may not be sent: an answer is missing, or they were refused
+	tried   *viewport    // the metrics last given to the browser, answered or not
+	refused *refusal     // a resize the page did not take in time, to be undone
 	restore bool         // a capture did not put sent back
 	window  pageSize     // the real window's outer size, zero until known
 	frame   *pageSize    // outer less inner, nil on a tab the driver never sized
+}
+
+// heldMetrics are the metrics a tab held at one time, nil for none.
+type heldMetrics struct {
+	sent    *sentMetrics
+	adopted bool
+}
+
+// refusal is a resize that failed: what the tab held before it, and the
+// last size it asked for, which the page may still take.
+type refusal struct {
+	before heldMetrics
+	size   viewport
 }
 
 // view is the current view's size: the page's, as last followed.
@@ -200,15 +215,15 @@ func parseView(res *proto.RuntimeEvaluateResult) (viewReading, error) {
 		screenW: v[8].Int(), screenH: v[9].Int(),
 		orientation: proto.EmulationScreenOrientation{Type: orientationTypes[v[10].Str()], Angle: v[11].Int()},
 	}
-	// A mobile page laid out wider than its screen reports the layout's
-	// width as innerWidth: its visual viewport at scale 1 is the screen's.
+	// innerWidth is a desktop page's width at any zoom, scrollbars included.
+	// A mobile page's is its layout's, which may be wider than the screen at
+	// any page scale. Its visual viewport times the scale is the emulated
+	// size, which is then the outer size too, give or take a pixel.
 	r.W, r.H = r.innerW, r.innerH
-	if scale := v[7].Num(); scale > 0 && math.Abs(scale-1) > 1e-6 {
-		r.W, r.H = int(math.Round(v[5].Num()*scale)), int(math.Round(v[6].Num()*scale))
-		// The scaled size may be a pixel off the emulated one.
-		if withinOne(r.W, r.outerW) && withinOne(r.H, r.outerH) {
-			r.W, r.H = r.outerW, r.outerH
-		}
+	scaled := func(n float64) int { return int(math.Round(n * v[7].Num())) }
+	w, h := scaled(v[5].Num()), scaled(v[6].Num())
+	if (w != r.innerW || h != r.innerH) && withinOne(w, r.outerW) && withinOne(h, r.outerH) {
+		r.W, r.H = r.outerW, r.outerH
 	}
 	if r.W <= 0 || r.H <= 0 || r.ratio <= 0 {
 		return viewReading{}, none
@@ -313,11 +328,11 @@ func (r viewReading) asRead(mobile bool) sentMetrics {
 // send gives a tab metrics. One with no answer is not recorded, so the next
 // follow sends it again.
 func (tab *tabView) send(ctx context.Context, page *rod.Page, m sentMetrics, adopted bool) error {
-	tab.unsure = true
+	tab.unsure, tab.tried = true, &m.viewport
 	if err := m.override().Call(page.Context(ctx)); err != nil {
 		return err
 	}
-	tab.unsure, tab.restore, tab.sent, tab.adopted = false, false, &m, adopted
+	tab.unsure, tab.restore, tab.refused, tab.sent, tab.adopted = false, false, nil, &m, adopted
 	return nil
 }
 
@@ -327,8 +342,50 @@ func (tab *tabView) clear(ctx context.Context, page *rod.Page) error {
 	if err := (proto.EmulationClearDeviceMetricsOverride{}).Call(page.Context(ctx)); err != nil {
 		return err
 	}
-	tab.unsure, tab.restore, tab.sent, tab.adopted = false, false, nil, false
+	tab.unsure, tab.restore, tab.refused, tab.sent, tab.adopted = false, false, nil, nil, false
 	return nil
+}
+
+// refuse notes that a resize failed on a tab that held before. The page may
+// still take the size later, once it is free, so takeBack undoes it then.
+func (tab *tabView) refuse(before heldMetrics) {
+	if tab.tried == nil || !tab.unsure && tab.sent == before.sent {
+		return // nothing of the resize was left on the tab
+	}
+	tab.sent, tab.adopted = before.sent, before.adopted
+	tab.unsure, tab.refused = true, &refusal{before, *tab.tried}
+}
+
+// takeBack gives a tab whose last resize failed what it held before, when r
+// shows the page at the size of that resize or still at the one before, and
+// answers what the page then reports. At any other size another client has
+// resized the page or let go of it, which followLocked handles. followMu is
+// held.
+func (d *Driver) takeBack(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (viewReading, error) {
+	at := func(v viewport) bool { return v.W == r.W && v.H == r.H && d.sameRatio(v.Ratio, r.ratio) }
+	before, tried := tab.refused.before, tab.refused.size
+	if !at(tried) && (before.sent == nil || !at(before.sent.viewport)) {
+		return r, nil
+	}
+	if before.sent != nil {
+		m := *before.sent
+		if err := tab.send(ctx, page, m, before.adopted); err != nil {
+			return r, err
+		}
+		return waitView(ctx, page, func(r viewReading) bool { return r.W == m.W && r.H == m.H })
+	}
+	// A window the page opened falls to its own size, which may be the one
+	// that was tried.
+	if err := tab.clear(ctx, page); err != nil {
+		return r, err
+	}
+	settle, cancel := context.WithTimeout(ctx, viewportSettle)
+	defer cancel()
+	now, err := waitView(settle, page, func(r viewReading) bool { return r.W != tried.W || r.H != tried.H })
+	if err != nil && now.W == 0 {
+		return r, err
+	}
+	return now, nil
 }
 
 // firstView learns, on the first tab and before any metrics are sent, the
@@ -417,11 +474,16 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	if err != nil {
 		return err
 	}
+	if tab.refused != nil {
+		if r, err = d.takeBack(ctx, page, tab, r); err != nil {
+			return err
+		}
+	}
 	mobile := d.isMobile(tab, r)
 	is := func(v viewport) bool {
 		return v.W == r.W && v.H == r.H && v.Mobile == mobile && d.sameRatio(v.Ratio, r.ratio)
 	}
-	asSent := tab.sent != nil && is(tab.sent.viewport) &&
+	asSent := tab.refused == nil && tab.sent != nil && is(tab.sent.viewport) &&
 		(!tab.adopted || tab.sent.screenW == r.screenW && tab.sent.screenH == r.screenH)
 	own := sentMetrics{viewport: d.own}
 
@@ -429,7 +491,7 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	case tab.frame == nil:
 		// A window the page opened itself keeps its size. Metrics go to it
 		// only where a capture would otherwise differ from the page.
-		if !asSent && (tab.sent != nil || mobile || !d.sameRatio(r.ratio, 0)) {
+		if !asSent && (tab.refused != nil || tab.sent != nil || mobile || !d.sameRatio(r.ratio, 0)) {
 			if err := tab.send(ctx, page, r.asRead(mobile), true); err != nil {
 				return err
 			}
@@ -655,8 +717,8 @@ func (d *Driver) measureFrame(ctx context.Context, page *rod.Page, tab *tabView)
 
 // setOwn resizes the current page to v and makes it the session's own
 // viewport. When the page does not take it, the session keeps the one it
-// had.
-func (d *Driver) setOwn(v viewport) error {
+// had, and the next follow gives the page back what it held.
+func (d *Driver) setOwn(v viewport) (err error) {
 	page := d.page
 	ctx, cancel := context.WithTimeout(page.GetContext(), viewportReadWait)
 	defer cancel()
@@ -665,6 +727,12 @@ func (d *Driver) setOwn(v viewport) error {
 	}
 	defer d.unlockFollow()
 	tab := d.tabOf(ctx, page)
+	before := heldMetrics{tab.sent, tab.adopted}
+	defer func() {
+		if err != nil {
+			tab.refuse(before)
+		}
+	}()
 	frame := tab.frame
 	if frame == nil {
 		f, err := d.measureFrame(ctx, page, tab)

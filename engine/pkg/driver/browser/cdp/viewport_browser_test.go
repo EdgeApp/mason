@@ -41,15 +41,22 @@ screen.orientation.addEventListener('change', () => events.push('orientation'));
 
 const deviceWidth = `<meta name="viewport" content="width=device-width">`
 
+// initialScale is the usual tag. A page wider than the screen then reports a
+// page scale of 1 beside a layout wider than the screen.
+const initialScale = `<meta name="viewport" content="width=device-width,initial-scale=1">`
+
 // viewportServer serves viewportPage: / fits, /tall is 3000 px high, /wide
-// has no viewport meta tag and /scroll shows scrollbars.
+// has no viewport meta tag, /over400 and /over2500 have content that wide,
+// and /scroll shows scrollbars.
 func viewportServer(t *testing.T) string {
 	t.Helper()
 	pages := map[string]string{
-		"/":       fmt.Sprintf(viewportPage, deviceWidth, `<p id="p">Page</p>`),
-		"/tall":   fmt.Sprintf(viewportPage, deviceWidth, `<div style="height:3000px"><p id="p">Tall</p><div id="mark" style="position:absolute;top:2500px;left:20px;width:100px;height:40px;background:#c33">Mark</div></div>`),
-		"/wide":   fmt.Sprintf(viewportPage, "", `<p id="p">No meta</p>`),
-		"/scroll": fmt.Sprintf(viewportPage, `<style>html{overflow:scroll}::-webkit-scrollbar{width:15px;height:15px}</style>`, `<p id="p">Bars</p>`),
+		"/":         fmt.Sprintf(viewportPage, deviceWidth, `<p id="p">Page</p>`),
+		"/tall":     fmt.Sprintf(viewportPage, deviceWidth, `<div style="height:3000px"><p id="p">Tall</p><div id="mark" style="position:absolute;top:2500px;left:20px;width:100px;height:40px;background:#c33">Mark</div></div>`),
+		"/wide":     fmt.Sprintf(viewportPage, "", `<p id="p">No meta</p>`),
+		"/over400":  fmt.Sprintf(viewportPage, initialScale, `<div style="width:400px;height:50px">Over</div>`),
+		"/over2500": fmt.Sprintf(viewportPage, initialScale, `<div style="width:2500px;height:50px">Over</div>`),
+		"/scroll":   fmt.Sprintf(viewportPage, `<style>html{overflow:scroll}::-webkit-scrollbar{width:15px;height:15px}</style>`, `<p id="p">Bars</p>`),
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/file" {
@@ -179,6 +186,11 @@ func anyStep(t *testing.T, d *Driver) {
 func freshTab(t *testing.T, d *Driver, url string) {
 	t.Helper()
 	mustOK(t, "openTab", d.Execute(&flow.OpenTabStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenTab}, URL: url}))
+}
+
+func openPage(t *testing.T, d *Driver, url string) {
+	t.Helper()
+	mustOK(t, "openLink", d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url}))
 }
 
 // ownViewport resizes the session itself.
@@ -381,6 +393,35 @@ func TestViewport_CapturesKeepThePagesLayout(t *testing.T) {
 		anyStep(t, d)
 		wantView(t, d, 390, 844)
 		wantScript(t, d, "innerWidth", "980")
+	})
+	t.Run("mobile with content wider than the screen", func(t *testing.T) {
+		freshTab(t, d, url+"/")
+		resizeAs(t, otherSession(t, d, d.page), 390, 844, 3, true)
+		anyStep(t, d)
+		openPage(t, d, url+"/over400")
+		for range 2 {
+			anyStep(t, d)
+			wantView(t, d, 390, 844)
+			wantScript(t, d, "outerWidth + ' ' + innerWidth + ' ' + matchMedia('(max-width: 399px)').matches", "390 400 true")
+		}
+		wantPNG(t, d, "1170x2532")
+	})
+	t.Run("a zoomed page with a scrollbar", func(t *testing.T) {
+		freshTab(t, d, url+"/tall")
+		other := otherSession(t, d, d.page)
+		resizeAs(t, other, 1000, 700, 1, false)
+		anyStep(t, d)
+		for _, scale := range []float64{2, 1} {
+			if err := (proto.EmulationSetPageScaleFactor{PageScaleFactor: scale}).Call(other); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			for range 2 {
+				anyStep(t, d)
+				wantView(t, d, 1000, 700)
+				wantScript(t, d, sizeAndRatio, "1000x700 r1")
+			}
+		}
 	})
 	t.Run("scrollbars", func(t *testing.T) {
 		freshTab(t, d, url+"/scroll")
