@@ -1345,16 +1345,20 @@ the same page (a test harness's own CDP session, say) can resize it with
   nothing (a locked screen), a size it had before.
 - A new size is taken for the other client's once it has stayed for 0.2 s and
   the page has drawn, so the first command after a resize takes that much
-  longer (up to 0.7 s in a window that draws nothing). Before a command
-  that leaves the page, and for a tab just switched to, only the points'
-  bounds follow at once.
+  longer (up to 0.7 s on a page that draws nothing: a tab behind another, or
+  a headed window on a locked screen). For a tab just switched to, only the
+  points' bounds follow at once.
+- A size the other client let go of does not stay on the next document, also
+  when it lets go while the page is being left. The first command after that
+  gives the page the session's own viewport.
 - Points, swipes and scrolls are in the page's own CSS pixels. A mobile page
   without a viewport meta tag, laid out 980 pixels wide on a 390 pixel
   screen, takes `x` up to 980, and so does a page the browser has zoomed. The
   browser's zoom is not taken for a resize.
 - A tab `openTab` makes has the session's own viewport. A window the page
   opened itself keeps the size it opened with until `setOrientation`, whose
-  sides are then the session's.
+  sides are then the session's. Let go by another client, it is back at its
+  window's size.
 - `GET /v1/devices/{id}/state` (its `orientation`) and `…/info` (its screen
   size) do not read the page: they answer what the last command found.
 - Commands that do not need the page's size (cookies, location,
@@ -1363,14 +1367,16 @@ the same page (a test harness's own CDP session, say) can resize it with
   the read within 2 s, or 0.1 s before a command that leaves it, does not
   fail the command: it runs with the last size known.
 
-Three cases cannot be told apart from others. A mobile layout of precisely the
+Some cases cannot be told apart from others. A mobile layout of precisely the
 window's outer size is followed as a desktop one. When the other client lets
 go of a desktop size that is precisely the content size of the browser's
 window, at the display's own pixel ratio, nothing changes on the page, and it
-keeps that size. And in a headed window that
-draws nothing, a desktop size at the display's own pixel ratio is taken for
-the other client having let go when that client set it with
-`dontSetVisibleSize`, or when the window itself was resized since.
+keeps that size. And on a page that draws nothing, a desktop size at the
+display's own pixel ratio is taken for the other client having let go when it
+is precisely that content size, when that client set it with
+`dontSetVisibleSize`, or when the window itself was resized since. When a
+window is resized while a client lets go of its page and the page goes to
+another document, the page keeps that client's size until it is resized.
 
 A [recording or a stream](streaming.md#the-browsers-stream) that is running
 keeps the frame size it started with.

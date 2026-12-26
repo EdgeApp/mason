@@ -58,6 +58,18 @@ type fakeView struct {
 	page     []any         // the page's whole answer to a read, when set
 	between  []fakeMetrics // shown one read each once metrics are cleared
 	lost     int           // metrics this high are taken and never answered
+	doc      int           // the document, counted
+}
+
+// load is a new document: it takes the metrics this session last sent, when
+// no other client's are in force, and the browser's view stays as it is.
+func (f *fakeView) load() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.doc++
+	if f.force == nil {
+		f.force = f.last
+	}
 }
 
 // view is the size of the browser's view. mu is held.
@@ -140,7 +152,7 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 		}
 		w, h, z := size.w, size.h, or1(f.zoom)
 		inner := func(n int) int { return int(float64(n) / z) }
-		return answer([]any{w, h, ow, oh, ratio, float64(w) / z, float64(h) / z, z, 800, 600, "landscape-primary", 0, false, inner(w), inner(h), false})
+		return answer([]any{w, h, ow, oh, ratio, float64(w) / z, float64(h) / z, z, 800, 600, "landscape-primary", 0, false, inner(w), inner(h), false, 1000 + f.doc})
 	case "Emulation.setVisibleSize":
 		raw, _ := json.Marshal(params)
 		var m fakeMetrics
@@ -381,8 +393,24 @@ func TestFollowViewport_AWindowThePageOpened(t *testing.T) {
 	wantCalls(t, f, "set 390x844 r3 mtrue")
 	f.other(nil)
 	d.follow(d.page, time.Second)
-	wantCalls(t, f, "set 756x469 r1 mfalse")
+	wantCalls(t, f, "clear") // nothing of this session's pins the window
 	wantView(t, d, 756, 469)
+	f.with(func() { f.win = pageSize{900, 687} })
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	wantView(t, d, 900, 600)
+
+	// Let go before a new document, and changed to another size.
+	f.other(&fakeMetrics{390, 844, 3, true})
+	d.follow(d.page, time.Second)
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "set 390x844 r3 mtrue; set 1440x900 r1 mfalse")
+	f.other(nil)
+	f.load()
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "clear")
+	wantView(t, d, 900, 600)
 }
 
 // F17: a page as large as its window is not taken for a mobile one, with or
@@ -421,7 +449,9 @@ func TestFollowViewport_TheWindowsOwnSize(t *testing.T) {
 // F13: a page that does not answer, and metrics the browser refuses, leave
 // the step to run with the last view.
 func TestFollowViewport_NeverFailsAStep(t *testing.T) {
-	shortReads(t, 50*time.Millisecond, 20*time.Millisecond)
+	// Long beside the settling time viewDriver sets, so that a busy machine
+	// does not end a follow the page answers.
+	shortReads(t, time.Second, 200*time.Millisecond)
 	f := chromeWindow()
 	d := viewDriver(t, f, phone)
 	tap := func(point string) *core.CommandResult {
@@ -443,7 +473,8 @@ func TestFollowViewport_NeverFailsAStep(t *testing.T) {
 
 	// A wait that ends by itself is not a stall for the missed read.
 	f.with(func() { f.silent = true })
-	d.config.StallTimeout = 20 * time.Millisecond
+	// The read alone takes longer than the stall limit.
+	d.config.StallTimeout = viewportReadWait / 2
 	mustOK(t, "a tap on a silent page", tap("300, 100"))
 	if name := d.stuckName(); name != "" {
 		t.Errorf("%s is stuck", name)
@@ -498,7 +529,7 @@ func TestViewportFollow_WhichStepsRead(t *testing.T) {
 // A step that leaves a page that missed its read follows once more after
 // it, when it succeeded.
 func TestFollowForStep_ReadsAgainAfterAMissedLeave(t *testing.T) {
-	shortReads(t, 100*time.Millisecond, 20*time.Millisecond)
+	shortReads(t, time.Second, 200*time.Millisecond)
 	f := chromeWindow()
 	d := viewDriver(t, f, phone)
 	f.other(&fakeMetrics{W: 1440, H: 900})
@@ -508,6 +539,19 @@ func TestFollowForStep_ReadsAgainAfterAMissedLeave(t *testing.T) {
 	after(&core.CommandResult{Success: false})
 	wantView(t, d, 390, 844)
 	after(&core.CommandResult{Success: true})
+	wantView(t, d, 1440, 900)
+}
+
+// A step that leaves a page whose size has just changed waits until it is
+// clear whose it is.
+func TestFollowForStep_SettlesBeforeALeave(t *testing.T) {
+	shortReads(t, 2*time.Second, 50*time.Millisecond)
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	viewportSettle = 200 * time.Millisecond
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	d.followForStep(&flow.OpenLinkStep{})
+	wantCalls(t, f, "set 1440x900 r1 mfalse")
 	wantView(t, d, 1440, 900)
 }
 
@@ -775,6 +819,132 @@ func TestFollowViewport_APageThatDrawsNothing(t *testing.T) {
 	}
 }
 
+// A page behind another tab falls to its window's size once it is let go, and
+// takes no size from its view. A client may hold such a page too.
+func TestFollowViewport_AHiddenPageAtItsWindowsSize(t *testing.T) {
+	for _, adopted := range []bool{false, true} {
+		f := chromeWindow()
+		d := viewDriver(t, f, phone)
+		f.other(&fakeMetrics{W: 1440, H: 900})
+		if adopted {
+			d.follow(d.page, time.Second)
+		}
+		f.with(func() { f.still = pageSize{756, 469} })
+		f.other(nil)
+		f.take()
+		settle := viewportSettle
+		viewportSettle = time.Second
+		d.follow(d.page, 60*time.Millisecond) // too short, as switchTab's may be
+		viewportSettle = settle
+		d.follow(d.page, time.Second)
+		wantCalls(t, f, "clear; clear; set 390x844 r0 mfalse")
+		wantView(t, d, 390, 844)
+	}
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.with(func() { f.still = pageSize{700, 420} })
+	f.other(&fakeMetrics{W: 700, H: 420})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "clear; set 700x420 r1 mfalse")
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	wantView(t, d, 700, 420)
+}
+
+// A follow that ends too early leaves what tells that the page was let go: a
+// view that is not at its size.
+func TestFollowViewport_UnsettledOnAPageLetGo(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	d.follow(d.page, time.Second)
+	f.with(func() { f.still = pageSize{1440, 900} })
+	f.other(nil)
+	f.take()
+	settle := viewportSettle
+	viewportSettle = time.Second
+	if d.follow(d.page, 60*time.Millisecond) {
+		t.Error("the follow was done")
+	}
+	viewportSettle = settle
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "clear; set 390x844 r0 mfalse")
+	wantView(t, d, 390, 844)
+}
+
+// A client that lets go while the page is being left: the new document has
+// its size from this session alone.
+func TestFollowViewport_ANewDocumentAfterALetGo(t *testing.T) {
+	for _, size := range []fakeMetrics{{1440, 900, 1, false}, {390, 700, 3, true}} {
+		start := func() (*Driver, *fakeView) {
+			f := chromeWindow()
+			d := viewDriver(t, f, phone)
+			f.other(&size)
+			d.follow(d.page, time.Second)
+			f.take()
+			return d, f
+		}
+		d, f := start()
+		f.load()
+		d.follow(d.page, time.Second)
+		wantCalls(t, f, "") // still held
+		f.other(nil)
+		f.load()
+		if d.follow(d.page, 15*time.Millisecond) {
+			t.Error("a follow too short to tell was done")
+		}
+		wantCalls(t, f, "")
+		d.follow(d.page, time.Second)
+		wantCalls(t, f, "clear; set 390x844 r0 mfalse")
+		wantView(t, d, 390, 844)
+
+		// A window resized meanwhile moves the view of a page that is held.
+		d, f = start()
+		f.load()
+		f.with(func() { f.win, f.seen = pageSize{800, 600}, pageSize{800, 513} })
+		d.follow(d.page, time.Second)
+		if got := f.take(); strings.Contains(got, "clear") {
+			t.Errorf("a held page was let go: %s", got)
+		}
+		wantView(t, d, size.W, size.H)
+	}
+}
+
+// A client that widens the page a pixel at a time holds it.
+func TestFollowViewport_AClientResizingByAPixel(t *testing.T) {
+	for _, step := range []pageSize{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}} {
+		f := chromeWindow()
+		d := viewDriver(t, f, phone)
+		size := pageSize{1100, 800}
+		next := func() {
+			size = pageSize{size.w + step.w, size.h + step.h}
+			f.other(&fakeMetrics{W: size.w, H: size.h, Ratio: 1})
+		}
+		next()
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(15 * time.Millisecond):
+					next()
+				}
+			}
+		}()
+		d.follow(d.page, time.Second)
+		close(stop)
+		<-done
+		if got := f.take(); strings.Contains(got, "clear") {
+			t.Errorf("%v: the page was taken for let go: %s", step, got)
+		}
+		if w, _ := d.view(); w < 1000 {
+			t.Errorf("%v: the view is %d wide", step, w)
+		}
+	}
+}
+
 // The view may be resized under another client's hold: by its window. The
 // page draws and stays, so it is held.
 func TestFollowViewport_AViewResizedUnderAHold(t *testing.T) {
@@ -952,7 +1122,7 @@ func TestFollowViewport_AZoomedPage(t *testing.T) {
 	f := chromeWindow()
 	d := viewDriver(t, f, viewport{W: 1000, H: 700})
 	f.with(func() {
-		f.page = []any{1000, 700, 756, 556, 1, 492.5, 350, 2, 800, 600, "landscape-primary", 0, true, 1000, 700, true}
+		f.page = []any{1000, 700, 756, 556, 1, 492.5, 350, 2, 800, 600, "landscape-primary", 0, true, 1000, 700, true, 1000}
 	})
 	for range 3 {
 		d.follow(d.page, time.Second)
@@ -1039,7 +1209,7 @@ func TestParseView(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &v); err != nil {
 			t.Fatal(err)
 		}
-		out, _ := json.Marshal(append(v, v[0], v[1], v[7] != 1.0))
+		out, _ := json.Marshal(append(v, v[0], v[1], v[7] != 1.0, 1000))
 		return string(out)
 	}
 	r, err := parseView(answer(more(`[980,2121,390,844,3,980,2121,0.39795918,390,844,"portrait-primary",0,false]`)))

@@ -50,7 +50,7 @@ const initialScale = `<meta name="viewport" content="width=device-width,initial-
 
 // viewportServer serves viewportPage: / fits, /tall is 3000 px high, /wide
 // has no viewport meta tag, /over400 and /over2500 have content that wide,
-// /scroll shows scrollbars, and /quirks is a tall page without a doctype.
+// /slow is / after a while, /scroll shows scrollbars, and /quirks is a tall page without a doctype.
 func viewportServer(t *testing.T) string {
 	t.Helper()
 	pages := map[string]string{
@@ -68,8 +68,13 @@ func viewportServer(t *testing.T) string {
 			_, _ = w.Write([]byte("report"))
 			return
 		}
+		path := r.URL.Path
+		if path == "/slow" { // / after a while
+			time.Sleep(600 * time.Millisecond)
+			path = "/"
+		}
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte(pages[r.URL.Path]))
+		_, _ = w.Write([]byte(pages[path]))
 	}))
 	t.Cleanup(ts.Close)
 	return ts.URL

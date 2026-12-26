@@ -287,14 +287,14 @@ func TestStallAfter_CountsTheStepsOwnWaits(t *testing.T) {
 		{&flow.WaitForRequestStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForRequest}}, ms(defaultWaitForRequestMs) + limit},
 		{&flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForAnimationToEnd}}, viewportReadWait + ms(defaultAnimationTimeoutMs) + limit},
 		{&flow.AssertConditionStep{Condition: flow.Condition{Visible: &flow.Selector{Text: "x"}, Timeout: 900}}, viewportReadWait + ms(defaultFindTimeoutMs+900) + limit},
-		{&flow.BackStep{BaseStep: flow.BaseStep{StepType: flow.StepBack}}, 2*leaveReadWait + ms(pageReadyWaitMs) + limit},
+		{&flow.BackStep{BaseStep: flow.BaseStep{StepType: flow.StepBack}}, 2*leaveReadWait + viewportReadWait + ms(pageReadyWaitMs) + limit},
 		{&flow.OpenTabStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenTab}}, ms(pageReadyWaitMs) + limit},
 		{&flow.SetCookiesStep{BaseStep: flow.BaseStep{StepType: flow.StepSetCookies}}, limit},
 		// What following the page's viewport adds, by the way each step does
 		// it (viewportFollow).
 		{&flow.SwitchTabStep{}, leaveReadWait + limit},
 		{&flow.CloseTabStep{}, leaveReadWait + limit},
-		{&flow.StopAppStep{}, 2*leaveReadWait + limit},
+		{&flow.StopAppStep{}, 2*leaveReadWait + viewportReadWait + limit},
 		{&flow.SetOrientationStep{Orientation: "LANDSCAPE"}, 2*viewportReadWait + limit},
 		{&flow.TakeScreenshotStep{}, 2*viewportReadWait + limit},
 		{&flow.AssertScreenshotStep{}, 2*viewportReadWait + limit},
