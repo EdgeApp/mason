@@ -4288,6 +4288,7 @@ describe('Restores of split and whole-file backups', function () {
           fail?.(args)
           const env = { ...given, ...extra }
           const writes = args[0] === 'read-tree'
+          rmSync(trace, { force: true })
           const { stdout } = await run('git', args, {
             cwd,
             env: writes ? { ...env, GIT_TRACE: trace } : env,
@@ -4332,23 +4333,36 @@ describe('Restores of split and whole-file backups', function () {
     }
     const date = iso(minute(wanted))
     const window = commits.slice(wanted - 1).reverse()
-    const clones = (seen: Seen): boolean[] =>
+    /** The filter of each clone it began with, '' for none. */
+    const clones = (seen: Seen): string[] =>
       seen.calls
         .filter(([verb]) => verb === 'clone')
-        .map((args) => args.includes('--filter=tree:0'))
+        .map(
+          (args) =>
+            args
+              .find((arg) => arg.startsWith('--filter='))
+              ?.slice('--filter='.length) ?? '',
+        )
     const same = (actual: string[], expected: string[], what: string): void =>
       assert.deepEqual(actual.sort(), expected.sort(), what)
 
-    const filtered = await restore(date)
-    assert.deepEqual(filtered.commits, window)
-    same(filtered.blobs, blobsOf([commits[wanted]!]), 'filtered')
-    assert.deepEqual(clones(filtered), [true])
-    assert(filtered.lazy >= 1 && filtered.lazy <= 2, `${filtered.lazy} fetches`)
+    const filtered = async (
+      what: string,
+      expected: string[],
+      fail?: (args: string[]) => void,
+    ): Promise<void> => {
+      const seen = await restore(date, {}, fail)
+      assert.deepEqual(seen.commits, window, what)
+      same(seen.blobs, blobsOf([commits[wanted]!]), what)
+      assert.deepEqual(clones(seen), expected, what)
+      assert(seen.lazy >= 1 && seen.lazy <= 2, `${what}: ${seen.lazy} fetches`)
+    }
+    await filtered('every filter', ['tree:0'])
 
     const unfiltered = async (
       what: string,
       env: Record<string, string>,
-      expected: boolean[],
+      expected: string[],
     ): Promise<void> => {
       const seen = await restore(date, env)
       assert.deepEqual(seen.commits, window, what)
@@ -4356,15 +4370,19 @@ describe('Restores of split and whole-file backups', function () {
       assert.deepEqual(clones(seen), expected, what)
       assert.equal(seen.lazy, 0, what)
     }
-    await unfiltered('v0, with filters', v0, [true, false])
+    await unfiltered('v0, with filters', v0, ['tree:0', ''])
     config('uploadpackfilter.allow', 'false')
     config('uploadpackfilter.blob:none.allow', 'true')
-    await unfiltered('blob:none alone', {}, [true, false])
+    await filtered('blob:none alone', ['tree:0', 'blob:none'])
+    await unfiltered('v0, blob:none alone', v0, ['tree:0', 'blob:none', ''])
+    config('uploadpackfilter.blob:none.allow', 'false')
+    await unfiltered('no filter allowed', {}, ['tree:0', 'blob:none', ''])
     config('uploadpack.allowFilter', 'false')
-    await unfiltered('v2, without filters', {}, [true])
-    await unfiltered('v0, without filters', v0, [true])
+    await unfiltered('v2, without filters', {}, ['tree:0'])
+    await unfiltered('v0, without filters', v0, ['tree:0'])
     config('uploadpack.allowFilter', 'true')
     config('uploadpackfilter.allow', 'true')
+    config('uploadpackfilter.blob:none.allow', 'true')
 
     // Any other failure ends the restore.
     let ran = 0

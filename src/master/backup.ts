@@ -326,6 +326,10 @@ export interface BackupStatus {
   lastFailure?: { at: number; error: string }
 }
 
+/** What git said when it failed: its error's message and its standard error. */
+const gitText = (error: unknown): string =>
+  `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`
+
 const iso = (time: number): string => new Date(time).toISOString()
 
 /** A change a backup carries: applied to the snapshot copy before it is sealed. */
@@ -1875,15 +1879,13 @@ async function findDay(
   }
 }
 
-/**
- * Whether the server refused the commits without their trees, or the trees
- * and files asked for after them: one that allows `blob:none` alone, or one
- * reached over git's protocol v0.
- */
+/** Whether the server refused the filter, as one that allows `blob:none` alone refuses `tree:0`. */
 const refusedFilter = (error: unknown): boolean =>
-  /filter 'tree' not supported|unadvertised object/.test(
-    `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`,
-  )
+  /filter '\S+' not supported/.test(gitText(error))
+
+/** Whether the server refused the trees and files asked for after the commits, as one reached over git's protocol v0 does. */
+const refusedObjects = (error: unknown): boolean =>
+  /unadvertised object/.test(gitText(error))
 
 /** Reads one file of the split backup in `dir`. */
 function partFile(dir: string, name: string): Buffer {
@@ -2053,16 +2055,24 @@ export async function restoreBackup(options: {
         await g('read-tree', '--reset', '-u', `${found.commit}:${found.place}`)
       return found
     }
-    const fetched = async (): Promise<FoundBackup> => {
-      if (time == null) return await fetchFiles()
+    /**
+     * With the first of `filters` the server takes, else with none: the
+     * files of every commit since the date come with that.
+     */
+    const fetched = async (...filters: string[]): Promise<FoundBackup> => {
+      const [filter, ...others] = filters
+      if (filter == null) return await fetchFiles()
       try {
-        return await fetchFiles('--filter=tree:0')
+        return await fetchFiles(filter)
       } catch (error) {
+        if (refusedObjects(error)) return await fetchFiles()
         if (!refusedFilter(error)) throw error
-        return await fetchFiles()
+        return await fetched(...others)
       }
     }
-    const { commit, source, place } = await fetched()
+    const { commit, source, place } = await (time == null
+      ? fetchFiles()
+      : fetched('--filter=tree:0', '--filter=blob:none'))
     const file = path.join(work, 'restored.sqlite')
     // SQLite would make the file with the process's own mode.
     writeFileSync(file, '', { mode: 0o600 })
