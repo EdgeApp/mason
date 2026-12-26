@@ -7,9 +7,11 @@ import {
   useEffect,
   useRef,
   useState,
+  type Dispatch,
   type FormEvent,
   type JSX,
   type RefObject,
+  type SetStateAction,
 } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import {
@@ -17,27 +19,24 @@ import {
   asSetupReply,
   SETUP_PATH,
   SETUP_RESTORE_PATH,
-  type RestoreReply,
   type RestoreRequest,
   type SetupRequest,
 } from '../../../shared/api/index.js'
+import { timesInZone, zoneName } from '../../../shared/format.js'
 import { useApi } from '../../api/context.js'
 import { Button } from '../../ui/Button.js'
 import {
   DateInput,
   FileInput,
   FormError,
+  halfTyped,
   PasswordInput,
   TextInput,
 } from '../../ui/Field.js'
+import { Resize, Reveal } from '../../ui/Grow.js'
 import { PAGE_TITLE_ID } from '../../ui/PageHeader.js'
 import { useHasher } from '../../workers/hasher.js'
-import {
-  focusFirstInvalid,
-  refusal,
-  SignedOut,
-  StateCard,
-} from './SignedOut.js'
+import { focusFirstInvalid, refusal, SignedOut } from './SignedOut.js'
 
 /** Why a setup code cannot be right, before the master is asked. */
 export function codeProblem(code: string): string | undefined {
@@ -58,7 +57,7 @@ function useSubmission(): {
   failure: string | undefined
   setFailure: (failure: string | undefined) => void
   errors: Errors
-  setErrors: (errors: Errors) => void
+  setErrors: Dispatch<SetStateAction<Errors>>
   failureRef: RefObject<HTMLParagraphElement | null>
 } {
   const [busy, setBusy] = useState(false)
@@ -105,7 +104,8 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
   /** Validates one field when it loses focus, once something is typed. */
   const blur = (field: string, value: string): void => {
     if (value === '') return
-    form.setErrors({ ...form.errors, [field]: check()[field] })
+    // A submit that moves the focus has just set the others.
+    form.setErrors((errors) => ({ ...errors, [field]: check()[field] }))
   }
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
@@ -201,9 +201,9 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
             help={`At least ${SETUP_PASSWORD_MIN} characters.`}
             error={form.errors.password}
           />
-          {form.failure != null && (
+          <Reveal open={form.failure != null}>
             <FormError ref={form.failureRef}>{form.failure}</FormError>
-          )}
+          </Reveal>
           <div className="m-form__actions">
             <Button type="submit" variant="primary" busy={form.busy}>
               Create account
@@ -212,51 +212,68 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
               Restore from a backup instead
             </Button>
           </div>
-          <p className="m-formstatus m-t-subhead m-secondary" role="status">
-            {progress}
-          </p>
+          <div className="m-formstatus m-t-subhead m-secondary" role="status">
+            <Reveal open={progress !== ''}>
+              <Resize>
+                <div className="m-swap" key={progress}>
+                  {progress}
+                </div>
+              </Resize>
+            </Reveal>
+          </div>
         </form>
       </div>
     </section>
   )
 }
 
-type PassedOver = NonNullable<RestoreReply['passedOver']>
-
-/** The restore passed over a bad backup, so what it restored may be old. */
-function RestoredOther({ source, reason }: PassedOver): JSX.Element {
-  const client = useApi()
-  return (
-    <StateCard
-      tone="warning"
-      icon="warning"
-      title={`Passed over ${source}`}
-      actions={
-        <Button variant="primary" onClick={() => client.leave('/sign-in')}>
-          Sign in
-        </Button>
-      }
-    >
-      {reason}. The other backup beside it was restored instead and may be the
-      older of the two.
-    </StateCard>
-  )
+/**
+ * The end of a minute of a day, or of the day, in the viewer's zone. When the
+ * clocks go back over it, it comes twice, and this is the second: the newest
+ * backup before the first may be older than the one meant.
+ */
+const endOf = (date: string, time: string): Date => {
+  const first = new Date(`${date}T${time === '' ? '23:59' : time}:59.999`)
+  const dayAfter = new Date(first.getTime() + 86_400_000)
+  const back = dayAfter.getTimezoneOffset() - first.getTimezoneOffset()
+  const second = new Date(first.getTime() + back * 60_000)
+  // It is the same time of day only if the change is between the two.
+  return back > 0 &&
+    second.getHours() === first.getHours() &&
+    second.getMinutes() === first.getMinutes()
+    ? second
+    : first
 }
 
-function Restore({
-  onCreate,
-  onPassedOver,
-}: {
-  onCreate: () => void
-  /** The master is restored, but not from the backup named. */
-  onPassedOver: (passedOver: PassedOver) => void
-}): JSX.Element {
+/** Whether a date field's value is a day a backup can be of: while a year is typed, a browser gives 0002, 0020, … and lets it pass 9999. */
+const isDay = (date: string): boolean => /^2[0-9]{3}-/.test(date)
+
+/** What is wrong with the restore's date, beside its time. */
+const dateProblem = (date: string, time: string): string | undefined => {
+  if (halfTyped('restore-date')) return 'Enter a complete, valid date'
+  if (date !== '')
+    return isDay(date) ? undefined : 'Enter a year from 2000 to 2999'
+  return time === '' && !halfTyped('restore-time')
+    ? undefined
+    : 'Choose the date too'
+}
+
+/** What is wrong with the restore's time: left out in silence, a half-typed one would restore another backup. */
+const timeProblem = (): string | undefined =>
+  halfTyped('restore-time') ? 'Enter the whole time' : undefined
+
+function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
   const client = useApi()
   const form = useSubmission()
   const [code, setCode] = useState('')
   const [repository, setRepository] = useState('')
   const [key, setKey] = useState<File | undefined>()
   const [date, setDate] = useState('')
+  const [time, setTime] = useState('')
+  // The zone's name at the end of the chosen day, or at a time of it, which a
+  // clock change can set apart; now until there is a day.
+  const zoneAt = (time: string): string =>
+    zoneName(isDay(date) ? endOf(date, time) : new Date())
   const [progress, setProgress] = useState('')
   const check = (): Errors =>
     only({
@@ -266,10 +283,32 @@ function Restore({
           ? 'Enter the backup’s git repository'
           : undefined,
       key: key == null ? 'Choose the backup key file' : undefined,
+      date: dateProblem(date, time),
+      time: timeProblem(),
     })
+  /**
+   * After an edit of the date or the time, sets the errors that show to what
+   * is wrong now, and adds none. `changed`: the date did, and while its year
+   * is typed it is not told that it is out of range.
+   */
+  const recheck = (date: string, time: string, changed = false): void => {
+    const now = { date: dateProblem(date, time), time: timeProblem() }
+    form.setErrors((errors) => {
+      if (errors.date == null && errors.time == null) return errors
+      return {
+        ...errors,
+        date:
+          errors.date == null || (changed && date !== '')
+            ? undefined
+            : now.date,
+        time: errors.time == null ? undefined : now.time,
+      }
+    })
+  }
   const blur = (field: string, value: string): void => {
     if (value === '') return
-    form.setErrors({ ...form.errors, [field]: check()[field] })
+    // A submit that moves the focus has just set the others.
+    form.setErrors((errors) => ({ ...errors, [field]: check()[field] }))
   }
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
@@ -281,6 +320,8 @@ function Restore({
         ['code', 'restore-code'],
         ['repository', 'restore-repository'],
         ['key', 'restore-key'],
+        ['date', 'restore-date'],
+        ['time', 'restore-time'],
       ])
     )
       return
@@ -292,20 +333,19 @@ function Restore({
         code,
         repository: repository.trim(),
         key: (await key!.text()).trim(),
-        ...(date === '' ? {} : { date }),
+        ...(date === '' ? {} : { date: endOf(date, time).toISOString() }),
       }
-      const { passedOver } = await client.post(
-        SETUP_RESTORE_PATH,
-        asRestoreReply,
-        { body, csrf: false, redirect: false },
-      )
+      await client.post(SETUP_RESTORE_PATH, asRestoreReply, {
+        body,
+        csrf: false,
+        redirect: false,
+      })
       // Its people come back with it: they sign in as before.
-      if (passedOver == null) client.leave('/sign-in')
-      else onPassedOver(passedOver)
+      client.leave('/sign-in')
     } catch (caught) {
       setProgress('')
       form.setBusy(false)
-      form.setFailure(refusal(caught))
+      form.setFailure(timesInZone(refusal(caught), Date.now()))
     }
   }
   return (
@@ -362,7 +402,7 @@ function Restore({
             file={key}
             onChange={(file) => {
               setKey(file)
-              form.setErrors({ ...form.errors, key: undefined })
+              form.setErrors((errors) => ({ ...errors, key: undefined }))
             }}
             help="The key the master showed on its Backups page."
             error={form.errors.key}
@@ -373,12 +413,32 @@ function Restore({
             label="Date"
             optional
             value={date}
-            onChange={setDate}
-            help="The daily backup from that day; without one, the latest backup."
+            onChange={(value) => {
+              setDate(value)
+              recheck(value, time, true)
+            }}
+            onKeyUp={() => recheck(date, time)}
+            help={`The newest backup of that day (${zoneAt('')}) or before it; without one, the latest backup.`}
+            error={form.errors.date}
           />
-          {form.failure != null && (
+          <DateInput
+            id="restore-time"
+            name="time"
+            type="time"
+            label="Time"
+            optional
+            value={time}
+            onChange={(value) => {
+              setTime(value)
+              recheck(date, value)
+            }}
+            onKeyUp={() => recheck(date, time)}
+            help={`In ${zoneAt(time)}. The newest backup at or before this time of that day.`}
+            error={form.errors.time}
+          />
+          <Reveal open={form.failure != null}>
             <FormError ref={form.failureRef}>{form.failure}</FormError>
-          )}
+          </Reveal>
           <div className="m-form__actions">
             <Button type="submit" variant="primary" busy={form.busy}>
               Restore
@@ -387,9 +447,9 @@ function Restore({
               Create the first account instead
             </Button>
           </div>
-          <p className="m-formstatus m-t-subhead m-secondary" role="status">
-            {progress}
-          </p>
+          <div className="m-formstatus m-t-subhead m-secondary" role="status">
+            <Reveal open={progress !== ''}>{progress}</Reveal>
+          </div>
         </form>
       </div>
     </section>
@@ -404,9 +464,8 @@ export function SetupPage(): JSX.Element {
   const go = (search: string): void => {
     void navigate({ pathname: location.pathname, search })
   }
-  const [passedOver, setPassedOver] = useState<PassedOver | undefined>()
-  // Switching between creating and restoring, and a restore's notice, swap
-  // the card: focus moves to the new heading, which announces it.
+  // Switching between creating and restoring swaps the card: focus moves to
+  // the new heading, which announces it.
   const first = useRef(true)
   useEffect(() => {
     if (first.current) {
@@ -414,17 +473,7 @@ export function SetupPage(): JSX.Element {
       return
     }
     document.getElementById(PAGE_TITLE_ID)?.focus()
-  }, [restoring, passedOver])
-  if (passedOver != null)
-    return (
-      <SignedOut
-        title="This master is restored"
-        description="It starts again with the backup’s data."
-        mark
-      >
-        <RestoredOther {...passedOver} />
-      </SignedOut>
-    )
+  }, [restoring])
   return (
     <SignedOut
       title={restoring ? 'Restore this master' : 'Set up this master'}
@@ -436,7 +485,7 @@ export function SetupPage(): JSX.Element {
       mark
     >
       {restoring ? (
-        <Restore onCreate={() => go('')} onPassedOver={setPassedOver} />
+        <Restore onCreate={() => go('')} />
       ) : (
         <CreateAccount onRestore={() => go('?restore')} />
       )}

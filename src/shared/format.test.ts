@@ -3,11 +3,16 @@ import { describe, it } from 'mocha'
 import {
   absoluteTime,
   bytes,
+  clock,
   count,
   duration,
+  escape,
   relativeTime,
+  runName,
   shortAge,
+  timesInZone,
   tryAgainAt,
+  zoneName,
 } from './format.js'
 
 const at = (iso: string): number => Date.parse(iso)
@@ -38,6 +43,35 @@ describe('The design language’s formats', () => {
       'Today 1405 UTC',
     )
     assert.match(absoluteTime(now, now), /^Today \d{4} \S+$/)
+  })
+
+  it('names a zone as short as it can, and writes the times in a text in it', () => {
+    for (const time of ['2026-07-04T12:00:00Z', '2026-12-24T12:00:00Z'])
+      assert.equal(zoneName(new Date(time), zone), 'PT')
+    assert.equal(zoneName(new Date(now), 'UTC'), 'UTC')
+    assert.equal(zoneName(new Date(now), 'Europe/Berlin'), 'GMT+1')
+    assert.notEqual(zoneName(new Date(now)), '')
+    assert.equal(
+      timesInZone(
+        'No backup on or before 2025-11-07T17:12:00.000Z; the oldest is of 2026-11-12T22:22:00Z',
+        now,
+        zone,
+      ),
+      'No backup on or before 2025-11-07 0912 PT; the oldest is of Today 1422 PT',
+    )
+    assert.equal(timesInZone('Try 2026-11-12', now, zone), 'Try 2026-11-12')
+    assert.match(
+      timesInZone('At 2026-11-12T22:22:00Z', now),
+      /^At (Today|Yesterday|Nov 1\d) \d{4} \S+$/,
+    )
+  })
+
+  it('writes a clock, a run’s name and escaped text', () => {
+    assert.equal(clock(21_000), '0:21')
+    assert.equal(clock(3_909_000), '1:05:09')
+    assert.equal(runName('build', 12), 'Run 12')
+    assert.equal(runName('release', 12), 'Run 12 · release')
+    assert.equal(escape(`<a b="c">&'`), '&lt;a b=&quot;c&quot;&gt;&amp;&#39;')
   })
 
   it('writes relative times within a day, then the absolute form', () => {

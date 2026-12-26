@@ -223,6 +223,12 @@ describe('Surfaces without outlines', () => {
       assert(forced.selectors.includes(selector), selector)
     assert.equal(forced.declarations.get('border'), '1px solid CanvasText')
   })
+
+  it('leaves room in a Reveal’s clip for a failure’s focus ring, and takes none of the page', () => {
+    const clip = '.m-grow__clip:has(> .m-grow__pad > .m-field__error[tabindex])'
+    assert.equal(value(clip, 'padding'), 'var(--m-space-2)')
+    assert.equal(value(clip, 'margin'), 'calc(-1 * var(--m-space-2))')
+  })
 })
 
 describe('Pills padded by their corner radius', () => {
@@ -546,7 +552,8 @@ describe('Motion pieces', () => {
     )
     assert.equal(value('.m-grow[data-open]', 'grid-template-rows'), '1fr')
     assert.equal(value('.m-grow__clip', 'min-height'), '0')
-    assert.equal(value('.m-grow__clip', 'overflow'), 'hidden')
+    // Not hidden, which a focus inside would scroll.
+    assert.equal(value('.m-grow__clip', 'overflow'), 'clip')
     assert.equal(
       value('.m-resize', 'transition'),
       'height var(--m-dur-base) var(--m-ease-gentle)',

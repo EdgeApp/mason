@@ -14,6 +14,8 @@ import {
 import { COPIED_MS, CopyField } from './CopyField.js'
 import {
   CheckboxInput,
+  DateInput,
+  halfTyped,
   SelectInput,
   StepperInput,
   TextAreaInput,
@@ -130,6 +132,108 @@ describe('The form fields', () => {
     rerender(draw())
     assert.equal(document.querySelector('.m-field__error'), null)
     assert.equal(input.getAttribute('aria-describedby'), null)
+  })
+
+  it('draws a date, or a time when asked, with its error, and reports the choice', () => {
+    const values: string[] = []
+    const common = {
+      value: '',
+      onChange: (value: string): void => void values.push(value),
+    }
+    render(
+      <>
+        <DateInput {...common} label="Day" error="Choose it" />
+        <DateInput {...common} label="Minute" type="time" />
+      </>,
+    )
+    const day = screen.getByLabelText('Day') as HTMLInputElement
+    const minute = screen.getByLabelText('Minute') as HTMLInputElement
+    assert.deepEqual([day.type, minute.type], ['date', 'time'])
+    assert.equal(day.getAttribute('aria-invalid'), 'true')
+    fireEvent.change(day, { target: { value: '2026-12-24' } })
+    fireEvent.change(minute, { target: { value: '14:22' } })
+    assert.deepEqual(values, ['2026-12-24', '14:22'])
+  })
+
+  it('tells a half-typed date from an empty one', () => {
+    let keys = 0
+    render(
+      <DateInput
+        id="day"
+        label="Day"
+        value=""
+        onChange={() => undefined}
+        onKeyUp={() => keys++}
+      />,
+    )
+    const day = screen.getByLabelText('Day')
+    assert.equal(halfTyped('day'), false)
+    Object.defineProperty(day, 'validity', { value: { badInput: true } })
+    fireEvent.keyUp(day)
+    assert.equal(keys, 1)
+    assert.equal(halfTyped('day'), true)
+    assert.equal(halfTyped('gone'), false)
+  })
+
+  it('cross-fades a date’s error into another', () => {
+    const draw = (error?: string): JSX.Element => (
+      <DateInput
+        id="day"
+        label="Day"
+        value=""
+        onChange={() => undefined}
+        error={error}
+      />
+    )
+    const { rerender } = render(draw('Enter it'))
+    const swap = (): Element =>
+      screen.getByRole('alert').closest('.m-grow .m-resize > .m-swap')!
+    const first = swap()
+    assert(first.contains(screen.getByText('Enter it')))
+    rerender(draw('Enter it'))
+    assert.equal(swap(), first)
+    rerender(draw('Choose it'))
+    assert(swap() !== first)
+    assert(swap().contains(screen.getByText('Choose it')))
+    assert.equal(
+      screen.getByLabelText('Day').getAttribute('aria-describedby'),
+      'day-error',
+    )
+  })
+
+  it('cross-fades a date’s help into other words, its height moving to theirs', () => {
+    const draw = (zone: string, value = ''): JSX.Element => (
+      <DateInput
+        id="day"
+        label="Day"
+        value={value}
+        onChange={() => undefined}
+        help={`In ${zone}.`}
+      />
+    )
+    const { rerender } = render(draw('GMT+1'))
+    const help = (): HTMLElement => document.getElementById('day-help')!
+    const first = help()
+    const box = document.querySelector<HTMLElement>('.m-field > .m-resize')!
+    assert.equal(first.closest('.m-resize > .m-swap')!.parentElement, box)
+    act(() => triggerResize(first.parentElement!, 20))
+    box.style.transitionDuration = '220ms'
+    // The same words stay as they are.
+    rerender(draw('GMT+1', '2026-12-20'))
+    assert.equal(help(), first)
+    rerender(draw('GMT+2', '2026-07-04'))
+    assert(help() !== first)
+    assert.equal(help().textContent, 'In GMT+2.')
+    assert.equal(
+      screen.getByLabelText('Day').getAttribute('aria-describedby'),
+      'day-help',
+    )
+    // Held at the old height until the new words are measured, then moving.
+    assert.equal(box.style.height, '20px')
+    act(() => triggerResize(help().parentElement!, 39))
+    assert.equal(box.style.height, '39px')
+    fireEvent.transitionEnd(box, { propertyName: 'height' })
+    assert.equal(box.style.height, '')
   })
 
   it('draws a select with its options, help and error, and reports the choice', () => {

@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
-import { afterEach, describe, it } from 'mocha'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 import { clientParameters } from '../../../auth/passwordProtocol.js'
-import { tryAgainAt } from '../../../shared/format.js'
+import { absoluteTime, tryAgainAt, zoneName } from '../../../shared/format.js'
 import { safeReturn } from '../../../shared/routes.js'
 import { FLOW_META, type SignInFlow } from '../../../shared/api/index.js'
 import { ApiClient, ApiError } from '../../api/client.js'
@@ -426,6 +433,48 @@ describe('First-run setup', () => {
     await screen.findByText('This browser could not prepare the password')
   })
 
+  it('U13.31c grows the create form’s progress and refusal in and out, in the restore form’s way', async () => {
+    let answer: (reply: Response) => void = () => undefined
+    renderApp({
+      path: '/',
+      node: fresh,
+      hasher: fakeHasher(),
+      replies: {
+        'POST /api/setup': () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve
+          }),
+      },
+    })
+    await heading('Set up this master')
+    await fill('Setup code', '123456')
+    await fill('Username', 'owner')
+    await fill('Password', 'Owner-Horse-9-long')
+    const status = document.querySelector('.m-formstatus')!
+    const opened = (element: Element): boolean =>
+      element.closest('.m-grow')!.hasAttribute('data-open')
+    assert.equal(status.textContent, '')
+    for (let round = 0; round < 2; round++) {
+      await press('Create account')
+      const line = await screen.findByText('Creating the account…')
+      assert(opened(line))
+      assert(line.matches('.m-resize > .m-swap'))
+      assert.equal(screen.queryByRole('alert'), null)
+      await act(async () => {
+        answer(
+          new Response(JSON.stringify({ error: 'That name is taken' }), {
+            status: 400,
+          }),
+        )
+      })
+      const failure = await screen.findByRole('alert')
+      assert(opened(failure))
+      assert.equal(document.activeElement, failure)
+      assert.equal(document.querySelector('.m-formstatus')!, status)
+      assert.equal(status.textContent, '')
+    }
+  })
+
   it('restores from a backup: the key file by picker or by drop, an optional date, then sign-in', async () => {
     const bodies: unknown[] = []
     const app = renderApp({
@@ -433,7 +482,7 @@ describe('First-run setup', () => {
       node: fresh,
       replies: {
         'POST /api/setup/restore': recording(bodies, 202, {
-          restored: 12,
+          restored: { accounts: 12 },
           restart: true,
         }),
       },
@@ -489,51 +538,413 @@ describe('First-run setup', () => {
         code: '123456',
         repository: 'git@github.com:owner/mason-backup.git',
         key: 'MASON-BACKUP-KEY',
-        date: '2026-11-01',
+        date: new Date('2026-11-01T23:59:59.999').toISOString(),
       },
     ])
   })
 
-  it('says which backup a restore passed over, and leaves for sign-in only when asked', async () => {
-    const app = renderApp({
-      path: '/?restore',
-      node: fresh,
-      replies: {
-        'POST /api/setup/restore': {
-          status: 202,
-          body: {
-            restored: { accounts: 1 },
-            restart: true,
-            passedOver: {
-              source: 'latest.enc',
-              reason: 'The backup key does not open this backup',
-            },
-          },
-        },
-      },
+  describe('U13.31 a restore to a time, in the viewer’s zone', () => {
+    const zone = process.env.TZ
+    beforeEach(() => {
+      process.env.TZ = 'America/Los_Angeles'
     })
+    afterEach(() => {
+      if (zone == null) delete process.env.TZ
+      else process.env.TZ = zone
+    })
+    /** The restore form with all but the date filled in. */
+    const form = async (
+      reply: Reply,
+    ): Promise<{
+      app: ReturnType<typeof renderApp>
+      date: HTMLInputElement
+      time: HTMLInputElement
+    }> => {
+      const app = renderApp({
+        path: '/?restore',
+        node: fresh,
+        replies: { 'POST /api/setup/restore': reply },
+      })
+      await heading('Restore this master')
+      await fill('Setup code', '123456')
+      await fill('Backup repository', 'git@github.com:o/b.git')
+      await userEvent.upload(
+        screen.getByLabelText('Backup key file'),
+        new File(['KEY'], 'k.key'),
+      )
+      return {
+        app,
+        date: screen.getByLabelText(/^Date/) as HTMLInputElement,
+        time: screen.getByLabelText(/^Time/) as HTMLInputElement,
+      }
+    }
+    const change = (field: HTMLInputElement, value: string): void => {
+      fireEvent.change(field, { target: { value } })
+    }
+    const restored = { restored: { accounts: 1 }, restart: true }
+
+    it('sends the end of the chosen day or minute, and nothing without a date', async () => {
+      for (const [date, time, sent] of [
+        // Summer time there, then standard time.
+        ['2026-07-04', '', '2026-07-05T06:59:59.999Z'],
+        ['2026-12-24', '', '2026-12-25T07:59:59.999Z'],
+        ['2026-12-24', '14:22', '2026-12-24T22:22:59.999Z'],
+        ['', '', undefined],
+      ] as const) {
+        const bodies: unknown[] = []
+        const { app, ...fields } = await form(recording(bodies, 202, restored))
+        assert.deepEqual([fields.date.type, fields.time.type], ['date', 'time'])
+        change(fields.date, date)
+        change(fields.time, time)
+        await press('Restore')
+        await until(() => app.left.length > 0, 'the restore')
+        assert.deepEqual(app.left, ['/sign-in'])
+        assert.deepEqual(bodies, [
+          {
+            code: '123456',
+            repository: 'git@github.com:o/b.git',
+            key: 'KEY',
+            ...(sent == null ? {} : { date: sent }),
+          },
+        ])
+        cleanup()
+      }
+    })
+
+    it('takes the second of a time that comes twice as the clocks go back', async () => {
+      for (const [zone, date, time, sent] of [
+        ['America/Los_Angeles', '2026-11-01', '00:59', '2026-11-01T07:59'],
+        ['America/Los_Angeles', '2026-11-01', '01:00', '2026-11-01T09:00'],
+        ['America/Los_Angeles', '2026-11-01', '01:30', '2026-11-01T09:30'],
+        ['America/Los_Angeles', '2026-11-01', '02:00', '2026-11-01T10:00'],
+        ['America/Los_Angeles', '2026-10-31', '', '2026-11-01T06:59'],
+        // The clocks go forward: 02:30 is not there.
+        ['America/Los_Angeles', '2026-03-08', '02:30', '2026-03-08T10:30'],
+        // By half an hour, and at midnight, over the end of the day.
+        ['Australia/Lord_Howe', '2026-04-05', '01:45', '2026-04-04T15:15'],
+        ['America/Nuuk', '2026-10-24', '', '2026-10-25T01:59'],
+      ] as const) {
+        process.env.TZ = zone
+        const bodies: unknown[] = []
+        const { app, ...fields } = await form(recording(bodies, 202, restored))
+        change(fields.date, date)
+        change(fields.time, time)
+        await press('Restore')
+        await until(() => app.left.length > 0, 'the restore')
+        assert.equal(
+          (bodies[0] as { date: string }).date,
+          `${sent}:59.999Z`,
+          `${zone} ${date} ${time}`,
+        )
+        cleanup()
+      }
+    })
+
+    it('names the zone in both helps, on the chosen day', async () => {
+      const { date } = await form(() => assert.fail('nothing is sent'))
+      // The formatters keep the zone they were first made in, which another
+      // test of this process may have done.
+      const name = zoneName(new Date('2026-07-04T12:00:00Z'))
+      assert.notEqual(name, '')
+      const helps = (): void => {
+        screen.getByText(
+          `The newest backup of that day (${name}) or before it; without one, the latest backup.`,
+        )
+        screen.getByText(
+          `In ${name}. The newest backup at or before this time of that day.`,
+        )
+      }
+      helps()
+      change(date, '2026-07-04')
+      helps()
+      // What a browser gives as a year is typed, and on its fifth digit.
+      for (const typed of ['0002', '0020', '0202', '2026', '12026']) {
+        change(date, `${typed}-07-04`)
+        assert.equal(date.value, `${typed}-07-04`)
+        helps()
+      }
+    })
+
+    it('names the zone of the chosen time on the day the clocks change', async () => {
+      process.env.TZ = 'Europe/Berlin'
+      // The page's formatters keep the zone they were first made in.
+      const { formatToParts } = Intl.DateTimeFormat.prototype
+      const berlin = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Europe/Berlin',
+        timeZoneName: 'short',
+      })
+      Intl.DateTimeFormat.prototype.formatToParts = function (
+        at,
+      ): Intl.DateTimeFormatPart[] {
+        return formatToParts.call(
+          this.resolvedOptions().timeZoneName == null ? this : berlin,
+          at,
+        )
+      }
+      try {
+        const { date, time } = await form(() => assert.fail('nothing is sent'))
+        change(date, '2026-10-25')
+        for (const [chosen, name] of [
+          ['', 'GMT+1'],
+          ['01:30', 'GMT+2'],
+          ['01:59', 'GMT+2'],
+          // It comes twice, and is the second.
+          ['02:30', 'GMT+1'],
+          ['03:30', 'GMT+1'],
+        ] as const) {
+          change(time, chosen)
+          screen.getByText(/^The newest backup of that day \(GMT\+1\)/)
+          screen.getByText(
+            `In ${name}. The newest backup at or before this time of that day.`,
+          )
+        }
+      } finally {
+        Intl.DateTimeFormat.prototype.formatToParts = formatToParts
+      }
+    })
+
+    it('refuses a year out of range at its field, until the date changes', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      const refused = (): boolean =>
+        screen.queryByText('Enter a year from 2000 to 2999') != null
+      for (const [year, next] of [
+        ['12026', '2026-12-20'],
+        ['0202', ''],
+        ['1999', '2000-01-01'],
+        // West of UTC, the end of the last four-digit year has five.
+        ['9999', '2999-12-31'],
+      ] as const) {
+        change(date, `${year}-12-20`)
+        await press('Restore')
+        assert(refused(), year)
+        assert.equal(document.activeElement, date)
+        assert.equal(date.getAttribute('aria-invalid'), 'true')
+        // Emptying the time does not mend the date.
+        change(time, '14:22')
+        change(time, '')
+        assert(refused(), year)
+        change(date, next)
+        assert(!refused(), next)
+      }
+    })
+
+    it('asks for the date of a time, until a date is chosen or the time is emptied', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      const asked = (): boolean =>
+        screen.queryByText('Choose the date too') != null
+      for (const clear of [
+        (): void => change(time, ''),
+        (): void => change(date, '2026-12-24'),
+      ]) {
+        change(time, '14:22')
+        await press('Restore')
+        assert(asked())
+        assert.equal(document.activeElement, date)
+        assert.equal(date.getAttribute('aria-invalid'), 'true')
+        clear()
+        assert(!asked())
+      }
+    })
+
+    it('keeps asking when Enter in another field moves the focus to the date', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      change(time, '14:22')
+      await userEvent.type(screen.getByLabelText('Setup code'), '{Enter}')
+      screen.getByText('Choose the date too')
+      assert.equal(document.activeElement, date)
+    })
+
+    /** Leaves a field half typed, or not: a browser then has no value, and says so in `validity` alone. */
+    const half = (field: HTMLInputElement, badInput: boolean): void => {
+      if (field.value !== '') change(field, '')
+      Object.defineProperty(field, 'validity', {
+        configurable: true,
+        value: { badInput },
+      })
+    }
+    const shown = (): Array<string | null> =>
+      screen
+        .queryAllByRole('alert')
+        // After its icon.
+        .map((alert) => alert.lastChild!.textContent)
+
+    it('refuses a half-typed time or date at its field, until it is whole or emptied', async () => {
+      const bodies: unknown[] = []
+      const { app, date, time } = await form(recording(bodies, 202, restored))
+      const wholeTime = 'Enter the whole time'
+      const wholeDate = 'Enter a complete, valid date'
+      change(date, '2026-12-24')
+      half(time, true)
+      assert.deepEqual(shown(), [])
+      await press('Restore')
+      assert.deepEqual(shown(), [wholeTime])
+      assert.equal(document.activeElement, time)
+      assert.equal(time.getAttribute('aria-invalid'), 'true')
+      // A key that leaves it half typed changes nothing; one that empties it does.
+      fireEvent.keyUp(time)
+      assert.deepEqual(shown(), [wholeTime])
+      half(time, false)
+      fireEvent.keyUp(time)
+      assert.deepEqual(shown(), [])
+      half(time, true)
+      await press('Restore')
+      assert.deepEqual(shown(), [wholeTime])
+      half(time, false)
+      change(time, '10:30')
+      assert.deepEqual(shown(), [])
+
+      // Without a time, a half-typed date would restore the latest backup.
+      change(time, '')
+      half(date, true)
+      await press('Restore')
+      assert.deepEqual(shown(), [wholeDate])
+      assert.equal(document.activeElement, date)
+      half(date, false)
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), [])
+
+      // A half-typed time asks for its date too.
+      half(time, true)
+      await press('Restore')
+      assert.deepEqual(shown(), ['Choose the date too', wholeTime])
+      assert.equal(document.activeElement, date)
+      half(time, false)
+      fireEvent.keyUp(time)
+      assert.deepEqual(shown(), [])
+      assert.equal(bodies.length, 0)
+
+      change(date, '2026-12-24')
+      change(time, '10:30')
+      await press('Restore')
+      await until(() => app.left.length > 0, 'the restore')
+      assert.equal(
+        (bodies[0] as { date: string }).date,
+        '2026-12-24T18:30:59.999Z',
+      )
+    })
+
+    it('says what is wrong with the date now, once an error shows', async () => {
+      const { date, time } = await form(() => assert.fail('nothing is sent'))
+      change(time, '14:22')
+      change(date, '0202-12-24')
+      await press('Restore')
+      assert.deepEqual(shown(), ['Enter a year from 2000 to 2999'])
+      // A key that changes nothing, as Tab on its way in, leaves it.
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), ['Enter a year from 2000 to 2999'])
+      half(date, true)
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), ['Enter a complete, valid date'])
+      half(date, false)
+      fireEvent.keyUp(date)
+      assert.deepEqual(shown(), ['Choose the date too'])
+      assert.equal(date.getAttribute('aria-invalid'), 'true')
+      change(date, '2026-12-24')
+      assert.deepEqual(shown(), [])
+      // Emptied at once, as by a browser's own clear button.
+      change(date, '12026-12-24')
+      await press('Restore')
+      change(date, '')
+      assert.deepEqual(shown(), ['Choose the date too'])
+    })
+
+    it('shows a refusal’s times in that zone', async () => {
+      const [asked, oldest] = [
+        '2025-01-02T07:59:59.999Z',
+        '2025-06-05T12:00:00.000Z',
+      ]
+      const { date } = await form({
+        status: 400,
+        body: {
+          error: `No backup on or before ${asked}; the oldest is of ${oldest}`,
+        },
+      })
+      change(date, '2025-01-01')
+      await press('Restore')
+      const [when, first] = [asked, oldest].map((time) =>
+        absoluteTime(Date.parse(time), Date.now()),
+      )
+      await screen.findByText(
+        `No backup on or before ${when}; the oldest is of ${first}`,
+      )
+    })
+
+    it('U13.31b each change of the card’s height is in a Reveal or a Resize', async () => {
+      let answer: (reply: Response) => void = () => undefined
+      const { app } = await form(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve
+          }),
+      )
+      const status = document.querySelector('.m-formstatus')!
+      const opened = (element: Element): boolean =>
+        element.closest('.m-grow')!.hasAttribute('data-open')
+      assert.equal(status.textContent, '')
+      for (let round = 0; round < 2; round++) {
+        await press('Restore')
+        assert.equal(screen.queryByRole('alert'), null)
+        assert.equal(document.querySelector('.m-formstatus')!, status)
+        assert(
+          opened(
+            screen.getByText(
+              'Restoring: the master starts again with the backup’s data.',
+            ),
+          ),
+        )
+        await act(async () => {
+          answer(
+            new Response(JSON.stringify({ error: 'No such backup' }), {
+              status: 400,
+            }),
+          )
+        })
+        const failure = await screen.findByRole('alert')
+        assert.match(failure.textContent!, /No such backup/)
+        assert(opened(failure))
+        assert.equal(document.activeElement, failure)
+        assert.equal(document.querySelector('.m-formstatus')!, status)
+        assert.equal(status.textContent, '')
+      }
+      assert.deepEqual(app.left, [])
+    })
+  })
+
+  it('U13.31b a chosen key file swaps the drop zone’s content, icon included, and so does another', async () => {
+    renderApp({ path: '/?restore', node: fresh, replies: {} })
     await heading('Restore this master')
-    await fill('Setup code', '123456')
-    await fill('Backup repository', 'git@github.com:o/b.git')
-    await userEvent.upload(
-      screen.getByLabelText('Backup key file'),
-      new File(['KEY'], 'k.key'),
-    )
-    await press('Restore')
-    await heading('This master is restored')
-    // The swapped card is announced: focus is on its heading.
-    await until(
-      () => document.activeElement?.textContent === 'This master is restored',
-      'focus on the new heading',
-    )
-    screen.getByText('Passed over latest.enc')
-    screen.getByText(
-      'The backup key does not open this backup. The other backup beside it was restored instead and may be the older of the two.',
-    )
-    assert.equal(screen.queryByRole('button', { name: 'Restore' }), null)
-    assert.deepEqual(app.left, [])
-    await press('Sign in')
-    assert.deepEqual(app.left, ['/sign-in'])
+    const input = screen.getByLabelText('Backup key file')
+    const zone = input.closest('label')!
+    const resize = zone.querySelector(':scope > .m-resize')!
+    const swap = (): Element => {
+      const swaps = resize.querySelectorAll(':scope > .m-swap')
+      assert.equal(swaps.length, 1)
+      assert(swaps[0]!.querySelector('.m-icon'))
+      return swaps[0]!
+    }
+    const seen = [swap()]
+    assert.match(seen[0]!.textContent!, /Choose the key file or drop it here/)
+    for (const name of ['first.key', 'second.key']) {
+      await userEvent.upload(input, new File(['KEY'], name))
+      const now = swap()
+      assert(now.textContent!.includes(name))
+      assert(!seen.includes(now))
+      seen.push(now)
+      // Drawn again, the same file stays.
+      fireEvent.dragOver(zone)
+      assert.equal(swap(), now)
+    }
+    // Moving over something in the zone does not leave it.
+    const leave = (to: Element): void => {
+      const event = createEvent.dragLeave(zone)
+      // jsdom has no DragEvent, which would take it when made.
+      Object.defineProperty(event, 'relatedTarget', { value: to })
+      fireEvent(zone, event)
+    }
+    leave(swap())
+    assert.match(zone.className, /m-dropzone--over/)
+    leave(document.body)
+    assert.doesNotMatch(zone.className, /m-dropzone--over/)
   })
 
   it('says why a restore failed, and goes back to creating an account', async () => {

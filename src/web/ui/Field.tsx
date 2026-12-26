@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { Button } from './Button.js'
 import { cx } from './cx.js'
-import { Reveal } from './Grow.js'
+import { Resize, Reveal } from './Grow.js'
 import { Icon } from './Icon.js'
 
 /** What every field has around its control (DESIGN-LANGUAGE.md §12 Forms). */
@@ -37,10 +37,16 @@ export function FieldFrame({
   optional = false,
   help,
   error,
+  helpMoves = false,
+  errorMoves = false,
   id,
   labelFor = true,
   children,
 }: Frame & {
+  /** The help is words that change while it shows: they cross-fade, and what is below moves as they take more or fewer lines. */
+  helpMoves?: boolean
+  /** The error can become another while it shows: it cross-fades in the same way. */
+  errorMoves?: boolean
   id?: string | undefined
   /** Whether the label names the control by `for` (not for a drop zone, which is its own label). */
   labelFor?: boolean
@@ -55,6 +61,17 @@ export function FieldFrame({
       .filter(Boolean)
       .join(' ') || undefined
   const Label = labelFor ? 'label' : 'span'
+  const helpText = help != null && (
+    <p className="m-field__help" id={helpId}>
+      {help}
+    </p>
+  )
+  const errorText = (
+    <p className="m-field__error" id={errorId} role="alert">
+      <Icon name="error" />
+      {error}
+    </p>
+  )
   return (
     <div className="m-field">
       <Label
@@ -65,16 +82,25 @@ export function FieldFrame({
         {optional && <span className="m-tertiary">(optional)</span>}
       </Label>
       {children({ id: controlId, describedBy, invalid: error != null })}
-      {help != null && (
-        <p className="m-field__help" id={helpId}>
-          {help}
-        </p>
+      {helpMoves && help != null ? (
+        <Resize>
+          <div className="m-swap" key={String(help)}>
+            {helpText}
+          </div>
+        </Resize>
+      ) : (
+        helpText
       )}
       <Reveal open={error != null}>
-        <p className="m-field__error" id={errorId} role="alert">
-          <Icon name="error" />
-          {error}
-        </p>
+        {errorMoves ? (
+          <Resize>
+            <div className="m-swap" key={error}>
+              {errorText}
+            </div>
+          </Resize>
+        ) : (
+          errorText
+        )}
       </Reveal>
     </div>
   )
@@ -212,13 +238,29 @@ export function PasswordInput(
 }
 
 export interface DateInputProps extends Frame {
+  help?: string
+  type?: 'date' | 'time'
   value: string
   onChange: (value: string) => void
+  /** A key was let go in it: a half-typed value changes without `onChange` (`halfTyped`). */
+  onKeyUp?: () => void
   id?: string
   name?: string
 }
 
-/** A date, `type="date"`, with its format in the help (DESIGN-LANGUAGE.md §12). */
+/**
+ * Whether the date or time field with this id holds only a part of one, or a
+ * day that its month lacks. A browser gives '' as its value then, as when it
+ * is empty, and sends no event while that stays so: ask on a submit.
+ */
+export const halfTyped = (id: string): boolean =>
+  (document.getElementById(id) as HTMLInputElement | null)?.validity
+    .badInput === true
+
+/**
+ * A date or a time of day, with its format in the help (DESIGN-LANGUAGE.md
+ * §12), which can change with the value (the zone's name on that day).
+ */
 export function DateInput({
   label,
   optional,
@@ -226,6 +268,8 @@ export function DateInput({
   error,
   value,
   onChange,
+  onKeyUp,
+  type = 'date',
   id,
   name,
 }: DateInputProps): JSX.Element {
@@ -234,6 +278,8 @@ export function DateInput({
       label={label}
       optional={optional ?? false}
       help={help}
+      helpMoves
+      errorMoves
       error={error}
       id={id}
     >
@@ -242,9 +288,10 @@ export function DateInput({
           id={described.id}
           name={name}
           className="m-input m-input--mono m-input--date"
-          type="date"
+          type={type}
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
+          onKeyUp={onKeyUp}
           aria-invalid={described.invalid || undefined}
           aria-describedby={described.describedBy}
         />
@@ -271,7 +318,8 @@ export interface FileInputProps extends Frame {
 /**
  * A file: a drop zone that is the file input's label, so a press or a tap
  * opens the picker and a file dropped on it is taken too. The chosen file's
- * name replaces the prompt.
+ * name replaces the prompt, and another file's name the first's: the zone's
+ * height moves as they cross-fade.
  */
 export function FileInput({
   label,
@@ -312,23 +360,40 @@ export function FileInput({
             event.preventDefault()
             setOver(true)
           }}
-          onDragLeave={() => setOver(false)}
+          onDragLeave={(event) => {
+            // Moving onto something in the zone does not leave it.
+            if (!event.currentTarget.contains(event.relatedTarget as Node))
+              setOver(false)
+          }}
           onDrop={drop}
         >
-          <Icon name={file == null ? 'upload' : 'key'} />
-          {file == null ? (
-            <span>
-              <span className="m-dropzone__choose">{choose}</span> or drop it
-              here
-            </span>
-          ) : (
-            <span>
-              <strong className="m-t-mono">{file.name}</strong>
-              {describe != null && ` · ${describe(file)}`}
-              <br />
-              <span className="m-dropzone__choose">Choose another file</span>
-            </span>
-          )}
+          <Resize>
+            <div
+              className="m-swap"
+              key={
+                file == null
+                  ? ''
+                  : `${file.name}/${file.size}/${file.lastModified}`
+              }
+            >
+              <Icon name={file == null ? 'upload' : 'key'} />
+              {file == null ? (
+                <span>
+                  <span className="m-dropzone__choose">{choose}</span> or drop
+                  it here
+                </span>
+              ) : (
+                <span>
+                  <strong className="m-t-mono">{file.name}</strong>
+                  {describe != null && ` · ${describe(file)}`}
+                  <br />
+                  <span className="m-dropzone__choose">
+                    Choose another file
+                  </span>
+                </span>
+              )}
+            </div>
+          </Resize>
           {hint != null && (
             <span className="m-t-subhead m-secondary">{hint}</span>
           )}
@@ -619,7 +684,7 @@ export const FormError = forwardRef<
   return (
     <p className="m-field__error" role="alert" tabIndex={-1} ref={ref}>
       <Icon name="error" />
-      <span>{children}</span>
+      <span className="m-wrap-any">{children}</span>
     </p>
   )
 })

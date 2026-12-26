@@ -873,7 +873,12 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
    closed one adds nothing: each of these parents carries its gap in --m-gap. */
 .m-grow { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--m-dur-base) var(--m-ease-gentle); }
 .m-grow[data-open] { grid-template-rows: 1fr; }
-.m-grow__clip { min-height: 0; overflow: hidden; }
+/* clip, not hidden: focusing a failure as its row opens must not scroll its
+   text inside the clip. */
+.m-grow__clip { min-height: 0; overflow: hidden; overflow: clip; }
+/* A failure that takes the focus has its ring outside its text: the clip
+   leaves the ring's room around it, and the margin takes it back. */
+.m-grow__clip:has(> .m-grow__pad > .m-field__error[tabindex]) { margin: calc(-1 * var(--m-space-2)); padding: var(--m-space-2); }
 :is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
 :is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
 :is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
