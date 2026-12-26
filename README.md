@@ -564,7 +564,8 @@ and the master checks every half hour for anything else that changed (runs,
 builds). A backup is many small encrypted files: it pushes only those whose
 contents changed, and nothing when none did. The backup branch's git history
 keeps every backup, so a restore takes any day or time in it
-(`mason setup --restore --date 2026-12-24T10:30`). A restore does not bring back
+(`mason setup --restore --date 2026-12-24T10:30Z`; the time is UTC unless it
+has an offset, such as `-08:00`). A restore does not bring back
 sign-in sessions, the kept copies of runs' Masonfiles (the master's own pages
 read them from the repository again; a host shows none for runs from before
 the restore) or what most workers last reported (they report again when they
