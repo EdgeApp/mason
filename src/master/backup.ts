@@ -1799,6 +1799,9 @@ interface FoundBackup {
   place: string
 }
 
+/** When the backup at a place of a commit was made, read from the backup. */
+type MadeAt = (commit: string, place: string) => Promise<number>
+
 /**
  * The newest backup of a shallow clone's branch or, with a time, the newest
  * at or before it: only the commits from that time on, and the one before
@@ -1811,6 +1814,7 @@ async function findBackup(
   g: (...args: string[]) => Promise<string>,
   time: number | undefined,
   filter: readonly string[],
+  madeAt: MadeAt,
 ): Promise<FoundBackup> {
   const read = async (
     name: string,
@@ -1834,6 +1838,7 @@ async function findBackup(
         g,
         await read(first.trim().split('\n').at(-1)!),
         time,
+        madeAt,
       )
     }
     found = await read(commit)
@@ -1852,11 +1857,16 @@ async function findBackup(
   }
 }
 
-/** The newest day in the first commit's `daily/` that had ended by `time`. */
+/**
+ * The newest day in the first commit's `daily/` whose backup was made by
+ * `time`. Only the day `time` is in may hold a later one, so only its backup
+ * is asked when it was made: a day of another zone ends during one of these.
+ */
 async function findDay(
   g: (...args: string[]) => Promise<string>,
   first: { commit: string; time: number },
   time: number,
+  madeAt: MadeAt,
 ): Promise<FoundBackup> {
   const names = (
     await g('ls-tree', '--name-only', first.commit, 'daily/')
@@ -1864,18 +1874,24 @@ async function findDay(
   const days = names
     .flatMap((name) => DAILY.exec(name)?.[1] ?? [])
     .sort()
-    .map((day) => ({ day, end: restoreTime(day) }))
-  const day = days.filter(({ end }) => end <= time).at(-1)?.day
-  if (day == null) {
+    .map((day) => ({
+      day,
+      end: restoreTime(day),
+      place: names.includes(`daily/${day}.enc`)
+        ? `daily/${day}.enc`
+        : `daily/${day}`,
+    }))
+  let place = days.filter(({ end }) => end <= time).at(-1)?.place
+  const during = days.find(({ day, end }) => end > time && day === dayOf(time))
+  if (during != null && (await madeAt(first.commit, during.place)) <= time)
+    place = during.place
+  if (place == null) {
     // The first commit's own day ends after it.
     const oldest = Math.min(days[0]?.end ?? first.time, first.time)
     throw new Error(
       `No backup on or before ${iso(time)}; the oldest is of ${iso(oldest)}`,
     )
   }
-  const place = names.includes(`daily/${day}.enc`)
-    ? `daily/${day}.enc`
-    : `daily/${day}`
   return {
     commit: first.commit,
     source: `${place} (${first.commit.slice(0, 8)})`,
@@ -2037,6 +2053,36 @@ export async function restoreBackup(options: {
     const repo = path.join(work, 'repo')
     const g = async (...args: string[]): Promise<string> =>
       await git(args, { cwd: repo, env })
+    /** Opens a whole-file backup into the database `file`. */
+    const openWhole = (place: string, file: string): void => {
+      const plain = open(key, readFileSync(path.join(repo, place)))
+      writeFileSync(file, plain, { mode: 0o600 })
+      plain.fill(0)
+    }
+    const readManifest = (dir: string): ReturnType<typeof decodeManifest> =>
+      decodeManifest(open(key, partFile(dir, MANIFEST_FILE)))
+    const madeAt: MadeAt = async (commit, place) => {
+      if (!place.endsWith('.enc')) {
+        await g('checkout', '-q', commit, '--', `${place}/${MANIFEST_FILE}`)
+        return readManifest(path.join(repo, place)).createdAt
+      }
+      await g('checkout', '-q', commit, '--', place)
+      const file = path.join(work, 'day.sqlite')
+      openWhole(place, file)
+      const db = new DatabaseSync(file, { readOnly: true })
+      try {
+        // Its own run is its newest.
+        const run = db
+          .prepare(
+            'SELECT started_at FROM backup_runs ORDER BY id DESC LIMIT 1',
+          )
+          .get() as { started_at: number } | undefined
+        return run?.started_at ?? Infinity
+      } finally {
+        db.close()
+        rmSync(file)
+      }
+    }
     /** Clones the branch and writes out the files of the backup to restore. */
     const fetchFiles = async (...filter: string[]): Promise<FoundBackup> => {
       rmSync(repo, { recursive: true, force: true })
@@ -2059,7 +2105,7 @@ export async function restoreBackup(options: {
         ],
         { cwd: work, env },
       )
-      const found = await findBackup(g, time, filter)
+      const found = await findBackup(g, time, filter, madeAt)
       // A directory's files are fetched together this way; `checkout` would
       // ask for each by itself.
       if (found.place.endsWith('.enc'))
@@ -2090,12 +2136,9 @@ export async function restoreBackup(options: {
     // SQLite would make the file with the process's own mode.
     writeFileSync(file, '', { mode: 0o600 })
     let createdAt: number | undefined
-    if (place.endsWith('.enc')) {
-      const plain = open(key, readFileSync(path.join(repo, place)))
-      writeFileSync(file, plain)
-      plain.fill(0)
-    } else {
-      const manifest = decodeManifest(open(key, partFile(repo, MANIFEST_FILE)))
+    if (place.endsWith('.enc')) openWhole(place, file)
+    else {
+      const manifest = readManifest(repo)
       createdAt = manifest.createdAt
       const files = (await g('ls-files', '-z'))
         .split('\0')

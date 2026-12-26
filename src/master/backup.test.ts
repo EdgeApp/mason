@@ -4173,7 +4173,7 @@ describe('Restores of split and whole-file backups', function () {
       )
   })
 
-  it('U13.30e a time before the first commit takes the newest day that ended by then, of those that commit carries', async () => {
+  it('U13.30e a time before the first commit takes the newest day whose backup was made by then, of those that commit carries', async () => {
     const rig = new Rig()
     for (const [layout, day] of [
       ['whole', '2026-09-20'],
@@ -4192,7 +4192,7 @@ describe('Restores of split and whole-file backups', function () {
     for (const [date, place, email] of [
       ['2026-09-20', 'daily/2026-09-20.enc', 'whole 2026-09-20'],
       ['2026-09-21', 'daily/2026-09-20.enc', 'whole 2026-09-20'],
-      // During a day, that day's last backup may be later than the time.
+      // During a day, that day's last backup was made later than the time.
       ['2026-09-22T15:00', 'daily/2026-09-20.enc', 'whole 2026-09-20'],
       ['2026-09-22T23:59:59Z', 'daily/2026-09-22.enc', 'whole 2026-09-22'],
       ['2026-09-24', 'daily/2026-09-22.enc', 'whole 2026-09-22'],
@@ -4223,6 +4223,34 @@ describe('Restores of split and whole-file backups', function () {
       /^Error: No backup on or before 2026-10-04T23:59:59\.999Z; the oldest is of 2026-10-05T12:00:00\.000Z$/,
       '2026-10-04',
     )
+    // During a day, its backup is taken once it was made: the day of a zone
+    // east of UTC ends before the UTC day does.
+    for (const layout of ['whole', 'split'] as const) {
+      const east = new Rig()
+      for (const day of ['2026-09-20', '2026-09-21']) {
+        east.email(day)
+        await east.write(layout, Date.parse(`${day}T12:00Z`), `daily/${day}`)
+      }
+      await east.write('split', NOON, 'latest')
+      east.branch.commit({ at: NOON })
+      await east.backup(NOON + DAY, 'second')
+      for (const [date, email] of [
+        ['2026-09-21T23:59+02:00', '2026-09-21'],
+        ['2026-09-21T12:00Z', '2026-09-21'],
+        ['2026-09-21T11:59Z', '2026-09-20'],
+        ['2026-09-20T23:59+02:00', '2026-09-20'],
+      ] as const)
+        assert.equal((await east.restoredEmail(date))[1], email, date)
+      await east.refuses(
+        /; the oldest is of 2026-09-20T23:59:59\.999Z$/,
+        '2026-09-20T11:59Z',
+      )
+      await east.refuses(
+        /The backup key does not open this backup/,
+        '2026-09-21T13:00Z',
+        randomBytes(32),
+      )
+    }
     // One that carries only its own day is older than that day's end.
     const own = new Rig()
     await own.write('split', NOON, 'latest', 'daily/2026-10-05')

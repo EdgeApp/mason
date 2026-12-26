@@ -3247,8 +3247,8 @@ optional seconds, and `Z` or an offset such as `-08:00`. Without an offset it
 is UTC. It means the end of the day, minute or second it names, so a time
 copied from `mason status` finds that backup. The backups are the branch's
 commits, and each restores whichever version of Mason wrote it. A time before
-the branch's first commit takes the newest day in that commit's `daily/` that
-had ended by then; with none, the answer names the oldest there is. The
+the branch's first commit takes the newest day in that commit's `daily/` whose
+backup was made by then; with none, the answer names the oldest there is. The
 master's log and `mason setup --restore` name the backup they restored, as
 `2026-12-24T10:31:05.000Z (1a2b3c4d)`: its commit's time and first eight
 digits. The first-run page asks for the date and time in the browser's zone.
