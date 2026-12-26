@@ -304,16 +304,20 @@ func TestFrameOrder(t *testing.T) {
 	var o frameOrder
 	for i, tc := range []struct {
 		at   proto.TimeSinceEpoch // 0 is a frame without a time
+		now  proto.TimeSinceEpoch // when it came
 		want bool
 	}{
-		{1000, true}, {1000.5, true}, {1000.2, false}, {1000.4, false}, {1000.5, true}, {0, true}, {1000.3, false},
-		{1000.6, true}, {900, true}, {900.1, true}, {900, false},
+		{1000, 1000.1, true}, {1000.5, 1000.6, true}, {1000.2, 1000.6, false}, {1000.4, 1000.7, false}, {1000.5, 1000.7, true},
+		{0, 1000.7, true}, {1000.3, 1000.8, false}, {1000.6, 1000.8, true},
+		// Set back by 3.5 s, then by 100 s.
+		{997.1, 997.2, true}, {998, 998.1, true}, {997.9, 998.1, false}, {999.9, 1000, true},
+		{900, 900.1, true}, {900.1, 900.2, true}, {900, 900.2, false},
 	} {
-		if got := o.next(&proto.PageScreencastFrameMetadata{Timestamp: tc.at}); got != tc.want {
+		if got := o.next(&proto.PageScreencastFrameMetadata{Timestamp: tc.at}, tc.now.Time()); got != tc.want {
 			t.Errorf("frame %d, drawn at %v: next = %t", i, tc.at, got)
 		}
 	}
-	if !o.next(nil) {
+	if !o.next(nil, time.Now()) {
 		t.Error("a frame without metadata was left out")
 	}
 }

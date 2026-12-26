@@ -55,8 +55,8 @@ func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func(b
 	page := p.page.Context(ctx)
 	var order frameOrder
 	wait := page.EachEvent(func(e *proto.PageScreencastFrame) {
-		if order.next(e.Metadata) {
-			onFrame(e.Data, frameTime(e.Metadata, time.Now()))
+		if now := time.Now(); order.next(e.Metadata, now) {
+			onFrame(e.Data, frameTime(e.Metadata, now))
 		}
 		// The browser sends the next frame only after this one is acked.
 		_ = proto.PageScreencastFrameAck{SessionID: e.SessionID}.Call(page)
@@ -87,11 +87,6 @@ func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func(b
 	}, nil
 }
 
-// lateFrame is how much older than the frame before it a frame may be and
-// still be one that was overtaken. One older than that was not: the clock was
-// set back.
-const lateFrame = 5 * time.Second
-
 // frameOrder tells the frames of one screencast that come too late. The
 // browser encodes more than one frame at a time and sends each once it is
 // ready, so on a busy machine a frame can come after one drawn later. Shown,
@@ -99,13 +94,16 @@ const lateFrame = 5 * time.Second
 // repaint.
 type frameOrder struct{ last time.Time }
 
-// next reports whether the frame with m was drawn after the ones before it.
-func (o *frameOrder) next(m *proto.PageScreencastFrameMetadata) bool {
+// next reports whether the frame with m, which came at now, was drawn after
+// the ones before it. The browser and this process read the same clock, so one
+// that has not reached the last frame's time was set back since, and tells
+// nothing of the order.
+func (o *frameOrder) next(m *proto.PageScreencastFrameMetadata, now time.Time) bool {
 	if m == nil || m.Timestamp <= 0 {
 		return true
 	}
 	at := m.Timestamp.Time()
-	if by := o.last.Sub(at); by > 0 && by < lateFrame {
+	if at.Before(o.last) && !now.Before(o.last) {
 		return false
 	}
 	o.last = at
