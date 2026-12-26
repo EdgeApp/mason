@@ -29,13 +29,19 @@ type cloneBrowser struct {
 }
 
 // newCloneBrowser clones the app bundle that holds bin into a temporary
-// directory. Copies its launches leave are removed when the test ends.
+// directory and signs the clone ad hoc. Copies its launches leave are removed when the test ends.
 func newCloneBrowser(t *testing.T, bin string) *cloneBrowser {
 	t.Helper()
 	dir := t.TempDir()
 	app := filepath.Dir(filepath.Dir(filepath.Dir(bin))) // <app>/Contents/MacOS/<name>
 	if out, err := exec.Command("/bin/cp", "-cR", app, dir).CombinedOutput(); err != nil {
 		t.Fatalf("clone %s: %v: %s", app, err, out)
+	}
+	// macOS lets nothing hard-link into an app that carries its vendor's
+	// signature, so Chrome would give its copy up. An ad-hoc signature, as
+	// Chromium has, lifts that; the browser's own code stays as it is.
+	if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", "-", filepath.Join(dir, filepath.Base(app))).CombinedOutput(); err != nil {
+		t.Fatalf("sign the clone of %s: %v: %s", app, err, out)
 	}
 	out, err := exec.Command("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").Output()
 	if err != nil {
