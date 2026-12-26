@@ -4511,6 +4511,8 @@ describe('Restores of split and whole-file backups', function () {
       calls: string[][]
       /** Fetches git ran by itself to write the files out. */
       lazy: number
+      /** The commits fetched whole, each by its name. */
+      whole: string[]
       commits: string[]
       /** The files of the branch the clone holds. */
       blobs: string[]
@@ -4520,7 +4522,13 @@ describe('Restores of split and whole-file backups', function () {
       extra: Record<string, string> = {},
       fail?: (args: string[]) => void,
     ): Promise<Seen> => {
-      const seen: Seen = { calls: [], lazy: 0, commits: [], blobs: [] }
+      const seen: Seen = {
+        calls: [],
+        lazy: 0,
+        whole: [],
+        commits: [],
+        blobs: [],
+      }
       const trace = path.join(rig.dir, `trace-${Math.random()}`)
       rmSync(rig.target, { force: true })
       await restoreBackup({
@@ -4541,13 +4549,17 @@ describe('Restores of split and whole-file backups', function () {
             env: writes ? { ...env, GIT_TRACE: trace } : env,
             maxBuffer: 1 << 24,
           })
+          if (args[0] === 'fetch' && !args.includes('origin'))
+            seen.whole.push(args.at(-1)!)
+          // The last that reads the clone before the files are fetched.
+          if (args[0] === 'ls-tree')
+            seen.commits = git(cwd, 'rev-list', 'HEAD').trim().split('\n')
           if (writes) {
             seen.lazy = existsSync(trace)
               ? readFileSync(trace, 'utf8')
                   .split('\n')
                   .filter((line) => /built-in: git fetch /.test(line)).length
               : 0
-            seen.commits = git(cwd, 'rev-list', 'HEAD').trim().split('\n')
             // What the clone has, without fetching what it lacks.
             seen.blobs = git(
               cwd,
@@ -4602,7 +4614,9 @@ describe('Restores of split and whole-file backups', function () {
       assert.deepEqual(seen.commits, window, what)
       same(seen.blobs, blobsOf([commits[wanted]!]), what)
       assert.deepEqual(clones(seen), expected, what)
-      assert(seen.lazy >= 1 && seen.lazy <= 2, `${what}: ${seen.lazy} fetches`)
+      // However many files, git is asked for the one commit.
+      assert.deepEqual(seen.whole, [commits[wanted]], what)
+      assert.equal(seen.lazy, 0, what)
     }
     await filtered('every filter', ['tree:0'])
 
@@ -4615,6 +4629,7 @@ describe('Restores of split and whole-file backups', function () {
       assert.deepEqual(seen.commits, window, what)
       same(seen.blobs, blobsOf(window), what)
       assert.deepEqual(clones(seen), expected, what)
+      assert.deepEqual(seen.whole, [], what)
       assert.equal(seen.lazy, 0, what)
     }
     await unfiltered('v0, with filters', v0, ['tree:0', ''])
@@ -4665,9 +4680,27 @@ describe('Restores of split and whole-file backups', function () {
     git(bare, 'update-ref', 'refs/heads/backups', commits[wanted]!)
     const head = await restore(iso(minute(COMMITS)))
     assert.deepEqual(head.commits, [commits[wanted]])
-    assert(!head.calls.some(([verb]) => verb === 'fetch'))
-    assert(head.lazy >= 1 && head.lazy <= 2, `${head.lazy} fetches`)
+    assert(
+      !head.calls.some(
+        ([verb, ...args]) => verb === 'fetch' && args.includes('origin'),
+      ),
+    )
+    assert.deepEqual([head.whole, head.lazy], [[commits[wanted]], 0])
     same(head.blobs, blobsOf([commits[wanted]!]), 'head')
+
+    // An earlier version's directory is fetched without those beside it, and
+    // its files together.
+    for (const name of readdirSync(work))
+      if (name !== '.git') rmSync(path.join(work, name), { recursive: true })
+    rig.email('beside')
+    await rig.write('split', NOON, 'daily/2026-10-04')
+    rig.email('wanted')
+    await rig.write('split', NOON, 'latest')
+    const earlier = rig.branch.commit({ at: minute(COMMITS + 1) })
+    const split = await restore(iso(minute(COMMITS + 1)))
+    assert.deepEqual(split.whole, [])
+    assert(split.lazy >= 1 && split.lazy <= 2, `${split.lazy} fetches`)
+    same(split.blobs, blobsOf([`${earlier}:latest`]), 'split')
   })
 
   it('U13.30g a damaged backup is refused with its reason, in either layout, and never passed over for another', async () => {
