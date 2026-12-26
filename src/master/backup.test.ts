@@ -4223,6 +4223,17 @@ describe('Restores of split and whole-file backups', function () {
       /^Error: No backup on or before 2026-10-04T23:59:59\.999Z; the oldest is of 2026-10-05T12:00:00\.000Z$/,
       '2026-10-04',
     )
+    // One that carries only its own day is older than that day's end.
+    const own = new Rig()
+    await own.write('split', NOON, 'latest', 'daily/2026-10-05')
+    const only = own.branch.commit({ at: NOON })
+    await own.backup(NOON + DAY, 'second')
+    await own.refuses(
+      /^Error: No backup on or before 2026-10-04T23:59:59\.999Z; the oldest is of 2026-10-05T12:00:00\.000Z$/,
+      '2026-10-04',
+    )
+    const { source } = await own.restore('2026-10-05T12:00:00.000Z')
+    assert.equal(source, sourceOf(NOON, only))
   })
 
   it('U13.30f a dated restore fetches the commits from its time on and one more, from any server', async () => {

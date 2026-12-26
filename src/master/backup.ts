@@ -1866,10 +1866,13 @@ async function findDay(
     .sort()
     .map((day) => ({ day, end: restoreTime(day) }))
   const day = days.filter(({ end }) => end <= time).at(-1)?.day
-  if (day == null)
+  if (day == null) {
+    // The first commit's own day ends after it.
+    const oldest = Math.min(days[0]?.end ?? first.time, first.time)
     throw new Error(
-      `No backup on or before ${iso(time)}; the oldest is of ${iso(days[0]?.end ?? first.time)}`,
+      `No backup on or before ${iso(time)}; the oldest is of ${iso(oldest)}`,
     )
+  }
   const place = names.includes(`daily/${day}.enc`)
     ? `daily/${day}.enc`
     : `daily/${day}`
