@@ -2260,6 +2260,8 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     options: {
       digest?: 'random' | 'own'
       restored?: { file: string; key: string }
+      /** Its scratch directory's name in the data directory. */
+      scratch?: string
     } = {},
   ): Promise<{
     dir: string
@@ -2320,7 +2322,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     const backups = new Backups({
       master: database,
       dir: path.join(dir, 'master'),
-      scratch: path.join(dir, 'master', 'scratch'),
+      scratch: path.join(dir, 'master', options.scratch ?? 'scratch'),
       setting: (): BackupSetting | undefined =>
         settings.value('backup') as BackupSetting | undefined,
       fingerprint: 'mldsa65:test',
@@ -2543,24 +2545,33 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
   })
 
   it('U13.23 start() deletes the clones and work directories a master that stopped mid-backup or mid-restore left, and nothing else in scratch', async () => {
-    const t = await setup()
-    const scratch = path.join(t.dir, 'master', 'scratch')
-    mkdirSync(path.join(scratch, 'backup-clone-abc123', '.git'), {
-      recursive: true,
-    })
-    // A work directory holds the deploy key and, mid-snapshot, the plain database.
-    mkdirSync(path.join(scratch, 'backup-Xy12Zw'), { recursive: true })
-    writeFileSync(path.join(scratch, 'backup-Xy12Zw', 'deploy_key'), 'x')
-    // A restore's holds the plain database it makes.
-    mkdirSync(path.join(scratch, 'restore-Ab12Cd'))
-    writeFileSync(path.join(scratch, 'restore-Ab12Cd', 'restored.sqlite'), 'x')
-    mkdirSync(path.join(scratch, 'backup-restore-x'))
-    writeFileSync(path.join(scratch, 'keep.txt'), 'x')
+    const t = await setup({ scratch: 'tmp' })
+    // The command once restored in `scratch`, which the master does not use.
+    const places = ['tmp', 'scratch'].map((name) =>
+      path.join(t.dir, 'master', name),
+    )
+    for (const scratch of places) {
+      mkdirSync(path.join(scratch, 'backup-clone-abc123', '.git'), {
+        recursive: true,
+      })
+      // A work directory holds the deploy key and, mid-snapshot, the plain database.
+      mkdirSync(path.join(scratch, 'backup-Xy12Zw'))
+      writeFileSync(path.join(scratch, 'backup-Xy12Zw', 'deploy_key'), 'x')
+      // A restore's holds the plain database it makes.
+      mkdirSync(path.join(scratch, 'restore-Ab12Cd'))
+      writeFileSync(
+        path.join(scratch, 'restore-Ab12Cd', 'restored.sqlite'),
+        'x',
+      )
+      mkdirSync(path.join(scratch, 'backup-restore-x'))
+      writeFileSync(path.join(scratch, 'keep.txt'), 'x')
+    }
     t.backups.start()
-    assert.deepEqual(readdirSync(scratch).sort(), [
-      'backup-restore-x',
-      'keep.txt',
-    ])
+    for (const scratch of places)
+      assert.deepEqual(readdirSync(scratch).sort(), [
+        'backup-restore-x',
+        'keep.txt',
+      ])
   })
 
   it("U13.23 start() during a backup leaves that backup's work directory and clone alone", async () => {

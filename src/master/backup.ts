@@ -1368,30 +1368,32 @@ export class Backups {
   /**
    * The work directories (a deploy key, a plain snapshot) and clones a
    * master that stopped mid-backup left in the scratch directory, and those
-   * of a restore that was cut off (a plain database); never one this process
-   * is using. Removed at once, before start() returns: a plain database must
-   * not outlive the restart.
+   * of a restore that was cut off (a plain database), also in the data
+   * directory's `scratch`, where the command once made them; never one this
+   * process is using. Removed at once, before start() returns: a plain
+   * database must not outlive the restart.
    */
   private dropStaleWork(): void {
-    let names: string[]
-    try {
-      names = existsSync(this.options.scratch)
-        ? readdirSync(this.options.scratch)
-        : []
-    } catch {
-      return
-    }
-    for (const name of names) {
-      const dir = path.join(this.options.scratch, name)
-      if (
-        /^(backup-(clone-)?|restore-)[^-]+$/.test(name) &&
-        !this.ownWork.has(dir)
-      )
-        try {
-          rmSync(dir, { recursive: true, force: true })
-        } catch (error) {
-          this.workLeft(error)
-        }
+    const { scratch, dir } = this.options
+    for (const parent of new Set([scratch, path.join(dir, 'scratch')])) {
+      let names: string[]
+      try {
+        names = existsSync(parent) ? readdirSync(parent) : []
+      } catch {
+        continue
+      }
+      for (const name of names) {
+        const work = path.join(parent, name)
+        if (
+          /^(backup-(clone-)?|restore-)[^-]+$/.test(name) &&
+          !this.ownWork.has(work)
+        )
+          try {
+            rmSync(work, { recursive: true, force: true })
+          } catch (error) {
+            this.workLeft(error)
+          }
+      }
     }
   }
 
