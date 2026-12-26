@@ -639,7 +639,7 @@ export const FormError = forwardRef<
   return (
     <p className="m-field__error" role="alert" tabIndex={-1} ref={ref}>
       <Icon name="error" />
-      <span>{children}</span>
+      <span className="m-wrap-any">{children}</span>
     </p>
   )
 })
