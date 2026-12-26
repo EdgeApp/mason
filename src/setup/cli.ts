@@ -149,10 +149,10 @@ export async function setupCommand(
 
 /**
  * `mason setup --restore --repository <url> --key-file <file> [--branch <name>]
- * [--date YYYY-MM-DD[THH:MM]]`: rebuilds an unconfigured, stopped master from
- * its encrypted backup (with a date or a time, in UTC unless it has an
- * offset, the newest at or before it), under the data directory's lock, and
- * names the backup it restored.
+ * [--date YYYY-MM-DD[THH:MM[Z|±HH:MM]]]`: rebuilds an unconfigured, stopped
+ * master from its encrypted backup (with a date or a time, in UTC unless it
+ * has an offset, the newest at or before it), under the data directory's
+ * lock, and names the backup it restored.
  */
 async function restoreCommand(
   args: ReturnType<typeof parseArgs>,
@@ -162,7 +162,7 @@ async function restoreCommand(
   const keyFile = single(args, '--key-file')
   if (repository == null || keyFile == null || args.positional.length !== 0)
     throw new Error(
-      'Usage: mason setup --restore --repository <url> --key-file <file> [--branch <name>] [--date YYYY-MM-DD[THH:MM]]',
+      'Usage: mason setup --restore --repository <url> --key-file <file> [--branch <name>] [--date YYYY-MM-DD[THH:MM[Z|±HH:MM]]] (UTC unless it has an offset)',
     )
   const data = resolveDataDir(single(args, '--data'))
   const dir = prepareDataDir(data)
