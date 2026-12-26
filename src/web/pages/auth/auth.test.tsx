@@ -636,6 +636,42 @@ describe('First-run setup', () => {
       }
     })
 
+    it('names the zone of the chosen time on the day the clocks change', async () => {
+      process.env.TZ = 'Europe/Berlin'
+      // The page's formatters keep the zone they were first made in.
+      const { formatToParts } = Intl.DateTimeFormat.prototype
+      const berlin = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Europe/Berlin',
+        timeZoneName: 'short',
+      })
+      Intl.DateTimeFormat.prototype.formatToParts = function (
+        at,
+      ): Intl.DateTimeFormatPart[] {
+        return formatToParts.call(
+          this.resolvedOptions().timeZoneName == null ? this : berlin,
+          at,
+        )
+      }
+      try {
+        const { date, time } = await form(() => assert.fail('nothing is sent'))
+        change(date, '2026-10-25')
+        for (const [chosen, name] of [
+          ['', 'GMT+1'],
+          ['01:30', 'GMT+2'],
+          ['02:30', 'GMT+2'],
+          ['03:30', 'GMT+1'],
+        ] as const) {
+          change(time, chosen)
+          screen.getByText(/^The newest backup of that day \(GMT\+1\)/)
+          screen.getByText(
+            `In ${name}. The newest backup at or before this time of that day.`,
+          )
+        }
+      } finally {
+        Intl.DateTimeFormat.prototype.formatToParts = formatToParts
+      }
+    })
+
     it('refuses a year out of range at its field, until the date changes', async () => {
       const { date, time } = await form(() => assert.fail('nothing is sent'))
       const refused = (): boolean =>

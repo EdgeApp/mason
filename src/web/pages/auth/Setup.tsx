@@ -241,8 +241,10 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
   const [key, setKey] = useState<File | undefined>()
   const [date, setDate] = useState('')
   const [time, setTime] = useState('')
-  // The zone's name on the chosen day, or now until there is one.
-  const zone = zoneName(isDay(date) ? endOf(date, '') : new Date())
+  // The zone's name at the end of the chosen day, or at a time of it, which a
+  // clock change can set apart; now until there is a day.
+  const zoneAt = (time: string): string =>
+    zoneName(isDay(date) ? endOf(date, time) : new Date())
   const [progress, setProgress] = useState('')
   const check = (): Errors =>
     only({
@@ -373,7 +375,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
               if (value !== '' || time === '')
                 form.setErrors((errors) => ({ ...errors, date: undefined }))
             }}
-            help={`The newest backup of that day (${zone}) or before it; without one, the latest backup.`}
+            help={`The newest backup of that day (${zoneAt('')}) or before it; without one, the latest backup.`}
             error={form.errors.date}
           />
           <DateInput
@@ -388,7 +390,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
               if (value === '' && date === '')
                 form.setErrors((errors) => ({ ...errors, date: undefined }))
             }}
-            help={`In ${zone}. The newest backup at or before this time of that day.`}
+            help={`In ${zoneAt(time)}. The newest backup at or before this time of that day.`}
           />
           <Reveal open={form.failure != null}>
             <FormError ref={form.failureRef}>{form.failure}</FormError>
