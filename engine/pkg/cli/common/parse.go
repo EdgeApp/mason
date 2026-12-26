@@ -51,8 +51,9 @@ var baseStepFlags = map[string]FlagKind{"optional": Bool, "label": String, "time
 // step fields. A flag without a following value is a boolean true; the
 // following token is taken as the value unless it starts with "--" (a bare
 // "-" or a negative number is still a value). stepKeys maps the command's
-// field names to their Go types so that a bool field never swallows the
-// token after it (`launchApp --clearState co.example`).
+// field names to their Go types so that a bool field takes only `true` or
+// `false` from the token after it (`getNetworkLog --entries false`), never
+// a value (`launchApp --clearState co.example`).
 func ParseArgs[T any](args []string, flags []Flag[T], stepKeys map[string]string) (*T, *ParsedArgs, error) {
 	byName := map[string]Flag[T]{}
 	for _, f := range flags {
@@ -75,6 +76,12 @@ func ParseArgs[T any](args []string, flags []Flag[T], stepKeys map[string]string
 			return v, true
 		}
 		return "", false
+	}
+
+	// A bool field takes only true or false from the next token.
+	takesBool := func(next []string) (string, bool) {
+		v, ok := takesValue(next)
+		return v, ok && (v == "true" || v == "false")
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -139,7 +146,11 @@ func ParseArgs[T any](args []string, flags []Flag[T], stepKeys map[string]string
 			switch kind {
 			case Bool:
 				if !hasValue {
-					value = "true"
+					if v, ok := takesBool(args[i+1:]); ok {
+						value, i = v, i+1
+					} else {
+						value = "true"
+					}
 				}
 				b, err := strconv.ParseBool(value)
 				if err != nil {
@@ -171,9 +182,13 @@ func ParseArgs[T any](args []string, flags []Flag[T], stepKeys map[string]string
 			}
 			continue
 		}
-		// Unknown: a step field. Bool fields never take the next token.
-		if !hasValue && !isBoolType(stepKeys[name]) {
-			if v, ok := takesValue(args[i+1:]); ok {
+		// Unknown: a step field.
+		if !hasValue {
+			takes := takesValue
+			if isBoolType(stepKeys[name]) {
+				takes = takesBool
+			}
+			if v, ok := takes(args[i+1:]); ok {
 				value, i, hasValue = v, i+1, true
 			}
 		}

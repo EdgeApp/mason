@@ -36,6 +36,28 @@ func TestSharedFlagGrammar(t *testing.T) {
 		t.Fatal("help and step flags diverged")
 	}
 
+	// A bool field takes true or false from the next token, and nothing else.
+	_, parsed, err = ParseArgs([]string{"--clear", "false", "--keep", "true", "--wipe", "app"}, flags, map[string]string{"clear": "*bool", "keep": "bool", "wipe": "bool"})
+	if err != nil || !reflect.DeepEqual(parsed.Positional, []string{"app"}) || !reflect.DeepEqual(parsed.Step, []StepFlag{{Key: "clear", Value: "false"}, {Key: "keep", Value: "true"}, {Key: "wipe", Bare: true}}) {
+		t.Fatalf("bool fields: %+v, %v", parsed, err)
+	}
+	// So does --optional, which every command takes.
+	for _, tc := range []struct {
+		args       []string
+		optional   bool
+		positional []string
+	}{
+		{[]string{"Login", "--optional", "false"}, false, []string{"Login"}},
+		{[]string{"Login", "--optional", "true"}, true, []string{"Login"}},
+		{[]string{"--optional", "Login"}, true, []string{"Login"}},
+		{[]string{"Login", "--optional"}, true, []string{"Login"}},
+	} {
+		_, parsed, err = ParseArgs(tc.args, flags, nil)
+		if err != nil || parsed.Base["optional"] != tc.optional || !reflect.DeepEqual(parsed.Positional, tc.positional) {
+			t.Fatalf("%v: %+v, %v", tc.args, parsed, err)
+		}
+	}
+
 	for _, arg := range []string{"--count=not-an-integer", "--optional=nope", "--verbose=maybe", "--timeout=zero", "--timeout", "--label", "--platform"} {
 		t.Run(arg, func(t *testing.T) {
 			if _, _, err := ParseArgs([]string{arg}, flags, nil); err == nil {

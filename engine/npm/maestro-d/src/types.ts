@@ -677,7 +677,7 @@ export interface AttachOptions {
   /** Base directory for relative paths in steps. */
   flowDir?: string
   /**
-   * Driver-specific extras: headed, browser, windowSize, userDataDir, androidTcpForward, capsFile, newCommandTimeout.
+   * Driver-specific extras: headed, browser, windowSize, userDataDir, androidTcpForward, capsFile, newCommandTimeout, networkLog (`NetworkLogOptions`).
    * A hub refuses capsFile, driver appium and appiumUrl as FORBIDDEN: Appium attaches only over the unix socket.
    */
   extra?: Record<string, unknown>
@@ -866,6 +866,159 @@ export interface JavascriptDialogResult {
   defaultPrompt: string
   /** The page that opened it. */
   url: string
+}
+
+/** The entry types of the browser's network log. */
+export type NetworkLogEntryType =
+  | 'request'
+  | 'response'
+  | 'failed'
+  | 'webSocket'
+
+/** What every entry of the network log has. */
+export interface NetworkLogEntryBase {
+  /** The entry's place in the session's log, one more than the entry before. */
+  seq: number
+  /** When the entry was recorded, on the clock of the machine that runs the browser (ISO 8601). */
+  time: string
+  /** The same for a request, its redirects and its outcome. */
+  requestId: string
+  url: string
+  /** What sent it: a tab's page, a frame or a worker. A WebSocket's is its document's or worker's. */
+  source: 'page' | 'iframe' | 'worker' | 'shared_worker' | 'service_worker'
+  /** The tab, counted from 1 as they opened; absent for shared and service workers. */
+  tab?: number
+  /** The `tabLabel` `openTab` gave the tab. */
+  tabLabel?: string
+  /** `mockNetwork` answered the request. */
+  mocked?: true
+  /** `blockNetwork` refused the request. */
+  blocked?: true
+}
+
+/** A request, with its headers as sent, cookies included. */
+export interface NetworkRequestEntry extends NetworkLogEntryBase {
+  type: 'request'
+  method: string
+  /** Chrome's resource type: Document, Fetch, XHR, Script, Image, … */
+  resourceType: string
+  headers?: Record<string, string>
+  postData?: string
+  /** `postData` was cut at `maxPayloadBytes`, or left out by the browser. */
+  postDataTruncated?: true
+}
+
+/** A response, a redirect's included. */
+export interface NetworkResponseEntry extends NetworkLogEntryBase {
+  type: 'response'
+  method: string
+  status: number
+  statusText?: string
+  mimeType?: string
+  headers?: Record<string, string>
+  fromCache?: boolean
+  /** The response has ended. */
+  finished?: boolean
+  /** Milliseconds from the request's start, and the lengths of its parts. */
+  timing?: {
+    responseMs?: number
+    finishedMs?: number
+    dnsMs?: number
+    connectMs?: number
+    tlsMs?: number
+    waitMs?: number
+  }
+  /** Only with `networkLog: {bodies: true}`, of documents, XHR and fetch. */
+  body?: string
+  bodyBase64?: true
+  bodyTruncated?: true
+  /** Why there is no `body`. */
+  bodyError?: string
+}
+
+/** A request that got no response, or whose response broke off. */
+export interface NetworkFailedEntry extends NetworkLogEntryBase {
+  type: 'failed'
+  method: string
+  errorText?: string
+  canceled?: boolean
+  blockedReason?: string
+}
+
+/** One event of a WebSocket. */
+export interface NetworkWebSocketEntry extends NetworkLogEntryBase {
+  type: 'webSocket'
+  event:
+    | 'created'
+    | 'handshake'
+    | 'frameSent'
+    | 'frameReceived'
+    | 'error'
+    | 'closed'
+  /** Of the handshake. */
+  status?: number
+  statusText?: string
+  headers?: Record<string, string>
+  /** 1 for text, 2 for binary, whose `payload` is base64. */
+  opcode?: number
+  payload?: string
+  /** `payload` was cut at `maxPayloadBytes`. */
+  payloadTruncated?: true
+  errorText?: string
+}
+
+export type NetworkLogEntry =
+  | NetworkRequestEntry
+  | NetworkResponseEntry
+  | NetworkFailedEntry
+  | NetworkWebSocketEntry
+
+/**
+ * What `getNetworkLog` answers, in the step's `data`. Browser only: other
+ * devices reject it, and `clearNetworkLog`, with `UNSUPPORTED`. The entries
+ * hold credentials as the page sent them.
+ */
+export interface NetworkLogResult {
+  entries: NetworkLogEntry[]
+  /** The `since` that reads on from here. */
+  nextSeq: number
+  /** How many entries from `since` on the log had let go. */
+  dropped: number
+  /** The answer stopped at 8 MB: read on from `nextSeq`. */
+  more?: true
+}
+
+/**
+ * What `waitForResponse` answers, in the step's `data`: the request with its
+ * response, or with `failed` when `outcome` is `failed` or `any`.
+ */
+export interface NetworkResponseResult {
+  request: NetworkRequestEntry
+  response?: NetworkResponseEntry
+  failed?: NetworkFailedEntry
+}
+
+/** What `waitForNetworkIdle` answers, in the step's `data`. */
+export interface NetworkIdleResult {
+  idleMs: number
+  /** Requests still running, at most the step's `maxInflight`. */
+  inflight: number
+  /** The `since` that reads on from here. */
+  nextSeq: number
+}
+
+/** A browser attach's `extra.networkLog`: what its network log keeps. */
+export interface NetworkLogOptions {
+  /** Keep response bodies (default false). */
+  bodies?: boolean
+  /** 1 to 100,000 (default 10,000); the oldest entries go first. */
+  maxEntries?: number
+  /** 1 MB to 128 MB (default 32 MB), in bytes. */
+  maxBytes?: number
+  /** Where `postData` and a WebSocket `payload` are cut: 1 KB to 1 MB (default 64 KB), in bytes, and at most half of `maxBytes`. */
+  maxPayloadBytes?: number
+  /** Where a response body is cut: 1 KB to 8 MB (default 1 MB), in bytes, and with `bodies` at most half of `maxBytes`. */
+  maxBodyBytes?: number
 }
 
 /** What `startSampler` answers, in the step's `data`. */

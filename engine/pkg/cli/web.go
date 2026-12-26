@@ -64,6 +64,8 @@ func buildWebDriverConfig(cfg *RunConfig) cdpdriver.Config {
 		GPUBackend: cfg.GPUBackend,
 		// maestro-d: extra.webOnly (attachToRunConfig)
 		WebOnly: cfg.WebOnly,
+		// maestro-d: extra.networkLog (parseNetworkLog)
+		NetworkLog: cfg.NetworkLog,
 	}
 }
 

@@ -162,7 +162,9 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		// computer.json) keeps it; anything else is a device fault.
 		var de *Error
 		if errors.As(err, &de) {
-			return nil, Errorf(de.Code, "attach %s: %s", id, de.Message)
+			out := Errorf(de.Code, "attach %s: %s", id, de.Message)
+			out.Details = maps.Clone(de.Details) // maestro-d
+			return nil, out
 		}
 		return nil, WrapErr(CodeDeviceError, fmt.Errorf("attach %s: %w", id, err))
 	}

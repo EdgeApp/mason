@@ -12,7 +12,8 @@ package cdp
 // never used by two steps at once; Screenshot and Hierarchy refuse at once
 // while it is stuck, and Close skips everything that goes through the page.
 // A browser script that names no timeout has no stall limit (ownRunTime):
-// it runs for as long as the script takes, as stopRecording's encode does.
+// it runs for as long as the script takes, as stopRecording's encode does, or
+// until the tab crashes (crash.go).
 // A script's timeout is its stall allowance.
 //
 // A stall, and in a headed browser a step whose own bounded wait ran out
@@ -38,6 +39,7 @@ package cdp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"reflect"
@@ -147,6 +149,10 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		return msDuration(orDefault(timeout, defaultWaitForDownloadMs))
 	case *flow.WaitForRequestStep:
 		return msDuration(orDefault(timeout, defaultWaitForRequestMs))
+	case *flow.WaitForResponseStep:
+		return msDuration(s.EffectiveTimeoutMs())
+	case *flow.WaitForNetworkIdleStep:
+		return msDuration(s.EffectiveTimeoutMs())
 	case *flow.WaitForAnimationToEndStep:
 		return msDuration(orDefault(timeout, defaultAnimationTimeoutMs))
 	case *flow.JavascriptDialogStep:
@@ -394,10 +400,13 @@ func (d *Driver) guardStuck(name string) error {
 
 // stalledRead is the error of a read (screenshot, hierarchy, a screenshot
 // mask's LocateElement or ScreenshotSize) asked for while a step is stuck, or
-// nil.
+// on a tab that crashed, which answers none; else nil.
 func (d *Driver) stalledRead(what string) error {
 	if name := d.stuckName(); name != "" {
 		return &core.StallError{Step: what, Behind: name, Pending: true}
+	}
+	if d.page != nil && d.netlog.crashes(d.page.TargetID).crashed {
+		return fmt.Errorf("%s: %w", what, errTabCrashed)
 	}
 	return nil
 }

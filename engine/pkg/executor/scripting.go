@@ -33,8 +33,9 @@ const defaultConditionTimeoutMs = 1000
 type ScriptEngine struct {
 	js                 *jsengine.Engine
 	variables          map[string]string
-	flowDir            string // Directory of current flow (for resolving relative paths)
-	conditionTimeoutMs int    // default timeout for when/while condition checks
+	private            map[string]bool // maestro-d: names shellVariables leaves out
+	flowDir            string          // Directory of current flow (for resolving relative paths)
+	conditionTimeoutMs int             // default timeout for when/while condition checks
 
 	policy *CallerPolicy // maestro-d: the current daemon call's caller policy (caller_policy.go)
 	// hostRestricted (maestro-d) is the session's own setting for its
@@ -124,8 +125,56 @@ func (se *ScriptEngine) FlowDir() string {
 
 // SetVariable sets a variable in both Go map and JS engine.
 func (se *ScriptEngine) SetVariable(name, value string) {
+	delete(se.private, name) // maestro-d
 	se.variables[name] = value
 	se.js.SetVariable(name, value)
+}
+
+// setPrivateVariable sets a variable that runShell's command does not get
+// (shellVariables), until something else sets that name. maestro-d
+func (se *ScriptEngine) setPrivateVariable(name, value string) {
+	se.SetVariable(name, value)
+	if se.private == nil {
+		se.private = map[string]bool{}
+	}
+	se.private[name] = true
+}
+
+// shellVariables are the variables a shell command gets. A network step's
+// output is not one: the entries hold credentials, and the system limits
+// the size of an environment. maestro-d
+func (se *ScriptEngine) shellVariables() map[string]string {
+	vars := se.Variables()
+	for name := range se.private {
+		delete(vars, name)
+	}
+	return vars
+}
+
+// copyVariables gives se every variable of from. maestro-d
+func (se *ScriptEngine) copyVariables(from *ScriptEngine) {
+	for name := range from.variables {
+		se.restoreVariable(name, from.saveVariable(name))
+	}
+}
+
+// savedVariable is a variable as it was before a scoped env. maestro-d
+type savedVariable struct {
+	val              string
+	existed, private bool
+}
+
+func (se *ScriptEngine) saveVariable(name string) savedVariable {
+	v, ok := se.variables[name]
+	return savedVariable{val: v, existed: ok, private: se.private[name]}
+}
+
+func (se *ScriptEngine) restoreVariable(name string, v savedVariable) {
+	if v.private {
+		se.setPrivateVariable(name, v.val)
+		return
+	}
+	se.SetVariable(name, v.val)
 }
 
 // SetVariables sets multiple variables.
@@ -137,6 +186,7 @@ func (se *ScriptEngine) SetVariables(vars map[string]string) {
 
 // UnsetVariable removes a variable from both the Go map and the JS engine.
 func (se *ScriptEngine) UnsetVariable(name string) {
+	delete(se.private, name) // maestro-d
 	delete(se.variables, name)
 	se.js.UnsetVariable(name)
 }
@@ -235,8 +285,14 @@ func (se *ScriptEngine) SyncOutputToVariables() {
 
 // ExpandVariables expands ${expr} and $VAR syntax in text.
 func (se *ScriptEngine) ExpandVariables(text string) string {
+	return se.expandVariablesSeen(text, func(string) {})
+}
+
+// expandVariablesSeen is ExpandVariables that also tells seen each value it
+// put in. maestro-d
+func (se *ScriptEngine) expandVariablesSeen(text string, seen func(value string)) string {
 	// First pass: JS engine for ${expression} syntax
-	result, err := se.js.ExpandVariables(text)
+	result, err := se.js.ExpandVariablesSeen(text, seen)
 	if err == nil {
 		text = result
 	}
@@ -253,7 +309,11 @@ func (se *ScriptEngine) ExpandVariables(text string) string {
 
 	for _, name := range names {
 		value := se.variables[name]
-		text = expandDollarVar(text, name, value)
+		expanded := expandDollarVar(text, name, value)
+		if expanded != text {
+			seen(value)
+		}
+		text = expanded
 	}
 
 	return text
@@ -348,14 +408,9 @@ func (se *ScriptEngine) expandEnvMap(env map[string]string) {
 // value afterward — or unset if it had none — so runScript env never persists
 // into a subsequent script.
 func (se *ScriptEngine) applyScopedEnv(env map[string]string) func() {
-	type prev struct {
-		val     string
-		existed bool
-	}
-	saved := make(map[string]prev, len(env))
+	saved := make(map[string]savedVariable, len(env))
 	for k := range env {
-		v, ok := se.variables[k]
-		saved[k] = prev{val: v, existed: ok}
+		saved[k] = se.saveVariable(k)
 	}
 	for k, v := range env {
 		se.SetVariable(k, se.ExpandVariables(v))
@@ -363,7 +418,7 @@ func (se *ScriptEngine) applyScopedEnv(env map[string]string) func() {
 	return func() {
 		for k, p := range saved {
 			if p.existed {
-				se.SetVariable(k, p.val)
+				se.restoreVariable(k, p)
 			} else {
 				se.UnsetVariable(k)
 			}
@@ -708,14 +763,14 @@ func conditionTimeout(cond flow.Condition, sel *flow.Selector, fallback int) int
 // withEnvVars applies environment variables and returns a restore function.
 // Values are expanded through ExpandVariables to support ${VAR || "default"} syntax.
 func (se *ScriptEngine) withEnvVars(env map[string]string) func() {
-	oldVars := make(map[string]string)
+	oldVars := make(map[string]savedVariable)
 	for k, v := range env {
-		oldVars[k] = se.GetVariable(k)
+		oldVars[k] = se.saveVariable(k)
 		se.SetVariable(k, se.ExpandVariables(v))
 	}
 	return func() {
 		for k, v := range oldVars {
-			se.SetVariable(k, v)
+			se.restoreVariable(k, v)
 		}
 	}
 }
@@ -974,6 +1029,30 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 		s.Point = se.ExpandVariables(s.Point)
 	case *flow.JavascriptDialogStep: // maestro-d: the browser's dialogs
 		s.DialogType = se.ExpandVariables(s.DialogType)
+	case *flow.WaitForRequestStep: // maestro-d
+		if s.Since == "" { // as it was before the network log
+			s.URL = se.ExpandVariables(s.URL)
+			s.Method = se.ExpandVariables(s.Method)
+			break
+		}
+		s.URL = se.expandFilter(s.URL)
+		s.Method = se.expandFilter(s.Method)
+		s.Since = se.expandChecked(s.Since)
+	case *flow.WaitForResponseStep: // maestro-d
+		s.URL = se.expandFilter(s.URL)
+		s.Method = se.expandFilter(s.Method)
+		s.Since = se.expandChecked(s.Since)
+		s.Outcome = se.expandChecked(s.Outcome)
+	case *flow.WaitForNetworkIdleStep: // maestro-d
+		for i, p := range s.Ignore {
+			s.Ignore[i] = se.expandFilter(p)
+		}
+	case *flow.GetNetworkLogStep: // maestro-d: the browser's network log
+		s.Since = se.expandChecked(s.Since)
+		s.URL = se.expandFilter(s.URL)
+		for i, t := range s.Types {
+			s.Types[i] = se.expandChecked(t)
+		}
 	case *flow.AnswerJavascriptDialogStep: // maestro-d
 		s.PromptText = se.ExpandVariables(s.PromptText)
 	}

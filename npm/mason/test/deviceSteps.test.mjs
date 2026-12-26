@@ -569,3 +569,56 @@ describe('a pointer and keys held between commands', () => {
     md.close()
   })
 })
+
+describe('Network log', () => {
+  test('getNetworkLog sends since as written and returns data as an object', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const log = {
+      entries: [
+        { seq: 1234567, type: 'request', url: 'https://app.example.test/' },
+      ],
+      nextSeq: 1234568,
+      dropped: 0,
+    }
+    answers.getNetworkLog = { data: log }
+    assert.deepEqual((await dev.getNetworkLog()).data, log)
+    const read = await dev.getNetworkLog({
+      since: 1234567,
+      types: ['request'],
+    })
+    assert.deepEqual(read.data, log)
+    answers.clearNetworkLog = { data: { nextSeq: 5 } }
+    assert.deepEqual((await dev.clearNetworkLog()).data, { nextSeq: 5 })
+    const sent = requests
+      .filter((r) => r.url.endsWith('/commands/getNetworkLog'))
+      .map((r) => r.body)
+    assert.equal(sent[0] ?? null, null)
+    assert.deepEqual(sent[1], { since: 1234567, types: ['request'] })
+    md.close()
+  })
+
+  test('the waits send their options and return data as an object', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const pair = { request: { seq: 7 }, response: { seq: 8, status: 201 } }
+    answers.waitForResponse = { data: pair }
+    answers.waitForNetworkIdle = {
+      data: { idleMs: 500, inflight: 0, nextSeq: 9 },
+    }
+    const wait = { url: '*/api', since: 7, outcome: 'any', body: true }
+    assert.deepEqual((await dev.waitForResponse(wait)).data, pair)
+    assert.equal((await dev.waitForNetworkIdle()).data.nextSeq, 9)
+    await dev.waitForNetworkIdle({ idleMs: 100, ignore: ['*/poll'] })
+    const sent = (name) =>
+      requests
+        .filter((r) => r.url.endsWith(`/commands/${name}`))
+        .map((r) => r.body)
+    assert.deepEqual(sent('waitForResponse'), [wait])
+    assert.deepEqual(sent('waitForNetworkIdle')[1], {
+      idleMs: 100,
+      ignore: ['*/poll'],
+    })
+    md.close()
+  })
+})

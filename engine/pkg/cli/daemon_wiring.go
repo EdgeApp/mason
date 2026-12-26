@@ -251,6 +251,11 @@ func daemonNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) (c
 		return computerNewDriver(ctx, id, cfg)
 	}
 	rc := attachToRunConfig(id, cfg)
+	netlog, bad := parseNetworkLog(cfg.Extra["networkLog"]) // maestro-d: networklog.go
+	if bad != nil {
+		return nil, daemon.DriverInfo{}, nil, bad
+	}
+	rc.NetworkLog = netlog
 	if rc.Platform == "" && strings.ToLower(rc.Driver) != "mock" {
 		return nil, daemon.DriverInfo{}, nil, fmt.Errorf("cannot infer platform for device %q; pass --platform", id)
 	}

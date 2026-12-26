@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 // dialogs: open emits Page.javascriptDialogOpening, and
 // Page.handleJavaScriptDialog answers the dialog showing, or fails as
 // Chrome does when none is. onNavigate, when set, answers Page.navigate;
-// blockShots makes Page.captureScreenshot wait for its context.
+// blockShots makes a screenshot's calls wait for their context; dead makes
+// every call to the page do so but a navigation, as on a tab that crashed.
 type dialogTransport struct {
 	*networkTransport
 	dmu        sync.Mutex
@@ -30,9 +32,17 @@ type dialogTransport struct {
 	answered   chan proto.PageHandleJavaScriptDialog
 	onNavigate func(ctx context.Context) ([]byte, error)
 	blockShots bool
+	dead       atomic.Bool
 }
 
 func (f *dialogTransport) Call(ctx context.Context, session, method string, params interface{}) ([]byte, error) {
+	if session != "" && f.dead.Load() && method != "Page.navigate" && method != "Page.stopLoading" {
+		f.mu.Lock()
+		f.calls = append(f.calls, networkCall{session, method})
+		f.mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	switch method {
 	case "Page.handleJavaScriptDialog":
 		raw, _ := json.Marshal(params)
@@ -54,7 +64,7 @@ func (f *dialogTransport) Call(ctx context.Context, session, method string, para
 		if f.onNavigate != nil {
 			return f.onNavigate(ctx)
 		}
-	case "Page.captureScreenshot":
+	case "Page.getLayoutMetrics", "Page.captureScreenshot":
 		if f.blockShots {
 			<-ctx.Done()
 			return nil, ctx.Err()

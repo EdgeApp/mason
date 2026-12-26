@@ -108,6 +108,12 @@ const (
 	StepJavascriptDialog       StepType = "javascriptDialog"
 	StepAnswerJavascriptDialog StepType = "answerJavascriptDialog"
 
+	// The browser's network log (web-only, maestro-d: network_steps.go)
+	StepGetNetworkLog      StepType = "getNetworkLog"
+	StepClearNetworkLog    StepType = "clearNetworkLog"
+	StepWaitForResponse    StepType = "waitForResponse"
+	StepWaitForNetworkIdle StepType = "waitForNetworkIdle"
+
 	// Browser Network Interception (web-only)
 	StepMockNetwork          StepType = "mockNetwork"
 	StepBlockNetwork         StepType = "blockNetwork"
@@ -997,6 +1003,10 @@ type WaitForRequestStep struct {
 	URL      string `yaml:"url"`
 	Method   string `yaml:"method"` // Optional: match specific HTTP method
 	Output   string `yaml:"output"` // Variable name to store request body
+
+	// maestro-d: the browser's network log (network_steps.go)
+
+	Since string `yaml:"since"` // A request already in the network log from this seq (getNetworkLog's nextSeq) on counts too, with its body cut as the log's is
 }
 
 // ClearNetworkMocksStep clears all network mocks and blocks.

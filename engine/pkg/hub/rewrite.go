@@ -72,7 +72,13 @@ func qualifyRaw(raw json.RawMessage, hub string) json.RawMessage {
 		var m map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &m)
 		device := qualifyObject(m, hub)
+		// maestro-d: a step result's data is the caller's (a network log's
+		// header may be named device), passed on untouched too.
+		result := has(m, "step", "type", "durationMs")
 		for k, c := range m {
+			if result && k == "data" {
+				continue
+			}
 			// A device's capabilities are its host's own JSON, passed on
 			// untouched, even where it looks like an id.
 			if device && k == "capabilities" {

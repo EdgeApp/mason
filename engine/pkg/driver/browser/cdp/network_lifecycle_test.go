@@ -408,7 +408,7 @@ func TestNetworkObservationNavigationCommands(t *testing.T) {
 }
 func TestNetworkObservationNavigationLifecycleEvents(t *testing.T) {
 	d, f := fakeNetworkDriver(t)
-	err := d.navigateAndWait(d.page, func() error {
+	err := d.navigateAndWait(d.page, func(*rod.Page) error {
 		f.emit(t, d.page, &proto.NetworkRequestWillBeSent{RequestID: "empty"})
 		f.emit(t, d.page, &proto.NetworkLoadingFailed{RequestID: "empty"})
 		f.emit(t, d.page, &proto.NetworkRequestWillBeSent{RequestID: "request", Request: &proto.NetworkRequest{URL: "https://example.test/data"}})

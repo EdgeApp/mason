@@ -443,6 +443,12 @@ func (e *Engine) DefineUndefinedIfMissing(name string) {
 
 // ExpandVariables expands ${...} expressions in a string using JS evaluation
 func (e *Engine) ExpandVariables(text string) (string, error) {
+	return e.ExpandVariablesSeen(text, func(string) {})
+}
+
+// ExpandVariablesSeen is ExpandVariables that also tells seen the value each
+// expression gave. maestro-d
+func (e *Engine) ExpandVariablesSeen(text string, seen func(value string)) (string, error) {
 	// Find all ${...} patterns and evaluate them
 	result := text
 	start := 0
@@ -485,6 +491,7 @@ func (e *Engine) ExpandVariables(text string) (string, error) {
 		}
 
 		// Replace in result
+		seen(value)
 		result = result[:idx] + value + result[end:]
 		start = idx + len(value)
 	}

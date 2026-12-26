@@ -1274,7 +1274,9 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	}
 
 	if step.ClearState {
-		d.clearAllState()
+		if err := d.clearAllState(); err != nil {
+			return errorResult(err, "Failed to clear browser state")
+		}
 	}
 
 	return d.navigateHoldingDialogs(d.page, "the navigation to "+shown, fmt.Sprintf("Navigated to %s", shown), fmt.Sprintf("Failed to navigate to %s", shown),
@@ -1293,32 +1295,54 @@ func (d *Driver) killApp(step *flow.KillAppStep) *core.CommandResult {
 
 // navigateBlank navigates to about:blank (shared by stopApp/killApp).
 func (d *Driver) navigateBlank() *core.CommandResult {
+	watch := d.netlog.crashes(d.page.TargetID) // maestro-d: a crashed tab works again after it (crash.go)
 	if err := d.page.Navigate("about:blank"); err != nil {
 		return errorResult(err, "Failed to navigate to about:blank")
+	}
+	if watch.crashed {
+		watch.navigated()
 	}
 	return successResult("Navigated to about:blank", nil)
 }
 
 // clearState clears cookies, storage, and cache.
 func (d *Driver) clearState(step *flow.ClearStateStep) *core.CommandResult {
-	d.clearAllState()
+	if err := d.clearAllState(); err != nil {
+		return errorResult(err, "Failed to clear browser state")
+	}
 	return successResult("Cleared browser state", nil)
 }
 
 // clearAllState clears cookies, local/session storage, and cache.
-func (d *Driver) clearAllState() {
-	if err := d.page.SetCookies(nil); err != nil {
+// maestro-d: a tab that crashed has no page to clear, so nothing is done
+// there, and a crash meanwhile ends it.
+func (d *Driver) clearAllState() error {
+	watch := d.netlog.crashes(d.page.TargetID)
+	if watch.crashed {
+		return errClearCrashed
+	}
+	ctx, cancel := watch.until(d.page.GetContext())
+	defer cancel()
+	page := d.page.Context(ctx)
+	if err := page.SetCookies(nil); err != nil {
 		log.Printf("[browser] clearState: failed to clear cookies: %v", err)
 	}
 
-	d.page.MustEval(`() => {
+	_, err := page.Eval(`() => {
 		try { localStorage.clear(); } catch(e) {}
 		try { sessionStorage.clear(); } catch(e) {}
 	}`)
+	if err != nil && !watch.again() {
+		return err
+	}
 
-	if err := (proto.NetworkClearBrowserCache{}).Call(d.page); err != nil {
+	if err := (proto.NetworkClearBrowserCache{}).Call(page); err != nil {
 		log.Printf("[browser] clearState: failed to clear cache: %v", err)
 	}
+	if watch.again() {
+		return errClearCrashed
+	}
+	return nil
 }
 
 // copyTextFrom copies text from an element.
@@ -1713,7 +1737,7 @@ func (d *Driver) evalBrowserScript(step *flow.EvalBrowserScriptStep) *core.Comma
 	// and Page.Eval sets AwaitPromise=true, so await works inside the script.
 	js := fmt.Sprintf("async () => { %s }", step.Script)
 
-	obj, err := d.page.Eval(js)
+	obj, err := d.evalScript(js) // maestro-d: a crash of the tab ends it (crash.go)
 	if err != nil {
 		return errorResult(fmt.Errorf("evalBrowserScript: %w", err), "")
 	}
@@ -1749,7 +1773,7 @@ func (d *Driver) runBrowserScript(step *flow.RunBrowserScriptStep) *core.Command
 
 	js := fmt.Sprintf("async () => { %s%s }", envSetup, string(data))
 
-	obj, err := d.page.Eval(js)
+	obj, err := d.evalScript(js) // maestro-d: a crash of the tab ends it (crash.go)
 	if err != nil {
 		return errorResult(fmt.Errorf("runBrowserScript: %w", err), "")
 	}
@@ -2317,6 +2341,7 @@ func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 	if err != nil {
 		return errorResult(fmt.Errorf("openTab: %w", err), "")
 	}
+	d.netlog.label(string(page.TargetID), step.TabLabel) // maestro-d: netlog.go
 	if err := d.setUpTab(page, step.URL); err != nil {
 		d.abandonTab(page)
 		return errorResult(fmt.Errorf("openTab: %w", err), "")
@@ -2641,6 +2666,7 @@ func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
 	// Check blocks first
 	for _, pattern := range blocks {
 		if matchURLPattern(url, pattern) {
+			d.netlog.mark(string(e.NetworkID), url, e.RedirectedRequestID != "", false, true) // maestro-d: netlog.go
 			_ = (proto.FetchFailRequest{
 				RequestID:   e.RequestID,
 				ErrorReason: proto.NetworkErrorReasonBlockedByClient,
@@ -2664,6 +2690,7 @@ func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
 			headers = append(headers, &proto.FetchHeaderEntry{Name: k, Value: v})
 		}
 
+		d.netlog.mark(string(e.NetworkID), url, e.RedirectedRequestID != "", true, false) // maestro-d: netlog.go
 		_ = (proto.FetchFulfillRequest{
 			RequestID:       e.RequestID,
 			ResponseCode:    mock.Status,
@@ -2681,6 +2708,8 @@ func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
 
 // setNetworkConditions emulates network throttling or offline mode.
 func (d *Driver) setNetworkConditions(step *flow.SetNetworkConditionsStep) *core.CommandResult {
+	d.emulationMu.Lock() // maestro-d: before networkMu (network.go)
+	defer d.emulationMu.Unlock()
 	d.networkMu.Lock()
 	defer d.networkMu.Unlock()
 	// Convert KB/s to bytes/sec (-1 means no throttle)
@@ -2716,6 +2745,10 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 		return errorResult(fmt.Errorf("waitForRequest: url is required"), "")
 	}
 
+	if step.Since != "" { // maestro-d: netlog_wait.go
+		return d.waitForRequestSince(step)
+	}
+
 	timeoutMs := step.TimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = 30000
@@ -2732,6 +2765,9 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 			return false
 		}
 		if matchMethod != "" && e.Request.Method != matchMethod {
+			return false
+		}
+		if matchMethod == "" && isPreflight(e.Request.Method, e.Request.Headers) { // maestro-d: netlog_record.go
 			return false
 		}
 		doneCh <- e.Request.PostData
@@ -2758,6 +2794,8 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 
 // clearNetworkMocks disables Fetch interception and clears all mocks and blocks.
 func (d *Driver) clearNetworkMocks() *core.CommandResult {
+	d.emulationMu.Lock() // maestro-d: before networkMu (network.go)
+	defer d.emulationMu.Unlock()
 	d.networkMu.Lock()
 	defer d.networkMu.Unlock()
 	d.networkMocks = nil

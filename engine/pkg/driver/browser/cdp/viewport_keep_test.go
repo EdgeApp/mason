@@ -3,8 +3,11 @@ package cdp
 // maestro-d: a screenshot leaves the device metrics another CDP client set.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/go-rod/rod"
@@ -79,6 +82,33 @@ func TestScreenshotKeepsAnotherClientsDeviceMetrics(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// So does a screenshot that runs out of time while its layout is being set:
+// the page hangs once its size is read, and Chrome lays it out when it is
+// free again.
+func TestScreenshotThatRunsOutKeepsTheLayout(t *testing.T) {
+	ts := newIframeTestServer(maskTestPage())
+	defer ts.Close()
+	d := newTestDriver(t, ts.URL)
+	defer d.Close()
+	want := pageMetrics(t, d)
+	if _, err := d.page.Eval(`() => {
+		const ratio = devicePixelRatio
+		let hang = () => { for (const end = Date.now() + 3000; Date.now() < end;); }
+		Object.defineProperty(window, 'devicePixelRatio', {get() { setTimeout(hang, 0); hang = () => {}; return ratio }})
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	saved := pageReadTimeout
+	defer func() { pageReadTimeout = saved }()
+	pageReadTimeout = time.Second
+	if _, err := d.Screenshot(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the screenshot: %v", err)
+	}
+	if got := pageMetrics(t, d); got != want {
+		t.Errorf("after it: %s, want %s", got, want)
 	}
 }
 

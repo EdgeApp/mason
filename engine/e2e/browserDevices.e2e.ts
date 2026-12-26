@@ -22,6 +22,12 @@
 // page and in a new tab, resets, and sets them again before the release: the
 // next lease of that browser has none of them.
 //
+// B7 to B9 read the network log of browsers on B through A. B7 taps, then
+// reads the POST and its 201, waits for a failure and for its retry, and
+// checks that the credentials it sent are in no file of the hubs. B8 leases
+// two browsers in one WebSocket room and reads each one's messages. B9
+// waits for the network to be idle beside the open socket.
+//
 // The test page is served from this machine, whose own addresses a remote
 // caller's browser device never reaches, so the hubs start with the test
 // switch MAESTRO_D_BROWSER_ALLOW_HOST_PORTS naming the page's address and
@@ -46,6 +52,8 @@ import { networkInterfaces, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+
+import { WebSocketServer } from 'ws'
 
 import './cloneRoot.mjs'
 
@@ -257,8 +265,63 @@ async function listen(server: Server, host: string): Promise<number> {
   return typeof addr === 'object' && addr ? addr.port : 0
 }
 
+// Made-up credentials the network page sends: only the caller may see them.
+const secrets = {
+  cookie: `cookie-${randomBytes(8).toString('hex')}`,
+  bearer: `bearer-${randomBytes(8).toString('hex')}`,
+  body: `body-${randomBytes(8).toString('hex')}`,
+}
+
+const networkPage = `<!doctype html><title>Network</title>
+<body style="font:24px sans-serif">
+<button onclick="send()">Send</button> <button onclick="retry()">Retry</button>
+<p>Ready</p>
+<script>
+const say = (text) => { document.querySelector('p').textContent = text }
+document.cookie = 'session=${secrets.cookie}'
+async function send() {
+  const headers = { authorization: 'Bearer ${secrets.bearer}' }
+  const r = await fetch('/api/items', { method: 'POST', headers, body: '${secrets.body}' })
+  say('Saved ' + (await r.json()).id)
+}
+async function retry(n = 0) {
+  try { await (await fetch('/api/flaky')).json(); say('Done') } catch { if (n < 3) setTimeout(retry, 300, n + 1) }
+}
+function join() {
+  window.room = new WebSocket('ws://' + location.host + '/room')
+  return new Promise((resolve) => { room.onopen = () => resolve('joined') })
+}
+</script></body>`
+
 async function servePage(): Promise<void> {
-  page = createServer((_req, res) => {
+  let tries = 0
+  page = createServer((req, res) => {
+    const path = req.url ?? '/'
+    if (path.startsWith('/api/') || path.startsWith('/slow')) {
+      req.resume()
+      const json = (status: number, body: object): void => {
+        res.writeHead(status, {
+          'Content-Type': 'application/json',
+          Device: 'browser-generic-1', // a hub must not rewrite it
+        })
+        res.end(JSON.stringify(body))
+      }
+      if (path === '/api/items') json(201, { id: 7 })
+      else if (path === '/api/flaky') {
+        // The first request breaks off, its retry is answered.
+        if (tries++ % 2 === 0) {
+          res.writeHead(200, { 'Content-Length': '100' })
+          res.write('{')
+          setTimeout(() => res.destroy(), 50)
+        } else json(200, { ok: true })
+      } else if (path === '/slow') setTimeout(() => json(200, {}), 1000)
+      return // /slow/never gets no answer
+    }
+    if (path === '/network') {
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end(networkPage)
+      return
+    }
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end(`<!doctype html><html><head><title>Browser devices</title></head>
 <body style="margin:0;background:#1d4ed8;color:white;font:32px sans-serif">
@@ -269,6 +332,14 @@ async function servePage(): Promise<void> {
 let t = 0
 setInterval(() => { const g = document.getElementById('c').getContext('2d'); g.fillStyle = 'hsl(' + (t++ * 7 % 360) + ',80%,50%)'; g.fillRect(0, 0, 400, 200) }, 50)
 </script></body></html>`)
+  })
+  // The room: each message goes to everyone else in it.
+  const room = new WebSocketServer({ server: page, path: '/room' })
+  room.on('connection', (socket) => {
+    socket.on('message', (data) => {
+      for (const peer of room.clients)
+        if (peer !== socket) peer.send(data.toString())
+    })
   })
   // The page is served on this machine's first non-loopback IPv4
   // address, which the hubs' test switch exempts at the page's port only.
@@ -790,6 +861,166 @@ return JSON.stringify({ zone: o.timeZone, locale: o.locale, languages: navigator
   delete held.emulation
 })
 
+/** Leases browser id on hub B, once the hubs list it, and opens the network page. */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+async function leaseNetwork(id: string): Promise<any> {
+  for (let i = 0; i < 120; i++) {
+    const list: Array<{ id: string }> = await md.devices({ platform: 'web' })
+    if (list.some((d) => d.id === id)) break
+    await sleep(1000)
+  }
+  show(`lease({ device: '${id}' })`)
+  const m = await md.lease({ device: id })
+  held[id] = m
+  await call(`${id}.openLink(<the network page>)`, async () => {
+    await m.openLink(`${pageURL}network`)
+  })
+  return m
+}
+
+/** Every file under dir. */
+async function filesUnder(dir: string): Promise<string[]> {
+  const found = await readdir(dir, { recursive: true, withFileTypes: true })
+  return found
+    .filter((e) => e.isFile())
+    .map((e) => path.join(e.parentPath, e.name))
+}
+
+scenario('B7', async () => {
+  const id = 'browser-generic-1@b'
+  const m = await leaseNetwork(id)
+  const data = async (name: string, params: unknown): Promise<any> =>
+    await call(
+      `${id}.${name}(${JSON.stringify(params)})`,
+      async () => (await m[name](params)).data,
+    )
+  let mark = (await data('getNetworkLog', { entries: false })).nextSeq
+  await call(`${id}.tapOn('Send')`, async () => {
+    await m.tapOn('Send')
+  })
+  await sleep(1000)
+  const { entries: sent } = await data('getNetworkLog', {
+    since: mark,
+    url: '*/api/items',
+  })
+  assert.equal(sent.length, 2)
+  const [request, response] = sent
+  assert.equal(request.method, 'POST')
+  assert.equal(response.status, 201)
+  const header = (e: any, name: string): string | undefined =>
+    Object.entries(e.headers as Record<string, string>).find(
+      ([k]) => k.toLowerCase() === name,
+    )?.[1]
+  assert.equal(header(request, 'cookie'), `session=${secrets.cookie}`)
+  assert.equal(header(request, 'authorization'), `Bearer ${secrets.bearer}`)
+  assert.equal(request.postData, secrets.body)
+  assert.equal(header(response, 'device'), 'browser-generic-1')
+
+  mark = (await data('getNetworkLog', { entries: false })).nextSeq
+  await call(`${id}.tapOn('Retry')`, async () => {
+    await m.tapOn('Retry')
+  })
+  const wait = { since: mark, url: '*/api/flaky' }
+  const broke = await data('waitForResponse', { ...wait, outcome: 'failed' })
+  assert.ok(broke.failed.errorText.startsWith('net::ERR_'))
+  // The broken answer had a status too, and is passed over for the retry's.
+  const { response: retried } = await data('waitForResponse', wait)
+  assert.equal(retried.status, 200)
+  assert.notEqual(retried.requestId, broke.failed.requestId)
+
+  await call(`${id}.release()`, async () => await m.release())
+  delete held[id]
+  show("grep the credentials in the hubs' homes and output")
+  const files = [
+    ...(await filesUnder(homeA)),
+    ...(await filesUnder(homeB)),
+    path.join(scratch, 'hub-a.log'),
+    path.join(scratch, 'hub-b.log'),
+  ]
+  for (const file of files) {
+    const text = await readFile(file).catch(() => Buffer.alloc(0))
+    for (const [name, secret] of Object.entries(secrets))
+      assert.ok(!text.includes(secret), `${file} holds the ${name}`)
+  }
+  console.log(`  none in ${files.length} files`)
+})
+
+scenario('B8', async () => {
+  const ids = ['browser-generic-1@b', 'browser-generic-2@b']
+  const members = []
+  for (const id of ids) {
+    const m = await leaseNetwork(id)
+    await call(
+      `${id}.evalBrowserScript('return join()')`,
+      async () => (await m.evalBrowserScript('return join()')).data,
+    )
+    members.push(m)
+  }
+  const text = (i: number): string => `hello from browser ${i + 1}`
+  for (const [i, m] of members.entries()) {
+    const script = `room.send('${text(i)}')`
+    await call(`${ids[i]}.evalBrowserScript("${script}")`, async () => {
+      await m.evalBrowserScript(script)
+    })
+  }
+  await sleep(1000)
+  for (const [i, m] of members.entries()) {
+    const { entries: log } = await call(
+      `${ids[i]}.getNetworkLog({ types: ['webSocket'] })`,
+      async () => (await m.getNetworkLog({ types: ['webSocket'] })).data,
+    )
+    const frames = (event: string): string[] =>
+      log
+        .filter((e: { event: string }) => e.event === event)
+        .map((e: { payload: string }) => e.payload)
+    assert.deepEqual(frames('frameSent'), [text(i)])
+    assert.deepEqual(frames('frameReceived'), [text(1 - i)])
+  }
+  for (const [i, m] of members.entries()) {
+    await call(`${ids[i]}.release()`, async () => await m.release())
+    delete held[ids[i]]
+  }
+})
+
+scenario('B9', async () => {
+  const id = 'browser-generic-1@b'
+  const m = await leaseNetwork(id)
+  const script = async (code: string): Promise<void> => {
+    await call(
+      `${id}.evalBrowserScript("${code}")`,
+      async () => (await m.evalBrowserScript(code)).data,
+    )
+  }
+  await script('return join()')
+  await script("fetch('/slow')")
+  const idle = await call(
+    `${id}.waitForNetworkIdle()`,
+    async () => (await m.waitForNetworkIdle()).data,
+  )
+  assert.equal(idle.inflight, 0)
+  const { response } = (await m.waitForResponse({ url: '*/slow', since: 1 }))
+    .data
+  assert.equal(response.finished, true)
+  assert.ok(response.seq < idle.nextSeq, 'it answered after the slow request')
+
+  await script("fetch('/slow/never?token=hidden')")
+  show(`${id}.waitForNetworkIdle({ timeout: 3000 })`)
+  const failure: Error = await m.waitForNetworkIdle({ timeout: 3000 }).then(
+    () => assert.fail('it answered with a request running'),
+    (err: Error) => err,
+  )
+  console.log(redact(`  rejected: ${failure.message}`))
+  assert.match(failure.message, /1 request: GET \S+\/slow\/never/)
+  assert.ok(!failure.message.includes('hidden'), 'the query is left out')
+  await call(
+    `${id}.waitForNetworkIdle({ ignore: ['*/slow/never*'] })`,
+    async () =>
+      (await m.waitForNetworkIdle({ ignore: ['*/slow/never*'] })).data,
+  )
+  await call(`${id}.release()`, async () => await m.release())
+  delete held[id]
+})
+
 // --- main --------------------------------------------------------------------
 
 async function main(): Promise<void> {
@@ -841,6 +1072,7 @@ async function main(): Promise<void> {
     await md?.close().catch(() => undefined)
     await stopHubs()
     page?.close()
+    page?.closeAllConnections()
     other?.close()
   }
   say(

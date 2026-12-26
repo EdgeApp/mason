@@ -278,6 +278,31 @@ both with `UNSUPPORTED`. `setStatusBar({mode: 'demo'})` rejects with
 `supportsStatusBar(info)`) tells ahead, so a rig can mask the status bar
 there instead.
 
+The browser records its session's network traffic, so a test reads what an
+action sent after it. `getNetworkLog()` gives `NetworkLogResult`
+(`{entries, nextSeq, dropped, more?}`, [the entries](rest.md#network-log)),
+and `clearNetworkLog()` empties the log:
+
+```js
+const mark = (await dev.getNetworkLog({ entries: false })).data.nextSeq
+await dev.tapOn('Save')
+const { entries } = (await dev.getNetworkLog({ since: mark, url: '*/api/*' })).data
+```
+
+`waitForResponse` waits for the answer to a request made since the mark, sent
+already or still to come, and gives `NetworkResponseResult` (`{request,
+response}`). `waitForNetworkIdle()` waits until nothing has been running for
+500 ms and gives `NetworkIdleResult`:
+
+```js
+const { response } = (await dev.waitForResponse({ since: mark, url: '*/api/items', method: 'POST' })).data
+assert.equal(response.status, 201)
+await dev.waitForNetworkIdle({ ignore: ['*/poll'] })
+```
+
+The attach's `extra: { networkLog: { bodies: true } }` (`NetworkLogOptions`)
+also keeps response bodies. The entries hold cookies and tokens as sent.
+
 `setDeviceEmulation` emulates reduced motion, contrast, a time zone, a
 locale and more, and resolves, as `resetDeviceEmulation` and
 `getDeviceEmulation` do, with the emulation in force

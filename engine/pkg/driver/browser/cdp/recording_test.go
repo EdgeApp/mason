@@ -497,3 +497,78 @@ func TestFrameRecording_RealBrowser(t *testing.T) {
 		t.Fatal("started on a closed page")
 	}
 }
+
+// openMoving opens the page with the moving square in the current tab.
+func openMoving(t *testing.T, d *Driver, url string) {
+	t.Helper()
+	if r := d.Execute(&flow.OpenLinkStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenLink}, Link: url}); !r.Success {
+		t.Fatalf("openLink: %v", r.Error)
+	}
+}
+
+// recordsMore waits for the running recording to get five more frames.
+func recordsMore(t *testing.T, d *Driver) {
+	t.Helper()
+	frames := func() int {
+		d.rec.mu.Lock()
+		defer d.rec.mu.Unlock()
+		return len(d.rec.frames)
+	}
+	for had, start := frames(), time.Now(); frames() < had+5; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 15*time.Second {
+			t.Fatalf("%d frames, then %d", had, frames())
+		}
+	}
+}
+
+// A recording stopped on a crashed tab stops the tab's screencast, so the
+// next one can start once a page is there again.
+func TestRecordingAfterOneStoppedOnACrashedTab_RealBrowser(t *testing.T) {
+	needFFmpeg(t)
+	ts := newTestServer()
+	defer ts.Close()
+	d := newTestDriver(t, ts.URL+"/moving")
+	defer d.Close()
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatal(err)
+	}
+	recordsMore(t, d)
+	crashTab(t, d)
+	if _, err := d.StopFrameRecording(filepath.Join(t.TempDir(), "crashed.mp4")); err != nil {
+		t.Fatalf("stop on the crashed tab: %v", err)
+	}
+	openMoving(t, d, ts.URL+"/moving")
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatalf("record again: %v", err)
+	}
+	recordsMore(t, d)
+}
+
+// A recording that moves to a crashed tab has its frames once a page is there.
+func TestRecordingMovedToACrashedTab_RealBrowser(t *testing.T) {
+	needFFmpeg(t)
+	ts := newTestServer()
+	defer ts.Close()
+	d := newTestDriver(t, ts.URL+"/moving")
+	defer d.Close()
+	first := d.page
+	if r := d.Execute(&flow.OpenTabStep{BaseStep: flow.BaseStep{StepType: flow.StepOpenTab}, URL: ts.URL + "/moving"}); !r.Success {
+		t.Fatalf("openTab: %v", r.Error)
+	}
+	second := d.page
+	crashTab(t, d)
+	d.setPage(first)
+	if _, err := first.Activate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatal(err)
+	}
+	recordsMore(t, d)
+	d.setPage(second)
+	if _, err := second.Activate(); err != nil {
+		t.Fatal(err)
+	}
+	openMoving(t, d, ts.URL+"/moving")
+	recordsMore(t, d)
+}

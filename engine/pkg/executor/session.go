@@ -319,6 +319,7 @@ func (s *Session) Execute(ctx context.Context, step flow.Step) *StepOutcome {
 	// A one-shot's own record is its caller's; a compound one's nested
 	// steps record as a flow's do (steprecord.go).
 	defer s.beginRecord(ctx, false)()
+	s.fr.networkData = 0
 	return s.applyDenial(s.withOutputs(s.executeLocked(ctx, step), call), call)
 }
 
@@ -398,6 +399,7 @@ func (s *Session) ExecuteAll(ctx context.Context, steps []flow.Step, continueOnE
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
 	defer s.beginRecord(ctx, true)()
+	s.fr.networkData = 0
 	outs := make([]*StepOutcome, 0, len(steps))
 	for i, step := range steps {
 		if i > 0 && s.fr.config.StepDelay > 0 {
@@ -525,7 +527,7 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 	parent := s.fr
 	script := NewScriptEngine()
 	defer script.Close()
-	script.SetVariables(parent.script.variables)
+	script.copyVariables(parent.script)
 	script.hostRestricted = parent.script.hostRestricted
 	script.setPolicy(parent.script.policy)
 	cfg := parent.config
@@ -863,6 +865,8 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 			// The step itself is its caller's record: finishStep's for a
 			// step list, the one-shot handler's for Execute.
 			fr.recordedByCaller = fr.stepRec != nil
+			fr.answers = true // maestro-d: networklog.go
+			defer func() { fr.answers = false }()
 			result = fr.executeNestedStep(step)
 		}
 	}()

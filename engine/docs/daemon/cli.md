@@ -72,7 +72,15 @@ Rules:
 - **No value at all** is allowed where YAML allows it: `launchApp`,
   `stopApp`, `killApp`, `clearState` (the attach `--app-id`),
   `takeScreenshot`, `scroll`, `eraseText`, `waitForAnimationToEnd`,
-  `stopRecording`, `resetDeviceEmulation`. Anything else without a value or field is `USAGE`.
+  `startRecording`, `stopRecording`, `setTrafficShape`,
+  `resetDeviceEmulation`, `assertNoDefectsWithAI`, `getNetworkLog`,
+  `waitForNetworkIdle`, `pointerUp`, and the commands that take no value
+  (`back`, `clearNetworkLog`, …). Anything else without a value or field is
+  `USAGE`.
+- **True or false fields** need no value for true: `--clearState` is
+  `--clearState true`. For false, `--entries false` or `--entries=false`.
+  `--optional` works the same way. A bare value that is itself `true` or
+  `false` goes before the flag: `assertTrue false --optional`.
 - **Nested fields** use dots: `--childOf.id container`,
   `--visible.text "Loading"` (for `extendedWaitUntil`).
 - **Lists and maps** are JSON or YAML in one argument:

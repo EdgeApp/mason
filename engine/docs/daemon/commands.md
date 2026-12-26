@@ -28,6 +28,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`blockNetwork`](#blocknetwork) | — | Blocks network requests matching URL patterns. |
 | [`clearConsoleLogs`](#clearconsolelogs) | _none_ | Clears captured browser console logs. |
 | [`clearKeychain`](#clearkeychain) | _none_ | Clears keychain. |
+| [`clearNetworkLog`](#clearnetworklog) | — | Empties the browser session's network log and answers {nextSeq}, the seq the next entry gets. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`clearNetworkMocks`](#clearnetworkmocks) | _none_ | Clears all network mocks and blocks. |
 | [`clearState`](#clearstate) | `appId` | Clears the app's data: pm clear on Android, an uninstall and reinstall on iOS. A simulator reinstalls the app it has installed; a physical iPhone or iPad reinstalls the attach's app file, else the build installApp (url and appId) last installed on it, which the device's own hub keeps. With neither it fails, naming installApp. |
 | [`clickOn`](#clickon) | `point` | Clicks a mouse button on the computer, optionally after moving to a point. |
@@ -47,6 +48,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`getConsoleLogs`](#getconsolelogs) | `output` | Retrieves captured browser console logs as JSON. |
 | [`getCookies`](#getcookies) | `output` | Retrieves browser cookies and stores them as JSON. |
 | [`getDeviceEmulation`](#getdeviceemulation) | _none_ | Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it. |
+| [`getNetworkLog`](#getnetworklog) | `output` | Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`grantPermissions`](#grantpermissions) | — | Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones. |
 | [`hideKeyboard`](#hidekeyboard) | _none_ | Hides the keyboard. |
 | [`holdOn`](#holdon) | `text` | Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS. |
@@ -122,7 +124,9 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`uploadFile`](#uploadfile) | — | Sets files on a file input element. |
 | [`waitForAnimationToEnd`](#waitforanimationtoend) | — | Waits for animations. |
 | [`waitForDownload`](#waitfordownload) | `saveTo` | Waits for a browser download to complete. |
+| [`waitForNetworkIdle`](#waitfornetworkidle) | — | Waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`waitForRequest`](#waitforrequest) | `url` | Waits for a specific network request to be made. |
+| [`waitForResponse`](#waitforresponse) | `url` | Waits for the response to a request of the current browser tab, its frames and workers, and answers {request, response}, or {request, failed}, as getNetworkLog's entries. With since, the request must be at or after it, so one already answered counts; without, any response that arrives after the step starts. A request that fails, also after its headers came, does not satisfy outcome response: the step waits on for a retry, and names the failures when it times out (default 30000 ms). The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 
 ## `acceptAlert`
 
@@ -529,6 +533,24 @@ maestro-d clearKeychain
 ```
 ```js
 await m.clearKeychain()
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `clearNetworkLog`
+
+Empties the browser session's network log and answers {nextSeq}, the seq the next entry gets. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d clearNetworkLog --key value […]
+```
+```js
+await m.clearNetworkLog({ … })
 ```
 
 | Key | Type | Description |
@@ -991,6 +1013,31 @@ await m.getDeviceEmulation()
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `getNetworkLog`
+
+Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d getNetworkLog <output>
+maestro-d getNetworkLog --output <output> [--key value …]
+```
+```js
+await m.getNetworkLog('<output>')
+await m.getNetworkLog({ output: '<output>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `since` | `number | string` | The first seq to answer (default the oldest kept) |
+| `url` | `string` | Only entries whose URL matches, as mockNetwork's url does |
+| `types` | `NetworkLogEntryType[]` | Only these entry types: request, response, failed, webSocket |
+| `entries` | `boolean` | false answers only nextSeq, to read or wait from later; takes no since, url or types |
+| `output` | `string` | Variable that receives the data as JSON |
 
 ## `grantPermissions`
 
@@ -2828,6 +2875,28 @@ await m.waitForDownload({ saveTo: '<saveTo>', … })
 | `saveTo` | `string` | Directory to save downloaded file Written on the device's host: fetched back from a hub. |
 | `assertFilename` | `string` | Expected filename (optional) |
 
+## `waitForNetworkIdle`
+
+Waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d waitForNetworkIdle --key value […]
+```
+```js
+await m.waitForNetworkIdle({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `idleMs` | `number` | How long the network must be quiet, in ms (default 500); less than the timeout |
+| `maxInflight` | `number` | How many requests may still run (default 0) |
+| `ignore` | `string[]` | URL patterns of requests that do not count |
+| `output` | `string` | Variable that receives the data as JSON |
+
 ## `waitForRequest`
 
 Waits for a specific network request to be made.
@@ -2850,4 +2919,31 @@ await m.waitForRequest({ url: '<url>', … })
 | `url` | `string` |  |
 | `method` | `string` | Optional: match specific HTTP method |
 | `output` | `string` | Variable name to store request body |
+| `since` | `number | string` | A request already in the network log from this seq (getNetworkLog's nextSeq) on counts too, with its body cut as the log's is |
+
+## `waitForResponse`
+
+Waits for the response to a request of the current browser tab, its frames and workers, and answers {request, response}, or {request, failed}, as getNetworkLog's entries. With since, the request must be at or after it, so one already answered counts; without, any response that arrives after the step starts. A request that fails, also after its headers came, does not satisfy outcome response: the step waits on for a retry, and names the failures when it times out (default 30000 ms). The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d waitForResponse <url>
+maestro-d waitForResponse --url <url> [--key value …]
+```
+```js
+await m.waitForResponse('<url>')
+await m.waitForResponse({ url: '<url>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `url` | `string` | The request's URL pattern, as mockNetwork's url |
+| `method` | `string` | Only this HTTP method |
+| `since` | `number | string` | The first seq the request may have (getNetworkLog's nextSeq) |
+| `outcome` | `'response' | 'failed' | 'any'` | response (the default), failed, or any |
+| `body` | `boolean` | Wait for the response to end, and answer its body; needs the attach's extra.networkLog.bodies |
+| `output` | `string` | Variable that receives the data as JSON |
 

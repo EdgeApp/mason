@@ -14,12 +14,19 @@ package daemon
 // collect its outcome, and is cancelled only when no retry arrives in that
 // time. (A unix-socket disconnect is the client ending, and cancels at
 // once.)
+//
+// maestro-d: the outcomes of all devices together keep at most 64 MB of
+// bodies (a network log read may answer 8 MB). Past that the oldest large
+// ones go first. A request whose body went is still not run again: its
+// retry answers INTERRUPTED. Only a getNetworkLog, which changes nothing,
+// is forgotten whole, so its retry reads again.
 
 import (
 	"bytes"
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +43,8 @@ const HeaderReplayed = "X-Maestro-Replayed"
 const (
 	idemPerDevice = 256
 	idemTTL       = 10 * time.Minute
+	idemMaxBytes  = 64 << 20 // maestro-d: of all devices' bodies
+	idemLargeBody = 64 << 10 // maestro-d: bodies over this go first
 )
 
 // idemGrace is how long a request whose client disconnected keeps running
@@ -50,6 +59,15 @@ type idemEntry struct {
 	// at is when the request finished (zero while it runs).
 	at     time.Time
 	joined atomic.Bool
+
+	// maestro-d: whose it is, whether a retry may run it again, whether
+	// its body was let go, and how many retries wait for it. Those still
+	// get a body let go while they wait.
+	cache      *idemCache
+	device, id string
+	rerun      bool
+	dropped    bool
+	waiting    int
 }
 
 func (e *idemEntry) finished() bool {
@@ -62,14 +80,32 @@ func (e *idemEntry) finished() bool {
 }
 
 func (e *idemEntry) replay(w http.ResponseWriter) {
-	for k, vs := range e.header {
+	e.cache.mu.Lock()
+	lost, status, header, body := e.dropped && e.body == nil, e.status, e.header, e.body
+	e.cache.mu.Unlock()
+	if lost {
+		w.Header().Set(HeaderReplayed, "true")
+		WriteError(w, Errorf(CodeInterrupted, "the request ran, but its answer was not kept; it was not run again").WithDetails("requestId", e.id))
+		return
+	}
+	for k, vs := range header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
 	w.Header().Set(HeaderReplayed, "true")
-	w.WriteHeader(e.status)
-	_, _ = w.Write(e.body)
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// left is called once for each retry begin gave e to, when it has its answer
+// or its client has gone.
+func (e *idemEntry) left() {
+	e.cache.mu.Lock()
+	defer e.cache.mu.Unlock()
+	if e.waiting--; e.waiting == 0 && e.dropped {
+		e.body, e.header = nil, nil
+	}
 }
 
 type idemDevice struct {
@@ -82,6 +118,8 @@ type idemCache struct {
 	mu      sync.Mutex
 	now     func() time.Time
 	devices map[string]*idemDevice
+	bytes   int         // maestro-d: of the bodies held
+	sweeper *time.Timer // maestro-d: set while a finished outcome is held
 }
 
 func newIdemCache() *idemCache {
@@ -89,7 +127,8 @@ func newIdemCache() *idemCache {
 }
 
 // begin returns the entry for (device, id) and whether the caller must run
-// the request (true) or wait for and replay the entry (false).
+// the request (true) or wait for and replay the entry (false), then call its
+// left.
 func (c *idemCache) begin(device, id string) (*idemEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -100,6 +139,7 @@ func (c *idemCache) begin(device, id string) (*idemEntry, bool) {
 	}
 	c.pruneLocked(d)
 	if e := d.entries[id]; e != nil {
+		e.waiting++
 		return e, false
 	}
 	// A running operation still owns its key, including while its grant
@@ -110,10 +150,10 @@ func (c *idemCache) begin(device, id string) (*idemEntry, bool) {
 		if index < 0 {
 			return nil, false
 		}
-		delete(d.entries, d.order[index])
+		c.removeLocked(d, d.order[index])
 		d.order = slices.Delete(d.order, index, index+1)
 	}
-	e := &idemEntry{done: make(chan struct{})}
+	e := &idemEntry{done: make(chan struct{}), cache: c, device: device, id: id}
 	d.entries[id] = e
 	d.order = append(d.order, id)
 	return e, true
@@ -126,7 +166,7 @@ func (c *idemCache) pruneLocked(d *idemDevice) {
 	for _, id := range d.order {
 		e := d.entries[id]
 		if e != nil && e.finished() && e.at.Before(cutoff) {
-			delete(d.entries, id)
+			c.removeLocked(d, id)
 			continue
 		}
 		keep = append(keep, id)
@@ -138,8 +178,85 @@ func (c *idemCache) pruneLocked(d *idemDevice) {
 func (c *idemCache) finish(e *idemEntry, status int, header http.Header, body []byte) {
 	c.mu.Lock()
 	e.status, e.header, e.body, e.at = status, header, body, c.now()
-	c.mu.Unlock()
+	c.bytes += cap(body)
 	close(e.done)
+	c.shrinkLocked()
+	if c.sweeper == nil {
+		c.sweeper = time.AfterFunc(idemTTL, c.sweep)
+	}
+	c.mu.Unlock()
+}
+
+// removeLocked forgets a finished outcome of d.
+func (c *idemCache) removeLocked(d *idemDevice, id string) {
+	if e := d.entries[id]; !e.dropped { // else its body is off the count already
+		c.bytes -= cap(e.body)
+	}
+	delete(d.entries, id)
+}
+
+// shrinkLocked lets bodies go until idemMaxBytes holds the rest: the oldest
+// over idemLargeBody, and once there is none, the oldest.
+func (c *idemCache) shrinkLocked() {
+	if c.bytes <= idemMaxBytes {
+		return
+	}
+	var held []*idemEntry
+	for _, d := range c.devices {
+		for _, e := range d.entries {
+			if e.finished() && !e.dropped && cap(e.body) > 0 {
+				held = append(held, e)
+			}
+		}
+	}
+	slices.SortFunc(held, func(a, b *idemEntry) int {
+		if la, lb := cap(a.body) > idemLargeBody, cap(b.body) > idemLargeBody; la != lb {
+			if la {
+				return -1
+			}
+			return 1
+		}
+		return a.at.Compare(b.at)
+	})
+	for _, e := range held {
+		if c.bytes <= idemMaxBytes {
+			return
+		}
+		if e.rerun {
+			d := c.devices[e.device]
+			c.removeLocked(d, e.id)
+			d.order = slices.DeleteFunc(d.order, func(id string) bool { return id == e.id })
+			continue // whoever waits on e still has its body
+		}
+		c.bytes -= cap(e.body)
+		e.dropped = true
+		if e.waiting == 0 {
+			e.body, e.header = nil, nil
+		}
+	}
+}
+
+// sweep drops every device's expired outcomes, so one nobody calls again
+// does not keep them, and comes back while any are held.
+func (c *idemCache) sweep() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sweeper = nil
+	var oldest time.Time
+	for id, d := range c.devices {
+		c.pruneLocked(d)
+		if len(d.entries) == 0 {
+			delete(c.devices, id)
+		}
+		for _, e := range d.entries {
+			if e.finished() && (oldest.IsZero() || e.at.Before(oldest)) {
+				oldest = e.at
+			}
+		}
+	}
+	if !oldest.IsZero() {
+		c.sweeper = time.AfterFunc(max(time.Second, oldest.Add(idemTTL).Sub(c.now())), c.sweep)
+	}
 }
 
 // len reports the number of entries held for a device (tests).
@@ -197,6 +314,7 @@ func (s *Server) Idempotent(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !run {
+			defer e.left() // maestro-d
 			e.joined.Store(true)
 			if !e.finished() {
 				logger.Info("request %s %s %s: a retry; waiting for the running attempt", id, r.Method, r.URL.Path)
@@ -222,6 +340,7 @@ func (s *Server) Idempotent(h http.HandlerFunc) http.HandlerFunc {
 			e.replay(w)
 			return
 		}
+		e.rerun = strings.HasSuffix(r.URL.Path, "/commands/getNetworkLog") // maestro-d: it only reads
 		caller := CallerFrom(r.Context())
 		logger.Info("request %s %s %s: executing (caller %s)", id, r.Method, r.URL.Path, DescribeCaller(caller))
 		tw := &teeWriter{w: w, status: http.StatusOK}
