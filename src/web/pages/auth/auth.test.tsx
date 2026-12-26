@@ -611,6 +611,35 @@ describe('First-run setup', () => {
       }
     })
 
+    it('takes the second of a time that comes twice as the clocks go back', async () => {
+      for (const [zone, date, time, sent] of [
+        ['America/Los_Angeles', '2026-11-01', '00:59', '2026-11-01T07:59'],
+        ['America/Los_Angeles', '2026-11-01', '01:00', '2026-11-01T09:00'],
+        ['America/Los_Angeles', '2026-11-01', '01:30', '2026-11-01T09:30'],
+        ['America/Los_Angeles', '2026-11-01', '02:00', '2026-11-01T10:00'],
+        ['America/Los_Angeles', '2026-10-31', '', '2026-11-01T06:59'],
+        // The clocks go forward: 02:30 is not there.
+        ['America/Los_Angeles', '2026-03-08', '02:30', '2026-03-08T10:30'],
+        // By half an hour, and at midnight, over the end of the day.
+        ['Australia/Lord_Howe', '2026-04-05', '01:45', '2026-04-04T15:15'],
+        ['America/Nuuk', '2026-10-24', '', '2026-10-25T01:59'],
+      ] as const) {
+        process.env.TZ = zone
+        const bodies: unknown[] = []
+        const { app, ...fields } = await form(recording(bodies, 202, restored))
+        change(fields.date, date)
+        change(fields.time, time)
+        await press('Restore')
+        await until(() => app.left.length > 0, 'the restore')
+        assert.equal(
+          (bodies[0] as { date: string }).date,
+          `${sent}:59.999Z`,
+          `${zone} ${date} ${time}`,
+        )
+        cleanup()
+      }
+    })
+
     it('names the zone in both helps, on the chosen day', async () => {
       const { date } = await form(() => assert.fail('nothing is sent'))
       // The formatters keep the zone they were first made in, which another
@@ -658,7 +687,9 @@ describe('First-run setup', () => {
         for (const [chosen, name] of [
           ['', 'GMT+1'],
           ['01:30', 'GMT+2'],
-          ['02:30', 'GMT+2'],
+          ['01:59', 'GMT+2'],
+          // It comes twice, and is the second.
+          ['02:30', 'GMT+1'],
           ['03:30', 'GMT+1'],
         ] as const) {
           change(time, chosen)

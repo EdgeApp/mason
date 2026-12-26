@@ -227,9 +227,23 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
   )
 }
 
-/** The end of a minute of a day, or of the day, in the viewer's zone. */
-const endOf = (date: string, time: string): Date =>
-  new Date(`${date}T${time === '' ? '23:59' : time}:59.999`)
+/**
+ * The end of a minute of a day, or of the day, in the viewer's zone. When the
+ * clocks go back over it, it comes twice, and this is the second: the newest
+ * backup before the first may be older than the one meant.
+ */
+const endOf = (date: string, time: string): Date => {
+  const first = new Date(`${date}T${time === '' ? '23:59' : time}:59.999`)
+  const dayAfter = new Date(first.getTime() + 86_400_000)
+  const back = dayAfter.getTimezoneOffset() - first.getTimezoneOffset()
+  const second = new Date(first.getTime() + back * 60_000)
+  // It is the same time of day only if the change is between the two.
+  return back > 0 &&
+    second.getHours() === first.getHours() &&
+    second.getMinutes() === first.getMinutes()
+    ? second
+    : first
+}
 
 /** Whether a date field's value is a day a backup can be of: while a year is typed, a browser gives 0002, 0020, … and lets it pass 9999. */
 const isDay = (date: string): boolean => /^[2-9][0-9]{3}-/.test(date)
