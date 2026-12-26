@@ -30,6 +30,7 @@ import {
   integrityError,
   MANIFEST_FILE,
   runDigest,
+  SCHEMA_PART,
   splitSnapshot,
   type BackupPart,
 } from './backupParts.js'
@@ -1905,6 +1906,7 @@ function partFile(dir: string, name: string): Buffer {
  * The parts of the split backup in `dir`, each opened as it is asked for and
  * overwritten after. `files` are its files in path order, so the schema comes
  * first; all are checked against the manifest's digest before one is opened.
+ * A file that no backup makes, such as a README added by hand, is not one of them.
  */
 function* openedParts(
   dir: string,
@@ -1912,7 +1914,9 @@ function* openedParts(
   files: readonly string[],
   sha256: string,
 ): Generator<Pick<BackupPart, 'path' | 'plain'>, void, undefined> {
-  const names = files.filter((name) => name !== MANIFEST_FILE)
+  const names = files.filter(
+    (name) => name === SCHEMA_PART || name.startsWith('tables/'),
+  )
   const sealed = names.map((name) => ({
     path: name,
     sha256: createHash('sha256').update(partFile(dir, name)).digest('hex'),

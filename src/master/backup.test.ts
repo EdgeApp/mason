@@ -4455,6 +4455,11 @@ describe('Restores of split and whole-file backups', function () {
       rig.branch.commit({ at: NOON })
       await rig.refuses(wrongKey, undefined, randomBytes(32))
       await rig.restore()
+      // Files beside the backup's, as someone else's commit adds, are not of it.
+      for (const name of ['README.md', '.github/CODEOWNERS'])
+        rig.branch.write(name, 'x')
+      rig.branch.commit({ at: NOON, email: 'someone@example.com' })
+      await rig.restore()
     }
     // A whole file beside a good directory is the later one's.
     const rig = new Rig()
