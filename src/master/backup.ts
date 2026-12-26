@@ -1450,23 +1450,21 @@ export class Backups {
    */
   private async checkFilter(
     g: (...args: string[]) => Promise<string>,
-    head: string,
     files: ReadonlyMap<string, string>,
   ): Promise<boolean> {
-    // `--missing=print` lists what was left out without fetching it.
-    const listed = await g(
-      'rev-list',
-      '--objects',
-      '--missing=print',
-      '-n',
-      '1',
-      head,
+    if (files.size === 0) return false
+    // Lists what the clone holds, which fetches nothing and does not walk
+    // the head's files, most of a backup's git time on a large branch.
+    const held = await g(
+      'cat-file',
+      '--batch-all-objects',
+      '--unordered',
+      '--batch-check=%(objecttype)',
     )
-    if (/^\?/m.test(listed)) return true
-    if (files.size > 0)
-      this.note(
-        'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the files of its last commits; allow it on the server with git config uploadpack.allowFilter true',
-      )
+    if (!/^blob$/m.test(held)) return true
+    this.note(
+      'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the files of its last commits; allow it on the server with git config uploadpack.allowFilter true',
+    )
     return false
   }
 
@@ -1573,7 +1571,7 @@ export class Backups {
         const [, blob, name] = /^\d+ blob (\w+)\t(.+)$/.exec(line) ?? []
         if (blob != null) held.set(name!, blob)
       }
-      const filtered = await this.checkFilter(g, head, held)
+      const filtered = await this.checkFilter(g, held)
       if (
         (await shallow()) &&
         (known == null || !(await this.windowCovers(g, repo, head, known)))
