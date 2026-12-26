@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { backfillDevices } from './devices/backfill.js'
 import { realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { loadConfig } from './config.js'
@@ -7,7 +6,10 @@ import { Accounts } from './auth/accounts.js'
 import { rewriteTeamStationSubjects } from './auth/rewriteTeamStationSubjects.js'
 import { asId } from './validation.js'
 import { Store } from './store.js'
-import { nodeMain } from './node/main.js'
+
+// The cluster's commands and the device inspection are imported when they
+// run: the node's module graph takes most of a second to load, and the
+// legacy maintenance commands, run once per call, use none of it.
 
 /**
  * The message for a command the cluster retired with the standalone server
@@ -129,16 +131,20 @@ if (
       process.argv[3] === '--config' &&
       process.argv.length === 5
     ) {
-      void backfillDevices(process.argv[4]!).catch(() => {
-        console.error('Mason device metadata inspection failed')
-        process.exitCode = 1
-      })
+      void import('./devices/backfill.js')
+        .then(({ backfillDevices }) => backfillDevices(process.argv[4]!))
+        .catch(() => {
+          console.error('Mason device metadata inspection failed')
+          process.exitCode = 1
+        })
     } else if (isLegacyCommand(process.argv.slice(2)))
       run(process.argv.slice(2))
     else
-      void nodeMain(process.argv.slice(2)).then((code) => {
-        process.exitCode = code
-      })
+      void import('./node/main.js')
+        .then(({ nodeMain }) => nodeMain(process.argv.slice(2)))
+        .then((code) => {
+          process.exitCode = code
+        })
   } catch {
     console.error(
       'Mason command failed. Check the command and private configuration.',

@@ -219,4 +219,43 @@ describe('TeamStation identity subject rewrite', () => {
       assert.equal(cli(...flags).status, 1)
     assert.equal(cli('--provider', 'other').status, 0)
   })
+  it('loads none of the node’s modules for a legacy command, so each call starts quickly', () => {
+    const file = path.join(root, 'config.json')
+    writeFileSync(file, JSON.stringify(store.config), { mode: 0o600 })
+    const loaded = path.join(root, 'loaded.txt')
+    // A loader hook that writes down every file module the CLI loads.
+    const hook = `data:text/javascript,${encodeURIComponent(
+      "import { appendFileSync } from 'node:fs'; export async function load(url, context, next) { if (url.startsWith('file:')) appendFileSync(process.env.LOADED, url + '\\n'); return next(url, context) }",
+    )}`
+    const register = `data:text/javascript,${encodeURIComponent(
+      `import { register } from 'node:module'; register(${JSON.stringify(hook)})`,
+    )}`
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        register,
+        'lib/cli.js',
+        'rewrite-teamstation-subjects',
+        '--config',
+        file,
+        '--provider',
+        'teamstation',
+      ],
+      { encoding: 'utf8', env: { ...process.env, LOADED: loaded } },
+    )
+    assert.equal(result.status, 0, result.stderr)
+    const modules = readFileSync(loaded, 'utf8').trim().split('\n')
+    assert(
+      modules.some((url) => url.endsWith('/lib/cli.js')),
+      modules.join('\n'),
+    )
+    // The node's graph (lib/node/main.js and the master, worker and host
+    // behind it) took most of a second a call, and ten calls ran past the
+    // test's limit on a loaded machine.
+    const cluster = modules.filter((url) =>
+      /\/lib\/(node|master|worker|host)\//.test(url),
+    )
+    assert.deepEqual(cluster, [])
+  })
 })
