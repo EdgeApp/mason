@@ -2,12 +2,15 @@
 
 ## Unreleased
 
+## 2.14.0 (2026-12-25)
+
 - added: A lease can forward TCP ports, so an app on a leased device reaches a service on the lessee's machine (a JavaScript bundler, say). `POST`, `GET` and `DELETE /api/v2/test-devices/devices/{id}/forwards[/{fid}]` (engine `/v1/devices/{id}/forwards…`), under the lease and with `testDevices.lease`, open, list and close a forward: the device's node listens on `deviceHost:devicePort`, and each connection the device makes is carried through the master to `127.0.0.1:<port>` on the lessee's machine. A forward is plain TCP, and no node parses or logs what it carries. A lease holds up to 6 at once; every end of the lease closes them. A physical phone's listener accepts only the phone's own address, and a simulator's, emulator's or browser's loopback listener only connections from that device's own processes, or that a leased browser's network guard makes for it; that guard lets the browser reach exactly its lease's forward ports. See `engine/docs/daemon/rest.md`, `network.md` and `hub.md`, and `docs/api.md` (Port forwarding).
 - added: Each device lists `portForward: true` when its node can forward for it, or `portForwardReason` (`cloud device`, `TV`, `computer device`, `no known address`). A lease (not a reservation) takes `require: ["portForward"]` (`mason lease --forward`): a selector passes over devices without it and over nodes whose Mason predates forwarding (told by a new `forward` flag in the mesh `hello`) or that the master cannot dial, a lease naming one is refused, and the lease keeps `require` across a restart. Only such a lease may add forwards.
 - added: New error codes `CAPABILITY_UNAVAILABLE` (501, exit 2), `FORWARD_LIMIT` (409, exit 5) and `NO_FORWARD_PORT` (503, exit 3), in the engine, `@edge.app/mason`, `@edge.app/mason-types` and maestro-d's JavaScript client.
 - added: `masond master|worker --forward-ports <lo>-<hi>` sets the ports a node's forwards listen on, passed to its engine as `mason-engine serve --forward-ports` (environment `MASON_FORWARD_PORTS`) and written into the installed service; the default is `41000-41999`.
 - added: `GET /api/v2/test-devices/forwards/session` on the master, a WebSocket upgrade (API key, `testDevices.lease`) that carries every forward of one lessee's broker, multiplexed with yamux by the engines; the master passes its bytes through unchanged, and ends the session once its key is revoked, expires or loses a permission it was opened with.
 - added: `mason forward add|ls|rm|status` adds, lists and removes forwards through a broker on the lessee's machine (`mason forward broker`): one per OS user, master (with its pin) and API key, started on demand under a lock, with its socket and log in `~/.mason/forward/`. It removes a forward whose owning process has exited (checked every 10 s), reconnects with backoff, drops forwards whose lease has ended, and exits after 60 s with none; stopped by a signal, it removes the forwards it holds.
+- fixed: Renaming a device puts the keyboard's focus back on its Rename button every time. On a slow machine it could be lost.
 - fixed: A WebSocket request whose address cannot be read is answered 404 and no longer ends the master or the host.
 
 ## 2.13.2 (2026-12-25)
@@ -18,7 +21,6 @@
 - fixed: When the first script in a Tart VM was cut off before the image's password login was turned off, the next one left it on. It now turns it off first (EdgeApp/mason#104).
 - fixed: Video in a browser that a local `mason daemon` opens on macOS plays as fast whatever started the daemon, headless or headed, and its recording and live stream carry those frames. macOS coalesces the timers of a daemon started from a launchd agent with no `ProcessType`, as agent sessions are, which held such pages to a few frames a second; the engine now runs the browser in a transient Interactive launchd job. In a job macOS asks for Local Network, Camera, Microphone, Screen Recording and protected folders in Chrome's own name, so the first use asks again. A job that cannot run falls back to a direct launch with a logged warning, and `MAESTRO_D_BROWSER_JOB=off` in the daemon's environment always launches directly. A daemon whose timers are normal, a Mason node included, launches Chrome as before. See `engine/docs/daemon/README.md`, "Browsers and macOS timer coalescing" (EdgeApp/mason#66).
 - changed: A browser recording keeps at most 30 frames a second, and is encoded with libx264's `veryfast` preset where FFmpeg has it (EdgeApp/mason#66).
-- fixed: Renaming a device puts the keyboard's focus back on its Rename button every time. On a slow machine it could be lost.
 
 ## 2.13.1 (2026-12-24)
 
