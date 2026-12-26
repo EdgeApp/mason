@@ -1459,15 +1459,7 @@ export class Backups {
     repository: string,
   ): Promise<boolean> {
     if (files.size === 0) return false
-    // Lists what the clone holds, which fetches nothing and does not walk
-    // the head's files, most of a backup's git time on a large branch.
-    const held = await g(
-      'cat-file',
-      '--batch-all-objects',
-      '--unordered',
-      '--batch-check=%(objecttype)',
-    )
-    if (!/^blob$/m.test(held)) return true
+    if (!(await holdsFiles(g))) return true
     this.note(
       repository,
       'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the files of its last commits; allow it on the server with git config uploadpack.allowFilter true',
