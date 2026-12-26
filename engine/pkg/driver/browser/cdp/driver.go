@@ -133,15 +133,15 @@ type Driver struct {
 	// maestro-d: own is the session's own viewport, and tabs what each tab
 	// was last sent. followMu, a one-slot channel so that waiting for it can
 	// end, guards both, and refit, whether a running screencast is to
-	// restart at a new size. points, which viewMu guards, is the current view
-	// in the page's own CSS pixels where they differ. stepsRunning counts the
-	// steps under way.
+	// restart at a new size. points, which viewMu guards, is each followed
+	// tab's size in the page's own CSS pixels. stepsRunning counts the steps
+	// under way.
 	own          viewport
 	tabs         map[proto.TargetTargetID]*tabView
 	followOnce   sync.Once
 	followMu     chan struct{}
 	refit        bool
-	points       pageSize
+	points       map[proto.TargetTargetID]pageSize
 	stepsRunning atomic.Int32
 
 	// Dialog handling (maestro-d: jsdialog.go)

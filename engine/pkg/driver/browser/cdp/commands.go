@@ -1388,7 +1388,7 @@ func (d *Driver) orient(orientation string) (w, h int) {
 	w, h = d.view()
 	w, h = orientSides(w, h, orientation)
 	d.viewMu.Lock()
-	d.viewportW, d.viewportH, d.points = w, h, pageSize{}
+	d.viewportW, d.viewportH = w, h
 	d.viewMu.Unlock()
 	d.resizeScreencast(w, h)
 	return w, h

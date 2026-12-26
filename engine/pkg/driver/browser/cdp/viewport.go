@@ -161,11 +161,16 @@ func (d *Driver) view() (w, h int) {
 // pointView is the current view in the CSS pixels that input and element
 // bounds use. A mobile page laid out wider than its screen, and a zoomed one,
 // have more or fewer of them than the viewport.
-func (d *Driver) pointView() (w, h int) {
+func (d *Driver) pointView() (w, h int) { return d.pointViewOf(d.page) }
+
+// pointViewOf is pointView for any tab, as it was last followed.
+func (d *Driver) pointViewOf(page *rod.Page) (w, h int) {
 	d.viewMu.RLock()
 	defer d.viewMu.RUnlock()
-	if d.points != (pageSize{}) {
-		return d.points.w, d.points.h
+	if page != nil {
+		if p, ok := d.points[page.TargetID]; ok {
+			return p.w, p.h
+		}
 	}
 	return d.viewportW, d.viewportH
 }
@@ -636,6 +641,9 @@ func windowSize(page *rod.Page) (pageSize, error) {
 
 // forgetView drops a closed tab.
 func (d *Driver) forgetView(page *rod.Page) {
+	d.viewMu.Lock()
+	delete(d.points, page.TargetID)
+	d.viewMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), leaveReadWait)
 	defer cancel()
 	if d.lockFollow(ctx) != nil {
@@ -762,17 +770,25 @@ func (d *Driver) showOwn(page *rod.Page) {
 	d.setView(page, pageSize{d.own.W, d.own.H}, pageSize{})
 }
 
-// setView makes size the current view while page is still the current tab,
-// with points in the page's own CSS pixels, zero for the same. A running
-// screencast restarts at that size once followMu, which is held, is given up.
+// setView notes a tab's size in the page's own CSS pixels, points, zero for
+// size, and makes size the current view while page is still the current tab. A
+// running screencast restarts at that size once followMu, which is held, is
+// given up.
 func (d *Driver) setView(page *rod.Page, size, points pageSize) {
 	d.viewMu.Lock()
 	defer d.viewMu.Unlock()
-	if d.page == nil || page == nil || d.page.TargetID != page.TargetID {
+	if points == (pageSize{}) {
+		points = size
+	}
+	if d.points == nil {
+		d.points = map[proto.TargetTargetID]pageSize{}
+	}
+	d.points[page.TargetID] = points
+	if d.page == nil || d.page.TargetID != page.TargetID {
 		return
 	}
 	d.refit = d.refit || size != pageSize{d.viewportW, d.viewportH}
-	d.viewportW, d.viewportH, d.points = size.w, size.h, points
+	d.viewportW, d.viewportH = size.w, size.h
 }
 
 // followViewport reads page's size and brings the driver and the page into
@@ -988,13 +1004,27 @@ func followWait(step flow.Step) time.Duration {
 	return wait
 }
 
+// pageOf is the tab whose size step uses: the current one, or for a step on a
+// held pointer the one it was pressed on.
+func (d *Driver) pageOf(step flow.Step) *rod.Page {
+	switch step.(type) {
+	case *flow.PointerMoveStep, *flow.PointerUpStep:
+		d.hold.mu.Lock()
+		defer d.hold.mu.Unlock()
+		if h := d.hold.pointer; h != nil {
+			return h.page
+		}
+	}
+	return d.page
+}
+
 // followForStep follows the viewport before step runs, and returns what is
 // to run with the step's result once it has.
 func (d *Driver) followForStep(step flow.Step) (after func(*core.CommandResult)) {
 	after = func(*core.CommandResult) {}
 	switch viewportFollow(step) {
 	case followFull:
-		d.follow(d.page, viewportReadWait)
+		d.follow(d.pageOf(step), viewportReadWait)
 	case followLeaving:
 		err := d.tryFollow(d.page, leaveReadWait)
 		if errors.Is(err, errUnsettled) {

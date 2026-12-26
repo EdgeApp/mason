@@ -53,14 +53,14 @@ type holdState struct {
 	keys    map[input.Key]heldKey
 }
 
-// pointerPoint resolves a hold step's point on the viewport, or reports
+// pointerPoint resolves a hold step's point on page's viewport, or reports
 // none when the step names none.
-func (d *Driver) pointerPoint(name, point string, x, y *int) (float64, float64, bool, error) {
+func (d *Driver) pointerPoint(page *rod.Page, name, point string, x, y *int) (float64, float64, bool, error) {
 	p := flow.HoldPoint(point, x, y)
 	if p == "" {
 		return 0, 0, false, nil
 	}
-	w, h := d.pointView()
+	w, h := d.pointViewOf(page)
 	px, py, err := core.ParsePointCoords(p, w, h)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("%s: %w", name, err)
@@ -78,7 +78,7 @@ func (d *Driver) pointerDown(step *flow.PointerDownStep) *core.CommandResult {
 	if kind == "" {
 		kind = flow.PointerMouse
 	}
-	x, y, ok, err := d.pointerPoint("pointerDown", step.Point, step.X, step.Y)
+	x, y, ok, err := d.pointerPoint(d.page, "pointerDown", step.Point, step.X, step.Y)
 	if err != nil {
 		return errorResult(err, err.Error())
 	}
@@ -115,7 +115,7 @@ func (d *Driver) pointerMove(step *flow.PointerMoveStep) *core.CommandResult {
 	if err != nil {
 		return errorResult(err, err.Error())
 	}
-	x, y, ok, err := d.pointerPoint("pointerMove", step.Point, step.X, step.Y)
+	x, y, ok, err := d.pointerPoint(d.pageOf(step), "pointerMove", step.Point, step.X, step.Y)
 	if err != nil {
 		return errorResult(err, err.Error())
 	}
@@ -170,7 +170,7 @@ func (d *Driver) pointerUp(step *flow.PointerUpStep) *core.CommandResult {
 	if err != nil {
 		return errorResult(err, err.Error())
 	}
-	x, y, moveFirst, err := d.pointerPoint("pointerUp", step.Point, step.X, step.Y)
+	x, y, moveFirst, err := d.pointerPoint(d.pageOf(step), "pointerUp", step.Point, step.X, step.Y)
 	if err != nil {
 		return errorResult(err, err.Error())
 	}

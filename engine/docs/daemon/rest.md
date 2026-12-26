@@ -1212,6 +1212,8 @@ web`) keeps what is held per attachment; the commands are:
 
 A point is `"x, y"` in CSS pixels of the viewport, `"x%, y%"` of its
 size, or the numbers `x` and `y`; one off the viewport is `COMMAND_FAILED`.
+While a pointer is held, the viewport is that of the tab it was pressed on,
+also when another tab has become the current one.
 `key` is `shift`, `ctrl`, `alt` or `meta` (and their aliases `control`,
 `option`, `cmd`, `command`, `win`), a [`pressKey`](commands.md#presskey)
 name (`enter`, `tab`, `space`, `escape`, `up`, …) or one letter or digit.
