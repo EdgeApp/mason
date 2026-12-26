@@ -2542,7 +2542,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     assert.equal(t.commits(), 1)
   })
 
-  it('U13.23 start() deletes the clones and work directories a master that stopped mid-backup left, and nothing else in scratch', async () => {
+  it('U13.23 start() deletes the clones and work directories a master that stopped mid-backup or mid-restore left, and nothing else in scratch', async () => {
     const t = await setup()
     const scratch = path.join(t.dir, 'master', 'scratch')
     mkdirSync(path.join(scratch, 'backup-clone-abc123', '.git'), {
@@ -2551,6 +2551,9 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     // A work directory holds the deploy key and, mid-snapshot, the plain database.
     mkdirSync(path.join(scratch, 'backup-Xy12Zw'), { recursive: true })
     writeFileSync(path.join(scratch, 'backup-Xy12Zw', 'deploy_key'), 'x')
+    // A restore's holds the plain database it makes.
+    mkdirSync(path.join(scratch, 'restore-Ab12Cd'))
+    writeFileSync(path.join(scratch, 'restore-Ab12Cd', 'restored.sqlite'), 'x')
     mkdirSync(path.join(scratch, 'backup-restore-x'))
     writeFileSync(path.join(scratch, 'keep.txt'), 'x')
     t.backups.start()

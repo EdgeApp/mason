@@ -317,7 +317,7 @@ export interface RunningNode {
 const asNodeFile = asObject({ role: asString, coWorker: asOptional(asString) })
 
 /** An owner-only scratch directory inside the data directory. */
-function privateScratch(dir: string): string {
+export function privateScratch(dir: string): string {
   const scratch = path.join(dir, 'tmp')
   privateDirectory(scratch)
   return scratch

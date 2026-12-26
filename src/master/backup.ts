@@ -1367,9 +1367,10 @@ export class Backups {
 
   /**
    * The work directories (a deploy key, a plain snapshot) and clones a
-   * master that stopped mid-backup left in the scratch directory; never one
-   * this process is using. Removed at once, before start() returns: a plain
-   * snapshot must not outlive the restart.
+   * master that stopped mid-backup left in the scratch directory, and those
+   * of a restore that was cut off (a plain database); never one this process
+   * is using. Removed at once, before start() returns: a plain database must
+   * not outlive the restart.
    */
   private dropStaleWork(): void {
     let names: string[]
@@ -1382,7 +1383,10 @@ export class Backups {
     }
     for (const name of names) {
       const dir = path.join(this.options.scratch, name)
-      if (/^backup-(clone-)?[^-]+$/.test(name) && !this.ownWork.has(dir))
+      if (
+        /^(backup-(clone-)?|restore-)[^-]+$/.test(name) &&
+        !this.ownWork.has(dir)
+      )
         try {
           rmSync(dir, { recursive: true, force: true })
         } catch (error) {
