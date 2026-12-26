@@ -205,15 +205,14 @@ export class BackupBranch {
   }
 }
 
-/** The blobs under `place` (`latest`, `daily/YYYY-MM-DD`) at a branch's head, by their names in it. */
+/** The blobs of the files at a branch's head, by their paths. */
 export function pushedBlobs(
   bare: string,
   branch = 'backups',
-  place = 'latest',
 ): Map<string, string> {
   const listed = execFileSync(
     'git',
-    ['--git-dir', bare, 'ls-tree', '-r', branch, `${place}/`],
+    ['--git-dir', bare, 'ls-tree', '-r', branch],
     { encoding: 'utf8', maxBuffer: 1 << 24 },
   )
   return new Map(
@@ -222,7 +221,7 @@ export function pushedBlobs(
       .filter((line) => line !== '')
       .map((line) => {
         const [entry, name] = line.split('\t')
-        return [name!.slice(place.length + 1), entry!.split(' ')[2]!]
+        return [name!, entry!.split(' ')[2]!]
       }),
   )
 }
@@ -251,10 +250,9 @@ export function pushedDatabase(
   bare: string,
   branch: string,
   key: string,
-  place = 'latest',
 ): DatabaseSync {
   const opened = parseBackupKey(key)
-  const blobs = pushedBlobs(bare, branch, place)
+  const blobs = pushedBlobs(bare, branch)
   const contents = readBlobs(bare, [...blobs.values()])
   const files = new Map(
     [...blobs.keys()].map((name, i) => [name, contents[i]!]),

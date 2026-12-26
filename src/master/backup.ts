@@ -14,6 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
@@ -45,10 +46,7 @@ const MAGIC = 'MASONBK'
 /** What GCM authenticates beside the file: a file opens only as its own version. */
 const aad = (version: string): Buffer => Buffer.from(`mason-backup-v${version}`)
 const KEY_PREFIX = 'mason-backup-key-v1:'
-const DAY = 24 * 60 * 60 * 1000
-/** Daily snapshots older than this are deleted in the next commit. */
-export const DAILY_DAYS = 30
-const WEEK = 7 * DAY
+const WEEK = 7 * 24 * 60 * 60 * 1000
 /** Minutes before each retry of a failed backup in a row; the last repeats. */
 export const RETRY_MINUTES: readonly number[] = [1, 2, 4, 8, 16, 30]
 
@@ -238,9 +236,7 @@ export function parseBackupKey(text: string): Buffer {
 export const formatBackupKey = (key: Buffer): string =>
   KEY_PREFIX + key.toString('base64url')
 
-/** A day's backup in `daily/`: a directory of parts, or one file with the whole database. */
-const DAILY = /^daily\/(\d{4}-\d{2}-\d{2})(?:\.enc)?$/
-/** At most this many files or index entries are named in one git command. */
+/** At most this many files are named in one git command. */
 const GIT_BATCH = 200
 function batches<T>(list: readonly T[]): T[][] {
   const out: T[][] = []
@@ -250,16 +246,19 @@ function batches<T>(list: readonly T[]): T[][] {
 }
 /** Commits of the backup branch each backup fetches, without their files. */
 export const CLONE_DEPTH = 5
+/**
+ * Commits a backup fetches of a branch whose head it does not know, from a
+ * server that cannot send commits alone.
+ */
+export const CHECKED_DEPTH = 100
 
 const dayOf = (time: number): string =>
   new Date(time).toISOString().slice(0, 10)
-const monthOf = (time: number): string =>
-  new Date(time).toISOString().slice(0, 7)
 
-/** Git with the repository's credentials. */
+/** Git with the repository's credentials; `input` is its standard input. */
 type Git = (
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv },
+  options: { cwd: string; env: NodeJS.ProcessEnv; input?: string },
 ) => Promise<string>
 /** A git run its timeout killed; execFile's own error names only the command. */
 class GitTimedOut extends Error {
@@ -268,12 +267,12 @@ class GitTimedOut extends Error {
 const gitVerb = (args: string[]): string =>
   args.find((arg) => /^[a-z][a-z-]*$/.test(arg)) ?? ''
 /**
- * Minutes a git run may take. A transfer grows with the backups (a new
- * backup repository fetches the month's history, and a restore's `read-tree`
- * and `checkout` fetch the files they write), and its stalls are caught
- * by ssh keep-alives and the HTTP low-speed limit, so it gets an hour; the
- * rest are local and get ten minutes. Either way a run that hangs cannot
- * hold the backup queue, and every secret change in it, for good.
+ * Minutes a git run may take. A transfer grows with the database (a
+ * first backup pushes every file, and a restore's `read-tree` and
+ * `checkout` fetch the files they write), and its stalls are caught by ssh
+ * keep-alives and the HTTP low-speed limit, so it gets an hour; the rest are
+ * local and get ten minutes. Either way a run that hangs cannot hold the
+ * backup queue, and every secret change in it, for good.
  */
 export const gitMinutes = (args: string[]): number =>
   ['fetch', 'push', 'clone', 'ls-remote', 'read-tree', 'checkout'].includes(
@@ -294,16 +293,21 @@ const timed =
       )
     }
   }
-const realGit: Git = async (args, options) =>
-  (
-    await run('git', args, {
-      cwd: options.cwd,
-      env: options.env,
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: gitMinutes(args) * 60 * 1000,
-      killSignal: 'SIGKILL',
-    })
-  ).stdout
+const realGit: Git = async (args, options) => {
+  const running = run('git', args, {
+    cwd: options.cwd,
+    env: options.env,
+    // A listing of every file of the branch is the longest answer.
+    maxBuffer: 256 * 1024 * 1024,
+    timeout: gitMinutes(args) * 60 * 1000,
+    killSignal: 'SIGKILL',
+  })
+  const { stdin } = running.child
+  // A git that ends before it has read everything says why by its exit.
+  stdin?.on('error', () => undefined)
+  stdin?.end(options.input ?? '')
+  return (await running).stdout
+}
 
 export interface BackupStatus {
   configured: boolean
@@ -326,6 +330,13 @@ export interface BackupStatus {
   lastFailure?: { at: number; error: string }
 }
 
+/** What git said when it failed: its error's message and its standard error. */
+const gitText = (error: unknown): string =>
+  `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`
+/** Whether the server refused the commits without their trees, as one that allows `blob:none` alone does. */
+const refusedTrees = (error: unknown): boolean =>
+  /filter 'tree' not supported/.test(gitText(error))
+
 const iso = (time: number): string => new Date(time).toISOString()
 
 /** A change a backup carries: applied to the snapshot copy before it is sealed. */
@@ -338,7 +349,7 @@ export type BackupMutation = (db: DatabaseSync) => void
  * that could not be reached is never taken for a refusal.
  */
 function refusedByRemote(error: unknown): boolean {
-  const text = `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`
+  const text = gitText(error)
   if (
     /Could not resolve host|Connection timed out|Operation timed out|Network is unreachable|Connection refused|No route to host|Connection reset|Connection closed by|closed by remote host|Connection to \S+ closed|Broken pipe|kex_exchange_identification/i.test(
       text,
@@ -383,16 +394,17 @@ class MutationFailed extends Error {
 /**
  * The encrypted backup: a `VACUUM INTO` snapshot split into parts
  * (`backupParts.ts`), each compressed and sealed with AES-256-GCM under the
- * backup key, committed under `latest/` and `daily/YYYY-MM-DD/` to the backup
- * repository. A part whose rows did not change keeps the file the branch
- * already has, so a push uploads only what changed. It is pushed from a
- * throwaway shallow clone that is deleted after the push. The first
- * backup of each month replaces the branch with one orphan commit and
- * force-pushes it, refusing when the branch holds a commit the master did
- * not write. A plain backup whose content digest matches the last push's
- * pushes nothing: it checks with `git ls-remote` that the branch still ends
- * at that push and is recorded as `unchanged`. The plaintext never stays on
- * disk and the key never leaves the data directory.
+ * backup key and committed at its own path to the backup repository. A part
+ * whose rows did not change keeps the file the branch already has, so a push
+ * uploads only what changed. Each backup is one commit on top of the
+ * branch's head, refused when the branch holds a commit the master did not
+ * write; the branch's history is the archive that a restore reads any time
+ * from, and is never replaced. It is pushed from a throwaway shallow clone
+ * that is deleted after the push. A plain backup whose content digest
+ * matches the last push's pushes nothing: it checks with `git ls-remote`
+ * that the branch still ends at that push and is recorded as `unchanged`.
+ * The plaintext never stays on disk and the key never leaves the data
+ * directory.
  *
  * A settings edit calls `touch()`, and the master's half-hourly `tick()`
  * does the same for everything else (runs, builds): a backup at once when
@@ -421,8 +433,8 @@ export class Backups {
   private readonly succeeded = new Set<() => void>()
   /** The work directories and clones this process made in scratch, which start() leaves alone. */
   private readonly ownWork = new Set<string>()
-  /** Whether the log already says the repository ignores the partial-clone filter. */
-  private filterWarned = false
+  /** What the log already says of the backup repository's server. */
+  private readonly noted = new Set<string>()
   constructor(
     private readonly options: {
       master: MasterDatabase
@@ -989,7 +1001,7 @@ export class Backups {
       // No run could be recorded (a full scratch disk, a locked database):
       // a plain backup still retries as a failed one does, and the edits it
       // would have held join the retry. Its own error is the one thrown.
-      if (work != null) this.dropWork(work)
+      if (work != null) await this.dropWork(work)
       if (mutate == null)
         this.scheduling(() => {
           this.settled(true)
@@ -1067,11 +1079,10 @@ export class Backups {
         this.options.master.transaction(() => {
           this.db
             .prepare(
-              "UPDATE backup_runs SET status='succeeded',finished_at=?,kind=?,commit_sha=?,attempts=?,auth=?,content_digest=? WHERE id=?",
+              "UPDATE backup_runs SET status='succeeded',finished_at=?,commit_sha=?,attempts=?,auth=?,content_digest=? WHERE id=?",
             )
             .run(
               this.now(),
-              pushed.value.kind,
               pushed.value.commit,
               attempts,
               pushed.auth,
@@ -1101,7 +1112,7 @@ export class Backups {
         )
     } finally {
       for (const part of parts) part.plain.fill(0)
-      this.dropWork(work)
+      await this.dropWork(work)
       // Runs beyond the last hundred are not kept, but for the last push,
       // whose digest and commit the next backup compares against.
       this.db
@@ -1349,7 +1360,8 @@ export class Backups {
   /**
    * The work directories (a deploy key, a plain snapshot) and clones a
    * master that stopped mid-backup left in the scratch directory; never one
-   * this process is using.
+   * this process is using. Removed at once, before start() returns: a plain
+   * snapshot must not outlive the restart.
    */
   private dropStaleWork(): void {
     let names: string[]
@@ -1363,28 +1375,39 @@ export class Backups {
     for (const name of names) {
       const dir = path.join(this.options.scratch, name)
       if (/^backup-(clone-)?[^-]+$/.test(name) && !this.ownWork.has(dir))
-        this.dropWork(dir)
-    }
-  }
-
-  /** Deletes a work directory or clone; a failure is logged, never thrown. */
-  private dropWork(dir: string): void {
-    try {
-      rmSync(dir, { recursive: true, force: true })
-      this.ownWork.delete(dir)
-    } catch (error) {
-      ;(this.options.log ?? console.log)(
-        `A backup's scratch directory could not be removed: ${(error as Error).message}`,
-      )
+        try {
+          rmSync(dir, { recursive: true, force: true })
+        } catch (error) {
+          this.workLeft(error)
+        }
     }
   }
 
   /**
+   * Deletes a work directory or clone; a failure is logged, never thrown. A
+   * clone can hold thousands of files, so the event loop is not held for it.
+   */
+  private async dropWork(dir: string): Promise<void> {
+    try {
+      await rm(dir, { recursive: true, force: true })
+      this.ownWork.delete(dir)
+    } catch (error) {
+      this.workLeft(error)
+    }
+  }
+
+  private workLeft(error: unknown): void {
+    ;(this.options.log ?? console.log)(
+      `A backup's scratch directory could not be removed: ${(error as Error).message}`,
+    )
+  }
+
+  /**
    * Pushes one backup from a throwaway clone: a shallow fetch of the
-   * branch's last `CLONE_DEPTH` commits without their files, a tree built in
-   * the index from the branch's tree with `latest/` and today's directory
-   * replaced, a commit and a push. The clone is deleted whether the
-   * push succeeded or not, so nothing of the repository stays on disk.
+   * branch's last `CLONE_DEPTH` commits without their files, a tree of this
+   * backup's files alone, a commit on top of the head and a push. The clone
+   * is deleted whether the push succeeded or not, so nothing of the
+   * repository stays on disk.
    */
   private async commit(
     setting: BackupSetting,
@@ -1392,7 +1415,7 @@ export class Backups {
     env: NodeJS.ProcessEnv,
     contents: BackupContents,
     known: string | undefined,
-  ): Promise<{ kind: string; commit: string; parts: PushedPart[] }> {
+  ): Promise<{ commit: string; parts: PushedPart[] }> {
     const git = timed(this.options.git ?? realGit)
     this.dropLegacyClone()
     privateDirectory(this.options.scratch)
@@ -1401,20 +1424,28 @@ export class Backups {
     try {
       return await this.commitIn(repo, git, setting, url, env, contents, known)
     } finally {
-      this.dropWork(repo)
+      await this.dropWork(repo)
     }
   }
 
+  /** Logs what this repository's server costs or leaves unchecked, once. */
+  private note(line: string): void {
+    if (this.noted.has(line)) return
+    this.noted.add(line)
+    ;(this.options.log ?? console.log)(line)
+  }
+
   /**
-   * Logs, once, a repository that ignored `--filter=blob:none`: the fetch
-   * then downloads every snapshot in the window, and git only warns. A
-   * self-hosted one allows it with `git config uploadpack.allowFilter true`.
+   * Whether the fetch left the head's `files` out. A repository that ignored
+   * `--filter=blob:none` sent those of every commit in the window, and git
+   * only warns: that is logged. A self-hosted one allows the filter with
+   * `git config uploadpack.allowFilter true`.
    */
   private async checkFilter(
     g: (...args: string[]) => Promise<string>,
-    remote: string,
-  ): Promise<void> {
-    if (this.filterWarned) return
+    head: string,
+    files: ReadonlyMap<string, string>,
+  ): Promise<boolean> {
     // `--missing=print` lists what was left out without fetching it.
     const listed = await g(
       'rev-list',
@@ -1422,19 +1453,14 @@ export class Backups {
       '--missing=print',
       '-n',
       '1',
-      remote,
+      head,
     )
-    if (listed.split('\n').some((line) => line.startsWith('?'))) return
-    if (
-      !(
-        await g('ls-tree', '-r', remote, '--', 'latest', 'latest.enc')
-      ).includes(' blob ')
-    )
-      return
-    this.filterWarned = true
-    ;(this.options.log ?? console.log)(
-      'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the snapshots in its last commits; allow it on the server with git config uploadpack.allowFilter true',
-    )
+    if (/^\?/m.test(listed)) return true
+    if (files.size > 0)
+      this.note(
+        'The backup repository ignores partial clone (--filter=blob:none), so each backup downloads the files of its last commits; allow it on the server with git config uploadpack.allowFilter true',
+      )
+    return false
   }
 
   /**
@@ -1446,10 +1472,10 @@ export class Backups {
   private async windowCovers(
     g: (...args: string[]) => Promise<string>,
     repo: string,
-    remote: string,
+    head: string,
     known: string,
   ): Promise<boolean> {
-    const fetched = (await g('rev-list', remote)).split('\n')
+    const fetched = (await g('rev-list', head)).split('\n')
     if (!fetched.includes(known)) return false
     const shallow = path.resolve(
       repo,
@@ -1460,7 +1486,7 @@ export class Backups {
         .split('\n')
         .filter((line) => line !== ''),
     )
-    const after = (await g('rev-list', remote, `^${known}`))
+    const after = (await g('rev-list', head, `^${known}`))
       .split('\n')
       .filter((line) => line !== '')
     return !after.some((commit) => edge.has(commit))
@@ -1469,11 +1495,12 @@ export class Backups {
   /**
    * `known` is the branch's head as this master last pushed or saw it. The
    * commits after it are among the fetched ones when it is too, and the
-   * ones before it were checked when it was pushed; when it is not (another
+   * ones before it were checked when it was pushed. When it is not (another
    * writer pushed more than `CLONE_DEPTH` commits, a merge brought in a
    * deeper side history, or the master has no record), the clone fetches
-   * the branch's whole history, still without files, so a commit the
-   * master did not write is found at any depth.
+   * every commit, without its files, so one the master did not write is
+   * found at any depth. A server that cannot send commits alone sends the
+   * last `CHECKED_DEPTH` instead, whatever the history's length.
    */
   private async commitIn(
     repo: string,
@@ -1483,9 +1510,9 @@ export class Backups {
     env: NodeJS.ProcessEnv,
     contents: BackupContents,
     known: string | undefined,
-  ): Promise<{ kind: string; commit: string; parts: PushedPart[] }> {
+  ): Promise<{ commit: string; parts: PushedPart[] }> {
     await git(['init', '-q'], { cwd: repo, env })
-    // Commits carry the master's clock, which also decides each month's orphan.
+    // Commits carry the master's clock, which a dated restore goes by.
     const date = `@${Math.floor(this.now() / 1000)} +0000`
     const dated = { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }
     const g = async (...args: string[]): Promise<string> =>
@@ -1501,207 +1528,127 @@ export class Backups {
         ],
         { cwd: repo, env: dated },
       )
+    const ref = `refs/heads/${setting.branch}`
     // A named remote: git records a filtered fetch's source by its name.
     await g('remote', 'add', 'backup', url)
-    let remote: string | undefined
-    try {
-      // The last few commits and their trees, never the snapshots in them.
+    const fetch = async (...reach: string[]): Promise<void> => {
       await g(
         'fetch',
         '-q',
         '--no-tags',
-        '--depth',
-        String(CLONE_DEPTH),
-        '--filter=blob:none',
+        ...reach,
         // Only the refspec given: the remote's default one could clash with it.
         '--refmap=',
         'backup',
-        `+refs/heads/${setting.branch}:refs/remotes/backup/head`,
+        `+${ref}:refs/remotes/backup/head`,
       )
-      remote = (await g('rev-parse', 'refs/remotes/backup/head')).trim()
-      await this.checkFilter(g, remote)
+    }
+    const shallow = async (): Promise<boolean> =>
+      (await g('rev-parse', '--is-shallow-repository')).trim() === 'true'
+    let head: string | undefined
+    try {
+      // The last few commits and their trees, never the files in them.
+      await fetch('--depth', String(CLONE_DEPTH), '--filter=blob:none')
+      head = (await g('rev-parse', 'refs/remotes/backup/head')).trim()
     } catch (error) {
       if (error instanceof GitTimedOut) throw error
       // A branch that does not exist yet starts with the first backup.
-      const ref = `refs/heads/${setting.branch}`
       const listed = await g('ls-remote', '--heads', url, ref)
       if (
         listed.split('\n').some((line) => line.split('\t')[1]?.trim() === ref)
       )
         throw error
     }
-    if (remote != null) {
-      // The whole history is fetched (still without files) unless every
-      // commit since the head this master knows is in the shallow window:
-      // a merge can bring in a side history deeper than the window.
+    /** The files the head holds, by path. */
+    const held = new Map<string, string>()
+    if (head != null) {
+      for (const line of (await g('ls-tree', '-r', head)).split('\n')) {
+        const [, blob, name] = /^\d+ blob (\w+)\t(.+)$/.exec(line) ?? []
+        if (blob != null) held.set(name!, blob)
+      }
+      const filtered = await this.checkFilter(g, head, held)
       if (
-        (await g('rev-parse', '--is-shallow-repository')).trim() === 'true' &&
-        (known == null || !(await this.windowCovers(g, repo, remote, known)))
-      )
-        await g(
-          'fetch',
-          '-q',
-          '--no-tags',
-          '--unshallow',
-          '--filter=blob:none',
-          '--refmap=',
-          'backup',
-          `+refs/heads/${setting.branch}:refs/remotes/backup/head`,
-        )
-      const authors = (await g('log', '--format=%ae', remote))
+        (await shallow()) &&
+        (known == null || !(await this.windowCovers(g, repo, head, known)))
+      ) {
+        const whole = filtered && (await this.fetchCommits(fetch))
+        if (!whole) {
+          await fetch('--depth', String(CHECKED_DEPTH), '--filter=blob:none')
+          if (await shallow())
+            this.note(
+              `The backup repository does not send commits alone, so those before the branch's last ${CHECKED_DEPTH} were not checked for another writer's`,
+            )
+        }
+      }
+      const authors = (await g('log', '--format=%ae', head))
         .split('\n')
         .filter((line) => line !== '')
       if (authors.some((author) => author !== this.email)) {
         const error = new Error(
-          'The backup branch has a commit the master did not write; refusing to replace it',
+          'The backup branch has a commit the master did not write; refusing to add to it',
         )
         error.name = 'ForeignCommit'
         throw error
       }
     }
-    const lastMonth =
-      remote == null
-        ? undefined
-        : monthOf(
-            Number((await g('log', '-1', '--format=%ct', remote)).trim()) *
-              1000,
-          )
-    const orphan = remote == null || lastMonth !== monthOf(this.now())
-    // Start from the branch's files, or none, in the index alone: the
-    // snapshots it names stay on the remote.
-    await g('read-tree', ...(remote == null ? ['--empty'] : [remote]))
-    const pushed = await this.stored(g, repo, contents, remote)
-    const today = dayOf(this.now())
-    // One line per day: the branch's files grow with their parts, its days do not.
-    const days =
-      remote == null
-        ? []
-        : (await g('ls-tree', '--name-only', remote, 'daily/'))
-            .split('\n')
-            .filter((name) => DAILY.test(name))
-            .map((name) => ({ name, day: DAILY.exec(name)![1]! }))
-    // Keep 30 days back from today's backup, and, when the window's first
-    // day has none of its own, the newest one before them: it holds the
-    // contents for the quiet days the window starts with.
-    const oldest = dayOf(this.now() - DAILY_DAYS * DAY)
-    const covering = days.some(({ day }) => day === oldest)
-      ? oldest
-      : days
-          .map(({ day }) => day)
-          .filter((day) => day < oldest)
-          .sort()
-          .at(-1)
-    const expired = days
-      .filter(({ day }) => day < oldest && day !== covering)
-      .map(({ name }) => name)
-    // What goes is named by directory, so a table that shrank or a day of
-    // many parts leaves nothing behind.
-    if (remote != null)
-      await g(
-        'rm',
-        '-r',
-        '-q',
-        '-f',
-        '--cached',
-        '--ignore-unmatch',
-        '--',
-        'latest',
-        'latest.enc',
-        `daily/${today}`,
-        `daily/${today}.enc`,
-        ...expired,
-      )
-    const entries = ['latest', `daily/${today}`].flatMap((place) =>
-      pushed.files.map(({ path: name, blob }) => [
-        '--cacheinfo',
-        `100644,${blob},${place}/${name}`,
-      ]),
-    )
-    for (const batch of batches(entries))
-      await g('update-index', '--add', ...batch.flat())
-    const message = `Mason backup ${new Date(this.now()).toISOString()}`
-    // A month's new history has no parent to tell git that the remote holds
-    // the backups it carries. Pushed thin from a shallow clone, it is
-    // sent against the head's tree (git marks the trees of a shallow push's
-    // remote tips as already there), so those files are neither sent nor
-    // fetched; the head is made the clone's shallow edge for that, also when
-    // the whole branch fit in the clone.
-    if (orphan && remote != null)
-      writeFileSync(path.join(repo, '.git', 'shallow'), `${remote}\n`)
-    // A thin pack may take a delta base from the head's file at the
-    // snapshot's own path, which exists only when the clock stepped back to
-    // a day the head already holds. That base comes from the head with its
-    // files, into a side repository this clone borrows objects from: one
-    // fetched lazily for the push would be refused on protocol v0.
-    if (orphan && remote != null && days.some(({ day }) => day === today)) {
-      const tip = path.join(repo, '.git', 'tip')
-      await g('init', '-q', '--bare', tip)
-      await g(
-        '-C',
-        tip,
-        'fetch',
-        '-q',
-        '--no-tags',
-        '--depth',
-        '1',
-        url,
-        `+refs/heads/${setting.branch}:refs/tip`,
-      )
-      writeFileSync(
-        path.join(repo, '.git', 'objects', 'info', 'alternates'),
-        `${path.join(tip, 'objects')}\n`,
-      )
-    }
-    // The files the branch already holds are not in this clone.
+    const pushed = await this.stored(g, repo, contents, held)
+    // The tree is this backup's files alone: whatever else the head held is
+    // not in it. The files the branch already holds stay on the remote.
+    await g('read-tree', '--empty')
+    await git(['update-index', '--index-info'], {
+      cwd: repo,
+      env,
+      input: pushed.files
+        .map(({ path: name, blob }) => `100644 ${blob}\t${name}\n`)
+        .join(''),
+    })
     const tree = (await g('write-tree', '--missing-ok')).trim()
     const commit = (
-      orphan
-        ? await g('commit-tree', tree, '-m', message)
-        : await g('commit-tree', tree, '-p', remote!, '-m', message)
+      await g(
+        'commit-tree',
+        tree,
+        ...(head == null ? [] : ['-p', head]),
+        '-m',
+        `Mason backup ${iso(this.now())}`,
+      )
     ).trim()
-    // A thin pack would delta the new snapshot against the parent's blob at
-    // the same path, which the clone never fetched, so git would download
-    // it first; ciphertext gains nothing from a delta anyway. The month's
-    // new history is the exception above.
-    await g(
-      'push',
-      '-q',
-      ...(orphan && remote != null ? [] : ['--no-thin']),
-      // Replacing the branch only as the author check saw it: a commit
-      // pushed since is refused, and the retry checks it.
-      ...(orphan && remote != null
-        ? [`--force-with-lease=refs/heads/${setting.branch}:${remote}`]
-        : []),
-      url,
-      `${commit}:refs/heads/${setting.branch}`,
-    )
-    return { kind: orphan ? 'orphan' : 'commit', commit, parts: pushed.parts }
+    // A thin pack would delta a changed file against the parent's at the
+    // same path, which the clone never fetched, so git would download it
+    // first; ciphertext gains nothing from a delta anyway. Git refuses the
+    // push when the branch has moved on, and the retry checks who moved it.
+    await g('push', '-q', '--no-thin', url, `${commit}:${ref}`)
+    return { commit, parts: pushed.parts }
+  }
+
+  /** Fetches every commit of the branch alone; false when the server refuses that. */
+  private async fetchCommits(
+    fetch: (...reach: string[]) => Promise<void>,
+  ): Promise<boolean> {
+    try {
+      await fetch('--unshallow', '--filter=tree:0')
+      return true
+    } catch (error) {
+      if (!refusedTrees(error)) throw error
+      return false
+    }
   }
 
   /**
    * Every part as a blob of the clone or of the branch, and the manifest
    * with their digest. A part keeps the branch's blob when the last push
    * recorded it with the same digest and the head still has that blob at
-   * its path; any other is sealed and stored. So a new repository, a
-   * replaced branch, another key or a lost record seals it again.
+   * its path (`held`); any other is sealed and stored. So a new repository,
+   * a replaced branch, another key or a lost record seals it again.
    */
   private async stored(
     g: (...args: string[]) => Promise<string>,
     repo: string,
     contents: BackupContents,
-    remote: string | undefined,
+    held: ReadonlyMap<string, string>,
   ): Promise<{
     parts: PushedPart[]
     files: Array<{ path: string; blob: string }>
   }> {
-    const held = new Map<string, string>()
-    if (remote != null)
-      for (const line of (await g('ls-tree', '-r', remote, 'latest/')).split(
-        '\n',
-      )) {
-        const [, blob, name] = /^\d+ blob (\w+)\tlatest\/(.+)$/.exec(line) ?? []
-        if (blob != null) held.set(name!, blob)
-      }
     const recorded = new Map(
       (
         this.db
@@ -1847,6 +1794,9 @@ async function findBackup(
   }
 }
 
+/** A day's backup in an earlier version's `daily/`: a directory of parts, or one file with the whole database. */
+const DAILY = /^daily\/(\d{4}-\d{2}-\d{2})(?:\.enc)?$/
+
 /** The newest day in the first commit's `daily/` that had ended by `time`. */
 async function findDay(
   g: (...args: string[]) => Promise<string>,
@@ -1877,13 +1827,10 @@ async function findDay(
 
 /**
  * Whether the server refused the commits without their trees, or the trees
- * and files asked for after them: one that allows `blob:none` alone, or one
- * reached over git's protocol v0.
+ * and files asked for after them, as one reached over git's protocol v0 does.
  */
 const refusedFilter = (error: unknown): boolean =>
-  /filter 'tree' not supported|unadvertised object/.test(
-    `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`,
-  )
+  refusedTrees(error) || /unadvertised object/.test(gitText(error))
 
 /** Reads one file of the split backup in `dir`. */
 function partFile(dir: string, name: string): Buffer {
