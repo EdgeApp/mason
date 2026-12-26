@@ -47,6 +47,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/audit"
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/forward/wire"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -110,6 +111,12 @@ type leaseEntry struct {
 	// (its phone failed preparation, or was still preparing after
 	// reservationPrepWait); "" when its window passed.
 	missedWhy string
+	// require is what the lease was granted with (LeaseRequest.Require),
+	// kept in the lease journal. Under leaseTable.mu.
+	require []string
+	// fwd holds the lease's port forwards (forward.go), under
+	// leaseTable.mu.
+	fwd leaseForwards
 }
 
 // The reasons a lease ends, as the hub logs them; leaseEndEvent names the
@@ -1248,6 +1255,7 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 		}
 		// Preparing, failed or under a probe hold: not available.
 		s.annotatePrep(d)
+		s.annotateForward(d)
 	}
 }
 
@@ -1288,15 +1296,12 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 			id = target.ID
 		}
 		s.startDue()
-		key := id
-		credential := r.Header.Get(daemon.HeaderLease)
-		if e := s.leases.lookup(credential); e != nil && e.restoredAVD() {
-			if id != s.resolvedDevice(e) {
-				daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s is not the verified binding of lease %s", id, e.id))
-				return
-			}
-			key = e.tableKey()
-		} else if mode == daemon.LeaseIfHeld {
+		key, restored, be := s.restoredKey(id, r.Header.Get(daemon.HeaderLease))
+		if be != nil {
+			daemon.WriteError(w, be)
+			return
+		}
+		if !restored && mode == daemon.LeaseIfHeld {
 			key = s.leases.deviceKey(target)
 		}
 		if !s.sharedWith(r, id) && !s.heldBy(r, key) {
@@ -1616,6 +1621,11 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "leases: ttlSec must be positive"))
 		return
 	}
+	if e := daemon.CheckRequire(req.Require); e != nil {
+		daemon.WriteError(w, e)
+		return
+	}
+	forward := daemon.Requires(req.Require, daemon.RequirePortForward)
 	caller := daemon.CallerFrom(r.Context())
 	if req.Attach != nil && caller.Remote {
 		// With a selector no device is chosen yet, so whether the attach
@@ -1673,6 +1683,13 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 			daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found", req.Device))
 			return
 		}
+		if forward {
+			if e := s.forwardRefusal(d); e != nil {
+				s.recordRefusedGrant(daemon.RecordContextFrom(r), label, d.ID, audit.LeaseAcquire, e)
+				daemon.WriteError(w, e)
+				return
+			}
+		}
 		entry, e = s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, holder, req.TTLSec, claimNone)
 		if e != nil {
 			s.recordRefusedGrant(daemon.RecordContextFrom(r), label, d.ID, audit.LeaseAcquire, e)
@@ -1680,7 +1697,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// A selector that matches no device it can lease records nothing:
 		// no device was touched.
-		entry, e = s.leaseSelect(r, *req.Select, req.Cloud, holder, req.TTLSec)
+		entry, e = s.leaseSelect(r, *req.Select, req.Cloud, holder, req.TTLSec, forward)
 	}
 	if e != nil {
 		daemon.WriteError(w, e)
@@ -1689,6 +1706,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 	s.leases.mu.Lock()
 	entry.label = label
 	entry.description = daemon.LeaseDescription(req.Description)
+	entry.require = slices.Clone(req.Require)
 	s.leases.mu.Unlock()
 	logger.Info("lease %s: %s leased by %s for %v", entry.id, entry.device, holder, entry.ttl)
 	s.Events().Publish(daemon.Event{Type: "lease.granted", Device: entry.device, Message: holder})
@@ -2007,10 +2025,19 @@ func (s *Server) hubLeaseMax() time.Duration {
 // leaseSelect leases the first free device that matches sel: a ready one,
 // neither leased nor attached; with sel.Boot, else a shut-down simulator or
 // AVD, which the hub boots for the lease.
-func (s *Server) leaseSelect(r *http.Request, sel daemon.LeaseSelector, cloud *cloudprov.CloudSpec, holder string, ttlSec int) (*leaseEntry, *daemon.Error) {
+func (s *Server) leaseSelect(r *http.Request, sel daemon.LeaseSelector, cloud *cloudprov.CloudSpec, holder string, ttlSec int, forward bool) (*leaseEntry, *daemon.Error) {
 	notFound := daemon.Errorf(daemon.CodeDeviceNotFound, "no device matches the selector %s", sel.String()).WithDetails("select", sel)
+	if forward {
+		notFound = daemon.Errorf(daemon.CodeDeviceNotFound, "no device that can forward ports matches the selector %s", sel.String()).
+			WithDetails("select", sel, "require", []string{daemon.RequirePortForward})
+	}
 	if sel.Hub != "" && !strings.EqualFold(sel.Hub, s.HubName()) {
 		return nil, notFound
+	}
+	if forward && strings.EqualFold(sel.Location, daemon.LocationCloud) {
+		// The entry refuses this first; an entry on an older engine
+		// does not, and no cloud device is launched for it here either.
+		return nil, daemon.CloudCannotForward()
 	}
 	if strings.EqualFold(sel.Location, daemon.LocationCloud) {
 		return s.leaseCloud(r, sel, cloud, holder, ttlSec)
@@ -2041,6 +2068,9 @@ func (s *Server) leaseSelect(r *http.Request, sel daemon.LeaseSelector, cloud *c
 		var me *daemon.Error
 		if matches, me = s.selectorMatches(r, sel); me != nil {
 			return nil, me
+		}
+		if forward {
+			matches = s.forwardableOnly(matches)
 		}
 		if len(matches) == 0 {
 			return nil, notFound
@@ -2514,6 +2544,9 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 		return s.endReservationLocked(e, reason)
 	}
 	s.leases.mu.Lock()
+	// The lease's forwards are only taken off here, under the locks; the
+	// teardown closes them first, before anything else of it.
+	forwards := e.takeForwardsLocked()
 	key := e.tableKey()
 	s.leases.beginEndingLocked(key, e.avd)
 	// The teardown of the lease before this one on the device, when it is
@@ -2576,6 +2609,10 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 		s.publishLeaseEnd(e, reason)
 	}
 	return func() {
+		// Forwards close first: before the wait for the lease's work (a
+		// forward's stream is not lease work), before the cloud path's
+		// return, each ended frame under its write deadline.
+		closeForwards(forwards, wire.EndedLease)
 		if before != nil {
 			select {
 			case <-before:
@@ -2812,6 +2849,12 @@ func (s *Server) startLeaseTeardowns(endLeases bool) {
 				close(e.ended)
 				s.teardowns.add()
 				go func() { defer s.teardowns.done(); e.work.Wait() }()
+				// Forwards are held only in memory: a suspended lease's
+				// close now, and the restored lease starts with none.
+				if forwards := e.takeForwardsLocked(); len(forwards) > 0 {
+					s.teardowns.add()
+					go func() { defer s.teardowns.done(); closeForwards(forwards, wire.EndedLease) }()
+				}
 			}
 			continue
 		}

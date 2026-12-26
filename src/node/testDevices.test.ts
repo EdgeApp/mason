@@ -12,11 +12,13 @@ import path from 'node:path'
 import express from 'express'
 import { after, afterEach, before, describe, it } from 'mocha'
 import { Agent, fetch, type Response } from 'undici'
+import { WebSocket } from 'ws'
 import { localOperator, type Actor } from '../master/roles.js'
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import type { Permission, Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import {
+  acceptFakeSessions,
   fakeEngineBinary,
   fakeEngineRequests,
   type FakeEngineRequest,
@@ -697,6 +699,77 @@ describe('/api/v2/test-devices on master and host', function () {
     assert.equal(principal.node, node.engine!.name)
     return principal
   }
+
+  /** The answer to a forward session's upgrade: its status and body. */
+  const upgradeSession = async (
+    node: RunningNode,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; body: string }> => {
+    const ws = new WebSocket(
+      `${url(node).replace(/^http/, 'ws')}${PREFIX}/forwards/session`,
+      { headers, rejectUnauthorized: false },
+    )
+    return await new Promise((resolve, reject) => {
+      ws.on('error', reject)
+      ws.on('open', () => reject(new Error('The upgrade was accepted')))
+      ws.on('unexpected-response', (_req, res) => {
+        let body = ''
+        res.on('data', (chunk: Buffer) => (body += chunk.toString()))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+      })
+    })
+  }
+
+  it('a master serves the forward session from its own engine; a host refuses the path', async () => {
+    const none = await upgradeSession(c.master)
+    assert.equal(none.status, 401)
+    assert.match(none.body, /A forward session needs an API key/)
+    // The fake engine takes no upgrade: what counts is that it was asked,
+    // as the key's caller.
+    const who = bearer('developer')
+    const refused = await upgradeSession(c.master, who.headers)
+    assert.notEqual(refused.status, 401)
+    const seen = last(masterHome())
+    assert.equal(seen.url, '/v1/forwards/session')
+    assert.equal(principalOf(c.master, seen).sub, who.sub)
+    const before = fakeEngineRequests(hostHome()).length
+    assert.equal((await upgradeSession(host, who.headers)).status, 404)
+    assert.equal(fakeEngineRequests(hostHome()).length, before)
+  })
+
+  it('a forward session ends as soon as its key is revoked on the master', async () => {
+    const { token, id } = c.master.master!.keys.create(localOperator, {
+      name: 'broker',
+      role: 'developer',
+      projects: [],
+    })
+    acceptFakeSessions(masterHome(), true)
+    try {
+      const ws = new WebSocket(
+        `${url(c.master).replace(/^http/, 'ws')}${PREFIX}/forwards/session`,
+        {
+          headers: { authorization: `Bearer ${token}` },
+          rejectUnauthorized: false,
+        },
+      )
+      ws.on('error', () => undefined)
+      await until(() => ws.readyState === WebSocket.OPEN, 5000, 'the session')
+      const revoked = await fetch(`${url(c.master)}/api/v2/keys/${id}`, {
+        method: 'DELETE',
+        headers: bearer('admin').headers,
+        dispatcher: insecure,
+      })
+      assert.equal(revoked.ok, true, String(revoked.status))
+      // The check on a timer comes every 25 s: the change itself ends it.
+      await until(
+        () => ws.readyState === WebSocket.CLOSED,
+        5000,
+        'the session to end',
+      )
+    } finally {
+      acceptFakeSessions(masterHome(), false)
+    }
+  })
 
   for (const role of ['master', 'host'] as const) {
     const node = (): RunningNode => (role === 'master' ? c.master : host)

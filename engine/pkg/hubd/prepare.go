@@ -1591,7 +1591,7 @@ func (p *preparer) readNow(ctx context.Context, d daemon.DeviceInfo) bool {
 	p.runs.add()
 	p.mu.Unlock()
 	defer p.runs.done()
-	logger.Info("prepare %s: reading its address now, for a traffic shape", d.ID)
+	logger.Info("prepare %s: reading its address now", d.ID)
 	res := p.readAndroid(ctx, d.ID)
 	if p.apply(d.ID, rec, gen, res) {
 		p.persist(d.ID)

@@ -14,6 +14,9 @@ module.exports = function run(name, locate) {
     stdio: 'inherit',
     // The bundled file is mason-<platform>-<arch>; help and errors say mason.
     argv0: name,
+    // The binary's parent is this process, which ends with it: a forward's
+    // default owner (mason forward add) is the process that ran this one.
+    env: { ...process.env, MASON_LAUNCHER: `${process.pid}:${process.ppid}` },
   })
 
   if (result.error) {

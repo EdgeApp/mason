@@ -471,6 +471,9 @@ type meshEntry struct {
 	url, pin string
 	mu       sync.Mutex
 	seen     []nodeRequest
+	// forwards is whether the leases it holds were granted with
+	// portForward.
+	forwards bool
 }
 
 func newMeshEntry(t *testing.T) *meshEntry {
@@ -504,6 +507,16 @@ func newMeshEntry(t *testing.T) *meshEntry {
 				list = append(list, daemon.DeviceInfo{ID: "mock-1@" + m, Platform: "android", Kind: "device", Ready: true})
 			}
 			reply(w, daemon.DevicesResult{Envelope: ok, Devices: list})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/devices/") && strings.HasSuffix(path, "/forwards"):
+			if !e.forwards {
+				daemon.WriteError(w, daemon.Errorf(daemon.CodeCapabilityUnavailable, "lease was granted without port forwarding"))
+				return
+			}
+			reply(w, daemon.ForwardsResult{Envelope: ok})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/leases/"):
+			id := strings.TrimPrefix(path, "/leases/")
+			reply(w, daemon.LeaseResult{Envelope: ok, Lease: daemon.Lease{ID: id, Device: strings.TrimPrefix(id, "L-"), Holder: "key:1",
+				ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}})
 		case r.Method == http.MethodGet && strings.HasPrefix(path, "/devices/"):
 			id := strings.TrimPrefix(path, "/devices/")
 			if _, node, _ := strings.Cut(id, "@"); !known(id) {

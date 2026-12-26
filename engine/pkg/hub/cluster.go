@@ -746,6 +746,7 @@ func (m *Mesh) acceptClusterLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	l.instance, l.cloud, l.machine = f.Instance, f.Cloud, f.Machine
+	l.forward = f.Forward
 	// The link is registered before any of its frames is read: a peer
 	// that left the list, or whose serial was revoked, while its hello was
 	// pending is refused and closed, and nothing it sent is served.
@@ -860,6 +861,7 @@ func (m *Mesh) dialCluster(cp ClusterPeer, bulk bool) (*Link, error) {
 		return nil, versionRefusal(f.Name, f.MasonVersion, m.cfg.MasonVersion, reason)
 	}
 	l.instance, l.cloud, l.machine = f.Instance, f.Cloud, f.Machine
+	l.forward = f.Forward
 	l.dialable.Store(true)
 	// Its loops start once it is registered (startControl).
 	return l, nil

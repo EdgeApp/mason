@@ -115,6 +115,9 @@ export type ErrorCode =
   | 'LEASE_EXPIRED'
   | 'LEASE_NOT_STARTED'
   | 'CAPTURE_UNAVAILABLE'
+  | 'CAPABILITY_UNAVAILABLE'
+  | 'FORWARD_LIMIT'
+  | 'NO_FORWARD_PORT'
   | 'UNSUPPORTED'
   /** Only the JavaScript client raises it: a download received nothing for its `stallMs`. */
   | 'DOWNLOAD_STALLED'
@@ -298,6 +301,19 @@ export interface DeviceInfo {
    * for a device with no shaper.
    */
   trafficShapingReason?: string
+  /**
+   * True when the device can take lease-scoped port forwards
+   * (`POST /v1/devices/{id}/forwards`): a physical phone or tablet with a
+   * known address, or a simulator, an emulator or a browser on the node,
+   * when the node's Mason forwards ports.
+   */
+  portForward?: boolean
+  /**
+   * Why the device cannot take port forwards (`cloud device`, `TV`,
+   * `computer device`, `no known address`); set only when `portForward` is
+   * false.
+   */
+  portForwardReason?: string
   /** Where the device is, relative to this computer: local, mesh or cloud. */
   location?: DeviceLocation
   /** The cloud provider that holds the device (`devicefarm`); absent otherwise. */

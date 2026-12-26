@@ -78,6 +78,12 @@ type Frame struct {
 	APIVersion string `json:"apiVersion,omitempty"`
 	// MasonVersion is a cluster node's Mason version.
 	MasonVersion string `json:"masonVersion,omitempty"`
+	// Forward is true in the hello of an engine that carries port
+	// forwards (hubd/forward.go). An engine that predates them sends
+	// none: a lease that requires portForward is not routed to its
+	// devices (router.go). A flag rather than a version, since
+	// development builds carry a released version string.
+	Forward bool `json:"forward,omitempty"`
 	// Instance is a random id per hub process: a hello from a known name
 	// with a new instance is that hub restarted.
 	Instance string `json:"instance,omitempty"`

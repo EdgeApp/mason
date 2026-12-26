@@ -31,7 +31,7 @@ export function refuseUpgrade(
 }
 
 /** The token of an `Authorization: Bearer` header. */
-const bearer = (header: string | undefined): string | undefined =>
+export const bearer = (header: string | undefined): string | undefined =>
   header == null ? undefined : /^Bearer (\S+)$/.exec(header)?.[1]
 
 /** Who an SSH upgrade is from, or the status and sentence that refuse it. */

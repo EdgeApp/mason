@@ -20,7 +20,7 @@ import (
 )
 
 // TestDevicesPrefix is where a node serves its engine's /v1 routes.
-const TestDevicesPrefix = "/api/v2/test-devices"
+const TestDevicesPrefix = client.TestDevicesPrefix
 
 // runEnv is the environment run was given (nil: the process's): --target
 // reads HOME and MASON_CONFIG from it, as the remote commands do.

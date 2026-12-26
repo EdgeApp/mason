@@ -12,6 +12,7 @@ import {
 import type { MasterKeys } from '../keys.js'
 import { allow } from '../permissions.js'
 import {
+  bearer,
   refuseUpgrade,
   sshSockets,
   type UpgradeListener,
@@ -39,10 +40,6 @@ type VncTarget = Awaited<ReturnType<Pools['vnc']>>
 
 /** The sentence that refuses screen sharing without an API key. */
 const NEEDS_KEY = 'Screen sharing needs an API key: Authorization: Bearer <key>'
-
-/** The token of an `Authorization: Bearer` header. */
-const bearer = (header: string | undefined): string | undefined =>
-  header == null ? undefined : /^Bearer (\S+)$/.exec(header)?.[1]
 
 /**
  * Who a VNC upgrade is from, and the console it reaches, or the status

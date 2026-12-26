@@ -1,16 +1,18 @@
 package hub
 
 // bulk.go: bulk links. A request body over 1 MiB (a blob upload), an
-// artifact, a screenshot, a screen stream and an event stream each get
-// their own short-lived peer link, GET /v1/hub/link?bulk=1, so a 300 MB
-// APK never delays the control link's pings or another device's tapOn. At
-// most bulkPerPeer transfers run at once per peer; an event stream and a
-// screen stream, which live as long as their client, are not among them.
-// When the peer cannot be dialed (it joined by dialing out, from behind
-// NAT) the exchange runs on the control link instead, except a screen
-// stream: its continuous video would delay the control link's pings and
-// every other device's steps, so it is refused with PEER_UNAVAILABLE
-// (details.reason peer-not-dialable).
+// artifact, a screenshot, a screen stream, an event stream and a port
+// forward's stream each get their own short-lived peer link, GET
+// /v1/hub/link?bulk=1, so a 300 MB APK never delays the control link's
+// pings or another device's tapOn. At most bulkPerPeer transfers run at
+// once per peer; an event stream, a screen stream and a forward's stream
+// (POST …/forwards/{fid}/connect), which live as long as their client,
+// are not among them. When the peer cannot be dialed (it joined by
+// dialing out, from behind NAT) the exchange runs on the control link
+// instead, except a screen stream or a forward's stream: their continuous
+// traffic would delay the control link's pings and every other device's
+// steps, so they are refused with PEER_UNAVAILABLE (details.reason
+// peer-not-dialable).
 //
 // A peer's address is dialable once this hub has dialed it: the address
 // of a link this hub dialed is, and that of a link the peer dialed in on
@@ -49,6 +51,8 @@ func needsBulk(r *http.Request) bool {
 		return true
 	case r.Method == http.MethodGet && isScreenStreamPath(p):
 		return true
+	case r.Method == http.MethodPost && daemon.IsForwardConnectPath(p):
+		return true
 	}
 	return false
 }
@@ -70,6 +74,16 @@ func isScreenStream(req Request) bool {
 	return req.Method == http.MethodGet && isScreenStreamPath(req.Path)
 }
 
+// isForwardConnect reports whether req is a port forward's stream,
+// POST /v1/devices/{id}/forwards/{fid}/connect.
+func isForwardConnect(req Request) bool {
+	return req.Method == http.MethodPost && daemon.IsForwardConnectPath(req.Path)
+}
+
+// onBulkOnly reports whether req never runs on the control link: a screen
+// stream or a forward's stream.
+func onBulkOnly(req Request) bool { return isScreenStream(req) || isForwardConnect(req) }
+
 func (m *Mesh) bulkSem(peer string) chan struct{} {
 	m.bulkMu.Lock()
 	defer m.bulkMu.Unlock()
@@ -80,36 +94,59 @@ func (m *Mesh) bulkSem(peer string) chan struct{} {
 }
 
 // ReasonPeerNotDialable is details.reason of the PEER_UNAVAILABLE that
-// refuses a screen stream to a peer this hub cannot open a bulk link to.
+// refuses a screen stream or a forward's stream to a peer this hub cannot
+// open a bulk link to.
 const ReasonPeerNotDialable = "peer-not-dialable"
 
-// notDialableForStreams refuses a screen stream to the peer of l, which
-// has no bulk link: why says why.
-func notDialableForStreams(l *Link, why string) *daemon.Error {
+// notDialableForStreams refuses req, a screen stream or a forward's
+// stream, to the peer of l, which has no bulk link: why says why.
+func notDialableForStreams(l *Link, req Request, why string) *daemon.Error {
+	if isForwardConnect(req) {
+		return notDialableForForwards(l, why)
+	}
 	return daemon.Errorf(daemon.CodePeerUnavailable,
 		"hub %s is not dialable from this hub for screen streams (%s); a screen stream needs a bulk link and never runs on the control link. Stream from hub %s itself, or give it an address this hub can reach (--advertise)",
 		l.peer, why, l.peer).WithDetails("hub", l.peer, "reason", ReasonPeerNotDialable)
 }
 
-// exchange runs req with the peer of control link l, on a bulk link of
-// its own when bulk is set and the peer can be dialed. A screen stream to
-// a peer without a bulk link is refused (notDialableForStreams).
-func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*Response, error) {
-	if bulk && isScreenStream(req) && (l.address() == "" || !l.dialable.Load()) {
-		why := "its address has not answered a bulk dial"
-		if l.address() == "" {
-			why = "it has no address this hub can dial"
-		}
-		return nil, notDialableForStreams(l, why)
+// notDialableForForwards refuses a forward's stream to the peer of l, or a
+// lease there that requires portForward, which would need one.
+func notDialableForForwards(l *Link, why string) *daemon.Error {
+	return daemon.Errorf(daemon.CodePeerUnavailable,
+		"hub %s is not dialable from this hub for port forwards (%s); a forward's stream needs a bulk link and never runs on the control link. Give hub %s an address this hub can reach (--advertise)",
+		l.peer, why, l.peer).WithDetails("hub", l.peer, "reason", ReasonPeerNotDialable)
+}
+
+// undialable is why this hub opens no bulk link to l's peer now, "" when
+// it does.
+func (l *Link) undialable() string {
+	switch {
+	case l.address() == "":
+		return "it has no address this hub can dial"
+	case !l.dialable.Load():
+		return "its address has not answered a bulk dial"
 	}
-	if !bulk || l.address() == "" || !l.dialable.Load() {
+	return ""
+}
+
+// exchange runs req with the peer of control link l, on a bulk link of
+// its own when bulk is set and the peer can be dialed. A screen stream or
+// a forward's stream to a peer without a bulk link is refused
+// (notDialableForStreams).
+func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*Response, error) {
+	why := l.undialable()
+	if bulk && onBulkOnly(req) && why != "" {
+		return nil, notDialableForStreams(l, req, why)
+	}
+	if !bulk || why != "" {
 		return l.RoundTrip(ctx, req)
 	}
-	// An event stream or a screen stream would hold its slot for as long
-	// as anyone watches, so four open streams would block every transfer:
-	// each takes a bulk link without one.
+	// An event stream, a screen stream or a forward's stream would hold its
+	// slot for as long as anyone watches or the forward lasts, so four open
+	// streams would block every transfer: each takes a bulk link without
+	// one.
 	release := func() {}
-	if !isEventStream(req) && !isScreenStream(req) {
+	if !isEventStream(req) && !onBulkOnly(req) {
 		sem := m.bulkSem(l.peer)
 		select {
 		case sem <- struct{}{}:
@@ -124,9 +161,13 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 		if l.dialable.CompareAndSwap(true, false) {
 			go m.probeBulk(l)
 		}
-		if isScreenStream(req) {
-			m.logf("bulk link to %s: %v; refusing the screen stream", l.peer, err)
-			return nil, notDialableForStreams(l, "its bulk link failed: "+err.Error())
+		if onBulkOnly(req) {
+			what := "the screen stream"
+			if isForwardConnect(req) {
+				what = "the forward's stream"
+			}
+			m.logf("bulk link to %s: %v; refusing %s", l.peer, err, what)
+			return nil, notDialableForStreams(l, req, "its bulk link failed: "+err.Error())
 		}
 		m.logf("bulk link to %s: %v; using the control link", l.peer, err)
 		return l.RoundTrip(ctx, req)

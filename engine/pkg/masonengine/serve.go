@@ -68,6 +68,10 @@ type Options struct {
 	// compare.
 	MeshListen   string
 	MasonVersion string
+	// ForwardPorts is the range port forwards listen in, "<lo>-<hi>"
+	// (--forward-ports, else MASON_FORWARD_PORTS); empty takes the
+	// default (daemon.DefaultForwardPorts).
+	ForwardPorts string
 	// MeshRelaySocket, when set, is masond's relay socket: peers listed
 	// via relay are dialed through it. Without it they are not dialed.
 	MeshRelaySocket string
@@ -136,6 +140,7 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 			&cli.StringFlag{Name: "mesh-relay-socket", Usage: "PATH of masond's relay socket, through which peers listed via relay are dialed"},
 			&cli.StringFlag{Name: "mason-version", Usage: "masond's Mason version, which cluster peers compare"},
 			&cli.StringFlag{Name: "audit-dir", Usage: "The directory (0700) of the audit spool: a record of every device step, read on the admin socket"},
+			&cli.StringFlag{Name: "forward-ports", Usage: "The range port forwards listen in, LO-HI (default MASON_FORWARD_PORTS, else " + daemon.DefaultForwardPorts + ")"},
 		},
 		Action: func(c *cli.Context) error {
 			if c.NArg() > 0 {
@@ -148,7 +153,8 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 				ReservationLead: c.String("reservation-lead"), PassEnv: c.StringSlice("pass-env"),
 				MeshListen: c.String("mesh-listen"), MasonVersion: c.String("mason-version"),
 				MeshRelaySocket: c.String("mesh-relay-socket"), AuditDir: c.String("audit-dir"),
-				Discovery: os.Getenv(EnvDiscovery),
+				ForwardPorts: c.String("forward-ports"),
+				Discovery:    os.Getenv(EnvDiscovery),
 			}
 			return Serve(c.Context, o, os.Stdin, os.Stdout, func() daemon.Deps {
 				return discoveryDeps(o.Discovery, full, plain)
@@ -172,6 +178,14 @@ func Serve(ctx context.Context, o Options, stdin io.Reader, stdout io.Writer, de
 	// name that is not a valid hub name never matches itself.
 	if !hub.ValidName(o.Name) {
 		return fail(daemon.Errorf(daemon.CodeUsage, "--name %q: a node name is 1-32 of a-z, 0-9 and -", o.Name))
+	}
+	if o.ForwardPorts == "" {
+		o.ForwardPorts = os.Getenv(daemon.EnvForwardPorts)
+	}
+	if o.ForwardPorts != "" {
+		if _, _, e := daemon.ParsePortRange(o.ForwardPorts); e != nil {
+			return fail(daemon.Errorf(daemon.CodeUsage, "--forward-ports: %s", e.Message))
+		}
 	}
 	if o.MeshListen != "" {
 		if _, port, err := net.SplitHostPort(o.MeshListen); err != nil || port == "" {
@@ -286,6 +300,7 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 		LeaseMax:        leaseMax,
 		LeaseMaxDevices: leaseMaxDevices,
 		ReservationLead: lead,
+		ForwardPorts:    o.ForwardPorts,
 		PassEnv:         o.PassEnv,
 		StartArgs:       os.Args[1:],
 		Ready:           ready,

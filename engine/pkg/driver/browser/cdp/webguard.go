@@ -9,13 +9,15 @@ package cdp
 // service's own origin and could drive it. Every connection a web-only
 // browser makes (pages, workers, WebSockets, downloads) goes through this
 // SOCKS5 proxy, which resolves the name itself and connects only to an
-// address netguard.BlockedAt allows: not loopback or unspecified, none of
+// address netguard.ReasonAtScope allows: not loopback or unspecified, none of
 // the host's own interface addresses (its LAN, VPN or container-bridge
 // address reaches the same services without leaving the host), not
 // link-local (169.254.0.0/16, fe80::/10) and not a cloud metadata address
 // netguard lists. A name that resolves to one of them
-// (DNS rebinding included) is refused as the literal address is. Only
-// the hub's own test switch netguard.EnvAllowHostPorts exempts a port.
+// (DNS rebinding included) is refused as the literal address is. Two
+// things exempt a port: a port forward of the browser's own lease, on
+// 127.0.0.1 and only for that browser (netguard.AllowForward), and the hub's
+// own test switch netguard.EnvAllowHostPorts.
 
 import (
 	"context"
@@ -24,6 +26,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -33,6 +36,10 @@ import (
 
 // webGuard is the host-refusing SOCKS5 proxy of one web-only browser.
 type webGuard struct {
+	// scope is the browser's lease (its profile directory's name): the
+	// ports of that lease's port forwards are allowed on 127.0.0.1
+	// (netguard.AllowForward). "" allows none.
+	scope string
 	ln    net.Listener
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -61,16 +68,28 @@ const (
 	webGuardDialWait      = 30 * time.Second
 )
 
-// startWebGuard listens on a loopback port for the browser's connections.
-func startWebGuard() (*webGuard, error) {
+// startWebGuard listens on a loopback port for the connections of the
+// browser guarded under scope (guardScope).
+func startWebGuard(scope string) (*webGuard, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	g := &webGuard{ln: ln, conns: map[net.Conn]struct{}{}}
+	g := &webGuard{scope: scope, ln: ln, conns: map[net.Conn]struct{}{}}
 	g.wg.Add(1)
 	go g.accept()
 	return g, nil
+}
+
+// guardScope is the guard scope of a browser with profile userDataDir:
+// the profile's name, which a hub's browser device names after its lease
+// (browsers.Pool.Attach), so the lease's port forwards are allowed to it.
+// A browser with no profile of its own has none.
+func guardScope(userDataDir string) string {
+	if userDataDir == "" {
+		return ""
+	}
+	return filepath.Base(filepath.Clean(userDataDir))
 }
 
 // proxyServer is the --proxy-server value that routes the browser here.
@@ -248,12 +267,17 @@ func (g *webGuard) dial(ctx context.Context, host, port string) (net.Conn, byte)
 		ips, reason = nil, "no port"
 	}
 	for _, ip := range ips {
-		if r := netguard.ReasonAt(ip, portNum); r != "" {
+		if r := netguard.ReasonAtScope(g.scope, ip, portNum); r != "" {
 			reason = r
 			continue
 		}
 		conn, err := webGuardDial(ctx, net.JoinHostPort(ip.String(), port))
 		if err == nil {
+			// A connection to a port forward of this lease: its listener
+			// takes it by this record (netguard.TakeForwardDial).
+			if a, ok := conn.LocalAddr().(*net.TCPAddr); ok && ip.Equal(net.IPv4(127, 0, 0, 1)) {
+				netguard.ForwardDialed(g.scope, portNum, a.Port)
+			}
 			return conn, socksSucceeded
 		}
 		code = socksHostUnreachable

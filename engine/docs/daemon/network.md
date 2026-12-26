@@ -205,6 +205,91 @@ maestro-d setTrafficShape --device 00008110-EXAMPLE0001 --lossPct 100
 WebDriverAgent keeps working, because it talks to a physical device over
 USB. Android keeps its real airplane mode (adb).
 
+## Port forwarding listeners (Mason's engine)
+
+A forward ([rest.md](rest.md#forwards-masons-engine)) opens a TCP
+listener on the leased device's node, which the app on the device
+connects to at the answer's `deviceHost:devicePort`. Each connection is
+carried to the lessee's machine; the node never parses or logs the bytes.
+
+**Ports.** `devicePort` comes from `mason-engine serve --forward-ports
+<lo>-<hi>` (environment `MASON_FORWARD_PORTS`, default `41000-41999`),
+not from `config.json`. On a Mason node masond passes its own
+`--forward-ports` to the engine, which is the only way a node sets the
+range (Mason's docs/api.md, Port forwarding). A range that is not
+`<lo>-<hi>` is `USAGE` at start. A port is unique on the node. The default
+range lies inside Linux's ephemeral range, so the engine test-binds each
+candidate and skips one in use, or one where a service on every address
+already answers (macOS would bind beside it); it does not overlap WebDriverAgent
+(8100–9099) or UIAutomator2 (6001–7001). A range with no free port
+refuses the forward `NO_FORWARD_PORT`.
+
+| Device kind | Listener binds | `deviceHost` | Accepts |
+| --- | --- | --- | --- |
+| Physical phone or tablet | the node's LAN address on the route to the device | that address | only connections from the device's `address.ipv4`; any other is closed at accept |
+| iOS simulator | `127.0.0.1` | `127.0.0.1` | loopback connections whose peer process belongs to that simulator |
+| Android emulator | `127.0.0.1` | `10.0.2.2` | loopback connections whose peer process is that emulator |
+| Browser on the node | `127.0.0.1` | `127.0.0.1` | loopback connections whose peer process belongs to that browser's process tree, or that its lease's network guard made |
+
+Cloud devices, Apple TVs, the computer device and a physical phone with
+no known address cannot forward (`portForward: false`).
+
+**The loopback peer check.** Every process on the node can reach a
+loopback listener, another lease's simulator or browser included, so the
+node accepts a loopback connection only when its peer socket belongs to
+the leased device's processes, or, on a browser's forward, when that
+lease's network guard recorded making it (below):
+
+- When the forward is created the node resolves the device's pid set:
+  the browser's pid and its descendants, the emulator's `qemu` pid, or the
+  simulator's `launchd_sim` and its descendants.
+- For each accepted connection it looks for the peer port among the
+  sockets of those pids only, never over every process on the node: on
+  macOS with `proc_pidinfo` per pid, on Linux with one `SOCK_DIAG` lookup
+  of the connection's exact address pair and then a search of those pids'
+  `/proc/<pid>/fd`. The cost grows with the leased device's process count,
+  not with how many devices the node runs.
+  macOS's search is by the two port numbers.
+- On a miss the set is resolved once more (the device may have started a
+  process since) and the search repeated; a second miss closes the
+  connection, as does a connection whose owner cannot be found, unless
+  the browser's guard recorded it. That
+  reads the node's process table, so one read runs at a time, for every
+  connection waiting for it.
+- The check runs off the accept loop, one goroutine per connection, under
+  a 250 ms deadline; one that runs out closes the connection.
+- The device's process must still hold the connection then. One that
+  connects, writes and closes at once is usually gone before the check
+  and is closed with its data, although its write succeeded. On a
+  simulator, an emulator or a browser with no guard, keep a connection
+  open until the service has answered, or keep one open for every line
+  (a log sink, say).
+
+**A browser's network guard.** A remote caller's browser may not reach
+the node's loopback ([hub.md](hub.md#browser-devices)). Each forward on a
+browser adds an allow for exactly `127.0.0.1:<devicePort>` of that
+lease's forwards, removed with the forward. The guard makes the browser's
+connections itself, inside the engine, so no browser process holds them:
+it records the local port of each one it makes to a forward, under its
+lease, and the forward accepts a connection from a recorded port, once. A
+browser with no guard (a local caller's) is accepted by its processes
+alone. Simulators and emulators are
+not guarded.
+
+**A physical phone's address.** The listener binds for the address the
+node holds for the device ([Device preparation](hub.md#device-preparation-masons-engine)).
+For an Android phone the node reads the address again as the forward is
+created: a read that finds one stores it and the forward binds for it; a
+read that finds none clears the stored address and refuses the forward
+`CAPABILITY_UNAVAILABLE` ("<device> cannot forward ports: no known address"), and the phone
+reports `portForward: false` until a read finds one; when a read or
+preparation is already running on the phone, the forward uses the stored
+address without waiting, and the running read is left alone. An iPhone's
+address is read only while it is idle, so its stored address is used.
+A phone whose address changes during the lease has its connections closed,
+each with a line in the engine's log, until the node reads the new
+address: an Android phone's when its next forward is created.
+
 ## Troubleshooting
 
 | Symptom | Cause |

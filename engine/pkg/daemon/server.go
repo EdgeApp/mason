@@ -57,6 +57,10 @@ type Config struct {
 	// ReservationLead, on a hub, is how far ahead a reservation may start
 	// (--reservation-lead; default DefaultReservationLead).
 	ReservationLead time.Duration
+	// ForwardPorts, on a hub, is the range its port forwards listen in,
+	// "<lo>-<hi>" (mason-engine serve --forward-ports; default
+	// MASON_FORWARD_PORTS, else DefaultForwardPorts).
+	ForwardPorts string
 	// CloudMaxDevices, on a hub, is how many cloud devices it holds at
 	// most (--cloud-max-devices).
 	CloudMaxDevices int
@@ -195,6 +199,10 @@ type Server struct {
 	listeners    []net.Listener
 	servers      []*http.Server
 	info         Info
+	// front is the front socket's handler behind its principal check, for
+	// requests the daemon serves itself as a caller it has verified
+	// (ServeAsPrincipal).
+	front atomic.Pointer[http.Handler]
 }
 
 // New creates a server. Call Run to serve.
@@ -272,6 +280,7 @@ func (s *Server) listenerHandler(kind listenerKind) http.Handler {
 		h = s.cfg.Mesh.Handler(h, kind.tcp())
 	}
 	if kind == listenFront {
+		s.front.Store(&h)
 		return s.frontAuth(h)
 	}
 	return stripPrincipal(h)

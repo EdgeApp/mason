@@ -289,3 +289,19 @@ test('bin/mason.js runs the binary with argv0 mason', (t) => {
   assert.equal(result.status, 0, result.stderr)
   assert.equal(result.stdout, 'mason\n')
 })
+
+test('bin/mason.js names itself and its caller to the binary', (t) => {
+  const tmp = scratch(t, 'mason-caller-')
+  const result = spawnSync(
+    process.execPath,
+    [launcher, '-c', 'printf "%s %s" "$PPID" "$MASON_LAUNCHER"'],
+    {
+      cwd: tmp,
+      env: { PATH: tmp, MASON_CLI_BIN: '/bin/sh' },
+      encoding: 'utf8',
+    },
+  )
+  assert.equal(result.status, 0, result.stderr)
+  const [parent, named] = result.stdout.split(' ')
+  assert.equal(named, `${parent}:${process.pid}`)
+})

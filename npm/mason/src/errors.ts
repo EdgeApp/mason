@@ -12,8 +12,10 @@ export const EXIT_CODES: Record<ErrorCode, number> = {
   DEVICE_NOT_ATTACHED: 2,
   FORBIDDEN: 2,
   UNSUPPORTED: 2,
+  CAPABILITY_UNAVAILABLE: 2,
   DAEMON_UNAVAILABLE: 3,
   PEER_UNAVAILABLE: 3,
+  NO_FORWARD_PORT: 3,
   // Only this client raises it: no part of the daemon answers it.
   DOWNLOAD_STALLED: 3,
   DEVICE_ERROR: 4,
@@ -29,6 +31,7 @@ export const EXIT_CODES: Record<ErrorCode, number> = {
   LEASE_REQUIRED: 5,
   LEASE_EXPIRED: 5,
   LEASE_NOT_STARTED: 5,
+  FORWARD_LIMIT: 5,
   INTERRUPTED: 130,
 }
 
@@ -39,6 +42,7 @@ export const HTTP_STATUS: Record<ErrorCode, number> = {
   DAEMON_UNAVAILABLE: 503,
   PEER_UNAVAILABLE: 503,
   CAPTURE_UNAVAILABLE: 503,
+  NO_FORWARD_PORT: 503,
   // Only this client raises it: no part of the daemon answers it.
   DOWNLOAD_STALLED: 504,
   DEVICE_ERROR: 502,
@@ -52,11 +56,13 @@ export const HTTP_STATUS: Record<ErrorCode, number> = {
   LEASE_REQUIRED: 409,
   LEASE_EXPIRED: 409,
   LEASE_NOT_STARTED: 409,
+  FORWARD_LIMIT: 409,
   DEVICE_NOT_FOUND: 404,
   DEVICE_NOT_ATTACHED: 404,
   INTERRUPTED: 499,
   INTERNAL: 500,
   UNSUPPORTED: 501,
+  CAPABILITY_UNAVAILABLE: 501,
 }
 
 /**

@@ -27,6 +27,9 @@ import {
 /** Where `/api/v2/test-devices/<path>` is served; it maps to the engine's `/v1/<path>`. */
 export const TEST_DEVICES_PREFIX = '/api/v2/test-devices'
 
+/** The forward session's path under the prefix, an upgrade the proxy refuses. */
+export const FORWARD_SESSION_TARGET = 'forwards/session'
+
 /** What the proxy needs of a node's engine: `EngineSupervisor` is one. */
 export interface TestDevicesEngine {
   /** The node's name, which the engine checks each principal against. */
@@ -338,7 +341,7 @@ function endToEnd(
 }
 
 /** The actor's principal subject: `account:<id>` or `key:<id>`, nothing else. */
-const subject = (actor: Actor | undefined): string | undefined =>
+export const subject = (actor: Actor | undefined): string | undefined =>
   actor != null && /^(account|key):[^\s]+$/.test(actor.label)
     ? actor.label
     : undefined
@@ -352,15 +355,19 @@ export interface Caller {
   label?: string
 }
 
-/** The caller of a request, for each principal signed for it. */
-function callerOf(req: express.Request, actor: Actor, sub: string): Caller {
+/** The caller of a request sent from `addr`, for each principal signed for it. */
+export function callerOf(
+  req: { headers: IncomingHttpHeaders },
+  addr: string,
+  actor: Actor,
+  sub: string,
+): Caller {
   // Node reads a header's bytes as Latin-1; a client sends its label as UTF-8.
   const header = req.headers[CLIENT_LABEL_HEADER]
   const raw = Array.isArray(header) ? header[0] : header
   const label = clientLabel(
     raw == null ? undefined : Buffer.from(raw, 'latin1').toString('utf8'),
   )
-  const addr = clientAddress(req)
   return {
     sub,
     role: actor.role,
@@ -371,7 +378,7 @@ function callerOf(req: express.Request, actor: Actor, sub: string): Caller {
 }
 
 /** A fresh `X-Mason-Principal` for one request to the engine. */
-function principalFor(
+export function principalFor(
   key: Buffer,
   engine: TestDevicesEngine,
   caller: Caller,
@@ -710,6 +717,14 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       notFound(res)
       return
     }
+    if (target === FORWARD_SESSION_TARGET) {
+      // The forward session is a WebSocket upgrade (forwardSession.ts);
+      // the proxy carries none.
+      res.status(426).json({
+        error: 'The forward session is a WebSocket upgrade',
+      })
+      return
+    }
     const refused = refusal(actor, req.method, target)
     if (refused != null) {
       res.status(403).json({ error: refused })
@@ -738,7 +753,7 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       res.status(blocked?.status ?? 503).json(blocked?.body)
       return
     }
-    const caller = callerOf(req, actor, sub)
+    const caller = callerOf(req, clientAddress(req), actor, sub)
     if (hook == null || req.method !== 'POST' || target !== 'leases') {
       stream(req, res, { engine, key, caller, now })
       return

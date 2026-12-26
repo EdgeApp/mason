@@ -493,6 +493,9 @@ describe('error codes', () => {
     LEASE_NOT_STARTED: [5, 409],
     CAPTURE_UNAVAILABLE: [4, 503],
     UNSUPPORTED: [2, 501],
+    CAPABILITY_UNAVAILABLE: [2, 501],
+    FORWARD_LIMIT: [5, 409],
+    NO_FORWARD_PORT: [3, 503],
     // The client's own; the daemon has no such code.
     DOWNLOAD_STALLED: [3, 504],
   }

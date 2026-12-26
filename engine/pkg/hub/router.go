@@ -597,6 +597,19 @@ func (rt *router) routeAcquisition(w http.ResponseWriter, r *http.Request, fwd s
 			return
 		}
 		obj["device"] = mustJSON(qualify(local, hub))
+		if !reserve && requiresForward(obj) {
+			// maestro-d: the owner's engine predates port forwarding, and
+			// would grant the lease without it, or no forward's stream could
+			// reach the owner.
+			if rt.m.lacksForward(hub) {
+				writeError(w, 0, forwardUnsupported(qualify(local, hub)))
+				return
+			}
+			if e := rt.m.forwardUndialable(hub); e != nil {
+				writeError(w, 0, e)
+				return
+			}
+		}
 		if bare && keyed {
 			// The bare name can resolve elsewhere after a restart. Pin this
 			// dispatch before the peer can grant the lease or reservation.
@@ -622,6 +635,43 @@ func (rt *router) routeAcquisition(w http.ResponseWriter, r *http.Request, fwd s
 	default:
 		rt.serveLocal(w, withBody(r, body))
 	}
+}
+
+// requiresForward reports whether a lease body requires portForward.
+func requiresForward(obj map[string]json.RawMessage) bool {
+	var req []string
+	if raw := obj["require"]; raw == nil || json.Unmarshal(raw, &req) != nil {
+		return false
+	}
+	return daemon.Requires(req, daemon.RequirePortForward)
+}
+
+// lacksForward reports whether peer is linked and its hello did not say
+// it carries port forwards: an engine that predates them. A peer that is
+// not linked is left to the request, which answers PEER_UNAVAILABLE.
+func (m *Mesh) lacksForward(peer string) bool {
+	l, e := m.link(peer)
+	return e == nil && !l.forward
+}
+
+// forwardUndialable is the refusal of a lease that requires portForward on
+// peer when it is linked and this hub cannot open a forward's stream to it.
+func (m *Mesh) forwardUndialable(peer string) *daemon.Error {
+	l, e := m.link(peer)
+	if e != nil {
+		return nil
+	}
+	if why := l.undialable(); why != "" {
+		return notDialableForForwards(l, why)
+	}
+	return nil
+}
+
+// forwardUnsupported is the entry's refusal of a lease that requires
+// portForward on device, whose node runs an engine without it.
+func forwardUnsupported(device string) *daemon.Error {
+	return daemon.Errorf(daemon.CodeCapabilityUnavailable, "%s's node runs a Mason without port forwarding", device).
+		WithDetails("device", device, "reason", "node-predates-forwarding")
 }
 
 func mustJSON(v any) []byte {
@@ -680,6 +730,13 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 		obj["select"] = mustJSON(sel)
 		return mustJSON(obj)
 	}
+	forward := !reserve && requiresForward(obj)
+	if forward && strings.EqualFold(rawString(sel["location"]), daemon.LocationCloud) {
+		// maestro-d: a cloud device cannot forward ports, so a lease that
+		// requires it launches none.
+		writeError(w, 0, daemon.CloudCannotForward())
+		return
+	}
 	if !reserve && strings.EqualFold(rawString(sel["location"]), daemon.LocationCloud) {
 		// maestro-d: a cloud launch has no features; refused here too, so
 		// an owner on an older engine never launches one without them.
@@ -704,8 +761,30 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 		return
 	}
 	hubs := []string{m.cfg.Name}
+	// passedOver names the hubs left out because no forward's stream could
+	// reach them: the answer when nothing matches names them too.
+	var passedOver []string
 	for _, l := range m.linked() {
+		if forward && !l.forward {
+			// maestro-d: its engine predates port forwarding; its devices
+			// are not candidates for a lease that requires it.
+			continue
+		}
+		if why := l.undialable(); forward && why != "" {
+			// maestro-d: no forward's stream could reach it.
+			if selHub == l.peer {
+				writeError(w, 0, notDialableForForwards(l, why))
+				return
+			}
+			passedOver = append(passedOver, l.peer)
+			continue
+		}
 		hubs = append(hubs, l.peer)
+	}
+	if selHub != "" && selHub != m.cfg.Name && forward && m.lacksForward(selHub) {
+		writeError(w, 0, daemon.Errorf(daemon.CodeCapabilityUnavailable, "hub %s runs a Mason without port forwarding", selHub).
+			WithDetails("hub", selHub, "reason", "node-predates-forwarding"))
+		return
 	}
 	if selHub != "" {
 		var only []string
@@ -838,7 +917,11 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 		writeError(w, 0, daemon.ReservationsUnsupported(strings.Join(noRoute, ", ")).WithDetails("hubs", noRoute))
 		return
 	}
-	writeError(w, 0, daemon.Errorf(daemon.CodeDeviceNotFound, "no device in the mesh matches the selector %s", desc.String()).WithDetails("select", desc))
+	msg := "no device in the mesh matches the selector " + desc.String()
+	if selHub == "" && len(passedOver) > 0 {
+		msg += fmt.Sprintf("; hub %s was passed over, since this hub cannot dial it for port forwards (--advertise)", strings.Join(passedOver, ", "))
+	}
+	writeError(w, 0, daemon.Errorf(daemon.CodeDeviceNotFound, "%s", msg).WithDetails("select", desc))
 }
 
 // overMaxBody reports whether an owner's USAGE answer refused a limit of
@@ -1572,7 +1655,19 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 	req := Request{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.RawQuery, Header: m.peerHeaders(r.Header),
 		Principal: principal(r, m.cfg.Name), Caller: m.callerOf(r.Context())}
 	bulk := needsBulk(r)
-	if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if isForwardConnect(req) {
+		// A forward's stream: its body goes to the owner at once, with no
+		// read-ahead (a device's first few hundred bytes must not wait for
+		// more), beside the answer, on a bulk link; the answer starts at
+		// once and is flushed after every read below. The read still
+		// pending is ended before this handler returns.
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex()
+		up := &upload{r: r.Body}
+		defer up.stop(rc)
+		req.Stream = up
+		bulk = true
+	} else if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		head, err := io.ReadAll(io.LimitReader(r.Body, maxInlineBody+1))
 		switch {
 		case err != nil:
@@ -1618,6 +1713,11 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 	}
 	w.WriteHeader(res.Status)
 	flusher, _ := w.(http.Flusher)
+	if isForwardConnect(req) && flusher != nil {
+		// A forward's stream may stay silent until its caller sends: the
+		// answer starts now.
+		flusher.Flush()
+	}
 	// A screen stream's writes each get the deadline the owner's stream
 	// route gives its own (the owner's writes go to a link, which has
 	// none). A client that stops reading then fails a write here instead

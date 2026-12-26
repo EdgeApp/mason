@@ -1,0 +1,143 @@
+//go:build darwin
+
+package hubd
+
+// The macOS reads of forward_peer.go: the process table from sysctl
+// (kern.proc.all, then kern.procargs2 of each process that may be a root,
+// read only when a forward is created or its pid set is refreshed), and a pid's sockets
+// through the proc_info system call (proc_pidinfo PROC_PIDLISTFDS,
+// proc_pidfdinfo PROC_PIDFDSOCKETINFO), called raw: the engine builds
+// without cgo, for both darwin architectures, and execs nothing per
+// connection.
+
+import (
+	"bytes"
+	"encoding/binary"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// proc_info's call numbers and flavors, and the layouts it fills
+// (sys/proc_info.h; the same on arm64 and amd64).
+const (
+	procInfoCallPIDInfo   = 2 // PROC_INFO_CALL_PIDINFO
+	procInfoCallPIDFDInfo = 3 // PROC_INFO_CALL_PIDFDINFO
+	procPIDListFDs        = 1 // PROC_PIDLISTFDS
+	procPIDFDSocketInfo   = 3 // PROC_PIDFDSOCKETINFO
+	proxFDTypeSocket      = 2 // PROX_FDTYPE_SOCKET
+	procFDInfoSize        = 8 // struct proc_fdinfo: fd, type
+	socketFDInfoSize      = 792
+	// Offsets in struct socket_fdinfo: socket_info starts at 24;
+	// soi_kind at 24+232, soi_proto at 24+240, whose in_sockinfo (alone,
+	// or at the start of tcp_sockinfo) holds insi_fport then insi_lport,
+	// each an int with the port in network byte order.
+	soiKindOff  = 24 + 232
+	soiProtoOff = 24 + 240
+	sockinfoIn  = 1 // SOCKINFO_IN
+	sockinfoTCP = 2 // SOCKINFO_TCP
+)
+
+type darwinReads struct{}
+
+func platformPeerReads() peerReads { return darwinReads{} }
+
+func (darwinReads) owner() socketOwner {
+	return fdOwner{sockets: pidSockets, tcpPorts: pidTCPPorts}
+}
+
+func procInfo(call, pid, flavor int, arg uint64, buf []byte) (int, error) {
+	var p unsafe.Pointer
+	if len(buf) > 0 {
+		p = unsafe.Pointer(&buf[0])
+	}
+	r, _, errno := syscall.Syscall6(syscall.SYS_PROC_INFO, uintptr(call), uintptr(pid), uintptr(flavor), uintptr(arg), uintptr(p), uintptr(len(buf)))
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(r), nil
+}
+
+// pidSockets lists pid's socket descriptors.
+func pidSockets(pid int) ([]int32, error) {
+	// A size query first, then the list, with room for a few more.
+	n, err := procInfo(procInfoCallPIDInfo, pid, procPIDListFDs, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, n+32*procFDInfoSize)
+	n, err = procInfo(procInfoCallPIDInfo, pid, procPIDListFDs, 0, buf)
+	if err != nil {
+		return nil, err
+	}
+	var out []int32
+	for off := 0; off+procFDInfoSize <= n; off += procFDInfoSize {
+		fd := int32(binary.NativeEndian.Uint32(buf[off:]))
+		if binary.NativeEndian.Uint32(buf[off+4:]) == proxFDTypeSocket {
+			out = append(out, fd)
+		}
+	}
+	return out, nil
+}
+
+// pidTCPPorts reads socket fd of pid: its local and remote ports when it
+// is an IP or TCP socket.
+func pidTCPPorts(pid int, fd int32) (lport, fport int, ok bool) {
+	buf := make([]byte, socketFDInfoSize)
+	n, err := procInfo(procInfoCallPIDFDInfo, pid, procPIDFDSocketInfo, uint64(fd), buf)
+	if err != nil || n < soiProtoOff+8 {
+		return 0, 0, false
+	}
+	kind := int32(binary.NativeEndian.Uint32(buf[soiKindOff:]))
+	if kind != sockinfoIn && kind != sockinfoTCP {
+		return 0, 0, false
+	}
+	return netPort(buf[soiProtoOff+4:]), netPort(buf[soiProtoOff:]), true
+}
+
+// netPort is an in_sockinfo port: an int holding the port in network
+// byte order in its first two bytes.
+func netPort(b []byte) int {
+	return int(binary.BigEndian.Uint16(b[:2]))
+}
+
+func (darwinReads) procs(root func(name string) bool) ([]proc, error) {
+	kps, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]proc, 0, len(kps))
+	for _, kp := range kps {
+		pid := int(kp.Proc.P_pid)
+		p := proc{pid: pid, ppid: int(kp.Eproc.Ppid), name: unix.ByteSliceToString(kp.Proc.P_comm[:])}
+		if root(p.name) {
+			if raw, err := unix.SysctlRaw("kern.procargs2", pid); err == nil {
+				p.args = procArgs2(raw)
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// procArgs2 reads a kern.procargs2 block: argc, the executable path, NUL
+// padding, then argc NUL-terminated arguments.
+func procArgs2(b []byte) []string {
+	if len(b) < 4 {
+		return nil
+	}
+	argc := int(binary.NativeEndian.Uint32(b))
+	b = b[4:]
+	i := bytes.IndexByte(b, 0)
+	if i < 0 {
+		return nil
+	}
+	b = b[i:]
+	b = bytes.TrimLeft(b, "\x00")
+	args := splitArgs(b)
+	if len(args) > argc {
+		args = args[:argc]
+	}
+	return args
+}

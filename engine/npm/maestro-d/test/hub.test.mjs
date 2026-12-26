@@ -275,7 +275,7 @@ describe('error codes', () => {
     DEVICE_EXTERNAL: [5, 409], DEVICE_IN_USE: [5, 409], DEVICE_NOT_FOUND: [4, 404], DEVICE_NOT_ATTACHED: [2, 404],
     INTERRUPTED: [130, 499], INTERNAL: [4, 500], FORBIDDEN: [2, 403], PEER_UNAVAILABLE: [3, 503], HUB_NAME_TAKEN: [5, 409],
     HUB_RUNNING: [2, 409], HUB_VERSION: [5, 409], LEASE_REQUIRED: [5, 409], LEASE_EXPIRED: [5, 409], LEASE_NOT_STARTED: [5, 409], CAPTURE_UNAVAILABLE: [4, 503],
-    UNSUPPORTED: [2, 501],
+    UNSUPPORTED: [2, 501], CAPABILITY_UNAVAILABLE: [2, 501], FORWARD_LIMIT: [5, 409], NO_FORWARD_PORT: [3, 503],
   }
   test('EXIT_CODES and HTTP_STATUS agree with the daemon for every code', () => {
     assert.deepEqual(Object.keys(EXIT_CODES).sort(), Object.keys(TABLE).sort())

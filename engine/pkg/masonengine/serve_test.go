@@ -620,8 +620,10 @@ func TestServe_Failures(t *testing.T) {
 	if ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=HUB_RUNNING ") || strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("second engine: %v %q", err, out.String())
 	}
-	// Bad lease flags are usage errors before anything binds.
-	for _, bad := range []Options{{LeaseMax: []string{"=8h"}}, {LeaseMax: []string{"soon"}}, {ReservationLead: "soon"}, {MeshListen: "nowhere"}, {MeshListen: "127.0.0.1:"}} {
+	// Bad lease flags, and a malformed --forward-ports or
+	// MASON_FORWARD_PORTS, are usage errors before anything binds.
+	for _, bad := range []Options{{LeaseMax: []string{"=8h"}}, {LeaseMax: []string{"soon"}}, {ReservationLead: "soon"}, {MeshListen: "nowhere"}, {MeshListen: "127.0.0.1:"},
+		{ForwardPorts: "41000"}, {ForwardPorts: "42000-41000"}, {ForwardPorts: "80-90"}} {
 		bad.Home, bad.AdminSocket, bad.FrontSocket, bad.KeyFile, bad.Name = o.Home+"x", o.AdminSocket+"x", o.FrontSocket+"x", e.opts.KeyFile, "n"
 		out.Reset()
 		if err := Serve(context.Background(), bad, strings.NewReader(""), &out, func() daemon.Deps { return daemon.Deps{} }); ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=USAGE") {
@@ -838,57 +840,64 @@ func TestServe_AuditRecordsLeaveAsSpooled(t *testing.T) {
 	}
 }
 
+// serveCommand runs `mason-engine serve` with args beside the required
+// ones, under the mock discovery, until its admin socket answers.
+func serveCommand(t *testing.T, d daemon.Deps, args ...string) *engine {
+	t.Helper()
+	dir := shortTemp(t)
+	t.Setenv(daemon.EnvHome, "")
+	t.Setenv(EnvDiscovery, "mock")
+	t.Cleanup(func() { config.SetCacheDir("") })
+	e := &engine{t: t, dir: dir, key: bytes.Repeat([]byte{7}, KeySize)}
+	if err := os.WriteFile(filepath.Join(dir, "key"), e.key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.opts = Options{AdminSocket: filepath.Join(dir, "engine", "admin.sock"), FrontSocket: filepath.Join(dir, "engine", "front.sock"), Name: "scratch"}
+	args = append([]string{"mason-engine", "serve", "--home", filepath.Join(dir, "home"), "--admin-socket", e.opts.AdminSocket,
+		"--front-socket", e.opts.FrontSocket, "--principal-key-file", filepath.Join(dir, "key"), "--name", "scratch"}, args...)
+	deps := func() daemon.Deps { return d }
+	app := &cli.App{Name: "mason-engine", Commands: []*cli.Command{Command(deps, deps)}, ExitErrHandler: func(*cli.Context, error) {}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- app.RunContext(ctx, args) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Error("engine did not stop")
+		}
+	})
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if c, err := net.Dial("unix", e.opts.AdminSocket); err == nil {
+			_ = c.Close()
+			return e
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("serve exited: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no admin socket")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // G4.5: `mason-engine serve --mesh-relay-socket PATH` registers the relay
 // transport, which dials a peer listed via relay through PATH; without
 // the flag such a peer is not dialed.
 func TestServe_MeshRelaySocket(t *testing.T) {
 	for _, withFlag := range []bool{true, false} {
 		t.Run(fmt.Sprintf("flag=%t", withFlag), func(t *testing.T) {
-			dir := shortTemp(t)
-			t.Setenv(daemon.EnvHome, "")
-			t.Setenv(EnvDiscovery, "mock")
-			t.Cleanup(func() { config.SetCacheDir("") })
-			e := &engine{t: t, dir: dir, key: bytes.Repeat([]byte{7}, KeySize)}
-			if err := os.WriteFile(filepath.Join(dir, "key"), e.key, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			e.opts = Options{AdminSocket: filepath.Join(dir, "engine", "admin.sock"), FrontSocket: filepath.Join(dir, "engine", "front.sock"), Name: "scratch"}
-			relay := filepath.Join(dir, "relay.sock")
-			args := []string{"mason-engine", "serve", "--home", filepath.Join(dir, "home"), "--admin-socket", e.opts.AdminSocket,
-				"--front-socket", e.opts.FrontSocket, "--principal-key-file", filepath.Join(dir, "key"), "--name", "scratch",
-				"--mesh-listen", "127.0.0.1:0", "--mason-version", testMason}
+			relay := filepath.Join(shortTemp(t), "relay.sock")
+			args := []string{"--mesh-listen", "127.0.0.1:0", "--mason-version", testMason}
 			if withFlag {
 				args = append(args, "--mesh-relay-socket", relay)
 			}
-			deps := func() daemon.Deps { return daemon.Deps{Version: "test"} }
-			app := &cli.App{Name: "mason-engine", Commands: []*cli.Command{Command(deps, deps)}, ExitErrHandler: func(*cli.Context, error) {}}
-			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan error, 1)
-			go func() { done <- app.RunContext(ctx, args) }()
-			t.Cleanup(func() {
-				cancel()
-				select {
-				case <-done:
-				case <-time.After(15 * time.Second):
-					t.Error("engine did not stop")
-				}
-			})
-			deadline := time.Now().Add(15 * time.Second)
-			for {
-				if c, err := net.Dial("unix", e.opts.AdminSocket); err == nil {
-					_ = c.Close()
-					break
-				}
-				select {
-				case err := <-done:
-					t.Fatalf("serve exited: %v", err)
-				default:
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("no admin socket")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			e := serveCommand(t, daemon.Deps{Version: "test"}, args...)
 			ca := hubtest.NewClusterCA(t)
 			peer := hub.ClusterPeer{Name: "lab", Addr: "https://relay.invalid:9330", Version: testMason, Via: hub.ViaRelay}
 			if a := e.admin("PUT", "/v1/hub/cluster", clusterBody(ca, ca.Issue(t, "scratch", hubtest.LeafOptions{}), "scratch", peer)); a.status != 200 {
@@ -900,7 +909,7 @@ func TestServe_MeshRelaySocket(t *testing.T) {
 				want = "dial unix " + relay
 			}
 			var got string
-			for deadline = time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 				for _, p := range e.hubStatus().Peers {
 					if p.Name == "lab" {
 						got = p.Error
@@ -1003,5 +1012,52 @@ func TestPrepareTimings(t *testing.T) {
 		if stale != c.want[0] || retry != c.want[1] || len(warned) != c.warnings {
 			t.Errorf("%q %q: %v %v %v", c.stale, c.retry, stale, retry, warned)
 		}
+	}
+}
+
+// U47 (engine side): serve takes --forward-ports, MASON_FORWARD_PORTS
+// below it, and refuses a malformed one from the environment too.
+func TestServe_ForwardPortsFlag(t *testing.T) {
+	cmd := Command(nil, nil)
+	var found bool
+	for _, f := range cmd.Flags {
+		if strings.Contains(f.String(), "--forward-ports") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("serve has no --forward-ports")
+	}
+	dir := shortTemp(t)
+	t.Setenv(daemon.EnvHome, "")
+	t.Setenv(daemon.EnvForwardPorts, "nope")
+	keyFile := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyFile, make([]byte, KeySize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := Serve(context.Background(), Options{Home: filepath.Join(dir, "home"), AdminSocket: filepath.Join(dir, "a.sock"),
+		FrontSocket: filepath.Join(dir, "f.sock"), KeyFile: keyFile, Name: "n"}, strings.NewReader(""), &out, nil)
+	if ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=USAGE --forward-ports") {
+		t.Fatalf("a malformed MASON_FORWARD_PORTS: %v %q", err, out.String())
+	}
+}
+
+// The range given to --forward-ports is the one the engine's forwards
+// listen in, over the environment's.
+func TestServe_ForwardPortsUsed(t *testing.T) {
+	t.Setenv(daemon.EnvForwardPorts, "45100-45199")
+	const id = "SIM-FORWARD"
+	e := serveCommand(t, daemon.Deps{Version: "test", ListDevices: func(string) []daemon.DeviceInfo {
+		return []daemon.DeviceInfo{{ID: id, Name: "Lab iPhone", Platform: "ios", Kind: "simulator", Ready: true, State: "Booted"}}
+	}}, "--forward-ports", "45300-45399")
+	a := e.admin("POST", "/v1/leases", map[string]any{"device": id, "ttlSec": 60, "require": []string{daemon.RequirePortForward}})
+	lease, _ := a.body["lease"].(map[string]any)
+	if a.status != 200 || lease["id"] == nil {
+		t.Fatalf("lease: %+v", a)
+	}
+	a = e.callWith(e.opts.AdminSocket, "POST", "/v1/devices/"+id+"/forwards", "", map[string]string{daemon.HeaderLease: lease["id"].(string)}, map[string]any{})
+	if port, _ := a.body["devicePort"].(float64); a.status != 200 || port < 45300 || port > 45399 {
+		t.Fatalf("a forward on --forward-ports 45300-45399: %+v", a)
 	}
 }

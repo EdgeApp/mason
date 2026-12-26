@@ -17,6 +17,7 @@ import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
 import { meshRelayOpen } from '../master/meshRelay.js'
 import { serveSsh } from '../master/relay/websocket.js'
 import { liveOthers, serveReach } from '../master/relay/outbound.js'
+import { serveForwardSession } from '../master/relay/forwardSession.js'
 import { serveVnc } from '../master/cloud/vnc.js'
 import {
   applyPendingRestore,
@@ -146,6 +147,11 @@ export interface NodeOptions {
   linkPort?: number
   /** The port of the engine's cluster mesh listener; `defaultPorts.mesh` by default. */
   meshPort?: number
+  /**
+   * `--forward-ports <lo>-<hi>`: the engine's range for lease-scoped port
+   * forwards; without it the engine's own default applies.
+   */
+  forwardPorts?: string
   listen?: string
   /** The link listener's address when it differs from `listen` (a host whose web port is behind a local TLS terminator). */
   linkListen?: string
@@ -659,6 +665,9 @@ export async function startNode(
           meshListen: `${meshHost.includes(':') ? `[${meshHost}]` : meshHost}:${meshPort}`,
           masonVersion: version,
           auditDir: path.join(dir, 'engine', 'audit'),
+          ...(options.forwardPorts == null
+            ? {}
+            : { forwardPorts: options.forwardPorts }),
           ...options.engine,
           onReady: (): void => {
             options.engine?.onReady?.()
@@ -887,6 +896,15 @@ export async function startNode(
       if (master != null) {
         const vnc = serveVnc(server, { keys: master.keys, pools: master.pools })
         cleanup.push(() => vnc.close())
+      }
+      // A forward broker's session goes through to the master's engine.
+      if (master != null) {
+        const forwards = serveForwardSession(server, {
+          keys: master.keys,
+          engine: (): EngineSupervisor | undefined => engine,
+          changes: master.database.listeners,
+        })
+        cleanup.push(() => forwards.close())
       }
       // An outbound machine's agent opens its link on the master's listener.
       if (master != null) {

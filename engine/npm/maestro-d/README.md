@@ -336,6 +336,9 @@ class MaestroError extends Error {
 | `HUB_NAME_TAKEN`, `HUB_VERSION` | 5 | 409 | hub mesh: a joining hub's name is taken, or its API version differs |
 | `LEASE_REQUIRED`, `LEASE_EXPIRED` | 5 | 409 | hub: the device's lease is missing or expired |
 | `LEASE_NOT_STARTED` | 5 | 409 | hub: the lease is a reservation that has not started (`details.startsAt`); `md.claim()` it from then |
+| `CAPABILITY_UNAVAILABLE` | 2 | 501 | hub: the lease requires port forwarding and the device or its node cannot do it, or a forward is asked for on a lease taken without it |
+| `FORWARD_LIMIT` | 5 | 409 | hub: the lease already holds 6 port forwards |
+| `NO_FORWARD_PORT` | 3 | 503 | hub: no port of the node's forward range is free |
 
 `isMaestroError(err, code?)` narrows in a `catch`. `EXIT_CODES` and
 `HTTP_STATUS` export the table, and `codeFromStatus(status)` the code for
