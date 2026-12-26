@@ -3716,6 +3716,18 @@ describe('Placement walks the on list, entry by entry', () => {
     return { u, h }
   }
 
+  it('U11 a worker held for its computer’s update takes no stage, though the pass saw it free', async () => {
+    let held = true
+    const h = new SchedulerHarness({ holds: (): boolean => held })
+    h.worker({ name: 'w', os: 'linux' })
+    const id = h.run([{ name: 'build', on: 'linux' }])
+    await h.pass()
+    assert.equal(h.row(id, 'build').status, 'queued')
+    held = false
+    await h.pass()
+    assert.equal(h.row(id, 'build').status, 'running')
+  })
+
   it('U2.10 a stage with a later entry’s machine starting starts none for an earlier entry', async () => {
     const { u, h } = twoPools()
     u.backOff('one', 'Backing off one')

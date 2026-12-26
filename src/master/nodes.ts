@@ -1,3 +1,4 @@
+import { hostname } from 'node:os'
 import type { Duplex } from 'node:stream'
 import { createPublicKey } from 'node:crypto'
 import { EventEmitter } from 'node:events'
@@ -294,6 +295,8 @@ export class NodeRegistry extends EventEmitter {
   private timers = new Map<string, NodeJS.Timeout>()
   private attempts = new Map<string, number>()
   private dialing = new Set<string>()
+  /** Each node's own host name at its last link, kept once that closes. */
+  private hostnames = new Map<string, string>()
   private stopped = false
   private readonly now: () => number
   constructor(
@@ -349,6 +352,14 @@ export class NodeRegistry extends EventEmitter {
   link(fingerprint: string): Link | undefined {
     const link = this.links.get(fingerprint)
     return link?.closed === false ? link : undefined
+  }
+
+  /**
+   * The host name of the computer a node runs on, as its last handshake
+   * gave it; undefined for one that has not linked since the master started.
+   */
+  hostname(fingerprint: string): string | undefined {
+    return this.hostnames.get(fingerprint)
   }
 
   /** Dials every paired node. */
@@ -520,7 +531,7 @@ export class NodeRegistry extends EventEmitter {
         defaults.type,
         JSON.stringify(defaults.labels),
       )
-    await this.attach(fingerprint, wire, 'worker', masonVersion, name)
+    await this.attach(fingerprint, wire, 'worker', masonVersion, hostname())
   }
 
   /**
@@ -646,6 +657,7 @@ export class NodeRegistry extends EventEmitter {
     this.timers.delete(fingerprint)
     const link = this.links.get(fingerprint)
     this.links.delete(fingerprint)
+    this.hostnames.delete(fingerprint)
     if (link != null && !link.closed) {
       try {
         link.event('node.removed')
@@ -679,8 +691,9 @@ export class NodeRegistry extends EventEmitter {
       dialer: true,
       methods: this.options.methods(role),
       heartbeatMs: wire.ping == null ? 0 : (this.options.heartbeatMs ?? 15000),
-      peer: { fingerprint, version: peerVersion },
+      peer: { fingerprint, version: peerVersion, hostname: peerHostname },
     })
+    this.hostnames.set(fingerprint, peerHostname)
     this.links.get(fingerprint)?.close(CLOSE.replaced)
     this.links.set(fingerprint, link)
     this.attempts.delete(fingerprint)

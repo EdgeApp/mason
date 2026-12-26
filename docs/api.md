@@ -1416,7 +1416,12 @@ its `MESH` column.
 
 `checklist` lists manual steps that block the node; `reconcile` (the
 progress of its software) and `update` appear when there is something to
-report.
+report. `update` is the last release the master sent a worker, or asked a host
+installed by hand to install: `{ "version": "2.17.0", "status": "sending",
+"at": 1793453600000 }`. `status` is `sending`, `installed`, or `failed` with a
+`reason`. A host stays `sending` until it links again on the release, for 20
+minutes at most, and is asked again an hour after a failure. A cloud host has
+no `update`: its state is in its cloud host's own entry.
 
 **`POST /api/v2/nodes`** takes `{ "address": "192.168.1.20:9310", "key":
 "mason1:mldsa65:…" }`: the node's address and the pairing key it printed on
@@ -3888,7 +3893,8 @@ until it is upgraded: it refuses mesh links with a member of another major
 version, or more than one minor version away, so its devices are missing from
 the other members' lists, and theirs from its own. Its link to the master,
 and its upgrade, do not use the mesh; once it is upgraded it links, with no
-restart of the master.
+restart of the master. The master upgrades every worker and host of its major
+version to its current release by itself.
 
 **The caller across the mesh.** The node a request enters forwards the
 caller (its `sub`, role and `testDevices.*` permissions) with the request,

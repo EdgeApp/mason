@@ -15,6 +15,7 @@ import {
 } from './clusterCheck.js'
 import { MasterDatabase } from './database.js'
 import type { Master } from './runtime.js'
+import { UPDATE_WAIT_MS, Updates, type UpdateState } from './updates.js'
 
 describe('Cluster check', function () {
   this.timeout(120_000)
@@ -190,6 +191,182 @@ describe('Cluster check', function () {
       ],
     )
     database.db.close()
+  })
+
+  it('U12 shows a worker or host the master is upgrading as updating, for 20 minutes, and why one could not', async () => {
+    const [x] = version.split('.')
+    const next = `${x}.999.0`
+    const now = Date.now()
+    const states: Record<string, UpdateState | undefined> = {
+      sending: { version: next, status: 'sending', at: now },
+      stopping: { version: next, status: 'sending', at: now },
+      restarting: { version: next, status: 'installed', at: now },
+      late: {
+        version: next,
+        status: 'installed',
+        at: now - UPDATE_WAIT_MS - 1,
+      },
+      silent: { version: next, status: 'sending', at: now - UPDATE_WAIT_MS },
+      failed: { version: next, status: 'failed', reason: 'No disk', at: now },
+      // On the release, or a later one, its state says nothing more.
+      back: { version, status: 'installed', at: now },
+      busy: undefined,
+      waiting: undefined,
+      pooled: undefined,
+    }
+    const older = '0.0.1'
+    for (const role of ['worker', 'host'] as const) {
+      const report = await clusterCheck(
+        {
+          // An updating host is a change behind, or does not answer.
+          changes: {
+            revision: () => 1,
+            behind: (from: number, to: number) => to - from,
+          },
+          registry: {
+            list: () =>
+              Object.keys(states).map((name) => ({
+                name,
+                role,
+                fingerprint: name,
+                host: '192.0.2.1',
+                version: name === 'back' ? version : older,
+              })),
+            // One that restarts is not linked for a while.
+            link: (name: string) =>
+              name === 'restarting'
+                ? undefined
+                : {
+                    request: async (): Promise<unknown> => {
+                      if (name === 'stopping') throw new Error('Link closed')
+                      return {
+                        revision: name === 'sending' ? 0 : 1,
+                        outbox: 0,
+                        refused: 0,
+                        version: name === 'back' ? version : older,
+                      }
+                    },
+                  },
+          },
+          updates: {
+            state: (name: string) => states[name],
+            waitsFor: (name: string) =>
+              name === 'waiting' ? 'builder' : undefined,
+          },
+          database: {
+            db: {
+              prepare: (): unknown => ({
+                get: (): unknown => ({ quarantine: null, updated: 0 }),
+              }),
+            },
+          },
+        } as unknown as Master,
+        50,
+      )
+      const behind = `runs Mason ${older}, the master ${version}`
+      assert.deepEqual(
+        Object.fromEntries(
+          report.nodes.map((node) => [
+            node.name,
+            [node.updating, ...node.problems],
+          ]),
+        ),
+        {
+          sending: [next],
+          stopping: [next],
+          restarting: [next],
+          late: [undefined, behind],
+          silent: [undefined, behind],
+          failed: [undefined, `could not update to ${next}: No disk`, behind],
+          back: [undefined],
+          busy: [undefined, behind],
+          waiting: [
+            undefined,
+            `${behind}; waits to update until builder is idle`,
+          ],
+          pooled: [undefined, behind],
+        },
+        role,
+      )
+      assert(!report.green)
+      const text = formatCheck(report)
+      assert.match(
+        text,
+        new RegExp(`… ${role.padEnd(6)} sending .*updating to ${next}`),
+      )
+      assert.match(text, /failed could not update to \S+: No disk/)
+    }
+  })
+
+  it('U12 reads the nodes once, and a tick the current release once, however many nodes are behind', async () => {
+    const counts = async (each: number): Promise<number[]> => {
+      let lists = 0
+      let currents = 0
+      const older = '0.0.1'
+      const nodes = (['host', 'worker'] as const).flatMap((role) =>
+        Array.from({ length: each }, (_, i) => ({
+          name: `${role}${i}`,
+          role,
+          fingerprint: `${role}${i}`,
+          host: '192.0.2.1',
+          version: older,
+        })),
+      )
+      const registry = {
+        list: (): unknown => {
+          lists++
+          return nodes
+        },
+        hostname: (): string => 'one',
+        link: (): unknown => ({
+          peer: { version: older },
+          request: async (): Promise<unknown> => ({
+            revision: 1,
+            outbox: 0,
+            refused: 0,
+            version: older,
+          }),
+        }),
+      }
+      const updates = new Updates(
+        registry as never,
+        {
+          current: () => {
+            currents++
+            return '0.0.2'
+          },
+        } as never,
+        () => undefined,
+        () => true,
+      )
+      await updates.tick()
+      const tick = [lists, currents]
+      lists = 0
+      const report = await clusterCheck(
+        {
+          changes: { revision: () => 1, behind: () => 0 },
+          registry,
+          updates,
+          database: {
+            db: {
+              prepare: (): unknown => ({
+                get: (): unknown => ({ quarantine: null, updated: 0 }),
+              }),
+            },
+          },
+        } as unknown as Master,
+        50,
+      )
+      assert.equal(
+        report.nodes.filter((node) =>
+          node.problems.some((line) => line.includes('waits to update')),
+        ).length,
+        each,
+      )
+      return [...tick, lists]
+    }
+    assert.deepEqual(await counts(1), [1, 1, 1])
+    assert.deepEqual(await counts(20), [1, 1, 1])
   })
 
   it('U19.1 reports lag, outbox depth, refused messages, versions, unlinked nodes and hosts that do not answer', async () => {

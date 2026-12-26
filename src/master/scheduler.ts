@@ -173,6 +173,12 @@ export interface SchedulerOptions {
   }
   /** A node's inventory was stored, for what the master keeps of it. */
   inventoryStored?: (fingerprint: string) => void
+  /**
+   * Whether a worker takes no new stage because its computer's host is
+   * being updated. Asked as each stage is placed: an update may begin after
+   * the pass read its view of the workers.
+   */
+  holds?: (fingerprint: string) => boolean
   /** Cloud pools: a machine for a type no free node serves, and machines that are retiring. */
   cloud?: {
     /**
@@ -2142,6 +2148,7 @@ export class Scheduler {
     for (const view of this.view().workers) {
       const { node, inventory, draining } = view
       if (inventory.quarantine != null || draining) continue
+      if (this.options.holds?.(node.fingerprint) === true) continue
       // Each hold for another stage while its signing is prepared takes
       // one of the worker's slots.
       const load = view.load + this.heldFor(node.fingerprint, owner).length

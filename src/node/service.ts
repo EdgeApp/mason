@@ -4,6 +4,7 @@ import {
   chownSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -38,6 +39,8 @@ export interface ServiceSystem {
   run(command: string, args: string[], allowFailure?: boolean): void
   /** Whether a file exists; `existsSync` when absent. */
   exists?(file: string): boolean
+  /** A file's content, or undefined when it cannot be read; from disk when absent. */
+  readFile?(file: string): string | undefined
 }
 
 export interface ServiceRequest {
@@ -149,6 +152,173 @@ export function updaterUnit(role: string): string {
   return `mason-${role}-update`
 }
 
+/** The launchd job that updates a macOS host's install. */
+export const updaterLabel = (role: string): string => `app.mason.${role}-update`
+
+/**
+ * The files that make a role's updater on a platform: its systemd path
+ * unit, or on macOS its launchd job, root's or that of the user whose home
+ * holds the program.
+ */
+export function updaterFiles(
+  role: string,
+  platform: ServiceSystem['platform'],
+  home: string,
+): string[] {
+  return platform === 'darwin'
+    ? [
+        `/Library/LaunchDaemons/${updaterLabel(role)}.plist`,
+        path.join(
+          home,
+          'Library',
+          'LaunchAgents',
+          `${updaterLabel(role)}.plist`,
+        ),
+      ]
+    : [`/etc/systemd/system/${updaterUnit(role)}.path`]
+}
+
+/** The role whose installed updater takes its requests from `file`, if any. */
+export function requestingRole(
+  file: string,
+  system: Pick<ServiceSystem, 'platform' | 'readFile'>,
+  home: string,
+): Role | undefined {
+  const read =
+    system.readFile ??
+    ((name: string): string | undefined => {
+      try {
+        return readFileSync(name, 'utf8')
+      } catch {
+        return undefined
+      }
+    })
+  const line =
+    system.platform === 'darwin'
+      ? `<string>${xml(file)}</string>`
+      : `PathExists=${systemdWord(file)}`
+  return (['master', 'worker', 'host'] as const).find((role) =>
+    updaterFiles(role, system.platform, home).some((name) =>
+      read(name)
+        ?.split('\n')
+        .some((text) => text.trim() === line),
+    ),
+  )
+}
+
+/** Quotes a word for a POSIX shell, when it needs it. */
+function shellWord(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)
+    ? value
+    : `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+/**
+ * The command that installs a running node's service again as it runs now,
+ * which also writes its updater. A service never runs as root, so a node
+ * that does names no user and `--install` picks one.
+ */
+export function reinstallCommand(node: {
+  role: Role
+  user: string
+  data: string
+  serviceArgs: readonly string[]
+}): string {
+  return [
+    'sudo',
+    'masond',
+    node.role,
+    '--install',
+    ...(node.user === 'root' ? [] : ['--user', node.user]),
+    '--data',
+    node.data,
+    ...node.serviceArgs,
+  ]
+    .map(shellWord)
+    .join(' ')
+}
+
+/**
+ * Installs the job that updates a macOS host when its node writes a
+ * request: launchd runs it while the request file exists, and the updater
+ * removes the file first. It is root's, except when the program is in the
+ * user's home: the user can write that program, so root never runs it.
+ */
+function installUpdaterJob(
+  role: Role,
+  program: string[],
+  data: string,
+  user: { uid: number; gid: number; home: string },
+  system: ServiceSystem,
+): void {
+  const label = updaterLabel(role)
+  const [daemon, agent] = updaterFiles(role, 'darwin', user.home) as [
+    string,
+    string,
+  ]
+  const asUser = program.some((word) => word.startsWith(user.home + path.sep))
+  const file = asUser ? agent : daemon
+  const request = path.join(data, UPDATE_REQUEST)
+  // Root's log is not in the user's data directory, where the user could
+  // point its name at another file.
+  const log = asUser
+    ? path.join(data, `${role}-update.log`)
+    : `/Library/Logs/mason-${role}-update.log`
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${xml(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+${[...program, 'update', '--request', request].map((word) => `    <string>${xml(word)}</string>`).join('\n')}
+  </array>
+${
+  asUser
+    ? ''
+    : `  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SUDO_UID</key><string>${user.uid}</string>
+  </dict>
+`
+}  <key>KeepAlive</key>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>${xml(request)}</key><true/>
+    </dict>
+  </dict>
+  <key>StandardOutPath</key><string>${xml(log)}</string>
+  <key>StandardErrorPath</key><string>${xml(log)}</string>
+</dict>
+</plist>
+`
+  // The program may have moved in or out of the home since the last install.
+  removeUpdaterJob(role, user, system)
+  system.writeFile(
+    file,
+    plist,
+    asUser ? { uid: user.uid, gid: user.gid } : { uid: 0, gid: 0 },
+    0o644,
+  )
+  const domain = asUser ? `gui/${user.uid}` : 'system'
+  system.run('launchctl', ['enable', `${domain}/${label}`])
+  system.run('launchctl', ['bootstrap', domain, file])
+}
+
+/** Unloads and removes a macOS host's updater job, root's and the user's. */
+function removeUpdaterJob(
+  role: Role,
+  user: { uid: number; home: string },
+  system: ServiceSystem,
+): void {
+  const label = updaterLabel(role)
+  for (const domain of ['system', `gui/${user.uid}`])
+    system.run('launchctl', ['bootout', `${domain}/${label}`], true)
+  for (const file of updaterFiles(role, 'darwin', user.home))
+    system.removeFile(file)
+}
+
 /** Installs the role as a service of its user and starts it. */
 export function installService(
   request: ServiceRequest,
@@ -201,6 +371,8 @@ ${command.map((word) => `    <string>${xml(word)}</string>`).join('\n')}
 </plist>
 `
     system.writeFile(file, plist, owner, 0o644)
+    if (request.role === 'host')
+      installUpdaterJob(request.role, request.program, data, user, system)
     const domain = `gui/${user.uid}`
     system.run('launchctl', ['bootout', `${domain}/${label}`], true)
     // A label left disabled (launchctl disable, or unload -w) refuses bootstrap.
@@ -292,6 +464,7 @@ export function uninstallService(
       'LaunchAgents',
       label + '.plist',
     )
+    if (request.role === 'host') removeUpdaterJob(request.role, user, system)
     system.run('launchctl', ['bootout', `gui/${user.uid}/${label}`], true)
     system.removeFile(file)
     return { label, file }

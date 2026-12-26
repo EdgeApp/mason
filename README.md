@@ -399,17 +399,34 @@ Each node's page lists what still needs a person, such as a macOS permission.
 `mason cluster check` reports every node: linked or not, its Mason version
 against the master's, a worker's last inventory and quarantine, and the
 host's cache revision lag, outbox depth and refused messages. It exits
-non-zero until everything is green. A host the master made on a cloud
-provider shows as updating to the master's release while it does.
+non-zero until everything is green. A worker or host the master is upgrading
+shows as updating to that release for up to 20 minutes, which nobody needs to
+act on; after that, or when the upgrade failed, the check says why.
 
-A host the master made on a cloud provider follows the master's release.
-After `masond update` on the master, the master asks the host over its link to
-update; the host writes the request in its data directory and a root unit
-that `--install` set up (`mason-host-update.path`) installs that release and
-restarts it. No SSH is involved. The Nodes page shows the host as
+The master upgrades every worker and host of the cluster to its current
+release (`mason releases current`), within one major version. A node of
+another version keeps working until then: it stays linked, and its devices
+stay in use. Workers are sent the release when they are idle. A host is asked
+over its link to update: it writes the request in its data directory, and the
+updater that `--install` set up installs that release and restarts the host.
+No SSH is involved. This covers a host installed by hand and one the master
+made on a cloud provider alike; the Nodes page shows a cloud host as
 **updating** until it links again on the release, or the reason it could not.
-A host installed before this has no such unit: run `sudo masond update` on it
-once, or recreate it.
+A host installed by hand that is not back within 20 minutes, or that refuses,
+is asked again an hour later.
+
+- On Linux the updater is a root unit, `mason-host-update.path`. On macOS it
+  is a launchd job, `app.mason.host-update`: root's
+  (`/Library/LaunchDaemons`), or, for a `--user` install, the user's own
+  (`~/Library/LaunchAgents`).
+- A host installed by hand that shares its computer with a worker is asked
+  only while that worker is idle, and the worker takes no new stage until the
+  host is back; the check says `waits to update until <worker> is idle`.
+- A host without the updater (a macOS host installed by Mason 2.14 or
+  earlier, or one run in a terminal) says so in `mason cluster check`, with
+  the whole command to run on it once, such as `sudo masond host --install
+  --user ada --data /Users/ada/.mason --port 9200`. The command keeps its
+  options, data and pairing, and adds the updater.
 
 ## Signing in
 

@@ -792,12 +792,14 @@ export class Master {
       inventoryStored: (fingerprint): void => {
         storedFacts.forget(fingerprint)
       },
+      holds: (fingerprint): boolean => this.updates.holds(fingerprint),
       cloud: {
         demand: (entry, start, owner): PoolAnswer | undefined =>
           this.pools.demand(entry, start, owner),
         starting: (entry, owner): boolean => this.pools.starting(entry, owner),
         makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
-        draining: (fingerprint): boolean => this.pools.draining(fingerprint),
+        draining: (fingerprint): boolean =>
+          this.pools.draining(fingerprint) || this.updates.holds(fingerprint),
         setupDemand: (): PoolAnswer | undefined => this.pools.setupAnswer(),
       },
     })
@@ -1655,11 +1657,12 @@ export class Master {
       Date.now,
       (fingerprint) => this.pools.owns(fingerprint),
       async (version) => await this.fetchRelease(`v${version}`),
+      (fingerprint) => this.cloudHosts.providerKindOf(fingerprint) != null,
     )
     this.registry.on('retyped', (fingerprint: string) => {
       this.nodeStates.reconcile(fingerprint)
     })
-    // A worker that reconnects may be behind the current release.
+    // A worker or host that reconnects may be behind the current release.
     this.registry.on('connected', (fingerprint: string) => {
       setTimeout(() => {
         if (!this.stopped) void this.updates.tick()

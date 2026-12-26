@@ -2,7 +2,7 @@ import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { RequestListener, Server } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import type { Socket } from 'node:net'
-import { hostname, networkInterfaces } from 'node:os'
+import { hostname, networkInterfaces, userInfo } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Duplex } from 'node:stream'
@@ -58,6 +58,7 @@ import { createPublicKey, type KeyObject } from 'node:crypto'
 import type { Server as HttpsServer } from 'node:https'
 import { Link, streamDuplex, type MethodTable } from '../link/link.js'
 import { Pairing, serveNodeLinks, type NodeLinks } from '../link/nodeSide.js'
+import { reinstallCommand } from './service.js'
 import { requestUpdate } from './update.js'
 import { memoryPair } from '../link/wire.js'
 import {
@@ -173,7 +174,9 @@ export interface NodeOptions {
   /** Methods a worker or host accepts from its master. */
   nodeMethods?: MethodTable
   heartbeatMs?: number
-  /** Whether a file exists, for the updater unit `--install` writes (tests). */
+  /** The options an installed service of this command line has, for the command that installs it again. */
+  serviceArgs?: string[]
+  /** Whether a file exists, for the updater `--install` writes (tests). */
   updaterExists?: (file: string) => boolean
   redialBaseMs?: number
   /** Master internals for tests: GitHub API origin, branch heads, repository remotes, pass interval. */
@@ -1186,6 +1189,13 @@ export async function startNode(
         },
         onUpdate: (version) => {
           const requested = requestUpdate(dir, options.role, version, {
+            command: () =>
+              reinstallCommand({
+                role: options.role,
+                user: userInfo().username,
+                data: path.resolve(dir),
+                serviceArgs: options.serviceArgs ?? [],
+              }),
             ...(options.updaterExists == null
               ? {}
               : { exists: options.updaterExists }),

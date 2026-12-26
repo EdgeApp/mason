@@ -1,4 +1,11 @@
-import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import {
   helperPaths,
@@ -39,6 +46,7 @@ import {
   HELPER_LABEL,
   hostSystem,
   installService,
+  requestingRole,
   serviceDataDir,
   uninstallService,
   type ServiceSystem,
@@ -347,7 +355,8 @@ async function roleCommand(
     )
     rmSync(command.pairingFile, { force: true })
   }
-  const { engine, ...options } = command.options
+  const { engine, ...rest } = command.options
+  const options = { ...rest, serviceArgs: command.serviceArgs }
   const node = await serveUntilStopped(io, 'node', async () => {
     const node = await startNode(
       io.engine === false
@@ -452,19 +461,47 @@ async function helperCommand(argv: string[], io: MainIO): Promise<number> {
  * `mason update [--version <x.y.z> | --request <file>]`: installs a newer
  * release the way install.sh does and restarts this user's Mason services.
  * The data directories stay as they are. `--request` takes the version from
- * the request a node writes when its master asks it to update.
+ * the request a node writes when its master asks it to update, and restarts
+ * that node alone: the computer's other nodes may be another master's, or
+ * running a stage, and are updated by their own master. The node is restarted
+ * into a release already installed too, since it runs an older one.
  */
 async function updateCommand(argv: string[], io: MainIO): Promise<number> {
   const args = parseArgs(argv, ['--version', '--request'], [])
   let version = single(args, '--version')
   const request = single(args, '--request')
+  // Read when a service is restarted: a checkout is refused before that.
+  const system = (): ServiceSystem => io.system()
+  const uid = Number(process.env.SUDO_UID ?? process.getuid?.() ?? 0)
+  const restart = (role: string, user: number): void => {
+    if (system().platform === 'darwin')
+      system().run(
+        'launchctl',
+        ['kickstart', '-k', `gui/${user}/app.mason.${role}`],
+        true,
+      )
+    else system().run('systemctl', ['try-restart', `mason-${role}`], true)
+  }
+  /** Restarts the node whose updater this is, if one is; whether it was. */
+  let restartOwn: (() => boolean) | undefined
   if (request != null) {
     if (version != null)
       throw new Error('mason update takes --version or --request, not both')
+    const file = path.resolve(request)
+    restartOwn = (): boolean => {
+      const role = requestingRole(file, system(), homedir())
+      if (role == null) return false
+      restart(role, statSync(path.dirname(file)).uid)
+      io.out(
+        `Restarted the ${role} into the new release; its data directory is unchanged.`,
+      )
+      return true
+    }
     const running = io.version ?? masonVersion
     version = takeUpdateRequest(request, running)
     if (version == null) {
       io.out(`Already on ${running}.`)
+      restartOwn()
       return 0
     }
   }
@@ -496,22 +533,16 @@ async function updateCommand(argv: string[], io: MainIO): Promise<number> {
     })
   })
   if (status !== 0) return status
-  const system = io.system()
-  const uid = Number(process.env.SUDO_UID ?? process.getuid?.() ?? 0)
-  for (const role of ['master', 'worker', 'host'])
-    if (system.platform === 'darwin')
-      system.run(
-        'launchctl',
-        ['kickstart', '-k', `gui/${uid}/app.mason.${role}`],
-        true,
-      )
-    else system.run('systemctl', ['try-restart', `mason-${role}`], true)
-  io.out(
-    'Restarted the Mason services of this account into the new release; their data directories are unchanged.',
-  )
-  await restartHelper(system, io)
-  // Only the new release and the one that ran before it stay installed;
-  // the services restarted, so none of them holds an older one.
+  if (restartOwn?.() !== true) {
+    for (const role of ['master', 'worker', 'host']) restart(role, uid)
+    io.out(
+      'Restarted the Mason services of this account into the new release; their data directories are unchanged.',
+    )
+    // The helper serves a worker, whose own update restarts it.
+    await restartHelper(system(), io)
+  }
+  // Only the new release and the one that ran before it stay installed,
+  // and any an older service still runs.
   const current = currentRelease(install.prefix!)
   const { removed, failed } = pruneReleases(
     install.prefix!,

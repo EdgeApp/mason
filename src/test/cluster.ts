@@ -151,6 +151,8 @@ export interface Cluster {
       testEndpoints?: boolean
       /** The web listener's certificate and key files, instead of the node's own. */
       web?: { cert: string; key: string }
+      /** Whether it has the updater `--install` writes; the real check by default. */
+      updaterExists?: NodeOptions['updaterExists']
     },
   ): Promise<RunningNode>
   hosts: Map<string, RunningNode>
@@ -370,6 +372,9 @@ export async function cluster(
         ...(hostSpec.hostOptions == null
           ? {}
           : { hostOptions: hostSpec.hostOptions }),
+        ...(hostSpec.updaterExists == null
+          ? {}
+          : { updaterExists: hostSpec.updaterExists }),
       },
       quiet,
     )

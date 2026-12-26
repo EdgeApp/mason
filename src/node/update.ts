@@ -1,14 +1,16 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { compareSemver } from '../release/install.js'
-import { UPDATE_REQUEST, updaterUnit } from './service.js'
+import { UPDATE_REQUEST, updaterFiles, type ServiceSystem } from './service.js'
 import { writePrivate } from './dataDir.js'
 
 /**
  * Updates over the link. The master asks a node for a version; the node, which
  * never runs as root, only writes the version in its data directory, and the
- * root updater unit `--install` set up (`mason-<role>-update.path`) runs
- * `mason update --request` with it.
+ * updater `--install` set up (the root unit `mason-<role>-update.path`, or on
+ * macOS a host's launchd job `app.mason.host-update`) runs
+ * `masond update --request` with it.
  */
 
 const releaseVersion = /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/
@@ -58,24 +60,36 @@ export function takeUpdateRequest(
 export function hasUpdater(
   role: string,
   exists: (file: string) => boolean = existsSync,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
 ): boolean {
-  return exists(`/etc/systemd/system/${updaterUnit(role)}.path`)
+  return updaterFiles(role, platform as ServiceSystem['platform'], home).some(
+    (file) => exists(file),
+  )
 }
 
 /**
  * The node's answer to the master's `node.update`: the request written for
- * the updater, or why this node cannot update itself.
+ * the updater, or why this node cannot update itself, with the command that
+ * gives it an updater (`reinstallCommand`).
  */
 export function requestUpdate(
   data: string,
   role: string,
   value: unknown,
-  options: { now?: () => number; exists?: (file: string) => boolean } = {},
+  options: {
+    /** What a person runs on this node to give it an updater. */
+    command: () => string
+    now?: () => number
+    exists?: (file: string) => boolean
+    platform?: NodeJS.Platform
+    home?: string
+  },
 ): { requested: string } {
   const version = asReleaseVersion(value)
-  if (!hasUpdater(role, options.exists))
+  if (!hasUpdater(role, options.exists, options.platform, options.home))
     throw new Error(
-      'This node updates only by hand: it was installed before updates over the link. Run sudo mason update on it once, or recreate it',
+      `This node updates only by hand: its service has no updater. Run this on it once: ${options.command()}`,
     )
   writePrivate(
     path.join(data, UPDATE_REQUEST),

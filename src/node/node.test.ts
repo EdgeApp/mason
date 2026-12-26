@@ -1219,6 +1219,162 @@ describe('Configuration-free nodes', function () {
     )
   })
 
+  it('U13 installs a macOS host’s updater job: root’s for a program outside the home, the user’s for one inside it', () => {
+    const system = fakeSystem({
+      env: { SUDO_USER: 'ada' },
+      users: { ada: { uid: 501, gid: 20, home: '/Users/ada' } },
+    })
+    const daemon = '/Library/LaunchDaemons/app.mason.host-update.plist'
+    const agent = '/Users/ada/Library/LaunchAgents/app.mason.host-update.plist'
+    const request = {
+      role: 'host' as const,
+      data: '/Users/ada/a & b',
+      program: ['/opt/mason/current/bin/masond'],
+      args: ['--port', '9200'],
+    }
+    installService(request, system)
+    const root = system.files.get(daemon)!
+    assert.equal(root.uid, 0)
+    assert.equal(root.mode, 0o644)
+    assert(!system.files.has(agent))
+    assert.match(
+      root.content,
+      /<array>\s*<string>\/opt\/mason\/current\/bin\/masond<\/string>\s*<string>update<\/string>\s*<string>--request<\/string>\s*<string>\/Users\/ada\/a &amp; b\/update-request\.json<\/string>\s*<\/array>/,
+    )
+    assert.match(
+      root.content,
+      /<key>PathState<\/key>\s*<dict>\s*<key>\/Users\/ada\/a &amp; b\/update-request\.json<\/key><true\/>/,
+    )
+    assert.match(root.content, /<key>SUDO_UID<\/key><string>501<\/string>/)
+    assert.match(root.content, /\/Library\/Logs\/mason-host-update\.log/)
+    assert.doesNotMatch(root.content, /RunAtLoad/)
+    assert.deepEqual(system.commands, [
+      'launchctl bootout system/app.mason.host-update',
+      'launchctl bootout gui/501/app.mason.host-update',
+      'launchctl enable system/app.mason.host-update',
+      `launchctl bootstrap system ${daemon}`,
+      'launchctl bootout gui/501/app.mason.host',
+      'launchctl enable gui/501/app.mason.host',
+      'launchctl bootstrap gui/501 /Users/ada/Library/LaunchAgents/app.mason.host.plist',
+    ])
+    // A program the user can write is never root's: root's job goes.
+    system.commands.length = 0
+    installService(
+      { ...request, program: ['/Users/ada/.mason/app/current/bin/masond'] },
+      system,
+    )
+    assert(!system.files.has(daemon))
+    const own = system.files.get(agent)!
+    assert.equal(own.uid, 501)
+    assert.equal(own.mode, 0o644)
+    assert.doesNotMatch(own.content, /SUDO_UID|\/Library\/Logs/)
+    assert.match(own.content, /\/Users\/ada\/a &amp; b\/host-update\.log/)
+    assert(system.commands.includes(`launchctl bootstrap gui/501 ${agent}`))
+    assert(
+      system.commands.includes(
+        'launchctl bootout system/app.mason.host-update',
+      ),
+    )
+    // Removing the host removes both.
+    system.files.set(daemon, root)
+    system.commands.length = 0
+    uninstallService({ role: 'host' }, system)
+    assert.equal(system.files.size, 0)
+    assert.deepEqual(system.commands, [
+      'launchctl bootout system/app.mason.host-update',
+      'launchctl bootout gui/501/app.mason.host-update',
+      'launchctl bootout gui/501/app.mason.host',
+    ])
+    // The other roles have none.
+    installService({ ...request, role: 'worker' }, system)
+    installService({ ...request, role: 'master' }, system)
+    assert.deepEqual(
+      [...system.files.keys()].filter((file) => file.includes('update')),
+      [],
+    )
+  })
+
+  it('U13 the remedy a node gives its master installs the same service, with its updater', async () => {
+    const data = path.join(root, 'remedy data')
+    const args = [
+      '--port',
+      '0',
+      '--link-port',
+      '0',
+      '--listen',
+      '127.0.0.1',
+      '--web-plain',
+    ]
+    const service = testIO()
+    const running = nodeMain(['host', '--data', data, ...args], service)
+    const node = await service.node
+    const master = await startNode(
+      {
+        role: 'master',
+        data: path.join(root, 'remedy-master'),
+        port: 0,
+        listen: '127.0.0.1',
+      },
+      () => undefined,
+    )
+    let refusal = ''
+    try {
+      const { registry } = master.master!
+      const { fingerprint } = await registry.add(
+        `127.0.0.1:${node.link!.port}`,
+        node.pairing!.key()!,
+      )
+      await assert.rejects(
+        registry.link(fingerprint)!.request('node.update', {
+          version: '99.0.0',
+        }),
+        (error: Error) => {
+          refusal = error.message
+          return true
+        },
+      )
+    } finally {
+      await master.close()
+      service.stop()
+      await running
+    }
+    const remedy =
+      /its service has no updater\. Run this on it once: (sudo masond host --install .*)$/.exec(
+        refusal,
+      )?.[1]
+    assert(remedy != null, refusal)
+    const words = [...remedy.matchAll(/'([^']*)'|(\S+)/g)].map(
+      (match) => match[1] ?? match[2]!,
+    )
+    const command = parseRoleCommand('host', words.slice(3))
+    const user = command.user ?? 'mason'
+    for (const platform of ['linux', 'darwin'] as const) {
+      const install = (
+        given: string[],
+        extra: object,
+      ): Map<string, unknown> => {
+        const system = fakeSystem({
+          platform,
+          users: { [user]: { uid: 501, gid: 20, home: '/srv/ada' } },
+        })
+        installService(
+          {
+            role: 'host',
+            user,
+            program: ['/opt/mason/current/bin/masond'],
+            args: given,
+            ...extra,
+          },
+          system,
+        )
+        return system.files
+      }
+      const again = install(command.serviceArgs, { data: command.dataFlag! })
+      assert.deepEqual(again, install(args, { data: node.dir }))
+      assert([...again.keys()].some((file) => file.includes('host-update')))
+    }
+  })
+
   it('U47 writes --forward-ports into the installed service’s arguments for master --worker and worker', () => {
     const system = fakeSystem({
       env: { SUDO_USER: 'builder' },

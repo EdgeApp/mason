@@ -1318,7 +1318,8 @@ publishes moves to a pipeline Masonfile and `ctx.publish`.
   API versions of their Mason major version; setup fails clearly otherwise.
 - Mason follows semver. All nodes must share the master's major version. The
   master pushes its minor and patch updates to workers, which install them
-  when idle and restart.
+  when idle and restart, and asks hosts to install them. A node on another
+  minor version goes on working until then.
 
 ## 12. Apple signing and distribution
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import {
   existsSync,
   mkdtempSync,
@@ -15,6 +16,8 @@ import {
   requestUpdate,
   takeUpdateRequest,
 } from './update.js'
+import { parseRoleCommand } from './args.js'
+import { reinstallCommand } from './service.js'
 
 const scratch = (): string =>
   mkdtempSync(path.join(process.env.MASON_TEST_ROOT!, 'update-'))
@@ -75,12 +78,18 @@ describe('Updates over the link', function () {
   it('U1.3 node.update writes a private request when the updater exists, and names the remedy when not', () => {
     const dir = scratch()
     const units: string[] = []
+    const command = (): string => 'sudo masond host --install'
     const exists = (file: string): boolean => {
       units.push(file)
       return true
     }
     assert.deepEqual(
-      requestUpdate(dir, 'host', '0.3.0', { exists, now: () => 42 }),
+      requestUpdate(dir, 'host', '0.3.0', {
+        command,
+        exists,
+        now: () => 42,
+        platform: 'linux',
+      }),
       { requested: '0.3.0' },
     )
     assert.deepEqual(units, ['/etc/systemd/system/mason-host-update.path'])
@@ -91,16 +100,90 @@ describe('Updates over the link', function () {
     })
     assert.equal(statSync(file).mode & 0o777, 0o600)
     assert.throws(
-      () => requestUpdate(dir, 'host', '0.3.0', { exists: () => false }),
-      /updates only by hand.*sudo mason update/,
+      () =>
+        requestUpdate(dir, 'host', '0.3.0', { command, exists: () => false }),
+      /^Error: This node updates only by hand: its service has no updater\. Run this on it once: sudo masond host --install$/,
     )
     assert.throws(
-      () => requestUpdate(dir, 'host', '../0.3.0', { exists }),
+      () => requestUpdate(dir, 'host', '../0.3.0', { command, exists }),
       /release version/,
     )
     assert.equal(
-      hasUpdater('worker', (unit) => unit.endsWith('mason-worker-update.path')),
+      hasUpdater(
+        'worker',
+        (unit) => unit.endsWith('mason-worker-update.path'),
+        'linux',
+      ),
       true,
+    )
+  })
+
+  it('U13 a macOS host has an updater when launchd has its job, root’s or the user’s', () => {
+    const only =
+      (file: string) =>
+      (name: string): boolean =>
+        name === file
+    const has = (role: string, file: string): boolean =>
+      hasUpdater(role, only(file), 'darwin', '/Users/ada')
+    assert(has('host', '/Library/LaunchDaemons/app.mason.host-update.plist'))
+    assert(
+      has(
+        'host',
+        '/Users/ada/Library/LaunchAgents/app.mason.host-update.plist',
+      ),
+    )
+    assert(!has('worker', '/Library/LaunchDaemons/app.mason.host-update.plist'))
+    assert(!has('host', '/etc/systemd/system/mason-host-update.path'))
+    assert(
+      !hasUpdater(
+        'host',
+        only('/Library/LaunchDaemons/app.mason.host-update.plist'),
+        'linux',
+      ),
+    )
+  })
+
+  it('U13 the remedy is the node’s own install command, quoted for a shell', () => {
+    const args = [
+      '--port',
+      '9200',
+      '--web-cert',
+      "/Users/ada/My Certs/it's.pem",
+      '--web-plain',
+    ]
+    const command = reinstallCommand({
+      role: 'host',
+      user: 'ada',
+      data: '/Users/ada/.mason',
+      serviceArgs: args,
+    })
+    assert.equal(
+      command,
+      "sudo masond host --install --user ada --data /Users/ada/.mason --port 9200 --web-cert '/Users/ada/My Certs/it'\\''s.pem' --web-plain",
+    )
+    // A shell reads the words back, and they are the same service.
+    const words = execFileSync(
+      '/bin/sh',
+      ['-c', `sudo() { printf '%s\\0' "$@"; }; ${command}`],
+      { encoding: 'utf8' },
+    )
+      .split('\0')
+      .slice(0, -1)
+    assert.deepEqual(words.slice(0, 2), ['masond', 'host'])
+    const parsed = parseRoleCommand('host', words.slice(2))
+    assert(parsed.install)
+    assert.equal(parsed.user, 'ada')
+    assert.equal(parsed.dataFlag, '/Users/ada/.mason')
+    assert.deepEqual([...parsed.serviceArgs].sort(), [...args].sort())
+    // A service never runs as root: one in root's terminal names no user.
+    assert.equal(
+      reinstallCommand({
+        role: 'worker',
+        user: 'root',
+        data: '/root/.mason',
+        serviceArgs: [],
+      }),
+      'sudo masond worker --install --data /root/.mason',
     )
   })
 })
