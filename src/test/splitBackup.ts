@@ -4,6 +4,7 @@ import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -11,13 +12,15 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { open, parseBackupKey } from '../master/backup.js'
+import { open, parseBackupKey, seal } from '../master/backup.js'
 import {
   assembleParts,
   decodeManifest,
+  encodeManifest,
   filesDigest,
   MANIFEST_FILE,
   splitSnapshot,
+  type BackupPart,
 } from '../master/backupParts.js'
 
 /** Seals a file as versions before the compressed ones did. */
@@ -41,7 +44,7 @@ const flat = (name: string): string =>
 /**
  * A backup branch written file by file, for restores of what a running
  * `Backups` would not write: the files of earlier versions, whole or split,
- * a branch with both layouts, and damaged backups. Each `commit()` pushes the work tree.
+ * commits at any time, and damaged backups. Each `commit()` pushes the work tree.
  */
 export class BackupBranch {
   /** The work tree: change its files to damage a backup. */
@@ -64,10 +67,13 @@ export class BackupBranch {
     this.git('-C', this.bare, 'config', 'uploadpack.allowFilter', 'true')
   }
   git(...args: string[]): string {
+    return this.run({}, ...args)
+  }
+  private run(env: NodeJS.ProcessEnv, ...args: string[]): string {
     return execFileSync('git', args, {
       cwd: this.work,
       encoding: 'utf8',
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim()
   }
@@ -101,43 +107,58 @@ export class BackupBranch {
   }
 
   /**
-   * Writes a backup as Mason 2.14 did, in each of `places` (`latest`,
-   * `daily/YYYY-MM-DD`): parts sealed as version 1 at flat paths, and a
-   * manifest of format 1 that lists them. Returns the parts' paths.
+   * Writes a backup in each of `places`: in a directory (`latest`,
+   * `daily/YYYY-MM-DD`) as Mason 2.14 did, with parts sealed as version 1 at
+   * flat paths and a manifest of format 1 that lists them; at the root
+   * (`''`) as this version does, in place of everything the branch held.
+   * Returns the parts' paths, of the last place.
    */
   async split(
     db: DatabaseSync,
     createdAt: number,
     ...places: string[]
   ): Promise<string[]> {
-    const files = new Map<string, Buffer>()
-    const parts: Array<{ path: string; table: string | null; sha256: string }> =
-      []
+    const parts: BackupPart[] = []
     await this.snapshot(db, createdAt, async (file) => {
-      for await (const part of splitSnapshot(file, this.key)) {
-        const sealed = sealV1(this.key, part.plain)
-        const name = flat(part.path)
-        files.set(name, sealed)
-        parts.push({
-          path: name,
-          table: /^tables\/(\w+)/.exec(name)?.[1] ?? null,
-          sha256: createHash('sha256').update(sealed).digest('hex'),
-        })
-      }
+      for await (const part of splitSnapshot(file, this.key)) parts.push(part)
     })
-    files.set(
-      MANIFEST_FILE,
-      sealV1(
-        this.key,
-        Buffer.from(JSON.stringify({ format: 1, createdAt, parts })),
-      ),
-    )
+    let written: string[] = []
     for (const place of places) {
-      rmSync(path.join(this.work, place), { recursive: true, force: true })
-      for (const [name, bytes] of files)
+      const old = place !== ''
+      const sealed = parts.map((part) => ({
+        path: old ? flat(part.path) : part.path,
+        bytes: (old ? sealV1 : seal)(this.key, part.plain),
+      }))
+      const listed = sealed.map(({ path: name, bytes }) => ({
+        path: name,
+        table: /^tables\/(\w+)/.exec(name)?.[1] ?? null,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      }))
+      if (old)
+        rmSync(path.join(this.work, place), { recursive: true, force: true })
+      else
+        for (const name of readdirSync(this.work))
+          if (name !== '.git')
+            rmSync(path.join(this.work, name), { recursive: true })
+      for (const { path: name, bytes } of sealed)
         this.write(path.join(place, name), bytes)
+      this.write(
+        path.join(place, MANIFEST_FILE),
+        old
+          ? sealV1(
+              this.key,
+              Buffer.from(
+                JSON.stringify({ format: 1, createdAt, parts: listed }),
+              ),
+            )
+          : seal(
+              this.key,
+              encodeManifest({ createdAt, sha256: filesDigest(listed) }),
+            ),
+      )
+      written = listed.map((part) => part.path)
     }
-    return parts.map((part) => part.path)
+    return written
   }
 
   /** Writes a backup as one file at each of `places` (`latest.enc`, `daily/YYYY-MM-DD.enc`). */
@@ -158,10 +179,15 @@ export class BackupBranch {
     writeFileSync(file, bytes)
   }
 
-  /** Commits the work tree and pushes it; returns the branch's new head. */
-  commit(email = this.email): string {
+  /** Commits the work tree, at the time `at`, and pushes it; returns the branch's new head. */
+  commit({
+    at = Date.now(),
+    email = this.email,
+  }: { at?: number; email?: string } = {}): string {
     this.git('add', '-A')
-    this.git(
+    const date = `${Math.floor(at / 1000)} +0000`
+    this.run(
+      { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
       '-c',
       'user.name=Mason master',
       '-c',

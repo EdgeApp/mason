@@ -14,6 +14,7 @@ import {
 import { COPIED_MS, CopyField } from './CopyField.js'
 import {
   CheckboxInput,
+  DateInput,
   SelectInput,
   StepperInput,
   TextAreaInput,
@@ -130,6 +131,27 @@ describe('The form fields', () => {
     rerender(draw())
     assert.equal(document.querySelector('.m-field__error'), null)
     assert.equal(input.getAttribute('aria-describedby'), null)
+  })
+
+  it('draws a date, or a time when asked, with its error, and reports the choice', () => {
+    const values: string[] = []
+    const common = {
+      value: '',
+      onChange: (value: string): void => void values.push(value),
+    }
+    render(
+      <>
+        <DateInput {...common} label="Day" error="Choose it" />
+        <DateInput {...common} label="Minute" type="time" />
+      </>,
+    )
+    const day = screen.getByLabelText('Day') as HTMLInputElement
+    const minute = screen.getByLabelText('Minute') as HTMLInputElement
+    assert.deepEqual([day.type, minute.type], ['date', 'time'])
+    assert.equal(day.getAttribute('aria-invalid'), 'true')
+    fireEvent.change(day, { target: { value: '2026-12-24' } })
+    fireEvent.change(minute, { target: { value: '14:22' } })
+    assert.deepEqual(values, ['2026-12-24', '14:22'])
   })
 
   it('draws a select with its options, help and error, and reports the choice', () => {

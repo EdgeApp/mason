@@ -379,6 +379,9 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-field__help { font-size: 0.8125rem; color: var(--m-text-secondary); margin: 0; }
 .m-field__error { font-size: 0.8125rem; color: var(--m-danger-text); margin: 0; display: flex; gap: var(--m-space-2); align-items: flex-start; }
 .m-field__error .m-icon { font-size: 1rem; margin-top: 1px; }
+/* A Reveal clips at its row's edges: the focus ring of a failure in one is
+   drawn inside the row, whole. */
+.m-grow .m-field__error:focus-visible { outline-offset: -2px; }
 .m-input, .m-select, .m-textarea { width: 100%; min-height: var(--m-control-md); padding: 0 var(--m-space-4); border-radius: var(--m-radius-md); border: 1px solid var(--m-border-control); background: var(--m-surface-sunken); color: var(--m-text); font-size: 0.9375rem; transition: border-color var(--m-dur-fast), box-shadow var(--m-dur-fast); }
 .m-textarea { padding: var(--m-space-3) var(--m-space-4); min-height: 7rem; line-height: 1.5; resize: vertical; }
 .m-textarea--mono, .m-input--mono { font-family: var(--m-font-mono); font-size: 0.8125rem; }

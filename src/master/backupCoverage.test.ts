@@ -899,21 +899,13 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(master.backups.status().lastUnchanged!.commit, pushed)
     })
 
-    it('U13.22f restoreBackup --date falls back to the newest earlier daily snapshot', async () => {
+    it('U13.22f restoreBackup takes each day’s own commit, and a quiet day’s from the newest before it', async () => {
       const master = c.master.master!
       const db = master.database.db
-      const daily = (): string[] =>
-        execFileSync(
-          'git',
-          ['--git-dir', bare, 'ls-tree', '--name-only', 'backups', 'daily/'],
-          { encoding: 'utf8' },
-        )
-          .split('\n')
-          .filter((line) => line !== '')
-          .sort()
-      const earlier = daily()
-      const quiet = earlier.at(-1)!
-      // Three days later a change pushes the next daily snapshot.
+      const quiet = master.backups.status().lastSuccess!
+      const sourceOf = (at: number, commit: string): string =>
+        `${new Date(Math.floor(at / 1000) * 1000).toISOString()} (${commit.slice(0, 8)})`
+      // Three days later a change pushes the next backup.
       clock += 3 * 24 * 3_600_000
       const dayOf = (time: number): string =>
         new Date(time).toISOString().slice(0, 10)
@@ -922,7 +914,6 @@ describe('Backup coverage of the 1.x master schema', function () {
       ).run()
       const status = await master.backups.backup()
       assert.equal(status.lastSuccess!.at, clock, JSON.stringify(status))
-      assert.deepEqual(daily(), [...earlier, `daily/${dayOf(clock)}`])
       const target = path.join(c.root, 'dated.sqlite')
       const restore = async (
         date: string,
@@ -951,17 +942,16 @@ describe('Backup coverage of the 1.x master schema', function () {
           restored.close()
         }
       }
-      // The day before the change has no file: the quiet days' snapshot holds it.
+      // The day before the change has no backup: the quiet days' last holds it.
       assert.deepEqual(await restore(dayOf(clock - 24 * 3_600_000)), {
-        source: quiet,
+        source: sourceOf(quiet.at, quiet.commit),
         marked: false,
       })
       assert.deepEqual(await restore(dayOf(clock)), {
-        source: `daily/${dayOf(clock)}`,
+        source: sourceOf(clock, status.lastSuccess!.commit),
         marked: true,
       })
-      const first = earlier[0]!.slice('daily/'.length, 'daily/'.length + 10)
-      const before = dayOf(Date.parse(first) - 24 * 3_600_000)
+      const before = '2020-01-01'
       await assert.rejects(
         restore(before),
         new RegExp(`No backup on or before ${before}`),

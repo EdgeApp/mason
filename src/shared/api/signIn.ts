@@ -41,17 +41,16 @@ export interface RestoreRequest {
   repository: string
   /** The backup key file's text. */
   key: string
-  /** The latest backup on or before this day (`YYYY-MM-DD`). */
+  /**
+   * The newest backup at or before this day (`YYYY-MM-DD`) or time
+   * (`2026-12-24T10:30`), in UTC unless it has an offset.
+   */
   date?: string
 }
 
 /** What `POST /api/setup/restore` answers (202) before the master starts again. */
 export interface RestoreReply {
-  /**
-   * The bad backup it passed over, as `latest.enc`, and why. The one it
-   * restored instead may be the older.
-   */
-  passedOver?: { source: string; reason: string }
+  restart: true
 }
 
 /** `POST /auth/invite/lookup`: whom an invitation's token is for. */
@@ -83,7 +82,7 @@ export const asInvitationLookup = asObject<InvitationLookup>({
 })
 
 export const asRestoreReply = asObject<RestoreReply>({
-  passedOver: asOptional(asObject({ source: asString, reason: asString })),
+  restart: asValue(true),
 })
 
 /** `POST /auth/invite` answers only that it worked. */

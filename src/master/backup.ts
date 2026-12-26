@@ -28,7 +28,6 @@ import {
   encodeManifest,
   filesDigest,
   integrityError,
-  isBadBackup,
   MANIFEST_FILE,
   runDigest,
   splitSnapshot,
@@ -270,13 +269,18 @@ const gitVerb = (args: string[]): string =>
   args.find((arg) => /^[a-z][a-z-]*$/.test(arg)) ?? ''
 /**
  * Minutes a git run may take. A transfer grows with the backups (a new
- * backup repository fetches the month's history), and its stalls are caught
+ * backup repository fetches the month's history, and a restore's `read-tree`
+ * and `checkout` fetch the files they write), and its stalls are caught
  * by ssh keep-alives and the HTTP low-speed limit, so it gets an hour; the
  * rest are local and get ten minutes. Either way a run that hangs cannot
  * hold the backup queue, and every secret change in it, for good.
  */
 export const gitMinutes = (args: string[]): number =>
-  ['fetch', 'push', 'clone', 'ls-remote'].includes(gitVerb(args)) ? 60 : 10
+  ['fetch', 'push', 'clone', 'ls-remote', 'read-tree', 'checkout'].includes(
+    gitVerb(args),
+  )
+    ? 60
+    : 10
 /** `git`, with a run its timeout killed reported as timed out. */
 const timed =
   (git: Git): Git =>
@@ -1756,60 +1760,130 @@ export class Backups {
   }
 }
 
+/** A restore's time: a day, or a date and time; without an offset it is UTC. */
+const RESTORE_TIME =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ]((?:[01]\d|2[0-3]):[0-5]\d)(?::([0-5]\d)(?:\.\d+)?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?$/
 /**
- * The backup to restore, of those at the clone's head: the newest, or with a
- * date the newest day on or before it. Each is a directory of parts
- * (`latest`, `daily/YYYY-MM-DD`) or one file with the whole database
- * (`latest.enc`, `daily/YYYY-MM-DD.enc`). Both are named where the branch
- * has both: a master older than the parts writes its file and leaves the
- * directory, so only their times tell which is the later.
+ * Reads a restore's time as the end of what it names: of the day, of the
+ * minute, or of the second, which a commit's time is recorded to.
  */
-async function backupSources(
-  g: (...args: string[]) => Promise<string>,
-  date: string | undefined,
-): Promise<{ directory?: string; whole?: string }> {
-  const names = (
-    await g(
-      'ls-tree',
-      '--name-only',
-      'HEAD',
-      '--',
-      'latest',
-      'latest.enc',
-      'daily/',
+export function restoreTime(text: string): number {
+  const [, day, minute = '23:59', second = '59', zone = 'Z'] =
+    RESTORE_TIME.exec(text) ?? []
+  const midnight = Date.parse(`${day}T00:00:00Z`)
+  // A day its month lacks may parse as one of the next month.
+  if (Number.isNaN(midnight) || dayOf(midnight) !== day)
+    throw new Error(
+      'The date is YYYY-MM-DD, or a time such as 2026-12-24T10:30Z',
     )
-  ).split('\n')
-  let name = 'latest'
-  if (date != null) {
-    // A day with no change has no backup: the newest earlier one holds it.
-    const day = names
-      .map((entry) => DAILY.exec(entry)?.[1])
-      .filter((day) => day != null && day <= date)
-      .sort()
-      .at(-1)
-    if (day == null) throw new Error(`No backup on or before ${date}`)
-    name = `daily/${day}`
-  }
-  const [directory, whole] = [name, `${name}.enc`].map((entry) =>
-    names.includes(entry) ? entry : undefined,
-  )
-  if (directory == null && whole == null)
-    throw new Error('The backup branch has no backup')
-  return { directory, whole }
+  return Date.parse(`${day}T${minute}:${second}.999${zone}`)
 }
 
-/** When the whole-file backup `file` started: its own run is its newest. */
-function wholeFileTime(file: string): number {
-  const db = new DatabaseSync(file, { readOnly: true })
-  try {
-    const run = db
-      .prepare('SELECT started_at FROM backup_runs ORDER BY id DESC LIMIT 1')
-      .get()
-    return Number(run?.started_at ?? 0)
-  } finally {
-    db.close()
+/**
+ * The oldest time asked of git, in seconds: it reads a smaller number as a
+ * date rather than as seconds. No backup is this old.
+ */
+const GIT_OLDEST = 100_000_000
+
+/** A backup in a commit of the branch. */
+interface FoundBackup {
+  commit: string
+  /** What the administrator is told was restored: its time or day, and its commit. */
+  source: string
+  /** Its directory in the commit, `''` for the root, or its one file (`….enc`). */
+  place: string
+}
+
+/**
+ * The newest backup of a shallow clone's branch or, with a time, the newest
+ * at or before it: only the commits from that time on, and the one before
+ * them, are fetched. Where the clock stepped back, the later in the history
+ * is the newer. A branch that starts later than the time may still hold it:
+ * a master before this layout began each month with one commit that carried
+ * the days before it in `daily/`.
+ */
+async function findBackup(
+  g: (...args: string[]) => Promise<string>,
+  time: number | undefined,
+  filter: readonly string[],
+): Promise<FoundBackup> {
+  const read = async (
+    name: string,
+  ): Promise<{ commit: string; time: number }> => {
+    const [commit, seconds] = (await g('log', '-1', '--format=%H %ct', name))
+      .trim()
+      .split(' ')
+    return { commit: commit!, time: Number(seconds) * 1000 }
+  }
+  let found = await read('HEAD')
+  if (time != null && found.time > time) {
+    const seconds = Math.max(GIT_OLDEST, Math.floor(time / 1000))
+    for (const reach of [`--shallow-since=${seconds}`, '--deepen=1'])
+      await g('fetch', '-q', '--no-tags', reach, ...filter, 'origin')
+    const commit = (
+      await g('rev-list', '-1', `--min-age=${seconds}`, 'HEAD')
+    ).trim()
+    if (commit === '') {
+      const first = await g('rev-list', '--max-parents=0', 'HEAD')
+      return await findDay(
+        g,
+        await read(first.trim().split('\n').at(-1)!),
+        time,
+      )
+    }
+    found = await read(commit)
+  }
+  // Each version removes the earlier ones' files, and leaves the later ones'
+  // when it is rolled back to: the oldest layout is the commit's own.
+  const names = (await g('ls-tree', '--name-only', found.commit)).split('\n')
+  const newest = ['latest.enc', 'latest', MANIFEST_FILE].find((name) =>
+    names.includes(name),
+  )
+  if (newest == null) throw new Error('The backup branch has no backup')
+  return {
+    commit: found.commit,
+    source: `${iso(found.time)} (${found.commit.slice(0, 8)})`,
+    place: newest === MANIFEST_FILE ? '' : newest,
   }
 }
+
+/** The newest day in the first commit's `daily/` that had ended by `time`. */
+async function findDay(
+  g: (...args: string[]) => Promise<string>,
+  first: { commit: string; time: number },
+  time: number,
+): Promise<FoundBackup> {
+  const names = (
+    await g('ls-tree', '--name-only', first.commit, 'daily/')
+  ).split('\n')
+  const days = names
+    .flatMap((name) => DAILY.exec(name)?.[1] ?? [])
+    .sort()
+    .map((day) => ({ day, end: restoreTime(day) }))
+  const day = days.filter(({ end }) => end <= time).at(-1)?.day
+  if (day == null)
+    throw new Error(
+      `No backup on or before ${iso(time)}; the oldest is of ${iso(days[0]?.end ?? first.time)}`,
+    )
+  const place = names.includes(`daily/${day}.enc`)
+    ? `daily/${day}.enc`
+    : `daily/${day}`
+  return {
+    commit: first.commit,
+    source: `${place} (${first.commit.slice(0, 8)})`,
+    place,
+  }
+}
+
+/**
+ * Whether the server refused the commits without their trees, or the trees
+ * and files asked for after them: one that allows `blob:none` alone, or one
+ * reached over git's protocol v0.
+ */
+const refusedFilter = (error: unknown): boolean =>
+  /filter 'tree' not supported|unadvertised object/.test(
+    `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`,
+  )
 
 /** Reads one file of the split backup in `dir`. */
 function partFile(dir: string, name: string): Buffer {
@@ -1856,7 +1930,7 @@ function* openedParts(
  * backup it came from as its last run. The migrations have not run, so it
  * may have any older schema. Returns how many rows the main tables hold.
  *
- * `commit` is the branch's head; `createdAt` is when a split backup
+ * `commit` is the one it was read from; `createdAt` is when a split backup
  * started, and undefined for a whole-file one, which holds its own run.
  */
 function finishRestore(
@@ -1915,28 +1989,11 @@ function finishRestore(
   }
 }
 
-/** A bad backup a restore passed over, and restored the other layout's instead. */
-export interface PassedOver {
-  /** The directory of parts or the whole file, as `latest.enc`. */
-  source: string
-  reason: string
-}
-
-/** What tells an administrator of the backup a restore passed over. */
-export const passedOverNotice = (
-  source: string,
-  passedOver: PassedOver,
-): string =>
-  `Passed over ${passedOver.source}: ${passedOver.reason}. ${source} was restored instead and may be the older of the two.`
-
 /**
- * Rebuilds a master database from its backup: clones the branch, opens the
- * newest backup or, with a date, the newest daily one on or before it with
- * the key, checks the database, and writes it to `target`. `source` names
- * the directory of parts or the whole file it opened. Where the branch has
- * both, the later of those that open is restored, and `passedOver` is the
- * one that did not: tell the administrator, with `passedOverNotice`. A
- * failure that does not show a bad backup ends the restore.
+ * Rebuilds a master database from its backup: finds the branch's newest
+ * backup or, with a `date` (`restoreTime`), the newest at or before it,
+ * opens it with the key whichever version wrote it, checks the database, and
+ * writes it to `target`. `source` names the backup it opened.
  */
 export async function restoreBackup(options: {
   repository: string
@@ -1951,13 +2008,11 @@ export async function restoreBackup(options: {
   file: string
   source: string
   tables: Record<string, number>
-  passedOver?: PassedOver
 }> {
   const key = parseBackupKey(options.key)
   const repository = asRepository(options.repository)
   const branch = asBranch(options.branch ?? 'master')
-  if (options.date != null && !/^\d{4}-\d{2}-\d{2}$/.test(options.date))
-    throw new Error('The date is YYYY-MM-DD')
+  const time = options.date == null ? undefined : restoreTime(options.date)
   const git = timed(options.git ?? realGit)
   privateDirectory(options.scratch)
   const work = mkdtempSync(path.join(options.scratch, 'restore-'))
@@ -1968,112 +2023,65 @@ export async function restoreBackup(options: {
       GIT_TERMINAL_PROMPT: '0',
     }
     const repo = path.join(work, 'repo')
-    await git(
-      [
-        'clone',
-        '-q',
-        '--depth',
-        '1',
-        '--no-checkout',
-        '--branch',
-        branch,
-        '--',
-        repository,
-        'repo',
-      ],
-      { cwd: work, env },
-    )
     const g = async (...args: string[]): Promise<string> =>
       await git(args, { cwd: repo, env })
-    const { directory, whole } = await backupSources(g, options.date)
-    // Only the backup to open is written out, not every day's.
-    await g(
-      'checkout',
-      '-q',
-      'HEAD',
-      '--',
-      ...[directory, whole].filter((name) => name != null),
-    )
-    const commit = (await g('rev-parse', 'HEAD')).trim()
-    const files =
-      directory == null
-        ? []
-        : (await g('ls-files', '-z', '--', `${directory}/`))
-            .split('\0')
-            .filter((name) => name !== '')
-            .map((name) => name.slice(directory.length + 1))
-    const failures: PassedOver[] = []
-    /**
-     * Runs a step of opening `source`. Only a bad backup is passed over:
-     * after any other failure, as a full disk or a backup from a newer
-     * Mason, the restore ends, since the other backup may be the older.
-     */
-    const attempt = <T>(source: string, step: () => T): T | undefined => {
+    /** Clones the branch and writes out the files of the backup to restore. */
+    const fetchFiles = async (...filter: string[]): Promise<FoundBackup> => {
+      rmSync(repo, { recursive: true, force: true })
+      await git(
+        [
+          'clone',
+          '-q',
+          '--depth',
+          '1',
+          '--no-checkout',
+          ...filter,
+          '--branch',
+          branch,
+          '--',
+          repository,
+          'repo',
+        ],
+        { cwd: work, env },
+      )
+      const found = await findBackup(g, time, filter)
+      // A directory's files are fetched together this way; `checkout` would
+      // ask for each by itself.
+      if (found.place.endsWith('.enc'))
+        await g('checkout', '-q', found.commit, '--', found.place)
+      else
+        await g('read-tree', '--reset', '-u', `${found.commit}:${found.place}`)
+      return found
+    }
+    const fetched = async (): Promise<FoundBackup> => {
+      if (time == null) return await fetchFiles()
       try {
-        return step()
+        return await fetchFiles('--filter=tree:0')
       } catch (error) {
-        if (!isBadBackup(error)) throw error
-        failures.push({ source, reason: (error as Error).message })
-        return undefined
+        if (!refusedFilter(error)) throw error
+        return await fetchFiles()
       }
     }
-    const opened: Array<{
-      source: string
-      file: string
-      createdAt: number
-      finish: () => Record<string, number>
-    }> = []
-    if (directory != null)
-      attempt(directory, () => {
-        const parts = path.join(repo, directory)
-        const file = path.join(work, 'parts.sqlite')
-        const { createdAt, sha256 } = decodeManifest(
-          open(key, partFile(parts, MANIFEST_FILE)),
-        )
-        const finish = (): Record<string, number> => {
-          // SQLite would make the file with the process's own mode.
-          writeFileSync(file, '', { mode: 0o600 })
-          assembleParts(openedParts(parts, key, files, sha256), file)
-          return finishRestore(file, commit, createdAt)
-        }
-        opened.push({ source: directory, file, createdAt, finish })
-      })
-    if (whole != null)
-      attempt(whole, () => {
-        const file = path.join(work, 'whole.sqlite')
-        const plain = open(key, readFileSync(path.join(repo, whole)))
-        writeFileSync(file, plain, { mode: 0o600 })
-        plain.fill(0)
-        opened.push({
-          source: whole,
-          file,
-          // Only compared with the directory's.
-          createdAt: directory == null ? 0 : wholeFileTime(file),
-          finish: () => finishRestore(file, commit, undefined),
-        })
-      })
-    // The later first; of two of one time, the directory.
-    opened.sort((a, b) => b.createdAt - a.createdAt)
-    for (const { source, file, finish } of opened) {
-      const tables = attempt(source, finish)
-      if (tables == null) continue
-      renameSync(file, options.target)
-      const [passedOver] = failures
-      return {
-        file: options.target,
-        source,
-        tables,
-        ...(passedOver == null ? {} : { passedOver }),
-      }
+    const { commit, source, place } = await fetched()
+    const file = path.join(work, 'restored.sqlite')
+    // SQLite would make the file with the process's own mode.
+    writeFileSync(file, '', { mode: 0o600 })
+    let createdAt: number | undefined
+    if (place.endsWith('.enc')) {
+      const plain = open(key, readFileSync(path.join(repo, place)))
+      writeFileSync(file, plain)
+      plain.fill(0)
+    } else {
+      const manifest = decodeManifest(open(key, partFile(repo, MANIFEST_FILE)))
+      createdAt = manifest.createdAt
+      const files = (await g('ls-files', '-z'))
+        .split('\0')
+        .filter((name) => name !== '')
+      assembleParts(openedParts(repo, key, files, manifest.sha256), file)
     }
-    const reasons = new Set(failures.map(({ reason }) => reason))
-    throw new Error(
-      reasons.size === 1
-        ? failures[0]!.reason
-        : failures
-            .map(({ source, reason }) => `${source}: ${reason}`)
-            .join('; '),
-    )
+    const tables = finishRestore(file, commit, createdAt)
+    renameSync(file, options.target)
+    return { file: options.target, source, tables }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
