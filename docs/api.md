@@ -3251,7 +3251,8 @@ the branch's first commit takes the newest day in that commit's `daily/` whose
 backup was made by then; with none, the answer names the oldest there is. The
 master's log and `mason setup --restore` name the backup they restored, as
 `2026-12-24T10:31:05.000Z (1a2b3c4d)`: its commit's time and first eight
-digits. The first-run page asks for the date and time in the browser's zone.
+digits. The first-run page asks for the date and time in the browser's zone;
+a time that comes twice as the clocks go back is the second.
 
 A damaged backup, or one under another key, is refused with the reason and
 nothing is restored: an earlier one is a `date` away. When the time falls
