@@ -27,7 +27,7 @@ import {
 } from '../node/dataDir.js'
 import { clearSetupCode } from '../node/identity.js'
 import { recordMasterWorker } from '../node/masterWorker.js'
-import { claimRole } from '../node/serve.js'
+import { claimRole, privateScratch } from '../node/serve.js'
 import { asUsername, createFirstAdmin } from './setup.js'
 
 export interface SetupIO {
@@ -194,7 +194,8 @@ async function restoreCommand(
       ...(branch == null ? {} : { branch }),
       ...(date == null ? {} : { date }),
       target: path.join(dir, PENDING_RESTORE),
-      scratch: path.join(dir, 'scratch'),
+      // The master's own, which it clears of a cut-off restore at its start.
+      scratch: privateScratch(dir),
     })
     let started = ''
     applyPendingRestore(dir, (line) => {

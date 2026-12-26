@@ -2299,7 +2299,8 @@ refused: nothing is pushed to it. When those 5 commits do not reach the last
 head the master pushed or saw, as after a restore, it fetches every commit,
 without files or listings (`--filter=tree:0`), once. A `backup-repo` clone an
 older master left in the data directory is deleted, and so are work
-directories and clones a master that stopped mid-backup left in scratch.
+directories and clones a master that stopped mid-backup, or a restore that was
+cut off, left in scratch.
 
 The repository should allow partial clone, as GitHub does; a self-hosted bare
 repository needs `git config uploadpack.allowFilter true`. Without it each
