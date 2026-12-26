@@ -438,7 +438,10 @@ func TestViewport_CapturesKeepThePagesLayout(t *testing.T) {
 		other := otherSession(t, d, d.page)
 		resizeAs(t, other, 1200, 800, 1, false)
 		anyStep(t, d)
-		win := d.tabs[d.page.TargetID].window
+		win, err := windowSize(d.page)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, tc := range []struct {
 			path          string
 			wider, higher int

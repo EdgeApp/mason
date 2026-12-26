@@ -99,6 +99,7 @@ type viewReading struct {
 	W, H             int      // the viewport, scrollbars included
 	points           pageSize // the same in the CSS pixels input and element bounds use
 	outerW, outerH   int
+	window           pageSize // the real window's outer size, read when outerW and outerH are the page's own, else zero
 	ratio            float64
 	screenW, screenH int
 	orientation      proto.EmulationScreenOrientation
@@ -128,7 +129,6 @@ type tabView struct {
 	tried   *viewport    // the metrics last given to the browser, answered or not
 	refused *refusal     // a resize the page did not take in time, to be undone
 	restore bool         // a capture did not put sent back
-	window  pageSize     // the real window's outer size, zero until known
 	sized   bool         // the driver gave it the session's own viewport once: false on a window the page opened
 	heldIn  heldIn       // where an adopted size was last seen held by its client
 }
@@ -282,8 +282,17 @@ func readViewOnce(p *rod.Page) (viewReading, error) {
 		return viewReading{}, err
 	}
 	r, err := parseView(res)
+	if err != nil {
+		return r, err
+	}
 	r.display = display
-	return r, err
+	if r.size() == (pageSize{r.outerW, r.outerH}) {
+		// isMobile then needs the window's size as it is now.
+		if r.window, err = windowSize(p); err != nil {
+			r.window = pageSize{}
+		}
+	}
+	return r, p.GetContext().Err()
 }
 
 // viewScales is the browser's zoom of a page, and the pixel ratio of the
@@ -376,15 +385,13 @@ func (r viewReading) at(v viewport) bool {
 
 // isMobile reports whether the page r was read from has a mobile layout,
 // from its outer size: a mobile page's is the emulated size, any other's
-// the real window's, which is noted. A page exactly as large as its window
-// cannot tell: it is what this driver last sent it.
+// the real window's. A page exactly as large as its window cannot tell: it is
+// what this driver last sent it.
 func (tab *tabView) isMobile(r viewReading) bool {
-	outer := pageSize{r.outerW, r.outerH}
-	if outer != r.size() {
-		tab.window = outer
+	if r.size() != (pageSize{r.outerW, r.outerH}) {
 		return false
 	}
-	if tab.window != (pageSize{}) && r.size() != tab.window {
+	if r.window != (pageSize{}) && r.window != r.size() {
 		return true
 	}
 	return tab.sent != nil && r.at(tab.sent.viewport) && tab.sent.Mobile
@@ -524,7 +531,7 @@ func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r view
 				return r, heldByOther, nil
 			}
 			if wasAt {
-				if at, err := d.atWindowsSize(ctx, page, tab, r); err != nil {
+				if at, err := atWindowsSize(ctx, page, tab, r); err != nil {
 					return r, heldByOther, err
 				} else if !at {
 					return r, heldByOther, nil
@@ -550,8 +557,8 @@ func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r view
 // has no room for is not. For any other, this session's metrics are taken off:
 // the browser's view then is at the window's size, whoever holds the page. A
 // caller that finds the page held sends it its size again. followMu is held.
-func (d *Driver) atWindowsSize(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (bool, error) {
-	window, err := d.windowSize(ctx, page)
+func atWindowsSize(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (bool, error) {
+	window, err := windowSize(page.Context(ctx))
 	if err != nil {
 		return false, err
 	}
@@ -569,11 +576,11 @@ func (d *Driver) atWindowsSize(ctx context.Context, page *rod.Page, tab *tabView
 // browser's view, which that client had sized, is then not at r. The view
 // leaves r also when the window is resized, so a page in one that was is not
 // judged here. followMu is held.
-func (d *Driver) letGoBefore(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (viewReading, bool, error) {
+func letGoBefore(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (viewReading, bool, error) {
 	if r.doc == tab.heldIn.doc {
 		return r, false, nil
 	}
-	window, err := d.windowSize(ctx, page)
+	window, err := windowSize(page.Context(ctx))
 	if err != nil {
 		return r, false, err
 	}
@@ -602,7 +609,7 @@ func (d *Driver) letGoBefore(ctx context.Context, page *rod.Page, tab *tabView, 
 }
 
 // tabOf is page's tabView, made on first use. followMu is held.
-func (d *Driver) tabOf(ctx context.Context, page *rod.Page) *tabView {
+func (d *Driver) tabOf(page *rod.Page) *tabView {
 	if d.tabs == nil {
 		d.tabs = map[proto.TargetTargetID]*tabView{}
 	}
@@ -611,18 +618,13 @@ func (d *Driver) tabOf(ctx context.Context, page *rod.Page) *tabView {
 		tab = &tabView{}
 		d.tabs[page.TargetID] = tab
 	}
-	if tab.window == (pageSize{}) {
-		if w, err := d.windowSize(ctx, page); err == nil {
-			tab.window = w
-		}
-	}
 	return tab
 }
 
 // windowSize is the outer size of page's real window, whatever a client
 // emulates. The browser answers it, not the page.
-func (d *Driver) windowSize(ctx context.Context, page *rod.Page) (pageSize, error) {
-	res, err := proto.BrowserGetWindowForTarget{TargetID: page.TargetID}.Call(d.browser.Context(ctx))
+func windowSize(page *rod.Page) (pageSize, error) {
+	res, err := proto.BrowserGetWindowForTarget{TargetID: page.TargetID}.Call(page.Browser().Context(page.GetContext()))
 	if err != nil {
 		return pageSize{}, err
 	}
@@ -743,7 +745,7 @@ func (d *Driver) sizeNewTab(page *rod.Page) error {
 		return err
 	}
 	defer d.unlockFollow()
-	tab := d.tabOf(page.GetContext(), page)
+	tab := d.tabOf(page)
 	tab.sized = true
 	return tab.send(page.GetContext(), page, sentMetrics{viewport: d.own}, false)
 }
@@ -786,7 +788,7 @@ func (d *Driver) followViewport(ctx context.Context, page *rod.Page) error {
 
 // followLocked is followViewport with followMu held.
 func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
-	tab := d.tabOf(ctx, page)
+	tab := d.tabOf(page)
 	if tab.restore {
 		if err := tab.putBack(ctx, page); err != nil {
 			return err
@@ -803,7 +805,7 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	}
 	by, gone := heldByUs, false
 	if tab.adopted && tab.asSent(r) {
-		r, gone, err = d.letGoBefore(ctx, page, tab, r)
+		r, gone, err = letGoBefore(ctx, page, tab, r)
 	}
 	switch {
 	case err != nil:
@@ -830,7 +832,7 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 			return err
 		}
 		tab.heldIn = heldIn{doc: r.doc}
-		tab.heldIn.window, err = d.windowSize(ctx, page)
+		tab.heldIn.window, err = windowSize(page.Context(ctx))
 		return err
 	}
 	if by == heldByUs && (!tab.sized || tab.adopted || tab.sent.viewport == d.own) {
@@ -1038,7 +1040,7 @@ func (d *Driver) setOwn(v viewport) (err error) {
 		return err
 	}
 	defer d.unlockFollow()
-	tab := d.tabOf(ctx, page)
+	tab := d.tabOf(page)
 	before := heldMetrics{tab.sent, tab.adopted}
 	defer func() {
 		if err != nil {
@@ -1091,7 +1093,7 @@ func (d *Driver) withContentLayout(page *rod.Page, fn func() error) error {
 	if err != nil {
 		return err
 	}
-	tab := d.tabOf(page.GetContext(), page)
+	tab := d.tabOf(page)
 	if d.openDialog(page) == nil {
 		ctx, cancel := context.WithTimeout(page.GetContext(), viewportReadWait)
 		defer cancel()

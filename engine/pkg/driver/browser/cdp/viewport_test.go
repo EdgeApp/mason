@@ -446,6 +446,28 @@ func TestFollowViewport_TheWindowsOwnSize(t *testing.T) {
 	}
 }
 
+// A window resized to its page's size does not make the page a mobile one.
+func TestFollowViewport_AWindowResizedToItsPage(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, viewport{W: 1280, H: 800})
+	d.follow(d.page, time.Second)
+	f.with(func() { f.win = pageSize{1280, 800} })
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	// Another client resizes both.
+	f.with(func() { f.win = pageSize{1440, 900} })
+	f.other(&fakeMetrics{W: 1440, H: 900, Ratio: 1})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "set 1440x900 r1 mfalse")
+	// A mobile page stays one while its window leaves its size.
+	f = &fakeView{win: pageSize{390, 844}}
+	d = viewDriver(t, f, phone)
+	f.with(func() { f.win = pageSize{756, 556} })
+	f.other(&fakeMetrics{390, 844, 1, true})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "set 390x844 r1 mtrue")
+}
+
 // F13: a page that does not answer, and metrics the browser refuses, leave
 // the step to run with the last view.
 func TestFollowViewport_NeverFailsAStep(t *testing.T) {
