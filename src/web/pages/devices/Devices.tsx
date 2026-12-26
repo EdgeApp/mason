@@ -8,6 +8,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -230,6 +231,13 @@ function DeviceCard({
   const [name, setName] = useState(device.name)
   const [wrong, setWrong] = useState<string>()
   const renameRef = useRef<HTMLButtonElement>(null)
+  const renamed = useRef(false)
+  // Once the button is back, never before: a timer can run ahead of the render.
+  useLayoutEffect(() => {
+    if (editing || !renamed.current) return
+    renamed.current = false
+    renameRef.current?.focus()
+  }, [editing])
   const titleId = `device-${device.id}-title`
   const save = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
@@ -240,8 +248,8 @@ function DeviceCard({
     }
     setWrong(undefined)
     if (await onAction('rename', trimmed)) {
+      renamed.current = true
       setEditing(false)
-      setTimeout(() => renameRef.current?.focus(), 0)
     }
   }
   return (
