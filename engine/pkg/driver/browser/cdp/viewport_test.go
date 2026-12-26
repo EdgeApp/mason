@@ -31,6 +31,9 @@ type fakeMetrics struct {
 // fakeView is a browser with one page in a win window whose frame is frame:
 // the last metrics win, clearing drops the page to its window's content
 // size, and metrics equal to the last ones this session sent are skipped.
+// The browser's view of the page has the size of the last metrics, of the
+// last setVisibleSize or of the window's content; a page without metrics has
+// the view's size, unless it is still, when it keeps the one it had first.
 type fakeView struct {
 	mu       sync.Mutex
 	events   chan *rodcdp.Event
@@ -38,6 +41,11 @@ type fakeView struct {
 	frame    pageSize
 	force    *fakeMetrics // in force, whoever set it
 	last     *fakeMetrics // what this driver's session last sent
+	seen     pageSize     // the view's size, zero for the window's content
+	still    pageSize     // the size of a page that draws nothing, zero for one that draws
+	nudged   int          // the setVisibleSize calls
+	zoom     float64      // the browser's zoom, 0 for none
+	display  float64      // the display's pixel ratio, 0 for 1
 	calls    []string
 	silent   bool          // the page does not answer a read
 	refuse   error         // the answer to metrics
@@ -49,6 +57,30 @@ type fakeView struct {
 	pending  *fakeMetrics  // in force once the page is free
 	page     []any         // the page's whole answer to a read, when set
 	between  []fakeMetrics // shown one read each once metrics are cleared
+	lost     int           // metrics this high are taken and never answered
+}
+
+// view is the size of the browser's view. mu is held.
+func (f *fakeView) view() pageSize {
+	if f.seen != (pageSize{}) {
+		return f.seen
+	}
+	return pageSize{f.win.w - f.frame.w, f.win.h - f.frame.h}
+}
+
+// hold puts m in force, or none. mu is held.
+func (f *fakeView) hold(m *fakeMetrics) {
+	f.force, f.seen = m, pageSize{}
+	if m != nil {
+		f.seen = pageSize{m.W, m.H}
+	}
+}
+
+func or1(n float64) float64 {
+	if n == 0 {
+		return 1
+	}
+	return n
 }
 
 func (f *fakeView) Event() <-chan *rodcdp.Event { return f.events }
@@ -60,7 +92,19 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch method {
+	case "Page.createIsolatedWorld":
+		return []byte(`{"executionContextId":7}`), nil
 	case "Runtime.evaluate":
+		raw, _ := json.Marshal(params)
+		if !strings.Contains(string(raw), `"contextId":7`) {
+			return nil, errors.New("the page was read in its own world")
+		}
+		answer := func(v any) ([]byte, error) {
+			return json.Marshal(map[string]any{"result": map[string]any{"type": "object", "value": v}})
+		}
+		if strings.Contains(string(raw), "requestAnimationFrame") {
+			return answer(f.still == pageSize{})
+		}
 		f.calls = append(f.calls, "read")
 		if f.reads != nil {
 			select {
@@ -75,23 +119,53 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 			return nil, ctx.Err()
 		}
 		if f.page != nil {
-			return json.Marshal(map[string]any{"result": map[string]any{"type": "object", "value": f.page}})
+			return answer(f.page)
 		}
-		w, h, ow, oh, ratio := f.win.w-f.frame.w, f.win.h-f.frame.h, f.win.w, f.win.h, 1.0
+		size, ow, oh, ratio := f.view(), f.win.w, f.win.h, or1(f.display)
+		if f.still != (pageSize{}) {
+			size = f.still
+		}
 		m := f.force
 		if m == nil && len(f.between) > 0 {
 			m, f.between = &f.between[0], f.between[1:]
 		}
 		if m != nil {
-			w, h = m.W, m.H
+			size = pageSize{m.W, m.H}
 			if m.Ratio > 0 {
 				ratio = m.Ratio
 			}
 			if m.Mobile {
-				ow, oh = w, h
+				ow, oh = m.W, m.H
 			}
 		}
-		return json.Marshal(map[string]any{"result": map[string]any{"type": "object", "value": []any{w, h, ow, oh, ratio, w, h, 1, 800, 600, "landscape-primary", 0, false}}})
+		w, h, z := size.w, size.h, or1(f.zoom)
+		inner := func(n int) int { return int(float64(n) / z) }
+		return answer([]any{w, h, ow, oh, ratio, float64(w) / z, float64(h) / z, z, 800, 600, "landscape-primary", 0, false, inner(w), inner(h), false})
+	case "Emulation.setVisibleSize":
+		raw, _ := json.Marshal(params)
+		var m fakeMetrics
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		f.nudged++
+		f.seen = pageSize{m.W, m.H}
+	case "Input.synthesizeTapGesture":
+		raw, _ := json.Marshal(params)
+		var at struct {
+			X, Y              float64
+			GestureSourceType string
+		}
+		if err := json.Unmarshal(raw, &at); err != nil {
+			return nil, err
+		}
+		if v := f.view(); at.X*or1(f.zoom) >= float64(v.w) || at.Y*or1(f.zoom) >= float64(v.h) {
+			return nil, &rodcdp.Error{Code: -32602, Message: "Position out of bounds"}
+		}
+		if at.GestureSourceType != "none" {
+			f.calls = append(f.calls, "tap")
+			return []byte(`{}`), nil
+		}
+		return nil, &rodcdp.Error{Code: -32602, Message: "Unknown gestureSourceType"}
 	case "Emulation.setDeviceMetricsOverride":
 		raw, _ := json.Marshal(params)
 		var m fakeMetrics
@@ -107,20 +181,26 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 			return f.unanswered(ctx)
 		}
 		if !f.stubborn && (f.last == nil || *f.last != m) {
-			f.force = &m
+			f.hold(&m)
 		}
 		f.last = &m
+		if m.H == f.lost {
+			return f.unanswered(ctx)
+		}
 	case "Emulation.clearDeviceMetricsOverride":
 		f.calls = append(f.calls, "clear")
 		if f.busy {
 			f.pending = nil
 			return f.unanswered(ctx)
 		}
-		f.last, f.force = nil, nil
+		f.last = nil
+		f.hold(nil)
 	case "Browser.getWindowForTarget":
 		return json.Marshal(map[string]any{"windowId": 1, "bounds": map[string]any{"width": f.win.w, "height": f.win.h}})
 	case "Page.getLayoutMetrics":
 		return json.Marshal(map[string]any{
+			"visualViewport":    map[string]any{"clientWidth": 390 * or1(f.zoom) * or1(f.display)},
+			"cssVisualViewport": map[string]any{"clientWidth": 390, "zoom": or1(f.zoom)},
 			"cssContentSize":    map[string]any{"width": 390, "height": max(f.contentH, 1)},
 			"cssLayoutViewport": map[string]any{"clientWidth": 390, "clientHeight": 844},
 		})
@@ -141,14 +221,15 @@ func (f *fakeView) free() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lateW, f.busy = 0, false
-	f.force, f.last = f.pending, f.pending
+	f.hold(f.pending)
+	f.last = f.pending
 }
 
 // other sets the page's metrics as another DevTools client does; nil lets go.
 func (f *fakeView) other(m *fakeMetrics) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.force = m
+	f.hold(m)
 }
 
 func (f *fakeView) with(change func()) {
@@ -204,13 +285,22 @@ func viewDriver(t *testing.T, f *fakeView, own viewport) *Driver {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); close(f.events) })
+	settle, frames := viewportSettle, frameWait
+	viewportSettle, frameWait = 30*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { cancel(); close(f.events); viewportSettle, frameWait = settle, frames })
 	d := &Driver{browser: b, page: p, stopCh: make(chan struct{}), tabLabels: map[string]*rod.Page{}, own: own, viewportW: own.W, viewportH: own.H}
-	if err := d.firstView(p); err != nil {
+	if err := d.sizeNewTab(p); err != nil {
 		t.Fatal(err)
 	}
 	f.take()
 	return d
+}
+
+// asPageOpened makes d's tab one the page opened itself.
+func asPageOpened(d *Driver) *tabView {
+	tab := d.tabs[d.page.TargetID]
+	tab.sized, tab.sent = false, nil
+	return tab
 }
 
 func chromeWindow() *fakeView { return &fakeView{win: pageSize{756, 556}, frame: pageSize{0, 87}} }
@@ -277,9 +367,8 @@ func TestFollowViewport_WhatIsSent(t *testing.T) {
 func TestFollowViewport_AWindowThePageOpened(t *testing.T) {
 	f := chromeWindow()
 	d := viewDriver(t, f, phone)
-	d.tabs[d.page.TargetID].frame = nil
-	d.tabs[d.page.TargetID].sent = nil
-	f.with(func() { f.force, f.last = nil, nil })
+	asPageOpened(d)
+	f.with(func() { f.hold(nil); f.last = nil })
 	d.follow(d.page, time.Second)
 	wantCalls(t, f, "")
 	wantView(t, d, 756, 469)
@@ -345,8 +434,8 @@ func TestFollowViewport_NeverFailsAStep(t *testing.T) {
 		t.Errorf("a tap past the last view: %+v", r)
 	}
 	f.with(func() { f.silent, f.refuse = false, errors.New("refused") })
-	mustOK(t, "a tap with the metrics refused", tap("300, 100"))
-	wantView(t, d, 390, 844)
+	mustOK(t, "a tap with the metrics refused", tap("1171, 100"))
+	wantView(t, d, 1440, 900)
 	f.with(func() { f.refuse = nil })
 	f.take()
 	mustOK(t, "a tap once they are taken", tap("1171, 100"))
@@ -451,12 +540,9 @@ func TestFollowForViewer(t *testing.T) {
 	d.unlockFollow()
 	wantView(t, d, 390, 844)
 
-	stuck := &stuckStep{name: "tapOn", done: make(chan struct{})}
-	d.stall.mu.Lock()
-	d.stall.stuck = stuck
-	d.stall.mu.Unlock()
+	d.stepsRunning.Add(1)
 	d.followForViewer(context.Background())
-	close(stuck.done)
+	d.stepsRunning.Add(-1)
 	if n := f.readCount(); n != 0 {
 		t.Errorf("%d reads while the page was busy", n)
 	}
@@ -543,20 +629,15 @@ func TestSetOrientation_OnTheSessionsOwnViewport(t *testing.T) {
 			t.Errorf("own = %+v", d.own)
 		}
 	})
-	t.Run("measures a window once", func(t *testing.T) {
-		for _, own := range []viewport{{W: 1280, H: 800}, {W: 756, H: 469}} {
-			f := chromeWindow()
-			d := viewDriver(t, f, own)
-			tab := d.tabs[d.page.TargetID]
-			tab.frame, tab.sent = nil, nil
-			f.with(func() { f.force, f.last = nil, nil })
-			mustOK(t, "landscape", turn(d, "LANDSCAPE"))
-			wantCalls(t, f, fmt.Sprintf("set 757x557 r0 mfalse; clear; set %dx%d r0 mfalse", own.W, own.H))
-			if tab.frame == nil || *tab.frame != f.frame {
-				t.Errorf("frame = %+v", tab.frame)
-			}
-			mustOK(t, "portrait", turn(d, "PORTRAIT"))
-			wantCalls(t, f, fmt.Sprintf("set %dx%d r0 mfalse", own.H, own.W))
+	t.Run("a window the page opened", func(t *testing.T) {
+		f := chromeWindow()
+		d := viewDriver(t, f, viewport{W: 1280, H: 800})
+		tab := asPageOpened(d)
+		f.with(func() { f.hold(nil); f.last = nil })
+		mustOK(t, "landscape", turn(d, "LANDSCAPE"))
+		wantCalls(t, f, "set 1280x800 r0 mfalse")
+		if !tab.sized {
+			t.Error("the window does not count as sized")
 		}
 	})
 	t.Run("a page that does not take it", func(t *testing.T) {
@@ -571,41 +652,6 @@ func TestSetOrientation_OnTheSessionsOwnViewport(t *testing.T) {
 		wantView(t, d, 390, 844)
 		if d.own != phone {
 			t.Errorf("own = %+v", d.own)
-		}
-	})
-	// A cleared page passes through the size another client had given it.
-	for _, was := range []fakeMetrics{{W: 390, H: 844, Mobile: true}, {W: 1440, H: 900}, {W: 390, H: 300, Ratio: 2}, {W: 390, H: 300}} {
-		t.Run(fmt.Sprintf("measures past another client's %+v", was), func(t *testing.T) {
-			f := chromeWindow()
-			d := viewDriver(t, f, phone)
-			tab := d.tabs[d.page.TargetID]
-			tab.frame, tab.sent = nil, nil
-			f.with(func() { f.between = []fakeMetrics{was, was} })
-			if err := d.setOwn(viewport{W: 1024, H: 700}); err != nil {
-				t.Fatal(err)
-			}
-			if tab.frame == nil || *tab.frame != f.frame {
-				t.Errorf("frame = %+v, want %+v", tab.frame, f.frame)
-			}
-		})
-	}
-	t.Run("a page that stops answering while it is measured", func(t *testing.T) {
-		shortReads(t, 60*time.Millisecond, 20*time.Millisecond)
-		f := chromeWindow()
-		d := viewDriver(t, f, phone)
-		tab := d.tabs[d.page.TargetID]
-		tab.frame, tab.sent = nil, nil
-		f.with(func() { f.silent = true })
-		start := time.Now()
-		if r := turn(d, "LANDSCAPE"); r.Success {
-			t.Error("it succeeded")
-		}
-		if took := time.Since(start); took > time.Second {
-			t.Errorf("it took %s", took)
-		}
-		wantCalls(t, f, "set 757x557 r0 mfalse; clear")
-		if tab.frame != nil || d.own != phone {
-			t.Errorf("frame %+v, own %+v", tab.frame, d.own)
 		}
 	})
 	t.Run("no page", func(t *testing.T) {
@@ -691,24 +737,213 @@ func TestSetOwn_TakenTooLate(t *testing.T) {
 		follow(t, d)
 		wantCalls(t, f, "set 390x844 r0 mfalse")
 	})
-	// 757 is the measurement of its frame, whose size is cleared at once.
-	for lateW, want := range map[int]string{800: "clear", 757: "set 756x469 r1 mfalse"} {
-		t.Run(fmt.Sprintf("a window the page opened, busy at %d", lateW), func(t *testing.T) {
-			d, f := refused(t, phone, lateW, func(d *Driver, f *fakeView) {
-				viewportReadWait = 300 * time.Millisecond // the frame is measured first
-				tab := d.tabs[d.page.TargetID]
-				tab.frame, tab.sent = nil, nil
-				f.with(func() { f.force, f.last = nil, nil })
-			})
-			follow(t, d)
-			wantCalls(t, f, want)
-			wantView(t, d, 756, 469)
-			if d.tabs[d.page.TargetID].frame != nil {
-				t.Error("the window counts as sized")
-			}
-			follow(t, d)
-			wantCalls(t, f, "")
+	t.Run("a window the page opened", func(t *testing.T) {
+		d, f := refused(t, phone, 800, func(d *Driver, f *fakeView) {
+			asPageOpened(d)
+			f.with(func() { f.hold(nil); f.last = nil })
 		})
+		follow(t, d)
+		wantCalls(t, f, "clear")
+		wantView(t, d, 756, 469)
+		if d.tabs[d.page.TargetID].sized {
+			t.Error("the window counts as sized")
+		}
+		follow(t, d)
+		wantCalls(t, f, "")
+	})
+}
+
+// A page that draws nothing takes no size from the browser's view. Whether it
+// was let go shows in the view alone.
+func TestFollowViewport_APageThatDrawsNothing(t *testing.T) {
+	for _, adopted := range []bool{false, true} {
+		f := chromeWindow()
+		d := viewDriver(t, f, phone)
+		f.with(func() { f.still = pageSize{1440, 900} })
+		f.other(&fakeMetrics{W: 1440, H: 900})
+		if adopted {
+			for range 2 {
+				d.follow(d.page, time.Second)
+				wantView(t, d, 1440, 900)
+			}
+			wantCalls(t, f, "set 1440x900 r1 mfalse")
+		}
+		f.other(nil)
+		d.follow(d.page, time.Second)
+		wantCalls(t, f, "clear; set 390x844 r0 mfalse")
+		wantView(t, d, 390, 844)
+	}
+}
+
+// The view may be resized under another client's hold: by its window. The
+// page draws and stays, so it is held.
+func TestFollowViewport_AViewResizedUnderAHold(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	f.with(func() { f.seen = pageSize{800, 600} })
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "set 1440x900 r1 mfalse")
+	f.with(func() {
+		if f.seen != (pageSize{1440, 900}) {
+			t.Errorf("the view was left at %v", f.seen)
+		}
+		f.nudged = 0
+	})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	if f.nudged != 0 {
+		t.Error("a settled size was asked after again")
+	}
+}
+
+// The display's pixel ratio is read with the page's size, so a window moved
+// to another display is not taken for a resize.
+func TestFollowViewport_AnotherDisplay(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.with(func() { f.display = 2 })
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	f.other(&fakeMetrics{W: 390, H: 844, Ratio: 1})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "set 390x844 r1 mfalse")
+	f.other(nil)
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "clear; set 390x844 r0 mfalse")
+}
+
+// The browser's zoom is taken out of the size, and points are in the page's
+// own pixels.
+func TestFollowViewport_TheBrowsersZoom(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, viewport{W: 1280, H: 800})
+	f.with(func() { f.zoom = 1.25 })
+	for range 3 {
+		d.follow(d.page, time.Second)
+		wantCalls(t, f, "")
+		wantView(t, d, 1280, 800)
+		if w, h := d.pointView(); w != 1024 || h != 640 {
+			t.Errorf("points on %dx%d", w, h)
+		}
+	}
+	if err := d.setOwn(viewport{W: 1000, H: 700}); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "set 1440x900 r1 mfalse")
+}
+
+// A follow whose limit is too short to tell whose a new size is takes the
+// view from it, sends nothing and puts the browser's view back.
+func TestFollowViewport_UnsettledInTime(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	viewportSettle = time.Second
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	if d.follow(d.page, 60*time.Millisecond) {
+		t.Error("the follow was done")
+	}
+	wantCalls(t, f, "")
+	wantView(t, d, 1440, 900)
+	f.with(func() {
+		if f.nudged == 0 || f.seen != (pageSize{1440, 900}) {
+			t.Errorf("%d nudges, the view is at %v", f.nudged, f.seen)
+		}
+	})
+}
+
+// A new tab may take longer than a follow may.
+func TestSizeNewTab_HasNoLimitOfItsOwn(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	shortReads(t, 10*time.Millisecond, 5*time.Millisecond)
+	if err := d.lockFollow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		d.unlockFollow()
+	}()
+	if err := d.sizeNewTab(d.page); err != nil {
+		t.Error(err)
+	}
+}
+
+// A screencast that is slow to restart at a new size does not hold followMu.
+func TestFollow_RestartsAScreencastWithoutTheLock(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	src := &fakeFrames{}
+	d.castOnce.Do(func() {})
+	d.cast.size = d.view
+	d.cast.source = func() frameSource { return src }
+	stop, err := d.cast.start(390, 844, func([]byte, time.Time) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stop(false) }()
+	d.cast.ctl.Lock() // a restart under way
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.follow(d.page, time.Second)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for w := 0; w != 1440 && time.Now().Before(deadline); w, _ = d.view() {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := d.lockFollow(ctx); err != nil {
+		t.Errorf("followMu is held through the restart: %v", err)
+	} else {
+		d.unlockFollow()
+	}
+	d.cast.ctl.Unlock()
+	<-done
+	if src.gotW != 1440 || src.gotH != 900 {
+		t.Errorf("the screencast runs at %dx%d", src.gotW, src.gotH)
+	}
+}
+
+// Another client's resize between a step's follow and its capture is the size
+// the page is captured at and put back to.
+func TestWithContentLayout_FollowsFirst(t *testing.T) {
+	f := chromeWindow()
+	f.contentH = 3000
+	d := viewDriver(t, f, phone)
+	d.follow(d.page, time.Second)
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	if err := d.withContentLayout(d.page, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, f, "set 1440x900 r1 mfalse; set 390x3000 r1 mfalse; set 1440x900 r1 mfalse")
+}
+
+// A capture whose time runs out while its layout is sent puts the page back.
+func TestWithContentLayout_OutOfTime(t *testing.T) {
+	for _, opened := range []bool{false, true} {
+		f := chromeWindow()
+		f.contentH = 3000
+		d := viewDriver(t, f, phone)
+		want := "set 390x3000 r0 mfalse; set 390x844 r0 mfalse"
+		if opened {
+			asPageOpened(d)
+			f.with(func() { f.hold(nil); f.last = nil })
+			want = "set 390x3000 r0 mfalse; clear"
+		}
+		f.with(func() { f.lost = 3000 })
+		page := d.page.Timeout(500 * time.Millisecond)
+		if err := d.withContentLayout(page, func() error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the capture answered %v", err)
+		}
+		wantCalls(t, f, want)
+		d.follow(d.page, time.Second)
+		wantCalls(t, f, "")
 	}
 }
 
@@ -717,7 +952,7 @@ func TestFollowViewport_AZoomedPage(t *testing.T) {
 	f := chromeWindow()
 	d := viewDriver(t, f, viewport{W: 1000, H: 700})
 	f.with(func() {
-		f.page = []any{1000, 700, 756, 556, 1, 492.5, 350, 2, 800, 600, "landscape-primary", 0, true}
+		f.page = []any{1000, 700, 756, 556, 1, 492.5, 350, 2, 800, 600, "landscape-primary", 0, true, 1000, 700, true}
 	})
 	for range 3 {
 		d.follow(d.page, time.Second)
@@ -754,9 +989,8 @@ func TestWithContentLayout_KeepsWhatTheTabHolds(t *testing.T) {
 
 	// A window the page opened: nothing of the capture stays, and a size
 	// another client gave it comes back.
-	tab := d.tabs[d.page.TargetID]
-	tab.frame, tab.sent = nil, nil
-	f.with(func() { f.force, f.last = nil, nil })
+	tab := asPageOpened(d)
+	f.with(func() { f.hold(nil); f.last = nil })
 	f.take()
 	capture()
 	wantCalls(t, f, "set 390x3000 r0 mfalse; clear")
@@ -799,8 +1033,17 @@ func TestParseView(t *testing.T) {
 		}
 		return res
 	}
-	r, err := parseView(answer(`[980,2121,390,844,3,980,2121,0.39795918,390,844,"portrait-primary",0,false]`))
-	if err != nil || r.W != 390 || r.H != 844 || r.innerW != 980 || r.orientation.Type != proto.EmulationScreenOrientationTypePortraitPrimary {
+	// more is the page's own size and whether it is pinch-zoomed.
+	more := func(raw string) string {
+		var v []any
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := json.Marshal(append(v, v[0], v[1], v[7] != 1.0))
+		return string(out)
+	}
+	r, err := parseView(answer(more(`[980,2121,390,844,3,980,2121,0.39795918,390,844,"portrait-primary",0,false]`)))
+	if err != nil || r.W != 390 || r.H != 844 || r.points != (pageSize{980, 2121}) || r.orientation.Type != proto.EmulationScreenOrientationTypePortraitPrimary {
 		t.Errorf("a page laid out wider than its screen: %+v %v", r, err)
 	}
 	for _, tc := range []struct{ name, raw, want string }{
@@ -816,11 +1059,11 @@ func TestParseView(t *testing.T) {
 		{"less both scrollbars", `[771,571,756,556,1,756,556,1,800,600,"",0,true]`, "771x571"},
 		{"less a scrollbar, zoomed in", `[771,556,756,556,1,378,278,2,800,600,"",0,true]`, "771x556"},
 	} {
-		if r, err := parseView(answer(tc.raw)); err != nil || fmt.Sprintf("%dx%d", r.W, r.H) != tc.want {
+		if r, err := parseView(answer(more(tc.raw))); err != nil || fmt.Sprintf("%dx%d", r.W, r.H) != tc.want {
 			t.Errorf("%s: %+v %v, want %s", tc.name, r, err, tc.want)
 		}
 	}
-	for _, bad := range []*proto.RuntimeEvaluateResult{nil, {}, answer(`[1,2]`), answer(`[0,0,0,0,0,0,0,1,0,0,"",0,false]`)} {
+	for _, bad := range []*proto.RuntimeEvaluateResult{nil, {}, answer(`[1,2]`), answer(more(`[0,0,0,0,0,0,0,1,0,0,"",0,false]`))} {
 		if _, err := parseView(bad); err == nil {
 			t.Errorf("%+v was read", bad)
 		}

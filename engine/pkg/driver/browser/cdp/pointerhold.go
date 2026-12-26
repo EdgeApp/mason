@@ -60,7 +60,7 @@ func (d *Driver) pointerPoint(name, point string, x, y *int) (float64, float64, 
 	if p == "" {
 		return 0, 0, false, nil
 	}
-	w, h := d.view()
+	w, h := d.pointView()
 	px, py, err := core.ParsePointCoords(p, w, h)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("%s: %w", name, err)
