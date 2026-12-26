@@ -1548,8 +1548,6 @@ export class Backups {
         `+${ref}:refs/remotes/backup/head`,
       )
     }
-    const shallow = async (): Promise<boolean> =>
-      (await g('rev-parse', '--is-shallow-repository')).trim() === 'true'
     let head: string | undefined
     try {
       // The last few commits and their trees, never the files in them.
@@ -1573,13 +1571,13 @@ export class Backups {
       }
       const filtered = await this.checkFilter(g, held, setting.repository)
       if (
-        (await shallow()) &&
+        (await isShallow(g)) &&
         (known == null || !(await this.windowCovers(g, repo, head, known)))
       ) {
         const whole = filtered && (await this.fetchCommits(fetch))
         if (!whole) {
           await fetch('--depth', String(CHECKED_DEPTH), '--filter=blob:none')
-          if (await shallow())
+          if (await isShallow(g))
             this.note(
               setting.repository,
               `The backup repository does not send commits alone, so those before the branch's last ${CHECKED_DEPTH} were not checked for another writer's`,
