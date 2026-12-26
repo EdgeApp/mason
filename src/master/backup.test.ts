@@ -4453,10 +4453,39 @@ describe('Restores of split and whole-file backups', function () {
         /; the oldest is of 2026-09-20T23:59:59\.999Z$/,
         '2026-09-20T11:59Z',
       )
-      await east.refuses(
-        /The backup key does not open this backup/,
-        '2026-09-21T13:00Z',
-        randomBytes(32),
+    }
+    // A master restored during the 21st wrote that day's under a new key. The
+    // old one opens the 20th's, which a time that morning may mean.
+    for (const layout of ['whole', 'split'] as const) {
+      const rekeyed = new Rig()
+      const other = new BackupBranch(rekeyed.dir, randomBytes(32), EMAIL)
+      const end = layout === 'whole' ? '.enc' : ''
+      rekeyed.email('2026-09-20')
+      await rekeyed.write(layout, NOON, 'daily/2026-09-20')
+      if (layout === 'whole')
+        await other.whole(rekeyed.db, NOON, 'daily/2026-09-21.enc')
+      else await other.split(rekeyed.db, NOON, 'daily/2026-09-21')
+      renameSync(
+        path.join(other.work, `daily/2026-09-21${end}`),
+        path.join(rekeyed.branch.work, `daily/2026-09-21${end}`),
+      )
+      rekeyed.branch.commit({ at: NOON })
+      const unread = `daily/2026-09-21${end} may be the backup of that time, and cannot be read: The backup key does not open this backup`
+      await assert.rejects(rekeyed.restore('2026-09-21T10:00Z'), {
+        message: `${unread}. The one before it is of 2026-09-20T23:59:59.999Z`,
+      })
+      // The time it names restores that one.
+      assert.equal(
+        (await rekeyed.restoredEmail('2026-09-20T23:59:59.999Z'))[1],
+        '2026-09-20',
+      )
+      // With none before it, it names none.
+      const alone = new Rig()
+      await alone.write(layout, NOON, 'daily/2026-09-21')
+      alone.branch.commit({ at: NOON })
+      await assert.rejects(
+        alone.restore('2026-09-21T10:00Z', randomBytes(32)),
+        { message: unread },
       )
     }
     // One that carries only its own day is older than that day's end.

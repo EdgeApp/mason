@@ -29,6 +29,7 @@ import {
   encodeManifest,
   filesDigest,
   integrityError,
+  isBadBackup,
   MANIFEST_FILE,
   runDigest,
   SCHEMA_PART,
@@ -1814,6 +1815,7 @@ const DAILY = /^daily\/(\d{4}-\d{2}-\d{2})(?:\.enc)?$/
  * The newest day in the first commit's `daily/` whose backup was made by
  * `time`. Only the day `time` is in may hold a later one, so only its backup
  * is asked when it was made: a day of another zone ends during one of these.
+ * One that cannot be read ends the restore, naming the day before it.
  */
 async function findDay(
   g: (...args: string[]) => Promise<string>,
@@ -1834,10 +1836,23 @@ async function findDay(
         ? `daily/${day}.enc`
         : `daily/${day}`,
     }))
-  let place = days.filter(({ end }) => end <= time).at(-1)?.place
+  const earlier = days.filter(({ end }) => end <= time).at(-1)
+  let place = earlier?.place
   const during = days.find(({ day, end }) => end > time && day === dayOf(time))
-  if (during != null && (await madeAt(first.commit, during.place)) <= time)
-    place = during.place
+  if (during != null)
+    try {
+      if ((await madeAt(first.commit, during.place)) <= time)
+        place = during.place
+    } catch (error) {
+      if (!isBadBackup(error)) throw error
+      // It may be the one asked for, so it is not passed over in silence.
+      const before =
+        earlier == null ? '' : `. The one before it is of ${iso(earlier.end)}`
+      throw new BadBackup(
+        `${during.place} may be the backup of that time, and cannot be read: ${(error as Error).message}${before}`,
+        { cause: error },
+      )
+    }
   if (place == null) {
     // The first commit's own day ends after it.
     const oldest = Math.min(days[0]?.end ?? first.time, first.time)

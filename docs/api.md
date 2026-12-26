@@ -3279,12 +3279,14 @@ master's log and `mason setup --restore` name the backup they restored, as
 digits. The first-run page asks for the date and time in the browser's zone.
 
 A damaged backup, or one under another key, is refused with the reason and
-nothing is restored: an earlier one is a `date` away. A restore with a `date`
-fetches only the commits from that time on, and only that backup's files. A
-repository that allows `blob:none` and not `tree` sends those commits'
-directory listings too. One that does not allow partial clone (section 11),
-or is reached over git's protocol v0, sends every version of the files since
-then instead.
+nothing is restored: an earlier one is a `date` away. When the time falls
+during a day of `daily/` whose backup cannot be opened to see when it was
+made, the answer names that day and the end of the newest one before it. A
+restore with a `date` fetches only the commits from that time on, and only
+that backup's files. A repository that allows `blob:none` and not `tree` sends
+those commits' directory listings too. One that does not allow partial clone
+(section 11), or is reached over git's protocol v0, sends every version of the
+files since then instead.
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not
