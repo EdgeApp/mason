@@ -4618,6 +4618,10 @@ describe('Restores of split and whole-file backups', function () {
       assert.equal(seen.lazy, 0, what)
     }
     await unfiltered('v0, with filters', v0, ['tree:0', ''])
+    // The client may ask this one for any commit, tree or file, and it refuses.
+    config('uploadpack.allowTipSHA1InWant', 'true')
+    await unfiltered('v0, the tips alone', v0, ['tree:0', ''])
+    config('uploadpack.allowTipSHA1InWant', 'false')
     // As git 2.17 to 2.19 answers, which has no such filter.
     await filtered('git 2.19', ['tree:0', 'blob:none'], (args) => {
       if (args.includes('--filter=tree:0'))
