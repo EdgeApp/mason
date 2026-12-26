@@ -1879,9 +1879,12 @@ async function findDay(
   }
 }
 
-/** Whether the server refused the filter, as one that allows `blob:none` alone refuses `tree:0`. */
+/**
+ * Whether the server refused the filter, as one that allows `blob:none`
+ * alone refuses `tree:0`, or does not know it, as git before 2.20.
+ */
 const refusedFilter = (error: unknown): boolean =>
-  /filter '\S+' not supported/.test(gitText(error))
+  /filter '\S+' not supported|invalid filter-spec/.test(gitText(error))
 
 /** Whether the server refused the trees and files asked for after the commits, as one reached over git's protocol v0 does. */
 const refusedObjects = (error: unknown): boolean =>

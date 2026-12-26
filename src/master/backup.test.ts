@@ -4371,6 +4371,13 @@ describe('Restores of split and whole-file backups', function () {
       assert.equal(seen.lazy, 0, what)
     }
     await unfiltered('v0, with filters', v0, ['tree:0', ''])
+    // As git 2.17 to 2.19 answers, which has no such filter.
+    await filtered('git 2.19', ['tree:0', 'blob:none'], (args) => {
+      if (args.includes('--filter=tree:0'))
+        throw Object.assign(new Error('Command failed: git clone'), {
+          stderr: "fatal: invalid filter-spec 'tree:0'\n",
+        })
+    })
     config('uploadpackfilter.allow', 'false')
     config('uploadpackfilter.blob:none.allow', 'true')
     await filtered('blob:none alone', ['tree:0', 'blob:none'])
