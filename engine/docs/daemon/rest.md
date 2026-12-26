@@ -1349,7 +1349,9 @@ Each call states the whole viewport, and any other value or key is `USAGE`
 and changes nothing. It resizes the current tab at once, and every tab opened
 or switched to later, across navigations, to the end of the session. A caller
 that leased the browser can use it like any command. A device that is not a
-browser answers `UNSUPPORTED`.
+browser answers `UNSUPPORTED`. A page that does not take the size within 2 s
+fails the command: the session keeps the viewport it had, and a page that
+takes the size later is put back by the next command that uses it.
 
 Another DevTools client on
 the same page (a test harness's own CDP session, say) can resize it with

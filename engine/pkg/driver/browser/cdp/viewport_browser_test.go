@@ -649,6 +649,37 @@ func TestViewport_SetViewport(t *testing.T) {
 		wantScript(t, d, sizeAndRatio, "390x844 r1")
 		wantPNG(t, d, "390x844")
 	})
+	t.Run("mobile on pages wider than the screen", func(t *testing.T) {
+		freshTab(t, d, url+"/")
+		set(t, 390, 844, 3, true)
+		for _, path := range []string{"/over400", "/over2500"} {
+			openPage(t, d, url+path)
+			anyStep(t, d)
+			wantScript(t, d, "outerWidth + 'x' + outerHeight", "390x844")
+			wantView(t, d, 390, 844)
+			set(t, 390, 844, 3, true) // on the page itself
+		}
+		openPage(t, d, url+"/")
+		wantScript(t, d, "outerWidth + ' ' + "+sizeAndRatio, "390 390x844 r3")
+	})
+	t.Run("not taken in time", func(t *testing.T) {
+		freshTab(t, d, url+"/")
+		set(t, 600, 700, 0, false)
+		if _, err := (proto.RuntimeEvaluate{Expression: `setTimeout(() => { for (const t = Date.now(); Date.now() - t < 6000;); }, 0); 0`}).Call(d.page); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if r := d.Execute(setViewportStep(800, 600, 0, false)); r.Success {
+			t.Fatal("setViewport succeeded on a busy page")
+		}
+		_ = script(t, d, "1") // the page is free again
+		time.Sleep(300 * time.Millisecond)
+		anyStep(t, d)
+		wantScript(t, d, sizeAndRatio, "600x700 r1")
+		openPage(t, d, url+"/")
+		wantScript(t, d, sizeAndRatio, "600x700 r1")
+		wantPNG(t, d, "600x700")
+	})
 	t.Run("a new document and a new tab", func(t *testing.T) {
 		freshTab(t, d, url+"/")
 		first := d.page
