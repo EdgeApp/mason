@@ -706,11 +706,13 @@ describe('First-run setup', () => {
     it('refuses a year out of range at its field, until the date changes', async () => {
       const { date, time } = await form(() => assert.fail('nothing is sent'))
       const refused = (): boolean =>
-        screen.queryByText('Enter a four-digit year, 2000 or later') != null
+        screen.queryByText('Enter a year from 2000 to 2999') != null
       for (const [year, next] of [
         ['12026', '2026-12-20'],
         ['0202', ''],
         ['1999', '2000-01-01'],
+        // West of UTC, the end of the last four-digit year has five.
+        ['9999', '2999-12-31'],
       ] as const) {
         change(date, `${year}-12-20`)
         await press('Restore')
@@ -826,10 +828,10 @@ describe('First-run setup', () => {
       change(time, '14:22')
       change(date, '0202-12-24')
       await press('Restore')
-      assert.deepEqual(shown(), ['Enter a four-digit year, 2000 or later'])
+      assert.deepEqual(shown(), ['Enter a year from 2000 to 2999'])
       // A key that changes nothing, as Tab on its way in, leaves it.
       fireEvent.keyUp(date)
-      assert.deepEqual(shown(), ['Enter a four-digit year, 2000 or later'])
+      assert.deepEqual(shown(), ['Enter a year from 2000 to 2999'])
       half(date, true)
       fireEvent.keyUp(date)
       assert.deepEqual(shown(), ['Enter a complete, valid date'])

@@ -246,13 +246,13 @@ const endOf = (date: string, time: string): Date => {
 }
 
 /** Whether a date field's value is a day a backup can be of: while a year is typed, a browser gives 0002, 0020, … and lets it pass 9999. */
-const isDay = (date: string): boolean => /^[2-9][0-9]{3}-/.test(date)
+const isDay = (date: string): boolean => /^2[0-9]{3}-/.test(date)
 
 /** What is wrong with the restore's date, beside its time. */
 const dateProblem = (date: string, time: string): string | undefined => {
   if (halfTyped('restore-date')) return 'Enter a complete, valid date'
   if (date !== '')
-    return isDay(date) ? undefined : 'Enter a four-digit year, 2000 or later'
+    return isDay(date) ? undefined : 'Enter a year from 2000 to 2999'
   return time === '' && !halfTyped('restore-time')
     ? undefined
     : 'Choose the date too'
