@@ -3,6 +3,7 @@ on: { push: { branches: ['paul/browserViewportLinuxProbe'] } }
 permissions: { contents: read }
 jobs:
   each-test:
+    if: "!contains(github.event.head_commit.message, '[diag]')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy: { fail-fast: false, matrix: { shard: [0, 1, 2, 3, 4, 5] } }
@@ -21,6 +22,7 @@ jobs:
             if [ $r = FAIL ]; then grep -E -- '--- FAIL|_test.go:[0-9]+:|panic:|running tests' -A2 out | head -40; fi
           done < list
   hidden-tab:
+    if: "!contains(github.event.head_commit.message, '[diag]')"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy: { fail-fast: false, matrix: { ref: [e9364e92f69732364e10d3c1f3ee3ba88f6dd16b, 41c3077217cbc296f51275e4e75c0a233cef0694] } }

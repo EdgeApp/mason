@@ -1,0 +1,15 @@
+name: Linux diag (temporary)
+on: { push: { branches: ['paul/browserViewportLinuxProbe'] } }
+permissions: { contents: read }
+jobs:
+  diag:
+    if: contains(github.event.head_commit.message, '[diag]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.25.6', cache-dependency-path: engine/go.sum }
+      - run: |
+          cp probe/diag*.go engine/pkg/driver/browser/cdp/
+          cd engine && go test ./pkg/driver/browser/cdp -run 'TestDiag' -v -timeout 15m | grep -v launcher
