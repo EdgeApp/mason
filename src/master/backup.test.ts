@@ -3573,10 +3573,12 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       'uploadpackfilter.allow': 'false',
       'uploadpackfilter.blob:none.allow': 'true',
     }
+    const everyFilter = {}
     for (const [server, config, env, unshallowed, sent] of [
       ['ignores filters, v2', ignores, {}, 0, CHECKED_DEPTH],
       ['ignores filters, v0', ignores, V0, 0, CHECKED_DEPTH],
       ['allows blob:none alone', blobsAlone, {}, 1, 0],
+      ['git 2.19', everyFilter, {}, 1, 0],
     ] as const) {
       const serve = (from: string): string => {
         const bare = path.join(first.dir, `${Math.random()}.git`)
@@ -3594,6 +3596,15 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       named(t.database.db, 'Ann')
       await backUpTo(t, serve(own))
       const clones = watchClones(t)
+      const watch = t.hooks.before!
+      t.hooks.before = (args, cwd): void => {
+        // Git 2.17 to 2.19 have no such filter.
+        if (server === 'git 2.19' && args.includes('--filter=tree:0'))
+          throw Object.assign(new Error('Command failed: git fetch'), {
+            stderr: "fatal: invalid filter-spec 'tree:0'\n",
+          })
+        watch(args, cwd)
+      }
       const unshallow = (): number =>
         calledWith(t, '--unshallow').filter((args) => {
           assert(args.includes('--filter=tree:0'), args.join(' '))
