@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
 )
 
@@ -69,6 +70,27 @@ func TestBrowserLauncher_LaunchArgs(t *testing.T) {
 	l := browserLauncher(Config{Headless: true, LaunchArgs: []string{"--mute-audio"}}, "/bin/chrome")
 	if v, ok := l.GetFlags(flags.Flag("mute-audio")); !ok || len(v) != 0 {
 		t.Errorf("mute-audio = %v, %t", v, ok)
+	}
+}
+
+// A list flag in capitals is the same flag, and Blink settings are added to
+// the ones that give headless Chrome on Linux a mouse.
+func TestApplyLaunchArgs_Lists(t *testing.T) {
+	l := applyLaunchArgs(launcher.New().Set("blink-settings", finePointerSettings).Set("disable-features", "Own"),
+		[]string{"--blink-settings=imagesEnabled=false,minimumFontSize=9", "--Disable-Features=Theirs", "--Mute-Audio"})
+	for name, want := range map[string]string{
+		"blink-settings":   finePointerSettings + ",imagesEnabled=false,minimumFontSize=9",
+		"disable-features": "Own,Theirs",
+		"mute-audio":       "",
+	} {
+		if v, ok := l.GetFlags(flags.Flag(name)); !ok || strings.Join(v, ",") != want {
+			t.Errorf("%s = %v, %t, want %s", name, v, ok, want)
+		}
+	}
+	for _, a := range l.FormatArgs() {
+		if a != strings.ToLower(a) && (strings.HasPrefix(a, "--Dis") || strings.HasPrefix(a, "--Mute")) {
+			t.Errorf("a flag of its own: %s", a)
+		}
 	}
 }
 
