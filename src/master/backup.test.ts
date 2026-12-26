@@ -3601,11 +3601,22 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       'uploadpackfilter.blob:none.allow': 'true',
     }
     const everyFilter = {}
-    for (const [server, config, env, unshallowed, sent] of [
+    for (const [server, config, env, unshallowed, sent, refusal] of [
       ['ignores filters, v2', ignores, {}, 0, CHECKED_DEPTH],
       ['ignores filters, v0', ignores, V0, 0, CHECKED_DEPTH],
       ['allows blob:none alone', blobsAlone, {}, 1, 0],
-      ['git 2.19', everyFilter, {}, 1, 0],
+      [
+        'git 2.19',
+        everyFilter,
+        {},
+        1,
+        0,
+        "fatal: invalid filter-spec 'tree:0'\n",
+      ],
+      ...HTTP_ENDINGS.map(
+        (ending) =>
+          [`git 2.19: ${ending}`, everyFilter, {}, 1, 0, ending] as const,
+      ),
     ] as const) {
       const serve = (from: string): string => {
         const bare = path.join(first.dir, `${Math.random()}.git`)
@@ -3626,9 +3637,9 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       const watch = t.hooks.before!
       t.hooks.before = (args, cwd): void => {
         // Git 2.17 to 2.19 have no such filter.
-        if (server === 'git 2.19' && args.includes('--filter=tree:0'))
+        if (refusal != null && args.includes('--filter=tree:0'))
           throw Object.assign(new Error('Command failed: git fetch'), {
-            stderr: "fatal: invalid filter-spec 'tree:0'\n",
+            stderr: refusal,
           })
         watch(args, cwd)
       }
@@ -3697,14 +3708,18 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
   it('U13.32f a failure to fetch the commits is a failed backup, not another way to fetch', async () => {
     const t = await setup()
     filler(await onBranch(t), CLONE_DEPTH + 1)
-    t.hooks.before = (args): void => {
-      if (args.includes('--unshallow')) throw new Error('the network went away')
+    for (const reason of ['the network went away', ...LOST]) {
+      t.hooks.before = (args): void => {
+        if (args.includes('--unshallow')) throw new Error(reason)
+      }
+      const status = await t.backups.backup()
+      // A refused credential is reported in one line, within its own words.
+      const line = (text: string): string => text.replaceAll('\n', ' ')
+      assert(line(status.lastFailure!.error).includes(line(reason)), reason)
+      assert(
+        !fetches(t).some((line) => line.includes(`--depth ${CHECKED_DEPTH}`)),
+      )
     }
-    const status = await t.backups.backup()
-    assert.equal(status.lastFailure!.error, 'the network went away')
-    assert(
-      !fetches(t).some((line) => line.includes(`--depth ${CHECKED_DEPTH}`)),
-    )
   })
 
   it('U13.32h a branch that Mason 2.14 pushed over is this version’s alone again after its next backup', async () => {

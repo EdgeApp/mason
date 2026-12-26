@@ -1632,10 +1632,10 @@ export class Backups {
     fetch: (...reach: string[]) => Promise<void>,
   ): Promise<boolean> {
     try {
-      await fetch('--unshallow', '--filter=tree:0')
+      await fetch('--unshallow', COMMITS_ALONE)
       return true
     } catch (error) {
-      if (!refusedFilter(error)) throw error
+      if (!refusedFilter(error, COMMITS_ALONE)) throw error
       return false
     }
   }
