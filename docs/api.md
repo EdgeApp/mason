@@ -2243,48 +2243,72 @@ the builds in it; one location takes new builds. All routes check
 
 The master pushes encrypted snapshots of its database to a git repository,
 each as many small files, so a backup uploads only what changed since the
-last one. A snapshot is a directory:
+last one. The branch holds one copy of each file, at a fixed path:
 
-| File                                | What it holds                                                                                                                                  |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manifest.enc`                      | The time of the backup, and every other file with its SHA-256.                                                                                 |
-| `schema.enc`                        | The tables' and indexes' definitions, with no rows.                                                                                            |
-| `tables/<table>.enc`                | A table's rows, when they fit in 256 KiB. An empty table has no file.                                                                          |
-| `tables/<table>/<first>-<last>.enc` | A larger table's rows from one row ID to another, up to 256 KiB (a longer row is a file by itself). New rows leave the files before them alone. |
+| File                                  | What it holds                                                                                      |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `manifest.enc`                        | The time of the backup, and one SHA-256 over the paths and contents of all the other files.        |
+| `schema.enc`                          | The tables' and indexes' definitions, with no rows.                                                |
+| `tables/<table>.enc`                  | A table's rows, when they fit in 64 KiB. An empty table has no file.                               |
+| `tables/<table>/…/<first>-<last>.enc` | A larger table's rows from one row ID to another, up to 64 KiB (a longer row is a file by itself). |
 
-Each file is encrypted with the backup key. `latest/` is the newest snapshot
-and `daily/YYYY-MM-DD/` the last one of each day. One commit holds all of a
-backup's files, which are of one moment. A file whose rows did not change
-keeps its git blob, and the days share it. Left out is what a restored
-master makes again: sign-in sessions and lockouts, the change log that hosts
-follow, the copies of runs' Masonfiles (a restored master reads one from the
-project's repository), and what a worker reports of itself on connecting.
-The reports of quarantined workers stay, and so do those of every node that
-can host VMs, with or without one: every Proxmox node, and every Mac with
-Apple silicon that is not itself a VM, Tart installed or not. Only a small
-part of such a report counts towards the 256 KiB, so
-`tables/worker_inventory.enc` can be larger, by the size of the reports. The
-first backup after an upgrade that migrates the database uploads every file
-once. An older master kept a whole snapshot in one file, `latest.enc` or
-`daily/YYYY-MM-DD.enc`. Those still restore; the first backup in parts
-removes `latest.enc`, and the older days stay until their 30 days are over.
+Each file is compressed, then encrypted with the backup key. A backup is one
+commit on top of the branch's head: it changes, adds or deletes only the
+files whose rows changed, and all its files are of one moment. A large
+table's files are nested in directories of row ID ranges
+(`tables/audit/0-1048575/0-32767/3072-4095/3072-3135.enc`) of at most 32
+entries each, since a push also sends the listing of every directory it
+changes. A file keeps its path however large the table grows, and new rows
+leave the files before them alone.
+
+**The history is the archive.** The master never replaces or shortens it, and
+never force-pushes. Each commit is a whole backup, and a restore takes any
+day or time in it (section 16, First-run setup). A busy master with 130 MiB
+of rows adds about 4 GiB in a year.
+
+**What is left out** is what a restored master makes again: sign-in sessions
+and lockouts, the change log that hosts follow, the copies of runs'
+Masonfiles (a restored master reads one from the project's repository), and
+what a worker reports of itself on connecting. The reports of quarantined
+workers stay, and so do those of every node that can host VMs, with or
+without one: every Proxmox node, and every Mac with Apple silicon that is not
+itself a VM, Tart installed or not. Only a small part of such a report counts
+towards the 64 KiB, so `tables/worker_inventory.enc` can be larger, by the
+size of the reports. The first backup after an upgrade that migrates the
+database uploads the tables the migration changed, and a few small ones.
+
+**Earlier versions.** Mason 2.13.1 to 2.14.0 kept the newest snapshot in
+`latest/` and 30 days in `daily/YYYY-MM-DD/`; versions before those kept each
+in one file, `latest.enc` and `daily/YYYY-MM-DD.enc`. The first backup of this
+version removes them from the branch's files. Their commits stay in the
+history, and every one restores, also by date. Those versions started a new
+history each month, so the first commit's `daily/` is as far back as it goes.
+An older Mason cannot read this branch: it answers `The backup branch has no
+backup`. One that runs on it again adds `latest/` and `daily/` beside these
+files, and replaces the history at its first backup of the next month (UTC).
+
+**Keep every backup key file.** A restored master makes a new backup key, and
+a commit opens only with the key of its time.
 
 The master keeps no clone of that repository: each backup fetches the
 branch's last 5 commits without their files (`--depth 5 --filter=blob:none`)
 into a directory in its scratch space, commits the snapshot, pushes, and
-deletes the directory, whether the push succeeded or not. When those 5 commits do not reach the last head the
-master pushed or saw, it fetches the whole history, still without files,
-so every commit on the branch is checked to be its own. A `backup-repo`
-clone an older master left in the data directory is deleted, and so are
-work directories and clones a master that stopped mid-backup left in
-scratch. The repository must allow partial clone, as GitHub does; a
-self-hosted bare repository needs `git config uploadpack.allowFilter true`,
-and without it each backup downloads the files in those commits (the
-master logs this once). The first backup of each month starts a new history
-that carries the last 30 days' daily snapshots. It pushes them as a thin pack
-against the branch's head, so it neither downloads nor sends them again,
-and it replaces the branch only if no one pushed to it since the master
-checked it.
+deletes the directory, whether the push succeeded or not. Every commit on the
+branch is checked to be the master's own, and a branch with any other is
+refused: nothing is pushed to it. When those 5 commits do not reach the last
+head the master pushed or saw, as after a restore, it fetches every commit,
+without files or listings (`--filter=tree:0`), once. A `backup-repo` clone an
+older master left in the data directory is deleted, and so are work
+directories and clones a master that stopped mid-backup left in scratch.
+
+The repository should allow partial clone, as GitHub does; a self-hosted bare
+repository needs `git config uploadpack.allowFilter true`. Without it each
+backup downloads the files of those 5 commits, a backup that does not know
+the head downloads the last 100 commits with their files and checks only
+those, and a restore with a `date` downloads every version of the files since
+then. The master logs each of the first two once. A server that allows
+`blob:none` and not `tree` (`uploadpackfilter.tree.allow`) also gets the
+check of 100 commits, without their files.
 
 | Method and path                        | What it does                                                                   | Permission        |
 | -------------------------------------- | ------------------------------------------------------------------------------ | ----------------- |
@@ -2334,7 +2358,7 @@ has no account (a key with no creator). `GET /api/v2/backups` and
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `configured`    | Whether the `backup` setting is saved.                                                                                                  |
 | `backedUp`      | Whether the latest backup pushed, or found nothing changed since the last push and the branch still ending at it.                       |
-| `lastSuccess`   | The last push: `at`, `commit`, `kind` (`commit`, or `orphan` for the first backup of a month) and `auth` (`deployKey` or `github`).     |
+| `lastSuccess`   | The last push: `at`, `commit`, `kind` (`commit`; `orphan` only from Mason 2.14.0 or earlier) and `auth` (`deployKey` or `github`).      |
 | `lastUnchanged` | The newest backup that found nothing changed: `at`, and `commit`, the branch's head it saw. Present only when newer than `lastSuccess`. |
 | `nextAt`        | When the next scheduled backup runs, while one is scheduled.                                                                            |
 | `lastFailure`   | The newest failed backup: `at` and `error`, git's reason.                                                                               |
