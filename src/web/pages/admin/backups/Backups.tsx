@@ -326,7 +326,8 @@ function KeyCard({
       <div className="m-card__body m-stack">
         <p className="m-t-callout m-backups__intro">
           Store this key somewhere safe outside this master. Without it no
-          backup can be restored.
+          backup can be restored. Keep earlier keys too: a backup opens only
+          with the key of its time.
         </p>
         <CopyField value={backupKey} block name="the backup key" />
         {failed != null && <FormError>{failed}</FormError>}

@@ -68,7 +68,7 @@ describe('Backups', () => {
     // The key card waits for the administrator; Skip for now goes with it.
     const key = keyCard()!
     within(key).getByText(
-      'Store this key somewhere safe outside this master. Without it no backup can be restored.',
+      'Store this key somewhere safe outside this master. Without it no backup can be restored. Keep earlier keys too: a backup opens only with the key of its time.',
     )
     within(key).getByText(/^mason-backup-key-v1:/)
     within(key).getByText('Not confirmed')
