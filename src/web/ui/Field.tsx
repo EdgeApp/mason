@@ -244,6 +244,8 @@ export interface DateInputProps extends Frame {
   onChange: (value: string) => void
   /** A key was let go in it: a half-typed value changes without `onChange` (`halfTyped`). */
   onKeyUp?: () => void
+  /** The focus left it: a half-typed value can be cleared with no key and no `onChange`. */
+  onBlur?: () => void
   id?: string
   name?: string
 }
@@ -269,6 +271,7 @@ export function DateInput({
   value,
   onChange,
   onKeyUp,
+  onBlur,
   type = 'date',
   id,
   name,
@@ -292,6 +295,7 @@ export function DateInput({
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
           onKeyUp={onKeyUp}
+          onBlur={onBlur}
           aria-invalid={described.invalid || undefined}
           aria-describedby={described.describedBy}
         />

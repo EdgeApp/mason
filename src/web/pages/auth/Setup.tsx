@@ -418,6 +418,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
               recheck(value, time, true)
             }}
             onKeyUp={() => recheck(date, time)}
+            onBlur={() => recheck(date, time)}
             help={`The newest backup of that day (${zoneAt('')}) or before it; without one, the latest backup.`}
             error={form.errors.date}
           />
@@ -433,6 +434,7 @@ function Restore({ onCreate }: { onCreate: () => void }): JSX.Element {
               recheck(date, value)
             }}
             onKeyUp={() => recheck(date, time)}
+            onBlur={() => recheck(date, time)}
             help={`In ${zoneAt(time)}. The newest backup at or before this time of that day.`}
             error={form.errors.time}
           />

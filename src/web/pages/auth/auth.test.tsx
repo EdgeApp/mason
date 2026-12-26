@@ -803,6 +803,25 @@ describe('First-run setup', () => {
       fireEvent.keyUp(date)
       assert.deepEqual(shown(), [])
 
+      // Cleared in the browser's picker: no key, and no change of the value.
+      for (const [field, error] of [
+        [date, wholeDate],
+        [time, wholeTime],
+      ] as const) {
+        change(date, '2026-12-24')
+        half(field, true)
+        fireEvent.blur(field)
+        assert.deepEqual(shown(), [], 'leaving it adds no error')
+        await press('Restore')
+        assert.deepEqual(shown(), [error])
+        fireEvent.blur(field)
+        assert.deepEqual(shown(), [error])
+        half(field, false)
+        fireEvent.blur(field)
+        assert.deepEqual(shown(), [])
+      }
+      change(date, '')
+
       // A half-typed time asks for its date too.
       half(time, true)
       await press('Restore')
