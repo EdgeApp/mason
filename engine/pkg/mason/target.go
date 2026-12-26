@@ -80,6 +80,7 @@ func resolveTarget(spelled, keyFile, pin string) (*common.Target, error) {
 			client.VersionHeader: version,
 			"User-Agent":         fmt.Sprintf("mason-cli/%s (%s/%s)", version, runtime.GOOS, runtime.GOARCH),
 		},
+		Wrap: client.NameVersions(ep.URL, version),
 	}, nil
 }
 

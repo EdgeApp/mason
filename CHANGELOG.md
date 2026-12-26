@@ -11,6 +11,7 @@
 - changed: The nodes of a cluster's mesh link with each other whatever Mason versions they run. A node of another major version, or more than one minor version away, was refused, and its test devices were missing from the cluster until it was upgraded. `GET /api/v2/mesh` no longer sends `refused` on a member. A node on 2.13 or earlier keeps its own rule until it is upgraded: it refuses mesh links with a distant version, while its link to the master, and its upgrade, go on working (EdgeApp/mason#135).
 - changed: A master, host or worker serves a `mason` CLI of any version. One of another major version, or more than one minor version older, was refused with 426. `cli.oldest` in `GET /api/v2/node` is now `0.0.0`, and an `X-Mason-Cli-Version` that does not read as a version is ignored. A node on 2.13 or earlier keeps its own rule until it is upgraded (EdgeApp/mason#135).
 - changed: `mason login` signs in to a node of another major version (EdgeApp/mason#135).
+- changed: A call that a node's Mason does not have names both versions. For a request that carries the CLI's version, a master, host or worker answers 404 with its own version, the CLI's and which of the two to update; the engine's `no route for …` and `unknown command …` and the control socket's `Unknown control command` name both too. For a node on Mason 2.14 or earlier, which names none, the `mason` CLI and `@edge.app/mason` add both versions to the message, and in a mesh the node that relays the call names the one that lacks it (EdgeApp/mason#135).
 
 ## 2.13.2 (2026-12-25)
 

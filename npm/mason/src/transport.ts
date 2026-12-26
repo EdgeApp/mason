@@ -23,6 +23,7 @@ import {
 } from 'node:stream'
 
 import { codeFromHeaders, MasonError } from './errors.js'
+import { MissingCalls, NODE_READ_MS } from './missing.js'
 import type { Envelope, Lease } from '@edge.app/mason-types/testing'
 
 export const API_VERSION = '1'
@@ -115,6 +116,12 @@ export interface TransportOptions {
    * @internal
    */
   bounded?: boolean
+  /**
+   * The url is a Mason node's, whose version `GET /api/v2/node` answers.
+   * Default: a url with a path.
+   * @internal
+   */
+  node?: boolean
 }
 
 export interface RequestOptions {
@@ -141,6 +148,8 @@ export interface RequestOptions {
   ownSocket?: boolean
   /** Leaves out the client's own headers: for a server that is not Mason. */
   bare?: boolean
+  /** Leaves out the token: for a route that needs none. */
+  anonymous?: boolean
 }
 
 export interface RawResponse {
@@ -394,6 +403,8 @@ export class Transport {
   readonly retryDelays: number[]
   readonly describe: string
   private readonly bounded: boolean
+  /** Names both versions in the refusal of a call the server lacks; none over a unix socket. */
+  private readonly missing?: MissingCalls
   /** Set by a bounded transport's `close()`. */
   private closed = false
   /** True for a TCP connection (request ids and retries). */
@@ -464,6 +475,34 @@ export class Transport {
     // long step and an event stream do not fight over one connection.
     this.agent = this.trustAgent({ keepAlive: true, maxSockets: 8 })
     if (opts.token) this.token = opts.token
+    if (this.tcp)
+      this.missing = new MissingCalls(
+        this.origin,
+        (opts.node ?? this.prefix !== '')
+          ? async (signal) => await this.nodeInfo(signal)
+          : undefined,
+      )
+  }
+
+  /** The body of the node's `GET /api/v2/node`, asked once and without the token. */
+  private async nodeInfo(signal: AbortSignal): Promise<string> {
+    const res = await this.once('/api/v2/node', {
+      anonymous: true,
+      ownSocket: true,
+      signal,
+      timeout: NODE_READ_MS,
+    })
+    return res.status === 200 ? res.body.toString('utf8') : ''
+  }
+
+  /** The error a refusal is decoded into, a missing call's naming both versions. */
+  async refusal(
+    err: MasonError,
+    status: number,
+    body: string,
+    signal?: AbortSignal,
+  ): Promise<MasonError> {
+    return (await this.missing?.complete(err, status, body, signal)) ?? err
   }
 
   /**
@@ -497,6 +536,7 @@ export class Transport {
    * A bounded transport sends nothing afterwards.
    */
   close(): void {
+    this.missing?.close()
     if (this.bounded) {
       this.closed = true
       // Node opens a socket for a request still in the pool's queue once a
@@ -760,7 +800,8 @@ export class Transport {
       headers['Content-Type'] = 'application/json'
       headers['Content-Length'] = payload.length
     }
-    if (this.token) headers.Authorization = `Bearer ${this.token}`
+    if (this.token && !opts.anonymous)
+      headers.Authorization = `Bearer ${this.token}`
     if (opts.requestId) headers[REQUEST_ID_HEADER] = opts.requestId
     if (opts.lease) headers[LEASE_HEADER] = opts.lease
     // On a hub this client names its output files and fetches them back.
@@ -908,11 +949,16 @@ export class Transport {
     if (res.status >= 300) {
       const result =
         parsed && ('step' in parsed || 'results' in parsed) ? parsed : undefined
-      throw MasonError.fromResponse(
+      throw await this.refusal(
+        MasonError.fromResponse(
+          res.status,
+          text,
+          result as never,
+          codeFromHeaders(res.headers),
+        ),
         res.status,
         text,
-        result as never,
-        codeFromHeaders(res.headers),
+        opts.signal,
       )
     }
     if (parsed === undefined) {
@@ -928,11 +974,17 @@ export class Transport {
   async bytes(path: RequestPath, opts: RequestOptions = {}): Promise<Buffer> {
     const res = await this.raw(path, { accept: '*/*', ...opts })
     if (res.status >= 300) {
-      throw MasonError.fromResponse(
+      const text = res.body.toString('utf8')
+      throw await this.refusal(
+        MasonError.fromResponse(
+          res.status,
+          text,
+          undefined,
+          codeFromHeaders(res.headers),
+        ),
         res.status,
-        res.body.toString('utf8'),
-        undefined,
-        codeFromHeaders(res.headers),
+        text,
+        opts.signal,
       )
     }
     return res.body
@@ -970,11 +1022,18 @@ export class Transport {
     if ((res.statusCode ?? 0) >= 300) {
       const chunks: Buffer[] = []
       for await (const c of res) chunks.push(c as Buffer)
-      throw MasonError.fromResponse(
-        res.statusCode ?? 0,
-        Buffer.concat(chunks).toString('utf8'),
-        undefined,
-        codeFromHeaders(res.headers),
+      const status = res.statusCode ?? 0
+      const text = Buffer.concat(chunks).toString('utf8')
+      throw await this.refusal(
+        MasonError.fromResponse(
+          status,
+          text,
+          undefined,
+          codeFromHeaders(res.headers),
+        ),
+        status,
+        text,
+        signal,
       )
     }
 
@@ -1069,11 +1128,17 @@ export class Transport {
         body: Buffer.concat(chunks),
       }
       await this.noteLeaseExpired(path, lease, raw)
-      throw MasonError.fromResponse(
+      const text = raw.body.toString('utf8')
+      throw await this.refusal(
+        MasonError.fromResponse(
+          raw.status,
+          text,
+          undefined,
+          codeFromHeaders(res.headers),
+        ),
         raw.status,
-        raw.body.toString('utf8'),
-        undefined,
-        codeFromHeaders(res.headers),
+        text,
+        signal,
       )
     }
     const out = new Mp4Boxes()

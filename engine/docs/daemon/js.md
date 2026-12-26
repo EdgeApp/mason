@@ -466,6 +466,14 @@ is the exception: an id that is empty, `.` or `..`, a `requestId` that is
 empty or only whitespace or that a header cannot carry, and a `stallMs` not
 above 0 reject with a `TypeError`, and nothing is sent.
 
+**A call the master does not have.** The error's `reason` ends with the
+version of each side, whether the call was `MasonMaster`'s or a device's at
+a `url` with a path: `Not found (https://mason.example:9300 runs Mason 2.13.2;
+@edge.app/mason is 2.17.0)`. The client reads the master's from `GET
+/api/v2/node`, once and without the API key; when that fails, and for a hub's
+bare `url`, only the client is named. The code, status and `details` are the
+refusal's own.
+
 **Downloads.** `builds.download` follows the master's one redirect to its
 storage, which gets neither the API key nor the pin: it is trusted by the
 system's roots, and by `ca` when one was given. The body goes to a part file

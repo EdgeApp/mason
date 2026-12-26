@@ -289,6 +289,30 @@ another major version, and `mason login` signs in to a node of any version. A
 value that is not semver, or is longer than 64 characters, is ignored, and the
 host does not forward it.
 
+**A call the node does not have.** The CLI may call a route that this node's
+Mason does not have. The 404 then names both versions, which side to update,
+and the node's version as `version`:
+
+```json
+{
+  "error": "This master runs Mason 2.17.0 and has no GET /api/v2/example, which mason 2.11.1 asked for. Run `mason update`.",
+  "version": "2.17.0"
+}
+```
+
+For a CLI newer than the node, the last sentence is `Update this master.`
+(`host`, `worker`); with the same version there is none. A refused WebSocket
+upgrade has the sentence as its text. A request with no CLI version is
+answered `{"error": "Not found"}`. The control socket answers an unknown
+command with `Unknown control command "example": this master runs Mason
+2.17.0; the client is mason 2.11.1`, and the device engine names both in its
+own error ([test-devices](#test-devices)).
+
+A node on Mason 2.14 or earlier names no version. The `mason` CLI and
+`@edge.app/mason` add both to the message they report, reading the node's from
+`GET /api/v2/node`: `Not found (https://mason.example:9300 runs Mason 2.13.2;
+this mason CLI is 2.17.0)`.
+
 [`GET /api/v2/node`](#node) names `0.0.0` as `cli.oldest`. The field stays for
 released CLIs, which take a node without it for one that predates `mason login`.
 
@@ -3497,7 +3521,7 @@ envelope. Bodies stream both ways with no limit of the node's own, so
 `GET /api/v2/test-devices/devices/<id>/stream` (a `video/mp4` stream)
 reach the client as the engine writes them, and a client that disconnects
 ends the engine's request. The caller's `Authorization`, cookies and
-Mason's own headers stop at the node; the engine is told who the caller is
+Mason's own headers stop at the node, except `X-Mason-Cli-Version`; the engine is told who the caller is
 (`account:<id>` or `key:<id>`, its role and its `testDevices.*`
 permissions) in a header the node signs, and treats every caller as
 remote: it reads no path on the node's computer, never stops, and runs a

@@ -45,6 +45,9 @@ type Config struct {
 	Token string
 	// TLSCert and TLSKey make the TCP listener serve HTTPS.
 	TLSCert, TLSKey string
+	// MasonVersion, when set, is the Mason version of the node this daemon
+	// is the engine of: the refusal of a call it does not have names it.
+	MasonVersion string
 	// Hub makes every TCP caller remote, loopback included: only the unix
 	// socket is local. (`hub start` sets it.)
 	Hub Hub
@@ -725,7 +728,7 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 	}
 	s.logLimitRoutes(mux, kind)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		WriteError(w, Errorf(CodeUsage, "%s", NoRouteMessage(r.Method, r.URL.Path)))
+		WriteError(w, s.missingCall(r, NoRouteMessage(r.Method, r.URL.Path)))
 	})
 	return s.middleware(mux, kind)
 }
@@ -1312,7 +1315,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	if !flow.IsStepType(name) {
-		WriteError(w, Errorf(CodeUsage, "unknown command %q", name))
+		WriteError(w, s.missingCall(r, fmt.Sprintf("%s%q", unknownCommandPrefix, name)))
 		return
 	}
 	var value any

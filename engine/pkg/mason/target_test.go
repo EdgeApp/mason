@@ -3,6 +3,7 @@ package mason
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,8 @@ type node struct {
 	url, pin string
 	mu       sync.Mutex
 	seen     []*http.Request
+	// missing is what a route the node does not have answers ("" for Not found).
+	missing string
 }
 
 func newNode(t *testing.T, key string) *node {
@@ -52,7 +55,11 @@ func newNode(t *testing.T, key string) *node {
 		rest, ok := strings.CutPrefix(r.URL.Path, TestDevicesPrefix)
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
-			fmt.Fprint(w, `{"error":"Not found"}`)
+			msg := "Not found"
+			if n.missing != "" {
+				msg = n.missing
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 			return
 		}
 		r2 := r.Clone(r.Context())
@@ -228,9 +235,11 @@ func TestMasonTargetRefusals(t *testing.T) {
 func TestMasonTargetWorkerBuild(t *testing.T) {
 	n := newNode(t, "node-key")
 	env := targetEnv(t, n, "node-key", "")
-	_, errOut, code := runMason(t, env, "test", "--target", "t", "--build", testRun, "f.yaml", "--device", "mock-1")
-	if code != 1 || !strings.Contains(errOut, `target "t" serves no builds (HTTP 404): builds come from a master or host target`) {
-		t.Errorf("exit %d", code)
+	for _, n.missing = range []string{"", "This worker runs Mason 2.17.0 and has no GET /api/v2/runs, which mason 2.11.1 asked for. Run `mason update`."} {
+		_, errOut, code := runMason(t, env, "test", "--target", "t", "--build", testRun, "f.yaml", "--device", "mock-1")
+		if code != 1 || !strings.Contains(errOut, `target "t" serves no builds (HTTP 404): builds come from a master or host target`) {
+			t.Errorf("%q: exit %d: %s", n.missing, code, errOut)
+		}
 	}
 }
 

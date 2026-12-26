@@ -45,6 +45,7 @@ const buildScript = (outputs: string[]): string =>
     "  writeFileSync(file, '// ' + file + '\\n')",
     '}',
     "writeFileSync('built-cwd.txt', process.cwd())",
+    "writeFileSync('built-version.txt', process.env.MASON_PACKAGE_VERSION)",
   ].join('\n') + '\n'
 
 /**
@@ -115,7 +116,7 @@ async function checkout(): Promise<string> {
   )
   write(path.join(dir, 'engine', 'drivers', 'ios', 'wda.txt'), 'wda\n')
   write(path.join(dir, 'engine', 'drivers', 'embed.go'), 'package drivers\n')
-  write(path.join(dir, '.gitignore'), 'node_modules/\ndist/\nbuilt-cwd.txt\n')
+  write(path.join(dir, '.gitignore'), 'node_modules/\ndist/\nbuilt-*.txt\n')
   // The file: spec resolves, so these lockfiles need no registry.
   for (const pkg of [types, client])
     await run('npm', ['install', '--package-lock-only', '--ignore-scripts'], {
@@ -283,7 +284,7 @@ describe('npm packages (npmPack)', function () {
     ])
       assert(files.includes(file), `${file} is packed`)
     for (const file of files) {
-      assert.doesNotMatch(file, /embed\.go|node_modules|built-cwd/, file)
+      assert.doesNotMatch(file, /embed\.go|node_modules|built-/, file)
       assert.doesNotMatch(file, /\/src\/|\/test\//, file)
       assert.doesNotMatch(file, /drivers\/.*drivers\//, file)
     }
@@ -302,8 +303,14 @@ describe('npm packages (npmPack)', function () {
         [cwd, 'run build'],
       ]),
     )
-    for (const cwd of [types, client])
+    for (const cwd of [types, client]) {
       assert.equal(readFileSync(path.join(cwd, 'built-cwd.txt'), 'utf8'), cwd)
+      // The packed version, not the 0.9.0 of the checkout's package.json.
+      assert.equal(
+        readFileSync(path.join(cwd, 'built-version.txt'), 'utf8'),
+        version,
+      )
+    }
     const stage = path.join(out, 'stage')
     for (const name of readdirSync(stage)) {
       const staged = path.join(stage, name)

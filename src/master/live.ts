@@ -13,7 +13,14 @@ import type { Actor } from './roles.js'
 import type { FeedEvent } from './runFeed.js'
 import type { Master } from './runtime.js'
 import { masterStatus } from './reads.js'
+import { refuseUpgrade } from './relay/websocket.js'
 import type { StatusInfo } from '../shared/api/shell.js'
+import {
+  asCliVersion,
+  CLI_VERSION_HEADER,
+  missingRouteSentence,
+  type AnsweringNode,
+} from '../shared/cliVersion.js'
 import {
   LIVE_MAX_SUBSCRIPTIONS as MAX_SUBSCRIPTIONS,
   LIVE_PATH,
@@ -907,12 +914,17 @@ export interface LiveViewer {
  * not answered two, or whose viewer may no longer watch; closing the server
  * closes every socket with 1012, so pages reconnect to its successor.
  * A path `others` names is left to the upgrade handler that owns it; every
- * other path is refused with 404.
+ * other path is refused with 404, whose body tells a `mason` CLI the
+ * version of `node` and its own.
  */
 export function serveLive(
   server: Server,
   accept: (req: IncomingMessage) => LiveViewer | number,
-  options: { pingMs?: number; others?: (pathname: string) => boolean } = {},
+  options: {
+    pingMs?: number
+    others?: (pathname: string) => boolean
+    node?: AnsweringNode
+  } = {},
 ): { close(): void } {
   const wss = new WebSocketServer({
     noServer: true,
@@ -935,7 +947,15 @@ export function serveLive(
   ): void => {
     const pathname = new URL(req.url ?? '/', 'http://node').pathname
     if (pathname !== LIVE_PATH) {
-      if (options.others?.(pathname) !== true) refuse(socket, 404)
+      if (options.others?.(pathname) === true) return
+      const cli = asCliVersion(req.headers[CLI_VERSION_HEADER.toLowerCase()])
+      if (options.node == null || cli == null) refuse(socket, 404)
+      else
+        refuseUpgrade(
+          socket,
+          404,
+          missingRouteSentence(options.node, 'GET', req.url ?? '/', cli),
+        )
       return
     }
     let viewer: LiveViewer | number

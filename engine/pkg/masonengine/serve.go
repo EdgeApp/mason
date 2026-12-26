@@ -64,8 +64,8 @@ type Options struct {
 	ReservationLead string
 	PassEnv         []string
 	// MeshListen is the cluster mesh listener's address, bound at the
-	// first cluster push; MasonVersion is masond's version, which peers
-	// compare.
+	// first cluster push; MasonVersion is masond's version, which links,
+	// status and the refusal of a missing call carry.
 	MeshListen   string
 	MasonVersion string
 	// ForwardPorts is the range port forwards listen in, "<lo>-<hi>"
@@ -295,6 +295,7 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 		// The hub daemon's name, as maestro-d-hub's: its journal is
 		// <home>/hub/leases.json.
 		Name:            hubDaemonName,
+		MasonVersion:    o.MasonVersion,
 		Hub:             policy,
 		HubName:         o.Name,
 		LeaseMax:        leaseMax,

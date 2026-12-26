@@ -49,6 +49,10 @@ import {
   spendPairingKey,
 } from './identity.js'
 import { nodeMain, processIO, type MainIO } from './main.js'
+import { version } from '../version.js'
+
+/** The node whose control socket the tests serve. */
+const NODE = { role: 'master', version: '9.8.7' } as const
 
 let root: string
 const cli = new URL('../cli.js', import.meta.url).pathname
@@ -435,13 +439,17 @@ describe('Node identity and data directory', function () {
       const dir = prepareDataDir(path.join(short, 'd'))
       assert.equal(controlSocketPath(dir), path.join(dir, 'control.sock'))
       await assert.rejects(controlRequest(dir, 'status'), NotRunning)
-      const server = await serveControl(dir, {
-        echo: (args) => args,
-        fail: () => {
-          throw new Error('Nope')
+      const server = await serveControl(
+        dir,
+        {
+          echo: (args) => args,
+          fail: () => {
+            throw new Error('Nope')
+          },
+          nothing: () => undefined,
         },
-        nothing: () => undefined,
-      })
+        NODE,
+      )
       assert.equal(lstatSync(server.path).mode & 0o777, 0o600)
       assert.deepEqual(await controlRequest(dir, 'echo', { a: 1 }), { a: 1 })
       assert.equal(await controlRequest(dir, 'nothing'), null)
@@ -457,14 +465,91 @@ describe('Node identity and data directory', function () {
       await server.close()
       await assert.rejects(controlRequest(dir, 'echo'), NotRunning)
       // A stale socket file left by a crash is replaced.
-      const stale = await serveControl(dir, {})
+      const stale = await serveControl(dir, {}, NODE)
       writeFileSync(path.join(short, 'flag'), '')
-      const again = await serveControl(dir, { echo: () => 'ok' })
+      const again = await serveControl(dir, { echo: () => 'ok' }, NODE)
       assert.equal(await controlRequest(dir, 'echo'), 'ok')
       await again.close()
       await stale.close()
       writeFileSync(path.join(dir, 'control.sock'), 'not a socket')
-      await assert.rejects(serveControl(dir, {}), /not a socket/)
+      await assert.rejects(serveControl(dir, {}, NODE), /not a socket/)
+    } finally {
+      rmSync(short, { recursive: true, force: true })
+    }
+  })
+
+  it('an unknown control command is refused by name, with both versions', async () => {
+    const short = mkdtempSync(path.join(realpathSync('/tmp'), 'mason-'))
+    const { createConnection, createServer } = await import('node:net')
+    try {
+      const dir = prepareDataDir(path.join(short, 'd'))
+      const server = await serveControl(dir, {}, NODE)
+      const says = async (request: unknown): Promise<string> => {
+        const socket = createConnection(server.path)
+        socket.write(JSON.stringify(request) + '\n')
+        let text = ''
+        for await (const chunk of socket) text += String(chunk)
+        const reply = JSON.parse(text) as { ok: boolean; error: string }
+        assert.equal(reply.ok, false)
+        return reply.error
+      }
+      const named =
+        'Unknown control command "example": this master runs Mason 9.8.7'
+      assert.equal(
+        await says({ command: 'example', version: '2.11.1' }),
+        `${named}; the client is mason 2.11.1`,
+      )
+      for (const bad of [undefined, 'banana', 5, '1'.repeat(65)])
+        assert.equal(await says({ command: 'example', version: bad }), named)
+      assert.equal(
+        await says({ command: 7 }),
+        'Unknown control command: this master runs Mason 9.8.7',
+      )
+      assert.match(
+        await says({ command: 'x'.repeat(300) }),
+        /command "x{200}": this/,
+      )
+      await assert.rejects(controlRequest(dir, 'example'), {
+        message: `${named}; the client is mason ${version}`,
+      })
+      await server.close()
+
+      // A node on Mason 2.14 or earlier names neither: its status does.
+      const asked: Array<{ command: string; version: string }> = []
+      let status: unknown = { ok: true, result: { version: '2.13.2' } }
+      const old = createServer((socket) => {
+        socket.on('data', (line) => {
+          const request = JSON.parse(String(line)) as (typeof asked)[number]
+          asked.push(request)
+          socket.end(
+            JSON.stringify(
+              request.command === 'status'
+                ? status
+                : { ok: false, error: 'Unknown control command' },
+            ),
+          )
+        })
+      }).listen(path.join(dir, 'control.sock'))
+      await once(old, 'listening')
+      await assert.rejects(controlRequest(dir, 'example'), {
+        message: `Unknown control command "example" (this node runs Mason 2.13.2; this mason CLI is ${version})`,
+      })
+      assert.deepEqual(
+        asked.map((request) => [request.command, request.version]),
+        [
+          ['example', version],
+          ['status', version],
+        ],
+      )
+      for (status of [
+        { ok: false, error: 'No' },
+        { ok: true, result: null },
+        { ok: true, result: { version: 'banana' } },
+      ])
+        await assert.rejects(controlRequest(dir, 'example'), {
+          message: `Unknown control command "example" (this mason CLI is ${version})`,
+        })
+      old.close()
     } finally {
       rmSync(short, { recursive: true, force: true })
     }
@@ -482,7 +567,7 @@ describe('Node identity and data directory', function () {
     let server: Awaited<ReturnType<typeof serveControl>> | undefined
     try {
       const dir = prepareDataDir(path.join(short, 'd'))
-      const starting = serveControl(dir, {})
+      const starting = serveControl(dir, {}, NODE)
       // The socket is bound; 'listening' is still to come. What the process
       // makes meanwhile (a backup's scratch directory) keeps its own umask.
       const during = currentUmask()
@@ -508,7 +593,7 @@ describe('Node identity and data directory', function () {
       path.basename(path.dirname(socketPath)),
       new RegExp(`^mason-control-${process.getuid!()}$`),
     )
-    const server = await serveControl(dir, { status: () => 'fine' })
+    const server = await serveControl(dir, { status: () => 'fine' }, NODE)
     assert.equal(statSync(path.dirname(socketPath)).mode & 0o777, 0o700)
     assert.equal(await controlRequest(dir, 'status'), 'fine')
     await server.close()
@@ -541,7 +626,7 @@ describe('Node identity and data directory', function () {
         /Invalid control reply/,
       )
       garbage.close()
-      const huge = await serveControl(dir, {})
+      const huge = await serveControl(dir, {}, NODE)
       const { createConnection } = await import('node:net')
       const socket = createConnection(huge.path)
       await once(socket, 'connect')

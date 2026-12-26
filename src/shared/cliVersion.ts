@@ -1,4 +1,4 @@
-import type { Request } from 'express'
+import type { Request, RequestHandler } from 'express'
 
 /** The header the `mason` CLI sends its version in, on every request. */
 export const CLI_VERSION_HEADER = 'X-Mason-Cli-Version'
@@ -27,13 +27,73 @@ export function semverCore(
 }
 
 /**
+ * A `mason` client's version as it sent it, or undefined for anything that
+ * is not semver or is longer than `CLI_VERSION_MAX`.
+ */
+export function asCliVersion(value: unknown): string | undefined {
+  return typeof value === 'string' &&
+    value.length <= CLI_VERSION_MAX &&
+    semverCore(value) != null
+    ? value
+    : undefined
+}
+
+/**
  * The version of the `mason` CLI that sent `req`, or undefined when it
- * names none, or one that is not semver or is longer than
- * `CLI_VERSION_MAX`. No version refuses a request.
+ * names none that reads. No version refuses a request.
  */
 export function cliVersionOf(req: Pick<Request, 'get'>): string | undefined {
-  const cli = req.get(CLI_VERSION_HEADER)
-  return cli != null && cli.length <= CLI_VERSION_MAX && semverCore(cli) != null
-    ? cli
-    : undefined
+  return asCliVersion(req.get(CLI_VERSION_HEADER))
+}
+
+/** The role and Mason version of the node that answers. */
+export interface AnsweringNode {
+  role: 'master' | 'worker' | 'host'
+  version: string
+}
+
+/** The longest path a missing route's sentence quotes. */
+const MISSING_PATH_MAX = 200
+
+/**
+ * Tells a `mason` CLI that `node` does not have the route it asked for:
+ * both versions, and which of the two to update.
+ */
+export function missingRouteSentence(
+  node: AnsweringNode,
+  method: string,
+  url: string,
+  cli: string,
+): string {
+  const path = url.split('?')[0]!.slice(0, MISSING_PATH_MAX)
+  const own = semverCore(node.version)
+  const asked = semverCore(cli)
+  let newer = 0
+  if (own != null && asked != null)
+    for (let i = 0; i < 3 && newer === 0; i++) newer = asked[i]! - own[i]!
+  const remedy =
+    newer < 0
+      ? ' Run `mason update`.'
+      : newer > 0
+        ? ` Update this ${node.role}.`
+        : ''
+  return `This ${node.role} runs Mason ${node.version} and has no ${method} ${path}, which mason ${cli} asked for.${remedy}`
+}
+
+/**
+ * The 404 of a route this node does not have. A `mason` CLI reads both
+ * versions; any other client reads `Not found`.
+ */
+export function missingRoute(node: AnsweringNode): RequestHandler {
+  return (req, res) => {
+    const cli = cliVersionOf(req)
+    res.status(404).json(
+      cli == null
+        ? { error: 'Not found' }
+        : {
+            error: missingRouteSentence(node, req.method, req.originalUrl, cli),
+            version: node.version,
+          },
+    )
+  }
 }

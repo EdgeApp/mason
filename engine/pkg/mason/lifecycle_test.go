@@ -247,7 +247,7 @@ func TestHostTrustRootStaysWithMason(t *testing.T) {
 	if code != 0 || out != "The host now also trusts that Profile Service root\n" || len(*calls) != 0 {
 		t.Fatalf("exit %d, %q, %s, exec %v", code, out, stderr.String(), *calls)
 	}
-	if line := <-got; line != `{"command":"devices.trustRoot","args":{"pem":"PEM"}}`+"\n" {
+	if line := <-got; line != `{"command":"devices.trustRoot","args":{"pem":"PEM"},"version":"`+masonVersion()+`"}`+"\n" {
 		t.Errorf("request %q", line)
 	}
 }

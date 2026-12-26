@@ -148,6 +148,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(masterPrincipalsApi(master, master.database.db))
   app.use(
     masterApi({
+      ...(context.version == null ? {} : { version: context.version }),
       keys: master.keys,
       credentials: master,
       settings: master.settings,

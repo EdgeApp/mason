@@ -104,7 +104,7 @@ func TestControlRoundTrip(t *testing.T) {
 		got = line
 		_, _ = conn.Write([]byte(`{"ok":true,"result":{"web":"https://h:9300","pin":"sha256//p"}}` + "\n"))
 	})
-	c, err := NewControl(dir)
+	c, err := NewControl(dir, "2.17.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,13 +112,13 @@ func TestControlRoundTrip(t *testing.T) {
 	if err := c.Request("status", nil, &st); err != nil {
 		t.Fatal(err)
 	}
-	if got != `{"command":"status","args":{}}`+"\n" || st.Web != "https://h:9300" || st.Pin != "sha256//p" {
+	if got != `{"command":"status","args":{},"version":"2.17.0"}`+"\n" || st.Web != "https://h:9300" || st.Pin != "sha256//p" {
 		t.Errorf("sent %q, got %+v", got, st)
 	}
 	if err := c.Request("runs.list", map[string]string{"branch": "b"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got != `{"command":"runs.list","args":{"branch":"b"}}`+"\n" {
+	if got != `{"command":"runs.list","args":{"branch":"b"},"version":"2.17.0"}`+"\n" {
 		t.Errorf("sent %q", got)
 	}
 	if err := c.Request("x", func() {}, nil); err == nil {
@@ -129,7 +129,7 @@ func TestControlRoundTrip(t *testing.T) {
 func TestControlAnswers(t *testing.T) {
 	reply := ""
 	dir := fakeNode(t, func(_ string, conn net.Conn) { _, _ = conn.Write([]byte(reply)) })
-	c, _ := NewControl(dir)
+	c, _ := NewControl(dir, "2.17.0")
 	for answer, want := range map[string]string{
 		`{"ok":false,"error":"No such key"}`: "No such key",
 		`{"ok":false}`:                       "Command failed",
@@ -150,7 +150,7 @@ func TestControlAnswers(t *testing.T) {
 
 func TestControlNotRunning(t *testing.T) {
 	dir := t.TempDir()
-	c, _ := NewControl(dir)
+	c, _ := NewControl(dir, "2.17.0")
 	err := c.Request("status", nil, nil)
 	var nr *NotRunning
 	if !errors.As(err, &nr) || err.Error() != "No Mason node is running at "+dir {
@@ -165,7 +165,7 @@ func TestControlNotRunning(t *testing.T) {
 	}
 	l.(*net.UnixListener).SetUnlinkOnClose(false)
 	l.Close()
-	c, _ = NewControl(live)
+	c, _ = NewControl(live, "2.17.0")
 	if err := c.Request("status", nil, nil); !errors.As(err, &nr) {
 		t.Errorf("refused socket: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestControlNotRunning(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(other, "control.sock"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, _ = NewControl(other)
+	c, _ = NewControl(other, "2.17.0")
 	if err := c.Request("status", nil, nil); err == nil {
 		t.Error("a file at the socket path answered")
 	}
@@ -183,7 +183,7 @@ func TestControlNotRunning(t *testing.T) {
 
 func TestControlTimesOut(t *testing.T) {
 	dir := fakeNode(t, func(string, net.Conn) { time.Sleep(2 * time.Second) })
-	c, _ := NewControl(dir)
+	c, _ := NewControl(dir, "2.17.0")
 	c.Timeout = 100 * time.Millisecond
 	start := time.Now()
 	err := c.Request("status", nil, nil)
@@ -197,5 +197,44 @@ func TestControlTimesOut(t *testing.T) {
 	quick := fakeNode(t, func(_ string, conn net.Conn) { _, _ = conn.Write([]byte(`{"ok":true,"result":null}`)) })
 	if err := (&Control{Dir: quick}).Request("status", nil, nil); err != nil {
 		t.Error(err)
+	}
+}
+
+// A node on Mason 2.14 or earlier answers an unknown command with a bare
+// sentence: the client names the command and both versions, the node's from
+// its status.
+func TestControlUnknownCommand(t *testing.T) {
+	status := `{"ok":true,"result":{"version":"2.13.2"}}`
+	refusal := `{"ok":false,"error":"Unknown control command"}`
+	var sent []string
+	dir := fakeNode(t, func(line string, conn net.Conn) {
+		sent = append(sent, line)
+		if strings.Contains(line, `"command":"status"`) {
+			_, _ = conn.Write([]byte(status))
+			return
+		}
+		_, _ = conn.Write([]byte(refusal))
+	})
+	c, _ := NewControl(dir, "2.17.0")
+	ask := func(want string) {
+		t.Helper()
+		var ce *ControlError
+		if err := c.Request("example", nil, nil); !errors.As(err, &ce) || err.Error() != want {
+			t.Errorf("got %v, want %s", err, want)
+		}
+	}
+	ask(`Unknown control command "example" (this node runs Mason 2.13.2; this mason CLI is 2.17.0)`)
+	if len(sent) != 2 {
+		t.Errorf("sent %q", sent)
+	}
+	for _, status = range []string{`{"ok":false,"error":"No"}`, `{"ok":true,"result":{"version":"banana"}}`, ``} {
+		ask(`Unknown control command "example" (this mason CLI is 2.17.0)`)
+	}
+	sent = nil
+	named := `Unknown control command "example": this master runs Mason 2.18.0; the client is mason 2.17.0`
+	refusal = `{"ok":false,"error":` + strconv.Quote(named) + `}`
+	ask(named)
+	if len(sent) != 1 {
+		t.Errorf("a refusal that names both was followed by %q", sent)
 	}
 }

@@ -179,7 +179,7 @@ attaches are retried the same way.
 | `error.code` | HTTP | `exitCode` | when |
 | --- | --- | --- | --- |
 | `COMMAND_FAILED` | 422 | 1 | the step ran and failed: element not found, assertion false, timeout, script threw |
-| `USAGE` | 400 | 2 | unknown command or route, bad JSON, bad field, unparsable YAML, bad token |
+| `USAGE` | 400 | 2 | unknown command or route ([below](#a-call-the-daemon-does-not-have)), bad JSON, bad field, unparsable YAML, bad token |
 | `DEVICE_NOT_ATTACHED` | 404 | 2 | the device has no driver open; attach first |
 | `DAEMON_UNAVAILABLE` | 503 | 3 | API version mismatch; daemon shutting down |
 | `DEVICE_ERROR` | 502 | 4 | the driver failed: device disconnected, WDA/UIAutomator2 died, boot or shutdown failed |
@@ -201,6 +201,22 @@ attaches are retried the same way.
 | `CAPABILITY_UNAVAILABLE` | 501 | 2 | Mason's engine: the device, or its node, cannot do what the lease or request requires: "<device> cannot forward ports: cloud device", "<device>'s node runs a Mason without port forwarding", "<device> cannot forward ports: no known address", or a [forward route](#forwards-masons-engine) under a lease not granted with `require: ["portForward"]` |
 | `FORWARD_LIMIT` | 409 | 5 | Mason's engine: the lease already holds 6 forwards on the device ("<device> already has 6 forwards on this lease") |
 | `NO_FORWARD_PORT` | 503 | 3 | Mason's engine: the node's `--forward-ports` range has no free port |
+
+### A call the daemon does not have
+
+`no route for POST /v1/example` or `unknown command "example"`, and the start
+of both never changes. Mason's engine names the versions after it:
+
+```text
+no route for POST /v1/example (this node runs Mason 2.17.0; the client is mason 2.11.1)
+```
+
+The client is named when it sent its version (`X-Mason-Cli-Version`). In a
+Mason mesh, a node on Mason 2.14 or earlier names none, so the node that
+relays the call adds it: `(node worker runs Mason 2.13.2; the client is mason
+2.17.0)`. maestro-d names no version.
+
+### Codes of a hub
 
 `PEER_UNAVAILABLE`, `HUB_NAME_TAKEN` and `HUB_VERSION` come from the hub
 mesh ([below](#the-hub-mesh)); the three lease codes come from a hub. A

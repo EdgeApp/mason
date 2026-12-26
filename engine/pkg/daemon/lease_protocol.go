@@ -390,9 +390,10 @@ func HubNameOf(host string) string {
 	return name
 }
 
-// NoRouteMessage is a daemon's answer to a route it does not have.
+// NoRouteMessage starts a daemon's answer to a route it does not have; a
+// Mason node's goes on with its version (missingCall).
 func NoRouteMessage(method, path string) string {
-	return "no route for " + method + " " + path
+	return noRoutePrefix + method + " " + path
 }
 
 // ReservationsUnsupported is USAGE for hub, which predates reservations

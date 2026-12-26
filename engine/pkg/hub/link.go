@@ -86,6 +86,9 @@ type Link struct {
 	// forward is the peer hello's Forward: its engine carries port
 	// forwards. Set before the link is registered, never after.
 	forward bool
+	// masonVersion is the Mason version a cluster peer's hello named. Set
+	// as forward is.
+	masonVersion string
 	// sentCloud is the cloud list this hub last sent the peer (in its
 	// hello or a cloud frame). cloudMu orders those sends (Mesh.syncCloud).
 	cloudMu   sync.Mutex

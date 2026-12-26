@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
 // maxSocketPath is src/node/control.ts's limit: a Unix socket path is
@@ -66,30 +68,55 @@ func (e *ControlError) Error() string { return e.Message }
 // Control sends commands to the node at one data directory.
 type Control struct {
 	// Dir is the data directory, absolute.
-	Dir     string
+	Dir string
+	// Version is this CLI's version, sent with each command.
+	Version string
 	Timeout time.Duration
 }
 
-// NewControl is the control client of the data directory dir.
-func NewControl(dir string) (*Control, error) {
+// unknownCommand is the whole answer of a node on Mason 2.14 or earlier to
+// a command it does not have; a later one names the command and both versions.
+const unknownCommand = "Unknown control command"
+
+// NewControl is the control client, of a mason CLI of version, of the data
+// directory dir.
+func NewControl(dir, version string) (*Control, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &Control{Dir: abs, Timeout: ControlTimeout}, nil
+	return &Control{Dir: abs, Version: version, Timeout: ControlTimeout}, nil
 }
 
-// Request sends one command, {"command","args"} on one line, reads the
-// answer to EOF and returns its result: {"ok":true,"result"} or
-// {"ok":false,"error"}, which is a *ControlError.
+// Request sends one command, {"command","args","version"} on one line,
+// reads the answer to EOF and returns its result: {"ok":true,"result"} or
+// {"ok":false,"error"}, which is a *ControlError. The refusal of a command
+// the node does not have names the command and both versions.
 func (c *Control) Request(command string, args any, result any) error {
+	err := c.send(command, args, result)
+	var refused *ControlError
+	if !errors.As(err, &refused) || refused.Message != unknownCommand {
+		return err
+	}
+	var status struct {
+		Version string `json:"version"`
+	}
+	node := ""
+	if c.send("status", nil, &status) == nil && daemon.ReadMasonVersion(status.Version) != "" {
+		node = "this node runs Mason " + status.Version + "; "
+	}
+	return &ControlError{fmt.Sprintf("%s %q (%sthis mason CLI is %s)", unknownCommand, command, node, c.Version)}
+}
+
+func (c *Control) send(command string, args any, result any) error {
 	if args == nil {
 		args = map[string]any{}
 	}
 	line, err := json.Marshal(struct {
 		Command string `json:"command"`
 		Args    any    `json:"args"`
-	}{command, args})
+		Version string `json:"version,omitempty"`
+	}{command, args, c.Version})
 	if err != nil {
 		return err
 	}

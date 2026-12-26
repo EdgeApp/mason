@@ -138,7 +138,8 @@ export function stamp(manifest: Manifest, version: string): Manifest {
  * `bin/mason-<platform>` and the engine's drivers once in `drivers/`.
  *
  * 1. Each package is built in place, where its `node_modules` and `file:`
- *    specs resolve: types/mason, then npm/mason (`npm ci`, `npm run build`).
+ *    specs resolve: types/mason, then npm/mason (`npm ci`, `npm run build`,
+ *    which writes MASON_PACKAGE_VERSION into the client).
  *    Their outputs are ignored directories. Only `mason` is built in Go.
  * 2. Each package's `files` are copied into `<out>/stage/<package>`, with
  *    the binaries and drivers added to `@edge.app/mason`.
@@ -175,7 +176,7 @@ export async function npmPack(options: NpmPackOptions): Promise<string[]> {
       return (
         await exec('npm', args, {
           cwd,
-          env: process.env,
+          env: { ...process.env, MASON_PACKAGE_VERSION: version },
           maxBuffer: 64 * 1024 * 1024,
         })
       ).stdout

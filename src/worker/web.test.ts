@@ -292,6 +292,15 @@ describe('a worker’s own listener', function () {
         ...header,
       })
       assert.equal(other.status, 404, cli)
+      assert.deepEqual(
+        await other.json(),
+        cli.includes('.')
+          ? {
+              error: `This worker runs Mason ${version} and has no GET /api/v2/runs, which mason ${cli} asked for. ${cli === '0.0.1' ? 'Run `mason update`' : 'Update this worker'}.`,
+              version,
+            }
+          : { error: 'Not found' },
+      )
       const before = fakeEngineRequests(home()).length
       const reply = await get(devices, { ...bearer('developer'), ...header })
       assert.equal(reply.status, 200, cli)

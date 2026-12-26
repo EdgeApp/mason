@@ -28,6 +28,7 @@ import {
   MAX_SOCKETS_PER_VIEWER,
 } from './live.js'
 import type { Actor } from './roles.js'
+import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 
 const developer: Actor = { role: 'developer', accountId: 2, label: 'account:2' }
 
@@ -1125,7 +1126,10 @@ describe('Live socket server beside another upgrade handler', () => {
         }),
         valid: (): boolean => true,
       }),
-      { others: (pathname) => pathname.startsWith('/api/v2/ssh/') },
+      {
+        others: (pathname) => pathname.startsWith('/api/v2/ssh/'),
+        node: { role: 'master', version: '2.17.0' },
+      },
     )
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}`
@@ -1148,6 +1152,29 @@ describe('Live socket server beside another upgrade handler', () => {
       assert.equal(await status('/api/v2/ssh/tm-aaaaaaaaaa'), 418)
       assert.deepEqual(own, ['/api/v2/ssh/tm-aaaaaaaaaa'])
       assert.equal(await status('/link'), 404)
+      const refusal = async (cli?: string): Promise<string> => {
+        const ws = new WebSocket(`${url}/api/v2/example?x=1`, {
+          headers: cli == null ? {} : { [CLI_VERSION_HEADER]: cli },
+        })
+        ws.on('error', () => undefined)
+        return await new Promise((resolve) => {
+          ws.once('unexpected-response', (_req, res) => {
+            assert.equal(res.statusCode, 404)
+            let body = ''
+            res.on('data', (chunk) => (body += String(chunk)))
+            res.on('end', () => {
+              resolve(body)
+              ws.terminate()
+            })
+          })
+        })
+      }
+      assert.equal(
+        await refusal('2.11.1'),
+        'This master runs Mason 2.17.0 and has no GET /api/v2/example, which mason 2.11.1 asked for. Run `mason update`.\n',
+      )
+      assert.equal(await refusal(), '')
+      assert.equal(await refusal('banana'), '')
     } finally {
       live.close()
       await new Promise<void>((resolve) => server.close(() => resolve()))

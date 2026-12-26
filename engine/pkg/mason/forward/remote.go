@@ -42,7 +42,7 @@ type HTTPRemote struct {
 // NewHTTPRemote is the remote of the master at origin.
 func NewHTTPRemote(origin, pin, key, version string) (*HTTPRemote, error) {
 	c, err := daemon.NewHTTPClientWith(origin, daemon.HTTPOptions{Token: key, Pin: pin, Prefix: client.TestDevicesPrefix,
-		Headers: map[string]string{client.VersionHeader: version}})
+		Headers: map[string]string{client.VersionHeader: version}, Wrap: client.NameVersions(origin, version)})
 	if err != nil {
 		return nil, err
 	}

@@ -777,7 +777,7 @@ describe('/api/v2/test-devices on master and host', function () {
     const session = (): Who =>
       role === 'master' ? masterSession() : hostSession()
 
-    it(`${role}: maps the path and query, keeps the device headers and drops credentials and Mason's own`, async () => {
+    it(`${role}: maps the path and query, keeps the device headers and the CLI's version, and drops credentials and Mason's other headers`, async () => {
       const before = fakeEngineRequests(home()).length
       const who = bearer('developer')
       const reply = await send(node(), 'GET', '/devices?platform=ios', {
@@ -801,13 +801,9 @@ describe('/api/v2/test-devices on master and host', function () {
       assert.equal(seen.length, before + 1)
       const request = seen.at(-1)!
       assert.equal(request.url, '/v1/devices?platform=ios')
-      for (const name of [
-        'authorization',
-        'cookie',
-        'x-mason-cli-version',
-        'x-mason-csrf',
-      ])
+      for (const name of ['authorization', 'cookie', 'x-mason-csrf'])
         assert.equal(request.headers[name], undefined, name)
+      assert.equal(request.headers['x-mason-cli-version'], version)
       assert.notEqual(request.headers['x-mason-principal'], 'v1.forged.forged')
       assert.equal(request.headers['x-maestro-lease'], 'lease-1')
       assert.equal(request.headers['x-maestro-api-version'], '1')
@@ -1045,6 +1041,12 @@ describe('/api/v2/test-devices on master and host', function () {
         })
         assert.equal(reply.status, 200, cli)
         assert.equal(fakeEngineRequests(home()).length, before + 1, cli)
+        // The engine reads the version, and never one that does not read.
+        assert.equal(
+          last(home()).headers['x-mason-cli-version'],
+          cli.includes('.') ? cli : undefined,
+          cli,
+        )
       }
     })
   }
@@ -1162,7 +1164,13 @@ const heldClosed: boolean[] = []
 async function scriptedFront(dir: string): Promise<{
   socket: string
   queue: Scripted[]
-  seen: Array<{ method: string; url: string; id?: string; body: string }>
+  seen: Array<{
+    method: string
+    url: string
+    id?: string
+    cli?: string
+    body: string
+  }>
   server: Server
 }> {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1173,6 +1181,7 @@ async function scriptedFront(dir: string): Promise<{
     method: string
     url: string
     id?: string
+    cli?: string
     body: string
   }> = []
   const server = createServer((req, res) => {
@@ -1180,10 +1189,12 @@ async function scriptedFront(dir: string): Promise<{
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
     req.on('end', () => {
       const id = req.headers['x-maestro-request-id']
+      const cli = req.headers['x-mason-cli-version']
       seen.push({
         method: req.method ?? '',
         url: req.url ?? '',
         ...(typeof id === 'string' ? { id } : {}),
+        ...(typeof cli === 'string' ? { cli } : {}),
         body: Buffer.concat(chunks).toString('utf8'),
       })
       assert(req.headers['x-mason-principal'] != null)
@@ -1604,6 +1615,31 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
       )
     } finally {
       forwardTimeout.ms = saved
+    }
+  })
+
+  it('a buffered lease carries the CLI’s version to the engine, and drops one that does not read', async () => {
+    actor = { role: 'developer', label: 'key:d' }
+    for (const [cli, seen] of [
+      ['2.11.1', '2.11.1'],
+      ['banana', undefined],
+    ] as const) {
+      // A browser selector goes through the hook; the other is streamed.
+      for (const platform of ['web', 'ios']) {
+        front.seen.length = 0
+        front.queue.push(GRANT)
+        const reply = await fetch(`${base}${PREFIX}/leases`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [CLI_VERSION_HEADER]: cli,
+          },
+          body: JSON.stringify({ select: { platform } }),
+        })
+        assert.equal(reply.status, 200)
+        assert.equal(front.seen.length, 1)
+        assert.equal(front.seen[0]!.cli, seen)
+      }
     }
   })
 

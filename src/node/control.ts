@@ -10,6 +10,8 @@ import {
 import { createConnection, createServer, type Server } from 'node:net'
 import path from 'node:path'
 import { privateDirectory } from '../config.js'
+import { asCliVersion, type AnsweringNode } from '../shared/cliVersion.js'
+import { version } from '../version.js'
 
 // Unix socket paths are limited to about 104 bytes.
 const MAX_SOCKET_PATH = 100
@@ -44,15 +46,26 @@ export interface ControlServer {
 
 const MAX_REQUEST = 1024 * 1024
 
+/** What a node on Mason 2.14 or earlier answers a command it does not have. */
+const UNKNOWN_COMMAND = 'Unknown control command'
+
+/** `Unknown control command "<name>"`, its name cut at 200 characters. */
+const unknownCommand = (command: unknown): string =>
+  typeof command === 'string'
+    ? `${UNKNOWN_COMMAND} ${JSON.stringify(command.slice(0, 200))}`
+    : UNKNOWN_COMMAND
+
 /**
  * Serves operator commands on the control socket. Each connection sends one
- * JSON line `{command, args}` and receives one JSON line
- * `{ok: true, result}` or `{ok: false, error}`. The socket is owner-only, so
- * a caller who can open it owns the data directory.
+ * JSON line `{command, args, version}`, `version` being the client's own,
+ * and receives one JSON line `{ok: true, result}` or `{ok: false, error}`.
+ * A command `node` does not have is refused by name with both versions. The
+ * socket is owner-only, so a caller who can open it owns the data directory.
  */
 export async function serveControl(
   dir: string,
   handlers: Record<string, ControlHandler>,
+  node: AnsweringNode,
 ): Promise<ControlServer> {
   const socketPath = controlSocketPath(dir)
   if (path.dirname(socketPath) !== dir)
@@ -82,13 +95,19 @@ export async function serveControl(
           const request = JSON.parse(line) as {
             command?: unknown
             args?: unknown
+            version?: unknown
           }
           const handler =
             typeof request.command === 'string' &&
             Object.hasOwn(handlers, request.command)
               ? handlers[request.command]
               : undefined
-          if (handler == null) throw new Error('Unknown control command')
+          if (handler == null) {
+            const client = asCliVersion(request.version)
+            throw new Error(
+              `${unknownCommand(request.command)}: this ${node.role} runs Mason ${node.version}${client == null ? '' : `; the client is mason ${client}`}`,
+            )
+          }
           const args =
             request.args != null && typeof request.args === 'object'
               ? (request.args as Record<string, unknown>)
@@ -138,12 +157,41 @@ export class NotRunning extends Error {
   }
 }
 
-/** Sends one command to a running node; throws `NotRunning` when none is. */
+/**
+ * Sends one command to a running node; throws `NotRunning` when none is. A
+ * node on Mason 2.14 or earlier refuses a command it does not have without
+ * naming it or its version, so its `status` is asked for that.
+ */
 export async function controlRequest(
   dir: string,
   command: string,
   args: Record<string, unknown> = {},
   timeoutMs = 30000,
+): Promise<unknown> {
+  try {
+    return await sendControl(dir, command, args, timeoutMs)
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== UNKNOWN_COMMAND)
+      throw error
+    let own: string | undefined
+    try {
+      const status = await sendControl(dir, 'status', {}, timeoutMs)
+      own = asCliVersion((status as { version?: unknown } | null)?.version)
+    } catch {
+      own = undefined
+    }
+    const node = own == null ? '' : `this node runs Mason ${own}; `
+    throw new Error(
+      `${unknownCommand(command)} (${node}this mason CLI is ${version})`,
+    )
+  }
+}
+
+async function sendControl(
+  dir: string,
+  command: string,
+  args: Record<string, unknown>,
+  timeoutMs: number,
 ): Promise<unknown> {
   const socketPath = controlSocketPath(dir)
   if (!existsSync(socketPath)) throw new NotRunning()
@@ -156,7 +204,7 @@ export async function controlRequest(
     }, timeoutMs)
     socket.setEncoding('utf8')
     socket.on('connect', () => {
-      socket.write(JSON.stringify({ command, args }) + '\n')
+      socket.write(JSON.stringify({ command, args, version }) + '\n')
     })
     socket.on('data', (chunk: string) => {
       buffer += chunk

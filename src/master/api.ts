@@ -59,6 +59,8 @@ import {
   type ConditionerRegistry,
 } from './conditioners.js'
 import { Settings, UnknownArea } from './settings.js'
+import { missingRoute } from '../shared/cliVersion.js'
+import { version } from '../version.js'
 
 export class NotFound extends Error {}
 export class Conflict extends Error {}
@@ -76,6 +78,8 @@ export class Unauthorized extends Error {
 }
 
 export interface ApiContext {
+  /** The version a missing route names; this release's unless a test names another. */
+  version?: string
   keys: MasterKeys
   /** Sessions and forwarded host identities, beside bearer keys. */
   credentials?: Credentials
@@ -717,9 +721,10 @@ export function masterApi(context: ApiContext): Router {
     )
   }
 
-  router.use('/api/v2', (_req, res) => {
-    res.status(404).json({ error: 'Not found' })
-  })
+  router.use(
+    '/api/v2',
+    missingRoute({ role: 'master', version: context.version ?? version }),
+  )
   router.use('/api/v2', apiErrors)
   return router
 }

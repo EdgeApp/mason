@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
 	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
@@ -23,7 +24,7 @@ import (
 // VersionHeader carries the CLI's version on every request
 // (src/shared/cliVersion.ts). A node of Mason 2.13 or earlier refuses a
 // version it does not accept with 426.
-const VersionHeader = "X-Mason-Cli-Version"
+const VersionHeader = daemon.HeaderMasonCLIVersion
 
 // TestDevicesPrefix is where a node serves its engine's /v1 routes.
 const TestDevicesPrefix = "/api/v2/test-devices"
@@ -61,7 +62,7 @@ func New(origin, pin, key, version string) (*Client, error) {
 		}
 	}
 	return &Client{origin: o, key: key, version: version, http: &http.Client{
-		Transport: transport,
+		Transport: NameVersions(o, version)(transport),
 		Timeout:   5 * time.Minute,
 		// Go copies Authorization to a redirect on the same host name,
 		// whatever its scheme or port: the key goes only to this origin.

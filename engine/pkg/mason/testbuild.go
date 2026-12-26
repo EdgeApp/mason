@@ -3,7 +3,6 @@ package mason
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"slices"
@@ -87,7 +86,7 @@ func withBuild(test *cli.Command) {
 		where := client.Options{Target: target, KeyFile: c.String("key-file"), Pin: c.String("pin")}
 		file, err := cmds.FetchBuild(c, masonVersion(), ref, c.String("project"), where, root.String("platform"), dir)
 		var status *client.StatusError
-		if target != "" && errors.As(err, &status) && status.Status == http.StatusNotFound && status.Message == "Not found" {
+		if target != "" && errors.As(err, &status) && status.MissingRoute() {
 			// A worker serves no runs or builds: every path but its own is 404.
 			return fmt.Errorf("target %q serves no builds (HTTP 404): builds come from a master or host target", target)
 		}
