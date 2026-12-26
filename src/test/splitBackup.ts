@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
@@ -11,20 +11,37 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { open, parseBackupKey, seal } from '../master/backup.js'
+import { open, parseBackupKey } from '../master/backup.js'
 import {
   assembleParts,
   decodeManifest,
-  encodeManifest,
+  filesDigest,
   MANIFEST_FILE,
   splitSnapshot,
-  type ManifestPart,
 } from '../master/backupParts.js'
+
+/** Seals a file as versions before the compressed ones did. */
+export function sealV1(key: Buffer, plain: Buffer): Buffer {
+  const nonce = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, nonce)
+  cipher.setAAD(Buffer.from('mason-backup-v1'))
+  const body = Buffer.concat([cipher.update(plain), cipher.final()])
+  return Buffer.concat([
+    Buffer.from('MASONBK1'),
+    nonce,
+    body,
+    cipher.getAuthTag(),
+  ])
+}
+
+/** A part's path as versions before the nested directories named it. */
+const flat = (name: string): string =>
+  name.replace(/^(tables\/\w+)\/.+\/(.+)$/, '$1/$2')
 
 /**
  * A backup branch written file by file, for restores of what a running
- * `Backups` would not write: the older whole-file layout, a branch with
- * both layouts, and damaged backups. Each `commit()` pushes the work tree.
+ * `Backups` would not write: the files of earlier versions, whole or split,
+ * a branch with both layouts, and damaged backups. Each `commit()` pushes the work tree.
  */
 export class BackupBranch {
   /** The work tree: change its files to damage a backup. */
@@ -83,35 +100,44 @@ export class BackupBranch {
     }
   }
 
-  /** Writes a backup as parts in each of `places` (`latest`, `daily/YYYY-MM-DD`); returns its manifest's parts. */
+  /**
+   * Writes a backup as Mason 2.14 did, in each of `places` (`latest`,
+   * `daily/YYYY-MM-DD`): parts sealed as version 1 at flat paths, and a
+   * manifest of format 1 that lists them. Returns the parts' paths.
+   */
   async split(
     db: DatabaseSync,
     createdAt: number,
     ...places: string[]
-  ): Promise<ManifestPart[]> {
+  ): Promise<string[]> {
     const files = new Map<string, Buffer>()
-    const parts: ManifestPart[] = []
+    const parts: Array<{ path: string; table: string | null; sha256: string }> =
+      []
     await this.snapshot(db, createdAt, async (file) => {
       for await (const part of splitSnapshot(file, this.key)) {
-        const sealed = seal(this.key, part.plain)
-        files.set(part.path, sealed)
+        const sealed = sealV1(this.key, part.plain)
+        const name = flat(part.path)
+        files.set(name, sealed)
         parts.push({
-          path: part.path,
-          table: part.table,
+          path: name,
+          table: /^tables\/(\w+)/.exec(name)?.[1] ?? null,
           sha256: createHash('sha256').update(sealed).digest('hex'),
         })
       }
     })
     files.set(
       MANIFEST_FILE,
-      seal(this.key, encodeManifest({ createdAt, parts })),
+      sealV1(
+        this.key,
+        Buffer.from(JSON.stringify({ format: 1, createdAt, parts })),
+      ),
     )
     for (const place of places) {
       rmSync(path.join(this.work, place), { recursive: true, force: true })
       for (const [name, bytes] of files)
         this.write(path.join(place, name), bytes)
     }
-    return parts
+    return parts.map((part) => part.path)
   }
 
   /** Writes a backup as one file at each of `places` (`latest.enc`, `daily/YYYY-MM-DD.enc`). */
@@ -121,7 +147,7 @@ export class BackupBranch {
     ...places: string[]
   ): Promise<void> {
     const sealed = await this.snapshot(db, createdAt, (file) =>
-      seal(this.key, readFileSync(file)),
+      sealV1(this.key, readFileSync(file)),
     )
     for (const place of places) this.write(place, sealed)
   }
@@ -192,8 +218,8 @@ function readBlobs(bare: string, blobs: readonly string[]): Buffer[] {
 
 /**
  * The database a pushed split backup holds, read from the repository itself
- * rather than through a restore: every file is one the manifest names, and
- * nothing is migrated or cleared. `key` is as `Backups.keyText()` gives it.
+ * rather than through a restore: its files are the ones of the manifest's
+ * digest, and nothing is migrated or cleared. `key` is as `Backups.keyText()` gives it.
  */
 export function pushedDatabase(
   bare: string,
@@ -208,18 +234,25 @@ export function pushedDatabase(
     [...blobs.keys()].map((name, i) => [name, contents[i]!]),
   )
   const manifest = decodeManifest(open(opened, files.get(MANIFEST_FILE)!))
-  assert.deepEqual(
-    [...files.keys()].sort(),
-    [MANIFEST_FILE, ...manifest.parts.map((part) => part.path)].sort(),
+  files.delete(MANIFEST_FILE)
+  assert.equal(
+    filesDigest(
+      [...files].map(([name, bytes]) => ({
+        path: name,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      })),
+    ),
+    manifest.sha256,
   )
   const dir = mkdtempSync(
     path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'pushed-'),
   )
   const file = path.join(dir, 'pushed.sqlite')
   assembleParts(
-    manifest.parts.map((part) => ({
-      path: part.path,
-      plain: open(opened, files.get(part.path)!),
+    // git lists the files in path order: the schema first.
+    [...files].map(([name, bytes]) => ({
+      path: name,
+      plain: open(opened, bytes),
     })),
     file,
   )

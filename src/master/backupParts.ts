@@ -1,4 +1,4 @@
-import { createHmac, hkdfSync } from 'node:crypto'
+import { createHash, createHmac, hkdfSync } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import type { VmHostFacts } from '../shared/api/vmHosts.js'
@@ -11,13 +11,13 @@ import type { VmHostFacts } from '../shared/api/vmHosts.js'
  */
 
 /** The most digested bytes a part holds, unless it is a single row. */
-export const PART_BYTES = 256 * 1024
+export const PART_BYTES = 64 * 1024
 /** The part that makes the tables and indexes. */
 export const SCHEMA_PART = 'schema.enc'
-/** The file beside the parts that names them all. */
+/** The file beside the parts that says when they were made and what they are. */
 export const MANIFEST_FILE = 'manifest.enc'
 /** The newest manifest format this version reads. */
-const FORMAT = 1
+const FORMAT = 2
 
 /**
  * What a backup leaves out.
@@ -79,23 +79,24 @@ export const BACKUP_LEAVES_OUT: {
 export interface BackupPart {
   /** Its file under `latest/` and each day's directory. */
   path: string
-  /** The table whose rows it holds; null for the schema. */
-  table: string | null
   /** Changes exactly when the part must be sealed again. */
   digest: string
   plain: Buffer
 }
 
-/** A sealed part as the manifest names it; `sha256` is the sealed file's. */
-export interface ManifestPart {
+/** A sealed part; `sha256` is the sealed file's. */
+export interface SealedFile {
   path: string
-  table: string | null
   sha256: string
 }
+/**
+ * One size however many parts there are, since every backup writes it again.
+ */
 export interface BackupManifest {
   /** When the backup started. */
   createdAt: number
-  parts: ManifestPart[]
+  /** `filesDigest` of the backup's other files. */
+  sha256: string
 }
 
 /** Says that a backup is bad, whatever machine restores it: damaged, or under another key. */
@@ -274,7 +275,7 @@ class Decoder {
 /** The key of every digest, derived from the backup key so a digest tells nothing about the data. */
 const digestKey = (key: Buffer): Buffer =>
   Buffer.from(
-    hkdfSync('sha256', key, Buffer.alloc(0), 'mason-backup-digest-v1', 32),
+    hkdfSync('sha256', key, Buffer.alloc(0), 'mason-backup-digest-v2', 32),
   )
 
 /**
@@ -348,6 +349,32 @@ function readSchema(db: DatabaseSync): Schema {
 const FIRST_ROWID = -(2n ** 63n)
 const LAST_ROWID = 2n ** 63n - 1n
 
+/**
+ * The rowids, as powers of two, that each directory above a large table's
+ * file spans. A push sends the whole listing of every directory it changes,
+ * so none of these holds more than 32 entries.
+ */
+const DIRECTORY_BITS = [20n, 15n, 10n, 5n]
+
+/**
+ * The file of a table's rows in the rowids `first` to `last`: the table's
+ * one file where that is every rowid, and otherwise a file in the
+ * `DIRECTORY_BITS` ranges larger than its own. It follows from the range
+ * alone, so a file keeps its path however large the table gets.
+ */
+export function partPath(table: string, first: bigint, last: bigint): string {
+  if (first === FIRST_ROWID && last === LAST_ROWID) return `tables/${table}.enc`
+  const above = DIRECTORY_BITS.map((bits) => {
+    const start = (first >> bits) << bits
+    return { start, end: start + (1n << bits) - 1n }
+  }).filter(({ start, end }) => end - start > last - first)
+  return [
+    `tables/${table}`,
+    ...above.map(({ start, end }) => `${start}-${end}`),
+    `${first}-${last}.enc`,
+  ].join('/')
+}
+
 /** Rows `from` to `to` (exclusive) of a table, in the rowids `first` to `last`. */
 interface Range {
   first: bigint
@@ -388,11 +415,12 @@ function ranges(rowids: readonly bigint[], ends: readonly number[]): Range[] {
 
 /**
  * The parts of the snapshot `file`: the schema, then every table's rows in
- * name order. A part's digest covers its path and rows (without the
- * `columns` left out) and, for a table, everything a migration changes: the
- * table's SQL and both schema versions. So a part sealed before a migration
- * is never kept beside the schema that followed it. The event loop runs
- * between tables; nothing else writes the file meanwhile.
+ * name order. A part's digest covers its path, its table's SQL and its rows
+ * without the `columns` left out. A migration can rewrite a value of those
+ * columns, which the digest does not see, so their tables' digests cover
+ * both schema versions too; any other table's part is the same file as long
+ * as its SQL and rows are. The event loop runs between tables; nothing else
+ * writes the file meanwhile.
  */
 export async function* splitSnapshot(
   file: string,
@@ -405,7 +433,6 @@ export async function* splitSnapshot(
     const plain = Buffer.from(JSON.stringify(schema))
     yield {
       path: SCHEMA_PART,
-      table: null,
       digest: createHmac('sha256', secret)
         .update(`${SCHEMA_PART}\0`)
         .update(plain)
@@ -434,8 +461,10 @@ export async function* splitSnapshot(
       await setImmediate()
       const version = new Encoder()
       version.text(sql)
-      version.value(master?.value ?? null)
-      version.value(BigInt(schema.userVersion))
+      if (BACKUP_LEAVES_OUT.columns[name] != null) {
+        version.value(master?.value ?? null)
+        version.value(BigInt(schema.userVersion))
+      }
       yield* tableParts(db, name, secret, version.view())
     }
   } finally {
@@ -493,13 +522,9 @@ function tableParts(
     const tail = new Encoder()
     tail.end()
     return ranges(rowids, seenEnds).map(({ first, last, from, to }) => {
-      const path =
-        first === FIRST_ROWID && last === LAST_ROWID
-          ? `tables/${table}.enc`
-          : `tables/${table}/${first}-${last}.enc`
+      const path = partPath(table, first, last)
       return {
         path,
-        table,
         digest: createHmac('sha256', secret)
           .update(`${path}\0`)
           .update(version)
@@ -544,19 +569,36 @@ export async function contentDigest(
   return runDigest(parts, key)
 }
 
-/** The table a part's path names: null for the schema, undefined for a path no backup has. */
-function tableOf(path: string): string | null | undefined {
-  if (path === SCHEMA_PART) return null
-  return /^tables\/(\w+)(?:\/-?\d+--?\d+)?\.enc$/.exec(path)?.[1]
+/** The table a part's path names, in any number of directories; undefined for a path no backup has. */
+const tableOf = (path: string): string | undefined =>
+  /^tables\/(\w+)(?:\/-?\d+--?\d+)*\.enc$/.exec(path)?.[1]
+
+/**
+ * One digest over a backup's sealed files, in any order: a file missing,
+ * added, changed or under another's name gives another.
+ */
+export function filesDigest(files: Iterable<SealedFile>): string {
+  const hash = createHash('sha256')
+  for (const { path, sha256 } of [...files].sort((a, b) =>
+    a.path < b.path ? -1 : 1,
+  ))
+    hash.update(`${path}\0${sha256}\n`)
+  return hash.digest('hex')
 }
 
 export const encodeManifest = (manifest: BackupManifest): Buffer =>
   Buffer.from(JSON.stringify({ format: FORMAT, ...manifest }))
 
-/** Reads an opened manifest; every path it names is one a backup makes. */
+/**
+ * Reads an opened manifest. Format 1 lists every file instead of their one
+ * digest, which is made of that list.
+ */
 export function decodeManifest(plain: Buffer): BackupManifest {
   const damaged = new BadBackup("The backup's manifest is damaged")
-  let manifest: Partial<BackupManifest> & { format?: unknown }
+  let manifest: Partial<BackupManifest> & {
+    format?: unknown
+    parts?: Array<Partial<SealedFile> | null>
+  }
   try {
     manifest = JSON.parse(plain.toString('utf8')) as typeof manifest
   } catch {
@@ -567,24 +609,21 @@ export function decodeManifest(plain: Buffer): BackupManifest {
   if (manifest.format > FORMAT)
     throw new Error('The backup is from a newer Mason version')
   const { createdAt, parts } = manifest
-  if (!Number.isSafeInteger(createdAt) || !Array.isArray(parts)) throw damaged
-  const paths = new Set<string>()
-  for (const part of parts as Array<Partial<ManifestPart> | null>) {
+  let { sha256 } = manifest
+  if (manifest.format === 1) {
     if (
-      typeof part?.path !== 'string' ||
-      typeof part.sha256 !== 'string' ||
-      !/^[0-9a-f]{64}$/.test(part.sha256)
+      !Array.isArray(parts) ||
+      !parts.every(
+        (part): part is SealedFile =>
+          typeof part?.path === 'string' && typeof part.sha256 === 'string',
+      )
     )
       throw damaged
-    const table = tableOf(part.path)
-    if (table === undefined)
-      throw new BadBackup(
-        `The backup's manifest names ${part.path}, not a part`,
-      )
-    if (table !== part.table || paths.has(part.path)) throw damaged
-    paths.add(part.path)
+    sha256 = filesDigest(parts)
   }
-  return { createdAt: createdAt!, parts }
+  if (!Number.isSafeInteger(createdAt) || typeof sha256 !== 'string')
+    throw damaged
+  return { createdAt: createdAt!, sha256 }
 }
 
 /**

@@ -18,6 +18,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { privateDirectory } from '../config.js'
 import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import {
@@ -25,12 +26,12 @@ import {
   BadBackup,
   decodeManifest,
   encodeManifest,
+  filesDigest,
   integrityError,
   isBadBackup,
   MANIFEST_FILE,
   runDigest,
   splitSnapshot,
-  type BackupManifest,
   type BackupPart,
 } from './backupParts.js'
 import { restoreIdentity } from './identity.js'
@@ -40,8 +41,10 @@ import { MASTER_SCHEMA } from './schema.js'
 import type { SettingsArea, SettingValue } from './settings.js'
 
 const run = promisify(execFile)
-const MAGIC = Buffer.from('MASONBK1')
-const AAD = Buffer.from('mason-backup-v1')
+/** The first bytes of a sealed file, before its version's digit. */
+const MAGIC = 'MASONBK'
+/** What GCM authenticates beside the file: a file opens only as its own version. */
+const aad = (version: string): Buffer => Buffer.from(`mason-backup-v${version}`)
 const KEY_PREFIX = 'mason-backup-key-v1:'
 const DAY = 24 * 60 * 60 * 1000
 /** Daily snapshots older than this are deleted in the next commit. */
@@ -177,22 +180,36 @@ export const backupArea: SettingsArea = {
   },
 }
 
-/** Encrypts a snapshot under the backup key: magic, nonce, ciphertext, tag. */
+/** Compresses a file and encrypts it under the backup key: magic, nonce, ciphertext, tag. */
 export function seal(key: Buffer, plain: Buffer): Buffer {
   const nonce = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, nonce)
-  cipher.setAAD(AAD)
-  const body = Buffer.concat([cipher.update(plain), cipher.final()])
-  return Buffer.concat([MAGIC, nonce, body, cipher.getAuthTag()])
+  cipher.setAAD(aad('2'))
+  const packed = gzipSync(plain)
+  const body = Buffer.concat([cipher.update(packed), cipher.final()])
+  packed.fill(0)
+  return Buffer.concat([
+    Buffer.from(`${MAGIC}2`),
+    nonce,
+    body,
+    cipher.getAuthTag(),
+  ])
 }
-/** Decrypts a snapshot; a wrong key or a changed byte fails authentication. */
+/**
+ * Opens a sealed file, or one of version 1, which is not compressed; a wrong
+ * key or a changed byte fails authentication.
+ */
 export function open(key: Buffer, sealed: Buffer): Buffer {
-  if (sealed.length < MAGIC.length + 28 || !sealed.subarray(0, 8).equals(MAGIC))
+  const magic = sealed.toString('latin1', 0, 8)
+  if (sealed.length < 36 || !magic.startsWith(MAGIC))
     throw new BadBackup('Not a Mason backup')
+  const version = magic.slice(MAGIC.length)
+  if (version !== '1' && version !== '2')
+    throw new Error('The backup is from a newer Mason version')
   const nonce = sealed.subarray(8, 20)
   const tag = sealed.subarray(sealed.length - 16)
   const decipher = createDecipheriv('aes-256-gcm', key, nonce)
-  decipher.setAAD(AAD)
+  decipher.setAAD(aad(version))
   decipher.setAuthTag(tag)
   // GCM's last block is empty: `final` only authenticates.
   const plain = decipher.update(sealed.subarray(20, sealed.length - 16))
@@ -202,7 +219,12 @@ export function open(key: Buffer, sealed: Buffer): Buffer {
     plain.fill(0)
     throw new BadBackup('The backup key does not open this backup')
   }
-  return plain
+  if (version === '1') return plain
+  try {
+    return gunzipSync(plain)
+  } finally {
+    plain.fill(0)
+  }
 }
 
 /** Reads a backup key as an administrator stores it. */
@@ -333,7 +355,7 @@ interface PushedPart {
   digest: string
   /** Its git blob. */
   blob: string
-  /** The SHA-256 of the sealed file, which the manifest names. */
+  /** The SHA-256 of the sealed file, which the manifest's digest covers. */
   sha256: string
 }
 
@@ -356,8 +378,8 @@ class MutationFailed extends Error {
 
 /**
  * The encrypted backup: a `VACUUM INTO` snapshot split into parts
- * (`backupParts.ts`), each sealed with AES-256-GCM under the backup key,
- * committed under `latest/` and `daily/YYYY-MM-DD/` to the backup
+ * (`backupParts.ts`), each compressed and sealed with AES-256-GCM under the
+ * backup key, committed under `latest/` and `daily/YYYY-MM-DD/` to the backup
  * repository. A part whose rows did not change keeps the file the branch
  * already has, so a push uploads only what changed. It is pushed from a
  * throwaway shallow clone that is deleted after the push. The first
@@ -1654,7 +1676,7 @@ export class Backups {
 
   /**
    * Every part as a blob of the clone or of the branch, and the manifest
-   * that names them. A part keeps the branch's blob when the last push
+   * with their digest. A part keeps the branch's blob when the last push
    * recorded it with the same digest and the head still has that blob at
    * its path; any other is sealed and stored. So a new repository, a
    * replaced branch, another key or a lost record seals it again.
@@ -1724,11 +1746,7 @@ export class Backups {
       })
     const manifest = encodeManifest({
       createdAt: contents.createdAt,
-      parts: contents.parts.map(({ path: name, table }) => ({
-        path: name,
-        table,
-        sha256: parts.get(name)!.sha256,
-      })),
+      sha256: filesDigest(parts.values()),
     })
     const [blob] = await store([seal(contents.key, manifest)])
     return {
@@ -1804,19 +1822,28 @@ function partFile(dir: string, name: string): Buffer {
   }
 }
 
-/** The parts a manifest names, each checked and opened as it is asked for and overwritten after. */
+/**
+ * The parts of the split backup in `dir`, each opened as it is asked for and
+ * overwritten after. `files` are its files in path order, so the schema comes
+ * first; all are checked against the manifest's digest before one is opened.
+ */
 function* openedParts(
   dir: string,
   key: Buffer,
-  manifest: BackupManifest,
+  files: readonly string[],
+  sha256: string,
 ): Generator<Pick<BackupPart, 'path' | 'plain'>, void, undefined> {
-  for (const part of manifest.parts) {
-    const sealed = partFile(dir, part.path)
-    if (createHash('sha256').update(sealed).digest('hex') !== part.sha256)
-      throw new BadBackup(`${part.path} does not match its manifest`)
-    const plain = open(key, sealed)
+  const names = files.filter((name) => name !== MANIFEST_FILE)
+  const sealed = names.map((name) => ({
+    path: name,
+    sha256: createHash('sha256').update(partFile(dir, name)).digest('hex'),
+  }))
+  if (filesDigest(sealed) !== sha256)
+    throw new BadBackup("The backup's files do not match its manifest")
+  for (const name of names) {
+    const plain = open(key, partFile(dir, name))
     try {
-      yield { path: part.path, plain }
+      yield { path: name, plain }
     } finally {
       plain.fill(0)
     }
@@ -1968,6 +1995,13 @@ export async function restoreBackup(options: {
       ...[directory, whole].filter((name) => name != null),
     )
     const commit = (await g('rev-parse', 'HEAD')).trim()
+    const files =
+      directory == null
+        ? []
+        : (await g('ls-files', '-z', '--', `${directory}/`))
+            .split('\0')
+            .filter((name) => name !== '')
+            .map((name) => name.slice(directory.length + 1))
     const failures: PassedOver[] = []
     /**
      * Runs a step of opening `source`. Only a bad backup is passed over:
@@ -1993,14 +2027,13 @@ export async function restoreBackup(options: {
       attempt(directory, () => {
         const parts = path.join(repo, directory)
         const file = path.join(work, 'parts.sqlite')
-        const manifest = decodeManifest(
+        const { createdAt, sha256 } = decodeManifest(
           open(key, partFile(parts, MANIFEST_FILE)),
         )
-        const { createdAt } = manifest
         const finish = (): Record<string, number> => {
           // SQLite would make the file with the process's own mode.
           writeFileSync(file, '', { mode: 0o600 })
-          assembleParts(openedParts(parts, key, manifest), file)
+          assembleParts(openedParts(parts, key, files, sha256), file)
           return finishRestore(file, commit, createdAt)
         }
         opened.push({ source: directory, file, createdAt, finish })

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -11,13 +11,16 @@ import {
   contentDigest,
   decodeManifest,
   encodeManifest,
+  filesDigest,
   integrityError,
   isBadBackup,
   PART_BYTES,
+  partPath,
   runDigest,
   splitSnapshot,
   type BackupPart,
 } from './backupParts.js'
+import { seal } from './backup.js'
 import { MasterDatabase } from './database.js'
 import { MASTER_SCHEMA } from './schema.js'
 
@@ -106,7 +109,9 @@ const changed = (before: BackupPart[], after: BackupPart[]): string[] => {
     .sort()
 }
 const of = (parts: BackupPart[], table: string): BackupPart[] =>
-  parts.filter((part) => part.table === table)
+  parts.filter(({ path: name }) =>
+    new RegExp(`^tables/${table}[./]`).test(name),
+  )
 /** The first and last rowid a range's file name gives. */
 const rangeOf = (part: BackupPart): [bigint, bigint] => {
   const [, first, last] = /\/(-?\d+)-(-?\d+)\.enc$/.exec(part.path)!
@@ -565,7 +570,7 @@ describe('A snapshot as parts', function () {
     assert.notEqual(runDigest(base, randomBytes(32)), runDigest(base, KEY))
   })
 
-  it('U13.25f tells values and rowids apart, and seals a table again after a migration', async () => {
+  it('U13.25f tells values and rowids apart, and seals a table again when a migration changes it', async () => {
     // Each type is told apart: text, a blob, a real and a null of the same
     // bytes, and integers past 2^53.
     const typed = new Set<string>()
@@ -600,7 +605,6 @@ describe('A snapshot as parts', function () {
       INSERT INTO conditioners(name,host,port,cert_hash,root_key,version,interfaces,added_at,last_seen,last_error) VALUES('UDM','10.10.7.1',10443,'ch','rk','2.0.0','[]',0,1,'timed out');
       INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen) VALUES('fp','pk','ch','worker','127.0.0.1',1,'w1',0,1);`)
     const base = await rig.split(db)
-    const paths = base.map((part) => part.path)
     const own = ['schema.enc', 'tables/conditioners.enc']
     for (const change of [
       'ALTER TABLE conditioners RENAME COLUMN host TO address',
@@ -632,18 +636,38 @@ describe('A snapshot as parts', function () {
     } finally {
       columns.conditioners = kept
     }
-    const tables = paths.filter((name) => name !== 'schema.enc').sort()
-    const raised = await rig.split(
-      db,
-      `UPDATE meta SET value='${MASTER_SCHEMA + 1}' WHERE key='master_schema'`,
+  })
+
+  it('U13.29f seals again after a migration only the tables it changes, and those with columns left out', async () => {
+    const db = rig.master(`
+      INSERT INTO accounts(id,name,created_at) VALUES(1,'Ann',0);
+      INSERT INTO audit(action,target,at,via) VALUES('x','y',1,'test');
+      INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'app','App','https://github.com/a/b.git','pipeline',60,0);
+      INSERT INTO automatic_branches(project_id,branch,last_checked,observed_commit) VALUES(1,'master',1,'abc');
+      INSERT INTO conditioners(name,host,port,cert_hash,root_key,version,interfaces,added_at,last_seen,last_error) VALUES('UDM','10.10.7.1',10443,'ch','rk','2.0.0','[]',0,1,'timed out');
+      INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen) VALUES('fp','pk','ch','worker','127.0.0.1',1,'w1',0,1);
+      INSERT INTO test_storage(name,account,region,endpoint,key_id,owner,owner_label,state,created_at,expires_at,bytes,measured_at) VALUES('ts-space','do','sfo3','https://sfo3.digitaloceanspaces.com','DO00KEY','account:1','Ann','ready',0,1,10,1);
+      ${reported('mac', { vmHost: MAC })}`)
+    const base = await rig.split(db)
+    const leftOut = Object.keys(BACKUP_LEAVES_OUT.columns).map(
+      (table) => `tables/${table}.enc`,
     )
-    assert.deepEqual(changed(base, raised), tables)
-    const versioned = await rig.split(db, 'PRAGMA user_version=99')
-    assert.deepEqual(changed(base, versioned), ['schema.enc', ...tables])
-    for (const parts of [raised, versioned])
+    const moved = async (change: string): Promise<string[]> =>
+      changed(base, await rig.split(db, change))
+    assert.deepEqual(
+      await moved(
+        `UPDATE meta SET value='${MASTER_SCHEMA + 1}' WHERE key='master_schema'`,
+      ),
+      [...leftOut, 'tables/meta.enc'].sort(),
+    )
+    assert.deepEqual(
+      await moved('PRAGMA user_version=99'),
+      [...leftOut, 'schema.enc'].sort(),
+    )
+    for (const table of ['audit', 'accounts'])
       assert.deepEqual(
-        parts.map((part) => part.path),
-        paths,
+        await moved(`ALTER TABLE ${table} ADD COLUMN note TEXT`),
+        ['schema.enc', `tables/${table}.enc`],
       )
   })
 
@@ -780,56 +804,181 @@ describe('A snapshot as parts', function () {
       assert.equal(isBadBackup(integrityError(report)), false, report)
   })
 
-  it('U13.25h reads back a manifest and refuses one no backup makes', () => {
+  it('U13.29b reads back a manifest, and one of format 1 as the digest of its files', () => {
     const sha256 = 'a'.repeat(64)
-    const manifest = {
-      createdAt: 5,
-      parts: [
-        { path: 'schema.enc', table: null, sha256 },
-        { path: 'tables/audit/8192-12287.enc', table: 'audit', sha256 },
-        { path: 'tables/audit/-8192--4097.enc', table: 'audit', sha256 },
-        { path: 'tables/meta.enc', table: 'meta', sha256 },
-      ],
-    }
+    const manifest = { createdAt: 5, sha256 }
     assert.deepEqual(decodeManifest(encodeManifest(manifest)), manifest)
-    const refuse = (value: unknown, message: RegExp): void => {
-      assert.throws(
-        () => decodeManifest(Buffer.from(JSON.stringify(value))),
-        message,
-      )
-    }
-    const damaged = /The backup's manifest is damaged/
-    assert.throws(() => decodeManifest(Buffer.from('{')), damaged)
-    refuse(null, damaged)
-    refuse({ ...manifest }, damaged)
-    refuse({ format: 2 }, /The backup is from a newer Mason version/)
-    refuse({ format: 1, createdAt: 'x', parts: [] }, damaged)
-    refuse({ format: 1, createdAt: 1 }, damaged)
-    const part = (change: object): object => ({
-      format: 1,
-      createdAt: 1,
-      parts: [{ path: 'tables/meta.enc', table: 'meta', sha256, ...change }],
+    const parts = [
+      { path: 'schema.enc', table: null, sha256 },
+      { path: 'tables/audit/0-2047.enc', table: 'audit', sha256 },
+    ]
+    const read = (value: unknown): unknown =>
+      decodeManifest(Buffer.from(JSON.stringify(value)))
+    assert.deepEqual(read({ format: 1, createdAt: 5, parts }), {
+      createdAt: 5,
+      sha256: filesDigest(parts),
     })
-    refuse({ format: 1, createdAt: 1, parts: [null] }, damaged)
-    refuse(part({ sha256: 'x' }), damaged)
-    refuse(part({ table: 'audit' }), damaged)
-    refuse(
-      {
-        format: 1,
-        createdAt: 1,
-        parts: [manifest.parts[0], manifest.parts[0]],
-      },
-      damaged,
+    assert.throws(
+      () => read({ format: 3 }),
+      /^Error: The backup is from a newer Mason version$/,
     )
+    const damaged = /^Error: The backup's manifest is damaged$/
+    assert.throws(() => decodeManifest(Buffer.from('{')), damaged)
+    for (const value of [
+      null,
+      manifest,
+      { format: 2, sha256 },
+      { format: 2, createdAt: 'x', sha256 },
+      { format: 2, createdAt: 5 },
+      { format: 2, createdAt: 5, parts },
+      { format: 1, parts },
+      { format: 1, createdAt: 5 },
+      { format: 1, createdAt: 5, sha256 },
+      { format: 1, createdAt: 5, parts: [null] },
+      { format: 1, createdAt: 5, parts: [{ path: 'schema.enc' }] },
+    ])
+      assert.throws(() => read(value), damaged, JSON.stringify(value))
+  })
+
+  const sealedFiles = (
+    count: number,
+  ): Array<{ path: string; sha256: string }> =>
+    Array.from({ length: count }, (_, index) => ({
+      path: `tables/t${index}.enc`,
+      sha256: createHash('sha256').update(String(index)).digest('hex'),
+    }))
+
+  it('U13.29c digests a set of files, whatever their order', () => {
+    const files = sealedFiles(20)
+    const digest = filesDigest(files)
+    assert.match(digest, /^[0-9a-f]{64}$/)
+    assert.equal(filesDigest([...files].reverse()), digest)
+    const [first, second, ...rest] = files
+    for (const [what, other] of [
+      ['a path', [{ ...first!, path: 'tables/x.enc' }, second!, ...rest]],
+      ['a hash', [{ ...first!, sha256: 'b'.repeat(64) }, second!, ...rest]],
+      [
+        'two files swapped',
+        [
+          { ...first!, sha256: second!.sha256 },
+          { ...second!, sha256: first!.sha256 },
+          ...rest,
+        ],
+      ],
+      ['a file more', [...files, { ...first!, path: 'tables/x.enc' }]],
+      ['a file less', files.slice(1)],
+    ] as const)
+      assert.notEqual(filesDigest(other), digest, what)
+  })
+
+  it('U13.29d writes a manifest of one size, however many parts there are', () => {
+    const [few, many] = [10, 1000].map((count) =>
+      encodeManifest({
+        createdAt: Date.UTC(2026, 11, 25),
+        sha256: filesDigest(sealedFiles(count)),
+      }),
+    )
+    assert.equal(few!.length, many!.length)
+    for (const manifest of [few!, many!]) {
+      const { length } = seal(KEY, manifest)
+      assert.ok(length < 200, `${length} bytes`)
+    }
+  })
+
+  it('U13.29e puts a range of rowids at a fixed path, in directories of at most 32 entries', async () => {
+    const LAST = 2n ** 63n - 1n
+    for (const [first, last, expected] of [
+      [3072n, 3135n, '0-1048575/0-32767/3072-4095/3072-3135'],
+      [7n, 7n, '0-1048575/0-32767/0-1023/0-31/7-7'],
+      [32n, 63n, '0-1048575/0-32767/0-1023/32-63'],
+      [1048576n, 1081343n, '1048576-2097151/1048576-1081343'],
+      [0n, 1048575n, '0-1048575'],
+      [0n, 2097151n, '0-2097151'],
+      [-1n, -1n, '-1048576--1/-32768--1/-1024--1/-32--1/-1--1'],
+      [
+        LAST,
+        LAST,
+        `${LAST - 1048575n}-${LAST}/${LAST - 32767n}-${LAST}/${LAST - 1023n}-${LAST}/${LAST - 31n}-${LAST}/${LAST}-${LAST}`,
+      ],
+      [
+        -LAST - 1n,
+        -LAST,
+        `${-LAST - 1n}-${-LAST + 1048574n}/${-LAST - 1n}-${-LAST + 32766n}/${-LAST - 1n}-${-LAST + 1022n}/${-LAST - 1n}-${-LAST + 30n}/${-LAST - 1n}-${-LAST}`,
+      ],
+    ] as const)
+      assert.equal(
+        partPath('audit', first, last),
+        `tables/audit/${expected}.enc`,
+      )
+    assert.equal(partPath('audit', -LAST - 1n, LAST), 'tables/audit.enc')
+
+    /** The directories of rowid ranges, with how many entries each has. */
+    const widths = (parts: BackupPart[]): Map<string, number> => {
+      const entries = new Map<string, Set<string>>()
+      for (const { path: name } of parts) {
+        const names = name.split('/')
+        for (let at = 3; at < names.length; at++) {
+          const directory = names.slice(0, at).join('/')
+          entries.set(
+            directory,
+            (entries.get(directory) ?? new Set()).add(names[at]!),
+          )
+        }
+      }
+      return new Map([...entries].map(([name, { size }]) => [name, size]))
+    }
+    // Rows that each fill a part, then a table of mixed sizes with rowids at
+    // both ends of their space.
+    const db = rig.plain(
+      'CREATE TABLE single(id INTEGER PRIMARY KEY, v); CREATE TABLE mixed(id INTEGER PRIMARY KEY, v)',
+    )
+    const single = db.prepare('INSERT INTO single VALUES(?,zeroblob(?))')
+    const mixed = db.prepare('INSERT INTO mixed VALUES(?,zeroblob(?))')
+    db.exec('BEGIN')
+    for (let id = 1; id <= 5000; id++) single.run(id, PART_BYTES / 2 + 1)
+    for (let id = -3000; id <= 3000; id++)
+      mixed.run(id, [10, 500, 9000, 40_000][Math.abs(id >> 8) % 4]!)
+    for (const id of [LAST, LAST - 1n, -LAST - 1n, -LAST])
+      mixed.run(id, PART_BYTES)
+    db.exec('COMMIT')
+    const parts = await rig.split(db)
+    assert.equal(of(parts, 'single').length, 5000)
+    const sizes = new Set(
+      of(parts, 'mixed').map((part) => rangeOf(part)[1] - rangeOf(part)[0]),
+    )
+    assert.ok(sizes.size > 3, `ranges of ${sizes.size} sizes`)
+    const found = widths(parts)
+    assert.ok(found.size > 100)
+    for (const [directory, size] of found)
+      assert.ok(size <= 32, `${directory} has ${size} entries`)
+    for (const part of [...of(parts, 'single'), ...of(parts, 'mixed')])
+      assert.equal(
+        part.path,
+        partPath(part.path.split('/')[1]!, ...rangeOf(part)),
+      )
+    // Every path names its table to a restore, and so does a flat one.
+    const back = rig.assemble(parts)
+    for (const table of ['single', 'mixed'])
+      assert.equal(
+        back.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n,
+        db.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n,
+      )
+    const schema = parts[0]!
+    const { plain } = of(parts, 'mixed')[0]!
+    rig.assemble([schema, { path: 'tables/mixed/0-2047.enc', plain }])
     for (const name of [
-      '../schema.enc',
-      '/etc/passwd',
-      'tables/../meta.enc',
-      'tables/meta/1.enc',
-      'tables/meta.enc/x',
+      '../tables/mixed.enc',
+      'tables/../mixed.enc',
+      'tables/mixed/1.enc',
+      'tables/mixed/0-1/x/0-1.enc',
+      'tables/mixed.enc/x',
       'manifest.enc',
     ])
-      refuse(part({ path: name }), /The backup's manifest names .*, not a part/)
+      assert.throws(
+        () => rig.assemble([schema, { path: name, plain }]),
+        /is damaged$/,
+        name,
+      )
   })
 
   it('U13.25i digests the schema as a part of its own', async () => {
@@ -838,7 +987,6 @@ describe('A snapshot as parts', function () {
     )
     const base = await rig.split(db)
     assert.equal(base[0]!.path, 'schema.enc')
-    assert.equal(base[0]!.table, null)
     const moves = async (change: string): Promise<boolean> =>
       changed(base, await rig.split(db, change)).includes('schema.enc')
     for (const change of [

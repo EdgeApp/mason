@@ -28,6 +28,7 @@ import {
   BackupBranch,
   pushedBlobs,
   pushedDatabase,
+  sealV1,
 } from '../test/splitBackup.js'
 import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import {
@@ -336,13 +337,50 @@ describe('Encrypted git backups', function () {
       restoreBackup({ ...options, key: 'nope' }),
       /not a Mason backup key/,
     )
-    const sealed = seal(Buffer.alloc(32, 1), Buffer.from('plain'))
-    sealed[25] = sealed[25]! ^ 1
-    assert.throws(() => open(Buffer.alloc(32, 1), sealed), /does not open/)
-    assert.throws(
-      () => open(Buffer.alloc(32, 1), Buffer.from('short')),
-      /Not a Mason backup/,
-    )
+  })
+
+  it('U13.29a a file is compressed and opens to the same bytes; one of version 1 opens; a damaged, foreign or newer one is refused', () => {
+    const key = randomBytes(32)
+    for (const plain of [
+      Buffer.alloc(0),
+      Buffer.from('plain'),
+      randomBytes(1024 * 1024),
+    ]) {
+      assert.deepEqual(open(key, seal(key, plain)), plain)
+      assert.deepEqual(open(key, sealV1(key, plain)), plain)
+    }
+    let rows = ''
+    for (let n = 0; rows.length < 64 * 1024; n++)
+      rows += `{"id":"${randomBytes(8).toString('hex')}","at":${1766600000000 + n},"status":"succeeded","stage":"archive"}`
+    const { length } = seal(key, Buffer.from(rows))
+    assert(length < rows.length / 2, `${length} of ${rows.length} bytes`)
+
+    const wrong = /^Error: The backup key does not open this backup$/
+    for (const make of [seal, sealV1]) {
+      const sealed = make(key, Buffer.from('plain'))
+      assert.throws(() => open(randomBytes(32), sealed), wrong)
+      // The nonce, the contents, the tag, and the version of the other kind.
+      for (const at of [8, 21, sealed.length - 1]) {
+        const damaged = Buffer.from(sealed)
+        damaged[at] = damaged[at]! ^ 1
+        assert.throws(() => open(key, damaged), wrong, String(at))
+      }
+      const other = Buffer.from(sealed)
+      other.write(make === seal ? 'MASONBK1' : 'MASONBK2')
+      assert.throws(() => open(key, other), wrong)
+      other.write('MASONBK3')
+      assert.throws(
+        () => open(key, other),
+        /^Error: The backup is from a newer Mason version$/,
+      )
+      for (const foreign of [
+        Buffer.alloc(0),
+        Buffer.from('short'),
+        sealed.subarray(0, 35),
+        Buffer.from('SQLite format 3'.padEnd(100)),
+      ])
+        assert.throws(() => open(key, foreign), /^Error: Not a Mason backup$/)
+    }
   })
 
   it('U13.9 a pending restore replaces only an unconfigured master', () => {
@@ -3054,7 +3092,7 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     )
     assert(ranges.length > 5, String(ranges.length))
     const first = (name: string): number =>
-      Number(/\/(-?\d+)-/.exec(name.slice('tables/audit'.length))![1])
+      Number(/\/(-?\d+)--?\d+\.enc$/.exec(name)![1])
     const newest = Math.max(...ranges.map(first))
     history20k(t.database.db, 30)
     await backedUp(t)
@@ -3506,7 +3544,8 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
     const row = await restored(t, 'SELECT * FROM conditioners')
     assert.equal(row.name, 'UDM')
     assert(!('last_error' in row))
-    // Values that only a left-out column holds rewritten, with no SQL changed.
+    // Values that only a left-out column holds rewritten, with no SQL
+    // changed: the tables with such columns are sealed again, and no other.
     t = await seeded()
     const db = t.database.db
     db.exec(
@@ -3518,10 +3557,13 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       `UPDATE nodes SET last_seen=777; UPDATE meta SET value='${MASTER_SCHEMA}' WHERE key='master_schema'`,
     )
     await backedUp(t)
-    assert.deepEqual(
-      moved(before, pushedBlobs(t.bare)),
-      [...before.keys()].filter((name) => name !== 'schema.enc').sort(),
-    )
+    assert.deepEqual(moved(before, pushedBlobs(t.bare)), [
+      'manifest.enc',
+      'tables/conditioners.enc',
+      'tables/meta.enc',
+      'tables/nodes.enc',
+    ])
+    assert(before.has('tables/accounts.enc'))
     assert.equal(
       (await restored(t, 'SELECT last_seen FROM nodes')).last_seen,
       777,
@@ -3706,7 +3748,9 @@ describe('Restores of split and whole-file backups', function () {
       'latest',
       'daily/2026-10-05',
     )
-    assert(parts.filter((part) => part.table === 'audit').length > 1)
+    assert(
+      parts.filter((name) => /^tables\/audit\/[^/]+$/.test(name)).length > 1,
+    )
     rig.branch.commit()
 
     const restored = await rig.restore()
@@ -3837,7 +3881,7 @@ describe('Restores of split and whole-file backups', function () {
     // A master restored without its backup.key made a new one.
     const wrongKey = 'The backup key does not open this backup'
     const second = randomBytes(32)
-    writeFileSync(whole, seal(second, open(rig.key, readFileSync(whole))))
+    writeFileSync(whole, sealV1(second, open(rig.key, readFileSync(whole))))
     rig.branch.commit()
     await passes('latest', 'parts', { source: 'latest.enc', reason: wrongKey })
     await passes(
@@ -3853,7 +3897,10 @@ describe('Restores of split and whole-file backups', function () {
     )
     for (const [bytes, reason] of [
       [Buffer.from('damaged'), 'Not a Mason backup'],
-      [seal(rig.key, Buffer.from('x'.repeat(4096))), 'file is not a database'],
+      [
+        sealV1(rig.key, Buffer.from('x'.repeat(4096))),
+        'file is not a database',
+      ],
     ] as const) {
       writeFileSync(whole, bytes)
       rig.branch.commit()
@@ -3863,12 +3910,12 @@ describe('Restores of split and whole-file backups', function () {
     await both(NOON - DAY)
     writeFileSync(accounts, 'damaged')
     rig.branch.commit()
-    const damaged = 'tables/accounts.enc does not match its manifest'
+    const damaged = "The backup's files do not match its manifest"
     await passes('latest.enc', 'file', { source: 'latest', reason: damaged })
     writeFileSync(whole, 'damaged')
     rig.branch.commit()
     await rig.refuses(
-      /^Error: latest\.enc: Not a Mason backup; latest: tables\/accounts\.enc does not match its manifest$/,
+      /^Error: latest\.enc: Not a Mason backup; latest: The backup's files do not match its manifest$/,
     )
 
     // What does not show a bad backup ends the restore: the older whole
@@ -3882,7 +3929,7 @@ describe('Restores of split and whole-file backups', function () {
         open(rig.key, readFileSync(file)).toString(),
       ) as Json
       change(value)
-      const sealed = seal(rig.key, Buffer.from(JSON.stringify(value)))
+      const sealed = sealV1(rig.key, Buffer.from(JSON.stringify(value)))
       writeFileSync(file, sealed)
       if (name === 'manifest.enc') return
       await rewrite('manifest.enc', (manifest) => {
@@ -3910,7 +3957,7 @@ describe('Restores of split and whole-file backups', function () {
     }
     await both(NOON - DAY)
     await rewrite('manifest.enc', (manifest) => {
-      manifest.format = 2
+      manifest.format = 3
     })
     rig.branch.commit()
     await rig.refuses(/^Error: The backup is from a newer Mason version$/)
@@ -3931,19 +3978,20 @@ describe('Restores of split and whole-file backups', function () {
         open(rig.key, readFileSync(manifest)).toString(),
       ) as Json
       change(value)
-      writeFileSync(manifest, seal(rig.key, Buffer.from(JSON.stringify(value))))
+      writeFileSync(
+        manifest,
+        sealV1(rig.key, Buffer.from(JSON.stringify(value))),
+      )
     }
+    const mismatch = /^Error: The backup's files do not match its manifest$/
     const damages: Array<[RegExp, () => void]> = [
-      [
-        /^Error: The backup is missing tables\/accounts\.enc$/,
-        (): void => rmSync(accounts),
-      ],
+      [mismatch, (): void => rmSync(accounts)],
       [
         /^Error: The backup is missing manifest\.enc$/,
         (): void => rmSync(manifest),
       ],
       [
-        /^Error: tables\/accounts\.enc does not match its manifest$/,
+        mismatch,
         (): void => {
           const bytes = readFileSync(accounts)
           bytes[30] = bytes[30]! ^ 1
@@ -3951,7 +3999,7 @@ describe('Restores of split and whole-file backups', function () {
         },
       ],
       [
-        /^Error: tables\/accounts\.enc does not match its manifest$/,
+        mismatch,
         (): void => {
           const bytes = readFileSync(accounts)
           renameSync(projects, accounts)
@@ -3959,17 +4007,18 @@ describe('Restores of split and whole-file backups', function () {
         },
       ],
       [
-        /names \.\.\/\.\.\/latest\.enc, not a part/,
+        mismatch,
         (): void =>
           rewrite((value) => {
             value.parts[1].path = '../../latest.enc'
           }),
       ],
+      [mismatch, (): void => rig.branch.write('latest/tables/other.enc', 'x')],
       [
         /^Error: The backup is from a newer Mason version$/,
         (): void =>
           rewrite((value) => {
-            value.format = 2
+            value.format = 3
           }),
       ],
     ]
@@ -3979,11 +4028,6 @@ describe('Restores of split and whole-file backups', function () {
       rig.branch.commit()
       await rig.refuses(message)
     }
-    // A file the manifest does not name is ignored.
-    await rig.branch.split(rig.db, NOON, 'latest')
-    rig.branch.write('latest/tables/other.enc', 'x')
-    rig.branch.commit()
-    assert.equal((await rig.restore()).source, 'latest')
     // What the parts make is still checked as a whole.
     rig.db.exec("UPDATE meta SET value='99999' WHERE key='master_schema'")
     await rig.branch.split(rig.db, NOON, 'latest')
