@@ -7,6 +7,7 @@ import type { TestMachines } from '../machines/machines.js'
 import { allow } from '../permissions.js'
 import { Forbidden, type Actor } from '../roles.js'
 import type { SshRelay } from './relay.js'
+import { requestPath } from './requestPath.js'
 
 /** The SSH WebSocket's path: `/api/v2/ssh/<machine id>`. */
 export const SSH_PATH = /^\/api\/v2\/ssh\/([^/]+)$/
@@ -137,7 +138,7 @@ export function serveSsh(
 ): { close(): void } {
   const sockets = sshSockets(options.pingMs)
   const upgrade: UpgradeListener = (req, socket, head) => {
-    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    const pathname = requestPath(req)
     const match = SSH_PATH.exec(pathname)
     if (match == null) return
     let machine: string

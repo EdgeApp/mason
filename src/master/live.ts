@@ -26,6 +26,7 @@ import {
   type LiveStage,
   type LiveStep,
 } from '../shared/live.js'
+import { requestPath } from './relay/requestPath.js'
 
 export { LIVE_PATH }
 export type { LiveFrame, LiveRun, LiveStage, LiveStep }
@@ -933,7 +934,7 @@ export function serveLive(
     socket: Duplex,
     head: Buffer,
   ): void => {
-    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    const pathname = requestPath(req)
     if (pathname !== LIVE_PATH) {
       if (options.others?.(pathname) !== true) refuse(socket, 404)
       return

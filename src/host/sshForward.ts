@@ -11,6 +11,7 @@ import { UNREACHABLE } from './forward.js'
 import { BEARER } from './live.js'
 import type { HostRuntime } from './runtime.js'
 import { WAITING } from './web.js'
+import { requestPath } from '../master/relay/requestPath.js'
 
 /** SSH connections one link carries at once. */
 export const MAX_SSH_STREAMS = 256
@@ -67,7 +68,7 @@ export function serveHostSsh(
   const sockets = sshSockets(options.pingMs)
   const max = options.maxStreams ?? MAX_SSH_STREAMS
   const upgrade: UpgradeListener = (req, socket, head) => {
-    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    const pathname = requestPath(req)
     const match = SSH_PATH.exec(pathname)
     const host = options.host
     if (host == null) {

@@ -13,6 +13,7 @@ import {
   sshSockets,
   type UpgradeListener,
 } from './websocket.js'
+import { requestPath } from './requestPath.js'
 
 /** The outbound reach's path: `/api/v2/test-machines/<machine id>/reach`. */
 export const REACH_PATH = /^\/api\/v2\/test-machines\/([^/]+)\/reach$/
@@ -152,7 +153,7 @@ export function serveReach(
 ): { close(): void } {
   const sockets = sshSockets(options.pingMs)
   const upgrade: UpgradeListener = (req, socket, head) => {
-    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    const pathname = requestPath(req)
     const match = REACH_PATH.exec(pathname)
     if (match == null) return
     let id: string

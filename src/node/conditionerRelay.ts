@@ -27,6 +27,7 @@ import type {
 import type { EngineEvent } from './engine.js'
 import { testDevicesDir } from './testDevicesSeed.js'
 import { writeAtomic, type RelayEndpoint } from './testDevicesConfig.js'
+import { requestPath } from '../master/relay/requestPath.js'
 
 /** The most a set's body may be. */
 const BODY_MAX = 16 * 1024
@@ -281,7 +282,7 @@ export class ConditionerRelay {
       answer(401, 'The relay needs its bearer token')
       return
     }
-    const match = ROUTE.exec(new URL(req.url ?? '/', 'http://relay').pathname)
+    const match = ROUTE.exec(requestPath(req))
     if (match == null || (req.method !== 'POST' && req.method !== 'DELETE')) {
       req.resume()
       answer(404, `No route ${req.method} ${req.url}`)
