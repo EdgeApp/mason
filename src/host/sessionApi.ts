@@ -25,7 +25,7 @@ import {
   type SignInReply,
 } from '../shared/api/index.js'
 import { isRole, type Role } from '../shared/permissions.js'
-import { oldestCliVersion } from '../shared/cliVersion.js'
+import { OLDEST_CLI } from '../shared/cliVersion.js'
 import { version } from '../version.js'
 import { engineInfo } from '../node/engine.js'
 import type { HostRuntime } from './runtime.js'
@@ -63,7 +63,7 @@ export function hostNodeInfo(
           : 'ok',
     testEndpoints: context.testEndpoints,
     ...releaseInfo(),
-    cli: { oldest: oldestCliVersion(running) },
+    cli: { oldest: OLDEST_CLI },
     ...engineInfo(context.engine?.()),
   }
 }

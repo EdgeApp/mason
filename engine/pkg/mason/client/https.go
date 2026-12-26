@@ -20,8 +20,9 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
 
-// VersionHeader carries the CLI's version on every request; a master or
-// host refuses a CLI it does not accept with 426 (src/shared/cliVersion.ts).
+// VersionHeader carries the CLI's version on every request
+// (src/shared/cliVersion.ts). A node of Mason 2.13 or earlier refuses a
+// version it does not accept with 426.
 const VersionHeader = "X-Mason-Cli-Version"
 
 // TestDevicesPrefix is where a node serves its engine's /v1 routes.
@@ -82,7 +83,8 @@ type Response struct {
 // OK reports a 2xx status.
 func (r *Response) OK() bool { return r.Status >= 200 && r.Status < 300 }
 
-// VersionRefused is a 426: the node does not accept this CLI's version.
+// VersionRefused is a 426: a node of Mason 2.13 or earlier that does not
+// accept this CLI's version.
 type VersionRefused struct {
 	Message string
 	Oldest  string

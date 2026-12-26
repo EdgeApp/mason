@@ -37,7 +37,10 @@ export interface NodeInfo {
   testEndpoints: boolean
   /** The GitHub repository and version of the release this node runs. */
   release?: { repository: string; version: string }
-  /** The oldest `mason` CLI this node accepts (`src/shared/cliVersion.ts`); a node before P2 names none. */
+  /**
+   * The oldest `mason` CLI this node accepts: `0.0.0`, any version (`src/shared/cliVersion.ts`).
+   * A node of Mason 2.13 or earlier names a later one; a node before P2 names none.
+   */
   cli?: { oldest: string }
   /** The node's device engine (`mason-engine`), when it runs one; a node before P3 names none. */
   engine?: NodeEngineInfo
@@ -114,7 +117,7 @@ export interface WorkerNodeInfo {
   state: 'ok' | 'waitingForMaster' | 'offlineGraceOver'
   /** The GitHub repository and version of the release this worker runs. */
   release?: { repository: string; version: string }
-  /** The oldest `mason` CLI this worker accepts. */
+  /** The oldest `mason` CLI this worker accepts, as in `NodeInfo`. */
   cli: { oldest: string }
   /** The worker's device engine, when it runs one. */
   engine?: NodeEngineInfo

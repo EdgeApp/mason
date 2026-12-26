@@ -1035,15 +1035,17 @@ describe('/api/v2/test-devices on master and host', function () {
       }
     })
 
-    it(`${role}: an old mason CLI gets 426 before the engine`, async () => {
-      const before = fakeEngineRequests(home()).length
+    it(`${role}: a mason CLI of any version reaches the engine`, async () => {
       const [major] = version.split('.').map(Number) as [number]
-      const reply = await send(node(), 'GET', '/devices', {
-        ...bearer('developer').headers,
-        [CLI_VERSION_HEADER]: `${major + 1}.0.0`,
-      })
-      assert.equal(reply.status, 426)
-      assert.equal(fakeEngineRequests(home()).length, before)
+      for (const cli of ['0.0.1', `${major + 1}.0.0`, 'x', '1'.repeat(65)]) {
+        const before = fakeEngineRequests(home()).length
+        const reply = await send(node(), 'GET', '/devices', {
+          ...bearer('developer').headers,
+          [CLI_VERSION_HEADER]: cli,
+        })
+        assert.equal(reply.status, 200, cli)
+        assert.equal(fakeEngineRequests(home()).length, before + 1, cli)
+      }
     })
   }
 

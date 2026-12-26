@@ -33,7 +33,7 @@ import { masterCatalogApi, masterCatalogShell } from './catalogPages.js'
 import { cookie } from '../auth/routes.js'
 import { MASTER_SESSION_COOKIE } from './auth.js'
 import { cliLoginRoutes } from './cliLogin.js'
-import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
+import { OLDEST_CLI } from '../shared/cliVersion.js'
 import { testDevicesRoutes } from '../node/testDevices.js'
 import { deviceTicketRoutes } from './deviceTickets.js'
 import { logsApi } from './logs/api.js'
@@ -75,7 +75,7 @@ export function masterNodeInfo(context: MasterWebContext): NodeInfo {
     state: 'ok',
     testEndpoints: context.testEndpoints,
     ...releaseInfo(),
-    cli: { oldest: oldestCliVersion(running) },
+    cli: { oldest: OLDEST_CLI },
     ...engineInfo(context.engine?.()),
   }
 }
@@ -85,9 +85,6 @@ export function masterApp(context: MasterWebContext): express.Express {
   const app = nodeWebApp(context)
   const master = context.master
   app.use(nodeInfoRoutes(() => masterNodeInfo(context)))
-  // Every other /api/ request from a CLI this master does not accept is 426,
-  // also one the host forwarded (it carries the CLI's version).
-  app.use(cliVersionGate('master', context.version ?? version))
   // The device engine's API, before any body parser: bodies stream through,
   // but for a lease, which waits here for a browser pool machine.
   app.use(

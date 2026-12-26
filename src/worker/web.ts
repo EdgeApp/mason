@@ -35,7 +35,7 @@ import {
   type WorkerNodeInfo,
   type WorkerRuns,
 } from '../shared/api/index.js'
-import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
+import { OLDEST_CLI } from '../shared/cliVersion.js'
 import { isPermission, type Permission } from '../shared/permissions.js'
 import { requestCookie, safeReturn } from '../shared/routes.js'
 import { version } from '../version.js'
@@ -47,7 +47,7 @@ import {
 import type { Journal } from './journal.js'
 
 export interface WorkerWebContext {
-  /** The version the worker answers in `GET /api/v2/node` and judges CLIs by; this release's unless a test names another. */
+  /** The version the worker answers in `GET /api/v2/node`; this release's unless a test names another. */
   version?: string
   /** The worker's device engine, for `GET /api/v2/node`. */
   engine?: () => EngineStatus | undefined
@@ -82,7 +82,7 @@ export function workerNodeInfo(context: WorkerWebContext): WorkerNodeInfo {
     state:
       context.replica?.nodeState(context.link() != null) ?? 'waitingForMaster',
     ...releaseInfo(),
-    cli: { oldest: oldestCliVersion(running) },
+    cli: { oldest: OLDEST_CLI },
     ...engineInfo(context.engine?.()),
   }
 }
@@ -483,7 +483,6 @@ export function workerApp(context: WorkerWebContext): express.Express {
     next()
   })
   app.use(nodeInfoRoutes(() => workerNodeInfo(context)))
-  app.use(cliVersionGate('worker', context.version ?? version))
   app.get('/ticket', ticketRoute(context, sessions))
   app.use(workerAuthentication(context, sessions))
   app.get('/api/v2/session', (_req, res) => {

@@ -2366,7 +2366,7 @@ export async function one(ctx: Stage) { return 1 }
         path: '/api/queue?x=1',
       },
     )
-    // The CLI's version, for the master's gate (M3 of P2).
+    // The CLI's version.
     assert.equal(
       asForwardRequest({
         method: 'GET',

@@ -78,7 +78,7 @@ describe('a worker’s node info', () => {
     const info = workerNodeInfo({ link: () => undefined, version: '1.3.0' })
     assert.deepEqual(plain(asWorkerNodeInfo(info)), info)
     assert.equal(info.state, 'waitingForMaster')
-    assert.deepEqual(info.cli, { oldest: '1.2.0' })
+    assert.deepEqual(info.cli, { oldest: '0.0.0' })
     assert.equal(info.engine, undefined)
     const running = workerNodeInfo({
       link: () => link,
@@ -278,19 +278,25 @@ describe('a worker’s own listener', function () {
     assert.equal(reply.headers.get('cache-control'), 'no-store')
   })
 
-  it('refuses an old mason CLI with 426 before the engine', async () => {
-    const before = fakeEngineRequests(home()).length
+  it('serves a mason CLI of any version, and one whose version does not read', async () => {
     const [major] = version.split('.').map(Number) as [number]
-    const reply = await get('/api/v2/test-devices/devices', {
-      ...bearer('developer'),
-      [CLI_VERSION_HEADER]: `${major + 1}.0.0`,
-    })
-    assert.equal(reply.status, 426)
-    assert.match(
-      ((await reply.json()) as { error: string }).error,
-      /this worker runs/,
-    )
-    assert.equal(fakeEngineRequests(home()).length, before)
+    for (const cli of ['0.0.1', `${major + 1}.0.0`, 'banana', '1'.repeat(65)]) {
+      const header = { [CLI_VERSION_HEADER]: cli }
+      const node = await get('/api/v2/node', header)
+      assert.equal(asWorkerNodeInfo(await node.json()).cli.oldest, '0.0.0')
+      // The route's own answers: the key gate's, the worker's and the engine's.
+      const devices = '/api/v2/test-devices/devices'
+      assert.equal((await get(devices, header)).status, 401, cli)
+      const other = await get('/api/v2/runs', {
+        ...bearer('developer'),
+        ...header,
+      })
+      assert.equal(other.status, 404, cli)
+      const before = fakeEngineRequests(home()).length
+      const reply = await get(devices, { ...bearer('developer'), ...header })
+      assert.equal(reply.status, 200, cli)
+      assert.equal(fakeEngineRequests(home()).length, before + 1, cli)
+    }
   })
 
   it('no key or a bad one is 401; a key in its copy of the master’s reaches the engine as key:<id>', async () => {

@@ -17,7 +17,7 @@ import {
   isRunAction,
   isRunRead,
 } from '../master/forward.js'
-import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
+import { cliVersionOf } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 
 /**
@@ -188,7 +188,7 @@ export function forwardRoutes(host: HostRuntime): Router {
           }
         }
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
-        const cliVersion = req.get(CLI_VERSION_HEADER)
+        const cliVersion = cliVersionOf(req)
         const stream = link.openStream('api.forward', {
           method: req.method,
           path: req.originalUrl,
@@ -200,7 +200,7 @@ export function forwardRoutes(host: HostRuntime): Router {
           ...(account == null ? {} : { account }),
           // Who connected, for the master's audit of secret views and changes.
           address: clientAddress(req),
-          // The master's own gate judges the CLI too.
+          // Only one that reads as a version: the master refuses a longer one.
           ...(cliVersion == null ? {} : { cliVersion }),
         })
         try {

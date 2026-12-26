@@ -235,14 +235,24 @@ func TestOtherAnswers(t *testing.T) {
 	}
 }
 
+func TestSignsInWhateverTheVersions(t *testing.T) {
+	for _, node := range []string{"2.0.1", "0.9.0", "3.0.0-rc.1", "dev"} {
+		f := newFake(t, node, "token")
+		r := newRun(t, f, t.TempDir())
+		r.opts.Name = "far"
+		if err := Run(context.Background(), r.opts); err != nil {
+			t.Errorf("mason 1.2.2 to a node on %s: %v", node, err)
+			continue
+		}
+		if got := load(t, r.opts.ConfigPath).Targets["far"]; got.KeyID != "k1" || f.started != 1 {
+			t.Errorf("%s: target %+v, started %d", node, got, f.started)
+		}
+	}
+}
+
 func TestRefusedBeforeStarting(t *testing.T) {
 	f := newFake(t, "2.0.1")
 	home := t.TempDir()
-	r := newRun(t, f, home)
-	err := Run(context.Background(), r.opts)
-	if err == nil || !strings.Contains(err.Error(), "runs Mason 2.0.1, and this mason CLI is 1.2.2, of another major version: use a mason 2.x CLI") || f.started != 0 {
-		t.Errorf("other major: %v (started %d)", err, f.started)
-	}
 	for _, c := range []struct {
 		mod  func(*Options)
 		want string
@@ -273,7 +283,7 @@ func TestRefusedBeforeStarting(t *testing.T) {
 	// A node from before CLI sign-in has no cli: the start is never asked.
 	old := newFake(t, "1.2.1")
 	old.noCLI = true
-	r = newRun(t, old, t.TempDir())
+	r := newRun(t, old, t.TempDir())
 	if err := Run(context.Background(), r.opts); err == nil || err.Error() != old.server.URL+" runs Mason 1.2.1, which predates mason login: update it, or use --key-file / MASON_API_KEY" || old.started != 0 {
 		t.Errorf("no cli: %v (started %d)", err, old.started)
 	}
@@ -386,7 +396,7 @@ func TestStoreFailsOnARefusedConfig(t *testing.T) {
 	}
 }
 
-func TestLabelMajorDesktop(t *testing.T) {
+func TestLabelDesktop(t *testing.T) {
 	label := Label()
 	host, _ := os.Hostname()
 	if !strings.HasSuffix(label, "@"+host) && len(label) != clientMax {
@@ -408,11 +418,6 @@ func TestLabelMajorDesktop(t *testing.T) {
 		got := fitLabel(c.in)
 		if got != c.want || !utf8.ValidString(got) || len(utf16.Encode([]rune(got))) > clientMax {
 			t.Errorf("fitLabel(%q) = %q", c.in, got)
-		}
-	}
-	for v, want := range map[string]int{"1.2.2": 1, "2.0.0-rc.1": 2, "0.0.0-dev": 0, "x": -1, "": -1} {
-		if major(v) != want {
-			t.Errorf("major(%q) = %d", v, major(v))
 		}
 	}
 	t.Setenv("DISPLAY", "")

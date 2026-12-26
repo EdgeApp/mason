@@ -215,8 +215,8 @@ the host's cache, while the master is away.
   has a key: `POST /api/v2/cli/login` and `POST /api/v2/cli/login/token`.
 - The host forwards the client's address (the master's audit and the CLI
   sign-in's per-address limit use it, never the host's own) and the CLI's
-  `X-Mason-Cli-Version`, which the master's [gate](#cli-versions) judges
-  too.
+  `X-Mason-Cli-Version` when it reads as a version (see
+  [CLI versions](#cli-versions)).
 
 - The host's `/live` is not a forwarded request: the host relays it over its
   link (see [Live updates](#live-updates)).
@@ -284,29 +284,18 @@ ask a developer or an administrator to approve this sign-in`, leaving the
 ### CLI versions
 
 The `mason` CLI sends its version as `X-Mason-Cli-Version` on every request.
-Minor versions interoperate for one release in each direction: a node of
-`<major>.<minor>.<patch>` accepts CLIs of its major from `<major>.<minor − 1>.0`
-on (`<major>.0.0` at minor 0), and names that version as `cli.oldest` in
-[`GET /api/v2/node`](#node).
+A master, host or worker serves a CLI of any version, older, newer or of
+another major version, and `mason login` signs in to a node of any version. A
+value that is not semver, or is longer than 64 characters, is ignored, and the
+host does not forward it.
 
-On the master and the host, an `/api/` request other than `GET /api/v2/node`
-with that header answers 426 when the version is not semver (or longer than
-64 characters), is of another major, or is older than the oldest, comparing
-`x.y.z` only:
+[`GET /api/v2/node`](#node) names `0.0.0` as `cli.oldest`. The field stays for
+released CLIs, which take a node without it for one that predates `mason login`.
 
-```json
-{
-  "error": "This mason CLI (2.0.4) is older than the oldest master 2.2.1 accepts (2.1.0). Run `mason update`.",
-  "oldest": "2.1.0",
-  "version": "2.2.1"
-}
-```
-
-For another major the error reads ``This mason CLI (1.9.0) speaks Mason 1;
-this master runs 2.2.1. Run `mason update`.`` A request without the header (a
-browser, curl, an older client) is not a CLI's, and is unchanged. The host
-forwards the header with the request, so the master's own rule also judges
-what the host passed.
+A node on Mason 2.13 or earlier keeps its own rule until it is upgraded: it
+names a later `cli.oldest`, and answers 426, with `error`, `oldest` and
+`version`, to a CLI of another major version or more than one minor version
+older. `mason update` updates the CLI.
 
 ### Roles and permissions
 
@@ -386,7 +375,7 @@ in:
 | `state`         | `ok`; on a host, `waitingForMaster` before its first sync, and `maintenance` once it has not reached its master for longer than its offline grace window.                                                                                                                         |
 | `testEndpoints` | Whether the node runs with `--test-endpoints`.                                                                                                                                                                                                                                    |
 | `release`       | `{ repository, version }`: the GitHub repository and version of the release the node runs, when it comes from one.                                                                                                                                                                |
-| `cli`           | `{ oldest }`: the oldest `mason` CLI the node accepts (see [CLI versions](#cli-versions)). A node before this field names none.                                                                                                                                                   |
+| `cli`           | `{ oldest }`: the oldest `mason` CLI the node accepts: `0.0.0`, any version (see [CLI versions](#cli-versions)). A node before this field names none.                                                                                                                             |
 
 The host answers it in every state, also while it waits for its master and
 in maintenance, when its other pages answer 503.
@@ -404,7 +393,7 @@ export const host: NodeInfo = {
   state: "ok",
   testEndpoints: false,
   release: { repository: "EdgeApp/mason", version: "1.0.0" },
-  cli: { oldest: "1.0.0" },
+  cli: { oldest: "0.0.0" },
 };
 ```
 
@@ -3693,7 +3682,7 @@ export const worker: WorkerNodeInfo = {
   role: "worker",
   version: "1.3.0",
   state: "ok",
-  cli: { oldest: "1.2.0" },
+  cli: { oldest: "0.0.0" },
   engine: { state: "running", restarts: 0, version: "1.3.0" },
 };
 ```

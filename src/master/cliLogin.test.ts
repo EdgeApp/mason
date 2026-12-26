@@ -7,7 +7,7 @@ import { after, before, describe, it } from 'mocha'
 import type { Stream } from '../link/link.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import type { RunningNode } from '../node/serve.js'
-import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
+import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { proofLog } from '../test/proofLog.js'
 import { version } from '../version.js'
@@ -94,7 +94,7 @@ describe('mason login: device-code sign-in', function () {
   this.timeout(180_000)
   let c: Cluster
   let host: RunningNode
-  // The master's CLI rule is stricter than the host's: it runs two minors on.
+  // The master runs two minor versions after the host and the CLI.
   const [major, minor] = version.split('.').map(Number) as [number, number]
   const masterVersion = `${major}.${minor + 2}.0`
   const people = new Map<Role, number>()
@@ -791,7 +791,7 @@ describe('mason login: device-code sign-in', function () {
     }
   })
 
-  it('M3 the master takes only the two sign-in paths anonymously from the host, and judges the CLI the host forwarded', async () => {
+  it('M3 the master takes only the two sign-in paths anonymously from the host, and serves whatever CLI it forwards', async () => {
     const answer = async (
       params: unknown,
     ): Promise<{ status?: number; body?: string; aborted?: string }> => {
@@ -833,48 +833,29 @@ describe('mason login: device-code sign-in', function () {
       address: '10.4.0.1',
     })
     assert.equal(anonymous.status, 200, anonymous.body)
-    // The master's rule is stricter than the host's: the host passes this
-    // CLI, and the master refuses what it forwards.
-    const cli = version
-    assert.equal(oldestCliVersion(masterVersion), `${major}.${minor + 1}.0`)
+    // A CLI older than the master, of another major, or whose version does
+    // not read (the host forwards no such version).
     const key = master().keys.create(localOperator, {
       role: 'developer',
-      name: 'forwarded gate',
+      name: 'forwarded version',
     }).token
-    // The host's own gate passes it: no key, so the host's own 401.
-    assert.equal(
-      (
-        await toHost('GET', '/api/v2/projects', {
-          headers: { [CLI_VERSION_HEADER]: cli },
-        })
-      ).status,
-      401,
-    )
-    const refused = await toHost('GET', '/api/v2/projects', {
-      headers: { authorization: `Bearer ${key}`, [CLI_VERSION_HEADER]: cli },
-    })
-    assert.equal(refused.status, 426, refused.text)
-    assert.deepEqual(refused.json, {
-      error: `This mason CLI (${cli}) is older than the oldest master ${masterVersion} accepts (${major}.${minor + 1}.0). Run \`mason update\`.`,
-      oldest: `${major}.${minor + 1}.0`,
-      version: masterVersion,
-    })
-    assert.equal(
-      (
-        await toHost('GET', '/api/v2/projects', {
-          headers: {
-            authorization: `Bearer ${key}`,
-            [CLI_VERSION_HEADER]: `${major}.${minor + 1}.0`,
-          },
-        })
-      ).status,
-      200,
-    )
-    // The master's own node description names its rule.
-    assert.equal(
-      (await toMaster('GET', '/api/v2/node')).json.cli.oldest,
-      `${major}.${minor + 1}.0`,
-    )
+    for (const cli of ['0.0.1', version, `${major + 1}.0.0`, '1'.repeat(65)]) {
+      const headers = {
+        authorization: `Bearer ${key}`,
+        [CLI_VERSION_HEADER]: cli,
+      }
+      const reply = await toHost('GET', '/api/v2/projects', { headers })
+      assert.equal(reply.status, 200, `${cli}: ${reply.text}`)
+      const started = await toHost('POST', '/api/v2/cli/login', {
+        body: { client: 'x@y' },
+        headers: { [CLI_VERSION_HEADER]: cli },
+        from: '10.4.0.2',
+      })
+      assert.equal(started.status, 200, `${cli}: ${started.text}`)
+    }
+    const node = await toMaster('GET', '/api/v2/node')
+    assert.equal(node.json.version, masterVersion)
+    assert.equal(node.json.cli.oldest, '0.0.0')
   })
 
   it('M3 the forwarder’s rules: the sign-in reads, actions and anonymous paths', () => {
