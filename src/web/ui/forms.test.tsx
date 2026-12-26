@@ -15,6 +15,7 @@ import { COPIED_MS, CopyField } from './CopyField.js'
 import {
   CheckboxInput,
   DateInput,
+  halfTyped,
   SelectInput,
   StepperInput,
   TextAreaInput,
@@ -152,6 +153,52 @@ describe('The form fields', () => {
     fireEvent.change(day, { target: { value: '2026-12-24' } })
     fireEvent.change(minute, { target: { value: '14:22' } })
     assert.deepEqual(values, ['2026-12-24', '14:22'])
+  })
+
+  it('tells a half-typed date from an empty one', () => {
+    let keys = 0
+    render(
+      <DateInput
+        id="day"
+        label="Day"
+        value=""
+        onChange={() => undefined}
+        onKeyUp={() => keys++}
+      />,
+    )
+    const day = screen.getByLabelText('Day')
+    assert.equal(halfTyped('day'), false)
+    Object.defineProperty(day, 'validity', { value: { badInput: true } })
+    fireEvent.keyUp(day)
+    assert.equal(keys, 1)
+    assert.equal(halfTyped('day'), true)
+    assert.equal(halfTyped('gone'), false)
+  })
+
+  it('cross-fades a date’s error into another', () => {
+    const draw = (error?: string): JSX.Element => (
+      <DateInput
+        id="day"
+        label="Day"
+        value=""
+        onChange={() => undefined}
+        error={error}
+      />
+    )
+    const { rerender } = render(draw('Enter it'))
+    const swap = (): Element =>
+      screen.getByRole('alert').closest('.m-grow .m-resize > .m-swap')!
+    const first = swap()
+    assert(first.contains(screen.getByText('Enter it')))
+    rerender(draw('Enter it'))
+    assert.equal(swap(), first)
+    rerender(draw('Choose it'))
+    assert(swap() !== first)
+    assert(swap().contains(screen.getByText('Choose it')))
+    assert.equal(
+      screen.getByLabelText('Day').getAttribute('aria-describedby'),
+      'day-error',
+    )
   })
 
   it('cross-fades a date’s help into other words, its height moving to theirs', () => {
