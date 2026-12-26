@@ -6,7 +6,7 @@
 - added: `mason setup --restore --date`, `POST /api/setup/restore` and the first-run page take a day or a date and time (`2026-12-24T10:30`, UTC unless it has an offset; the page uses the browser's time zone) and restore the newest backup at or before it. The restore names the backup it read by its time and commit. A damaged backup is refused with the reason and no other one is restored in its place, so the answer no longer has `passedOver`.
 - changed: Backup files are compressed before they are encrypted and hold at most about 64 KiB of rows, a large table's files are nested by row ID range, and the manifest is one digest over them all, so a busy master's backups upload about a tenth of what they did. A migration uploads again only the tables it changes. Keep every earlier backup key file: a commit opens only with the key of its time.
 - changed: A backup that does not know the branch's head, as the first after a restore, fetches the commits alone to check who wrote them. From a git server that cannot send commits without their files it checks the last 100, and the master's log says so once.
-- fixed: On the first-run page's restore form, field errors, the progress line, a refusal and the chosen key file grow in and out instead of making the form jump, and the focus ring on a failure that grows in is drawn whole, there and on every other form.
+- fixed: On the first-run page, a refusal and the progress line of both forms, and the restore form's chosen key file, grow in and out instead of making the form jump, and the focus ring on a failure that grows in is drawn whole, there and on every other form.
 
 ## 2.14.0 (2026-12-25)
 
