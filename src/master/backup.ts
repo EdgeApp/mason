@@ -2040,6 +2040,9 @@ export async function restoreBackup(options: {
           '--depth',
           '1',
           '--no-checkout',
+          // `findBackup` fetches from it by name; a git config may set another.
+          '--origin',
+          'origin',
           ...filter,
           '--branch',
           branch,

@@ -4391,6 +4391,13 @@ describe('Restores of split and whole-file backups', function () {
     config('uploadpackfilter.allow', 'true')
     config('uploadpackfilter.blob:none.allow', 'true')
 
+    // An administrator's git config may name a clone's remote.
+    await restore(date, {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'clone.defaultRemoteName',
+      GIT_CONFIG_VALUE_0: 'upstream',
+    })
+
     // Any other failure ends the restore.
     let ran = 0
     await assert.rejects(
