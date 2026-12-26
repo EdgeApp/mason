@@ -710,7 +710,10 @@ func TestViewport_SetViewport(t *testing.T) {
 		freshTab(t, d, url+"/tall")
 		set(t, 1200, 800, 0, false)
 		anyStep(t, d)
-		win := d.tabs[d.page.TargetID].window
+		win, err := windowSize(d.page)
+		if err != nil {
+			t.Fatal(err)
+		}
 		set(t, win.w+15, win.h, 0, false)
 		anyStep(t, d)
 		wantScript(t, d, sizeAndRatio, fmt.Sprintf("%dx%d r1", win.w+15, win.h))

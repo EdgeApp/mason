@@ -298,6 +298,101 @@ func TestViewport_TheWindowsContentSize(t *testing.T) {
 	wantScript(t, d, sizeAndRatio, "390x844 r1")
 }
 
+// A desktop page stays one when its window is resized to the page's size, by
+// itself or with the page.
+func TestViewport_AWindowResizedToItsPage(t *testing.T) {
+	d, url := viewportBrowser(t, 1280, 800)
+	freshTab(t, d, url+"/wide") // 980 wide in a mobile layout
+	resizeWindow := func(w, h int) {
+		t.Helper()
+		win, err := proto.BrowserGetWindowForTarget{TargetID: d.page.TargetID}.Call(d.browser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (proto.BrowserSetWindowBounds{WindowID: win.WindowID, Bounds: &proto.BrowserBounds{Width: &w, Height: &h}}).Call(d.browser); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		wantScript(t, d, "outerWidth + 'x' + outerHeight", fmt.Sprintf("%dx%d", w, h))
+	}
+	resizeWindow(1280, 800)
+	for range 2 {
+		anyStep(t, d)
+		wantView(t, d, 1280, 800)
+		if tab := d.tabs[d.page.TargetID]; tab.sent.Mobile || tab.adopted {
+			t.Errorf("the page holds %+v, adopted=%t", tab.sent, tab.adopted)
+		}
+	}
+	resizeWindow(820, 700)
+	anyStep(t, d)
+	resizeWindow(820, 600)
+	resizeAs(t, otherSession(t, d, d.page), 820, 600, 1, false)
+	for range 2 {
+		anyStep(t, d)
+		wantView(t, d, 820, 600)
+		wantScript(t, d, sizeAndRatio, "820x600 r1")
+		if tab := d.tabs[d.page.TargetID]; tab.sent.Mobile || !tab.adopted {
+			t.Errorf("the page holds %+v, adopted=%t", tab.sent, tab.adopted)
+		}
+	}
+}
+
+// A held pointer's points are on the tab it was pressed on, also while a
+// window of another size is current.
+func TestViewport_APointerHeldOnAnotherTab(t *testing.T) {
+	d, url := viewportBrowser(t, 1280, 800)
+	for _, resized := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resized=%t", resized), func(t *testing.T) {
+			freshTab(t, d, url+"/")
+			first, w, h := d.page, 1280, 800
+			mustOK(t, "pointerDown", d.PointerDown(&flow.PointerDownStep{BaseStep: flow.BaseStep{StepType: flow.StepPointerDown}, Point: "100, 100"}))
+			openPageWindow(t, d, url+"/", nil)
+			popup := d.page
+			anyStep(t, d)
+			if resized { // while it is not current
+				w, h = 1440, 900
+				resizeAs(t, otherSession(t, d, first), w, h, 1, false)
+			}
+			move := func(point string) *core.CommandResult {
+				return d.PointerMove(&flow.PointerMoveStep{BaseStep: flow.BaseStep{StepType: flow.StepPointerMove}, Point: point})
+			}
+			mustOK(t, "pointerMove", move("900, 400"))
+			mustFail(t, "a move past the page", move("1500, 400"), fmt.Sprintf("(0-%d)", w))
+			up := d.PointerUp(&flow.PointerUpStep{BaseStep: flow.BaseStep{StepType: flow.StepPointerUp}, Point: "50%, 50%"})
+			mustOK(t, "pointerUp", up)
+			if want := fmt.Sprintf("(%d, %d)", w/2, h/2); !strings.Contains(up.Message, want) {
+				t.Errorf("%s, want %s", up.Message, want)
+			}
+			// The free mouse is on the current tab again.
+			mustFail(t, "a move past the popup", move("900, 400"), "(0-500)")
+			if d.page != popup {
+				t.Error("the current tab changed")
+			}
+			if w, _ := d.view(); w != 500 {
+				t.Errorf("the current view is %d wide", w)
+			}
+		})
+	}
+}
+
+// setOrientation and setViewport to what the page has do not touch it.
+func TestViewport_ResizedToWhatItHas(t *testing.T) {
+	d, url := viewportBrowser(t, 390, 844)
+	for _, v := range []viewport{{W: 390, H: 844}, {390, 844, 3, true}} {
+		freshTab(t, d, url+"/")
+		mustOK(t, "setViewport", d.Execute(setViewportStep(v.W, v.H, v.Ratio, v.Mobile)))
+		time.Sleep(200 * time.Millisecond)
+		_ = script(t, d, "(events.length = 0, matchMedia('(min-width: 700px)').onchange = () => events.push('wide'))")
+		for range 5 {
+			mustOK(t, "setOrientation", d.Execute(&flow.SetOrientationStep{BaseStep: flow.BaseStep{StepType: flow.StepSetOrientation}, Orientation: "PORTRAIT"}))
+			mustOK(t, "setViewport", d.Execute(setViewportStep(v.W, v.H, v.Ratio, v.Mobile)))
+		}
+		time.Sleep(200 * time.Millisecond)
+		wantScript(t, d, "events.join()", "")
+		wantView(t, d, 390, 844)
+	}
+}
+
 // A page's own globals are not its size.
 func TestViewport_APagesOwnGlobals(t *testing.T) {
 	d, url := viewportBrowser(t, 1280, 800)

@@ -758,7 +758,7 @@ func TestSetViewport_TheSessionsOwn(t *testing.T) {
 	wantCalls(t, f, "set 1440x900 r2 mtrue")
 	wantView(t, d, 1440, 900)
 	mustOK(t, "the same again", d.Execute(setViewportStep(1440, 900, 2, true)))
-	wantCalls(t, f, "clear; set 1440x900 r2 mtrue")
+	wantCalls(t, f, "")
 	if d.own != (viewport{1440, 900, 2, true}) {
 		t.Errorf("own = %+v", d.own)
 	}
