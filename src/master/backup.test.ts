@@ -3661,6 +3661,12 @@ describe('Backups from a throwaway shallow clone, and the half-hourly tick', fun
       const refused = await t.backups.backup()
       assert.equal(refused.backedUp, false, server)
       assert.match(refused.lastFailure!.error, /did not write/)
+      // Another repository's server costs the same, and the log says so.
+      assert.equal(
+        t.logged.filter((line) => HISTORY_UNCHECKED.test(line)).length,
+        2,
+        t.logged.join('\n'),
+      )
     }
   })
 
