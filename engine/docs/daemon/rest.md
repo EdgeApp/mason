@@ -1341,7 +1341,17 @@ the same page (a test harness's own CDP session, say) can resize it with
 - When the other client clears its size or disconnects, the next command,
   screenshot, recording or stream that uses the page gives it the session's
   own viewport back, ratio and mobile layout included. Until then the page
-  has the size of the browser's window.
+  has the size of the browser's window, or, in a headed window that draws
+  nothing (a locked screen), a size it had before.
+- A new size is taken for the other client's once it has stayed for 0.2 s and
+  the page has drawn, so the first command after a resize takes that much
+  longer (up to 0.7 s in a window that draws nothing). Before a command
+  that leaves the page, and for a tab just switched to, only the points'
+  bounds follow at once.
+- Points, swipes and scrolls are in the page's own CSS pixels. A mobile page
+  without a viewport meta tag, laid out 980 pixels wide on a 390 pixel
+  screen, takes `x` up to 980, and so does a page the browser has zoomed. The
+  browser's zoom is not taken for a resize.
 - A tab `openTab` makes has the session's own viewport. A window the page
   opened itself keeps the size it opened with until `setOrientation`, whose
   sides are then the session's.
@@ -1353,11 +1363,14 @@ the same page (a test harness's own CDP session, say) can resize it with
   the read within 2 s, or 0.1 s before a command that leaves it, does not
   fail the command: it runs with the last size known.
 
-Three sizes cannot be told apart from others: one that is precisely the
-content size of the browser's window is taken for the other client having let
-go; a mobile layout of precisely the window's outer size is followed as a
-desktop one; and in a headed window whose toolbars changed height after it
-opened (an infobar), a page that was let go stays at the window's size.
+Three cases cannot be told apart from others. A mobile layout of precisely the
+window's outer size is followed as a desktop one. When the other client lets
+go of a desktop size that is precisely the content size of the browser's
+window, at the display's own pixel ratio, nothing changes on the page, and it
+keeps that size. And in a headed window that
+draws nothing, a desktop size at the display's own pixel ratio is taken for
+the other client having let go when that client set it with
+`dontSetVisibleSize`, or when the window itself was resized since.
 
 A [recording or a stream](streaming.md#the-browsers-stream) that is running
 keeps the frame size it started with.

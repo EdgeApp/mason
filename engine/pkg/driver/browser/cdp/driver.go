@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -131,15 +132,17 @@ type Driver struct {
 	viewMu sync.RWMutex
 	// maestro-d: own is the session's own viewport, and tabs what each tab
 	// was last sent. followMu, a one-slot channel so that waiting for it can
-	// end, guards both. ownRatio, the browser's own pixel ratio, and
-	// tabFrame, how much larger a tab's window is than its content, are
-	// learned once, on the first tab.
-	own        viewport
-	tabs       map[proto.TargetTargetID]*tabView
-	followOnce sync.Once
-	followMu   chan struct{}
-	ownRatio   float64
-	tabFrame   *pageSize
+	// end, guards both, and refit, whether a running screencast is to
+	// restart at a new size. points, which viewMu guards, is the current view
+	// in the page's own CSS pixels where they differ. stepsRunning counts the
+	// steps under way.
+	own          viewport
+	tabs         map[proto.TargetTargetID]*tabView
+	followOnce   sync.Once
+	followMu     chan struct{}
+	refit        bool
+	points       pageSize
+	stepsRunning atomic.Int32
 
 	// Dialog handling (maestro-d: jsdialog.go)
 	dialogs dialogTracker
@@ -310,7 +313,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	// maestro-d: the session's viewport (viewport.go)
-	if err := d.firstView(page); err != nil {
+	if err := d.sizeNewTab(page); err != nil {
 		_ = d.Close()
 		return nil, fmt.Errorf("failed to set viewport: %w", err)
 	}
@@ -1147,15 +1150,14 @@ func (d *Driver) Screenshot() ([]byte, error) {
 		return nil, err
 	}
 	page, held := d.readPage()
-	d.follow(page, viewportReadWait) // maestro-d: viewport.go; not while a dialog is held
 	data, err := d.pageScreenshot(page)
 	return data, heldDialogError("screenshot", held, err)
 }
 
 // pageScreenshot captures the whole page as a PNG, at the page's current
 // width, and leaves its device metrics as it found them (withContentLayout,
-// viewport.go). The caller has followed the page's viewport: a capture uses
-// the metrics this driver's session last sent, not the ones another DevTools
+// viewport.go), which follows the page's viewport first: a capture uses the
+// metrics this driver's session last sent, not the ones another DevTools
 // client set.
 //
 // Rod's full-page capture (page.Screenshot(true, …)) sets back the metrics

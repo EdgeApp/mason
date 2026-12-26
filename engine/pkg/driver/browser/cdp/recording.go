@@ -206,8 +206,17 @@ func (d *Driver) setPage(page *rod.Page) {
 	}
 }
 
+// fitScreencast restarts a running screencast (a recording's, a viewer's)
+// when the view is no longer the size it runs at (setView).
+func (d *Driver) fitScreencast() {
+	if err := d.screencast().fit(); err != nil {
+		w, h := d.view()
+		logger.Info("browser screencast: cannot restart at %dx%d: %v", w, h, err)
+	}
+}
+
 // resizeScreencast restarts a running screencast (a recording's, a
-// viewer's) at the viewport's new size (setView, orient).
+// viewer's) at the viewport's new size (orient).
 func (d *Driver) resizeScreencast(w, h int) {
 	if err := d.screencast().resize(w, h); err != nil {
 		logger.Info("browser screencast: cannot restart at %dx%d: %v", w, h, err)

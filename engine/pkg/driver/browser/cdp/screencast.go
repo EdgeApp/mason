@@ -136,6 +136,23 @@ func (s *sharedScreencast) follow() error {
 func (s *sharedScreencast) resize(w, h int) error {
 	s.ctl.Lock()
 	defer s.ctl.Unlock()
+	return s.resizeLocked(w, h)
+}
+
+// fit is resize to the current view, read under ctl, so that the last of two
+// changes wins.
+func (s *sharedScreencast) fit() error {
+	s.ctl.Lock()
+	defer s.ctl.Unlock()
+	if s.size == nil {
+		return nil
+	}
+	w, h := s.size()
+	return s.resizeLocked(w, h)
+}
+
+// resizeLocked is resize with ctl held.
+func (s *sharedScreencast) resizeLocked(w, h int) error {
 	s.mu.Lock()
 	running, subs, same := s.stop != nil, len(s.subs), s.w == w && s.h == h
 	s.mu.Unlock()

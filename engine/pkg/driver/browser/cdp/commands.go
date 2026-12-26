@@ -502,7 +502,7 @@ func (d *Driver) tapOnPoint(step *flow.TapOnPointStep) *core.CommandResult {
 
 	// A point in viewport pixels ("x, y") or percent ("x%, y%").
 	if step.Point != "" {
-		w, h := d.view()
+		w, h := d.pointView()
 		px, py, err := core.ParsePointCoords(step.Point, w, h)
 		if err != nil {
 			return errorResult(err, "Failed to parse point coordinates")
@@ -833,7 +833,7 @@ func (d *Driver) inputRandom(step *flow.InputRandomStep) *core.CommandResult {
 
 // viewportCenter returns the center point of the viewport.
 func (d *Driver) viewportCenter() proto.Point {
-	w, h := d.view()
+	w, h := d.pointView()
 	return proto.NewPoint(float64(w)/2, float64(h)/2)
 }
 
@@ -925,7 +925,7 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 					inIframe = v.Value.Bool()
 				}
 			}
-			w, h := d.view()
+			w, h := d.pointView()
 			boundsKnown := info.Bounds.Width > 0 && info.Bounds.Height > 0 && w > 0 && h > 0
 			if inIframe || !boundsKnown ||
 				core.MeetsVisibility(info.Bounds, w, h, step.VisibilityPercentage) {
@@ -985,7 +985,7 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 // element and uses its center.
 func (d *Driver) resolveDragEnd(sel flow.Selector, timeoutMs int) (float64, float64, *core.ElementInfo, error) {
 	if sel.Point != "" && sel.IsEmpty() {
-		w, h := d.view()
+		w, h := d.pointView()
 		x, y, err := parseCSSPoint(sel.Point, w, h)
 		return x, y, nil, err
 	}
@@ -1110,7 +1110,7 @@ func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 // anchored on a from:/selector element. A non-nil result is the step's failure.
 func (d *Driver) swipeCoords(step *flow.SwipeStep) (startX, startY, endX, endY float64, desc string, res *core.CommandResult) {
 	if step.Start != "" || step.End != "" {
-		w, h := d.view()
+		w, h := d.pointView()
 		sx, sy, ex, ey, err := core.SwipePointCoords(step.Start, step.End, w, h)
 		if err != nil {
 			return 0, 0, 0, 0, "", errorResult(err, "Invalid swipe coordinates")
@@ -1388,7 +1388,7 @@ func (d *Driver) orient(orientation string) (w, h int) {
 	w, h = d.view()
 	w, h = orientSides(w, h, orientation)
 	d.viewMu.Lock()
-	d.viewportW, d.viewportH = w, h
+	d.viewportW, d.viewportH, d.points = w, h, pageSize{}
 	d.viewMu.Unlock()
 	d.resizeScreencast(w, h)
 	return w, h
