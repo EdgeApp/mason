@@ -93,6 +93,19 @@ interface Backup {
   lastFailure?: { error: string }
 }
 
+/** How git's answer to `tree:0` ends over HTTP from git 2.17 to 2.19, which lack that filter: with no reason. */
+const HTTP_ENDINGS = [
+  "fatal: expected 'packfile'\n",
+  "fatal: expected 'acknowledgments'\n",
+  'fatal: the remote end hung up unexpectedly\n',
+]
+/** The same endings after a lost connection, and after a refused credential. */
+const LOST = [
+  "error: RPC failed; curl 52 Empty reply from server\nfatal: expected 'packfile'",
+  'Connection to git.example.com closed by remote host.\nfatal: the remote end hung up unexpectedly',
+  'remote: Repository not found.\nfatal: the remote end hung up unexpectedly',
+]
+
 describe('Encrypted git backups', function () {
   this.timeout(120_000)
   let dir: string
@@ -4459,12 +4472,16 @@ describe('Restores of split and whole-file backups', function () {
     await unfiltered('v0, the tips alone', v0, ['tree:0', ''])
     config('uploadpack.allowTipSHA1InWant', 'false')
     // As git 2.17 to 2.19 answers, which has no such filter.
-    await filtered('git 2.19', ['tree:0', 'blob:none'], (args) => {
-      if (args.includes('--filter=tree:0'))
-        throw Object.assign(new Error('Command failed: git clone'), {
-          stderr: "fatal: invalid filter-spec 'tree:0'\n",
-        })
-    })
+    for (const stderr of [
+      "fatal: invalid filter-spec 'tree:0'\n",
+      ...HTTP_ENDINGS,
+    ])
+      await filtered(`git 2.19: ${stderr}`, ['tree:0', 'blob:none'], (args) => {
+        if (args.includes('--filter=tree:0'))
+          throw Object.assign(new Error('Command failed: git clone'), {
+            stderr,
+          })
+      })
     config('uploadpackfilter.allow', 'false')
     config('uploadpackfilter.blob:none.allow', 'true')
     await filtered('blob:none alone', ['tree:0', 'blob:none'])
@@ -4584,16 +4601,23 @@ git.on('close', (code) => { process.exitCode = code })
     })
 
     // Any other failure ends the restore.
-    let ran = 0
-    await assert.rejects(
-      restore(date, {}, () => {
-        ran++
-        throw new Error('fatal: the remote end hung up unexpectedly')
-      }),
-      /hung up unexpectedly/,
-    )
-    assert.equal(ran, 1)
-    assert.deepEqual(readdirSync(rig.scratch), [])
+    for (const [reason, tries] of [
+      ['the network went away', 1],
+      ...LOST.map((text) => [text, 1] as const),
+      // An old server's answer to the first filter ends so, and is asked again.
+      ['fatal: the remote end hung up unexpectedly', 2],
+    ] as const) {
+      let ran = 0
+      await assert.rejects(
+        restore(date, {}, () => {
+          ran++
+          throw new Error(reason)
+        }),
+        { message: reason },
+      )
+      assert.equal(ran, tries, reason)
+      assert.deepEqual(readdirSync(rig.scratch), [])
+    }
 
     // At or after the head's time, the head is the answer: no more commits.
     git(bare, 'update-ref', 'refs/heads/backups', commits[wanted]!)

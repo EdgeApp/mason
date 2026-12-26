@@ -337,6 +337,12 @@ const iso = (time: number): string => new Date(time).toISOString()
 /** A change a backup carries: applied to the snapshot copy before it is sealed. */
 export type BackupMutation = (db: DatabaseSync) => void
 
+/** Whether git says that the remote could not be reached, or was lost. */
+const unreached = (text: string): boolean =>
+  /Could not resolve host|Connection timed out|Operation timed out|Network is unreachable|Connection refused|No route to host|Connection reset|Connection closed by|closed by remote host|Connection to \S+ closed|Broken pipe|kex_exchange_identification/i.test(
+    text,
+  )
+
 /**
  * Whether the remote refused this credential, so the next one may be
  * tried, as opposed to a failure on the way there. git ends an ssh failure
@@ -344,13 +350,8 @@ export type BackupMutation = (db: DatabaseSync) => void
  * that could not be reached is never taken for a refusal.
  */
 function refusedByRemote(error: unknown): boolean {
-  const text = `${(error as Error)?.message ?? ''}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`
-  if (
-    /Could not resolve host|Connection timed out|Operation timed out|Network is unreachable|Connection refused|No route to host|Connection reset|Connection closed by|closed by remote host|Connection to \S+ closed|Broken pipe|kex_exchange_identification/i.test(
-      text,
-    )
-  )
-    return false
+  const text = gitText(error)
+  if (unreached(text)) return false
   return /Permission denied|denied to|Repository not found|Could not read from remote repository|Authentication failed|returned error: 40[13]|Write access/i.test(
     text,
   )
@@ -1928,12 +1929,28 @@ async function findDay(
   }
 }
 
+/** Leaves out the files and the directory listings: commits come alone. */
+const COMMITS_ALONE = '--filter=tree:0'
+
 /**
  * Whether the server refused the filter, as one that allows `blob:none`
- * alone refuses `tree:0`, or does not know it, as git before 2.20.
+ * alone refuses `tree:0`, or does not know it, as git before 2.20. Over HTTP
+ * such a git keeps its reason to itself, and its answer to `tree:0` just
+ * ends; when the connection was lost, git also says how the request failed.
  */
-const refusedFilter = (error: unknown): boolean =>
-  /filter '\S+' not supported|invalid filter-spec/.test(gitText(error))
+const refusedFilter = (error: unknown, filter: string): boolean => {
+  const text = gitText(error)
+  return (
+    /filter '\S+' not supported|invalid filter-spec/.test(text) ||
+    (filter === COMMITS_ALONE &&
+      /expected '(packfile|acknowledgments)'|the remote end hung up unexpectedly/.test(
+        text,
+      ) &&
+      !/RPC failed/.test(text) &&
+      !unreached(text) &&
+      !refusedByRemote(error))
+  )
+}
 
 /**
  * Whether the server refused what was asked for after the commits, as one
@@ -2211,13 +2228,13 @@ export async function restoreBackup(options: {
         return await fetchFiles(filter)
       } catch (error) {
         if (refusedObjects(error)) return await fetchFiles()
-        if (!refusedFilter(error)) throw error
+        if (!refusedFilter(error, filter)) throw error
         return await fetched(...others)
       }
     }
     const { commit, source, place } = await (time == null
       ? fetchFiles()
-      : fetched('--filter=tree:0', '--filter=blob:none'))
+      : fetched(COMMITS_ALONE, '--filter=blob:none'))
     const file = path.join(work, 'restored.sqlite')
     // SQLite would make the file with the process's own mode.
     writeFileSync(file, '', { mode: 0o600 })
