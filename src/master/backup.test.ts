@@ -4479,7 +4479,7 @@ describe('Restores of split and whole-file backups', function () {
     config('uploadpackfilter.blob:none.allow', 'true')
 
     // A server that offers `--depth` alone: git asks it for neither of the
-    // others, and every commit comes, with the filter it takes.
+    // others, and for more commits until one is old enough.
     const server = path.join(rig.dir, 'depth-only.mjs')
     writeFileSync(
       server,
@@ -4514,26 +4514,40 @@ git.on('close', (code) => { process.exitCode = code })
         .filter(
           ([verb, ...args]) => verb === 'fetch' && args.includes('origin'),
         )
-        .map((args) => args[3]!.replace(/=.*/, ''))
-    const everything = [...commits].reverse()
-    for (const [names, asked] of [
+        .map((args) => args[3]!.replace(/^(--shallow-since)=.*/, '$1'))
+    const latest = [...commits].reverse()
+    // Between two commits: the ones since then do not have the one wanted.
+    const between = iso(minute(wanted) + 30_000)
+    for (const [names, asked, sent] of [
       [
         ['deepen-since', 'deepen-relative'],
-        ['--shallow-since', '--unshallow'],
+        [
+          '--shallow-since',
+          '--depth=2',
+          '--depth=4',
+          '--depth=8',
+          '--depth=16',
+        ],
+        latest.slice(0, 16),
       ],
-      [['deepen-relative'], ['--shallow-since', '--deepen', '--unshallow']],
+      [
+        ['deepen-relative'],
+        ['--shallow-since', '--deepen=1', '--depth=10'],
+        latest.slice(0, 10),
+      ],
     ] as const) {
-      const plain = await restore(date, hiding(...names))
-      assert.deepEqual(plain.commits, everything, names[0])
+      const plain = await restore(between, hiding(...names))
+      assert.deepEqual(plain.commits, sent, names[0])
+      same(plain.blobs, blobsOf(sent), names[0])
       // The filtered clone's first fetch asks for the head's listing, which
       // v0 refuses.
       assert.deepEqual(clones(plain), ['tree:0', ''], names[0])
       assert.deepEqual(reaches(plain), ['--shallow-since', ...asked], names[0])
       // One that gives any object it is asked for sends the commits alone.
       config('uploadpack.allowAnySHA1InWant', 'true')
-      const seen = await restore(date, hiding(...names))
+      const seen = await restore(between, hiding(...names))
       config('uploadpack.allowAnySHA1InWant', 'false')
-      assert.deepEqual(seen.commits, everything, names[0])
+      assert.deepEqual(seen.commits, sent, names[0])
       assert.deepEqual(clones(seen), ['tree:0'], names[0])
       assert.deepEqual(reaches(seen), asked, names[0])
       same(seen.blobs, blobsOf([commits[wanted]!]), names[0])

@@ -1806,11 +1806,11 @@ type MadeAt = (commit: string, place: string) => Promise<number>
 /**
  * The newest backup of a shallow clone's branch or, with a time, the newest
  * at or before it: only the commits from that time on, and the one before
- * them, are fetched, or all of them where the server cannot choose by time.
- * Where the clock stepped back, the later in the history is the newer. A
- * branch that starts later than the time may still hold it: a master before
- * this layout began each month with one commit that carried the days before
- * it in `daily/`.
+ * them, are fetched, or up to twice as many where the server cannot choose
+ * by time. Where the clock stepped back, the later in the history is the
+ * newer. A branch that starts later than the time may still hold it: a master
+ * before this layout began each month with one commit that carried the days
+ * before it in `daily/`.
  */
 async function findBackup(
   g: (...args: string[]) => Promise<string>,
@@ -1832,17 +1832,21 @@ async function findBackup(
     const fetch = async (reach: string): Promise<void> => {
       await g('fetch', '-q', '--no-tags', reach, ...filter, 'origin')
     }
+    const newest = async (): Promise<string> =>
+      (await g('rev-list', '-1', `--min-age=${seconds}`, 'HEAD')).trim()
     try {
       await fetch(`--shallow-since=${seconds}`)
       await fetch('--deepen=1')
     } catch (error) {
       if (!refusedReach(error)) throw error
-      // Git refuses to unshallow a clone that already has every commit.
-      if (await isShallow(g)) await fetch('--unshallow')
+      // Never the whole history: each commit may come with all its files.
+      let depth = Number(await g('rev-list', '--count', 'HEAD')) + 1
+      while ((await newest()) === '' && (await isShallow(g))) {
+        await fetch(`--depth=${depth}`)
+        depth *= 2
+      }
     }
-    const commit = (
-      await g('rev-list', '-1', `--min-age=${seconds}`, 'HEAD')
-    ).trim()
+    const commit = await newest()
     if (commit === '') {
       const first = await g('rev-list', '--max-parents=0', 'HEAD')
       return await findDay(
@@ -1941,7 +1945,7 @@ const refusedObjects = (error: unknown): boolean =>
 
 /**
  * Whether the server cannot send commits by time, or a number of them before
- * those a clone has; one that offers only `--depth` still sends them all.
+ * those a clone has; one that offers only `--depth` still sends the last ones.
  */
 const refusedReach = (error: unknown): boolean =>
   /does not support --(shallow-since|deepen)\b/.test(gitText(error))
