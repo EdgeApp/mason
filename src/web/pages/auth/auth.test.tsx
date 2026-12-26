@@ -433,6 +433,48 @@ describe('First-run setup', () => {
     await screen.findByText('This browser could not prepare the password')
   })
 
+  it('U13.31c grows the create form’s progress and refusal in and out, in the restore form’s way', async () => {
+    let answer: (reply: Response) => void = () => undefined
+    renderApp({
+      path: '/',
+      node: fresh,
+      hasher: fakeHasher(),
+      replies: {
+        'POST /api/setup': () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve
+          }),
+      },
+    })
+    await heading('Set up this master')
+    await fill('Setup code', '123456')
+    await fill('Username', 'owner')
+    await fill('Password', 'Owner-Horse-9-long')
+    const status = document.querySelector('.m-formstatus')!
+    const opened = (element: Element): boolean =>
+      element.closest('.m-grow')!.hasAttribute('data-open')
+    assert.equal(status.textContent, '')
+    for (let round = 0; round < 2; round++) {
+      await press('Create account')
+      const line = await screen.findByText('Creating the account…')
+      assert(opened(line))
+      assert(line.matches('.m-resize > .m-swap'))
+      assert.equal(screen.queryByRole('alert'), null)
+      await act(async () => {
+        answer(
+          new Response(JSON.stringify({ error: 'That name is taken' }), {
+            status: 400,
+          }),
+        )
+      })
+      const failure = await screen.findByRole('alert')
+      assert(opened(failure))
+      assert.equal(document.activeElement, failure)
+      assert.equal(document.querySelector('.m-formstatus')!, status)
+      assert.equal(status.textContent, '')
+    }
+  })
+
   it('restores from a backup: the key file by picker or by drop, an optional date, then sign-in', async () => {
     const bodies: unknown[] = []
     const app = renderApp({

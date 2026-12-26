@@ -32,7 +32,7 @@ import {
   PasswordInput,
   TextInput,
 } from '../../ui/Field.js'
-import { Reveal } from '../../ui/Grow.js'
+import { Resize, Reveal } from '../../ui/Grow.js'
 import { PAGE_TITLE_ID } from '../../ui/PageHeader.js'
 import { useHasher } from '../../workers/hasher.js'
 import { focusFirstInvalid, refusal, SignedOut } from './SignedOut.js'
@@ -200,9 +200,9 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
             help={`At least ${SETUP_PASSWORD_MIN} characters.`}
             error={form.errors.password}
           />
-          {form.failure != null && (
+          <Reveal open={form.failure != null}>
             <FormError ref={form.failureRef}>{form.failure}</FormError>
-          )}
+          </Reveal>
           <div className="m-form__actions">
             <Button type="submit" variant="primary" busy={form.busy}>
               Create account
@@ -211,9 +211,15 @@ function CreateAccount({ onRestore }: { onRestore: () => void }): JSX.Element {
               Restore from a backup instead
             </Button>
           </div>
-          <p className="m-formstatus m-t-subhead m-secondary" role="status">
-            {progress}
-          </p>
+          <div className="m-formstatus m-t-subhead m-secondary" role="status">
+            <Reveal open={progress !== ''}>
+              <Resize>
+                <div className="m-swap" key={progress}>
+                  {progress}
+                </div>
+              </Resize>
+            </Reveal>
+          </div>
         </form>
       </div>
     </section>
