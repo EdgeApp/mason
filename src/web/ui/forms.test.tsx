@@ -154,6 +154,41 @@ describe('The form fields', () => {
     assert.deepEqual(values, ['2026-12-24', '14:22'])
   })
 
+  it('cross-fades a date’s help into other words, its height moving to theirs', () => {
+    const draw = (zone: string, value = ''): JSX.Element => (
+      <DateInput
+        id="day"
+        label="Day"
+        value={value}
+        onChange={() => undefined}
+        help={`In ${zone}.`}
+      />
+    )
+    const { rerender } = render(draw('GMT+1'))
+    const help = (): HTMLElement => document.getElementById('day-help')!
+    const first = help()
+    const box = document.querySelector<HTMLElement>('.m-field > .m-resize')!
+    assert.equal(first.closest('.m-resize > .m-swap')!.parentElement, box)
+    act(() => triggerResize(first.parentElement!, 20))
+    box.style.transitionDuration = '220ms'
+    // The same words stay as they are.
+    rerender(draw('GMT+1', '2026-12-20'))
+    assert.equal(help(), first)
+    rerender(draw('GMT+2', '2026-07-04'))
+    assert(help() !== first)
+    assert.equal(help().textContent, 'In GMT+2.')
+    assert.equal(
+      screen.getByLabelText('Day').getAttribute('aria-describedby'),
+      'day-help',
+    )
+    // Held at the old height until the new words are measured, then moving.
+    assert.equal(box.style.height, '20px')
+    act(() => triggerResize(help().parentElement!, 39))
+    assert.equal(box.style.height, '39px')
+    fireEvent.transitionEnd(box, { propertyName: 'height' })
+    assert.equal(box.style.height, '')
+  })
+
   it('draws a select with its options, help and error, and reports the choice', () => {
     const chosen: string[] = []
     render(

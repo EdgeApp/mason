@@ -37,10 +37,13 @@ export function FieldFrame({
   optional = false,
   help,
   error,
+  helpMoves = false,
   id,
   labelFor = true,
   children,
 }: Frame & {
+  /** The help is words that change while it shows: they cross-fade, and what is below moves as they take more or fewer lines. */
+  helpMoves?: boolean
   id?: string | undefined
   /** Whether the label names the control by `for` (not for a drop zone, which is its own label). */
   labelFor?: boolean
@@ -55,6 +58,11 @@ export function FieldFrame({
       .filter(Boolean)
       .join(' ') || undefined
   const Label = labelFor ? 'label' : 'span'
+  const helpText = help != null && (
+    <p className="m-field__help" id={helpId}>
+      {help}
+    </p>
+  )
   return (
     <div className="m-field">
       <Label
@@ -65,10 +73,14 @@ export function FieldFrame({
         {optional && <span className="m-tertiary">(optional)</span>}
       </Label>
       {children({ id: controlId, describedBy, invalid: error != null })}
-      {help != null && (
-        <p className="m-field__help" id={helpId}>
-          {help}
-        </p>
+      {helpMoves && help != null ? (
+        <Resize>
+          <div className="m-swap" key={String(help)}>
+            {helpText}
+          </div>
+        </Resize>
+      ) : (
+        helpText
       )}
       <Reveal open={error != null}>
         <p className="m-field__error" id={errorId} role="alert">
@@ -212,6 +224,7 @@ export function PasswordInput(
 }
 
 export interface DateInputProps extends Frame {
+  help?: string
   type?: 'date' | 'time'
   value: string
   onChange: (value: string) => void
@@ -219,7 +232,10 @@ export interface DateInputProps extends Frame {
   name?: string
 }
 
-/** A date or a time of day, with its format in the help (DESIGN-LANGUAGE.md §12). */
+/**
+ * A date or a time of day, with its format in the help (DESIGN-LANGUAGE.md
+ * §12), which can change with the value (the zone's name on that day).
+ */
 export function DateInput({
   label,
   optional,
@@ -236,6 +252,7 @@ export function DateInput({
       label={label}
       optional={optional ?? false}
       help={help}
+      helpMoves
       error={error}
       id={id}
     >
