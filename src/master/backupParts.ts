@@ -77,7 +77,7 @@ export const BACKUP_LEAVES_OUT: {
 
 /** One part of a snapshot. */
 export interface BackupPart {
-  /** Its file under `latest/` and each day's directory. */
+  /** Its file in the backup. */
   path: string
   /** Changes exactly when the part must be sealed again. */
   digest: string

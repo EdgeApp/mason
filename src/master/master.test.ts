@@ -4466,7 +4466,7 @@ export async function wait(ctx: Stage) {
       timer.fn()
       const status = await node.master!.backups.backup()
       assert.equal(status.backedUp, true, JSON.stringify(status))
-      assert.equal(status.lastSuccess!.kind, 'orphan')
+      assert.equal(status.lastSuccess!.kind, 'commit')
       assert.equal(dueAt(admin), undefined)
     } finally {
       await node.close()
