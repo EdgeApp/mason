@@ -125,10 +125,10 @@ func (d *Driver) stallLimit() time.Duration {
 	return defaultStallTimeout
 }
 
-// stallAfter is how long watch waits for step: its own waits plus the
-// stall limit.
+// stallAfter is how long watch waits for step: its own waits, the time
+// following the page's viewport may take (viewport.go) and the stall limit.
 func (d *Driver) stallAfter(step flow.Step) time.Duration {
-	return d.stepWait(step) + d.stallLimit()
+	return d.stepWait(step) + followWait(step) + d.stallLimit()
 }
 
 // stepWait is the sum of the waits the driver runs for step on purpose,
@@ -312,7 +312,9 @@ func (d *Driver) watch(step flow.Step, run func() *core.CommandResult) *core.Com
 	if behind, ok := d.waitStuck(limit); !ok {
 		return d.stallResult(&core.StallError{Step: name, Elapsed: time.Since(start), Behind: behind.name}, behind.target)
 	}
+	d.stepsRunning.Add(1) // until it returns, given up on or not (followForViewer)
 	if unbounded {
+		defer d.stepsRunning.Add(-1)
 		r := run()
 		if d.keepRunOut(r) {
 			r.Evidence = d.captureEvidence(d.pageTarget())
@@ -326,6 +328,7 @@ func (d *Driver) watch(step flow.Step, run func() *core.CommandResult) *core.Com
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer d.stepsRunning.Add(-1)
 		var o stepOutcome
 		func() {
 			defer func() {

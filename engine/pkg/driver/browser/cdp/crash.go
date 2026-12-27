@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
@@ -22,9 +21,6 @@ import (
 // pageReadTimeout bounds a read that runs outside the stall watchdog, past the
 // wait of its own: a page that hangs must not hold its session for ever.
 var pageReadTimeout = defaultStallTimeout
-
-// layoutRestoreWait bounds putting the page's layout back after such a read.
-const layoutRestoreWait = 5 * time.Second
 
 // errClearCrashed is clearState's answer on a crashed tab, alone or in
 // launchApp: the storage is cleared by the page, and none is there.

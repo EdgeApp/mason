@@ -182,6 +182,8 @@ func (s *webSource) Run(ctx context.Context, opts capture.Options, emit func(cap
 	// A viewer's goroutine: the screencast reads the viewport under its
 	// own lock and runs at that size, so a setOrientation between here
 	// and the start never moves it back; the encoder takes that size.
+	// The page's size is read first (viewport.go).
+	d.followForViewer(ctx)
 	latest := &latestFrame{first: make(chan struct{})}
 	stopCast, vw, vh, err := d.screencast().startCurrent(latest.set)
 	if err != nil {

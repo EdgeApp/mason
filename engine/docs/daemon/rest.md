@@ -1327,6 +1327,8 @@ web`) keeps what is held per attachment; the commands are:
 
 A point is `"x, y"` in CSS pixels of the viewport, `"x%, y%"` of its
 size, or the numbers `x` and `y`; one off the viewport is `COMMAND_FAILED`.
+While a pointer is held, the viewport is that of the tab it was pressed on,
+also when another tab has become the current one.
 `key` is `shift`, `ctrl`, `alt` or `meta` (and their aliases `control`,
 `option`, `cmd`, `command`, `win`), a [`pressKey`](commands.md#presskey)
 name (`enter`, `tab`, `space`, `escape`, `up`, …) or one letter or digit.
@@ -1522,8 +1524,8 @@ when artifacts were captured.
 #### Browser stalls
 
 On `web`, a command that has not returned within its own waits (its find
-timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load)
-plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
+timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load,
+and up to 2 s to read [the page's size](#the-browsers-viewport)) plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
 `COMMAND_FAILED` "browser command tapOn stalled for 1m17s; the screen and
 window state were captured" at once. A longer command raises its limit
 with its own `timeout`. `evalBrowserScript` and `runBrowserScript` run for
@@ -1549,6 +1551,82 @@ captured. Both are report-relative paths, fetched with
 `GET /v1/devices/{id}/artifacts/{path}`. The window list comes from the
 `MaestroDWindows` helper, built with `xcrun swiftc` on first use; away from
 macOS the state is CDP's alone and there is no screen capture.
+
+#### The browser's viewport
+
+A `web` session opens its pages at its own viewport: the attach's
+`extra.windowSize`, which `setOrientation` turns. Another DevTools client on
+the same page (a test harness's own CDP session, say) can resize it with
+`Emulation.setDeviceMetricsOverride`, and the session follows:
+
+- Before a command uses the page, it reads the page's size. Points and their
+  bounds check, swipes and scrolls, screenshots, masks, recordings and
+  streams all use the size the page has then, with its pixel ratio and
+  mobile layout. A screenshot is still the whole page, laid out at that
+  width. A mobile page's is as wide as its screen: what the page has beyond
+  that is not in it, and a page panned sideways or pinched shows as it is.
+  A screenshot that gets no picture fails soon after the stall limit.
+- When the other client clears its size or disconnects, the next command,
+  screenshot, recording or stream that uses the page gives it the session's
+  own viewport back, ratio and mobile layout included. Until then the page
+  has the size of the browser's window, or, in a headed window that draws
+  nothing (a locked screen), a size it had before.
+- A new size is taken for the other client's once it has stayed for 0.2 s and
+  the page has drawn, so the first command after a resize takes that much
+  longer (up to 0.7 s on a page that draws nothing: a tab behind another, or
+  a headed window on a locked screen). For a tab just switched to, only the
+  points' bounds follow at once.
+- A size the other client let go of does not stay on the next document, also
+  when it lets go while the page is being left, nor on a page that comes back
+  from the browser's back/forward cache. The first command after that gives
+  the page the session's own viewport. So does the first one on a page opened
+  in a tab that crashed, until the other client sends a new size.
+- Points, swipes and scrolls are in the page's own CSS pixels. A mobile page
+  without a viewport meta tag, laid out 980 pixels wide on a 390 pixel
+  screen, takes `x` up to 980, and so does a page the browser has zoomed. The
+  browser's zoom is not taken for a resize.
+- A tab `openTab` makes has the session's own viewport. A window the page
+  opened itself keeps the size it opened with until `setOrientation`, whose
+  sides are then the session's. Let go by another client, it is back at its
+  window's size.
+- `GET /v1/devices/{id}/state` (its `orientation`) and `…/info` (its screen
+  size) do not read the page: they answer what the last command found.
+- Commands that do not need the page's size (cookies, location,
+  permissions, console and network ones, dialogs, `waitForDownload`) do not
+  read it, so a busy page does not hold them up. A page that does not answer
+  the read within 2 s, or 0.1 s before a command that leaves it, does not
+  fail the command: it runs with the last size known.
+
+Some cases cannot be told apart from others. A mobile layout of precisely the
+window's outer size is followed as a desktop one. When the other client lets
+go of a desktop size that is precisely the content size of the browser's
+window, at the display's own pixel ratio, nothing changes on the page, and it
+keeps that size. And on a page that draws nothing, a size is taken for the
+other client having let go when it is precisely that content size, when that
+client set it with `dontSetVisibleSize`, or when the window itself was resized
+since. The same goes for a size as wide as that content and no higher that the
+other client sets a second time while a command is working out the page's size
+(up to 0.7 s). A page that leaves for another document, or draws nothing, as its client
+lets go keeps that client's size until it is resized when its window is resized
+meanwhile, or has a panel beside the page. So does a page whose client lets go
+during a screenshot of it, when that client's size, or the picture's in
+the display's pixels, is as wide as the window and no higher, or when the window
+was resized since the tab opened. In a tab behind another that had a screenshot
+taken there, a change of only the mobile layout is not seen until the tab is in
+front.
+
+Do not resize the page while Mason takes a screenshot or looks up a mask's
+element. A size, pixel ratio or mobile layout that the other client sets
+meanwhile can be lost: the page then has what it had before. One as wide as the
+browser's window and no higher looks like a let-go: the page then has the
+session's own viewport, or in a window the page opened, that window's size.
+Sending the same metrics again changes nothing, since the browser skips them:
+clear them first, or send others. A let-go is followed there too, but one in the moment in which
+the screenshot begins or ends can be missed, and the page then keeps that
+client's size: set one and clear it again.
+
+A [recording or a stream](streaming.md#the-browsers-stream) that is running
+keeps the frame size it started with.
 
 ### `POST /v1/devices/{id}/steps` — a batch
 
@@ -1984,6 +2062,9 @@ PNG bytes (`Content-Type: image/png`), or JPEG on the
 | `image` | `jpeg` or `png` (default: `jpeg` on the computer, `png` on every other driver) |
 | `quality` | JPEG quality, 1–100 (default 80) |
 | `x`, `y`, `width`, `height` | all four or none: capture just that rectangle, in screen pixels; outside the screen is `USAGE` naming its size |
+
+On a browser the PNG is the whole page at [the size it has
+now](#the-browsers-viewport).
 
 With no query a driver's PNG is answered as before, byte for byte. Otherwise
 the computer captures just the rectangle, and any other driver's PNG is

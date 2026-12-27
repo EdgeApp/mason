@@ -41,7 +41,8 @@ const minFrameDuration = time.Millisecond
 // screencast, or a fake in tests.
 type frameSource interface {
 	// start begins sending frames of at most w×h pixels to onFrame, each
-	// with the time it was drawn, until the returned stop is called. stop
+	// with the time it was drawn, in the order they were drawn, until the
+	// returned stop is called. stop
 	// with send false only ends the frame loop and sends the browser
 	// nothing, for a page that is stuck.
 	start(w, h int, onFrame func(jpeg []byte, at time.Time)) (stop func(send bool) error, err error)
@@ -53,8 +54,11 @@ type pageScreencast struct{ page *rod.Page }
 func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func(bool) error, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	page := p.page.Context(ctx)
+	var order frameOrder
 	wait := page.EachEvent(func(e *proto.PageScreencastFrame) {
-		onFrame(e.Data, frameTime(e.Metadata, time.Now()))
+		if now := time.Now(); order.next(e.Metadata, now) {
+			onFrame(e.Data, frameTime(e.Metadata, now))
+		}
 		// The browser sends the next frame only after this one is acked.
 		_ = proto.PageScreencastFrameAck{SessionID: e.SessionID}.Call(page)
 	})
@@ -82,6 +86,29 @@ func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func(b
 		<-done
 		return err
 	}, nil
+}
+
+// frameOrder tells the frames of one screencast that come too late. The
+// browser encodes more than one frame at a time and sends each once it is
+// ready, so on a busy machine a frame can come after one drawn later. Shown,
+// it would put the page back to what it was, for as long as the page does not
+// repaint.
+type frameOrder struct{ last time.Time }
+
+// next reports whether the frame with m, which came at now, was drawn after
+// the ones before it. The browser and this process read the same clock, so one
+// that has not reached the last frame's time was set back since, and tells
+// nothing of the order.
+func (o *frameOrder) next(m *proto.PageScreencastFrameMetadata, now time.Time) bool {
+	if m == nil || m.Timestamp <= 0 {
+		return true
+	}
+	at := m.Timestamp.Time()
+	if at.Before(o.last) && !now.Before(o.last) {
+		return false
+	}
+	o.last = at
+	return true
 }
 
 // frameTime is when a screencast frame was drawn: its swap timestamp, or
@@ -229,8 +256,17 @@ func (d *Driver) setPage(page *rod.Page) {
 	}
 }
 
+// fitScreencast restarts a running screencast (a recording's, a viewer's)
+// when the view is no longer the size it runs at (setView).
+func (d *Driver) fitScreencast() {
+	if err := d.screencast().fit(); err != nil {
+		w, h := d.view()
+		logger.Info("browser screencast: cannot restart at %dx%d: %v", w, h, err)
+	}
+}
+
 // resizeScreencast restarts a running screencast (a recording's, a
-// viewer's) at the viewport's new size after setOrientation.
+// viewer's) at the viewport's new size (orient).
 func (d *Driver) resizeScreencast(w, h int) {
 	if err := d.screencast().resize(w, h); err != nil {
 		logger.Info("browser screencast: cannot restart at %dx%d: %v", w, h, err)
@@ -280,8 +316,11 @@ func (d *Driver) StartFrameRecording() error {
 	if err != nil {
 		return err
 	}
-	r := &webRecording{dir: dir, w: max(2, d.viewportW&^1), h: max(2, d.viewportH&^1)}
-	stop, err := d.screencast().start(d.viewportW, d.viewportH, r.add)
+	// maestro-d: the video has the page's size as it is now (viewport.go).
+	d.follow(d.page, viewportReadWait)
+	w, h := d.view()
+	r := &webRecording{dir: dir, w: max(2, w&^1), h: max(2, h&^1)}
+	stop, err := d.screencast().start(w, h, r.add)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return fmt.Errorf("start the browser's screencast: %w", err)
