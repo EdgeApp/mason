@@ -223,6 +223,7 @@ func TestBrowsers_RemoteAttachRefusals(t *testing.T) {
 		"extra.headed":      {Platform: "web", Extra: map[string]any{"headed": true}},
 		"extra.gpu":         {Platform: "web", Extra: map[string]any{"gpu": "off"}},
 		"extra.gpuBackend":  {Platform: "web", Extra: map[string]any{"gpuBackend": []any{"--use-gl=egl"}}},
+		"extra.browserArgs": {Platform: "web", Extra: map[string]any{"browserArgs": []any{}}},
 		"platform":          {Platform: "android"},
 		"driver":            {Platform: "web", Driver: "playwright"},
 		// The start URL is a web address: never the host's files or

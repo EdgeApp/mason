@@ -2,7 +2,8 @@ package cdp
 
 // maestro-d: telling whose size a page has (viewport.go, whose) in a real
 // Chromium: clients that let go beside a step, zoomed pages, pages with globals
-// of their own, and captures that run out of time.
+// of their own, and captures that run out of time. Headed windows are in
+// viewport_headed_browser_test.go.
 
 import (
 	"context"

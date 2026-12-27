@@ -100,6 +100,10 @@ type Config struct {
 	// maestro-d: NetworkLog is what the session's network log keeps
 	// (netlog.go).
 	NetworkLog NetworkLogConfig
+	// maestro-d: LaunchArgs are extra flags for the browser, each --name or
+	// --name=value, applied after the driver's own (launchargs.go). A
+	// web-only browser takes none.
+	LaunchArgs []string
 
 	// proxyServer is the web guard a web-only browser connects through.
 	proxyServer string
@@ -261,6 +265,13 @@ func New(cfg Config) (*Driver, error) {
 		if err := WebOnlyURL(cfg.URL); err != nil {
 			return nil, err
 		}
+	}
+
+	if cfg.WebOnly && len(cfg.LaunchArgs) > 0 {
+		return nil, errWebOnlyLaunchArgs
+	}
+	if err := CheckLaunchArgs(cfg.LaunchArgs); err != nil {
+		return nil, err
 	}
 
 	// Cache downloaded browsers in ~/.maestro-d/browsers/
@@ -455,6 +466,7 @@ func browserLauncher(cfg Config, bin string) *launcher.Launcher {
 				Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp")
 		}
 	}
+	l = applyLaunchArgs(l, cfg.LaunchArgs) // maestro-d
 	l = l.Bin(bin)
 
 	// Write Chrome preferences to disable password manager and breach detection

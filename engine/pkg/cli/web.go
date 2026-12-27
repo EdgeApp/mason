@@ -66,6 +66,8 @@ func buildWebDriverConfig(cfg *RunConfig) cdpdriver.Config {
 		WebOnly: cfg.WebOnly,
 		// maestro-d: extra.networkLog (parseNetworkLog)
 		NetworkLog: cfg.NetworkLog,
+		// maestro-d: extra.browserArgs and --browser-arg (browserargs.go)
+		LaunchArgs: cfg.BrowserArgs,
 	}
 }
 
