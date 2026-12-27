@@ -238,9 +238,10 @@ describe('Host web API: node and session', function () {
     assert.equal((await b.send('GET', '/api/v2/node')).json.state, 'ok')
   })
 
-  it('M3 the host names the oldest mason CLI it accepts and refuses older or other-major ones with 426, before anything else', async () => {
+  it('M3 the host names the oldest mason CLI it accepts and refuses one of an older major with 426, before anything else', async () => {
     const oldest = oldestCliVersion(version)
-    const [major, minor] = oldest.split('.').map(Number) as [number, number]
+    const [major] = version.split('.').map(Number) as [number]
+    assert.equal(oldest, `${major}.0.0`)
     const b = browser()
     const node = await b.send('GET', '/api/v2/node', {
       headers: { [CLI_VERSION_HEADER]: '0.0.1' },
@@ -250,31 +251,25 @@ describe('Host web API: node and session', function () {
     // The host's own routes and the forwarded ones alike.
     for (const route of ['/api/v2/session', '/api/v2/projects']) {
       assert.equal((await b.send('GET', route)).status, 401, route)
-      assert.equal(
-        (
-          await b.send('GET', route, {
-            headers: { [CLI_VERSION_HEADER]: oldest },
-          })
-        ).status,
-        401,
-        route,
-      )
-      const other = await b.send('GET', route, {
-        headers: { [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+      for (const cli of [oldest, `${major}.99.0`, `${major + 1}.0.0`])
+        assert.equal(
+          (
+            await b.send('GET', route, {
+              headers: { [CLI_VERSION_HEADER]: cli },
+            })
+          ).status,
+          401,
+          `${route} ${cli}`,
+        )
+      const older = await b.send('GET', route, {
+        headers: { [CLI_VERSION_HEADER]: `${major - 1}.9.9` },
       })
-      assert.equal(other.status, 426, route)
-      assert.deepEqual(other.json, {
-        error: `This mason CLI (${major + 1}.0.0) speaks Mason ${major + 1}; this host runs ${version}. Run \`mason update\`.`,
+      assert.equal(older.status, 426, route)
+      assert.deepEqual(older.json, {
+        error: `This mason CLI (${major - 1}.9.9) speaks Mason ${major - 1}; this host runs ${version}. Run \`mason update\`.`,
         oldest,
         version,
       })
-      if (minor > 0) {
-        const older = await b.send('GET', route, {
-          headers: { [CLI_VERSION_HEADER]: `${major}.${minor - 1}.0` },
-        })
-        assert.equal(older.status, 426, route)
-        assert.match(older.json.error, /is older than the oldest host/)
-      }
       const bad = await b.send('GET', route, {
         headers: { [CLI_VERSION_HEADER]: 'x' },
       })
@@ -289,7 +284,7 @@ describe('Host web API: node and session', function () {
     try {
       const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
       const waiting = await fetch(`${base}/api/v2/session`, {
-        headers: { [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+        headers: { [CLI_VERSION_HEADER]: `${major - 1}.9.9` },
       })
       assert.equal(waiting.status, 426)
       const info = asNodeInfo(await (await fetch(`${base}/api/v2/node`)).json())

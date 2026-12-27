@@ -20,15 +20,13 @@ export function semverCore(
 }
 
 /**
- * The oldest CLI a node of `version` accepts: `<major>.<minor − 1>.0`, or
- * `<major>.0.0` at minor 0. Minor versions interoperate for one release in
- * each direction.
+ * The oldest CLI a node of `version` accepts: `<major>.0.0`. Only a major
+ * version may break a CLI, so every minor of the node's major is served.
  */
 export function oldestCliVersion(version: string): string {
   const core = semverCore(version)
   if (core == null) throw new Error(`${version} is not a semver version`)
-  const [major, minor] = core
-  return minor === 0 ? `${major}.0.0` : `${major}.${minor - 1}.0`
+  return `${core[0]}.0.0`
 }
 
 /** What a node answers a CLI it refuses, with 426. */
@@ -40,9 +38,8 @@ export interface CliVersionRefusal {
 
 /**
  * Why a node of `version` refuses a CLI that sent `cli`, or undefined when
- * it accepts it: one of the same major, no older than the oldest. The
- * comparison is of `x.y.z` only, so a prerelease of the oldest version is
- * accepted.
+ * it accepts it: one of the node's major version or a newer one, whatever
+ * its minor and patch.
  */
 export function cliVersionRefusal(
   cli: string,
@@ -62,16 +59,9 @@ export function cliVersionRefusal(
     return refuse(
       `This mason CLI sent the version ${JSON.stringify(shown)}, which is not a semver version; this ${role} runs ${version}. Run \`mason update\`.`,
     )
-  const floor = semverCore(oldest)!
-  if (core[0] !== floor[0])
-    return refuse(
-      `This mason CLI (${shown}) speaks Mason ${core[0]}; this ${role} runs ${version}. Run \`mason update\`.`,
-    )
-  const older =
-    core[1] < floor[1] || (core[1] === floor[1] && core[2] < floor[2])
-  return older
+  return core[0] < semverCore(oldest)![0]
     ? refuse(
-        `This mason CLI (${shown}) is older than the oldest ${role} ${version} accepts (${oldest}). Run \`mason update\`.`,
+        `This mason CLI (${shown}) speaks Mason ${core[0]}; this ${role} runs ${version}. Run \`mason update\`.`,
       )
     : undefined
 }

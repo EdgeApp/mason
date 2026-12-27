@@ -1040,10 +1040,16 @@ describe('/api/v2/test-devices on master and host', function () {
       const [major] = version.split('.').map(Number) as [number]
       const reply = await send(node(), 'GET', '/devices', {
         ...bearer('developer').headers,
-        [CLI_VERSION_HEADER]: `${major + 1}.0.0`,
+        [CLI_VERSION_HEADER]: `${major - 1}.0.0`,
       })
       assert.equal(reply.status, 426)
       assert.equal(fakeEngineRequests(home()).length, before)
+      const served = await send(node(), 'GET', '/devices', {
+        ...bearer('developer').headers,
+        [CLI_VERSION_HEADER]: `${major}.0.0`,
+      })
+      assert.equal(served.status, 200)
+      assert.equal(fakeEngineRequests(home()).length, before + 1)
     })
   }
 

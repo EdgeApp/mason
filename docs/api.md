@@ -284,29 +284,27 @@ ask a developer or an administrator to approve this sign-in`, leaving the
 ### CLI versions
 
 The `mason` CLI sends its version as `X-Mason-Cli-Version` on every request.
-Minor versions interoperate for one release in each direction: a node of
-`<major>.<minor>.<patch>` accepts CLIs of its major from `<major>.<minor − 1>.0`
-on (`<major>.0.0` at minor 0), and names that version as `cli.oldest` in
-[`GET /api/v2/node`](#node).
+A node serves every CLI of its own major version, whatever the minor, and of
+a newer one. It refuses only a CLI of an older major, and names the oldest it
+accepts, `<major>.0.0`, as `cli.oldest` in [`GET /api/v2/node`](#node). A
+change to this API or the test-devices API that breaks a released CLI of the
+same major therefore needs a new major version.
 
-On the master and the host, an `/api/` request other than `GET /api/v2/node`
-with that header answers 426 when the version is not semver (or longer than
-64 characters), is of another major, or is older than the oldest, comparing
-`x.y.z` only:
+On the master, the host and a worker, an `/api/` request other than
+`GET /api/v2/node` with that header answers 426 when the version is of an
+older major, or is not semver (or longer than 64 characters):
 
 ```json
 {
-  "error": "This mason CLI (2.0.4) is older than the oldest master 2.2.1 accepts (2.1.0). Run `mason update`.",
-  "oldest": "2.1.0",
+  "error": "This mason CLI (1.9.0) speaks Mason 1; this master runs 2.2.1. Run `mason update`.",
+  "oldest": "2.0.0",
   "version": "2.2.1"
 }
 ```
 
-For another major the error reads ``This mason CLI (1.9.0) speaks Mason 1;
-this master runs 2.2.1. Run `mason update`.`` A request without the header (a
-browser, curl, an older client) is not a CLI's, and is unchanged. The host
-forwards the header with the request, so the master's own rule also judges
-what the host passed.
+A request without the header (a browser, curl, an older client) is not a
+CLI's, and is unchanged. The host forwards the header with the request, so
+the master's own rule also judges what the host passed.
 
 ### Roles and permissions
 
