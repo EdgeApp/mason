@@ -28,6 +28,9 @@
 // two browsers in one WebSocket room and reads each one's messages. B9
 // waits for the network to be idle beside the open socket.
 //
+// B10 leases a browser on B through A and resizes it with setViewport: a tap
+// past its first width lands, and the screenshot has the new size.
+//
 // The test page is served from this machine, whose own addresses a remote
 // caller's browser device never reaches, so the hubs start with the test
 // switch MAESTRO_D_BROWSER_ALLOW_HOST_PORTS naming the page's address and
@@ -1019,6 +1022,49 @@ scenario('B9', async () => {
   )
   await call(`${id}.release()`, async () => await m.release())
   delete held[id]
+})
+
+scenario('B10', async () => {
+  // Run alone, B10 comes before the hubs' probes have listed the browsers.
+  for (let i = 0; i < 120; i++) {
+    const list: Array<{ id: string }> = await md.devices({ platform: 'web' })
+    if (Object.keys(want).every((w) => list.some((d) => d.id === w))) break
+    await sleep(1000)
+  }
+  show('lease({"select":{"platform":"web"}})')
+  held.viewport = await md.lease({ select: { platform: 'web' } })
+  const m = held.viewport
+  console.log(`  got ${m.id}`)
+  assert.match(m.id, /@b$/, 'the browser is on B')
+  await m.openLink(pageURL)
+  const read = async (script: string): Promise<unknown> =>
+    await call(`${m.id}.evalBrowserScript(${script})`, async () => {
+      return (await m.evalBrowserScript({ script })).data
+    })
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 1440, height: 900 },
+  ]) {
+    await call(`${m.id}.setViewport(${JSON.stringify(viewport)})`, async () => {
+      await m.setViewport(viewport)
+    })
+    assert.equal(Number(await read('return innerWidth')), viewport.width)
+  }
+  await read(
+    "addEventListener('click', (e) => (window.tapped = e.clientX + ',' + e.clientY)); return 'listening'",
+  )
+  await call(`${m.id}.tapOnPoint(1171, 100)`, async () => {
+    await m.tapOnPoint({ point: '1171, 100' })
+  })
+  assert.equal(await read('return window.tapped'), '1171,100')
+  await read("document.body.replaceChildren(); return 'one screen high'")
+  const png = await call(`${m.id}.screenshot()`, async () => {
+    const data = Buffer.from(await m.screenshot())
+    return `${data.readUInt32BE(16)}x${data.readUInt32BE(20)}`
+  })
+  assert.equal(png, '1440x900')
+  await call(`${m.id}.release()`, async () => await m.release())
+  delete held.viewport
 })
 
 // --- main --------------------------------------------------------------------

@@ -1077,7 +1077,7 @@ func followWait(step flow.Step) time.Duration {
 		wait = viewportReadWait
 	}
 	switch step.(type) {
-	case *flow.SetOrientationStep: // setOwn's own limit
+	case *flow.SetOrientationStep, *flow.SetViewportStep: // setOwn's own limit
 		wait += viewportReadWait
 	case *flow.TakeScreenshotStep, *flow.AssertScreenshotStep: // withContentLayout's follow
 		wait += viewportReadWait
@@ -1251,6 +1251,16 @@ func (tab *tabView) leftByClient(ctx context.Context, page *rod.Page) bool {
 	}
 	is, known := viewSeen(ctx, page, tab.scale, tab.window.w, 1, tab.window.h)
 	return is && known
+}
+
+// setViewport gives the session, and so its current tab, another viewport of
+// its own.
+func (d *Driver) setViewport(step *flow.SetViewportStep) *core.CommandResult {
+	v := viewport{W: step.Width, H: step.Height, Ratio: step.DeviceScaleFactor, Mobile: step.Mobile}
+	if err := d.setOwn(v, viewportReadWait); err != nil {
+		return errorResult(err, "Failed to set the viewport")
+	}
+	return successResult(fmt.Sprintf("Set viewport: %dx%d", v.W, v.H), nil)
 }
 
 // withContentLayout runs fn with page laid out as a whole-page screenshot

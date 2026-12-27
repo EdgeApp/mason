@@ -1,12 +1,13 @@
 package cdp
 
 // maestro-d: telling whose size a page has (viewport.go, whose) in a real
-// Chromium: clients that let go beside a step, pages with globals
+// Chromium: clients that let go beside a step, zoomed pages, pages with globals
 // of their own, and captures that run out of time.
 
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,9 @@ func TestViewport_InOneBrowser(t *testing.T) {
 		{"LetGoOfAWindowThePageOpened", viewport{W: 390, H: 844}, testLetGoOfAWindowThePageOpened},
 		{"TheWindowsContentSize", viewport{W: 390, H: 844}, testTheWindowsContentSize},
 		{"APointerHeldOnAnotherTab", viewport{W: 1280, H: 800}, testAPointerHeldOnAnotherTab},
+		{"ResizedToWhatItHas", viewport{W: 390, H: 844}, testResizedToWhatItHas},
 		{"APagesOwnGlobals", viewport{W: 1280, H: 800}, testAPagesOwnGlobals},
+		{"PointsOnAWideMobilePage", viewport{W: 1280, H: 800}, testPointsOnAWideMobilePage},
 		{"LetGoOfAHiddenTabMeanwhile", viewport{W: 390, H: 844}, testLetGoOfAHiddenTabMeanwhile},
 		{"LetGoDuringACapture", viewport{W: 390, H: 844}, testLetGoDuringACapture},
 		{"ACaptureOfAPopup", viewport{W: 390, H: 844}, testACaptureOfAPopup},
@@ -611,6 +614,23 @@ func testAPointerHeldOnAnotherTab(t *testing.T, d *Driver, url string) {
 	}
 }
 
+// setOrientation and setViewport to what the page has do not touch it.
+func testResizedToWhatItHas(t *testing.T, d *Driver, url string) {
+	for _, v := range []viewport{{W: 390, H: 844}, {390, 844, 3, true}} {
+		freshTab(t, d, url+"/")
+		mustOK(t, "setViewport", d.Execute(setViewportStep(v.W, v.H, v.Ratio, v.Mobile)))
+		time.Sleep(200 * time.Millisecond)
+		_ = pageScript(t, d, "(events.length = 0, matchMedia('(min-width: 700px)').onchange = () => events.push('wide'))")
+		for range 5 {
+			mustOK(t, "setOrientation", d.Execute(&flow.SetOrientationStep{BaseStep: flow.BaseStep{StepType: flow.StepSetOrientation}, Orientation: "PORTRAIT"}))
+			mustOK(t, "setViewport", d.Execute(setViewportStep(v.W, v.H, v.Ratio, v.Mobile)))
+		}
+		time.Sleep(200 * time.Millisecond)
+		wantScript(t, d, "events.join()", "")
+		wantView(t, d, 390, 844)
+	}
+}
+
 // A page's own globals are not its size.
 func testAPagesOwnGlobals(t *testing.T, d *Driver, url string) {
 	for _, how := range []string{"const", "var"} {
@@ -623,6 +643,110 @@ func testAPagesOwnGlobals(t *testing.T, d *Driver, url string) {
 			wantView(t, d, 1280, 800)
 			wantScript(t, d, "matchMedia('(width: 1280px) and (height: 800px)').matches", "true")
 		}
+	}
+}
+
+// The browser's own zoom is no other client's resize.
+func TestViewport_BrowserZoom(t *testing.T) {
+	d, url := viewportBrowser(t, 1280, 800)
+	settings, err := d.browser.Page(proto.TargetCreateTarget{URL: "chrome://settings"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zoom := func(t *testing.T, z float64) {
+		t.Helper()
+		var err error
+		for range 100 { // the settings page may still be loading
+			var res *proto.RuntimeEvaluateResult
+			res, err = proto.RuntimeEvaluate{Expression: fmt.Sprintf(`new Promise(done => chrome.settingsPrivate.setDefaultZoom(%g, done))`, z), AwaitPromise: true}.Call(settings)
+			if err == nil && res.ExceptionDetails == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// layout is the page's size without the zoom.
+	layout := func(t *testing.T, z float64, w, h int) {
+		t.Helper()
+		js := fmt.Sprintf(`Math.abs(innerWidth - %[2]d / %[1]g) < 1 && Math.abs(innerHeight - %[3]d / %[1]g) < 1`, z, w, h)
+		for range 100 {
+			if pageScript(t, d, js) == "true" {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Errorf("at zoom %g the page is %s, want that of %dx%d", z, pageScript(t, d, sizeAndRatio), w, h)
+	}
+	for path, zooms := range map[string][]float64{"/": {1.1, 0.75}, "/tall": {1.5}} {
+		for _, z := range zooms {
+			t.Run(fmt.Sprintf("%g %s", z, path), func(t *testing.T) {
+				zoom(t, 1)
+				ownViewport(t, d, viewport{W: 1280, H: 800})
+				freshTab(t, d, url+path)
+				zoom(t, z)
+				for range 4 {
+					anyStep(t, d)
+					layout(t, z, 1280, 800)
+					wantView(t, d, 1280, 800)
+				}
+				mustOK(t, "setViewport", d.Execute(setViewportStep(1024, 700, 0, false)))
+				layout(t, z, 1024, 700)
+				other := otherSession(t, d, d.page)
+				resizeAs(t, other, 1440, 901, 1, false)
+				for range 2 {
+					anyStep(t, d)
+					layout(t, z, 1440, 901)
+					wantView(t, d, 1440, 901)
+				}
+				mustOK(t, "tapOnPoint", tapAt(d, "50%, 50%"))
+				wantTap(t, d, 1440/z/2, 901/z/2)
+				release(t, d, other, false)
+				anyStep(t, d)
+				layout(t, z, 1024, 700)
+			})
+		}
+	}
+	zoom(t, 1)
+}
+
+// wantTap checks where the page saw the last tap, whose point the browser
+// rounds more than once on a scaled page.
+func wantTap(t *testing.T, d *Driver, x, y float64) {
+	t.Helper()
+	var gx, gy float64
+	if _, err := fmt.Sscanf(pageScript(t, d, "taps.at(-1)"), "%f,%f", &gx, &gy); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(gx-x) > 2 || math.Abs(gy-y) > 2 {
+		t.Errorf("the page was tapped at %g,%g, want %g,%g", gx, gy, x, y)
+	}
+}
+
+// Points are in the pixels of a mobile page laid out wider than its screen.
+func testPointsOnAWideMobilePage(t *testing.T, d *Driver, url string) {
+	freshTab(t, d, url+"/wide")
+	mustOK(t, "setViewport", d.Execute(setViewportStep(390, 844, 0, true)))
+	_ = pageScript(t, d, `document.body.insertAdjacentHTML('beforeend', '<button id="far" style="position:absolute;left:600px;top:300px;width:120px;height:40px">Far</button>')`)
+	wantView(t, d, 390, 844)
+	var w, h float64
+	if _, err := fmt.Sscan(pageScript(t, d, `visualViewport.width + ' ' + visualViewport.height`), &w, &h); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "tapOnPoint", tapAt(d, "50%, 50%"))
+	wantTap(t, d, w/2, h/2)
+	mustOK(t, "tapOnPoint", tapAt(d, "660, 320"))
+	wantTap(t, d, 660, 320)
+	if r := tapAt(d, "990, 320"); r.Success {
+		t.Error("a tap past the page succeeded")
+	}
+	mustOK(t, "scrollUntilVisible", d.Execute(&flow.ScrollUntilVisibleStep{
+		BaseStep: flow.BaseStep{StepType: flow.StepScrollUntilVisible, TimeoutMs: 5000}, Element: flow.Selector{CSS: "#far"}, Direction: "DOWN",
+	}))
+	if i := d.GetPlatformInfo(); i.ScreenWidth != 390 || i.ScreenHeight != 844 {
+		t.Errorf("the screen is %dx%d", i.ScreenWidth, i.ScreenHeight)
 	}
 }
 

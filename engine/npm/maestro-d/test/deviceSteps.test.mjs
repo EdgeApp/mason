@@ -287,6 +287,19 @@ describe('device emulation', () => {
   })
 })
 
+describe('setViewport', () => {
+  test('posts the fields as given', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const whole = { width: 390, height: 844, deviceScaleFactor: 2.625, mobile: true }
+    await dev.setViewport(whole)
+    await dev.setViewport({ width: 1440, height: 900 })
+    const sent = requests.filter((r) => r.url.endsWith('/commands/setViewport')).map((r) => r.body)
+    assert.deepEqual(sent, [whole, { width: 1440, height: 900 }])
+    md.close()
+  })
+})
+
 describe('createDevice hub', () => {
   test('an Android create names its hub beside the spec, as iOS does', async () => {
     const md = await connect()

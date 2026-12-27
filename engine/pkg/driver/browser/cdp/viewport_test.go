@@ -614,6 +614,23 @@ func TestFollowViewport_AWindowResizedToItsPage(t *testing.T) {
 	wantCalls(t, f, "set 390x844 r1 mtrue")
 }
 
+// setViewport to what the page should have fails on a page that does not
+// answer, and leaves what the tab holds.
+func TestSetOwn_TheSameOnASilentPage(t *testing.T) {
+	shortReads(t, 60*time.Millisecond, 20*time.Millisecond)
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.with(func() { f.silent = true })
+	if err := d.setOwn(phone, viewportReadWait); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("err = %v", err)
+	}
+	f.with(func() { f.silent = false })
+	viewportReadWait = time.Second
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "")
+	wantView(t, d, 390, 844)
+}
+
 // F13: a page that does not answer, and metrics the browser refuses, leave
 // the step to run with the last view.
 func TestFollowViewport_NeverFailsAStep(t *testing.T) {
@@ -875,6 +892,33 @@ func TestSetOrientation_OnTheSessionsOwnViewport(t *testing.T) {
 		mustOK(t, "landscape", turn(d, "LANDSCAPE"))
 		wantView(t, d, 844, 390)
 	})
+}
+
+// setViewport's size becomes the session's own, and one the page does not
+// take changes nothing.
+func TestSetViewport_TheSessionsOwn(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.take()
+	mustOK(t, "setViewport", d.Execute(setViewportStep(1440, 900, 2, true)))
+	wantCalls(t, f, "set 1440x900 r2 mtrue")
+	wantView(t, d, 1440, 900)
+	mustOK(t, "the same again", d.Execute(setViewportStep(1440, 900, 2, true)))
+	wantCalls(t, f, "")
+	if d.own != (viewport{1440, 900, 2, true}) {
+		t.Errorf("own = %+v", d.own)
+	}
+
+	shortReads(t, 60*time.Millisecond, 20*time.Millisecond)
+	f.with(func() { f.stubborn = true })
+	r := d.Execute(setViewportStep(800, 600, 0, false))
+	if r.Success || !strings.Contains(r.Error.Error(), "800x600") || !strings.Contains(r.Error.Error(), "1440x900") {
+		t.Errorf("%+v", r)
+	}
+	if d.own != (viewport{1440, 900, 2, true}) {
+		t.Errorf("own after a failure = %+v", d.own)
+	}
+	wantView(t, d, 1440, 900)
 }
 
 // A size the page takes only after the resize has failed is undone at the
@@ -1394,6 +1438,29 @@ func TestWithContentLayout_SilentAtTheEnd(t *testing.T) {
 		t.Errorf("the capture waited %s for the page", took)
 	}
 	wantCalls(t, f, "set 390x3000 r0 mfalse; set 390x844 r0 mfalse")
+}
+
+// setViewport on a page a capture did not put back, and that does not take the
+// new size either, does not leave it in the capture's layout.
+func TestSetOwn_InACapturesLayout(t *testing.T) {
+	f := chromeWindow()
+	f.contentH = 3000
+	d := viewDriver(t, f, phone)
+	refuse := func(err error) { f.with(func() { f.refuse = err }) }
+	if err := d.withContentLayout(d.page, func() error { refuse(errors.New("busy")); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.withContentLayout(d.page, func() error { t.Error("a page still in a capture's layout was captured"); return nil }); err == nil {
+		t.Error("the capture did not fail")
+	}
+	if err := d.setOwn(viewport{W: 800, H: 600}, time.Second); err == nil {
+		t.Error("the page took a size it refuses")
+	}
+	refuse(nil)
+	f.take()
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "clear; set 390x844 r0 mfalse")
+	wantView(t, d, 390, 844)
 }
 
 // A capture whose time runs out while its layout is sent puts the page back.

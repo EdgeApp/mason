@@ -1555,7 +1555,34 @@ macOS the state is CDP's alone and there is no screen capture.
 #### The browser's viewport
 
 A `web` session opens its pages at its own viewport: the attach's
-`extra.windowSize`, which `setOrientation` turns. Another DevTools client on
+`extra.windowSize`, until `setViewport` gives it another or `setOrientation`
+turns it:
+
+```sh
+curl -s -H "$H" -H 'Content-Type: application/json' \
+  -d '{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}' \
+  $D/v1/devices/web-1/commands/setViewport
+```
+
+| key | |
+| --- | --- |
+| `width`, `height` | required: whole CSS pixels, 1 to 10000 |
+| `deviceScaleFactor` | device pixels per CSS pixel, above 0 and at most 5; left out, the browser's own |
+| `mobile` | `true` lays pages out as a phone's browser does (the viewport meta tag, overlay scrollbars); left out, `false`. Touch is [`setDeviceEmulation`](#device-emulation)'s |
+
+Each call states the whole viewport, and any other value or key is `USAGE`
+and changes nothing. It resizes the current tab at once, every tab `openTab`
+makes later, and the other tabs the session has sized when they are next
+used, across navigations, to the end of the session. A tab or window the page
+opens itself (a `target=_blank` link) keeps its own size until `setViewport`
+or `setOrientation` runs on it. A caller
+that leased the browser can use it like any command. A device that is not a
+browser answers `UNSUPPORTED`. A page that does not take the size within 2 s
+fails the command: the session keeps the viewport it had, and a page that
+takes the size later is put back by the next command that uses it.
+`setOrientation` waits longer for a busy page, up to the stall limit.
+
+Another DevTools client on
 the same page (a test harness's own CDP session, say) can resize it with
 `Emulation.setDeviceMetricsOverride`, and the session follows:
 
@@ -1579,16 +1606,23 @@ the same page (a test harness's own CDP session, say) can resize it with
 - A size the other client let go of does not stay on the next document, also
   when it lets go while the page is being left, nor on a page that comes back
   from the browser's back/forward cache. The first command after that gives
-  the page the session's own viewport. So does the first one on a page opened
-  in a tab that crashed, until the other client sends a new size.
+  the page the session's own viewport.
+- A tab that crashed takes `setViewport` and `setOrientation` at once, for the
+  page opened in it next. While another client holds the tab, that page may
+  have the client's size instead, or the session's own until the client sends
+  a new one.
+- A tab that crashes during a screenshot of it, while another client holds its
+  size, normally ends the whole browser, with every tab in it: the session must
+  then be attached again. Any other command under way at that moment on a page
+  at another client's size may do so too, rarely.
 - Points, swipes and scrolls are in the page's own CSS pixels. A mobile page
   without a viewport meta tag, laid out 980 pixels wide on a 390 pixel
   screen, takes `x` up to 980, and so does a page the browser has zoomed. The
   browser's zoom is not taken for a resize.
 - A tab `openTab` makes has the session's own viewport. A window the page
-  opened itself keeps the size it opened with until `setOrientation`, whose
-  sides are then the session's. Let go by another client, it is back at its
-  window's size.
+  opened itself keeps the size it opened with until `setViewport` or
+  `setOrientation`, whose sides are then the session's. Let go by another
+  client, it is back at its window's size.
 - `GET /v1/devices/{id}/state` (its `orientation`) and `…/info` (its screen
   size) do not read the page: they answer what the last command found.
 - Commands that do not need the page's size (cookies, location,
