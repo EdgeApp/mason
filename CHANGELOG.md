@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.14.1 (2026-12-26)
+
 - changed: A master, host or worker refuses a `mason` CLI only when the CLI is a major version behind. It used to refuse one more than one minor version behind, or of a newer major, so each minor release stopped the CLIs that had not been updated. `cli.oldest` in `GET /api/v2/node` is now the major's first version, `2.0.0` (EdgeApp/mason#135).
 - added: A browser session records its network traffic: every request, response, failure and WebSocket event of its tabs, frames, workers and popups, from before the first page loads. `getNetworkLog` answers the entries (`since`, `url` and `types` choose them; `entries: false` answers only the position) and `clearNetworkLog` empties the log, in flows, `mason device`, REST and `@edge.app/mason`. The attach's `extra.networkLog` sets how much it keeps and, with `bodies: true`, adds response bodies. Entries hold credentials as sent and go only to the caller, never into reports, logs or audit records. Other devices answer `UNSUPPORTED` (EdgeApp/mason#77).
 - added: Browser steps that wait on the network log. `waitForResponse` answers a request with its response (`outcome: failed` or `any` with its failure; `body: true` with its body), and with `since` counts one already answered, so a test can tap first and wait after. `waitForNetworkIdle` waits until the current tab, its frames and workers have been quiet for `idleMs`, leaving out WebSockets, event streams and `ignore` patterns. `waitForRequest` takes `since` (EdgeApp/mason#77).
