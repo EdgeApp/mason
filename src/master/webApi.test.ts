@@ -407,9 +407,10 @@ describe('Master web API: node and session', function () {
     assert.deepEqual(reply.json, { error: 'Not signed in' })
   })
 
-  it('M3 refuses an older or other-major mason CLI with 426, and leaves every other caller and GET /api/v2/node alone', async () => {
+  it('M3 refuses a mason CLI of an older major with 426, and leaves every other caller and GET /api/v2/node alone', async () => {
     const oldest = oldestCliVersion(version)
-    const [major, minor] = oldest.split('.').map(Number) as [number, number]
+    const [major] = version.split('.').map(Number) as [number]
+    assert.equal(oldest, `${major}.0.0`)
     const key = master().keys.create(localOperator, {
       role: 'developer',
       name: 'gate probe',
@@ -421,25 +422,22 @@ describe('Master web API: node and session', function () {
       })
     // No header: not a CLI's request, unchanged.
     assert.equal((await keys()).status, 200)
-    // The oldest accepted, its prereleases, and anything newer of the major.
-    for (const cli of [oldest, `${oldest}-dev.1`, version, `${major}.99.0`])
+    // The major's first, its prereleases, and anything newer.
+    for (const cli of [
+      oldest,
+      `${oldest}-dev.1`,
+      version,
+      `${major}.99.0`,
+      `${major + 1}.0.0`,
+    ])
       assert.equal((await keys(cli)).status, 200, cli)
-    const older = minor === 0 ? undefined : `${major}.${minor - 1}.9`
-    if (older != null) {
-      const refused = await keys(older)
-      assert.equal(refused.status, 426)
-      assert.deepEqual(refused.json, {
-        error: `This mason CLI (${older}) is older than the oldest master ${version} accepts (${oldest}). Run \`mason update\`.`,
-        oldest,
-        version,
-      })
-    }
-    const other = await keys(`${major + 1}.0.0`)
-    assert.equal(other.status, 426)
-    assert.equal(
-      other.json.error,
-      `This mason CLI (${major + 1}.0.0) speaks Mason ${major + 1}; this master runs ${version}. Run \`mason update\`.`,
-    )
+    const older = await keys(`${major - 1}.9.9`)
+    assert.equal(older.status, 426)
+    assert.deepEqual(older.json, {
+      error: `This mason CLI (${major - 1}.9.9) speaks Mason ${major - 1}; this master runs ${version}. Run \`mason update\`.`,
+      oldest,
+      version,
+    })
     for (const bad of ['banana', '1.2', `${version}.1`, '1'.repeat(65)]) {
       const refused = await keys(bad)
       assert.equal(refused.status, 426, bad)

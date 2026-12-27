@@ -94,9 +94,9 @@ describe('mason login: device-code sign-in', function () {
   this.timeout(180_000)
   let c: Cluster
   let host: RunningNode
-  // The master's CLI rule is stricter than the host's: it runs two minors on.
-  const [major, minor] = version.split('.').map(Number) as [number, number]
-  const masterVersion = `${major}.${minor + 2}.0`
+  // The master's CLI rule is stricter than the host's: it runs the next major.
+  const [major] = version.split('.').map(Number) as [number]
+  const masterVersion = `${major + 1}.2.0`
   const people = new Map<Role, number>()
   before(async () => {
     c = await cluster(root(), { master: { webVersion: masterVersion } })
@@ -836,7 +836,7 @@ describe('mason login: device-code sign-in', function () {
     // The master's rule is stricter than the host's: the host passes this
     // CLI, and the master refuses what it forwards.
     const cli = version
-    assert.equal(oldestCliVersion(masterVersion), `${major}.${minor + 1}.0`)
+    assert.equal(oldestCliVersion(masterVersion), `${major + 1}.0.0`)
     const key = master().keys.create(localOperator, {
       role: 'developer',
       name: 'forwarded gate',
@@ -855,8 +855,8 @@ describe('mason login: device-code sign-in', function () {
     })
     assert.equal(refused.status, 426, refused.text)
     assert.deepEqual(refused.json, {
-      error: `This mason CLI (${cli}) is older than the oldest master ${masterVersion} accepts (${major}.${minor + 1}.0). Run \`mason update\`.`,
-      oldest: `${major}.${minor + 1}.0`,
+      error: `This mason CLI (${cli}) speaks Mason ${major}; this master runs ${masterVersion}. Run \`mason update\`.`,
+      oldest: `${major + 1}.0.0`,
       version: masterVersion,
     })
     assert.equal(
@@ -864,7 +864,7 @@ describe('mason login: device-code sign-in', function () {
         await toHost('GET', '/api/v2/projects', {
           headers: {
             authorization: `Bearer ${key}`,
-            [CLI_VERSION_HEADER]: `${major}.${minor + 1}.0`,
+            [CLI_VERSION_HEADER]: `${major + 1}.0.0`,
           },
         })
       ).status,
@@ -873,7 +873,7 @@ describe('mason login: device-code sign-in', function () {
     // The master's own node description names its rule.
     assert.equal(
       (await toMaster('GET', '/api/v2/node')).json.cli.oldest,
-      `${major}.${minor + 1}.0`,
+      `${major + 1}.0.0`,
     )
   })
 

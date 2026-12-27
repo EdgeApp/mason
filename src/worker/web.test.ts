@@ -78,7 +78,7 @@ describe('a worker’s node info', () => {
     const info = workerNodeInfo({ link: () => undefined, version: '1.3.0' })
     assert.deepEqual(plain(asWorkerNodeInfo(info)), info)
     assert.equal(info.state, 'waitingForMaster')
-    assert.deepEqual(info.cli, { oldest: '1.2.0' })
+    assert.deepEqual(info.cli, { oldest: '1.0.0' })
     assert.equal(info.engine, undefined)
     const running = workerNodeInfo({
       link: () => link,
@@ -283,7 +283,7 @@ describe('a worker’s own listener', function () {
     const [major] = version.split('.').map(Number) as [number]
     const reply = await get('/api/v2/test-devices/devices', {
       ...bearer('developer'),
-      [CLI_VERSION_HEADER]: `${major + 1}.0.0`,
+      [CLI_VERSION_HEADER]: `${major - 1}.0.0`,
     })
     assert.equal(reply.status, 426)
     assert.match(
@@ -291,6 +291,12 @@ describe('a worker’s own listener', function () {
       /this worker runs/,
     )
     assert.equal(fakeEngineRequests(home()).length, before)
+    const served = await get('/api/v2/test-devices/devices', {
+      ...bearer('developer'),
+      [CLI_VERSION_HEADER]: `${major}.0.0`,
+    })
+    assert.equal(served.status, 200)
+    assert.equal(fakeEngineRequests(home()).length, before + 1)
   })
 
   it('no key or a bad one is 401; a key in its copy of the master’s reaches the engine as key:<id>', async () => {

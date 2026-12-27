@@ -11,10 +11,10 @@ import {
 } from './cliVersion.js'
 
 describe('The mason CLI version rule', () => {
-  it('M3 the oldest CLI is one minor back, or the major’s first at minor 0', () => {
-    assert.equal(oldestCliVersion('2.3.4'), '2.2.0')
+  it('M3 the oldest CLI is the major’s first, whatever the minor', () => {
+    assert.equal(oldestCliVersion('2.3.4'), '2.0.0')
     assert.equal(oldestCliVersion('2.0.1'), '2.0.0')
-    assert.equal(oldestCliVersion('1.2.2'), '1.1.0')
+    assert.equal(oldestCliVersion('1.2.2'), '1.0.0')
     assert.equal(oldestCliVersion('2.1.0-rc.1'), '2.0.0')
     assert.throws(() => oldestCliVersion('2.1'), /not a semver version/)
   })
@@ -26,21 +26,24 @@ describe('The mason CLI version rule', () => {
       assert.equal(semverCore(bad), undefined, bad)
   })
 
-  it('M3 accepts the oldest version and newer ones of the major, and says why it refuses the rest', () => {
-    for (const cli of ['2.2.0', '2.2.0-dev.1', '2.2.7', '2.3.4', '2.9.0'])
-      assert.equal(cliVersionRefusal(cli, 'master', '2.3.4'), undefined, cli)
-    assert.deepEqual(cliVersionRefusal('2.1.9', 'master', '2.3.4'), {
-      error:
-        'This mason CLI (2.1.9) is older than the oldest master 2.3.4 accepts (2.2.0). Run `mason update`.',
-      oldest: '2.2.0',
-      version: '2.3.4',
-    })
-    assert.deepEqual(cliVersionRefusal('3.0.0', 'host', '2.3.4'), {
-      error:
-        'This mason CLI (3.0.0) speaks Mason 3; this host runs 2.3.4. Run `mason update`.',
-      oldest: '2.2.0',
-      version: '2.3.4',
-    })
+  it('M3 accepts every version of its major and newer ones, and says why it refuses the rest', () => {
+    for (const cli of [
+      '2.0.0',
+      '2.0.0-dev.1',
+      '2.11.1',
+      '2.13.2',
+      '2.14.0',
+      '2.99.0',
+      '3.0.0',
+      '10.0.0',
+    ])
+      assert.equal(cliVersionRefusal(cli, 'master', '2.14.0'), undefined, cli)
+    for (const cli of ['1.9.9', '0.0.0-dev'])
+      assert.deepEqual(cliVersionRefusal(cli, 'master', '2.14.0'), {
+        error: `This mason CLI (${cli}) speaks Mason ${cli[0]}; this master runs 2.14.0. Run \`mason update\`.`,
+        oldest: '2.0.0',
+        version: '2.14.0',
+      })
     assert.equal(
       cliVersionRefusal('1.9.9', 'host', '2.0.0')?.error,
       'This mason CLI (1.9.9) speaks Mason 1; this host runs 2.0.0. Run `mason update`.',
@@ -77,15 +80,15 @@ describe('The mason CLI version rule', () => {
         return { status: response.status, json: await response.json() }
       }
       assert.equal((await get('/api/v2/x')).status, 200)
-      assert.equal((await get('/api/v2/x', '2.2.0')).status, 200)
+      assert.equal((await get('/api/v2/x', '2.0.0')).status, 200)
       assert.equal((await get('/apps', '1.0.0')).status, 200)
       assert.equal((await get('/apifoo', '1.0.0')).status, 200)
-      const refused = await get('/api/jobs', '2.1.0')
+      const refused = await get('/api/jobs', '1.9.0')
       assert.equal(refused.status, 426)
       assert.deepEqual(refused.json, {
         error:
-          'This mason CLI (2.1.0) is older than the oldest host 2.3.4 accepts (2.2.0). Run `mason update`.',
-        oldest: '2.2.0',
+          'This mason CLI (1.9.0) speaks Mason 1; this host runs 2.3.4. Run `mason update`.',
+        oldest: '2.0.0',
         version: '2.3.4',
       })
     } finally {
