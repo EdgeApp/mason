@@ -36,7 +36,9 @@ import { fileURLToPath } from 'node:url'
  * the real engine does, and records every request it gets in
  * `<home>/fake-engine-requests.jsonl`. It answers `GET /v1/devices` with
  * `mock-1` and `mock-2`, `POST /v1/leases` with a lease held by the
- * principal and labelled with the body's `holder`, `GET /v1/events` with one event and then holds it open, and
+ * principal and labelled with the body's `holder`, `GET /v1/events` with one
+ * event and then holds it open (`sendFakeFrontEvent` sends more;
+ * `setFakeFrontLeases` makes it list, grant and end leases), and
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
  * holds it open (a request that closes early is recorded). It takes a
  * WebSocket upgrade, and holds it open, only while
@@ -158,6 +160,134 @@ export function setFakeFrontListing(
   const file = path.join(home, 'fake-engine-front-devices.json')
   if (devices == null) rmSync(file, { force: true })
   else writeFileSync(file, JSON.stringify(devices))
+}
+
+const frontLeases = (home: string): string =>
+  path.join(home, 'fake-engine-front-leases.json')
+
+const frontEvents = (home: string): string =>
+  path.join(home, 'fake-engine-front-events.jsonl')
+
+/** One lease as the fake engine's front socket lists it. */
+export interface FakeFrontLease {
+  id: string
+  device: string
+  holder: string
+  label?: string
+  startsAt?: string
+  expiresAt: string
+  state?: string
+}
+
+/**
+ * Sets the leases the fake engine's front socket lists at `GET /v1/leases`.
+ * While they are set, `POST /v1/leases` answers `{ lease }`, held by the
+ * principal, and `DELETE /v1/leases/<id>` ends one and answers `{ ok: true,
+ * lease }`, as the engine does; both change these leases and the device's
+ * `lease` in the listing `setFakeFrontListing` set. Undefined puts back the
+ * answers of an engine whose leases nobody set.
+ */
+export function setFakeFrontLeases(
+  home: string,
+  leases: readonly FakeFrontLease[] | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  if (leases == null) rmSync(frontLeases(home), { force: true })
+  else writeFileSync(frontLeases(home), JSON.stringify(leases))
+}
+
+/** Sends an event (`lease.granted`, `device.updated`) on every open `GET /v1/events` stream of the fake engine's front socket. */
+export function sendFakeFrontEvent(
+  home: string,
+  event: { type: string; device: string },
+): void {
+  mkdirSync(home, { recursive: true })
+  appendFileSync(frontEvents(home), JSON.stringify(event) + '\n')
+}
+
+/** The lines of the front socket's events sent so far. */
+const frontEventLines = (home: string): string[] =>
+  existsSync(frontEvents(home))
+    ? readFileSync(frontEvents(home), 'utf8')
+        .split('\n')
+        .filter((line) => line !== '')
+    : []
+
+/** Puts a lease on a device of the front listing, or takes it off. */
+function markFrontDevice(
+  home: string,
+  device: string,
+  lease: FakeFrontLease | undefined,
+): void {
+  const file = path.join(home, 'fake-engine-front-devices.json')
+  if (!existsSync(file)) return
+  const devices = JSON.parse(readFileSync(file, 'utf8')) as Array<
+    Record<string, unknown>
+  >
+  for (const entry of devices)
+    if (entry.id === device) {
+      if (lease == null) delete entry.lease
+      else {
+        const { holder, label, startsAt, expiresAt } = lease
+        entry.lease = { holder, label, startsAt, expiresAt }
+      }
+    }
+  writeFileSync(file, JSON.stringify(devices))
+}
+
+/** The front socket's leases while they are set: lists, grants or ends one, as the engine does; undefined for any other request. */
+function frontLeaseAnswer(
+  home: string,
+  method: string | undefined,
+  route: string,
+  holder: string,
+  body: string,
+): { status: number; body: unknown } | undefined {
+  if (!existsSync(frontLeases(home))) return undefined
+  const leases = JSON.parse(
+    readFileSync(frontLeases(home), 'utf8'),
+  ) as FakeFrontLease[]
+  if (route === '/v1/leases' && method === 'GET')
+    return { status: 200, body: { leases } }
+  if (route === '/v1/leases' && method === 'POST') {
+    const asked = JSON.parse(body) as {
+      device: string
+      ttlSec: number
+      holder?: string
+    }
+    const now = Date.now()
+    const lease: FakeFrontLease = {
+      id: `lease-${now}-${leases.length}`,
+      device: asked.device,
+      holder,
+      ...(asked.holder == null ? {} : { label: asked.holder }),
+      startsAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + asked.ttlSec * 1000).toISOString(),
+      state: 'active',
+    }
+    setFakeFrontLeases(home, [...leases, lease])
+    markFrontDevice(home, lease.device, lease)
+    return { status: 200, body: { lease } }
+  }
+  if (method === 'DELETE' && route.startsWith('/v1/leases/')) {
+    const id = decodeURIComponent(route.slice('/v1/leases/'.length))
+    const ended = leases.find((lease) => lease.id === id)
+    if (ended == null)
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error: { code: 'NOT_FOUND', message: `no lease ${id}` },
+        },
+      }
+    setFakeFrontLeases(
+      home,
+      leases.filter((lease) => lease !== ended),
+    )
+    markFrontDevice(home, ended.device, undefined)
+    return { status: 200, body: { ok: true, lease: ended } }
+  }
+  return undefined
 }
 
 /**
@@ -363,7 +493,16 @@ function frontHandler(
           if (!res.writableFinished) log({ ...entry, closedEarly: true })
         })
       }
-      if (req.method === 'GET' && route === '/v1/devices') {
+      const leased = frontLeaseAnswer(
+        home,
+        req.method,
+        route ?? '',
+        String(checked.principal.sub),
+        Buffer.concat(leaseBody).toString(),
+      )
+      if (leased != null) {
+        json(leased.status, leased.body)
+      } else if (req.method === 'GET' && route === '/v1/devices') {
         const front = path.join(home, 'fake-engine-front-devices.json')
         json(200, {
           devices: existsSync(front)
@@ -389,9 +528,19 @@ function frontHandler(
           holder: String(checked.principal.sub),
           ...(typeof label === 'string' && label !== '' ? { label } : {}),
         })
-      } else if (req.method === 'GET' && route === '/v1/events')
+      } else if (req.method === 'GET' && route === '/v1/events') {
+        // What is sent from now on (`sendFakeFrontEvent`).
+        let sent = frontEventLines(home).length
         holdOpen('text/event-stream', 'event: hello\ndata: {}\n\n')
-      else if (
+        const timer = setInterval(() => {
+          for (const line of frontEventLines(home).slice(sent)) {
+            sent++
+            const { type } = JSON.parse(line) as { type: string }
+            res.write(`event: ${type}\ndata: ${line}\n\n`)
+          }
+        }, 50)
+        res.on('close', () => clearInterval(timer))
+      } else if (
         req.method === 'GET' &&
         /^\/v1\/devices\/[^/]+\/stream$/.test(route!)
       )

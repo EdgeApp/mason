@@ -21,6 +21,9 @@ import {
   acceptFakeSessions,
   fakeEngineBinary,
   fakeEngineRequests,
+  sendFakeFrontEvent,
+  setFakeFrontLeases,
+  setFakeFrontListing,
   type FakeEngineRequest,
 } from '../test/fakeEngine.js'
 import { version } from '../version.js'
@@ -1095,6 +1098,99 @@ describe('/api/v2/test-devices on master and host', function () {
       runtime.cache.host = saved
     }
     assert.equal(fakeEngineRequests(hostHome()).length, hostBefore)
+  })
+
+  it('the fake engine lists, grants, ends and announces the front leases a test sets, and answers as before without them', async () => {
+    const home = masterHome()
+    const who = bearer('developer')
+    const node = c.master
+    const ask = async (
+      method: string,
+      route: string,
+      body?: string,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ): Promise<{ status: number; json: any }> => {
+      const reply = await send(
+        node,
+        method,
+        route,
+        { ...who.headers, 'content-type': 'application/json' },
+        body,
+      )
+      return { status: reply.status, json: await reply.json() }
+    }
+    const other = {
+      id: 'L-1',
+      device: 'a@n',
+      holder: 'key:9',
+      expiresAt: '2030-01-01T00:00:00.000Z',
+    }
+    const events = new AbortController()
+    try {
+      // Nothing set: the answers every other suite relies on.
+      assert.equal((await ask('GET', '/leases')).json.leases, undefined)
+      const plain = await ask('POST', '/leases', '{"device":"mock-1"}')
+      assert.deepEqual(plain.json, { id: 'lease-1', holder: who.sub })
+
+      setFakeFrontListing(home, [
+        { id: 'a@n', platform: 'mock', lease: { holder: 'key:9' } },
+        { id: 'b@n', platform: 'mock' },
+      ])
+      setFakeFrontLeases(home, [other])
+      assert.deepEqual((await ask('GET', '/leases')).json, { leases: [other] })
+      const granted = await ask(
+        'POST',
+        '/leases',
+        '{"device":"b@n","ttlSec":60,"holder":"ci run 42"}',
+      )
+      const lease = granted.json.lease
+      assert.equal(lease.device, 'b@n')
+      assert.equal(lease.holder, who.sub)
+      assert.equal(lease.label, 'ci run 42')
+      assert.equal(
+        Date.parse(lease.expiresAt) - Date.parse(lease.startsAt),
+        60_000,
+      )
+      assert.deepEqual((await ask('GET', '/leases')).json.leases, [
+        other,
+        lease,
+      ])
+      const listed = async (): Promise<unknown[]> =>
+        (await ask('GET', '/devices')).json.devices.map(
+          (device: { lease?: { holder: string } }) => device.lease?.holder,
+        )
+      assert.deepEqual(await listed(), ['key:9', who.sub])
+      const ended = await ask('DELETE', `/leases/${lease.id}`)
+      assert.deepEqual(ended.json, { ok: true, lease })
+      assert.deepEqual(await listed(), ['key:9', undefined])
+      assert.equal((await ask('DELETE', `/leases/${lease.id}`)).status, 404)
+
+      // An event reaches the streams open when it is sent, after their hello.
+      sendFakeFrontEvent(home, { type: 'lease.granted', device: 'early@n' })
+      const stream = await fetch(`${node.web!.url}${PREFIX}/events`, {
+        dispatcher: insecure,
+        headers: who.headers,
+        signal: events.signal,
+      })
+      const reader = stream.body!.getReader()
+      const decoder = new TextDecoder()
+      let text = decoder.decode((await reader.read()).value)
+      sendFakeFrontEvent(home, { type: 'lease.released', device: 'a@n' })
+      while (!text.includes('released'))
+        text += decoder.decode((await reader.read()).value)
+      assert.equal(
+        text,
+        'event: hello\ndata: {}\n\nevent: lease.released\ndata: {"type":"lease.released","device":"a@n"}\n\n',
+      )
+    } finally {
+      events.abort()
+      setFakeFrontLeases(home, undefined)
+      setFakeFrontListing(home, undefined)
+    }
+    assert.equal(
+      (await ask('POST', '/leases', '{"device":"mock-1"}')).json.id,
+      'lease-1',
+    )
   })
 
   it('the engine answers 401 to a header it cannot verify', async () => {
