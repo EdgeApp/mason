@@ -16,14 +16,13 @@ import {
 import {
   age,
   duration,
-  nodeOf,
   prepChip,
   prepPollMs,
   prepTiming,
   sameRow,
   startsAt,
-  typeOf,
 } from './DevicesTab.js'
+import { nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
 import { held } from '../../test/settings.js'
@@ -435,7 +434,15 @@ describe('Test devices', () => {
       }
       const names = {}
       const at = new Date('2026-12-01T09:00:10Z')
-      const props = { row: { device, own: false }, names, now: at, acts }
+      const onClosed = (): void => undefined
+      const props = {
+        row: { device, own: false },
+        names,
+        now: at,
+        acts,
+        present: true,
+        onClosed,
+      }
       // A refresh parses a new but equal device, a few seconds on.
       const same = {
         ...props,
@@ -466,6 +473,9 @@ describe('Test devices', () => {
         },
         { ...props, row: { device, own: true } },
         { ...props, acts: { ...acts } },
+        // It leaves, or its list forgets it another way.
+        { ...props, present: false },
+        { ...props, onClosed: (): void => undefined },
       ])
         assert.equal(sameRow(props, changed), false)
 
@@ -879,11 +889,11 @@ describe('Test devices', () => {
       const harness = open('manager', 'master', {
         [`DELETE ${API}/leases/L-m1`]: (url: string) => {
           deleted.push(url)
-          return new Response('{"ok":true}')
+          return new Response('{"ok":true,"lease":{"id":"L-m1"}}')
         },
         [`DELETE ${API}/leases/L-b1`]: (url: string) => {
           deleted.push(url)
-          return new Response('{"ok":true}')
+          return new Response('{"ok":true,"lease":{"id":"L-b1"}}')
         },
       })
       await table()
@@ -891,6 +901,7 @@ describe('Test devices', () => {
         await screen.findByRole('button', { name: 'Release m-1' }),
       )
       await until(() => deleted.length === 1, 'the release')
+      await screen.findByText('Released m-1')
       assert.equal(
         screen.queryByRole('button', { name: 'End lease on m-1' }) == null,
         true,
@@ -903,6 +914,9 @@ describe('Test devices', () => {
       assert.match(alert.textContent!, /Devon Developer/)
       fireEvent.click(within(alert).getByRole('button', { name: 'End lease' }))
       await until(() => deleted.length === 2, 'the end')
+      await screen.findByText('Ended the lease on iPhone 13 Pro')
+      assert.equal(screen.queryByRole('alertdialog') == null, true)
+      assert.equal(document.querySelector('.m-toast--danger') == null, true)
       assert.deepEqual(deleted, [`${API}/leases/L-m1`, `${API}/leases/L-b1`])
       assert(harness.node.requests.length > 0)
     })
@@ -1019,9 +1033,11 @@ describe('Test devices', () => {
       assert.equal(has('Retry preparing Pixel 8 Black'), true)
       assert.equal(has('Retry preparing iPhone 13 Pro'), false)
       assert.equal(has('Retry preparing Galaxy S23'), false)
-      // The phone without an address is still leasable; a preparing one
-      // and the failed one are not, whatever the listing says of them.
-      assert.equal(has('Lease Pixel 8 Black'), true)
+      // None of them is leasable here, whatever the listing says of them:
+      // the phone without an address waits for it too.
+      assert.equal(has('Lease Galaxy S23'), true)
+      assert.equal(has('Lease Pixel 8 Black'), false)
+      assert.match(row('px@k').textContent!, /Unavailable/)
       assert.equal(has('Lease iPhone 13 Pro'), false)
       assert.equal(has('Lease mock-failed'), false)
     })

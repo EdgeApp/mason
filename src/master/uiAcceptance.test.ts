@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -37,9 +38,14 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import {
   fakeEngineBinary,
+  fakeEngineRequests,
+  sendFakeFrontEvent,
   setFakeAdminListing,
   setFakeBrowsers,
   setFakeCapturePermission,
+  setFakeFrontLeases,
+  setFakeFrontListing,
+  type FakeFrontLease,
 } from '../test/fakeEngine.js'
 import {
   connectMason,
@@ -5005,7 +5011,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'the text fields while the catalog is held',
       )
       await new Promise((resolve) => setTimeout(resolve, 600))
-      const machineResize = `[...document.querySelectorAll('.m-resize')].find((e) => e.querySelector(':scope > .m-formsection > legend')?.textContent === 'Machine')`
+      const machineResize = `[...document.querySelectorAll('.m-resize')].find((e) => e.querySelector(':scope > * > .m-formsection > legend')?.textContent === 'Machine')`
       const poolReads = {
         machine: `${machineResize}.getBoundingClientRect().height`,
         capacity: `[...document.querySelectorAll('.m-formsection')].find((e) => e.querySelector('legend')?.textContent === 'Capacity and retirement').getBoundingClientRect().top`,
@@ -6214,6 +6220,854 @@ export async function page(ctx: Stage) {
     } finally {
       for (const page of pages) await page.close()
       await n10.close()
+    }
+  })
+
+  /** The Devices tab's fixture: the approved sample's eleven devices, and a phone whose address was never read. */
+  const SHARED = {
+    galaxy: 'GS24-1182@node-a',
+    mine: 'IP16P-0093@node-a',
+    noAddress: 'PX8B-0301@node-a',
+    alex: 'PX9-0417@node-a',
+    chrome: 'chrome-1@node-b',
+    simulator: 'SIM-7F21@node-b',
+    preparing: 'PX8-0275@node-b',
+    emulator: 'emulator-5554@node-b',
+    failed: 'GTS9-0532@node-c',
+    ipad: 'IPA-2210@node-c',
+    offline: 'IP15-0641@node-c',
+    tv: 'ATV-0038@node-c',
+  }
+  /**
+   * Those twelve devices as the front socket lists them, with their leases:
+   * 5 free, 3 leased (one by `own`), and one each offline, preparing, not
+   * ready and without an address. The preparing phone makes the tab read
+   * the devices again every 3 s.
+   */
+  const listedDevices = (
+    own: string,
+    alex: string,
+    sam: string,
+  ): { devices: Json[]; leases: FakeFrontLease[] } => {
+    const inMinutes = (minutes: number): string =>
+      new Date(Date.now() + minutes * 60_000).toISOString()
+    const leases = (
+      [
+        [SHARED.alex, alex, 'login tests', 42.5],
+        [SHARED.mine, own, 'filter-icon branch', 65.5],
+        [SHARED.chrome, sam, 'smoke run', 12.5],
+      ] as const
+    ).map(([device, holder, label, minutes], n) => ({
+      id: `L-${n + 1}`,
+      device,
+      holder,
+      label,
+      startsAt: inMinutes(-10),
+      expiresAt: inMinutes(minutes),
+      state: 'active',
+    }))
+    const reserved = (holder: string, hours: number): Json => ({
+      reservations: [
+        {
+          holder,
+          startsAt: inMinutes(hours * 60),
+          expiresAt: inMinutes(hours * 60 + 60),
+        },
+      ],
+    })
+    const devices = (
+      [
+        [SHARED.alex, 'Pixel 9', 'android device'],
+        [
+          SHARED.galaxy,
+          'Galaxy S24',
+          'android device',
+          { model: 'SM-S921U', ...reserved(sam, 5) },
+        ],
+        [SHARED.mine, 'iPhone 16 Pro', 'ios device'],
+        [SHARED.emulator, 'Pixel 9 emulator', 'android emulator'],
+        [
+          SHARED.simulator,
+          'iPhone 17 simulator',
+          'ios simulator',
+          reserved(alex, 3),
+        ],
+        [SHARED.chrome, 'Chrome', 'web browser'],
+        [SHARED.ipad, 'iPad Air', 'ipados device'],
+        [
+          SHARED.offline,
+          'iPhone 15',
+          'ios device',
+          { ready: false, state: 'offline' },
+        ],
+        [
+          SHARED.preparing,
+          'Pixel 8',
+          'android device',
+          { prep: { state: 'preparing', step: 'address' } },
+        ],
+        [
+          SHARED.failed,
+          'Galaxy Tab S9',
+          'android device',
+          { prep: { state: 'failed', reason: 'USB debugging is off' } },
+        ],
+        [
+          SHARED.tv,
+          'Living room TV',
+          'tvos device',
+          { model: 'Apple TV 4K', ...reserved(alex, 26) },
+        ],
+        [
+          SHARED.noAddress,
+          'Pixel 8 Black loaner',
+          'android device',
+          {
+            prep: {
+              state: 'ready',
+              reason: 'no Wi-Fi IPv4 address; join the test network',
+            },
+            ...reserved(sam, 6),
+          },
+        ],
+      ] as Array<[string, string, string, Json?]>
+    ).map(([id, name, type, more]) => {
+      const lease = leases.find((entry) => entry.device === id)
+      const [platform, kind] = type.split(' ')
+      return {
+        id,
+        hub: id.split('@')[1],
+        localId: id.split('@')[0],
+        name,
+        platform,
+        kind,
+        ready: true,
+        ...more,
+        ...(lease == null
+          ? {}
+          : {
+              lease: {
+                holder: lease.holder,
+                label: lease.label,
+                startsAt: lease.startsAt,
+                expiresAt: lease.expiresAt,
+              },
+            }),
+      }
+    })
+    return { devices, leases }
+  }
+
+  /** Records the browser's screen while `during` runs, and keeps the driver's MP4 in the artifacts. */
+  const filmed = async (
+    b: Browser,
+    file: string,
+    during: () => Promise<void>,
+  ): Promise<void> => {
+    await b.command('startRecording', { path: file })
+    let saved: string | undefined
+    try {
+      await during()
+    } finally {
+      const stopped = (await b.command('stopRecording')) as {
+        data?: { path?: string }
+      }
+      saved = stopped?.data?.path
+    }
+    const output = path.join(realpathSync(parent!), 'mason-output')
+    const newest = readdirSync(output, { recursive: true })
+      .map(String)
+      .filter((entry) => path.basename(entry) === path.basename(saved ?? file))
+      .map((entry) => path.join(output, entry))
+      .sort((a, z) => statSync(z).mtimeMs - statSync(a).mtimeMs)[0]
+    if (newest == null) throw new Error(`no recording ${file} under ${output}`)
+    copyFileSync(newest, path.join(artifacts!, file))
+  }
+
+  /**
+   * What the Devices tab's frames read, installed in the page as `devices`:
+   * a row, one of its groups of controls by what the group offers (the
+   * fading copy of an old one too), how far the columns' edges and a new
+   * group's buttons have moved from where they were first drawn.
+   */
+  const DEVICES_PAGE = `
+    const row = (id) => document.querySelector('[data-device="' + id + '"]')
+    const box = (element) => element?.getBoundingClientRect()
+    const groups = (id, line) => [...(row(id)?.querySelectorAll('.m-testdevices__' + line) ?? [])]
+    const offers = (group) => [...group.querySelectorAll('[data-action]')].map((e) => e.dataset.action).join(' ')
+    const live = (id, line) => groups(id, line).find((g) => g.closest('[data-ghost]') == null)
+    const edges = (id) => [...document.querySelectorAll('.m-testdevices__table th'), ...(row(id)?.children ?? [])].map((e) => box(e).left)
+    const placed = new WeakMap()
+    let first
+    window.devices = {
+      height: (id) => box(row(id))?.height ?? 0,
+      top: (id) => box(row(id)).top,
+      line: (id, line) => box(live(id, line)?.parentElement)?.height ?? 0,
+      opacity: (id, line, offered) => {
+        const group = groups(id, line).find((g) => offers(g) === offered)
+        return group == null ? 0 : Number(getComputedStyle(group).opacity) * 100
+      },
+      ghosts: (id, line) => groups(id, line).filter((g) => g.dataset.ghost != null).length,
+      cell: (id, words) => {
+        const text = [...(row(id)?.querySelectorAll('.m-swap') ?? [])].find((e) => e.textContent.includes(words))
+        return text == null ? 0 : Number(getComputedStyle(text).opacity) * 100
+      },
+      edges: (id) => {
+        const now = edges(id)
+        first ??= now
+        return Math.max(0, ...now.map((left, n) => Math.abs(left - first[n])))
+      },
+      sideways: (id) => {
+        const group = live(id, 'actions')
+        if (group == null) return 0
+        const now = [...group.children].map((e) => box(e).left)
+        if (!placed.has(group)) placed.set(group, now)
+        return Math.max(0, ...now.map((left, n) => Math.abs(left - placed.get(group)[n])))
+      },
+      lines: (id) => new Set([...live(id, 'actions').children].map((e) => Math.round(box(e).top))).size,
+      offers: (id, line) => { const g = live(id, line); return g == null ? null : offers(g) },
+      restart: () => { first = undefined },
+    }
+  `
+
+  it('N15 the Devices tab filters by its address, and its rows leave, join and change in place smoothly', async () => {
+    const n15 = await cluster(path.join(root, 'n15'), {
+      engine: { binary: fakeEngineBinary(path.join(root, 'n15-bin')) },
+    })
+    const log = 'devices-filter-address.log'
+    writeFileSync(path.join(artifacts!, log), '')
+    const note = (...lines: string[]): void =>
+      appendFileSync(path.join(artifacts!, log), `${lines.join('\n')}\n`)
+    const home = path.join(n15.root, 'master-daemon')
+    const pages: Browser[] = []
+    try {
+      const master = n15.master.master!
+      const person = async (name: string): Promise<string> => {
+        const { id } = await master.people.create(localOperator, {
+          name,
+          role: 'developer',
+          emails: [`${name.split(' ')[0]!.toLowerCase()}@example.test`],
+        })
+        return `account:${id}`
+      }
+      const own = `account:${String(
+        master.database.db
+          .prepare("SELECT id FROM accounts WHERE username='paul'")
+          .get()!.id,
+      )}`
+      const alex = await person('Alex Kim')
+      const sam = await person('Sam Ortiz')
+      let listing = listedDevices(own, alex, sam)
+      const list = (): void => {
+        setFakeFrontListing(home, listing.devices)
+        setFakeFrontLeases(home, listing.leases)
+      }
+      const reset = (): void => {
+        listing = listedDevices(own, alex, sam)
+        list()
+      }
+      const deviceIn = (id: string): Json =>
+        listing.devices.find((device) => device.id === id)
+      /** Someone else leases a device, in both listings, told by an event as the engine tells it. */
+      const grant = (id: string, holder: string): void => {
+        const lease = {
+          id: `L-${id}`,
+          device: id,
+          holder,
+          label: 'nightly',
+          startsAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+          state: 'active',
+        }
+        listing.leases = [...listing.leases, lease]
+        deviceIn(id).lease = {
+          holder,
+          label: lease.label,
+          expiresAt: lease.expiresAt,
+        }
+        list()
+        sendFakeFrontEvent(home, { type: 'lease.granted', device: id })
+      }
+      const release = (id: string): void => {
+        listing.leases = listing.leases.filter((lease) => lease.device !== id)
+        delete deviceIn(id).lease
+        list()
+        sendFakeFrontEvent(home, { type: 'lease.released', device: id })
+      }
+      const address = {
+        ipv4: '10.10.6.24',
+        source: 'adb',
+        readAt: new Date().toISOString(),
+      }
+      reset()
+      trust(n15.master)
+
+      const PILL = "document.querySelector('.m-testdevices__pill')?.textContent"
+      const ROWS =
+        "[...document.querySelectorAll('[data-device]')].map((row) => row.dataset.device)"
+      const CHIPS =
+        "[...document.querySelectorAll('.m-testdevices__chips .m-chip span:first-child')].map((chip) => chip.textContent)"
+      /** Waits for the pill, then notes and checks what the page shows. */
+      const shows = async (
+        b: Browser,
+        pill: string,
+        rows: readonly string[] | number,
+        chips: readonly string[] = [],
+      ): Promise<void> => {
+        const count = typeof rows === 'number' ? rows : rows.length
+        await holds(
+          b,
+          `${PILL} === ${JSON.stringify(pill)} && ${ROWS}.length === ${count} && document.querySelector('[data-ghost]') == null`,
+          `${pill}, ${count} rows`,
+        )
+        const seen = JSON.parse(
+          await value(
+            b,
+            `JSON.stringify({ address: location.pathname + location.search, rows: ${ROWS}, chips: ${CHIPS} })`,
+          ),
+        ) as { address: string; rows: string[]; chips: string[] }
+        note(
+          `${seen.address}: "${pill}"; chips: ${seen.chips.join(', ') || 'none'}; rows: ${seen.rows.join(', ') || 'none'}`,
+        )
+        if (typeof rows !== 'number')
+          assert.deepEqual([...seen.rows].sort(), [...rows].sort())
+        assert.deepEqual(seen.chips, chips)
+      }
+      const open = async (b: Browser, suffix: string): Promise<void> => {
+        note(`$ open ${suffix}`)
+        await b.open(suffix)
+        await holds(
+          b,
+          ROWS + '.length > 0 || document.querySelector(".m-empty") != null',
+          suffix,
+        )
+        await b.script(DEVICES_PAGE)
+      }
+      const click = async (b: Browser, css: string): Promise<void> => {
+        await b.script(`document.querySelector(${JSON.stringify(css)}).click()`)
+      }
+      const inRow = (id: string, action: string): string =>
+        `[data-device="${id}"] .m-resize > :not([data-ghost]) [data-action="${action}"]`
+      /** Waits until nothing on the page moves; a failure names what still does. */
+      const settledPage = async (b: Browser): Promise<void> => {
+        const unsettled = `[
+          ...[...document.querySelectorAll('[data-ghost], [data-resizing], .m-grow[data-leaving]')].map((e) => e.outerHTML.slice(0, 200)),
+          ...document.getAnimations().filter((a) => a.timeline === document.timeline && a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity).map((a) => (a.transitionProperty ?? a.animationName) + ' of ' + a.effect.target.outerHTML.slice(0, 200)),
+        ]`
+        await holds(b, `${unsettled}.length === 0`, 'the page settled').catch(
+          async (error: unknown) => {
+            throw new Error(
+              `${String(error)}: ${await value(b, `${unsettled}.join('; ')`)}`,
+            )
+          },
+        )
+      }
+
+      /**
+       * Samples a change on every frame: `act` runs once the first frames
+       * are in. Each of `moving` goes from its first value to its last over
+       * several frames and never past it; each of `still` stays at 0.
+       */
+      const watch = async (
+        b: Browser,
+        title: string,
+        reads: Record<string, string>,
+        still: Record<string, string>,
+        act: () => Promise<void> | void,
+        ms: number,
+      ): Promise<Record<string, { from: number; to: number }>> => {
+        await settledPage(b)
+        await b.script('devices.restart()')
+        await b.script(n14SampleScript({ ...reads, ...still }, ms))
+        await act()
+        await holds(b, 'window.masonN14.done === true', `${title}: the frames`)
+        const frames = JSON.parse(
+          await value(b, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        // Only the frames of the change, with one still frame on each side.
+        const keys = Object.keys(reads)
+        const same = (a: N14Frame, z: N14Frame): boolean =>
+          keys.every((key) => a[key] === z[key])
+        const start = frames.findIndex((frame) => !same(frame, frames[0]!))
+        const end = frames.findLastIndex(
+          (frame) => !same(frame, frames.at(-1)!),
+        )
+        const change = frames.slice(Math.max(0, start - 1), end + 2)
+        note(...frameLog(title, start < 0 ? frames.slice(0, 1) : change, []))
+        const moved: Record<string, { from: number; to: number }> = {}
+        for (const key of keys) {
+          const { from, to, between, largest } = n14MovesSmoothly(change, key)
+          const series = change.map((frame) => frame[key]!)
+          const way = Math.sign(to - from)
+          assert(
+            series.every(
+              (at, n) =>
+                (n === 0 || (at - series[n - 1]!) * way > -1) &&
+                (to - at) * way > -1,
+            ),
+            `${title}: ${key} passes its end or turns back: ${series.join(' ')}`,
+          )
+          note(
+            `${key}: ${from} → ${to}, ${between} frames strictly between, largest step ${largest.toFixed(1)}`,
+          )
+          moved[key] = { from, to }
+        }
+        for (const key of Object.keys(still)) {
+          const most = Math.max(...frames.map((frame) => frame[key]!))
+          const least = Math.min(...frames.map((frame) => frame[key]!))
+          assert(most <= 0.1 && least >= 0, `${title}: ${key} moved by ${most}`)
+          note(`${key}: still`)
+        }
+        note('')
+        return moved
+      }
+      const POLL = 4500
+      const EVENT = 1800
+      const swapReads = (
+        id: string,
+        line: 'actions' | 'prep',
+        from: string,
+        to: string,
+      ): Record<string, string> => ({
+        old: `devices.opacity('${id}', '${line}', '${from}')`,
+        new: `devices.opacity('${id}', '${line}', '${to}')`,
+      })
+      const stillReads = (
+        id: string,
+        other: string,
+      ): Record<string, string> => ({
+        columns: `devices.edges('${other}')`,
+        sideways: `devices.sideways('${id}')`,
+      })
+      /** Leases a free device with the page's own sheet, up to its last press. */
+      const fillLease = async (b: Browser, id: string): Promise<void> => {
+        await click(b, inRow(id, 'lease'))
+        await holds(
+          b,
+          "[...document.querySelectorAll('dialog[open] button')].some((e) => e.type === 'submit')",
+          'the lease sheet',
+        )
+        await fill(
+          b,
+          'dialog[open] label + input, dialog[open] input:not([inputmode])',
+          'n15 check',
+        )
+        await new Promise((resolve) => setTimeout(resolve, 600))
+      }
+      const submitLease = async (b: Browser): Promise<void> =>
+        await click(b, 'dialog[open] button[type="submit"]')
+
+      /**
+       * Keeps the page's scrollbar drawn: a list that comes to fit the window
+       * takes the scrollbar away, which widens every page by its width.
+       */
+      const holdScrollbar = async (b: Browser): Promise<void> => {
+        await b.script("document.documentElement.style.overflowY = 'scroll'")
+      }
+
+      /** The changes a person sees live, each sampled: with "Free" on, a row leaves and another joins; then with no filter, rows change in place. */
+      const live = async (b: Browser, narrow: boolean): Promise<void> => {
+        const size = narrow ? '390x844' : '1440x900'
+        reset()
+        await open(b, '/test-devices?filterLease=free')
+        await holdScrollbar(b)
+        await shows(b, '5 of 12 devices', 5, ['Free'])
+        await watch(
+          b,
+          `${size}, "Free" on: ${SHARED.simulator} is leased; its row leaves`,
+          {
+            row: `devices.height('${SHARED.simulator}')`,
+            below: `devices.top('${SHARED.emulator}')`,
+          },
+          { columns: `devices.edges('${SHARED.galaxy}')` },
+          () => {
+            deviceIn(SHARED.simulator).lease = {
+              holder: alex,
+              label: 'nightly',
+              expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+            }
+            list()
+          },
+          POLL,
+        )
+        await shows(b, '4 of 12 devices', 4, ['Free'])
+        await watch(
+          b,
+          `${size}, "Free" on: ${SHARED.noAddress} gets its address; its row joins`,
+          {
+            row: `devices.height('${SHARED.noAddress}')`,
+            below: `devices.top('${SHARED.emulator}')`,
+          },
+          { columns: `devices.edges('${SHARED.galaxy}')` },
+          () => {
+            deviceIn(SHARED.noAddress).address = address
+            list()
+          },
+          POLL,
+        )
+        await shows(b, '5 of 12 devices', 5, ['Free'])
+        await holds(
+          b,
+          `document.querySelector('${inRow(SHARED.noAddress, 'lease')}') != null`,
+          'its Lease button',
+        )
+
+        reset()
+        await open(b, '/test-devices')
+        await holdScrollbar(b)
+        await shows(b, '12 devices', 12)
+        const ipad = SHARED.ipad
+        await fillLease(b, ipad)
+        await watch(
+          b,
+          `${size}: ${ipad} is leased on the page`,
+          {
+            row: `devices.height('${ipad}')`,
+            below: `devices.top('${SHARED.offline}')`,
+            lease: `devices.cell('${ipad}', 'n15 check')`,
+            ...swapReads(
+              ipad,
+              'actions',
+              'lease commands',
+              'view release commands',
+            ),
+          },
+          stillReads(ipad, SHARED.galaxy),
+          async () => await submitLease(b),
+          EVENT,
+        )
+        await watch(
+          b,
+          `${size}: ${ipad} is released on the page`,
+          {
+            row: `devices.height('${ipad}')`,
+            below: `devices.top('${SHARED.offline}')`,
+            ...swapReads(
+              ipad,
+              'actions',
+              'view release commands',
+              'lease commands',
+            ),
+          },
+          stillReads(ipad, SHARED.galaxy),
+          async () => await click(b, inRow(ipad, 'release')),
+          EVENT,
+        )
+        await b.visible('Released iPad Air')
+        await holds(
+          b,
+          "![...document.querySelectorAll('.m-toast')].some((e) => /null|error/i.test(e.textContent))",
+          'no error',
+        )
+
+        // Someone else leases a device through the API; a manager ends it.
+        listing = listedDevices(own, alex, sam)
+        const tv = SHARED.tv
+        await watch(
+          b,
+          `${size}: someone else leases ${tv}`,
+          swapReads(tv, 'actions', 'lease commands', 'end commands'),
+          stillReads(tv, SHARED.galaxy),
+          () => grant(tv, alex),
+          EVENT,
+        )
+        await click(b, inRow(tv, 'end'))
+        await holds(
+          b,
+          "document.querySelector('dialog[open][role=alertdialog]')?.textContent.includes('Alex Kim')",
+          'the End lease alert naming the holder',
+        )
+        await press(b, 'End lease', 'dialog[open]')
+        await holds(
+          b,
+          `document.querySelector('dialog') == null && devices.offers('${tv}', 'actions') === 'lease commands'`,
+          'the Alert closed and Lease back, End lease gone',
+        )
+        note(`${size}: End lease on ${tv}: the Alert closed, Lease is back`, '')
+
+        // A free phone goes offline and returns, by the devices' poll alone.
+        listing = listedDevices(own, alex, sam)
+        const emulator = SHARED.emulator
+        await watch(
+          b,
+          `${size}: ${emulator} goes offline`,
+          swapReads(emulator, 'actions', 'lease commands', 'commands'),
+          stillReads(emulator, SHARED.galaxy),
+          () => {
+            deviceIn(emulator).ready = false
+            list()
+          },
+          POLL,
+        )
+        await watch(
+          b,
+          `${size}: ${emulator} is back`,
+          swapReads(emulator, 'actions', 'commands', 'lease commands'),
+          stillReads(emulator, SHARED.galaxy),
+          () => {
+            deviceIn(emulator).ready = true
+            list()
+          },
+          POLL,
+        )
+
+        // The not-ready phone is leased: its line loses Retry, then has it again.
+        const failed = SHARED.failed
+        await watch(
+          b,
+          `${size}: someone else leases ${failed}, which is not ready`,
+          swapReads(failed, 'prep', 'retry', ''),
+          stillReads(failed, SHARED.galaxy),
+          () => grant(failed, alex),
+          EVENT,
+        )
+        await holds(
+          b,
+          `document.querySelector('[data-device="${failed}"]').textContent.includes('Not ready: USB debugging is off')`,
+          'its chip stays',
+        )
+        await watch(
+          b,
+          `${size}: that lease ends`,
+          swapReads(failed, 'prep', '', 'retry'),
+          stillReads(failed, SHARED.galaxy),
+          () => release(failed),
+          EVENT,
+        )
+        // Pressed just after a poll, so the press and not the next poll brings the change.
+        const polls = (): number =>
+          fakeEngineRequests(home).filter(
+            (request) =>
+              request.method === 'GET' && request.url === '/v1/devices',
+          ).length
+        await watch(
+          b,
+          `${size}: ${failed} is prepared again with Retry`,
+          swapReads(failed, 'prep', 'retry', ''),
+          stillReads(failed, SHARED.galaxy),
+          async () => {
+            const before = polls()
+            await n15.until(() => polls() > before || undefined, 5000, 'a poll')
+            deviceIn(failed).prep = { state: 'preparing', step: 'address' }
+            list()
+            await click(b, inRow(failed, 'retry'))
+          },
+          POLL + 1500,
+        )
+        await holds(
+          b,
+          `document.querySelector('[data-device="${failed}"]').textContent.includes('Preparing — address')`,
+          'its next step',
+        )
+        reset()
+      }
+
+      /** The same changes on film, unsampled: sampling and recording slow each other. */
+      const film = async (b: Browser, file: string): Promise<void> => {
+        reset()
+        await open(b, '/test-devices?filterLease=free')
+        const pause = async (ms: number): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const change = async (id: string): Promise<void> => {
+          list()
+          sendFakeFrontEvent(home, { type: 'device.updated', device: id })
+          await pause(1700)
+        }
+        await settledPage(b)
+        await filmed(b, file, async () => {
+          await pause(800)
+          deviceIn(SHARED.simulator).lease = {
+            holder: alex,
+            label: 'nightly',
+            expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+          }
+          await change(SHARED.simulator)
+          deviceIn(SHARED.noAddress).address = address
+          await change(SHARED.noAddress)
+          await fillLease(b, SHARED.galaxy)
+          // Without the filter, so the leased row stays and grows.
+          await click(b, 'dialog[open] .m-formsheet__foot button')
+          await pause(700)
+          await click(b, '.m-testdevices__chips [data-action="all"]')
+          await pause(1200)
+          await fillLease(b, SHARED.galaxy)
+          await submitLease(b)
+          await pause(1700)
+          await click(b, inRow(SHARED.galaxy, 'release'))
+          await pause(1700)
+        })
+        reset()
+      }
+
+      const firstCheck = async (b: Browser): Promise<void> => {
+        await open(
+          b,
+          '/test-devices?filterLease=free&filterNode=node-b&filterNode=node-c',
+        )
+        await shows(
+          b,
+          '4 of 12 devices',
+          [SHARED.simulator, SHARED.emulator, SHARED.ipad, SHARED.tv],
+          ['node-b', 'node-c', 'Free'],
+        )
+      }
+
+      const wide = await browser('mason-n15', n15.master, '1440x900')
+      pages.push(wide)
+      await masterSignIn(wide, 'paul', PASSWORDS.paul!)
+      await wide.visible('Projects & apps')
+      await firstCheck(wide)
+      note('$ reload')
+      await wide.script('location.reload()')
+      await shows(
+        wide,
+        '4 of 12 devices',
+        [SHARED.simulator, SHARED.emulator, SHARED.ipad, SHARED.tv],
+        ['node-b', 'node-c', 'Free'],
+      )
+      note('$ remove "node-c"')
+      await click(wide, '[data-action="node node-c"]')
+      await shows(
+        wide,
+        '2 of 12 devices',
+        [SHARED.simulator, SHARED.emulator],
+        ['node-b', 'Free'],
+      )
+      await holds(wide, "!location.search.includes('node-c')", 'no node-c')
+      note('$ Back')
+      await wide.script('history.back()')
+      await shows(wide, '4 of 12 devices', 4, ['node-b', 'node-c', 'Free'])
+      // The Test commands tab's own names stay, and it never sees the filter.
+      const both = `device=${encodeURIComponent(SHARED.galaxy)}&node=node-a`
+      await open(wide, `/test-devices?${both}&filterLease=taken`)
+      await shows(
+        wide,
+        '3 of 12 devices',
+        [SHARED.alex, SHARED.mine, SHARED.chrome],
+        ['Taken'],
+      )
+      note('$ Show all devices')
+      await click(wide, '.m-testdevices__chips [data-action="all"]')
+      await shows(wide, '12 devices', 12)
+      await holds(
+        wide,
+        `location.search === ${JSON.stringify(`?${both}`)}`,
+        'device and node kept',
+      )
+      await open(wide, `/test-devices?${both}&filterLease=taken`)
+      const tab = async (name: string): Promise<void> => {
+        note(`$ tab ${name}`)
+        await wide.script(
+          `[...document.querySelectorAll('nav[aria-label="Test devices"] a')].find((a) => a.textContent === ${JSON.stringify(name)}).click()`,
+        )
+      }
+      await tab('Test commands')
+      await holds(
+        wide,
+        "location.search.includes('tab=commands') && location.search.includes('device=') && location.search.includes('node=node-a') && !location.search.includes('filter')",
+        'the commands tab, without the filter',
+      )
+      await tab('Devices')
+      await shows(wide, '12 devices', 12)
+      await open(wide, '/test-devices?filterLease=nonsense')
+      await shows(wide, '12 devices', 12)
+      await open(wide, '/test-devices?filterNode=gone')
+      await shows(wide, '0 of 12 devices', 0, ['gone'])
+      await wide.visible('No devices match')
+      await wide.shot('devices-filter-none-1440.png')
+      note('$ Show all devices, in the empty state')
+      await click(wide, '.m-empty button')
+      await shows(wide, '12 devices', 12)
+      await open(wide, '/test-devices?filterLease=unavailable')
+      await shows(
+        wide,
+        '4 of 12 devices',
+        [SHARED.offline, SHARED.preparing, SHARED.failed, SHARED.noAddress],
+        ['Unavailable'],
+      )
+      const phone = `document.querySelector('[data-device="${SHARED.noAddress}"]')`
+      await holds(
+        wide,
+        `${phone}.textContent.includes('Unavailable') && ${phone}.textContent.includes('No address: no Wi-Fi IPv4 address') && ${phone}.querySelector('[data-action="retry"]') != null && ${phone}.querySelector('[data-action="lease"]') == null`,
+        'the phone with no address: Unavailable, its chip and Retry, no Lease',
+      )
+      await live(wide, false)
+
+      // Where the actions of a leased row need a second line.
+      const lines = async (
+        b: Browser,
+        title: string,
+        still: boolean,
+      ): Promise<void> => {
+        reset()
+        const ipad = SHARED.ipad
+        const count = async (): Promise<string> =>
+          await value(b, `devices.lines('${ipad}')`)
+        const reads = {
+          actions: `devices.line('${ipad}', 'actions')`,
+          below: `devices.top('${SHARED.offline}')`,
+        }
+        assert.equal(await count(), '1', `${title}: Lease and Commands`)
+        await fillLease(b, ipad)
+        await watch(
+          b,
+          `${title}: ${ipad} is leased; its actions take a second line`,
+          {
+            ...reads,
+            ...swapReads(
+              ipad,
+              'actions',
+              'lease commands',
+              'view release commands',
+            ),
+          },
+          still ? stillReads(ipad, SHARED.galaxy) : {},
+          async () => await submitLease(b),
+          EVENT,
+        )
+        assert.equal(await count(), '2', `${title}: View, Release and Commands`)
+        await watch(
+          b,
+          `${title}: ${ipad} is released; its actions take one line again`,
+          {
+            ...reads,
+            ...swapReads(
+              ipad,
+              'actions',
+              'view release commands',
+              'lease commands',
+            ),
+          },
+          still ? stillReads(ipad, SHARED.galaxy) : {},
+          async () => await click(b, inRow(ipad, 'release')),
+          EVENT,
+        )
+        assert.equal(await count(), '1', `${title}: Lease and Commands again`)
+      }
+      const middle = await browser('mason-n15-middle', n15.master, '1000x900')
+      pages.push(middle)
+      await masterSignIn(middle, 'paul', PASSWORDS.paul!)
+      await middle.visible('Projects & apps')
+      await open(middle, '/test-devices')
+      await shows(middle, '12 devices', 12)
+      await lines(middle, '1000x900', true)
+
+      const narrow = await browser('mason-n15-narrow', n15.master, '390x844')
+      pages.push(narrow)
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await firstCheck(narrow)
+      await live(narrow, true)
+      await open(narrow, '/test-devices')
+      await shows(narrow, '12 devices', 12)
+      await narrow.script("document.documentElement.style.fontSize = '150%'")
+      await lines(narrow, '390x844 at 150% text', true)
+
+      await film(wide, 'devices-filter-live-1440.mp4')
+      await film(narrow, 'devices-filter-live-390.mp4')
+    } finally {
+      for (const page of pages) await page.close()
+      await n15.close()
     }
   })
 })

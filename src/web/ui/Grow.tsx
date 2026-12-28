@@ -9,14 +9,18 @@
 // for (Reduce Motion, where the height snaps and the old and new content
 // cross-fade, and jsdom, which loads no styles). `useLeaving` keeps a list's
 // rows that left on screen until each one's `Reveal` has settled closed.
+// `RevealRow` is a table's row that does the same, and `KeyedGroup` a group of
+// controls that cross-fades as one when what it offers changes.
 import {
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type AnimationEvent,
+  type HTMLAttributes,
   type JSX,
   type ReactNode,
+  type RefObject,
   type TransitionEvent,
 } from 'react'
 
@@ -42,15 +46,20 @@ type Wait = 'transition' | 'animation'
  * below it smoothly. While it closes it keeps rendering the children it last
  * had while open; once settled closed it holds none, so nothing in it can be
  * reached by Tab. `onClosed` is called each time it settles closed after
- * being held open (never for one that mounts closed).
+ * being held open (never for one that mounts closed). With `reach`, a focus
+ * ring at the content's edge shows whole while it is open: the clipping box
+ * reaches past the content by the ring's width, and moves nothing.
  */
 export function Reveal({
   open,
   onClosed,
+  reach = false,
   children,
 }: {
   open: boolean
   onClosed?: () => void
+  /** For content with a control at its edge. */
+  reach?: boolean
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
@@ -105,7 +114,7 @@ export function Reveal({
   return (
     <div
       ref={wrapper}
-      className="m-grow"
+      className={reach ? 'm-grow m-grow--reach' : 'm-grow'}
       data-open={open ? '' : undefined}
       data-leaving={leaving ? '' : undefined}
       onTransitionEnd={onTransitionEnd}
@@ -117,6 +126,46 @@ export function Reveal({
         </div>
       </div>
     </div>
+  )
+}
+
+/** One cell of a `RevealRow`. */
+export interface RevealCell {
+  className?: string
+  content: ReactNode
+}
+
+/**
+ * A table row that grows in when `open` and collapses when not, as `Reveal`
+ * does for a block: a row cannot be clipped, so each cell's content is in a
+ * `Reveal` of its own and the cell's padding and divider close with it.
+ * `onClosed` is called once each time the row settles closed.
+ */
+export function RevealRow({
+  open,
+  onClosed,
+  cells,
+  ...rest
+}: {
+  open: boolean
+  onClosed?: () => void
+  /** The row's cells, in the table's fixed column order. */
+  cells: readonly RevealCell[]
+} & Omit<HTMLAttributes<HTMLTableRowElement>, 'children'>): JSX.Element {
+  return (
+    <tr {...rest} className="m-growrow" data-open={open ? '' : undefined}>
+      {cells.map(({ className, content }, column) => (
+        <td key={column} className={className}>
+          <Reveal
+            open={open}
+            onClosed={column === 0 ? onClosed : undefined}
+            reach
+          >
+            {content}
+          </Reveal>
+        </td>
+      ))}
+    </tr>
   )
 }
 
@@ -448,5 +497,81 @@ export function Resize({
     >
       {children}
     </div>
+  )
+}
+
+/** The keyed child of a `KeyedGroup`: as it leaves it notes which of its controls has focus. */
+function Group({
+  current,
+  lost,
+  className,
+  children,
+}: {
+  current: RefObject<HTMLDivElement | null>
+  lost: RefObject<string | null>
+  className: string | undefined
+  children: ReactNode
+}): JSX.Element {
+  const group = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const element = group.current
+    current.current = element
+    // Runs while the old controls are still in the document.
+    return (): void => {
+      const focused = document.activeElement
+      if (element?.contains(focused) === true)
+        lost.current =
+          focused?.closest<HTMLElement>('[data-action]')?.dataset.action ?? ''
+    }
+  }, [current, lost])
+  return (
+    <div
+      ref={group}
+      className={className == null ? 'm-arrive' : `${className} m-arrive`}
+    >
+      {children}
+    </div>
+  )
+}
+
+/**
+ * A group of controls that changes as one: when `id`, which names what the
+ * group offers, changes, the old group fades out over the new one in place
+ * while the height eases (`Resize`), and no control travels on its own.
+ * `className` lays the controls out. The group is drawn with nothing to offer
+ * too, so none to some is a swap like any other. Focus inside the old group
+ * goes to the new group's control of the same `data-action`, else to its
+ * first.
+ */
+export function KeyedGroup({
+  id,
+  className,
+  children,
+}: {
+  id: string
+  className?: string
+  children?: ReactNode
+}): JSX.Element {
+  const current = useRef<HTMLDivElement | null>(null)
+  const lost = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    const action = lost.current
+    lost.current = null
+    if (action == null) return
+    const controls = [
+      ...(current.current?.querySelectorAll<HTMLElement>('[data-action]') ??
+        []),
+    ]
+    const next =
+      controls.find((control) => control.dataset.action === action) ??
+      controls[0]
+    next?.focus({ preventScroll: true })
+  }, [id])
+  return (
+    <Resize>
+      <Group key={id} current={current} lost={lost} className={className}>
+        {children}
+      </Group>
+    </Resize>
   )
 }
