@@ -332,7 +332,7 @@ accounts, under one budget, and the runner keeps only an API key:
 
 | Runner today | Mason 2.0 |
 | --- | --- |
-| Creates and destroys stack droplets with its own DigitalOcean token | `mason machine create ubuntu@'>=24.04' --ttl 4h --min-cores 4 --init stack.sh`, `mason machine destroy <id>`; the master's reaper destroys a machine whose time is up |
+| Creates and destroys stack droplets with its own DigitalOcean token | `mason machine create ubuntu@'>=24.04' --ttl 4h --min-cores 4 --init stack.sh`, `mason machine destroy <id>`; the master's reaper destroys a machine whose time is up: its TTL, or its pool's hours (8 unless set), or 30 minutes idle (unless set). A run that waits with nothing passing over SSH says so with `mason machine keep <id>` every few minutes |
 | SSH with its own keys, or an ssh2 library client | `mason ssh <id> -- <command>`, `mason scp`, `mason ssh-config`; a library client uses `mason ssh --proxy <id>` as its socket |
 | A pool of reserved IPs, each with a permanent A record | An administrator imports the pairs once (`mason address candidates`, `mason address import <name>…`); a stack claims one at create (`--address-pair`, `--address-pair-name <name>`) or later (`mason machine address claim <id> [<name>]`); `mason machine address release <id>` gives it back, and destroy releases it |
 | Freezes a stack and thaws it later | `mason machine snapshot <id> --name <name>`, `mason machine restore <id> <s>`, `mason machine create --from-snapshot <s> --ttl <duration>` |
@@ -426,7 +426,9 @@ The last integration of Mason 2.0's branches joins its parts together:
   can dial it: pair it with
   `mason nodes add --address machine:<id>:<port> --key <pairing key>`
   (the port is its link port, 9310 when left out). Its devices are listed
-  and leased at every node like any other node's. Only its own mesh links
+  and leased at every node like any other node's. A lease does not keep the
+  machine from going idle: a run that waits with one calls
+  `mason machine keep <id>` every few minutes. Only its own mesh links
   pass through the master; a pair of nodes that can reach each other still
   links directly. Pairing a machine needs `nodes.change` and either the
   machine's lease or `testMachines.manage`. A worker no peer can dial that

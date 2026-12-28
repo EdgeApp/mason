@@ -81,6 +81,7 @@ import {
   type DrainAnswer,
   type PoolAnswer,
   type PoolsOptions,
+  type TesterSettings,
 } from './cloud/pools.js'
 import { StoredVmHostFacts, VmHosts, type RemoteVmHost } from './vmhosts.js'
 import type { VmHostAddress, VmHostFacts } from '../shared/api/vmHosts.js'
@@ -1432,6 +1433,9 @@ export class Master {
     this.monitors = new MachineMonitors({
       database: this.database,
       machines: this.testMachines,
+      pools: (): ReadonlyMap<string, TesterSettings> =>
+        this.pools.testerRetirement(),
+      trafficAt: (id): number | undefined => this.relay.trafficAt(id),
       ...(options.testMachines?.monitorMs == null
         ? {}
         : { tickMs: options.testMachines.monitorMs }),
@@ -1502,6 +1506,8 @@ export class Master {
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     for (const source of this.testMachines.reapSources())
+      this.reaper.register(source)
+    for (const source of this.monitors.reapSources())
       this.reaper.register(source)
     // After P10's sources, so a throwing address source never stops theirs.
     this.reaper.register(this.addressPairs.reapSource())

@@ -25,6 +25,7 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>]
    mason machine list [--all] [--json]
    mason machine show <id> [--json]
    mason machine logs <id> [--follow]
+   mason machine keep <id> [--json]
    mason machine destroy <id>
    mason machine spend [--by key|project] [--month YYYY-MM] [--json]
    mason machine address claim <id> [<name>] [--json]
@@ -34,7 +35,7 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // machineLine is the one-line usage a usage error prints.
-const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | create --from-snapshot <s> --ttl <duration> [<os>@<range>] | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop] | restore <id> <s>"
+const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | create --from-snapshot <s> --ttl <duration> [<os>@<range>] | list [--all] | show <id> | logs <id> [--follow] | keep <id> | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop] | restore <id> <s>"
 
 func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
@@ -78,9 +79,11 @@ need it). No init script runs unless --init is given.
 list shows your machines (--all: every machine), show one machine (with
 its size slug and CPU class, its public ip once the provider has given
 one, and on Linux how busy it is: its CPU, load, memory, disk and network,
-read about every 2 minutes, or why that failed), logs its init output
-(--follow until the script ends), destroy ends a machine and waits until
-it is destroyed, and spend sums a month's spend (UTC; this month by
+read about every 2 minutes, or why that failed, and since when it is idle),
+logs its init output (--follow until the script ends), keep says a machine
+is in use, for a run that waits with nothing passing over SSH: its pool
+destroys an idle one, and keep starts the idle time again. destroy ends a
+machine and waits until it is destroyed, and spend sums a month's spend (UTC; this month by
 default) by key or by project, then prints one instance-wide line for the
 snapshots stored that month and their storage.
 --address-pair gives the machine one of the master's DNS/IP address pairs
@@ -227,14 +230,14 @@ func machine(env Env, argv []string) error {
 		if len(a.positional) == 0 {
 			return machineList(env, a)
 		}
-	case "show", "logs", "destroy":
-		switches := map[string][]string{"show": {"--json"}, "logs": {"--follow"}, "destroy": nil}[action]
+	case "show", "logs", "keep", "destroy":
+		switches := map[string][]string{"show": {"--json"}, "logs": {"--follow"}, "keep": {"--json"}, "destroy": nil}[action]
 		a, err := parseArgs(rest, valued(), switches)
 		if err != nil {
 			return err
 		}
 		if len(a.positional) == 1 {
-			return map[string]func(Env, *args) error{"show": machineShow, "logs": machineLogsCommand, "destroy": machineDestroy}[action](env, a)
+			return map[string]func(Env, *args) error{"show": machineShow, "logs": machineLogsCommand, "keep": machineKeep, "destroy": machineDestroy}[action](env, a)
 		}
 	case "spend":
 		a, err := parseArgs(rest, valued("--by", "--month"), []string{"--json"})
@@ -528,6 +531,19 @@ type testMachine struct {
 	Monitor *machineMonitor `json:"monitor"`
 	// MonitorError is why the last collection of a reading failed.
 	MonitorError string `json:"monitorError"`
+	// IdleSince is since when it is idle, nil while it is not.
+	IdleSince *int64 `json:"idleSince"`
+	// IdleEndsAt is when its pool destroys it, if it stays idle.
+	IdleEndsAt *int64 `json:"idleEndsAt"`
+}
+
+// idle is how long a machine has been idle, in whole minutes, or "-".
+func (m testMachine) idle() string {
+	if m.IdleSince == nil {
+		return "-"
+	}
+	minutes := int(time.Since(time.UnixMilli(*m.IdleSince)).Minutes())
+	return strconv.Itoa(max(0, minutes)) + "m"
 }
 
 // machineMonitor is how busy a machine is (TestMachineMonitor); a figure
@@ -888,7 +904,7 @@ func machineList(env Env, a *args) error {
 	monitored := slices.ContainsFunc(machines, func(m testMachine) bool { return m.Monitor != nil || m.MonitorError != "" })
 	head := "ID\tPLATFORM\tSTATE\tREGION\tPROVIDER\tEXPIRES\tFLAGS\tADDRESS\t"
 	if monitored {
-		head += "CPU\t"
+		head += "CPU\tIDLE\t"
 	}
 	fmt.Fprintln(w, head+"PURPOSE")
 	for _, m := range machines {
@@ -900,7 +916,7 @@ func machineList(env Env, a *args) error {
 		flags := strings.ReplaceAll(m.Capabilities.words(), " ", ",")
 		fmt.Fprintf(w, "%s\t%s %s\t%s\t%s\t%s\t%s\t%s\t%s\t", m.ID, m.Platform.OS, m.Platform.Version, m.State, m.Region, m.Provider, machineTime(m.ExpiresAt), flags, address)
 		if monitored {
-			fmt.Fprintf(w, "%s\t", m.Monitor.cpu())
+			fmt.Fprintf(w, "%s\t%s\t", m.Monitor.cpu(), m.idle())
 		}
 		fmt.Fprintln(w, m.Purpose)
 	}
@@ -917,6 +933,35 @@ func machineShow(env Env, a *args) error {
 	if err != nil {
 		return err
 	}
+	return printMachine(env, a, answer, m)
+}
+
+// machineKeep is mason machine keep: the machine is in use, so its idle
+// time starts again.
+func machineKeep(env Env, a *args) error {
+	r, err := machineRemote(env, a)
+	if err != nil {
+		return err
+	}
+	var answer raw
+	err = machineCall(env, r, "POST", machinePath(a.positional[0], "/keep"), nil, &answer)
+	// A machine it does not have is "No test machine <id>".
+	var refused *client.StatusError
+	if errors.As(err, &refused) && refused.Status == 404 && refused.Message == "Not found" {
+		return errors.New("this master does not have keep: it is older than this mason, and destroys no machine for being idle")
+	}
+	if err != nil {
+		return err
+	}
+	var m testMachine
+	if err := json.Unmarshal(answer, &m); err != nil {
+		return fmt.Errorf("the test machine answer is not the JSON expected: %w", err)
+	}
+	return printMachine(env, a, answer, m)
+}
+
+// printMachine prints a machine's answer as lines, or as it is with --json.
+func printMachine(env Env, a *args, answer raw, m testMachine) error {
 	if a.flags["--json"] {
 		return printCompact(env.Stdout, answer)
 	}
@@ -981,6 +1026,13 @@ func machineShow(env Env, a *args) error {
 	}
 	if m.Monitor != nil {
 		m.Monitor.fields(field)
+	}
+	if m.IdleSince != nil {
+		line := m.idle() + ", since " + machineTime(*m.IdleSince)
+		if m.IdleEndsAt != nil {
+			line += "; destroyed at " + machineTime(*m.IdleEndsAt) + " if it stays idle"
+		}
+		field("idle", line)
 	}
 	if m.MonitorError != "" {
 		field("monitor error", m.MonitorError)

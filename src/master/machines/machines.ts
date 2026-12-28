@@ -9,7 +9,6 @@ import type {
   TestMachineCapabilities,
   TestMachineCpuClass,
   TestMachineLogs,
-  TestMachineMonitor,
   TestMachineProviderFailure,
   TestMachineRestore,
   TestMachineSpend,
@@ -246,7 +245,7 @@ const VIEW_COLUMNS = [
   'expires_at',
   'destroyed_at',
 ] as const satisfies ReadonlyArray<keyof MachineRow>
-type ViewRow = Pick<MachineRow, (typeof VIEW_COLUMNS)[number]>
+export type ViewRow = Pick<MachineRow, (typeof VIEW_COLUMNS)[number]>
 
 /** How often the orphan reap lists the providers' accounts. */
 const ORPHAN_LIST_MS = 5 * 60_000
@@ -332,10 +331,21 @@ const restoreView = (restore: LatestRestore): TestMachineRestore => ({
   ...(restore.ended_at == null ? {} : { endedAt: restore.ended_at }),
 })
 
-/** What a machine's answer takes from its monitor (`MachineMonitors`, which registers itself with `useMonitors`). */
+/** What a machine's answer takes from its monitor and its pool's retirement settings. */
+export type MonitoredFields = Pick<
+  TestMachine,
+  'expiresAt' | 'monitor' | 'monitorError' | 'idleSince' | 'idleEndsAt'
+>
+
+/** What the answers take from `MachineMonitors`, which registers itself with `useMonitors`. */
 export interface MonitorUse {
-  /** The latest reading, and why the last collection failed; from memory. */
-  answer(id: string): { monitor?: TestMachineMonitor; monitorError?: string }
+  /**
+   * Answers the fields of each row given it, from memory and at most one
+   * read of the pools for them all.
+   */
+  answers(): (row: ViewRow) => MonitoredFields
+  /** The machine is in use, whatever its readings say: its idle time starts again. */
+  touch(id: string): void
 }
 
 /** The columns that reach a machine: never its init script, which may be 1 MiB. */
@@ -363,9 +373,9 @@ export interface MachineCommand {
 export interface RunOptions {
   /**
    * How it takes the onward connection. `session`, as a relay session does:
-   * another host key destroys the machine. `background`: any failure to
-   * connect is only an error, and the machine must be `ready` or
-   * `init-failed`.
+   * another host key destroys the machine. `background`: on one of its own,
+   * kept between calls, where any failure to connect is only an error; the
+   * machine must be `ready` or `init-failed`.
    */
   as: 'session' | 'background'
   input?: string
@@ -809,6 +819,7 @@ export class TestMachines extends EventEmitter {
     pair: { name: string; ip: string } | null = this.options
       .addresses?.()
       ?.pairOf(row.id) ?? null,
+    monitored = this.monitors?.answers(),
   ): TestMachine {
     return {
       id: row.id,
@@ -849,7 +860,7 @@ export class TestMachines extends EventEmitter {
       ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
       ...(restore == null ? {} : { restore: restoreView(restore) }),
       ...(row.from_snapshot == null ? {} : { fromSnapshot: row.from_snapshot }),
-      ...this.monitors?.answer(row.id),
+      ...monitored?.(row),
     }
   }
 
@@ -943,14 +954,30 @@ export class TestMachines extends EventEmitter {
     // Every open lease and every held pair, in one query each.
     const leases = this.options.hostAddresses?.()?.openTest() ?? new Map()
     const pairs = this.options.addresses?.()?.openPairs() ?? new Map()
+    const monitored = this.monitors?.answers()
     return rows.map((row) =>
       this.view(
         row,
         restores.get(row.id) ?? null,
         hostOf(row.account) == null ? null : (leases.get(row.id) ?? null),
         pairs.get(row.id) ?? null,
+        monitored,
       ),
     )
+  }
+
+  /** Says a live machine is in use: its idle time starts again. */
+  keep(actor: Actor, id: string): TestMachine {
+    const { state } = this.access(actor, id)
+    if (state !== 'ready' && state !== 'init-failed' && !isHeld(state))
+      throw new Conflict(`Test machine ${id} is ${state}`)
+    this.touch(id)
+    return this.get(actor, id)
+  }
+
+  /** The machine is in use now, as when a snapshot of it is asked for or ends. */
+  touch(id: string): void {
+    this.monitors?.touch(id)
   }
 
   /**
@@ -2434,20 +2461,25 @@ export class TestMachines extends EventEmitter {
   }
 
   /**
-   * Takes a machine's onward connection for the master's own work, as
-   * `resume` does: a machine that shows another host key is an error here,
-   * never destroyed.
+   * Reaches a machine for the master's own work, on a connection apart from
+   * the sessions': one that shows another host key is an error here, as in
+   * `resume`, never destroyed. After a command that ended the connection is
+   * kept for the next time.
    */
-  private async inBackground<T>(
+  private async inBackground(
     id: string,
-    body: (client: SshClient) => Promise<T>,
-  ): Promise<T> {
+    body: (client: SshClient) => Promise<RunOutcome | 'gave-up'>,
+  ): Promise<RunOutcome | 'gave-up'> {
     const row = this.db
       .prepare(`SELECT ${REACH_COLUMNS} FROM test_machines WHERE id=?`)
       .get(id) as ReachRow | undefined
     if (row == null || (row.state !== 'ready' && row.state !== 'init-failed'))
       throw new Error(`machine ${id} is not ready`)
-    return await this.options.onward.use(this.target(row), body)
+    return await this.options.onward.use(
+      this.target(row),
+      body,
+      (ran) => ran !== 'gave-up' && ran.exit != null,
+    )
   }
 
   /** `exec`, with its output kept up to the cap, or dropped. */

@@ -36,6 +36,7 @@ import {
   probeRuledOut,
   providerLabel,
   refusalBackoff,
+  testerSettings,
   type CloudSetting,
   type DrainAnswer,
   type LiveMachines,
@@ -4543,6 +4544,141 @@ describe('Browser pools: the setting', () => {
       u.pools.poolsFor(mac.type).map((pool) => pool.name),
       ['mac'],
     )
+  })
+
+  describe('U8 a tester pool’s retirement settings', () => {
+    const tester = { labels: ['tester'] }
+    const defaults = {
+      testerIdleMinutes: 30,
+      testerMaxHours: 8,
+      testerCpuPercent: 0.5,
+      testerSentKbps: 2,
+    }
+    const macVm = { ...tartPool, image: 'macos-tahoe-base', diskGb: 50 }
+    const fields = (pool: PoolSetting): Record<string, unknown> =>
+      Object.fromEntries(
+        Object.entries(pool).filter(([name]) => name.startsWith('tester')),
+      )
+
+    it('save on every Linux tester pool and read back; one left out keeps the stored value, else takes the default', () => {
+      const set = {
+        testerIdleMinutes: 1440,
+        testerMaxHours: 720,
+        testerCpuPercent: 2.5,
+        testerSentKbps: 100_000,
+      }
+      for (const pool of [cloudPool, pvePool, tartPool]) {
+        assert.deepEqual(fields(one({ ...pool, ...tester })), defaults)
+        const saved = one({ ...pool, ...tester, ...set })
+        assert.deepEqual(fields(saved), set)
+        assert.deepEqual(
+          fields(one({ ...pool, ...tester, testerMaxHours: 1 }, saved)),
+          { ...set, testerMaxHours: 1 },
+        )
+        assert.deepEqual(one({ ...saved }, saved), saved)
+      }
+      // One stored before the settings were made.
+      const old = { ...one({ ...cloudPool, ...tester }) }
+      for (const name of Object.keys(defaults) as Array<keyof typeof defaults>)
+        delete old[name]
+      assert.deepEqual(testerSettings(old), defaults)
+      assert.deepEqual(fields(one({ ...old }, old)), defaults)
+    })
+
+    it('take their ends and nothing past them, naming the field', () => {
+      const ends: Array<[string, number[], unknown[], string]> = [
+        [
+          'testerIdleMinutes',
+          [10, 1440],
+          [9, 1441, 10.5, 'ten'],
+          'whole number from 10 to 1440',
+        ],
+        [
+          'testerMaxHours',
+          [1, 720],
+          [0, 721, 1.5],
+          'whole number from 1 to 720',
+        ],
+        [
+          'testerCpuPercent',
+          [0.1, 0.3, 0.5, 2.5, 100],
+          [0.05, 101, 0.55, NaN],
+          'number from 0.1 to 100, with at most one decimal',
+        ],
+        [
+          'testerSentKbps',
+          [2, 100_000],
+          [1, 100_001, 2.5],
+          'whole number from 2 to 100000',
+        ],
+      ]
+      for (const [field, good, bad, range] of ends) {
+        for (const value of good)
+          assert.equal(
+            fields(one({ ...cloudPool, ...tester, [field]: value }))[field],
+            value,
+          )
+        for (const value of bad)
+          assert.throws(
+            () => one({ ...cloudPool, ...tester, [field]: value }),
+            { message: `Pool p: pool.${field} is a ${range}` },
+            `${field} ${String(value)}`,
+          )
+      }
+    })
+
+    it('save the same sent as text, an empty one as left out', () => {
+      const text = poolInput({
+        ...cloudPool,
+        labels: 'tester',
+        testerIdleMinutes: '20',
+        testerMaxHours: '',
+        testerCpuPercent: '0.7',
+        testerSentKbps: '9',
+      })
+      assert.deepEqual(fields(one(text)), {
+        testerIdleMinutes: 20,
+        testerMaxHours: 8,
+        testerCpuPercent: 0.7,
+        testerSentKbps: 9,
+      })
+    })
+
+    it('are refused without the label, and go with it', () => {
+      for (const name of Object.keys(defaults))
+        for (const pool of [
+          cloudPool,
+          pvePool,
+          { name: 'p', account: 'nomac' },
+          { ...cloudPool, browsers: { generic: 2 } },
+        ])
+          assert.throws(() => one({ ...pool, [name]: 10 }), {
+            message: `Pool p: pool.${name} is for a pool labelled tester`,
+          })
+      const stored = one({ ...cloudPool, ...tester, testerMaxHours: 3 })
+      const plain = one({ ...cloudPool, labels: ['builder'] }, stored)
+      assert.deepEqual(fields(plain), {})
+      assert.equal(testerSettings(plain), undefined)
+    })
+
+    it('are the hours alone on a macOS pool', () => {
+      assert.deepEqual(fields(one({ ...macVm, ...tester })), {
+        testerMaxHours: 8,
+      })
+      for (const name of [
+        'testerIdleMinutes',
+        'testerCpuPercent',
+        'testerSentKbps',
+      ])
+        assert.throws(() => one({ ...macVm, ...tester, [name]: 10 }), {
+          message: `Pool p: a macOS pool's test machines have no monitor; ${name} does not apply`,
+        })
+      // A pool that was Linux leaves the other three behind.
+      const linux = one({ ...tartPool, ...tester, testerMaxHours: 5 })
+      assert.deepEqual(fields(one({ ...macVm, ...tester }, linux)), {
+        testerMaxHours: 5,
+      })
+    })
   })
 
   it('U1 a maximum is any whole number of at least 1, but two for macOS VMs and NoMac', () => {

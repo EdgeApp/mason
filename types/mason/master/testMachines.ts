@@ -157,6 +157,7 @@ export interface TestMachine {
   owner: string
   createdAt: number
   readyAt?: number
+  /** The end of its TTL, or once it is up its pool's hours up when that is earlier. */
   expiresAt: number
   destroyedAt?: number
   /** The init script's SHA-256, kept after the script is deleted. */
@@ -175,6 +176,10 @@ export interface TestMachine {
   monitor?: TestMachineMonitor
   /** Why the last collection of a reading failed; `monitor` is then the one before. */
   monitorError?: string
+  /** Since when it is idle: no SSH traffic, and CPU and outbound bandwidth below its pool's limits. Absent while it is not. */
+  idleSince?: number
+  /** When its pool retires it, if it stays idle. */
+  idleEndsAt?: number
 }
 
 /** `GET /api/v2/test-machines/:id/logs?after=<seq>`: the init script's output after a chunk. */

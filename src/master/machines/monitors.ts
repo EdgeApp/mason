@@ -1,6 +1,22 @@
 import type { TestMachineMonitor } from '../../shared/api/testMachines.js'
 import type { MasterDatabase } from '../database.js'
-import type { MonitorUse, RunOutcome, TestMachines } from './machines.js'
+import { TESTER_DEFAULTS, type TesterSettings } from '../cloud/pools.js'
+import {
+  cpuBetween,
+  idleStart,
+  kbpsBetween,
+  rateBase,
+  type MonitorSample,
+} from './idle.js'
+import {
+  masterActor,
+  type MachineRow,
+  type ViewRow,
+  type MonitoredFields,
+  type MonitorUse,
+  type RunOutcome,
+  type TestMachines,
+} from './machines.js'
 import {
   INSTALL_COMMAND,
   INSTALL_SCRIPT,
@@ -8,6 +24,7 @@ import {
   READ_COMMAND,
   READ_MARK,
 } from './monitorScript.js'
+import type { ReapSource } from './reaper.js'
 
 /** How often every machine is read. */
 export const MONITOR_MS = 120_000
@@ -23,11 +40,6 @@ const OUTPUT_BYTES = 64 * 1024
 const INSTALL_RETRY_MS = 10 * 60_000
 /** A reading this far behind the machine's uptime is of a monitor that stopped. */
 const STOPPED_SECONDS = 60
-/**
- * The shortest time bandwidth is taken over: the master's own visit sends
- * about 6 KB, which over less would look like use.
- */
-const RATE_SECONDS = 100
 /** How far back readings are kept: the longest idle time a pool may have. */
 export const HISTORY_MS = 1440 * 60_000
 
@@ -91,22 +103,18 @@ export function parseReading(line: string): MonitorReading {
   return { boot, load, ...numbers }
 }
 
-/** What is kept of each reading. */
-export interface MonitorSample {
-  /** When the machine wrote it, by the master's clock. */
-  at: number
-  uptime: number
-  busySeconds: number
-  receivedBytes: number
-  sentBytes: number
-}
-
 /** What the master holds of one machine. */
 interface Watched {
+  /** When the machine was last said to be in use, by a `keep` or a snapshot. */
+  touched?: number
+  /** Since when it was idle at the last pass. */
+  idleSince?: number
+  /** The read in progress. */
+  reading?: Promise<boolean>
   /** Moves when a hold closes the connections: a read begun before it is dropped. */
   epoch: number
   latest?: { reading: MonitorReading; view: TestMachineMonitor }
-  /** The readings since the machine booted, oldest first, the latest included. */
+  /** The readings since the machine booted or a hold ended, oldest first, the latest included. */
   samples: MonitorSample[]
   error?: string
   /** When the monitor was last installed, while no reading has come since. */
@@ -135,27 +143,39 @@ class Gate {
 const round = (value: number, digits: number): number =>
   Number(value.toFixed(digits))
 
-/** Percent of the whole machine used between two readings. */
-const cpuBetween = (
-  from: MonitorSample,
-  to: MonitorSample,
-  cores: number,
-): number =>
-  Math.min(
-    100,
-    ((to.busySeconds - from.busySeconds) / (to.uptime - from.uptime) / cores) *
-      100,
-  )
+const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
 
-const kbpsBetween = (
-  from: MonitorSample,
-  to: MonitorSample,
-  name: 'receivedBytes' | 'sentBytes',
-): number => ((to[name] - from[name]) * 8) / 1000 / (to.uptime - from.uptime)
+/** What decides whether a machine's pool ends it. */
+type RetireRow = Pick<
+  MachineRow,
+  'id' | 'pool' | 'state' | 'ready_at' | 'created_at'
+>
+
+/** Leaves out a machine a snapshot is being taken of, live or stopped. */
+const NOT_SNAPSHOTTED =
+  "AND NOT EXISTS (SELECT 1 FROM test_snapshots WHERE machine=test_machines.id AND state='creating')"
+
+/** The states of a machine that is up, or held by a snapshot or a restore. */
+const UP = ['ready', 'init-failed', 'snapshotting', 'restoring']
+
+/**
+ * When a machine that is up came up: when it became ready, or when it was
+ * made if its init script failed; undefined before either, and once it is
+ * being destroyed.
+ */
+const upSince = (
+  row: Pick<MachineRow, 'state' | 'ready_at' | 'created_at'>,
+): number | undefined =>
+  UP.includes(row.state) ? (row.ready_at ?? row.created_at) : undefined
 
 export interface MachineMonitorsOptions {
   database: MasterDatabase
   machines: TestMachines
+  /** The tester pools' retirement settings, by name (`CloudPools.testerRetirement`). */
+  pools: () => ReadonlyMap<string, TesterSettings>
+  /** When a client's SSH session last carried anything (`SshRelay.trafficAt`). */
+  trafficAt: (id: string) => number | undefined
   log?: (line: string) => void
   /** How often every machine is read: 2 minutes. */
   tickMs?: number
@@ -167,7 +187,9 @@ export interface MachineMonitorsOptions {
  * Reads the monitor on every `ready` and `init-failed` Linux test machine,
  * over the master's own SSH connection to it, and installs it where it is
  * missing, stopped or of another version. Readings are kept in memory
- * alone, and dropped when the machine is destroyed.
+ * alone, and dropped when the machine is destroyed. By them, and by its
+ * pool's settings, it retires the machines nobody uses and those up too
+ * long (`reapSources`).
  */
 export class MachineMonitors implements MonitorUse {
   private readonly machines = new Map<string, Watched>()
@@ -175,6 +197,8 @@ export class MachineMonitors implements MonitorUse {
   private readonly stopping = new AbortController()
   private timer: NodeJS.Timeout | undefined
   private running: Promise<void> | undefined
+  /** The idle machines being read once more before they are destroyed. */
+  private readonly retiring = new Map<string, Promise<void>>()
   private readonly destroying = (id: string): void => {
     this.machines.delete(id)
   }
@@ -182,6 +206,9 @@ export class MachineMonitors implements MonitorUse {
     const watched = this.machines.get(id)
     if (watched == null) return
     watched.epoch++
+    // The idle time starts again at the first reading after the hold.
+    watched.samples = []
+    delete watched.idleSince
     // A restore may put back a disk without the monitor: it is installed at once.
     delete watched.installedAt
     delete watched.installError
@@ -197,12 +224,63 @@ export class MachineMonitors implements MonitorUse {
     return this.options.database.now()
   }
 
-  answer(id: string): { monitor?: TestMachineMonitor; monitorError?: string } {
-    const watched = this.machines.get(id)
-    return {
-      ...(watched?.latest == null ? {} : { monitor: watched.latest.view }),
-      ...(watched?.error == null ? {} : { monitorError: watched.error }),
+  answers(): (row: ViewRow) => MonitoredFields {
+    const now = this.now()
+    let pools: ReadonlyMap<string, TesterSettings> | undefined
+    return (row) => {
+      const settings =
+        row.pool == null
+          ? undefined
+          : (pools ??= this.options.pools()).get(row.pool)
+      const up = upSince(row)
+      const ends =
+        up == null || settings?.testerMaxHours == null
+          ? Infinity
+          : up + settings.testerMaxHours * HOUR_MS
+      const watched = this.machines.get(row.id)
+      const since = this.idle(row.id, settings, now)?.since
+      const minutes = settings?.testerIdleMinutes
+      return {
+        expiresAt: Math.min(row.expires_at, ends),
+        ...(watched?.latest == null ? {} : { monitor: watched.latest.view }),
+        ...(watched?.error == null ? {} : { monitorError: watched.error }),
+        ...(since == null ? {} : { idleSince: since }),
+        ...(since == null || minutes == null
+          ? {}
+          : { idleEndsAt: since + minutes * MINUTE_MS }),
+      }
     }
+  }
+
+  touch(id: string): void {
+    const watched = this.machines.get(id)
+    if (watched != null) watched.touched = this.now()
+  }
+
+  /** Since when a machine is idle by its pool's settings, or by the defaults without any. */
+  private idle(
+    id: string,
+    settings: TesterSettings | undefined,
+    now: number,
+  ): ReturnType<typeof idleStart> {
+    const watched = this.machines.get(id)
+    if (watched?.latest == null) return undefined
+    const { testerIdleMinutes, testerCpuPercent, testerSentKbps } = {
+      ...TESTER_DEFAULTS,
+      ...settings,
+    }
+    return idleStart({
+      now,
+      samples: watched.samples,
+      cores: watched.latest.reading.cores,
+      event: Math.max(watched.touched ?? 0, this.options.trafficAt(id) ?? 0),
+      limits: {
+        minutes: testerIdleMinutes,
+        cpuPercent: testerCpuPercent,
+        sentKbps: testerSentKbps,
+      },
+      ...(watched.idleSince == null ? {} : { last: watched.idleSince }),
+    })
   }
 
   /** Reads every machine now, then every 2 minutes; a slow pass delays the next. */
@@ -235,12 +313,17 @@ export class MachineMonitors implements MonitorUse {
     if (this.stopping.signal.aborted) return
     const rows = this.options.database.db
       .prepare(
-        "SELECT id FROM test_machines WHERE state IN ('ready','init-failed') AND os<>'macos'",
+        "SELECT id,pool FROM test_machines WHERE state IN ('ready','init-failed') AND os<>'macos'",
       )
-      .all() as Array<{ id: string }>
+      .all() as Array<Pick<MachineRow, 'id' | 'pool'>>
+    const pools = this.options.pools()
     await Promise.all(
-      rows.map(async ({ id }) => {
-        await this.gate.run(async () => await this.read(id))
+      rows.map(async ({ id, pool }) => {
+        if (!(await this.gate.run(async () => await this.read(id)))) return
+        const watched = this.machines.get(id)
+        if (watched == null) return
+        const settings = pool == null ? undefined : pools.get(pool)
+        watched.idleSince = this.idle(id, settings, this.now())?.since
       }),
     )
   }
@@ -254,15 +337,24 @@ export class MachineMonitors implements MonitorUse {
     return row?.state === 'ready' || row?.state === 'init-failed'
   }
 
-  /** Reads one machine, installing its monitor when that is what it needs. */
-  private async read(id: string): Promise<void> {
-    if (!this.readable(id)) return
+  /**
+   * Reads one machine, installing its monitor when that is what it needs;
+   * whether a reading came. One already being read is waited for.
+   */
+  private async read(id: string): Promise<boolean> {
+    if (!this.readable(id)) return false
     let watched = this.machines.get(id)
     if (watched == null) {
       watched = { epoch: 0, samples: [] }
       this.machines.set(id, watched)
     }
-    const kept = watched
+    const entry = watched
+    return await (entry.reading ??= this.visit(id, entry).finally(() => {
+      delete entry.reading
+    }))
+  }
+
+  private async visit(id: string, kept: Watched): Promise<boolean> {
     const { epoch } = kept
     // A machine destroyed or held meanwhile: what this read met says nothing.
     const stale = (): boolean =>
@@ -280,24 +372,32 @@ export class MachineMonitors implements MonitorUse {
         timeoutMs,
         giveUpMs: timeoutMs,
         signal: this.stopping.signal,
+        // Nothing is thrown in here: that would close the connection, and
+        // the next visit would log in again.
         next: (first) => {
-          seen = this.assess(first)
+          try {
+            seen = this.assess(first)
+          } catch (thrown) {
+            error = (thrown as Error).message
+            return undefined
+          }
           if (seen != null || stale()) return undefined
           if (
             kept.installedAt != null &&
             this.now() - kept.installedAt < INSTALL_RETRY_MS
-          )
-            throw new Error(
+          ) {
+            error =
               kept.installError ??
-                'the monitor was installed and has written no reading',
-            )
+              'the monitor was installed and has written no reading'
+            return undefined
+          }
           installing = true
           kept.installedAt = this.now()
           kept.installError = `the monitor’s install did not end in ${timeoutMs / 1000} s`
           return { command: INSTALL_COMMAND, input: INSTALL_SCRIPT }
         },
       })
-      if (stale()) return
+      if (stale()) return false
       if (installing) {
         if (ran !== 'gave-up' && !ran.timedOut)
           kept.installError = installFailure(ran)
@@ -305,12 +405,14 @@ export class MachineMonitors implements MonitorUse {
       } else if (ran === 'gave-up')
         error = `the machine did not answer in ${timeoutMs / 1000} s`
     } catch (thrown) {
-      if (stale()) return
+      if (stale()) return false
       error = (thrown as Error).message
     }
     if (error == null) delete kept.error
     else kept.error = error
-    if (seen != null) this.keep(kept, seen)
+    if (seen == null) return false
+    this.keep(kept, seen)
+    return true
   }
 
   /** The reading in a visit's answer; undefined when the monitor must be installed (again). */
@@ -355,8 +457,10 @@ export class MachineMonitors implements MonitorUse {
         reading.busySeconds < before.busySeconds ||
         reading.receivedBytes < before.receivedBytes ||
         reading.sentBytes < before.sentBytes)
-    )
+    ) {
       watched.samples = []
+      delete watched.idleSince
+    }
     const { samples } = watched
     const sample: MonitorSample = {
       at,
@@ -366,10 +470,8 @@ export class MachineMonitors implements MonitorUse {
       sentBytes: reading.sentBytes,
     }
     const last = samples.at(-1)
-    const base = samples.findLast(
-      (other) => sample.uptime - other.uptime >= RATE_SECONDS,
-    )
     samples.push(sample)
+    const base = samples[rateBase(samples, samples.length - 1)]
     while (samples.length > 1 && samples[1]!.at <= this.now() - HISTORY_MS)
       samples.shift()
     watched.latest = {
@@ -398,13 +500,104 @@ export class MachineMonitors implements MonitorUse {
     }
   }
 
+  /**
+   * The reaper's sources: tester machines idle for their pool's minutes,
+   * and those up for its hours. A machine whose pool is gone, or serves
+   * test machines no longer, is in neither: its TTL ends it.
+   */
+  reapSources(): Array<ReapSource<string>> {
+    return [
+      {
+        kind: 'testMachines idle',
+        due: (now): string[] => {
+          const pools = this.options.pools()
+          return this.live(NOT_SNAPSHOTTED)
+            .filter(({ id, pool }) => {
+              const settings = pools.get(pool!)
+              return (
+                settings?.testerIdleMinutes != null &&
+                this.idle(id, settings, now)?.due === true
+              )
+            })
+            .map(({ id }) => id)
+        },
+        // In the background: one that does not answer holds up no other
+        // machine's end.
+        reap: async (id): Promise<void> => {
+          if (this.retiring.has(id)) return
+          const task = this.retire(id)
+            .catch((error: unknown) =>
+              this.options.log?.(
+                `Idle test machine ${id} could not be retired: ${(error as Error).message}`,
+              ),
+            )
+            .finally(() => this.retiring.delete(id))
+          this.retiring.set(id, task)
+          await Promise.resolve()
+        },
+      },
+      {
+        kind: 'testMachines hours',
+        due: (now): string[] => {
+          const pools = this.options.pools()
+          return this.live(NOT_SNAPSHOTTED)
+            .filter((row) => {
+              const hours = pools.get(row.pool!)?.testerMaxHours
+              return hours != null && upSince(row)! + hours * HOUR_MS <= now
+            })
+            .map(({ id }) => id)
+        },
+        reap: async (id): Promise<void> => {
+          // Held, or a snapshot begun, since it was listed: it goes once
+          // that ends.
+          const [row] = this.live(`AND id=? ${NOT_SNAPSHOTTED}`, id)
+          const hours = this.options
+            .pools()
+            .get(row?.pool ?? '')?.testerMaxHours
+          if (row == null || hours == null) return
+          await this.options.machines.destroy(
+            masterActor('reaper hours'),
+            id,
+            `hours: up for ${hours} hour${hours === 1 ? '' : 's'}`,
+          )
+        },
+      },
+    ]
+  }
+
+  /** The machines a pool's settings may end, through the state index. */
+  private live(where = '', ...values: string[]): RetireRow[] {
+    return this.options.database.db
+      .prepare(
+        `SELECT id,pool,state,ready_at,created_at FROM test_machines WHERE state IN ('ready','init-failed') AND pool IS NOT NULL ${where}`,
+      )
+      .all(...values) as unknown as RetireRow[]
+  }
+
+  /** Reads an idle machine once more, and destroys it when it is idle still. */
+  private async retire(id: string): Promise<void> {
+    if (!(await this.gate.run(async () => await this.read(id)))) return
+    if (this.stopping.signal.aborted) return
+    // Nothing is awaited from here to the destroy, so SSH traffic that
+    // comes before it keeps the machine.
+    const [row] = this.live(`AND id=? ${NOT_SNAPSHOTTED}`, id)
+    const settings = this.options.pools().get(row?.pool ?? '')
+    if (settings?.testerIdleMinutes == null) return
+    if (this.idle(id, settings, this.now())?.due !== true) return
+    await this.options.machines.destroy(
+      masterActor('reaper idle'),
+      id,
+      `idle: ${settings.testerIdleMinutes} minutes with no SSH traffic, CPU below ${settings.testerCpuPercent}% and outbound below ${settings.testerSentKbps} kbps`,
+    )
+  }
+
   /** Ends the reads in progress and starts no other. */
   async stop(): Promise<void> {
     this.stopping.abort()
     clearTimeout(this.timer)
     this.options.machines.off('destroying', this.destroying)
     this.options.machines.off('held', this.held)
-    await this.running
+    await Promise.all([this.running, ...this.retiring.values()])
   }
 }
 

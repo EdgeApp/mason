@@ -315,6 +315,7 @@ export interface TestMachine {
   owner: string
   createdAt: number
   readyAt?: number
+  /** The end of its TTL, or once it is up its pool's hours up when that is earlier. */
   expiresAt: number
   destroyedAt?: number
   /** The init script's SHA-256, kept after the script is deleted. */
@@ -333,6 +334,10 @@ export interface TestMachine {
   monitor?: TestMachineMonitor
   /** Why the last collection of a reading failed; `monitor` is then the one before. */
   monitorError?: string
+  /** Since when it is idle: no SSH traffic, and CPU and outbound bandwidth below its pool's limits. Absent while it is not. */
+  idleSince?: number
+  /** When its pool retires it, if it stays idle. */
+  idleEndsAt?: number
 }
 
 /** A restore of a test machine in place, as the machine's answer carries it. */
@@ -450,6 +455,8 @@ export const asTestMachine = asObject<TestMachine>({
   fromSnapshot: asOptional(asString),
   monitor: asOptional(asTestMachineMonitor),
   monitorError: asOptional(asString),
+  idleSince: asOptional(asNumber),
+  idleEndsAt: asOptional(asNumber),
 })
 
 export const asTestMachines = asArray(asTestMachine)

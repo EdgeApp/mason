@@ -281,6 +281,14 @@ export function testMachinesApi(master: Master): Router {
     }),
   )
   router.post(
+    '/api/v2/test-machines/:id/keep',
+    json((req, res): TestMachine => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      return master.testMachines.keep(actor, String(req.params.id))
+    }),
+  )
+  router.post(
     '/api/v2/test-machines/:id/ssh-certificate',
     // The permission is checked before the body is read or the id looked up.
     (_req, res, next) => {

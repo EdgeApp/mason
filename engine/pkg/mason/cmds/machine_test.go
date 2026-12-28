@@ -824,6 +824,54 @@ func withFields(t *testing.T, machine json.RawMessage, fields string) json.RawMe
 
 const busyMonitor = `{"monitor":{"at":1796029260000,"cpuPercent":12.4,"cpuPeakPercent":48.2,"load":[0.42,0.3,0.1],"memoryUsedBytes":3328599654,"memoryTotalBytes":8375186227,"diskUsedBytes":53687091200,"diskTotalBytes":85899345920,"receivedKbps":26.2,"sentKbps":1712}}`
 
+// idleFor is the fields of a machine idle for a time, with more after them.
+func idleFor(d time.Duration, more string) string {
+	return fmt.Sprintf(`{"idleSince":%d%s}`, time.Now().Add(-d).UnixMilli(), more)
+}
+
+func TestMachineKeep(t *testing.T) {
+	rec := loadMachines(t)
+	path := rec.Show.Path + "/keep"
+	run := func(status int, answer json.RawMessage, flags ...string) (string, error) {
+		t.Helper()
+		m := newMachinesAPI(t, exchange{Method: "POST", Path: path, Status: status, Answer: answer})
+		out, _, err := runMachine(machineEnv(t), append(append([]string{"machine", "keep", "tm-abcdefghij"}, flags...), m.args()...)...)
+		if got := strings.Join(m.seen(), " "); got != "POST "+path {
+			t.Errorf("requests = %v", got)
+		}
+		return out, err
+	}
+	out, err := run(200, rec.Show.Answer)
+	if err != nil || !strings.HasPrefix(out, "id:           tm-abcdefghij\n") {
+		t.Errorf("keep = %q, %v", out, err)
+	}
+	out, err = run(200, rec.Show.Answer, "--json")
+	if err != nil || !strings.HasPrefix(out, `{"id":"tm-abcdefghij"`) {
+		t.Errorf("keep --json = %q, %v", out, err)
+	}
+	for _, c := range []struct {
+		status       int
+		answer, want string
+	}{
+		{404, `{"error":"No test machine tm-abcdefghij"}`, "HTTP 404: No test machine tm-abcdefghij"},
+		{404, `{"error":"Not found"}`, "this master does not have keep: it is older than this mason, and destroys no machine for being idle"},
+		{403, `{"error":"Forbidden"}`, "HTTP 403: Forbidden"},
+		{409, `{"error":"Test machine tm-abcdefghij is destroyed"}`, "HTTP 409: Test machine tm-abcdefghij is destroyed"},
+		{200, `[]`, "the test machine answer is not the JSON expected: json: cannot unmarshal array into Go value of type cmds.testMachine"},
+	} {
+		out, err := run(c.status, json.RawMessage(c.answer))
+		if exitCode(err) != 1 || err.Error() != c.want || out != "" {
+			t.Errorf("keep, %d = %q, %v; want %q", c.status, out, err, c.want)
+		}
+	}
+	if _, _, err := runMachine(machineEnv(t), "machine", "keep"); exitCode(err) != 2 {
+		t.Errorf("no id: %v", err)
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "keep", "tm-abcdefghij", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+}
+
 func TestMachineMonitor(t *testing.T) {
 	rec := loadMachines(t)
 	show := func(fields string) string {
@@ -853,6 +901,17 @@ func TestMachineMonitor(t *testing.T) {
 			t.Errorf("first reading lacks %q:\n%s", line, first)
 		}
 	}
+	since := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	idle := show(idleFor(time.Hour, `,"idleEndsAt":1796031060000`))
+	if want := "idle:         60m, since " + since.Format(time.RFC3339) + "; destroyed at 2026-11-30T09:31:00Z if it stays idle\n"; idle != want {
+		// The clock may pass a second between the two.
+		if later := strings.Replace(want, since.Format(time.RFC3339), since.Add(time.Second).Format(time.RFC3339), 1); idle != later {
+			t.Errorf("idle = %q, want %q", idle, want)
+		}
+	}
+	if got := show(idleFor(-time.Minute, "")); !strings.HasPrefix(got, "idle:         0m, since ") || strings.Contains(got, "destroyed at") {
+		t.Errorf("idle with no pool = %q", got)
+	}
 	if got := show(`{}`); got != "" {
 		t.Errorf("no reading prints %q", got)
 	}
@@ -861,16 +920,16 @@ func TestMachineMonitor(t *testing.T) {
 	if err := json.Unmarshal(rec.ListAll.Answer, &plain); err != nil {
 		t.Fatal(err)
 	}
-	list, err := json.Marshal([]json.RawMessage{withFields(t, plain[0], busyMonitor), withFields(t, plain[1], `{"monitorError":"the machine did not answer in 20 s"}`)})
+	list, err := json.Marshal([]json.RawMessage{withFields(t, withFields(t, plain[0], busyMonitor), idleFor(12*time.Minute+30*time.Second, "")), withFields(t, plain[1], `{"monitorError":"the machine did not answer in 20 s"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := newMachinesAPI(t, exchange{Method: "GET", Path: rec.List.Path, Status: 200, Answer: list})
 	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, m.args()...)...)
 	rows := strings.Split(out, "\n")
-	if err != nil || !strings.HasSuffix(rows[0], "ADDRESS  CPU  PURPOSE") ||
-		!strings.HasSuffix(rows[1], "-        12%  mason machine create devbox") ||
-		!strings.HasSuffix(rows[2], "-        -    nightly package check") {
+	if err != nil || !strings.HasSuffix(rows[0], "ADDRESS  CPU  IDLE  PURPOSE") ||
+		!strings.HasSuffix(rows[1], "-        12%  12m   mason machine create devbox") ||
+		!strings.HasSuffix(rows[2], "-        -    -     nightly package check") {
 		t.Errorf("list =\n%s(%v)", out, err)
 	}
 }

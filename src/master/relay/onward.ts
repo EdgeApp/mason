@@ -60,8 +60,10 @@ export class OnwardError extends Error {
 
 interface Shared {
   client: SshClient
-  /** Kept open with no user (an outbound reach's link). */
-  keep: boolean
+  /** An outbound reach's link: kept open with no user. */
+  link: boolean
+  /** Its last user that said so asked to keep it open. */
+  kept: boolean
   closed: Promise<void>
 }
 
@@ -112,12 +114,19 @@ export interface OnwardOptions {
 
 /**
  * The master's onward SSH connections: at most one per machine, opened on
- * first use and shared by every user of it (the init runner here; the
- * relay's client sessions from M3). Over an inbound reach it closes when
- * its last user is done, or when the machine goes.
+ * first use and shared by every user of it at that time (the init runner
+ * here; the relay's client sessions from M3), and one more for the users
+ * that keep theirs open between visits (the monitor), which no session gets:
+ * a login's environment and limits are those of when it was made. Over an
+ * inbound reach the first closes when its last user is done; both close when
+ * the machine goes. An outbound machine has one link, so everyone shares the
+ * connection over it.
  */
 export class OnwardConnections {
+  /** The shared connections, by machine. */
   private readonly open = new Map<string, Entry>()
+  /** Those kept open between visits, by machine. */
+  private readonly visits = new Map<string, Entry>()
   /** Connections with no user left, sending what is still queued. */
   private readonly lingering = new Set<Handle>()
   private closed = false
@@ -157,7 +166,8 @@ export class OnwardConnections {
         ready = true
         resolve({
           client,
-          keep: target.reach.kind === 'outbound',
+          link: target.reach.kind === 'outbound',
+          kept: false,
           closed,
         })
       })
@@ -200,15 +210,22 @@ export class OnwardConnections {
 
   /**
    * Runs `body` on the machine's shared connection, opening it first when
-   * none is open. The connection is released when `body` settles.
+   * none is open. The connection is released when `body` settles. A user
+   * that comes again and again gives `keep`, and has a connection apart from
+   * the shared one: `keep` says of what `body` answered whether to leave it
+   * open for the next time, since each login costs the machine its login
+   * scripts; after one that throws it is not.
    */
   async use<T>(
     target: OnwardTarget,
     body: (client: SshClient) => Promise<T>,
+    keep?: (answer: T) => boolean,
   ): Promise<T> {
     if (this.closed)
       throw new OnwardError('the master is stopping', 'unreachable')
-    let entry = this.open.get(target.id)
+    const open =
+      keep != null && target.reach.kind !== 'outbound' ? this.visits : this.open
+    let entry = open.get(target.id)
     if (entry == null) {
       const handle: Handle = {}
       const opened: Entry = {
@@ -217,15 +234,15 @@ export class OnwardConnections {
         handle,
       }
       entry = opened
-      this.open.set(target.id, opened)
+      open.set(target.id, opened)
       opened.pending.then(
         (shared) => {
           void shared.closed.then(() => {
-            if (this.open.get(target.id) === opened) this.open.delete(target.id)
+            if (open.get(target.id) === opened) open.delete(target.id)
           })
         },
         () => {
-          if (this.open.get(target.id) === opened) this.open.delete(target.id)
+          if (open.get(target.id) === opened) open.delete(target.id)
         },
       )
     }
@@ -237,12 +254,16 @@ export class OnwardConnections {
       entry.users--
       throw error
     }
+    let kept = false
     try {
-      return await body(shared.client)
+      const answer = await body(shared.client)
+      kept = keep?.(answer) === true
+      return answer
     } finally {
+      if (keep != null) shared.kept = kept
       entry.users--
-      if (entry.users === 0 && !shared.keep) {
-        if (this.open.get(target.id) === entry) this.open.delete(target.id)
+      if (entry.users === 0 && !shared.link && !shared.kept) {
+        if (open.get(target.id) === entry) open.delete(target.id)
         this.release(shared.client, entry.handle)
       }
     }
@@ -270,21 +291,24 @@ export class OnwardConnections {
 
   /** Whether a machine has an open (or opening) connection. */
   has(id: string): boolean {
-    return this.open.has(id)
+    return this.open.has(id) || this.visits.has(id)
   }
 
-  /** Ends a machine's connection, for its teardown. */
+  /** Ends a machine's connections, for its teardown. */
   close(id: string): void {
-    const entry = this.open.get(id)
-    if (entry == null) return
-    this.open.delete(id)
-    end(entry.handle)
+    for (const open of [this.open, this.visits]) {
+      const entry = open.get(id)
+      if (entry == null) continue
+      open.delete(id)
+      end(entry.handle)
+    }
   }
 
   /** Ends every connection and opens no other: the master is stopping. */
   closeAll(): void {
     this.closed = true
-    for (const id of [...this.open.keys()]) this.close(id)
+    for (const id of [...this.open.keys(), ...this.visits.keys()])
+      this.close(id)
     for (const handle of this.lingering) end(handle)
   }
 }

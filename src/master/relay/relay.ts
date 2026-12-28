@@ -80,23 +80,54 @@ export interface SshRelayOptions {
  */
 export class SshRelay {
   private readonly live = new Set<Live>()
+  /** When a client's session last opened or carried a byte, by machine. */
+  private readonly traffic = new Map<string, number>()
   private readonly listener = (entity: string): void => {
     if (entity === 'key' || entity === 'account') this.recheck()
   }
-  private readonly destroying = (id: string): void => {
+  private readonly held = (id: string): void => {
     for (const live of [...this.live])
       if (live.record.machine === id) this.end(live)
+  }
+  private readonly destroying = (id: string): void => {
+    this.held(id)
+    this.traffic.delete(id)
   }
 
   constructor(private readonly options: SshRelayOptions) {
     options.database.listeners.add(this.listener)
     options.machines.on('destroying', this.destroying)
     // A snapshot or restore that holds a machine ends its sessions too.
-    options.machines.on('held', this.destroying)
+    options.machines.on('held', this.held)
   }
 
   private now(): number {
     return this.options.database.now()
+  }
+
+  /**
+   * When a client's session on a machine last opened, or carried a byte
+   * either way in a shell, a command, sftp or a forwarded channel; undefined
+   * when none has since the master started. SSH's own keepalives, the
+   * master's own connection and the mesh's links do not count.
+   */
+  trafficAt(machine: string): number | undefined {
+    return this.traffic.get(machine)
+  }
+
+  /** Counts a session's bytes, and when they passed. */
+  private carried(
+    live: Live,
+    way: 'bytesIn' | 'bytesOut',
+    bytes: number,
+  ): void {
+    live.record[way] += bytes
+    this.active(live)
+  }
+
+  private active(live: Live): void {
+    // What a session being ended still delivers is not use.
+    if (!live.ended) this.traffic.set(live.record.machine, this.now())
   }
 
   /**
@@ -300,6 +331,7 @@ export class SshRelay {
         ended: false,
       }
       this.live.add(live)
+      this.active(live)
       try {
         this.options.records.sessionStart({ ...live.record })
       } catch (error) {
@@ -479,11 +511,11 @@ export class SshRelay {
               live.record.forwards.push(forward)
               local.on('data', (chunk: Buffer) => {
                 forward.bytes += chunk.length
-                live.record.bytesIn += chunk.length
+                this.carried(live, 'bytesIn', chunk.length)
               })
               remote.on('data', (chunk: Buffer) => {
                 forward.bytes += chunk.length
-                live.record.bytesOut += chunk.length
+                this.carried(live, 'bytesOut', chunk.length)
               })
               local.pipe(remote).on('error', () => undefined)
               remote.pipe(local).on('error', () => undefined)
@@ -506,13 +538,13 @@ export class SshRelay {
     onward: ClientChannel,
   ): void {
     server.on('data', (chunk: Buffer) => {
-      live.record.bytesIn += chunk.length
+      this.carried(live, 'bytesIn', chunk.length)
     })
     onward.on('data', (chunk: Buffer) => {
-      live.record.bytesOut += chunk.length
+      this.carried(live, 'bytesOut', chunk.length)
     })
     onward.stderr.on('data', (chunk: Buffer) => {
-      live.record.bytesOut += chunk.length
+      this.carried(live, 'bytesOut', chunk.length)
     })
     server.pipe(onward).on('error', () => undefined)
     onward.pipe(server, { end: false })
@@ -582,7 +614,7 @@ export class SshRelay {
   stop(): void {
     this.options.database.listeners.delete(this.listener)
     this.options.machines.off('destroying', this.destroying)
-    this.options.machines.off('held', this.destroying)
+    this.options.machines.off('held', this.held)
     for (const live of [...this.live]) this.end(live)
   }
 }

@@ -185,6 +185,14 @@ export interface Pool {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** A tester pool's: a test machine idle this many minutes is destroyed. Absent on macOS, as the two limits are. */
+  testerIdleMinutes?: number
+  /** A tester pool's: a test machine up this many hours is destroyed, even in use. */
+  testerMaxHours?: number
+  /** A tester pool's: idle is an average CPU below this percent of the whole machine. */
+  testerCpuPercent?: number
+  /** A tester pool's: idle is sending fewer kilobits a second than this. */
+  testerSentKbps?: number
   /** A VM host pool's vCPUs, memory and disk (`account` is `host:<fingerprint>`). */
   cpus?: number
   memoryGb?: number
@@ -280,6 +288,11 @@ export interface PoolRequest {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** For a pool labelled `tester` alone; one left out keeps its stored value, else takes 30, 8, 0.5 or 2. */
+  testerIdleMinutes?: number
+  testerMaxHours?: number
+  testerCpuPercent?: number
+  testerSentKbps?: number
   /** A VM host pool's (`account` is `host:<fingerprint>`): its VMs' vCPUs, memory and disk. */
   cpus?: number
   memoryGb?: number
@@ -399,6 +412,10 @@ export const asPool = asObject<Pool>({
   slots: asNumber,
   ttlMinutes: asNumber,
   maxHoursPerNode: asNumber,
+  testerIdleMinutes: asOptional(asNumber),
+  testerMaxHours: asOptional(asNumber),
+  testerCpuPercent: asOptional(asNumber),
+  testerSentKbps: asOptional(asNumber),
   cpus: asOptional(asNumber),
   memoryGb: asOptional(asNumber),
   diskGb: asOptional(asNumber),

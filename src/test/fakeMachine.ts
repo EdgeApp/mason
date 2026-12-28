@@ -189,6 +189,16 @@ export class FakeMachine {
     if (this.pinned != null) this.pinned.hostKey = sshKeyPair().private
   }
 
+  /** How many connections are open. */
+  get open(): number {
+    return this.sockets.size
+  }
+
+  /** Answers nothing more on the open connections and leaves them open, as a hard reset does. */
+  freeze(): void {
+    for (const socket of this.sockets) socket.removeAllListeners('data')
+  }
+
   /** Ends every open connection. */
   drop(): void {
     for (const socket of this.sockets) socket.destroy()
