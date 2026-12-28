@@ -28,8 +28,8 @@ import {
   type WithdrawnBrowsers,
 } from '../../../shared/api/testDevices.js'
 import { relativeTime } from '../../../shared/format.js'
-import type { ApiError } from '../../api/client.js'
 import { useApi } from '../../api/context.js'
+import { lastingFailure, pollDelay } from '../../hooks/usePolled.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Button } from '../../ui/Button.js'
 import { Chip } from '../../ui/Chip.js'
@@ -138,23 +138,6 @@ function checkedLine(probe: BrowserProbe | null): JSX.Element | null {
     </p>
   )
 }
-
-/** The longest wait between reads of a busy block whose reads fail. */
-export const MAX_BROWSERS_BACKOFF_MS = 30_000
-
-/**
- * Whether a failed read is one asking again cannot change: a 4xx, such as
- * the node removed (404) or the viewer's role taken away (403).
- */
-export const lastingFailure = (error: ApiError | undefined): boolean =>
-  error != null && error.status >= 400 && error.status < 500
-
-/**
- * The wait before the next read of a polled view after `failures` reads in
- * a row failed: `base`, doubled per failure up to MAX_BROWSERS_BACKOFF_MS.
- */
-export const pollDelay = (base: number, failures: number): number =>
-  Math.min(base * 2 ** failures, MAX_BROWSERS_BACKOFF_MS)
 
 /** The wait before a busy block's next read: `pollDelay` from `settling.ms`. */
 export const browsersPollDelay = (failures: number): number =>

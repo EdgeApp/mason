@@ -50,20 +50,25 @@ export function LargeSheet({
   )
 }
 
-/** A titled group of fields in a sheet: a fieldset with an eyebrow legend. */
+/** A titled group of fields in a sheet: a fieldset with an eyebrow legend, or a headline one. */
 export function FormSection({
   legend,
   children,
   grid = true,
+  headline = false,
 }: {
   legend: ReactNode
   children: ReactNode
   /** Lay the fields out in the section's responsive grid (default). */
   grid?: boolean
+  /** The legend as a headline: for a sheet whose groups are its only headings. */
+  headline?: boolean
 }): JSX.Element {
   return (
     <fieldset className="m-formsection">
-      <legend className="m-t-eyebrow">{legend}</legend>
+      <legend className={headline ? 'm-t-headline' : 'm-t-eyebrow'}>
+        {legend}
+      </legend>
       {grid ? <div className="m-formsection__grid">{children}</div> : children}
     </fieldset>
   )

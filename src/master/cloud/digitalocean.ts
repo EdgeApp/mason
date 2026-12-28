@@ -118,6 +118,9 @@ export class ProviderError extends Error {
   }
 }
 
+/** A machine its provider answers has failed for good, not a read of it that failed. */
+export class MachineFailed extends ProviderError {}
+
 /**
  * How long a 429 or 503 asks to wait: `Retry-After` (delta-seconds or an
  * HTTP date), else, on a 429 whose `ratelimit-remaining` is 0 (the hourly
@@ -158,6 +161,15 @@ export interface Catalog {
   images: Array<{ slug: string; name: string }>
 }
 
+/** What one of a provider's sizes costs and is; a provider that does not say how large it is leaves that out. */
+export interface SizeFacts {
+  /** Dollars per hour. */
+  priceHourly: number
+  cores?: number
+  memoryGb?: number
+  diskGb?: number
+}
+
 export interface CloudProvider {
   /** False for a provider that keeps no snapshots; machines are then simply destroyed. */
   readonly supportsSnapshots?: boolean
@@ -184,6 +196,11 @@ export interface CloudProvider {
   deleteSnapshot(id: string): Promise<void>
   /** A size's price in dollars per hour. */
   priceHourly(size: string): Promise<number>
+  /**
+   * Reads every size's price and shape now, by slug, in one call; what
+   * `priceHourly` answers from then on.
+   */
+  sizeFacts?(): Promise<Map<string, SizeFacts>>
   /** Ensures a firewall that admits each rule's TCP port only from its sources, to machines tagged `tag`. */
   firewall(name: string, rules: FirewallRule[], tag: string): Promise<void>
   /** Deletes a firewall by name; a missing one is not an error. */
@@ -789,16 +806,41 @@ export class DigitalOcean implements CloudProvider {
     return digitalOceanPlatforms(await this.catalogPages())
   }
 
+  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+    const { sizes } = await this.call<{
+      sizes: Array<{
+        slug: string
+        price_hourly: number
+        vcpus: number
+        memory: number
+        disk: number
+      }>
+    }>('GET', '/sizes?per_page=200')
+    // A size no longer listed keeps its price: a machine of it may have run
+    // this month.
+    this.prices = new Map([
+      ...(this.prices ?? []),
+      ...sizes.map((entry): [string, number] => [
+        entry.slug,
+        entry.price_hourly,
+      ]),
+    ])
+    return new Map(
+      sizes.map((entry) => [
+        entry.slug,
+        {
+          priceHourly: entry.price_hourly,
+          cores: entry.vcpus,
+          memoryGb: entry.memory / 1024,
+          diskGb: entry.disk,
+        },
+      ]),
+    )
+  }
+
   async priceHourly(size: string): Promise<number> {
-    if (this.prices == null) {
-      const { sizes } = await this.call<{
-        sizes: Array<{ slug: string; price_hourly: number }>
-      }>('GET', '/sizes?per_page=200')
-      this.prices = new Map(
-        sizes.map((entry) => [entry.slug, entry.price_hourly]),
-      )
-    }
-    const price = this.prices.get(size)
+    if (this.prices == null) await this.sizeFacts()
+    const price = this.prices?.get(size)
     if (price == null)
       throw new ProviderError(`DigitalOcean has no size ${size}`, 'other')
     return price

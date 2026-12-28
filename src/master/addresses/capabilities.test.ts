@@ -18,12 +18,14 @@ import {
   type MachineProvider,
   type PlatformCatalog,
   type PlatformOffer,
+  type TesterPool,
 } from '../machines/providers.js'
 import { localOperator } from '../roles.js'
 import { Settings } from '../settings.js'
 import { withAddressPairs } from './capabilities.js'
 import { AddressPairs } from './pairs.js'
 import { addressPairsArea } from './settings.js'
+import { cloudPool } from '../../test/testerPools.js'
 
 const root = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'caps-'))
@@ -85,11 +87,14 @@ class Inner {
   }
 }
 
+/** Every region the inner provider offers, in its one size. */
+const POOLS = [cloudPool('nyc3'), cloudPool('sfo3', { region: 'sfo3' })]
+
 const flags = async (
   provider: MachineProvider,
 ): Promise<Record<string, string>> =>
   Object.fromEntries(
-    (await provider.platforms()).offers.map((entry) => [
+    (await provider.platforms(POOLS)).offers.map((entry) => [
       entry.region,
       (['publicIp', 'addressPair', 'snapshot'] as const)
         .filter((flag) => entry.capabilities[flag])
@@ -158,7 +163,7 @@ describe('Address-pair capabilities', () => {
       nyc3: 'publicIp snapshot',
       sfo3: 'publicIp snapshot',
     })
-    assert.equal((await a.platforms()).skipped, 2)
+    assert.equal((await a.platforms(POOLS)).skipped, 2)
     // A pair that is invalid does not count; a held or outside one does.
     pairs.markOutside('pair-1.example.com', '999', localOperator)
     pairs.markInvalid('pair-2.example.com', 'the reserved IP is gone')
@@ -238,7 +243,8 @@ describe('Address-pair capabilities', () => {
     const options = {
       fixture: (): MachineProvider => fixture,
       accounts: (): CloudAccount[] => [account('do-a'), account('do-b')],
-      setting: (): undefined => undefined,
+      testerPools: (): TesterPool[] =>
+        ['do-a', 'do-b'].map((id) => cloudPool(id, { account: id })),
       providerOf: cloudOf,
     }
     const wrapped: string[] = []

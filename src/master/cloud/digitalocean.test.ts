@@ -765,6 +765,18 @@ describe('DigitalOcean provider', () => {
   it('U11.7 prices sizes and keeps one firewall for the link port', async () => {
     assert.equal(await provider.priceHourly('s-1vcpu-1gb'), 0.00893)
     await assert.rejects(provider.priceHourly('huge'), /no size huge/)
+    const reads = (): number =>
+      api.requests.filter((request) => request.path.startsWith('/v2/sizes'))
+        .length
+    const before = reads()
+    assert.deepEqual((await provider.sizeFacts()).get('s-1vcpu-1gb'), {
+      priceHourly: 0.00893,
+      cores: 1,
+      memoryGb: 1,
+      diskGb: 25,
+    })
+    assert.equal(await provider.priceHourly('s-1vcpu-1gb'), 0.00893)
+    assert.equal(reads(), before + 1)
     await provider.firewall(
       'mason-pools',
       [{ port: 9310, sources: ['203.0.113.7'] }],

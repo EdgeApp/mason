@@ -84,3 +84,88 @@
 .m-nodes__total {
   margin-bottom: 0;
 }
+/* The Cloud pools card's sections, one per provider: its heading, its pools
+   without rules between them, and its spend. */
+.m-nodes__provider {
+  border-top: 1px solid var(--m-border-subtle);
+  padding-bottom: var(--m-space-3);
+}
+.m-nodes__providername {
+  flex: 1 1 12rem;
+}
+.m-nodes__pools {
+  padding-top: var(--m-space-2);
+}
+.m-nodes__pools .m-list__row {
+  border-top: 0;
+}
+.m-nodes__none,
+.m-nodes__spendpad {
+  margin: 0;
+  padding: var(--m-space-3) var(--m-space-6);
+}
+.m-nodes__free,
+.m-nodes__spend {
+  margin: 0;
+  border-radius: var(--m-radius-lg);
+  background: var(--m-surface-sunken);
+}
+.m-nodes__free {
+  padding: var(--m-space-3) var(--m-space-4);
+}
+.m-nodes__spend {
+  --m-gap: var(--m-space-3);
+  padding: var(--m-space-4);
+}
+/* A label and an amount at the two ends of a line, one under the other when they do not fit. */
+.m-nodes__sums {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--m-space-1) var(--m-space-4);
+}
+.m-nodes__sum {
+  font-variant-numeric: tabular-nums;
+}
+.m-nodes__shares {
+  list-style: none;
+  margin: 0 calc(-1 * var(--m-space-3));
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr));
+  gap: var(--m-space-1);
+}
+/* With no type, or closed, the types and the details leave no gap. */
+.m-nodes__spend > :is(.m-grow, .m-resize) {
+  margin-top: calc(-1 * var(--m-gap));
+}
+.m-nodes__spend .m-swap:not(:empty) {
+  padding-top: var(--m-gap);
+}
+.m-nodes__details {
+  list-style: none;
+  margin: 0;
+  padding: var(--m-space-3) 0 0;
+  border-top: 1px solid var(--m-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--m-space-2);
+  font-size: 0.8125rem;
+}
+.m-nodes__details > li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--m-space-4);
+}
+.m-nodes__details .m-nodes__sum {
+  flex: none;
+}
+@container main (max-width: 37.49rem) {
+  .m-nodes__none,
+  .m-nodes__spendpad {
+    padding-left: var(--m-space-5);
+    padding-right: var(--m-space-5);
+  }
+}

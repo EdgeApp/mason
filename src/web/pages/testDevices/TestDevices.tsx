@@ -1,6 +1,6 @@
 // `/test-devices`, on the master and the host: the devices the cluster
-// shares, and on the master each node's device configuration. Its tabs come
-// from `testDevicesTabs` (tabs.ts), filtered by node and permission, as the
+// shares, and on the master each node's device configuration and the test
+// VMs running. Its tabs come from `testDevicesTabs` (tabs.ts), filtered by node and permission, as the
 // project page's link tabs with `?tab=<id>`, which keep the `device` and
 // `node` filters; an unknown or hidden tab shows the first one.
 import type { JSX } from 'react'
@@ -30,7 +30,7 @@ export function TestDevicesPage(): JSX.Element {
     <Page
       crumbs={[{ label: 'Test devices' }]}
       title="Test devices"
-      description="The phones, tablets and screens the cluster shares: who holds each, and what is reserved next."
+      description="The phones, tablets, screens and VMs the cluster shares: who holds each, and what is reserved next."
     >
       {tabs.length > 1 && (
         <nav className="m-tabs" aria-label="Test devices">

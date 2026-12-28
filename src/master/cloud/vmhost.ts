@@ -36,6 +36,20 @@ export interface LocalSize {
 export const localSize = (size: LocalSize): string =>
   `${size.cpus}c-${size.memoryGb}g-${size.diskGb}d`
 
+/** The tag on a master's pool machines, and the start of their names on a VM host. */
+export const poolTag = (masterId: string): string => `mason-pool-${masterId}`
+
+/** The name of a pool machine's VM on a VM host, by its `cloud_machines` id. */
+export const poolVmName = (
+  masterId: string,
+  pool: string,
+  id: number,
+): string => `${poolTag(masterId)}-${pool}-${id}`
+
+/** The name of a test machine's VM on a VM host, by its `tm-…` id; without one, what they all start with. */
+export const testVmName = (masterId: string, id = ''): string =>
+  `mason-${masterId}-${id}`
+
 export function parseLocalSize(size: string): LocalSize | undefined {
   const match = /^(\d{1,4})c-(\d{1,5})g-(\d{1,6})d$/.exec(size)
   return match == null

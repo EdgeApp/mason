@@ -1317,6 +1317,19 @@ export class AddressPairs implements MachineAddresses {
     return row == null ? undefined : { name: row.name, ip: row.ip }
   }
 
+  /** The pair each machine holds, pending or assigned, by machine id, in one query. */
+  openPairs(): Map<string, { name: string; ip: string }> {
+    return new Map(
+      (
+        this.db
+          .prepare(
+            "SELECT machine,name,ip FROM address_assignments WHERE machine IS NOT NULL AND state IN ('pending','assigned')",
+          )
+          .all() as Array<{ machine: string; name: string; ip: string }>
+      ).map(({ machine, name, ip }) => [machine, { name, ip }]),
+    )
+  }
+
   /**
    * Records that a pair's address is gone (DigitalOcean no longer has its
    * reserved IP, or its host no longer lists it): the pair

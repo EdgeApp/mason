@@ -17,7 +17,7 @@ import type { EngineEvent } from '../../node/engine.js'
 import {
   monthEnd,
   monthStart,
-  type SpendRow,
+  type ChargedRow,
   type SpendSource,
 } from '../machines/spend.js'
 
@@ -183,6 +183,7 @@ export interface DeviceFarmSpendRow {
   /** The lease holder (`account:<id>` or `key:<id>`), or `deviceFarm` when not known: a session's spend is still Device Farm's. */
   owner: string
   account: string
+  category: 'deviceFarm'
   dollars: number
   minutes: number
 }
@@ -252,6 +253,7 @@ export function deviceFarmSpend(
         kind: 'deviceFarm',
         owner: row.holder ?? 'deviceFarm',
         account: row.account,
+        category: 'deviceFarm',
         ...cost(row, at, sessionMinutes(row.account)),
       }))
     },
@@ -895,7 +897,7 @@ export class DeviceFarm {
             'SELECT 1 FROM device_farm_sessions WHERE started_at>=? LIMIT 1',
           )
           .get(start) != null,
-      rows: async (start, end): Promise<SpendRow[]> =>
+      rows: async (start, end): Promise<ChargedRow[]> =>
         await Promise.resolve(
           deviceFarmSpend(this.options.db, () => end, this.sessionMinutes).rows(
             start,
@@ -920,6 +922,7 @@ export class DeviceFarm {
     const setting = this.options.setting()
     return {
       ...spend.month(start, end),
+      ...(setting.account == null ? {} : { account: setting.account }),
       byAccount: Object.fromEntries(
         Object.entries(spend.byAccount(start, end)).map(([id, month]) => [
           id,

@@ -9,7 +9,7 @@ import { openTunnel, type GatewayAccess } from '../../link/sshGateway.js'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeNoMac, sshKeyPair } from '../../test/fakeNoMac.js'
-import { ProviderError } from './digitalocean.js'
+import { MachineFailed, ProviderError } from './digitalocean.js'
 import { NoMac, NOMAC_PARALLEL_DRIVE } from './nomac.js'
 import { nomacLimits } from './pools.js'
 
@@ -120,6 +120,10 @@ describe('NoMac Macs', function () {
     assert.equal(await nomac.get('ses_none'), undefined)
     assert.deepEqual(await nomac.list(), [])
     assert.equal(await nomac.priceHourly(), 0.8)
+    assert.deepEqual(
+      [...(await nomac.sizeFacts())],
+      [['standard', { priceHourly: 0.8 }]],
+    )
   })
 
   it('U7.7 a failing setup is an error naming its exit code', async () => {
@@ -301,7 +305,7 @@ describe('NoMac Macs', function () {
     await assert.rejects(
       nomac.get(made.id),
       (error: unknown) =>
-        error instanceof ProviderError &&
+        error instanceof MachineFailed &&
         error.kind === 'capacity' &&
         error.code === 'capacity_unavailable',
     )

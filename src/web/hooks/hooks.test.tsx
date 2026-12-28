@@ -14,6 +14,7 @@ import {
   useAppearance,
 } from './useAppearance.js'
 import { NARROW, useMedia, useTier, WIDE } from './useMedia.js'
+import { pollDelay, usePolled } from './usePolled.js'
 import { useResource } from './useResource.js'
 
 afterEach(() => {
@@ -299,6 +300,138 @@ describe('Reads through the typed client', () => {
     assert.equal(text('count'), '-')
     await act(async () => releaseTwo())
     await until(() => text('count') === '3', 'two')
+  })
+
+  describe('U21 usePolled', () => {
+    function Polled({ active }: { active?: boolean }): JSX.Element {
+      const { data, error } = usePolled('/api/v2/count', asCount, {
+        everyMs: 20,
+        ...(active == null ? {} : { active: (): boolean => active }),
+      })
+      return (
+        <>
+          <p data-testid="count">{data?.count ?? '-'}</p>
+          <p data-testid="error">{error?.message ?? ''}</p>
+        </>
+      )
+    }
+    const wait = async (ms: number): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, ms))
+      })
+    }
+    const hide = async (hidden: boolean): Promise<void> => {
+      if (hidden)
+        Object.defineProperty(document, 'hidden', {
+          configurable: true,
+          get: () => true,
+        })
+      else delete (document as { hidden?: boolean }).hidden
+      await act(async () => {
+        document.dispatchEvent(new window.Event('visibilitychange'))
+      })
+    }
+
+    it('starts the next read only once the last has landed', async () => {
+      let release: () => void = () => undefined
+      let count = 0
+      const node = fakeNode({
+        '/api/v2/count': async () => {
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          return new Response(JSON.stringify({ count: ++count }))
+        },
+      })
+      mount(node, <Polled />)
+      await wait(100)
+      assert.equal(node.requests.length, 1, 'a slow answer is waited for')
+      await act(async () => release())
+      await until(() => text('count') === '1', 'the first answer')
+      await until(() => node.requests.length === 2, 'the next read')
+      await wait(60)
+      assert.equal(node.requests.length, 2)
+    })
+
+    it('keeps reading when an answer lands before its loading state is drawn', async () => {
+      let count = 0
+      const node = fakeNode({
+        '/api/v2/count': () => new Response(JSON.stringify({ count: ++count })),
+      })
+      mount(node, <Polled />)
+      await until(() => text('count') === '1', 'the first answer')
+      // Off `act`, React draws in a later task, and these answers land first:
+      // a read's start and its answer are drawn as one, as on a busy page.
+      const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+      const acting = env.IS_REACT_ACT_ENVIRONMENT
+      env.IS_REACT_ACT_ENVIRONMENT = false
+      try {
+        const deadline = Date.now() + 2000
+        while (count < 6 && Date.now() < deadline)
+          await new Promise((resolve) => setTimeout(resolve, 10))
+      } finally {
+        env.IS_REACT_ACT_ENVIRONMENT = acting
+      }
+      assert.equal(count >= 6, true, `${count} reads`)
+    })
+
+    it('backs off while reads fail, keeping the answer, and stops on a 4xx', async () => {
+      assert.deepEqual(
+        [0, 1, 2, 3, 10].map((failures) => pollDelay(5_000, failures)),
+        [5_000, 10_000, 20_000, 30_000, 30_000],
+      )
+      const at: number[] = []
+      let status = 200
+      const node = fakeNode({
+        '/api/v2/count': () => {
+          at.push(performance.now())
+          return new Response(
+            JSON.stringify(status === 200 ? { count: 7 } : { error: 'No' }),
+            { status },
+          )
+        },
+      })
+      mount(node, <Polled />)
+      await until(() => text('count') === '7', 'an answer')
+      status = 503
+      await until(() => text('error') === 'No', 'a failure')
+      const failed = at.length
+      await until(() => at.length >= failed + 3, 'three more')
+      assert(at[failed + 2]! - at[failed + 1]! >= 75, 'the wait doubles')
+      assert.equal(text('count'), '7')
+      status = 404
+      const before = at.length
+      await until(() => at.length === before + 1, 'the 4xx')
+      await wait(200)
+      assert.equal(at.length, before + 1)
+    })
+
+    it('reads nothing while hidden or not active, and once when it shows again', async () => {
+      const node = fakeNode({ '/api/v2/count': { count: 1 } })
+      mount(node, <Polled />)
+      await until(() => node.requests.length >= 3, 'polling')
+      try {
+        await hide(true)
+        await wait(40)
+        const before = node.requests.length
+        await wait(100)
+        assert.equal(node.requests.length, before)
+        cleanup()
+        const idle = fakeNode({ '/api/v2/count': { count: 1 } })
+        await hide(false)
+        mount(idle, <Polled active={false} />)
+        await wait(80)
+        assert.equal(idle.requests.length, 1, 'not active: one read')
+        await hide(true)
+        await wait(40)
+        assert.equal(idle.requests.length, 1)
+        await hide(false)
+        await wait(80)
+        assert.equal(idle.requests.length, 2, 'one when shown')
+      } finally {
+        await hide(false)
+      }
+    })
   })
 
   it('needs an ApiProvider', () => {

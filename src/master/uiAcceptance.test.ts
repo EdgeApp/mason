@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -37,15 +38,22 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import {
   fakeEngineBinary,
+  fakeEngineRequests,
+  sendFakeFrontEvent,
   setFakeAdminListing,
   setFakeBrowsers,
   setFakeCapturePermission,
+  setFakeFrontLeases,
+  setFakeFrontListing,
+  type FakeFrontLease,
 } from '../test/fakeEngine.js'
 import {
   connectMason,
   type MasonDaemon as Daemon,
 } from '../test/masonBrowser.js'
+import { testerRig } from '../test/testerRig.js'
 import type { NodeRecord } from './nodes.js'
+import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -4061,7 +4069,11 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await masterSignIn(tester, 'tess', PASSWORDS.tess!)
       await tester.visible('Install apps')
       await tester.open('/test-devices')
-      await tester.visible('No shared devices')
+      await holds(
+        tester,
+        "document.querySelector('.m-card[aria-label=Devices]') != null",
+        'Devices',
+      )
       await holds(
         tester,
         'document.querySelector(\'nav[aria-label="Test devices"]\') == null && document.querySelector(\'[data-device^="n8-1@"]\') == null',
@@ -4070,7 +4082,11 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       note('tester: Devices only; n8-1 not listed before sharing')
       // A tester asking for Nodes gets Devices.
       await tester.open('/test-devices?tab=nodes')
-      await tester.visible('No shared devices')
+      await holds(
+        tester,
+        "document.querySelector('.m-card[aria-label=Devices]') != null",
+        'Devices',
+      )
       await holds(
         tester,
         "!document.body.textContent.includes('Found on')",
@@ -4755,6 +4771,24 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     const next = () => requestAnimationFrame(() => setTimeout(read, 0))
     next()
   `
+  /** Opens a provider's Add a pool, whose sheet carries the button's own name. */
+  const addPool = async (b: Browser, name: string): Promise<void> => {
+    await b.script(
+      `document.querySelector('button[aria-label="Add a pool on ${name}"]').click()`,
+    )
+    await holds(
+      b,
+      `document.querySelector('.m-largesheet')?.textContent.includes('Add a pool on ${name}')`,
+      `${name}'s pool sheet`,
+    )
+  }
+  const sheetGone = async (b: Browser): Promise<void> => {
+    await holds(
+      b,
+      "document.querySelector('.m-largesheet') == null",
+      'the sheet closed',
+    )
+  }
   type N14Frame = Record<string, number>
   /** The frames strictly between a series' first and last value: it moved over several frames, never in one. */
   const n14MovesSmoothly = (
@@ -4997,15 +5031,14 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       shutCatalog()
       await b.open('/nodes')
       await b.visible('^Nodes$')
-      await press(b, 'Add a pool on DigitalOcean')
-      await b.visible('^Add a pool on DigitalOcean$')
+      await addPool(b, 'DigitalOcean')
       await holds(
         b,
         "document.querySelector('.m-largesheet')?.textContent.includes('Reading the regions')",
         'the text fields while the catalog is held',
       )
       await new Promise((resolve) => setTimeout(resolve, 600))
-      const machineResize = `[...document.querySelectorAll('.m-resize')].find((e) => e.querySelector(':scope > .m-formsection > legend')?.textContent === 'Machine')`
+      const machineResize = `[...document.querySelectorAll('.m-resize')].find((e) => e.querySelector(':scope > * > .m-formsection > legend')?.textContent === 'Machine')`
       const poolReads = {
         machine: `${machineResize}.getBoundingClientRect().height`,
         capacity: `[...document.querySelectorAll('.m-formsection')].find((e) => e.querySelector('legend')?.textContent === 'Capacity and retirement').getBoundingClientRect().top`,
@@ -5035,13 +5068,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await holds(
         b,
-        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
+        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
         'Type cloud, Labels builder, the help naming both, no warning',
       )
       await new Promise((resolve) => setTimeout(resolve, 400))
       await b.shot('pool-sheet-after.png')
       await press(b, 'Cancel', '.m-largesheet')
-      await b.gone('^Add a pool on DigitalOcean$')
+      await sheetGone(b)
       // The permanent node sheet on do-node, its first read held.
       shutCatalog()
       await press(b, 'Create a node on DO nodes')
@@ -5107,6 +5140,913 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       }
       for (const id of accounts)
         await master.cloudAccounts.remove(localOperator, id)
+    }
+  })
+
+  /** The newest recording `name` (.mp4) under the daemon's output, copied to the artifacts as `file`. */
+  const keepRecording = (name: string, file: string): void => {
+    const output = path.join(realpathSync(parent!), 'mason-output')
+    const newest = readdirSync(output, { recursive: true, encoding: 'utf8' })
+      // A name recorded before gets a number: n17-pool-count-2.mp4.
+      .filter((entry) =>
+        new RegExp(`^${name}(-\\d+)?\\.mp4$`).test(path.basename(entry)),
+      )
+      .map((entry) => path.join(output, entry))
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
+    if (newest == null) throw new Error(`no recording ${name}.mp4`)
+    copyFileSync(newest, path.join(artifacts!, file))
+  }
+
+  it('N17 a pool labelled tester on Nodes: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
+    const rig = await testerRig(path.join(root, 'n17'))
+    const { c: n17 } = rig
+    const master = n17.master.master!
+    const pages: Browser[] = []
+    try {
+      const p = clientParameters(
+        Buffer.from('n17-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const droplets = (
+        name: string,
+        size: string,
+        maxNodes: number,
+      ): Json => ({
+        name,
+        type: 'linux',
+        account: 'do',
+        region: 'nyc3',
+        size,
+        image: 'ubuntu-24-04-x64',
+        labels: ['builder'],
+        maxNodes,
+      })
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          droplets('linux-large', 's-16vcpu-32gb', 2),
+          droplets('linux-cloud', 's-4vcpu-8gb', 3),
+          {
+            name: 'proxmox-tests',
+            type: 'pve',
+            account: rig.hostAccount,
+            image: '9000',
+            cpus: 4,
+            memoryGb: 18,
+            diskGb: 40,
+            labels: ['tester'],
+            maxNodes: 2,
+          },
+        ],
+      })
+      trust(n17.master)
+      const wide = await browser('mason-n17', n17.master, '1440x900', {
+        scale: 2,
+      })
+      pages.push(wide)
+      await masterSignIn(wide, 'ada', PASSWORDS.paul!)
+      await holds(wide, "location.pathname !== '/sign-in'", 'signed in')
+      await wide.open('/nodes')
+      const row = (name: string): string =>
+        `document.querySelector('[data-pool="${name}"]')`
+      // The capacity line; the one above it, in monospace, names the labels.
+      const LINE = '.m-resize > .m-swap > .m-list__sub:not(.m-t-mono-sm)'
+      const says = (name: string): string =>
+        `(${row(name)}?.querySelector('${LINE}')?.textContent.replace(/\\s+/g, ' ').trim() ?? '')`
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const WORK =
+        '1 stage at a time · retire after 60 idle minutes or 24 hours'
+      // The prices arrive with the master's first read of them.
+      await holds(
+        wide,
+        `${says('linux-cloud')} === '0 of at most 3 machines · ${WORK} · $0.0714 an hour each'`,
+        'the build pool’s line and price',
+      )
+      await holds(
+        wide,
+        `${says('proxmox-tests')} === '0 build and 0 test of at most 2 machines · Free'`,
+        'the tester pool’s line',
+      )
+      // 1. The Labels help says what tester does; the label is added there.
+      // The rows are in view first, so the recording below shows them.
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await wide.script(
+        `${row('linux-cloud')}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
+      )
+      const help = 'one labelled tester serves test machines'
+      await holds(
+        wide,
+        `document.querySelector('.m-largesheet')?.textContent.includes('${help}') && document.querySelector('.m-largesheet .m-resize[data-resizing]') == null`,
+        'the Labels help',
+      )
+      await wide.script(
+        `[...document.querySelectorAll('.m-largesheet input')].find((e) => e.value === 'builder').id = 'n17-labels'; document.getElementById('n17-labels').scrollIntoView({ block: 'center' })`,
+      )
+      await wide.shot('pool-sheet-labels-after.png')
+      await fill(wide, '#n17-labels', 'builder, tester')
+      const reads = {
+        opacity: `100 * getComputedStyle(${row('linux-cloud')}.querySelector('${LINE}').parentElement).opacity`,
+        counts: `${says('linux-cloud')}.includes(' build and ') ? 1 : 0`,
+        below: `${row('proxmox-tests')}.getBoundingClientRect().top - ${row('linux-cloud')}.getBoundingClientRect().top`,
+      }
+      // Bringing the field into view may have moved the page behind the sheet.
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await wide.command('startRecording', 'n17-pool-count')
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      await wide.script(n14SampleScript(reads, 4000))
+      await press(wide, 'Save', '.m-largesheet')
+      await holds(
+        wide,
+        `${says('linux-cloud')} === '0 build and 0 test of at most 3 machines · ${WORK} · $0.0714 an hour each'`,
+        'the line counting test machines',
+      )
+      await holds(wide, 'window.masonN14.done === true', 'the swap’s frames')
+      const frames = JSON.parse(
+        await value(wide, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      const at = frames.findIndex((frame) => frame.counts === 1)
+      writeFileSync(
+        path.join(root, 'n17-pool-count-frames.log'),
+        frameLog('The label saved: the line swaps', frames, []).join('\n'),
+      )
+      assert(
+        frames.slice(at).filter((f) => f.opacity! > 0 && f.opacity! < 100)
+          .length >= 1 && frames.at(-1)!.opacity === 100,
+        'the new line fades in',
+      )
+      // Labelled by someone else, a row in plain view swaps its line too, and back.
+      const large = droplets('linux-large', 's-16vcpu-32gb', 2)
+      for (const [labels, starts] of [
+        [['builder', 'tester'], '0 build and 0 test of at most 2 machines'],
+        [['builder'], '0 of at most 2 machines'],
+      ] as const) {
+        const saved = await n17.api('PUT', '/api/v2/cloud/pools/linux-large', {
+          ...large,
+          labels,
+        })
+        assert.equal(saved.status, 200, saved.text)
+        await holds(
+          wide,
+          `${says('linux-large')}.startsWith('${starts}')`,
+          `linux-large labelled ${labels.join(', ')}`,
+        )
+        await new Promise((resolve) => setTimeout(resolve, 600))
+      }
+      // 2. A test machine made through the API is counted without a reload.
+      await wide.script('window.masonSamePage = true')
+      const make = async (minCores: number): Promise<Json> => {
+        const reply = await n17.api('POST', '/api/v2/test-machines', {
+          platform: { os: 'ubuntu', version: '24.04' },
+          minCores,
+          region: 'nyc3',
+          ttlMinutes: 30,
+          purpose: 'n17',
+        })
+        assert.equal(reply.status, 201, reply.text)
+        return reply.json
+      }
+      const started = Date.now()
+      assert.equal((await make(1)).pool, 'linux-cloud')
+      await holds(
+        wide,
+        `${says('linux-cloud')}.startsWith('0 build and 1 test of at most 3 machines')`,
+        'the test machine counted',
+      )
+      const took = Date.now() - started
+      assert(took < 7_000, `counted after ${took} ms`)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      assert.equal(
+        await value(
+          wide,
+          `(() => { const r = ${row('linux-cloud')}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight ? 'in view' : 'top ' + r.top + ', bottom ' + r.bottom + ', scrolled ' + scrollY })()`,
+        ),
+        'in view',
+        'the recorded row is in view',
+      )
+      await wide.command('stopRecording')
+      keepRecording('n17-pool-count', 'pool-count-motion.mp4')
+      // 3. A build and a second test machine fill it.
+      const run = await n17.api('POST', '/api/v2/runs', {
+        project: 'tests',
+        branch: 'master',
+      })
+      assert.equal(run.status, 202, run.text)
+      await holds(
+        wide,
+        `${says('linux-cloud')}.startsWith('1 build and 1 test')`,
+        'the build machine counted',
+      )
+      assert.equal((await make(1)).pool, 'linux-cloud')
+      await holds(
+        wide,
+        `${says('linux-cloud')}.startsWith('1 build and 2 test of at most 3 machines')`,
+        'the second test machine counted',
+      )
+      await holds(wide, 'window.masonSamePage === true', 'never reloaded')
+      await holds(
+        wide,
+        `${row('linux-cloud')}.querySelector('.m-status')?.textContent.includes('Ready')`,
+        'the build machine ready',
+      )
+      assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await wide.shot('nodes-pools-after.png')
+      // 4. On a phone's width the same line wraps, and nothing scrolls sideways.
+      const narrow = await browser('mason-n17-narrow', n17.master, '390x844')
+      pages.push(narrow)
+      await masterSignIn(narrow, 'ada', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await narrow.open('/nodes')
+      await holds(
+        narrow,
+        `${says('linux-cloud')}.startsWith('1 build and 2 test of at most 3 machines')`,
+        'the narrow line',
+      )
+      assert.equal(await value(narrow, fits), 'true', 'no sideways scroll')
+    } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N18 the Cloud pools card: the budget bar, a section per provider with its pools and spend by type, and a type’s details growing in', async () => {
+    const rig = await testerRig(path.join(root, 'n18'))
+    const { c: n18 } = rig
+    const master = n18.master.master!
+    const pages: Browser[] = []
+    try {
+      const p = clientParameters(
+        Buffer.from('n18-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const droplet = 'dop_v1_' + 'a'.repeat(64)
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: droplet,
+          },
+          {
+            id: 'mac',
+            name: 'NoMac',
+            provider: 'nomac',
+            key: 'nmk_' + 'e'.repeat(40),
+          },
+          {
+            id: 'df',
+            name: 'Amazon',
+            provider: 'aws',
+            key: 'a'.repeat(40),
+            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+            region: 'us-west-2',
+          },
+        ],
+      })
+      const linux = {
+        type: 'linux',
+        account: 'do',
+        region: 'nyc3',
+        size: 's-4vcpu-8gb',
+        image: 'ubuntu-24-04-x64',
+        labels: ['builder', 'tester'],
+        maxNodes: 3,
+      }
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          { ...linux, name: 'linux-cloud' },
+          {
+            ...linux,
+            name: 'web-browsers',
+            size: 's-16vcpu-32gb',
+            type: 'browsers',
+            labels: undefined,
+            maxNodes: 1,
+            browsers: { generic: 2 },
+          },
+          {
+            name: 'macos-cloud',
+            type: 'mac',
+            account: 'mac',
+            labels: ['builder'],
+            maxNodes: 2,
+          },
+          {
+            name: 'proxmox-tests',
+            type: 'pve',
+            account: rig.hostAccount,
+            image: '9000',
+            cpus: 4,
+            memoryGb: 18,
+            diskGb: 40,
+            labels: ['tester'],
+            maxNodes: 2,
+          },
+        ],
+      })
+      // The month so far: machines long gone, a Space, and phone sessions.
+      const { db } = master.database
+      const now = master.database.now()
+      const from = monthStart(now)
+      const span = now - from
+      const machine = db.prepare(
+        "INSERT INTO cloud_machines(pool,size,state,account,browsers,created_at,destroyed_at) VALUES(?,?,'destroyed',?,?,?,?)",
+      )
+      for (const [pool, size, account, browsers, share] of [
+        ['linux-cloud', 's-4vcpu-8gb', 'do', 0, 0.9],
+        ['linux-large', 's-16vcpu-32gb', 'do', 0, 0.12],
+        ['web-browsers', 's-16vcpu-32gb', 'do', 1, 0.05],
+        ['macos-cloud', 'standard', 'mac', 0, 0.06],
+      ] as const)
+        machine.run(
+          pool,
+          size,
+          account,
+          browsers,
+          from,
+          from + Math.round(span * share),
+        )
+      const vm = db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+         VALUES(?,?,'n18','{}','{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,0.07143,'{}','inbound','','','destroyed',?,?,?)`,
+      )
+      // Ten keys, so two are in the last line.
+      for (let n = 0; n < 10; n++) {
+        const key = await n18.api('POST', '/api/v2/keys', {
+          name: `ci-${n + 1}`,
+          role: 'developer',
+        })
+        assert.equal(key.status, 201, key.text)
+        const until = from + Math.round((span * (10 - n)) / 60)
+        vm.run(`tm-n18-${n}`, `key:${String(key.json.id)}`, from, until, until)
+      }
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Ada','deleted',?,?,?,250000000000)",
+      ).run(from, now, now)
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('n18','df','arn:n18','Pixel 9','android',?,?,42,45,0.17)",
+      ).run(from, Math.min(now, from + 45 * 60_000))
+
+      trust(n18.master)
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2 = 1,
+      ): Promise<Browser> => {
+        const page = await browser(name, n18.master, size, { scale })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/nodes')
+        return page
+      }
+      const card = `[...document.querySelectorAll('.m-card')].find((e) => [...e.querySelectorAll('h2')].some((h) => h.textContent === 'Cloud pools'))`
+      const section = (name: string): string =>
+        `document.querySelector('section[aria-label=${JSON.stringify(name)}]')`
+      const share = (label: string): string =>
+        `[...${section('DigitalOcean')}.querySelectorAll('.m-sharetoggle')].find((e) => e.textContent.includes(${JSON.stringify(label)}))`
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const wide = await signedIn('mason-n18', '1440x900', 2)
+      await holds(wide, `${card} != null`, 'the Cloud pools card')
+      await holds(
+        wide,
+        `${section('DigitalOcean')}?.querySelectorAll('.m-sharetoggle').length === 4 && ${section('DigitalOcean')}.textContent.includes('$0.0714 an hour')`,
+        'DigitalOcean’s four types and its prices',
+      )
+      // 1. Each section ends with its amounts, and they add up to the total.
+      const read = JSON.parse(
+        await value(
+          wide,
+          `JSON.stringify({
+            total: ${card}.querySelector('strong.m-nodes__sum').textContent,
+            sections: [...${card}.querySelectorAll('section')].map((e) => ({
+              name: e.getAttribute('aria-label'),
+              pools: [...e.querySelectorAll('[data-pool]')].map((row) => row.dataset.pool),
+              total: e.querySelector('.m-nodes__sums .m-nodes__sum')?.textContent ?? null,
+              types: [...e.querySelectorAll('.m-sharetoggle')].map((t) => t.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim()),
+              says: e.querySelector('.m-nodes__free')?.textContent ?? null,
+            })),
+          })`,
+        ),
+      ) as {
+        total: string
+        sections: Array<{
+          name: string
+          pools: string[]
+          total: string | null
+          types: string[]
+          says: string | null
+        }>
+      }
+      const amount = (text: string): number =>
+        Number(/\$([\d,.]+)$/.exec(text)![1]!.replace(/,/g, ''))
+      assert.deepEqual(
+        read.sections.map(({ name, pools }) => [name, pools]),
+        [
+          ['DigitalOcean', ['linux-cloud', 'web-browsers']],
+          ['NoMac', ['macos-cloud']],
+          ['pve', ['proxmox-tests']],
+          ['Amazon', []],
+        ],
+      )
+      const near = (actual: number, expected: number, what: string): void =>
+        assert(
+          Math.abs(actual - expected) <= 0.05,
+          `${what}: ${actual} is not ${expected}`,
+        )
+      for (const { name, total, types } of read.sections)
+        if (total != null)
+          near(
+            types.reduce((sum, type) => sum + amount(type), 0),
+            amount(total),
+            name,
+          )
+      near(
+        read.sections.reduce(
+          (sum, { total }) => sum + (total == null ? 0 : amount(total)),
+          0,
+        ),
+        amount(read.total),
+        'the providers',
+      )
+      assert.deepEqual(
+        read.sections.map(({ types }) =>
+          types.map((type) => type.replace(/\s*\$[\d,.]+$/, '')),
+        ),
+        [
+          ['Build pools', 'Browser pools', 'Test VMs', 'Test storage'],
+          ['Build pools'],
+          [],
+          ['Device Farm'],
+        ],
+      )
+      assert.equal(
+        read.sections[2]!.says,
+        'No cloud spend. Machines here run on your own hardware.',
+      )
+      const top = async (page: Browser): Promise<void> => {
+        await page.script(`${card}.scrollIntoView({ block: 'start' })`)
+      }
+      assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
+      await top(wide)
+      await wide.shot('cloud-pools-after.png')
+      // 2. A type's details grow in, another's cross-fade, and they collapse.
+      const reads = {
+        spend: `${section('DigitalOcean')}.querySelector('.m-nodes__spend').getBoundingClientRect().height`,
+        next: `${section('NoMac')}.getBoundingClientRect().top - ${section('DigitalOcean')}.getBoundingClientRect().top`,
+        opacity: `100 * getComputedStyle(${section('DigitalOcean')}.querySelector('.m-nodes__spend .m-swap:has(> .m-nodes__details)')).opacity`,
+      }
+      await wide.script(
+        `${section('DigitalOcean')}.querySelector('.m-nodes__spend').scrollIntoView({ block: 'center' })`,
+      )
+      await wide.command('startRecording', 'n18-spend')
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      const log: string[] = []
+      const press1 = async (
+        what: string,
+        label: string,
+        open: boolean,
+      ): Promise<N14Frame[]> => {
+        await wide.script(n14SampleScript(reads, 1500))
+        await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+        await wide.script(`${share(label)}.click()`)
+        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        const frames = JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        const moves = ['spend', 'next'].map((key) => {
+          const m = n14MovesSmoothly(frames, key)
+          return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+        })
+        log.push(...frameLog(what, frames, moves))
+        assert.equal(
+          await value(wide, `${share(label)}.getAttribute('aria-expanded')`),
+          String(open),
+        )
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        return frames
+      }
+      const grown = await press1('Test VMs opens', 'Test VMs', true)
+      assert(grown.at(-1)!.spend! > grown[0]!.spend!, 'the details grew in')
+      assert.equal(
+        await value(
+          wide,
+          `[...${section('DigitalOcean')}.querySelectorAll('.m-nodes__details li')].length + ' ' + ${section('DigitalOcean')}.querySelector('.m-nodes__details li:last-child').textContent.replace(/\\$.*/, '')`,
+        ),
+        '9 2 more',
+      )
+      const swapped = await press1('Build pools instead', 'Build pools', true)
+      assert(
+        swapped.some((frame) => frame.opacity! > 0 && frame.opacity! < 100) &&
+          swapped.at(-1)!.opacity === 100,
+        'the list cross-fades',
+      )
+      assert.equal(
+        await value(
+          wide,
+          `[...${section('DigitalOcean')}.querySelectorAll('.m-nodes__details li')].map((e) => e.firstElementChild.textContent).sort().join()`,
+        ),
+        'linux-cloud,linux-large',
+      )
+      const shut = await press1('Build pools closes', 'Build pools', false)
+      assert(shut.at(-1)!.spend! < shut[0]!.spend!, 'the details collapsed')
+      writeFileSync(path.join(root, 'n18-spend-frames.log'), log.join('\n'))
+      await wide.command('stopRecording')
+      keepRecording('n18-spend', 'provider-spend-motion.mp4')
+      // 3. Add a pool in a section opens that provider's sheet.
+      await addPool(wide, 'NoMac')
+      await press(wide, 'Cancel', '.m-largesheet')
+      await sheetGone(wide)
+      // 4. Both widths, both themes, and text at twice its size: nothing scrolls sideways.
+      const narrow = await signedIn('mason-n18-narrow', '390x844', 2)
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [narrow, 'narrow'],
+      ] as const) {
+        await holds(
+          page,
+          `${section('DigitalOcean')}?.querySelectorAll('.m-sharetoggle').length === 4`,
+          `the ${name} card`,
+        )
+        await page.script(`${share('Test VMs')}.click()`)
+        await holds(
+          page,
+          `${section('DigitalOcean')}.querySelectorAll('.m-nodes__details li').length === 9`,
+          `the ${name} details`,
+        )
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(
+            await value(page, fits),
+            'true',
+            `${name}, ${look}: no sideways scroll`,
+          )
+          if (process.env.MASON_N18_SHOTS != null) {
+            await top(page)
+            await page.shot(`n18-${name}-${look}.png`)
+            await page.script(
+              `${section('DigitalOcean')}.querySelector('.m-nodes__spend').scrollIntoView({ block: 'start' })`,
+            )
+            await page.shot(`n18-${name}-${look}-spend.png`)
+          }
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        assert.equal(
+          await value(page, fits),
+          'true',
+          `${name} at 200%: no sideways scroll`,
+        )
+        if (process.env.MASON_N18_SHOTS != null)
+          await page.shot(`n18-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+      await narrow.script(`${share('Test VMs')}.click()`)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      await top(narrow)
+      await narrow.shot('cloud-pools-narrow.png')
+    } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N19 the VMs tab: every VM and its cost for an admin, a manager’s own, a row growing in, turning to Removing and collapsing, and no tab for a tester', async () => {
+    const rig = await testerRig(path.join(root, 'n19'))
+    const { c: n19 } = rig
+    const master = n19.master.master!
+    const pages: Browser[] = []
+    // A destroy waits here, so the page is read while the VM is going.
+    let release: () => void = () => undefined
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { destroy } = rig.cloud
+    rig.cloud.destroy = async (id: string): Promise<void> => {
+      await released
+      await destroy.call(rig.cloud, id)
+    }
+    try {
+      const p = clientParameters(
+        Buffer.from('n19-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      for (const [username, name, role] of [
+        ['ada', 'Ada Admin', 'admin'],
+        ['mona', 'Mona Manager', 'manager'],
+        ['tess', 'Tess Tester', 'tester'],
+      ] as const)
+        await master.people.create(localOperator, {
+          name,
+          username,
+          role,
+          emails: [`${username}@example.test`],
+          password: {
+            clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+            clientParameters: p,
+          },
+        })
+      const { id: mona } = master.database.db
+        .prepare("SELECT id FROM accounts WHERE username='mona'")
+        .get() as { id: number }
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          {
+            name: 'linux-cloud',
+            type: 'linux',
+            account: 'do',
+            region: 'nyc3',
+            size: 's-4vcpu-8gb',
+            image: 'ubuntu-24-04-x64',
+            labels: ['tester'],
+            maxNodes: 10,
+          },
+          {
+            name: 'proxmox-tests',
+            type: 'pve',
+            account: rig.hostAccount,
+            image: '9000',
+            cpus: 4,
+            memoryGb: 18,
+            diskGb: 40,
+            labels: ['tester'],
+            maxNodes: 1,
+          },
+        ],
+      })
+      const person = {
+        role: 'manager',
+        accountId: mona,
+        label: `account:${mona}`,
+      } as const
+      const cli = master.keys.create(person, {
+        name: 'mona CLI',
+        role: 'manager',
+      })
+      const wanted = (purpose: string): Json => ({
+        platform: { os: 'ubuntu', version: '24.04' },
+        ttlMinutes: 180,
+        purpose,
+      })
+      const make = async (purpose: string, key?: string): Promise<string> => {
+        const reply = await n19.api(
+          'POST',
+          '/api/v2/test-machines',
+          wanted(purpose),
+          key,
+        )
+        assert.equal(reply.status, 201, reply.text)
+        return String(reply.json.id)
+      }
+      // The first goes to the VM host, which is free; the rest to droplets.
+      const made = [
+        await make('Preview stack 1'),
+        await make('Test run 408'),
+        await make('Test run 409'),
+        await make('Preview stack 2'),
+        (await master.testMachines.create(person, wanted('Checkout tests'))).id,
+        await make('Upgrade test', cli.token),
+      ]
+      for (const [n, id] of made.entries()) {
+        await n19.until(
+          () => master.testMachines.get(localOperator, id).state === 'ready',
+          30_000,
+        )
+        master.database.db
+          .prepare(
+            'UPDATE test_machines SET created_at=created_at-?1, expires_at=expires_at-?1 WHERE id=?2',
+          )
+          .run((made.length - n) * 17 * 60_000, id)
+      }
+      trust(n19.master)
+      const signedIn = async (
+        name: string,
+        who: string,
+        size: string,
+      ): Promise<Browser> => {
+        const page = await browser(name, n19.master, size, { scale: 2 })
+        pages.push(page)
+        await masterSignIn(page, who, PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/test-devices?tab=vms')
+        return page
+      }
+      const rows = "document.querySelectorAll('[data-vm]').length"
+      const sum = "document.querySelector('.m-testdevices__sum').textContent"
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const row = (id: string): string =>
+        `document.querySelector('[data-vm="${id}"]')`
+      const purposes =
+        "[...document.querySelectorAll('[data-vm] .m-testdevices__text > :first-child')].map((e) => e.textContent).filter((t) => !['DigitalOcean', 'VM host'].includes(t)).join()"
+      const settle = async (): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      // 1. An admin sees all six, newest first, with their count and sum.
+      const wide = await signedIn('mason-n19', 'ada', '1440x900')
+      await holds(wide, `${rows} === 6`, 'six VMs')
+      assert.equal(
+        await value(wide, purposes),
+        'Upgrade test,Checkout tests,Preview stack 2,Test run 409,Test run 408,Preview stack 1',
+      )
+      assert.equal(await value(wide, sum), '6 running · $0.36 an hour')
+      assert.equal(
+        await value(
+          wide,
+          `${row(made[0]!)}.children[1].textContent + ' ' + ${row(made[1]!)}.children[1].textContent`,
+        ),
+        'VM hostlocal-pve DigitalOceannyc3',
+      )
+      assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
+      await settle()
+      await wide.shot('test-devices-tabs-after.png')
+      // 2. One made through the API grows in; destroyed, it says so, then collapses.
+      const log: string[] = []
+      const sampled = async (
+        what: string,
+        id: () => string,
+        act: () => Promise<void>,
+        done: () => string,
+      ): Promise<void> => {
+        await wide.script(
+          n14SampleScript(
+            {
+              list: "document.querySelector('.m-testdevices__vms').getBoundingClientRect().height",
+              last: `${row(made[0]!)}.getBoundingClientRect().top`,
+            },
+            8_000,
+          ),
+        )
+        await act()
+        const from = Date.now()
+        await holds(wide, done(), `${what}: ${id()}`)
+        assert(Date.now() - from < 6_500, `${what} within 6 s`)
+        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        const frames = JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        const moves = ['list', 'last'].map((key) => {
+          const m = n14MovesSmoothly(frames, key)
+          return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+        })
+        log.push(...frameLog(what, frames, moves))
+      }
+      await wide.command('startRecording', 'n19-vms')
+      await settle()
+      let added = ''
+      await sampled(
+        'A VM made through the API grows in',
+        () => added,
+        async () => {
+          added = await make('Test run 410')
+        },
+        () => `${row(added)}?.dataset.open === ''`,
+      )
+      await holds(
+        wide,
+        `${sum} === '7 running · $0.43 an hour'`,
+        'the count and the sum',
+      )
+      await n19.until(
+        () => master.testMachines.get(localOperator, added).state === 'ready',
+        30_000,
+      )
+      await holds(wide, `${row(added)}.textContent.includes('Ready')`, 'Ready')
+      const gone = await n19.api('DELETE', `/api/v2/test-machines/${added}`)
+      assert.equal(gone.status, 202, gone.text)
+      await holds(
+        wide,
+        `${row(added)}.textContent.includes('Removing')`,
+        'Removing',
+      )
+      await settle()
+      await sampled(
+        'Destroyed, its row collapses',
+        () => added,
+        async () => {
+          release()
+          await Promise.resolve()
+        },
+        () => `${row(added)} == null`,
+      )
+      await holds(
+        wide,
+        `${sum} === '6 running · $0.36 an hour'`,
+        'the sum again',
+      )
+      await settle()
+      await wide.command('stopRecording')
+      keepRecording('n19-vms', 'vms-motion.mp4')
+      writeFileSync(path.join(root, 'n19-vms-frames.log'), log.join('\n'))
+      // 3. A manager sees the two they made, one with their own key.
+      const manager = await signedIn('mason-n19-mona', 'mona', '1440x900')
+      await holds(manager, `${rows} === 2`, 'their two')
+      assert.equal(
+        await value(manager, purposes),
+        'Upgrade test,Checkout tests',
+      )
+      assert.equal(await value(manager, sum), '2 running · $0.14 an hour')
+      await manager.visible(
+        'The VMs you started. Each is removed when its time ends.',
+      )
+      await settle()
+      await manager.shot('vms-manager.png')
+      // 4. A tester has no VMs tab, and its address shows Devices.
+      const tester = await signedIn('mason-n19-tess', 'tess', '1440x900')
+      await holds(
+        tester,
+        "document.querySelector('.m-card[aria-label=Devices]') != null",
+        'Devices',
+      )
+      assert.equal(
+        await value(
+          tester,
+          "document.querySelector('nav[aria-label=\"Test devices\"]') == null && document.querySelector('.m-testdevices__sum') == null",
+        ),
+        'true',
+      )
+      // 5. The smallest window with the table shows every column and id whole.
+      const small = await signedIn('mason-n19-small', 'ada', '834x1112')
+      await holds(small, `${rows} === 6`, 'six rows')
+      assert.equal(
+        await value(
+          small,
+          "(() => { const wrap = document.querySelector('.m-table-wrap'); return wrap.scrollWidth <= wrap.clientWidth && [...wrap.querySelectorAll('.m-grow__clip')].every((e) => e.scrollWidth <= e.clientWidth) })()",
+        ),
+        'true',
+        'the table fits its card',
+      )
+      await settle()
+      await small.shot('vms-small.png')
+      // 6. Cards on a phone; both themes, and text at twice its size.
+      const narrow = await signedIn('mason-n19-narrow', 'ada', '390x844')
+      await holds(narrow, `${rows} === 6`, 'six cards')
+      assert.equal(
+        await value(narrow, "document.querySelector('table') == null"),
+        'true',
+      )
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [narrow, 'narrow'],
+      ] as const) {
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          if (process.env.MASON_N19_SHOTS != null) {
+            await settle()
+            await page.shot(`n19-${name}-${look}.png`)
+          }
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await settle()
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        assert.equal(
+          await value(
+            page,
+            "[...document.querySelectorAll('[data-vm] .m-status')].every((e) => e.getBoundingClientRect().right <= e.closest('.m-grow__clip').getBoundingClientRect().right + 0.5)",
+          ),
+          'true',
+          `${name} at 200%: each state shows whole`,
+        )
+        if (process.env.MASON_N19_SHOTS != null)
+          await page.shot(`n19-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      release()
+      for (const page of pages) await page.close()
+      await rig.close()
     }
   })
 
@@ -6214,6 +7154,1500 @@ export async function page(ctx: Stage) {
     } finally {
       for (const page of pages) await page.close()
       await n10.close()
+    }
+  })
+
+  /** The Devices tab's fixture: the approved sample's eleven devices, and a phone whose address was never read. */
+  const SHARED = {
+    galaxy: 'GS24-1182@node-a',
+    mine: 'IP16P-0093@node-a',
+    noAddress: 'PX8B-0301@node-a',
+    alex: 'PX9-0417@node-a',
+    chrome: 'chrome-1@node-b',
+    simulator: 'SIM-7F21@node-b',
+    preparing: 'PX8-0275@node-b',
+    emulator: 'emulator-5554@node-b',
+    failed: 'GTS9-0532@node-c',
+    ipad: 'IPA-2210@node-c',
+    offline: 'IP15-0641@node-c',
+    tv: 'ATV-0038@node-c',
+  }
+  /**
+   * Those twelve devices as the front socket lists them, with their leases:
+   * 5 free, 3 leased (one by `own`), and one each offline, preparing, not
+   * ready and without an address. The preparing phone makes the tab read
+   * the devices again every 3 s.
+   */
+  const listedDevices = (
+    own: string,
+    alex: string,
+    sam: string,
+  ): { devices: Json[]; leases: FakeFrontLease[] } => {
+    const now = Date.now()
+    const inMinutes = (minutes: number): string =>
+      new Date(now + minutes * 60_000).toISOString()
+    const leases = (
+      [
+        [SHARED.alex, alex, 'login tests', 42.5],
+        [SHARED.mine, own, 'filter-icon branch', 65.5],
+        [SHARED.chrome, sam, 'smoke run', 12.5],
+      ] as const
+    ).map(([device, holder, label, minutes], n) => ({
+      id: `L-${n + 1}`,
+      device,
+      holder,
+      label,
+      startsAt: inMinutes(-10),
+      expiresAt: inMinutes(minutes),
+      state: 'active',
+    }))
+    const reserved = (holder: string, hours: number): Json => ({
+      reservations: [
+        {
+          holder,
+          startsAt: inMinutes(hours * 60),
+          expiresAt: inMinutes(hours * 60 + 60),
+        },
+      ],
+    })
+    const devices = (
+      [
+        [SHARED.alex, 'Pixel 9', 'android device'],
+        [
+          SHARED.galaxy,
+          'Galaxy S24',
+          'android device',
+          { model: 'SM-S921U', ...reserved(sam, 5) },
+        ],
+        [SHARED.mine, 'iPhone 16 Pro', 'ios device'],
+        [SHARED.emulator, 'Pixel 9 emulator', 'android emulator'],
+        [
+          SHARED.simulator,
+          'iPhone 17 simulator',
+          'ios simulator',
+          reserved(alex, 3),
+        ],
+        [SHARED.chrome, 'Chrome', 'web browser'],
+        [SHARED.ipad, 'iPad Air', 'ipados device'],
+        [
+          SHARED.offline,
+          'iPhone 15',
+          'ios device',
+          { ready: false, state: 'offline' },
+        ],
+        [
+          SHARED.preparing,
+          'Pixel 8',
+          'android device',
+          { prep: { state: 'preparing', step: 'address' } },
+        ],
+        [
+          SHARED.failed,
+          'Galaxy Tab S9',
+          'android device',
+          { prep: { state: 'failed', reason: 'USB debugging is off' } },
+        ],
+        [
+          SHARED.tv,
+          'Living room TV',
+          'tvos device',
+          { model: 'Apple TV 4K', ...reserved(alex, 26) },
+        ],
+        [
+          SHARED.noAddress,
+          'Pixel 8 Black loaner',
+          'android device',
+          {
+            prep: {
+              state: 'ready',
+              reason: 'no Wi-Fi IPv4 address; join the test network',
+            },
+            ...reserved(sam, 6),
+          },
+        ],
+      ] as Array<[string, string, string, Json?]>
+    ).map(([id, name, type, more]) => {
+      const lease = leases.find((entry) => entry.device === id)
+      const [platform, kind] = type.split(' ')
+      return {
+        id,
+        hub: id.split('@')[1],
+        localId: id.split('@')[0],
+        name,
+        platform,
+        kind,
+        ready: true,
+        ...more,
+        ...(lease == null
+          ? {}
+          : {
+              lease: {
+                holder: lease.holder,
+                label: lease.label,
+                startsAt: lease.startsAt,
+                expiresAt: lease.expiresAt,
+              },
+            }),
+      }
+    })
+    return { devices, leases }
+  }
+
+  /** Records the browser's screen while `during` runs, and keeps the driver's MP4 in the artifacts. */
+  const filmed = async (
+    b: Browser,
+    file: string,
+    during: () => Promise<void>,
+  ): Promise<void> => {
+    await b.command('startRecording', { path: file })
+    let saved: string | undefined
+    try {
+      await during()
+    } finally {
+      const stopped = (await b.command('stopRecording')) as {
+        data?: { path?: string }
+      }
+      saved = stopped?.data?.path
+    }
+    const output = path.join(realpathSync(parent!), 'mason-output')
+    const newest = readdirSync(output, { recursive: true })
+      .map(String)
+      .filter((entry) => path.basename(entry) === path.basename(saved ?? file))
+      .map((entry) => path.join(output, entry))
+      .sort((a, z) => statSync(z).mtimeMs - statSync(a).mtimeMs)[0]
+    if (newest == null) throw new Error(`no recording ${file} under ${output}`)
+    copyFileSync(newest, path.join(artifacts!, file))
+  }
+
+  /**
+   * What the Devices tab's frames read, installed in the page as `devices`:
+   * a row, one of its groups of controls by what the group offers (the
+   * fading copy of an old one too), how far the columns' edges and a new
+   * group's buttons have moved from where they were first drawn.
+   */
+  const DEVICES_PAGE = `
+    const row = (id) => document.querySelector('[data-device="' + id + '"]')
+    const box = (element) => element?.getBoundingClientRect()
+    const groups = (id, line) => [...(row(id)?.querySelectorAll('.m-testdevices__' + line) ?? [])]
+    const offers = (group) => [...group.querySelectorAll('[data-action]')].map((e) => e.dataset.action).join(' ')
+    const live = (id, line) => groups(id, line).find((g) => g.closest('[data-ghost]') == null)
+    const edges = (id) => [...document.querySelectorAll('.m-testdevices__table th'), ...(row(id)?.children ?? [])].map((e) => box(e).left)
+    const placed = new WeakMap()
+    let first
+    window.devices = {
+      height: (id) => box(row(id))?.height ?? 0,
+      top: (id) => box(row(id)).top,
+      line: (id, line) => box(live(id, line)?.parentElement)?.height ?? 0,
+      opacity: (id, line, offered) => {
+        const group = groups(id, line).find((g) => offers(g) === offered)
+        return group == null ? 0 : Number(getComputedStyle(group).opacity) * 100
+      },
+      ghosts: (id, line) => groups(id, line).filter((g) => g.dataset.ghost != null).length,
+      cell: (id, words) => {
+        const text = [...(row(id)?.querySelectorAll('.m-swap') ?? [])].find((e) => e.textContent.includes(words))
+        return text == null ? 0 : Number(getComputedStyle(text).opacity) * 100
+      },
+      edges: (id) => {
+        const now = edges(id)
+        first ??= now
+        return Math.max(0, ...now.map((left, n) => Math.abs(left - first[n])))
+      },
+      sideways: (id) => {
+        const group = live(id, 'actions')
+        if (group == null) return 0
+        const now = [...group.children].map((e) => box(e).left)
+        if (!placed.has(group)) placed.set(group, now)
+        return Math.max(0, ...now.map((left, n) => Math.abs(left - placed.get(group)[n])))
+      },
+      lines: (id) => new Set([...live(id, 'actions').children].map((e) => Math.round(box(e).top))).size,
+      offers: (id, line) => { const g = live(id, line); return g == null ? null : offers(g) },
+      restart: () => { first = undefined },
+    }
+  `
+
+  /** A cluster of the Devices tab's scenarios, as `devicesSuite` makes it. */
+  interface DevicesSuite {
+    cluster: Cluster
+    /** The master engine's home, which the fake engine's listings are set for. */
+    home: string
+    /** The signed-in person, and two more, as the engine names a holder. */
+    own: string
+    alex: string
+    sam: string
+    /** Writes lines to the scenario's log. */
+    note: (...lines: string[]) => void
+    /** The listing, changed in place and then listed with `list`. */
+    state: { devices: Json[]; leases: FakeFrontLease[] }
+    list: () => void
+    /** Lists `listedDevices` again. */
+    reset: () => void
+    deviceIn: (id: string) => Json
+    shows: (
+      b: Browser,
+      pill: string,
+      rows: readonly string[] | number,
+      chips?: readonly string[],
+    ) => Promise<void>
+    open: (b: Browser, suffix: string) => Promise<void>
+    click: (b: Browser, css: string) => Promise<void>
+    settledPage: (b: Browser) => Promise<void>
+    watch: (
+      b: Browser,
+      title: string,
+      reads: Record<string, string>,
+      still: Record<string, string>,
+      act: () => Promise<void> | void,
+      ms: number,
+    ) => Promise<Record<string, { from: number; to: number }>>
+  }
+  /**
+   * A cluster of its own whose front socket lists `listedDevices`, with what
+   * its scenarios share: the listing to change, the log to write, and what
+   * the Devices tab shows, checked and sampled.
+   */
+  const devicesSuite = async (
+    name: string,
+    log: string,
+  ): Promise<DevicesSuite> => {
+    const nodes = await cluster(path.join(root, name), {
+      engine: { binary: fakeEngineBinary(path.join(root, `${name}-bin`)) },
+    })
+    try {
+      writeFileSync(path.join(artifacts!, log), '')
+      const note = (...lines: string[]): void =>
+        appendFileSync(path.join(artifacts!, log), `${lines.join('\n')}\n`)
+      const home = path.join(nodes.root, 'master-daemon')
+      const master = nodes.master.master!
+      const person = async (name: string): Promise<string> => {
+        const { id } = await master.people.create(localOperator, {
+          name,
+          role: 'developer',
+          emails: [`${name.split(' ')[0]!.toLowerCase()}@example.test`],
+        })
+        return `account:${id}`
+      }
+      const own = `account:${String(
+        master.database.db
+          .prepare("SELECT id FROM accounts WHERE username='paul'")
+          .get()!.id,
+      )}`
+      const alex = await person('Alex Kim')
+      const sam = await person('Sam Ortiz')
+      const state = listedDevices(own, alex, sam)
+      const list = (): void => {
+        setFakeFrontListing(home, state.devices)
+        setFakeFrontLeases(home, state.leases)
+      }
+      const reset = (): void => {
+        Object.assign(state, listedDevices(own, alex, sam))
+        list()
+      }
+      const deviceIn = (id: string): Json =>
+        state.devices.find((device) => device.id === id)
+      reset()
+      trust(nodes.master)
+
+      const PILL = "document.querySelector('.m-testdevices__pill')?.textContent"
+      const ROWS =
+        "[...document.querySelectorAll('[data-device]')].map((row) => row.dataset.device)"
+      const CHIPS =
+        "[...document.querySelectorAll('.m-testdevices__chips .m-chip span:first-child')].map((chip) => chip.textContent)"
+      /** Waits for the pill, then notes and checks what the page shows. */
+      const shows = async (
+        b: Browser,
+        pill: string,
+        rows: readonly string[] | number,
+        chips: readonly string[] = [],
+      ): Promise<void> => {
+        const count = typeof rows === 'number' ? rows : rows.length
+        await holds(
+          b,
+          `${PILL} === ${JSON.stringify(pill)} && ${ROWS}.length === ${count} && document.querySelector('[data-ghost]') == null`,
+          `${pill}, ${count} rows`,
+        )
+        const seen = JSON.parse(
+          await value(
+            b,
+            `JSON.stringify({ address: location.pathname + location.search, rows: ${ROWS}, chips: ${CHIPS} })`,
+          ),
+        ) as { address: string; rows: string[]; chips: string[] }
+        note(
+          `${seen.address}: "${pill}"; chips: ${seen.chips.join(', ') || 'none'}; rows: ${seen.rows.join(', ') || 'none'}`,
+        )
+        if (typeof rows !== 'number')
+          assert.deepEqual([...seen.rows].sort(), [...rows].sort())
+        assert.deepEqual(seen.chips, chips)
+      }
+      const open = async (b: Browser, suffix: string): Promise<void> => {
+        note(`$ open ${suffix}`)
+        await b.open(suffix)
+        await holds(
+          b,
+          ROWS + '.length > 0 || document.querySelector(".m-empty") != null',
+          suffix,
+        )
+        await b.script(DEVICES_PAGE)
+      }
+      const click = async (b: Browser, css: string): Promise<void> => {
+        await b.script(`document.querySelector(${JSON.stringify(css)}).click()`)
+      }
+      /** Waits until nothing on the page moves; a failure names what still does. */
+      const settledPage = async (b: Browser): Promise<void> => {
+        const unsettled = `[
+          ...[...document.querySelectorAll('[data-ghost], [data-resizing], .m-grow[data-leaving]')].map((e) => e.outerHTML.slice(0, 200)),
+          ...document.getAnimations().filter((a) => a.timeline === document.timeline && a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity).map((a) => (a.transitionProperty ?? a.animationName) + ' of ' + a.effect.target.outerHTML.slice(0, 200)),
+        ]`
+        await holds(b, `${unsettled}.length === 0`, 'the page settled').catch(
+          async (error: unknown) => {
+            throw new Error(
+              `${String(error)}: ${await value(b, `${unsettled}.join('; ')`)}`,
+            )
+          },
+        )
+      }
+
+      /**
+       * Samples a change on every frame: `act` runs once the first frames
+       * are in. Each of `moving` goes from its first value to its last over
+       * several frames and never past it; each of `still` stays at 0.
+       */
+      const watch = async (
+        b: Browser,
+        title: string,
+        reads: Record<string, string>,
+        still: Record<string, string>,
+        act: () => Promise<void> | void,
+        ms: number,
+      ): Promise<Record<string, { from: number; to: number }>> => {
+        await settledPage(b)
+        await b.script('devices.restart()')
+        await b.script(n14SampleScript({ ...reads, ...still }, ms))
+        await act()
+        await holds(b, 'window.masonN14.done === true', `${title}: the frames`)
+        const frames = JSON.parse(
+          await value(b, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        // Only the frames of the change, with one still frame on each side.
+        const keys = Object.keys(reads)
+        const same = (a: N14Frame, z: N14Frame): boolean =>
+          keys.every((key) => a[key] === z[key])
+        const start = frames.findIndex((frame) => !same(frame, frames[0]!))
+        const end = frames.findLastIndex(
+          (frame) => !same(frame, frames.at(-1)!),
+        )
+        const change = frames.slice(Math.max(0, start - 1), end + 2)
+        note(...frameLog(title, start < 0 ? frames.slice(0, 1) : change, []))
+        const moved: Record<string, { from: number; to: number }> = {}
+        for (const key of keys) {
+          const { from, to, between, largest } = n14MovesSmoothly(change, key)
+          const series = change.map((frame) => frame[key]!)
+          const way = Math.sign(to - from)
+          assert(
+            series.every(
+              (at, n) =>
+                (n === 0 || (at - series[n - 1]!) * way > -1) &&
+                (to - at) * way > -1,
+            ),
+            `${title}: ${key} passes its end or turns back: ${series.join(' ')}`,
+          )
+          note(
+            `${key}: ${from} → ${to}, ${between} frames strictly between, largest step ${largest.toFixed(1)}`,
+          )
+          moved[key] = { from, to }
+        }
+        for (const key of Object.keys(still)) {
+          const most = Math.max(...frames.map((frame) => frame[key]!))
+          const least = Math.min(...frames.map((frame) => frame[key]!))
+          assert(most <= 0.1 && least >= 0, `${title}: ${key} moved by ${most}`)
+          note(`${key}: still`)
+        }
+        note('')
+        return moved
+      }
+      return {
+        cluster: nodes,
+        home,
+        own,
+        alex,
+        sam,
+        note,
+        state,
+        list,
+        reset,
+        deviceIn,
+        shows,
+        open,
+        click,
+        settledPage,
+        watch,
+      }
+    } catch (error) {
+      await nodes.close()
+      throw error
+    }
+  }
+
+  it('N15 the Devices tab filters by its address, and its rows leave, join and change in place smoothly', async () => {
+    const suite = await devicesSuite('n15', 'devices-filter-address.log')
+    const { home, own, alex, sam, note, state, list, reset, deviceIn } = suite
+    const { shows, open, click, settledPage, watch } = suite
+    const n15 = suite.cluster
+    const pages: Browser[] = []
+    try {
+      /** Someone else leases a device, in both listings, told by an event as the engine tells it. */
+      const grant = (id: string, holder: string): void => {
+        const lease = {
+          id: `L-${id}`,
+          device: id,
+          holder,
+          label: 'nightly',
+          startsAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+          state: 'active',
+        }
+        state.leases = [...state.leases, lease]
+        deviceIn(id).lease = {
+          holder,
+          label: lease.label,
+          expiresAt: lease.expiresAt,
+        }
+        list()
+        sendFakeFrontEvent(home, { type: 'lease.granted', device: id })
+      }
+      const release = (id: string): void => {
+        state.leases = state.leases.filter((lease) => lease.device !== id)
+        delete deviceIn(id).lease
+        list()
+        sendFakeFrontEvent(home, { type: 'lease.released', device: id })
+      }
+      const address = {
+        ipv4: '10.10.6.24',
+        source: 'adb',
+        readAt: new Date().toISOString(),
+      }
+      const inRow = (id: string, action: string): string =>
+        `[data-device="${id}"] .m-resize > :not([data-ghost]) [data-action="${action}"]`
+      const POLL = 4500
+      const EVENT = 1800
+      const swapReads = (
+        id: string,
+        line: 'actions' | 'prep',
+        from: string,
+        to: string,
+      ): Record<string, string> => ({
+        old: `devices.opacity('${id}', '${line}', '${from}')`,
+        new: `devices.opacity('${id}', '${line}', '${to}')`,
+      })
+      const stillReads = (
+        id: string,
+        other: string,
+      ): Record<string, string> => ({
+        columns: `devices.edges('${other}')`,
+        sideways: `devices.sideways('${id}')`,
+      })
+      /** Leases a free device with the page's own sheet, up to its last press. */
+      const fillLease = async (b: Browser, id: string): Promise<void> => {
+        await click(b, inRow(id, 'lease'))
+        await holds(
+          b,
+          "[...document.querySelectorAll('dialog[open] button')].some((e) => e.type === 'submit')",
+          'the lease sheet',
+        )
+        await fill(
+          b,
+          'dialog[open] label + input, dialog[open] input:not([inputmode])',
+          'n15 check',
+        )
+        await new Promise((resolve) => setTimeout(resolve, 600))
+      }
+      const submitLease = async (b: Browser): Promise<void> =>
+        await click(b, 'dialog[open] button[type="submit"]')
+
+      /**
+       * Keeps the page's scrollbar drawn: a list that comes to fit the window
+       * takes the scrollbar away, which widens every page by its width.
+       */
+      const holdScrollbar = async (b: Browser): Promise<void> => {
+        await b.script("document.documentElement.style.overflowY = 'scroll'")
+      }
+
+      /** The changes a person sees live, each sampled: with "Free" on, a row leaves and another joins; then with no filter, rows change in place. */
+      const live = async (b: Browser, narrow: boolean): Promise<void> => {
+        const size = narrow ? '390x844' : '1440x900'
+        reset()
+        await open(b, '/test-devices?filterLease=free')
+        await holdScrollbar(b)
+        await shows(b, '5 of 12 devices', 5, ['Free'])
+        await watch(
+          b,
+          `${size}, "Free" on: ${SHARED.simulator} is leased; its row leaves`,
+          {
+            row: `devices.height('${SHARED.simulator}')`,
+            below: `devices.top('${SHARED.emulator}')`,
+          },
+          { columns: `devices.edges('${SHARED.galaxy}')` },
+          () => {
+            deviceIn(SHARED.simulator).lease = {
+              holder: alex,
+              label: 'nightly',
+              expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+            }
+            list()
+          },
+          POLL,
+        )
+        await shows(b, '4 of 12 devices', 4, ['Free'])
+        await watch(
+          b,
+          `${size}, "Free" on: ${SHARED.noAddress} gets its address; its row joins`,
+          {
+            row: `devices.height('${SHARED.noAddress}')`,
+            below: `devices.top('${SHARED.emulator}')`,
+          },
+          { columns: `devices.edges('${SHARED.galaxy}')` },
+          () => {
+            deviceIn(SHARED.noAddress).address = address
+            list()
+          },
+          POLL,
+        )
+        await shows(b, '5 of 12 devices', 5, ['Free'])
+        await holds(
+          b,
+          `document.querySelector('${inRow(SHARED.noAddress, 'lease')}') != null`,
+          'its Lease button',
+        )
+
+        reset()
+        await open(b, '/test-devices')
+        await holdScrollbar(b)
+        await shows(b, '12 devices', 12)
+        const ipad = SHARED.ipad
+        await fillLease(b, ipad)
+        await watch(
+          b,
+          `${size}: ${ipad} is leased on the page`,
+          {
+            row: `devices.height('${ipad}')`,
+            below: `devices.top('${SHARED.offline}')`,
+            lease: `devices.cell('${ipad}', 'n15 check')`,
+            ...swapReads(
+              ipad,
+              'actions',
+              'lease commands',
+              'view release commands',
+            ),
+          },
+          stillReads(ipad, SHARED.galaxy),
+          async () => await submitLease(b),
+          EVENT,
+        )
+        await watch(
+          b,
+          `${size}: ${ipad} is released on the page`,
+          {
+            row: `devices.height('${ipad}')`,
+            below: `devices.top('${SHARED.offline}')`,
+            ...swapReads(
+              ipad,
+              'actions',
+              'view release commands',
+              'lease commands',
+            ),
+          },
+          stillReads(ipad, SHARED.galaxy),
+          async () => await click(b, inRow(ipad, 'release')),
+          EVENT,
+        )
+        await b.visible('Released iPad Air')
+        await holds(
+          b,
+          "![...document.querySelectorAll('.m-toast')].some((e) => /null|error/i.test(e.textContent))",
+          'no error',
+        )
+
+        // Someone else leases a device through the API; a manager ends it.
+        Object.assign(state, listedDevices(own, alex, sam))
+        const tv = SHARED.tv
+        await watch(
+          b,
+          `${size}: someone else leases ${tv}`,
+          swapReads(tv, 'actions', 'lease commands', 'end commands'),
+          stillReads(tv, SHARED.galaxy),
+          () => grant(tv, alex),
+          EVENT,
+        )
+        await click(b, inRow(tv, 'end'))
+        await holds(
+          b,
+          "document.querySelector('dialog[open][role=alertdialog]')?.textContent.includes('Alex Kim')",
+          'the End lease alert naming the holder',
+        )
+        await press(b, 'End lease', 'dialog[open]')
+        await holds(
+          b,
+          `document.querySelector('dialog') == null && devices.offers('${tv}', 'actions') === 'lease commands'`,
+          'the Alert closed and Lease back, End lease gone',
+        )
+        note(`${size}: End lease on ${tv}: the Alert closed, Lease is back`, '')
+
+        // A free phone goes offline and returns, by the devices' poll alone.
+        Object.assign(state, listedDevices(own, alex, sam))
+        const emulator = SHARED.emulator
+        await watch(
+          b,
+          `${size}: ${emulator} goes offline`,
+          swapReads(emulator, 'actions', 'lease commands', 'commands'),
+          stillReads(emulator, SHARED.galaxy),
+          () => {
+            deviceIn(emulator).ready = false
+            list()
+          },
+          POLL,
+        )
+        await watch(
+          b,
+          `${size}: ${emulator} is back`,
+          swapReads(emulator, 'actions', 'commands', 'lease commands'),
+          stillReads(emulator, SHARED.galaxy),
+          () => {
+            deviceIn(emulator).ready = true
+            list()
+          },
+          POLL,
+        )
+
+        // The not-ready phone is leased: its line loses Retry, then has it again.
+        const failed = SHARED.failed
+        await watch(
+          b,
+          `${size}: someone else leases ${failed}, which is not ready`,
+          swapReads(failed, 'prep', 'retry', ''),
+          stillReads(failed, SHARED.galaxy),
+          () => grant(failed, alex),
+          EVENT,
+        )
+        await holds(
+          b,
+          `document.querySelector('[data-device="${failed}"]').textContent.includes('Not ready: USB debugging is off')`,
+          'its chip stays',
+        )
+        await watch(
+          b,
+          `${size}: that lease ends`,
+          swapReads(failed, 'prep', '', 'retry'),
+          stillReads(failed, SHARED.galaxy),
+          () => release(failed),
+          EVENT,
+        )
+        // Pressed just after a poll, so the press and not the next poll brings the change.
+        const polls = (): number =>
+          fakeEngineRequests(home).filter(
+            (request) =>
+              request.method === 'GET' && request.url === '/v1/devices',
+          ).length
+        await watch(
+          b,
+          `${size}: ${failed} is prepared again with Retry`,
+          swapReads(failed, 'prep', 'retry', ''),
+          stillReads(failed, SHARED.galaxy),
+          async () => {
+            const before = polls()
+            await n15.until(() => polls() > before || undefined, 5000, 'a poll')
+            deviceIn(failed).prep = { state: 'preparing', step: 'address' }
+            list()
+            await click(b, inRow(failed, 'retry'))
+          },
+          POLL + 1500,
+        )
+        await holds(
+          b,
+          `document.querySelector('[data-device="${failed}"]').textContent.includes('Preparing — address')`,
+          'its next step',
+        )
+        reset()
+      }
+
+      /** The same changes on film, unsampled: sampling and recording slow each other. */
+      const film = async (b: Browser, file: string): Promise<void> => {
+        reset()
+        await open(b, '/test-devices?filterLease=free')
+        const pause = async (ms: number): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const change = async (id: string): Promise<void> => {
+          list()
+          sendFakeFrontEvent(home, { type: 'device.updated', device: id })
+          await pause(1700)
+        }
+        await settledPage(b)
+        await filmed(b, file, async () => {
+          await pause(800)
+          deviceIn(SHARED.simulator).lease = {
+            holder: alex,
+            label: 'nightly',
+            expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+          }
+          await change(SHARED.simulator)
+          deviceIn(SHARED.noAddress).address = address
+          await change(SHARED.noAddress)
+          await fillLease(b, SHARED.galaxy)
+          // Without the filter, so the leased row stays and grows.
+          await click(b, 'dialog[open] .m-formsheet__foot button')
+          await pause(700)
+          await click(b, '.m-testdevices__chips [data-action="all"]')
+          await pause(1200)
+          await fillLease(b, SHARED.galaxy)
+          await submitLease(b)
+          await pause(1700)
+          await click(b, inRow(SHARED.galaxy, 'release'))
+          await pause(1700)
+        })
+        reset()
+      }
+
+      const firstCheck = async (b: Browser): Promise<void> => {
+        await open(
+          b,
+          '/test-devices?filterLease=free&filterNode=node-b&filterNode=node-c',
+        )
+        await shows(
+          b,
+          '4 of 12 devices',
+          [SHARED.simulator, SHARED.emulator, SHARED.ipad, SHARED.tv],
+          ['node-b', 'node-c', 'Free'],
+        )
+      }
+
+      const wide = await browser('mason-n15', n15.master, '1440x900')
+      pages.push(wide)
+      await masterSignIn(wide, 'paul', PASSWORDS.paul!)
+      await wide.visible('Projects & apps')
+      await firstCheck(wide)
+      note('$ reload')
+      await wide.script('location.reload()')
+      await shows(
+        wide,
+        '4 of 12 devices',
+        [SHARED.simulator, SHARED.emulator, SHARED.ipad, SHARED.tv],
+        ['node-b', 'node-c', 'Free'],
+      )
+      note('$ remove "node-c"')
+      await click(wide, '[data-action="node node-c"]')
+      await shows(
+        wide,
+        '2 of 12 devices',
+        [SHARED.simulator, SHARED.emulator],
+        ['node-b', 'Free'],
+      )
+      await holds(wide, "!location.search.includes('node-c')", 'no node-c')
+      note('$ Back')
+      await wide.script('history.back()')
+      await shows(wide, '4 of 12 devices', 4, ['node-b', 'node-c', 'Free'])
+      // The Test commands tab's own names stay, and it never sees the filter.
+      const both = `device=${encodeURIComponent(SHARED.galaxy)}&node=node-a`
+      await open(wide, `/test-devices?${both}&filterLease=taken`)
+      await shows(
+        wide,
+        '3 of 12 devices',
+        [SHARED.alex, SHARED.mine, SHARED.chrome],
+        ['Taken'],
+      )
+      note('$ Show all devices')
+      await click(wide, '.m-testdevices__chips [data-action="all"]')
+      await shows(wide, '12 devices', 12)
+      await holds(
+        wide,
+        `location.search === ${JSON.stringify(`?${both}`)}`,
+        'device and node kept',
+      )
+      await open(wide, `/test-devices?${both}&filterLease=taken`)
+      const tab = async (name: string): Promise<void> => {
+        note(`$ tab ${name}`)
+        await wide.script(
+          `[...document.querySelectorAll('nav[aria-label="Test devices"] a')].find((a) => a.textContent === ${JSON.stringify(name)}).click()`,
+        )
+      }
+      await tab('Test commands')
+      await holds(
+        wide,
+        "location.search.includes('tab=commands') && location.search.includes('device=') && location.search.includes('node=node-a') && !location.search.includes('filter')",
+        'the commands tab, without the filter',
+      )
+      await tab('Devices')
+      await shows(wide, '12 devices', 12)
+      await open(wide, '/test-devices?filterLease=nonsense')
+      await shows(wide, '12 devices', 12)
+      await open(wide, '/test-devices?filterNode=gone')
+      await shows(wide, '0 of 12 devices', 0, ['gone'])
+      await wide.visible('No devices match')
+      await wide.shot('devices-filter-none-1440.png')
+      note('$ Show all devices, in the empty state')
+      await click(wide, '.m-empty button')
+      await shows(wide, '12 devices', 12)
+      await open(wide, '/test-devices?filterLease=unavailable')
+      await shows(
+        wide,
+        '4 of 12 devices',
+        [SHARED.offline, SHARED.preparing, SHARED.failed, SHARED.noAddress],
+        ['Unavailable'],
+      )
+      const phone = `document.querySelector('[data-device="${SHARED.noAddress}"]')`
+      await holds(
+        wide,
+        `${phone}.textContent.includes('Unavailable') && ${phone}.textContent.includes('No address: no Wi-Fi IPv4 address') && ${phone}.querySelector('[data-action="retry"]') != null && ${phone}.querySelector('[data-action="lease"]') == null`,
+        'the phone with no address: Unavailable, its chip and Retry, no Lease',
+      )
+      await live(wide, false)
+
+      // Where the actions of a leased row need a second line.
+      const lines = async (
+        b: Browser,
+        title: string,
+        still: boolean,
+      ): Promise<void> => {
+        reset()
+        const ipad = SHARED.ipad
+        const count = async (): Promise<string> =>
+          await value(b, `devices.lines('${ipad}')`)
+        const reads = {
+          actions: `devices.line('${ipad}', 'actions')`,
+          below: `devices.top('${SHARED.offline}')`,
+        }
+        assert.equal(await count(), '1', `${title}: Lease and Commands`)
+        await fillLease(b, ipad)
+        await watch(
+          b,
+          `${title}: ${ipad} is leased; its actions take a second line`,
+          {
+            ...reads,
+            ...swapReads(
+              ipad,
+              'actions',
+              'lease commands',
+              'view release commands',
+            ),
+          },
+          still ? stillReads(ipad, SHARED.galaxy) : {},
+          async () => await submitLease(b),
+          EVENT,
+        )
+        assert.equal(await count(), '2', `${title}: View, Release and Commands`)
+        await watch(
+          b,
+          `${title}: ${ipad} is released; its actions take one line again`,
+          {
+            ...reads,
+            ...swapReads(
+              ipad,
+              'actions',
+              'view release commands',
+              'lease commands',
+            ),
+          },
+          still ? stillReads(ipad, SHARED.galaxy) : {},
+          async () => await click(b, inRow(ipad, 'release')),
+          EVENT,
+        )
+        assert.equal(await count(), '1', `${title}: Lease and Commands again`)
+      }
+      // The window alone changes its width: the text wraps again at once, and no row cuts its last line off.
+      await open(wide, '/test-devices')
+      await shows(wide, '12 devices', 12)
+      const reason = `document.querySelector('[data-device="${SHARED.noAddress}"] .m-testdevices__prep')`
+      const heights: number[] = []
+      for (const [orientation, width] of [
+        ['PORTRAIT', 900],
+        ['LANDSCAPE', 1440],
+      ] as const) {
+        await settledPage(wide)
+        await wide.script(
+          n14SampleScript(
+            {
+              width: 'innerWidth',
+              height: `${reason}.getBoundingClientRect().height`,
+              cut: "Math.max(...[...document.querySelectorAll('.m-testdevices__shared .m-resize:not(.m-resize--width)')].map((box) => box.firstElementChild.getBoundingClientRect().height - box.getBoundingClientRect().height))",
+            },
+            EVENT,
+          ),
+        )
+        await wide.command('setOrientation', { orientation })
+        await holds(wide, 'window.masonN14.done === true', 'the frames')
+        const frames = JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        assert.equal(frames.at(-1)!.width, width)
+        const cut = Math.max(...frames.map((frame) => frame.cut!))
+        note(
+          `the window becomes ${width} px wide: the reason is ${frames.at(-1)!.height} px high, at most ${cut} px of any row cut in ${frames.length} frames`,
+        )
+        assert(cut <= 0.1, `a window ${width} px wide cuts ${cut} px of a row`)
+        heights.push(frames.at(-1)!.height!)
+      }
+      assert(heights[0]! > heights[1]!, `the reason wraps: ${heights.join()}`)
+
+      const middle = await browser('mason-n15-middle', n15.master, '1000x900')
+      pages.push(middle)
+      await masterSignIn(middle, 'paul', PASSWORDS.paul!)
+      await middle.visible('Projects & apps')
+      await open(middle, '/test-devices')
+      await shows(middle, '12 devices', 12)
+      await lines(middle, '1000x900', true)
+
+      const narrow = await browser('mason-n15-narrow', n15.master, '390x844')
+      pages.push(narrow)
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await firstCheck(narrow)
+      await live(narrow, true)
+      await open(narrow, '/test-devices')
+      await shows(narrow, '12 devices', 12)
+      await narrow.script("document.documentElement.style.fontSize = '150%'")
+      await lines(narrow, '390x844 at 150% text', true)
+
+      await film(wide, 'devices-filter-live-1440.mp4')
+      await film(narrow, 'devices-filter-live-390.mp4')
+    } finally {
+      for (const page of pages) await page.close()
+      await n15.close()
+    }
+  })
+  /** What the filter sheet's frames read, installed in the page as `sheet`: an option by its name, its count, its tick, the thumb, the chips. */
+  const SHEET_PAGE = `
+    const form = () => document.querySelector('dialog[open] .m-testdevices__filter')
+    const rect = (element) => element.getBoundingClientRect()
+    const options = () => [...form().querySelectorAll('.m-filter__opt, label')]
+    const words = (option) => (option.matches('label') ? option.querySelector('span') : option).firstChild.textContent.trim()
+    const named = (name) => options().find((option) => words(option) === name)
+    const live = (element) => element.querySelector('.m-arrive:not([data-ghost])').textContent
+    const said = (option) => words(option) + ' ' + live(option.querySelector('.m-count'))
+    const group = (n) => [...form().querySelectorAll('fieldset')[n].querySelectorAll('.m-filter__opt, label')]
+    const chips = (labels) => [...document.querySelectorAll('.m-testdevices__chips .m-resize > *')].find((e) => [...e.querySelectorAll('.m-chip')].map((chip) => chip.firstElementChild.textContent).join(' ') === labels)
+    let before
+    const boxes = () => new Map([...form().querySelectorAll('input')].map((input) => [input, rect(input)]))
+    /** An element's own text drawn outside a box that clips it, except where a box in between scrolls it into view. */
+    const clipped = (root) => {
+      const found = []
+      for (const element of root.querySelectorAll('*')) {
+        if (element.matches('.m-icon, .m-sr') || ![...element.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim() !== '')) continue
+        const range = document.createRange()
+        range.selectNodeContents(element)
+        const text = range.getBoundingClientRect()
+        let sideways = false
+        let down = false
+        for (let up = element; up != null && up !== document.documentElement; up = up.parentElement) {
+          const style = getComputedStyle(up)
+          if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
+          const box = rect(up)
+          sideways ||= up.matches('.m-filter')
+          down ||= /auto|scroll/.test(style.overflowY) && !up.matches('.m-filter')
+          const cut = (!sideways && (text.left < box.left - 1 || text.right > box.right + 1)) || (!down && (text.top < box.top - 1 || text.bottom > box.bottom + 1))
+          if (cut) found.push(element.textContent + ' in ' + up.className)
+        }
+        if (!sideways && (text.left < -1 || text.right > innerWidth + 1)) found.push(element.textContent + ' off the page')
+      }
+      return found
+    }
+    window.sheet = {
+      open: () => form() != null,
+      groups: () => [0, 1, 2].map((n) => group(n).map((option) => (option.matches('[aria-pressed=true], :has(input:checked)') ? '*' : '') + said(option))),
+      primary: () => live(document.querySelector('dialog[open] button[type=submit]')),
+      choose: (name) => { const option = named(name); (option.querySelector('input') ?? option).click() },
+      thumb: () => new DOMMatrix(getComputedStyle(form().querySelector('.m-filter'), '::before').transform).m41,
+      tick: (name) => Number(getComputedStyle(named(name).querySelector('input'), '::after').opacity) * 100,
+      count: (name) => rect(named(name).querySelector('.m-count > .m-resize')).width,
+      option: (name) => { const option = named(name); return option == null ? 0 : rect(option.closest('.m-grow__clip')).height },
+      chips: (labels) => { const group = chips(labels); return group == null ? 0 : Number(getComputedStyle(group).opacity) * 100 },
+      chipsRow: () => { const row = document.querySelector('.m-testdevices__chips'); return row == null ? 0 : rect(row.closest('.m-grow')).height },
+      list: () => rect(document.querySelector('.m-testdevices__shared > .m-resize')).height,
+      hold: () => { before = boxes() },
+      moved: () => { const now = boxes(); return Math.max(...[...before].map(([input, was]) => Math.max(Math.abs(now.get(input).left - was.left), Math.abs(now.get(input).top - was.top)))) },
+      clipped: () => [form()?.closest('.m-formsheet') ?? document.querySelector('.m-testdevices__shared > .m-card__header'), document.querySelector('.m-testdevices__chips')].filter((e) => e != null).flatMap(clipped),
+      ring: () => {
+        const element = document.activeElement
+        const style = getComputedStyle(element)
+        if (!element.matches(':focus-visible') || style.outlineStyle === 'none') return 'no ring on ' + element.outerHTML.slice(0, 80)
+        const reach = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth)
+        const own = rect(element)
+        for (let up = element.parentElement; up != null && up !== document.body; up = up.parentElement) {
+          if (getComputedStyle(up).overflowX === 'visible') continue
+          const box = rect(up)
+          if (own.left - reach < box.left || own.right + reach > box.right || own.top - reach < box.top || own.bottom + reach > box.bottom) return 'cut by ' + up.className
+        }
+        return 'whole'
+      },
+    }
+  `
+
+  it('N16 the funnel’s sheet filters devices: its counts, an option that joins, Show, Reset and Cancel, on a phone, with large text and with Reduce Motion', async () => {
+    const suite = await devicesSuite('n16', 'devices-filter-sheet.log')
+    const { note, state, list, reset, shows, click, settledPage, watch } = suite
+    const pages: Browser[] = []
+    const CLICK = 1000
+    const POLL = 4500
+    const NEW = 'chrome-9@node-d'
+    const APPLIED =
+      '/test-devices?filterLease=free&filterNode=node-b&filterNode=node-c'
+    const MATCHING = [SHARED.simulator, SHARED.emulator, SHARED.ipad, SHARED.tv]
+    const FUNNEL = '.m-iconbadge--out'
+    try {
+      const open = async (b: Browser, suffix: string): Promise<void> => {
+        await suite.open(b, suffix)
+        await b.script(SHEET_PAGE)
+      }
+      /** Opens the sheet from the funnel, which has focus as after a press. */
+      const openSheet = async (b: Browser): Promise<void> => {
+        note('$ press the funnel')
+        await b.script(
+          `const funnel = document.querySelector('${FUNNEL}'); funnel.focus(); funnel.click()`,
+        )
+        await holds(b, 'sheet.open()', 'the sheet')
+        await settledPage(b)
+      }
+      const choice = async (b: Browser, name: string): Promise<void> => {
+        await b.script(`sheet.choose(${JSON.stringify(name)})`)
+      }
+      const choose = async (b: Browser, ...names: string[]): Promise<void> => {
+        for (const name of names) {
+          note(`$ choose ${name}`)
+          await choice(b, name)
+        }
+        await settledPage(b)
+      }
+      /** Notes the sheet's three groups and its primary, and gives them back. */
+      const sheetSays = async (
+        b: Browser,
+      ): Promise<{ groups: string[][]; primary: string }> => {
+        const says = JSON.parse(
+          await value(
+            b,
+            'JSON.stringify({ groups: sheet.groups(), primary: sheet.primary() })',
+          ),
+        ) as { groups: string[][]; primary: string }
+        note(
+          `lease: ${says.groups[0]!.join(', ')}; types: ${says.groups[1]!.join(', ')}; nodes: ${says.groups[2]!.join(', ')}; primary: ${says.primary}`,
+        )
+        return says
+      }
+      const closed = async (b: Browser): Promise<void> =>
+        await holds(b, "document.querySelector('dialog') == null", 'closed')
+      const show = async (b: Browser): Promise<void> => {
+        note('$ press the primary')
+        await click(b, 'dialog[open] button[type="submit"]')
+      }
+      const cancel = async (b: Browser): Promise<void> => {
+        note('$ Cancel')
+        await press(b, 'Cancel', 'dialog[open]')
+        await closed(b)
+      }
+      const at = async (b: Browser, address: string): Promise<void> =>
+        assert.equal(
+          await value(b, 'location.pathname + location.search'),
+          address,
+        )
+      const thumb = { thumb: 'sheet.thumb()' }
+      const removeChip = (b: Browser, action: string): Promise<void> =>
+        click(b, `.m-testdevices__chips > * > * [data-action="${action}"]`)
+      /** The funnel says how many filters are on, and has focus. */
+      const badge = async (b: Browser, count: number): Promise<void> =>
+        await holds(
+          b,
+          `document.activeElement === document.querySelector('${FUNNEL}') && document.activeElement.getAttribute('aria-label') === 'Filter devices, ${count} active' && document.activeElement.querySelector('.m-badge .m-arrive:not([data-ghost])').textContent === '${count}'`,
+          `focus on the funnel, whose badge says ${count}`,
+        )
+      const unclipped = async (b: Browser, title: string): Promise<void> => {
+        assert.equal(await value(b, "sheet.clipped().join('; ')"), '', title)
+        assert.equal(
+          await value(
+            b,
+            "document.documentElement.scrollWidth <= document.documentElement.clientWidth ? '' : [...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > document.documentElement.clientWidth + 1 && e.closest('.m-table-wrap') == null).map((e) => e.tagName + '.' + e.className + ' ' + Math.round(e.getBoundingClientRect().right)).join('; ') || 'scrolls'",
+          ),
+          '',
+          `${title}: no sideways scroll`,
+        )
+        note(`${title}: nothing clipped, no sideways scroll`)
+      }
+      /** The sheet filled in as the person would: Free, node-b, node-c. */
+      const draft = async (
+        b: Browser,
+        size: string,
+        reduced = false,
+      ): Promise<void> => {
+        await open(b, '/test-devices')
+        await shows(b, '12 devices', 12)
+        await openSheet(b)
+        assert.deepEqual((await sheetSays(b)).groups, [
+          ['*All 12', 'Free 5', 'Taken 3', 'Unavailable 4'],
+          [
+            'Android device 5',
+            'Android emulator 1',
+            'iOS device 2',
+            'iOS simulator 1',
+            'iPadOS device 1',
+            'tvOS device 1',
+            'Web browser 1',
+          ],
+          ['node-a 4', 'node-b 4', 'node-c 4'],
+        ])
+        await holds(
+          b,
+          "document.activeElement.matches('dialog[open] .m-filter__opt[aria-pressed=true]')",
+          'focus on the chosen pill',
+        )
+        await watch(
+          b,
+          `${size}: Free is chosen; the thumb slides`,
+          thumb,
+          {},
+          async () => await choice(b, 'Free'),
+          CLICK,
+        )
+        await watch(
+          b,
+          `${size}: node-b is ticked; its tick, and All’s count of one digit fewer`,
+          {
+            tick: "sheet.tick('node-b')",
+            // With Reduce Motion a count's width goes straight to its end as the numbers cross-fade.
+            ...(reduced ? {} : { count: "sheet.count('All')" }),
+          },
+          {},
+          async () => await choice(b, 'node-b'),
+          CLICK,
+        )
+        await choose(b, 'node-c')
+        const { groups, primary } = await sheetSays(b)
+        assert.equal(primary, 'Show 4 devices')
+        assert.deepEqual(groups[0], [
+          'All 8',
+          '*Free 4',
+          'Taken 1',
+          'Unavailable 3',
+        ])
+        assert.equal(groups[1]!.includes('iOS device 0'), true)
+        assert.deepEqual(groups[2], ['node-a 1', '*node-b 2', '*node-c 2'])
+      }
+
+      const wide = await browser('mason-n16', suite.cluster.master, '1440x900')
+      pages.push(wide)
+      await masterSignIn(wide, 'paul', PASSWORDS.paul!)
+      await wide.visible('Projects & apps')
+      await draft(wide, '1440x900')
+      await wide.shot('devices-filter-sheet-1440.png')
+      note('$ press the primary')
+      await watch(
+        wide,
+        '1440x900: Show 4 devices; the chips row grows and the list shrinks',
+        { chips: 'sheet.chipsRow()', list: 'sheet.list()' },
+        {},
+        async () => await click(wide, 'dialog[open] button[type="submit"]'),
+        CLICK,
+      )
+      await closed(wide)
+      await shows(wide, '4 of 12 devices', MATCHING, [
+        'node-b',
+        'node-c',
+        'Free',
+      ])
+      await at(wide, APPLIED)
+      await badge(wide, 3)
+      await wide.shot('devices-filter-active-1440.png')
+
+      await openSheet(wide)
+      note('$ Reset')
+      await press(wide, 'Reset', 'dialog[open]')
+      await settledPage(wide)
+      assert.equal((await sheetSays(wide)).primary, 'Show 12 devices')
+      await holds(
+        wide,
+        "document.querySelector('dialog[open] .m-formsheet__lead').getAttribute('aria-disabled') === 'true'",
+        'Reset dimmed',
+      )
+      await cancel(wide)
+      await at(wide, APPLIED)
+      await shows(wide, '4 of 12 devices', MATCHING, [
+        'node-b',
+        'node-c',
+        'Free',
+      ])
+
+      const removed = {
+        old: "sheet.chips('node-b node-c Free')",
+        new: "sheet.chips('node-b Free')",
+      }
+      await watch(
+        wide,
+        '1440x900: the chip node-c is removed; the old chips fade out as the new fade in',
+        { ...removed, list: 'sheet.list()' },
+        {},
+        async () => await removeChip(wide, 'node node-c'),
+        CLICK,
+      )
+      await badge(wide, 2)
+
+      // Unavailable, each device with its own status.
+      await open(wide, '/test-devices')
+      await openSheet(wide)
+      await choose(wide, 'Unavailable')
+      await show(wide)
+      await closed(wide)
+      await shows(
+        wide,
+        '4 of 12 devices',
+        [SHARED.offline, SHARED.preparing, SHARED.failed, SHARED.noAddress],
+        ['Unavailable'],
+      )
+      for (const [id, status] of [
+        [SHARED.offline, 'Offline'],
+        [SHARED.preparing, 'Preparing'],
+        [SHARED.failed, 'Not ready'],
+        [SHARED.noAddress, 'Unavailable'],
+      ] as const) {
+        await holds(
+          wide,
+          `document.querySelector('[data-device="${id}"] td:nth-child(4)').textContent.includes('${status}')`,
+          `${id}: ${status}`,
+        )
+        note(`${id}: ${status}`)
+      }
+
+      // A device on a new node, while the sheet is open.
+      const joins = async (b: Browser, size: string): Promise<void> => {
+        await open(b, '/test-devices')
+        await openSheet(b)
+        await b.script('sheet.hold()')
+        await watch(
+          b,
+          `${size}: a device on node-d is listed; its option grows in last, no other moves`,
+          { option: "sheet.option('node-d')" },
+          { others: 'sheet.moved()' },
+          () => {
+            state.devices = [
+              ...state.devices,
+              {
+                id: NEW,
+                hub: 'node-d',
+                localId: 'chrome-9',
+                name: 'Chrome 9',
+                platform: 'web',
+                kind: 'browser',
+                ready: true,
+              },
+            ]
+            list()
+          },
+          POLL,
+        )
+        const { groups } = await sheetSays(b)
+        assert.deepEqual(groups[2], [
+          'node-a 4',
+          'node-b 4',
+          'node-c 4',
+          'node-d 1',
+        ])
+        assert.equal(groups[0]![0], '*All 13')
+        await cancel(b)
+        reset()
+      }
+      await joins(wide, '1440x900')
+
+      /** From the keyboard: a chip's ring, the chosen pill's and the first Type checkbox's are whole. */
+      const rings = async (b: Browser, size: string): Promise<void> => {
+        const whole = async (what: string): Promise<void> => {
+          assert.equal(await value(b, 'sheet.ring()'), 'whole', what)
+          note(`${size}: the focus ring of ${what} is whole`)
+        }
+        await open(b, APPLIED)
+        await b.script(`document.querySelector('${FUNNEL}').focus()`)
+        await b.command('pressKey', { key: 'Tab' })
+        await holds(b, "document.activeElement.matches('.m-chip')", 'a chip')
+        await whole('the first chip')
+        await b.script(`document.querySelector('${FUNNEL}').focus()`)
+        await b.command('pressKey', { key: 'Enter' })
+        await holds(b, 'sheet.open()', 'the sheet')
+        await settledPage(b)
+        await whole('the chosen pill')
+        for (let n = 0; n < 4; n++) {
+          if ((await value(b, 'document.activeElement.type')) === 'checkbox')
+            break
+          await b.command('pressKey', { key: 'Tab' })
+        }
+        await holds(
+          b,
+          "document.activeElement === document.querySelector('dialog[open] input')",
+          'the first checkbox',
+        )
+        await whole('the first Type checkbox')
+        await b.command('pressKey', { key: 'Escape' })
+        await closed(b)
+        await at(b, APPLIED)
+        await badge(b, 3)
+      }
+      await rings(wide, '1440x900')
+
+      const large = async (b: Browser, size: string): Promise<void> => {
+        await open(b, APPLIED)
+        await b.script("document.documentElement.style.fontSize = '200%'")
+        await settledPage(b)
+        await unclipped(b, `${size}, 200% text, the header and the chips`)
+        await openSheet(b)
+        await unclipped(b, `${size}, 200% text, the sheet`)
+        await cancel(b)
+        await b.script("document.documentElement.style.fontSize = ''")
+      }
+      await large(wide, '1440x900')
+
+      const narrow = await browser(
+        'mason-n16-narrow',
+        suite.cluster.master,
+        '390x844',
+      )
+      pages.push(narrow)
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await draft(narrow, '390x844')
+      const layout = JSON.parse(
+        await value(
+          narrow,
+          `(() => {
+            const box = (css) => document.querySelector('dialog[open] ' + css).getBoundingClientRect()
+            const surface = box('.m-formsheet')
+            const pills = [...document.querySelectorAll('dialog[open] .m-filter__opt')].map((e) => e.getBoundingClientRect())
+            const foot = [...document.querySelectorAll('dialog[open] .m-formsheet__foot .m-btn')].map((e) => e.getBoundingClientRect())
+            return JSON.stringify({
+              bottom: innerHeight - surface.bottom,
+              pillsInside: pills.every((p) => p.left >= surface.left && p.right <= surface.right),
+              pillLines: new Set(pills.map((p) => p.top)).size,
+              footLines: new Set(foot.map((p) => p.top)).size,
+              footHeights: [...new Set(foot.map((p) => p.height))],
+              sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            })
+          })()`,
+        ),
+      ) as Json
+      note(`390x844: ${JSON.stringify(layout)}`)
+      assert(
+        Math.abs(layout.bottom) < 1,
+        `on the bottom edge: ${layout.bottom}`,
+      )
+      assert.equal(layout.pillsInside, true)
+      assert.equal(layout.pillLines, 1)
+      assert.equal(layout.footLines, 1)
+      assert.equal(layout.footHeights.length, 1)
+      assert(layout.sideways <= 0)
+      await narrow.shot('devices-filter-sheet-390.png')
+      note('$ drag the sheet down 120 px')
+      await narrow.script(`
+        const head = document.querySelector('dialog[open] .m-formsheet__head')
+        const box = head.getBoundingClientRect()
+        const fire = (type, dy) => head.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: box.left + box.width / 2, clientY: box.top + 10 + dy, pointerId: 7, pointerType: 'touch', isPrimary: true }))
+        fire('pointerdown', 0)
+        for (let dy = 10; dy <= 120; dy += 10) { fire('pointermove', dy); await new Promise(requestAnimationFrame) }
+        fire('pointerup', 120)
+      `)
+      await closed(narrow)
+      await at(narrow, '/test-devices')
+      await shows(narrow, '12 devices', 12)
+      await openSheet(narrow)
+      await choose(narrow, 'Free', 'node-b', 'node-c')
+      await show(narrow)
+      await closed(narrow)
+      await shows(narrow, '4 of 12 devices', MATCHING, [
+        'node-b',
+        'node-c',
+        'Free',
+      ])
+      await badge(narrow, 3)
+      await narrow.shot('devices-filter-active-390.png')
+      await watch(
+        narrow,
+        '390x844: the chip node-c is removed',
+        removed,
+        {},
+        async () => await removeChip(narrow, 'node node-c'),
+        CLICK,
+      )
+      await watch(
+        narrow,
+        '390x844: the chip Free is removed and a line empties',
+        {
+          old: "sheet.chips('node-b Free')",
+          new: "sheet.chips('node-b')",
+          chips: 'sheet.chipsRow()',
+        },
+        {},
+        async () => await removeChip(narrow, 'lease'),
+        CLICK,
+      )
+      await rings(narrow, '390x844')
+      await large(narrow, '390x844')
+
+      /** The sheet's motions and the chips', on film, unsampled. */
+      const film = async (b: Browser, file: string): Promise<void> => {
+        await open(b, '/test-devices')
+        await settledPage(b)
+        const pause = async (ms = 900): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const step = async (css: string): Promise<void> => {
+          await click(b, css)
+          await pause()
+        }
+        await filmed(b, file, async () => {
+          await pause(600)
+          await b.script(
+            `const funnel = document.querySelector('${FUNNEL}'); funnel.focus(); funnel.click()`,
+          )
+          await pause(1200)
+          for (const name of ['Free', 'node-b', 'node-c']) {
+            await choice(b, name)
+            await pause()
+          }
+          await step('dialog[open] button[type="submit"]')
+          await pause(400)
+          await removeChip(b, 'node node-c')
+          await pause()
+          // On a phone this one empties a line.
+          await removeChip(b, 'lease')
+          await pause()
+          await removeChip(b, 'all')
+          await pause()
+        })
+      }
+      await film(wide, 'devices-filter-motion-1440.mp4')
+      await film(narrow, 'devices-filter-motion-390.mp4')
+
+      // Reduce Motion: the same steps, the same ends.
+      for (const [b, size] of [
+        [wide, '1440x900, Reduce Motion'],
+        [narrow, '390x844, Reduce Motion'],
+      ] as const) {
+        await b.command('setDeviceEmulation', {
+          mediaFeatures: { 'prefers-reduced-motion': 'reduce' },
+        })
+        await draft(b, size, true)
+        await show(b)
+        await closed(b)
+        await shows(b, '4 of 12 devices', MATCHING, [
+          'node-b',
+          'node-c',
+          'Free',
+        ])
+        await at(b, APPLIED)
+        await badge(b, 3)
+        await b.script(
+          "window.faded = []; document.querySelector('.m-testdevices__chips').addEventListener('animationstart', (event) => { if (event.target.dataset.ghost != null) window.faded.push(event.animationName) })",
+        )
+        await watch(
+          b,
+          `${size}: the chip node-c is removed`,
+          removed,
+          {},
+          async () => await removeChip(b, 'node node-c'),
+          CLICK,
+        )
+        assert.equal(await value(b, 'window.faded.join()'), 'm-fade-out')
+      }
+    } finally {
+      for (const page of pages) await page.close()
+      await suite.cluster.close()
     }
   })
 })

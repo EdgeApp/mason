@@ -53,6 +53,10 @@ type recordedMachines struct {
 	PlatformsCPUClass exchange `json:"platformsCpuClass"`
 	// CreateCPUClassRefused is a create asking for a class no size is of; its body is recorded.
 	CreateCPUClassRefused exchange `json:"createCpuClassRefused"`
+	// CreatePoolsFull is a create whose every fitting pool is full; its body is recorded.
+	CreatePoolsFull exchange `json:"createPoolsFull"`
+	// CreateNoPool is a create with no tester pool; its body is recorded.
+	CreateNoPool exchange `json:"createNoPool"`
 	// PlatformsRegion is the platforms route with ?region= and a request.
 	PlatformsRegion exchange `json:"platformsRegion"`
 	// CreateRegionRefused is a create in a region nothing is offered in; its body is recorded.
@@ -195,6 +199,7 @@ func TestMachinePlatformsResolution(t *testing.T) {
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@>=24.04 <26", "--min-cores", "2", "--min-memory", "4"}, m.args()...)...)
 	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb (regular) in nyc1\n" +
 		"  2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour\n" +
+		"  pool: nyc1-s-2vcpu-4gb\n" +
 		"  capabilities: publicIp snapshot\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("resolution = %q, %q, %v", out, errOut, err)
@@ -242,7 +247,7 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 	t.Run("422", func(t *testing.T) {
 		m := newMachinesAPI(t, rec.Unmatched)
 		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian@>=99"}, m.args()...)...)
-		if exitCode(err) != 1 || err.Error() != "HTTP 422: No platform satisfies debian@>=99" || out != "" || errOut != "" {
+		if exitCode(err) != 1 || err.Error() != "HTTP 422: No platform satisfies debian@>=99 in the tester pools" || out != "" || errOut != "" {
 			t.Errorf("422: %q %q %v", out, errOut, err)
 		}
 	})
@@ -301,6 +306,7 @@ func TestMachinePlatformsRegion(t *testing.T) {
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian", "--region", "ams3"}, m.args()...)...)
 	want := "debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb (regular) in ams3\n" +
 		"  1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour\n" +
+		"  pool: ams3-s-1vcpu-512mb-10gb\n" +
 		"  capabilities: publicIp snapshot\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("platforms --region = %q, %q, %v", out, errOut, err)
@@ -332,7 +338,7 @@ func TestMachineCreateRegion(t *testing.T) {
 	rec := loadMachines(t)
 	m := newMachinesAPI(t, rec.CreateRegionRefused)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--region", "sfo1", "--ttl", "30m", "--purpose", "p"}, m.args()...)...)
-	if exitCode(err) != 1 || err.Error() != "HTTP 422: No region sfo1 offers debian@*" || out != "" || errOut != "" {
+	if exitCode(err) != 1 || err.Error() != "HTTP 422: No region sfo1 offers debian@* in the tester pools" || out != "" || errOut != "" {
 		t.Errorf("create --region = %q, %q, %v", out, errOut, err)
 	}
 	if len(m.bodies) != 1 || !jsonEqual(t, []byte(m.bodies[0]), rec.CreateRegionRefused.Body) {
@@ -357,6 +363,7 @@ func TestMachineCpuClass(t *testing.T) {
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@>=24.04 <26", "--min-cores", "2", "--min-memory", "4", "--cpu-class", "premium-amd"}, m.args()...)...)
 	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb-amd (premium-amd) in nyc1\n" +
 		"  2 cores, 4 GB memory, 80 GB disk, $0.04167 an hour\n" +
+		"  pool: nyc1-s-2vcpu-4gb-amd\n" +
 		"  capabilities: publicIp snapshot\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("platforms --cpu-class = %q, %q, %v", out, errOut, err)
@@ -376,7 +383,7 @@ func TestMachineCpuClass(t *testing.T) {
 	// create --cpu-class sends it; the route's 422 is exit 1.
 	c := newMachinesAPI(t, rec.CreateCPUClassRefused)
 	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--cpu-class", "cpu-optimized", "--ttl", "30m", "--purpose", "p"}, c.args()...)...)
-	if exitCode(err) != 1 || err.Error() != "HTTP 422: No cpu-optimized size for debian 13" || out != "" || errOut != "" {
+	if exitCode(err) != 1 || err.Error() != "HTTP 422: No cpu-optimized size for debian 13 in the tester pools" || out != "" || errOut != "" {
 		t.Errorf("create --cpu-class = %q, %q, %v", out, errOut, err)
 	}
 	if len(c.bodies) != 1 || !jsonEqual(t, []byte(c.bodies[0]), rec.CreateCPUClassRefused.Body) {
@@ -460,6 +467,7 @@ func TestMachineCreateWaits(t *testing.T) {
 	m := newMachinesAPI(t, append([]exchange{rec.Create, rec.Show}, rec.LogsSequence.Create...)...)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h"}, m.args()...)...)
 	want := "tm-abcdefghij\n" +
+		"pool: nyc3-tests\n" +
 		"creating\n" +
 		"initializing\n" +
 		"Setting up the machine\n" +
@@ -488,7 +496,7 @@ func TestMachineCreateJSON(t *testing.T) {
 	m := newMachinesAPI(t, append([]exchange{rec.Create, rec.Show}, rec.LogsSequence.Create...)...)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h", "--json"}, m.args()...)...)
 	if err != nil || out != compact(t, rec.Show.Answer) ||
-		errOut != "tm-abcdefghij\ncreating\ninitializing\nSetting up the machine\nInstalling packages\nDone\nInit finished\nready\n" {
+		errOut != "tm-abcdefghij\npool: nyc3-tests\ncreating\ninitializing\nSetting up the machine\nInstalling packages\nDone\nInit finished\nready\n" {
 		t.Errorf("create --json = %q, %q, %v", out, errOut, err)
 	}
 	// --no-wait --json is the create answer alone.
@@ -539,11 +547,11 @@ func TestMachineCreateFastInit(t *testing.T) {
 		want       string
 	}{
 		{"output", `{"state":"ready","chunks":[{"seq":1,"at":1,"data":"init: one\n"}],"done":false}`, true,
-			"tm-abcdefghij\ncreating\ninitializing\ninit: one\nready\n"},
+			"tm-abcdefghij\npool: nyc3-tests\ncreating\ninitializing\ninit: one\nready\n"},
 		{"no output", `{"state":"ready","chunks":[],"done":false}`, true,
-			"tm-abcdefghij\ncreating\ninitializing\nready\n"},
+			"tm-abcdefghij\npool: nyc3-tests\ncreating\ninitializing\nready\n"},
 		{"no script", `{"state":"ready","chunks":[],"done":false}`, false,
-			"tm-abcdefghij\ncreating\nready\n"},
+			"tm-abcdefghij\npool: nyc3-tests\ncreating\nready\n"},
 	} {
 		done := exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij/logs?after=", Status: 200,
 			Answer: json.RawMessage(`{"state":"ready","chunks":[],"done":true}`)}
@@ -573,7 +581,7 @@ func TestMachineCreateDestroyedWhileWaiting(t *testing.T) {
 		Answer: json.RawMessage(`{"id":"tm-abcdefghij","state":"destroyed","reason":"stuck"}`)}
 	m := newMachinesAPI(t, rec.Create, logs, gone)
 	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...)
-	if exitCode(err) != 1 || out != "tm-abcdefghij\ncreating\ndestroyed: stuck\n" {
+	if exitCode(err) != 1 || out != "tm-abcdefghij\npool: nyc3-tests\ncreating\ndestroyed: stuck\n" {
 		t.Errorf("destroyed = %q, %v", out, err)
 	}
 	// A machine whose teardown keeps failing stays destroying: create ends
@@ -584,14 +592,14 @@ func TestMachineCreateDestroyedWhileWaiting(t *testing.T) {
 		Answer: json.RawMessage(`{"id":"tm-abcdefghij","state":"destroying","reason":"tm-abcdefghij's provider digitalocean is gone; destroy 42 by hand"}`)}
 	m = newMachinesAPI(t, rec.Create, destroying, stuck)
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...)
-	if exitCode(err) != 1 || out != "tm-abcdefghij\ncreating\ndestroying: tm-abcdefghij's provider digitalocean is gone; destroy 42 by hand\n" {
+	if exitCode(err) != 1 || out != "tm-abcdefghij\npool: nyc3-tests\ncreating\ndestroying: tm-abcdefghij's provider digitalocean is gone; destroy 42 by hand\n" {
 		t.Errorf("destroying = %q, %v", out, err)
 	}
 	// A machine the logs call final but GET finds ready ends at ready.
 	ready := exchange{Method: "GET", Path: rec.Show.Path, Status: 200, Answer: json.RawMessage(`{"id":"tm-abcdefghij","state":"ready"}`)}
 	m = newMachinesAPI(t, rec.Create, logs, ready)
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...)
-	if err != nil || out != "tm-abcdefghij\ncreating\nready\n" {
+	if err != nil || out != "tm-abcdefghij\npool: nyc3-tests\ncreating\nready\n" {
 		t.Errorf("ready after all = %q, %v", out, err)
 	}
 	// A logs refusal ends the wait with it.
@@ -738,6 +746,7 @@ func TestMachineShow(t *testing.T) {
 		"region:       nyc3\n" +
 		"public ip:    198.51.100.20\n" +
 		"provider:     digitalocean do-test\n" +
+		"pool:         nyc3-tests\n" +
 		"capabilities: publicIp addressPair snapshot\n" +
 		"state:        ready\n" +
 		"purpose:      mason machine create devbox\n" +
@@ -1078,5 +1087,39 @@ func TestMachineCreateAddressPairName(t *testing.T) {
 	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "5m",
 		"--address-pair-name", "a", "--address-pair-name", "b"}, m.args()...)...); exitCode(err) != 2 {
 		t.Errorf("two names: %v", err)
+	}
+}
+
+// U13: a create the pools have no room for, or no pool serves, prints the
+// master's sentence and exits 1, with nothing on stdout; a pool is printed
+// only where the answer names one.
+func TestMachinePools(t *testing.T) {
+	rec := loadMachines(t)
+	for _, c := range []struct {
+		e    exchange
+		want string
+	}{
+		{rec.CreatePoolsFull, "HTTP 503: No room for this test machine: ams3-s-8vcpu-16gb is at its 1-machine limit"},
+		{rec.CreateNoPool, "HTTP 409: No pool serves test machines: add the tester label to a pool"},
+	} {
+		m := newMachinesAPI(t, c.e)
+		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--ttl", "30m", "--region", "ams3", "--min-cores", "8"}, m.args()...)...)
+		if exitCode(err) != 1 || err.Error() != c.want || out != "" || errOut != "" {
+			t.Errorf("create = %q, %q, %v; want %q", out, errOut, err, c.want)
+		}
+		if got := m.seen(); len(got) != 1 {
+			t.Errorf("the create was sent again: %v", got)
+		}
+	}
+	m := newMachinesAPI(t, rec.ShowFailed)
+	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-bcdefghijk"}, m.args()...)...)
+	if err != nil || strings.Contains(out, "pool:") {
+		t.Errorf("a machine of no pool = %q, %v", out, err)
+	}
+	path := "/api/v2/test-machines/platforms?request=ubuntu"
+	bare := newMachinesAPI(t, exchange{Method: "GET", Status: 200, Path: path, Answer: json.RawMessage(`{"platforms":[],"skipped":0,"failed":[],"resolution":{"version":"24.04","provider":"fixture","region":"fixture","size":"vm-a","cpuClass":"regular","cores":1,"memoryGb":1,"diskGb":10,"priceHourly":0,"capabilities":{"publicIp":false,"addressPair":false,"snapshot":false}}}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu"}, bare.args()...)...)
+	if err != nil || strings.Contains(out, "pool:") || !strings.Contains(out, "on fixture: vm-a") {
+		t.Errorf("a resolution of no pool = %q, %v", out, err)
 	}
 }

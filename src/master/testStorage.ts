@@ -25,7 +25,7 @@ import {
   hoursWithin,
   monthEnd,
   monthStart,
-  type SpendRow,
+  type ChargedRow,
   type SpendSource,
 } from './machines/spend.js'
 import { creatorLimitedRole } from './keys.js'
@@ -1387,20 +1387,21 @@ export class TestStorage {
             'SELECT 1 FROM test_storage WHERE bytes>0 AND (deleted_at IS NULL OR deleted_at>?) LIMIT 1',
           )
           .get(start) != null,
-      rows: async (start, end): Promise<SpendRow[]> =>
+      rows: async (start, end): Promise<ChargedRow[]> =>
         await Promise.resolve(this.spendRows(start, end)),
     }
   }
 
-  private spendRows(start: number, end: number): SpendRow[] {
+  private spendRows(start: number, end: number): ChargedRow[] {
     const monthHours = (monthEnd(start) - monthStart(start)) / 3_600_000
     return (
       this.db
         .prepare(
-          'SELECT name,owner,bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?) ORDER BY name',
+          'SELECT name,account,owner,bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?) ORDER BY name',
         )
         .all(end, start) as Array<{
         name: string
+        account: string
         owner: string
         bytes: number
         created_at: number
@@ -1410,6 +1411,8 @@ export class TestStorage {
       kind: 'testStorage',
       owner: row.owner,
       item: row.name,
+      account: row.account,
+      category: 'testStorage',
       dollars:
         ((hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
           monthHours) *

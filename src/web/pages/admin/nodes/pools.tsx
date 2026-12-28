@@ -1,18 +1,19 @@
 // Cloud pools (screen-09-nodes, screen-09b-nodes-host): machines made on
-// demand for a node type, with the monthly budget and its notice. Each pool
-// lists its machines; Add a pool on an account or a VM host and Edit are a
+// demand for a node type, with the monthly budget and its notice, in a
+// section per provider (poolProviders.tsx). Each pool lists its machines; Add a pool on an account or a VM host and Edit are a
 // large sheet (Machine; Capacity and retirement), NoMac's variant without
 // region, size and image, a host's with its vCPUs, memory and storage
 // (hostPools.tsx); Remove is a tier-2 Alert. A VM host pool's machines
 // offer Screen sharing. A browser pool (a count in its sheet's Browsers per
 // machine) takes no node type or labels; its row says its browsers per
-// machine, and each ready machine's leased and offered browsers per set.
+// machine, and each ready machine's leased and offered browsers per set. A
+// row's capacity line counts the test machines of a pool that serves them,
+// and ends with what a machine costs an hour.
 // Machine rows grow in and out (`Reveal`, kept while they leave by
 // `useLeaving`), and a value that changes in a row cross-fades in place
 // while the line eases to its width (`Resize` with `axis="width"`); a line
 // that wraps onto more or fewer lines eases its height (`Resize`).
 import {
-  useEffect,
   useId,
   useMemo,
   useRef,
@@ -23,7 +24,7 @@ import {
 import { Link } from 'react-router'
 import { asUnknown } from 'cleaners'
 import type { CloudBudget } from '../../../../shared/api/admin.js'
-import { NOMAC_MAX_MACS } from '../../../../master/cloud/nomacLimits.js'
+import { poolCap } from '../../../../master/cloud/poolCap.js'
 import { probeWarning, setNames } from '../../../../master/nodeBrowsers.js'
 import { relativeTime } from '../../../../shared/format.js'
 import {
@@ -34,7 +35,6 @@ import {
 } from '../../../../shared/api/testDevices.js'
 import type { CloudAccountView } from '../../../../shared/api/cloud.js'
 import {
-  HOST_ACCOUNT,
   type VmHostFacts,
   type VmHostView,
 } from '../../../../shared/api/vmHosts.js'
@@ -47,13 +47,15 @@ import {
   cloudPoolPath,
   ON_PREM_TYPE,
   SETUP_LABEL,
+  TESTER_LABEL,
   type Pool,
   type PoolMachine,
   type PoolRequest,
   type PoolSaveAnswer,
 } from '../../../../shared/api/nodes.js'
 import { useApi } from '../../../api/context.js'
-import { useResource, type Resource } from '../../../hooks/useResource.js'
+import { usePolled } from '../../../hooks/usePolled.js'
+import type { Resource } from '../../../hooks/useResource.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
@@ -85,40 +87,113 @@ import {
   listOf,
   MachineFields,
   RevealedSubmitError,
+  Shifting,
   SLUG,
   SubmitError,
   useCatalog,
   useSubmit,
 } from './parts.js'
 import {
+  BudgetBar,
+  ProviderSections,
+  providersOf,
+  targetKey,
+  targetName,
+  type PoolTarget,
+} from './poolProviders.js'
+import {
   BrowserSetRows,
   browsers,
   Notice,
 } from '../../testDevices/BrowserSetRows.js'
-import { lastingFailure, pollDelay } from '../../testDevices/NodeBrowsers.js'
 
 const plural = (n: number, word: string): string =>
   `${n} ${word}${n === 1 ? '' : 's'}`
 
+/** The test machines made in a pool that live now. */
+const testsIn = (pool: Pool): number => pool.testMachines ?? 0
+
+/** Whether test machines are made in a pool, as the master decides it: the label does nothing on a browser or NoMac pool. */
+const servesTests = (pool: Pool): boolean =>
+  pool.labels.includes(TESTER_LABEL) &&
+  pool.browsers == null &&
+  pool.provider !== 'nomac'
+
+/** What a pool's capacity line counts: `build` its own machines, `both` with its test machines, `tests` for a pool that takes no builds. */
+const capacityKind = (pool: Pool): 'build' | 'both' | 'tests' =>
+  !servesTests(pool) && testsIn(pool) === 0
+    ? 'build'
+    : pool.labels.includes(BUILDER_LABEL)
+      ? 'both'
+      : 'tests'
+
 /**
- * The capacity line after its machine count: `of at most 3 machines · …`.
- * A browser pool's machines run no stage, so its line has no stages part.
+ * The capacity line after its counts: `of at most 3 machines · …`. A
+ * browser pool's machines run no stage, so its line has no stages part;
+ * stages and retirement say nothing of test machines, so the line of a pool
+ * that takes no builds has neither.
  */
 const capacityRest = (pool: Pool): string =>
   [
     `of at most ${plural(pool.maxNodes, 'machine')}`,
-    ...(pool.browsers == null
+    ...(pool.browsers == null && capacityKind(pool) !== 'tests'
       ? [`${plural(pool.slots, 'stage')} at a time`]
       : []),
-    `retire after ${pool.ttlMinutes} idle minutes or ${pool.maxHoursPerNode} hours`,
+    ...(capacityKind(pool) === 'tests'
+      ? []
+      : [
+          `retire after ${pool.ttlMinutes} idle minutes or ${pool.maxHoursPerNode} hours`,
+        ]),
   ].join(' · ')
 
+/** What one of a pool's machines costs: `Free`, `$0.0714 an hour each`; none until the master has read it. */
+export const poolPrice = (pool: Pool): string | undefined =>
+  pool.priceHourly == null
+    ? undefined
+    : pool.priceHourly === 0
+      ? 'Free'
+      : `$${pool.priceHourly.toFixed(4).replace(/0{1,2}$/, '')} an hour each`
+
 /**
- * `1 of at most 3 machines · 1 stage at a time · retire after 60 idle minutes or 24 hours`;
- * a browser pool's `1 of at most 2 machines · retire after 2 idle minutes or 24 hours`.
+ * A pool's capacity: `1 of at most 3 machines · 1 stage at a time · retire
+ * after 60 idle minutes or 24 hours · $0.0714 an hour each`; one that
+ * serves test machines counts them too, `1 build and 2 test of at most 3
+ * machines · …`. A label that changes what is counted, and a price that
+ * becomes known or stops being known, cross-fade the line while its height
+ * eases.
  */
-export const poolCapacity = (pool: Pool): string =>
-  `${pool.machines.length} ${capacityRest(pool)}`
+function CapacityLine({ pool }: { pool: Pool }): JSX.Element {
+  const kind = capacityKind(pool)
+  const price = poolPrice(pool)
+  return (
+    <Resize>
+      <div className="m-swap" key={`${kind} ${price != null}`}>
+        <span className="m-list__sub">
+          <Shifting value={pool.machines.length} />
+          {kind !== 'build' && (
+            <>
+              {' build and '}
+              <Shifting value={testsIn(pool)} />
+              {' test'}
+            </>
+          )}{' '}
+          {capacityRest(pool)}
+          {price != null && (
+            <>
+              {/* The dot stays on the line before, when the price wraps. */}
+              {'\u00a0· '}
+              <Resize axis="width">
+                <span key={price} className="m-arrive">
+                  {price}
+                </span>
+              </Resize>
+            </>
+          )}
+        </span>
+      </div>
+    </Resize>
+  )
+}
 
 /** No browsers: a build pool's counts. */
 const NO_BROWSERS: BrowserCounts = {
@@ -142,64 +217,34 @@ export const browsersPerMachine = (counts: BrowserCounts): string =>
     .map((set) => `${counts[set]} ${BROWSER_SET_LABELS[set]}`)
     .join(', ')
 
-/** How long after each pools read lands the next one starts, while a browser pool exists. */
+/** How long after each pools read lands the next one starts, while a browser or tester pool exists. */
 export const poolsPoll = { ms: 5_000 }
-
-/** Whether the page is hidden (another tab, a minimized window), as it changes. */
-function usePageHidden(): boolean {
-  const [hidden, setHidden] = useState(() => document.hidden)
-  useEffect(() => {
-    const changed = (): void => setHidden(document.hidden)
-    document.addEventListener('visibilitychange', changed)
-    return (): void => document.removeEventListener('visibilitychange', changed)
-  }, [])
-  return hidden
-}
 
 /**
  * The Nodes page's pools listing. While the page shows, it is read again
  * on each status change, as the nodes are, and `poolsPoll.ms` after each
- * answer while any pool is a browser pool: a machine can start for a
- * lease at any time, and its row's state, address and browsers change as
- * it does. The next poll is armed only once the last read has landed; a
- * 4xx stops it, and any other failure backs off, doubling up to 30 s.
- * Nothing is read while the page is hidden, and it is read once when the
- * page shows again.
+ * answer (`usePolled`) while any pool is a browser pool or serves test
+ * machines: a machine can start for a lease or a create at any time, and
+ * its row's state, address and browsers, or its pool's count, change as it
+ * does.
  */
-export function useBrowserPools(): Resource<Pool[]> {
-  const hidden = usePageHidden()
-  const read = useResource(CLOUD_POOLS_PATH, asPools, {
-    invalidatedBy: hidden ? [] : ['status'],
+export const useBrowserPools = (): Resource<Pool[]> =>
+  usePolled(CLOUD_POOLS_PATH, asPools, {
+    everyMs: poolsPoll.ms,
+    invalidatedBy: ['status'],
+    active: (pools) =>
+      pools?.some(
+        (pool) => pool.browsers != null || capacityKind(pool) !== 'build',
+      ) === true,
   })
-  const { reload, loading, error } = read
-  const wasHidden = useRef(hidden)
-  useEffect(() => {
-    if (wasHidden.current && !hidden) reload()
-    wasHidden.current = hidden
-  }, [hidden, reload])
-  const active = read.data?.some((pool) => pool.browsers != null) === true
-  const [failures, setFailures] = useState(0)
-  useEffect(() => {
-    if (loading) return
-    setFailures((n) => (error == null ? 0 : n + 1))
-  }, [loading, error])
-  const stopped = lastingFailure(error)
-  useEffect(() => {
-    if (!active || loading || stopped || hidden) return undefined
-    const timer = setTimeout(reload, pollDelay(poolsPoll.ms, failures))
-    return (): void => clearTimeout(timer)
-  }, [active, loading, stopped, hidden, failures, reload])
-  return read
-}
 
-/** `linux-x86 · DigitalOcean · sfo3 · s-2vcpu-4gb · setup`; a NoMac pool has no region or size. */
+/** `linux-x86 · sfo3 · s-2vcpu-4gb · setup`; a NoMac pool has no region or size. Its section names its account. */
 export const poolSummary = (
   pool: Pool,
   account: CloudAccountView | undefined,
 ): string =>
   [
     pool.type,
-    account?.name ?? pool.account,
     ...((account?.provider ?? pool.provider) === 'nomac'
       ? []
       : [pool.region, pool.size]),
@@ -207,11 +252,6 @@ export const poolSummary = (
   ]
     .filter((part) => part !== '')
     .join(' · ')
-
-/** Where a pool's machines are made: a cloud account, or a VM host of the master's. */
-export type PoolTarget =
-  | { kind: 'account'; account: CloudAccountView }
-  | { kind: 'host'; host: VmHostView }
 
 /** The pool sheet's fields, numbers as typed. */
 interface PoolForm {
@@ -265,14 +305,6 @@ function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
   }
 }
 
-/** A target's id for its sheet's draft, and its name for the title. */
-const targetKey = (target: PoolTarget): string =>
-  target.kind === 'account'
-    ? target.account.id
-    : `${HOST_ACCOUNT}${target.host.fingerprint}`
-const targetName = (target: PoolTarget): string =>
-  target.kind === 'account' ? target.account.name : target.host.name
-
 /** A whole number in a range, or why not. */
 const whole = (text: string, min: number, max: number): string | undefined =>
   /^\d+$/.test(text) && Number(text) >= min && Number(text) <= max
@@ -309,6 +341,11 @@ export function PoolSheet({
   const account = target.kind === 'account' ? target.account : undefined
   const host = target.kind === 'host' ? target.host : undefined
   const mac = account?.provider === 'nomac'
+  /** The most machines an account's pool may have: NoMac's two, else none. */
+  const maxCap =
+    account == null
+      ? undefined
+      : poolCap(account.provider, mac ? 'darwin' : 'linux')
   // What a setup step answered, until the host's next read says the same.
   const [fresh, setFresh] = useState<VmHostFacts | undefined>()
   const facts = host == null ? undefined : (fresh ?? host.facts)
@@ -415,11 +452,10 @@ export function PoolSheet({
         ? local
         : { region: form.region, size: form.size, image: form.image }),
       ...(browserPool ? {} : { labels: listOf(form.labels) }),
-      maxNodes: mac
-        ? Math.min(form.maxNodes, NOMAC_MAX_MACS)
-        : limits == null
-          ? form.maxNodes
-          : Math.min(form.maxNodes, limits.maxNodes),
+      maxNodes: Math.min(
+        form.maxNodes,
+        (limits == null ? maxCap : limits.maxNodes) ?? Infinity,
+      ),
       slots: form.slots,
       ttlMinutes: Number(form.ttlMinutes),
       maxHoursPerNode: Number(form.maxHoursPerNode),
@@ -605,7 +641,7 @@ export function PoolSheet({
                   mono
                   verbatim
                   autoComplete="off"
-                  help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+                  help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup${mac ? '' : `; one labelled ${TESTER_LABEL} serves test machines`}.`}
                 />
               )}
               {offersPublicIp && (
@@ -692,25 +728,19 @@ export function PoolSheet({
                     onChange={(fields) => set(fields)}
                   />
                 )
-              ) : mac ? (
-                <StepperInput
-                  label="Max machines"
-                  value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
-                  onChange={(maxNodes) => set({ maxNodes })}
-                  min={1}
-                  max={NOMAC_MAX_MACS}
-                  unit="machines"
-                  help={`1–${NOMAC_MAX_MACS}. The second starts beside the first when NoMac has a Mac to spare.`}
-                />
               ) : (
                 <StepperInput
                   label="Max machines"
-                  value={form.maxNodes}
+                  value={Math.min(form.maxNodes, maxCap ?? Infinity)}
                   onChange={(maxNodes) => set({ maxNodes })}
                   min={1}
-                  max={50}
+                  max={maxCap}
                   unit="machines"
-                  help="1–50. Spin up no more than this many at once."
+                  help={
+                    maxCap == null
+                      ? 'Spin up no more than this many at once.'
+                      : `1–${maxCap}. The second starts beside the first when NoMac has a Mac to spare.`
+                  }
                 />
               )}
               {!browserPool && (
@@ -886,6 +916,9 @@ function PoolRow({
   const perMachine =
     pool.browsers == null ? undefined : browsersPerMachine(pool.browsers)
   const local = onVmHost(pool)
+  const summary = local
+    ? localPoolSummary(pool, host)
+    : poolSummary(pool, account)
   const target: PoolTarget | undefined = useMemo(
     () =>
       host != null
@@ -896,7 +929,7 @@ function PoolRow({
     [host, account],
   )
   return (
-    <li className="m-list__row m-nodes__row" data-pool={pool.name}>
+    <div className="m-list__row m-nodes__row" data-pool={pool.name}>
       <span className="m-list__main m-stack m-nodes__tight m-nodes__pool">
         <span className="m-row">
           <span className="m-t-mono m-nodes__name">{pool.name}</span>
@@ -904,9 +937,12 @@ function PoolRow({
             <StatusPill status="offline" label={`${host.name} offline`} />
           )}
         </span>
-        <span className="m-list__sub m-t-mono-sm">
-          {local ? localPoolSummary(pool, host) : poolSummary(pool, account)}
-        </span>
+        {/* Keyed by its text: a changed label or size cross-fades in while the height eases. */}
+        <Resize>
+          <div className="m-swap" key={summary}>
+            <span className="m-list__sub m-t-mono-sm">{summary}</span>
+          </div>
+        </Resize>
         <Reveal open={perMachine != null}>
           {perMachine != null && (
             // Keyed by the counts: new ones cross-fade in over the old while the height eases.
@@ -917,14 +953,7 @@ function PoolRow({
             </Resize>
           )}
         </Reveal>
-        <span className="m-list__sub">
-          <Resize axis="width">
-            <span key={pool.machines.length} className="m-arrive">
-              {pool.machines.length}
-            </span>
-          </Resize>{' '}
-          {capacityRest(pool)}
-        </span>
+        <CapacityLine pool={pool} />
         <Reveal
           open={pool.machines.length > 0}
           // The list settled closed: the rows that left with it are gone.
@@ -1031,40 +1060,11 @@ function PoolRow({
           }
         />
       )}
-    </li>
+    </div>
   )
 }
 
-/**
- * Dollars to the cent, or to a hundredth of a cent below a cent, as
- * `mason machine spend` prints them, so minutes of a small machine never
- * read as no spend.
- */
-function dollars(amount: number): string {
-  if (amount > 0 && amount < 0.00005) return 'under $0.0001'
-  return `$${amount > 0 && amount < 0.01 ? amount.toFixed(4) : amount.toFixed(2)}`
-}
-
-/**
- * The budget sentence: this month's spend and each kind's share the master
- * answers, and what creates hold while a reservation is live.
- */
-function budgetLine(money: CloudBudget): string {
-  if (money.spent == null) return ` Monthly budget: $${money.monthly}.`
-  const shares = [
-    ['pools', money.pools],
-    ['test machines', money.testMachines],
-    ['test storage', money.testStorage],
-    ['Device Farm', money.deviceFarm?.dollars],
-  ]
-    .filter((share): share is [string, number] => share[1] != null)
-    .map(([name, amount]) => `${name} ${dollars(amount)}`)
-  if (money.pending != null && money.pending > 0)
-    shares.push(`pending ${dollars(money.pending)}`)
-  return ` This month: ${dollars(money.spent)} of $${money.monthly}${shares.length === 0 ? '' : `: ${shares.join(', ')}`}.`
-}
-
-/** The Cloud pools card: the budget, every pool, and Add a pool per account and per VM host. */
+/** The Cloud pools card: the budget, and a section per provider with its pools, its Add a pool and its spend. */
 export function PoolsCard({
   read,
   budget,
@@ -1106,6 +1106,17 @@ export function PoolsCard({
     [all, hosts],
   )
   const money = budget.data
+  // A section is named by its account or host, so that read answers first.
+  // The VM hosts' asks each host, so the accounts' sections do not wait for
+  // it: the hosts' grow in once it lands.
+  const known = accounts.data != null || accounts.error != null
+  const hostsRead =
+    vmHosts == null || vmHosts.data != null || vmHosts.error != null
+  const providers = useMemo(
+    () =>
+      providersOf(targets, accounts.data, read.data ?? [], money, hostsRead),
+    [targets, accounts.data, read.data, money, hostsRead],
+  )
   return (
     <section className="m-card" aria-labelledby="nodes-pools-title">
       <header className="m-card__header">
@@ -1115,40 +1126,33 @@ export function PoolsCard({
             Cloud pools
           </h2>
           {money != null && (
-            <span className="m-count">Budget ${money.monthly} / month</span>
+            <span className="m-count m-arrive">
+              Budget ${money.monthly} / month
+            </span>
           )}
         </div>
-        {canChange && targets.length > 0 && (
-          <div className="m-btngroup">
-            {targets.map((target) => (
-              <Button
-                key={targetKey(target)}
-                variant="tinted"
-                size="sm"
-                icon="add"
-                aria-haspopup="dialog"
-                onClick={() => setAdding(targetKey(target))}
-              >
-                Add a pool on {targetName(target)}
-              </Button>
-            ))}
-          </div>
-        )}
       </header>
       <div className="m-card__body m-stack">
         <p className="m-t-subhead m-secondary m-nodes__flush">
           Machines made on demand for a node type, reused like your own
           computers and retired when idle.
-          {money != null && budgetLine(money)}
+          {money != null &&
+            money.spent == null &&
+            ` Monthly budget: $${money.monthly}.`}
         </p>
-        {money?.notice != null && (
+        <Reveal open={money?.spent != null}>
+          {money?.spent != null && (
+            <BudgetBar money={money} spent={money.spent} />
+          )}
+        </Reveal>
+        <Reveal open={money?.notice != null}>
           <Banner
             tone="warning"
             icon="monitoring"
             compact
-            title={money.notice}
+            title={money?.notice}
           />
-        )}
+        </Reveal>
         {budget.error != null && (
           <CardError
             what="The budget"
@@ -1178,8 +1182,8 @@ export function PoolsCard({
           />
         )}
       </div>
-      {read.data == null ? (
-        read.error != null ? (
+      {read.data == null || !known || (providers.length === 0 && !hostsRead) ? (
+        read.data == null && read.error != null ? (
           <CardError
             what="The pools"
             message={read.error.message}
@@ -1188,13 +1192,17 @@ export function PoolsCard({
         ) : (
           <CardLoading label="Loading the pools" />
         )
-      ) : read.data.length === 0 ? (
+      ) : providers.length === 0 ? (
         <EmptyState icon="cloud" title="None yet." />
       ) : (
-        <ul className="m-list">
-          {read.data.map((pool) => (
+        <ProviderSections
+          providers={providers}
+          split={money?.byAccount != null}
+          canChange={canChange}
+          onAdd={setAdding}
+        >
+          {(pool) => (
             <PoolRow
-              key={pool.name}
               pool={pool}
               account={all.find((account) => account.id === pool.account)}
               host={hostOfPool(pool, hosts)}
@@ -1204,8 +1212,8 @@ export function PoolsCard({
               onChanged={onChanged}
               onHostChanged={onHostsChanged}
             />
-          ))}
-        </ul>
+          )}
+        </ProviderSections>
       )}
       {canChange &&
         targets.map((target) => (

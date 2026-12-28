@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, it } from 'mocha'
+import type { TestMachine } from '../../../shared/api/testMachines.js'
 import type { Role } from '../../../shared/permissions.js'
 import {
   matchMedia,
@@ -16,19 +17,19 @@ import {
 import {
   age,
   duration,
-  nodeOf,
   prepChip,
   prepPollMs,
   prepTiming,
   sameRow,
   startsAt,
-  typeOf,
 } from './DevicesTab.js'
+import { nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
 import { held } from '../../test/settings.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
+import { vmsPoll } from './VmsTab.js'
 import { liveStep, makeRetimer, media, play } from './Viewer.js'
 
 const API = '/api/v2/test-devices'
@@ -274,7 +275,7 @@ const tabNames = (): string[] =>
 
 describe('Test devices', () => {
   describe('tabs', () => {
-    it('U6.1 shows a tester Devices only, and a manager on the master Devices, Nodes and Test commands', async () => {
+    it('U6.1 shows a tester Devices only, and a manager on the master Devices, Nodes, VMs and Test commands', async () => {
       open('tester')
       await table()
       assert.deepEqual(tabNames(), [])
@@ -284,7 +285,7 @@ describe('Test devices', () => {
         '/api/v2/nodes/master/devices': nodeView(),
       })
       await table()
-      assert.deepEqual(tabNames(), ['Devices', 'Nodes', 'Test commands'])
+      assert.deepEqual(tabNames(), ['Devices', 'Nodes', 'VMs', 'Test commands'])
       const current = screen
         .getByRole('navigation', { name: 'Test devices' })
         .querySelector('[aria-current="page"]')
@@ -420,6 +421,253 @@ describe('Test devices', () => {
     })
   })
 
+  describe('U20 VMs tab', () => {
+    const MINE = '/api/v2/test-machines?live=1'
+    const ALL = `${MINE}&all=1`
+    const poll = vmsPoll.ms
+    beforeEach(() => {
+      vmsPoll.ms = 30
+    })
+    afterEach(() => {
+      vmsPoll.ms = poll
+    })
+    const vm = (
+      id: string,
+      fields: Partial<TestMachine> = {},
+    ): TestMachine => ({
+      id,
+      platform: { os: 'ubuntu', version: '24.04', arch: 'x64' },
+      cores: 4,
+      memoryGb: 8,
+      diskGb: 160,
+      priceHourly: 0.07143,
+      region: 'sfo3',
+      size: 's-4vcpu-8gb',
+      cpuClass: 'regular',
+      provider: 'digitalocean do-test',
+      capabilities: { publicIp: true, addressPair: true, snapshot: true },
+      state: 'ready',
+      purpose: `Preview ${id}`,
+      labels: [],
+      owner: 'account:1',
+      createdAt: Date.now() - 65 * 60_000 + 5_000,
+      expiresAt: Date.now() + 30 * 60_000,
+      ...fields,
+    })
+    const openVms = (
+      role: Role,
+      path: string,
+      machines: Reply,
+      node: 'master' | 'host' = 'master',
+    ): Harness =>
+      open(role, node, { [path]: machines }, '/test-devices?tab=vms')
+    const vms = async (): Promise<HTMLElement> =>
+      await screen.findByRole('table', { name: 'VMs' })
+    /** A row's cells, without the pill's icon (a private-use character). */
+    const cells = (id: string): string[] =>
+      [...document.querySelectorAll(`tr[data-vm="${id}"] > td`)].map((cell) =>
+        (cell.textContent ?? '').replace(/[\uE000-\uF8FF]/g, ''),
+      )
+    const sum = (): HTMLElement =>
+      document.querySelector<HTMLElement>('.m-testdevices__sum')!
+
+    it('is shown on the master to those who may make a test machine, and never on the host', async () => {
+      const seen = (role: Role, node: 'master' | 'host'): string[] =>
+        visibleTabs(node, sessionFor(role).permissions).map((t) => t.id)
+      assert.deepEqual(seen('tester', 'master'), ['devices'])
+      assert.deepEqual(seen('developer', 'master'), ['devices'])
+      for (const role of ['manager', 'admin'] as const) {
+        assert.deepEqual(seen(role, 'master'), [
+          'devices',
+          'nodes',
+          'vms',
+          'commands',
+        ])
+        assert.equal(seen(role, 'host').includes('vms'), false)
+      }
+      openVms('tester', MINE, [])
+      await table()
+      screen.getByText(/^The phones, tablets, screens and VMs the cluster/)
+    })
+
+    it('lists every VM for an admin with its cost, and a manager’s own', async () => {
+      openVms('admin', ALL, [
+        vm('tm-a', { state: 'creating' }),
+        vm('tm-b', {
+          provider: 'proxmox host:abc',
+          region: 'local-corona',
+          size: 'vm-4x18',
+          priceHourly: 0,
+          expiresAt: Date.now() - 60_000,
+        }),
+      ])
+      const list = await vms()
+      assert.deepEqual(
+        [...list.querySelectorAll('th')].map((head) => head.textContent),
+        ['Purpose', 'Provider', 'Size', 'State', 'Running', 'Ends in'],
+      )
+      assert.deepEqual(cells('tm-a'), [
+        'Preview tm-atm-a',
+        'DigitalOceansfo3',
+        's-4vcpu-8gb',
+        'Creating',
+        '1 h 5 m',
+        '30 m',
+      ])
+      assert.equal(
+        within(list).getByText('Preview tm-a').tagName,
+        'STRONG',
+        'the row’s name, bold as a device’s is',
+      )
+      assert.notEqual(
+        within(list).getByText('DigitalOcean').tagName,
+        'STRONG',
+        'only the name',
+      )
+      assert(
+        within(list).getByText('Creating').closest('.m-status--quiet') != null,
+        'the quiet state of the Devices and Nodes tabs',
+      )
+      assert.deepEqual(cells('tm-b').slice(1, 3), [
+        'VM hostlocal-corona',
+        'vm-4x18',
+      ])
+      assert.equal(cells('tm-b')[5], '0 m', 'past its end')
+      assert.equal(sum().textContent, '2 running · $0.07 an hour')
+      screen.getByText(
+        'Every VM the cluster is running for tests. Each is removed when its time ends.',
+      )
+      assert.equal(
+        within(list).queryAllByRole('button').length +
+          within(list).queryAllByRole('link').length,
+        0,
+        'read-only',
+      )
+      cleanup()
+      openVms('manager', MINE, [vm('tm-c')])
+      await vms()
+      screen.getByText(
+        'The VMs you started. Each is removed when its time ends.',
+      )
+      assert.equal(sum().textContent, '1 running · $0.07 an hour')
+    })
+
+    it('words every state', async () => {
+      const words = {
+        creating: 'Creating',
+        initializing: 'Setting up',
+        ready: 'Ready',
+        'init-failed': 'Init failed',
+        destroying: 'Removing',
+        snapshotting: 'Snapshotting',
+        restoring: 'Restoring',
+      } as const
+      const states = Object.keys(words) as Array<keyof typeof words>
+      openVms(
+        'admin',
+        ALL,
+        states.map((state) => vm(`tm-${state}`, { state })),
+      )
+      await vms()
+      for (const state of states)
+        assert.equal(cells(`tm-${state}`)[3], words[state])
+    })
+
+    it('says so when none runs, to an admin and to a manager', async () => {
+      openVms('admin', ALL, [])
+      await screen.findByRole('heading', { name: 'No VMs are running.' })
+      assert.equal(sum().dataset.shown, undefined, 'no sum')
+      cleanup()
+      openVms('manager', MINE, [])
+      await screen.findByRole('heading', { name: 'You have no VMs running.' })
+    })
+
+    it('says why the VMs did not load', async () => {
+      openVms('admin', ALL, {
+        status: 503,
+        body: { error: 'The master is starting' },
+      })
+      await screen.findByRole('heading', { name: 'The VMs did not load' })
+      screen.getByText('The master is starting')
+    })
+
+    it('keeps the list when a later read fails, says why, and Retry reads again', async () => {
+      let answer: () => Response = () =>
+        new Response(JSON.stringify([vm('tm-a')]))
+      let reads = 0
+      openVms('admin', ALL, async () => {
+        reads++
+        return await Promise.resolve(answer())
+      })
+      await vms()
+      assert.equal(screen.queryByRole('button', { name: 'Retry' }), null)
+      // A role taken away: the reads stop, and the list is no longer current.
+      answer = (): Response =>
+        new Response(JSON.stringify({ error: 'Not allowed' }), { status: 403 })
+      await screen.findByText('The VMs could not be read: Not allowed')
+      assert.match(cells('tm-a')[0]!, /^Preview tm-a/)
+      const failed = reads
+      await idle(vmsPoll.ms * 5)
+      assert.equal(reads, failed)
+      answer = (): Response => new Response(JSON.stringify([vm('tm-b')]))
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      await until(() => cells('tm-b').length > 0, 'the new list')
+      await until(
+        () => screen.queryByRole('button', { name: 'Retry' }) == null,
+        'the failure gone',
+      )
+    })
+
+    it('shows cards on a narrow screen', async () => {
+      const restore = matchMedia((query) => query.includes('max-width'))
+      try {
+        openVms('admin', ALL, [vm('tm-a'), vm('tm-b')])
+        const list = await screen.findByRole('list', { name: 'VMs' })
+        assert.equal(list.children.length, 2)
+        const card = list.children[0] as HTMLElement
+        for (const part of ['Preview tm-a', 'tm-a', 'Ready', '1 h 5 m', '30 m'])
+          within(card).getByText(part)
+        within(card).getByText('DigitalOcean · sfo3')
+        assert(screen.queryByRole('table') == null)
+      } finally {
+        restore()
+      }
+    })
+
+    it('follows a VM on its own: it arrives in its place, changes state in the same row, leaves, and the last one gives way to the empty state', async () => {
+      const app = openVms('admin', ALL, [vm('tm-a')])
+      await vms()
+      const kept = document.querySelector('tr[data-vm="tm-a"]')
+      app.node.set(ALL, [vm('tm-b', { state: 'creating' }), vm('tm-a')])
+      await until(
+        () =>
+          document
+            .querySelector('tr[data-vm="tm-b"]')
+            ?.hasAttribute('data-open') === true,
+        'the new row open',
+      )
+      assert.deepEqual(
+        [...document.querySelectorAll('tr[data-vm]')].map(
+          (line) => (line as HTMLElement).dataset.vm,
+        ),
+        ['tm-b', 'tm-a'],
+      )
+      assert(document.querySelector('tr[data-vm="tm-a"]') === kept)
+      assert.equal(sum().textContent, '2 running · $0.14 an hour')
+      const line = document.querySelector('tr[data-vm="tm-b"]')
+      app.node.set(ALL, [vm('tm-b', { state: 'destroying' }), vm('tm-a')])
+      await until(() => cells('tm-b')[3] === 'Removing', 'Removing')
+      assert(document.querySelector('tr[data-vm="tm-b"]') === line)
+      app.node.set(ALL, [vm('tm-a')])
+      await until(
+        () => document.querySelector('tr[data-vm="tm-b"]') == null,
+        'the row gone',
+      )
+      app.node.set(ALL, [])
+      await screen.findByRole('heading', { name: 'No VMs are running.' })
+    })
+  })
+
   describe('Devices tab', () => {
     it('a row re-renders only when its device, lease, actions, or the names and times it shows change', () => {
       const device = { id: 'browser-gpu-1@studio', platform: 'web' }
@@ -435,7 +683,15 @@ describe('Test devices', () => {
       }
       const names = {}
       const at = new Date('2026-12-01T09:00:10Z')
-      const props = { row: { device, own: false }, names, now: at, acts }
+      const onClosed = (): void => undefined
+      const props = {
+        row: { device, own: false },
+        names,
+        now: at,
+        acts,
+        present: true,
+        onClosed,
+      }
       // A refresh parses a new but equal device, a few seconds on.
       const same = {
         ...props,
@@ -466,6 +722,9 @@ describe('Test devices', () => {
         },
         { ...props, row: { device, own: true } },
         { ...props, acts: { ...acts } },
+        // It leaves, or its list forgets it another way.
+        { ...props, present: false },
+        { ...props, onClosed: (): void => undefined },
       ])
         assert.equal(sameRow(props, changed), false)
 
@@ -879,11 +1138,11 @@ describe('Test devices', () => {
       const harness = open('manager', 'master', {
         [`DELETE ${API}/leases/L-m1`]: (url: string) => {
           deleted.push(url)
-          return new Response('{"ok":true}')
+          return new Response('{"ok":true,"lease":{"id":"L-m1"}}')
         },
         [`DELETE ${API}/leases/L-b1`]: (url: string) => {
           deleted.push(url)
-          return new Response('{"ok":true}')
+          return new Response('{"ok":true,"lease":{"id":"L-b1"}}')
         },
       })
       await table()
@@ -891,6 +1150,7 @@ describe('Test devices', () => {
         await screen.findByRole('button', { name: 'Release m-1' }),
       )
       await until(() => deleted.length === 1, 'the release')
+      await screen.findByText('Released m-1')
       assert.equal(
         screen.queryByRole('button', { name: 'End lease on m-1' }) == null,
         true,
@@ -903,6 +1163,9 @@ describe('Test devices', () => {
       assert.match(alert.textContent!, /Devon Developer/)
       fireEvent.click(within(alert).getByRole('button', { name: 'End lease' }))
       await until(() => deleted.length === 2, 'the end')
+      await screen.findByText('Ended the lease on iPhone 13 Pro')
+      assert.equal(screen.queryByRole('alertdialog') == null, true)
+      assert.equal(document.querySelector('.m-toast--danger') == null, true)
       assert.deepEqual(deleted, [`${API}/leases/L-m1`, `${API}/leases/L-b1`])
       assert(harness.node.requests.length > 0)
     })
@@ -1019,9 +1282,11 @@ describe('Test devices', () => {
       assert.equal(has('Retry preparing Pixel 8 Black'), true)
       assert.equal(has('Retry preparing iPhone 13 Pro'), false)
       assert.equal(has('Retry preparing Galaxy S23'), false)
-      // The phone without an address is still leasable; a preparing one
-      // and the failed one are not, whatever the listing says of them.
-      assert.equal(has('Lease Pixel 8 Black'), true)
+      // None of them is leasable here, whatever the listing says of them:
+      // the phone without an address waits for it too.
+      assert.equal(has('Lease Galaxy S23'), true)
+      assert.equal(has('Lease Pixel 8 Black'), false)
+      assert.match(row('px@k').textContent!, /Unavailable/)
       assert.equal(has('Lease iPhone 13 Pro'), false)
       assert.equal(has('Lease mock-failed'), false)
     })

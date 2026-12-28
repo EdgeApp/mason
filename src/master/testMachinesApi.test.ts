@@ -4,8 +4,9 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { after, before, describe, it } from 'mocha'
+import { after, afterEach, before, describe, it } from 'mocha'
 import { cluster, type Cluster } from '../test/cluster.js'
+import type { Actor } from './roles.js'
 import {
   DigitalOcean,
   type MachineSpec,
@@ -24,6 +25,7 @@ import { sshKeyPair } from './relay/onward.js'
 import { parseCertificate } from './relay/sshCert.js'
 import { UNBACKED_CA } from './relay/sshCa.js'
 import {
+  asPools,
   asTestMachine,
   asTestMachineLogs,
   asTestMachinePlatforms,
@@ -130,7 +132,33 @@ describe('The test-machine platforms route', function () {
     api.server.close()
   })
 
+  /** Sets the tester pools; with none, no test machine is made. */
+  const pooled = async (
+    pools: Array<{
+      name: string
+      account: string
+      region: string
+      size: string
+    }>,
+    labels = ['tester'],
+  ): Promise<void> => {
+    await c.master.master!.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 200,
+      pools: pools.map((pool) => ({
+        ...pool,
+        provider: 'digitalocean',
+        image: 'ubuntu-24-04-x64',
+        labels,
+        maxNodes: 1,
+      })),
+    })
+  }
+  /**
+   * The accounts the master holds, with a tester pool for each region and
+   * size of do-test, named `<region>-<size>`, and one for any other.
+   */
   const holding = async (accounts: string[]): Promise<void> => {
+    await pooled([])
     await c.master.master!.settings.set(localOperator, 'cloudAccounts', {
       accounts: accounts.map((id) => ({
         id,
@@ -139,6 +167,21 @@ describe('The test-machine platforms route', function () {
         key: TOKENS[id],
       })),
     })
+    const { regions, sizes } = recorded.digitalocean
+    await pooled(
+      accounts.flatMap((account) =>
+        account === 'do-test'
+          ? regions.flatMap(({ slug: region }) =>
+              sizes.map(({ slug: size }) => ({
+                name: `${region}-${size}`,
+                account,
+                region,
+                size,
+              })),
+            )
+          : [{ name: account, account, region: 'nyc1', size: 's-1vcpu-1gb' }],
+      ),
+    )
   }
   const get = async (route: string, key = keys.lease): Promise<Json> =>
     await c.api('GET', route, undefined, key)
@@ -271,7 +314,7 @@ describe('The test-machine platforms route', function () {
     )
     assert.equal(none.status, 422)
     assert.deepEqual(none.json, {
-      error: 'No region sfo1 offers debian@*',
+      error: 'No region sfo1 offers debian@* in the tester pools',
       failed: [],
     })
     assert.equal(
@@ -358,7 +401,8 @@ describe('The test-machine platforms route', function () {
     )
     assert.equal(paired.status, 422)
     assert.deepEqual(paired.json, {
-      error: 'No region offers addressPair for ubuntu 26.04',
+      error:
+        'No region offers addressPair for ubuntu 26.04 in the tester pools',
       failed: [],
     })
     assert.equal(
@@ -379,61 +423,112 @@ describe('The test-machine platforms route', function () {
     )
     assert.equal(arm.status, 422)
     assert.deepEqual(arm.json, {
-      error: 'No platform satisfies ubuntu@* on arm64',
+      error: 'No platform satisfies ubuntu@* on arm64 in the tester pools',
       failed: [],
     })
     const big = await get(
       '/api/v2/test-machines/platforms?request=debian&minCores=64',
     )
-    assert.equal(big.json.error, 'No size has 64 cores for debian 13')
+    assert.equal(
+      big.json.error,
+      'No size has 64 cores for debian 13 in the tester pools',
+    )
   })
 
-  it('with no provider at all, lists no platforms and resolves nothing', async () => {
-    await holding([])
+  it('U13 with no tester pool, lists no platforms, and a resolution and a create are 409', async () => {
+    await holding(['do-test'])
+    const { account, region, size } = {
+      account: 'do-test',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+    }
+    // A pool without the label serves builds alone.
+    await pooled([{ name: 'builds', account, region, size }], ['builder'])
     const listing = await get('/api/v2/test-machines/platforms')
     assert.equal(listing.status, 200)
     assert.deepEqual(listing.json, { platforms: [], skipped: 0, failed: [] })
     const request = await get('/api/v2/test-machines/platforms?request=ubuntu')
-    assert.equal(request.status, 422)
-    assert.deepEqual(request.json, {
-      error: 'No platform satisfies ubuntu@*',
-      failed: [],
-    })
+    const refused = recorded.createNoPool!
+    assert.equal(request.status, 409)
+    assert.deepEqual(request.json, refused.answer)
+    const create = await c.api(
+      refused.method,
+      refused.path,
+      refused.body,
+      keys.lease,
+    )
+    assert.equal(create.status, refused.status, create.text)
+    assert.deepEqual(create.json, refused.answer)
+    assert.equal(create.headers.get('retry-after'), null)
+    // A pool whose size its region does not sell makes nothing: a 422.
+    await pooled([{ name: 'unsold', account, region: 'sfo1', size }])
+    assert.deepEqual(
+      (await get('/api/v2/test-machines/platforms?request=ubuntu')).json,
+      {
+        error: 'No platform satisfies ubuntu@* in the tester pools',
+        failed: [],
+      },
+    )
   })
 
-  it('keeps the testMachines setting to stored DigitalOcean accounts, regions and the TTL bound, edited with testMachines.manage', async () => {
+  it('U13 a create whose pool is full is 503 with Retry-After and a code, while the resolution still names the pool', async () => {
+    const full = recorded.createPoolsFull!
+    await holding(full.accounts)
+    const db = c.master.master!.database.db
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,pool,created_at,expires_at)
+       VALUES('tm-full000000','key:k1','p','[]','{}','ubuntu','24.04','x64','digitalocean','do-test','ams3','s-8vcpu-16gb',8,16,320,0,'{"publicIp":true,"addressPair":false,"snapshot":true}','inbound','k','k','ready','d-9','ams3-s-8vcpu-16gb',?,?)`,
+    ).run(now, now + 3_600_000)
+    const create = async (): Promise<Json> =>
+      await c.api(full.method, full.path, full.body, keys.lease)
+    const refused = await create()
+    assert.equal(refused.status, full.status, refused.text)
+    assert.deepEqual(refused.json, full.answer)
+    assert.equal(refused.headers.get('retry-after'), '30')
+    // The resolution says what a request would get, and holds nothing.
+    const would = await get(
+      '/api/v2/test-machines/platforms?request=debian&region=ams3&minCores=8',
+    )
+    assert.equal(would.json.resolution.pool, 'ams3-s-8vcpu-16gb')
+    // The machine answers its pool, alone and listed, and the pool counts it.
+    const one = asTestMachine(
+      (await get('/api/v2/test-machines/tm-full000000', keys.admin)).json,
+    )
+    assert.equal(one.pool, 'ams3-s-8vcpu-16gb')
+    assert.deepEqual(
+      asTestMachines(
+        (await get('/api/v2/test-machines?all=1', keys.admin)).json,
+      ).map((machine) => machine.pool),
+      ['ams3-s-8vcpu-16gb'],
+    )
+    const pools = await c.api(
+      'GET',
+      '/api/v2/cloud/pools',
+      undefined,
+      keys.admin,
+    )
+    assert.equal(pools.status, 200, pools.text)
+    assert.deepEqual(
+      asPools(pools.json)
+        .filter((pool) => pool.testMachines !== 0)
+        .map((pool) => [pool.name, pool.testMachines, pool.machines.length]),
+      [['ams3-s-8vcpu-16gb', 1, 0]],
+    )
+    db.prepare(
+      "UPDATE test_machines SET state='destroyed', destroyed_at=? WHERE id='tm-full000000'",
+    ).run(now)
+  })
+
+  it('keeps the testMachines setting to regions and the TTL bounds, naming no account, edited with testMachines.manage', async () => {
     const master = c.master.master!
     await holding(['do-test'])
-    await master.settings.set(localOperator, 'cloudAccounts', {
-      accounts: [
-        {
-          id: 'do-test',
-          name: 'do-test',
-          provider: 'digitalocean',
-          key: TOKENS['do-test'],
-        },
-        {
-          id: 'mac',
-          name: 'mac',
-          provider: 'nomac',
-          key: 'nmk_' + 'm'.repeat(20),
-        },
-      ],
-    })
     const put = async (body: Json, key = keys.admin): Promise<Json> =>
       await c.api('PUT', '/api/v2/settings/testMachines', body, key)
     for (const [body, sentence] of [
       [
-        { accounts: ['gone'] },
-        'testMachines.accounts: no cloud account named gone',
-      ],
-      [
-        { accounts: ['mac'] },
-        'testMachines.accounts: mac is not a DigitalOcean account',
-      ],
-      [
-        { accounts: 'do-test' },
-        'testMachines.accounts is a list of cloud account IDs',
+        { accounts: ['do-test'] },
+        'testMachines.accounts is not a setting: label a pool tester',
       ],
       [
         { regions: ['NYC 3'] },
@@ -481,13 +576,11 @@ describe('The test-machine platforms route', function () {
       'testMachines.regions is a list of region slugs',
     )
     const saved = await put({
-      accounts: ['do-test', 'do-test'],
       regions: ['nyc3', 'ams3', host],
       maxTtlMinutes: 43200,
     })
     assert.equal(saved.status, 200, saved.text)
     assert.deepEqual(master.settings.value('testMachines'), {
-      accounts: ['do-test'],
       regions: ['nyc3', 'ams3', host],
       maxTtlMinutes: 43200,
     })
@@ -506,6 +599,8 @@ describe('The test-machine platforms route', function () {
 
   it('refuses to remove an account while a test machine in it is not destroyed', async () => {
     await holding(['do-test'])
+    // An account no pool uses is held by its machines alone.
+    await pooled([])
     const db = c.master.master!.database.db
     const now = Date.now()
     db.prepare(
@@ -526,33 +621,6 @@ describe('The test-machine platforms route', function () {
     db.prepare(
       "UPDATE test_machines SET state='destroyed', destroyed_at=? WHERE id='tm-uuuuuuuuuu'",
     ).run(now)
-    const removed = await c.api(
-      'DELETE',
-      '/api/v2/cloud/accounts/do-test',
-      undefined,
-      keys.admin,
-    )
-    assert.equal(removed.status, 200, removed.text)
-  })
-
-  it('refuses to remove an account the testMachines setting names', async () => {
-    await holding(['do-test'])
-    const master = c.master.master!
-    await master.settings.set(localOperator, 'testMachines', {
-      accounts: ['do-test'],
-    })
-    const refused = await c.api(
-      'DELETE',
-      '/api/v2/cloud/accounts/do-test',
-      undefined,
-      keys.admin,
-    )
-    assert.equal(refused.status, 400, refused.text)
-    assert.equal(
-      refused.json.error,
-      'Account do-test is used by the testMachines setting; change or remove it first',
-    )
-    await master.settings.set(localOperator, 'testMachines', {})
     const removed = await c.api(
       'DELETE',
       '/api/v2/cloud/accounts/do-test',
@@ -1012,6 +1080,7 @@ describe('The test-machine routes', function () {
               'initExit',
               'restore',
               'fromSnapshot',
+              'pool',
             ].includes(key),
         )
         .sort()
@@ -1214,5 +1283,225 @@ describe('The test-machine routes', function () {
     await api('DELETE', `/api/v2/test-machines/${id}`)
     await until(id, 'destroyed')
     assert.equal((await trade(id)).status, 409)
+  })
+
+  describe('U19 the live listing', () => {
+    /** Copies one real machine's row: another id, owner, state, price and account. */
+    const copy = (id: string, fields: Record<string, unknown>): void => {
+      const { db } = c.master.master!.database
+      const row = {
+        ...db.prepare('SELECT * FROM test_machines LIMIT 1').get(),
+        destroyed_at: null,
+        provider_id: `none-${id}`,
+        expires_at: Date.now() + 3_600_000,
+        created_at: Date.now(),
+        ready_at: Date.now(),
+        state: 'ready',
+        ...fields,
+        id,
+      } as Record<string, string | number | null>
+      const names = Object.keys(row)
+      db.prepare(
+        `INSERT INTO test_machines(${names.join(',')}) VALUES(${names.map(() => '?').join(',')})`,
+      ).run(...Object.values(row))
+    }
+    /** A person of a role, and their session's reads. */
+    const person = (
+      name: string,
+      role: 'manager' | 'admin' | 'tester',
+    ): {
+      id: number
+      get: (route: string) => Promise<{ status: number; json: Json }>
+    } => {
+      const master = c.master.master!
+      const id = Number(
+        master.database.db
+          .prepare(
+            'INSERT INTO accounts(username,name,role,created_at) VALUES(?,?,?,?)',
+          )
+          .run(name, name, role, Date.now()).lastInsertRowid,
+      )
+      const { token } = master.auth.start(id, '127.0.0.1')
+      const origin = c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
+      return {
+        id,
+        get: async (route): Promise<{ status: number; json: Json }> => {
+          const reply = await pinnedFetch(
+            `${origin}${route}`,
+            { headers: { cookie: `${MASTER_SESSION_COOKIE}=${token}` } },
+            master.identity.pin,
+          )
+          return { status: reply.status, json: (await reply.json()) as Json }
+        },
+      }
+    }
+    const LIVE = '/api/v2/test-machines?live=1'
+    const ids = (json: Json): string[] =>
+      asTestMachines(json)
+        .map((machine) => machine.id)
+        .filter((id) => id.startsWith('u19-'))
+        .sort()
+    const states = [
+      'creating',
+      'initializing',
+      'ready',
+      'init-failed',
+      'snapshotting',
+      'restoring',
+      'destroying',
+    ]
+    before(async () => {
+      const made = await api('POST', '/api/v2/test-machines', create)
+      assert.equal(typeof made.json.priceHourly, 'number', 'on create')
+      await until(made.json.id, 'ready')
+      await api('DELETE', `/api/v2/test-machines/${made.json.id}`)
+      await until(made.json.id, 'destroyed')
+    })
+    afterEach(() => {
+      c.master
+        .master!.database.db.prepare(
+          "DELETE FROM test_machines WHERE id LIKE 'u19-%'",
+        )
+        .run()
+    })
+
+    it('leaves out only destroyed machines, needs manage for all, and refuses another value', async () => {
+      const owner = `key:${c.master.master!.keys.list().find((key) => key.name === 'lease')!.id}`
+      for (const state of [...states, 'destroyed'])
+        copy(`u19-${state}`, { state, owner })
+      const own = await api('GET', LIVE)
+      assert.equal(own.status, 200, own.text)
+      assert.deepEqual(ids(own.json), states.map((s) => `u19-${s}`).sort())
+      const all = await api('GET', `${LIVE}&all=1`, undefined, keys.admin)
+      assert.deepEqual(ids(all.json), ids(own.json))
+      assert.equal((await api('GET', `${LIVE}&all=1`)).status, 403)
+      // Without live, as before: the destroyed one too.
+      const plain = await api('GET', '/api/v2/test-machines')
+      assert.equal(ids(plain.json).length, states.length + 1)
+      for (const value of ['2', '0', 'true', '']) {
+        const bad = await api('GET', `/api/v2/test-machines?live=${value}`)
+        assert.equal(bad.status, 400, value)
+        assert.equal(bad.json.error, 'live is 1 or absent')
+      }
+    })
+
+    it('shows a person their own machines and their keys’, a key its own, and leaves showing one as it was', async () => {
+      const ann = person('u19-ann', 'manager')
+      const bob = person('u19-bob', 'manager')
+      const cli = c.master.master!.keys.create(
+        { role: 'manager', accountId: ann.id, label: `account:${ann.id}` },
+        { name: 'u19 CLI', role: 'manager' },
+      )
+      copy('u19-page', { owner: `account:${ann.id}`, creator_account: ann.id })
+      copy('u19-cli', { owner: `key:${cli.id}`, creator_account: ann.id })
+      copy('u19-bob', { owner: `account:${bob.id}`, creator_account: bob.id })
+      assert.deepEqual(ids((await ann.get(LIVE)).json), ['u19-cli', 'u19-page'])
+      assert.deepEqual(ids((await bob.get(LIVE)).json), ['u19-bob'])
+      assert.deepEqual(
+        ids((await api('GET', LIVE, undefined, cli.token)).json),
+        ['u19-cli'],
+      )
+      // The plain listing and showing one keep the owner rule.
+      assert.deepEqual(ids((await ann.get('/api/v2/test-machines')).json), [
+        'u19-page',
+      ])
+      assert.equal((await ann.get('/api/v2/test-machines/u19-cli')).status, 404)
+      assert.equal(
+        (await ann.get('/api/v2/test-machines/u19-page')).status,
+        200,
+      )
+      assert.equal((await person('u19-tess', 'tester').get(LIVE)).status, 403)
+    })
+
+    it('answers each machine’s hourly price, 0 on a VM host', async () => {
+      copy('u19-paid', { price_hourly: 0.0625 })
+      copy('u19-host', {
+        price_hourly: 0,
+        provider: 'proxmox',
+        account: 'host:abc',
+        region: 'local-corona',
+      })
+      const listed = asTestMachines(
+        (await api('GET', `${LIVE}&all=1`, undefined, keys.admin)).json,
+      )
+      const price = (id: string): number | undefined =>
+        listed.find((machine) => machine.id === id)?.priceHourly
+      assert.equal(price('u19-paid'), 0.0625)
+      assert.equal(price('u19-host'), 0)
+      const shown = await api(
+        'GET',
+        '/api/v2/test-machines/u19-paid',
+        undefined,
+        keys.admin,
+      )
+      assert.equal(shown.json.priceHourly, 0.0625)
+    })
+
+    it('takes as many queries for 40 machines as for one, and reads none of 15,000 destroyed', () => {
+      const master = c.master.master!
+      const { db } = master.database
+      const admin = { role: 'admin' as const, label: 'account:1', accountId: 1 }
+      const key = { role: 'admin' as const, label: 'account:1', keyId: 'k1' }
+      const recorded = (
+        all: boolean,
+        actor: Actor = admin,
+      ): { count: number; sql: string[] } => {
+        const sql: string[] = []
+        const { prepare } = db
+        db.prepare = ((text: string) => {
+          sql.push(text)
+          return prepare.call(db, text)
+        }) as typeof db.prepare
+        try {
+          return {
+            count: master.testMachines.list(actor, all, true).length,
+            sql,
+          }
+        } finally {
+          db.prepare = prepare
+        }
+      }
+      copy('u19-n0', { creator_account: 1 })
+      const one = recorded(true)
+      for (let n = 1; n < 40; n++) copy(`u19-n${n}`, { creator_account: 1 })
+      const forty = recorded(true)
+      assert.equal(forty.count - one.count, 39)
+      assert.equal(forty.sql.length, one.sql.length)
+      copy('u19-gone', { state: 'destroyed' })
+      const names = Object.keys(
+        db.prepare("SELECT * FROM test_machines WHERE id='u19-gone'").get()!,
+      )
+      db.exec(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15000)
+         INSERT INTO test_machines(${names.join(',')}) SELECT ${names
+           .map((name) => (name === 'id' ? "'u19-gone-'||i" : name))
+           .join(',')} FROM test_machines, n WHERE id='u19-gone'`,
+      )
+      for (const [all, actor, values] of [
+        [true, admin, []],
+        [false, admin, ['account:1', 1]],
+        // An API key sees its own machines alone.
+        [false, key, ['account:1']],
+      ] as Array<[boolean, Actor, Array<string | number>]>) {
+        const read = recorded(all, actor)
+        if (actor === admin) assert.equal(read.count, forty.count)
+        assert(read.sql.every((text) => !/\*|init_script/.test(text)))
+        for (const sql of read.sql.filter((text) =>
+          text.includes('FROM test_machines'),
+        )) {
+          const plan = db
+            .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+            .all(...values)
+            .map((step) => String(step.detail))
+            .filter((detail) => detail.includes('test_machines'))
+          assert(plan.length > 0, sql)
+          for (const detail of plan)
+            assert.match(
+              detail,
+              /SEARCH test_machines USING .*test_machines_state/,
+            )
+        }
+      }
+    })
   })
 })

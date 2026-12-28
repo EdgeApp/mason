@@ -211,6 +211,16 @@ export interface PlatformRequest {
 export class NoPlatform extends Error {}
 
 /**
+ * A request that tester pools fit, every one of them full: 503, naming
+ * each. The same request may be sent again once a place frees.
+ */
+export class PoolsFull extends Error {
+  constructor(reasons: string[]) {
+    super(`No room for this test machine: ${reasons.join(', ')}`)
+  }
+}
+
+/**
  * A further test an offer must pass, after the capability flags: the
  * address pool's, which keeps the offers whose account and region have a
  * free pair. `refusal` is the 422 sentence when none is left, given the
@@ -248,23 +258,113 @@ const requestText = (request: PlatformRequest): string =>
   `${request.os}@${request.version}`
 
 /**
- * Resolves a request over the providers that answered, in the provider
- * order: the platforms whose os and arch match (x64 by default), whose
- * version is in range and, for `lts`, is LTS; with `region`, only their
- * offers in that region; the newest version left, so a region resolves to
- * its own newest; among its offers whose region has every capability the
- * request sets, the cheapest size meeting the minimums (of `cpuClass`,
- * when the request gives one), ties going to the
- * `regions` order, then the provider order, then the provider's own region
- * order. `accept`, when given, narrows the offers after the capability
- * flags.
+ * Resolves a request over the offers of the providers that answered: the
+ * platforms whose os and arch match (x64 by default), whose version is in
+ * range and, for `lts`, is LTS; with `region`, only their offers in that
+ * region; the newest version with an offer whose region has every
+ * capability the request sets and a size that meets the minimums (of
+ * `cpuClass`, when the request gives one); that version's cheapest such
+ * size. When no version has one, the newest's reason is the refusal. Equal prices go to the fewer cores, the less memory, the smaller
+ * disk, then the `regions` order, the pools' listed order, and the
+ * provider's own order. `accept`, when given, narrows the offers after the
+ * capability flags. With `full` (the pools at their maximum, each with it),
+ * those pools and the ones whose host has no room are passed over, for an
+ * older version in range too, and when nothing else fits it is `PoolsFull`;
+ * without it, how full they are
+ * does not matter.
  */
 export function resolve(
   request: PlatformRequest,
-  gathered: Pick<GatheredOffers, 'answered'>,
+  gathered: Pick<GatheredOffers, 'answered'> &
+    Partial<Pick<GatheredOffers, 'pools'>>,
   regions: string[] = [],
   accept?: OfferFilter,
+  full?: ReadonlyMap<string, PoolLimit>,
 ): Resolved {
+  const pools = gathered.pools ?? []
+  let versions: Candidate[][]
+  try {
+    versions = fitting(request, gathered, accept)
+  } catch (error) {
+    // The fixture provider alone has no pools to name.
+    if (error instanceof NoPlatform && pools.length > 0)
+      throw new NoPlatform(`${error.message} in the tester pools`)
+    throw error
+  }
+  const listed = (order: string[], name: string): number => {
+    const index = order.indexOf(name)
+    return index === -1 ? order.length : index
+  }
+  // The fixture provider's offers, of no pool, come before the pools'.
+  const poolRank = (pool: string | undefined): number =>
+    pool == null ? -1 : listed(pools, pool)
+  const cheapest = (a: Candidate, b: Candidate): number =>
+    a.size.priceHourly - b.size.priceHourly ||
+    a.size.cores - b.size.cores ||
+    a.size.memoryGb - b.size.memoryGb ||
+    a.size.diskGb - b.size.diskGb ||
+    listed(regions, a.offer.region) - listed(regions, b.offer.region) ||
+    poolRank(a.offer.pool) - poolRank(b.offer.pool) ||
+    a.rank - b.rank ||
+    a.index - b.index
+  const why = ({ offer }: Candidate): string | undefined => {
+    if (full == null || offer.pool == null) return undefined
+    const limit = full.get(offer.pool)
+    if (typeof limit === 'number')
+      return `${offer.pool} is at its ${limit}-machine limit`
+    return limit === 'host' || offer.hostFull === true
+      ? `${offer.pool}'s host is full`
+      : undefined
+  }
+  const ordered = versions.flatMap((sizes) => sizes.sort(cheapest))
+  const chosen = ordered.find((candidate) => why(candidate) == null)
+  if (chosen == null)
+    throw new PoolsFull([
+      ...new Set(ordered.map((candidate) => why(candidate)!)),
+    ])
+  const { provider, offer, size } = chosen
+  return {
+    provider,
+    offer,
+    size,
+    answer: {
+      version: offer.version,
+      provider: providerLabel(provider),
+      region: offer.region,
+      ...(offer.pool == null ? {} : { pool: offer.pool }),
+      size: size.slug,
+      cpuClass: size.cpuClass,
+      cores: size.cores,
+      memoryGb: size.memoryGb,
+      diskGb: size.diskGb,
+      priceHourly: size.priceHourly,
+      capabilities: { ...offer.capabilities },
+    },
+  }
+}
+
+/** Why a pool makes no machine now: it is at this maximum, or its `host` has no room. */
+export type PoolLimit = number | 'host'
+
+/** An offer in one of its sizes, with its place in the providers' answers. */
+interface Candidate {
+  provider: MachineProvider
+  offer: PlatformOffer
+  size: SizeOffer
+  /** The provider's place among those that answered, and the offer's in its catalog. */
+  rank: number
+  index: number
+}
+
+/**
+ * Every offer and size that meets a request, full or not, by version, the
+ * newest first; when none does, the newest version's `NoPlatform`.
+ */
+function fitting(
+  request: PlatformRequest,
+  gathered: Pick<GatheredOffers, 'answered'>,
+  accept: OfferFilter | undefined,
+): Candidate[][] {
   const range = parseRange(request.version)
   const arch = request.arch ?? 'x64'
   let candidates = gathered.answered.flatMap(({ provider, catalog }, rank) =>
@@ -288,12 +388,38 @@ export function resolve(
     if (candidates.length === 0)
       throw new NoPlatform(`No region ${region} offers ${requestText(request)}`)
   }
-  const newest = candidates.reduce((best, entry) =>
-    compareVersions(entry.offer.version, best.offer.version) > 0 ? entry : best,
-  ).offer.version
-  let offers = candidates.filter(
-    ({ offer }) => compareVersions(offer.version, newest) === 0,
-  )
+  candidates.sort((a, b) => compareVersions(b.offer.version, a.offer.version))
+  const versions: Array<Array<Omit<Candidate, 'size'>>> = []
+  for (const candidate of candidates) {
+    const last = versions.at(-1)
+    if (
+      last != null &&
+      compareVersions(last[0]!.offer.version, candidate.offer.version) === 0
+    )
+      last.push(candidate)
+    else versions.push([candidate])
+  }
+  let refusal: NoPlatform | undefined
+  const fit = versions.flatMap((offers) => {
+    try {
+      return [fittingSizes(request, offers, accept)]
+    } catch (error) {
+      if (!(error instanceof NoPlatform)) throw error
+      refusal ??= error
+      return []
+    }
+  })
+  if (fit.length === 0) throw refusal!
+  return fit
+}
+
+/** One version's offers and sizes that meet a request; `NoPlatform` when none does. */
+function fittingSizes(
+  request: PlatformRequest,
+  offers: Array<Omit<Candidate, 'size'>>,
+  accept: OfferFilter | undefined,
+): Candidate[] {
+  const region = request.region
   const named = `${request.os} ${offers[0]!.offer.version}`
   for (const flag of CAPABILITIES) {
     if (request[flag] !== true) continue
@@ -334,35 +460,7 @@ export function resolve(
           : `No ${cpuClass} size has ${minimumsText(request)} for ${named}${region == null ? '' : ` in ${region}`}`,
       )
   }
-  const preference = (region: string): number => {
-    const index = regions.indexOf(region)
-    return index === -1 ? regions.length : index
-  }
-  sizes.sort(
-    (a, b) =>
-      a.size.priceHourly - b.size.priceHourly ||
-      preference(a.offer.region) - preference(b.offer.region) ||
-      a.rank - b.rank ||
-      a.index - b.index,
-  )
-  const { provider, offer, size } = sizes[0]!
-  return {
-    provider,
-    offer,
-    size,
-    answer: {
-      version: offer.version,
-      provider: providerLabel(provider),
-      region: offer.region,
-      size: size.slug,
-      cpuClass: size.cpuClass,
-      cores: size.cores,
-      memoryGb: size.memoryGb,
-      diskGb: size.diskGb,
-      priceHourly: size.priceHourly,
-      capabilities: { ...offer.capabilities },
-    },
-  }
+  return sizes
 }
 
 /**
@@ -444,31 +542,40 @@ export interface SnapshotPlatform {
 
 /**
  * A snapshot's platform offered in each of its regions the account's
- * catalog lists, in the snapshot's region order: that region's sizes,
- * capabilities and reach (from the catalog's first offer there), the
- * snapshot's provider id as the image, and `lts` as the catalog sets it.
- * It needs no base image of the platform in the catalog. A region the
- * catalog lacks is left out.
+ * catalog lists, in the snapshot's region order, once per pool there: that
+ * pool's size, the region's capabilities and reach (from the pool's first
+ * offer there), the snapshot's provider id as the image, and `lts` as the
+ * catalog sets it. It needs no base image of the platform in the catalog. A
+ * region the catalog lacks is left out, and so is a macOS pool for a Linux
+ * snapshot and the other way round.
  */
 export function snapshotOffers(
   catalog: PlatformCatalog,
   snapshot: SnapshotPlatform,
 ): PlatformOffer[] {
+  const macos = snapshot.os === 'macos'
   return snapshot.regions.flatMap((region) => {
-    const here = catalog.offers.find((offer) => offer.region === region)
-    if (here == null) return []
-    return [
-      {
-        os: snapshot.os,
-        version: snapshot.version,
-        arch: snapshot.arch,
-        ...(isLts(snapshot.os, snapshot.version) ? { lts: true } : {}),
-        image: snapshot.image,
-        region,
-        sizes: here.sizes.map((size) => ({ ...size })),
-        capabilities: { ...here.capabilities },
-        reach: here.reach,
-      },
-    ]
+    const pools = new Map<string | undefined, PlatformOffer>()
+    for (const offer of catalog.offers)
+      if (
+        offer.region === region &&
+        (offer.os === 'macos') === macos &&
+        !pools.has(offer.pool)
+      )
+        pools.set(offer.pool, offer)
+    return [...pools.values()].map((here) => ({
+      os: snapshot.os,
+      version: snapshot.version,
+      arch: snapshot.arch,
+      ...(isLts(snapshot.os, snapshot.version) ? { lts: true } : {}),
+      image: snapshot.image,
+      region,
+      sizes: here.sizes.map((size) => ({ ...size })),
+      capabilities: { ...here.capabilities },
+      reach: here.reach,
+      ...(here.pool == null ? {} : { pool: here.pool }),
+      ...(here.hostFull == null ? {} : { hostFull: here.hostFull }),
+      ...(here.hostRoom == null ? {} : { hostRoom: here.hostRoom }),
+    }))
   })
 }

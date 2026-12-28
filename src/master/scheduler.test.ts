@@ -642,6 +642,38 @@ export async function work(ctx: Stage) { console.log('working'); await ctx.sh('s
     assert.equal(stage(gone, 'work').status, 'cancelled')
   })
 
+  it('U23 ends the stages of a worker whose machine is gone: interrupted, or cancelled when a cancel waited, and a late report changes nothing', async () => {
+    await project('vanish', {
+      'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('work', { on: 'mac', run: work })
+}
+export async function work(ctx: Stage) { console.log('working'); await ctx.sh('sleep 30') }
+`,
+    })
+    for (const cancel of [false, true]) {
+      const id = await request('vanish')
+      await running(id, 'work', 'working')
+      await c.drop('beta', 500, async () => {
+        if (cancel) c.master.master!.scheduler.cancel(id)
+        c.master.master!.scheduler.workerGone(
+          c.fingerprint('beta'),
+          'Its machine stopped',
+        )
+        assert.equal(
+          c.master.master!.scheduler.busy(c.fingerprint('beta')),
+          false,
+        )
+      })
+      const done = await finished(c, id)
+      const expected = cancel ? 'cancelled' : 'interrupted'
+      assert.equal(stage(done, 'work').status, expected)
+      assert.equal(stage(done, 'work').reason, 'Its machine stopped')
+    }
+  })
+
   it('U7.8 stashes stay within the run and its limit, and a token of another stage is refused', async () => {
     await project('stashing', {
       'Masonfile.ts': `
@@ -4066,6 +4098,45 @@ describe('Placement walks the on list, entry by entry', () => {
       'Starting a tart-mac machine',
     )
     assert.deepEqual(mac.created, ['tart-mac'])
+  })
+
+  it('U2 a tester pool’s machine without builder runs a setup and no stage; a permanent node with its labels runs both', async () => {
+    const asked: string[] = []
+    const h = new SchedulerHarness({
+      cloud: {
+        demand: (): undefined => undefined,
+        draining: (): boolean => false,
+        testsOnly: (fingerprint): boolean => {
+          asked.push(fingerprint)
+          return pool.has(fingerprint)
+        },
+      },
+    })
+    const pool = new Set<string>()
+    const labels = ['tester', 'setup']
+    h.worker({ name: 'tests', os: 'linux', labels })
+    // Paired while its pool was labelled builder, which it no longer is.
+    h.worker({ name: 'was-builds', os: 'linux', labels: ['builder', 'setup'] })
+    pool.add('fp-tests').add('fp-was-builds')
+    const ids = [
+      h.run([{ name: 'any' }]),
+      h.run([{ name: 'typed', on: 'linux' }]),
+      h.run([{ name: 'labelled', on: { labels: ['setup'] } }]),
+    ]
+    await h.pass()
+    const names = ['any', 'typed', 'labelled']
+    assert.deepEqual(
+      ids.map((id, i) => h.row(id, names[i]!).status),
+      ['queued', 'queued', 'queued'],
+    )
+    // One pass asks once for each worker, however many stages wait.
+    assert.deepEqual(asked.sort(), ['fp-tests', 'fp-was-builds'])
+    pool.delete('fp-tests')
+    await h.pass()
+    assert.deepEqual(h.row(ids[0]!, 'any'), {
+      status: 'running',
+      worker: 'tests',
+    })
   })
 
   it('U2.9 one pass reads each connected worker’s inventory once and the busy stages once, however many stages wait', async () => {

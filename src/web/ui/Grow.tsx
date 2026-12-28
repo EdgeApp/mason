@@ -4,19 +4,25 @@
 // `Resize` follows its content's height as the content swaps, the old content
 // fading out over the new as it fades in. Content that is itself moving (a
 // `Reveal` or a `Resize` inside a `Resize`) is followed frame by frame, not
-// chased. Each settles only on its own wrapper's transition, never on one
+// chased, and content at rest that a new width wraps again (a window resized,
+// a zoom) is followed at once: easing would cut its last line off meanwhile.
+// Each settles only on its own wrapper's transition, never on one
 // bubbling from inside it, and at once when there is no transition to wait
 // for (Reduce Motion, where the height snaps and the old and new content
 // cross-fade, and jsdom, which loads no styles). `useLeaving` keeps a list's
 // rows that left on screen until each one's `Reveal` has settled closed.
+// `RevealRow` is a table's row that does the same, and `KeyedGroup` a group of
+// controls that cross-fades as one when what it offers changes.
 import {
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type AnimationEvent,
+  type HTMLAttributes,
   type JSX,
   type ReactNode,
+  type RefObject,
   type TransitionEvent,
 } from 'react'
 
@@ -42,15 +48,20 @@ type Wait = 'transition' | 'animation'
  * below it smoothly. While it closes it keeps rendering the children it last
  * had while open; once settled closed it holds none, so nothing in it can be
  * reached by Tab. `onClosed` is called each time it settles closed after
- * being held open (never for one that mounts closed).
+ * being held open (never for one that mounts closed). With `reach`, a focus
+ * ring at the content's edge shows whole while it is open: the clipping box
+ * reaches past the content by the ring's width, and moves nothing.
  */
 export function Reveal({
   open,
   onClosed,
+  reach = false,
   children,
 }: {
   open: boolean
   onClosed?: () => void
+  /** For content with a control at its edge. */
+  reach?: boolean
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
@@ -105,7 +116,7 @@ export function Reveal({
   return (
     <div
       ref={wrapper}
-      className="m-grow"
+      className={reach ? 'm-grow m-grow--reach' : 'm-grow'}
       data-open={open ? '' : undefined}
       data-leaving={leaving ? '' : undefined}
       onTransitionEnd={onTransitionEnd}
@@ -117,6 +128,46 @@ export function Reveal({
         </div>
       </div>
     </div>
+  )
+}
+
+/** One cell of a `RevealRow`. */
+export interface RevealCell {
+  className?: string
+  content: ReactNode
+}
+
+/**
+ * A table row that grows in when `open` and collapses when not, as `Reveal`
+ * does for a block: a row cannot be clipped, so each cell's content is in a
+ * `Reveal` of its own and the cell's padding and divider close with it.
+ * `onClosed` is called once each time the row settles closed.
+ */
+export function RevealRow({
+  open,
+  onClosed,
+  cells,
+  ...rest
+}: {
+  open: boolean
+  onClosed?: () => void
+  /** The row's cells, in the table's fixed column order. */
+  cells: readonly RevealCell[]
+} & Omit<HTMLAttributes<HTMLTableRowElement>, 'children'>): JSX.Element {
+  return (
+    <tr {...rest} className="m-growrow" data-open={open ? '' : undefined}>
+      {cells.map(({ className, content }, column) => (
+        <td key={column} className={className}>
+          <Reveal
+            open={open}
+            onClosed={column === 0 ? onClosed : undefined}
+            reach
+          >
+            {content}
+          </Reveal>
+        </td>
+      ))}
+    </tr>
   )
 }
 
@@ -273,27 +324,79 @@ function contentMoving(box: HTMLElement): boolean {
   })
 }
 
+/** Whether a box's own size on `axis` is in transition, or to begin one; true where the browser cannot say. */
+const isMoving = (box: HTMLElement, axis: Axis): boolean =>
+  typeof box.getAnimations !== 'function' ||
+  box
+    .getAnimations()
+    .some(
+      (animation) =>
+        (animation as Partial<CSSTransition>).transitionProperty === axis,
+    )
+
+/** A keyed swap a `Resize` found in this commit. */
+interface Swap {
+  box: HTMLElement
+  axis: Axis
+  /** The box's size with the old content. */
+  size: number
+  /** The old content, out of the document. */
+  removed: Element[]
+}
+
+/** The swaps of the commit under way, begun together by `beginSwaps`. */
+const swaps: Swap[] = []
+
 /**
- * Keeps content a keyed swap just removed in `box`, drawn over the new
- * content where it was while it fades out, so the two cross-fade; it is
- * removed when its fade ends, or at once when there is no fade to wait for.
+ * Begins every swap of a commit at once: first all the reads, then all the
+ * writes, so a poll that changes twenty cells works the page's styles out
+ * twice, not twice a cell.
+ *
+ * A box is held at its old size (its height, or width) before anything lays
+ * the new content out, so no frame draws it at its own size first; its
+ * observer then moves the size from there. Under Reduce Motion the size has
+ * no transition and goes straight to the new content's. The old content is
+ * kept in the box, drawn over the new where it was while it fades out, with
+ * or without the size's motion, so the two cross-fade; it is removed when
+ * its fade ends, or at once when there is no fade to wait for. A hidden page
+ * runs no animation to its end, so there it is not kept.
  */
-function fadeOut(box: HTMLElement, element: Element): void {
-  if (!(element instanceof HTMLElement) || element.isConnected) return
-  element.dataset.ghost = ''
-  element.setAttribute('aria-hidden', 'true')
-  element.inert = true
-  box.append(element)
-  if (durationMs(getComputedStyle(element).animationDuration) === 0) {
-    element.remove()
-    return
+function beginSwaps(): void {
+  const begun = swaps.splice(0)
+  const held = begun.filter(
+    ({ box, axis }) =>
+      box.style[axis] === '' &&
+      durationMs(getComputedStyle(box).transitionDuration) > 0,
+  )
+  for (const { box, axis, size } of held) {
+    box.style[axis] = `${size}px`
+    box.dataset.resizing = ''
+    box.dataset.locked = ''
   }
-  const done = (event: Event): void => {
-    if (event.target !== element) return
-    element.removeEventListener('animationend', done)
-    element.remove()
+  if (document.hidden) return
+  const ghosts: HTMLElement[] = []
+  for (const { box, removed } of begun)
+    for (const element of removed) {
+      if (!(element instanceof HTMLElement) || element.isConnected) continue
+      element.dataset.ghost = ''
+      element.setAttribute('aria-hidden', 'true')
+      element.inert = true
+      box.append(element)
+      ghosts.push(element)
+    }
+  const still = ghosts.filter(
+    (ghost) => durationMs(getComputedStyle(ghost).animationDuration) === 0,
+  )
+  for (const ghost of still) ghost.remove()
+  for (const ghost of ghosts) {
+    if (still.includes(ghost)) continue
+    const done = (event: Event): void => {
+      if (event.target !== ghost) return
+      ghost.removeEventListener('animationend', done)
+      ghost.remove()
+    }
+    ghost.addEventListener('animationend', done)
   }
-  element.addEventListener('animationend', done)
 }
 
 /**
@@ -303,7 +406,9 @@ function fadeOut(box: HTMLElement, element: Element): void {
  * that swaps while staying open: a skeleton becoming its content, one
  * selection's panel becoming another's. A swapped-out child fades out over
  * its replacement. While the content is itself moving its height (a `Reveal`
- * or `Resize` inside), the wrapper stays at `auto` and so moves with it.
+ * or `Resize` inside), the wrapper stays at `auto` and so moves with it. It
+ * stays there too when settled content changes height with its width: the page
+ * was laid out anew, and nothing in it changed.
  * With `axis="width"` it is inline and follows its content's width instead,
  * for a value that swaps in a line (a state pill, a count), so what follows
  * it on the line moves rather than jumps.
@@ -320,9 +425,13 @@ export function Resize({
   const wrapper = useRef<HTMLDivElement>(null)
   const observer = useRef<ResizeObserver | null>(null)
   const sizes = useRef(new Map<Element, number>())
+  /** Each element's last width, for a height that follows it. */
+  const widths = useRef(new WeakMap<Element, number>())
   const total = useRef<number | null>(null)
   /** When the content last reported a height while moving, if it just did. */
   const followed = useRef<number | null>(null)
+  /** Counts the swaps found here, each of which draws once more to begin it. */
+  const [found, setFound] = useState(0)
 
   const settle = (): void => {
     const box = wrapper.current
@@ -337,9 +446,15 @@ export function Resize({
     const watching = new ResizeObserver((entries) => {
       const box = wrapper.current
       if (box == null) return
+      let rewrapped = false
       for (const entry of entries) {
         if (entry.target.parentElement !== box) continue
         sizes.current.set(entry.target, sizeOf(entry, axis))
+        if (axis === 'width') continue
+        const width = sizeOf(entry, 'width')
+        const was = widths.current.get(entry.target)
+        if (was != null && was !== width) rewrapped = true
+        widths.current.set(entry.target, width)
       }
       let next = 0
       for (const [element, height] of sizes.current)
@@ -362,10 +477,13 @@ export function Resize({
       const nested = axis === 'height' && contentMoving(box)
       const tail = followed.current != null && now - followed.current < TAIL_MS
       followed.current = nested ? now : null
+      // A box already on its way keeps moving, to the height at the new width.
+      const relaid = rewrapped && box.style[axis] === ''
       // A locked box (a keyed swap) was locked only with a transition.
       if (
         nested ||
         tail ||
+        relaid ||
         (!locked && durationMs(getComputedStyle(box).transitionDuration) === 0)
       ) {
         settle()
@@ -377,12 +495,17 @@ export function Resize({
       // where it is: either way the new size is written alone. From auto,
       // the old size is written and its style flushed (no layout), so the
       // transition starts from it.
+      const midMove = box.style[axis] !== '' && !locked
       if (box.style[axis] === '') {
         box.style[axis] = `${before}px`
         box.dataset.resizing = ''
         void getComputedStyle(box).transitionProperty
       }
       box.style[axis] = `${next}px`
+      // Sent back to the size it is still drawn at (a name that changed and
+      // changed back at once), the box has nowhere to move: the browser drops
+      // its transition, which then never ends.
+      if (midMove && !isMoving(box, axis)) settle()
     })
     observer.current = watching
     return (): void => {
@@ -411,23 +534,14 @@ export function Resize({
         swapped = true
       }
     if (!swapped || total.current == null) return
-    // New content (a keyed swap): hold the old size (its height, or width)
-    // before anything lays the new content out, so no frame draws it at its
-    // own size first; the observer then moves the size from there. Under
-    // Reduce Motion the size has no transition and goes straight to the new
-    // content's.
-    if (
-      box.style[axis] === '' &&
-      durationMs(getComputedStyle(box).transitionDuration) > 0
-    ) {
-      box.style[axis] = `${total.current}px`
-      box.dataset.resizing = ''
-      box.dataset.locked = ''
-    }
-    // The old content fades out over the new, which fades in (`.m-swap`),
-    // with or without the height's motion, so no frame draws the box empty.
-    for (const element of removed) fadeOut(box, element)
+    // A keyed swap, begun with this commit's others in the commit React
+    // makes of these updates before the browser draws.
+    swaps.push({ box, axis, size: total.current, removed })
+    setFound((n) => n + 1)
   })
+  useLayoutEffect(() => {
+    if (found > 0) beginSwaps()
+  }, [found])
 
   const onTransitionEnd = (event: TransitionEvent<HTMLDivElement>): void => {
     if (event.target === wrapper.current && event.propertyName === axis)
@@ -448,5 +562,81 @@ export function Resize({
     >
       {children}
     </div>
+  )
+}
+
+/** The keyed child of a `KeyedGroup`: as it leaves it notes which of its controls has focus. */
+function Group({
+  current,
+  lost,
+  className,
+  children,
+}: {
+  current: RefObject<HTMLDivElement | null>
+  lost: RefObject<string | null>
+  className: string | undefined
+  children: ReactNode
+}): JSX.Element {
+  const group = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const element = group.current
+    current.current = element
+    // Runs while the old controls are still in the document.
+    return (): void => {
+      const focused = document.activeElement
+      if (element?.contains(focused) === true)
+        lost.current =
+          focused?.closest<HTMLElement>('[data-action]')?.dataset.action ?? ''
+    }
+  }, [current, lost])
+  return (
+    <div
+      ref={group}
+      className={className == null ? 'm-arrive' : `${className} m-arrive`}
+    >
+      {children}
+    </div>
+  )
+}
+
+/**
+ * A group of controls that changes as one: when `id`, which names what the
+ * group offers, changes, the old group fades out over the new one in place
+ * while the height eases (`Resize`), and no control travels on its own.
+ * `className` lays the controls out. The group is drawn with nothing to offer
+ * too, so none to some is a swap like any other. Focus inside the old group
+ * goes to the new group's control of the same `data-action`, else to its
+ * first.
+ */
+export function KeyedGroup({
+  id,
+  className,
+  children,
+}: {
+  id: string
+  className?: string
+  children?: ReactNode
+}): JSX.Element {
+  const current = useRef<HTMLDivElement | null>(null)
+  const lost = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    const action = lost.current
+    lost.current = null
+    if (action == null) return
+    const controls = [
+      ...(current.current?.querySelectorAll<HTMLElement>('[data-action]') ??
+        []),
+    ]
+    const next =
+      controls.find((control) => control.dataset.action === action) ??
+      controls[0]
+    next?.focus({ preventScroll: true })
+  }, [id])
+  return (
+    <Resize>
+      <Group key={id} current={current} lost={lost} className={className}>
+        {children}
+      </Group>
+    </Resize>
   )
 }

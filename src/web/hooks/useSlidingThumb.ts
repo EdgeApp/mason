@@ -91,7 +91,6 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
       delete element.dataset.thumb
       return
     }
-    on.dataset.thumbOn = ''
     // Written only when they change: the owner renders often (a live queue
     // redraws the dashboard), and most renders move nothing.
     const box = {
@@ -100,10 +99,6 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
       '--thumb-w': on.offsetWidth,
       '--thumb-h': on.offsetHeight,
     }
-    for (const [name, px] of Object.entries(box))
-      if (element.style.getPropertyValue(name) !== `${px}px`)
-        element.style.setProperty(name, `${px}px`)
-    element.dataset.thumb = ''
     // A track whose options overflow its box (a filter row on a phone)
     // scrolls sideways. Its options say so, not its scrollWidth: the thumb
     // still sliding from a wider layout overflows the track for a moment.
@@ -115,6 +110,12 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
           last.offsetWidth +
           (parseFloat(getComputedStyle(element).paddingRight) || 0)
     const scrolls = end > element.clientWidth + 1
+    // Everything is measured: the writes from here on force no layout.
+    for (const [name, px] of Object.entries(box))
+      if (element.style.getPropertyValue(name) !== `${px}px`)
+        element.style.setProperty(name, `${px}px`)
+    on.dataset.thumbOn = ''
+    element.dataset.thumb = ''
     if (scrolls !== (element.dataset.scrolls != null))
       if (scrolls) element.dataset.scrolls = ''
       else delete element.dataset.scrolls
@@ -132,18 +133,39 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
     place(options.find((option) => option.matches(CHOSEN)))
   }, [place])
 
+  /** What tells of a new size, and the options it watches beside the track. */
+  const sizes = useRef<ResizeObserver | null>(null)
+  const watched = useRef(new Set<HTMLElement>())
+  /** Watches the options the track has now. */
+  const watch = useCallback((): void => {
+    const observer = sizes.current
+    if (observer == null || track.current == null) return
+    const options = new Set(track.current.querySelectorAll<HTMLElement>(OPTION))
+    for (const option of watched.current)
+      if (!options.has(option)) observer.unobserve(option)
+    for (const option of options)
+      if (!watched.current.has(option)) observer.observe(option)
+    watched.current = options
+  }, [])
+
   // Any render of the owner may have chosen another option, or changed an
   // option's label (and so its width) without resizing the track.
-  useLayoutEffect(settle)
+  useLayoutEffect(() => {
+    settle()
+    watch()
+  })
 
   useEffect(() => {
     const element = track.current
     if (element == null) return
-    // The window narrowing moves the options, and so do fonts arriving; a
-    // track as wide as its column keeps its size when only its labels grow.
+    // The window narrowing moves the options, and so do fonts arriving. An
+    // option that widens on its own (a count easing to a new number) moves
+    // the ones after it, while a track as wide as its column keeps its size.
     const resized =
       typeof ResizeObserver === 'function' ? new ResizeObserver(settle) : null
     resized?.observe(element)
+    sizes.current = resized
+    watch()
     const fonts = typeof document === 'undefined' ? undefined : document.fonts
     fonts?.addEventListener('loadingdone', settle)
 
@@ -235,6 +257,8 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
     element.addEventListener('click', click, true)
     return (): void => {
       resized?.disconnect()
+      sizes.current = null
+      watched.current = new Set()
       fonts?.removeEventListener('loadingdone', settle)
       element.removeEventListener('pointerdown', down)
       element.removeEventListener('dragstart', drag)
@@ -243,7 +267,7 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
       element.removeEventListener('pointercancel', cancel)
       element.removeEventListener('click', click, true)
     }
-  }, [place, settle])
+  }, [place, settle, watch])
 
   return track
 }

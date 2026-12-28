@@ -1707,8 +1707,8 @@ Pools live in the `cloud` settings area beside the monthly budget.
 
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`, and a browser pool machine's `browsers`), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
+| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`, and a browser pool machine's `browsers`), its live test machines (`testMachines`, a count), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held), and what each cloud account was charged, by type (`byAccount`, section 20). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201, with a browser pool's `warnings` (below).                                                       | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name. Answers a browser pool's `warnings` too.                                      | `settings.change` |
 | `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire without a snapshot, then its snapshots are deleted.                           | `settings.change` |
@@ -1721,8 +1721,8 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
-| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool) |
-| `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
+| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool). `builder` and `setup` say what its machines run; `tester` that test machines are made in it (section 20), which a NoMac pool and a browser pool refuse |
+| `maxNodes`                | the most machines at once, its own and its test machines together: any whole number of at least 1 (default 1); NoMac 1–2; a macOS image on a Mac 1–2 |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
 | `maxHoursPerNode`         | 1–720 (default 24); NoMac 1–8 (default 8)                             |
@@ -1733,20 +1733,41 @@ Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
 answers `null`.
 
+A ready machine whose VM has stopped or gone, as after its host restarts,
+gives its place back. Once it has had no link for two minutes, the master
+asks its provider for it each minute. When two answers in a row say that it
+is off or does not exist, each stage it was running ends as `interrupted`
+(`cancelled` when a cancel was waiting for it) with the reason `Its machine
+stopped`, and the machine is destroyed without a snapshot. A machine that
+runs but has no link, and one whose host is offline, are left as they are.
+
 A type may have several pools. A stage's entry that finds no free node asks
-the pools matching it, in the order they are listed: the same `type`, the
+the pools matching it, the lowest price per hour first: the same `type`, the
 entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
 `macos` `arm64`, a Tart Linux image's `linux` `arm64`, a DigitalOcean
 droplet `linux` `x64`, and a Proxmox VM its node's architecture, `x64` until
-the node reports), and every one of the entry's `labels`. The first pool
+the node reports), and every one of the entry's `labels`. A pool on a VM
+host costs nothing, so it comes before a paid one. Equal prices go to the
+fewer cores, then the less memory, then the smaller disk, then the order the
+pools are listed in. A paid pool whose price the master has not read yet
+comes last. The first pool
 that starts or is starting a machine serves the stage; one that cannot
-start one now is passed over for the next. A pool at its `maxNodes` limit
+start one now is passed over for the next. A pool labelled `tester` and not
+`builder` serves no stage's entry. The live test machines made in a pool
+count toward its `maxNodes`, whichever came first, and lowering it, taking
+the `tester` label off or removing the pool ends none of them. A pool at its `maxNodes` limit
 is passed over too, for a later pool of the entry that can start a
-machine, and serves the stage only when none can: list a paid pool after a
-free one and the stage overflows to it whenever the free one is full. A
+machine, and serves the stage only when none can, so a stage overflows to a
+paid pool whenever the free ones are full. A
 later pool already starting a machine for this stage serves it before an
 earlier pool starts another, so one stage never starts machines in two
 pools; a machine starting for another stage holds no earlier pool back.
+
+A pool's answer has `priceHourly`, what one of its machines costs in dollars
+an hour: 0 on a VM host, DigitalOcean's price for its `size`, or NoMac's
+offer. The master reads a paid account's prices when a pool first uses it and
+then each hour, and keeps the last ones when a read fails; the field is
+absent until the first read.
 
 A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 `size` `<cpus>c-<memory>g-<disk>d` and its `cpus`, `memoryGb` and `diskGb`;
@@ -5237,12 +5258,31 @@ one shows the first). Moving between tabs keeps the address's `device` and
   devices link to its own page ("Open node", through a
   [device ticket](#device-tickets)). With `audit.read` each row also links
   to its device's Test commands (`?tab=commands&device=<id>`).
+  The funnel in its header filters the devices by current lease, type and
+  node, and shows how many match each option. The filter is in the address:
+  `filterLease` (`free`, `taken` or `unavailable`; any other value is
+  ignored), and `filterType` and `filterNode`, once per value, a type as the
+  table shows it (`filterType=Android+device`). A device matches when it
+  passes every group that has a choice. **Taken** has a current lease,
+  whatever else is wrong with the device; **Free** can be leased here now;
+  **Unavailable** is every other device: offline, preparing, not ready,
+  busy, or a phone whose address has not been read. The tab does not offer
+  such a phone for lease; `POST …/leases` still leases it. Moving to
+  another tab drops the filter.
 - **Nodes** (master, `testDevices.manage`): the master's own engine and
   every node, each with its shared count, whether it applied its
   configuration (`Applied`, `Waiting for <node>`, or the node's error) and
   WebDriverAgent's status; its editor shows the devices the node found
   beside the ones it shares, and saves with one
   `PUT /api/v2/nodes/:fingerprint/devices`.
+- **VMs** (master, `testMachines.lease`): the test machines running now
+  (`GET /api/v2/test-machines?live=1`), newest first, each with its purpose,
+  provider, size, state, how long it has run and when its time ends, and how
+  many there are and what they cost an hour together. With
+  `testMachines.manage` it shows everyone's (`&all=1`), otherwise the
+  viewer's own and those their API keys made. It is read 5 s after each
+  answer while the page shows, less often while reads fail, and has no
+  action.
 - **Test commands** (master and host, `audit.read`: managers and admins):
   the device-command records of `GET /api/v2/logs/device-commands`, newest
   first, filtered by the address's `device` and `node` (every record
@@ -5664,8 +5704,22 @@ to its master as it forwards the rest of `/api/v2`.
 
 ### Platforms and resolution
 
+Test machines are made in the pools labelled `tester` (section 9), and
+nowhere else. The pool gives a machine its account or VM host, its region
+and its size, and the machine takes one of the pool's `maxNodes` places
+until it is destroyed; the request gives the system and version (or the
+snapshot), the TTL, the public address, the address pair and the init
+script. A test machine is always a new one: it never reuses a pool's idle
+build machine, and the pool's `image`, `publicIp`, `slots`, `ttlMinutes`
+and `maxHoursPerNode` do not apply to it.
+
+With no pool labelled `tester`, a create (from a snapshot too) and a
+resolution are 409 `No pool serves test machines: add the tester label to a
+pool`, and the platforms list is empty. Machines already running keep
+their SSH access, restore, snapshots and destroy.
+
 **`GET /api/v2/test-machines/platforms`** (`testMachines.lease`) lists every
-platform the providers offer. A caller without the permission is 403 before
+platform the tester pools offer. A caller without the permission is 403 before
 anything else is read: `Not allowed for the developer role`, or `This key's
 permission list does not include testMachines.lease`.
 
@@ -5710,6 +5764,7 @@ export const answer: TestMachinePlatforms = {
     version: "24.04",
     provider: "digitalocean do-test",
     region: "nyc1",
+    pool: "testers",
     size: "s-2vcpu-4gb",
     cpuClass: "regular",
     cores: 2,
@@ -5727,8 +5782,9 @@ export const answer: TestMachinePlatforms = {
   a platform: `ubuntu-24-04-x64` is ubuntu 24.04, `centos-stream-9-x64`
   centos-stream 9. Any other image (no slug, another arch, another shape) is
   counted in `skipped`. `lts` is set for Ubuntu's even-year `.04` releases
-  only. A platform is offered in each available region that lists both the
-  image and a size.
+  only. Each tester pool on the account offers the platforms of its region
+  in its one size; a pool whose size its region does not sell offers
+  nothing.
 - **CPU classes.** Each size is of one CPU class, read from DigitalOcean's
   size slug: `s-…-amd` is `premium-amd`, `s-…-intel` `premium-intel`, any
   other `s-…` `regular`; `c-…` and `c2-…` are `cpu-optimized`
@@ -5752,18 +5808,19 @@ export const answer: TestMachinePlatforms = {
   `createFailures`, `[{status, retryAfterSeconds?}]` with status 429, 500,
   502, 503 or 504, fails its first creates in the master's process in turn
   as DigitalOcean's answer would, 429 `rate` and a 5xx `unavailable`), then
-  each DigitalOcean cloud account the `testMachines` setting names (by
-  default every DigitalOcean account, in stored order), then each VM host
-  (section 9) the setting names as `host:<fingerprint>` (by default every
-  one, in node order). An account with no key is left out; a NoMac account
-  is never a test-machine provider. A Mac offers `ubuntu@24.04` on `arm64`
-  and, below its two macOS VMs, `macos@26` (Tahoe) and `macos@15`
-  (Sequoia); a Proxmox node offers each of its templates' distributions on
-  its own architecture once set up (`ubuntu@24.04`, `debian@13`). A host's
-  region is `local-<host name>`; its sizes double the vCPUs and memory up
-  to what it has free, with disks in steps of 10 GB up to 200 GB, then
-  doubling, and its whole free disk last, all of class `regular` at $0. A
-  host offers `snapshot`. A Proxmox node with public addresses (section
+  each DigitalOcean cloud account and VM host (section 9) that has a pool
+  labelled `tester`, once each. The fixture provider's offers are in no
+  pool and have no maximum. An account with no key is left out; a NoMac
+  account is never a test-machine provider. A Mac's macOS pools offer
+  `macos@26` (Tahoe) and `macos@15` (Sequoia) and its Linux pools
+  `ubuntu@24.04`, on `arm64`; a Proxmox node's pools offer each of its
+  templates' distributions on its own architecture once set up
+  (`ubuntu@24.04`, `debian@13`). A host's region is `local-<host name>`;
+  each of its pools offers its own `cpus`, `memoryGb` and `diskGb`, of
+  class `regular` at $0. A pool larger than its host can ever hold, or
+  smaller than the image needs, offers nothing; one whose host only has no
+  room now (cores, memory or disk in use, or two macOS VMs running) still
+  offers its size and counts as full. A host offers `snapshot`. A Proxmox node with public addresses (section
   9, Public addresses) whose bridge still holds its default route also
   offers `publicIp`, and `addressPair` while the pool holds a pair of one
   of its addresses that is not `invalid` (section 21); a Mac and a node
@@ -5813,19 +5870,21 @@ is 400 `Version range <text> is invalid`.
 **Resolution** keeps the platforms whose os and arch match, whose version is
 in range and, with `lts`, is LTS; with `region`, only their offers in that
 region (none there is 422 `No region <region> offers <os>@<range>`), so a
-region resolves to its own newest version; picks the newest version; then,
-among that version's regions that have every capability the request sets,
-the cheapest size with the minimum cores, memory and disk, of the request's
-`cpuClass` when it gives one (without one any class counts, as before). So
+region resolves to its own newest version; picks the newest version that a
+pool can make with every capability the request sets and the minimum cores,
+memory and disk, of the request's `cpuClass` when it gives one (without one
+any class counts, as before); then the cheapest such size of it. So
 `cpuClass=premium-amd` with `minCores=4&minMemoryGb=8` resolves to
-`s-4vcpu-8gb-amd`, though the regular `s-4vcpu-8gb` is cheaper. A price tie goes
-to the `testMachines.regions` order, then the provider order, then the
-provider's own region order. Nothing left is 422 with the reason that cut
-the last candidate, and `failed`, since a provider that did not answer might
+`s-4vcpu-8gb-amd`, though a pool of the regular `s-4vcpu-8gb` is cheaper. Equal
+prices go to the fewer cores, then the less memory, then the smaller disk,
+then the `testMachines.regions` order, then the order the pools are listed
+in. The resolution's `pool` names the pool. It says what a request would
+get and holds nothing, so a full pool resolves as a free one does. Nothing left is 422 with the reason that cut
+the newest version's last candidate, and `failed`, since a provider that did not answer might
 have matched:
 
 ```json
-{ "error": "No platform satisfies debian@>=99", "failed": [] }
+{ "error": "No platform satisfies debian@>=99 in the tester pools", "failed": [] }
 ```
 
 The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
@@ -5833,7 +5892,8 @@ memory`, `GB of disk`), `No region offers addressPair for ubuntu 24.04`,
 `No region sfo1 offers debian@*`, and with a class `No cpu-optimized size
 for debian 13` (no size of the class at all) or `No premium-amd size has 16
 cores, 8 GB of memory for ubuntu 24.04` (none meeting the minimums asked),
-each followed by ` in <region>` when the request gives a region.
+each followed by ` in <region>` when the request gives a region, and then
+by ` in the tester pools`.
 
 ### Machines
 
@@ -5895,6 +5955,22 @@ export const request: TestMachineRequest = {
   made at $0 with no reservation.
 - **Resolution** is the platforms route's: 422 with the reason and
   `failed`, or 502 when no provider answered. Nothing is written then.
+- **Full pools.** A create passes over the pools at their `maxNodes`, and
+  those whose host has no room now, to the next lowest price, and past the
+  newest version's pools to those of an older version in range. When every
+  pool that fits is full, the answer is 503 with `Retry-After: 30`, `code`
+  `pools-full` and each of them in the sentence. Nothing was made, and the
+  same create may be sent again; Mason keeps no queue, so a place that
+  frees goes to whichever request comes next. Without that `code`, a 503
+  is something else (the budget below, or a gateway's own).
+
+  ```json
+  {
+    "error": "No room for this test machine: testers is at its 3-machine limit, lab's host is full",
+    "code": "pools-full",
+    "failed": []
+  }
+  ```
 
 The answer is 201 with the machine, `creating`; the rest runs in the
 background. No answer ever holds a key, a token or the script.
@@ -5910,6 +5986,10 @@ machine with a leased address runs with `MASON_PUBLIC_IP=<address>` in its
 environment, beside a pair's `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP`
 (section 21).
 
+`pool` is the pool the machine was made in, whose place it holds until it
+is destroyed. A fixture machine has none, nor does one made before pools
+served test machines.
+
 `size` is the size the machine was made in, the provider's slug (a fixture
 entry's name), and `cpuClass` that size's class: the slug's for
 DigitalOcean, the entry's for the fixture provider. Both are read from what
@@ -5924,7 +6004,9 @@ export const machine: TestMachine = {
   cores: 2,
   memoryGb: 4,
   diskGb: 80,
+  priceHourly: 0.03571,
   region: "nyc1",
+  pool: "testers",
   size: "s-2vcpu-4gb",
   cpuClass: "regular",
   provider: "digitalocean do-test",
@@ -5990,7 +6072,13 @@ machine has answered, a connection that meets another host key destroys it
 with reason `host-key-mismatch`.
 
 **Reading.** `GET /api/v2/test-machines` lists the caller's machines,
-newest first; with `?all=1` and `testMachines.manage`, every machine.
+newest first; with `?all=1` and `testMachines.manage`, every machine. That
+is every machine ever made. `?live=1` leaves out the `destroyed` ones, for a
+page or a script that asks often; without `all` it also answers a signed-in
+person the machines their own API keys made, where the plain listing keeps
+to those they made signed in. Any other value of `live` is 400 `live is 1 or
+absent`. Each machine's `priceHourly` is what it costs in dollars an hour, 0
+on a VM host.
 `GET /api/v2/test-machines/:id` answers one. A machine is its owner's (the
 key, or the signed-in person, that made it) and any `testMachines.manage`
 holder's. Any other caller is 404 `No test machine <id>`, whether or not it
@@ -6047,27 +6135,88 @@ kind's share of it: `pools`, `testMachines` (their snapshots' storage
 included), `testStorage` and `deviceFarm`, `pending` (dollars creates
 have reserved and not yet written as their own rows, present only while
 one is held), and `addressPairs` (the address pool's dollars, outside
-`spent` and the budget; §21). The Nodes page's Cloud pools card reads
-`This month: $<spent> of $<monthly>: pools $<a>, test machines $<b>, test
-storage $<c>, Device Farm $<d>.`, with `, pending $<p>` while a
-reservation is held. The budget warnings (80% and spent) show in the
-master's notices whether or not it has a pool.
+`spent` and the budget; §21). `deviceFarm.account` is the `aws` account
+Device Farm launches phones in, present while it is on. The budget
+warnings (80% and spent) show in the master's notices whether or not it
+has a pool.
+
+`byAccount` splits the same spend, less `pending`, by the ID of the cloud
+account charged. Only an account with spend this month has an entry, a
+removed account's charges stay under its ID, and a VM host costs nothing
+and has none. Each entry has its `total` and its `categories`, only those
+with spend:
+
+| Category       | What it counts                                                    | Its items                                    |
+| -------------- | ----------------------------------------------------------------- | -------------------------------------------- |
+| `buildPools`   | Pool machines made to run stages, and their snapshots             | The pools, by name                           |
+| `browserPools` | Pool machines made to offer browsers, and their snapshots         | The pools, by name                           |
+| `testMachines` | Test machines, their snapshots and the snapshots' copies          | Who made them, by name, and `VM snapshots`   |
+| `testStorage`  | Test Spaces                                                       | The Spaces, by name                          |
+| `deviceFarm`   | Device Farm sessions                                              | `Phone sessions`                             |
+
+A category has its `dollars` and up to eight `items`, the largest first;
+`more` (`count` and `dollars`) sums the rest when there are more. A
+machine keeps the category it was made as when its pool gains or drops
+browsers. A master before `byAccount` leaves the field out.
+
+The Nodes page's Cloud pools card reads `$<spent> of $<monthly> this
+month` over a bar, with what is left or over the budget and, while a
+reservation is held, `$<pending> held for new machines`. Under it each
+cloud account and VM host is a section: its pools, Add a pool, and
+`Cloud spend this month` with a button for each category, which opens its
+items. A VM host's section says it has no cloud spend. An `aws` account is
+a section when it has spend this month or Device Farm uses it, and a
+removed account while it has spend, as `<id> (removed)`.
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const split: CloudBudget = {
+  monthly: 200,
+  spent: 10.25,
+  byAccount: {
+    do: {
+      total: 8,
+      categories: {
+        buildPools: {
+          dollars: 5,
+          items: [{ name: "linux-cloud", dollars: 5 }],
+        },
+        testMachines: {
+          dollars: 3,
+          items: [
+            { name: 'Dana Lee · key "CI" (3f2a9c)', dollars: 2.5 },
+            { name: "VM snapshots", dollars: 0.5 },
+          ],
+        },
+      },
+    },
+    aws: {
+      total: 2.25,
+      categories: {
+        deviceFarm: {
+          dollars: 2.25,
+          items: [{ name: "Phone sessions", dollars: 2.25 }],
+        },
+      },
+    },
+  },
+};
+```
 
 ### The testMachines setting
 
 `PUT /api/v2/settings/testMachines` (`settings.change` and
-`testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?,
-snapshotTtlHours?}`: `accounts`, the DigitalOcean cloud accounts and VM
-hosts (`host:<fingerprint>`) test machines use, in order (an unknown or
-NoMac account, or `no VM host host:<fingerprint>`, is refused, though a
-host the stored setting already names stays after its node is removed);
-`regions`,
-the regions that win a price tie, first first; `maxTtlMinutes`, the longest
+`testMachines.manage`) takes `{regions?, maxTtlMinutes?,
+snapshotTtlHours?}`: `regions`, the regions that win a tie of price and
+size, first first; `maxTtlMinutes`, the longest
 TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
 `snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
 (default 168, seven days), read at each use of the snapshot (see
 [section 22](#22-snapshots-of-test-machines)). A write stores the area whole:
-a field left out is absent, and its default applies.
+a field left out is absent, and its default applies. Where test machines
+are made is the pools' `tester` label (section 9), so `accounts` is 400
+`testMachines.accounts is not a setting: label a pool tester`.
 
 ### mason machine
 
@@ -6092,6 +6241,7 @@ mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4
 ```
 ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb (regular) in nyc1
   2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour
+  pool: testers
   capabilities: publicIp addressPair snapshot
 ```
 
@@ -6102,6 +6252,7 @@ mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4 --cpu-
 ```
 ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb-amd (premium-amd) in nyc1
   2 cores, 4 GB memory, 80 GB disk, $0.04167 an hour
+  pool: testers-amd
   capabilities: publicIp snapshot
 ```
 
@@ -6112,6 +6263,7 @@ mason machine platforms debian --region ams3
 ```
 debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb (regular) in ams3
   1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour
+  pool: testers-ams
   capabilities: publicIp snapshot
 ```
 
@@ -6121,10 +6273,11 @@ debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb (regular) in ams3
 [--address-pair] [--snapshot] [--no-wait] [--json]` makes a machine;
 `--region` sends `region` and `--cpu-class` `cpuClass`. `--ttl` is
 required (`30m`, `2h`); `--purpose` defaults to `mason machine create <host
-name>`. It prints the id, then follows the machine every second: each state
+name>`. It prints the id and the machine's pool, then follows the machine every second: each state
 as it changes and the init script's output as it comes. It exits 0 at
 `ready`, and 1 at `init-failed` or `destroyed` with the reason. `--no-wait`
-prints the id only. With `--json`, stdout holds only the final machine and
+prints the id only. While every pool that fits is full it exits 1 with
+the master's sentence, and may be run again. With `--json`, stdout holds only the final machine and
 the rest goes to stderr. Through a host, `--init` is bounded by the host's
 512 KB.
 
@@ -6134,6 +6287,7 @@ mason machine create ubuntu@'>=24.04' --min-cores 4 --ttl 2h --init setup.sh
 
 ```
 tm-abcdefghij
+pool: testers
 creating
 initializing
 Reading package lists...
@@ -6693,6 +6847,7 @@ export const paired: TestMachine = {
   cores: 1,
   memoryGb: 1,
   diskGb: 25,
+  priceHourly: 0.00893,
   region: "nyc3",
   size: "s-1vcpu-1gb",
   cpuClass: "regular",
@@ -7181,17 +7336,18 @@ export const request: TestMachineRequest = {
 };
 ```
 
-- **Resolution.** The machine is made in the snapshot's cloud account, in
-  one of the snapshot's regions that the account's catalog offers now (the
-  request's `region`, when it gives one), with the request's minimums and
+- **Resolution.** The machine is made in a tester pool of the snapshot's
+  cloud account or VM host, in one of the snapshot's regions that its
+  catalog offers now (the request's `region`, when it gives one), with the request's minimums and
   flags and a disk at least the snapshot's minimum (`minDiskGb`). It does
   not need the platform's base image to be in the catalog any more; `lts`
-  holds for an LTS snapshot only. No region offered is 422 `No region of
-  snapshot <id> is offered now`; no size or capability that fits is the
+  holds for an LTS snapshot only. No tester pool in those regions is 422
+  `No tester pool of <a> is in a region of snapshot <id>: <regions>`; no size or capability that fits is the
   usual 422 sentence. The account without a key is 409 `Snapshot <id>'s
-  cloud account <a> has no key`, and one that `testMachines.accounts` no
-  longer names 409 `Snapshot <id>'s cloud account <a> is not in
-  testMachines.accounts`.
+  cloud account <a> has no key`, and one with no pool labelled `tester` 409
+  `Snapshot <id>'s cloud account <a> has no tester pool`. A snapshot stays
+  in its account, so while that account's pools that fit are full the
+  create is 503 `pools-full`, whatever room another account's have.
 - **Refusals,** after the request and budget checks: an unknown snapshot,
   a deleted one, or a name no live snapshot has is 404 `No snapshot <s>`;
   one that is not `available` is 409 `Snapshot <id> is <state>`. The

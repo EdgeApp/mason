@@ -1,10 +1,11 @@
-// The Test devices page's tabs: Devices, Nodes and Test commands, each
+// The Test devices page's tabs: Devices, Nodes, VMs and Test commands, each
 // shown on the nodes it names to a viewer holding its permission.
 import type { ComponentType } from 'react'
 import type { Permission } from '../../../shared/permissions.js'
 import { DevicesTab } from './DevicesTab.js'
 import { NodesTab } from './NodesTab.js'
 import { TestCommandsTab } from './TestCommandsTab.js'
+import { VmsTab } from './VmsTab.js'
 
 export interface TestDevicesTab {
   /** The `?tab=` value. */
@@ -33,6 +34,15 @@ export const nodesTab: TestDevicesTab = {
   Component: NodesTab,
 }
 
+/** VMs: the test machines running now, on the master, for everyone who may make one. */
+export const vmsTab: TestDevicesTab = {
+  id: 'vms',
+  label: 'VMs',
+  permission: 'testMachines.lease',
+  profiles: ['master'],
+  Component: VmsTab,
+}
+
 /** Test commands: the device-command records, on the master and the host, for readers of the audit log. */
 export const commandsTab: TestDevicesTab = {
   id: 'commands',
@@ -45,6 +55,7 @@ export const commandsTab: TestDevicesTab = {
 export const testDevicesTabs: TestDevicesTab[] = [
   devicesTab,
   nodesTab,
+  vmsTab,
   commandsTab,
 ]
 

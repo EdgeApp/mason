@@ -46,22 +46,24 @@ import { MasterDatabase } from '../database.js'
 import { OnwardConnections } from '../relay/onward.js'
 import type { Actor } from '../roles.js'
 import { VmHostUnavailable, type RemoteVmHost } from '../vmhosts.js'
-import { resolve } from './catalog.js'
+import { PoolsFull, resolve } from './catalog.js'
 import { TestMachines } from './machines.js'
 import {
   MachineProviders,
   providerLabel,
   type MachineProvider,
+  type PlatformCatalog,
   type PlatformOffer,
+  type TesterPool,
 } from './providers.js'
 import { testMachinesArea } from './settings.js'
 import { CloudSpend } from './spend.js'
 import {
   hostRegion,
-  hostSizes,
   vmHostMachineProvider,
   vmHostOffers,
 } from './vmHostProvider.js'
+import { hostPool } from '../../test/testerPools.js'
 
 const root = (): string =>
   mkdtempSync(
@@ -150,6 +152,12 @@ const proxmox = (extra: Partial<ProxmoxFacts> = {}): ProxmoxFacts => ({
   ...extra,
 })
 
+/** A Mac's Linux and macOS pools. */
+const MAC_POOLS = [
+  hostPool('linux', { cpus: 2, memoryGb: 4 }),
+  hostPool('macs', { macos: true, cpus: 2, memoryGb: 4, diskGb: 50 }),
+]
+
 const lease: Actor = {
   role: 'manager',
   label: 'key:k1',
@@ -170,204 +178,165 @@ const vmHost = (fake: FakeVmHost): RemoteVmHost =>
   fake as unknown as RemoteVmHost
 
 describe('Test machines on VM hosts', () => {
-  it('U6.1 names a host’s region, and grids its sizes smallest first at $0, disk in 10 GB steps from the image to 200 GB, then doubling', () => {
+  /** An offer's platform, image, pool, size and whether its host is full. */
+  const brief = (offers: PlatformOffer[]): string[] =>
+    offers.map(
+      (offer) =>
+        `${offer.pool}: ${offer.os} ${offer.version} ${offer.arch}${offer.lts === true ? ' lts' : ''} ${offer.image} ${offer.sizes.map((size) => `${size.slug} $${size.priceHourly}`).join(' ')}${offer.hostFull === true ? ' full' : ''}`,
+    )
+  const on = (
+    name: string,
+    offers: PlatformOffer[],
+  ): { provider: MachineProvider; catalog: PlatformCatalog } => ({
+    provider: { name, account: 'host:fp' } as MachineProvider,
+    catalog: { offers, skipped: 0 },
+  })
+
+  it('U8 names a host’s region, and offers each pool’s one size at $0', () => {
     assert.equal(hostRegion('macmini'), 'local-macmini')
     assert.equal(hostRegion('Paul’s MacBook Pro'), 'local-paul-s-macbook-pro')
     assert.equal(hostRegion('—'), 'local-host')
     assert.equal(hostRegion('x'.repeat(60)), `local-${'x'.repeat(34)}`)
-    const sizes = hostSizes({ cores: 10, memoryGb: 58, diskGb: 45 }, 15)
-    assert.equal(sizes.length, 5 * 7 * 3)
-    assert.deepEqual(sizes[0], {
-      slug: '1c-1g-20d',
-      cores: 1,
-      memoryGb: 1,
-      diskGb: 20,
-      priceHourly: 0,
-      cpuClass: 'regular',
-    })
-    assert.deepEqual(
-      [...new Set(sizes.map((size) => size.cores))],
-      [1, 2, 4, 8, 10],
-    )
-    assert.deepEqual(
-      [...new Set(sizes.map((size) => size.memoryGb))],
-      [1, 2, 4, 8, 16, 32, 58],
-    )
-    assert.deepEqual(
-      [...new Set(sizes.map((size) => size.diskGb))],
-      [20, 30, 40],
-    )
-    // 10 GB steps up to 200 GB, then doubling to the free disk: a 2 TB
-    // Mac adds a handful of sizes, not one per 10 GB.
-    assert.deepEqual(
-      [
-        ...new Set(
-          hostSizes({ cores: 1, memoryGb: 1, diskGb: 2047 }, 50).map(
-            (size) => size.diskGb,
-          ),
-        ),
-      ],
-      [
-        50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190,
-        200, 400, 800, 1600, 2040,
-      ],
-    )
-    assert.deepEqual(
-      hostSizes({ cores: 1, memoryGb: 1, diskGb: 400 }, 190).map(
-        (size) => size.diskGb,
-      ),
-      [190, 200, 400],
-    )
-    assert.equal(
-      hostSizes({ cores: 32, memoryGb: 256, diskGb: 8000 }, 20).length,
-      6 * 9 * (19 + 5 + 1),
-    )
-    // No room for the image's disk, or no core free: no size.
-    assert.deepEqual(hostSizes({ cores: 4, memoryGb: 8, diskGb: 15 }, 20), [])
-    assert.deepEqual(hostSizes({ cores: 0, memoryGb: 8, diskGb: 90 }, 20), [])
-    // A request gets the smallest size that meets it, its disk rounded up to 10.
-    const resolved = resolve(
+    const pools = [
+      hostPool('small', { cpus: 2, memoryGb: 4 }),
+      hostPool('large', { cpus: 8, memoryGb: 16, diskGb: 45 }),
+    ]
+    const offers = vmHostOffers(tart(), 'macmini', pools)
+    assert.deepEqual(brief(offers), [
+      'small: ubuntu 24.04 arm64 lts ubuntu 2c-4g-20d $0',
+      'large: ubuntu 24.04 arm64 lts ubuntu 8c-16g-45d $0',
+    ])
+    assert.deepEqual(offers[0]!.sizes, [
       {
-        os: 'ubuntu',
-        version: '*',
-        arch: 'arm64',
-        minCores: 3,
-        minMemoryGb: 3,
-        minDiskGb: 25,
+        slug: '2c-4g-20d',
+        cores: 2,
+        memoryGb: 4,
+        diskGb: 20,
+        priceHourly: 0,
+        cpuClass: 'regular',
       },
-      {
-        answered: [
-          {
-            provider: { name: 'tart', account: 'host:fp' } as MachineProvider,
-            catalog: { offers: vmHostOffers(tart(), 'macmini'), skipped: 0 },
-          },
-        ],
-      },
-    )
+    ])
     assert.deepEqual(
-      [resolved.answer.size, resolved.answer.region, resolved.answer.provider],
-      ['4c-4g-30d', 'local-macmini', 'tart host:fp'],
-    )
-  })
-
-  it('U6.2 offers a Mac’s Ubuntu and macOS images on arm64, macOS only under Apple’s limit, nothing without Tart', () => {
-    const offers = vmHostOffers(tart(), 'macmini')
-    assert.deepEqual(
-      offers.map((offer) => [
-        offer.os,
-        offer.version,
-        offer.arch,
-        offer.lts,
-        offer.image,
-        offer.region,
-        offer.reach,
-        offer.sizes[0]!.slug,
-      ]),
-      [
-        [
-          'ubuntu',
-          '24.04',
-          'arm64',
-          true,
-          'ubuntu',
-          'local-macmini',
-          'inbound',
-          '1c-1g-20d',
-        ],
-        [
-          'macos',
-          '26',
-          'arm64',
-          undefined,
-          'macos-tahoe-base',
-          'local-macmini',
-          'inbound',
-          '2c-4g-50d',
-        ],
-      ],
+      [offers[0]!.region, offers[0]!.reach],
+      ['local-macmini', 'inbound'],
     )
     assert.deepEqual(offers[0]!.capabilities, {
       publicIp: false,
       addressPair: false,
       snapshot: true,
     })
-    assert.deepEqual(
-      vmHostOffers(tart({ macosGuests: 2 }), 'macmini').map(
-        (offer) => offer.os,
-      ),
-      ['ubuntu'],
+    assert.deepEqual(vmHostOffers(tart(), 'macmini', []), [])
+    // A request gets the smallest pool that meets it, in the pool's size.
+    const size = (request: Record<string, number>): string => {
+      const { answer } = resolve(
+        { os: 'ubuntu', version: '*', arch: 'arm64', ...request },
+        { answered: [on('tart', offers)], pools: ['small', 'large'] },
+      )
+      return `${answer.pool} ${answer.size} ${answer.region} ${answer.provider}`
+    }
+    assert.equal(size({}), 'small 2c-4g-20d local-macmini tart host:fp')
+    assert.equal(
+      size({ minCores: 3 }),
+      'large 8c-16g-45d local-macmini tart host:fp',
     )
-    assert.deepEqual(vmHostOffers(tart({ tartVersion: null }), 'macmini'), [])
-    assert.deepEqual(vmHostOffers(tart({ freeDiskGb: 5 }), 'macmini'), [])
+    assert.throws(() => size({ minCores: 9 }), {
+      message: 'No size has 9 cores for ubuntu 24.04 in the tester pools',
+    })
   })
 
-  it('U6.26 a macOS request without sizes gets the 2 vCPUs and 4 GB Tart runs macOS with at the least', () => {
-    const macos = vmHostOffers(tart(), 'macmini').find(
-      (entry) => entry.os === 'macos',
-    )!
+  it('U8 a macOS pool offers macOS only, and any other pool Linux only; none smaller than macOS needs, none without Tart', () => {
+    const linux = hostPool('linux', { diskGb: 90, cpus: 4, memoryGb: 8 })
+    const mac = hostPool('mac', {
+      macos: true,
+      cpus: 2,
+      memoryGb: 4,
+      diskGb: 50,
+    })
+    const both = [linux, mac]
+    assert.deepEqual(brief(vmHostOffers(tart(), 'macmini', both)), [
+      'linux: ubuntu 24.04 arm64 lts ubuntu 4c-8g-90d $0',
+      'mac: macos 26 arm64 macos-tahoe-base 2c-4g-50d $0',
+    ])
+    // Two macOS VMs, Apple's limit, fill the Mac for macOS alone.
     assert.deepEqual(
-      [...new Set(macos.sizes.map((size) => size.cores))],
-      [2, 4, 8, 10],
-    )
-    assert.equal(Math.min(...macos.sizes.map((size) => size.memoryGb)), 4)
-    const answer = (request: Record<string, unknown>): string =>
-      resolve(
-        { os: 'macos', version: '*', arch: 'arm64', ...request },
-        {
-          answered: [
-            {
-              provider: { name: 'tart', account: 'host:fp' } as MachineProvider,
-              catalog: { offers: vmHostOffers(tart(), 'macmini'), skipped: 0 },
-            },
-          ],
-        },
-      ).answer.size
-    assert.equal(answer({}), '2c-4g-50d')
-    assert.equal(answer({ minMemoryGb: 8 }), '2c-8g-50d')
-    assert.equal(answer({ minCores: 3 }), '4c-4g-50d')
-    // Ubuntu still starts at 1 vCPU and 1 GB.
-    assert.deepEqual(
-      hostSizes({ cores: 10, memoryGb: 58, diskGb: 45 }, 15)[0]!.slug,
-      '1c-1g-20d',
-    )
-    // A Mac with less than macOS needs free offers none.
-    assert.deepEqual(
-      vmHostOffers(tart({ freeMemoryGb: 3 }), 'macmini').map(
-        (entry) => entry.os,
-      ),
-      ['ubuntu'],
+      brief(vmHostOffers(tart({ macosGuests: 2 }), 'macmini', both)),
+      [
+        'linux: ubuntu 24.04 arm64 lts ubuntu 4c-8g-90d $0',
+        'mac: macos 26 arm64 macos-tahoe-base 2c-4g-50d $0 full',
+      ],
     )
     assert.deepEqual(
-      hostSizes({ cores: 1, memoryGb: 8, diskGb: 90 }, 50, {
-        cpus: 2,
-        memoryGb: 4,
-      }),
+      vmHostOffers(tart({ tartVersion: null }), 'macmini', both),
       [],
     )
+    // Less than macOS runs with, or than the image's disk: no offer.
+    for (const small of [{ cpus: 1 }, { memoryGb: 3 }, { diskGb: 40 }])
+      assert.deepEqual(
+        vmHostOffers(tart(), 'macmini', [
+          hostPool('mac', {
+            macos: true,
+            cpus: 2,
+            memoryGb: 4,
+            diskGb: 50,
+            ...small,
+          }),
+        ]),
+        [],
+      )
   })
 
-  it('U6.3 offers a Proxmox node’s Mason templates on its arch, within the vCPUs a Mason VM may have, once set up', () => {
-    const offers = vmHostOffers(proxmox(), 'lanpve2')
+  it('U8 a host with too little free is full, and one too small in total offers nothing', () => {
+    const pool = hostPool('vms', { cpus: 4, memoryGb: 18, diskGb: 40 })
+    const offers = (extra: Partial<ProxmoxFacts>): string[] =>
+      brief(vmHostOffers(proxmox(extra), 'lanpve2', [pool]))
+    const free = 'vms: ubuntu 24.04 x64 lts 109 4c-18g-40d $0'
+    assert.deepEqual(offers({}), [free])
     assert.deepEqual(
-      offers.map((offer) => [
-        offer.os,
-        offer.version,
-        offer.arch,
-        offer.lts,
-        offer.image,
-        offer.region,
-      ]),
-      [['ubuntu', '24.04', 'x64', true, '109', 'local-lanpve2']],
+      offers({ freeCores: 4, freeMemoryGb: 18, freeDiskGb: 40 }),
+      [free],
     )
-    assert.deepEqual(
-      [...new Set(offers[0]!.sizes.map((size) => size.cores))],
-      [1, 2, 4, 5],
+    assert.deepEqual(offers({ freeCores: 3 }), [`${free} full`])
+    assert.deepEqual(offers({ freeMemoryGb: 17 }), [`${free} full`])
+    assert.deepEqual(offers({ freeDiskGb: 30 }), [`${free} full`])
+    // More than a Mason VM may have, or than Mason may use, whatever is free.
+    assert.deepEqual(offers({ maxCpus: 3 }), [])
+    assert.deepEqual(offers({ subscribableGb: 17 }), [])
+    assert.deepEqual(offers({ diskGb: 39, freeDiskGb: 39 }), [])
+    // Storage the host could not read is no room now, not too little ever.
+    assert.deepEqual(offers({ diskGb: 0, freeDiskGb: 0 }), [`${free} full`])
+    assert.deepEqual(offers({ setUp: false }), [])
+
+    // A request passes over the full host to the next pool, or is told of it.
+    const full = vmHostOffers(proxmox({ freeCores: 3 }), 'lanpve2', [pool])
+    const paid: PlatformOffer = {
+      ...full[0]!,
+      hostFull: undefined,
+      pool: 'droplets',
+      region: 'sfo3',
+      sizes: [{ ...full[0]!.sizes[0]!, slug: 's-4', priceHourly: 0.05 }],
+    }
+    const request = { os: 'ubuntu', version: '*' }
+    const pools = ['vms', 'droplets']
+    const answer = (
+      offers: PlatformOffer[],
+      full?: Map<string, number>,
+    ): string | undefined =>
+      resolve(
+        request,
+        { answered: [on('proxmox', offers)], pools },
+        [],
+        undefined,
+        full,
+      ).answer.pool
+    assert.equal(answer([...full, paid], new Map()), 'droplets')
+    // What a request would get ignores how full the pools are.
+    assert.equal(answer([...full, paid]), 'vms')
+    assert.throws(
+      () => answer(full, new Map()),
+      (error: unknown) =>
+        error instanceof PoolsFull &&
+        error.message === "No room for this test machine: vms's host is full",
     )
-    assert.deepEqual(
-      [...new Set(offers[0]!.sizes.map((size) => size.diskGb))],
-      [10, 20, 30, 40],
-    )
-    assert.deepEqual(vmHostOffers(proxmox({ setUp: false }), 'lanpve2'), [])
   })
 
   it('U6.4 makes, lists, reaches and destroys a VM named for the master and the machine, through the pools’ provider', async () => {
@@ -382,6 +351,7 @@ describe('Test machines on VM hosts', () => {
     }
     const cloud = new VmHostProvider(vmHost(fake), { now: (): number => clock })
     const provider = vmHostMachineProvider(cloud, 'macmini', 'm0')
+    const pools = MAC_POOLS
     try {
       assert.deepEqual(
         [provider.name, provider.account],
@@ -389,22 +359,22 @@ describe('Test machines on VM hosts', () => {
       )
       // Requests at once, or within 5 s, share one read of the host's facts.
       const [catalog] = await Promise.all([
-        provider.platforms(),
-        provider.platforms(),
-        provider.platforms(),
+        provider.platforms(pools),
+        provider.platforms(pools),
+        provider.platforms(pools),
       ])
       clock += 4999
-      await provider.platforms()
+      await provider.platforms(pools)
       assert.equal(asked, 1)
       clock += 1
-      await provider.platforms()
+      await provider.platforms(pools)
       assert.equal(asked, 2)
       // A failed read is asked again by the next caller.
       clock += 5000
       fake.online = false
-      await assert.rejects(provider.platforms(), /offline/)
+      await assert.rejects(provider.platforms(pools), /offline/)
       fake.online = true
-      await provider.platforms()
+      await provider.platforms(pools)
       assert.equal(asked, 4)
       assert.deepEqual(
         catalog.offers.map((offer) => offer.os),
@@ -654,67 +624,56 @@ describe('Test machines on VM hosts', () => {
     }
   })
 
-  it('U6.6 lists the VM hosts after the DigitalOcean accounts, only those the setting names when it names any', () => {
+  it('U6 lists the accounts and VM hosts with a tester pool, once each in the pools’ order, and every one for machines already made', () => {
     const host = (account: string): MachineProvider =>
       ({ name: 'tart', account }) as MachineProvider
-    const hosts = [host('host:a'), host('host:b')]
-    const account = { id: 'do', provider: 'digitalocean' } as CloudAccount
-    const make = (accounts?: string[]): MachineProviders =>
+    let read = 0
+    const make = (...accounts: string[]): MachineProviders =>
       new MachineProviders({
-        accounts: () => [account],
-        setting: () => (accounts == null ? undefined : { accounts }),
+        accounts: () => [
+          { id: 'do', provider: 'digitalocean' } as CloudAccount,
+        ],
+        testerPools: (): TesterPool[] =>
+          accounts.map((account, index) => hostPool(`p${index}`, { account })),
         providerOf: () => ({}) as CloudProvider,
-        vmHosts: () => hosts,
+        vmHosts: (): MachineProvider[] => {
+          read++
+          return [host('host:a'), host('host:b')]
+        },
       })
-    assert.deepEqual(make().list().map(providerLabel), [
+    const listed = (...accounts: string[]): string[] =>
+      make(...accounts)
+        .list()
+        .map(providerLabel)
+    assert.deepEqual(listed('host:b', 'do', 'host:b'), [
+      'tart host:b',
       'digitalocean do',
-      'tart host:a',
-      'tart host:b',
     ])
-    assert.deepEqual(make(['do']).list().map(providerLabel), [
-      'digitalocean do',
-      'tart host:a',
-      'tart host:b',
-    ])
-    assert.deepEqual(make(['host:b', 'host:gone']).list().map(providerLabel), [
-      'tart host:b',
-    ])
-    // Every one is still there for machines made before the setting changed.
-    assert.equal(make(['host:b']).all().length, 3)
-    // The setting takes a VM host it knows, and refuses one it does not.
+    assert.equal(read, 1)
+    assert.deepEqual(listed('host:gone'), [])
+    // No pool on a host: the hosts are not read.
+    read = 0
+    assert.deepEqual(listed('do'), ['digitalocean do'])
+    assert.deepEqual(listed(), [])
+    assert.equal(read, 0)
+    assert.equal(make('host:b').all().length, 3)
+    assert.deepEqual([make().any(), make('do').any()], [false, true])
+    // The setting no longer says where.
     const context = { actor: lease, now: 0 }
-    const area = testMachinesArea(
-      () => [account],
-      (fingerprint) => fingerprint === 'a',
-    )
-    assert.deepEqual(
-      area.validate({ accounts: ['do', 'host:a'] }, undefined, context),
+    const area = testMachinesArea()
+    assert.throws(
+      () => area.validate({ accounts: ['do'] }, undefined, context),
       {
-        accounts: ['do', 'host:a'],
+        message: 'testMachines.accounts is not a setting: label a pool tester',
       },
     )
-    assert.throws(
-      () => area.validate({ accounts: ['host:b'] }, undefined, context),
-      /testMachines.accounts: no VM host host:b/,
-    )
-    assert.throws(
-      () =>
-        testMachinesArea(() => []).validate(
-          { accounts: ['host:a'] },
-          undefined,
-          context,
-        ),
-      /no VM host host:a/,
-    )
-    // A host already in the setting stays when its node is gone, so the
-    // setting's other fields can still change.
     assert.deepEqual(
-      testMachinesArea(() => []).validate(
-        { accounts: ['host:a'], maxTtlMinutes: 60 },
-        { accounts: ['host:a'] },
+      area.validate(
+        { regions: ['nyc3'], maxTtlMinutes: 60 },
+        undefined,
         context,
       ),
-      { accounts: ['host:a'], maxTtlMinutes: 60 },
+      { regions: ['nyc3'], maxTtlMinutes: 60 },
     )
   })
 
@@ -745,7 +704,12 @@ describe('Test machines on VM hosts', () => {
     }
     const lanpve2 = {
       provider: { name: 'proxmox', account: 'host:e2' } as MachineProvider,
-      catalog: { offers: vmHostOffers(proxmox(), 'lanpve2'), skipped: 0 },
+      catalog: {
+        offers: vmHostOffers(proxmox(), 'lanpve2', [
+          hostPool('vms', { cpus: 2, memoryGb: 2 }),
+        ]),
+        skipped: 0,
+      },
     }
     const request = {
       os: 'ubuntu',
@@ -756,7 +720,7 @@ describe('Test machines on VM hosts', () => {
     const local = resolve(request, { answered: [digitalocean, lanpve2] })
     assert.deepEqual(
       [local.answer.provider, local.answer.region, local.answer.size],
-      ['proxmox host:e2', 'local-lanpve2', '2c-2g-10d'],
+      ['proxmox host:e2', 'local-lanpve2', '2c-2g-20d'],
     )
     assert.equal(local.answer.priceHourly, 0)
     const cloud = resolve(request, { answered: [digitalocean] })
@@ -935,7 +899,7 @@ describe('Test machines on VM hosts', () => {
       await machine.start()
       const creates: MachineSpec[] = []
       const tunnels: Array<[string, number]> = []
-      const offers = vmHostOffers(tart(), 'macmini')
+      const offers = vmHostOffers(tart(), 'macmini', MAC_POOLS)
       const provider: MachineProvider = {
         name: 'tart',
         account: 'host:fp',
@@ -974,7 +938,7 @@ describe('Test machines on VM hosts', () => {
         database,
         providers: new MachineProviders({
           accounts: (): CloudAccount[] => [],
-          setting: (): undefined => undefined,
+          testerPools: (): TesterPool[] => MAC_POOLS,
           providerOf: (): undefined => undefined,
           vmHosts: (): MachineProvider[] => [provider],
         }),

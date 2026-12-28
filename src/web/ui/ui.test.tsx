@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { brotliDecompressSync } from 'node:zlib'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import type { JSX } from 'react'
 import { MemoryRouter } from 'react-router'
@@ -12,7 +21,14 @@ import { Chip } from './Chip.js'
 import { cx } from './cx.js'
 import { resizeObservers, triggerResize } from '../test/setup.js'
 import { EmptyState } from './EmptyState.js'
-import { durationMs, Resize, Reveal, useLeaving } from './Grow.js'
+import {
+  durationMs,
+  KeyedGroup,
+  Resize,
+  Reveal,
+  RevealRow,
+  useLeaving,
+} from './Grow.js'
 import { Icon } from './Icon.js'
 import { glyph, icons } from './icons.js'
 import { isApple, Kbd, paletteShortcut } from './Kbd.js'
@@ -32,7 +48,72 @@ import { Toggletip, Tooltip } from './Tooltip.js'
 
 afterEach(cleanup)
 
+/**
+ * The code points a WOFF2 font's own character map gives a glyph: its table
+ * directory, the one Brotli stream its tables share, then the `cmap`'s
+ * format 4 subtables.
+ */
+function woff2CodePoints(font: Buffer): Set<number> {
+  let at = 48
+  const base128 = (): number => {
+    let value = 0
+    for (;;) {
+      const byte = font[at++]!
+      value = value * 128 + (byte & 127)
+      if ((byte & 128) === 0) return value
+    }
+  }
+  let start = 0
+  let cmapAt: number | undefined
+  for (let left = font.readUInt16BE(12); left > 0; left--) {
+    const flags = font[at++]!
+    const tag = flags & 63
+    if (tag === 63) at += 4
+    const version = flags >> 6
+    const length = base128()
+    // glyf and loca (tags 10 and 11) are transformed unless the version is 3.
+    const transformed = tag === 10 || tag === 11 ? version !== 3 : version !== 0
+    const stored = transformed ? base128() : length
+    if (tag === 0) cmapAt = start
+    start += stored
+  }
+  assert(cmapAt != null, 'the font has a cmap')
+  const cmap = brotliDecompressSync(
+    font.subarray(at, at + font.readUInt32BE(20)),
+  ).subarray(cmapAt)
+  const codes = new Set<number>()
+  for (let n = 0; n < cmap.readUInt16BE(2); n++) {
+    const table = cmap.readUInt32BE(4 + n * 8 + 4)
+    if (cmap.readUInt16BE(table) !== 4) continue
+    const twice = cmap.readUInt16BE(table + 6)
+    for (let i = 0; i < twice; i += 2) {
+      const ends = table + 14 + i
+      const starts = ends + 2 + twice
+      const delta = cmap.readUInt16BE(starts + twice)
+      const offsetAt = starts + 2 * twice
+      const offset = cmap.readUInt16BE(offsetAt)
+      const first = cmap.readUInt16BE(starts)
+      for (let code = first; code <= cmap.readUInt16BE(ends); code++) {
+        const glyphId =
+          offset === 0
+            ? (code + delta) & 0xffff
+            : cmap.readUInt16BE(offsetAt + offset + 2 * (code - first))
+        if (glyphId !== 0) codes.add(code)
+      }
+    }
+  }
+  return codes
+}
+
 describe('The icon table', () => {
+  it('lists only glyphs the subset font holds', () => {
+    const held = woff2CodePoints(
+      readFileSync('assets/fonts/material-symbols-outlined-subset.woff2'),
+    )
+    const missing = Object.entries(icons).filter(([, code]) => !held.has(code))
+    assert.deepEqual(missing, [])
+  })
+
   it('names each glyph of the subset font once, in the private use area', () => {
     const codes = Object.values(icons)
     assert.equal(new Set(codes).size, codes.length)
@@ -627,6 +708,53 @@ function withClock(): {
 }
 
 describe('Platforms, stat tiles and filter pills', () => {
+  it('U9 keys a live badge’s and count’s number in a width Resize, and draws a plain one as text', () => {
+    const draw = (count: number, live: boolean): JSX.Element => (
+      <>
+        <Badge count={count} live={live} />
+        <Count count={count} live={live} />
+      </>
+    )
+    const { rerender } = render(draw(1284, false))
+    assert.equal(document.querySelector('.m-resize') == null, true)
+    rerender(draw(1284, true))
+    for (const kind of ['.m-badge', '.m-count']) {
+      const number = (): Element =>
+        document.querySelector(
+          `${kind} > .m-resize--width > .m-arrive:not([data-ghost])`,
+        )!
+      const before = number()
+      assert.equal(before.textContent, '1,284')
+      rerender(draw(1284, true))
+      assert.equal(number() === before, true, 'the same number stays')
+      rerender(draw(7, true))
+      assert.equal(number() === before, false, 'a new one swaps')
+      assert.equal(number().textContent, '7')
+      rerender(draw(1284, true))
+    }
+  })
+
+  it('U9 gives the pressed filter pill to chosenRef, whichever it is', async () => {
+    const { FilterPills } = await import('./FilterPills.js')
+    const chosen = { current: null as HTMLButtonElement | null }
+    const draw = (value: string): JSX.Element => (
+      <FilterPills
+        label="Platform"
+        value={value}
+        onChange={() => undefined}
+        chosenRef={chosen}
+        options={[
+          { key: 'all', label: 'All', count: 3 },
+          { key: 'ios', label: 'iOS', count: 2 },
+        ]}
+      />
+    )
+    const { rerender } = render(draw('all'))
+    assert.equal(chosen.current?.textContent, 'All 3')
+    rerender(draw('ios'))
+    assert.equal(chosen.current?.textContent, 'iOS 2')
+  })
+
   it('gives every platform one name, colour and glyph, and an unknown one its own name', async () => {
     const { platformLook } = await import('./platform.js')
     assert.deepEqual(platformLook('tvos'), {
@@ -676,6 +804,88 @@ describe('Platforms, stat tiles and filter pills', () => {
         .getAttribute('aria-pressed'),
       'true',
     )
+  })
+
+  it('U18 a meter’s label uses the text it is given, and its parts fill the bar though they add up to less than 1', async () => {
+    const { Meter } = await import('./StatTile.js')
+    render(
+      <Meter
+        parts={[
+          { label: 'Test VMs', value: 0.03, series: 2, text: '$0.03' },
+          { label: 'Build pools', value: 0.01, series: 1, text: '$0.01' },
+        ]}
+      />,
+    )
+    const meter = screen.getByRole('img', {
+      name: 'Test VMs $0.03, Build pools $0.01',
+    })
+    const parts = [...meter.children] as HTMLElement[]
+    assert.equal(parts[0]!.title, 'Test VMs $0.03')
+    assert(
+      Math.abs(
+        parts.reduce((sum, part) => sum + Number(part.style.flexGrow), 0) - 1,
+      ) < 1e-9,
+    )
+  })
+
+  it('U18 a meter’s part grows from nothing, and shrinks to nothing before it goes', async () => {
+    const { Meter } = await import('./StatTile.js')
+    const builds = { label: 'Build pools', value: 3, series: 1 }
+    const tests = { label: 'Test VMs', value: 1, series: 2 }
+    const { container, rerender } = render(<Meter track parts={[builds]} />)
+    const grows = (): string[] =>
+      [...container.querySelectorAll<HTMLElement>('.m-meter > span')].map(
+        (part) => `${part.title} ${part.style.flexGrow}`,
+      )
+    assert.deepEqual(grows(), ['Build pools 3 1'])
+    // It mounts at nothing, and has its share from the next frame: only then
+    // do the others give way, so the bar is full in both.
+    rerender(<Meter track parts={[builds, tests]} />)
+    assert.deepEqual(grows(), ['Build pools 3 1', 'Test VMs 1 0'])
+    await waitFor(() =>
+      assert.deepEqual(grows(), ['Build pools 3 0.75', 'Test VMs 1 0.25']),
+    )
+    // A stylesheet's transition holds a part that left until it ends.
+    const style = document.createElement('style')
+    style.textContent = '.m-meter > span { transition-duration: 0.3s; }'
+    document.head.append(style)
+    rerender(<Meter track parts={[builds]} />)
+    assert.deepEqual(grows(), ['Build pools 3 1', 'Test VMs 1 0'])
+    screen.getByRole('img', { name: 'Build pools 3' })
+    const leaving = container.querySelector('[title="Test VMs 1"]')!
+    fireEvent.transitionEnd(leaving, { propertyName: 'margin-left' })
+    assert.equal(grows().length, 2)
+    fireEvent.transitionEnd(leaving, { propertyName: 'flex-grow' })
+    assert.deepEqual(grows(), ['Build pools 3 1'])
+    // With no transition it goes at once, and the empty bar stays.
+    style.remove()
+    rerender(<Meter track parts={[]} />)
+    assert.deepEqual(grows(), [])
+    assert(container.querySelector('.m-meter[data-empty]') != null)
+  })
+
+  it('U18 ShareToggle is a button that says whether it is open', async () => {
+    const { ShareToggle } = await import('./ShareToggle.js')
+    let toggled = 0
+    const draw = (open: boolean): JSX.Element => (
+      <ShareToggle
+        label="Test VMs"
+        series={2}
+        amount="$22.65"
+        open={open}
+        onToggle={() => toggled++}
+      />
+    )
+    const { rerender } = render(draw(false))
+    const button = screen.getByRole('button', { name: /^Test VMs\s*\$22\.65/ })
+    // A real button: Enter and Space press it.
+    assert.equal(button.tagName, 'BUTTON')
+    assert.equal(button.getAttribute('type'), 'button')
+    assert.equal(button.getAttribute('aria-expanded'), 'false')
+    fireEvent.click(button)
+    assert.equal(toggled, 1)
+    rerender(draw(true))
+    assert.equal(button.getAttribute('aria-expanded'), 'true')
   })
 })
 
@@ -788,6 +998,17 @@ describe('Reveal', () => {
     assert.equal(closed, 3)
   })
 
+  it('takes a focus ring’s reach only when asked', () => {
+    const { rerender } = render(<Reveal open>row</Reveal>)
+    assert.equal(grow().className, 'm-grow')
+    rerender(
+      <Reveal open reach>
+        row
+      </Reveal>,
+    )
+    assert.equal(grow().className, 'm-grow m-grow--reach')
+  })
+
   it('opens again while it collapses, with its new children', () => {
     const { rerender } = render(draw(true))
     grow().style.transitionDuration = '220ms'
@@ -799,6 +1020,128 @@ describe('Reveal', () => {
     // A late transitionend from the collapse does not close it.
     fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
     assert.equal(document.querySelector('.row')?.textContent, 'again')
+  })
+})
+
+describe('RevealRow', () => {
+  let closed = 0
+  const draw = (open: boolean): JSX.Element => (
+    <table>
+      <tbody>
+        <RevealRow
+          data-device="a"
+          open={open}
+          onClosed={() => {
+            closed += 1
+          }}
+          cells={[
+            { content: <strong>name</strong> },
+            { className: 'm-num', content: '3' },
+          ]}
+        />
+      </tbody>
+    </table>
+  )
+  const tr = (): HTMLElement => document.querySelector<HTMLElement>('tr')!
+  const reveals = (): HTMLElement[] => [
+    ...tr().querySelectorAll<HTMLElement>(':scope > td > .m-grow'),
+  ]
+
+  it('draws each cell’s content in a Reveal that shows a focus ring, and reports closed once', () => {
+    closed = 0
+    const { rerender } = render(draw(true))
+    assert.equal(tr().dataset.device, 'a')
+    assert.equal(tr().hasAttribute('data-open'), true)
+    assert.deepEqual(
+      [...tr().children].map((td) => [td.className, td.textContent]),
+      [
+        ['', 'name'],
+        ['m-num', '3'],
+      ],
+    )
+    assert.equal(reveals().length, 2)
+    for (const reveal of reveals()) {
+      assert.equal(reveal.className, 'm-grow m-grow--reach')
+      reveal.style.transitionDuration = '220ms'
+    }
+    rerender(draw(false))
+    assert.equal(tr().hasAttribute('data-open'), false)
+    assert.equal(tr().textContent, 'name3')
+    for (const reveal of reveals().reverse())
+      fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
+    assert.equal(closed, 1)
+    // Settled closed: a row with nothing in it.
+    assert.equal(tr().textContent, '')
+    assert.equal(tr().querySelector('strong') == null, true)
+  })
+
+  it('mounts closed without reporting it', () => {
+    closed = 0
+    render(draw(false))
+    assert.equal(closed, 0)
+    assert.equal(tr().textContent, '')
+  })
+})
+
+describe('KeyedGroup', () => {
+  const draw = (offered: string[]): JSX.Element => (
+    <>
+      <button type="button" id="outside">
+        outside
+      </button>
+      <KeyedGroup id={offered.join(' ')} className="m-row">
+        {offered.map((name) => (
+          <button key={name} type="button" data-action={name}>
+            {name}
+          </button>
+        ))}
+      </KeyedGroup>
+    </>
+  )
+  const box = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-resize')!
+  const control = (name: string): HTMLElement =>
+    box().querySelector<HTMLElement>(
+      `:scope > :not([data-ghost]) [data-action="${name}"]`,
+    )!
+  const focused = (): string | undefined =>
+    (document.activeElement as HTMLElement | null)?.textContent ?? undefined
+
+  it('swaps its one child when what it offers changes, keeps it when not, and is an empty child with nothing', () => {
+    const { rerender } = render(draw(['lease', 'commands']))
+    const first = box().firstElementChild
+    assert.equal(first?.className, 'm-row m-arrive')
+    rerender(draw(['lease', 'commands']))
+    assert.equal(box().firstElementChild === first, true)
+    rerender(draw([]))
+    assert.equal(box().children.length, 1)
+    assert.equal(box().firstElementChild === first, false)
+    assert.equal(box().firstElementChild?.childNodes.length, 0)
+    rerender(draw(['lease']))
+    assert.equal(box().children.length, 1)
+    assert.equal(box().textContent, 'lease')
+    cleanup()
+    render(<KeyedGroup id="plain">text</KeyedGroup>)
+    assert.equal(box().firstElementChild?.className, 'm-arrive')
+  })
+
+  it('moves focus from the old group to the control of the same name, else to the first, and leaves focus elsewhere alone', () => {
+    const { rerender } = render(draw(['lease', 'commands']))
+    control('commands').focus()
+    rerender(draw(['view', 'release', 'commands']))
+    assert.equal(document.activeElement === control('commands'), true)
+    control('release').focus()
+    rerender(draw(['lease', 'commands']))
+    assert.equal(document.activeElement === control('lease'), true)
+    document.getElementById('outside')!.focus()
+    rerender(draw(['commands']))
+    assert.equal(focused(), 'outside')
+    control('commands').focus()
+    rerender(draw([]))
+    assert.equal(document.activeElement === document.body, true)
+    // Nothing is remembered from a group that offered nothing.
+    rerender(draw(['lease']))
+    assert.equal(document.activeElement === document.body, true)
   })
 })
 
@@ -1005,6 +1348,31 @@ describe('Resize', () => {
     assert.deepEqual(writes, ['60px', '120px'])
   })
 
+  it('lets go when it is sent back to the size it is still drawn at, whose transition the browser drops', () => {
+    const { rerender } = render(
+      <Resize>
+        <p>content</p>
+      </Resize>,
+    )
+    const content = screen.getByText('content')
+    act(() => triggerResize(content, 40))
+    let running: Array<Partial<CSSTransition>> = []
+    Object.assign(box(), { getAnimations: () => running })
+    box().style.transitionDuration = '220ms'
+    act(() => triggerResize(content, 20))
+    assert.equal(box().style.height, '20px')
+    // Still moving, to a new size: followed.
+    running = [{ transitionProperty: 'height', playState: 'running' }]
+    act(() => triggerResize(content, 30))
+    assert.equal(box().style.height, '30px')
+    // Back before a frame was drawn: no transition is left to end.
+    running = []
+    act(() => triggerResize(content, 40))
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+    rerender(<Resize />)
+  })
+
   it('lets go of a swap whose new content is as tall as the old', () => {
     const draw = (key: string): JSX.Element => (
       <Resize>
@@ -1065,6 +1433,86 @@ describe('Resize', () => {
       )
     } finally {
       style.remove()
+    }
+  })
+
+  it('keeps no swapped-out content on a hidden page, whose animations never end', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    let hidden = true
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get: () => hidden,
+    })
+    try {
+      const draw = (key: string): JSX.Element => (
+        <Resize>
+          <div key={key} className={key}>
+            {key}
+          </div>
+        </Resize>
+      )
+      const { rerender } = render(draw('a'))
+      act(() => triggerResize(document.querySelector('.a')!, 80))
+      box().style.transitionDuration = '220ms'
+      for (const key of ['b', 'c', 'd']) rerender(draw(key))
+      assert.equal(box().children.length, 1)
+      // The box still moves from its old size once the page shows.
+      assert.equal(box().style.height, '80px')
+      hidden = false
+      rerender(draw('e'))
+      assert.equal(box().children.length, 2)
+    } finally {
+      style.remove()
+      Reflect.deleteProperty(document, 'hidden')
+    }
+  })
+
+  it('begins every swap of a commit together: its reads, then its writes', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize { transition-duration: 220ms; } .m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    const read = window.getComputedStyle
+    try {
+      const draw = (key: string): JSX.Element => (
+        <>
+          {[1, 2, 3].map((cell) => (
+            <Resize key={cell}>
+              <div key={key} className={`${key}${cell}`}>
+                {key}
+              </div>
+            </Resize>
+          ))}
+        </>
+      )
+      const { rerender } = render(draw('a'))
+      for (const cell of [1, 2, 3])
+        act(() => triggerResize(document.querySelector(`.a${cell}`)!, 80))
+      const boxes = [...document.querySelectorAll<HTMLElement>('.m-resize')]
+      /** At each read: how many boxes are held, and how many ghosts are in. */
+      const seen: string[] = []
+      const spy: typeof read = (element) => {
+        seen.push(
+          `${boxes.filter((one) => one.style.height !== '').length} held, ${document.querySelectorAll('[data-ghost]').length} ghosts`,
+        )
+        return read.call(window, element)
+      }
+      window.getComputedStyle = spy
+      rerender(draw('b'))
+      assert.deepEqual(seen, [
+        ...Array.from({ length: 3 }, () => '0 held, 0 ghosts'),
+        ...Array.from({ length: 3 }, () => '3 held, 3 ghosts'),
+      ])
+      assert.deepEqual(
+        boxes.map((one) => one.children.length),
+        [2, 2, 2],
+      )
+    } finally {
+      style.remove()
+      window.getComputedStyle = read
     }
   })
 
@@ -1183,7 +1631,7 @@ describe('Resize', () => {
     act(() => triggerResize(document.querySelector('.a')!, 20, 48))
     box().style.transitionDuration = '220ms'
     const element = box() as HTMLElement & {
-      getAnimations: () => Animation[]
+      getAnimations: (options?: GetAnimationsOptions) => Animation[]
     }
     let layouts = 0
     element.getBoundingClientRect = (): DOMRect => {
@@ -1198,9 +1646,10 @@ describe('Resize', () => {
       },
     })
     let scans = 0
-    element.getAnimations = (): Animation[] => {
-      scans++
-      return []
+    element.getAnimations = (options): Animation[] => {
+      if (options?.subtree === true) scans++
+      // The box's own width, on its way.
+      return [{ transitionProperty: 'width' } as unknown as Animation]
     }
     const writes: string[] = []
     const style = element.style
@@ -1257,7 +1706,10 @@ describe('Resize', () => {
     const asked: Array<GetAnimationsOptions | undefined> = []
     element.getAnimations = (options): Animation[] => {
       asked.push(options)
-      return animations
+      // Asked for itself alone, the box is on its way too.
+      return options?.subtree === true
+        ? animations
+        : [moving('height', element)]
     }
     // A Reveal growing inside: each frame's height is followed at auto.
     for (const height of [70, 90, 140]) {
@@ -1292,6 +1744,39 @@ describe('Resize', () => {
       assert.equal(box().style.height, '200px')
       fireEvent.transitionEnd(box(), { propertyName: 'height' })
     }
+  })
+
+  it('follows a new width’s height at once, and eases to it only when already moving', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key}>
+          {key}
+        </div>
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    const content = document.querySelector('.a')!
+    act(() => triggerResize(content, 60, 300))
+    box().style.transitionDuration = '220ms'
+    // A narrower window wraps the text once more: no ease cuts its last line.
+    act(() => triggerResize(content, 80, 200))
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+    // New text at the same width eases from the height the window gave it.
+    act(() => triggerResize(content, 100, 200))
+    assert.equal(box().style.height, '100px')
+    // A window resized during that ease moves its end.
+    act(() => triggerResize(content, 120, 180))
+    assert.equal(box().style.height, '120px')
+    assert.equal(box().hasAttribute('data-resizing'), true)
+    fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    assert.equal(box().style.height, '')
+    // A swap eases whatever width its new content has.
+    rerender(draw('b'))
+    act(() => triggerResize(document.querySelector('.b')!, 40, 90))
+    assert.equal(box().style.height, '40px')
+    fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    assert.equal(box().style.height, '')
   })
 
   it('stays at auto with no transition, and stops observing when removed', () => {

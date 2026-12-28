@@ -84,7 +84,11 @@ import {
 } from './cloud/pools.js'
 import { StoredVmHostFacts, VmHosts, type RemoteVmHost } from './vmhosts.js'
 import type { VmHostAddress, VmHostFacts } from '../shared/api/vmHosts.js'
-import { MachineProviders, type MachineProvider } from './machines/providers.js'
+import {
+  MachineProviders,
+  type MachineProvider,
+  type TesterPool,
+} from './machines/providers.js'
 import {
   fixtureProviderFrom,
   type FixtureProvider,
@@ -798,6 +802,7 @@ export class Master {
         starting: (entry, owner): boolean => this.pools.starting(entry, owner),
         makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
         draining: (fingerprint): boolean => this.pools.draining(fingerprint),
+        testsOnly: (fingerprint): boolean => this.pools.testsOnly(fingerprint),
         setupDemand: (): PoolAnswer | undefined => this.pools.setupAnswer(),
       },
     })
@@ -868,13 +873,6 @@ export class Master {
           ...this.cloudHosts.usedBy(id),
           ...this.testStorage.usedBy(id),
           ...this.testMachines.usedBy(id),
-          ...((
-            this.settings.value('testMachines') as
-              | TestMachinesSetting
-              | undefined
-          )?.accounts?.includes(id) === true
-            ? ['the testMachines setting']
-            : []),
           ...this.addressPairs.usedBy(id),
           ...this.deviceFarmUsers(id),
         ],
@@ -900,13 +898,7 @@ export class Master {
       'testStorage',
       testStorageArea(() => this.cloudAccounts.all()),
     )
-    this.settings.register(
-      'testMachines',
-      testMachinesArea(
-        () => this.cloudAccounts.all(),
-        (fingerprint) => this.vmHosts.named(fingerprint) != null,
-      ),
-    )
+    this.settings.register('testMachines', testMachinesArea())
     this.fixtureProvider =
       options.testMachines?.fixture ??
       fixtureProviderFrom(
@@ -924,8 +916,7 @@ export class Master {
     this.machineProviders = new MachineProviders({
       fixture: (): MachineProvider | undefined => this.fixtureProvider,
       accounts: (): CloudAccount[] => this.cloudAccounts.all(),
-      setting: (): TestMachinesSetting | undefined =>
-        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      testerPools: (): TesterPool[] => this.pools.testerPools(),
       providerOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
       wrap: (provider): MachineProvider =>
@@ -1337,6 +1328,9 @@ export class Master {
         this.scheduler.busy(fingerprint) ||
         this.scheduler.held(fingerprint) ||
         this.browserPools.holds(fingerprint),
+      workerGone: (fingerprint, reason): void => {
+        this.scheduler.workerGone(fingerprint, reason)
+      },
       // A browser pool machine drains before it retires.
       drain: async (fingerprint): Promise<DrainAnswer> =>
         await this.browserPools.drain(fingerprint),
@@ -1405,6 +1399,7 @@ export class Master {
       providers: this.machineProviders,
       setting: (): TestMachinesSetting | undefined =>
         this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      room: this.pools.room,
       budget: (): number =>
         (this.settings.value('cloud') as CloudSetting | undefined)
           ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET,

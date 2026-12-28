@@ -76,6 +76,7 @@ const FILES = [
   'admin.css',
   'admin-settings.css',
   'run.css',
+  'test-devices.css',
 ]
 const rules = FILES.flatMap((file) =>
   parseRules(
@@ -526,6 +527,7 @@ const GAP_PARENTS = [
   '.m-page__heading',
   '.m-approval',
   '.m-howto > li > div',
+  '.m-testdevices__card',
 ]
 const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
 
@@ -831,6 +833,225 @@ describe('Motion pieces', () => {
         REDUCED,
       ),
       'm-fade-out 200ms ease-out forwards',
+    )
+  })
+})
+
+describe('The Devices tab’s filter', () => {
+  const fast = 'var(--m-dur-fast) var(--m-ease-stiff)'
+
+  it('U9 fades every checkbox’s colours and its tick both ways, looking as before at rest, and leaves radios alone', () => {
+    const box = ".m-check input[type='checkbox']"
+    assert.equal(
+      value(box, 'transition'),
+      `background-color ${fast}, border-color ${fast}`,
+    )
+    const tick = `${box}::after`
+    assert.equal(value(tick, 'content'), "'\\e5ca'")
+    assert.equal(value(tick, 'color'), '#fff')
+    assert.equal(value(tick, 'font-size'), '0.875rem')
+    assert.equal(value(tick, 'opacity'), '0')
+    assert.equal(
+      value(tick, 'transition'),
+      `opacity ${fast}, transform ${fast}`,
+    )
+    assert.equal(value(`${box}:checked::after`, 'opacity'), '1')
+    assert.equal(value(`${box}:checked::after`, 'transform'), 'none')
+    for (const property of ['background', 'border-color'])
+      assert.equal(
+        value('.m-check input:checked', property),
+        'var(--m-accent)',
+        property,
+      )
+    for (const radio of [
+      '.m-check input',
+      ".m-check input[type='radio']",
+      ".m-check input[type='radio']:checked::after",
+    ])
+      assert.equal(value(radio, 'transition'), undefined, radio)
+  })
+
+  it('U9 eases the sheet’s thumb to its end, and leaves the shared thumb’s curve', () => {
+    const thumb = '.m-testdevices__filter .m-filter[data-thumb]::before'
+    assert.equal(value(thumb, 'transition-duration'), 'var(--m-dur-fast)')
+    assert.equal(
+      value(thumb, 'transition-timing-function'),
+      'var(--m-ease-stiff)',
+    )
+    const shared = 'var(--m-dur-slow) var(--m-ease-snappy)'
+    assert.equal(
+      value('.m-filter[data-thumb]::before', 'transition'),
+      `transform ${shared}, width ${shared}, height ${shared}`,
+    )
+  })
+
+  it('U9 stands the sheet’s groups apart, each option’s space inside its Reveal, the pills in one row on a phone', () => {
+    const form = '.m-testdevices__filter'
+    assert.equal(value(form, '--m-gap'), 'var(--m-space-7)')
+    assert.equal(value(`${form} .m-formsection__grid`, 'row-gap'), '0')
+    assert.equal(
+      value('.m-testdevices__option', 'padding-bottom'),
+      'var(--m-space-4)',
+    )
+    assert.equal(
+      declared(`${form} .m-filter`, 'flex-wrap', NARROW_MEDIA),
+      'nowrap',
+    )
+    assert.equal(declared(`${form} .m-filter`, 'gap', NARROW_MEDIA), '0')
+  })
+
+  it('U9 scales the funnel’s badge in from the button’s corner and out faster, the notifications’ badge as it was', () => {
+    const badge = '.m-iconbadge--out > .m-badge'
+    const on = '.m-iconbadge--out[data-on] > .m-badge'
+    assert.equal(value(badge, 'opacity'), '0')
+    assert.equal(value(badge, 'transform'), 'scale(0)')
+    assert.equal(value(on, 'opacity'), '1')
+    assert.equal(value(on, 'transform'), 'none')
+    const leave = 'var(--m-dur-instant) var(--m-ease-exit)'
+    assert.equal(
+      value(badge, 'transition'),
+      `opacity ${leave}, transform ${leave}`,
+    )
+    assert.equal(value(on, 'transition'), `opacity ${fast}, transform ${fast}`)
+    assert.equal(
+      value('.m-iconbadge--out > .m-icon', 'transition'),
+      `color ${fast}`,
+    )
+    assert.equal(value('.m-iconbadge > .m-badge', 'top'), '2px')
+    assert.equal(value('.m-iconbadge > .m-badge', 'transition'), undefined)
+  })
+})
+
+describe('The Devices tab’s table and cards', () => {
+  const COARSE = '@media (pointer: coarse)'
+
+  it('fixes each column’s width at each page width, on this table alone', () => {
+    assert.equal(value('.m-testdevices__table', 'table-layout'), 'fixed')
+    assert.equal(value('.m-table', 'table-layout'), undefined)
+    const least = (media: string): string | undefined =>
+      declared('.m-testdevices__table', 'min-width', media)
+    const width = (column: string, media: string): string | undefined =>
+      declared(`.m-testdevices__col-${column}`, 'width', media)
+    const at = ['', '89em', '96em'].map((from) =>
+      from === '' ? '' : `@media (min-width: ${from})`,
+    )
+    /** What applies at each page width: the last rule up to it. */
+    const applied = (
+      read: (media: string) => string | undefined,
+    ): Array<string | undefined> => {
+      let last: string | undefined
+      return at.map((media) => (last = read(media) ?? last))
+    }
+    assert.deepEqual(applied(least), ['53.25rem', '67.75rem', '74rem'])
+    for (const [column, widths] of Object.entries({
+      device: [undefined, undefined, undefined],
+      type: ['6rem', '6rem', '8.5rem'],
+      node: ['4.5rem', '4.5rem', '6rem'],
+      lease: ['8rem', '8.25rem', '8.25rem'],
+      upcoming: ['7.75rem', '12.375rem', '12.375rem'],
+      actions: ['15.25rem', '20rem', '28%'],
+    }))
+      assert.deepEqual(
+        applied((media) => width(column, media)),
+        widths,
+        column,
+      )
+  })
+
+  it('wraps a cell’s content inside it, each button whole', () => {
+    assert.equal(value('.m-testdevices__table th', 'white-space'), 'normal')
+    assert.equal(value('.m-testdevices__table td', 'overflow-wrap'), 'anywhere')
+    assert.equal(
+      value('.m-testdevices__table .m-testdevices__text code', 'white-space'),
+      'normal',
+    )
+    assert.equal(value('.m-testdevices__actions', 'flex-wrap'), 'wrap')
+    for (const line of ['actions', 'prep']) {
+      const button = `.m-testdevices__${line} .m-btn`
+      assert.equal(value(button, 'white-space'), 'nowrap')
+      assert.equal(value(button, 'max-width'), 'none')
+    }
+    assert.equal(
+      declared(
+        '.m-testdevices__table .m-testdevices__prep',
+        'padding-left',
+        COARSE,
+      ),
+      '0',
+    )
+  })
+
+  it('shows a focus ring at an open Reveal’s edge with its reach, which moves nothing and closes with it', () => {
+    const open = '.m-grow--reach[data-open] > .m-grow__clip'
+    assert.equal(value(open, 'padding'), '4px')
+    assert.equal(value(open, 'margin'), '-4px')
+    for (const plain of ['.m-grow__clip', '.m-grow--reach > .m-grow__clip'])
+      for (const property of ['padding', 'margin'])
+        assert.equal(value(plain, property), undefined, plain)
+    const motion = 'var(--m-dur-base) var(--m-ease-gentle)'
+    assert.equal(
+      value('.m-grow--reach > .m-grow__clip', 'transition'),
+      `padding ${motion}, margin ${motion}`,
+    )
+  })
+
+  it('closes a row’s padding and divider with its cells, and holds the padding through a Reduce Motion fade', () => {
+    const cell = '.m-table .m-growrow > td'
+    const motion = 'var(--m-dur-base) var(--m-ease-gentle)'
+    assert.equal(
+      value(cell, 'transition'),
+      `padding ${motion}, border-bottom-width ${motion}`,
+    )
+    const closed = '.m-table .m-growrow:not([data-open]) > td'
+    for (const property of [
+      'padding-top',
+      'padding-bottom',
+      'border-bottom-width',
+    ])
+      assert.equal(value(closed, property), '0', property)
+    const fading = '.m-table .m-growrow:has(> td > .m-grow[data-leaving]) > td'
+    for (const property of ['padding-top', 'padding-bottom'])
+      assert.equal(
+        declared(fading, property, REDUCED),
+        value('.m-table td', 'padding'),
+        property,
+      )
+  })
+
+  it('keeps the preparation line’s space, and a card’s padding, gap and divider, inside their Reveals', () => {
+    for (const property of ['margin', 'margin-top'])
+      assert.equal(value('.m-testdevices__prep', property), undefined)
+    assert.equal(
+      value('.m-testdevices__prepspace', 'padding-top'),
+      'var(--m-space-2)',
+    )
+    assert.equal(value('.m-testdevices__card', '--m-gap'), 'var(--m-space-4)')
+    assert.equal(value('.m-testdevices__card', 'gap'), 'var(--m-gap)')
+    assert.equal(
+      value('.m-testdevices__card', 'padding'),
+      'var(--m-space-4) var(--m-space-6)',
+    )
+    assert.equal(value('.m-testdevices__card', 'border-top'), undefined)
+    assert.equal(
+      value(
+        '.m-testdevices__item + .m-testdevices__item .m-testdevices__card',
+        'border-top',
+      ),
+      '1px solid var(--m-border-subtle)',
+    )
+    // The filters' row has the card header's gutter at both widths.
+    const PHONE = '@container main (max-width: 37.49rem)'
+    assert.equal(
+      value('.m-testdevices__chips', 'padding'),
+      'var(--m-space-4) var(--m-space-6)',
+    )
+    assert.equal(
+      declared('.m-testdevices__chips', 'padding-left', PHONE),
+      'var(--m-space-5)',
+    )
+    assert.equal(
+      value('.m-testdevices__chips', 'border-bottom'),
+      '1px solid var(--m-border-subtle)',
     )
   })
 })

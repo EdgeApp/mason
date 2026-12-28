@@ -231,6 +231,33 @@ describe('The form fields', () => {
     assert.equal((input as HTMLInputElement).value, '50')
   })
 
+  it('U1 with no most, steps up and takes a typed number as it is', () => {
+    function Machines(): JSX.Element {
+      const [count, setCount] = useState(1)
+      return (
+        <StepperInput
+          label="Max machines"
+          unit="machines"
+          min={1}
+          value={count}
+          onChange={setCount}
+        />
+      )
+    }
+    render(<Machines />)
+    const more = screen.getByRole('button', { name: 'More machines' })
+    const input = screen.getByRole('textbox', { name: 'Max machines' })
+    fireEvent.change(input, { target: { value: '200' } })
+    fireEvent.blur(input)
+    assert.equal((input as HTMLInputElement).value, '200')
+    assert.equal((more as HTMLButtonElement).disabled, false)
+    fireEvent.click(more)
+    assert.equal((input as HTMLInputElement).value, '201')
+    fireEvent.change(input, { target: { value: '0' } })
+    fireEvent.blur(input)
+    assert.equal((input as HTMLInputElement).value, '1')
+  })
+
   it('draws a select’s groups under their headings', () => {
     let chosen = ''
     render(
@@ -337,6 +364,27 @@ function Editor({ draft }: { draft: string | null }): JSX.Element {
 }
 
 describe('The large sheet', () => {
+  it('U9 draws a section’s legend as an eyebrow, or as a headline when asked', () => {
+    render(
+      <>
+        <FormSection legend="Provider">fields</FormSection>
+        <FormSection legend="Type" headline>
+          fields
+        </FormSection>
+      </>,
+    )
+    assert.deepEqual(
+      [...document.querySelectorAll('legend')].map((legend) => [
+        legend.textContent,
+        legend.className,
+      ]),
+      [
+        ['Provider', 'm-t-eyebrow'],
+        ['Type', 'm-t-headline'],
+      ],
+    )
+  })
+
   it('draws sections and a collapsed disclosure, keeps a draft without its secrets, and restores it', async () => {
     const first = render(<Editor draft="method:google" />)
     assert.ok(document.querySelector('.m-largesheet'))

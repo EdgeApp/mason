@@ -58,6 +58,9 @@ export const SETUP_LABEL = 'setup'
 /** The label Edge's and TeamStation's Masonfiles pick builders by. */
 export const BUILDER_LABEL = 'builder'
 
+/** The label of a pool whose account, region and size may make test machines. */
+export const TESTER_LABEL = 'tester'
+
 /** The type of a node on the cluster's own hardware: a paired worker, a VM-host pool, a new master's own worker. */
 export const ON_PREM_TYPE = 'on-prem'
 
@@ -188,10 +191,14 @@ export interface Pool {
   diskGb?: number
   /** A Proxmox pool's: each machine gets one of its node's public addresses. */
   publicIp?: boolean
+  /** What a machine of it costs, dollars an hour: 0 on a VM host; absent until the provider's price is read. */
+  priceHourly?: number
   /** A browser pool's browsers per machine, by set; absent for a build pool. */
   browsers?: BrowserCounts
   /** A browser pool's last probe record, once one of its machines has reported one. */
   browserProbe?: PoolBrowserProbe
+  /** The live test machines made in it, which count toward `maxNodes`. */
+  testMachines?: number
   machines: PoolMachine[]
 }
 
@@ -396,8 +403,10 @@ export const asPool = asObject<Pool>({
   memoryGb: asOptional(asNumber),
   diskGb: asOptional(asNumber),
   publicIp: asOptional(asBoolean),
+  priceHourly: asOptional(asNumber),
   browsers: asOptional(asBrowserCounts),
   browserProbe: asOptional(asPoolBrowserProbe),
+  testMachines: asOptional(asNumber),
   machines: asOptional(asArray(asPoolMachine), () => []),
 })
 export const asPools = asArray(asPool)

@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 60
+export const MASTER_SCHEMA = 61
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1131,6 +1131,21 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       path TEXT PRIMARY KEY, digest TEXT NOT NULL, blob TEXT NOT NULL,
       sha256 TEXT NOT NULL
     ) STRICT;`)
+  },
+  // 61: the pool a test machine was made in, whose maximum it counts
+  // toward (none for one made before), and an index of the live ones by it.
+  // The pools labelled `tester` say where test machines are made, so the
+  // `testMachines` setting's account list goes.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_machines)').all()
+    if (!columns.some((column) => column.name === 'pool'))
+      db.exec('ALTER TABLE test_machines ADD COLUMN pool TEXT')
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS test_machines_pool ON test_machines(pool) WHERE state<>'destroyed'",
+    )
+    db.exec(
+      "UPDATE settings SET value=json_remove(value,'$.accounts') WHERE area='testMachines' AND json_valid(value)",
+    )
   },
 ]
 

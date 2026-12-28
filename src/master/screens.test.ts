@@ -214,6 +214,12 @@ export const SCREENS: Screen[] = [
     node: 'master',
   },
   {
+    name: 'test-devices-vms',
+    path: '/test-devices?tab=vms',
+    as: 'admin',
+    node: 'master',
+  },
+  {
     name: 'artifacts-run',
     path: '/artifacts?run={run.succeeded}',
     as: 'admin',

@@ -6,7 +6,7 @@ import {
   type PoolSetting,
   type PoolsOptions,
 } from '../master/cloud/pools.js'
-import type { CloudProvider } from '../master/cloud/digitalocean.js'
+import type { CloudProvider, SizeFacts } from '../master/cloud/digitalocean.js'
 import type { RemoteVmHost } from '../master/vmhosts.js'
 
 /** A pool for `unitPools`: its name, type and provider, the rest defaulted. */
@@ -30,6 +30,14 @@ export interface UnitPools {
   /** The VM hosts whose architecture was read, in order. */
   archReads: string[]
   setting: CloudSetting
+  /** Moves its clock. */
+  clock: { now: number }
+  /** What each paid account answers for its sizes: an error fails the read. */
+  sizes: Map<string, Record<string, SizeFacts> | Error>
+  /** The paid accounts whose prices were read, in order. */
+  priceReads: string[]
+  /** Reads the prices that are due, as a pass does. */
+  readPrices(): Promise<void>
   /** Backs a pool off with a reason, as a provider's refusal would. */
   backOff(pool: string, reason: string): void
   /** Holds a VM host account until it is reconciled. */
@@ -52,8 +60,13 @@ export function unitPools(
   pools: UnitPool[],
   extra: { monthlyBudget?: number } = {},
 ): UnitPools {
-  const now = Date.UTC(2026, 11, 13)
-  const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+  const clock = { now: Date.UTC(2026, 11, 13) }
+  const master = new MasterDatabase(
+    new DatabaseSync(':memory:'),
+    () => clock.now,
+  )
+  const sizes: UnitPools['sizes'] = new Map()
+  const priceReads: string[] = []
   const setting: CloudSetting = {
     monthlyBudget: extra.monthlyBudget ?? 100,
     pools: pools.map((pool) => ({
@@ -88,8 +101,18 @@ export function unitPools(
         offline.has(fingerprint) ? undefined : {},
     },
     setting: () => setting,
-    accountKey: (account: string) => (account === 'do' ? 'key' : undefined),
-    provider: () => ({}) as CloudProvider,
+    accountKey: (account: string) =>
+      account === 'do' || sizes.has(account) ? account : undefined,
+    // An account's key is its own id here.
+    provider: (account: string) =>
+      ({
+        sizeFacts: async (): Promise<Map<string, SizeFacts>> => {
+          priceReads.push(account)
+          const answer = sizes.get(account) ?? {}
+          if (answer instanceof Error) throw answer
+          return await Promise.resolve(new Map(Object.entries(answer)))
+        },
+      }) as unknown as CloudProvider,
     vmHost: () => ({}) as RemoteVmHost,
     vmHostArch: (fingerprint: string) => {
       archReads.push(fingerprint)
@@ -105,6 +128,7 @@ export function unitPools(
     backoff: Map<string, { until: number; reason: string }>
     unreconciled: Set<string>
     startedFor: Map<number, string>
+    readPrices: () => Promise<void>
   }
   let release: { reason: string; pending: boolean } | undefined
   inner.installer = (): Release =>
@@ -121,8 +145,12 @@ export function unitPools(
     arch,
     archReads,
     setting,
+    clock,
+    sizes,
+    priceReads,
+    readPrices: async () => await inner.readPrices(),
     backOff: (pool, reason) =>
-      inner.backoff.set(pool, { until: now + 60_000, reason }),
+      inner.backoff.set(pool, { until: clock.now + 60_000, reason }),
     unreconcile: (account) => inner.unreconciled.add(account),
     machine: (pool) =>
       master.db

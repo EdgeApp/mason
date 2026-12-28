@@ -206,7 +206,7 @@ export class RelayRig {
       providers: new MachineProviders({
         fixture: (): MachineProvider => this.provider,
         accounts: (): [] => [],
-        setting: (): undefined => undefined,
+        testerPools: (): [] => [],
         providerOf: (): undefined => undefined,
       }),
       setting: (): undefined => undefined,

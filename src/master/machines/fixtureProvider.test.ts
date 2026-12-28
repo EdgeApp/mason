@@ -270,7 +270,12 @@ describe('The fixture provider', () => {
       answered: [{ provider, catalog: { offers, skipped: 0 } }],
     }
     const ubuntu = { os: 'ubuntu', version: '24.04' }
-    assert.equal(resolve(ubuntu, gathered).offer.entry, 'vm-a')
+    // Both are free, so the smaller of the two.
+    assert.equal(resolve(ubuntu, gathered).offer.entry, 'vm-c')
+    assert.equal(
+      resolve({ ...ubuntu, region: 'fixture-a' }, gathered).offer.entry,
+      'vm-a',
+    )
     assert.equal(
       resolve({ ...ubuntu, region: 'fixture-b' }, gathered).offer.entry,
       'vm-c',
@@ -333,7 +338,7 @@ describe('The fixture provider', () => {
     const providers = new MachineProviders({
       fixture: (): FixtureProvider => provider,
       accounts: (): [] => [],
-      setting: (): undefined => undefined,
+      testerPools: (): [] => [],
       providerOf: (): undefined => undefined,
     })
     assert.equal(providers.cpuClass('fixture', 'vm-amd'), 'premium-amd')
@@ -344,7 +349,7 @@ describe('The fixture provider', () => {
     assert.equal(providers.cpuClass('digitalocean', 'vm-amd'), 'other')
     const none = new MachineProviders({
       accounts: (): [] => [],
-      setting: (): undefined => undefined,
+      testerPools: (): [] => [],
       providerOf: (): undefined => undefined,
     })
     assert.equal(none.cpuClass('fixture', 's-1vcpu-1gb'), 'regular')
@@ -448,7 +453,7 @@ describe('The fixture provider', () => {
       providers: new MachineProviders({
         fixture: (): FixtureProvider => provider,
         accounts: (): [] => [],
-        setting: (): undefined => undefined,
+        testerPools: (): [] => [],
         providerOf: (): undefined => undefined,
       }),
       setting: (): undefined => undefined,
@@ -520,7 +525,7 @@ describe('The fixture provider', () => {
       providers: new MachineProviders({
         fixture: (): FixtureProvider => provider,
         accounts: (): [] => [],
-        setting: (): undefined => undefined,
+        testerPools: (): [] => [],
         providerOf: (): undefined => undefined,
       }),
       setting: (): undefined => undefined,

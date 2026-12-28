@@ -7,12 +7,20 @@ import type { SettingsArea, SettingValue } from '../settings.js'
 import type { Duplex } from 'node:stream'
 import type { CloudAccount, CloudProviderName } from './accounts.js'
 import { NoMac, type NoMacOptions } from './nomac.js'
-import { HOST_ACCOUNT, hostOf, localSize, VmHostProvider } from './vmhost.js'
+import {
+  HOST_ACCOUNT,
+  hostOf,
+  localSize,
+  poolTag,
+  poolVmName,
+  VmHostProvider,
+} from './vmhost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import {
   BROWSERS_TYPE,
   BUILDER_LABEL,
+  TESTER_LABEL,
   CLOUD_TYPE,
   ON_PREM_TYPE,
   type PoolBrowserProbe,
@@ -37,16 +45,20 @@ import {
   takeBrowsers,
 } from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
-import { NOMAC_MAX_MACS } from './nomacLimits.js'
+import { poolCap } from './poolCap.js'
+import { PoolRoom, type PoolCount } from './poolRoom.js'
+import type { TesterPool } from '../machines/providers.js'
 import {
   DigitalOcean,
   isTransient,
+  MachineFailed,
   ProviderError,
   SNAPSHOT_GB_MONTH,
   type Catalog,
   type CloudProvider,
   type MachineSpec,
   type ProviderMachine,
+  type SizeFacts,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
 import type { NodeSelector } from '../../../types/mason/index.js'
@@ -65,7 +77,7 @@ import {
   monthEnd,
   monthStart,
   type CloudSpend,
-  type SpendRow,
+  type ChargedRow,
   type SpendSource,
 } from '../machines/spend.js'
 
@@ -235,9 +247,6 @@ export type VmHostLookup = (
   fingerprint: string,
 ) => { name: string; facts: VmHostFacts } | undefined
 
-/** The most VMs of one Linux pool a host runs. */
-const MAX_LOCAL_LINUX = 50
-
 export interface CloudSetting {
   /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage, Device Farm). */
   monthlyBudget: number
@@ -259,7 +268,7 @@ function proxmoxPool(
   fingerprint: string,
   labels: string[],
   text: (field: string, pattern?: RegExp) => string,
-  count: (field: string, fallback: number, min: number, max: number) => number,
+  count: (field: string, fallback: number, min: number, max?: number) => number,
 ): PoolSetting {
   if (!facts.setUp)
     throw new Error(
@@ -294,7 +303,7 @@ function proxmoxPool(
     size: localSize(size),
     image,
     labels,
-    maxNodes: count('maxNodes', 1, 1, MAX_LOCAL_LINUX),
+    maxNodes: count('maxNodes', 1, 1, poolCap('proxmox', 'linux')),
     slots: count('slots', 1, 1, 64),
     ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
     maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
@@ -353,7 +362,7 @@ function keptHostPool(
   stored: PoolSetting | undefined,
   labels: string[],
   text: (field: string, pattern?: RegExp) => string,
-  count: (field: string, fallback: number, min: number, max: number) => number,
+  count: (field: string, fallback: number, min: number, max?: number) => number,
 ): PoolSetting | undefined {
   if (
     stored == null ||
@@ -364,7 +373,10 @@ function keptHostPool(
     return undefined
   for (const field of ['cpus', 'memoryGb', 'diskGb'] as const)
     if ((input[field] ?? stored[field]) !== stored[field]) return undefined
-  const macos = poolMakesMacs(stored)
+  const cap = poolCap(
+    stored.provider,
+    poolMakesMacs(stored) ? 'darwin' : 'linux',
+  )
   return {
     ...stored,
     name: text('name', slug),
@@ -374,7 +386,7 @@ function keptHostPool(
       'maxNodes',
       1,
       1,
-      Math.max(stored.maxNodes, macos ? 2 : MAX_LOCAL_LINUX),
+      cap == null ? undefined : Math.max(stored.maxNodes, cap),
     ),
     slots: count('slots', 1, 1, 64),
     ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
@@ -428,16 +440,18 @@ function asPool(
     field: string,
     fallback: number,
     min: number,
-    max: number,
+    max?: number,
   ): number => {
     const out = input[field] ?? fallback
     if (
       typeof out !== 'number' ||
-      !Number.isInteger(out) ||
+      !Number.isSafeInteger(out) ||
       out < min ||
-      out > max
+      (max != null && out > max)
     )
-      throw new Error(`pool.${field} is a whole number from ${min} to ${max}`)
+      throw new Error(
+        `pool.${field} is a whole number ${max == null && !(Number(out) > Number.MAX_SAFE_INTEGER) ? `of at least ${min}` : `from ${min} to ${max ?? Number.MAX_SAFE_INTEGER}`}`,
+      )
     return out
   }
   const publicIp = input.publicIp ?? false
@@ -463,6 +477,17 @@ function asPool(
   )
     throw new Error(
       'a pool with browsers runs no builds; remove the builder and setup labels',
+    )
+  // Only a save that adds the label is refused: a pool stored with it from
+  // before it meant this keeps it, to no effect (`servesTests`).
+  const had = stored?.labels.includes(TESTER_LABEL) === true
+  if (
+    browsers != null &&
+    labels.includes(TESTER_LABEL) &&
+    !(had && isBrowserPool(stored!))
+  )
+    throw new Error(
+      'a pool with browsers serves no test machines; remove the tester label',
     )
   if (fingerprint != null)
     return withBrowsers(
@@ -508,6 +533,14 @@ function asPool(
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
   const nomac = account.provider === 'nomac'
+  if (
+    nomac &&
+    labels.includes(TESTER_LABEL) &&
+    !(had && stored!.provider === 'nomac')
+  )
+    throw new Error(
+      'a NoMac pool cannot serve test machines; remove the tester label',
+    )
   return withBrowsers(
     {
       name: text('name', slug),
@@ -518,7 +551,12 @@ function asPool(
       size: nomac ? 'standard' : text('size', /^[a-z0-9-]{2,40}$/),
       image: nomac ? 'macos' : text('image'),
       labels: labels as string[],
-      maxNodes: count('maxNodes', 1, 1, nomac ? NOMAC_MAX_MACS : 50),
+      maxNodes: count(
+        'maxNodes',
+        1,
+        1,
+        poolCap(account.provider, nomac ? 'darwin' : 'linux'),
+      ),
       slots: count('slots', 1, 1, 64),
       ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
       maxHoursPerNode: count(
@@ -538,7 +576,7 @@ function hostPool(
   fingerprint: string,
   labels: string[],
   text: (field: string, pattern?: RegExp) => string,
-  count: (field: string, fallback: number, min: number, max: number) => number,
+  count: (field: string, fallback: number, min: number, max?: number) => number,
   hosts: VmHostLookup | undefined,
   stored: PoolSetting | undefined,
 ): PoolSetting {
@@ -605,7 +643,7 @@ function hostPool(
       'maxNodes',
       1,
       1,
-      macos ? facts.maxMacosGuests : MAX_LOCAL_LINUX,
+      poolCap('tart', offer.os === 'darwin' ? 'darwin' : 'linux'),
     ),
     slots: count('slots', 1, 1, 64),
     ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
@@ -619,6 +657,19 @@ const SNAPSHOT_SETUP_FAILURES = 3
 
 /** A pool, or a machine in it, that is not there. */
 export class PoolMachineMissing extends Error {}
+
+/**
+ * Whether test machines are made in a pool: it is labelled `tester`, and its
+ * machines are neither for browsers nor NoMac's, where the label does nothing.
+ */
+const servesTests = (pool: PoolSetting): boolean =>
+  pool.labels.includes(TESTER_LABEL) &&
+  !isBrowserPool(pool) &&
+  pool.provider !== 'nomac'
+
+/** Whether a pool makes test machines and runs no builds; its `setup` label still counts. */
+const testsOnly = (pool: PoolSetting): boolean =>
+  servesTests(pool) && !pool.labels.includes(BUILDER_LABEL)
 
 /** A pool machine as a public address's lease names it: by its `cloud_machines` id. */
 const poolHolder = (id: number): LeaseHolder => ({
@@ -823,6 +874,21 @@ export interface PoolEvent {
   text: string
 }
 
+/** How often a paid account's prices are read, and how long after a read that failed. */
+const PRICES_MS = 3_600_000
+const PRICES_RETRY_MS = 5 * 60_000
+
+/** Ascending, with what is not known last. */
+const ascending = (a: number | undefined, b: number | undefined): number => {
+  const [x, y] = [a ?? Infinity, b ?? Infinity]
+  return x === y ? 0 : x < y ? -1 : 1
+}
+
+/** How long a ready machine is without a link before its provider is asked for it. */
+const UNLINKED_MS = 2 * 60_000
+/** How long between two asks for one machine. */
+const STOPPED_ASK_MS = 60_000
+
 export interface PoolsOptions {
   master: MasterDatabase
   registry: NodeRegistry
@@ -848,6 +914,8 @@ export interface PoolsOptions {
   hostAddresses?: () => HostAddresses | undefined
   /** Whether a worker is running or preparing a stage, or holds a browser lease. */
   busy: (fingerprint: string) => boolean
+  /** Ends the stages of a worker whose machine has stopped or gone. */
+  workerGone?: (fingerprint: string, reason: string) => void
   /**
    * Drains a browser pool machine's node before its retire: its browsers
    * are withdrawn, and the answer says whether the retire may go on.
@@ -1081,6 +1149,10 @@ const accountWide = (error: unknown): boolean =>
   (error instanceof LinkError &&
     (error.code === 'closed' || error.code === 'timeout'))
 
+/** A read's answer that the provider failed the machine (a NoMac session): it is as gone. */
+const failedMachine = (error: unknown): boolean =>
+  error instanceof MachineFailed
+
 /** The `lanes` key of a VM host account's pairing lane. */
 const pairLane = (account: string): string => `pair:${account}`
 
@@ -1151,6 +1223,21 @@ export class Pools {
   >()
   private readonly retiring = new Set<number>()
   /**
+   * Ready machines with no link, by ID: since when, when their provider was
+   * last asked for them, and whether it then said they were off or gone.
+   */
+  private readonly unlinked = new Map<
+    number,
+    { since: number; asked?: number; stopped?: boolean }
+  >()
+  /** The places taken in each pool, by its own machines and by test machines. */
+  readonly room: PoolRoom
+  /** Each paid account's sizes as last read, and when they are read next. */
+  private readonly prices = new Map<
+    string,
+    { next: number; sizes?: Map<string, SizeFacts>; failed?: string }
+  >()
+  /**
    * The stage (`<job>/<stage>`) each machine was started for, by machine,
    * while it is made. Kept in memory: after a restart a machine still
    * starting was started for no stage.
@@ -1182,7 +1269,13 @@ export class Pools {
   /** Hears each pool machine's events: created, first boot, paired, destroyed, backoff. */
   readonly events = new Set<(event: PoolEvent) => void>()
 
-  constructor(private readonly options: PoolsOptions) {}
+  constructor(private readonly options: PoolsOptions) {
+    this.room = new PoolRoom({
+      db: (): MasterDatabase['db'] => this.db,
+      pools: (): PoolSetting[] => this.pools(),
+      leaving: (): Set<number> => this.retiring,
+    })
+  }
 
   /**
    * Tells each listener, best effort: a listener that throws (a stage log
@@ -1210,6 +1303,7 @@ export class Pools {
 
   /** Stops relaying a machine's first-boot events: it paired or is gone. */
   private forget(machine: number): void {
+    this.unlinked.delete(machine)
     for (const [name, made] of this.named)
       if (made.machine === machine) this.named.delete(name)
   }
@@ -1241,7 +1335,7 @@ export class Pools {
 
   /** The tag on this master's pool machines, and its snapshots' name prefix. */
   private tag(): string {
-    return `${TAG}-${this.options.masterId}`
+    return poolTag(this.options.masterId)
   }
 
   /**
@@ -1316,17 +1410,93 @@ export class Pools {
     return this.pools().find((pool) => pool.name === name)
   }
 
+  /** The pools labelled `tester`, as test machines are made in them. */
+  testerPools(): TesterPool[] {
+    return this.pools().flatMap((pool) => {
+      if (!servesTests(pool)) return []
+      return [
+        {
+          name: pool.name,
+          account: pool.account,
+          region: pool.region,
+          size: pool.size,
+          ...(pool.cpus == null ? {} : { cpus: pool.cpus }),
+          ...(pool.memoryGb == null ? {} : { memoryGb: pool.memoryGb }),
+          ...(pool.diskGb == null ? {} : { diskGb: pool.diskGb }),
+          macos: poolMakesMacs(pool),
+        },
+      ]
+    })
+  }
+
   /**
-   * The pools whose machines match a node selector, in settings order: the
-   * same type, the system and architecture it names, and every label it
+   * Reads the prices of the paid accounts that pools use, one call each:
+   * when a pool first names the account, then each hour. A read that fails
+   * keeps the last prices and is tried again in five minutes.
+   */
+  private async readPrices(): Promise<void> {
+    const paid = new Set(
+      this.pools()
+        .filter((pool) => !onVmHost(pool))
+        .map((pool) => pool.account),
+    )
+    for (const account of this.prices.keys())
+      if (!paid.has(account)) this.prices.delete(account)
+    await Promise.all(
+      [...paid].map(async (account) => {
+        const known = this.prices.get(account)
+        const now = this.now()
+        if (known != null && now < known.next) return
+        const provider = this.providerOf(account)
+        if (provider?.sizeFacts == null) return
+        try {
+          const sizes = await provider.sizeFacts()
+          this.prices.set(account, { next: now + PRICES_MS, sizes })
+        } catch (error) {
+          const failed = `Cannot read the prices of account ${account}: ${(error as Error).message}`
+          if (failed !== known?.failed) this.log(failed)
+          this.prices.set(account, {
+            ...known,
+            next: now + PRICES_RETRY_MS,
+            failed,
+          })
+        }
+      }),
+    )
+  }
+
+  /** What a pool's machines cost an hour and are: nothing on a VM host; undefined until its account's prices are read. */
+  private factsOf(pool: PoolSetting): Partial<SizeFacts> {
+    if (!onVmHost(pool))
+      return this.prices.get(pool.account)?.sizes?.get(pool.size) ?? {}
+    return {
+      priceHourly: 0,
+      ...(pool.cpus == null ? {} : { cores: pool.cpus }),
+      ...(pool.memoryGb == null ? {} : { memoryGb: pool.memoryGb }),
+      ...(pool.diskGb == null ? {} : { diskGb: pool.diskGb }),
+    }
+  }
+
+  /** A pool's price per hour: 0 on a VM host, the provider's own for a paid pool, undefined until it is read. */
+  priceOf(pool: PoolSetting): number | undefined {
+    return this.factsOf(pool).priceHourly
+  }
+
+  /**
+   * The pools whose machines match a node selector, the lowest price first,
+   * then the fewest cores, the least memory and the least disk, then in
+   * settings order; one whose price is not known yet comes last. They are of
+   * the same type, the system and architecture it names, and every label it
    * names. A string names a type; `master`, or no type, matches no pool.
+   * A pool labelled `tester` and not `builder` matches none.
    */
   poolsFor(entry: NodeSelector): PoolSetting[] {
     const on = typeof entry === 'string' ? { type: entry } : entry
     if (on.type == null || on.type === 'master') return []
-    return this.pools().filter((pool) => {
+    const matches = this.pools().filter((pool) => {
       // A browser pool's machines run no builds.
       if (isBrowserPool(pool) || pool.type !== on.type) return false
+      if (testsOnly(pool)) return false
       if (!(on.labels ?? []).every((label) => pool.labels.includes(label)))
         return false
       // The system comes from the pool alone; only an architecture asked
@@ -1337,6 +1507,22 @@ export class Pools {
         on.arch === poolMachineFacts(pool, this.hostArch(pool)).arch
       )
     })
+    return this.cheapestFirst(matches)
+  }
+
+  /** Pools by `poolsFor`'s order: the lowest price first. */
+  private cheapestFirst(pools: PoolSetting[]): PoolSetting[] {
+    if (pools.length < 2) return pools
+    return pools
+      .map((pool) => ({ pool, facts: this.factsOf(pool) }))
+      .sort(
+        ({ facts: a }, { facts: b }) =>
+          ascending(a.priceHourly, b.priceHourly) ||
+          ascending(a.cores, b.cores) ||
+          ascending(a.memoryGb, b.memoryGb) ||
+          ascending(a.diskGb, b.diskGb),
+      )
+      .map(({ pool }) => pool)
   }
 
   /**
@@ -1672,6 +1858,17 @@ export class Pools {
     )
   }
 
+  /** Whether a node is a machine of a pool that makes test machines and runs no builds. */
+  testsOnly(fingerprint: string): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT pool FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+      )
+      .get(fingerprint) as { pool: string } | undefined
+    const pool = row == null ? undefined : this.pool(row.pool)
+    return pool != null && testsOnly(pool)
+  }
+
   /** Whether a node is one of this master's pool machines. */
   owns(fingerprint: string): boolean {
     return (
@@ -1778,21 +1975,22 @@ export class Pools {
             'SELECT 1 FROM cloud_machines WHERE destroyed_at IS NULL OR destroyed_at>? UNION ALL SELECT 1 FROM cloud_snapshots WHERE deleted_at IS NULL OR deleted_at>? LIMIT 1',
           )
           .get(start, start) != null,
-      rows: async (start, end): Promise<SpendRow[]> =>
+      rows: async (start, end): Promise<ChargedRow[]> =>
         await this.spendRows(start, end),
     }
   }
 
-  private async spendRows(start: number, end: number): Promise<SpendRow[]> {
-    const out: SpendRow[] = []
+  private async spendRows(start: number, end: number): Promise<ChargedRow[]> {
+    const out: ChargedRow[] = []
     for (const row of this.db
       .prepare(
-        'SELECT pool,account,size,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+        'SELECT pool,account,size,browsers,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
       )
       .all(end, start) as Array<{
       pool: string
       account: string | null
       size: string
+      browsers: number
       created_at: number
       destroyed_at: number | null
     }>) {
@@ -1801,7 +1999,7 @@ export class Pools {
       if (hostOf(account) != null) continue
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
       const provider = this.providerOf(account)
-      if (provider == null) continue
+      if (account == null || provider == null) continue
       const hours = hoursWithin(
         row.created_at,
         row.destroyed_at ?? end,
@@ -1813,12 +2011,15 @@ export class Pools {
         owner: `pool ${row.pool}`,
         hours,
         dollars: hours * (await provider.priceHourly(row.size)),
+        item: row.pool,
+        account,
+        category: row.browsers === 1 ? 'browserPools' : 'buildPools',
       })
     }
     const monthHours = (monthEnd(start) - start) / 3_600_000
     for (const row of this.db
       .prepare(
-        'SELECT pool,account,size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+        'SELECT s.pool,s.account,s.size_gb,s.created_at,s.deleted_at,m.browsers FROM cloud_snapshots s LEFT JOIN cloud_machines m ON m.id=s.source_machine WHERE s.created_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?)',
       )
       .all(end, start) as Array<{
       pool: string
@@ -1826,9 +2027,11 @@ export class Pools {
       size_gb: number
       created_at: number
       deleted_at: number | null
+      browsers: number | null
     }>) {
+      const account = row.account ?? this.pool(row.pool)?.account
       // A VM host's snapshot is on the host's own disk.
-      if (hostOf(row.account ?? this.pool(row.pool)?.account) != null) continue
+      if (hostOf(account) != null) continue
       const share =
         hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
         monthHours
@@ -1836,6 +2039,10 @@ export class Pools {
         kind: 'pools',
         owner: `pool ${row.pool}`,
         dollars: share * row.size_gb * SNAPSHOT_GB_MONTH,
+        item: row.pool,
+        // One from before pools had accounts, its pool gone since.
+        account: account ?? 'unknown',
+        category: row.browsers === 1 ? 'browserPools' : 'buildPools',
       })
     }
     return out
@@ -1905,6 +2112,10 @@ export class Pools {
     const live = this.startingPools(owner)
     const starting = pools.findIndex((pool) => live.has(pool.name))
     let full: PoolAnswer | undefined
+    // Every pool's machines, counted once for the whole ask.
+    let counted: ((pool: string) => PoolCount) | undefined
+    const count = (pool: string): PoolCount =>
+      (counted ??= this.room.count())(pool)
     for (const [index, pool] of pools.entries()) {
       // Before the pool with a machine starting, a pool that could serve
       // starts nothing: the stage waits for that machine instead.
@@ -1912,6 +2123,7 @@ export class Pools {
         pool,
         start && (starting < 0 || index >= starting),
         owner,
+        count,
       )
       if (answer == null) continue
       const { full: atLimit, ...rest } = answer
@@ -1988,8 +2200,9 @@ export class Pools {
    */
   private demandPool(
     pool: PoolSetting,
-    start = true,
-    owner?: string,
+    start: boolean,
+    owner: string | undefined,
+    count: (pool: string) => PoolCount,
   ):
     | {
         reason: string
@@ -2006,27 +2219,14 @@ export class Pools {
     // A release still being checked serves once GitHub answers: wait for it.
     if ('reason' in installer)
       return { reason: installer.reason, serving: installer.pending }
-    const machines = this.machines(pool.name)
-    if (
-      machines.some(
-        (machine) =>
-          machine.state === 'creating' || machine.state === 'pairing',
-      )
-    )
+    const { machines, tests, starting } = count(pool.name)
+    if (starting > 0)
       return {
         reason: `Waiting for a ${pool.name} machine to start`,
         serving: true,
       }
-    if (
-      machines.filter(
-        (machine) =>
-          // One retiring now goes soon; one whose destroy failed counts.
-          !(
-            (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
-            machine.state === 'snapshotting'
-          ),
-      ).length >= pool.maxNodes
-    )
+    // Its test machines share its maximum.
+    if (machines + tests >= pool.maxNodes)
       return {
         reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
         serving: true,
@@ -2078,6 +2278,7 @@ export class Pools {
       gate?: { reason: string } | Installer
     }
     const states = new Map<string, PoolState>()
+    let count: ((pool: string) => PoolCount) | undefined
     const stateOf = (
       pool: PoolSetting & { browsers: BrowserCounts },
     ): PoolState => {
@@ -2104,19 +2305,14 @@ export class Pools {
           (machine.fingerprint == null || !listed(machine.fingerprint))
         )
       }).length
+      const counted = (count ??= this.room.count())(pool.name)
       const spare = {} as BrowserCounts
       for (const set of BROWSER_SETS) spare[set] = effective[set] * coming
       state = {
         effective,
         spare,
         // Counted as demandPool counts them.
-        live: machines.filter(
-          (machine) =>
-            !(
-              (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
-              machine.state === 'snapshotting'
-            ),
-        ).length,
+        live: counted.machines + counted.tests,
         started: 0,
       }
       states.set(pool.name, state)
@@ -2208,8 +2404,8 @@ export class Pools {
 
   /**
    * A job's setup when no node for setup is connected: a master whose only
-   * such nodes are cloud machines starts one from the first pool whose
-   * machines are labelled for setup.
+   * such nodes are cloud machines starts one from the cheapest pool whose
+   * machines are labelled for setup and that has room.
    */
   setupDemand(): string | undefined {
     return this.setupAnswer()?.reason
@@ -2217,14 +2413,18 @@ export class Pools {
 
   /** `setupDemand`'s pool and its whole answer, for setup's placement log. */
   setupAnswer(): PoolAnswer | undefined {
-    const pools = this.pools().filter(
-      (entry) => !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL),
+    const pools = this.cheapestFirst(
+      this.pools().filter(
+        (entry) => !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL),
+      ),
     )
     // A Linux machine is cheaper and quicker for a setup than a Mac: a
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
-    // its host's two macOS slots.
-    const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
-    return pool == null ? undefined : this.ask([pool])
+    // its host's two macOS slots. So the Macs come last, whatever they cost.
+    return this.ask([
+      ...pools.filter((entry) => !poolMakesMacs(entry)),
+      ...pools.filter(poolMakesMacs),
+    ])
   }
 
   /**
@@ -2509,7 +2709,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     // this master's VMs by theirs: this master's own.
     const name =
       pool.provider === 'nomac' || onVmHost(pool)
-        ? `${this.tag()}-${pool.name}-${id}`
+        ? poolVmName(this.options.masterId, pool.name, id)
         : `mason-${pool.name}-${id}`
     if (onVmHost(pool))
       this.named.set(name, { pool: pool.name, machine: id, held: [] })
@@ -3367,8 +3567,11 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       }
       return
     }
+    // Before the spend, which is priced from the same answer.
+    await this.readPrices()
     await this.measure()
     await this.sweepStrays(cloud)
+    await this.dropStopped(cloud)
     // Only a read spend past the budget retires machines; one that cannot be
     // read stops new machines (demand) and leaves the running ones alone.
     const overBudget = this.spendFailure == null && this.budgetReason() != null
@@ -3415,6 +3618,110 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     }
     this.startLanes(retires, pairs)
     this.startDrains(drains)
+  }
+
+  /**
+   * Drops an account's ready machines whose VM has stopped or gone: one with
+   * no link for two minutes is looked for at its provider, once a minute, and
+   * two answers in a row that say so end its stages and destroy it, with no
+   * snapshot. Nothing else would: a stage waits for its worker, and keeps
+   * the machine busy. One that runs, or whose provider does not answer, is
+   * left alone. A linked machine costs no read, and an account's unlinked
+   * ones share one (`stoppedOf`).
+   */
+  private async dropStopped(mine: (account: string) => boolean): Promise<void> {
+    const due = new Map<string, MachineRow[]>()
+    const now = this.now()
+    for (const row of this.machines()) {
+      const account = this.accountOf(row)
+      if (account == null || !mine(account)) continue
+      if (
+        row.state !== 'ready' ||
+        row.fingerprint == null ||
+        row.provider_id == null ||
+        this.options.registry.link(row.fingerprint) != null
+      ) {
+        this.unlinked.delete(row.id)
+        continue
+      }
+      const seen = this.unlinked.get(row.id) ?? { since: now }
+      this.unlinked.set(row.id, seen)
+      if (
+        now - seen.since < UNLINKED_MS ||
+        (seen.asked != null && now - seen.asked < STOPPED_ASK_MS)
+      )
+        continue
+      if (this.providerOf(account) == null) continue
+      seen.asked = now
+      due.set(account, [...(due.get(account) ?? []), row])
+    }
+    for (const [account, rows] of due) {
+      const provider = this.providerOf(account)
+      if (this.stopped) return
+      if (provider == null) continue
+      const stopped = await this.stoppedOf(rows, provider)
+      for (const row of rows) {
+        if (this.stopped) return
+        const seen = this.unlinked.get(row.id)
+        if (seen == null) continue
+        const before = seen.stopped === true
+        seen.stopped = stopped.has(row.id)
+        if (!seen.stopped || !before) continue
+        // The read took time: the machine may have linked or begun to retire.
+        if (
+          this.options.registry.link(row.fingerprint!) != null ||
+          this.machineRow(row.id)?.state !== 'ready' ||
+          !this.claim(row)
+        )
+          continue
+        try {
+          // Its place is free before its stages end: one may run again at
+          // once, and would find the pool full until the destroy answered.
+          this.db
+            .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+            .run(row.id)
+          this.options.workerGone?.(row.fingerprint!, 'Its machine stopped')
+          await this.discard(row, provider, 'Its machine stopped')
+        } finally {
+          this.retiring.delete(row.id)
+        }
+      }
+    }
+  }
+
+  /**
+   * Which of an account's machines have stopped or gone, from one listing of
+   * its machines. One the listing lacks is asked for itself before it counts
+   * as gone (NoMac lists none), and a machine the provider failed (a NoMac
+   * session) is as gone. A failure the others would meet too ends the asking.
+   */
+  private async stoppedOf(
+    rows: MachineRow[],
+    provider: CloudProvider,
+  ): Promise<Set<number>> {
+    const stopped = new Set<number>()
+    let listed: Map<string, ProviderMachine['status']>
+    try {
+      listed = new Map(
+        (await provider.list(this.tag())).map(({ id, status }) => [id, status]),
+      )
+    } catch {
+      return stopped
+    }
+    for (const row of rows)
+      if (listed.get(row.provider_id!) === 'off') stopped.add(row.id)
+    for (const row of rows) {
+      if (this.stopped) return stopped
+      if (listed.has(row.provider_id!)) continue
+      try {
+        const machine = await provider.get(row.provider_id!)
+        if (machine == null || machine.status === 'off') stopped.add(row.id)
+      } catch (error) {
+        if (accountWide(error)) return stopped
+        if (failedMachine(error)) stopped.add(row.id)
+      }
+    }
+    return stopped
   }
 
   /** Whether a machine's retire starts with a drain (`drained`). */
@@ -3503,6 +3810,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       ...this.unreconciled,
       ...[...this.strays.values()].map((stray) => stray.account),
       ...this.pools().map((pool) => pool.account),
+      // A removed pool's machine a stage keeps busy may be the host's last.
+      ...this.machines().flatMap((row) => this.accountOf(row) ?? []),
       ...(
         this.db
           .prepare(
@@ -3519,6 +3828,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         await this.reconcileHost(account)
         await this.dropGoneSnapshots(mine)
         await this.sweepStrays(mine)
+        await this.dropStopped(mine)
         for (const chosen of retires.get(account) ?? []) {
           if (this.stopped) return
           await this.retireIfDue(chosen.id)
@@ -3700,7 +4010,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       this.pending.delete(row.id)
       this.sweepMade(
         row.id,
-        `${this.tag()}-${row.pool}-${row.id}`,
+        poolVmName(this.options.masterId, row.pool, row.id),
         account,
         why,
       )
@@ -3779,16 +4089,14 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       } else if (
         row.provider_id != null &&
         (await provider.get(row.provider_id).catch((error: unknown) => {
-          // A machine the provider failed (a NoMac session) is as gone.
-          if (
-            error instanceof ProviderError &&
-            (error.kind === 'capacity' || error.kind === 'other')
-          )
-            return undefined
+          if (failedMachine(error)) return undefined
           throw error
         })) == null
-      )
+      ) {
+        if (row.fingerprint != null)
+          this.options.workerGone?.(row.fingerprint, 'Its machine is gone')
         this.destroyed(row.id, 'reconcile')
+      }
     const recorded = new Set(
       (
         this.db
@@ -3827,16 +4135,21 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
    * `address` stays the link address (`vm:<name>` on a VM host);
    * `publicAddress` is the public address a machine holds. A browser pool
    * carries its probe record while it is of the pool's image and size.
+   * `priceHourly` is absent until a paid pool's price is read, and
+   * `testMachines` counts the live test machines made in it.
    */
   listing(): Array<
     PoolSetting & {
+      priceHourly?: number
       browserProbe?: PoolBrowserProbe
+      testMachines: number
       machines: PoolMachineAnswer[]
     }
   > {
     const leases =
       this.options.hostAddresses?.()?.openPool() ?? new Map<string, string>()
     const machines = this.machines()
+    const count = this.room.count()
     const probes = new Map(
       (
         this.db
@@ -3848,9 +4161,12 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       const browserProbe = isBrowserPool(pool)
         ? probeRecord(pool, probes.get(pool.name))
         : undefined
+      const priceHourly = this.priceOf(pool)
       return {
         ...pool,
+        ...(priceHourly == null ? {} : { priceHourly }),
         ...(browserProbe == null ? {} : { browserProbe }),
+        testMachines: count(pool.name).tests,
         machines: machines
           .filter((machine) => machine.pool === pool.name)
           .map((machine): PoolMachineAnswer => {

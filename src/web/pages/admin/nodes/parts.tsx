@@ -15,7 +15,7 @@ import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { CopyField } from '../../../ui/CopyField.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
-import { Reveal } from '../../../ui/Grow.js'
+import { Resize, Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 
@@ -62,6 +62,17 @@ export function CardError({
         </Button>
       </div>
     </div>
+  )
+}
+
+/** A value within a line: a new one fades in while the line eases to its width. */
+export function Shifting({ value }: { value: number | string }): JSX.Element {
+  return (
+    <Resize axis="width">
+      <span key={value} className="m-arrive">
+        {value}
+      </span>
+    </Resize>
   )
 }
 

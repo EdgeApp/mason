@@ -15,6 +15,7 @@ import {
   type SpacesGrant,
   type ARecord,
   type ReservedIp,
+  type SizeFacts,
 } from '../master/cloud/digitalocean.js'
 import { PAIRING_FILE } from '../node/identity.js'
 import { startNode, type RunningNode } from '../node/serve.js'
@@ -600,8 +601,17 @@ export class FakeCloud implements CloudProvider {
   }
 
   /** A cent an hour; a `costly` machine costs 10 cents a minute. */
+  /** Sizes with a price or shape of their own; any other costs a cent an hour. */
+  readonly sizes = new Map<string, SizeFacts>([
+    ['s-1vcpu-1gb', { priceHourly: 0.01, cores: 1, memoryGb: 1, diskGb: 25 }],
+    ['s-2vcpu-4gb', { priceHourly: 0.01, cores: 2, memoryGb: 4, diskGb: 80 }],
+    ['costly', { priceHourly: 6 }],
+  ])
   async priceHourly(size?: string): Promise<number> {
-    return size === 'costly' ? 6 : 0.01
+    return this.sizes.get(size ?? '')?.priceHourly ?? 0.01
+  }
+  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+    return new Map(this.sizes)
   }
   async firewall(
     name: string,

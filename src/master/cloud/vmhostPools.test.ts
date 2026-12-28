@@ -181,7 +181,7 @@ describe('VM host pools', function () {
       /pool.maxNodes is a whole number from 1 to 2/,
     )
     assert.equal(validate({ maxNodes: 50 }).pools[0]!.maxNodes, 50)
-    assert.throws(() => validate({ maxNodes: 51 }), /from 1 to 50/)
+    assert.equal(validate({ maxNodes: 200 }).pools[0]!.maxNodes, 200)
     assert.throws(
       () => validate({ image: 'windows' }),
       /pool.image: macmini offers no image windows/,
@@ -1375,6 +1375,107 @@ export async function work(ctx: Stage) {
       }
       assert.deepEqual(asked, ['linux-local'])
       await setPools()
+    })
+
+    it('E10 a machine whose host restarted under a stage gives its place back: the cancelled run ends, and the waiting one starts on a new machine', async () => {
+      const repo = c.repo('fixtures/hang')
+      repo.commit({
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('build', {}, () => {})
+  m.stage('linux', { on: 'linux-local', run: work })
+}
+export async function work(ctx: Stage) { console.log('working'); await ctx.sh('sleep 300') }
+`,
+      })
+      c.master.master!.saveProject(admin, 'hang', {
+        repository: repo.url,
+        rules: [{ pattern: '*', mode: 'request' }],
+      })
+      await setPools()
+      const proof: string[] = []
+      const say = (line: string): void => {
+        proof.push(line)
+      }
+      const listed = async (): Promise<Json[]> => {
+        const answer = await c.api('GET', '/api/v2/cloud/pools')
+        const found = answer.json[0].machines as Json[]
+        say('$ GET /api/v2/cloud/pools')
+        say(
+          `  ${found.map((m) => `machine ${m.id} ${m.state}`).join(', ')}; maxNodes ${answer.json[0].maxNodes}`,
+        )
+        return found
+      }
+      const stageOf = (id: string): Json =>
+        (c.master.master!.run(id) as Json).stages.find(
+          (entry: Json) => entry.name === 'linux',
+        )
+      const hung = await c.api('POST', '/api/v2/runs', {
+        project: 'hang',
+        branch: 'master',
+      })
+      assert.equal(hung.status, 202, hung.text)
+      const first = hung.json.id as string
+      await c.until(
+        () => stageOf(first)?.status === 'running',
+        60_000,
+        'the first stage runs',
+      )
+      say('$ POST /api/v2/runs (first)\n  its stage runs on the pool’s machine')
+      const before = await listed()
+      const second = await run()
+      const reason = await c.until(
+        () =>
+          /at its 1-machine limit/.test(String(stageOf(second)?.reason))
+            ? String(stageOf(second).reason)
+            : undefined,
+        30_000,
+        'the second stage waits at the limit',
+      )
+      say(`$ POST /api/v2/runs (second)\n  waits: ${reason}`)
+      const row = machines().find((entry) => entry.state === 'ready')!
+      // The host restarts: the VM is stopped and nothing starts it.
+      await fake.stop(row.provider_id)
+      await c.until(
+        () => c.master.master!.registry.link(row.fingerprint) == null,
+        20_000,
+        'its link closes',
+      )
+      say(
+        `$ qm stop ${row.provider_id}\n  the VM is off and its link is closed`,
+      )
+      const cancel = await c.api('POST', `/api/v2/runs/${first}/cancel`)
+      assert.equal(cancel.status < 300, true, cancel.text)
+      say(
+        `$ POST /api/v2/runs/first/cancel\n  ${cancel.status}; the run is still ${(c.master.master!.run(first) as Json).status}`,
+      )
+      // Two minutes with no link, then two reads a minute apart.
+      for (let i = 0; i < 4; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        offset += 61_000
+      }
+      const ended = await finish(first)
+      assert.equal(ended.status, 'cancelled')
+      assert.equal(stageOf(first).status, 'cancelled')
+      say(`# four minutes on\n$ GET /api/v2/runs/first\n  ${ended.status}`)
+      const done = await finish(second)
+      assert.equal(done.status, 'succeeded', JSON.stringify(done))
+      const after = await listed()
+      say(`$ GET /api/v2/runs/second\n  ${done.status}`)
+      assert.notEqual(after[0]!.id, before[0]!.id)
+      assert.equal(fake.vms.has(row.provider_id), false)
+      assert.ok(
+        logs.some((line) =>
+          /Destroyed machine \d+: Its machine stopped/.test(line),
+        ),
+      )
+      if (process.env.MASON_PROOF_DIR != null)
+        writeFileSync(
+          path.join(process.env.MASON_PROOF_DIR, 'stopped-machine-dropped.log'),
+          proof.join('\n') + '\n',
+        )
     })
 
     it('U4.9 a macOS pool makes Macs, and its first boot installs Mason for the user and the worker with sudo', async () => {

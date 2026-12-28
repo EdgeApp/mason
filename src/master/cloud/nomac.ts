@@ -2,11 +2,13 @@ import type { Duplex } from 'node:stream'
 import type { ConnectionOptions } from 'node:tls'
 import { openTunnel, type GatewayAccess } from '../../link/sshGateway.js'
 import {
+  MachineFailed,
   ProviderError,
   type CloudProvider,
   type MachineSpec,
   type ProviderMachine,
   type ProviderSnapshot,
+  type SizeFacts,
 } from './digitalocean.js'
 
 /**
@@ -256,7 +258,7 @@ export class NoMac implements CloudProvider {
       throw error
     }
     if (session.state === 'failed')
-      throw new ProviderError(
+      throw new MachineFailed(
         `NoMac session ${id} failed${session.failure_code == null ? '' : `: ${session.failure_code}`}`,
         session.failure_code != null && capacityCodes.has(session.failure_code)
           ? 'capacity'
@@ -341,18 +343,24 @@ export class NoMac implements CloudProvider {
   /** A NoMac Mac accepts no inbound connection; its link is the gateway. */
   async firewall(): Promise<void> {}
 
+  /** NoMac's one size, at the offer's rate. */
+  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+    const { credits } = await this.call<{
+      credits?: {
+        pricing?: { offer?: { rate_microunits_per_hour?: string } }
+      }
+    }>('GET', '/mac/credits')
+    const priceHourly =
+      Number(credits?.pricing?.offer?.rate_microunits_per_hour ?? 800_000) /
+      1_000_000
+    this.rate = priceHourly
+    return new Map([['standard', { priceHourly }]])
+  }
+
   async priceHourly(): Promise<number> {
-    if (this.rate == null) {
-      const { credits } = await this.call<{
-        credits?: {
-          pricing?: { offer?: { rate_microunits_per_hour?: string } }
-        }
-      }>('GET', '/mac/credits')
-      this.rate =
-        Number(credits?.pricing?.offer?.rate_microunits_per_hour ?? 800_000) /
-        1_000_000
-    }
-    return this.rate
+    return (
+      this.rate ?? (await this.sizeFacts()).get('standard')?.priceHourly ?? 0
+    )
   }
 
   /** A stream to a port on the session's Mac, through NoMac's SSH gateway. */

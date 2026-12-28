@@ -1753,6 +1753,16 @@ describe('Master sign-in, setup, people and permissions', function () {
         .replace(':id', '424242')
         .replace(':name', 'no-such-pool')
         .replace(':team', 'ZZZZZ99999')
+    // The platforms route asks the accounts of the tester pools.
+    const settings = master().settings
+    const cloud = settings.value('cloud') as Json
+    await settings.set(localOperator, 'cloud', {
+      ...cloud,
+      pools: cloud.pools.map((pool: Json) => ({
+        ...pool,
+        labels: ['builder', 'tester'],
+      })),
+    })
     const failures: string[] = []
     for (const [route, action] of Object.entries(table)) {
       const [method, pathname] = route.split(' ') as [string, string]
@@ -1770,6 +1780,7 @@ describe('Master sign-in, setup, people and permissions', function () {
     }
     // The platforms route asked the suite's DigitalOcean, which refused.
     assert(refusedCalls.includes('platforms'), refusedCalls.join(' '))
+    await settings.set(localOperator, 'cloud', cloud)
     for (const route of personal) {
       const [method, pathname] = route.split(' ') as [string, string]
       for (const role of roles) {
