@@ -59,13 +59,13 @@ func TestScreenshotKeepsAnotherClientsDeviceMetrics(t *testing.T) {
 		},
 	}
 	for pageName, html := range pages {
+		ts := newIframeTestServer(html)
+		defer ts.Close()
+		d := newTestDriver(t, ts.URL)
+		defer d.Close()
 		for captureName, capture := range captures {
 			t.Run(pageName+"/"+captureName, func(t *testing.T) {
-				ts := newIframeTestServer(html)
-				defer ts.Close()
-				d := newTestDriver(t, ts.URL)
-				defer d.Close()
-
+				freshTab(t, d, ts.URL)
 				other := otherClient(t, d)
 				if err := (proto.EmulationSetDeviceMetricsOverride{Width: 390, Height: 600, DeviceScaleFactor: 2}).Call(other); err != nil {
 					t.Fatal(err)
@@ -86,7 +86,7 @@ func TestScreenshotKeepsAnotherClientsDeviceMetrics(t *testing.T) {
 }
 
 // So does a screenshot that runs out of time while its layout is being set:
-// the page hangs once its size is read, and Chrome lays it out when it is
+// the page hangs once it is resized for it, and Chrome lays it out when it is
 // free again.
 func TestScreenshotThatRunsOutKeepsTheLayout(t *testing.T) {
 	ts := newIframeTestServer(maskTestPage())
@@ -94,11 +94,9 @@ func TestScreenshotThatRunsOutKeepsTheLayout(t *testing.T) {
 	d := newTestDriver(t, ts.URL)
 	defer d.Close()
 	want := pageMetrics(t, d)
-	if _, err := d.page.Eval(`() => {
-		const ratio = devicePixelRatio
-		let hang = () => { for (const end = Date.now() + 3000; Date.now() < end;); }
-		Object.defineProperty(window, 'devicePixelRatio', {get() { setTimeout(hang, 0); hang = () => {}; return ratio }})
-	}`); err != nil {
+	if _, err := d.page.Eval(`() => addEventListener('resize', () => {
+		for (const end = Date.now() + 3000; Date.now() < end;);
+	}, {once: true})`); err != nil {
 		t.Fatal(err)
 	}
 	saved := pageReadTimeout
@@ -120,37 +118,35 @@ func TestContentFits(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name string
-		m    *proto.PageGetLayoutMetricsResult
-		want bool
+		name   string
+		m      *proto.PageGetLayoutMetricsResult
+		mobile bool
+		want   bool
 	}{
-		{"equal", metrics(390, 844, 390, 844), true},
-		{"smaller", metrics(300, 500, 390, 844), true},
-		{"taller", metrics(390, 1100, 390, 844), false},
-		{"wider", metrics(400, 844, 390, 844), false},
-		{"a fraction over", metrics(390.5, 844, 390, 844), false},
-		{"no content size", &proto.PageGetLayoutMetricsResult{CSSLayoutViewport: &proto.PageLayoutViewport{ClientWidth: 1, ClientHeight: 1}}, false},
+		{"equal", metrics(390, 844, 390, 844), false, true},
+		{"smaller", metrics(300, 500, 390, 844), false, true},
+		{"taller", metrics(390, 1100, 390, 844), false, false},
+		{"wider", metrics(400, 844, 390, 844), false, false},
+		{"wider on a phone", metrics(400, 844, 390, 844), true, true},
+		{"taller on a phone", metrics(390, 1100, 390, 844), true, false},
+		{"a fraction over", metrics(390.5, 844, 390, 844), false, false},
+		{"no content size", &proto.PageGetLayoutMetricsResult{CSSLayoutViewport: &proto.PageLayoutViewport{ClientWidth: 1, ClientHeight: 1}}, false, false},
 	}
 	for _, c := range cases {
-		if got := contentFits(c.m); got != c.want {
+		if got := contentFits(c.m, c.mobile); got != c.want {
 			t.Errorf("%s: contentFits = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
 
-// The capture's layout and the restore keep this driver's mobile flag and
-// screen size, and the restore takes the size and pixel ratio the page had.
-func TestContentAndRestoredLayout(t *testing.T) {
-	saved := proto.EmulationSetDeviceMetricsOverride{Width: 1024, Height: 768, Mobile: true, ScreenWidth: new(int)}
-	whole := contentLayout(saved, 390, 1100)
-	if whole.Width != 390 || whole.Height != 1100 || !whole.Mobile || whole.ScreenWidth != saved.ScreenWidth || whole.DeviceScaleFactor != 0 {
+// The capture's layout keeps the rest of the metrics the tab holds.
+func TestContentLayout(t *testing.T) {
+	held := proto.EmulationSetDeviceMetricsOverride{Width: 1024, Height: 768, DeviceScaleFactor: 2, Mobile: true, ScreenWidth: new(int)}
+	whole := contentLayout(held, 390, 1100)
+	if whole.Width != 390 || whole.Height != 1100 || !whole.Mobile || whole.ScreenWidth != held.ScreenWidth || whole.DeviceScaleFactor != 2 {
 		t.Errorf("contentLayout = %+v", whole)
 	}
-	restored := restoredLayout(saved, 390, 600, 2)
-	if restored.Width != 390 || restored.Height != 600 || restored.DeviceScaleFactor != 2 || !restored.Mobile || restored.ScreenWidth != saved.ScreenWidth {
-		t.Errorf("restoredLayout = %+v", restored)
-	}
-	if saved.Width != 1024 || saved.Height != 768 {
-		t.Errorf("saved changed: %+v", saved)
+	if held.Width != 1024 || held.Height != 768 {
+		t.Errorf("held changed: %+v", held)
 	}
 }

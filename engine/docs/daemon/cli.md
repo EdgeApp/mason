@@ -28,6 +28,7 @@ maestro-d setDeviceEmulation --touch.enabled true --safeAreaInsets.bottom 34
 maestro-d setDeviceEmulation --locale de-DE --appId com.example.app   # Android 13+: one app's language
 maestro-d getDeviceEmulation --json | jq .data
 maestro-d resetDeviceEmulation --keys '[timezone]'   # or bare: everything
+maestro-d setViewport --width 390 --height 844 --deviceScaleFactor 3 --mobile   # the browser only
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
@@ -405,7 +406,8 @@ Attach flags map one to one onto maestro-runner's `test` flags:
 `--no-driver-install`, `--driver-start-timeout`, `--wait-for-idle-timeout`,
 `--condition-timeout`, `--step-delay`, `--typing-frequency`,
 `--command-timeout`, `--new-command-timeout`, `--alert-monitor[=false]`,
-`--headed`, `--browser`, `--window-size`, `--user-data-dir`,
+`--headed`, `--browser`, `--window-size`, `--browser-arg` (repeatable),
+`--user-data-dir`,
 `--android-tcp-forward`; and one of maestro-d's own, `--ai-keys-file FILE`:
 a JSON file `{"jevKey": "…", "anthropicKey": "…"}` (either may be left
 out), readable by its owner only (`chmod 600`; `USAGE` otherwise), whose

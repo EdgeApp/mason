@@ -113,6 +113,7 @@ var commandOverrides = map[string]func(*Command){
 		c.ValueLess = false
 		setTSType(c, "mediaFeatures", "DeviceMediaFeaturesInput")
 	},
+	"setViewport": func(c *Command) { c.ValueLess = false }, // flow/viewport.go
 	"resetDeviceEmulation": func(c *Command) {
 		c.ValueLess = false
 		setTSType(c, "keys", "(DeviceEmulationKey | WithVariable)[]")

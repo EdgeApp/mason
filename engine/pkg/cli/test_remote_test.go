@@ -103,11 +103,14 @@ func TestE2E_TestOnHub(t *testing.T) {
 	if r := e.runEnv(env, testArgs...); r.code != daemon.CodeLeaseRequired.ExitCode() || !strings.Contains(r.stderr, "LEASE_REQUIRED") {
 		t.Fatalf("missing lease: %+v", r)
 	}
-	for _, option := range []string{"--record", "--video=on-failure", "--update-screenshots"} {
+	for _, option := range []string{"--record", "--video=on-failure", "--update-screenshots", "--browser-arg=--mute-audio"} {
 		r := e.runEnv(env, append(testArgs, option)...)
 		if r.code != daemon.CodeUsage.ExitCode() || !strings.Contains(r.stderr, "unavailable with test --target-hub") {
 			t.Fatalf("%s: %+v", option, r)
 		}
+	}
+	if r := e.runEnv(env, append([]string{"--browser-arg=--mute-audio"}, testArgs...)...); r.code != daemon.CodeUsage.ExitCode() || !strings.Contains(r.stderr, "--browser-arg is unavailable") {
+		t.Fatalf("--browser-arg before the command: %+v", r)
 	}
 	for _, id := range []string{dev, "mock-1@hub-a"} {
 		if r := e.runEnv(env, "lease", target, "--device", id, "--platform", "mock", "--no-attach"); r.code != 0 {

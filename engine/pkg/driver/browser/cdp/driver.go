@@ -100,6 +100,10 @@ type Config struct {
 	// maestro-d: NetworkLog is what the session's network log keeps
 	// (netlog.go).
 	NetworkLog NetworkLogConfig
+	// maestro-d: LaunchArgs are extra flags for the browser, each --name or
+	// --name=value, applied after the driver's own (launchargs.go). A
+	// web-only browser takes none.
+	LaunchArgs []string
 
 	// proxyServer is the web guard a web-only browser connects through.
 	proxyServer string
@@ -127,12 +131,25 @@ type Driver struct {
 	clipboard     string
 	viewportW     int
 	viewportH     int
-	// maestro-d: viewMu guards page, viewportW and viewportH against a
-	// reader on another goroutine (a viewer's stream, capture.go): the
-	// steps that change them (setOrientation, openTab, switchTab,
-	// closeTab) write them under it, and that reader takes a snapshot
-	// (pageView). The flow's own goroutine reads them as before.
+	// maestro-d: viewportW and viewportH are the current view, the page's
+	// size as last followed (viewport.go). viewMu guards them and page:
+	// a viewer's goroutine (capture.go) reads all three and may follow the
+	// page too. The size is read through view and pageView only; the flow's
+	// own goroutine, the only one that changes page, reads page as before.
 	viewMu sync.RWMutex
+	// maestro-d: own is the session's own viewport, and tabs what each tab
+	// was last sent. followMu, a one-slot channel so that waiting for it can
+	// end, guards both, and refit, whether a running screencast is to
+	// restart at a new size. points, which viewMu guards, is each followed
+	// tab's size in the page's own CSS pixels. stepsRunning counts the steps
+	// under way.
+	own          viewport
+	tabs         map[proto.TargetTargetID]*tabView
+	followOnce   sync.Once
+	followMu     chan struct{}
+	refit        bool
+	points       map[proto.TargetTargetID]pageSize
+	stepsRunning atomic.Int32
 
 	// Dialog handling (maestro-d: jsdialog.go)
 	dialogs dialogTracker
@@ -250,6 +267,13 @@ func New(cfg Config) (*Driver, error) {
 		}
 	}
 
+	if cfg.WebOnly && len(cfg.LaunchArgs) > 0 {
+		return nil, errWebOnlyLaunchArgs
+	}
+	if err := CheckLaunchArgs(cfg.LaunchArgs); err != nil {
+		return nil, err
+	}
+
 	// Cache downloaded browsers in ~/.maestro-d/browsers/
 	useBrowserDir()
 
@@ -294,17 +318,6 @@ func New(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("failed to create page: %w", err)
 	}
 
-	// Set viewport
-	err = page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
-		Width:  cfg.ViewportW,
-		Height: cfg.ViewportH,
-	})
-	if err != nil {
-		_ = browser.Close()
-		abandon()
-		return nil, fmt.Errorf("failed to set viewport: %w", err)
-	}
-
 	// Inject JS helper (persists across navigations)
 	_, err = page.EvalOnNewDocument(jsHelperCode)
 	if err != nil {
@@ -322,9 +335,16 @@ func New(cfg Config) (*Driver, error) {
 	d.findTimeoutMs = defaultFindTimeoutMs
 	d.viewportW = cfg.ViewportW
 	d.viewportH = cfg.ViewportH
+	d.own = viewport{W: cfg.ViewportW, H: cfg.ViewportH} // maestro-d
 	d.stopCh = make(chan struct{})
 	d.tabLabels = make(map[string]*rod.Page)
 	d.warnedFields = make(map[string]bool)
+
+	// maestro-d: the session's viewport (viewport.go)
+	if err := d.sizeNewTab(page); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("failed to set viewport: %w", err)
+	}
 
 	prepareStallCapture(cfg.Headless) // maestro-d: build the window helper ahead of a stall
 
@@ -446,6 +466,7 @@ func browserLauncher(cfg Config, bin string) *launcher.Launcher {
 				Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp")
 		}
 	}
+	l = applyLaunchArgs(l, cfg.LaunchArgs) // maestro-d
 	l = l.Bin(bin)
 
 	// Write Chrome preferences to disable password manager and breach detection
@@ -992,7 +1013,8 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 // execute runs a single step.
 func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
-	defer d.beginStep(step)() // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
+	defer d.beginStep(step)()         // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
+	followed := d.followForStep(step) // maestro-d: the page's size may have changed (viewport.go)
 
 	var result *core.CommandResult
 	switch s := step.(type) {
@@ -1057,6 +1079,8 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		result = d.setClipboard(s)
 
 	// Device control
+	case *flow.SetViewportStep: // maestro-d: viewport.go
+		result = d.setViewport(s)
 	case *flow.SetOrientationStep:
 		result = d.setOrientation(s)
 	case *flow.OpenLinkStep:
@@ -1076,7 +1100,7 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	case *flow.TakeScreenshotStep:
 		result = d.takeScreenshot(s)
 	case *flow.AssertScreenshotStep:
-		result = d.takeScreenshot(&flow.TakeScreenshotStep{CropOn: s.CropOn})
+		result = d.takeScreenshot(s)
 
 	// Alert handling
 	case *flow.JavascriptDialogStep: // maestro-d (jsdialog.go); the executor calls these directly
@@ -1179,6 +1203,7 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		}
 	}
 
+	followed(result) // maestro-d
 	result.Duration = time.Since(start)
 	return result
 }
@@ -1189,26 +1214,30 @@ func (d *Driver) Screenshot() ([]byte, error) {
 		return nil, err
 	}
 	page, held, done := d.readPage(0)
-	data, err := pageScreenshot(page)
+	data, err := d.pageScreenshot(page, &flow.TakeScreenshotStep{})
 	return data, heldDialogError("screenshot", held, done(err))
 }
 
-// pageScreenshot captures the whole page as a PNG and leaves the page's device
-// metrics as it found them.
+// pageScreenshot captures the whole page as a PNG, at the page's current
+// width, and leaves its device metrics as it found them (withContentLayout,
+// viewport.go), which follows the page's viewport first: a capture uses the
+// metrics this driver's session last sent, not the ones another DevTools
+// client set.
 //
-// Rod's full-page capture (page.Screenshot(true, …)) lays the page out at its
-// content size and then sets back the metrics this driver last sent, or
-// clears them. Chromium keeps one set of device metrics per page, which the
-// last CDP client to set them wins. So a test harness that resized or rescaled
-// the page on its own CDP session (a phone width, a pixel ratio of 2) found it
-// back at the attach size after every screenshot. Its own session could not
-// put it back either: Chromium skips a session's override when it equals
-// the one that session sent last.
+// Rod's full-page capture (page.Screenshot(true, …)) sets back the metrics
+// this driver last sent, or clears them, and so undid what another client
+// had set.
 //
-// See withContentLayout for how the page is laid out for the capture.
-func pageScreenshot(page *rod.Page) ([]byte, error) {
+// It ends just after step, the one that asked for it, would stall: a page that
+// does not answer, or draw, holds nothing up for ever.
+func (d *Driver) pageScreenshot(page *rod.Page, step flow.Step) ([]byte, error) {
+	page = page.Timeout(d.captureLimit(step))
+	defer page.CancelTimeout()
 	var data []byte
-	err := withContentLayout(page, func() error {
+	err := d.withLayout(page, true, func() error {
+		tab := d.tabOf(page)
+		tab.watch.asCaptured()
+		defer tab.wake(page)()
 		shot, err := proto.PageCaptureScreenshot{}.Call(page)
 		if err != nil {
 			return err
@@ -1219,90 +1248,37 @@ func pageScreenshot(page *rod.Page) ([]byte, error) {
 	return data, err
 }
 
+// captureLimit is how long a capture for step may take.
+func (d *Driver) captureLimit(step flow.Step) time.Duration { return d.stallAfter(step) + time.Second }
+
 // contentFits reports whether the page's content fits its layout viewport,
-// so a capture of the viewport is a capture of the whole page.
-func contentFits(metrics *proto.PageGetLayoutMetricsResult) bool {
+// so a capture of the viewport is a capture of the whole page. A mobile page
+// is captured at its screen's width, whatever is beyond that.
+func contentFits(metrics *proto.PageGetLayoutMetricsResult, mobile bool) bool {
 	content, viewport := metrics.CSSContentSize, metrics.CSSLayoutViewport
 	if content == nil || viewport == nil {
 		return false
 	}
-	return math.Ceil(content.Width) <= float64(viewport.ClientWidth) &&
+	return (mobile || math.Ceil(content.Width) <= float64(viewport.ClientWidth)) &&
 		math.Ceil(content.Height) <= float64(viewport.ClientHeight)
 }
 
+// mobileHeight is how high the screen of a mobile page, w wide, is to be to show
+// all of the page's height: a page wider than its screen may be shown smaller.
+func mobileHeight(metrics *proto.PageGetLayoutMetricsResult, w int) int {
+	scale := 1.0
+	if v := metrics.CSSVisualViewport; v != nil && v.ClientWidth > 0 {
+		scale = float64(w) / v.ClientWidth
+	}
+	return int(math.Ceil(metrics.CSSContentSize.Height*scale - 0.01))
+}
+
 // contentLayout is the device metrics that lay the page out at its content
-// size (width, height), keeping the rest of the metrics this driver last
-// sent (saved).
-func contentLayout(saved proto.EmulationSetDeviceMetricsOverride, width, height int) proto.EmulationSetDeviceMetricsOverride {
-	whole := saved
+// size (width, height), keeping the rest of the metrics the tab holds.
+func contentLayout(held proto.EmulationSetDeviceMetricsOverride, width, height int) proto.EmulationSetDeviceMetricsOverride {
+	whole := held
 	whole.Width, whole.Height = width, height
 	return whole
-}
-
-// restoredLayout is the device metrics that put the page back as it was
-// (width x height CSS pixels at pixel ratio ratio, as the page itself reported
-// them before the capture), keeping the rest of the metrics this driver last
-// sent (saved). The page's own figures are used, not saved's, because another
-// CDP client may have set them since.
-func restoredLayout(saved proto.EmulationSetDeviceMetricsOverride, width, height int, ratio float64) proto.EmulationSetDeviceMetricsOverride {
-	restored := saved
-	restored.Width, restored.Height = width, height
-	restored.DeviceScaleFactor = ratio
-	return restored
-}
-
-// withContentLayout runs fn with the page laid out as a whole-page screenshot
-// shows it: at its content size, unscrolled, with fixed elements where the
-// capture shows them.
-//
-// When the content fits the layout viewport (a fixed-height app screen, the
-// usual case), the page already is that layout, and fn runs with the device
-// metrics untouched. Otherwise the metrics are set to the content size for
-// fn, and then set back to the size and pixel ratio the page had before. Only
-// the mobile flag and screen size come from this driver's last metrics,
-// since a page cannot report them. A driver that never set metrics clears
-// them afterwards, as Rod does.
-func withContentLayout(page *rod.Page, fn func() error) error {
-	metrics, err := proto.PageGetLayoutMetrics{}.Call(page)
-	if err != nil {
-		return err
-	}
-	if metrics.CSSContentSize == nil {
-		return errors.New("failed to get css content size")
-	}
-	if contentFits(metrics) {
-		return fn()
-	}
-	before, err := page.Eval(`() => [innerWidth, innerHeight, devicePixelRatio]`)
-	if err != nil {
-		return err
-	}
-	was := before.Value.Arr()
-	if len(was) != 3 {
-		return fmt.Errorf("page size: got %d values", len(was))
-	}
-	saved := proto.EmulationSetDeviceMetricsOverride{}
-	hasSaved := page.LoadState(&saved)
-	// maestro-d: a read that ran out of time (readPage) still puts the page
-	// back, also one that did while it sent the override: Chrome may have it.
-	defer func() {
-		if errors.Is(page.GetContext().Err(), context.DeadlineExceeded) {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(page.GetContext()), layoutRestoreWait)
-			defer cancel()
-			page = page.Context(ctx)
-		}
-		if !hasSaved {
-			_ = proto.EmulationClearDeviceMetricsOverride{}.Call(page)
-			return
-		}
-		restored := restoredLayout(saved, was[0].Int(), was[1].Int(), was[2].Num())
-		_ = page.SetViewport(&restored)
-	}()
-	whole := contentLayout(saved, int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height))
-	if err := page.SetViewport(&whole); err != nil {
-		return err
-	}
-	return fn()
 }
 
 // LocateElement finds sel's element with its bounds where a screenshot shows
@@ -1314,13 +1290,14 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 	if err := d.stalledRead("locate element"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
+	d.follow(d.page, viewportReadWait) // maestro-d: viewport.go
 	// The find may take its own timeout, whatever pageReadTimeout is.
 	page, held, done := d.readPage(d.calculateTimeout(isOptional(sel.Optional), 0))
 	d.locating = page
 	defer func() { d.locating = nil }()
 	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
 	if err == nil {
-		info.Bounds, err = screenshotBounds(page, elem)
+		info.Bounds, err = d.screenshotBounds(page, elem)
 	}
 	if err = done(err); err != nil {
 		return nil, heldDialogError("locate element", held, err)
@@ -1329,12 +1306,17 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 }
 
 // ScreenshotSize is the size, in CSS pixels, of the page a screenshot covers:
-// its content size, the size withContentLayout lays it out at.
+// its content size, the size withContentLayout lays it out at. A mobile page's
+// is as wide as what its screen shows.
 func (d *Driver) ScreenshotSize() (int, int, error) {
 	if err := d.stalledRead("screenshot size"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return 0, 0, err
 	}
+	d.follow(d.page, viewportReadWait) // maestro-d: viewport.go
+	mobile := d.heldMobile(d.page)
 	page, held, done := d.readPage(0)
+	page = page.Timeout(d.captureLimit(&flow.TakeScreenshotStep{}))
+	defer page.CancelTimeout()
 	metrics, err := proto.PageGetLayoutMetrics{}.Call(page)
 	if err = done(err); err != nil {
 		return 0, 0, heldDialogError("screenshot size", held, err)
@@ -1342,28 +1324,41 @@ func (d *Driver) ScreenshotSize() (int, int, error) {
 	if metrics.CSSContentSize == nil {
 		return 0, 0, errors.New("failed to get css content size")
 	}
-	return int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height), nil
+	w, h := metrics.CSSContentSize.Width, metrics.CSSContentSize.Height
+	if v := metrics.CSSVisualViewport; mobile && v != nil {
+		w = v.ClientWidth
+		if contentFits(metrics, mobile) {
+			h = v.ClientHeight
+		}
+		return int(math.Round(w)), int(math.Round(h)), nil
+	}
+	return int(w), int(h), nil
 }
 
 // screenshotBounds measures elem in the layout a screenshot is taken in
 // (withContentLayout), so the page is not scrolled and fixed elements sit where
 // the capture shows them. An element in an iframe is placed in the top frame.
-func screenshotBounds(page *rod.Page, elem *rod.Element) (core.Bounds, error) {
+// It has the time a screenshot has, and no more than page has.
+func (d *Driver) screenshotBounds(page *rod.Page, elem *rod.Element) (core.Bounds, error) {
+	page = page.Timeout(d.captureLimit(&flow.TakeScreenshotStep{}))
+	defer page.CancelTimeout()
 	var bounds core.Bounds
-	err := withContentLayout(page, func() error {
+	err := d.withContentLayout(page, func() error {
 		var err error
-		bounds, err = elementBounds(elem)
+		bounds, err = elementBounds(elem.Context(page.GetContext()))
 		return err
 	})
 	return bounds, err
 }
 
-// elementBounds is elem's box, in CSS pixels from the top frame's top-left.
+// elementBounds is elem's box, in CSS pixels from the top left of what shows of
+// the top frame, which a capture of a mobile page panned sideways or pinched has.
 func elementBounds(elem *rod.Element) (core.Bounds, error) {
 	res, err := elem.Eval(`() => {
-		var r = this.getBoundingClientRect();
+		var r = this.getBoundingClientRect(), v;
 		var c = window.__maestro.topFrameClickPoint(this);
-		return [c.x - r.width / 2, c.y - r.height / 2, r.width, r.height];
+		try { v = window.top.visualViewport; } catch (e) {}
+		return [c.x - r.width / 2 - (v ? v.offsetLeft : 0), c.y - r.height / 2 - (v ? v.offsetTop : 0), r.width, r.height];
 	}`)
 	if err != nil {
 		return core.Bounds{}, err
@@ -1391,10 +1386,11 @@ func (d *Driver) Hierarchy() ([]byte, error) {
 	return json.Marshal(result.Nodes)
 }
 
-// GetState returns the current browser state.
+// GetState returns the current browser state. Its orientation is the view's
+// as last followed: it never waits on the page.
 func (d *Driver) GetState() *core.StateSnapshot {
 	orientation := "portrait"
-	if d.viewportW > d.viewportH {
+	if w, h := d.view(); w > h {
 		orientation = "landscape"
 	}
 	return &core.StateSnapshot{
@@ -1403,14 +1399,16 @@ func (d *Driver) GetState() *core.StateSnapshot {
 	}
 }
 
-// GetPlatformInfo returns platform information.
+// GetPlatformInfo returns platform information, with the view's size as last
+// followed.
 func (d *Driver) GetPlatformInfo() *core.PlatformInfo {
+	w, h := d.view()
 	return &core.PlatformInfo{
 		Platform:     "web",
 		DeviceName:   "Chrome",
 		IsSimulator:  true,
-		ScreenWidth:  d.viewportW,
-		ScreenHeight: d.viewportH,
+		ScreenWidth:  w,
+		ScreenHeight: h,
 	}
 }
 

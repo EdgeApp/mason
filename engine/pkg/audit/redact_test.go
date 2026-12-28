@@ -479,6 +479,7 @@ var stepExamples = map[flow.StepType]string{
 	flow.StepSetTextSize:            "setTextSize: accessibilityLarge",
 	flow.StepResetTextSize:          "resetTextSize",
 	flow.StepSetDeviceEmulation:     "setDeviceEmulation: {timezone: Asia/Tokyo, locale: en-GB, appId: com.example.app, mediaFeatures: {prefers-contrast: more}, media: print, touch: {enabled: true, maxTouchPoints: 5}, safeAreaInsets: {top: 59, bottom: 34, left: 1, right: 2}}",
+	flow.StepSetViewport:            "setViewport: {width: 1440, height: 900, deviceScaleFactor: 2, mobile: true}",
 	flow.StepResetDeviceEmulation:   "resetDeviceEmulation: {keys: [timezone, prefers-contrast]}",
 	flow.StepGetDeviceEmulation:     "getDeviceEmulation",
 	flow.StepPointerDown:            `pointerDown: {point: "100, 100", pointerType: mouse}`,

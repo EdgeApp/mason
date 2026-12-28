@@ -123,7 +123,7 @@ A remote caller drives devices but not the host. These are refused with
 - A [flow bundle](#flow-bundles) manifest with a name or hash that could
   leave its directory.
 - An attach with `platform: web` (or a browser driver), `outputDir`,
-  `flowDir`, `extra.userDataDir` or `extra.browser`, or an `appFile` that
+  `flowDir`, `extra.userDataDir`, `extra.browser` or `extra.browserArgs`, or an `appFile` that
   is a host path rather than an uploaded `blob:` ref.
 - An Appium attach: `driver: appium` (any case), `appiumUrl`, or any
   `extra.capsFile`, even a `blob:` ref. Appium capabilities can name host
@@ -642,6 +642,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `discardReports` | `--discard-reports` | delete the daemon-owned report directory at detach; by default it stays and the housekeeping sweep deletes it 3 days after its last write |
 | `flowDir` | | directory relative paths in steps resolve against |
 | `extra` | | any other `test` flag by its long name, e.g. `{"caps": "…", "headed": true}` |
+| `extra.browserArgs` | `--browser-arg` (repeatable) | web, from a local caller only: a list of extra flags for the browser, each `--name` or `--name=value`, applied after the driver's own; `enable-features`, `disable-features` and `blink-settings` are added to its lists. Anything else, and a flag the driver sets itself (`--user-data-dir`, `--headless`, `--remote-debugging-*`), is `USAGE` |
 | `extra.stallTimeoutMs` | | web: how long a browser command may run past its own waits before it is answered as a stall, with the screen and the window's state captured ([stalls](#browser-stalls)); default 60000 |
 | `extra.networkLog` | | web: what the browser's [network log](#network-log) keeps: `{"bodies": false, "maxEntries": 10000, "maxBytes": 33554432, "maxPayloadBytes": 65536, "maxBodyBytes": 1048576}`, each optional. `maxPayloadBytes`, and with `bodies` `maxBodyBytes`, may be at most half of `maxBytes`, defaults included, so that one body does not empty the log: `bodies` with a `maxBytes` under 2 MB needs a smaller `maxBodyBytes`. A remote caller may set it. An unknown key, a wrong type or a value out of range is `USAGE` with `details.field` |
 | `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device |
@@ -650,7 +651,7 @@ Answers `{"ok": true, "device": {…}}`. Errors: `DEVICE_NOT_FOUND`,
 `DEVICE_IN_USE`, `DEVICE_ERROR` (driver would not start — the message has
 the driver's own error), and for a [remote caller](#remote-callers)
 `FORBIDDEN` on `web`, `outputDir`, `flowDir`, `extra.userDataDir`,
-`extra.browser`, a host-path `appFile`, or Appium (`driver: appium`,
+`extra.browser`, `extra.browserArgs`, a host-path `appFile`, or Appium (`driver: appium`,
 `appiumUrl`, `extra.capsFile`). A `blob:` ref in `appFile` (or, from a
 local caller, `extra.capsFile`) that is malformed is `FORBIDDEN`, and one
 the daemon was never sent is `USAGE`.
@@ -1327,6 +1328,8 @@ web`) keeps what is held per attachment; the commands are:
 
 A point is `"x, y"` in CSS pixels of the viewport, `"x%, y%"` of its
 size, or the numbers `x` and `y`; one off the viewport is `COMMAND_FAILED`.
+While a pointer is held, the viewport is that of the tab it was pressed on,
+also when another tab has become the current one.
 `key` is `shift`, `ctrl`, `alt` or `meta` (and their aliases `control`,
 `option`, `cmd`, `command`, `win`), a [`pressKey`](commands.md#presskey)
 name (`enter`, `tab`, `space`, `escape`, `up`, …) or one letter or digit.
@@ -1522,8 +1525,8 @@ when artifacts were captured.
 #### Browser stalls
 
 On `web`, a command that has not returned within its own waits (its find
-timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load)
-plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
+timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load,
+and up to 2 s to read [the page's size](#the-browsers-viewport)) plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
 `COMMAND_FAILED` "browser command tapOn stalled for 1m17s; the screen and
 window state were captured" at once. A longer command raises its limit
 with its own `timeout`. `evalBrowserScript` and `runBrowserScript` run for
@@ -1549,6 +1552,116 @@ captured. Both are report-relative paths, fetched with
 `GET /v1/devices/{id}/artifacts/{path}`. The window list comes from the
 `MaestroDWindows` helper, built with `xcrun swiftc` on first use; away from
 macOS the state is CDP's alone and there is no screen capture.
+
+#### The browser's viewport
+
+A `web` session opens its pages at its own viewport: the attach's
+`extra.windowSize`, until `setViewport` gives it another or `setOrientation`
+turns it:
+
+```sh
+curl -s -H "$H" -H 'Content-Type: application/json' \
+  -d '{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}' \
+  $D/v1/devices/web-1/commands/setViewport
+```
+
+| key | |
+| --- | --- |
+| `width`, `height` | required: whole CSS pixels, 1 to 10000 |
+| `deviceScaleFactor` | device pixels per CSS pixel, above 0 and at most 5; left out, the browser's own |
+| `mobile` | `true` lays pages out as a phone's browser does (the viewport meta tag, overlay scrollbars); left out, `false`. Touch is [`setDeviceEmulation`](#device-emulation)'s |
+
+Each call states the whole viewport, and any other value or key is `USAGE`
+and changes nothing. It resizes the current tab at once, every tab `openTab`
+makes later, and the other tabs the session has sized when they are next
+used, across navigations, to the end of the session. A tab or window the page
+opens itself (a `target=_blank` link) keeps its own size until `setViewport`
+or `setOrientation` runs on it. A caller
+that leased the browser can use it like any command. A device that is not a
+browser answers `UNSUPPORTED`. A page that does not take the size within 2 s
+fails the command: the session keeps the viewport it had, and a page that
+takes the size later is put back by the next command that uses it.
+`setOrientation` waits longer for a busy page, up to the stall limit.
+
+Another DevTools client on
+the same page (a test harness's own CDP session, say) can resize it with
+`Emulation.setDeviceMetricsOverride`, and the session follows:
+
+- Before a command uses the page, it reads the page's size. Points and their
+  bounds check, swipes and scrolls, screenshots, masks, recordings and
+  streams all use the size the page has then, with its pixel ratio and
+  mobile layout. A screenshot is still the whole page, laid out at that
+  width. A mobile page's is as wide as its screen: what the page has beyond
+  that is not in it, and a page panned sideways or pinched shows as it is.
+  A screenshot that gets no picture fails soon after the stall limit.
+- When the other client clears its size or disconnects, the next command,
+  screenshot, recording or stream that uses the page gives it the session's
+  own viewport back, ratio and mobile layout included. Until then the page
+  has the size of the browser's window, or, in a headed window that draws
+  nothing (a locked screen), a size it had before.
+- A new size is taken for the other client's once it has stayed for 0.2 s and
+  the page has drawn, so the first command after a resize takes that much
+  longer (up to 0.7 s on a page that draws nothing: a tab behind another, or
+  a headed window on a locked screen). For a tab just switched to, only the
+  points' bounds follow at once.
+- A size the other client let go of does not stay on the next document, also
+  when it lets go while the page is being left, nor on a page that comes back
+  from the browser's back/forward cache. The first command after that gives
+  the page the session's own viewport.
+- A tab that crashed takes `setViewport` and `setOrientation` at once, for the
+  page opened in it next. While another client holds the tab, that page may
+  have the client's size instead, or the session's own until the client sends
+  a new one.
+- A tab that crashes during a screenshot of it, while another client holds its
+  size, normally ends the whole browser, with every tab in it: the session must
+  then be attached again. Any other command under way at that moment on a page
+  at another client's size may do so too, rarely.
+- Points, swipes and scrolls are in the page's own CSS pixels. A mobile page
+  without a viewport meta tag, laid out 980 pixels wide on a 390 pixel
+  screen, takes `x` up to 980, and so does a page the browser has zoomed. The
+  browser's zoom is not taken for a resize.
+- A tab `openTab` makes has the session's own viewport. A window the page
+  opened itself keeps the size it opened with until `setViewport` or
+  `setOrientation`, whose sides are then the session's. Let go by another
+  client, it is back at its window's size.
+- `GET /v1/devices/{id}/state` (its `orientation`) and `…/info` (its screen
+  size) do not read the page: they answer what the last command found.
+- Commands that do not need the page's size (cookies, location,
+  permissions, console and network ones, dialogs, `waitForDownload`) do not
+  read it, so a busy page does not hold them up. A page that does not answer
+  the read within 2 s, or 0.1 s before a command that leaves it, does not
+  fail the command: it runs with the last size known.
+
+Some cases cannot be told apart from others. A mobile layout of precisely the
+window's outer size is followed as a desktop one. When the other client lets
+go of a desktop size that is precisely the content size of the browser's
+window, at the display's own pixel ratio, nothing changes on the page, and it
+keeps that size. And on a page that draws nothing, a size is taken for the
+other client having let go when it is precisely that content size, when that
+client set it with `dontSetVisibleSize`, or when the window itself was resized
+since. The same goes for a size as wide as that content and no higher that the
+other client sets a second time while a command is working out the page's size
+(up to 0.7 s). A page that leaves for another document, or draws nothing, as its client
+lets go keeps that client's size until it is resized when its window is resized
+meanwhile, or has a panel beside the page. So does a page whose client lets go
+during a screenshot of it, when that client's size, or the picture's in
+the display's pixels, is as wide as the window and no higher, or when the window
+was resized since the tab opened. In a tab behind another that had a screenshot
+taken there, a change of only the mobile layout is not seen until the tab is in
+front.
+
+Do not resize the page while Mason takes a screenshot or looks up a mask's
+element. A size, pixel ratio or mobile layout that the other client sets
+meanwhile can be lost: the page then has what it had before. One as wide as the
+browser's window and no higher looks like a let-go: the page then has the
+session's own viewport, or in a window the page opened, that window's size.
+Sending the same metrics again changes nothing, since the browser skips them:
+clear them first, or send others. A let-go is followed there too, but one in the moment in which
+the screenshot begins or ends can be missed, and the page then keeps that
+client's size: set one and clear it again.
+
+A [recording or a stream](streaming.md#the-browsers-stream) that is running
+keeps the frame size it started with.
 
 ### `POST /v1/devices/{id}/steps` — a batch
 
@@ -1984,6 +2097,9 @@ PNG bytes (`Content-Type: image/png`), or JPEG on the
 | `image` | `jpeg` or `png` (default: `jpeg` on the computer, `png` on every other driver) |
 | `quality` | JPEG quality, 1–100 (default 80) |
 | `x`, `y`, `width`, `height` | all four or none: capture just that rectangle, in screen pixels; outside the screen is `USAGE` naming its size |
+
+On a browser the PNG is the whole page at [the size it has
+now](#the-browsers-viewport).
 
 With no query a driver's PNG is answered as before, byte for byte. Otherwise
 the computer captures just the rectangle, and any other driver's PNG is
