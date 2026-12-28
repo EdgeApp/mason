@@ -6135,7 +6135,9 @@ a retry that would start past the window, destroys the machine with reason
 than one ran; no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
 key never matched the pinned key` when only the key was wrong). Once a
 machine has answered, a connection that meets another host key destroys it
-with reason `host-key-mismatch`.
+with reason `host-key-mismatch`. The monitor's own visits (below) are the
+exception: one that meets another host key is that reading's
+`monitorError`, and the machine lives.
 
 **Reading.** `GET /api/v2/test-machines` lists the caller's machines,
 newest first; with `?all=1` and `testMachines.manage`, every machine. That
@@ -6162,6 +6164,43 @@ The script is deleted then; only its SHA-256 (`initSha256`) stays. Rows are
 never deleted, so an id is never reused. Each create and destroy is in the
 audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
 `reaper ttl`, `reaper stuck`, `reaper orphan` or `master create-failed`).
+
+### The monitor
+
+Mason runs a small monitor on every Linux test machine, whichever provider
+made it. It is a systemd service, `mason-monitor`, of a shell script that
+needs only `sh`, `awk`, `df`, `/proc` and `/sys`, and every 30 s it writes one
+reading on the machine. It holds no credential and opens no connection.
+
+Every 2 minutes the master fetches the reading of each `ready` and
+`init-failed` machine over its own root SSH connection, 8 machines at once
+and at most 20 s each. The first visit installs the monitor, and so does a
+later one that finds it missing, of another Mason version, or stopped (its
+reading more than 60 s old); an install that fails is tried again every 10
+minutes and never changes the machine's state. So a machine made before the
+upgrade, made from a snapshot, or restored in place gets it too, and a new
+machine has its first reading within about 4 minutes. Machines held by a
+snapshot or restore are not read, nor are macOS ones.
+
+A machine's answer then has `monitor`:
+
+| Field | Meaning |
+| --- | --- |
+| `at` | When the machine wrote the reading. |
+| `cpuPercent` | CPU used since the reading before, as a percentage of the whole machine. Waiting for I/O and time the hypervisor took are not use. |
+| `cpuPeakPercent` | The busiest 30 s of the last 2 minutes. |
+| `load` | The load averages over 1, 5 and 15 minutes. |
+| `memoryUsedBytes`, `memoryTotalBytes` | Memory not available to programs, and all of it. |
+| `diskUsedBytes`, `diskTotalBytes` | The root file system's. |
+| `receivedKbps`, `sentKbps` | Kilobits a second in and out, over at least 100 s, through the machine's network cards: the interfaces with a device behind them (`/sys/class/net/<name>/device`), a bond's members included. Bridges, bonds, VLANs, tunnels (WireGuard, Tailscale, OpenVPN) and containers' interfaces are left out, since what they carry outside the machine passes a card too. Where the kernel shows no card, every interface counts but the loopback, bridges, and those named as Docker, Podman, LXC, LXD, libvirt and Kubernetes networks name theirs. |
+
+`cpuPercent`, `receivedKbps` and `sentKbps` are absent on the first reading
+and on the first after a reboot. `monitorError` says why the last visit
+failed (the machine did not answer, the monitor could not be installed, its
+answer was not a reading); `monitor` is then the reading before it, whose
+`at` tells its age. A failed visit changes nothing else. Readings are kept in
+the master's memory alone: after a restart each machine has one again within
+one pass, and they are gone once a machine is destroyed.
 
 ### The reaper and spend
 
@@ -6365,7 +6404,11 @@ ready
 for `destroyed`) and `mason machine spend [--by key|project] [--month
 YYYY-MM] [--json]` read and end machines as the routes above do; `show`
 prints `size slug: <slug> (<class>)` after its `size:` line, and `public
-ip: <address>` after `region:` once the machine has one. `spend`
+ip: <address>` after `region:` once the machine has one. Once the machine's
+monitor has been read it ends with `cpu`, `load`, `memory`, `disk`,
+`network` and `read at` lines, and with `monitor error` when the last visit
+failed. `list` has a `CPU` column before `PURPOSE` when any machine listed has
+either. `spend`
 prints its rows and `Total $<dollars> for <month>`, then the instance-wide
 `snapshots  <count> $<dollars>` line.
 

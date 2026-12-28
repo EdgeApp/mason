@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -75,8 +76,9 @@ snapshot's, with its own id and keys. <os>@<range> is optional with it,
 and when given must match the snapshot (as must --arch and --lts, which
 need it). No init script runs unless --init is given.
 list shows your machines (--all: every machine), show one machine (with
-its size slug and CPU class, and its public ip once the provider has given
-one), logs its init output
+its size slug and CPU class, its public ip once the provider has given
+one, and on Linux how busy it is: its CPU, load, memory, disk and network,
+read about every 2 minutes, or why that failed), logs its init output
 (--follow until the script ends), destroy ends a machine and waits until
 it is destroyed, and spend sums a month's spend (UTC; this month by
 default) by key or by project, then prints one instance-wide line for the
@@ -522,6 +524,84 @@ type testMachine struct {
 	Restore *machineRestoreState `json:"restore"`
 	// FromSnapshot is the snapshot (ts-…) the machine was made from, empty when none.
 	FromSnapshot string `json:"fromSnapshot"`
+	// Monitor is the latest reading of its monitor, nil before the first.
+	Monitor *machineMonitor `json:"monitor"`
+	// MonitorError is why the last collection of a reading failed.
+	MonitorError string `json:"monitorError"`
+}
+
+// machineMonitor is how busy a machine is (TestMachineMonitor); a figure
+// between two readings is nil on the first one and after a reboot.
+type machineMonitor struct {
+	At               int64     `json:"at"`
+	CPUPercent       *float64  `json:"cpuPercent"`
+	CPUPeakPercent   float64   `json:"cpuPeakPercent"`
+	Load             []float64 `json:"load"`
+	MemoryUsedBytes  float64   `json:"memoryUsedBytes"`
+	MemoryTotalBytes float64   `json:"memoryTotalBytes"`
+	DiskUsedBytes    float64   `json:"diskUsedBytes"`
+	DiskTotalBytes   float64   `json:"diskTotalBytes"`
+	ReceivedKbps     *float64  `json:"receivedKbps"`
+	SentKbps         *float64  `json:"sentKbps"`
+}
+
+// percent prints a share as the VMs tab does: one decimal under 10%.
+func percent(x float64) string {
+	if x < 9.95 {
+		return strconv.FormatFloat(x, 'f', 1, 64) + "%"
+	}
+	return strconv.FormatFloat(x, 'f', 0, 64) + "%"
+}
+
+// cpu is the CPU figure, or "-" when there is none.
+func (m *machineMonitor) cpu() string {
+	if m == nil || m.CPUPercent == nil {
+		return "-"
+	}
+	return percent(*m.CPUPercent)
+}
+
+// gigabytes prints what is used of a total: "3.1 of 7.8 GB (40%)".
+func gigabytes(used, total float64) string {
+	line := fmt.Sprintf("%.1f of %.1f GB", used/(1<<30), total/(1<<30))
+	if total > 0 {
+		line += " (" + percent(used/total*100) + ")"
+	}
+	return line
+}
+
+// bitRate prints kilobits a second: "1.7 kbps", "26 kbps", "1.7 Mbps".
+func bitRate(kbps float64) string {
+	unit := "kbps"
+	for _, next := range []string{"Mbps", "Gbps"} {
+		if kbps < 999.5 {
+			break
+		}
+		kbps, unit = kbps/1000, next
+	}
+	digits := 0
+	if kbps < 9.95 {
+		digits = 1
+	}
+	return strconv.FormatFloat(kbps, 'f', digits, 64) + " " + unit
+}
+
+// fields prints the reading's lines of machine show.
+func (m *machineMonitor) fields(field func(name, value string)) {
+	field("cpu", fmt.Sprintf("%s (peak %s in the last 2 minutes)", m.cpu(), percent(m.CPUPeakPercent)))
+	load := make([]string, len(m.Load))
+	for i, x := range m.Load {
+		load[i] = strconv.FormatFloat(x, 'f', 2, 64)
+	}
+	field("load", strings.Join(load, " "))
+	field("memory", gigabytes(m.MemoryUsedBytes, m.MemoryTotalBytes))
+	field("disk", gigabytes(m.DiskUsedBytes, m.DiskTotalBytes))
+	network := "-"
+	if m.ReceivedKbps != nil && m.SentKbps != nil {
+		network = bitRate(*m.ReceivedKbps) + " in, " + bitRate(*m.SentKbps) + " out"
+	}
+	field("network", network)
+	field("read at", machineTime(m.At))
 }
 
 // machineRestoreState is a machine's latest restore (TestMachineRestore).
@@ -804,7 +884,13 @@ func machineList(env Env, a *args) error {
 		return err
 	}
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tPLATFORM\tSTATE\tREGION\tPROVIDER\tEXPIRES\tFLAGS\tADDRESS\tPURPOSE")
+	// A master without monitors answers none: the table is then as it was.
+	monitored := slices.ContainsFunc(machines, func(m testMachine) bool { return m.Monitor != nil || m.MonitorError != "" })
+	head := "ID\tPLATFORM\tSTATE\tREGION\tPROVIDER\tEXPIRES\tFLAGS\tADDRESS\t"
+	if monitored {
+		head += "CPU\t"
+	}
+	fmt.Fprintln(w, head+"PURPOSE")
 	for _, m := range machines {
 		address := "-"
 		if m.AddressPair != nil {
@@ -812,7 +898,11 @@ func machineList(env Env, a *args) error {
 		}
 		// The flags are one cell: the words joined by commas.
 		flags := strings.ReplaceAll(m.Capabilities.words(), " ", ",")
-		fmt.Fprintf(w, "%s\t%s %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.Platform.OS, m.Platform.Version, m.State, m.Region, m.Provider, machineTime(m.ExpiresAt), flags, address, m.Purpose)
+		fmt.Fprintf(w, "%s\t%s %s\t%s\t%s\t%s\t%s\t%s\t%s\t", m.ID, m.Platform.OS, m.Platform.Version, m.State, m.Region, m.Provider, machineTime(m.ExpiresAt), flags, address)
+		if monitored {
+			fmt.Fprintf(w, "%s\t", m.Monitor.cpu())
+		}
+		fmt.Fprintln(w, m.Purpose)
 	}
 	return w.Flush()
 }
@@ -888,6 +978,12 @@ func machineShow(env Env, a *args) error {
 			line += ": " + m.Restore.Reason
 		}
 		field("restore", line)
+	}
+	if m.Monitor != nil {
+		m.Monitor.fields(field)
+	}
+	if m.MonitorError != "" {
+		field("monitor error", m.MonitorError)
 	}
 	return w.Flush()
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: Mason runs a small monitor on every Linux test machine, those already running at the upgrade included, and reads it every 2 minutes over the master's own SSH connection. A machine's answer has `monitor`, its CPU, load, memory, disk and bandwidth, or `monitorError`, why the last read failed. `mason machine show` prints them and `mason machine list` has a `CPU` column. It is a systemd service, `mason-monitor`, that needs only `sh`, `awk` and `df`, and holds no credential. macOS test machines have none.
 - fixed: On the Nodes page, Host storage shows a new Space, and that new builds go there, as soon as the host is given one. It kept showing the disk alone until the page was loaded again.
 
 ## 2.16.0 (2026-12-29)

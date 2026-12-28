@@ -134,11 +134,10 @@ export interface TesterRig {
   close(): Promise<void>
 }
 
-/** Starts the rig under `dir`; the project's one stage runs on a `linux` node, which its pools make. */
+/** Starts the rig under `dir`, its master with `options`; the project's one stage runs on a `linux` node, which its pools make. */
 export async function testerRig(
   dir: string,
-  /** The master's Spaces, when a test adds one. */
-  spaces?: MasterOptions['spaces'],
+  options: Pick<MasterOptions, 'now' | 'spaces' | 'testMachines'> = {},
 ): Promise<TesterRig> {
   const cloud = new TestCloud(dir)
   const host = new FakeVmHost(dir)
@@ -153,7 +152,7 @@ export async function testerRig(
   const c = await cluster(path.join(dir, 'cluster'), {
     workers: [{ name: 'pve' }],
     masterOptions: {
-      ...(spaces == null ? {} : { spaces }),
+      ...options,
       cloud: {
         provider: () => cloud,
         // A NoMac account is asked nothing but its price, and never NoMac itself.

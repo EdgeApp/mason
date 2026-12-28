@@ -94,6 +94,7 @@ import {
   type FixtureProvider,
 } from './machines/fixtureProvider.js'
 import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
+import { MachineMonitors } from './machines/monitors.js'
 import { TestSnapshots } from './machines/snapshots.js'
 import { vmHostMachineProvider } from './machines/vmHostProvider.js'
 import { HOST_ACCOUNT, VmHostProvider } from './cloud/vmhost.js'
@@ -302,6 +303,8 @@ export interface MasterOptions {
       'retryMs' | 'stuckMs' | 'initTimeoutMs' | 'sleep'
     >
     reaperMs?: number
+    /** How often the machines' monitors are read. */
+    monitorMs?: number
     /** Where the SSH relay records certificates and sessions; the audit log by default. */
     relayRecords?: RelayRecords
   }
@@ -436,6 +439,8 @@ export class Master {
   readonly testSnapshots: TestSnapshots
   /** Ends machines past their TTL, stuck ones and orphans. */
   readonly reaper: Reaper
+  /** How busy each test machine is, by the monitor on it. */
+  readonly monitors: MachineMonitors
   /** The master's onward SSH connections to test machines. */
   readonly onward: OnwardConnections
   /** The SSH user CA and the relay's host key. */
@@ -1424,6 +1429,14 @@ export class Master {
       hostAddresses: (): HostAddresses => this.hostAddresses,
       ...options.testMachines?.timings,
     })
+    this.monitors = new MachineMonitors({
+      database: this.database,
+      machines: this.testMachines,
+      ...(options.testMachines?.monitorMs == null
+        ? {}
+        : { tickMs: options.testMachines.monitorMs }),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     this.addressPairs.listen(this.testMachines)
     this.cloudSpend.register(this.testMachines.spendSource())
     this.testSnapshots = new TestSnapshots({
@@ -1692,6 +1705,7 @@ export class Master {
     // In the background: an action may run for up to an hour.
     void this.testSnapshots.recover()
     this.reaper.start()
+    this.monitors.start()
     this.conditioners.start()
     this.cloudHosts.start()
     this.testStorage.start()
@@ -2055,6 +2069,7 @@ export class Master {
     this.workerAuth.stop()
     clearInterval(this.expiry)
     await this.reaper.stop()
+    await this.monitors.stop()
     await this.conditioners.stop()
     // Before the relay and the machines end the onward connections, and
     // before the database closes: no snapshot task writes after it.

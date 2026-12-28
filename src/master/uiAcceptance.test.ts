@@ -5830,10 +5830,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const spaces = new FakeSpaces()
       await spaces.start()
       const rig = await testerRig(path.join(root, `n22-${width}`), {
-        endpoint: () => spaces.endpoint,
-        fetch: spaces.fetch as typeof fetch,
-        wait: async () => undefined,
-        regions: ['sfo3'],
+        spaces: {
+          endpoint: () => spaces.endpoint,
+          fetch: spaces.fetch as typeof fetch,
+          wait: async () => undefined,
+          regions: ['sfo3'],
+        },
       })
       const { c: n22 } = rig
       const pages: Browser[] = []

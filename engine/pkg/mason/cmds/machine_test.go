@@ -806,6 +806,83 @@ func TestMachineShow(t *testing.T) {
 	}
 }
 
+// withFields is a recorded machine's answer with more fields.
+func withFields(t *testing.T, machine json.RawMessage, fields string) json.RawMessage {
+	t.Helper()
+	var m map[string]any
+	for _, part := range []json.RawMessage{machine, json.RawMessage(fields)} {
+		if err := json.Unmarshal(part, &m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+const busyMonitor = `{"monitor":{"at":1796029260000,"cpuPercent":12.4,"cpuPeakPercent":48.2,"load":[0.42,0.3,0.1],"memoryUsedBytes":3328599654,"memoryTotalBytes":8375186227,"diskUsedBytes":53687091200,"diskTotalBytes":85899345920,"receivedKbps":26.2,"sentKbps":1712}}`
+
+func TestMachineMonitor(t *testing.T) {
+	rec := loadMachines(t)
+	show := func(fields string) string {
+		t.Helper()
+		m := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Show.Path, Status: 200, Answer: withFields(t, rec.Show.Answer, fields)})
+		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...)
+		if err != nil || errOut != "" {
+			t.Fatalf("show: %q %v", errOut, err)
+		}
+		_, after, _ := strings.Cut(out, "init exit:")
+		_, after, _ = strings.Cut(after, "\n")
+		return after
+	}
+	want := "cpu:          12% (peak 48% in the last 2 minutes)\n" +
+		"load:         0.42 0.30 0.10\n" +
+		"memory:       3.1 of 7.8 GB (40%)\n" +
+		"disk:         50.0 of 80.0 GB (62%)\n" +
+		"network:      26 kbps in, 1.7 Mbps out\n" +
+		"read at:      2026-11-30T09:01:00Z\n"
+	if got := show(busyMonitor); got != want {
+		t.Errorf("show =\n%s\nwant\n%s", got, want)
+	}
+	// The first reading has nothing to measure CPU and bandwidth from.
+	first := show(`{"monitor":{"at":1796029260000,"cpuPeakPercent":0.44,"load":[0,0,0],"memoryUsedBytes":0,"memoryTotalBytes":0,"diskUsedBytes":0,"diskTotalBytes":0},"monitorError":"the machine did not answer in 20 s"}`)
+	for _, line := range []string{"- (peak 0.4% in", "0.0 of 0.0 GB\n", "network:       -\n", "monitor error: the machine did not answer in 20 s\n"} {
+		if !strings.Contains(first, line) {
+			t.Errorf("first reading lacks %q:\n%s", line, first)
+		}
+	}
+	if got := show(`{}`); got != "" {
+		t.Errorf("no reading prints %q", got)
+	}
+
+	var plain []json.RawMessage
+	if err := json.Unmarshal(rec.ListAll.Answer, &plain); err != nil {
+		t.Fatal(err)
+	}
+	list, err := json.Marshal([]json.RawMessage{withFields(t, plain[0], busyMonitor), withFields(t, plain[1], `{"monitorError":"the machine did not answer in 20 s"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMachinesAPI(t, exchange{Method: "GET", Path: rec.List.Path, Status: 200, Answer: list})
+	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, m.args()...)...)
+	rows := strings.Split(out, "\n")
+	if err != nil || !strings.HasSuffix(rows[0], "ADDRESS  CPU  PURPOSE") ||
+		!strings.HasSuffix(rows[1], "-        12%  mason machine create devbox") ||
+		!strings.HasSuffix(rows[2], "-        -    nightly package check") {
+		t.Errorf("list =\n%s(%v)", out, err)
+	}
+}
+
+func TestBitRate(t *testing.T) {
+	for kbps, want := range map[float64]string{0: "0.0 kbps", 1.74: "1.7 kbps", 9.96: "10 kbps", 26.2: "26 kbps", 999.4: "999 kbps", 999.6: "1.0 Mbps", 1712: "1.7 Mbps", 1.2e6: "1.2 Gbps"} {
+		if got := bitRate(kbps); got != want {
+			t.Errorf("bitRate(%v) = %q, want %q", kbps, got, want)
+		}
+	}
+}
+
 func TestMachineLogs(t *testing.T) {
 	fastMachines(t)
 	rec := loadMachines(t)
