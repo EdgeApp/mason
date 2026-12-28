@@ -2,6 +2,7 @@ import type { Duplex } from 'node:stream'
 import type { ConnectionOptions } from 'node:tls'
 import { openTunnel, type GatewayAccess } from '../../link/sshGateway.js'
 import {
+  MachineFailed,
   ProviderError,
   type CloudProvider,
   type MachineSpec,
@@ -256,7 +257,7 @@ export class NoMac implements CloudProvider {
       throw error
     }
     if (session.state === 'failed')
-      throw new ProviderError(
+      throw new MachineFailed(
         `NoMac session ${id} failed${session.failure_code == null ? '' : `: ${session.failure_code}`}`,
         session.failure_code != null && capacityCodes.has(session.failure_code)
           ? 'capacity'

@@ -1337,6 +1337,9 @@ export class Master {
         this.scheduler.busy(fingerprint) ||
         this.scheduler.held(fingerprint) ||
         this.browserPools.holds(fingerprint),
+      workerGone: (fingerprint, reason): void => {
+        this.scheduler.workerGone(fingerprint, reason)
+      },
       // A browser pool machine drains before it retires.
       drain: async (fingerprint): Promise<DrainAnswer> =>
         await this.browserPools.drain(fingerprint),

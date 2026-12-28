@@ -1791,6 +1791,22 @@ export class Scheduler {
     return this.heldFor(fingerprint).length > 0
   }
 
+  /**
+   * Ends the running stages of a worker whose machine has stopped or gone:
+   * it never reports them. One a cancel was waiting on is cancelled.
+   */
+  workerGone(fingerprint: string, reason: string): void {
+    for (const row of this.db
+      .prepare("SELECT * FROM job_stages WHERE worker=? AND status='running'")
+      .all(fingerprint)) {
+      const job = String(row.job_id)
+      const name = String(row.name)
+      const status = row.cancel === 1 ? 'cancelled' : 'interrupted'
+      this.appendLog(job, name, `${reason}; the stage is ${status}.\n`)
+      this.stageDone(job, name, Number(row.attempt), { status, reason })
+    }
+  }
+
   /** Whether a worker has a stage or setup run in progress. */
   busy(fingerprint: string): boolean {
     return (

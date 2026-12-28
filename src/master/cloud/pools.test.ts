@@ -22,6 +22,7 @@ import { FakeCloud } from '../../test/fakeCloud.js'
 import { quietMac } from '../../test/fakeMac.js'
 import {
   DigitalOcean,
+  MachineFailed,
   ProviderError,
   type CloudProvider,
 } from './digitalocean.js'
@@ -2994,6 +2995,244 @@ describe('A deleted pool', () => {
       r.pools.machines().find((row) => row.id === hostId),
       undefined,
     )
+  })
+
+  /** A rig whose machines' links and provider answers a test sets. */
+  const stoppedRig = (): ReturnType<typeof rig> & {
+    linked: Set<string>
+    /** What the provider answers for a machine: its status, gone, or an error. */
+    answers: Map<string, 'active' | 'new' | 'off' | 'gone' | Error>
+    /** The machines asked for one at a time. */
+    asks: string[]
+    /** How often its machines were listed. */
+    lists: { count: number; fails?: Error }
+    ended: Array<[string, string]>
+    minute: (count?: number) => Promise<void>
+  } => {
+    const r = rig()
+    const linked = new Set<string>()
+    const answers = new Map<string, 'active' | 'new' | 'off' | 'gone' | Error>()
+    const asks: string[] = []
+    const lists: { count: number; fails?: Error } = { count: 0 }
+    const ended: Array<[string, string]> = []
+    const options = (
+      r.pools as unknown as {
+        options: { registry: { link: unknown }; workerGone: unknown }
+      }
+    ).options
+    options.registry.link = (fingerprint: string): unknown =>
+      linked.has(fingerprint) ? {} : undefined
+    options.workerGone = (fingerprint: string, reason: string): void => {
+      ended.push([fingerprint, reason])
+      r.busy.delete(fingerprint)
+    }
+    const get = async (id: string): Promise<unknown> => {
+      asks.push(id)
+      const answer = answers.get(id) ?? 'active'
+      if (answer instanceof Error) throw answer
+      return await Promise.resolve(
+        answer === 'gone' ? undefined : { id, status: answer },
+      )
+    }
+    /** The listing lacks what is gone, and what fails when asked for. */
+    const list = async (): Promise<unknown[]> => {
+      lists.count++
+      if (lists.fails != null) throw lists.fails
+      return await Promise.resolve(
+        r.pools.machines().flatMap(({ provider_id: id }) => {
+          const status = answers.get(id!) ?? 'active'
+          return status === 'gone' || status instanceof Error
+            ? []
+            : [{ id, status, tags: [] }]
+        }),
+      )
+    }
+    const providerOf = r.pools.providerOf.bind(r.pools)
+    r.pools.providerOf = (account): CloudProvider | undefined => {
+      const provider = providerOf(account === 'host:fp' ? 'do' : account)
+      return provider == null
+        ? undefined
+        : Object.assign(provider, { get, list })
+    }
+    return Object.assign(r, {
+      linked,
+      answers,
+      asks,
+      lists,
+      ended,
+      minute: async (count = 1): Promise<void> => {
+        for (let i = 0; i < count; i++) {
+          r.clock.now += 60_000
+          await r.pools.tick()
+        }
+      },
+    })
+  }
+
+  for (const account of ['do', 'host:fp'])
+    it(`U23 drops a machine whose VM has stopped or gone from ${account}: two reads a minute apart, its stages ended, no snapshot`, async () => {
+      const r = stoppedRig()
+      r.setting.pools.push({ ...kept, account })
+      r.machine('kept', account)
+      r.machine('kept', account)
+      r.busy.add('fp-kept-1').add('fp-kept-2')
+      r.answers.set('vm-kept', 'off').set('vm-kept-2', 'gone')
+      await r.pools.tick()
+      const before = r.lists.count
+      await r.minute()
+      assert.equal(r.lists.count, before)
+      await r.minute()
+      // One listing for both; only the one it lacks is asked for itself.
+      assert.equal(r.lists.count, before + 1)
+      assert.deepEqual(r.asks, ['vm-kept-2'])
+      assert.equal(r.pools.machines().length, 2)
+      // Another pass within the minute asks nothing more.
+      await r.pools.tick()
+      assert.equal(r.lists.count, before + 1)
+      await r.minute()
+      assert.deepEqual(r.pools.machines(), [])
+      assert.deepEqual(r.ended, [
+        ['fp-kept-1', 'Its machine stopped'],
+        ['fp-kept-2', 'Its machine stopped'],
+      ])
+      assert.deepEqual(r.destroyed, ['vm-kept', 'vm-kept-2'])
+      assert.deepEqual(r.snapshots, [])
+    })
+
+  it('U23 leaves a machine alone that runs, whose provider does not answer, or that links again, and never asks for a linked one', async () => {
+    const r = stoppedRig()
+    r.setting.pools.push(kept)
+    for (let i = 1; i <= 5; i++) {
+      r.machine('kept')
+      r.busy.add(`fp-kept-${i}`)
+    }
+    r.linked.add('fp-kept-1')
+    r.answers
+      .set('vm-kept', 'off')
+      .set('vm-kept-2', 'active')
+      .set('vm-kept-3', new Error('fetch failed'))
+      .set('vm-kept-4', 'new')
+      .set('vm-kept-5', 'off')
+    await r.pools.tick()
+    await r.minute(2)
+    // It was off once, then links before the second read.
+    r.linked.add('fp-kept-5')
+    await r.minute(4)
+    assert.equal(r.pools.machines().length, 5)
+    assert.deepEqual(r.ended, [])
+    assert.deepEqual(r.destroyed, [])
+    assert.equal(r.asks.includes('vm-kept'), false)
+    // A read that fails between two stopped ones starts the count again.
+    r.linked.delete('fp-kept-5')
+    await r.minute(3)
+    r.answers.set('vm-kept-5', new Error('fetch failed'))
+    await r.minute()
+    r.answers.set('vm-kept-5', 'off')
+    await r.minute()
+    assert.equal(r.pools.machines().length, 5)
+    await r.minute()
+    assert.deepEqual(r.destroyed, ['vm-kept-5'])
+  })
+
+  it('U23 a machine its provider failed is as gone, one whose provider is away is not, and a listing that fails says nothing of any', async () => {
+    const r = stoppedRig()
+    r.setting.pools.push(kept)
+    for (let i = 1; i <= 3; i++) {
+      r.machine('kept')
+      r.busy.add(`fp-kept-${i}`)
+    }
+    r.answers
+      .set('vm-kept', new MachineFailed('NoMac session s1 failed', 'other'))
+      .set('vm-kept-2', new ProviderError('no answer', 'unavailable'))
+      .set('vm-kept-3', 'gone')
+    await r.pools.tick()
+    r.lists.fails = new ProviderError('no answer', 'unavailable')
+    await r.minute(5)
+    assert.deepEqual([r.asks, r.destroyed], [[], []])
+    delete r.lists.fails
+    await r.minute(2)
+    assert.deepEqual(r.destroyed, ['vm-kept'])
+    // The account did not answer for the second, so the third was not asked for.
+    assert.equal(r.asks.includes('vm-kept-3'), false)
+    assert.deepEqual(r.ended, [['fp-kept-1', 'Its machine stopped']])
+  })
+
+  it('U23 a stopped machine’s place is free by the time its stages end', async () => {
+    const r = stoppedRig()
+    r.setting.pools.push(kept)
+    r.machine('kept')
+    r.busy.add('fp-kept-1')
+    r.answers.set('vm-kept', 'off')
+    const full: string[][] = []
+    const { options } = r.pools as unknown as {
+      options: { workerGone: unknown }
+    }
+    options.workerGone = (): void => {
+      full.push([...r.pools.room.full().keys()])
+      r.busy.delete('fp-kept-1')
+    }
+    await r.pools.tick()
+    assert.deepEqual([...r.pools.room.full().keys()], ['kept'])
+    await r.minute(3)
+    assert.deepEqual(full, [[]])
+    assert.deepEqual(r.destroyed, ['vm-kept'])
+  })
+
+  it('U23 a running machine whose read is refused is left alone', async () => {
+    const r = stoppedRig()
+    r.setting.pools.push(kept)
+    r.machine('kept')
+    r.busy.add('fp-kept-1')
+    r.answers.set(
+      'vm-kept',
+      new ProviderError('NoMac GET /mac/sessions/s1: 409', 'other'),
+    )
+    await r.pools.tick()
+    await r.minute(5)
+    assert(r.asks.includes('vm-kept'))
+    assert.deepEqual([r.destroyed, r.ended], [[], []])
+  })
+
+  it('U23 drops a stopped machine a stage keeps busy on a VM host whose pool was removed', async () => {
+    const r = stoppedRig()
+    r.machine('kept', 'host:fp')
+    r.busy.add('fp-kept-1')
+    r.answers.set('vm-kept', 'off')
+    await r.pools.tick()
+    await r.minute(3)
+    assert.deepEqual(r.destroyed, ['vm-kept'])
+    assert.deepEqual(r.ended, [['fp-kept-1', 'Its machine stopped']])
+  })
+
+  it('U23 a machine that links while its provider is asked stays, and one whose destroy fails is still counted until the stray sweep', async () => {
+    const r = stoppedRig()
+    r.setting.pools.push(kept)
+    r.machine('kept')
+    r.busy.add('fp-kept-1')
+    r.answers.set('vm-kept', 'off')
+    await r.pools.tick()
+    await r.minute(2)
+    const has = r.answers.get.bind(r.answers)
+    r.answers.get = (id): ReturnType<typeof has> => {
+      r.linked.add('fp-kept-1')
+      return has(id)
+    }
+    await r.minute()
+    assert.deepEqual(r.ended, [])
+    r.answers.get = has
+    r.linked.clear()
+    r.destroyFails.set('vm-kept', new Error('locked'))
+    await r.minute(4)
+    assert.deepEqual(r.ended, [['fp-kept-1', 'Its machine stopped']])
+    assert.deepEqual(
+      r.pools.machines().map((row) => row.state),
+      ['retiring'],
+    )
+    r.destroyFails.clear()
+    // The sweep asks for it again an hour after a destroy that failed.
+    r.clock.now += 3_600_000
+    await r.pools.tick()
+    assert.deepEqual(r.pools.machines(), [])
   })
 
   it('retires a VM host’s chosen machine only if it is still idle when its lane reaches it', async () => {

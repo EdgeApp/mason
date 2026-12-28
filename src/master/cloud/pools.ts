@@ -41,6 +41,7 @@ import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
   DigitalOcean,
   isTransient,
+  MachineFailed,
   ProviderError,
   SNAPSHOT_GB_MONTH,
   type Catalog,
@@ -823,6 +824,11 @@ export interface PoolEvent {
   text: string
 }
 
+/** How long a ready machine is without a link before its provider is asked for it. */
+const UNLINKED_MS = 2 * 60_000
+/** How long between two asks for one machine. */
+const STOPPED_ASK_MS = 60_000
+
 export interface PoolsOptions {
   master: MasterDatabase
   registry: NodeRegistry
@@ -848,6 +854,8 @@ export interface PoolsOptions {
   hostAddresses?: () => HostAddresses | undefined
   /** Whether a worker is running or preparing a stage, or holds a browser lease. */
   busy: (fingerprint: string) => boolean
+  /** Ends the stages of a worker whose machine has stopped or gone. */
+  workerGone?: (fingerprint: string, reason: string) => void
   /**
    * Drains a browser pool machine's node before its retire: its browsers
    * are withdrawn, and the answer says whether the retire may go on.
@@ -1081,6 +1089,10 @@ const accountWide = (error: unknown): boolean =>
   (error instanceof LinkError &&
     (error.code === 'closed' || error.code === 'timeout'))
 
+/** A read's answer that the provider failed the machine (a NoMac session): it is as gone. */
+const failedMachine = (error: unknown): boolean =>
+  error instanceof MachineFailed
+
 /** The `lanes` key of a VM host account's pairing lane. */
 const pairLane = (account: string): string => `pair:${account}`
 
@@ -1151,6 +1163,14 @@ export class Pools {
   >()
   private readonly retiring = new Set<number>()
   /**
+   * Ready machines with no link, by ID: since when, when their provider was
+   * last asked for them, and whether it then said they were off or gone.
+   */
+  private readonly unlinked = new Map<
+    number,
+    { since: number; asked?: number; stopped?: boolean }
+  >()
+  /**
    * The stage (`<job>/<stage>`) each machine was started for, by machine,
    * while it is made. Kept in memory: after a restart a machine still
    * starting was started for no stage.
@@ -1210,6 +1230,7 @@ export class Pools {
 
   /** Stops relaying a machine's first-boot events: it paired or is gone. */
   private forget(machine: number): void {
+    this.unlinked.delete(machine)
     for (const [name, made] of this.named)
       if (made.machine === machine) this.named.delete(name)
   }
@@ -3369,6 +3390,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     }
     await this.measure()
     await this.sweepStrays(cloud)
+    await this.dropStopped(cloud)
     // Only a read spend past the budget retires machines; one that cannot be
     // read stops new machines (demand) and leaves the running ones alone.
     const overBudget = this.spendFailure == null && this.budgetReason() != null
@@ -3415,6 +3437,110 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     }
     this.startLanes(retires, pairs)
     this.startDrains(drains)
+  }
+
+  /**
+   * Drops an account's ready machines whose VM has stopped or gone: one with
+   * no link for two minutes is looked for at its provider, once a minute, and
+   * two answers in a row that say so end its stages and destroy it, with no
+   * snapshot. Nothing else would: a stage waits for its worker, and keeps
+   * the machine busy. One that runs, or whose provider does not answer, is
+   * left alone. A linked machine costs no read, and an account's unlinked
+   * ones share one (`stoppedOf`).
+   */
+  private async dropStopped(mine: (account: string) => boolean): Promise<void> {
+    const due = new Map<string, MachineRow[]>()
+    const now = this.now()
+    for (const row of this.machines()) {
+      const account = this.accountOf(row)
+      if (account == null || !mine(account)) continue
+      if (
+        row.state !== 'ready' ||
+        row.fingerprint == null ||
+        row.provider_id == null ||
+        this.options.registry.link(row.fingerprint) != null
+      ) {
+        this.unlinked.delete(row.id)
+        continue
+      }
+      const seen = this.unlinked.get(row.id) ?? { since: now }
+      this.unlinked.set(row.id, seen)
+      if (
+        now - seen.since < UNLINKED_MS ||
+        (seen.asked != null && now - seen.asked < STOPPED_ASK_MS)
+      )
+        continue
+      if (this.providerOf(account) == null) continue
+      seen.asked = now
+      due.set(account, [...(due.get(account) ?? []), row])
+    }
+    for (const [account, rows] of due) {
+      const provider = this.providerOf(account)
+      if (this.stopped) return
+      if (provider == null) continue
+      const stopped = await this.stoppedOf(rows, provider)
+      for (const row of rows) {
+        if (this.stopped) return
+        const seen = this.unlinked.get(row.id)
+        if (seen == null) continue
+        const before = seen.stopped === true
+        seen.stopped = stopped.has(row.id)
+        if (!seen.stopped || !before) continue
+        // The read took time: the machine may have linked or begun to retire.
+        if (
+          this.options.registry.link(row.fingerprint!) != null ||
+          this.machineRow(row.id)?.state !== 'ready' ||
+          !this.claim(row)
+        )
+          continue
+        try {
+          // Its place is free before its stages end: one may run again at
+          // once, and would find the pool full until the destroy answered.
+          this.db
+            .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+            .run(row.id)
+          this.options.workerGone?.(row.fingerprint!, 'Its machine stopped')
+          await this.discard(row, provider, 'Its machine stopped')
+        } finally {
+          this.retiring.delete(row.id)
+        }
+      }
+    }
+  }
+
+  /**
+   * Which of an account's machines have stopped or gone, from one listing of
+   * its machines. One the listing lacks is asked for itself before it counts
+   * as gone (NoMac lists none), and a machine the provider failed (a NoMac
+   * session) is as gone. A failure the others would meet too ends the asking.
+   */
+  private async stoppedOf(
+    rows: MachineRow[],
+    provider: CloudProvider,
+  ): Promise<Set<number>> {
+    const stopped = new Set<number>()
+    let listed: Map<string, ProviderMachine['status']>
+    try {
+      listed = new Map(
+        (await provider.list(this.tag())).map(({ id, status }) => [id, status]),
+      )
+    } catch {
+      return stopped
+    }
+    for (const row of rows)
+      if (listed.get(row.provider_id!) === 'off') stopped.add(row.id)
+    for (const row of rows) {
+      if (this.stopped) return stopped
+      if (listed.has(row.provider_id!)) continue
+      try {
+        const machine = await provider.get(row.provider_id!)
+        if (machine == null || machine.status === 'off') stopped.add(row.id)
+      } catch (error) {
+        if (accountWide(error)) return stopped
+        if (failedMachine(error)) stopped.add(row.id)
+      }
+    }
+    return stopped
   }
 
   /** Whether a machine's retire starts with a drain (`drained`). */
@@ -3503,6 +3629,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       ...this.unreconciled,
       ...[...this.strays.values()].map((stray) => stray.account),
       ...this.pools().map((pool) => pool.account),
+      // A removed pool's machine a stage keeps busy may be the host's last.
+      ...this.machines().flatMap((row) => this.accountOf(row) ?? []),
       ...(
         this.db
           .prepare(
@@ -3519,6 +3647,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         await this.reconcileHost(account)
         await this.dropGoneSnapshots(mine)
         await this.sweepStrays(mine)
+        await this.dropStopped(mine)
         for (const chosen of retires.get(account) ?? []) {
           if (this.stopped) return
           await this.retireIfDue(chosen.id)
@@ -3779,16 +3908,14 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       } else if (
         row.provider_id != null &&
         (await provider.get(row.provider_id).catch((error: unknown) => {
-          // A machine the provider failed (a NoMac session) is as gone.
-          if (
-            error instanceof ProviderError &&
-            (error.kind === 'capacity' || error.kind === 'other')
-          )
-            return undefined
+          if (failedMachine(error)) return undefined
           throw error
         })) == null
-      )
+      ) {
+        if (row.fingerprint != null)
+          this.options.workerGone?.(row.fingerprint, 'Its machine is gone')
         this.destroyed(row.id, 'reconcile')
+      }
     const recorded = new Set(
       (
         this.db

@@ -118,6 +118,9 @@ export class ProviderError extends Error {
   }
 }
 
+/** A machine its provider answers has failed for good, not a read of it that failed. */
+export class MachineFailed extends ProviderError {}
+
 /**
  * How long a 429 or 503 asks to wait: `Retry-After` (delta-seconds or an
  * HTTP date), else, on a 429 whose `ratelimit-remaining` is 0 (the hourly

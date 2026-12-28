@@ -9,7 +9,7 @@ import { openTunnel, type GatewayAccess } from '../../link/sshGateway.js'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeNoMac, sshKeyPair } from '../../test/fakeNoMac.js'
-import { ProviderError } from './digitalocean.js'
+import { MachineFailed, ProviderError } from './digitalocean.js'
 import { NoMac, NOMAC_PARALLEL_DRIVE } from './nomac.js'
 import { nomacLimits } from './pools.js'
 
@@ -301,7 +301,7 @@ describe('NoMac Macs', function () {
     await assert.rejects(
       nomac.get(made.id),
       (error: unknown) =>
-        error instanceof ProviderError &&
+        error instanceof MachineFailed &&
         error.kind === 'capacity' &&
         error.code === 'capacity_unavailable',
     )

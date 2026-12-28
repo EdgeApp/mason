@@ -642,6 +642,38 @@ export async function work(ctx: Stage) { console.log('working'); await ctx.sh('s
     assert.equal(stage(gone, 'work').status, 'cancelled')
   })
 
+  it('U23 ends the stages of a worker whose machine is gone: interrupted, or cancelled when a cancel waited, and a late report changes nothing', async () => {
+    await project('vanish', {
+      'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('work', { on: 'mac', run: work })
+}
+export async function work(ctx: Stage) { console.log('working'); await ctx.sh('sleep 30') }
+`,
+    })
+    for (const cancel of [false, true]) {
+      const id = await request('vanish')
+      await running(id, 'work', 'working')
+      await c.drop('beta', 500, async () => {
+        if (cancel) c.master.master!.scheduler.cancel(id)
+        c.master.master!.scheduler.workerGone(
+          c.fingerprint('beta'),
+          'Its machine stopped',
+        )
+        assert.equal(
+          c.master.master!.scheduler.busy(c.fingerprint('beta')),
+          false,
+        )
+      })
+      const done = await finished(c, id)
+      const expected = cancel ? 'cancelled' : 'interrupted'
+      assert.equal(stage(done, 'work').status, expected)
+      assert.equal(stage(done, 'work').reason, 'Its machine stopped')
+    }
+  })
+
   it('U7.8 stashes stay within the run and its limit, and a token of another stage is refused', async () => {
     await project('stashing', {
       'Masonfile.ts': `

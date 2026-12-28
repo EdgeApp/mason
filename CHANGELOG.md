@@ -10,6 +10,7 @@
 - changed: On the Devices tab a phone whose address has not been read (its chip says "No address") and that nobody leases reads Unavailable, in place of Free, and has no Lease button until its address is read. The API and the `mason` CLI still lease it.
 - fixed: Release and End lease on the Test devices page's Devices tab no longer show an error after the lease has ended: they say so, and the table shows the device free at once.
 - fixed: A Proxmox VM no longer fails with `VM <id> already exists on node …` when two hosts of a cluster make VMs at the same moment, or on a storage lock that did not come in time. The clone is made again under a new ID, up to four times.
+- fixed: A pool machine whose VM has stopped or gone (its host restarted, say) no longer holds its pool's place, and its run no longer waits for it. Once it has had no link for two minutes and its provider says twice, a minute apart, that it is off or gone, its stages end as `interrupted` (`cancelled` after a cancel), and it is destroyed without a snapshot.
 
 ## 2.14.1 (2026-12-26)
 

@@ -1733,6 +1733,14 @@ Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
 answers `null`.
 
+A ready machine whose VM has stopped or gone, as after its host restarts,
+gives its place back. Once it has had no link for two minutes, the master
+asks its provider for it each minute. When two answers in a row say that it
+is off or does not exist, each stage it was running ends as `interrupted`
+(`cancelled` when a cancel was waiting for it) with the reason `Its machine
+stopped`, and the machine is destroyed without a snapshot. A machine that
+runs but has no link, and one whose host is offline, are left as they are.
+
 A type may have several pools. A stage's entry that finds no free node asks
 the pools matching it, in the order they are listed: the same `type`, the
 entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
