@@ -7,7 +7,10 @@
 // with testDevices.lease leases a free device, releases and views their
 // own; testDevices.manage ends another's lease and retries a phone's
 // preparation. "Open node" opens a worker's own page through a device
-// ticket.
+// ticket. The page's address filters the list (filter.ts); a device's lease
+// state (device.ts) decides its Current lease cell, its Lease button and its
+// lease filter alike. What changes on a showing row moves: rows grow in and
+// collapse, and a cell's old content cross-fades with the new.
 import {
   memo,
   useCallback,
@@ -17,9 +20,10 @@ import {
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react'
-import { asNull, asUnknown } from 'cleaners'
-import { Link } from 'react-router'
+import { asUnknown } from 'cleaners'
+import { Link, useSearchParams } from 'react-router'
 import {
   asDeviceWorkers,
   asEngineDevices,
@@ -37,7 +41,7 @@ import {
 } from '../../../shared/api/testDevices.js'
 import { useApi } from '../../api/context.js'
 import { NARROW, useMedia } from '../../hooks/useMedia.js'
-import { useResource } from '../../hooks/useResource.js'
+import { useResource, type Resource } from '../../hooks/useResource.js'
 import { useShell } from '../../layout/ShellContext.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button, buttonClass } from '../../ui/Button.js'
@@ -45,19 +49,37 @@ import { Card } from '../../ui/Card.js'
 import { Chip } from '../../ui/Chip.js'
 import { EmptyState } from '../../ui/EmptyState.js'
 import { TextInput } from '../../ui/Field.js'
+import {
+  KeyedGroup,
+  Resize,
+  Reveal,
+  RevealRow,
+  useLeaving,
+} from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import type { IconName } from '../../ui/icons.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
+import {
+  hasAddress,
+  leaseState,
+  nodeOf,
+  typeOf,
+  type LeaseState,
+} from './device.js'
+import { DeviceCount, FilterChips } from './DeviceFilter.js'
+import {
+  activeCount,
+  filterDevices,
+  filterKey,
+  NO_FILTER,
+  readFilter,
+  writeFilter,
+  type DeviceFilter,
+} from './filter.js'
 import { changesTable, useDeviceFeed, type FeedEvent } from './live.js'
 import { Viewer } from './Viewer.js'
-
-/** The device's node: the part of its id after the last `@`. */
-export const nodeOf = (device: Pick<EngineDevice, 'id' | 'hub'>): string => {
-  const at = device.id.lastIndexOf('@')
-  return device.hub ?? (at < 0 ? '' : device.id.slice(at + 1))
-}
 
 /** A duration as the table says it: `1 h 5 m`, `12 m`. */
 export function duration(ms: number): string {
@@ -93,23 +115,6 @@ const PLATFORM_ICONS: Record<string, IconName> = {
   tvos: 'ios',
   web: 'apps',
   macos: 'desktop_mac',
-}
-
-/** A device's type: its platform and kind (`Android device`, `iOS simulator`). */
-export function typeOf(device: EngineDevice): string {
-  const platform =
-    {
-      android: 'Android',
-      ios: 'iOS',
-      ipados: 'iPadOS',
-      tvos: 'tvOS',
-      web: 'Web',
-      macos: 'macOS',
-      mock: 'Mock',
-    }[device.platform] ?? device.platform
-  return device.kind == null || device.kind === ''
-    ? platform
-    : `${platform} ${device.kind}`
 }
 
 /**
@@ -169,13 +174,13 @@ export function prepChip(
       label: `Not ready: ${prep.reason ?? 'preparation failed'}`,
       retry: true,
     }
-  const ipv4 = device.address?.ipv4
-  if (ipv4 == null || ipv4 === '')
+  if (!hasAddress(device))
     return {
       status: 'unconfirmed',
       label: `No address: ${prep.reason ?? 'not read yet'}`,
       retry: true,
     }
+  const ipv4 = device.address?.ipv4 ?? ''
   const ago = age(device.address?.readAt ?? '', now)
   return {
     status: 'ready',
@@ -207,7 +212,11 @@ interface Row {
   worker?: string
 }
 
-/** The preparation chip, and Retry for a manager on an idle phone that is not ready or has no address. */
+/**
+ * The preparation chip, and Retry for a manager on an idle phone that is not
+ * ready or has no address: one line, which grows in and collapses, and
+ * cross-fades as one when its chip or its Retry changes.
+ */
 function Prep({
   device,
   now,
@@ -216,32 +225,44 @@ function Prep({
   device: EngineDevice
   now: Date
   acts: Acts
-}): JSX.Element | null {
+}): JSX.Element {
   const chip = prepChip(device, now)
-  if (chip == null) return null
-  const label = device.name ?? device.id
+  const retry = chip?.retry === true && acts.manage && device.lease == null
   return (
-    <div className="m-testdevices__prep" data-prep={device.prep?.state}>
-      {chip.address === true ? (
-        <span className="m-t-caption m-secondary m-testdevices__address">
-          <Icon name="lan" size="sm" />
-          {chip.label}
-        </span>
-      ) : (
-        <StatusPill status={chip.status} label={chip.label} quiet />
-      )}
-      {chip.retry && acts.manage && device.lease == null && (
-        <Button
-          size="sm"
-          variant="plain"
-          icon="refresh"
-          aria-label={`Retry preparing ${label}`}
-          onClick={() => acts.onPrepare(device)}
+    <Reveal open={chip != null} reach>
+      {chip != null && (
+        <div
+          className="m-testdevices__prepspace"
+          data-prep={device.prep?.state}
         >
-          Retry
-        </Button>
+          <KeyedGroup
+            id={JSON.stringify([chip.status, chip.label, retry])}
+            className="m-testdevices__prep"
+          >
+            {chip.address === true ? (
+              <span className="m-t-caption m-secondary m-testdevices__address">
+                <Icon name="lan" size="sm" />
+                {chip.label}
+              </span>
+            ) : (
+              <StatusPill status={chip.status} label={chip.label} quiet />
+            )}
+            {retry && (
+              <Button
+                size="sm"
+                variant="plain"
+                icon="refresh"
+                data-action="retry"
+                aria-label={`Retry preparing ${device.name ?? device.id}`}
+                onClick={() => acts.onPrepare(device)}
+              >
+                Retry
+              </Button>
+            )}
+          </KeyedGroup>
+        </div>
       )}
-    </div>
+    </Reveal>
   )
 }
 
@@ -273,40 +294,73 @@ function DeviceName({ device }: { device: EngineDevice }): JSX.Element {
   )
 }
 
+/** A cell's content keyed by the text it shows: a new text cross-fades in while the cell's height eases. */
+function Swapped({
+  text,
+  children,
+}: {
+  text: string
+  children: ReactNode
+}): JSX.Element {
+  return (
+    <Resize>
+      <div key={text} className="m-swap">
+        <div>{children}</div>
+      </div>
+    </Resize>
+  )
+}
+
+/** The status and words of a device with no current lease. */
+const NOT_TAKEN: Record<
+  Exclude<LeaseState, 'taken'>,
+  { status: string; label: string }
+> = {
+  offline: { status: 'offline', label: 'Offline' },
+  preparing: { status: 'setting_up', label: 'Preparing' },
+  notReady: { status: 'attention', label: 'Not ready' },
+  busy: { status: 'busy', label: 'Busy' },
+  noAddress: { status: 'unconfirmed', label: 'Unavailable' },
+  free: { status: 'idle', label: 'Free' },
+}
+
+/** A holder by name, as far as its name is known. */
+const holderOf = (hold: EngineHold, names: Record<string, string>): string =>
+  hold.holder == null ? '' : (names[hold.holder] ?? hold.holder)
+
 /** The current lease: the holder named, the label, the time left; else the device's state. */
 function Current({
-  hold,
   device,
   names,
   now,
 }: {
-  hold: EngineHold | undefined
   device: EngineDevice
   names: Record<string, string>
   now: Date
 }): JSX.Element {
-  if (hold == null) {
-    if (device.state === 'offline' || device.ready === false)
-      return <StatusPill status="offline" quiet />
-    if (device.prep?.state === 'preparing')
-      return <StatusPill status="setting_up" label="Preparing" quiet />
-    if (device.prep?.state === 'failed')
-      return <StatusPill status="attention" label="Not ready" quiet />
-    if (device.available === false) return <StatusPill status="busy" quiet />
-    return <StatusPill status="idle" label="Free" quiet />
+  const state = leaseState(device)
+  if (state !== 'taken') {
+    const { status, label } = NOT_TAKEN[state]
+    return (
+      <Swapped text={label}>
+        <StatusPill status={status} label={label} quiet />
+      </Swapped>
+    )
   }
-  const holder = hold.holder == null ? '' : (names[hold.holder] ?? hold.holder)
+  const hold = device.lease!
+  const lines = [
+    holderOf(hold, names),
+    hold.label ?? '',
+    `${duration(Date.parse(hold.expiresAt) - now.getTime())} left · until ${clock.format(new Date(hold.expiresAt))}`,
+  ] as const
   return (
-    <div className="m-testdevices__lease">
-      <strong>{holder}</strong>
-      {hold.label != null && hold.label !== '' && (
-        <span className="m-secondary">{hold.label}</span>
-      )}
-      <span className="m-secondary">
-        {duration(Date.parse(hold.expiresAt) - now.getTime())} left · until{' '}
-        {clock.format(new Date(hold.expiresAt))}
-      </span>
-    </div>
+    <Swapped text={JSON.stringify(lines)}>
+      <div className="m-testdevices__lease">
+        <strong>{lines[0]}</strong>
+        {lines[1] !== '' && <span className="m-secondary">{lines[1]}</span>}
+        <span className="m-secondary">{lines[2]}</span>
+      </div>
+    </Swapped>
   )
 }
 
@@ -319,26 +373,31 @@ function Upcoming({
   names: Record<string, string>
   now: Date
 }): JSX.Element {
-  if (holds.length === 0) return <span className="m-tertiary">None</span>
-  const sorted = [...holds].sort(
-    (a, b) => Date.parse(a.startsAt ?? '') - Date.parse(b.startsAt ?? ''),
-  )
+  const shown = [...holds]
+    .sort((a, b) => Date.parse(a.startsAt ?? '') - Date.parse(b.startsAt ?? ''))
+    .map((hold) => ({
+      holder: holderOf(hold, names),
+      when:
+        hold.startsAt == null
+          ? ''
+          : `${startsAt(hold.startsAt, now)} for ${duration(Date.parse(hold.expiresAt) - Date.parse(hold.startsAt))}`,
+      label: hold.label ?? '',
+    }))
   return (
-    <ul className="m-testdevices__upcoming">
-      {sorted.map((hold, n) => (
-        <li key={n}>
-          <strong>
-            {hold.holder == null ? '' : (names[hold.holder] ?? hold.holder)}
-          </strong>{' '}
-          {hold.startsAt != null && startsAt(hold.startsAt, now)}
-          {hold.startsAt != null &&
-            ` for ${duration(Date.parse(hold.expiresAt) - Date.parse(hold.startsAt))}`}
-          {hold.label != null && hold.label !== '' && (
-            <span className="m-secondary"> · {hold.label}</span>
-          )}
-        </li>
-      ))}
-    </ul>
+    <Swapped text={JSON.stringify(shown)}>
+      {shown.length === 0 ? (
+        <span className="m-tertiary">None</span>
+      ) : (
+        <ul className="m-testdevices__upcoming">
+          {shown.map(({ holder, when, label }, n) => (
+            <li key={n}>
+              <strong>{holder}</strong> {when}
+              {label !== '' && <span className="m-secondary"> · {label}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Swapped>
   )
 }
 
@@ -355,77 +414,106 @@ interface Acts {
   onPrepare: (device: EngineDevice) => void
 }
 
+/** What a row can offer, in the order it is drawn. */
+type Action = 'lease' | 'view' | 'release' | 'end' | 'commands' | 'node'
+
+/** What a row offers its viewer now. */
+function offeredBy(row: Row, acts: Acts): Action[] {
+  const state = leaseState(row.device)
+  const held = state === 'taken' && row.lease != null
+  return [
+    acts.lease && state === 'free' && ('lease' as const),
+    held && row.own && ('view' as const),
+    held && row.own && ('release' as const),
+    held && !row.own && acts.manage && ('end' as const),
+    acts.commands && ('commands' as const),
+    row.worker != null && ('node' as const),
+  ].filter((action) => action !== false)
+}
+
 function Actions({ row, acts }: { row: Row; acts: Acts }): JSX.Element {
   const { device } = row
   const label = device.name ?? device.id
-  const free =
-    device.lease == null &&
-    device.available !== false &&
-    device.ready !== false &&
-    device.state !== 'offline' &&
-    device.prep?.state !== 'preparing' &&
-    device.prep?.state !== 'failed'
+  const offered = offeredBy(row, acts)
+  const draw: Record<Action, () => JSX.Element> = {
+    lease: () => (
+      <Button
+        key="lease"
+        size="sm"
+        variant="tinted"
+        data-action="lease"
+        aria-label={`Lease ${label}`}
+        onClick={() => acts.onLease(device)}
+      >
+        Lease
+      </Button>
+    ),
+    view: () => (
+      <Button
+        key="view"
+        size="sm"
+        variant="tinted"
+        icon="visibility"
+        data-action="view"
+        aria-label={`View ${label}`}
+        onClick={() => acts.onView(row)}
+      >
+        View
+      </Button>
+    ),
+    release: () => (
+      <Button
+        key="release"
+        size="sm"
+        variant="secondary"
+        data-action="release"
+        aria-label={`Release ${label}`}
+        onClick={() => acts.onRelease(row)}
+      >
+        Release
+      </Button>
+    ),
+    end: () => (
+      <Button
+        key="end"
+        size="sm"
+        variant="secondary"
+        data-action="end"
+        aria-label={`End lease on ${label}`}
+        onClick={() => acts.onEnd(row)}
+      >
+        End lease
+      </Button>
+    ),
+    commands: () => (
+      <Link
+        key="commands"
+        className={buttonClass({ variant: 'plain', size: 'sm' })}
+        data-action="commands"
+        to={`?tab=commands&device=${encodeURIComponent(device.id)}`}
+        aria-label={`Commands on ${label}`}
+      >
+        Commands
+      </Link>
+    ),
+    node: () => (
+      <a
+        key="node"
+        className={buttonClass({ variant: 'plain', size: 'sm' })}
+        data-action="node"
+        href={`/device-ticket?node=${encodeURIComponent(row.worker ?? '')}&next=/`}
+      >
+        Open node
+      </a>
+    ),
+  }
   return (
-    <div className="m-table__actions m-testdevices__actions">
-      {acts.lease && free && (
-        <Button
-          size="sm"
-          variant="tinted"
-          aria-label={`Lease ${label}`}
-          onClick={() => acts.onLease(device)}
-        >
-          Lease
-        </Button>
-      )}
-      {row.own && row.lease != null && (
-        <>
-          <Button
-            size="sm"
-            variant="tinted"
-            icon="visibility"
-            aria-label={`View ${label}`}
-            onClick={() => acts.onView(row)}
-          >
-            View
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-label={`Release ${label}`}
-            onClick={() => acts.onRelease(row)}
-          >
-            Release
-          </Button>
-        </>
-      )}
-      {!row.own && acts.manage && row.lease != null && (
-        <Button
-          size="sm"
-          variant="secondary"
-          aria-label={`End lease on ${label}`}
-          onClick={() => acts.onEnd(row)}
-        >
-          End lease
-        </Button>
-      )}
-      {acts.commands && (
-        <Link
-          className={buttonClass({ variant: 'plain', size: 'sm' })}
-          to={`?tab=commands&device=${encodeURIComponent(device.id)}`}
-          aria-label={`Commands on ${label}`}
-        >
-          Commands
-        </Link>
-      )}
-      {row.worker != null && (
-        <a
-          className={buttonClass({ variant: 'plain', size: 'sm' })}
-          href={`/device-ticket?node=${encodeURIComponent(row.worker)}&next=/`}
-        >
-          Open node
-        </a>
-      )}
-    </div>
+    <KeyedGroup
+      id={offered.join(' ')}
+      className="m-table__actions m-testdevices__actions"
+    >
+      {offered.map((action) => draw[action]())}
+    </KeyedGroup>
   )
 }
 
@@ -435,6 +523,9 @@ interface RowProps {
   names: Record<string, string>
   now: Date
   acts: Acts
+  /** Open: false for a row that left, until it has collapsed, and for one that just arrived (`useLeaving`). */
+  present: boolean
+  onClosed: () => void
 }
 
 /** A row's content as text: what it shows and what its actions act on. */
@@ -464,12 +555,15 @@ const shownTimes = (row: Row, now: Date): string =>
   ])
 
 /**
- * Whether a row may skip a render: the same content and actions, the same
- * names for the holders it shows, and the same times as it shows them. A
- * refresh after one lease changes, a holder joining or leaving the names,
- * or a new minute then re-renders only the rows whose text changed.
+ * Whether a row may skip a render: open or not as before, the same content
+ * and actions, the same names for the holders it shows, and the same times
+ * as it shows them. A refresh after one lease changes, a holder joining or
+ * leaving the names, or a new minute then re-renders only the rows whose
+ * text changed.
  */
 export const sameRow = (a: RowProps, b: RowProps): boolean =>
+  a.present === b.present &&
+  a.onClosed === b.onClosed &&
   a.acts === b.acts &&
   rowText(a.row) === rowText(b.row) &&
   holdsOf(a.row).every(
@@ -483,34 +577,39 @@ const DeviceRow = memo(function DeviceRow({
   names,
   now,
   acts,
+  present,
+  onClosed,
 }: RowProps): JSX.Element {
+  const { device } = row
   return (
-    <tr data-device={row.device.id}>
-      <td>
-        <DeviceName device={row.device} />
-        <Prep device={row.device} now={now} acts={acts} />
-      </td>
-      <td className="m-testdevices__fit">{typeOf(row.device)}</td>
-      <td className="m-testdevices__fit">{nodeOf(row.device)}</td>
-      <td>
-        <Current
-          hold={row.device.lease}
-          device={row.device}
-          names={names}
-          now={now}
-        />
-      </td>
-      <td>
-        <Upcoming
-          holds={row.device.reservations ?? []}
-          names={names}
-          now={now}
-        />
-      </td>
-      <td>
-        <Actions row={row} acts={acts} />
-      </td>
-    </tr>
+    <RevealRow
+      data-device={device.id}
+      open={present}
+      onClosed={onClosed}
+      cells={[
+        {
+          content: (
+            <>
+              <DeviceName device={device} />
+              <Prep device={device} now={now} acts={acts} />
+            </>
+          ),
+        },
+        { content: typeOf(device) },
+        { content: nodeOf(device) },
+        { content: <Current device={device} names={names} now={now} /> },
+        {
+          content: (
+            <Upcoming
+              holds={device.reservations ?? []}
+              names={names}
+              now={now}
+            />
+          ),
+        },
+        { content: <Actions row={row} acts={acts} /> },
+      ]}
+    />
   )
 }, sameRow)
 
@@ -519,53 +618,64 @@ const DeviceCard = memo(function DeviceCard({
   names,
   now,
   acts,
+  present,
+  onClosed,
 }: RowProps): JSX.Element {
+  const { device } = row
   return (
-    <li className="m-testdevices__card" data-device={row.device.id}>
-      <DeviceName device={row.device} />
-      <Prep device={row.device} now={now} acts={acts} />
-      <dl className="m-kv m-kv--sm">
-        <dt>Type</dt>
-        <dd>{typeOf(row.device)}</dd>
-        <dt>Node</dt>
-        <dd>{nodeOf(row.device)}</dd>
-        <dt>Current lease</dt>
-        <dd>
-          <Current
-            hold={row.device.lease}
-            device={row.device}
-            names={names}
-            now={now}
-          />
-        </dd>
-        <dt>Upcoming</dt>
-        <dd>
-          <Upcoming
-            holds={row.device.reservations ?? []}
-            names={names}
-            now={now}
-          />
-        </dd>
-      </dl>
-      <Actions row={row} acts={acts} />
+    <li className="m-testdevices__item" data-device={device.id}>
+      <Reveal open={present} onClosed={onClosed}>
+        <div className="m-testdevices__card">
+          <DeviceName device={device} />
+          <Prep device={device} now={now} acts={acts} />
+          <dl className="m-kv m-kv--sm">
+            <dt>Type</dt>
+            <dd>{typeOf(device)}</dd>
+            <dt>Node</dt>
+            <dd>{nodeOf(device)}</dd>
+            <dt>Current lease</dt>
+            <dd>
+              <Current device={device} names={names} now={now} />
+            </dd>
+            <dt>Upcoming</dt>
+            <dd>
+              <Upcoming
+                holds={device.reservations ?? []}
+                names={names}
+                now={now}
+              />
+            </dd>
+          </dl>
+          <Actions row={row} acts={acts} />
+        </div>
+      </Reveal>
     </li>
   )
 }, sameRow)
 
-function DeviceTable({
-  rows,
-  names,
-  now,
-  acts,
-}: {
+/** The rows a list shows, and what each needs beside its device. */
+interface ListProps extends Pick<RowProps, 'names' | 'now' | 'acts'> {
   rows: readonly Row[]
-  names: Record<string, string>
-  now: Date
-  acts: Acts
-}): JSX.Element {
+}
+
+const deviceOf = (row: Row): string => row.device.id
+
+/** The table's columns, whose widths test-devices.css fixes, so no row's content moves another's. */
+const COLUMNS = ['device', 'type', 'node', 'lease', 'upcoming', 'actions']
+
+function DeviceTable({ rows, names, now, acts }: ListProps): JSX.Element {
+  const drawn = useLeaving(rows, deviceOf)
   return (
     <div className="m-table-wrap">
-      <table className="m-table" aria-label="Shared devices">
+      <table
+        className="m-table m-testdevices__table"
+        aria-label="Shared devices"
+      >
+        <colgroup>
+          {COLUMNS.map((column) => (
+            <col key={column} className={`m-testdevices__col-${column}`} />
+          ))}
+        </colgroup>
         <thead>
           <tr>
             <th scope="col">Device</th>
@@ -579,13 +689,15 @@ function DeviceTable({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => (
+          {drawn.map(({ key, item, present, onClosed }) => (
             <DeviceRow
-              key={row.device.id}
-              row={row}
+              key={key}
+              row={item}
               names={names}
               now={now}
               acts={acts}
+              present={present}
+              onClosed={onClosed}
             />
           ))}
         </tbody>
@@ -594,26 +706,19 @@ function DeviceTable({
   )
 }
 
-function DeviceCards({
-  rows,
-  names,
-  now,
-  acts,
-}: {
-  rows: readonly Row[]
-  names: Record<string, string>
-  now: Date
-  acts: Acts
-}): JSX.Element {
+function DeviceCards({ rows, names, now, acts }: ListProps): JSX.Element {
+  const drawn = useLeaving(rows, deviceOf)
   return (
     <ul className="m-testdevices__cards" aria-label="Shared devices">
-      {rows.map((row) => (
+      {drawn.map(({ key, item, present, onClosed }) => (
         <DeviceCard
-          key={row.device.id}
-          row={row}
+          key={key}
+          row={item}
           names={names}
           now={now}
           acts={acts}
+          present={present}
+          onClosed={onClosed}
         />
       ))}
     </ul>
@@ -744,6 +849,53 @@ const byNodeAndName = (a: EngineDevice, b: EngineDevice): number =>
 /** How long an unlisted node waits before its events read the workers again. */
 const ASK_AGAIN_MS = 30_000
 
+/**
+ * How long an answer waits for the other read of its refresh before it shows
+ * alone. A test shortens it.
+ */
+export const togetherTiming = { waitMs: 1000 }
+
+/** What the tab draws: an answer of each read, or none yet. */
+interface Shown {
+  devices: EngineDevice[] | undefined
+  leases: EngineLease[] | undefined
+}
+
+/**
+ * The devices and the leases as one pair, so a refresh, which reads both,
+ * changes a row once whichever answer lands first. The pair changes when
+ * neither read is under way (a failed one is not), or once an answer has
+ * waited `togetherTiming.waitMs`; from then on each answer shows as it lands,
+ * until both reads are done.
+ */
+function useTogether(
+  devices: Resource<{ devices: EngineDevice[] }>,
+  leases: Resource<{ leases: EngineLease[] }>,
+): Shown {
+  const latest: Shown = {
+    devices: devices.data?.devices,
+    leases: leases.data?.leases,
+  }
+  const [shown, setShown] = useState(latest)
+  const [late, setLate] = useState(false)
+  const reading = devices.loading || leases.loading
+  const differs =
+    shown.devices !== latest.devices || shown.leases !== latest.leases
+  if (differs && (late || !reading)) setShown(latest)
+  if (late && !reading) setLate(false)
+  const waiting = differs && reading && !late
+  useEffect(() => {
+    if (!waiting) return undefined
+    const timer = setTimeout(() => setLate(true), togetherTiming.waitMs)
+    return (): void => clearTimeout(timer)
+  }, [waiting])
+  return shown
+}
+
+/** A key for a lease's device and holder. */
+const heldBy = (device: string, holder: string | undefined): string =>
+  JSON.stringify([device, holder ?? null])
+
 export function DevicesTab(): JSX.Element {
   const { session } = useShell()
   const client = useApi()
@@ -754,10 +906,15 @@ export function DevicesTab(): JSX.Element {
   const devices = useResource(`${TEST_DEVICES_API}/devices`, asEngineDevices)
   const leases = useResource(`${TEST_DEVICES_API}/leases`, asEngineLeases)
   const workers = useResource(DEVICE_WORKERS_PATH, asDeviceWorkers)
+  const shown = useTogether(devices, leases)
   const list = useMemo(
-    () => [...(devices.data?.devices ?? [])].sort(byNodeAndName),
-    [devices.data],
+    () => [...(shown.devices ?? [])].sort(byNodeAndName),
+    [shown.devices],
   )
+  const [params, setParams] = useSearchParams()
+  const filter = useMemo(() => readFilter(params), [params])
+  const applyFilter = (next: DeviceFilter): void =>
+    setParams(writeFilter(params, next))
   const holders = holdersOf(list)
   const names = useResource(
     holders.length === 0
@@ -810,21 +967,40 @@ export function DevicesTab(): JSX.Element {
   const own = `account:${session.accountId}`
   const nameOf = (holder: string | undefined): string =>
     holder == null ? 'someone' : (names.data?.[holder] ?? holder)
-  const rows: Row[] = list.map((device) => {
-    const lease = leases.data?.leases.find(
-      (entry) =>
-        entry.device === device.id &&
-        entry.state !== 'scheduled' &&
-        (device.lease == null || entry.holder === device.lease.holder),
-    )
-    const worker = workers.data?.find((w) => w.meshName === nodeOf(device))
-    return {
-      device,
-      ...(lease == null ? {} : { lease }),
-      own: device.lease?.holder === own,
-      ...(worker == null ? {} : { worker: worker.fingerprint }),
+  /** Each current lease by its device and holder; a reservation is no current lease. */
+  const current = useMemo(() => {
+    const byHolder = new Map<string, EngineLease>()
+    for (const entry of shown.leases ?? []) {
+      const key = heldBy(entry.device, entry.holder)
+      if (entry.state !== 'scheduled' && !byHolder.has(key))
+        byHolder.set(key, entry)
     }
-  })
+    return byHolder
+  }, [shown.leases])
+  const fingerprints = useMemo(() => {
+    const byNode = new Map<string, string>()
+    for (const { meshName, fingerprint } of workers.data ?? [])
+      if (!byNode.has(meshName)) byNode.set(meshName, fingerprint)
+    return byNode
+  }, [workers.data])
+  const rows: Row[] = useMemo(
+    () =>
+      filterDevices(list, filter).map((device) => {
+        // Only a device that has a lease matches one: the leases may be older.
+        const lease =
+          device.lease == null
+            ? undefined
+            : current.get(heldBy(device.id, device.lease.holder))
+        const worker = fingerprints.get(nodeOf(device))
+        return {
+          device,
+          ...(lease == null ? {} : { lease }),
+          own: device.lease?.holder === own,
+          ...(worker == null ? {} : { worker }),
+        }
+      }),
+    [list, filter, current, fingerprints, own],
+  )
   const end = useCallback(
     async (row: Row, verb: string): Promise<void> => {
       if (row.lease == null) return
@@ -832,7 +1008,7 @@ export function DevicesTab(): JSX.Element {
       try {
         await client.delete(
           `${TEST_DEVICES_API}/leases/${encodeURIComponent(row.lease.id)}`,
-          asNull,
+          asUnknown,
         )
         toast({
           text: `${verb} ${row.device.name ?? row.device.id}`,
@@ -886,28 +1062,68 @@ export function DevicesTab(): JSX.Element {
   )
   const now = new Date()
   const nameMap = names.data ?? NO_NAMES
+  const filtered = activeCount(filter) > 0
+  // What the list shows: its content, and the key it cross-fades on.
+  let key: string
   let body: JSX.Element
-  if (devices.data == null && devices.error != null)
+  if (shown.devices == null && devices.error != null) {
+    key = 'error'
     body = (
       <EmptyState icon="error" tone="danger" title="The devices did not load">
         {devices.error.message}
       </EmptyState>
     )
-  else if (devices.data == null)
+  } else if (shown.devices == null) {
+    key = 'loading'
     body = <p className="m-card__body m-secondary">Loading devices…</p>
-  else if (rows.length === 0)
+  } else if (list.length === 0) {
+    key = 'none'
     body = (
       <EmptyState icon="mobile" title="No shared devices">
         A manager shares a node’s devices on the Nodes tab.
       </EmptyState>
     )
-  else if (narrow)
-    body = <DeviceCards rows={rows} names={nameMap} now={now} acts={acts} />
-  else body = <DeviceTable rows={rows} names={nameMap} now={now} acts={acts} />
+  } else if (rows.length === 0) {
+    key = 'nothing matches'
+    body = (
+      <EmptyState
+        icon="filter_alt"
+        title="No devices match"
+        actions={
+          <Button variant="secondary" onClick={() => applyFilter(NO_FILTER)}>
+            Show all devices
+          </Button>
+        }
+      >
+        No shared device fits every filter.
+      </EmptyState>
+    )
+  } else {
+    key = `${narrow ? 'cards' : 'table'} ${filterKey(filter)}`
+    const List = narrow ? DeviceCards : DeviceTable
+    body = <List rows={rows} names={nameMap} now={now} acts={acts} />
+  }
   return (
     <>
-      <Card flush title="Devices" label="Devices">
-        {body}
+      <Card
+        flush
+        className="m-testdevices__shared"
+        title="Devices"
+        label="Devices"
+        actions={
+          <DeviceCount
+            shown={rows.length}
+            total={shown.devices?.length}
+            filtered={filtered}
+          />
+        }
+      >
+        <FilterChips filter={filter} onChange={applyFilter} />
+        <Resize>
+          <div key={key} className="m-swap">
+            {body}
+          </div>
+        </Resize>
       </Card>
       <LeaseSheet
         device={leasing}

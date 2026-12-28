@@ -27,7 +27,7 @@ import { Card } from '../../ui/Card.js'
 import { EmptyState } from '../../ui/EmptyState.js'
 import { PageHeader } from '../../ui/PageHeader.js'
 import { StatusPill } from '../../ui/StatusPill.js'
-import { nodeOf, typeOf } from '../testDevices/DevicesTab.js'
+import { nodeOf, typeOf } from '../testDevices/device.js'
 
 /** How often the page reads again; a test shortens it. */
 export const workerPageTiming = { refreshMs: 10_000 }

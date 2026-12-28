@@ -5,23 +5,60 @@
 .m-testdevices__text code { font-size: 0.75rem; color: var(--m-text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 14rem; }
 .m-testdevices__lease { display: flex; flex-direction: column; gap: 2px; }
 .m-testdevices__upcoming { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--m-space-2); }
+/* The actions' line wraps, each button whole: it keeps its own width and one line inside it. */
 .m-testdevices__actions { flex-wrap: wrap; }
+.m-testdevices__actions .m-btn, .m-testdevices__prep .m-btn { max-width: none; white-space: nowrap; }
 .m-testdevices__cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
-.m-testdevices__card { display: flex; flex-direction: column; gap: var(--m-space-4); padding: var(--m-space-4) var(--m-space-5); border-top: 1px solid var(--m-border-subtle); }
-.m-testdevices__card:first-child { border-top: 0; }
+/* A card's padding, gaps and divider are inside its item's Reveal, so a closed one leaves nothing. */
+.m-testdevices__card { --m-gap: var(--m-space-4); display: flex; flex-direction: column; gap: var(--m-gap); padding: var(--m-space-4) var(--m-space-5); }
+.m-testdevices__item + .m-testdevices__item .m-testdevices__card { border-top: 1px solid var(--m-border-subtle); }
 .m-testdevices__card .m-testdevices__actions { justify-content: flex-start; }
 .m-testdevices__viewer { display: flex; flex-direction: column; align-items: center; gap: var(--m-space-3); }
 .m-testdevices__viewer video { max-width: 100%; max-height: 70vh; background: #000; border-radius: var(--m-radius-md); }
 .m-testdevices__viewer-error { color: var(--m-danger-solid); margin: 0; }
-.m-testdevices__prep { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2); margin-top: var(--m-space-2); padding-left: calc(2rem + var(--m-space-3)); }
+/* The preparation line's space above it: a padding around the keyed line, so the line's fading copy is drawn where the line was. */
+.m-testdevices__prepspace { padding-top: var(--m-space-2); }
+.m-testdevices__prep { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2); padding-left: calc(2rem + var(--m-space-3)); }
 .m-testdevices__prep .m-status { white-space: normal; min-width: 0; overflow-wrap: anywhere; }
 .m-testdevices__address { display: inline-flex; align-items: center; gap: var(--m-space-2); font-variant-numeric: tabular-nums; }
-/* On a wide screen a preparation chip wraps inside the device's cell: the short columns and the actions, each label included, keep one line. */
+/* The card's header: the count pill keeps its place while the devices load, and sits beside the title down to a phone's width. */
+.m-testdevices__shared > .m-card__header > .m-card__title { flex-basis: max-content; }
+.m-testdevices__count { display: inline-flex; min-height: 2rem; margin-left: auto; }
+.m-testdevices__pill { --h: 2rem; font-variant-numeric: tabular-nums; transition: background-color var(--m-dur-fast) var(--m-ease-stiff), color var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast) var(--m-ease-stiff); }
+/* The filters that are on: a row with the card's gutter, its padding and divider inside its Reveal. */
+.m-testdevices__chips { padding: var(--m-space-4) var(--m-space-6); border-bottom: 1px solid var(--m-border-subtle); }
+@container main (max-width: 37.49rem) { .m-testdevices__chips { padding-left: var(--m-space-5); padding-right: var(--m-space-5); } }
+/* The table's columns have fixed widths, so no row's content moves another
+   row's columns; Upcoming reservations takes what is left. Content wraps in
+   its cell, and a table narrower than its least width scrolls sideways. */
+.m-testdevices__table { table-layout: fixed; min-width: 53rem; }
+.m-testdevices__table th { white-space: normal; }
+.m-testdevices__table td { overflow-wrap: anywhere; }
+.m-testdevices__col-device { width: 20%; }
+.m-testdevices__col-type { width: 6.25rem; }
+.m-testdevices__col-node { width: 4.5rem; }
+.m-testdevices__col-lease { width: 8.25rem; }
+.m-testdevices__col-actions { width: 15.25rem; }
 @media (min-width: 80em) {
-  .m-testdevices__fit { white-space: nowrap; }
-  .m-table td > .m-testdevices__actions { flex-wrap: nowrap; }
-  .m-table td > .m-testdevices__actions .m-btn { white-space: nowrap; }
+  .m-testdevices__table { min-width: 59.75rem; }
+  .m-testdevices__col-device { width: 17.5%; }
+  .m-testdevices__col-type { width: 8.5rem; }
+  .m-testdevices__col-lease { width: 8.5rem; }
+  .m-testdevices__col-actions { width: 20rem; }
 }
+@media (min-width: 90em) {
+  .m-testdevices__table { min-width: 65rem; }
+  .m-testdevices__col-device { width: 18.5%; }
+  .m-testdevices__col-node { width: 6rem; }
+  .m-testdevices__col-actions { width: 21.5rem; }
+}
+@media (min-width: 96em) {
+  .m-testdevices__table { min-width: 72rem; }
+  .m-testdevices__col-device { width: 17.5%; }
+  .m-testdevices__col-actions { width: 27rem; }
+}
+/* A finger's buttons are wider: the preparation line starts at the cell's edge, so Retry fits. */
+@media (pointer: coarse) { .m-testdevices__table .m-testdevices__prep { padding-left: 0; } }
 /* A Nodes line: its first load grows from "Loading…" to the line (Resize), laid out as the row was. */
 .m-testdevices__resize { flex: 1; min-width: 0; }
 .m-testdevices__line { display: flex; align-items: center; gap: var(--m-space-4); }
