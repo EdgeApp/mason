@@ -922,6 +922,7 @@ export class DeviceFarm {
     const setting = this.options.setting()
     return {
       ...spend.month(start, end),
+      ...(setting.account == null ? {} : { account: setting.account }),
       byAccount: Object.fromEntries(
         Object.entries(spend.byAccount(start, end)).map(([id, month]) => [
           id,

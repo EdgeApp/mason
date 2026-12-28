@@ -53,6 +53,7 @@ import {
 } from '../test/masonBrowser.js'
 import { testerRig } from '../test/testerRig.js'
 import type { NodeRecord } from './nodes.js'
+import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -4762,6 +4763,24 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     const next = () => requestAnimationFrame(() => setTimeout(read, 0))
     next()
   `
+  /** Opens a provider's Add a pool, whose sheet carries the button's own name. */
+  const addPool = async (b: Browser, name: string): Promise<void> => {
+    await b.script(
+      `document.querySelector('button[aria-label="Add a pool on ${name}"]').click()`,
+    )
+    await holds(
+      b,
+      `document.querySelector('.m-largesheet')?.textContent.includes('Add a pool on ${name}')`,
+      `${name}'s pool sheet`,
+    )
+  }
+  const sheetGone = async (b: Browser): Promise<void> => {
+    await holds(
+      b,
+      "document.querySelector('.m-largesheet') == null",
+      'the sheet closed',
+    )
+  }
   type N14Frame = Record<string, number>
   /** The frames strictly between a series' first and last value: it moved over several frames, never in one. */
   const n14MovesSmoothly = (
@@ -5004,8 +5023,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       shutCatalog()
       await b.open('/nodes')
       await b.visible('^Nodes$')
-      await press(b, 'Add a pool on DigitalOcean')
-      await b.visible('^Add a pool on DigitalOcean$')
+      await addPool(b, 'DigitalOcean')
       await holds(
         b,
         "document.querySelector('.m-largesheet')?.textContent.includes('Reading the regions')",
@@ -5048,7 +5066,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await new Promise((resolve) => setTimeout(resolve, 400))
       await b.shot('pool-sheet-after.png')
       await press(b, 'Cancel', '.m-largesheet')
-      await b.gone('^Add a pool on DigitalOcean$')
+      await sheetGone(b)
       // The permanent node sheet on do-node, its first read held.
       shutCatalog()
       await press(b, 'Create a node on DO nodes')
@@ -5193,7 +5211,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await wide.open('/nodes')
       const row = (name: string): string =>
         `document.querySelector('[data-pool="${name}"]')`
-      const LINE = '.m-resize > .m-swap > .m-list__sub'
+      // The capacity line; the one above it, in monospace, names the labels.
+      const LINE = '.m-resize > .m-swap > .m-list__sub:not(.m-t-mono-sm)'
       const says = (name: string): string =>
         `(${row(name)}?.querySelector('${LINE}')?.textContent.replace(/\\s+/g, ' ').trim() ?? '')`
       const fits = 'document.documentElement.scrollWidth <= innerWidth'
@@ -5352,6 +5371,362 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'the narrow line',
       )
       assert.equal(await value(narrow, fits), 'true', 'no sideways scroll')
+    } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N18 the Cloud pools card: the budget bar, a section per provider with its pools and spend by type, and a type’s details growing in', async () => {
+    const rig = await testerRig(path.join(root, 'n18'))
+    const { c: n18 } = rig
+    const master = n18.master.master!
+    const pages: Browser[] = []
+    try {
+      const p = clientParameters(
+        Buffer.from('n18-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const droplet = 'dop_v1_' + 'a'.repeat(64)
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: droplet,
+          },
+          {
+            id: 'mac',
+            name: 'NoMac',
+            provider: 'nomac',
+            key: 'nmk_' + 'e'.repeat(40),
+          },
+          {
+            id: 'df',
+            name: 'Amazon',
+            provider: 'aws',
+            key: 'a'.repeat(40),
+            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+            region: 'us-west-2',
+          },
+        ],
+      })
+      const linux = {
+        type: 'linux',
+        account: 'do',
+        region: 'nyc3',
+        size: 's-4vcpu-8gb',
+        image: 'ubuntu-24-04-x64',
+        labels: ['builder', 'tester'],
+        maxNodes: 3,
+      }
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          { ...linux, name: 'linux-cloud' },
+          {
+            ...linux,
+            name: 'web-browsers',
+            size: 's-16vcpu-32gb',
+            type: 'browsers',
+            labels: undefined,
+            maxNodes: 1,
+            browsers: { generic: 2 },
+          },
+          {
+            name: 'macos-cloud',
+            type: 'mac',
+            account: 'mac',
+            labels: ['builder'],
+            maxNodes: 2,
+          },
+          {
+            name: 'proxmox-tests',
+            type: 'pve',
+            account: rig.hostAccount,
+            image: '9000',
+            cpus: 4,
+            memoryGb: 18,
+            diskGb: 40,
+            labels: ['tester'],
+            maxNodes: 2,
+          },
+        ],
+      })
+      // The month so far: machines long gone, a Space, and phone sessions.
+      const { db } = master.database
+      const now = master.database.now()
+      const from = monthStart(now)
+      const span = now - from
+      const machine = db.prepare(
+        "INSERT INTO cloud_machines(pool,size,state,account,browsers,created_at,destroyed_at) VALUES(?,?,'destroyed',?,?,?,?)",
+      )
+      for (const [pool, size, account, browsers, share] of [
+        ['linux-cloud', 's-4vcpu-8gb', 'do', 0, 0.9],
+        ['linux-large', 's-16vcpu-32gb', 'do', 0, 0.12],
+        ['web-browsers', 's-16vcpu-32gb', 'do', 1, 0.05],
+        ['macos-cloud', 'standard', 'mac', 0, 0.06],
+      ] as const)
+        machine.run(
+          pool,
+          size,
+          account,
+          browsers,
+          from,
+          from + Math.round(span * share),
+        )
+      const vm = db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+         VALUES(?,?,'n18','{}','{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,0.07143,'{}','inbound','','','destroyed',?,?,?)`,
+      )
+      // Ten keys, so two are in the last line.
+      for (let n = 0; n < 10; n++) {
+        const key = await n18.api('POST', '/api/v2/keys', {
+          name: `ci-${n + 1}`,
+          role: 'developer',
+        })
+        assert.equal(key.status, 201, key.text)
+        const until = from + Math.round((span * (10 - n)) / 60)
+        vm.run(`tm-n18-${n}`, `key:${String(key.json.id)}`, from, until, until)
+      }
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Ada','deleted',?,?,?,250000000000)",
+      ).run(from, now, now)
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('n18','df','arn:n18','Pixel 9','android',?,?,42,45,0.17)",
+      ).run(from, Math.min(now, from + 45 * 60_000))
+
+      trust(n18.master)
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2 = 1,
+      ): Promise<Browser> => {
+        const page = await browser(name, n18.master, size, { scale })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/nodes')
+        return page
+      }
+      const card = `[...document.querySelectorAll('.m-card')].find((e) => [...e.querySelectorAll('h2')].some((h) => h.textContent === 'Cloud pools'))`
+      const section = (name: string): string =>
+        `document.querySelector('section[aria-label=${JSON.stringify(name)}]')`
+      const share = (label: string): string =>
+        `[...${section('DigitalOcean')}.querySelectorAll('.m-sharetoggle')].find((e) => e.textContent.includes(${JSON.stringify(label)}))`
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const wide = await signedIn('mason-n18', '1440x900', 2)
+      await holds(wide, `${card} != null`, 'the Cloud pools card')
+      await holds(
+        wide,
+        `${section('DigitalOcean')}?.querySelectorAll('.m-sharetoggle').length === 4 && ${section('DigitalOcean')}.textContent.includes('$0.0714 an hour')`,
+        'DigitalOcean’s four types and its prices',
+      )
+      // 1. Each section ends with its amounts, and they add up to the total.
+      const read = JSON.parse(
+        await value(
+          wide,
+          `JSON.stringify({
+            total: ${card}.querySelector('strong.m-nodes__sum').textContent,
+            sections: [...${card}.querySelectorAll('section')].map((e) => ({
+              name: e.getAttribute('aria-label'),
+              pools: [...e.querySelectorAll('[data-pool]')].map((row) => row.dataset.pool),
+              total: e.querySelector('.m-nodes__sums .m-nodes__sum')?.textContent ?? null,
+              types: [...e.querySelectorAll('.m-sharetoggle')].map((t) => t.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim()),
+              says: e.querySelector('.m-nodes__free')?.textContent ?? null,
+            })),
+          })`,
+        ),
+      ) as {
+        total: string
+        sections: Array<{
+          name: string
+          pools: string[]
+          total: string | null
+          types: string[]
+          says: string | null
+        }>
+      }
+      const amount = (text: string): number =>
+        Number(/\$([\d,.]+)$/.exec(text)![1]!.replace(/,/g, ''))
+      assert.deepEqual(
+        read.sections.map(({ name, pools }) => [name, pools]),
+        [
+          ['DigitalOcean', ['linux-cloud', 'web-browsers']],
+          ['NoMac', ['macos-cloud']],
+          ['pve', ['proxmox-tests']],
+          ['Amazon', []],
+        ],
+      )
+      const near = (actual: number, expected: number, what: string): void =>
+        assert(
+          Math.abs(actual - expected) <= 0.05,
+          `${what}: ${actual} is not ${expected}`,
+        )
+      for (const { name, total, types } of read.sections)
+        if (total != null)
+          near(
+            types.reduce((sum, type) => sum + amount(type), 0),
+            amount(total),
+            name,
+          )
+      near(
+        read.sections.reduce(
+          (sum, { total }) => sum + (total == null ? 0 : amount(total)),
+          0,
+        ),
+        amount(read.total),
+        'the providers',
+      )
+      assert.deepEqual(
+        read.sections.map(({ types }) =>
+          types.map((type) => type.replace(/\s*\$[\d,.]+$/, '')),
+        ),
+        [
+          ['Build pools', 'Browser pools', 'Test VMs', 'Test storage'],
+          ['Build pools'],
+          [],
+          ['Device Farm'],
+        ],
+      )
+      assert.equal(
+        read.sections[2]!.says,
+        'No cloud spend. Machines here run on your own hardware.',
+      )
+      const top = async (page: Browser): Promise<void> => {
+        await page.script(`${card}.scrollIntoView({ block: 'start' })`)
+      }
+      assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
+      await top(wide)
+      await wide.shot('cloud-pools-after.png')
+      // 2. A type's details grow in, another's cross-fade, and they collapse.
+      const reads = {
+        spend: `${section('DigitalOcean')}.querySelector('.m-nodes__spend').getBoundingClientRect().height`,
+        next: `${section('NoMac')}.getBoundingClientRect().top - ${section('DigitalOcean')}.getBoundingClientRect().top`,
+        opacity: `100 * getComputedStyle(${section('DigitalOcean')}.querySelector('.m-nodes__spend .m-swap:has(> .m-nodes__details)')).opacity`,
+      }
+      await wide.script(
+        `${section('DigitalOcean')}.querySelector('.m-nodes__spend').scrollIntoView({ block: 'center' })`,
+      )
+      await wide.command('startRecording', 'n18-spend')
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      const log: string[] = []
+      const press1 = async (
+        what: string,
+        label: string,
+        open: boolean,
+      ): Promise<N14Frame[]> => {
+        await wide.script(n14SampleScript(reads, 1500))
+        await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+        await wide.script(`${share(label)}.click()`)
+        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        const frames = JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        const moves = ['spend', 'next'].map((key) => {
+          const m = n14MovesSmoothly(frames, key)
+          return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+        })
+        log.push(...frameLog(what, frames, moves))
+        assert.equal(
+          await value(wide, `${share(label)}.getAttribute('aria-expanded')`),
+          String(open),
+        )
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        return frames
+      }
+      const grown = await press1('Test VMs opens', 'Test VMs', true)
+      assert(grown.at(-1)!.spend! > grown[0]!.spend!, 'the details grew in')
+      assert.equal(
+        await value(
+          wide,
+          `[...${section('DigitalOcean')}.querySelectorAll('.m-nodes__details li')].length + ' ' + ${section('DigitalOcean')}.querySelector('.m-nodes__details li:last-child').textContent.replace(/\\$.*/, '')`,
+        ),
+        '9 2 more',
+      )
+      const swapped = await press1('Build pools instead', 'Build pools', true)
+      assert(
+        swapped.some((frame) => frame.opacity! > 0 && frame.opacity! < 100) &&
+          swapped.at(-1)!.opacity === 100,
+        'the list cross-fades',
+      )
+      assert.equal(
+        await value(
+          wide,
+          `[...${section('DigitalOcean')}.querySelectorAll('.m-nodes__details li')].map((e) => e.firstElementChild.textContent).sort().join()`,
+        ),
+        'linux-cloud,linux-large',
+      )
+      const shut = await press1('Build pools closes', 'Build pools', false)
+      assert(shut.at(-1)!.spend! < shut[0]!.spend!, 'the details collapsed')
+      writeFileSync(path.join(root, 'n18-spend-frames.log'), log.join('\n'))
+      await wide.command('stopRecording')
+      keepRecording('n18-spend', 'provider-spend-motion.mp4')
+      // 3. Add a pool in a section opens that provider's sheet.
+      await addPool(wide, 'NoMac')
+      await press(wide, 'Cancel', '.m-largesheet')
+      await sheetGone(wide)
+      // 4. Both widths, both themes, and text at twice its size: nothing scrolls sideways.
+      const narrow = await signedIn('mason-n18-narrow', '390x844', 2)
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [narrow, 'narrow'],
+      ] as const) {
+        await holds(
+          page,
+          `${section('DigitalOcean')}?.querySelectorAll('.m-sharetoggle').length === 4`,
+          `the ${name} card`,
+        )
+        await page.script(`${share('Test VMs')}.click()`)
+        await holds(
+          page,
+          `${section('DigitalOcean')}.querySelectorAll('.m-nodes__details li').length === 9`,
+          `the ${name} details`,
+        )
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(
+            await value(page, fits),
+            'true',
+            `${name}, ${look}: no sideways scroll`,
+          )
+          if (process.env.MASON_N18_SHOTS != null) {
+            await top(page)
+            await page.shot(`n18-${name}-${look}.png`)
+            await page.script(
+              `${section('DigitalOcean')}.querySelector('.m-nodes__spend').scrollIntoView({ block: 'start' })`,
+            )
+            await page.shot(`n18-${name}-${look}-spend.png`)
+          }
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        assert.equal(
+          await value(page, fits),
+          'true',
+          `${name} at 200%: no sideways scroll`,
+        )
+        if (process.env.MASON_N18_SHOTS != null)
+          await page.shot(`n18-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+      await narrow.script(`${share('Test VMs')}.click()`)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      await top(narrow)
+      await narrow.shot('cloud-pools-narrow.png')
     } finally {
       for (const page of pages) await page.close()
       await rig.close()

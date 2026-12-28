@@ -477,7 +477,27 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-progress > span { display: block; height: 100%; border-radius: inherit; background: var(--bar, var(--m-accent)); }
 .m-progress--indeterminate > span { width: 35%; animation: m-indet 1.4s var(--m-ease-gentle) infinite; background: var(--m-running-solid); }
 .m-meter { display: flex; gap: 3px; height: 6px; }
-.m-meter > span { border-radius: var(--m-radius-pill); background: var(--c, var(--m-cat-1)); }
+.m-meter > span { border-radius: var(--m-radius-pill); background: var(--c, var(--m-cat-1)); transition: flex-grow var(--m-dur-slow) var(--m-ease-stiff), margin-left var(--m-dur-slow) var(--m-ease-stiff); }
+/* A part not here yet, or on its way out, takes no gap either. */
+.m-meter > span:not([data-present]) { margin-left: -3px; }
+/* Its empty bar fades in as the last part shrinks away. */
+.m-meter--track { border-radius: var(--m-radius-pill); transition: background-color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-meter--track[data-empty] { background: var(--m-surface-hover); }
+/* A share of a whole, as thick as a meter: its bar slides to a new share. */
+.m-progress--share { height: 6px; }
+.m-progress--share > span { transition: transform var(--m-dur-slow) var(--m-ease-stiff), background-color var(--m-dur-slow) var(--m-ease-stiff); }
+.m-progress--warning { --bar: var(--m-warning-solid); }
+/* One share of a meter as a button that opens what makes it up. */
+.m-sharetoggle { display: flex; align-items: center; gap: var(--m-space-3); width: 100%; min-height: var(--m-target-min); padding: var(--m-space-2) var(--m-space-3); border: 0; border-radius: var(--m-radius-sm); background: transparent; color: inherit; font: inherit; font-size: 0.8125rem; text-align: left; cursor: pointer; transition: background-color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-sharetoggle:hover, .m-sharetoggle[aria-expanded='true'] { background: var(--m-surface-hover); }
+.m-sharetoggle:focus-visible { outline-offset: -2px; }
+.m-sharetoggle__swatch { flex: none; width: 0.5rem; height: 0.5rem; border-radius: 2px; background: var(--c, var(--m-cat-1)); }
+/* The amount goes under the label when large text leaves no room beside it. */
+.m-sharetoggle__text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: var(--m-space-3); }
+.m-sharetoggle__label { min-width: 0; overflow-wrap: anywhere; color: var(--m-text-secondary); }
+.m-sharetoggle__amount { font-weight: 600; font-variant-numeric: tabular-nums; }
+.m-sharetoggle .m-icon { flex: none; transition: transform var(--m-dur-base) var(--m-ease-stiff); }
+.m-sharetoggle[aria-expanded='true'] .m-icon { transform: rotate(180deg); }
 .m-gauge { --v: 64; --size: 4rem; width: var(--size); height: var(--size); border-radius: 50%; display: grid; place-items: center; background: conic-gradient(var(--g, var(--m-running-solid)) calc(var(--v) * 1%), var(--m-surface-hover) 0); position: relative; flex: none; }
 .m-gauge::before { content: ''; position: absolute; inset: 5px; border-radius: 50%; background: var(--m-surface); }
 .m-gauge > span { position: relative; font-size: 0.75rem; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -923,6 +943,9 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-arrive { animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
 @media (prefers-reduced-motion: reduce) {
   .m-grow, .m-resize { transition: none; }
+  /* Small movements play as they do for everyone. */
+  .m-progress--share > span, .m-meter > span { transition-duration: 300ms; }
+  .m-sharetoggle .m-icon { transition-duration: 220ms; }
   /* The height snaps, so a swapped-out ghost taller than the new content
      fades out inside the box rather than over what follows it. */
   .m-resize:has(> [data-ghost]) { overflow: hidden; overflow: clip; }
@@ -952,7 +975,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
   .m-navitem[aria-current='page'], .m-stage[aria-current='true'], .m-card--selected, .m-table tbody tr[aria-selected='true'] td,
   .m-filter__opt[aria-pressed='true'], .m-seg__opt[aria-pressed='true'], .m-seg__opt[aria-selected='true'], .m-seg__opt[aria-current='true'], .m-tab[aria-current='page'] { outline: 2px solid Highlight; outline-offset: -2px; forced-color-adjust: none; }
   .m-btn--primary, .m-btn--danger-filled { background: ButtonText; color: ButtonFace; }
-  .m-dot, .m-progress > span, .m-gauge { forced-color-adjust: none; }
+  .m-dot, .m-progress > span, .m-gauge, .m-meter > span, .m-sharetoggle__swatch { forced-color-adjust: none; }
   :focus-visible { outline: 2px solid Highlight; }
 }
 

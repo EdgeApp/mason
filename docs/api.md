@@ -6120,11 +6120,10 @@ kind's share of it: `pools`, `testMachines` (their snapshots' storage
 included), `testStorage` and `deviceFarm`, `pending` (dollars creates
 have reserved and not yet written as their own rows, present only while
 one is held), and `addressPairs` (the address pool's dollars, outside
-`spent` and the budget; §21). The Nodes page's Cloud pools card reads
-`This month: $<spent> of $<monthly>: pools $<a>, test machines $<b>, test
-storage $<c>, Device Farm $<d>.`, with `, pending $<p>` while a
-reservation is held. The budget warnings (80% and spent) show in the
-master's notices whether or not it has a pool.
+`spent` and the budget; §21). `deviceFarm.account` is the `aws` account
+Device Farm launches phones in, present while it is on. The budget
+warnings (80% and spent) show in the master's notices whether or not it
+has a pool.
 
 `byAccount` splits the same spend, less `pending`, by the ID of the cloud
 account charged. Only an account with spend this month has an entry, a
@@ -6144,6 +6143,15 @@ A category has its `dollars` and up to eight `items`, the largest first;
 `more` (`count` and `dollars`) sums the rest when there are more. A
 machine keeps the category it was made as when its pool gains or drops
 browsers. A master before `byAccount` leaves the field out.
+
+The Nodes page's Cloud pools card reads `$<spent> of $<monthly> this
+month` over a bar, with what is left or over the budget and, while a
+reservation is held, `$<pending> held for new machines`. Under it each
+cloud account and VM host is a section: its pools, Add a pool, and
+`Cloud spend this month` with a button for each category, which opens its
+items. A VM host's section says it has no cloud spend. An `aws` account is
+a section when it has spend this month or Device Farm uses it, and a
+removed account while it has spend, as `<id> (removed)`.
 
 ```ts
 import type { CloudBudget } from "@mason/api";

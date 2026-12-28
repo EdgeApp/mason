@@ -1,5 +1,12 @@
-import type { CSSProperties, JSX, ReactNode } from 'react'
+import {
+  useLayoutEffect,
+  useRef,
+  type CSSProperties,
+  type JSX,
+  type ReactNode,
+} from 'react'
 import { cx } from './cx.js'
+import { durationMs, useLeaving } from './Grow.js'
 import { Icon } from './Icon.js'
 import type { IconName } from './icons.js'
 
@@ -98,28 +105,95 @@ export interface MeterPart {
   label: string
   value: number
   series: number
+  /** What its label reads in place of the bare value: `$22.65`. */
+  text?: string
 }
 
-/** Shares of a whole as one bar, named in words for assistive tech. */
-export function Meter({ parts }: { parts: MeterPart[] }): JSX.Element | null {
+/** One part of a meter's bar: it grows from nothing, and shrinks to nothing before it goes. */
+function MeterShare({
+  title,
+  series,
+  share,
+  present,
+  onClosed,
+}: {
+  title: string
+  series: number
+  share: number
+  present: boolean
+  onClosed: () => void
+}): JSX.Element {
+  const bar = useRef<HTMLSpanElement>(null)
+  const opened = useRef(present)
+  useLayoutEffect(() => {
+    if (present) opened.current = true
+    // With no transition to wait for (jsdom), it is gone at once.
+    else if (
+      opened.current &&
+      durationMs(getComputedStyle(bar.current!).transitionDuration) === 0
+    )
+      onClosed()
+  }, [present])
+  return (
+    <span
+      ref={bar}
+      title={title}
+      data-present={present ? '' : undefined}
+      onTransitionEnd={(event) => {
+        if (!present && opened.current && event.propertyName === 'flex-grow')
+          onClosed()
+      }}
+      style={
+        {
+          flex: present ? share : 0,
+          ['--c' as string]: `var(--m-cat-${series})`,
+        } as CSSProperties
+      }
+    />
+  )
+}
+
+/**
+ * Shares of a whole as one bar, named in words for assistive tech. A part
+ * that arrives grows from nothing and one that leaves shrinks away, the
+ * others making room. With no share it draws nothing, or with `track` an
+ * empty bar.
+ */
+export function Meter({
+  parts,
+  track = false,
+}: {
+  parts: MeterPart[]
+  track?: boolean
+}): JSX.Element | null {
   const shown = parts.filter((part) => part.value > 0)
-  if (shown.length === 0) return null
+  const rows = useLeaving(shown, (part) => part.label)
+  if (rows.length === 0 && !track) return null
+  // Shares of 1, so parts that add up to less than 1 still fill the bar. A
+  // part still held at nothing before it grows takes no share yet, so the
+  // others give way only as it grows, and the bar stays full throughout.
+  const total = rows.reduce(
+    (sum, { item, present }) => (present ? sum + item.value : sum),
+    0,
+  )
+  const says = (part: MeterPart): string =>
+    `${part.label} ${part.text ?? part.value}`
   return (
     <div
-      className="m-meter"
-      role="img"
-      aria-label={shown.map((part) => `${part.label} ${part.value}`).join(', ')}
+      className={cx('m-meter', track && 'm-meter--track')}
+      data-empty={shown.length === 0 ? '' : undefined}
+      {...(shown.length === 0
+        ? { 'aria-hidden': true }
+        : { role: 'img', 'aria-label': shown.map(says).join(', ') })}
     >
-      {shown.map((part) => (
-        <span
-          key={part.label}
-          title={`${part.label} ${part.value}`}
-          style={
-            {
-              flex: part.value,
-              ['--c' as string]: `var(--m-cat-${part.series})`,
-            } as CSSProperties
-          }
+      {rows.map(({ key, item, present, onClosed }) => (
+        <MeterShare
+          key={key}
+          title={says(item)}
+          series={item.series}
+          share={total > 0 ? item.value / total : 0}
+          present={present}
+          onClosed={onClosed}
         />
       ))}
     </div>

@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { brotliDecompressSync } from 'node:zlib'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import type { JSX } from 'react'
 import { MemoryRouter } from 'react-router'
@@ -797,6 +804,88 @@ describe('Platforms, stat tiles and filter pills', () => {
         .getAttribute('aria-pressed'),
       'true',
     )
+  })
+
+  it('U18 a meter’s label uses the text it is given, and its parts fill the bar though they add up to less than 1', async () => {
+    const { Meter } = await import('./StatTile.js')
+    render(
+      <Meter
+        parts={[
+          { label: 'Test VMs', value: 0.03, series: 2, text: '$0.03' },
+          { label: 'Build pools', value: 0.01, series: 1, text: '$0.01' },
+        ]}
+      />,
+    )
+    const meter = screen.getByRole('img', {
+      name: 'Test VMs $0.03, Build pools $0.01',
+    })
+    const parts = [...meter.children] as HTMLElement[]
+    assert.equal(parts[0]!.title, 'Test VMs $0.03')
+    assert(
+      Math.abs(
+        parts.reduce((sum, part) => sum + Number(part.style.flexGrow), 0) - 1,
+      ) < 1e-9,
+    )
+  })
+
+  it('U18 a meter’s part grows from nothing, and shrinks to nothing before it goes', async () => {
+    const { Meter } = await import('./StatTile.js')
+    const builds = { label: 'Build pools', value: 3, series: 1 }
+    const tests = { label: 'Test VMs', value: 1, series: 2 }
+    const { container, rerender } = render(<Meter track parts={[builds]} />)
+    const grows = (): string[] =>
+      [...container.querySelectorAll<HTMLElement>('.m-meter > span')].map(
+        (part) => `${part.title} ${part.style.flexGrow}`,
+      )
+    assert.deepEqual(grows(), ['Build pools 3 1'])
+    // It mounts at nothing, and has its share from the next frame: only then
+    // do the others give way, so the bar is full in both.
+    rerender(<Meter track parts={[builds, tests]} />)
+    assert.deepEqual(grows(), ['Build pools 3 1', 'Test VMs 1 0'])
+    await waitFor(() =>
+      assert.deepEqual(grows(), ['Build pools 3 0.75', 'Test VMs 1 0.25']),
+    )
+    // A stylesheet's transition holds a part that left until it ends.
+    const style = document.createElement('style')
+    style.textContent = '.m-meter > span { transition-duration: 0.3s; }'
+    document.head.append(style)
+    rerender(<Meter track parts={[builds]} />)
+    assert.deepEqual(grows(), ['Build pools 3 1', 'Test VMs 1 0'])
+    screen.getByRole('img', { name: 'Build pools 3' })
+    const leaving = container.querySelector('[title="Test VMs 1"]')!
+    fireEvent.transitionEnd(leaving, { propertyName: 'margin-left' })
+    assert.equal(grows().length, 2)
+    fireEvent.transitionEnd(leaving, { propertyName: 'flex-grow' })
+    assert.deepEqual(grows(), ['Build pools 3 1'])
+    // With no transition it goes at once, and the empty bar stays.
+    style.remove()
+    rerender(<Meter track parts={[]} />)
+    assert.deepEqual(grows(), [])
+    assert(container.querySelector('.m-meter[data-empty]') != null)
+  })
+
+  it('U18 ShareToggle is a button that says whether it is open', async () => {
+    const { ShareToggle } = await import('./ShareToggle.js')
+    let toggled = 0
+    const draw = (open: boolean): JSX.Element => (
+      <ShareToggle
+        label="Test VMs"
+        series={2}
+        amount="$22.65"
+        open={open}
+        onToggle={() => toggled++}
+      />
+    )
+    const { rerender } = render(draw(false))
+    const button = screen.getByRole('button', { name: /^Test VMs\s*\$22\.65/ })
+    // A real button: Enter and Space press it.
+    assert.equal(button.tagName, 'BUTTON')
+    assert.equal(button.getAttribute('type'), 'button')
+    assert.equal(button.getAttribute('aria-expanded'), 'false')
+    fireEvent.click(button)
+    assert.equal(toggled, 1)
+    rerender(draw(true))
+    assert.equal(button.getAttribute('aria-expanded'), 'true')
   })
 })
 

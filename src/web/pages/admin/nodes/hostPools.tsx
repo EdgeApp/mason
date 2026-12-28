@@ -160,7 +160,6 @@ export function localPoolSummary(
   const image = host?.facts.images.find((entry) => entry.id === pool.image)
   return [
     pool.type,
-    host?.name ?? pool.account,
     ...(pool.cpus == null ? [] : [`${pool.cpus} vCPU`]),
     ...(pool.memoryGb == null ? [] : [`${pool.memoryGb} GB`]),
     ...(pool.diskGb == null ? [] : [`${pool.diskGb} GB`]),

@@ -1377,6 +1377,8 @@ describe('Device Farm: the ledger', function () {
     assert.equal(row(f, 'arn:stale000').session_minutes, 30)
     assert.equal(deviceFarmSpend(db, f.now).month(...range).minutes, 30)
     assert.equal(f.master.deviceFarm.month().minutes, 30)
+    // The month names the account phones are launched in.
+    assert.equal(f.master.deviceFarm.month().account, 'df')
     f.advance(24 * 60 * MINUTE)
     assert.equal(f.master.deviceFarm.month().minutes, 30, 'it stops growing')
     // Off: no listing, yet the stale row is closed at its session length.
@@ -1391,6 +1393,8 @@ describe('Device Farm: the ledger', function () {
       ],
       [30 * MINUTE, 30, 1],
     )
+    await change(f, { account: null })
+    assert(!('account' in f.master.deviceFarm.month()), 'none while it is off')
   })
 
   it('U5.1 a session is priced and closed under the session length it began with, not its account’s raised one', async () => {

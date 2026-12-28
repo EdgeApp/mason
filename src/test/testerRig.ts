@@ -150,6 +150,19 @@ export async function testerRig(dir: string): Promise<TesterRig> {
     masterOptions: {
       cloud: {
         provider: () => cloud,
+        // A NoMac account is asked nothing but its price, and never NoMac itself.
+        nomac: {
+          fetch: async (): Promise<Response> =>
+            await Promise.resolve(
+              Response.json({
+                credits: {
+                  spendable_microunits: '10000000',
+                  pricing: { offer: { rate_microunits_per_hour: '600000' } },
+                },
+                sessions: [],
+              }),
+            ),
+        },
         vmHost: () => host as unknown as RemoteVmHost,
         publicAddress: async () => '203.0.113.7',
         github: () => ({ repository: 'EdgeApp/mason', version }),

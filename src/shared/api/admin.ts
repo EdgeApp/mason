@@ -145,6 +145,8 @@ export interface CloudBudget {
   byAccount?: Record<string, AccountSpend>
   /** This month's Device Farm share, in all and by `aws` account. */
   deviceFarm?: DeviceFarmMonth & {
+    /** The `aws` account Device Farm launches phones in, while it is on. */
+    account?: string
     byAccount: Record<
       string,
       DeviceFarmMonth & {
@@ -273,6 +275,7 @@ export const asCloudBudget = asObject<CloudBudget>({
   deviceFarm: asOptional(
     asObject({
       ...deviceFarmMonthShape,
+      account: asOptional(asString),
       byAccount: asRecord(
         asObject({
           ...deviceFarmMonthShape,
