@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: The Test devices page's Devices tab filters its devices by current lease (Free, Taken or Unavailable), type and node. The funnel in the card's header opens the sheet, where every option shows how many devices match it; each filter that is on shows as a chip that removes it. The filter is in the page's address (`filterLease`, `filterType`, `filterNode`), so a filtered page can be shared, reloaded and gone Back from.
+- changed: On the Devices tab a phone whose address has not been read (its chip says "No address") and that nobody leases reads Unavailable, in place of Free, and has no Lease button until its address is read. The API and the `mason` CLI still lease it.
 - fixed: Release and End lease on the Test devices page's Devices tab no longer show an error after the lease has ended: they say so, and the table shows the device free at once.
 
 ## 2.14.1 (2026-12-26)

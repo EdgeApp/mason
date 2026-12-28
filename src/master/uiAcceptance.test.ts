@@ -6430,18 +6430,59 @@ export async function page(ctx: Stage) {
     }
   `
 
-  it('N15 the Devices tab filters by its address, and its rows leave, join and change in place smoothly', async () => {
-    const n15 = await cluster(path.join(root, 'n15'), {
-      engine: { binary: fakeEngineBinary(path.join(root, 'n15-bin')) },
+  /** A cluster of the Devices tab's scenarios, as `devicesSuite` makes it. */
+  interface DevicesSuite {
+    cluster: Cluster
+    /** The master engine's home, which the fake engine's listings are set for. */
+    home: string
+    /** The signed-in person, and two more, as the engine names a holder. */
+    own: string
+    alex: string
+    sam: string
+    /** Writes lines to the scenario's log. */
+    note: (...lines: string[]) => void
+    /** The listing, changed in place and then listed with `list`. */
+    state: { devices: Json[]; leases: FakeFrontLease[] }
+    list: () => void
+    /** Lists `listedDevices` again. */
+    reset: () => void
+    deviceIn: (id: string) => Json
+    shows: (
+      b: Browser,
+      pill: string,
+      rows: readonly string[] | number,
+      chips?: readonly string[],
+    ) => Promise<void>
+    open: (b: Browser, suffix: string) => Promise<void>
+    click: (b: Browser, css: string) => Promise<void>
+    settledPage: (b: Browser) => Promise<void>
+    watch: (
+      b: Browser,
+      title: string,
+      reads: Record<string, string>,
+      still: Record<string, string>,
+      act: () => Promise<void> | void,
+      ms: number,
+    ) => Promise<Record<string, { from: number; to: number }>>
+  }
+  /**
+   * A cluster of its own whose front socket lists `listedDevices`, with what
+   * its scenarios share: the listing to change, the log to write, and what
+   * the Devices tab shows, checked and sampled.
+   */
+  const devicesSuite = async (
+    name: string,
+    log: string,
+  ): Promise<DevicesSuite> => {
+    const nodes = await cluster(path.join(root, name), {
+      engine: { binary: fakeEngineBinary(path.join(root, `${name}-bin`)) },
     })
-    const log = 'devices-filter-address.log'
-    writeFileSync(path.join(artifacts!, log), '')
-    const note = (...lines: string[]): void =>
-      appendFileSync(path.join(artifacts!, log), `${lines.join('\n')}\n`)
-    const home = path.join(n15.root, 'master-daemon')
-    const pages: Browser[] = []
     try {
-      const master = n15.master.master!
+      writeFileSync(path.join(artifacts!, log), '')
+      const note = (...lines: string[]): void =>
+        appendFileSync(path.join(artifacts!, log), `${lines.join('\n')}\n`)
+      const home = path.join(nodes.root, 'master-daemon')
+      const master = nodes.master.master!
       const person = async (name: string): Promise<string> => {
         const { id } = await master.people.create(localOperator, {
           name,
@@ -6457,50 +6498,19 @@ export async function page(ctx: Stage) {
       )}`
       const alex = await person('Alex Kim')
       const sam = await person('Sam Ortiz')
-      let listing = listedDevices(own, alex, sam)
+      const state = listedDevices(own, alex, sam)
       const list = (): void => {
-        setFakeFrontListing(home, listing.devices)
-        setFakeFrontLeases(home, listing.leases)
+        setFakeFrontListing(home, state.devices)
+        setFakeFrontLeases(home, state.leases)
       }
       const reset = (): void => {
-        listing = listedDevices(own, alex, sam)
+        Object.assign(state, listedDevices(own, alex, sam))
         list()
       }
       const deviceIn = (id: string): Json =>
-        listing.devices.find((device) => device.id === id)
-      /** Someone else leases a device, in both listings, told by an event as the engine tells it. */
-      const grant = (id: string, holder: string): void => {
-        const lease = {
-          id: `L-${id}`,
-          device: id,
-          holder,
-          label: 'nightly',
-          startsAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
-          state: 'active',
-        }
-        listing.leases = [...listing.leases, lease]
-        deviceIn(id).lease = {
-          holder,
-          label: lease.label,
-          expiresAt: lease.expiresAt,
-        }
-        list()
-        sendFakeFrontEvent(home, { type: 'lease.granted', device: id })
-      }
-      const release = (id: string): void => {
-        listing.leases = listing.leases.filter((lease) => lease.device !== id)
-        delete deviceIn(id).lease
-        list()
-        sendFakeFrontEvent(home, { type: 'lease.released', device: id })
-      }
-      const address = {
-        ipv4: '10.10.6.24',
-        source: 'adb',
-        readAt: new Date().toISOString(),
-      }
+        state.devices.find((device) => device.id === id)
       reset()
-      trust(n15.master)
+      trust(nodes.master)
 
       const PILL = "document.querySelector('.m-testdevices__pill')?.textContent"
       const ROWS =
@@ -6546,8 +6556,6 @@ export async function page(ctx: Stage) {
       const click = async (b: Browser, css: string): Promise<void> => {
         await b.script(`document.querySelector(${JSON.stringify(css)}).click()`)
       }
-      const inRow = (id: string, action: string): string =>
-        `[data-device="${id}"] .m-resize > :not([data-ghost]) [data-action="${action}"]`
       /** Waits until nothing on the page moves; a failure names what still does. */
       const settledPage = async (b: Browser): Promise<void> => {
         const unsettled = `[
@@ -6621,6 +6629,69 @@ export async function page(ctx: Stage) {
         note('')
         return moved
       }
+      return {
+        cluster: nodes,
+        home,
+        own,
+        alex,
+        sam,
+        note,
+        state,
+        list,
+        reset,
+        deviceIn,
+        shows,
+        open,
+        click,
+        settledPage,
+        watch,
+      }
+    } catch (error) {
+      await nodes.close()
+      throw error
+    }
+  }
+
+  it('N15 the Devices tab filters by its address, and its rows leave, join and change in place smoothly', async () => {
+    const suite = await devicesSuite('n15', 'devices-filter-address.log')
+    const { home, own, alex, sam, note, state, list, reset, deviceIn } = suite
+    const { shows, open, click, settledPage, watch } = suite
+    const n15 = suite.cluster
+    const pages: Browser[] = []
+    try {
+      /** Someone else leases a device, in both listings, told by an event as the engine tells it. */
+      const grant = (id: string, holder: string): void => {
+        const lease = {
+          id: `L-${id}`,
+          device: id,
+          holder,
+          label: 'nightly',
+          startsAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30.5 * 60_000).toISOString(),
+          state: 'active',
+        }
+        state.leases = [...state.leases, lease]
+        deviceIn(id).lease = {
+          holder,
+          label: lease.label,
+          expiresAt: lease.expiresAt,
+        }
+        list()
+        sendFakeFrontEvent(home, { type: 'lease.granted', device: id })
+      }
+      const release = (id: string): void => {
+        state.leases = state.leases.filter((lease) => lease.device !== id)
+        delete deviceIn(id).lease
+        list()
+        sendFakeFrontEvent(home, { type: 'lease.released', device: id })
+      }
+      const address = {
+        ipv4: '10.10.6.24',
+        source: 'adb',
+        readAt: new Date().toISOString(),
+      }
+      const inRow = (id: string, action: string): string =>
+        `[data-device="${id}"] .m-resize > :not([data-ghost]) [data-action="${action}"]`
       const POLL = 4500
       const EVENT = 1800
       const swapReads = (
@@ -6761,7 +6832,7 @@ export async function page(ctx: Stage) {
         )
 
         // Someone else leases a device through the API; a manager ends it.
-        listing = listedDevices(own, alex, sam)
+        Object.assign(state, listedDevices(own, alex, sam))
         const tv = SHARED.tv
         await watch(
           b,
@@ -6786,7 +6857,7 @@ export async function page(ctx: Stage) {
         note(`${size}: End lease on ${tv}: the Alert closed, Lease is back`, '')
 
         // A free phone goes offline and returns, by the devices' poll alone.
-        listing = listedDevices(own, alex, sam)
+        Object.assign(state, listedDevices(own, alex, sam))
         const emulator = SHARED.emulator
         await watch(
           b,
@@ -7068,6 +7139,545 @@ export async function page(ctx: Stage) {
     } finally {
       for (const page of pages) await page.close()
       await n15.close()
+    }
+  })
+  /** What the filter sheet's frames read, installed in the page as `sheet`: an option by its name, its count, its tick, the thumb, the chips. */
+  const SHEET_PAGE = `
+    const form = () => document.querySelector('dialog[open] .m-testdevices__filter')
+    const rect = (element) => element.getBoundingClientRect()
+    const options = () => [...form().querySelectorAll('.m-filter__opt, label')]
+    const words = (option) => (option.matches('label') ? option.querySelector('span') : option).firstChild.textContent.trim()
+    const named = (name) => options().find((option) => words(option) === name)
+    const live = (element) => element.querySelector('.m-arrive:not([data-ghost])').textContent
+    const said = (option) => words(option) + ' ' + live(option.querySelector('.m-count'))
+    const group = (n) => [...form().querySelectorAll('fieldset')[n].querySelectorAll('.m-filter__opt, label')]
+    const chips = (labels) => [...document.querySelectorAll('.m-testdevices__chips .m-resize > *')].find((e) => [...e.querySelectorAll('.m-chip')].map((chip) => chip.firstElementChild.textContent).join(' ') === labels)
+    let before
+    const boxes = () => new Map([...form().querySelectorAll('input')].map((input) => [input, rect(input)]))
+    /** An element's own text drawn outside a box that clips it, except where a box in between scrolls it into view. */
+    const clipped = (root) => {
+      const found = []
+      for (const element of root.querySelectorAll('*')) {
+        if (element.matches('.m-icon, .m-sr') || ![...element.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim() !== '')) continue
+        const range = document.createRange()
+        range.selectNodeContents(element)
+        const text = range.getBoundingClientRect()
+        let sideways = false
+        let down = false
+        for (let up = element; up != null && up !== document.documentElement; up = up.parentElement) {
+          const style = getComputedStyle(up)
+          if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
+          const box = rect(up)
+          sideways ||= up.matches('.m-filter')
+          down ||= /auto|scroll/.test(style.overflowY) && !up.matches('.m-filter')
+          const cut = (!sideways && (text.left < box.left - 1 || text.right > box.right + 1)) || (!down && (text.top < box.top - 1 || text.bottom > box.bottom + 1))
+          if (cut) found.push(element.textContent + ' in ' + up.className)
+        }
+        if (!sideways && (text.left < -1 || text.right > innerWidth + 1)) found.push(element.textContent + ' off the page')
+      }
+      return found
+    }
+    window.sheet = {
+      open: () => form() != null,
+      groups: () => [0, 1, 2].map((n) => group(n).map((option) => (option.matches('[aria-pressed=true], :has(input:checked)') ? '*' : '') + said(option))),
+      primary: () => live(document.querySelector('dialog[open] button[type=submit]')),
+      choose: (name) => { const option = named(name); (option.querySelector('input') ?? option).click() },
+      thumb: () => new DOMMatrix(getComputedStyle(form().querySelector('.m-filter'), '::before').transform).m41,
+      tick: (name) => Number(getComputedStyle(named(name).querySelector('input'), '::after').opacity) * 100,
+      count: (name) => rect(named(name).querySelector('.m-count > .m-resize')).width,
+      option: (name) => { const option = named(name); return option == null ? 0 : rect(option.closest('.m-grow__clip')).height },
+      chips: (labels) => { const group = chips(labels); return group == null ? 0 : Number(getComputedStyle(group).opacity) * 100 },
+      chipsRow: () => { const row = document.querySelector('.m-testdevices__chips'); return row == null ? 0 : rect(row.closest('.m-grow')).height },
+      list: () => rect(document.querySelector('.m-testdevices__shared > .m-resize')).height,
+      hold: () => { before = boxes() },
+      moved: () => { const now = boxes(); return Math.max(...[...before].map(([input, was]) => Math.max(Math.abs(now.get(input).left - was.left), Math.abs(now.get(input).top - was.top)))) },
+      clipped: () => [form()?.closest('.m-formsheet') ?? document.querySelector('.m-testdevices__shared > .m-card__header'), document.querySelector('.m-testdevices__chips')].filter((e) => e != null).flatMap(clipped),
+      ring: () => {
+        const element = document.activeElement
+        const style = getComputedStyle(element)
+        if (!element.matches(':focus-visible') || style.outlineStyle === 'none') return 'no ring on ' + element.outerHTML.slice(0, 80)
+        const reach = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth)
+        const own = rect(element)
+        for (let up = element.parentElement; up != null && up !== document.body; up = up.parentElement) {
+          if (getComputedStyle(up).overflowX === 'visible') continue
+          const box = rect(up)
+          if (own.left - reach < box.left || own.right + reach > box.right || own.top - reach < box.top || own.bottom + reach > box.bottom) return 'cut by ' + up.className
+        }
+        return 'whole'
+      },
+    }
+  `
+
+  it('N16 the funnel’s sheet filters devices: its counts, an option that joins, Show, Reset and Cancel, on a phone, with large text and with Reduce Motion', async () => {
+    const suite = await devicesSuite('n16', 'devices-filter-sheet.log')
+    const { note, state, list, reset, shows, click, settledPage, watch } = suite
+    const pages: Browser[] = []
+    const CLICK = 1000
+    const POLL = 4500
+    const NEW = 'chrome-9@node-d'
+    const APPLIED =
+      '/test-devices?filterLease=free&filterNode=node-b&filterNode=node-c'
+    const MATCHING = [SHARED.simulator, SHARED.emulator, SHARED.ipad, SHARED.tv]
+    const FUNNEL = '.m-iconbadge--out'
+    try {
+      const open = async (b: Browser, suffix: string): Promise<void> => {
+        await suite.open(b, suffix)
+        await b.script(SHEET_PAGE)
+      }
+      /** Opens the sheet from the funnel, which has focus as after a press. */
+      const openSheet = async (b: Browser): Promise<void> => {
+        note('$ press the funnel')
+        await b.script(
+          `const funnel = document.querySelector('${FUNNEL}'); funnel.focus(); funnel.click()`,
+        )
+        await holds(b, 'sheet.open()', 'the sheet')
+        await settledPage(b)
+      }
+      const choice = async (b: Browser, name: string): Promise<void> => {
+        await b.script(`sheet.choose(${JSON.stringify(name)})`)
+      }
+      const choose = async (b: Browser, ...names: string[]): Promise<void> => {
+        for (const name of names) {
+          note(`$ choose ${name}`)
+          await choice(b, name)
+        }
+        await settledPage(b)
+      }
+      /** Notes the sheet's three groups and its primary, and gives them back. */
+      const sheetSays = async (
+        b: Browser,
+      ): Promise<{ groups: string[][]; primary: string }> => {
+        const says = JSON.parse(
+          await value(
+            b,
+            'JSON.stringify({ groups: sheet.groups(), primary: sheet.primary() })',
+          ),
+        ) as { groups: string[][]; primary: string }
+        note(
+          `lease: ${says.groups[0]!.join(', ')}; types: ${says.groups[1]!.join(', ')}; nodes: ${says.groups[2]!.join(', ')}; primary: ${says.primary}`,
+        )
+        return says
+      }
+      const closed = async (b: Browser): Promise<void> =>
+        await holds(b, "document.querySelector('dialog') == null", 'closed')
+      const show = async (b: Browser): Promise<void> => {
+        note('$ press the primary')
+        await click(b, 'dialog[open] button[type="submit"]')
+      }
+      const cancel = async (b: Browser): Promise<void> => {
+        note('$ Cancel')
+        await press(b, 'Cancel', 'dialog[open]')
+        await closed(b)
+      }
+      const at = async (b: Browser, address: string): Promise<void> =>
+        assert.equal(
+          await value(b, 'location.pathname + location.search'),
+          address,
+        )
+      const thumb = { thumb: 'sheet.thumb()' }
+      const removeChip = (b: Browser, action: string): Promise<void> =>
+        click(b, `.m-testdevices__chips > * > * [data-action="${action}"]`)
+      /** The funnel says how many filters are on, and has focus. */
+      const badge = async (b: Browser, count: number): Promise<void> =>
+        await holds(
+          b,
+          `document.activeElement === document.querySelector('${FUNNEL}') && document.activeElement.getAttribute('aria-label') === 'Filter devices, ${count} active' && document.activeElement.querySelector('.m-badge .m-arrive:not([data-ghost])').textContent === '${count}'`,
+          `focus on the funnel, whose badge says ${count}`,
+        )
+      const unclipped = async (b: Browser, title: string): Promise<void> => {
+        assert.equal(await value(b, "sheet.clipped().join('; ')"), '', title)
+        assert.equal(
+          await value(
+            b,
+            "document.documentElement.scrollWidth <= document.documentElement.clientWidth ? '' : [...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > document.documentElement.clientWidth + 1 && e.closest('.m-table-wrap') == null).map((e) => e.tagName + '.' + e.className + ' ' + Math.round(e.getBoundingClientRect().right)).join('; ') || 'scrolls'",
+          ),
+          '',
+          `${title}: no sideways scroll`,
+        )
+        note(`${title}: nothing clipped, no sideways scroll`)
+      }
+      /** The sheet filled in as the person would: Free, node-b, node-c. */
+      const draft = async (
+        b: Browser,
+        size: string,
+        reduced = false,
+      ): Promise<void> => {
+        await open(b, '/test-devices')
+        await shows(b, '12 devices', 12)
+        await openSheet(b)
+        assert.deepEqual((await sheetSays(b)).groups, [
+          ['*All 12', 'Free 5', 'Taken 3', 'Unavailable 4'],
+          [
+            'Android device 5',
+            'Android emulator 1',
+            'iOS device 2',
+            'iOS simulator 1',
+            'iPadOS device 1',
+            'tvOS device 1',
+            'Web browser 1',
+          ],
+          ['node-a 4', 'node-b 4', 'node-c 4'],
+        ])
+        await holds(
+          b,
+          "document.activeElement.matches('dialog[open] .m-filter__opt[aria-pressed=true]')",
+          'focus on the chosen pill',
+        )
+        await watch(
+          b,
+          `${size}: Free is chosen; the thumb slides`,
+          thumb,
+          {},
+          async () => await choice(b, 'Free'),
+          CLICK,
+        )
+        await watch(
+          b,
+          `${size}: node-b is ticked; its tick, and All’s count of one digit fewer`,
+          {
+            tick: "sheet.tick('node-b')",
+            // With Reduce Motion a count's width goes straight to its end as the numbers cross-fade.
+            ...(reduced ? {} : { count: "sheet.count('All')" }),
+          },
+          {},
+          async () => await choice(b, 'node-b'),
+          CLICK,
+        )
+        await choose(b, 'node-c')
+        const { groups, primary } = await sheetSays(b)
+        assert.equal(primary, 'Show 4 devices')
+        assert.deepEqual(groups[0], [
+          'All 8',
+          '*Free 4',
+          'Taken 1',
+          'Unavailable 3',
+        ])
+        assert.equal(groups[1]!.includes('iOS device 0'), true)
+        assert.deepEqual(groups[2], ['node-a 1', '*node-b 2', '*node-c 2'])
+      }
+
+      const wide = await browser('mason-n16', suite.cluster.master, '1440x900')
+      pages.push(wide)
+      await masterSignIn(wide, 'paul', PASSWORDS.paul!)
+      await wide.visible('Projects & apps')
+      await draft(wide, '1440x900')
+      await wide.shot('devices-filter-sheet-1440.png')
+      note('$ press the primary')
+      await watch(
+        wide,
+        '1440x900: Show 4 devices; the chips row grows and the list shrinks',
+        { chips: 'sheet.chipsRow()', list: 'sheet.list()' },
+        {},
+        async () => await click(wide, 'dialog[open] button[type="submit"]'),
+        CLICK,
+      )
+      await closed(wide)
+      await shows(wide, '4 of 12 devices', MATCHING, [
+        'node-b',
+        'node-c',
+        'Free',
+      ])
+      await at(wide, APPLIED)
+      await badge(wide, 3)
+      await wide.shot('devices-filter-active-1440.png')
+
+      await openSheet(wide)
+      note('$ Reset')
+      await press(wide, 'Reset', 'dialog[open]')
+      await settledPage(wide)
+      assert.equal((await sheetSays(wide)).primary, 'Show 12 devices')
+      await holds(
+        wide,
+        "document.querySelector('dialog[open] .m-formsheet__lead').getAttribute('aria-disabled') === 'true'",
+        'Reset dimmed',
+      )
+      await cancel(wide)
+      await at(wide, APPLIED)
+      await shows(wide, '4 of 12 devices', MATCHING, [
+        'node-b',
+        'node-c',
+        'Free',
+      ])
+
+      const removed = {
+        old: "sheet.chips('node-b node-c Free')",
+        new: "sheet.chips('node-b Free')",
+      }
+      await watch(
+        wide,
+        '1440x900: the chip node-c is removed; the old chips fade out as the new fade in',
+        { ...removed, list: 'sheet.list()' },
+        {},
+        async () => await removeChip(wide, 'node node-c'),
+        CLICK,
+      )
+      await badge(wide, 2)
+
+      // Unavailable, each device with its own status.
+      await open(wide, '/test-devices')
+      await openSheet(wide)
+      await choose(wide, 'Unavailable')
+      await show(wide)
+      await closed(wide)
+      await shows(
+        wide,
+        '4 of 12 devices',
+        [SHARED.offline, SHARED.preparing, SHARED.failed, SHARED.noAddress],
+        ['Unavailable'],
+      )
+      for (const [id, status] of [
+        [SHARED.offline, 'Offline'],
+        [SHARED.preparing, 'Preparing'],
+        [SHARED.failed, 'Not ready'],
+        [SHARED.noAddress, 'Unavailable'],
+      ] as const) {
+        await holds(
+          wide,
+          `document.querySelector('[data-device="${id}"] td:nth-child(4)').textContent.includes('${status}')`,
+          `${id}: ${status}`,
+        )
+        note(`${id}: ${status}`)
+      }
+
+      // A device on a new node, while the sheet is open.
+      const joins = async (b: Browser, size: string): Promise<void> => {
+        await open(b, '/test-devices')
+        await openSheet(b)
+        await b.script('sheet.hold()')
+        await watch(
+          b,
+          `${size}: a device on node-d is listed; its option grows in last, no other moves`,
+          { option: "sheet.option('node-d')" },
+          { others: 'sheet.moved()' },
+          () => {
+            state.devices = [
+              ...state.devices,
+              {
+                id: NEW,
+                hub: 'node-d',
+                localId: 'chrome-9',
+                name: 'Chrome 9',
+                platform: 'web',
+                kind: 'browser',
+                ready: true,
+              },
+            ]
+            list()
+          },
+          POLL,
+        )
+        const { groups } = await sheetSays(b)
+        assert.deepEqual(groups[2], [
+          'node-a 4',
+          'node-b 4',
+          'node-c 4',
+          'node-d 1',
+        ])
+        assert.equal(groups[0]![0], '*All 13')
+        await cancel(b)
+        reset()
+      }
+      await joins(wide, '1440x900')
+
+      /** From the keyboard: a chip's ring, the chosen pill's and the first Type checkbox's are whole. */
+      const rings = async (b: Browser, size: string): Promise<void> => {
+        const whole = async (what: string): Promise<void> => {
+          assert.equal(await value(b, 'sheet.ring()'), 'whole', what)
+          note(`${size}: the focus ring of ${what} is whole`)
+        }
+        await open(b, APPLIED)
+        await b.script(`document.querySelector('${FUNNEL}').focus()`)
+        await b.command('pressKey', { key: 'Tab' })
+        await holds(b, "document.activeElement.matches('.m-chip')", 'a chip')
+        await whole('the first chip')
+        await b.script(`document.querySelector('${FUNNEL}').focus()`)
+        await b.command('pressKey', { key: 'Enter' })
+        await holds(b, 'sheet.open()', 'the sheet')
+        await settledPage(b)
+        await whole('the chosen pill')
+        for (let n = 0; n < 4; n++) {
+          if ((await value(b, 'document.activeElement.type')) === 'checkbox')
+            break
+          await b.command('pressKey', { key: 'Tab' })
+        }
+        await holds(
+          b,
+          "document.activeElement === document.querySelector('dialog[open] input')",
+          'the first checkbox',
+        )
+        await whole('the first Type checkbox')
+        await b.command('pressKey', { key: 'Escape' })
+        await closed(b)
+        await at(b, APPLIED)
+        await badge(b, 3)
+      }
+      await rings(wide, '1440x900')
+
+      const large = async (b: Browser, size: string): Promise<void> => {
+        await open(b, APPLIED)
+        await b.script("document.documentElement.style.fontSize = '200%'")
+        await settledPage(b)
+        await unclipped(b, `${size}, 200% text, the header and the chips`)
+        await openSheet(b)
+        await unclipped(b, `${size}, 200% text, the sheet`)
+        await cancel(b)
+        await b.script("document.documentElement.style.fontSize = ''")
+      }
+      await large(wide, '1440x900')
+
+      const narrow = await browser(
+        'mason-n16-narrow',
+        suite.cluster.master,
+        '390x844',
+      )
+      pages.push(narrow)
+      await masterSignIn(narrow, 'paul', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await draft(narrow, '390x844')
+      const layout = JSON.parse(
+        await value(
+          narrow,
+          `(() => {
+            const box = (css) => document.querySelector('dialog[open] ' + css).getBoundingClientRect()
+            const surface = box('.m-formsheet')
+            const pills = [...document.querySelectorAll('dialog[open] .m-filter__opt')].map((e) => e.getBoundingClientRect())
+            const foot = [...document.querySelectorAll('dialog[open] .m-formsheet__foot .m-btn')].map((e) => e.getBoundingClientRect())
+            return JSON.stringify({
+              bottom: innerHeight - surface.bottom,
+              pillsInside: pills.every((p) => p.left >= surface.left && p.right <= surface.right),
+              pillLines: new Set(pills.map((p) => p.top)).size,
+              footLines: new Set(foot.map((p) => p.top)).size,
+              footHeights: [...new Set(foot.map((p) => p.height))],
+              sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            })
+          })()`,
+        ),
+      ) as Json
+      note(`390x844: ${JSON.stringify(layout)}`)
+      assert(
+        Math.abs(layout.bottom) < 1,
+        `on the bottom edge: ${layout.bottom}`,
+      )
+      assert.equal(layout.pillsInside, true)
+      assert.equal(layout.pillLines, 1)
+      assert.equal(layout.footLines, 1)
+      assert.equal(layout.footHeights.length, 1)
+      assert(layout.sideways <= 0)
+      await narrow.shot('devices-filter-sheet-390.png')
+      note('$ drag the sheet down 120 px')
+      await narrow.script(`
+        const head = document.querySelector('dialog[open] .m-formsheet__head')
+        const box = head.getBoundingClientRect()
+        const fire = (type, dy) => head.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: box.left + box.width / 2, clientY: box.top + 10 + dy, pointerId: 7, pointerType: 'touch', isPrimary: true }))
+        fire('pointerdown', 0)
+        for (let dy = 10; dy <= 120; dy += 10) { fire('pointermove', dy); await new Promise(requestAnimationFrame) }
+        fire('pointerup', 120)
+      `)
+      await closed(narrow)
+      await at(narrow, '/test-devices')
+      await shows(narrow, '12 devices', 12)
+      await openSheet(narrow)
+      await choose(narrow, 'Free', 'node-b', 'node-c')
+      await show(narrow)
+      await closed(narrow)
+      await shows(narrow, '4 of 12 devices', MATCHING, [
+        'node-b',
+        'node-c',
+        'Free',
+      ])
+      await badge(narrow, 3)
+      await narrow.shot('devices-filter-active-390.png')
+      await watch(
+        narrow,
+        '390x844: the chip node-c is removed',
+        removed,
+        {},
+        async () => await removeChip(narrow, 'node node-c'),
+        CLICK,
+      )
+      await watch(
+        narrow,
+        '390x844: the chip Free is removed and a line empties',
+        {
+          old: "sheet.chips('node-b Free')",
+          new: "sheet.chips('node-b')",
+          chips: 'sheet.chipsRow()',
+        },
+        {},
+        async () => await removeChip(narrow, 'lease'),
+        CLICK,
+      )
+      await rings(narrow, '390x844')
+      await large(narrow, '390x844')
+
+      /** The sheet's motions and the chips', on film, unsampled. */
+      const film = async (b: Browser, file: string): Promise<void> => {
+        await open(b, '/test-devices')
+        await settledPage(b)
+        const pause = async (ms = 900): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const step = async (css: string): Promise<void> => {
+          await click(b, css)
+          await pause()
+        }
+        await filmed(b, file, async () => {
+          await pause(600)
+          await b.script(
+            `const funnel = document.querySelector('${FUNNEL}'); funnel.focus(); funnel.click()`,
+          )
+          await pause(1200)
+          for (const name of ['Free', 'node-b', 'node-c']) {
+            await choice(b, name)
+            await pause()
+          }
+          await step('dialog[open] button[type="submit"]')
+          await pause(400)
+          await removeChip(b, 'node node-c')
+          await pause()
+          // On a phone this one empties a line.
+          await removeChip(b, 'lease')
+          await pause()
+          await removeChip(b, 'all')
+          await pause()
+        })
+      }
+      await film(wide, 'devices-filter-motion-1440.mp4')
+      await film(narrow, 'devices-filter-motion-390.mp4')
+
+      // Reduce Motion: the same steps, the same ends.
+      for (const [b, size] of [
+        [wide, '1440x900, Reduce Motion'],
+        [narrow, '390x844, Reduce Motion'],
+      ] as const) {
+        await b.command('setDeviceEmulation', {
+          mediaFeatures: { 'prefers-reduced-motion': 'reduce' },
+        })
+        await draft(b, size, true)
+        await show(b)
+        await closed(b)
+        await shows(b, '4 of 12 devices', MATCHING, [
+          'node-b',
+          'node-c',
+          'Free',
+        ])
+        await at(b, APPLIED)
+        await badge(b, 3)
+        await b.script(
+          "window.faded = []; document.querySelector('.m-testdevices__chips').addEventListener('animationstart', (event) => { if (event.target.dataset.ghost != null) window.faded.push(event.animationName) })",
+        )
+        await watch(
+          b,
+          `${size}: the chip node-c is removed`,
+          removed,
+          {},
+          async () => await removeChip(b, 'node node-c'),
+          CLICK,
+        )
+        assert.equal(await value(b, 'window.faded.join()'), 'm-fade-out')
+      }
+    } finally {
+      for (const page of pages) await page.close()
+      await suite.cluster.close()
     }
   })
 })

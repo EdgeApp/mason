@@ -643,6 +643,318 @@ describe('The Devices tab, filtered', () => {
   })
 })
 
+describe('The funnel and its sheet', () => {
+  /** Six devices on two nodes: three free, two leased, one offline. */
+  const six = (): Engine =>
+    new Engine(
+      [
+        device('p1@a', 'Pixel 1'),
+        device('p2@a', 'Pixel 2', leasedTo('account:1')),
+        device('p3@b', 'Pixel 3'),
+        device('i1@b', 'iPhone 1', { platform: 'ios' }),
+        device('i2@b', 'iPhone 2', { platform: 'ios', ready: false }),
+        device('t1@b', 'Apple TV', {
+          platform: 'tvos',
+          ...leasedTo('account:7'),
+        }),
+      ],
+      [leaseOf('p2@a', 'account:1'), leaseOf('t1@b', 'account:7')],
+    )
+  const funnel = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-iconbadge--out')!
+  const badge = (): Element =>
+    funnel().querySelector('.m-badge .m-arrive:not([data-ghost])')!
+  const dimmed = (element: HTMLElement): boolean =>
+    element.getAttribute('aria-disabled') === 'true'
+  const sheet = (): HTMLElement | null =>
+    document.querySelector<HTMLElement>('dialog[open] .m-formsheet')
+  const openSheet = (): HTMLElement => {
+    // A click focuses a button first, which is what the sheet gives focus back to.
+    funnel().focus()
+    fireEvent.click(funnel())
+    return sheet()!
+  }
+  const inSheet = (name: string | RegExp): HTMLElement =>
+    within(sheet()!).getByRole('button', { name })
+  const pick = (name: string | RegExp): HTMLInputElement =>
+    within(sheet()!).getByRole<HTMLInputElement>('checkbox', { name })
+  /** What a group of the sheet offers, with its counts, the chosen ones starred. */
+  const group = (legend: string): string[] => {
+    const section = [...sheet()!.querySelectorAll('fieldset')].find(
+      (each) => each.querySelector('legend')!.textContent === legend,
+    )!
+    return [
+      ...section.querySelectorAll<HTMLElement>('.m-filter__opt, label'),
+    ].map((option) => {
+      const on =
+        option.getAttribute('aria-pressed') === 'true' ||
+        option.querySelector('input')?.checked === true
+      return `${on ? '*' : ''}${option.textContent}`
+    })
+  }
+  const primary = (): string | null =>
+    sheet()!.querySelector('button[type="submit"]')!.textContent
+
+  it('U7 names the funnel with its active filters, and keeps and swaps the badge’s number', async () => {
+    await open(six())
+    assert.equal(funnel().getAttribute('aria-label'), 'Filter devices')
+    assert.equal(funnel().title, 'Filter devices')
+    assert.equal(funnel().getAttribute('aria-haspopup'), 'dialog')
+    assert.equal(funnel().hasAttribute('data-on'), false)
+    assert.equal(funnel().classList.contains('m-btn--secondary'), true)
+    assert.equal(dimmed(funnel()), false)
+    act(() =>
+      where.navigate(
+        '/test-devices?filterLease=free&filterNode=a&filterNode=b',
+      ),
+    )
+    assert.equal(
+      funnel().getAttribute('aria-label'),
+      'Filter devices, 3 active',
+    )
+    assert.equal(funnel().hasAttribute('data-on'), true)
+    assert.equal(funnel().classList.contains('m-btn--tinted'), true)
+    const three = badge()
+    assert.equal(three.textContent, '3')
+    act(() => where.navigate('/test-devices?filterNode=a&filterNode=b'))
+    assert.equal(badge() === three, false)
+    const two = badge()
+    assert.equal(two.textContent, '2')
+    act(() => where.navigate('/test-devices'))
+    assert.equal(funnel().hasAttribute('data-on'), false)
+    assert.equal(badge() === two, true, 'it leaves with its last number')
+    assert.equal(two.textContent, '2')
+  })
+
+  it('U7 is inert until the devices load and with none shared, unless a filter is on', async () => {
+    const engine = six()
+    engine.hold('devices', 'leases')
+    await open(engine)
+    assert.equal(dimmed(funnel()), true)
+    openSheet()
+    assert.equal(sheet() == null, true)
+    await engine.let('devices')
+    await engine.let('leases')
+    await until(() => !dimmed(funnel()), 'the funnel')
+    cleanup()
+    await open(new Engine([]))
+    assert.equal(pill(), '0 devices')
+    assert.equal(dimmed(funnel()), true)
+    cleanup()
+    await open(new Engine([]), { path: '/test-devices?filterNode=gone' })
+    assert.equal(pill(), '0 of 0 devices')
+    assert.equal(dimmed(funnel()), false)
+    openSheet()
+    assert.deepEqual(group('Node'), ['*gone 0'])
+  })
+
+  it('U7 takes the focus of a removed chip and of both “Show all devices”', async () => {
+    await open(six(), { path: '/test-devices?filterLease=free&filterNode=a' })
+    const press = (button: HTMLElement): void => {
+      button.focus()
+      fireEvent.click(button)
+    }
+    press(screen.getByRole('button', { name: 'Remove filter a' }))
+    assert.deepEqual(chips(), ['Free'])
+    focused(funnel())
+    press(screen.getByRole('button', { name: 'Show all devices' }))
+    assert.equal(where.path, '/test-devices')
+    focused(funnel())
+    act(() => where.navigate('/test-devices?filterNode=gone'))
+    press(
+      within(
+        screen.getByText('No devices match').closest<HTMLElement>('.m-empty')!,
+      ).getByRole('button', { name: 'Show all devices' }),
+    )
+    assert.equal(rows().length, 6)
+    focused(funnel())
+  })
+
+  it('U8 opens on the address’s filter with focus on its lease pill, and counts each option as it drafts', async () => {
+    await open(six(), {
+      path: '/test-devices?filterLease=free&filterNode=b&node=a',
+    })
+    openSheet()
+    assert.deepEqual(
+      [...sheet()!.querySelectorAll('legend')].map((each) => [
+        each.textContent,
+        each.className,
+      ]),
+      ['Current lease', 'Type', 'Node'].map((name) => [name, 'm-t-headline']),
+    )
+    focused(inSheet(/^Free/))
+    const reveals = [...sheet()!.querySelectorAll('.m-formsection .m-grow')]
+    assert.equal(reveals.length, 5)
+    for (const reveal of reveals) {
+      assert.equal(reveal.classList.contains('m-grow--reach'), true)
+      assert.equal(reveal.hasAttribute('data-open'), true)
+    }
+    assert.deepEqual(group('Current lease'), [
+      'All 4',
+      '*Free 2',
+      'Taken 1',
+      'Unavailable 1',
+    ])
+    const types = ['Android device 1', 'iOS device 1', 'tvOS device 0']
+    assert.deepEqual(group('Type'), types)
+    assert.deepEqual(group('Node'), ['a 1', '*b 2'])
+    assert.equal(primary(), 'Show 2 devices')
+    const table = screen.getByRole('table', { name: 'Shared devices' })
+    const cells = [...table.querySelectorAll('td > .m-grow')]
+    let changes = 0
+    const observer = new MutationObserver((seen) => (changes += seen.length))
+    observer.observe(table, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+    })
+    fireEvent.click(pick(/^iOS device/))
+    assert.deepEqual(group('Type'), [types[0], '*iOS device 1', types[2]])
+    assert.deepEqual(group('Current lease'), [
+      'All 2',
+      '*Free 1',
+      'Taken 0',
+      'Unavailable 1',
+    ])
+    assert.deepEqual(group('Node'), ['a 0', '*b 1'])
+    assert.equal(primary(), 'Show 1 device')
+    fireEvent.click(inSheet(/^All/))
+    assert.equal(primary(), 'Show 2 devices')
+    await frame()
+    observer.disconnect()
+    assert.equal(changes, 0, 'the table does not change on a tick')
+    assert.equal(
+      cells.every((cell) => cell.isConnected),
+      true,
+    )
+    fireEvent.submit(sheet()!.querySelector('form')!)
+    assert.equal(sheet() == null, true)
+    assert.equal(
+      where.path,
+      '/test-devices?node=a&filterType=iOS+device&filterNode=b',
+    )
+    assert.deepEqual(rows(), ['i1@b', 'i2@b'])
+    focused(funnel())
+  })
+
+  it('U8 lists what is ticked in the order offered, and applies the same filter as no new page', async () => {
+    await open(six())
+    openSheet()
+    fireEvent.click(pick(/^b/))
+    fireEvent.click(pick(/^a/))
+    fireEvent.click(pick(/^b/))
+    fireEvent.click(pick(/^b/))
+    fireEvent.submit(sheet()!.querySelector('form')!)
+    assert.equal(where.path, '/test-devices?filterNode=a&filterNode=b')
+    openSheet()
+    fireEvent.submit(sheet()!.querySelector('form')!)
+    act(() => where.navigate(-1))
+    assert.equal(where.path, '/test-devices')
+  })
+
+  it('U8 changes nothing on Cancel, Close and Esc, asks nothing, and drafts from the address again', async () => {
+    const path = '/test-devices?filterLease=taken'
+    await open(six(), { path })
+    for (const leave of [
+      (): boolean => fireEvent.click(inSheet('Cancel')),
+      (): boolean => fireEvent.click(inSheet('Close')),
+      (): boolean =>
+        fireEvent.keyDown(document.querySelector('dialog[open]')!, {
+          key: 'Escape',
+        }),
+    ]) {
+      openSheet()
+      assert.deepEqual(group('Current lease'), [
+        'All 6',
+        'Free 3',
+        '*Taken 2',
+        'Unavailable 1',
+      ])
+      assert.equal(pick(/^a/).checked, false)
+      fireEvent.click(pick(/^a/))
+      fireEvent.click(inSheet(/^Free/))
+      leave()
+      assert.equal(document.querySelector('dialog') == null, true)
+      assert.equal(where.path, path)
+      focused(funnel())
+    }
+  })
+
+  it('U8 resets the draft and stays open, dimmed with nothing to reset', async () => {
+    const path = '/test-devices?filterLease=free&filterType=Fridge'
+    await open(six(), { path })
+    openSheet()
+    const reset = inSheet('Reset')
+    assert.equal(reset.classList.contains('m-formsheet__lead'), true)
+    assert.equal(dimmed(reset), false)
+    const fridge = pick(/^Fridge/)
+    fridge.focus()
+    fireEvent.click(fridge)
+    assert.equal(fridge.isConnected, true)
+    focused(fridge)
+    assert.equal(pick(/^Fridge/).checked, false)
+    fireEvent.click(fridge)
+    reset.focus()
+    fireEvent.click(reset)
+    focused(reset)
+    assert.equal(dimmed(reset), true)
+    assert.deepEqual(group('Type'), [
+      'Android device 3',
+      'Fridge 0',
+      'iOS device 2',
+      'tvOS device 1',
+    ])
+    assert.equal(primary(), 'Show 6 devices')
+    fireEvent.click(reset)
+    assert.equal(where.path, path)
+    fireEvent.submit(sheet()!.querySelector('form')!)
+    assert.equal(where.path, '/test-devices')
+    openSheet()
+    assert.equal(group('Type').includes('Fridge 0'), false, 'sorted anew')
+  })
+
+  it('U8 follows the devices while it is open: counts, the draft kept, a new node last', async () => {
+    const engine = six()
+    await open(engine)
+    openSheet()
+    fireEvent.click(pick(/^b/))
+    const kept = [...sheet()!.querySelectorAll('input')]
+    engine.devices = [
+      ...engine.devices.filter((each) => nodeOf(each) !== 'a'),
+      device('w1@aa', 'Chrome', { platform: 'web', kind: 'browser' }),
+    ]
+    /** Whether the new node's option was open when it was first drawn. */
+    let first: boolean | undefined
+    const observer = new MutationObserver(() => {
+      const joined = [
+        ...document.querySelectorAll('dialog .m-formsection .m-grow'),
+      ].at(-1)!
+      if (first == null && joined.querySelectorAll('input').length === 0)
+        first = joined.hasAttribute('data-open')
+    })
+    observer.observe(sheet()!, { subtree: true, childList: true })
+    engine.tell()
+    await until(() => primary() === 'Show 4 devices', 'the new count')
+    await frame()
+    await frame()
+    observer.disconnect()
+    assert.equal(first, false, 'it mounts closed')
+    assert.deepEqual(group('Node'), ['a 0', '*b 4', 'aa 1'])
+    assert.deepEqual(group('Type').at(-1), 'Web browser 0')
+    assert.equal(
+      kept.every((input) => input.isConnected),
+      true,
+    )
+    assert.equal(
+      [...sheet()!.querySelectorAll('.m-formsection .m-grow')].every((each) =>
+        each.hasAttribute('data-open'),
+      ),
+      true,
+    )
+  })
+})
+
 describe('A row that changes in place', () => {
   const free = (more: Partial<EngineDevice> = {}): Engine =>
     new Engine([device('p@a', 'Pixel', more), device('q@a', 'Quiet')])
