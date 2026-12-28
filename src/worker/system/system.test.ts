@@ -1450,8 +1450,9 @@ export async function use(ctx: Stage) {
         repository: repo.url,
         rules: [{ pattern: '*', mode: 'request' }],
       })
+      // Never low on disk: a Mac under its threshold removes the fake Xcodes.
       await c.master.master!.settings.set(admin, 'nodeTypes', {
-        'mac-xcode': {},
+        'mac-xcode': { diskThresholdGb: 0 },
       })
       // Each worker's background inventory reaches the master.
       await c.until(
@@ -1555,7 +1556,10 @@ export async function use(ctx: Stage) {
         )
         assert.equal(use(file).output.xcode.version, '26.0.1')
         await c.master.master!.settings.set(admin, 'nodeTypes', {
-          'mac-xcode': { software: { xcode: ['26.1'], xcodeDefault: '26.1' } },
+          'mac-xcode': {
+            diskThresholdGb: 0,
+            software: { xcode: ['26.1'], xcodeDefault: '26.1' },
+          },
         })
         const fallback = await run('macos', 'nofile')
         assert.equal(
@@ -1577,6 +1581,7 @@ export async function use(ctx: Stage) {
         )
         await c.master.master!.settings.set(admin, 'nodeTypes', {
           'mac-xcode': {
+            diskThresholdGb: 0,
             software: {
               xcode: ['26.1'],
               xcodeDefault: '26.1',
@@ -1662,7 +1667,10 @@ export async function use(ctx: Stage) {
       async () => {
         const master = c.master.master!
         await master.settings.set(admin, 'nodeTypes', {
-          'mac-xcode': { software: { xcode: ['26.1'], xcodeDefault: '26.1' } },
+          'mac-xcode': {
+            diskThresholdGb: 0,
+            software: { xcode: ['26.1'], xcodeDefault: '26.1' },
+          },
         })
         const waiting = await start('ondemand')
         await c.until(
@@ -1731,6 +1739,7 @@ export async function use(ctx: Stage) {
         const master = c.master.master!
         await master.settings.set(admin, 'nodeTypes', {
           'mac-xcode': {
+            diskThresholdGb: 0,
             software: {
               xcode: ['26.1'],
               xcodeDefault: '26.1',

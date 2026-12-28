@@ -1242,11 +1242,12 @@ export async function use(ctx: Stage) {
     it('U8.5 fails the stage with the installer log when an install fails', async () => {
       served.corrupt.add('/android/commandlinetools.zip')
       try {
+        // Never low on disk: a Mac under its threshold removes the fake Xcodes.
         await c.master.master!.settings.set(
           { role: 'admin', label: 'paul' },
           'nodeTypes',
           {
-            'mac-xcode': { androidLicensesAccepted: true },
+            'mac-xcode': { diskThresholdGb: 0, androidLicensesAccepted: true },
           },
         )
         const run = await runWith('android')
@@ -1280,7 +1281,7 @@ export async function use(ctx: Stage) {
       await c.master.master!.settings.set(
         { role: 'admin', label: 'paul' },
         'nodeTypes',
-        { 'mac-xcode': {} },
+        { 'mac-xcode': { diskThresholdGb: 0 } },
       )
       assert.equal(
         c.master.master!.settings.value('nodeTypes')!['mac-xcode'] != null,
