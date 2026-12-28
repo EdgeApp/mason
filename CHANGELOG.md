@@ -13,6 +13,7 @@
 - fixed: A pool machine whose VM has stopped or gone (its host restarted, say) no longer holds its pool's place, and its run no longer waits for it. Once it has had no link for two minutes and its provider says twice, a minute apart, that it is off or gone, its stages end as `interrupted` (`cancelled` after a cancel), and it is destroyed without a snapshot.
 - added: A pool can be labelled `tester`. One labelled `tester` and not `builder` runs no builds. NoMac and browser pools refuse the label.
 - changed: A pool's maximum is any whole number, where it was 50 at the most. NoMac pools and macOS VM pools stay at two. A VM host with no room still refuses a machine, and its stage goes to the next pool.
+- changed: A stage takes the lowest-priced matching pool, where it took the first one listed. Pools on VM hosts cost nothing and come first; equal prices go to the smaller machine. `GET /api/v2/cloud/pools` answers each pool's `priceHourly`.
 
 ## 2.14.1 (2026-12-26)
 

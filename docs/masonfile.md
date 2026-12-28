@@ -151,8 +151,9 @@ selectors (up to 8), tried in order, entry by entry:
 - Otherwise it takes a pool matching that entry, which starts one machine
   (or is already starting or waiting for one), and only then the next
   entry. The entry's pools are those of its type whose machines have its
-  `os`, `arch` and every one of its `labels`, tried in the order they are
-  configured. A pool that cannot start one now (its account gone, backing
+  `os`, `arch` and every one of its `labels`, tried from the lowest price per
+  hour: a VM host's pools cost nothing, so they come before paid ones, and
+  equal prices go to the smaller machine. A pool that cannot start one now (its account gone, backing
   off after errors, the budget spent) passes to the entry's next pool, then
   to the next entry. A pool full of machines passes to a later pool of the
   entry that can start one, and the stage waits on the full pool only when
@@ -250,9 +251,9 @@ until it has been idle for an hour:
   whose release has no tarball for the machine's platform, starts no
   machine and says why. Pools are added and edited on the Nodes page, where the region, size and image lists come from the
   provider. A master with no node labelled `setup` connected starts a machine
-  to run a run's setup from its first pool whose machines carry the label and
-  run Linux (else its first such pool, a Mac's), so a cluster can be cloud
-  machines alone.
+  to run a run's setup from a pool whose machines carry the label: the
+  lowest-priced first and the Macs' last, and past one that is full or cannot
+  start a machine to the next. So a cluster can be cloud machines alone.
 - The machine's first-boot data carries the one-time pairing secret; the
   master dials it, checks the secret, pins its key, and assigns stages. The
   provider's firewall admits the link port only from the master's public

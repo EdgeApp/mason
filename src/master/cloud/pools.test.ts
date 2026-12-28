@@ -3740,6 +3740,167 @@ describe('Pools matched to an entry by selector', () => {
     assert.deepEqual(only.created, [])
   })
 
+  const SIZES = {
+    small: { priceHourly: 0.018, cores: 1, memoryGb: 2, diskGb: 50 },
+    middle: { priceHourly: 0.0714, cores: 4, memoryGb: 8, diskGb: 160 },
+    large: { priceHourly: 0.2857, cores: 16, memoryGb: 32, diskGb: 640 },
+  }
+  const droplets = (
+    name: string,
+    size: string,
+    extra: Partial<UnitPool> = {},
+  ): UnitPool => ({
+    name,
+    type: 'cloud',
+    provider: 'digitalocean',
+    size,
+    ...extra,
+  })
+  const named = (u: UnitPools): string[] =>
+    u.pools.poolsFor('cloud').map((pool) => pool.name)
+
+  it('U4 a stage starts the lowest-priced matching pool, and a full one overflows to the next price', async () => {
+    const u = unitPools([
+      droplets('large', 'large'),
+      droplets('middle', 'middle'),
+      droplets('small', 'small'),
+    ])
+    u.sizes.set('do', SIZES)
+    // Before the prices are read, the order they are listed in.
+    assert.deepEqual(named(u), ['large', 'middle', 'small'])
+    await u.readPrices()
+    assert.deepEqual(named(u), ['small', 'middle', 'large'])
+    assert.deepEqual(
+      u.setting.pools.map((pool) => u.pools.priceOf(pool)),
+      [0.2857, 0.0714, 0.018],
+    )
+    const lines = [
+      '$ GET /api/v2/cloud/pools',
+      ...u.pools
+        .listing()
+        .map(
+          (pool) =>
+            `  ${pool.name}: $${pool.priceHourly} an hour, at most ${pool.maxNodes}`,
+        ),
+    ]
+    for (const expected of ['small', 'middle', 'large']) {
+      const answer = u.pools.demand('cloud')!
+      lines.push(
+        `$ a stage asks for a cloud node (${u.pools.machines().length} running)`,
+        `  ${answer.reason}`,
+      )
+      assert.equal(answer.pool, expected)
+      assert.equal(answer.reason, `Starting a ${expected} machine`)
+      u.machine(expected)
+    }
+    const full = u.pools.demand('cloud')!
+    lines.push(
+      '$ a stage asks for a cloud node (3 running)',
+      `  ${full.reason}`,
+    )
+    assert.equal(full.reason, 'The small pool is at its 1-machine limit')
+    assert.deepEqual(u.created, ['small', 'middle', 'large'])
+    if (process.env.MASON_PROOF_DIR != null)
+      writeFileSync(
+        path.join(process.env.MASON_PROOF_DIR, 'build-lowest-price.log'),
+        `${lines.join('\n')}\n`,
+      )
+  })
+
+  it('U4 a free pool comes before a paid one, larger or not; free ones go to the smaller; equal ones as listed', async () => {
+    const free = (name: string, cpus: number, memoryGb: number): UnitPool => ({
+      name,
+      type: 'cloud',
+      provider: 'proxmox',
+      cpus,
+      memoryGb,
+      diskGb: 100,
+    })
+    const u = unitPools([
+      droplets('small', 'small'),
+      free('big', 4, 18),
+      free('twin-a', 2, 4),
+      free('twin-b', 2, 4),
+      free('more-memory', 2, 8),
+    ])
+    u.sizes.set('do', SIZES)
+    await u.readPrices()
+    assert.deepEqual(named(u), [
+      'twin-a',
+      'twin-b',
+      'more-memory',
+      'big',
+      'small',
+    ])
+    assert.equal(u.pools.priceOf(u.setting.pools[1]!), 0)
+  })
+
+  it('U4 a dearer pool already starting a machine for the stage keeps it from starting a second', async () => {
+    const u = unitPools([
+      droplets('large', 'large'),
+      droplets('small', 'small'),
+    ])
+    u.sizes.set('do', SIZES)
+    await u.readPrices()
+    u.starting('large', 'job/build')
+    const answer = u.pools.demand('cloud', undefined, 'job/build')
+    assert.equal(answer?.pool, 'large')
+    assert.deepEqual(u.created, [])
+  })
+
+  it('U5 an account’s prices are one read an hour; a failed read keeps the last; a pool with none comes last', async () => {
+    const u = unitPools([
+      droplets('unknown', 'small', { account: 'other' }),
+      droplets('unsold', 'gone'),
+      droplets('large', 'large'),
+      droplets('small', 'small'),
+    ])
+    u.sizes.set('do', SIZES).set('other', new Error('The provider is away'))
+    await u.readPrices()
+    await u.readPrices()
+    assert.deepEqual(u.priceReads.sort(), ['do', 'other'])
+    assert.deepEqual(named(u), ['small', 'large', 'unknown', 'unsold'])
+    assert.equal('priceHourly' in u.pools.listing()[0]!, false)
+    // The failed one is asked again after five minutes, the other in an hour.
+    u.clock.now += 5 * 60_000
+    u.sizes.set('other', { small: { priceHourly: 0.01 } })
+    await u.readPrices()
+    assert.deepEqual(u.priceReads, ['do', 'other', 'other'])
+    assert.deepEqual(named(u), ['unknown', 'small', 'large', 'unsold'])
+    u.clock.now += 55 * 60_000
+    u.sizes.set('do', new Error('The provider is away'))
+    await u.readPrices()
+    assert.deepEqual(u.priceReads, ['do', 'other', 'other', 'do'])
+    assert.equal(u.pools.priceOf(u.setting.pools[3]!), 0.018)
+    // An account no pool uses is read no more, and forgotten.
+    u.setting.pools = u.setting.pools.slice(0, 1)
+    u.clock.now += 3_600_000
+    await u.readPrices()
+    assert.deepEqual(u.priceReads.slice(4), ['other'])
+  })
+
+  it('U5 a NoMac pool is priced by its offer and follows a Mac’s own', async () => {
+    const u = unitPools([
+      {
+        name: 'rented',
+        type: 'cloud',
+        provider: 'nomac',
+        size: 'standard',
+        account: 'nomac',
+      },
+      {
+        name: 'own',
+        type: 'cloud',
+        provider: 'tart',
+        image: 'macos-tahoe-base',
+      },
+    ])
+    u.sizes.set('nomac', { standard: { priceHourly: 0.8 } })
+    await u.readPrices()
+    assert.deepEqual(named(u), ['own', 'rented'])
+    assert.equal(u.pools.priceOf(u.setting.pools[0]!), 0.8)
+  })
+
   it('U1 a pool of 200 whose host is full waits out its refusal, and the stage takes the next pool', () => {
     const u = unitPools([
       { name: 'host', type: 'cloud', provider: 'proxmox', maxNodes: 200 },
@@ -3776,6 +3937,26 @@ describe('Pools matched to an entry by selector', () => {
     assert.equal(unitPools([]).pools.setupDemand(), undefined)
   })
 
+  it('U3.6 a setup pool with no room passes a setup on to the next: the cheapest first, a Mac last', () => {
+    const labels = ['setup']
+    const u = unitPools([
+      { name: 'mac', type: 'build', provider: 'nomac', labels },
+      { name: 'paid', type: 'cloud', provider: 'digitalocean', labels },
+      { name: 'host', type: 'linux', provider: 'proxmox', labels },
+    ])
+    u.backOff('host', 'The host is full')
+    const answer = u.pools.setupAnswer()
+    assert.equal(answer?.pool, 'paid')
+    assert.deepEqual(answer?.skipped, [
+      { pool: 'host', reason: 'The host is full' },
+    ])
+    assert.deepEqual(u.created, ['paid'])
+    const mac = unitPools(u.setting.pools)
+    mac.backOff('host', 'The host is full')
+    mac.backOff('paid', 'The account is at its limit')
+    assert.equal(mac.pools.setupAnswer()?.pool, 'mac')
+  })
+
   it('U3.7 each pool keeps its own budget, account, host, reconcile and limit reasons', () => {
     const two = (
       first: UnitPool,
@@ -3791,27 +3972,34 @@ describe('Pools matched to an entry by selector', () => {
       assert.deepEqual(u.created, ['pve-b'])
       return answer
     }
-    // A spent budget holds a cloud pool back, never a VM host's.
-    const budget = two(
-      { name: 'do-a', type: 'on-prem', provider: 'digitalocean' },
-      { monthlyBudget: 0 },
-    )
-    assert.deepEqual(skippedFor(budget).skipped, [
-      { pool: 'do-a', reason: 'The monthly cloud budget of $0 is spent' },
-    ])
-    const gone = two({
-      name: 'do-a',
-      type: 'on-prem',
-      provider: 'digitalocean',
-      account: 'gone',
-    })
-    assert.deepEqual(skippedFor(gone).skipped, [
-      {
+    // A spent budget holds a cloud pool back, never a VM host's, which is
+    // free and so asked first.
+    const paid = (
+      reason: string,
+      account = 'do',
+      monthlyBudget = 100,
+    ): void => {
+      const pool: UnitPool = {
+        name: 'do-a',
+        type: 'on-prem',
+        provider: 'digitalocean',
+        account,
+      }
+      assert.deepEqual(skippedFor(two(pool, { monthlyBudget })).skipped, [])
+      const alone = unitPools([pool], { monthlyBudget })
+      assert.deepEqual(alone.pools.demand('on-prem'), {
         pool: 'do-a',
-        reason:
-          "The do-a pool's cloud account gone is gone: add it on the Cloud page",
-      },
-    ])
+        reason,
+        serving: false,
+        skipped: [],
+      })
+      assert.deepEqual(alone.created, [])
+    }
+    paid('The monthly cloud budget of $0 is spent', 'do', 0)
+    paid(
+      "The do-a pool's cloud account gone is gone: add it on the Cloud page",
+      'gone',
+    )
     const offline = two({ name: 'pve-a', type: 'on-prem', provider: 'proxmox' })
     offline.offline.add('pve-a-host')
     assert.deepEqual(skippedFor(offline).skipped, [

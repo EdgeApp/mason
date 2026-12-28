@@ -191,6 +191,8 @@ export interface Pool {
   diskGb?: number
   /** A Proxmox pool's: each machine gets one of its node's public addresses. */
   publicIp?: boolean
+  /** What a machine of it costs, dollars an hour: 0 on a VM host; absent until the provider's price is read. */
+  priceHourly?: number
   /** A browser pool's browsers per machine, by set; absent for a build pool. */
   browsers?: BrowserCounts
   /** A browser pool's last probe record, once one of its machines has reported one. */
@@ -399,6 +401,7 @@ export const asPool = asObject<Pool>({
   memoryGb: asOptional(asNumber),
   diskGb: asOptional(asNumber),
   publicIp: asOptional(asBoolean),
+  priceHourly: asOptional(asNumber),
   browsers: asOptional(asBrowserCounts),
   browserProbe: asOptional(asPoolBrowserProbe),
   machines: asOptional(asArray(asPoolMachine), () => []),

@@ -120,6 +120,10 @@ describe('NoMac Macs', function () {
     assert.equal(await nomac.get('ses_none'), undefined)
     assert.deepEqual(await nomac.list(), [])
     assert.equal(await nomac.priceHourly(), 0.8)
+    assert.deepEqual(
+      [...(await nomac.sizeFacts())],
+      [['standard', { priceHourly: 0.8 }]],
+    )
   })
 
   it('U7.7 a failing setup is an error naming its exit code', async () => {

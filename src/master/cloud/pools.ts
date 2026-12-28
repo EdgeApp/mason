@@ -49,6 +49,7 @@ import {
   type CloudProvider,
   type MachineSpec,
   type ProviderMachine,
+  type SizeFacts,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
 import type { NodeSelector } from '../../../types/mason/index.js'
@@ -840,6 +841,16 @@ export interface PoolEvent {
   text: string
 }
 
+/** How often a paid account's prices are read, and how long after a read that failed. */
+const PRICES_MS = 3_600_000
+const PRICES_RETRY_MS = 5 * 60_000
+
+/** Ascending, with what is not known last. */
+const ascending = (a: number | undefined, b: number | undefined): number => {
+  const [x, y] = [a ?? Infinity, b ?? Infinity]
+  return x === y ? 0 : x < y ? -1 : 1
+}
+
 /** How long a ready machine is without a link before its provider is asked for it. */
 const UNLINKED_MS = 2 * 60_000
 /** How long between two asks for one machine. */
@@ -1186,6 +1197,11 @@ export class Pools {
     number,
     { since: number; asked?: number; stopped?: boolean }
   >()
+  /** Each paid account's sizes as last read, and when they are read next. */
+  private readonly prices = new Map<
+    string,
+    { next: number; sizes?: Map<string, SizeFacts>; failed?: string }
+  >()
   /**
    * The stage (`<job>/<stage>`) each machine was started for, by machine,
    * while it is made. Kept in memory: after a restart a machine still
@@ -1354,15 +1370,70 @@ export class Pools {
   }
 
   /**
-   * The pools whose machines match a node selector, in settings order: the
-   * same type, the system and architecture it names, and every label it
+   * Reads the prices of the paid accounts that pools use, one call each:
+   * when a pool first names the account, then each hour. A read that fails
+   * keeps the last prices and is tried again in five minutes.
+   */
+  private async readPrices(): Promise<void> {
+    const paid = new Set(
+      this.pools()
+        .filter((pool) => !onVmHost(pool))
+        .map((pool) => pool.account),
+    )
+    for (const account of this.prices.keys())
+      if (!paid.has(account)) this.prices.delete(account)
+    await Promise.all(
+      [...paid].map(async (account) => {
+        const known = this.prices.get(account)
+        const now = this.now()
+        if (known != null && now < known.next) return
+        const provider = this.providerOf(account)
+        if (provider?.sizeFacts == null) return
+        try {
+          const sizes = await provider.sizeFacts()
+          this.prices.set(account, { next: now + PRICES_MS, sizes })
+        } catch (error) {
+          const failed = `Cannot read the prices of account ${account}: ${(error as Error).message}`
+          if (failed !== known?.failed) this.log(failed)
+          this.prices.set(account, {
+            ...known,
+            next: now + PRICES_RETRY_MS,
+            failed,
+          })
+        }
+      }),
+    )
+  }
+
+  /** What a pool's machines cost an hour and are: nothing on a VM host; undefined until its account's prices are read. */
+  private factsOf(pool: PoolSetting): Partial<SizeFacts> {
+    if (!onVmHost(pool))
+      return this.prices.get(pool.account)?.sizes?.get(pool.size) ?? {}
+    return {
+      priceHourly: 0,
+      ...(pool.cpus == null ? {} : { cores: pool.cpus }),
+      ...(pool.memoryGb == null ? {} : { memoryGb: pool.memoryGb }),
+      ...(pool.diskGb == null ? {} : { diskGb: pool.diskGb }),
+    }
+  }
+
+  /** A pool's price per hour: 0 on a VM host, the provider's own for a paid pool, undefined until it is read. */
+  priceOf(pool: PoolSetting): number | undefined {
+    return this.factsOf(pool).priceHourly
+  }
+
+  /**
+   * The pools whose machines match a node selector, the lowest price first,
+   * then the fewest cores, the least memory and the least disk, then in
+   * settings order; one whose price is not known yet comes last. They are of
+   * the same type, the system and architecture it names, and every label it
    * names. A string names a type; `master`, or no type, matches no pool.
    * A pool labelled `tester` and not `builder` matches none.
    */
   poolsFor(entry: NodeSelector): PoolSetting[] {
     const on = typeof entry === 'string' ? { type: entry } : entry
     if (on.type == null || on.type === 'master') return []
-    return this.pools().filter((pool) => {
+    const matches = this.pools().filter((pool) => {
       // A browser pool's machines run no builds.
       if (isBrowserPool(pool) || pool.type !== on.type) return false
       if (
@@ -1380,6 +1451,22 @@ export class Pools {
         on.arch === poolMachineFacts(pool, this.hostArch(pool)).arch
       )
     })
+    return this.cheapestFirst(matches)
+  }
+
+  /** Pools by `poolsFor`'s order: the lowest price first. */
+  private cheapestFirst(pools: PoolSetting[]): PoolSetting[] {
+    if (pools.length < 2) return pools
+    return pools
+      .map((pool) => ({ pool, facts: this.factsOf(pool) }))
+      .sort(
+        ({ facts: a }, { facts: b }) =>
+          ascending(a.priceHourly, b.priceHourly) ||
+          ascending(a.cores, b.cores) ||
+          ascending(a.memoryGb, b.memoryGb) ||
+          ascending(a.diskGb, b.diskGb),
+      )
+      .map(({ pool }) => pool)
   }
 
   /**
@@ -2251,8 +2338,8 @@ export class Pools {
 
   /**
    * A job's setup when no node for setup is connected: a master whose only
-   * such nodes are cloud machines starts one from the first pool whose
-   * machines are labelled for setup.
+   * such nodes are cloud machines starts one from the cheapest pool whose
+   * machines are labelled for setup and that has room.
    */
   setupDemand(): string | undefined {
     return this.setupAnswer()?.reason
@@ -2260,14 +2347,18 @@ export class Pools {
 
   /** `setupDemand`'s pool and its whole answer, for setup's placement log. */
   setupAnswer(): PoolAnswer | undefined {
-    const pools = this.pools().filter(
-      (entry) => !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL),
+    const pools = this.cheapestFirst(
+      this.pools().filter(
+        (entry) => !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL),
+      ),
     )
     // A Linux machine is cheaper and quicker for a setup than a Mac: a
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
-    // its host's two macOS slots.
-    const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
-    return pool == null ? undefined : this.ask([pool])
+    // its host's two macOS slots. So the Macs come last, whatever they cost.
+    return this.ask([
+      ...pools.filter((entry) => !poolMakesMacs(entry)),
+      ...pools.filter(poolMakesMacs),
+    ])
   }
 
   /**
@@ -3410,6 +3501,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       }
       return
     }
+    // Before the spend, which is priced from the same answer.
+    await this.readPrices()
     await this.measure()
     await this.sweepStrays(cloud)
     await this.dropStopped(cloud)
@@ -3976,9 +4069,11 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
    * `address` stays the link address (`vm:<name>` on a VM host);
    * `publicAddress` is the public address a machine holds. A browser pool
    * carries its probe record while it is of the pool's image and size.
+   * `priceHourly` is absent until a paid pool's price is read.
    */
   listing(): Array<
     PoolSetting & {
+      priceHourly?: number
       browserProbe?: PoolBrowserProbe
       machines: PoolMachineAnswer[]
     }
@@ -3997,8 +4092,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       const browserProbe = isBrowserPool(pool)
         ? probeRecord(pool, probes.get(pool.name))
         : undefined
+      const priceHourly = this.priceOf(pool)
       return {
         ...pool,
+        ...(priceHourly == null ? {} : { priceHourly }),
         ...(browserProbe == null ? {} : { browserProbe }),
         machines: machines
           .filter((machine) => machine.pool === pool.name)

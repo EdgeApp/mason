@@ -1742,20 +1742,30 @@ stopped`, and the machine is destroyed without a snapshot. A machine that
 runs but has no link, and one whose host is offline, are left as they are.
 
 A type may have several pools. A stage's entry that finds no free node asks
-the pools matching it, in the order they are listed: the same `type`, the
+the pools matching it, the lowest price per hour first: the same `type`, the
 entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
 `macos` `arm64`, a Tart Linux image's `linux` `arm64`, a DigitalOcean
 droplet `linux` `x64`, and a Proxmox VM its node's architecture, `x64` until
-the node reports), and every one of the entry's `labels`. The first pool
+the node reports), and every one of the entry's `labels`. A pool on a VM
+host costs nothing, so it comes before a paid one. Equal prices go to the
+fewer cores, then the less memory, then the smaller disk, then the order the
+pools are listed in. A paid pool whose price the master has not read yet
+comes last. The first pool
 that starts or is starting a machine serves the stage; one that cannot
 start one now is passed over for the next. A pool labelled `tester` and not
 `builder` serves no stage's entry. A pool at its `maxNodes` limit
 is passed over too, for a later pool of the entry that can start a
-machine, and serves the stage only when none can: list a paid pool after a
-free one and the stage overflows to it whenever the free one is full. A
+machine, and serves the stage only when none can, so a stage overflows to a
+paid pool whenever the free ones are full. A
 later pool already starting a machine for this stage serves it before an
 earlier pool starts another, so one stage never starts machines in two
 pools; a machine starting for another stage holds no earlier pool back.
+
+A pool's answer has `priceHourly`, what one of its machines costs in dollars
+an hour: 0 on a VM host, DigitalOcean's price for its `size`, or NoMac's
+offer. The master reads a paid account's prices when a pool first uses it and
+then each hour, and keeps the last ones when a read fails; the field is
+absent until the first read.
 
 A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 `size` `<cpus>c-<memory>g-<disk>d` and its `cpus`, `memoryGb` and `diskGb`;
