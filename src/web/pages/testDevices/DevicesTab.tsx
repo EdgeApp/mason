@@ -7,9 +7,10 @@
 // with testDevices.lease leases a free device, releases and views their
 // own; testDevices.manage ends another's lease and retries a phone's
 // preparation. "Open node" opens a worker's own page through a device
-// ticket. The page's address filters the list (filter.ts); a device's lease
-// state (device.ts) decides its Current lease cell, its Lease button and its
-// lease filter alike. What changes on a showing row moves: rows grow in and
+// ticket. The page's address filters the list (filter.ts); the funnel's
+// sheet and the chips change it (DeviceFilter.tsx). A device's lease state
+// (device.ts) decides its Current lease cell, its Lease button and its lease
+// filter alike. What changes on a showing row moves: rows grow in and
 // collapse, and a cell's old content cross-fades with the new.
 import {
   memo,
@@ -68,7 +69,12 @@ import {
   typeOf,
   type LeaseState,
 } from './device.js'
-import { DeviceCount, FilterChips } from './DeviceFilter.js'
+import {
+  DeviceCount,
+  FilterChips,
+  FilterSheet,
+  Funnel,
+} from './DeviceFilter.js'
 import {
   activeCount,
   filterDevices,
@@ -913,8 +919,18 @@ export function DevicesTab(): JSX.Element {
   )
   const [params, setParams] = useSearchParams()
   const filter = useMemo(() => readFilter(params), [params])
-  const applyFilter = (next: DeviceFilter): void =>
-    setParams(writeFilter(params, next))
+  const [filtering, setFiltering] = useState(false)
+  const funnel = useRef<HTMLButtonElement>(null)
+  const applyFilter = (next: DeviceFilter): void => {
+    // The same filter again is no new page to go Back from.
+    if (filterKey(next) !== filterKey(filter))
+      setParams(writeFilter(params, next))
+  }
+  /** From a control the change takes away: the funnel, which stays, gets its focus. */
+  const applyFromPage = (next: DeviceFilter): void => {
+    funnel.current?.focus()
+    applyFilter(next)
+  }
   const holders = holdersOf(list)
   const names = useResource(
     holders.length === 0
@@ -1090,7 +1106,7 @@ export function DevicesTab(): JSX.Element {
         icon="filter_alt"
         title="No devices match"
         actions={
-          <Button variant="secondary" onClick={() => applyFilter(NO_FILTER)}>
+          <Button variant="secondary" onClick={() => applyFromPage(NO_FILTER)}>
             Show all devices
           </Button>
         }
@@ -1111,20 +1127,40 @@ export function DevicesTab(): JSX.Element {
         title="Devices"
         label="Devices"
         actions={
-          <DeviceCount
-            shown={rows.length}
-            total={shown.devices?.length}
-            filtered={filtered}
-          />
+          <div className="m-testdevices__tools">
+            <DeviceCount
+              shown={rows.length}
+              total={shown.devices?.length}
+              filtered={filtered}
+            />
+            <Funnel
+              ref={funnel}
+              active={activeCount(filter)}
+              disabled={
+                shown.devices == null || (list.length === 0 && !filtered)
+              }
+              onOpen={() => setFiltering(true)}
+            />
+          </div>
         }
       >
-        <FilterChips filter={filter} onChange={applyFilter} />
+        <FilterChips filter={filter} onChange={applyFromPage} />
         <Resize>
           <div key={key} className="m-swap">
             {body}
           </div>
         </Resize>
       </Card>
+      <FilterSheet
+        open={filtering}
+        devices={list}
+        filter={filter}
+        onApply={(next) => {
+          setFiltering(false)
+          applyFilter(next)
+        }}
+        onClose={() => setFiltering(false)}
+      />
       <LeaseSheet
         device={leasing}
         onClose={() => setLeasing(undefined)}

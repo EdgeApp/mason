@@ -1,4 +1,4 @@
-import type { JSX } from 'react'
+import type { JSX, RefObject } from 'react'
 import { useSlidingThumb } from '../hooks/useSlidingThumb.js'
 import { Count } from './Badge.js'
 
@@ -14,12 +14,15 @@ export function FilterPills({
   options,
   value,
   onChange,
+  chosenRef,
 }: {
   /** What the pills choose, for assistive tech ("Platform"). */
   label: string
   options: FilterOption[]
   value: string
   onChange: (key: string) => void
+  /** Holds the pressed pill, for a sheet that opens with focus on it. */
+  chosenRef?: RefObject<HTMLButtonElement | null>
 }): JSX.Element {
   const track = useSlidingThumb<HTMLDivElement>()
   return (
@@ -27,12 +30,13 @@ export function FilterPills({
       {options.map((option) => (
         <button
           key={option.key}
+          ref={option.key === value ? chosenRef : undefined}
           type="button"
           className="m-filter__opt"
           aria-pressed={option.key === value}
           onClick={() => onChange(option.key)}
         >
-          {option.label} <Count count={option.count} />
+          {option.label} <Count count={option.count} live />
         </button>
       ))}
     </div>

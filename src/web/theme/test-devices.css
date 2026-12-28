@@ -21,17 +21,36 @@
 .m-testdevices__prep { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2); padding-left: calc(2rem + var(--m-space-3)); }
 .m-testdevices__prep .m-status { white-space: normal; min-width: 0; overflow-wrap: anywhere; }
 .m-testdevices__address { display: inline-flex; align-items: center; gap: var(--m-space-2); font-variant-numeric: tabular-nums; }
-/* The card's header: the count pill keeps its place while the devices load, and sits beside the title down to a phone's width. */
+/* The card's header: the count pill keeps its place while the devices load, and sits with the funnel beside the title down to a phone's width. */
 .m-testdevices__shared > .m-card__header > .m-card__title { flex-basis: max-content; }
-.m-testdevices__count { display: inline-flex; min-height: 2rem; margin-left: auto; }
+.m-testdevices__tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--m-space-3); margin-left: auto; }
+.m-testdevices__count { display: inline-flex; min-height: 2rem; }
 .m-testdevices__pill { --h: 2rem; font-variant-numeric: tabular-nums; transition: background-color var(--m-dur-fast) var(--m-ease-stiff), color var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast) var(--m-ease-stiff); }
 /* The filters that are on: a row with the card's gutter, its padding and divider inside its Reveal. */
 .m-testdevices__chips { padding: var(--m-space-4) var(--m-space-6); border-bottom: 1px solid var(--m-border-subtle); }
 @container main (max-width: 37.49rem) { .m-testdevices__chips { padding-left: var(--m-space-5); padding-right: var(--m-space-5); } }
+/* The Filter devices sheet: three groups and no divider, so they stand further apart than other sheets' fields. */
+.m-testdevices__filter { --m-gap: var(--m-space-7); }
+.m-testdevices__filter .m-filter { align-self: flex-start; }
+/* The thumb eases to its end here; the shared curve passes it. */
+.m-testdevices__filter .m-filter[data-thumb]::before { transition-duration: var(--m-dur-fast); transition-timing-function: var(--m-ease-stiff); }
+/* An option carries the space under it inside its Reveal, so one that joins grows from nothing. */
+.m-testdevices__filter .m-formsection__grid { row-gap: 0; margin-bottom: calc(-1 * var(--m-space-4)); }
+.m-testdevices__option { padding-bottom: var(--m-space-4); }
+.m-formsheet:has(.m-testdevices__filter) > .m-formsheet__foot { flex-wrap: wrap; }
+.m-formsheet:has(.m-testdevices__filter) > .m-formsheet__foot .m-btn { white-space: nowrap; }
+@media (max-width: 46.49em) {
+  /* The four pills share the sheet's width; they scroll only when the text is too large for it. */
+  .m-testdevices__filter .m-filter { display: flex; flex-wrap: nowrap; gap: 0; align-self: stretch; overflow-x: auto; scrollbar-width: none; }
+  .m-testdevices__filter .m-filter__opt { flex: 1 0 auto; justify-content: center; padding: 0 6px; white-space: nowrap; }
+  .m-testdevices__filter .m-filter__opt:focus-visible { outline-offset: -2px; }
+  .m-formsheet:has(.m-testdevices__filter) > .m-formsheet__foot .m-btn { flex: 1 1 auto; padding-inline: var(--m-space-4); }
+}
 /* The table's columns have fixed widths, so no row's content moves another
    row's columns; Upcoming reservations takes what is left. Content wraps in
-   its cell, and a table narrower than its least width scrolls sideways. */
-.m-testdevices__table { table-layout: fixed; min-width: 53rem; }
+   its cell, and a table narrower than its least width scrolls sideways; its
+   hidden Actions header is placed in it, so the page does not scroll too. */
+.m-testdevices__table { table-layout: fixed; min-width: 53rem; position: relative; }
 .m-testdevices__table th { white-space: normal; }
 .m-testdevices__table td { overflow-wrap: anywhere; }
 .m-testdevices__col-device { width: 20%; }

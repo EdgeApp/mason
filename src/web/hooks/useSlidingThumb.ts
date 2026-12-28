@@ -132,18 +132,39 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
     place(options.find((option) => option.matches(CHOSEN)))
   }, [place])
 
+  /** What tells of a new size, and the options it watches beside the track. */
+  const sizes = useRef<ResizeObserver | null>(null)
+  const watched = useRef(new Set<HTMLElement>())
+  /** Watches the options the track has now. */
+  const watch = useCallback((): void => {
+    const observer = sizes.current
+    if (observer == null || track.current == null) return
+    const options = new Set(track.current.querySelectorAll<HTMLElement>(OPTION))
+    for (const option of watched.current)
+      if (!options.has(option)) observer.unobserve(option)
+    for (const option of options)
+      if (!watched.current.has(option)) observer.observe(option)
+    watched.current = options
+  }, [])
+
   // Any render of the owner may have chosen another option, or changed an
   // option's label (and so its width) without resizing the track.
-  useLayoutEffect(settle)
+  useLayoutEffect(() => {
+    settle()
+    watch()
+  })
 
   useEffect(() => {
     const element = track.current
     if (element == null) return
-    // The window narrowing moves the options, and so do fonts arriving; a
-    // track as wide as its column keeps its size when only its labels grow.
+    // The window narrowing moves the options, and so do fonts arriving. An
+    // option that widens on its own (a count easing to a new number) moves
+    // the ones after it, while a track as wide as its column keeps its size.
     const resized =
       typeof ResizeObserver === 'function' ? new ResizeObserver(settle) : null
     resized?.observe(element)
+    sizes.current = resized
+    watch()
     const fonts = typeof document === 'undefined' ? undefined : document.fonts
     fonts?.addEventListener('loadingdone', settle)
 
@@ -235,6 +256,8 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
     element.addEventListener('click', click, true)
     return (): void => {
       resized?.disconnect()
+      sizes.current = null
+      watched.current = new Set()
       fonts?.removeEventListener('loadingdone', settle)
       element.removeEventListener('pointerdown', down)
       element.removeEventListener('dragstart', drag)
@@ -243,7 +266,7 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
       element.removeEventListener('pointercancel', cancel)
       element.removeEventListener('click', click, true)
     }
-  }, [place, settle])
+  }, [place, settle, watch])
 
   return track
 }

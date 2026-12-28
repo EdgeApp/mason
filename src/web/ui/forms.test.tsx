@@ -337,6 +337,27 @@ function Editor({ draft }: { draft: string | null }): JSX.Element {
 }
 
 describe('The large sheet', () => {
+  it('U9 draws a section’s legend as an eyebrow, or as a headline when asked', () => {
+    render(
+      <>
+        <FormSection legend="Provider">fields</FormSection>
+        <FormSection legend="Type" headline>
+          fields
+        </FormSection>
+      </>,
+    )
+    assert.deepEqual(
+      [...document.querySelectorAll('legend')].map((legend) => [
+        legend.textContent,
+        legend.className,
+      ]),
+      [
+        ['Provider', 'm-t-eyebrow'],
+        ['Type', 'm-t-headline'],
+      ],
+    )
+  })
+
   it('draws sections and a collapsed disclosure, keeps a draft without its secrets, and restores it', async () => {
     const first = render(<Editor draft="method:google" />)
     assert.ok(document.querySelector('.m-largesheet'))

@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { useState, type JSX } from 'react'
 import { FilterPills } from '../ui/FilterPills.js'
-import { installResizeObserver } from '../test/setup.js'
+import { installResizeObserver, triggerResize } from '../test/setup.js'
 import { SliderTrack } from '../ui/SliderTrack.js'
 
 afterEach(() => {
@@ -331,28 +331,62 @@ describe('Slider pills', () => {
   })
 
   it('measures again when the track resizes', () => {
-    const observed: Array<() => void> = []
+    // The pills' counts have observers of their own; the track's is the thumb's.
+    const thumbs: Array<() => void> = []
     let disconnected = 0
     Object.assign(globalThis, {
       ResizeObserver: class {
-        constructor(changed: () => void) {
-          observed.push(changed)
+        private ofTrack = false
+        constructor(private readonly changed: () => void) {}
+        observe(target: Element): void {
+          if (!target.classList.contains('m-filter')) return
+          this.ofTrack = true
+          thumbs.push(this.changed)
         }
-        observe(): void {}
         disconnect(): void {
-          disconnected++
+          if (this.ofTrack) disconnected++
         }
       },
     })
     const { unmount } = render(<Pills changes={[]} />)
     const element = track()
-    assert.equal(observed.length, 1)
+    assert.equal(thumbs.length, 1)
     layOut(element)
     assert.equal(element.style.getPropertyValue('--thumb-w'), '0px')
-    observed[0]!()
+    thumbs[0]!()
     assert.equal(element.style.getPropertyValue('--thumb-w'), '96px')
     unmount()
     assert.equal(disconnected, 1)
+  })
+
+  it('U9 places the thumb again when an option changes size, one that joined later included', () => {
+    const seg = (names: string[]): JSX.Element => (
+      <SliderTrack className="m-seg" role="group" aria-label="Platform">
+        {names.map((name) => (
+          <button key={name} type="button" aria-pressed={name === 'iOS'}>
+            {name}
+          </button>
+        ))}
+      </SliderTrack>
+    )
+    const { rerender } = render(seg(['All', 'iOS']))
+    layOut(track())
+    const x = (): string => track().style.getPropertyValue('--thumb-x')
+    assert.equal(x(), '0px')
+    // The option before the chosen one widens: the track's own size stays.
+    const all = option(/^All/)
+    triggerResize(all, 30, 96)
+    assert.equal(x(), '104px')
+    rerender(seg(['Web', 'iOS']))
+    Object.defineProperty(option(/^iOS/), 'offsetLeft', {
+      configurable: true,
+      value: 150,
+    })
+    // One that left is watched no more; the one that joined is.
+    triggerResize(all, 30, 10)
+    assert.equal(x(), '104px')
+    triggerResize(option(/^Web/), 30, 146)
+    assert.equal(x(), '150px')
   })
 })
 
