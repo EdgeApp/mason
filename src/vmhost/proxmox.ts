@@ -280,6 +280,24 @@ export class ProxmoxApi {
   }
 }
 
+/** How many times one clone is asked for in all, by its requests and tasks. */
+const CLONE_ATTEMPTS = 4
+
+/**
+ * Whether a clone failed only for another one made at the same time: its ID
+ * was taken, or a lock on the source or the storage did not come in time.
+ * A clone under a new ID may then do.
+ */
+const lostClone = (error: unknown): boolean =>
+  /already exists|can't lock file|\block\b.*\btimeout\b/i.test(String(error))
+
+/** A clone as last asked for: its ID, its task and which attempt it is. */
+interface StartedClone {
+  vmid: number
+  task?: string
+  attempt: number
+}
+
 /** An API answer that is a task's ID. */
 const isTask = (data: unknown): data is string =>
   typeof data === 'string' && data.startsWith('UPID:')
@@ -763,6 +781,7 @@ export class ProxmoxHost {
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
     const replaces = options.replaces
+    const cloneForm = { name, pool: PROXMOX_POOL, full: 0 }
     // The token file is read under the lock: an address change or Set up
     // Proxmox ahead of this create rewrites it.
     const { clone, config, api, entry } = await this.lock.run(async () => {
@@ -816,26 +835,31 @@ export class ProxmoxHost {
           this.dropStarting(entry)
           throw error
         })
-      const started = await this.startClone(api, config, source.vmid, {
-        name,
-        pool: PROXMOX_POOL,
-        full: 0,
-      }).catch(async (error: unknown) => {
+      const started = await this.startClone(
+        api,
+        config,
+        source.vmid,
+        cloneForm,
+      ).catch(async (error: unknown) => {
         // The clone that did not start made nothing. A put-back that fails
         // leaves the VM aside, where destroy still finds it; the caller
         // needs the clone's failure.
+        const destroyed = this.startingFailed.has(entry)
         this.startingFailed.add(entry)
         this.dropStarting(entry)
-        if (replaces != null)
+        if (replaces != null && !destroyed)
           await this.putBack(replaces, name, snippet).catch(() => undefined)
         throw error
       })
       return { clone: { ...started, net }, config, api, entry }
     })
-    const vm = `/nodes/${config.node}/qemu/${clone.vmid}`
     try {
       try {
-        if (clone.task != null) await api.task(clone.task, 10 * 60_000)
+        await this.cloned(api, config, source.vmid, cloneForm, clone, {
+          timeoutMs: 10 * 60_000,
+          dropped: () => this.startingFailed.has(entry),
+        })
+        const vm = `/nodes/${config.node}/qemu/${clone.vmid}`
         // It holds the VM's secrets: only this worker's user and root read
         // it. Proxmox reads the snippet as root, so the helper writes it in
         // root's own directory, where no link of this user's can stand.
@@ -877,10 +901,12 @@ export class ProxmoxHost {
         // The VM goes back under its name only once its copy is gone: two
         // VMs under one name would leave find and destroy to whichever the
         // node lists first. A copy that stays keeps the name, and the VM
-        // stays aside, where destroy still finds it.
+        // stays aside, where destroy still finds it. So does the VM of a
+        // restore already marked by a destroy, which looks for it there last.
+        const destroyed = this.startingFailed.has(entry)
         this.startingFailed.add(entry)
         const gone = await this.removeOwn(clone.vmid, name).catch(() => false)
-        if (replaces != null && gone)
+        if (replaces != null && gone && !destroyed)
           await this.putBack(replaces, name, snippet).catch(() => undefined)
         throw error
       }
@@ -921,6 +947,8 @@ export class ProxmoxHost {
     return await this.lock.run(async () => {
       const found = await this.find(name)
       if (found != null) return found
+      // A restore between two attempts at its copy still needs it aside.
+      if (this.starting.has(name)) return undefined
       const aside = await this.find(asideName(name))
       if (aside == null) return undefined
       const { config, api } = this.setUp()
@@ -1100,8 +1128,9 @@ export class ProxmoxHost {
     config: ProxmoxConfig,
     from: number,
     form: Record<string, string | number | undefined>,
-  ): Promise<{ vmid: number; task?: string }> {
-    for (let attempt = 1; ; attempt++) {
+    first = 1,
+  ): Promise<StartedClone> {
+    for (let attempt = first; ; attempt++) {
       const vmid = Number(await api.get<string | number>('/cluster/nextid'))
       try {
         const data = await api.start(
@@ -1109,10 +1138,62 @@ export class ProxmoxHost {
           `/nodes/${config.node}/qemu/${from}/clone`,
           { newid: vmid, ...form },
         )
-        return { vmid, ...(isTask(data) ? { task: data } : {}) }
+        return { vmid, attempt, ...(isTask(data) ? { task: data } : {}) }
       } catch (error) {
-        if (attempt >= 3 || !/already exists/i.test(String(error))) throw error
+        if (attempt >= CLONE_ATTEMPTS || !lostClone(error)) throw error
       }
+    }
+  }
+
+  /**
+   * Waits for a started clone's task. Another node can take the same ID
+   * before either clone's config is written: both requests are accepted, and
+   * the loser fails here. Such a clone's leftover is removed, only under its
+   * own name, and it is made again under a new ID after a random wait, which
+   * keeps two nodes from asking together again. `clone` always names the
+   * clone last asked for, so the caller cleans up the right VM. The wait and
+   * the task run outside the host's lock. A create or restore destroyed
+   * between two attempts (`dropped`) is not made again, and one destroyed
+   * while its task ran fails once it ends, so the caller removes the clone.
+   */
+  private async cloned(
+    api: ProxmoxApiLike,
+    config: ProxmoxConfig,
+    from: number,
+    form: Record<string, string | number | undefined> & { name: string },
+    clone: StartedClone,
+    options: { timeoutMs: number; dropped?: () => boolean },
+  ): Promise<void> {
+    for (;;) {
+      try {
+        if (clone.task != null) await api.task(clone.task, options.timeoutMs)
+      } catch (error) {
+        if (clone.attempt >= CLONE_ATTEMPTS || !lostClone(error)) throw error
+        // Two VMs never hold one name: a leftover that stays ends it.
+        const gone = await this.removeOwn(clone.vmid, form.name, false).catch(
+          () => false,
+        )
+        if (!gone) throw error
+        await this.sleep(1000 + Math.random() * 4000)
+        await this.lock.run(async () => {
+          if (options.dropped?.() === true) throw error
+          const next = await this.startClone(
+            api,
+            config,
+            from,
+            form,
+            clone.attempt + 1,
+          )
+          clone.vmid = next.vmid
+          clone.task = next.task
+          clone.attempt = next.attempt
+        })
+        continue
+      }
+      // Its destroy may have looked for it before this clone was there.
+      if (options.dropped?.() === true)
+        throw new Error(`${form.name} was destroyed while it was made`)
+      return
     }
   }
 
@@ -1170,7 +1251,13 @@ export class ProxmoxHost {
 
   async get(name: string): Promise<VmState> {
     const vm = await this.recover(name)
-    if (vm == null) return { name, state: 'missing', os: 'linux' }
+    // One whose clone is being made again has no VM for a moment.
+    if (vm == null)
+      return {
+        name,
+        state: this.starting.has(name) ? 'stopped' : 'missing',
+        os: 'linux',
+      }
     if (vm.status !== 'running') return { name, state: 'stopped', os: 'linux' }
     const ip = await this.ip(vm.vmid)
     return {
@@ -1317,6 +1404,11 @@ export class ProxmoxHost {
    * addresses.
    */
   async destroy(name: string): Promise<boolean> {
+    // A clone that waits to be made again is not made after this, its last
+    // attempt's leftover there or not. Marked before anything is waited for:
+    // the next attempt may start while the VM is looked for.
+    const making = this.starting.get(name)
+    if (making != null) this.startingFailed.add(making)
     const vm = await this.find(name)
     let released = false
     if (vm != null)
@@ -1406,22 +1498,26 @@ export class ProxmoxHost {
     if (fromSnapshot || keep) {
       // The ID is taken and the copy started under the lock; the copy
       // itself, which can take an hour, runs outside it.
+      const form = {
+        name: snapshot,
+        pool: PROXMOX_POOL,
+        full: 1,
+        storage: config.storage,
+      }
       const started = await this.lock.run(
-        async () =>
-          await this.startClone(api, config, vm.vmid, {
-            name: snapshot,
-            pool: PROXMOX_POOL,
-            full: 1,
-            storage: config.storage,
-          }),
+        async () => await this.startClone(api, config, vm.vmid, form),
       )
-      target = started.vmid
       try {
-        if (started.task != null) await api.task(started.task, 60 * 60_000)
+        await this.cloned(api, config, vm.vmid, form, started, {
+          timeoutMs: 60 * 60_000,
+        })
       } catch (error) {
-        await this.removeOwn(target, snapshot, false).catch(() => undefined)
+        await this.removeOwn(started.vmid, snapshot, false).catch(
+          () => undefined,
+        )
         throw error
       }
+      target = started.vmid
       if (!keep) await this.remove(vm.vmid, name, false)
     }
     const made = `/nodes/${config.node}/qemu/${target}`

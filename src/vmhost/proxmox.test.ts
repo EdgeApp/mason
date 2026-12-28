@@ -1095,6 +1095,310 @@ describe('Proxmox VM host', () => {
     assert.ok([...fake.vms.values()].some((vm) => vm.name === 'mason-tm-m0-id'))
   })
 
+  /** Another node's VM takes the clone's ID while its task runs. */
+  const takenByAnother = (vmid: number): string => {
+    fake.vms.delete(vmid)
+    fake.add({ vmid, name: `theirs-${vmid}`, status: 'running' })
+    return `VM ${vmid} already exists on node 'pve3'`
+  }
+  /** The clone's task ends on the storage's lock, its VM half made. */
+  const lockTimeout = (): string =>
+    "clone failed: cfs-lock 'storage-local-zfs' error: got lock request timeout"
+  const clones = (): string[] =>
+    fake.calls.filter((call) => /^POST \S+\/clone /.test(call))
+  const cloneShape = {
+    image: '9000',
+    cpus: 1,
+    memoryGb: 1,
+    diskGb: 10,
+    userData: 'x',
+  }
+
+  it('U22 makes a clone again under a new ID when its task finds the ID taken, and leaves the other VM alone', async () => {
+    const waits: number[] = []
+    const proxmox = host({
+      sleep: async (ms): Promise<void> => {
+        waits.push(ms)
+      },
+    })
+    setUp()
+    fake.cloneTasks = [takenByAnother]
+    await proxmox.create({ name: 'mason-m0-taken', ...cloneShape })
+    const theirs = [...fake.vms.values()].find((vm) =>
+      vm.name.startsWith('theirs-'),
+    )!
+    const mine = [...fake.vms.values()].filter(
+      (vm) => vm.name === 'mason-m0-taken',
+    )
+    assert.equal(theirs.status, 'running')
+    assert.deepEqual(
+      mine.map((vm) => [vm.status, vm.memory]),
+      [['running', 1024]],
+    )
+    assert.notEqual(mine[0]!.vmid, theirs.vmid)
+    assert.equal(clones().length, 2)
+    assert.ok(waits.some((ms) => ms >= 1000 && ms <= 5000))
+    assert.equal(
+      fake.calls.some((call) =>
+        call.startsWith(`DELETE /nodes/${fake.node}/qemu/${theirs.vmid}`),
+      ),
+      false,
+    )
+  })
+
+  it('U22 makes a clone that lost a storage lock again once its leftover is gone, for a create, a restore and a snapshot’s copy', async () => {
+    const proxmox = host()
+    setUp()
+    const named = (name: string): string[] =>
+      [...fake.vms.values()]
+        .filter((vm) => vm.name === name)
+        .map((vm) => vm.status)
+    fake.cloneTasks = [lockTimeout]
+    await proxmox.create({ name: 'mason-tm-lock', ...cloneShape })
+    assert.deepEqual(named('mason-tm-lock'), ['running'])
+    await proxmox.stop('mason-tm-lock')
+    fake.cloneTasks = [lockTimeout, takenByAnother]
+    await proxmox.snapshot('mason-tm-lock', 'mason-tm-lock-s1', { keep: true })
+    assert.equal(named('mason-tm-lock-s1').length, 1)
+    fake.cloneTasks = [lockTimeout]
+    await proxmox.restore('mason-tm-lock', 'mason-tm-lock-s1')
+    assert.deepEqual(named('mason-tm-lock'), ['running'])
+    assert.equal(fake.vms.size, 8)
+  })
+
+  it('U22 gives up after four attempts, requests and tasks together, and at once on any other failure', async () => {
+    const proxmox = host()
+    setUp()
+    fake.cloneTasks = [lockTimeout, lockTimeout, lockTimeout, lockTimeout]
+    fake.takenIds = [9000]
+    await assert.rejects(
+      proxmox.create({ name: 'mason-m0-four', ...cloneShape }),
+      /got lock request timeout/,
+    )
+    assert.equal(clones().length, 4)
+    fake.cloneTasks = [(): string => 'zfs error: out of space']
+    await assert.rejects(
+      proxmox.create({ name: 'mason-m0-other', ...cloneShape }),
+      /out of space/,
+    )
+    assert.equal(clones().length, 5)
+    assert.equal(
+      [...fake.vms.values()].some((vm) => vm.name.startsWith('mason-m0-')),
+      false,
+    )
+    assert.deepEqual(
+      (await proxmox.ledger()).filter((vm) => vm.name.startsWith('mason-m0-')),
+      [],
+    )
+  })
+
+  it('U22 keeps a clone’s leftover it cannot remove as the only VM of its name, and makes no other', async () => {
+    const proxmox = host()
+    setUp()
+    fake.cloneTasks = [
+      (): string => {
+        fake.refuseNext.set('DELETE ', 'busy')
+        return lockTimeout()
+      },
+    ]
+    await assert.rejects(
+      proxmox.create({ name: 'mason-m0-stuck', ...cloneShape }),
+      /got lock request timeout/,
+    )
+    assert.equal(clones().length, 1)
+  })
+
+  it('U22 counts a clone between its attempts at its size, off the lock, and answers it as there', async () => {
+    let wake!: () => void
+    const waiting = new Promise<void>((resolve) => (wake = resolve))
+    let asleep!: () => void
+    const slept = new Promise<void>((resolve) => (asleep = resolve))
+    const proxmox = host({
+      sleep: async (): Promise<void> => {
+        asleep()
+        await waiting
+      },
+    })
+    setUp()
+    fake.cloneTasks = [lockTimeout]
+    const made = proxmox.create({
+      name: 'mason-m0-between',
+      ...cloneShape,
+      cpus: 3,
+    })
+    await slept
+    assert.equal(
+      (await proxmox.ledger()).find((vm) => vm.name === 'mason-m0-between')
+        ?.cpus,
+      3,
+    )
+    assert.equal((await proxmox.get('mason-m0-between')).state, 'stopped')
+    // Another create takes the lock meanwhile.
+    await proxmox.create({ name: 'mason-m0-beside', ...cloneShape })
+    wake()
+    await made
+    assert.equal((await proxmox.get('mason-m0-between')).state, 'running')
+  })
+
+  it('U22 a clone destroyed while its lost attempt’s VM is still there is not made again', async () => {
+    let destroyed: Promise<boolean> | undefined
+    const proxmox = host({
+      sleep: async (): Promise<void> => {
+        await destroyed
+      },
+    })
+    setUp()
+    fake.cloneTasks = [
+      (): string => {
+        // Destroy finds this attempt's VM, which the create then removes.
+        destroyed = proxmox.destroy('mason-m0-unwanted').catch(() => false)
+        return lockTimeout()
+      },
+    ]
+    await assert.rejects(
+      proxmox.create({ name: 'mason-m0-unwanted', ...cloneShape }),
+      /got lock request timeout/,
+    )
+    assert.equal(clones().length, 1)
+    assert.equal(
+      [...fake.vms.values()].some((vm) => vm.name === 'mason-m0-unwanted'),
+      false,
+    )
+  })
+
+  it('U22 a clone destroyed as its next attempt starts, or while that attempt’s task runs, leaves no VM', async () => {
+    const left = (name: string): boolean =>
+      [...fake.vms.values()].some((vm) => vm.name === name)
+    // The destroy is still looking for the VM as the wait between two ends.
+    let destroyed: Promise<boolean> | undefined
+    const between = host({
+      sleep: async (): Promise<void> => {
+        destroyed = between.destroy('mason-m0-between')
+      },
+    })
+    setUp()
+    fake.cloneTasks = [lockTimeout]
+    await assert.rejects(
+      between.create({ name: 'mason-m0-between', ...cloneShape }),
+      /got lock request timeout/,
+    )
+    await destroyed
+    assert.equal(left('mason-m0-between'), false)
+    assert.equal(clones().length, 1)
+    // The destroy comes while the clone's task runs, its VM not listed yet.
+    const during = host()
+    const find = during as unknown as {
+      find: (name: string) => Promise<unknown>
+    }
+    const real = find.find.bind(during)
+    fake.cloneTasks = [
+      (): undefined => {
+        find.find = async (): Promise<unknown> => undefined
+        destroyed = during.destroy('mason-m0-during')
+        find.find = real
+        return undefined
+      },
+    ]
+    await assert.rejects(
+      during.create({ name: 'mason-m0-during', ...cloneShape }),
+      /mason-m0-during was destroyed while it was made/,
+    )
+    await destroyed
+    assert.equal(left('mason-m0-during'), false)
+  })
+
+  it('U22 a restore between its attempts keeps its VM aside, and a destroy then ends it', async () => {
+    let wake!: () => void
+    let asleep!: () => void
+    let slept = new Promise<void>((resolve) => (asleep = resolve))
+    let waiting = new Promise<void>((resolve) => (wake = resolve))
+    const proxmox = host({
+      sleep: async (): Promise<void> => {
+        asleep()
+        await waiting
+      },
+    })
+    setUp()
+    await proxmox.create({ name: 'mason-tm-back', ...cloneShape })
+    await proxmox.stop('mason-tm-back')
+    await proxmox.snapshot('mason-tm-back', 'mason-tm-back-s1', { keep: true })
+    fake.cloneTasks = [lockTimeout]
+    const restored = proxmox.restore('mason-tm-back', 'mason-tm-back-s1')
+    await slept
+    assert.equal((await proxmox.get('mason-tm-back')).state, 'stopped')
+    assert.equal(
+      [...fake.vms.values()].some((vm) => vm.name === 'mason-tm-back'),
+      false,
+    )
+    wake()
+    await restored
+    assert.equal((await proxmox.get('mason-tm-back')).state, 'running')
+
+    slept = new Promise((resolve) => (asleep = resolve))
+    waiting = new Promise((resolve) => (wake = resolve))
+    fake.cloneTasks = [lockTimeout]
+    const again = proxmox.restore('mason-tm-back', 'mason-tm-back-s1')
+    const failed = assert.rejects(again, /got lock request timeout/)
+    await slept
+    await proxmox.destroy('mason-tm-back')
+    wake()
+    await failed
+    assert.deepEqual(
+      [...fake.vms.values()]
+        .map((vm) => vm.name)
+        .filter((name) => name.startsWith('mason-tm-back')),
+      ['mason-tm-back-s1'],
+    )
+  })
+
+  it('U22 a restore whose wait ends while a destroy is under way leaves no VM', async () => {
+    let wake!: () => void
+    let asleep!: () => void
+    const slept = new Promise<void>((resolve) => (asleep = resolve))
+    const waiting = new Promise<void>((resolve) => (wake = resolve))
+    /** The restore, once a destroy is under way. */
+    const during: { destroy?: Promise<unknown> } = {}
+    const proxmox = host({
+      sleep: async (): Promise<void> => {
+        asleep()
+        await waiting
+      },
+      helper: async (op, args): Promise<unknown> => {
+        const snippets = { paths: { snippets: path.join(dir, 'snippets') } }
+        if (op === 'proxmox.snippet.write')
+          return proxmoxSnippetWrite(args, snippets as HelperContext)
+        // The restore ends between the destroy's look for the VM and its
+        // look for the one set aside.
+        if (op === 'proxmox.snippet.remove') {
+          if (during.destroy != null) {
+            wake()
+            await during.destroy
+          }
+          return proxmoxSnippetRemove(args, snippets as HelperContext)
+        }
+        return fake.nodeInfo(info)
+      },
+    })
+    setUp()
+    await proxmox.create({ name: 'mason-tm-both', ...cloneShape })
+    await proxmox.stop('mason-tm-both')
+    await proxmox.snapshot('mason-tm-both', 'mason-tm-both-s1', { keep: true })
+    fake.cloneTasks = [lockTimeout]
+    const ended = assert.rejects(
+      proxmox.restore('mason-tm-both', 'mason-tm-both-s1'),
+      /got lock request timeout/,
+    )
+    await slept
+    during.destroy = ended
+    await proxmox.destroy('mason-tm-both')
+    assert.deepEqual(
+      [...fake.vms.values()]
+        .map((vm) => vm.name)
+        .filter((name) => name.startsWith('mason-tm-both')),
+      ['mason-tm-both-s1'],
+    )
+  })
+
   it('U5.28 restores a VM from its snapshot under its own name, size and user data', async () => {
     host()
     setUp()

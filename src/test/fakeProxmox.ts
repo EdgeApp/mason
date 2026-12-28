@@ -76,6 +76,8 @@ export class FakeProxmox {
   private servers: Server[] = []
   /** The next task of this kind ends with this status instead of OK. */
   failNext = new Map<string, string>()
+  /** What the next clones' tasks do, in order, before `failNext`: each answers how it fails, or nothing. */
+  cloneTasks: Array<(vmid: number) => string | undefined> = []
   /** The next call to a VM's route (`PUT /config`) fails with this error. */
   refuseNext = new Map<string, string>()
   /** A task's status is answered once this settles: a slow copy. */
@@ -358,6 +360,8 @@ export class FakeProxmox {
         ctime: 1_797_000_000 + newid,
         firewall: copyFirewall(source.firewall),
       })
+      const outcome = this.cloneTasks.shift()?.(newid)
+      if (outcome != null) this.failNext.set('qmclone', outcome)
       return { status: 200, data: this.newTask('qmclone') }
     }
     if (method === 'GET' && rest === '/config') {
