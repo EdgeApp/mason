@@ -874,12 +874,24 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-grow { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--m-dur-base) var(--m-ease-gentle); }
 .m-grow[data-open] { grid-template-rows: 1fr; }
 .m-grow__clip { min-height: 0; overflow: hidden; }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:only-child { margin: 0; }
-:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
+/* A Reveal whose content has a control at its edge: while open its clip
+   reaches a focus ring's 4 px past the content, and moves nothing. Closing
+   takes the reach away with the height, so no strip of content is left. */
+.m-grow--reach > .m-grow__clip { transition: padding var(--m-dur-base) var(--m-ease-gentle), margin var(--m-dur-base) var(--m-ease-gentle); }
+.m-grow--reach[data-open] > .m-grow__clip { padding: 4px; margin: -4px; }
+/* A table's row that grows in and out (RevealRow): its cells' contents are
+   in Reveals, and each cell's own height, padding and divider, goes with
+   them. The last row's divider is a width of 0, so a row that becomes the
+   last, or no longer is, eases its divider too. */
+.m-table .m-growrow > td { transition: padding var(--m-dur-base) var(--m-ease-gentle), border-bottom-width var(--m-dur-base) var(--m-ease-gentle); }
+.m-table .m-growrow:last-child > td { border-bottom: 0 solid var(--m-border-subtle); }
+.m-table .m-growrow:not([data-open]) > td { padding-top: 0; padding-bottom: 0; border-bottom-width: 0; }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:only-child { margin: 0; }
+:is(.m-stack, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
 .m-resize { transition: height var(--m-dur-base) var(--m-ease-gentle); }
 /* clip, not hidden: a clipping box that does not scroll keeps its flex minimum,
    so a flex column (a sheet's body) cannot shrink it below the height it is
@@ -914,6 +926,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
   .m-grow[data-open] > .m-grow__clip > .m-grow__pad, .m-resize > * { animation: m-fade-in 200ms ease-out; }
   .m-arrive { animation: m-fade-in 200ms ease-out; }
   .m-grow[data-leaving] { grid-template-rows: 1fr; }
+  /* A leaving table row keeps its height until its fade ends. */
+  .m-table .m-growrow:has(> td > .m-grow[data-leaving]) > td { padding-top: var(--m-space-4); padding-bottom: var(--m-space-4); }
   .m-grow[data-leaving] > .m-grow__clip > .m-grow__pad { animation: m-fade-out 200ms ease-out forwards; }
 }
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Release and End lease on the Test devices page's Devices tab no longer show an error after the lease has ended: they say so, and the table shows the device free at once.
+
 ## 2.14.1 (2026-12-26)
 
 - changed: A master, host or worker refuses a `mason` CLI only when the CLI is a major version behind. It used to refuse one more than one minor version behind, or of a newer major, so each minor release stopped the CLIs that had not been updated. `cli.oldest` in `GET /api/v2/node` is now the major's first version, `2.0.0` (EdgeApp/mason#135).

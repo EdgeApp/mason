@@ -14,7 +14,14 @@ import { Chip } from './Chip.js'
 import { cx } from './cx.js'
 import { resizeObservers, triggerResize } from '../test/setup.js'
 import { EmptyState } from './EmptyState.js'
-import { durationMs, Resize, Reveal, useLeaving } from './Grow.js'
+import {
+  durationMs,
+  KeyedGroup,
+  Resize,
+  Reveal,
+  RevealRow,
+  useLeaving,
+} from './Grow.js'
 import { Icon } from './Icon.js'
 import { glyph, icons } from './icons.js'
 import { isApple, Kbd, paletteShortcut } from './Kbd.js'
@@ -855,6 +862,17 @@ describe('Reveal', () => {
     assert.equal(closed, 3)
   })
 
+  it('takes a focus ring’s reach only when asked', () => {
+    const { rerender } = render(<Reveal open>row</Reveal>)
+    assert.equal(grow().className, 'm-grow')
+    rerender(
+      <Reveal open reach>
+        row
+      </Reveal>,
+    )
+    assert.equal(grow().className, 'm-grow m-grow--reach')
+  })
+
   it('opens again while it collapses, with its new children', () => {
     const { rerender } = render(draw(true))
     grow().style.transitionDuration = '220ms'
@@ -866,6 +884,128 @@ describe('Reveal', () => {
     // A late transitionend from the collapse does not close it.
     fireEvent.transitionEnd(grow(), { propertyName: 'grid-template-rows' })
     assert.equal(document.querySelector('.row')?.textContent, 'again')
+  })
+})
+
+describe('RevealRow', () => {
+  let closed = 0
+  const draw = (open: boolean): JSX.Element => (
+    <table>
+      <tbody>
+        <RevealRow
+          data-device="a"
+          open={open}
+          onClosed={() => {
+            closed += 1
+          }}
+          cells={[
+            { content: <strong>name</strong> },
+            { className: 'm-num', content: '3' },
+          ]}
+        />
+      </tbody>
+    </table>
+  )
+  const tr = (): HTMLElement => document.querySelector<HTMLElement>('tr')!
+  const reveals = (): HTMLElement[] => [
+    ...tr().querySelectorAll<HTMLElement>(':scope > td > .m-grow'),
+  ]
+
+  it('draws each cell’s content in a Reveal that shows a focus ring, and reports closed once', () => {
+    closed = 0
+    const { rerender } = render(draw(true))
+    assert.equal(tr().dataset.device, 'a')
+    assert.equal(tr().hasAttribute('data-open'), true)
+    assert.deepEqual(
+      [...tr().children].map((td) => [td.className, td.textContent]),
+      [
+        ['', 'name'],
+        ['m-num', '3'],
+      ],
+    )
+    assert.equal(reveals().length, 2)
+    for (const reveal of reveals()) {
+      assert.equal(reveal.className, 'm-grow m-grow--reach')
+      reveal.style.transitionDuration = '220ms'
+    }
+    rerender(draw(false))
+    assert.equal(tr().hasAttribute('data-open'), false)
+    assert.equal(tr().textContent, 'name3')
+    for (const reveal of reveals().reverse())
+      fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
+    assert.equal(closed, 1)
+    // Settled closed: a row with nothing in it.
+    assert.equal(tr().textContent, '')
+    assert.equal(tr().querySelector('strong') == null, true)
+  })
+
+  it('mounts closed without reporting it', () => {
+    closed = 0
+    render(draw(false))
+    assert.equal(closed, 0)
+    assert.equal(tr().textContent, '')
+  })
+})
+
+describe('KeyedGroup', () => {
+  const draw = (offered: string[]): JSX.Element => (
+    <>
+      <button type="button" id="outside">
+        outside
+      </button>
+      <KeyedGroup id={offered.join(' ')} className="m-row">
+        {offered.map((name) => (
+          <button key={name} type="button" data-action={name}>
+            {name}
+          </button>
+        ))}
+      </KeyedGroup>
+    </>
+  )
+  const box = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-resize')!
+  const control = (name: string): HTMLElement =>
+    box().querySelector<HTMLElement>(
+      `:scope > :not([data-ghost]) [data-action="${name}"]`,
+    )!
+  const focused = (): string | undefined =>
+    (document.activeElement as HTMLElement | null)?.textContent ?? undefined
+
+  it('swaps its one child when what it offers changes, keeps it when not, and is an empty child with nothing', () => {
+    const { rerender } = render(draw(['lease', 'commands']))
+    const first = box().firstElementChild
+    assert.equal(first?.className, 'm-row m-arrive')
+    rerender(draw(['lease', 'commands']))
+    assert.equal(box().firstElementChild === first, true)
+    rerender(draw([]))
+    assert.equal(box().children.length, 1)
+    assert.equal(box().firstElementChild === first, false)
+    assert.equal(box().firstElementChild?.childNodes.length, 0)
+    rerender(draw(['lease']))
+    assert.equal(box().children.length, 1)
+    assert.equal(box().textContent, 'lease')
+    cleanup()
+    render(<KeyedGroup id="plain">text</KeyedGroup>)
+    assert.equal(box().firstElementChild?.className, 'm-arrive')
+  })
+
+  it('moves focus from the old group to the control of the same name, else to the first, and leaves focus elsewhere alone', () => {
+    const { rerender } = render(draw(['lease', 'commands']))
+    control('commands').focus()
+    rerender(draw(['view', 'release', 'commands']))
+    assert.equal(document.activeElement === control('commands'), true)
+    control('release').focus()
+    rerender(draw(['lease', 'commands']))
+    assert.equal(document.activeElement === control('lease'), true)
+    document.getElementById('outside')!.focus()
+    rerender(draw(['commands']))
+    assert.equal(focused(), 'outside')
+    control('commands').focus()
+    rerender(draw([]))
+    assert.equal(document.activeElement === document.body, true)
+    // Nothing is remembered from a group that offered nothing.
+    rerender(draw(['lease']))
+    assert.equal(document.activeElement === document.body, true)
   })
 })
 
@@ -1359,6 +1499,39 @@ describe('Resize', () => {
       assert.equal(box().style.height, '200px')
       fireEvent.transitionEnd(box(), { propertyName: 'height' })
     }
+  })
+
+  it('follows a new width’s height at once, and eases to it only when already moving', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key}>
+          {key}
+        </div>
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    const content = document.querySelector('.a')!
+    act(() => triggerResize(content, 60, 300))
+    box().style.transitionDuration = '220ms'
+    // A narrower window wraps the text once more: no ease cuts its last line.
+    act(() => triggerResize(content, 80, 200))
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+    // New text at the same width eases from the height the window gave it.
+    act(() => triggerResize(content, 100, 200))
+    assert.equal(box().style.height, '100px')
+    // A window resized during that ease moves its end.
+    act(() => triggerResize(content, 120, 180))
+    assert.equal(box().style.height, '120px')
+    assert.equal(box().hasAttribute('data-resizing'), true)
+    fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    assert.equal(box().style.height, '')
+    // A swap eases whatever width its new content has.
+    rerender(draw('b'))
+    act(() => triggerResize(document.querySelector('.b')!, 40, 90))
+    assert.equal(box().style.height, '40px')
+    fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    assert.equal(box().style.height, '')
   })
 
   it('stays at auto with no transition, and stops observing when removed', () => {
