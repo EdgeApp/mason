@@ -333,7 +333,15 @@ describe('Backup coverage of the 1.x master schema', function () {
     let cloud: FakeCloud
     const spaces = new FakeSpaces()
     let bare: string
-    let clock = Date.now()
+    // The cases move the clock on by days and count the branch's commits, which
+    // the first backup of a month starts again from one. So a clock that would
+    // cross into a new month (UTC) on the way starts in that month.
+    const today = new Date()
+    const nextMonth = Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1)
+    let clock =
+      nextMonth - today.getTime() < 7 * 24 * 3_600_000
+        ? nextMonth + 3_600_000
+        : today.getTime()
     const TEAM = 'ABCDE12345'
     /** The master's backup timers, fired by hand on the fake clock. */
     interface Timer {
