@@ -5237,6 +5237,17 @@ one shows the first). Moving between tabs keeps the address's `device` and
   devices link to its own page ("Open node", through a
   [device ticket](#device-tickets)). With `audit.read` each row also links
   to its device's Test commands (`?tab=commands&device=<id>`).
+  The funnel in its header filters the devices by current lease, type and
+  node, and shows how many match each option. The filter is in the address:
+  `filterLease` (`free`, `taken` or `unavailable`; any other value is
+  ignored), and `filterType` and `filterNode`, once per value, a type as the
+  table shows it (`filterType=Android+device`). A device matches when it
+  passes every group that has a choice. **Taken** has a current lease,
+  whatever else is wrong with the device; **Free** can be leased here now;
+  **Unavailable** is every other device: offline, preparing, not ready,
+  busy, or a phone whose address has not been read. The tab does not offer
+  such a phone for lease; `POST …/leases` still leases it. Moving to
+  another tab drops the filter.
 - **Nodes** (master, `testDevices.manage`): the master's own engine and
   every node, each with its shared count, whether it applied its
   configuration (`Applied`, `Waiting for <node>`, or the node's error) and

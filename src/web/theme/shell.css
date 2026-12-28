@@ -30,6 +30,12 @@
 /* A count on an icon button (notifications). */
 .m-iconbadge { position: relative; }
 .m-iconbadge > .m-badge { position: absolute; top: 2px; right: 0; pointer-events: none; }
+/* The same count on the button's corner, clear of the glyph (the Devices
+   tab's filter). It stays mounted: it scales and fades out to that corner
+   while the button has no `data-on`, and in from it once it has. */
+.m-iconbadge--out > .m-icon { transition: color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-iconbadge--out > .m-badge { --h: 1.125rem; top: -7px; right: -9px; padding: 0 var(--m-space-2); font-size: 0.6875rem; opacity: 0; transform: scale(0); transform-origin: calc(100% - 9px) 7px; transition: opacity var(--m-dur-instant) var(--m-ease-exit), transform var(--m-dur-instant) var(--m-ease-exit); }
+.m-iconbadge--out[data-on] > .m-badge { opacity: 1; transform: none; transition: opacity var(--m-dur-fast) var(--m-ease-stiff), transform var(--m-dur-fast) var(--m-ease-stiff); }
 
 /* The sidebar's node pill and version chip, as the samples place them. */
 .m-sidebar__node { align-self: flex-start; margin: 0 var(--m-space-3); }

@@ -837,6 +837,91 @@ describe('Motion pieces', () => {
   })
 })
 
+describe('The Devices tab’s filter', () => {
+  const fast = 'var(--m-dur-fast) var(--m-ease-stiff)'
+
+  it('U9 fades every checkbox’s colours and its tick both ways, looking as before at rest, and leaves radios alone', () => {
+    const box = ".m-check input[type='checkbox']"
+    assert.equal(
+      value(box, 'transition'),
+      `background-color ${fast}, border-color ${fast}`,
+    )
+    const tick = `${box}::after`
+    assert.equal(value(tick, 'content'), "'\\e5ca'")
+    assert.equal(value(tick, 'color'), '#fff')
+    assert.equal(value(tick, 'font-size'), '0.875rem')
+    assert.equal(value(tick, 'opacity'), '0')
+    assert.equal(
+      value(tick, 'transition'),
+      `opacity ${fast}, transform ${fast}`,
+    )
+    assert.equal(value(`${box}:checked::after`, 'opacity'), '1')
+    assert.equal(value(`${box}:checked::after`, 'transform'), 'none')
+    for (const property of ['background', 'border-color'])
+      assert.equal(
+        value('.m-check input:checked', property),
+        'var(--m-accent)',
+        property,
+      )
+    for (const radio of [
+      '.m-check input',
+      ".m-check input[type='radio']",
+      ".m-check input[type='radio']:checked::after",
+    ])
+      assert.equal(value(radio, 'transition'), undefined, radio)
+  })
+
+  it('U9 eases the sheet’s thumb to its end, and leaves the shared thumb’s curve', () => {
+    const thumb = '.m-testdevices__filter .m-filter[data-thumb]::before'
+    assert.equal(value(thumb, 'transition-duration'), 'var(--m-dur-fast)')
+    assert.equal(
+      value(thumb, 'transition-timing-function'),
+      'var(--m-ease-stiff)',
+    )
+    const shared = 'var(--m-dur-slow) var(--m-ease-snappy)'
+    assert.equal(
+      value('.m-filter[data-thumb]::before', 'transition'),
+      `transform ${shared}, width ${shared}, height ${shared}`,
+    )
+  })
+
+  it('U9 stands the sheet’s groups apart, each option’s space inside its Reveal, the pills in one row on a phone', () => {
+    const form = '.m-testdevices__filter'
+    assert.equal(value(form, '--m-gap'), 'var(--m-space-7)')
+    assert.equal(value(`${form} .m-formsection__grid`, 'row-gap'), '0')
+    assert.equal(
+      value('.m-testdevices__option', 'padding-bottom'),
+      'var(--m-space-4)',
+    )
+    assert.equal(
+      declared(`${form} .m-filter`, 'flex-wrap', NARROW_MEDIA),
+      'nowrap',
+    )
+    assert.equal(declared(`${form} .m-filter`, 'gap', NARROW_MEDIA), '0')
+  })
+
+  it('U9 scales the funnel’s badge in from the button’s corner and out faster, the notifications’ badge as it was', () => {
+    const badge = '.m-iconbadge--out > .m-badge'
+    const on = '.m-iconbadge--out[data-on] > .m-badge'
+    assert.equal(value(badge, 'opacity'), '0')
+    assert.equal(value(badge, 'transform'), 'scale(0)')
+    assert.equal(value(on, 'opacity'), '1')
+    assert.equal(value(on, 'transform'), 'none')
+    const leave = 'var(--m-dur-instant) var(--m-ease-exit)'
+    assert.equal(
+      value(badge, 'transition'),
+      `opacity ${leave}, transform ${leave}`,
+    )
+    assert.equal(value(on, 'transition'), `opacity ${fast}, transform ${fast}`)
+    assert.equal(
+      value('.m-iconbadge--out > .m-icon', 'transition'),
+      `color ${fast}`,
+    )
+    assert.equal(value('.m-iconbadge > .m-badge', 'top'), '2px')
+    assert.equal(value('.m-iconbadge > .m-badge', 'transition'), undefined)
+  })
+})
+
 describe('The Devices tab’s table and cards', () => {
   const COARSE = '@media (pointer: coarse)'
 

@@ -324,6 +324,16 @@ function contentMoving(box: HTMLElement): boolean {
   })
 }
 
+/** Whether a box's own size on `axis` is in transition, or to begin one; true where the browser cannot say. */
+const isMoving = (box: HTMLElement, axis: Axis): boolean =>
+  typeof box.getAnimations !== 'function' ||
+  box
+    .getAnimations()
+    .some(
+      (animation) =>
+        (animation as Partial<CSSTransition>).transitionProperty === axis,
+    )
+
 /**
  * Keeps content a keyed swap just removed in `box`, drawn over the new
  * content where it was while it fades out, so the two cross-fade; it is
@@ -441,12 +451,17 @@ export function Resize({
       // where it is: either way the new size is written alone. From auto,
       // the old size is written and its style flushed (no layout), so the
       // transition starts from it.
+      const midMove = box.style[axis] !== '' && !locked
       if (box.style[axis] === '') {
         box.style[axis] = `${before}px`
         box.dataset.resizing = ''
         void getComputedStyle(box).transitionProperty
       }
       box.style[axis] = `${next}px`
+      // Sent back to the size it is still drawn at (a name that changed and
+      // changed back at once), the box has nowhere to move: the browser drops
+      // its transition, which then never ends.
+      if (midMove && !isMoving(box, axis)) settle()
     })
     observer.current = watching
     return (): void => {

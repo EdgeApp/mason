@@ -24,7 +24,12 @@ const LEASE = 'filterLease'
 const TYPE = 'filterType'
 const NODE = 'filterNode'
 
-const LEASE_CLASSES: readonly LeaseClass[] = ['free', 'taken', 'unavailable']
+/** The lease classes, in the order the filter offers them. */
+export const LEASE_CLASSES: readonly LeaseClass[] = [
+  'free',
+  'taken',
+  'unavailable',
+]
 
 /** A group's values in the address, once each, without empty ones. */
 const valuesOf = (params: URLSearchParams, name: string): string[] => [

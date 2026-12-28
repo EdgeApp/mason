@@ -701,6 +701,53 @@ function withClock(): {
 }
 
 describe('Platforms, stat tiles and filter pills', () => {
+  it('U9 keys a live badge’s and count’s number in a width Resize, and draws a plain one as text', () => {
+    const draw = (count: number, live: boolean): JSX.Element => (
+      <>
+        <Badge count={count} live={live} />
+        <Count count={count} live={live} />
+      </>
+    )
+    const { rerender } = render(draw(1284, false))
+    assert.equal(document.querySelector('.m-resize') == null, true)
+    rerender(draw(1284, true))
+    for (const kind of ['.m-badge', '.m-count']) {
+      const number = (): Element =>
+        document.querySelector(
+          `${kind} > .m-resize--width > .m-arrive:not([data-ghost])`,
+        )!
+      const before = number()
+      assert.equal(before.textContent, '1,284')
+      rerender(draw(1284, true))
+      assert.equal(number() === before, true, 'the same number stays')
+      rerender(draw(7, true))
+      assert.equal(number() === before, false, 'a new one swaps')
+      assert.equal(number().textContent, '7')
+      rerender(draw(1284, true))
+    }
+  })
+
+  it('U9 gives the pressed filter pill to chosenRef, whichever it is', async () => {
+    const { FilterPills } = await import('./FilterPills.js')
+    const chosen = { current: null as HTMLButtonElement | null }
+    const draw = (value: string): JSX.Element => (
+      <FilterPills
+        label="Platform"
+        value={value}
+        onChange={() => undefined}
+        chosenRef={chosen}
+        options={[
+          { key: 'all', label: 'All', count: 3 },
+          { key: 'ios', label: 'iOS', count: 2 },
+        ]}
+      />
+    )
+    const { rerender } = render(draw('all'))
+    assert.equal(chosen.current?.textContent, 'All 3')
+    rerender(draw('ios'))
+    assert.equal(chosen.current?.textContent, 'iOS 2')
+  })
+
   it('gives every platform one name, colour and glyph, and an unknown one its own name', async () => {
     const { platformLook } = await import('./platform.js')
     assert.deepEqual(platformLook('tvos'), {
@@ -1212,6 +1259,31 @@ describe('Resize', () => {
     assert.deepEqual(writes, ['60px', '120px'])
   })
 
+  it('lets go when it is sent back to the size it is still drawn at, whose transition the browser drops', () => {
+    const { rerender } = render(
+      <Resize>
+        <p>content</p>
+      </Resize>,
+    )
+    const content = screen.getByText('content')
+    act(() => triggerResize(content, 40))
+    let running: Array<Partial<CSSTransition>> = []
+    Object.assign(box(), { getAnimations: () => running })
+    box().style.transitionDuration = '220ms'
+    act(() => triggerResize(content, 20))
+    assert.equal(box().style.height, '20px')
+    // Still moving, to a new size: followed.
+    running = [{ transitionProperty: 'height', playState: 'running' }]
+    act(() => triggerResize(content, 30))
+    assert.equal(box().style.height, '30px')
+    // Back before a frame was drawn: no transition is left to end.
+    running = []
+    act(() => triggerResize(content, 40))
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
+    rerender(<Resize />)
+  })
+
   it('lets go of a swap whose new content is as tall as the old', () => {
     const draw = (key: string): JSX.Element => (
       <Resize>
@@ -1390,7 +1462,7 @@ describe('Resize', () => {
     act(() => triggerResize(document.querySelector('.a')!, 20, 48))
     box().style.transitionDuration = '220ms'
     const element = box() as HTMLElement & {
-      getAnimations: () => Animation[]
+      getAnimations: (options?: GetAnimationsOptions) => Animation[]
     }
     let layouts = 0
     element.getBoundingClientRect = (): DOMRect => {
@@ -1405,9 +1477,10 @@ describe('Resize', () => {
       },
     })
     let scans = 0
-    element.getAnimations = (): Animation[] => {
-      scans++
-      return []
+    element.getAnimations = (options): Animation[] => {
+      if (options?.subtree === true) scans++
+      // The box's own width, on its way.
+      return [{ transitionProperty: 'width' } as unknown as Animation]
     }
     const writes: string[] = []
     const style = element.style
@@ -1464,7 +1537,10 @@ describe('Resize', () => {
     const asked: Array<GetAnimationsOptions | undefined> = []
     element.getAnimations = (options): Animation[] => {
       asked.push(options)
-      return animations
+      // Asked for itself alone, the box is on its way too.
+      return options?.subtree === true
+        ? animations
+        : [moving('height', element)]
     }
     // A Reveal growing inside: each frame's height is followed at auto.
     for (const height of [70, 90, 140]) {
