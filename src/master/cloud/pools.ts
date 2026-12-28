@@ -80,6 +80,7 @@ import {
   type ChargedRow,
   type SpendSource,
 } from '../machines/spend.js'
+import { TESTER_SETTINGS } from './testerLimits.js'
 
 /**
  * When a tester pool's test machines are retired. A pool that serves none
@@ -97,13 +98,6 @@ export interface TesterSettings {
   testerSentKbps?: number
 }
 
-/** Each tester setting's range and default; `tenths` allows one decimal. */
-const TESTER_SETTINGS = {
-  testerIdleMinutes: { min: 10, max: 24 * 60, fallback: 30 },
-  testerMaxHours: { min: 1, max: 24 * 30, fallback: 8 },
-  testerCpuPercent: { min: 0.1, max: 100, fallback: 0.5, tenths: true },
-  testerSentKbps: { min: 2, max: 100_000, fallback: 2 },
-} as const
 const TESTER_FIELDS = Object.keys(TESTER_SETTINGS) as Array<
   keyof TesterSettings
 >

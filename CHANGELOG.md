@@ -8,7 +8,9 @@
 - changed: A test machine's `expiresAt` is the end of its pool's hours when that comes before the end of its TTL, once the machine is ready.
 - changed: The sidebar's Cluster section is Cloud, Nodes, Test devices and Logs. Pools, their spend and the month's budget are on the Cloud page, in a card for each cloud account and VM host; the Nodes page has the paired nodes, conditioners, permanent cloud nodes and node types, then the host and its storage.
 - changed: Labels are buttons, Builder, Tester and Setup, with a field for others, in the sheets for a pool, a paired node and a permanent cloud node.
+- added: A pool's sheet on the Cloud page sets when tester VMs retire (hours up, idle minutes, and the CPU and outbound bandwidth that count as idle) apart from when builder VMs do, and the pool's row says both.
 - added: Test devices' VMs tab shows each VM's CPU, load, memory, disk and bandwidth, and how long it has been idle. Each VM is a card in a window under 1280 px.
+- fixed: On the Cloud and Nodes pages, a sheet whose Create, Save, Pair or Remove is refused moves focus to the error and scrolls it into view. In a narrow window the error stayed out of sight below the fields.
 - fixed: On the Nodes page, Host storage shows a new Space, and that new builds go there, as soon as the host is given one. It kept showing the disk alone until the page was loaded again.
 
 ## 2.16.0 (2026-12-29)

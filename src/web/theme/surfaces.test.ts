@@ -722,6 +722,22 @@ describe('Motion pieces', () => {
     assert.equal(declared(`${grow}:only-child${pad}`, 'padding'), '0')
   })
 
+  it('keeps no row gap for a closed Reveal in a form section’s grid of rows', () => {
+    const rows = '.m-formsection__grid--rows'
+    const gap = 'var(--m-space-4)'
+    assert.equal(declared(rows, 'row-gap'), '0')
+    assert.equal(declared(rows, 'margin-top'), `calc(-1 * ${gap})`)
+    assert.equal(declared(`${rows} > :not(.m-grow)`, 'margin-top'), gap)
+    assert.equal(declared(`${rows} > .m-grow`, 'grid-column'), '1 / -1')
+    assert.equal(
+      declared(
+        `${rows} > .m-grow > .m-grow__clip > .m-grow__pad`,
+        'padding-top',
+      ),
+      gap,
+    )
+  })
+
   it('lays a how-to step’s body out the same inside a Resize', () => {
     for (const selector of [
       '.m-howto > li > div',

@@ -12,11 +12,9 @@ import {
   useCallback,
   useEffect,
   useId,
-  useRef,
   useState,
   type FormEvent,
   type JSX,
-  type RefObject,
 } from 'react'
 import { asUnknown } from 'cleaners'
 import {
@@ -40,11 +38,16 @@ import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
-import { Resize, Reveal } from '../../../ui/Grow.js'
+import { Resize, Reveal, SteadyGroup } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { useToast } from '../../../ui/Toast.js'
-import { Shifting, StatePill } from '../nodes/parts.js'
+import {
+  RevealedSubmitError,
+  Shifting,
+  StatePill,
+  useSubmit,
+} from '../nodes/parts.js'
 import { CloudProviders } from '../nodes/pools.js'
 
 export const PROVIDERS: Record<CloudProviderName, string> = {
@@ -356,37 +359,6 @@ export const KEY_HELP: Record<CloudProviderName, string> = {
   aws: 'The secret access key of an IAM user allowed devicefarm:* on the project, devicefarm:ListDevices and devicefarm:GetAccountSettings. It is kept in this master’s database and never shown again.',
 }
 
-/** Sends a sheet's request, keeping its refusal in the sheet with focus on it. */
-function useSend(): {
-  busy: boolean
-  failed: string | undefined
-  error: RefObject<HTMLParagraphElement | null>
-  clear: () => void
-  send: (request: () => Promise<void>) => Promise<void>
-} {
-  const [busy, setBusy] = useState(false)
-  const [failed, setFailed] = useState<string | undefined>()
-  const error = useRef<HTMLParagraphElement>(null)
-  return {
-    busy,
-    failed,
-    error,
-    clear: () => setFailed(undefined),
-    send: async (request): Promise<void> => {
-      setBusy(true)
-      setFailed(undefined)
-      try {
-        await request()
-      } catch (reason) {
-        setFailed((reason as Error).message)
-        setTimeout(() => error.current?.focus(), 0)
-      } finally {
-        setBusy(false)
-      }
-    },
-  }
-}
-
 /** Add account: the provider, a name and the API key. */
 function AddAccountSheet({
   open,
@@ -411,7 +383,7 @@ function AddAccountSheet({
     key?: string
     accessKeyId?: string
   }>({})
-  const sending = useSend()
+  const submit = useSubmit()
   const aws = provider === 'aws'
   const close = (): void => {
     setProvider('digitalocean')
@@ -421,10 +393,10 @@ function AddAccountSheet({
     setRegion('')
     setProject('')
     setErrors({})
-    sending.clear()
+    submit.clear()
     onClose()
   }
-  const submit = async (event: FormEvent): Promise<void> => {
+  const send = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
     const wrong = {
       ...(name.trim() === '' ? { name: 'Enter a name.' } : {}),
@@ -437,7 +409,7 @@ function AddAccountSheet({
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
-    await sending.send(async () => {
+    await submit.run(async () => {
       const added = await client.post(CLOUD_ACCOUNTS_PATH, asCloudAccountView, {
         body: {
           provider,
@@ -482,7 +454,7 @@ function AddAccountSheet({
             variant="primary"
             type="submit"
             form={formId}
-            busy={sending.busy}
+            busy={submit.busy}
           >
             Add account
           </Button>
@@ -494,7 +466,7 @@ function AddAccountSheet({
         name="cloud-account"
         className="m-stack"
         noValidate
-        onSubmit={(event) => void submit(event)}
+        onSubmit={(event) => void send(event)}
       >
         <SelectInput
           label="Provider"
@@ -507,74 +479,75 @@ function AddAccountSheet({
             { value: 'aws', label: 'Amazon Web Services' },
           ]}
         />
-        <TextInput
-          label="Name"
-          name="name"
-          value={name}
-          onChange={setName}
-          error={errors.name}
-          placeholder={PROVIDERS[provider]}
-          maxLength={80}
-          autoComplete="off"
-          required
-        />
-        {aws && (
+        {/* What the provider asks changes as one; the fields it keeps keep their text. */}
+        <SteadyGroup id={provider} className="m-swap">
           <TextInput
-            label="Access key ID"
-            name="accessKeyId"
-            value={accessKeyId}
-            onChange={setAccessKeyId}
-            error={errors.accessKeyId}
-            placeholder="AKIA…"
-            maxLength={20}
+            label="Name"
+            name="name"
+            value={name}
+            onChange={setName}
+            error={errors.name}
+            placeholder={PROVIDERS[provider]}
+            maxLength={80}
+            autoComplete="off"
+            required
+          />
+          {aws && (
+            <TextInput
+              label="Access key ID"
+              name="accessKeyId"
+              value={accessKeyId}
+              onChange={setAccessKeyId}
+              error={errors.accessKeyId}
+              placeholder="AKIA…"
+              maxLength={20}
+              autoComplete="off"
+              mono
+              verbatim
+              required
+            />
+          )}
+          <TextInput
+            label={aws ? 'Secret access key' : 'API key'}
+            name="key"
+            type="password"
+            value={key}
+            onChange={setKey}
+            error={errors.key}
+            help={KEY_HELP[provider]}
             autoComplete="off"
             mono
             verbatim
             required
           />
-        )}
-        <TextInput
-          label={aws ? 'Secret access key' : 'API key'}
-          name="key"
-          type="password"
-          value={key}
-          onChange={setKey}
-          error={errors.key}
-          help={KEY_HELP[provider]}
-          autoComplete="off"
-          mono
-          verbatim
-          required
-        />
-        {aws && (
-          <>
-            <TextInput
-              label="Region"
-              name="region"
-              value={region}
-              onChange={setRegion}
-              placeholder={AWS_DEFAULTS.region}
-              help="Stored for EC2 later; Device Farm runs in us-west-2."
-              maxLength={30}
-              autoComplete="off"
-              verbatim
-            />
-            <TextInput
-              label="Device Farm project"
-              name="deviceFarmProject"
-              value={project}
-              onChange={setProject}
-              placeholder={AWS_DEFAULTS.project}
-              help="A project name, made on first use, or a project ARN."
-              maxLength={256}
-              autoComplete="off"
-              verbatim
-            />
-          </>
-        )}
-        {sending.failed != null && (
-          <FormError ref={sending.error}>{sending.failed}</FormError>
-        )}
+          {aws && (
+            <>
+              <TextInput
+                label="Region"
+                name="region"
+                value={region}
+                onChange={setRegion}
+                placeholder={AWS_DEFAULTS.region}
+                help="Stored for EC2 later; Device Farm runs in us-west-2."
+                maxLength={30}
+                autoComplete="off"
+                verbatim
+              />
+              <TextInput
+                label="Device Farm project"
+                name="deviceFarmProject"
+                value={project}
+                onChange={setProject}
+                placeholder={AWS_DEFAULTS.project}
+                help="A project name, made on first use, or a project ARN."
+                maxLength={256}
+                autoComplete="off"
+                verbatim
+              />
+            </>
+          )}
+        </SteadyGroup>
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )
@@ -596,16 +569,16 @@ function ReplaceKeySheet({
   const [key, setKey] = useState('')
   const [accessKeyId, setAccessKeyId] = useState('')
   const [wrong, setWrong] = useState<string | undefined>()
-  const sending = useSend()
+  const submit = useSubmit()
   const aws = account?.provider === 'aws'
   const close = (): void => {
     setKey('')
     setAccessKeyId('')
     setWrong(undefined)
-    sending.clear()
+    submit.clear()
     onClose()
   }
-  const submit = async (event: FormEvent): Promise<void> => {
+  const send = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
     if (account == null) return
     if (key.trim() === '') {
@@ -613,7 +586,7 @@ function ReplaceKeySheet({
       return
     }
     setWrong(undefined)
-    await sending.send(async () => {
+    await submit.run(async () => {
       const replaced = await client.put(
         cloudAccountKeyPath(account.id),
         asCloudAccountView,
@@ -646,7 +619,7 @@ function ReplaceKeySheet({
             variant="primary"
             type="submit"
             form={formId}
-            busy={sending.busy}
+            busy={submit.busy}
           >
             Replace key
           </Button>
@@ -658,7 +631,7 @@ function ReplaceKeySheet({
         name="cloud-key"
         className="m-stack"
         noValidate
-        onSubmit={(event) => void submit(event)}
+        onSubmit={(event) => void send(event)}
       >
         {aws && (
           <TextInput
@@ -687,9 +660,7 @@ function ReplaceKeySheet({
           verbatim
           required
         />
-        {sending.failed != null && (
-          <FormError ref={sending.error}>{sending.failed}</FormError>
-        )}
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )

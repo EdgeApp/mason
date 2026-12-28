@@ -28,6 +28,7 @@ import {
   Reveal,
   RevealRow,
   showsEmpty,
+  SteadyGroup,
   useLeaving,
 } from './Grow.js'
 import { Icon } from './Icon.js'
@@ -1164,6 +1165,99 @@ describe('KeyedGroup', () => {
     // Nothing is remembered from a group that offered nothing.
     rerender(draw(['lease']))
     assert.equal(document.activeElement === document.body, true)
+  })
+})
+
+describe('SteadyGroup', () => {
+  const draw = (id: string, names: string[]): JSX.Element => (
+    <SteadyGroup id={id} className="m-swap">
+      {names.map((name) => (
+        <input key={name} id={name} name={name} defaultValue="linux" />
+      ))}
+      <select id="image" defaultValue="b">
+        <option>a</option>
+        <option>b</option>
+      </select>
+    </SteadyGroup>
+  )
+  const box = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-resize')!
+  const field = (name: string): HTMLInputElement =>
+    document.getElementById(name) as HTMLInputElement
+
+  it('keeps a field that stays as it changes: its focus, caret and typed text', () => {
+    const { rerender } = render(draw('one', ['name', 'type']))
+    const type = field('type')
+    type.focus()
+    fireEvent.change(type, { target: { value: 'half' } })
+    type.setSelectionRange(2, 2)
+    rerender(draw('two', ['type', 'cpus']))
+    assert.equal(field('type') === type, true)
+    assert.equal(document.activeElement === type, true)
+    assert.deepEqual([type.value, type.selectionStart], ['half', 2])
+    assert.equal(field('name') == null, true)
+    // With no fade to wait for, no picture of the old group is left.
+    assert.equal(box().children.length, 1)
+  })
+
+  it('fades a picture of the old group out over the new, held at its size, and fades in again each time', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    try {
+      const { rerender } = render(draw('one', ['name', 'type']))
+      const group = box().firstElementChild as HTMLElement
+      assert.equal(group.className, 'm-swap m-arrive')
+      act(() => triggerResize(group, 80))
+      box().style.transitionDuration = '220ms'
+      fireEvent.change(field('name'), { target: { value: 'typed' } })
+      // Drawn again with the same id, nothing moves.
+      rerender(draw('one', ['name', 'type']))
+      assert.equal(box().children.length, 1)
+      assert.equal(group.dataset.redrawn, undefined)
+      rerender(draw('two', ['type']))
+      assert.equal(box().firstElementChild === group, true)
+      assert.equal(group.dataset.redrawn, '')
+      assert.equal(box().style.height, '80px')
+      const picture = box().lastElementChild as HTMLElement
+      assert.equal(picture.dataset.ghost, '')
+      assert.equal(picture.dataset.redrawn, undefined)
+      assert.equal(picture.inert, true)
+      // As it was drawn, and answering for no field of the group's.
+      assert.deepEqual(
+        [...picture.querySelectorAll('input')].map((input) => input.value),
+        ['typed', 'linux'],
+      )
+      assert.equal(picture.querySelector('select')!.value, 'b')
+      assert.equal(picture.querySelector('[id], [name], [for]') == null, true)
+      act(() => triggerResize(group, 120))
+      assert.equal(box().style.height, '120px')
+      // A change on its way: the picture has no picture in it.
+      rerender(draw('three', ['type', 'cpus']))
+      assert.equal(group.dataset.redrawn, undefined)
+      assert.equal(box().querySelectorAll('[data-ghost]').length, 2)
+      assert.equal(
+        box().querySelectorAll('[data-ghost] [data-ghost]').length,
+        0,
+      )
+      for (const ghost of box().querySelectorAll('[data-ghost]'))
+        fireEvent.animationEnd(ghost)
+      assert.equal(box().children.length, 1)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('lets go when the new content is as tall as the old', () => {
+    const { rerender } = render(draw('one', ['name']))
+    const group = box().firstElementChild!
+    act(() => triggerResize(group, 80))
+    box().style.transitionDuration = '220ms'
+    rerender(draw('two', ['type']))
+    assert.equal(box().style.height, '80px')
+    act(() => triggerResize(group, 80))
+    assert.equal(box().style.height, '')
   })
 })
 

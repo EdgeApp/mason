@@ -12,8 +12,11 @@
 // cross-fade, and jsdom, which loads no styles). `useLeaving` keeps a list's
 // rows that left on screen until each one's `Reveal` has settled closed.
 // `RevealRow` is a table's row that does the same, and `KeyedGroup` a group of
-// controls that cross-fades as one when what it offers changes.
+// controls that cross-fades as one when what it offers changes; `SteadyGroup`
+// does so for fields, keeping each one that stays, and what is being typed.
 import {
+  Component,
+  createRef,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -443,10 +446,13 @@ export function Resize({
   children,
   className,
   axis = 'height',
+  before,
 }: {
   children?: ReactNode
   className?: string
   axis?: Axis
+  /** A picture of the content before this commit changed it in place: swapped as if it had been replaced. */
+  before?: RefObject<Element | null>
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
   const observer = useRef<ResizeObserver | null>(null)
@@ -545,9 +551,14 @@ export function Resize({
     const box = wrapper.current
     const watching = observer.current
     if (box == null || watching == null) return
-    const removed: Element[] = []
+    const picture = before?.current
+    const removed: Element[] = picture == null ? [] : [picture]
+    // Changed in place, it is observed anew: it reports its size, changed or not.
     for (const element of [...sizes.current.keys()])
-      if (element.parentElement !== box) {
+      if (picture != null && element.parentElement === box) {
+        watching.unobserve(element)
+        sizes.current.delete(element)
+      } else if (element.parentElement !== box) {
         watching.unobserve(element)
         sizes.current.delete(element)
         removed.push(element)
@@ -632,7 +643,8 @@ function Group({
  * `className` lays the controls out. The group is drawn with nothing to offer
  * too, so none to some is a swap like any other. Focus inside the old group
  * goes to the new group's control of the same `data-action`, else to its
- * first.
+ * first. For fields, use `SteadyGroup`: here each is drawn anew, and what is
+ * half typed in one is lost.
  */
 export function KeyedGroup({
   id,
@@ -665,4 +677,83 @@ export function KeyedGroup({
       </Group>
     </Resize>
   )
+}
+
+/**
+ * A picture of an element as it is drawn, to fade out over what it becomes:
+ * a copy with each select's choice (which a copy does not take), without the
+ * ids and names that would make it answer for the original's fields.
+ */
+function pictureOf(element: Element): Element {
+  const picture = element.cloneNode(true) as Element
+  const selects = element.querySelectorAll('select')
+  picture.querySelectorAll('select').forEach((select, n) => {
+    select.selectedIndex = selects[n]!.selectedIndex
+  })
+  for (const ghost of picture.querySelectorAll('[data-ghost]')) ghost.remove()
+  for (const named of picture.querySelectorAll('[id], [name], [for]'))
+    for (const name of ['id', 'name', 'for']) named.removeAttribute(name)
+  picture.removeAttribute('data-redrawn')
+  return picture
+}
+
+interface SteadyGroupProps {
+  id: string
+  className?: string
+  children?: ReactNode
+}
+
+/**
+ * A group of fields that changes as one, as a `KeyedGroup` does, but keeps
+ * the elements that stay: when `id`, which names what the group shows,
+ * changes, a picture of the old group fades out over the new one while the
+ * height eases, and the group fades in. A field that is there before and
+ * after is the same element, so focus, the caret and half-typed text stay in
+ * it. A class, since only one sees its elements before a commit changes them.
+ */
+export class SteadyGroup extends Component<
+  SteadyGroupProps,
+  { id: string; redrawn: boolean }
+> {
+  static getDerivedStateFromProps(
+    { id }: SteadyGroupProps,
+    was: { id: string; redrawn: boolean },
+  ): { id: string; redrawn: boolean } | null {
+    return id === was.id ? null : { id, redrawn: !was.redrawn }
+  }
+
+  private readonly group = createRef<HTMLDivElement>()
+  private readonly before: RefObject<Element | null> = { current: null }
+
+  constructor(props: SteadyGroupProps) {
+    super(props)
+    this.state = { id: props.id, redrawn: false }
+  }
+
+  getSnapshotBeforeUpdate(was: SteadyGroupProps): null {
+    if (was.id !== this.props.id && this.group.current != null)
+      this.before.current = pictureOf(this.group.current)
+    return null
+  }
+
+  componentDidUpdate(): void {
+    // The `Resize` inside has taken it.
+    this.before.current = null
+  }
+
+  render(): JSX.Element {
+    const { className, children } = this.props
+    return (
+      <Resize className="m-resize--group m-resize--steady" before={this.before}>
+        <div
+          ref={this.group}
+          className={cx(className, 'm-arrive')}
+          // Each change turns it on or off, which starts the fade-in again.
+          data-redrawn={this.state.redrawn ? '' : undefined}
+        >
+          {children}
+        </div>
+      </Resize>
+    )
+  }
 }

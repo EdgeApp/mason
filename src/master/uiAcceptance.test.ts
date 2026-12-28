@@ -5297,8 +5297,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const says = (name: string): string =>
         `(${row(name)}?.querySelector('${LINE}')?.textContent.replace(/\\s+/g, ' ').trim() ?? '')`
       const fits = 'document.documentElement.scrollWidth <= innerWidth'
-      const WORK =
-        '1 stage at a time · retire after 60 idle minutes or 24 hours'
+      const WORK = '1 stage at a time'
       // The prices arrive with the master's first read of them.
       await holds(
         wide,
@@ -7188,6 +7187,241 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       }
     } finally {
       used?.end()
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N21 a pool’s sheet sets when builders and testers retire apart: Tester grows its four fields in, and the row’s line says what was saved', async () => {
+    const rig = await testerRig(path.join(root, 'n21'))
+    const { c: n21 } = rig
+    const pages: Browser[] = []
+    try {
+      await cloudMonth(rig)
+      const POOLS = '/api/v2/cloud/pools'
+      /** The pool as the API answers it, its tester settings alone. */
+      const saved = async (): Promise<Json> => {
+        const pool = (
+          (await n21.api('GET', POOLS)).json as unknown as Json[]
+        ).find((entry) => entry.name === 'linux-cloud')!
+        return Object.fromEntries(
+          Object.entries(pool).filter(([key]) => key.startsWith('tester')),
+        )
+      }
+      const settings = {
+        testerIdleMinutes: 20,
+        testerMaxHours: 8,
+        testerCpuPercent: 0.5,
+        testerSentKbps: 2,
+      }
+      const put = await n21.api('PUT', `${POOLS}/linux-cloud`, {
+        type: 'linux',
+        account: 'do',
+        region: 'nyc3',
+        size: 's-4vcpu-8gb',
+        image: 'ubuntu-24-04-x64',
+        labels: ['builder'],
+        maxNodes: 3,
+      })
+      assert.equal(put.status, 200, put.text)
+      assert.deepEqual(await saved(), {})
+      trust(n21.master)
+      const signedIn = async (name: string, size: string): Promise<Browser> => {
+        const page = await browser(name, n21.master, size, { scale: 2 })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/cloud')
+        await holds(page, `${row('linux-cloud')} != null`, 'the pool')
+        return page
+      }
+      const settle = async (): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      const row = (name: string): string =>
+        `document.querySelector('[data-pool="${name}"]')`
+      const line = `[...${row('linux-cloud')}.querySelectorAll('.m-resize > .m-list__sub.m-swap')].find((e) => e.textContent.startsWith('retire '))`
+      const SHEET = '.m-largesheet'
+      const HOURS = 'Retire tester VM after hours up'
+      const IDLE = 'Retire tester VM after idle minutes'
+      const CPU = 'CPU below (%)'
+      const SENT = 'Outbound bandwidth below (kbps)'
+      const BUILDERS = [
+        'Retire builder VM after idle minutes',
+        'Retire builder VM after hours up',
+      ]
+      /** The label of a field in the sheet, by its words without the required mark. */
+      const label = (words: string): string =>
+        `[...document.querySelectorAll('${SHEET} label')].find((e) => e.textContent.trim().startsWith(${JSON.stringify(words)}))`
+      const input = (words: string): string =>
+        `document.getElementById(${label(words)}?.htmlFor)`
+      const type = async (
+        page: Browser,
+        words: string,
+        text: string,
+      ): Promise<void> => {
+        const id = await value(page, `${label(words)}.htmlFor`)
+        await fill(page, `[id="${id}"]`, text)
+      }
+      const openSheet = async (page: Browser): Promise<void> => {
+        await page.script(
+          `${row('linux-cloud')}.scrollIntoView({ block: 'center' }); ${row('linux-cloud')}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
+        )
+        await holds(page, `${label(BUILDERS[0]!)} != null`, 'the sheet')
+        await settle()
+      }
+      /** The testers' Reveal: the outer of the two their fields are in. */
+      const testers = `${input(HOURS)}?.closest('.m-grow')`
+      const inView = async (page: Browser, words: string): Promise<void> => {
+        await page.script(`${label(words)}.scrollIntoView({ block: 'start' })`)
+        await settle()
+      }
+      const sampled = async (page: Browser): Promise<N14Frame[]> => {
+        await holds(page, 'window.masonN14.done === true', 'the frames')
+        return JSON.parse(
+          await value(page, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+      }
+      const log: string[] = []
+      const BUILD = 'retire builders after 60 idle minutes or 24 hours'
+
+      // 1. A build pool's two fields speak of builder VMs.
+      const wide = await signedIn('mason-n21', '1440x900')
+      await holds(wide, `${line}?.textContent === '${BUILD}'`, 'its line')
+      await openSheet(wide)
+      for (const words of BUILDERS)
+        assert.equal(await value(wide, `${input(words)} != null`), 'true')
+      for (const words of [HOURS, IDLE, CPU, SENT])
+        assert.equal(await value(wide, `${label(words)} == null`), 'true')
+
+      // 2. Tester on: its fields grow in, the hours as wide as those below.
+      await inView(wide, BUILDERS[0]!)
+      await wide.command('startRecording', 'n21-pool-idle')
+      await settle()
+      // Closed, the fields are not drawn: their height reads 0.
+      const reads = {
+        testers: `${testers}?.getBoundingClientRect().height ?? 0`,
+        form: `document.querySelector('${SHEET} form').getBoundingClientRect().height`,
+      }
+      await wide.script(n14SampleScript(reads, 1500))
+      await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+      await press(wide, 'Tester', SHEET)
+      const grows = await sampled(wide)
+      for (const key of Object.keys(reads)) {
+        const move = n14MovesSmoothly(grows, key)
+        assert(move.to > move.from, `${key} grows`)
+        log.push(
+          `${key}: ${move.from} → ${move.to} px, ${move.between} between`,
+        )
+      }
+      log.push(...frameLog('Tester on: its fields grow in', grows, []))
+      assert.deepEqual(
+        JSON.parse(
+          await value(
+            wide,
+            `JSON.stringify([${[HOURS, IDLE, CPU, SENT].map((words) => `${input(words)}.value`).join(', ')}])`,
+          ),
+        ),
+        ['8', '30', '0.5', '2'],
+      )
+      const width = async (words: string): Promise<string> =>
+        await value(wide, `${input(words)}.getBoundingClientRect().width`)
+      assert.equal(await width(HOURS), await width(IDLE))
+      assert.equal(await width(IDLE), await width(BUILDERS[0]!))
+      await inView(wide, HOURS)
+      await wide.shot('pool-sheet-idle-after.png')
+
+      // 3. Out of its range, a field says what it takes.
+      await type(wide, IDLE, '9')
+      await press(wide, 'Save', SHEET)
+      await holds(
+        wide,
+        `[...document.querySelectorAll('${SHEET} [role=alert]')].some((e) => e.textContent.includes('A whole number from 10 to 1440.')) && ${input(IDLE)}.getAttribute('aria-invalid') === 'true'`,
+        'the idle minutes’ error',
+      )
+      assert.equal(
+        await value(
+          wide,
+          `document.querySelector('${SHEET}').textContent.includes('10–1440')`,
+        ),
+        'true',
+      )
+      assert.deepEqual(await saved(), {}, 'nothing saved')
+
+      // 4. Saved: the row's line fades to say both, pushing the row below.
+      await type(wide, IDLE, '20')
+      const TESTS = 'retire testers after 20 idle minutes or 8 hours'
+      await wide.script(
+        n14SampleScript(
+          {
+            opacity: `100 * getComputedStyle(${line}).opacity`,
+            both: `${line}.textContent.includes('retire testers') ? 1 : 0`,
+            below: `${row('web-browsers')}.getBoundingClientRect().top - ${row('linux-cloud')}.getBoundingClientRect().top`,
+          },
+          4000,
+        ),
+      )
+      await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+      await press(wide, 'Save', SHEET)
+      await sheetGone(wide)
+      await holds(
+        wide,
+        `${line}?.textContent === '${BUILD} · ${TESTS}'`,
+        'the line saying both',
+      )
+      const fades = await sampled(wide)
+      log.push(...frameLog('Saved: the line fades to say both', fades, []))
+      const at = fades.findIndex((frame) => frame.both === 1)
+      assert(at > 0, 'the line changed while it was sampled')
+      assert(
+        fades.slice(at).some((f) => f.opacity! > 0 && f.opacity! < 100) &&
+          fades.at(-1)!.opacity === 100,
+        'the new line fades in',
+      )
+      n14MovesSmoothly(fades, 'below')
+      assert.deepEqual(await saved(), settings)
+      await settle()
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await settle()
+      await wide.shot('pool-row-idle-after.png')
+
+      // 5. On a phone, and with large text, nothing scrolls sideways.
+      const narrow = await signedIn('mason-n21-narrow', '390x844')
+      /** What scrolls sideways: the page, or a scrolling part of the sheet. */
+      const sideways = `[document.documentElement, ...document.querySelectorAll('${SHEET} *')].filter((e) => (e === document.documentElement || ['auto', 'scroll'].includes(getComputedStyle(e).overflowX)) && e.scrollWidth > e.clientWidth).map((e) => e.className || e.tagName).join(', ')`
+      assert.equal(await value(narrow, sideways), '', 'the narrow row')
+      await openSheet(narrow)
+      await inView(narrow, HOURS)
+      assert.equal(await value(narrow, sideways), '', 'the narrow sheet')
+      await narrow.shot('n21-narrow.png')
+      await narrow.script("document.documentElement.style.fontSize = '200%'")
+      await inView(narrow, HOURS)
+      assert.equal(await value(narrow, sideways), '', 'the large text')
+      await narrow.shot('n21-narrow-200.png')
+
+      // 6. Tester off: the fields collapse, and saving forgets the values.
+      await openSheet(wide)
+      assert.equal(await value(wide, `${input(IDLE)}.value`), '20')
+      await inView(wide, BUILDERS[0]!)
+      await wide.script(n14SampleScript(reads, 1500))
+      await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+      await press(wide, 'Tester', SHEET)
+      const falls = await sampled(wide)
+      for (const key of Object.keys(reads)) {
+        const move = n14MovesSmoothly(falls, key)
+        assert(move.to < move.from, `${key} collapses`)
+      }
+      log.push(...frameLog('Tester off: its fields collapse', falls, []))
+      await press(wide, 'Save', SHEET)
+      await sheetGone(wide)
+      await holds(wide, `${line}?.textContent === '${BUILD}'`, 'its line again')
+      await settle()
+      await wide.command('stopRecording')
+      keepRecording('n21-pool-idle', 'pool-idle-motion.mp4')
+      assert.deepEqual(await saved(), {})
+      writeFileSync(path.join(root, 'n21-frames.log'), log.join('\n'))
+    } finally {
       for (const page of pages) await page.close()
       await rig.close()
     }

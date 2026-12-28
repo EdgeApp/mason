@@ -29,7 +29,7 @@ import { CopyField } from '../../../ui/CopyField.js'
 import { openerOf } from '../../../ui/Dialog.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
 import { cx } from '../../../ui/cx.js'
-import { durationMs, Resize, Reveal } from '../../../ui/Grow.js'
+import { durationMs, Resize, Reveal, SteadyGroup } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
@@ -239,17 +239,6 @@ export function RevealedSubmitError({
         <FormError ref={submit.error}>{submit.failed}</FormError>
       )}
     </Reveal>
-  )
-}
-
-/** A submit's failure under the fields, if any. */
-export function SubmitError({
-  submit,
-}: {
-  submit: Submit
-}): JSX.Element | null {
-  return submit.failed == null ? null : (
-    <FormError ref={submit.error}>{submit.failed}</FormError>
   )
 }
 
@@ -716,7 +705,53 @@ export function CatalogFailure({
   )
 }
 
-/** Region, size and image: selects from the catalog, text fields without one. */
+/**
+ * One of `MachineFields`: a text field until the catalog has its options,
+ * then a select. What is being typed is not taken away: a text field that
+ * has focus as they arrive becomes a select once it is left.
+ */
+function CatalogField({
+  help,
+  options,
+  ...field
+}: {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  placeholder?: string
+  help?: string | undefined
+  /** None until the catalog is read. */
+  options: Array<{ value: string; label: string }> | undefined
+}): JSX.Element {
+  const [typing, setTyping] = useState(false)
+  const select = options != null && !typing
+  return (
+    <SteadyGroup
+      id={`${select ? 'select' : 'text'} ${help ?? ''}`}
+      className="m-swap"
+    >
+      <div
+        onFocus={() => setTyping(!select)}
+        onBlur={(event) => {
+          // A window left with the field in use still holds it.
+          if (document.activeElement !== event.target) setTyping(false)
+        }}
+      >
+        {select ? (
+          <SelectInput {...field} options={keeping(field.value, options)} />
+        ) : (
+          <TextInput {...field} help={help} required mono verbatim />
+        )}
+      </div>
+    </SteadyGroup>
+  )
+}
+
+/**
+ * Region, size and image: selects from the catalog, text fields without one.
+ * Each field cross-fades in its own place as the catalog arrives, so the
+ * fields after them move with their heights.
+ */
 export function MachineFields({
   catalog,
   value,
@@ -733,82 +768,47 @@ export function MachineFields({
     (next: string): void =>
       onChange({ ...value, [field]: next })
   const data = catalog.data
-  if (data == null)
-    return (
-      <>
-        <TextInput
-          label="Region"
-          value={value.region}
-          onChange={set('region')}
-          required
-          mono
-          verbatim
-          placeholder="sfo3"
-          {...(catalog.loading ? { help: 'Reading the regions…' } : {})}
-        />
-        <TextInput
-          label="Size"
-          value={value.size}
-          onChange={set('size')}
-          required
-          mono
-          verbatim
-          placeholder="s-2vcpu-4gb"
-        />
-        <TextInput
-          label={imageLabel}
-          value={value.image}
-          onChange={set('image')}
-          required
-          mono
-          verbatim
-        />
-      </>
-    )
-  // Sizes the region offers, and the one chosen.
-  const sizes = data.sizes.filter(
-    (size) =>
-      size.slug === value.size ||
-      size.regions.length === 0 ||
-      size.regions.includes(value.region),
-  )
   return (
     <>
-      <SelectInput
+      <CatalogField
         label="Region"
         value={value.region}
         onChange={set('region')}
-        options={keeping(
-          value.region,
-          data.regions.map((region) => ({
-            value: region.slug,
-            label: `${region.name} (${region.slug})`,
-          })),
-        )}
+        placeholder="sfo3"
+        help={
+          data == null && catalog.loading ? 'Reading the regions…' : undefined
+        }
+        options={data?.regions.map((region) => ({
+          value: region.slug,
+          label: `${region.name} (${region.slug})`,
+        }))}
       />
-      <SelectInput
+      <CatalogField
         label="Size"
         value={value.size}
         onChange={set('size')}
-        options={keeping(
-          value.size,
-          sizes.map((size) => ({
+        placeholder="s-2vcpu-4gb"
+        // Sizes the region offers, and the one chosen.
+        options={data?.sizes
+          .filter(
+            (size) =>
+              size.slug === value.size ||
+              size.regions.length === 0 ||
+              size.regions.includes(value.region),
+          )
+          .map((size) => ({
             value: size.slug,
             label: `${size.slug} · ${size.description} · $${size.priceMonthly}/month`,
-          })),
-        )}
+          }))}
       />
-      <SelectInput
+      <CatalogField
         label={imageLabel}
         value={value.image}
         onChange={set('image')}
-        options={keeping(
-          value.image,
-          data.images.map((image) => ({
-            value: image.slug,
-            label: image.name,
-          })),
-        )}
+        options={data?.images.map((image) => ({
+          value: image.slug,
+          label: image.name,
+        }))}
       />
     </>
   )

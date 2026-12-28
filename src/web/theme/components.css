@@ -835,6 +835,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-formsection { display: flex; flex-direction: column; gap: var(--m-space-4); border: 0; margin: 0; padding: 0; }
 .m-formsection > legend { padding: 0; margin-bottom: var(--m-space-3); }
 .m-formsection__grid { display: grid; gap: var(--m-space-4) var(--m-space-5); grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+/* Columns are kept when empty, so a field alone in its row is as wide as those in the grids beside it. */
+.m-formsection__grid--fill { grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); }
 @media (max-width: 46.49em) { .m-largesheet { width: 100%; height: 100dvh; border-radius: 0; border: 0; } }
 
 /* Text-file editor: the largest sheet, a full-height mono editor. */
@@ -932,6 +934,15 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 :is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
 :is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child { margin: 0; }
 :is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
+/* A form section's grid with Reveals between its fields: each is a row of its
+   own, and the row gap goes with the children, so a closed one leaves none.
+   The fields after it fill the end of the row it follows, unless a note
+   stands among them. */
+.m-formsection__grid--rows { row-gap: 0; margin-top: calc(-1 * var(--m-space-4)); }
+.m-formsection__grid--rows:not(:has(> p)) { grid-auto-flow: row dense; }
+.m-formsection__grid--rows > :not(.m-grow) { margin-top: var(--m-space-4); }
+.m-formsection__grid--rows > .m-grow { grid-column: 1 / -1; }
+.m-formsection__grid--rows > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-space-4); }
 .m-resize { transition: height var(--m-dur-base) var(--m-ease-gentle); }
 /* clip, not hidden: a clipping box that does not scroll keeps its flex minimum,
    so a flex column (a sheet's body) cannot shrink it below the height it is
@@ -946,6 +957,11 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 /* Block-level: in a line, an empty group would still be a line high. */
 .m-resize--group > .m-btngroup { display: flex; }
 .m-card__header > .m-resize--group > [data-ghost] { inset: 0 0 auto auto; width: max-content; }
+/* A group changed in place (SteadyGroup) fades in again: turning the attribute
+   on or off changes the animation's name, never what it draws. Its fields may
+   move at once, unseen, so the page's scroll position holds to none of them. */
+.m-resize > [data-redrawn] { animation-name: m-fade-back; }
+.m-resize--steady { overflow-anchor: none; }
 /* A keyed swap's old content stays where it was while it fades out over the
    new content's fade-in; it leaves faster than the new content enters. */
 .m-resize:has(> [data-ghost]) { position: relative; }

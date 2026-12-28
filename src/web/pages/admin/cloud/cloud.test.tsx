@@ -661,6 +661,74 @@ describe('Cloud', () => {
     assert.equal(screen.queryByText('No cloud accounts yet.'), null)
   })
 
+  it('eases what a sheet shows: another provider’s fields as one group that keeps what is typed, a refusal in a Reveal with focus on it', async () => {
+    const refused = { status: 503, body: { error: 'The provider is away' } }
+    openAdmin('/cloud', {
+      [ACCOUNTS]: [doAccount()],
+      [`POST ${ACCOUNTS}`]: refused,
+      [`PUT ${ACCOUNTS}/do-main/key`]: refused,
+    })
+    const refusal = async (sheet: HTMLElement, name: string): Promise<void> => {
+      const button = within(sheet).getByRole('button', { name })
+      button.focus()
+      fireEvent.click(button)
+      const error = await within(sheet).findByText('The provider is away')
+      const reveal = revealOf(error)
+      assert(reveal.matches('.m-grow--reach[data-open]'))
+      await until(
+        () => document.activeElement === error.closest('.m-field__error'),
+        'the error focused',
+      )
+    }
+    fireEvent.click(await screen.findByRole('button', { name: 'Add account' }))
+    const adding = await screen.findByRole('dialog', {
+      name: 'Add a cloud account',
+    })
+    const name = within(adding).getByLabelText('Name') as HTMLInputElement
+    fireEvent.change(name, { target: { value: 'Farm' } })
+    fireEvent.change(within(adding).getByLabelText('API key'), {
+      target: { value: 'typed' },
+    })
+    fireEvent.change(within(adding).getByLabelText('Provider'), {
+      target: { value: 'aws' },
+    })
+    const group = name.closest('.m-resize--steady')!
+    for (const label of [
+      'Access key ID',
+      'Secret access key',
+      'Region',
+      'Device Farm project',
+    ])
+      assert(group.contains(within(adding).getByLabelText(label)), label)
+    assert.equal(within(adding).getByLabelText('Name'), name)
+    assert.equal(
+      (within(adding).getByLabelText('Secret access key') as HTMLInputElement)
+        .value,
+      'typed',
+    )
+    fireEvent.change(within(adding).getByLabelText('Provider'), {
+      target: { value: 'nomac' },
+    })
+    await refusal(adding, 'Add account')
+    fireEvent.click(within(adding).getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Discard',
+      }),
+    )
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Replace the key of DigitalOcean' }),
+    )
+    const replacing = await screen.findByRole('dialog', {
+      name: 'Replace the key of DigitalOcean',
+    })
+    fireEvent.change(within(replacing).getByLabelText('New API key'), {
+      target: { value: 'dop_v1_new' },
+    })
+    await refusal(replacing, 'Replace key')
+  })
+
   it('asks before closing an add sheet with changes', async () => {
     openAdmin('/cloud', { [ACCOUNTS]: [] })
     fireEvent.click(await screen.findByRole('button', { name: 'Add account' }))
