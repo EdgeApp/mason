@@ -16,7 +16,12 @@ import {
   type CloudAccountView,
   type CloudCatalog,
 } from '../../../../shared/api/cloud.js'
-import type { CloudMachine } from '../../../../shared/api/nodes.js'
+import {
+  BUILDER_LABEL,
+  SETUP_LABEL,
+  TESTER_LABEL,
+  type CloudMachine,
+} from '../../../../shared/api/nodes.js'
 import { useResource, type Resource } from '../../../hooks/useResource.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
@@ -28,6 +33,7 @@ import { durationMs, Resize, Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
+import { ToggleGroup } from '../../../ui/ToggleGroup.js'
 
 /** Who may do what on the page, from the session's permissions. */
 export interface Allowed {
@@ -256,6 +262,166 @@ export const listOf = (text: string): string[] => [
       .filter((item) => item !== ''),
   ),
 ]
+
+/** The labels Mason itself reads, in the order they are sent, and what each does. */
+const FIXED_LABELS = [
+  { value: BUILDER_LABEL, label: 'Builder', does: 'Builder takes builds.' },
+  { value: TESTER_LABEL, label: 'Tester', does: 'Tester serves test VMs.' },
+  { value: SETUP_LABEL, label: 'Setup', does: 'Setup runs setup stages.' },
+] as const
+
+const NO_NOMAC_TESTS = 'NoMac Macs cannot serve test VMs.'
+
+/** What is labelled: only a pool may serve test VMs, and a NoMac one may not. */
+export type LabelKind = 'pool' | 'nomac' | 'node'
+
+const offeredTo = (kind: LabelKind): Array<(typeof FIXED_LABELS)[number]> =>
+  FIXED_LABELS.filter(({ value }) => kind === 'pool' || value !== TESTER_LABEL)
+
+/** The Labels fields: the buttons turned on, and Other labels as typed. */
+export interface Labelled {
+  on: string[]
+  other: string
+}
+
+/** A list of labels as the fields show it. */
+export const labelledAs = (
+  labels: readonly string[],
+  kind: LabelKind,
+): Labelled => {
+  const fixed: string[] = offeredTo(kind).map(({ value }) => value)
+  return {
+    on: fixed.filter((label) => labels.includes(label)),
+    other: labels.filter((label) => !fixed.includes(label)).join(', '),
+  }
+}
+
+/** The labels the fields hold, as they are sent: builder, tester, setup, then the others as typed. */
+export const labelsOf = ({ on, other }: Labelled): string[] => {
+  const all = [...new Set([...on, ...listOf(other)])]
+  const fixed: string[] = FIXED_LABELS.map(({ value }) => value)
+  return [
+    ...fixed.filter((label) => all.includes(label)),
+    ...all.filter((label) => !fixed.includes(label)),
+  ]
+}
+
+/** Whether two lists hold the same labels, in any order. */
+export const sameLabels = (
+  one: readonly string[],
+  other: readonly string[],
+): boolean =>
+  JSON.stringify([...new Set(one)].sort()) ===
+  JSON.stringify([...new Set(other)].sort())
+
+/** Whether two states of a sheet's form say the same: its labels in any order, the rest as it is. */
+export const sameForm = <Form extends { labelled: Labelled }>(
+  one: Form,
+  other: Form,
+): boolean =>
+  sameLabels(labelsOf(one.labelled), labelsOf(other.labelled)) &&
+  JSON.stringify({ ...one, labelled: null }) ===
+    JSON.stringify({ ...other, labelled: null })
+
+/**
+ * What is wrong with a pool's labels, under the buttons or the field; a node
+ * takes any, or none. The master keeps the labels a pool is `stored` with,
+ * none or a NoMac pool's `tester` too, so those are never wrong.
+ */
+export const labelsWrong = (
+  labelled: Labelled,
+  kind: LabelKind,
+  stored?: readonly string[],
+): { buttons?: string; other?: string } => {
+  if (kind === 'node') return {}
+  const labels = labelsOf(labelled)
+  if (stored != null && sameLabels(labels, stored)) return {}
+  if (labels.length === 0) return { buttons: 'Choose or enter at least one.' }
+  const bad = labels.find((label) => !SLUG.test(label))
+  if (bad != null)
+    return {
+      other: `${bad} is not a label: lowercase letters, digits and dashes, up to 40.`,
+    }
+  return kind === 'nomac' && labels.includes(TESTER_LABEL)
+    ? { other: NO_NOMAC_TESTS }
+    : {}
+}
+
+/** Moves the focus to the labels' error, if there is one: the first button or the field. */
+export const focusLabels = (
+  id: string,
+  { buttons, other }: { buttons?: string; other?: string },
+): void => {
+  if (buttons != null) document.getElementById(id)?.focus()
+  else if (other != null) document.getElementById(`${id}-other`)?.focus()
+}
+
+/**
+ * A pool's or a node's labels: a button for each label Mason reads, and a
+ * field for the others. One of those names typed in the field turns its
+ * button on, and turning the button off takes it out of the field. Once
+ * `checked` (a save was refused) an error shows until it is put right.
+ */
+export function LabelsInput({
+  id,
+  kind,
+  value,
+  onChange,
+  checked = false,
+  stored,
+}: {
+  id: string
+  kind: LabelKind
+  value: Labelled
+  onChange: (value: Labelled) => void
+  checked?: boolean
+  /** The labels a pool is stored with. */
+  stored?: readonly string[] | undefined
+}): JSX.Element {
+  const offered = offeredTo(kind)
+  const labels = labelsOf(value)
+  const wrong = checked ? labelsWrong(value, kind, stored) : {}
+  const toggle = (label: string, on: boolean): void =>
+    onChange({
+      on: FIXED_LABELS.map((fixed): string => fixed.value).filter((fixed) =>
+        fixed === label ? on : value.on.includes(fixed),
+      ),
+      other:
+        on || !listOf(value.other).includes(label)
+          ? value.other
+          : listOf(value.other)
+              .filter((typed) => typed !== label)
+              .join(', '),
+    })
+  return (
+    <>
+      <ToggleGroup
+        id={id}
+        label="Labels"
+        options={offered}
+        value={labels}
+        onToggle={toggle}
+        help={[
+          ...offered.map(({ does }) => does),
+          ...(kind === 'nomac' ? [NO_NOMAC_TESTS] : []),
+        ].join(' ')}
+        error={wrong.buttons}
+      />
+      <TextInput
+        id={`${id}-other`}
+        label="Other labels"
+        optional
+        value={value.other}
+        onChange={(other) => onChange({ ...value, other })}
+        mono
+        verbatim
+        autoComplete="off"
+        help="Separate them with commas, such as signing, gpu."
+        error={wrong.other}
+      />
+    </>
+  )
+}
 
 /** A slug: a name, a type or a label as the cloud routes take it. */
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/

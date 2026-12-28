@@ -4,7 +4,7 @@
 // change above its fields (a host has only its name); and Pair a node, the
 // how-to and its fields in a sheet.
 import { asUnknown } from 'cleaners'
-import { memo, useState, type FormEvent, type JSX } from 'react'
+import { memo, useId, useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
   asPairAnswer,
@@ -40,7 +40,12 @@ import {
   CardLoading,
   ConditionerInstallStepBody,
   InstallStepBody,
-  listOf,
+  labelledAs,
+  labelsOf,
+  LabelsInput,
+  sameForm,
+  sameLabels,
+  type Labelled,
   NODE_TYPE,
   readState,
   RevealedSubmitError,
@@ -343,6 +348,7 @@ export function EditNodeSheet({
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
+  const labelsId = `${useId()}-labels`
   const submit = useSubmit()
   const remove = useSubmit()
   const [removing, setRemoving] = useState(false)
@@ -350,9 +356,15 @@ export function EditNodeSheet({
     for: string | undefined
     name: string
     type: string
-    labels: string
+    labelled: Labelled
     slots: number
-  }>({ for: undefined, name: '', type: '', labels: '', slots: 1 })
+  }>({
+    for: undefined,
+    name: '',
+    type: '',
+    labelled: { on: [], other: '' },
+    slots: 1,
+  })
   const [errors, setErrors] = useState<{ name?: string; type?: string }>({})
   // A node opened anew starts from what it has.
   if (node != null && form.for !== node.fingerprint) {
@@ -360,7 +372,7 @@ export function EditNodeSheet({
       for: node.fingerprint,
       name: node.name,
       type: node.type,
-      labels: node.labels.join(', '),
+      labelled: labelledAs(node.labels, 'node'),
       slots: node.slots,
     })
     setErrors({})
@@ -373,7 +385,7 @@ export function EditNodeSheet({
     form.for === node.fingerprint &&
     (form.name !== node.name ||
       form.type !== node.type ||
-      form.labels !== node.labels.join(', ') ||
+      !sameLabels(labelsOf(form.labelled), node.labels) ||
       form.slots !== node.slots)
   const close = (): void => {
     setForm((was) => ({ ...was, for: undefined }))
@@ -397,7 +409,7 @@ export function EditNodeSheet({
       ? {
           name,
           type: form.type,
-          labels: listOf(form.labels),
+          labels: labelsOf(form.labelled),
           slots: form.slots,
         }
       : { name }
@@ -501,15 +513,11 @@ export function EditNodeSheet({
               help="The type a Masonfile selects it by."
               error={errors.type}
             />
-            <TextInput
-              label="Labels"
-              optional
-              value={form.labels}
-              onChange={(labels) => setForm({ ...form, labels })}
-              mono
-              verbatim
-              autoComplete="off"
-              help={`Comma-separated, for stages that ask for them. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
+            <LabelsInput
+              id={labelsId}
+              kind="node"
+              value={form.labelled}
+              onChange={(labelled) => setForm({ ...form, labelled })}
             />
             <StepperInput
               label="Slots"
@@ -560,13 +568,14 @@ export function PairNodeSheet({
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
+  const labelsId = `${useId()}-labels`
   const submit = useSubmit()
   // A worker paired as shown is on-prem and builds and runs setup.
   const blank = {
     address: '',
     key: '',
     type: ON_PREM_TYPE,
-    labels: PAIRED_LABELS.join(', '),
+    labelled: labelledAs(PAIRED_LABELS, 'node'),
     bridges: '',
   }
   const [form, setForm] = useState(blank)
@@ -575,7 +584,9 @@ export function PairNodeSheet({
     key?: string
     type?: string
   }>({})
-  const dirty = JSON.stringify(form) !== JSON.stringify(blank)
+  const labels = labelsOf(form.labelled)
+  const relabelled = !sameLabels(labels, PAIRED_LABELS)
+  const dirty = !sameForm(form, blank)
   const conditioner = isConditionerKey(form.key)
   const close = (): void => {
     setForm(blank)
@@ -605,14 +616,13 @@ export function PairNodeSheet({
     // A conditioner pairs with its address and key only. A node sends a
     // type or labels only when they differ from the defaults the master
     // gives a worker, so a host still pairs with the fields left as shown.
-    const labels = listOf(form.labels)
     const body: NodePairing = conditioner
       ? { address: conditionerAddress(form.address), key: form.key.trim() }
       : {
           address: form.address.trim(),
           key: form.key.trim(),
           ...(form.type === ON_PREM_TYPE ? {} : { type: form.type }),
-          ...(labels.join(',') === PAIRED_LABELS.join(',') ? {} : { labels }),
+          ...(relabelled ? { labels } : {}),
         }
     let name: string | undefined
     if (
@@ -729,15 +739,11 @@ export function PairNodeSheet({
                     help="The type a Masonfile selects it by."
                     error={errors.type}
                   />
-                  <TextInput
-                    label="Labels"
-                    optional
-                    value={form.labels}
-                    onChange={(labels) => setForm({ ...form, labels })}
-                    mono
-                    verbatim
-                    autoComplete="off"
-                    help={`Comma-separated. A node labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+                  <LabelsInput
+                    id={labelsId}
+                    kind="node"
+                    value={form.labelled}
+                    onChange={(labelled) => setForm({ ...form, labelled })}
                   />
                 </div>
               </Reveal>

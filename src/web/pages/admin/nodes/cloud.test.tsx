@@ -15,6 +15,7 @@ import {
   isBusy,
   localPool,
   macHost,
+  labelsShown,
   macPool,
   nomacAccount,
   openCloud,
@@ -28,6 +29,7 @@ import {
   proxmoxHost,
   proxmoxPool,
   revealOf,
+  setLabels,
   tartFacts,
 } from '../../../test/nodes.js'
 import type {
@@ -236,13 +238,11 @@ describe('Cloud nodes', () => {
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
       'cloud',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder',
-    )
-    within(sheet).getByText(
-      'Labels it carries, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup.',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder'], ''])
+    }
+    within(sheet).getByText('Builder takes builds. Setup runs setup stages.')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Create node' }))
     assert.equal(
       (
@@ -258,9 +258,7 @@ describe('Cloud nodes', () => {
     fireEvent.change(within(sheet).getByLabelText('Node type'), {
       target: { value: 'linux-x64' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'android' },
-    })
+    setLabels(sheet, [], 'android')
     fireEvent.change(within(sheet).getByRole('combobox', { name: 'Size' }), {
       target: { value: 's-2vcpu-4gb' },
     })
@@ -627,32 +625,6 @@ describe('Cloud pools', () => {
       }
     } finally {
       poolsPoll.ms = saved
-    }
-  })
-
-  it('U14 the pool sheet’s Labels help explains tester, except on NoMac, which refuses it', async () => {
-    openCloud()
-    const card = await poolsCard()
-    for (const [account, says] of [
-      ['DigitalOcean', true],
-      ['NoMac', false],
-    ] as const) {
-      fireEvent.click(
-        await within(card).findByRole('button', {
-          name: `Add a pool on ${account}`,
-        }),
-      )
-      const sheet = await screen.findByRole('dialog', {
-        name: `Add a pool on ${account}`,
-      })
-      assert.equal(
-        within(sheet).queryByText(/one labelled tester serves test machines/) !=
-          null,
-        says,
-        account,
-      )
-      fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
-      await until(() => screen.queryByRole('dialog') == null, 'closed')
     }
   })
 
@@ -1169,12 +1141,12 @@ describe('Cloud pools', () => {
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
       'cloud',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder'], ''])
+    }
     within(sheet).getByText(
-      'Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.',
+      'Builder takes builds. Tester serves test VMs. Setup runs setup stages.',
     )
     fireEvent.change(
       within(sheet).getByLabelText('Retire after idle minutes'),
@@ -1202,9 +1174,7 @@ describe('Cloud pools', () => {
     fireEvent.change(within(sheet).getByLabelText('Node type'), {
       target: { value: 'linux-x86' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'setup, big' },
-    })
+    setLabels(sheet, ['Setup'], 'big')
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'More machines' }),
     )
@@ -1222,7 +1192,8 @@ describe('Cloud pools', () => {
       target: { value: '48' },
     })
     assert.ok(
-      window.sessionStorage.getItem('mason-draft:pool:do-main:') != null,
+      window.sessionStorage.getItem('mason-draft:poolLabelled:do-main:') !=
+        null,
       'a draft is kept',
     )
     const button = within(sheet).getByRole('button', { name: 'Add pool' })
@@ -1247,7 +1218,7 @@ describe('Cloud pools', () => {
     await until(() => reads(app, PATHS.pools) > before, 'read again')
     await until(() => screen.queryByRole('dialog') == null, 'closed')
     assert.equal(
-      window.sessionStorage.getItem('mason-draft:pool:do-main:'),
+      window.sessionStorage.getItem('mason-draft:poolLabelled:do-main:'),
       null,
       'the draft is forgotten',
     )
@@ -1278,10 +1249,10 @@ describe('Cloud pools', () => {
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
       'cloud',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder'], ''])
+    }
     const max = within(sheet).getByLabelText('Max machines') as HTMLInputElement
     assert.equal(max.value, '1')
     const more = within(sheet).getByRole('button', { name: 'More machines' })
@@ -1418,6 +1389,51 @@ describe('Cloud pools', () => {
     save.answer(200, pool({ maxNodes: 2 }))
     await screen.findByText('linux-cloud saved')
     await until(() => reads(app, PATHS.pools) > before, 'read again')
+  })
+
+  it('takes up its own draft after a reload, and none an older version left with other fields', async () => {
+    const older = 'mason-draft:pool:do-main:linux-cloud'
+    const host = 'mason-draft:host:do-main'
+    window.sessionStorage.setItem(
+      older,
+      JSON.stringify({ labels: 'setup gpu', maxNodes: 5 }),
+    )
+    window.sessionStorage.setItem(host, JSON.stringify({ name: 'mason' }))
+    const edit = async (): Promise<HTMLElement> => {
+      openCloud({})
+      fireEvent.click(
+        await within(await poolsCard()).findByRole('button', {
+          name: 'Edit linux-cloud',
+        }),
+      )
+      return await screen.findByRole('dialog', { name: 'Edit linux-cloud' })
+    }
+    const shown = (sheet: HTMLElement): unknown => {
+      const { on, other } = labelsShown(sheet)
+      const max = within(sheet).getByLabelText('Max machines')
+      return [on, other, (max as HTMLInputElement).value]
+    }
+    const first = await edit()
+    assert.deepEqual(shown(first), [['Setup'], '', '3'])
+    setLabels(first, ['Setup'], 'gpu')
+    fireEvent.click(
+      within(first).getByRole('button', { name: 'More machines' }),
+    )
+    cleanup()
+    const again = await edit()
+    assert.deepEqual(shown(again), [['Setup'], 'gpu', '4'])
+    // Put back, nothing is left to discard: Cancel closes at once.
+    setLabels(again, ['Setup'], '')
+    fireEvent.click(
+      within(again).getByRole('button', { name: 'Fewer machines' }),
+    )
+    fireEvent.click(within(again).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    assert.equal(
+      window.sessionStorage.getItem(host),
+      JSON.stringify({ name: 'mason' }),
+      'another sheet’s draft stays',
+    )
   })
 
   it('removes a pool after a tier-2 confirm, and keeps a refusal inline', async () => {
@@ -1730,10 +1746,10 @@ describe('Pools on VM hosts', () => {
     assert.equal(within(sheet).queryByLabelText('Size'), null)
     // A VM host's pool is the cluster's own hardware: it builds and runs setup.
     assert.equal(field(sheet, 'Node type').value, 'on-prem')
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder, setup',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
       'Browsers per machine',
@@ -3036,7 +3052,7 @@ describe('Public addresses on a Proxmox node', () => {
     assert(last.contains(box))
     assert(
       last.previousElementSibling!.contains(
-        within(machine).getByRole('textbox', { name: /Labels/ }),
+        within(machine).getByRole('textbox', { name: /^Other labels/ }),
       ),
     )
     fireEvent.click(box)
@@ -3246,7 +3262,7 @@ describe('Browser pools', () => {
     const resize = build.parentElement!
     assert(resize.matches('.m-resize'))
     within(build).getByRole('textbox', { name: 'Node type' })
-    within(build).getByRole('textbox', { name: /^Labels/ })
+    within(build).getByRole('group', { name: 'Labels' })
     assert.equal(within(sheet).queryByText(note), null)
     const buildCapacity = capacitySwap(sheet)
     assert(buildCapacity.matches('.m-swap'))
@@ -3278,10 +3294,7 @@ describe('Browser pools', () => {
       within(sheet).queryByRole('textbox', { name: 'Node type' }),
       null,
     )
-    assert.equal(
-      within(sheet).queryByRole('textbox', { name: /^Labels/ }),
-      null,
-    )
+    assert.equal(within(sheet).queryByRole('group', { name: 'Labels' }), null)
     // Its machines run no stage: Capacity swaps whole too, with no Stages
     // per machine and the idle and hours-up help speaking of browser leases.
     const browserCapacity = capacitySwap(sheet)
@@ -3378,14 +3391,10 @@ describe('Browser pools', () => {
       ).value,
       'on-prem',
     )
-    assert.equal(
-      (
-        within(build).getByRole('textbox', {
-          name: /^Labels/,
-        }) as HTMLInputElement
-      ).value,
-      'builder, setup',
-    )
+    {
+      const { on, other } = labelsShown(build)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
     fireEvent.change(
       within(build).getByRole('textbox', { name: 'Node type' }),
       {
@@ -3903,5 +3912,294 @@ describe('Browser pools', () => {
     )
     const typed: Pool = browserPool()
     assert.equal(typed.type, 'browsers')
+  })
+})
+
+describe('A pool’s labels', () => {
+  /** The one request a sheet's button makes, or none while it is refused. */
+  const press = async (sheet: HTMLElement, name: string): Promise<void> => {
+    fireEvent.click(within(sheet).getByRole('button', { name }))
+    await act(async () => await Promise.resolve())
+  }
+  const say = (sheet: HTMLElement, words: string): HTMLElement =>
+    revealOf(within(sheet).getByText(words))
+  const addSheet = async (name: string): Promise<HTMLElement> => {
+    fireEvent.click(
+      await screen.findByRole('button', { name: `Add a pool on ${name}` }),
+    )
+    return await screen.findByRole('dialog', { name: `Add a pool on ${name}` })
+  }
+
+  it('U15 offers Builder, Tester and Setup with what each does; NoMac has no Tester, and refuses one typed', async () => {
+    const add = held()
+    openCloud({ [`POST ${PATHS.pools}`]: add.reply })
+    const ocean = await addSheet('DigitalOcean')
+    assert.deepEqual(labelsShown(ocean), {
+      offered: ['Builder', 'Tester', 'Setup'],
+      on: ['Builder'],
+      other: '',
+    })
+    within(ocean).getByText(
+      'Builder takes builds. Tester serves test VMs. Setup runs setup stages.',
+    )
+    fireEvent.click(within(ocean).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    const mac = await addSheet('NoMac')
+    assert.deepEqual(labelsShown(mac), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder'],
+      other: '',
+    })
+    const refuses = 'NoMac Macs cannot serve test VMs.'
+    within(mac).getByText(
+      `Builder takes builds. Setup runs setup stages. ${refuses}`,
+    )
+    setLabels(mac, ['Builder'], 'big, tester')
+    await press(mac, 'Add pool')
+    const field = within(mac).getByLabelText(/^Other labels/)
+    const error = within(mac).getByRole('alert')
+    assert.match(text(error), new RegExp(refuses))
+    assert(revealOf(error).hasAttribute('data-open'))
+    assert.equal(field.getAttribute('aria-invalid'), 'true')
+    assert.equal(document.activeElement, field)
+    assert.equal(add.body(), undefined)
+    // Put right, the error collapses, and the pool is saved.
+    await collapses(
+      revealOf(error),
+      () => fireEvent.change(field, { target: { value: 'big' } }),
+      () => !error.isConnected,
+    )
+    await press(mac, 'Add pool')
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual((add.body() as { labels: string[] }).labels, [
+      'builder',
+      'big',
+    ])
+  })
+
+  it('U15 shows a stored pool’s labels by button and in the field, follows a name typed there, and sends them in their order', async () => {
+    const save = held()
+    openCloud({
+      [PATHS.pools]: [pool({ labels: ['big', 'builder'], machines: [] })],
+      [`PUT ${PATHS.pools}/linux-cloud`]: save.reply,
+    })
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Edit linux-cloud' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-cloud',
+    })
+    const shows = (on: string[], other: string): void => {
+      const { on: pressed, other: typed } = labelsShown(sheet)
+      assert.deepEqual([pressed, typed], [on, other])
+    }
+    shows(['Builder'], 'big')
+    const field = within(sheet).getByLabelText(/^Other labels/)
+    within(sheet).getByText('Separate them with commas, such as signing, gpu.')
+    const type = (value: string): void =>
+      void fireEvent.change(field, { target: { value } })
+    type('big, setup')
+    shows(['Builder', 'Setup'], 'big, setup')
+    // Off, its name leaves the field; what else is there stays.
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Setup' }))
+    shows(['Builder'], 'big')
+    // A blank, a repeat, another order: the same labels, so nothing to lose.
+    type(' big,, builder , big ')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit linux-cloud' }))
+    const again = await screen.findByRole('dialog', {
+      name: 'Edit linux-cloud',
+    })
+    setLabels(again, ['Tester', 'Builder'], 'gpu, setup,, big, gpu')
+    fireEvent.click(within(again).getByRole('button', { name: 'Cancel' }))
+    const asked = await screen.findByRole('alertdialog')
+    fireEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }))
+    // Setup is typed, so it is on.
+    if (!labelsShown(again).on.includes('Setup'))
+      fireEvent.click(within(again).getByRole('button', { name: 'Setup' }))
+    await press(again, 'Save')
+    await until(() => save.body() != null, 'the request')
+    assert.deepEqual((save.body() as { labels: string[] }).labels, [
+      'builder',
+      'tester',
+      'setup',
+      'gpu',
+      'big',
+    ])
+  })
+
+  it('U15 refuses a label that is not one, named under the field, and none at all, under the buttons', async () => {
+    const add = held()
+    openCloud({ [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await addSheet('DigitalOcean')
+    setLabels(sheet, [], '')
+    // The name is wrong too: the labels' error shows without taking the focus.
+    await press(sheet, 'Add pool')
+    const none = 'Choose or enter at least one.'
+    const reveal = say(sheet, none)
+    assert(reveal.hasAttribute('data-open'))
+    const builder = within(sheet).getByRole('button', { name: 'Builder' })
+    assert.notEqual(document.activeElement, builder)
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'linux-2' },
+    })
+    await press(sheet, 'Add pool')
+    assert.equal(document.activeElement, builder)
+    const group = within(sheet).getByRole('group', { name: 'Labels' })
+    assert.match(
+      group
+        .getAttribute('aria-describedby')!
+        .split(' ')
+        .map((id) => document.getElementById(id)?.textContent)
+        .join(' '),
+      /Setup runs setup stages\. .*Choose or enter at least one\./,
+    )
+    await collapses(
+      reveal,
+      () => fireEvent.click(builder),
+      () => within(sheet).queryByText(none) == null,
+    )
+    const field = within(sheet).getByLabelText(/^Other labels/)
+    fireEvent.change(field, { target: { value: 'big, Big Box' } })
+    await press(sheet, 'Add pool')
+    const bad =
+      'Big Box is not a label: lowercase letters, digits and dashes, up to 40.'
+    assert(say(sheet, bad).hasAttribute('data-open'))
+    assert.equal(document.activeElement, field)
+    assert.equal(add.body(), undefined)
+  })
+})
+
+describe('A stored pool’s labels', () => {
+  const NONE = 'Choose or enter at least one.'
+  const NOMAC = 'NoMac Macs cannot serve test VMs.'
+  const save = async (sheet: HTMLElement): Promise<void> => {
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await act(async () => await Promise.resolve())
+  }
+  /** Opens a stored pool's sheet; `sent` answers the labels of the save, once there is one. */
+  const edit = async (
+    stored: Pool,
+  ): Promise<{ sheet: HTMLElement; sent: () => string[] | undefined }> => {
+    const put = held()
+    openCloud({
+      [PATHS.pools]: [stored],
+      [`PUT ${PATHS.pools}/${stored.name}`]: put.reply,
+    })
+    const name = `Edit ${stored.name}`
+    fireEvent.click(await screen.findByRole('button', { name }))
+    return {
+      sheet: await screen.findByRole('dialog', { name }),
+      sent: () => (put.body() as { labels: string[] } | undefined)?.labels,
+    }
+  }
+
+  it('U15 saves a pool stored with none, and one of NoMac’s stored with tester, as they are', async () => {
+    const none = await edit(pool({ labels: [], machines: [] }))
+    await save(none.sheet)
+    await until(() => none.sent() != null, 'the pool with none')
+    assert.deepEqual(none.sent(), [])
+    cleanup()
+    const mac = await edit(
+      pool({
+        name: 'macos-cloud',
+        account: 'nomac',
+        provider: 'nomac',
+        labels: ['tester', 'builder'],
+        maxHoursPerNode: 8,
+        machines: [],
+      }),
+    )
+    await save(mac.sheet)
+    await until(() => mac.sent() != null, 'the NoMac pool')
+    assert.deepEqual(mac.sent(), ['builder', 'tester'])
+  })
+
+  it('U15 refuses the same once they are chosen in the sheet, until the stored ones are back', async () => {
+    const mac = await edit(
+      pool({
+        name: 'macos-cloud',
+        account: 'nomac',
+        provider: 'nomac',
+        labels: ['tester'],
+        maxHoursPerNode: 8,
+        machines: [],
+      }),
+    )
+    setLabels(mac.sheet, ['Builder'], 'tester')
+    await save(mac.sheet)
+    assert(
+      revealOf(within(mac.sheet).getByRole('alert')).matches('[data-open]'),
+    )
+    assert.match(text(within(mac.sheet).getByRole('alert')), new RegExp(NOMAC))
+    setLabels(mac.sheet, [], '')
+    await save(mac.sheet)
+    within(mac.sheet).getByText(NONE)
+    assert.equal(mac.sent(), undefined)
+    setLabels(mac.sheet, [], 'tester')
+    await until(
+      () => within(mac.sheet).queryByRole('alert') == null,
+      'the error gone',
+    )
+    await save(mac.sheet)
+    await until(() => mac.sent() != null, 'the request')
+    assert.deepEqual(mac.sent(), ['tester'])
+    cleanup()
+    // A browser pool has none of a build pool's to keep.
+    const browsers = await edit(
+      pool({
+        type: 'browsers',
+        labels: [],
+        browsers: counts({ generic: 1 }),
+        machines: [],
+      }),
+    )
+    fireEvent.click(
+      within(browsers.sheet).getAllByRole('button', {
+        name: 'Fewer browsers',
+      })[0]!,
+    )
+    setLabels(browsers.sheet, [], '')
+    await save(browsers.sheet)
+    within(browsers.sheet).getByText(NONE)
+    assert.equal(browsers.sent(), undefined)
+  })
+})
+describe('A permanent cloud node’s labels', () => {
+  it('U15 offers Builder and Setup, takes a label of another form or none, and asks before losing a real change only', async () => {
+    const create = held()
+    openNodes({ [`POST ${PATHS.cloudNodes}`]: create.reply })
+    const open = async (): Promise<HTMLElement> => {
+      fireEvent.click(
+        await within(await cloudCard()).findByRole('button', {
+          name: 'Create a node on DigitalOcean',
+        }),
+      )
+      return await screen.findByRole('dialog', {
+        name: 'Create a node on DigitalOcean',
+      })
+    }
+    let sheet = await open()
+    assert.deepEqual(labelsShown(sheet), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder'],
+      other: '',
+    })
+    // The same label another way is no change.
+    setLabels(sheet, ['Builder'], 'builder')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
+    sheet = await open()
+    setLabels(sheet, [], '')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    const asked = await screen.findByRole('alertdialog')
+    fireEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }))
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'linux-2' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Create node' }))
+    await until(() => create.body() != null, 'the request')
+    assert.deepEqual((create.body() as { labels: string[] }).labels, [])
   })
 })

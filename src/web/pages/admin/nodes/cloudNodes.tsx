@@ -14,7 +14,6 @@ import {
   BUILDER_LABEL,
   CLOUD_TYPE,
   cloudNodePath,
-  SETUP_LABEL,
   type CloudMachine,
   type CloudNodeRequest,
 } from '../../../../shared/api/nodes.js'
@@ -33,7 +32,10 @@ import {
   CardError,
   CardLoading,
   CatalogFailure,
-  listOf,
+  labelledAs,
+  labelsOf,
+  LabelsInput,
+  sameForm,
   machineLine,
   MachineError,
   MachineFields,
@@ -45,20 +47,21 @@ import {
   UpdatingNotice,
   useCatalog,
   useSubmit,
+  type Labelled,
   type MachineChoice,
 } from './parts.js'
 
 interface NodeForm extends MachineChoice {
   name: string
   type: string
-  labels: string
+  labelled: Labelled
 }
 
 const NODE_START: NodeForm = {
   name: '',
   // A permanent node on a cloud account is the cloud's, and builds.
   type: CLOUD_TYPE,
-  labels: BUILDER_LABEL,
+  labelled: labelledAs([BUILDER_LABEL], 'node'),
   region: 'sfo3',
   size: 's-1vcpu-1gb',
   image: 'ubuntu-24-04-x64',
@@ -104,7 +107,7 @@ export function CreateNodeSheet({
       account: account.id,
       name: form.name,
       type: form.type,
-      labels: listOf(form.labels),
+      labels: labelsOf(form.labelled),
       region: form.region,
       size: form.size,
       image: form.image,
@@ -124,7 +127,7 @@ export function CreateNodeSheet({
       open={open}
       onClose={close}
       title={`Create a node on ${account.name}`}
-      dirty={JSON.stringify(form) !== JSON.stringify(NODE_START)}
+      dirty={!sameForm(form, NODE_START)}
       footer={(requestClose) => (
         <>
           <Button variant="secondary" onClick={requestClose}>
@@ -177,15 +180,11 @@ export function CreateNodeSheet({
           help="Type of node as specified in the Masonfile."
           error={errors.type}
         />
-        <TextInput
-          label="Labels"
-          optional
-          value={form.labels}
-          onChange={(labels) => set({ labels })}
-          mono
-          verbatim
-          autoComplete="off"
-          help={`Labels it carries, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+        <LabelsInput
+          id={`${formId}-labels`}
+          kind="node"
+          value={form.labelled}
+          onChange={(labelled) => set({ labelled })}
         />
         <CatalogFailure account={account} catalog={catalog} />
         <Resize>

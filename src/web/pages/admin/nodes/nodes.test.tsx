@@ -22,12 +22,14 @@ import {
   held,
   hostNode,
   isBusy,
+  labelsShown,
   linuxNode,
   nodeTypes,
   openNodes,
   PATHS,
   pending,
   revealOf,
+  setLabels,
   swaps,
   workerNode,
 } from '../../../test/nodes.js'
@@ -444,12 +446,17 @@ describe('Pair a node', () => {
   }
 
   it('M9 sends only what differs from a worker’s defaults: the address and key as shown, a changed or cleared field with both', async () => {
-    const cases: Array<[Record<string, string>, Record<string, unknown>]> = [
+    const cases: Array<
+      [
+        { type?: string; on?: string[]; other?: string },
+        Record<string, unknown>,
+      ]
+    > = [
       [{}, {}],
       [{ type: 'linux' }, { type: 'linux' }],
-      [{ labels: 'setup,  builder ' }, { labels: ['setup', 'builder'] }],
-      [{ labels: 'builder,setup' }, {}],
-      [{ labels: 'docker' }, { labels: ['docker'] }],
+      [{ on: ['Builder', 'Setup'], other: ' builder ' }, {}],
+      [{ on: ['Setup'], other: '' }, { labels: ['setup'] }],
+      [{ on: [], other: 'docker' }, { labels: ['docker'] }],
       [{ type: '' }, { type: '' }],
     ]
     for (const [typed, sent] of cases) {
@@ -459,10 +466,7 @@ describe('Pair a node', () => {
         fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
           target: { value: typed.type },
         })
-      if (typed.labels != null)
-        fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-          target: { value: typed.labels },
-        })
+      if (typed.on != null) setLabels(sheet, typed.on, typed.other ?? '')
       const button = within(sheet).getByRole('button', { name: 'Pair node' })
       fireEvent.click(button)
       await until(() => isBusy(button), 'the busy button')
@@ -473,6 +477,26 @@ describe('Pair a node', () => {
       )
       cleanup()
     }
+  })
+
+  it('U15 Pair a node starts on Builder and Setup, and asks before losing a real change only', async () => {
+    const sheet = await openPair()
+    assert.deepEqual(labelsShown(sheet), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder', 'Setup'],
+      other: '',
+    })
+    for (const field of ['Address and port', 'Pairing key'])
+      fireEvent.change(within(sheet).getByLabelText(field), {
+        target: { value: '' },
+      })
+    setLabels(sheet, ['Builder'], '')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    const asked = await screen.findByRole('alertdialog')
+    fireEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }))
+    setLabels(sheet, ['Builder', 'Setup'], 'setup')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
   })
 
   it('M9 collapses Node type and Labels in one Reveal for a conditioner key, cross-fades the intro and install step in keyed swaps, and grows them back with their values', async () => {
@@ -527,10 +551,10 @@ describe('Pair a node', () => {
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
       'linux',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder, setup',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
   })
 
   it('M9 grows a failed pair’s error in, and keeps the host sheets’ install step as before', async () => {
@@ -573,13 +597,11 @@ describe('Pair a node', () => {
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
       'on-prem',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder, setup',
-    )
-    within(sheet).getByText(
-      'Comma-separated. A node labelled builder takes builds; one labelled setup runs setup.',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
+    within(sheet).getByText('Builder takes builds. Setup runs setup stages.')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Pair node' }))
     await within(sheet).findByText('Enter the node’s address and port.')
     within(sheet).getByText('Enter the pairing key.')
@@ -599,9 +621,7 @@ describe('Pair a node', () => {
     fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
       target: { value: 'linux-x64' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'android, setup' },
-    })
+    setLabels(sheet, ['Setup'], 'android')
     const button = within(sheet).getByRole('button', { name: 'Pair node' })
     fireEvent.click(button)
     await until(() => isBusy(button), 'the busy button')
@@ -609,7 +629,7 @@ describe('Pair a node', () => {
       address: '192.168.1.20:9310',
       key: 'mason1:abc',
       type: 'linux-x64',
-      labels: ['android', 'setup'],
+      labels: ['setup', 'android'],
     })
     const reads = app.node.requests.filter(
       (r) => r === `GET ${PATHS.nodes}`,
@@ -644,9 +664,7 @@ describe('Pair a node', () => {
     fireEvent.change(within(sheet).getByLabelText('Pairing key'), {
       target: { value: 'mason1:x' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: '' },
-    })
+    setLabels(sheet, [], '')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Pair node' }))
     const error = await within(sheet).findByText('The node did not answer')
     await until(
@@ -897,10 +915,10 @@ describe('Edit a node', () => {
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
       'macos-arm64',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'setup, mac-signing',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Setup'], 'mac-signing'])
+    }
     fireEvent.change(name, { target: { value: '  ' } })
     fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
       target: { value: '-bad' },
@@ -914,9 +932,7 @@ describe('Edit a node', () => {
     fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
       target: { value: '' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'mac-signing' },
-    })
+    setLabels(sheet, [], 'mac-signing')
     fireEvent.click(within(sheet).getByRole('button', { name: 'More slots' }))
     const button = within(sheet).getByRole('button', { name: 'Save' })
     fireEvent.click(button)
@@ -1137,5 +1153,44 @@ describe('Edit a node', () => {
     openNodes({}, 'developer')
     await screen.findByRole('heading', { level: 1 })
     assert.equal(screen.queryByRole('button', { name: 'Pair a node' }), null)
+  })
+})
+
+describe('A paired node’s labels', () => {
+  it('U15 Edit node shows Builder and Setup by button and any other in the field, sends one of another form as typed, and none at all', async () => {
+    const save = held()
+    const node = workerNode({ labels: ['tester', 'My.Label', 'builder'] })
+    openNodes({
+      [PATHS.nodes]: [node],
+      [`PUT ${PATHS.nodes}/${encodeURIComponent(node.fingerprint)}`]:
+        save.reply,
+    })
+    const open = async (): Promise<HTMLElement> => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit bern' }))
+      return await screen.findByRole('dialog', { name: 'Edit bern' })
+    }
+    let sheet = await open()
+    assert.deepEqual(labelsShown(sheet), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder'],
+      other: 'tester, My.Label',
+    })
+    within(sheet).getByText('Builder takes builds. Setup runs setup stages.')
+    // Another order is no change.
+    setLabels(sheet, ['Builder'], 'My.Label, tester')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
+    sheet = await open()
+    setLabels(sheet, [], 'My.Label')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => save.body() != null, 'the request')
+    assert.deepEqual((save.body() as { labels: string[] }).labels, ['My.Label'])
+    save.answer(500, { error: 'Not now' })
+    await within(sheet).findByText('Not now')
+    setLabels(sheet, [], '')
+    assert.equal(
+      within(sheet).queryByText('Choose or enter at least one.'),
+      null,
+    )
   })
 })

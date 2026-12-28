@@ -2,7 +2,7 @@
 // the cloud host and nodes, pools, the budget, accounts, catalogs, node
 // types and the host setting), and the app opened at either for a role.
 import assert from 'node:assert/strict'
-import { fireEvent } from '@testing-library/react'
+import { fireEvent, within } from '@testing-library/react'
 import type { CloudAccountView, CloudCatalog } from '../../shared/api/cloud.js'
 import type { ConditionerView } from '../../shared/api/conditioners.js'
 import type {
@@ -523,6 +523,41 @@ const openAt =
 /** The app at /nodes, or at /cloud, for a role, with these answers. */
 export const openNodes = openAt('/nodes')
 export const openCloud = openAt('/cloud')
+
+/** The Labels fields in a sheet: the buttons that are on, and what Other labels holds. */
+export const labelsShown = (
+  scope: HTMLElement,
+): { offered: string[]; on: string[]; other: string } => {
+  const buttons = within(
+    within(scope).getByRole('group', { name: 'Labels' }),
+  ).getAllByRole('button')
+  const names = (of: HTMLElement[]): string[] =>
+    of.map((button) => button.textContent ?? '')
+  return {
+    offered: names(buttons),
+    on: names(
+      buttons.filter(
+        (button) => button.getAttribute('aria-pressed') === 'true',
+      ),
+    ),
+    other:
+      within(scope).getByLabelText<HTMLInputElement>(/^Other labels/).value,
+  }
+}
+
+/** Turns on just the buttons `on`, and types `other` in Other labels. */
+export function setLabels(
+  scope: HTMLElement,
+  on: string[],
+  other: string,
+): void {
+  fireEvent.change(within(scope).getByLabelText(/^Other labels/), {
+    target: { value: other },
+  })
+  for (const name of labelsShown(scope).offered)
+    if (labelsShown(scope).on.includes(name) !== on.includes(name))
+      fireEvent.click(within(scope).getByRole('button', { name }))
+}
 
 /** The `Reveal` a thing is in. */
 export const revealOf = (element: Element): HTMLElement =>

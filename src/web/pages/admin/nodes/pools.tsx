@@ -93,7 +93,14 @@ import {
   CardError,
   CardLoading,
   CatalogFailure,
-  listOf,
+  focusLabels,
+  labelledAs,
+  labelsOf,
+  LabelsInput,
+  labelsWrong,
+  sameForm,
+  type Labelled,
+  type LabelKind,
   MachineFields,
   readState,
   RevealedSubmitError,
@@ -272,7 +279,7 @@ interface PoolForm {
   region: string
   size: string
   image: string
-  labels: string
+  labelled: Labelled
   maxNodes: number
   slots: number
   ttlMinutes: string
@@ -301,10 +308,13 @@ function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
     region: pool?.region ?? 'sfo3',
     size: pool?.size ?? 's-2vcpu-4gb',
     image: pool?.image ?? local?.image ?? 'ubuntu-24-04-x64',
-    labels: (
+    labelled: labelledAs(
       build?.labels ??
-      (target.kind === 'host' ? [BUILDER_LABEL, SETUP_LABEL] : [BUILDER_LABEL])
-    ).join(', '),
+        (target.kind === 'host'
+          ? [BUILDER_LABEL, SETUP_LABEL]
+          : [BUILDER_LABEL]),
+      mac ? 'nomac' : 'pool',
+    ),
     maxNodes: pool?.maxNodes ?? 1,
     slots: pool?.slots ?? 1,
     ttlMinutes: String(pool?.ttlMinutes ?? 60),
@@ -353,6 +363,10 @@ export function PoolSheet({
   const account = target.kind === 'account' ? target.account : undefined
   const host = target.kind === 'host' ? target.host : undefined
   const mac = account?.provider === 'nomac'
+  const kind: LabelKind = mac ? 'nomac' : 'pool'
+  const labelsId = `${formId}-labels`
+  // A browser pool's are no build pool's (`poolStart`).
+  const storedLabels = pool?.browsers == null ? pool?.labels : undefined
   /** The most machines an account's pool may have: NoMac's two, else none. */
   const maxCap =
     account == null
@@ -367,14 +381,17 @@ export function PoolSheet({
   const ready = facts == null || hostReady(facts)
   // Taken when the sheet opens: useDraft adopts it as its key changes.
   const start = useMemo(() => poolStart(target, pool), [target, pool])
+  // A new name whenever the form's fields change: a draft an older version
+  // left would be laid over the new fields, and lose what it had typed.
   const draft = useDraft<PoolForm>(
-    open ? `pool:${targetKey(target)}:${pool?.name ?? ''}` : null,
+    open ? `poolLabelled:${targetKey(target)}:${pool?.name ?? ''}` : null,
     start,
   )
   const catalog = useCatalog(account, open && account != null && !mac)
   const [errors, setErrors] = useState<Partial<Record<keyof PoolForm, string>>>(
     {},
   )
+  const [labelsChecked, setLabelsChecked] = useState(false)
   const form = draft.value
   const set = (fields: Partial<PoolForm>): void =>
     draft.set((was) => ({ ...was, ...fields }))
@@ -403,6 +420,7 @@ export function PoolSheet({
   const close = (): void => {
     draft.clear()
     setErrors({})
+    setLabelsChecked(false)
     submit.clear()
     setFresh(undefined)
     onClose()
@@ -442,7 +460,20 @@ export function PoolSheet({
           )
     if (facts != null && form.image === '') wrong.image = 'Choose a base image.'
     setErrors(wrong)
-    if (Object.keys(wrong).length > 0) return
+    const badLabels = browserPool
+      ? {}
+      : labelsWrong(form.labelled, kind, storedLabels)
+    const relabel = Object.keys(badLabels).length > 0
+    setLabelsChecked(relabel)
+    // The labels stand after the name, type and image, before the rest.
+    if (
+      relabel &&
+      wrong.name == null &&
+      wrong.type == null &&
+      wrong.image == null
+    )
+      focusLabels(labelsId, badLabels)
+    if (relabel || Object.keys(wrong).length > 0) return
     const name = pool?.name ?? form.name
     const local =
       limits == null
@@ -463,7 +494,7 @@ export function PoolSheet({
       ...(mac || host != null
         ? local
         : { region: form.region, size: form.size, image: form.image }),
-      ...(browserPool ? {} : { labels: listOf(form.labels) }),
+      ...(browserPool ? {} : { labels: labelsOf(form.labelled) }),
       maxNodes: Math.min(
         form.maxNodes,
         (limits == null ? maxCap : limits.maxNodes) ?? Infinity,
@@ -509,7 +540,7 @@ export function PoolSheet({
           ? `Add a pool on ${targetName(target)}`
           : `Edit ${pool.name}`
       }
-      dirty={draft.dirty}
+      dirty={draft.dirty && !sameForm(form, start)}
       footer={(requestClose) => (
         <>
           <Button variant="secondary" onClick={requestClose}>
@@ -645,15 +676,13 @@ export function PoolSheet({
                 </p>
               )}
               {!browserPool && (
-                <TextInput
-                  label="Labels"
-                  optional
-                  value={form.labels}
-                  onChange={(labels) => set({ labels })}
-                  mono
-                  verbatim
-                  autoComplete="off"
-                  help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup${mac ? '' : `; one labelled ${TESTER_LABEL} serves test machines`}.`}
+                <LabelsInput
+                  id={labelsId}
+                  kind={kind}
+                  value={form.labelled}
+                  onChange={(labelled) => set({ labelled })}
+                  checked={labelsChecked}
+                  stored={storedLabels}
                 />
               )}
               {offersPublicIp && (

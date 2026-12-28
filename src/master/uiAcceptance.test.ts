@@ -4909,6 +4909,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     ]
   }
 
+  /** The Labels buttons that are on in a sheet, joined: "Builder, Setup". */
+  const labelsOn = (sheet: string): string =>
+    `[...document.querySelectorAll('${sheet} .m-toggles [aria-pressed="true"]')].map((e) => e.textContent).join(', ')`
+
   it('N14 new nodes and pools default their type and labels: Pair a node, the REST API, Add pool and the permanent node sheet', async () => {
     const master = c.master.master!
     const quiet = (): void => undefined
@@ -4946,7 +4950,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const pairKey = `${sheet} input[placeholder="mason1:…"]`
       await holds(
         b,
-        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && ${labelsOn(sheet)} === 'Builder, Setup'`,
         'Type on-prem and Labels builder, setup',
       )
       await new Promise((resolve) => setTimeout(resolve, 600))
@@ -5007,7 +5011,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await holds(
         b,
-        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && ${labelsOn(sheet)} === 'Builder, Setup'`,
         'the two fields back with their values',
       )
       // 3. Paired with the fields left as shown: the body is {address, key}.
@@ -5126,7 +5130,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await holds(
         b,
-        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
+        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && ${labelsOn('.m-largesheet')} === 'Builder' && document.querySelector('.m-largesheet').textContent.includes('Builder takes builds. Tester serves test VMs. Setup runs setup stages.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
         'Type cloud, Labels builder, the help naming both, no warning',
       )
       await new Promise((resolve) => setTimeout(resolve, 400))
@@ -5183,7 +5187,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.visible('^Create a node on DigitalOcean$')
       await holds(
         b,
-        "document.querySelector('.m-formsheet select') != null && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'builder')",
+        `document.querySelector('.m-formsheet select') != null && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'cloud') && ${labelsOn('.m-formsheet')} === 'Builder'`,
         'the permanent node sheet on cloud and builder',
       )
       await new Promise((resolve) => setTimeout(resolve, 400))
@@ -5309,17 +5313,17 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await wide.script(
         `${row('linux-cloud')}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
       )
-      const help = 'one labelled tester serves test machines'
+      const help = 'Tester serves test VMs.'
       await holds(
         wide,
         `document.querySelector('.m-largesheet')?.textContent.includes('${help}') && document.querySelector('.m-largesheet .m-resize[data-resizing]') == null`,
         'the Labels help',
       )
       await wide.script(
-        `[...document.querySelectorAll('.m-largesheet input')].find((e) => e.value === 'builder').id = 'n17-labels'; document.getElementById('n17-labels').scrollIntoView({ block: 'center' })`,
+        `document.querySelector('.m-largesheet .m-toggles').scrollIntoView({ block: 'center' })`,
       )
       await wide.shot('pool-sheet-labels-after.png')
-      await fill(wide, '#n17-labels', 'builder, tester')
+      await press(wide, 'Tester', '.m-largesheet')
       const reads = {
         opacity: `100 * getComputedStyle(${row('linux-cloud')}.querySelector('${LINE}').parentElement).opacity`,
         counts: `${says('linux-cloud')}.includes(' build and ') ? 1 : 0`,
@@ -6292,6 +6296,259 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await builds?.close()
         await rig.close()
         await spaces.close()
+      }
+    })
+
+  for (const [size, width] of [
+    ['1440x900', 'wide'],
+    ['390x844', 'narrow'],
+  ] as const)
+    it(`N23 labels by button and by name at ${size}: a pool’s set by keyboard and by typing, refused with none, and a node’s own`, async () => {
+      const rig = await testerRig(path.join(root, `n23-${width}`))
+      const { c: n23 } = rig
+      // Recording slows the page's frames, so a run either measures or films.
+      const film = process.env.MASON_N23_FILM != null
+      let page: Browser | undefined
+      try {
+        await cloudMonth(rig)
+        const asked = await n23.api('PUT', '/api/v2/cloud/pools/linux-cloud', {
+          account: 'do',
+          name: 'linux-cloud',
+          type: 'linux',
+          region: 'nyc3',
+          size: 's-4vcpu-8gb',
+          image: 'ubuntu-24-04-x64',
+          labels: ['builder'],
+          maxNodes: 3,
+        })
+        assert.equal(asked.status, 200, asked.text)
+        trust(n23.master)
+        page = await browser(`mason-n23-${width}`, n23.master, size, {
+          scale: 2,
+        })
+        const b = page
+        const settle = async (ms = 600): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const fits = 'document.documentElement.scrollWidth <= innerWidth'
+        const sheet = '.m-largesheet'
+        const other = `${sheet} input[id$="-labels-other"]`
+        const row = `document.querySelector('[data-pool="linux-cloud"]')`
+        const stored = async (): Promise<string> => {
+          const pools = (await n23.api('GET', '/api/v2/cloud/pools'))
+            .json as Array<{ name: string; labels: string[] }>
+          return pools
+            .find((pool) => pool.name === 'linux-cloud')!
+            .labels.join(', ')
+        }
+        const edit = async (): Promise<void> => {
+          await b.script(
+            `${row}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
+          )
+          await holds(
+            b,
+            `document.querySelector('${sheet} .m-toggles') != null && document.querySelector('${sheet} select') != null && document.querySelector('${sheet} .m-resize[data-resizing]') == null`,
+            'the pool’s sheet',
+          )
+          await b.script(
+            `document.querySelector('${sheet} .m-toggles').scrollIntoView({ block: 'center' })`,
+          )
+          await settle()
+        }
+        const frames = async (
+          what: string,
+          reads: Record<string, string>,
+          act: () => Promise<void>,
+        ): Promise<N14Frame[]> => {
+          await b.script(n14SampleScript(reads, 2000))
+          await holds(b, 'window.masonN14.list.length >= 3', 'sampling')
+          await act()
+          await holds(b, 'window.masonN14.done === true', `${what}: frames`)
+          const list = JSON.parse(
+            await value(b, 'JSON.stringify(window.masonN14.list)'),
+          ) as N14Frame[]
+          appendFileSync(
+            path.join(root, `n23-frames-${width}.log`),
+            frameLog(what, list, []).join('\n'),
+          )
+          return list
+        }
+        await masterSignIn(b, 'ada', PASSWORDS.paul!)
+        await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+        await b.open('/cloud')
+        await holds(b, `${row} != null`, 'the pool')
+        await b.script("document.documentElement.dataset.theme = 'light'")
+        // 1. Builder is on; Tester is turned on by keyboard, Setup by its name.
+        await edit()
+        await holds(b, `${labelsOn(sheet)} === 'Builder'`, 'Builder on')
+        if (film) await b.command('startRecording', `n23-${width}`)
+        await settle()
+        await b.script(
+          `document.querySelector('${sheet} .m-toggles button').focus()`,
+        )
+        await b.command('pressKey', { key: 'Tab' })
+        await b.command('pressKey', { key: 'Space' })
+        await holds(b, `${labelsOn(sheet)} === 'Builder, Tester'`, 'Tester on')
+        await settle()
+        await fill(b, other, 'gpu, setup')
+        await holds(
+          b,
+          `${labelsOn(sheet)} === 'Builder, Tester, Setup'`,
+          'Setup turned on by its name',
+        )
+        await settle()
+        if (width === 'wide') await b.shot('labels-after.png')
+        for (const look of ['light', 'dark']) {
+          if (film) break
+          await b.script(`document.documentElement.dataset.theme = '${look}'`)
+          await settle(300)
+          await b.shot(`n23-${width}-${look}.png`)
+          // A pressed button's edge stands out from the sheet.
+          const contrast = Number(
+            await value(
+              b,
+              `(() => {
+                const light = (colour) => {
+                  const [r, g, b] = colour.match(/[\\d.]+/g).map(Number).map((c) => { const v = c / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 })
+                  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+                }
+                const sheet = light(getComputedStyle(document.querySelector('${sheet}')).backgroundColor)
+                return Math.min(...[...document.querySelectorAll('${sheet} .m-toggles button')].map((e) => {
+                  const edge = light(getComputedStyle(e).borderTopColor)
+                  return (Math.max(edge, sheet) + 0.05) / (Math.min(edge, sheet) + 0.05)
+                }))
+              })()`,
+            ),
+          )
+          assert(contrast >= 3, `${look}: the edge’s contrast is ${contrast}`)
+        }
+        await b.script("document.documentElement.dataset.theme = 'light'")
+        if (!film) {
+          await b.script("document.documentElement.style.fontSize = '200%'")
+          await settle()
+          assert.equal(
+            await value(
+              b,
+              `${fits} && document.querySelector('${sheet} .m-toggles').scrollWidth <= document.querySelector('${sheet} .m-toggles').clientWidth`,
+            ),
+            'true',
+            'no sideways scroll at 200%',
+          )
+          await b.script("document.documentElement.style.fontSize = ''")
+        }
+        // 2. Saved: the API has them in their order, and the row's line swaps.
+        const line = `${row}.querySelector('.m-swap > .m-t-mono-sm')`
+        const saved = await frames(
+          'the labels saved',
+          {
+            opacity: `100 * getComputedStyle(${line}.parentElement).opacity`,
+            tester: `${line}.textContent.includes('tester') ? 1 : 0`,
+          },
+          async () => {
+            await press(b, 'Save', sheet)
+            await holds(
+              b,
+              `${line}.textContent.includes('builder, tester, setup, gpu')`,
+              'the row’s labels',
+            )
+          },
+        )
+        assert(
+          film ||
+            saved.some(
+              (frame) =>
+                frame.tester === 1 &&
+                frame.opacity! > 0 &&
+                frame.opacity! < 100,
+            ),
+          'the row’s line fades in',
+        )
+        await sheetGone(b)
+        assert.equal(await stored(), 'builder, tester, setup, gpu')
+        // 3. With none at all the error grows in, and nothing is saved.
+        await edit()
+        await fill(b, other, '')
+        for (const name of ['Builder', 'Tester', 'Setup'])
+          if (
+            (await value(b, `${labelsOn(sheet)}.includes('${name}')`)) ===
+            'true'
+          )
+            await press(b, name, sheet)
+        await settle()
+        const field = `document.querySelector('${sheet} .m-toggles').closest('.m-field').getBoundingClientRect().height`
+        const says = `document.querySelector('${sheet}').textContent.includes('Choose or enter at least one.')`
+        const refused = await frames(
+          'saved with no label',
+          { field },
+          async () => {
+            await press(b, 'Save', sheet)
+            await holds(b, says, 'the error')
+          },
+        )
+        if (!film) n14MovesSmoothly(refused, 'field')
+        assert.equal(
+          await value(b, 'document.activeElement.textContent'),
+          'Builder',
+          'the focus on the first button',
+        )
+        assert.equal(await stored(), 'builder, tester, setup, gpu')
+        // 4. Builder on puts it right, and the error collapses.
+        const righted = await frames('Builder on', { field }, async () => {
+          await press(b, 'Builder', sheet)
+          await holds(b, `!${says}`, 'the error gone')
+        })
+        if (!film) n14MovesSmoothly(righted, 'field')
+        await settle()
+        if (film) {
+          await b.command('stopRecording')
+          keepRecording(
+            `n23-${width}`,
+            width === 'wide' ? 'labels-motion.mp4' : 'n23-labels-narrow.mp4',
+          )
+        }
+        await press(b, 'Save', sheet)
+        await sheetGone(b)
+        assert.equal(await stored(), 'builder')
+        // 5. A node takes a label of its own.
+        await b.open('/nodes')
+        await holds(
+          b,
+          'document.querySelector(\'button[aria-label="Edit pve"]\') != null',
+          'the node',
+        )
+        await b.script(
+          'document.querySelector(\'button[aria-label="Edit pve"]\').click()',
+        )
+        const own = '.m-formsheet input[id$="-labels-other"]'
+        await holds(
+          b,
+          `document.querySelector('${own}') != null`,
+          'the node’s sheet',
+        )
+        assert.equal(
+          await value(
+            b,
+            "[...document.querySelectorAll('.m-formsheet .m-toggles button')].map((e) => e.textContent).join()",
+          ),
+          'Builder,Setup',
+        )
+        await fill(b, own, 'signing')
+        await press(b, 'Save', '.m-formsheet')
+        await holds(
+          b,
+          "document.querySelector('.m-formsheet') == null",
+          'the sheet closed',
+        )
+        const node = (
+          (await n23.api('GET', '/api/v2/nodes')).json as Array<{
+            name: string
+            labels: string[]
+          }>
+        ).find((entry) => entry.name === 'pve')!
+        assert(node.labels.includes('signing'), node.labels.join())
+        assert.equal(await value(b, fits), 'true', 'no sideways scroll')
+      } finally {
+        await page?.close()
+        await rig.close()
       }
     })
 

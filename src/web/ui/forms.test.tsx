@@ -26,6 +26,7 @@ import {
   LargeSheet,
   useDraft,
 } from './LargeSheet.js'
+import { ToggleGroup } from './ToggleGroup.js'
 
 afterEach(() => {
   cleanup()
@@ -956,6 +957,76 @@ describe('The combobox', () => {
         2,
       ),
       [{ group: '', options: [{ value: 'b' }, { value: 'b2' }] }],
+    )
+  })
+})
+
+describe('ToggleGroup', () => {
+  const options = [
+    { value: 'a', label: 'Alpha' },
+    { value: 'b', label: 'Beta' },
+  ]
+  it('U15 is a group named by its label, with any number of its buttons on, each a stop of its own', () => {
+    const toggled: Array<[string, boolean]> = []
+    render(
+      <ToggleGroup
+        label="Kinds"
+        help="Any number."
+        options={options}
+        value={['b']}
+        onToggle={(value, on) => toggled.push([value, on])}
+      />,
+    )
+    const group = screen.getByRole('group', { name: 'Kinds' })
+    const [alpha, beta] = screen.getAllByRole('button') as HTMLButtonElement[]
+    assert(group.contains(alpha!) && group.contains(beta!))
+    assert.deepEqual(
+      [alpha, beta].map((button) => button!.getAttribute('aria-pressed')),
+      ['false', 'true'],
+    )
+    // Native buttons: Tab reaches each, and Space and Enter press it.
+    for (const button of [alpha!, beta!]) {
+      assert.equal(button.type, 'button')
+      assert(button.tabIndex === 0 && !button.disabled)
+    }
+    assert.equal(
+      document.getElementById(group.getAttribute('aria-describedby')!)
+        ?.textContent,
+      'Any number.',
+    )
+    fireEvent.click(alpha!)
+    fireEvent.click(beta!)
+    assert.deepEqual(toggled, [
+      ['a', true],
+      ['b', false],
+    ])
+  })
+
+  it('U15 grows its error in under the help, tied to the group', () => {
+    const group = (error?: string): JSX.Element => (
+      <ToggleGroup
+        id="kinds"
+        label="Kinds"
+        help="Any number."
+        error={error}
+        options={options}
+        value={[]}
+        onToggle={() => undefined}
+      />
+    )
+    const { rerender } = render(group())
+    assert.equal(screen.queryByRole('alert'), null)
+    rerender(group('Choose one.'))
+    const error = screen.getByRole('alert')
+    assert.match(error.textContent!, /Choose one\./)
+    assert(error.closest('.m-grow')!.hasAttribute('data-open'))
+    assert.equal(
+      screen.getByRole('group').getAttribute('aria-describedby'),
+      'kinds-help kinds-error',
+    )
+    assert.equal(
+      document.getElementById('kinds'),
+      screen.getAllByRole('button')[0],
     )
   })
 })

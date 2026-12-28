@@ -407,6 +407,10 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-check input[type='checkbox']:checked::after { opacity: 1; transform: none; }
 .m-check input[type='radio']:checked::after { content: ''; width: 0.4375rem; height: 0.4375rem; border-radius: 50%; background: #fff; }
 .m-check input:focus-visible { outline: 2px solid var(--m-focus-ring); outline-offset: 2px; }
+.m-toggles { display: flex; flex-wrap: wrap; gap: var(--m-space-3); }
+.m-toggles__opt { min-height: var(--m-target-min); padding: 0 var(--m-space-5); border: 1px solid var(--m-border-control); border-radius: var(--m-radius-md); background: var(--m-surface-sunken); color: var(--m-text); font-size: 0.9375rem; font-weight: 500; transition: background-color var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast) var(--m-ease-stiff), color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-toggles__opt:hover { border-color: var(--m-text-tertiary); }
+.m-toggles__opt[aria-pressed='true'] { border-color: var(--m-accent); background: var(--m-accent-soft); color: var(--m-accent-soft-text); }
 .m-toggle { display: inline-flex; align-items: center; gap: var(--m-space-4); cursor: pointer; }
 .m-toggle input { appearance: none; width: 2.75rem; height: 1.625rem; border-radius: var(--m-radius-pill); background: var(--m-surface-hover); box-shadow: inset 0 0 0 1px var(--m-border-control); position: relative; margin: 0; transition: background var(--m-dur-base) var(--m-ease-snappy); flex: none; }
 .m-toggle input::after { content: ''; position: absolute; top: 3px; left: 3px; width: 1.25rem; height: 1.25rem; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.35); transition: transform var(--m-dur-base) var(--m-ease-snappy); }
@@ -792,7 +796,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 @media (pointer: coarse) {
   .m-runchip, a.m-chip, button.m-chip, .m-filter__opt, .m-seg__opt, .m-sidelist a, .m-sections__index a,
   .m-log__tool, .m-navitem, .m-tab, .m-stage, .m-crumbs a, .m-node-pill, .m-table th button, .m-palette__item,
-  .m-disclosure > summary, .m-picker label, .m-check, .m-toggle { min-height: var(--m-target-min); }
+  .m-disclosure > summary, .m-picker label, .m-check, .m-toggle, .m-toggles__opt { min-height: var(--m-target-min); }
   .m-runchip, a.m-chip, button.m-chip, .m-filter__opt, .m-seg__opt, .m-node-pill { --h: var(--m-target-min); }
   .m-filter, .m-seg { gap: var(--m-space-3); }
   .m-check input { width: 1.375rem; height: 1.375rem; }
@@ -1004,9 +1008,9 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 
 /* Windows High Contrast / forced colours: keep state visible without shadows. */
 @media (forced-colors: active) {
-  .m-card, .m-chip, .m-status, .m-btn, .m-input, .m-select, .m-textarea, .m-filter, .m-seg, .m-menu, .m-formsheet, .m-alert, .m-popover { border: 1px solid CanvasText; }
+  .m-card, .m-chip, .m-status, .m-btn, .m-input, .m-select, .m-textarea, .m-filter, .m-seg, .m-menu, .m-formsheet, .m-alert, .m-popover, .m-toggles__opt { border: 1px solid CanvasText; }
   .m-navitem[aria-current='page'], .m-stage[aria-current='true'], .m-card--selected, .m-table tbody tr[aria-selected='true'] td,
-  .m-filter__opt[aria-pressed='true'], .m-seg__opt[aria-pressed='true'], .m-seg__opt[aria-selected='true'], .m-seg__opt[aria-current='true'], .m-tab[aria-current='page'] { outline: 2px solid Highlight; outline-offset: -2px; forced-color-adjust: none; }
+  .m-filter__opt[aria-pressed='true'], .m-toggles__opt[aria-pressed='true'], .m-seg__opt[aria-pressed='true'], .m-seg__opt[aria-selected='true'], .m-seg__opt[aria-current='true'], .m-tab[aria-current='page'] { outline: 2px solid Highlight; outline-offset: -2px; forced-color-adjust: none; }
   .m-btn--primary, .m-btn--danger-filled { background: ButtonText; color: ButtonFace; }
   .m-dot, .m-progress > span, .m-gauge, .m-meter > span, .m-sharetoggle__swatch { forced-color-adjust: none; }
   :focus-visible { outline: 2px solid Highlight; }
