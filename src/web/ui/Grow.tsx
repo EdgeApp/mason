@@ -324,27 +324,79 @@ function contentMoving(box: HTMLElement): boolean {
   })
 }
 
+/** Whether a box's own size on `axis` is in transition, or to begin one; true where the browser cannot say. */
+const isMoving = (box: HTMLElement, axis: Axis): boolean =>
+  typeof box.getAnimations !== 'function' ||
+  box
+    .getAnimations()
+    .some(
+      (animation) =>
+        (animation as Partial<CSSTransition>).transitionProperty === axis,
+    )
+
+/** A keyed swap a `Resize` found in this commit. */
+interface Swap {
+  box: HTMLElement
+  axis: Axis
+  /** The box's size with the old content. */
+  size: number
+  /** The old content, out of the document. */
+  removed: Element[]
+}
+
+/** The swaps of the commit under way, begun together by `beginSwaps`. */
+const swaps: Swap[] = []
+
 /**
- * Keeps content a keyed swap just removed in `box`, drawn over the new
- * content where it was while it fades out, so the two cross-fade; it is
- * removed when its fade ends, or at once when there is no fade to wait for.
+ * Begins every swap of a commit at once: first all the reads, then all the
+ * writes, so a poll that changes twenty cells works the page's styles out
+ * twice, not twice a cell.
+ *
+ * A box is held at its old size (its height, or width) before anything lays
+ * the new content out, so no frame draws it at its own size first; its
+ * observer then moves the size from there. Under Reduce Motion the size has
+ * no transition and goes straight to the new content's. The old content is
+ * kept in the box, drawn over the new where it was while it fades out, with
+ * or without the size's motion, so the two cross-fade; it is removed when
+ * its fade ends, or at once when there is no fade to wait for. A hidden page
+ * runs no animation to its end, so there it is not kept.
  */
-function fadeOut(box: HTMLElement, element: Element): void {
-  if (!(element instanceof HTMLElement) || element.isConnected) return
-  element.dataset.ghost = ''
-  element.setAttribute('aria-hidden', 'true')
-  element.inert = true
-  box.append(element)
-  if (durationMs(getComputedStyle(element).animationDuration) === 0) {
-    element.remove()
-    return
+function beginSwaps(): void {
+  const begun = swaps.splice(0)
+  const held = begun.filter(
+    ({ box, axis }) =>
+      box.style[axis] === '' &&
+      durationMs(getComputedStyle(box).transitionDuration) > 0,
+  )
+  for (const { box, axis, size } of held) {
+    box.style[axis] = `${size}px`
+    box.dataset.resizing = ''
+    box.dataset.locked = ''
   }
-  const done = (event: Event): void => {
-    if (event.target !== element) return
-    element.removeEventListener('animationend', done)
-    element.remove()
+  if (document.hidden) return
+  const ghosts: HTMLElement[] = []
+  for (const { box, removed } of begun)
+    for (const element of removed) {
+      if (!(element instanceof HTMLElement) || element.isConnected) continue
+      element.dataset.ghost = ''
+      element.setAttribute('aria-hidden', 'true')
+      element.inert = true
+      box.append(element)
+      ghosts.push(element)
+    }
+  const still = ghosts.filter(
+    (ghost) => durationMs(getComputedStyle(ghost).animationDuration) === 0,
+  )
+  for (const ghost of still) ghost.remove()
+  for (const ghost of ghosts) {
+    if (still.includes(ghost)) continue
+    const done = (event: Event): void => {
+      if (event.target !== ghost) return
+      ghost.removeEventListener('animationend', done)
+      ghost.remove()
+    }
+    ghost.addEventListener('animationend', done)
   }
-  element.addEventListener('animationend', done)
 }
 
 /**
@@ -378,6 +430,8 @@ export function Resize({
   const total = useRef<number | null>(null)
   /** When the content last reported a height while moving, if it just did. */
   const followed = useRef<number | null>(null)
+  /** Counts the swaps found here, each of which draws once more to begin it. */
+  const [found, setFound] = useState(0)
 
   const settle = (): void => {
     const box = wrapper.current
@@ -441,12 +495,17 @@ export function Resize({
       // where it is: either way the new size is written alone. From auto,
       // the old size is written and its style flushed (no layout), so the
       // transition starts from it.
+      const midMove = box.style[axis] !== '' && !locked
       if (box.style[axis] === '') {
         box.style[axis] = `${before}px`
         box.dataset.resizing = ''
         void getComputedStyle(box).transitionProperty
       }
       box.style[axis] = `${next}px`
+      // Sent back to the size it is still drawn at (a name that changed and
+      // changed back at once), the box has nowhere to move: the browser drops
+      // its transition, which then never ends.
+      if (midMove && !isMoving(box, axis)) settle()
     })
     observer.current = watching
     return (): void => {
@@ -475,23 +534,14 @@ export function Resize({
         swapped = true
       }
     if (!swapped || total.current == null) return
-    // New content (a keyed swap): hold the old size (its height, or width)
-    // before anything lays the new content out, so no frame draws it at its
-    // own size first; the observer then moves the size from there. Under
-    // Reduce Motion the size has no transition and goes straight to the new
-    // content's.
-    if (
-      box.style[axis] === '' &&
-      durationMs(getComputedStyle(box).transitionDuration) > 0
-    ) {
-      box.style[axis] = `${total.current}px`
-      box.dataset.resizing = ''
-      box.dataset.locked = ''
-    }
-    // The old content fades out over the new, which fades in (`.m-swap`),
-    // with or without the height's motion, so no frame draws the box empty.
-    for (const element of removed) fadeOut(box, element)
+    // A keyed swap, begun with this commit's others in the commit React
+    // makes of these updates before the browser draws.
+    swaps.push({ box, axis, size: total.current, removed })
+    setFound((n) => n + 1)
   })
+  useLayoutEffect(() => {
+    if (found > 0) beginSwaps()
+  }, [found])
 
   const onTransitionEnd = (event: TransitionEvent<HTMLDivElement>): void => {
     if (event.target === wrapper.current && event.propertyName === axis)

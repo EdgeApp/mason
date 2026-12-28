@@ -6,6 +6,8 @@
 - fixed: On a browser, a recording or stream on a busy machine no longer ends on, or jumps back to, an older picture of the page (EdgeApp/mason#68).
 - added: `setViewport` resizes a browser session's pages to a width and height, with an optional pixel ratio and mobile layout, from a flow, REST, the CLI and the JavaScript client, on a leased browser too (EdgeApp/mason#68).
 - added: `--browser-arg` (repeatable) and `extra.browserArgs` start a local browser session with extra flags, such as `--browser-arg=--user-agent=…`. A remote caller cannot set them (EdgeApp/mason#68).
+- added: The Test devices page's Devices tab filters its devices by current lease (Free, Taken or Unavailable), type and node. The funnel in the card's header opens the sheet, where every option shows how many devices match it; each filter that is on shows as a chip that removes it. The filter is in the page's address (`filterLease`, `filterType`, `filterNode`), so a filtered page can be shared, reloaded and gone Back from.
+- changed: On the Devices tab a phone whose address has not been read (its chip says "No address") and that nobody leases reads Unavailable, in place of Free, and has no Lease button until its address is read. The API and the `mason` CLI still lease it.
 - fixed: Release and End lease on the Test devices page's Devices tab no longer show an error after the lease has ended: they say so, and the table shows the device free at once.
 
 ## 2.14.1 (2026-12-26)

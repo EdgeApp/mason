@@ -401,7 +401,10 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-check input { appearance: none; margin: 2px 0 0; width: 1.125rem; height: 1.125rem; border: 1.5px solid var(--m-border-control); border-radius: var(--m-radius-xs); background: var(--m-surface-sunken); display: grid; place-items: center; flex: none; }
 .m-check input[type='radio'] { border-radius: 50%; }
 .m-check input:checked { background: var(--m-accent); border-color: var(--m-accent); }
-.m-check input[type='checkbox']:checked::after { content: '\e5ca'; font-family: var(--m-font-icon); font-size: 0.875rem; color: #fff; }
+/* A checkbox's tick is always drawn, unseen until it is checked, so the box's colours and the tick move both ways. */
+.m-check input[type='checkbox'] { transition: background-color var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-check input[type='checkbox']::after { content: '\e5ca'; font-family: var(--m-font-icon); font-size: 0.875rem; color: #fff; opacity: 0; transform: scale(0.5); transition: opacity var(--m-dur-fast) var(--m-ease-stiff), transform var(--m-dur-fast) var(--m-ease-stiff); }
+.m-check input[type='checkbox']:checked::after { opacity: 1; transform: none; }
 .m-check input[type='radio']:checked::after { content: ''; width: 0.4375rem; height: 0.4375rem; border-radius: 50%; background: #fff; }
 .m-check input:focus-visible { outline: 2px solid var(--m-focus-ring); outline-offset: 2px; }
 .m-toggle { display: inline-flex; align-items: center; gap: var(--m-space-4); cursor: pointer; }
