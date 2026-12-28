@@ -1708,7 +1708,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
 | `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`, and a browser pool machine's `browsers`), its live test machines (`testMachines`, a count), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held), and what each cloud account was charged, by type (`byAccount`, section 20). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201, with a browser pool's `warnings` (below).                                                       | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name. Answers a browser pool's `warnings` too.                                      | `settings.change` |
 | `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire without a snapshot, then its snapshots are deleted.                           | `settings.change` |
@@ -6125,6 +6125,61 @@ one is held), and `addressPairs` (the address pool's dollars, outside
 storage $<c>, Device Farm $<d>.`, with `, pending $<p>` while a
 reservation is held. The budget warnings (80% and spent) show in the
 master's notices whether or not it has a pool.
+
+`byAccount` splits the same spend, less `pending`, by the ID of the cloud
+account charged. Only an account with spend this month has an entry, a
+removed account's charges stay under its ID, and a VM host costs nothing
+and has none. Each entry has its `total` and its `categories`, only those
+with spend:
+
+| Category       | What it counts                                                    | Its items                                    |
+| -------------- | ----------------------------------------------------------------- | -------------------------------------------- |
+| `buildPools`   | Pool machines made to run stages, and their snapshots             | The pools, by name                           |
+| `browserPools` | Pool machines made to offer browsers, and their snapshots         | The pools, by name                           |
+| `testMachines` | Test machines, their snapshots and the snapshots' copies          | Who made them, by name, and `VM snapshots`   |
+| `testStorage`  | Test Spaces                                                       | The Spaces, by name                          |
+| `deviceFarm`   | Device Farm sessions                                              | `Phone sessions`                             |
+
+A category has its `dollars` and up to eight `items`, the largest first;
+`more` (`count` and `dollars`) sums the rest when there are more. A
+machine keeps the category it was made as when its pool gains or drops
+browsers. A master before `byAccount` leaves the field out.
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const split: CloudBudget = {
+  monthly: 200,
+  spent: 10.25,
+  byAccount: {
+    do: {
+      total: 8,
+      categories: {
+        buildPools: {
+          dollars: 5,
+          items: [{ name: "linux-cloud", dollars: 5 }],
+        },
+        testMachines: {
+          dollars: 3,
+          items: [
+            { name: 'Dana Lee · key "CI" (3f2a9c)', dollars: 2.5 },
+            { name: "VM snapshots", dollars: 0.5 },
+          ],
+        },
+      },
+    },
+    aws: {
+      total: 2.25,
+      categories: {
+        deviceFarm: {
+          dollars: 2.25,
+          items: [{ name: "Phone sessions", dollars: 2.25 }],
+        },
+      },
+    },
+  },
+};
+```
 
 ### The testMachines setting
 

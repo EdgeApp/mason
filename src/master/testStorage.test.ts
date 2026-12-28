@@ -1802,12 +1802,20 @@ describe('Test storage', function () {
       assert(Math.abs((await spent(end, Date.UTC(2027, 0, 1))) - 0.2) < 1e-9)
       assert.deepEqual(
         (await storage.spendSource().rows(start, end)).map(
-          ({ kind, owner, item }) => ({ kind, owner, item }),
+          ({ kind, owner, item, account, category }) => ({
+            kind,
+            owner,
+            item,
+            account,
+            category,
+          }),
         ),
         ['half', 'late'].map((item) => ({
           kind: 'testStorage',
           owner: 'account:1',
           item,
+          account: 'e2e',
+          category: 'testStorage',
         })),
       )
     })

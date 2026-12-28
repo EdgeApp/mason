@@ -77,7 +77,7 @@ import {
   monthEnd,
   monthStart,
   type CloudSpend,
-  type SpendRow,
+  type ChargedRow,
   type SpendSource,
 } from '../machines/spend.js'
 
@@ -1975,21 +1975,22 @@ export class Pools {
             'SELECT 1 FROM cloud_machines WHERE destroyed_at IS NULL OR destroyed_at>? UNION ALL SELECT 1 FROM cloud_snapshots WHERE deleted_at IS NULL OR deleted_at>? LIMIT 1',
           )
           .get(start, start) != null,
-      rows: async (start, end): Promise<SpendRow[]> =>
+      rows: async (start, end): Promise<ChargedRow[]> =>
         await this.spendRows(start, end),
     }
   }
 
-  private async spendRows(start: number, end: number): Promise<SpendRow[]> {
-    const out: SpendRow[] = []
+  private async spendRows(start: number, end: number): Promise<ChargedRow[]> {
+    const out: ChargedRow[] = []
     for (const row of this.db
       .prepare(
-        'SELECT pool,account,size,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+        'SELECT pool,account,size,browsers,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
       )
       .all(end, start) as Array<{
       pool: string
       account: string | null
       size: string
+      browsers: number
       created_at: number
       destroyed_at: number | null
     }>) {
@@ -1998,7 +1999,7 @@ export class Pools {
       if (hostOf(account) != null) continue
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
       const provider = this.providerOf(account)
-      if (provider == null) continue
+      if (account == null || provider == null) continue
       const hours = hoursWithin(
         row.created_at,
         row.destroyed_at ?? end,
@@ -2010,12 +2011,15 @@ export class Pools {
         owner: `pool ${row.pool}`,
         hours,
         dollars: hours * (await provider.priceHourly(row.size)),
+        item: row.pool,
+        account,
+        category: row.browsers === 1 ? 'browserPools' : 'buildPools',
       })
     }
     const monthHours = (monthEnd(start) - start) / 3_600_000
     for (const row of this.db
       .prepare(
-        'SELECT pool,account,size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+        'SELECT s.pool,s.account,s.size_gb,s.created_at,s.deleted_at,m.browsers FROM cloud_snapshots s LEFT JOIN cloud_machines m ON m.id=s.source_machine WHERE s.created_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?)',
       )
       .all(end, start) as Array<{
       pool: string
@@ -2023,9 +2027,11 @@ export class Pools {
       size_gb: number
       created_at: number
       deleted_at: number | null
+      browsers: number | null
     }>) {
+      const account = row.account ?? this.pool(row.pool)?.account
       // A VM host's snapshot is on the host's own disk.
-      if (hostOf(row.account ?? this.pool(row.pool)?.account) != null) continue
+      if (hostOf(account) != null) continue
       const share =
         hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
         monthHours
@@ -2033,6 +2039,10 @@ export class Pools {
         kind: 'pools',
         owner: `pool ${row.pool}`,
         dollars: share * row.size_gb * SNAPSHOT_GB_MONTH,
+        item: row.pool,
+        // One from before pools had accounts, its pool gone since.
+        account: account ?? 'unknown',
+        category: row.browsers === 1 ? 'browserPools' : 'buildPools',
       })
     }
     return out

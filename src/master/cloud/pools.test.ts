@@ -2180,7 +2180,15 @@ describe('Pools and test machines share one budget', () => {
       rows: async () => {
         asked++
         await Promise.resolve()
-        return [{ kind: 'testMachines', owner: 'key:k1', dollars: machines }]
+        return [
+          {
+            kind: 'testMachines',
+            account: 'do',
+            category: 'testMachines',
+            owner: 'key:k1',
+            dollars: machines,
+          },
+        ]
       },
     })
     if (broken != null)
@@ -2190,7 +2198,13 @@ describe('Pools and test machines share one budget', () => {
         rows: async () => {
           if (broken.error != null) throw broken.error
           return await Promise.resolve([
-            { kind: 'pools', owner: 'pool linux-cloud', dollars: 40 },
+            {
+              kind: 'pools',
+              account: 'do',
+              category: 'buildPools',
+              owner: 'pool linux-cloud',
+              dollars: 40,
+            },
           ])
         },
       })
@@ -2224,6 +2238,84 @@ describe('Pools and test machines share one budget', () => {
       .run(Date.UTC(2026, 10, 1), Date.UTC(2026, 11, 1, 1))
     await idle.pools.tick()
     assert.equal(idle.asked(), 1)
+  })
+
+  it('U15 a pool’s machine and its snapshots stay what they were made as, under their own account; a VM host’s cost nothing', async () => {
+    const now = Date.UTC(2026, 11, 2)
+    const hour = 3_600_000
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    const pools = new Pools({
+      master,
+      registry: {},
+      // The web pool has dropped its browsers since.
+      setting: () => ({
+        monthlyBudget: 100,
+        pools: [
+          { ...pool, name: 'web', account: 'do' },
+          { ...pool, name: 'linux', account: 'do2' },
+        ],
+      }),
+      accountKey: (id: string) => (id === 'gone' ? undefined : 'key'),
+      provider: () => ({
+        priceHourly: async (): Promise<number> => await Promise.resolve(2),
+      }),
+      busy: () => false,
+      masterId: 'abc',
+      spend: new CloudSpend({ now: (): number => now }),
+    } as unknown as PoolsOptions)
+    const machine = (
+      id: number,
+      pool: string,
+      account: string | null,
+      browsers: 0 | 1,
+    ): void => {
+      master.db
+        .prepare(
+          "INSERT INTO cloud_machines(id,pool,account,state,size,created_at,destroyed_at,browsers) VALUES(?,?,?,'destroyed','s',?,?,?)",
+        )
+        .run(id, pool, account, now - 2 * hour, now - hour, browsers)
+    }
+    const snapshot = (
+      pool: string,
+      account: string | null,
+      source: number | null,
+    ): void => {
+      master.db
+        .prepare(
+          "INSERT INTO cloud_snapshots(pool,account,provider_id,source_machine,size_gb,version,created_at) VALUES(?,?,'s',?,10,'1.0.0',?)",
+        )
+        .run(pool, account, source, now - hour)
+    }
+    machine(1, 'web', 'do', 1)
+    machine(2, 'web', 'do', 0)
+    machine(3, 'linux', null, 0)
+    machine(4, 'pve', 'host:fp', 0)
+    snapshot('web', 'do', 1)
+    snapshot('web', 'do', 2)
+    // Its machine's row unknown: a build pool's.
+    snapshot('linux', null, null)
+    snapshot('old', 'gone', 1)
+    snapshot('older', null, null)
+    snapshot('pve', 'host:fp', 4)
+    const rows = await pools.spendSource().rows(Date.UTC(2026, 11, 1), now)
+    assert.deepEqual(
+      rows.map((row) => [row.item, row.account, row.category]),
+      [
+        ['web', 'do', 'browserPools'],
+        ['web', 'do', 'buildPools'],
+        ['linux', 'do2', 'buildPools'],
+        ['web', 'do', 'browserPools'],
+        ['web', 'do', 'buildPools'],
+        ['linux', 'do2', 'buildPools'],
+        ['old', 'gone', 'browserPools'],
+        ['older', 'unknown', 'buildPools'],
+      ],
+    )
+    assert.deepEqual(
+      rows.slice(0, 3).map((row) => row.dollars),
+      [2, 2, 2],
+    )
+    assert(rows.every((row) => row.dollars > 0))
   })
 
   it('U3.9 a $0 budget is spent before any pass: budgetReason() and notice() answer the one sentence', () => {
@@ -2263,7 +2355,15 @@ describe('Pools and test machines share one budget', () => {
       rows: async () => {
         await Promise.resolve()
         if (broken.error != null) throw broken.error
-        return [{ kind: 'testMachines', owner: 'key:k1', dollars: 100 }]
+        return [
+          {
+            kind: 'testMachines',
+            account: 'do',
+            category: 'testMachines',
+            owner: 'key:k1',
+            dollars: 100,
+          },
+        ]
       },
     })
     await pools.tick()

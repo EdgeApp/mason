@@ -15,7 +15,9 @@ import {
   type PoolSetting,
 } from './cloud/pools.js'
 import type { CloudBudget } from '../shared/api/index.js'
+import { roundDollars, spendByAccount } from './machines/spend.js'
 import { allow } from './permissions.js'
+import { requesterName } from './requesters.js'
 import type { Master } from './runtime.js'
 
 /**
@@ -143,11 +145,11 @@ export function cloudApi(master: Master): Router {
       const now = master.database.now()
       const rows = await master.cloudSpend.month(now)
       const dollars = (...kinds: string[]): number =>
-        Math.round(
+        roundDollars(
           rows
             .filter((row) => kinds.length === 0 || kinds.includes(row.kind))
-            .reduce((sum, row) => sum + row.dollars, 0) * 1e6,
-        ) / 1e6
+            .reduce((sum, row) => sum + row.dollars, 0),
+        )
       const deviceFarm = master.deviceFarm.month(now)
       return {
         monthly: Number(
@@ -166,6 +168,9 @@ export function cloudApi(master: Master): Router {
           : {}),
         // The address pool's reserved IPs: reported, not under the budget.
         addressPairs: master.addressPairs.monthDollars(now),
+        byAccount: spendByAccount(rows, (owner) =>
+          requesterName(master.database.db, owner),
+        ),
         deviceFarm,
       }
     }),

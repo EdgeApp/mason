@@ -1135,6 +1135,7 @@ describe('Device Farm: the ledger', function () {
         kind: 'deviceFarm',
         owner: 'key:k1',
         account: 'df',
+        category: 'deviceFarm',
         dollars: 3 * 0.17,
         minutes: 3,
       },

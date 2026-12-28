@@ -32,7 +32,7 @@ import {
   type Reply,
   type Who,
 } from '../test/readFixture.js'
-import { monthStart } from './machines/spend.js'
+import { monthStart, type ChargedRow } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 const root = (): string =>
@@ -121,6 +121,7 @@ describe('Master web API: administration, Install apps and Devices', function ()
         testMachines: 0,
         testStorage: 0,
         addressPairs: 0,
+        byAccount: {},
         deviceFarm: { ...none, byAccount: {} },
       },
     )
@@ -251,7 +252,19 @@ describe('Master web API: administration, Install apps and Devices', function ()
         kind,
         spends: (): boolean => on,
         rows: async () =>
-          await Promise.resolve(on ? [{ kind, owner: kind, dollars }] : []),
+          await Promise.resolve(
+            on
+              ? [
+                  {
+                    kind,
+                    owner: kind,
+                    account: 'do',
+                    category: 'testMachines',
+                    dollars,
+                  },
+                ]
+              : [],
+          ),
       })
     const held = runtime.cloudSpend.reserve('testMachines', 3)
     try {
@@ -269,6 +282,172 @@ describe('Master web API: administration, Install apps and Devices', function ()
       held.release()
       on = false
     }
+  })
+
+  it('U16 GET /api/v2/cloud/budget: each account’s total by type and what makes it up, adding up to the total', async () => {
+    const runtime = master.master!
+    const db = runtime.database.db
+    const read = async (): Promise<ReturnType<typeof asCloudBudget>> =>
+      shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('manager'))).json,
+      )
+    const key = runtime.keys.create(localOperator, {
+      name: 'TeamStation CI',
+      role: 'manager',
+      permissions: ['testMachines.lease'],
+    })
+    const person = db
+      .prepare('SELECT id,name,username FROM accounts ORDER BY id LIMIT 1')
+      .get() as { id: number; name: string | null; username: string }
+    const charge = (
+      category: ChargedRow['category'],
+      account: string,
+      item: string,
+      dollars: number,
+      owner = 'x',
+    ): ChargedRow => ({
+      kind: category === 'testMachines' ? 'testMachines' : 'pools',
+      owner,
+      item,
+      account,
+      category,
+      dollars,
+    })
+    let rows: ChargedRow[] = [
+      ...Array.from({ length: 9 }, (_, index) =>
+        charge('buildPools', 'do', `pool-${index + 1}`, index + 1),
+      ),
+      charge('browserPools', 'do', 'web', 0.5),
+      charge('testMachines', 'do', 'tm-1', 4, `key:${key.id}`),
+      charge('testMachines', 'do', 'tm-2', 3, `account:${person.id}`),
+      charge('testMachines', 'do', 'tm-3', 2, 'key:0123456789abcdef'),
+      charge('testStorage', 'do2', 'e2e-space', 1.25),
+      charge('buildPools', 'mac', 'macs', 6),
+      charge('deviceFarm', 'df', 'arn', 2.5),
+    ]
+    runtime.cloudSpend.register({
+      kind: 'split',
+      spends: () => false,
+      rows: async () => await Promise.resolve(rows),
+    })
+    let broken = true
+    runtime.cloudSpend.register({
+      kind: 'broken',
+      spends: () => false,
+      rows: async () => {
+        if (broken) throw new Error('no prices')
+        return await Promise.resolve([])
+      },
+    })
+    const held = runtime.cloudSpend.reserve('testMachines', 3)
+    try {
+      const budget = await read()
+      const by = budget.byAccount!
+      assert.deepEqual(
+        Object.entries(by).map(([id, account]) => [id, account.total]),
+        [
+          ['do', 54.5],
+          ['do2', 1.25],
+          ['mac', 6],
+          ['df', 2.5],
+        ],
+      )
+      assert.equal(budget.pending, 3)
+      assert.equal(
+        Object.values(by).reduce((sum, account) => sum + account.total, 0),
+        budget.spent! - budget.pending!,
+      )
+      for (const account of Object.values(by))
+        assert.equal(
+          Object.values(account.categories).reduce(
+            (sum, category) => sum + (category?.dollars ?? 0),
+            0,
+          ),
+          account.total,
+        )
+      const pools = by.do!.categories.buildPools!
+      assert.equal(pools.items.length, 8)
+      assert.deepEqual(pools.items[0], { name: 'pool-9', dollars: 9 })
+      assert.deepEqual(pools.more, { count: 1, dollars: 1 })
+      const vms = by.do!.categories.testMachines!
+      assert.equal(vms.more, undefined)
+      assert.deepEqual(
+        vms.items.map((item) => item.dollars),
+        [4, 3, 2],
+      )
+      assert.match(vms.items[0]!.name, /key "TeamStation CI" \(\w{6}\)$/)
+      assert.equal(vms.items[1]!.name, person.name ?? person.username)
+      assert.equal(vms.items[2]!.name, 'key 012345')
+      assert.deepEqual(by.df!.categories.deviceFarm!.items, [
+        { name: 'Phone sessions', dollars: 2.5 },
+      ])
+
+      // 15,000 test machines add no query over one.
+      held.release()
+      broken = false
+      rows = []
+      const insert = db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+         VALUES(?,?,'p','[]','{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s',1,1,1,1,'{}','inbound','k','k','destroyed',?,?,?)`,
+      )
+      const now = runtime.database.now()
+      const add = (count: number): void => {
+        runtime.database.transaction(() => {
+          for (let index = 0; index < count; index++)
+            insert.run(
+              `tm-u16-${count}-${index}`,
+              `key:${key.id}`,
+              now - 60_000,
+              now,
+              now,
+            )
+        })
+      }
+      const prepare = db.prepare.bind(db)
+      // The spend and owner reads; the master's own ticks may add some to a
+      // read, so the fewest of three.
+      const queries = async (): Promise<number> => {
+        const counts: number[] = []
+        for (let turn = 0; turn < 3; turn++) {
+          let count = 0
+          db.prepare = (sql): ReturnType<typeof prepare> => {
+            if (
+              / FROM (test_|cloud_|device_farm)|^SELECT name,created_by/.test(
+                sql,
+              )
+            )
+              count++
+            return prepare(sql)
+          }
+          try {
+            await read()
+          } finally {
+            db.prepare = prepare
+          }
+          counts.push(count)
+        }
+        return Math.min(...counts)
+      }
+      add(1)
+      const one = await queries()
+      assert(one > 0)
+      add(15_000)
+      assert.equal(await queries(), one)
+      assert.equal(
+        (await read()).byAccount!.do!.categories.testMachines!.items.length,
+        1,
+      )
+    } finally {
+      held.release()
+      broken = false
+      rows = []
+      db.prepare("DELETE FROM test_machines WHERE id LIKE 'tm-u16-%'").run()
+    }
+    // An older master's answer has no split.
+    const { byAccount, ...older } = await read()
+    assert.notEqual(byAccount, undefined)
+    assert.equal(asCloudBudget(older).byAccount, undefined)
   })
 
   it('GET /api/v2/apple/signing: the Apple ID, its teams, failures and teams being set up', async () => {

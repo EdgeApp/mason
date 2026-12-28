@@ -54,7 +54,7 @@ import {
   monthEnd,
   monthStart,
   type CloudSpend,
-  type SpendRow,
+  type ChargedRow,
   type SpendSource,
 } from './spend.js'
 import { parseRange } from './versions.js'
@@ -1742,16 +1742,18 @@ export class TestSnapshots implements SnapshotUse {
       // So the pools' pass reads the budget with no pool while snapshots
       // are stored this month (landed P10 asks each source, not a hook).
       spends: (start): boolean => this.storedSince(start),
-      rows: (start, end): Promise<SpendRow[]> => {
+      rows: (start, end): Promise<ChargedRow[]> => {
         const monthHours = (monthEnd(start) - monthStart(start)) / 3_600_000
         return Promise.resolve(
           (
             this.db
               .prepare(
-                `SELECT id,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?) AND ${BILLED}`,
+                `SELECT id,provider,account,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?) AND ${BILLED}`,
               )
               .all(end, start) as Array<{
               id: string
+              provider: string
+              account: string | null
               size_gb: number
               completed_at: number
               deleted_at: number | null
@@ -1762,7 +1764,7 @@ export class TestSnapshots implements SnapshotUse {
               (
                 this.db
                   .prepare(
-                    `SELECT s.id, t.region, s.size_gb, t.ended_at, s.deleted_at
+                    `SELECT s.id, s.provider, s.account, t.region, s.size_gb, t.ended_at, s.deleted_at
                      FROM test_snapshot_transfers t JOIN test_snapshots s ON s.id=t.snapshot
                      WHERE t.state='done' AND t.ended_at IS NOT NULL AND s.size_gb IS NOT NULL
                        AND t.ended_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?)
@@ -1770,6 +1772,8 @@ export class TestSnapshots implements SnapshotUse {
                   )
                   .all(end, start) as Array<{
                   id: string
+                  provider: string
+                  account: string | null
                   region: string
                   size_gb: number
                   ended_at: number
@@ -1795,6 +1799,8 @@ export class TestSnapshots implements SnapshotUse {
                 hours,
                 dollars: (row.size_gb * SNAPSHOT_GB_MONTH * hours) / monthHours,
                 item: row.item,
+                account: row.account ?? row.provider,
+                category: 'testMachines',
               }
             }),
         )

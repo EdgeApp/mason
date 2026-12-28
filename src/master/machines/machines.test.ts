@@ -977,7 +977,15 @@ describe('Test machines', function () {
         spends: () => true,
         rows: async () => {
           await delay(5)
-          return [{ kind: 'later', owner: 'x', dollars: 5 }]
+          return [
+            {
+              kind: 'later',
+              owner: 'x',
+              account: 'do',
+              category: 'testMachines',
+              dollars: 5,
+            },
+          ]
         },
       })
       await assert.rejects(
@@ -2581,6 +2589,21 @@ describe('Test machines', function () {
         /month is YYYY-MM/,
       )
       assert.equal(await r.spend.total(), 4)
+      // U15: a machine's account keeps its spend once it is removed; one of
+      // no account is its provider's.
+      r.database.db
+        .prepare("UPDATE test_machines SET account='gone' WHERE owner='key:k2'")
+        .run()
+      assert.deepEqual(
+        (await source.rows(dec1, r.clock.now))
+          .map((row) => [row.item, row.account, row.category])
+          .sort(),
+        [
+          ['tm-aaaaaaaaaa', 'fixture', 'testMachines'],
+          ['tm-bbbbbbbbbb', 'fixture', 'testMachines'],
+          ['tm-dddddddddd', 'gone', 'testMachines'],
+        ],
+      )
       // Something spent this month: a live machine, or one destroyed in it.
       assert.equal(r.spend.spends(), true)
       assert.equal(source.spends(r.clock.now + 1), true)

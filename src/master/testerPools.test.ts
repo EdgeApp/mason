@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, afterEach, before, describe, it } from 'mocha'
-import { asPools, asTestMachine } from '../shared/api/index.js'
+import { asCloudBudget, asPools, asTestMachine } from '../shared/api/index.js'
 import type { Cluster, ReplyHeaders } from '../test/cluster.js'
 import { testerRig, type TestCloud, type TesterRig } from '../test/testerRig.js'
+import { hoursWithin, monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
+import { version } from '../version.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -282,5 +284,141 @@ describe('Tester pools', function () {
     await destroy(machine.id)
     assert.equal(cloud.created.length, 1)
     saveLog('no-pool-no-machine.log')
+  })
+
+  it('E6 the budget says what each account spent by type: a build, a browser and a test machine, and nothing for the Proxmox host', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const account = (id: string): Json => ({
+      id,
+      name: id,
+      provider: 'digitalocean',
+      key: 'dop_v1_' + 'a'.repeat(64),
+    })
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [account('do'), account('do2')],
+    })
+    await setPools([
+      { ...droplets('builds', 's-4vcpu-8gb', 1, ['builder']), ttlMinutes: 60 },
+      { ...droplets('testers', 's-1vcpu-2gb', 1), account: 'do2' },
+      {
+        name: 'proxmox',
+        type: 'pve',
+        account: hostAccount,
+        image: '9000',
+        cpus: 4,
+        memoryGb: 18,
+        diskGb: 40,
+        labels: ['tester'],
+        maxNodes: 1,
+      },
+    ])
+    const { pools } = master.settings.value('cloud') as Json
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 200,
+      pools: [
+        ...pools,
+        {
+          ...droplets('web', 's-16vcpu-32gb', 1),
+          type: 'browsers',
+          labels: undefined,
+          ttlMinutes: 60,
+          browsers: { generic: 2 },
+        },
+      ],
+    })
+    say('# pool web: s-16vcpu-32gb, at most 1, 2 browsers a machine')
+
+    // The tests before this one spent nothing this month.
+    await c.until(
+      () =>
+        db
+          .prepare("SELECT 1 FROM cloud_machines WHERE state<>'destroyed'")
+          .get() == null,
+      30_000,
+      'their pools’ machines gone',
+    )
+    for (const table of ['cloud_machines', 'test_machines'])
+      db.prepare(`UPDATE ${table} SET created_at=0,destroyed_at=1`).run()
+
+    // A build's machine, a browser pool's, one VM on the host, and one paid.
+    const run = await c.api('POST', '/api/v2/runs', {
+      project: 'tests',
+      ref: 'master',
+    })
+    assert.equal(run.status, 202, run.text)
+    await c.until(
+      () => (master.run(run.json.id as string) as Json).status === 'succeeded',
+      60_000,
+      'the build runs on a pool machine',
+    )
+    // As a waiting browser lease starts one.
+    await (
+      master.pools as unknown as {
+        create(pool: Json, installer: Json): Promise<void>
+      }
+    ).create(master.pools.pool('web'), {
+      repository: 'EdgeApp/mason',
+      version,
+    })
+    assert.equal((await made(1, 2)).pool, 'proxmox')
+    assert.equal((await made(1, 2)).pool, 'testers')
+
+    // Two hours on: every machine was made two hours before.
+    const now = master.database.now()
+    const start = now - 2 * 3_600_000
+    for (const table of ['cloud_machines', 'test_machines'])
+      db.prepare(
+        `UPDATE ${table} SET created_at=? WHERE destroyed_at IS NULL`,
+      ).run(start)
+    // Less, in the month's first two hours.
+    const hours = hoursWithin(start, now, monthStart(now), now)
+    say('# two hours on')
+    const reply = await c.api('GET', '/api/v2/cloud/budget')
+    assert.equal(reply.status, 200, reply.text)
+    const budget = asCloudBudget(reply.json)
+    const by = budget.byAccount!
+    say(
+      `$ GET /api/v2/cloud/budget\n${JSON.stringify(
+        { spent: budget.spent, pending: budget.pending, byAccount: by },
+        null,
+        2,
+      )}`,
+    )
+    const near = (actual: number, expected: number): void =>
+      assert(Math.abs(actual - expected) < 0.01, `${actual} is not ${expected}`)
+    assert.deepEqual(Object.keys(by).sort(), ['do', 'do2'])
+    assert.deepEqual(Object.keys(reply.json.byAccount.do.categories), [
+      'buildPools',
+      'browserPools',
+    ])
+    const builds = by.do!.categories.buildPools!
+    near(builds.dollars, hours * 0.07143)
+    assert.deepEqual(
+      builds.items.map((item) => item.name),
+      ['builds'],
+    )
+    const web = by.do!.categories.browserPools!
+    near(web.dollars, hours * 0.28571)
+    assert.deepEqual(
+      web.items.map((item) => item.name),
+      ['web'],
+    )
+    assert.deepEqual(Object.keys(reply.json.byAccount.do2.categories), [
+      'testMachines',
+    ])
+    const vms = by.do2!.categories.testMachines!
+    near(vms.dollars, hours * 0.01786)
+    assert.equal(vms.items.length, 1)
+    assert.match(vms.items[0]!.name, /key "tests" \(\w{6}\)$/)
+    const total = by.do!.total + by.do2!.total
+    assert(
+      Math.abs(total - (budget.spent! - (budget.pending ?? 0))) < 1e-5,
+      `${total} is not ${budget.spent} less ${budget.pending}`,
+    )
+    say(
+      `# do $${by.do!.total} + do2 $${by.do2!.total} = $${total.toFixed(6)}; nothing for ${hostAccount.slice(0, 16)}…`,
+    )
+    saveLog('spend-by-account.log')
   })
 })

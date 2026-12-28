@@ -8,6 +8,8 @@ import {
   monthEnd,
   monthOf,
   monthStart,
+  spendByAccount,
+  type SpendRow,
 } from './spend.js'
 
 describe('Cloud spend', () => {
@@ -28,7 +30,15 @@ describe('Cloud spend', () => {
       rows: async (start, end) => {
         spans.push([start, end])
         await delay(10)
-        return [{ kind: 'pools', owner: 'pool a', dollars: 2.5 }]
+        return [
+          {
+            kind: 'pools',
+            account: 'do',
+            category: 'buildPools',
+            owner: 'pool a',
+            dollars: 2.5,
+          },
+        ]
       },
     })
     spend.register({
@@ -41,7 +51,14 @@ describe('Cloud spend', () => {
       spends: () => false,
       rows: async () =>
         await Promise.resolve([
-          { kind: 'testMachines', owner: 'key:k1', dollars: 1, hours: 2 },
+          {
+            kind: 'testMachines',
+            account: 'do',
+            category: 'testMachines',
+            owner: 'key:k1',
+            dollars: 1,
+            hours: 2,
+          },
         ]),
     })
     await assert.rejects(
@@ -70,7 +87,15 @@ describe('Cloud spend', () => {
       kind: 'pools',
       spends: () => true,
       rows: async () =>
-        await Promise.resolve([{ kind: 'pools', owner: 'x', dollars: 2 }]),
+        await Promise.resolve([
+          {
+            kind: 'pools',
+            account: 'do',
+            category: 'buildPools',
+            owner: 'x',
+            dollars: 2,
+          },
+        ]),
     })
     assert.equal(await whole.total(), 2)
   })
@@ -116,10 +141,114 @@ describe('Cloud spend', () => {
         kind,
         spends: () => true,
         rows: async () =>
-          await Promise.resolve([{ kind, owner: kind, dollars }]),
+          await Promise.resolve([
+            {
+              kind,
+              owner: kind,
+              account: 'do',
+              category: 'testMachines',
+              dollars,
+            },
+          ]),
       })
     return spend
   }
+
+  it('U15 splits the charges by account and category, largest first, leaving out reservations and charges of nothing', () => {
+    const asked: string[] = []
+    const nameOf = (owner: string): string => {
+      asked.push(owner)
+      return `<${owner}>`
+    }
+    const pool = (item: string, dollars: number): SpendRow => ({
+      kind: 'pools',
+      owner: `pool ${item}`,
+      item,
+      account: 'do',
+      category: 'buildPools',
+      dollars,
+    })
+    const vm = (owner: string, dollars: number, account = 'do'): SpendRow => ({
+      kind: 'testMachines',
+      owner,
+      item: 'tm-a',
+      account,
+      category: 'testMachines',
+      dollars,
+    })
+    const split = spendByAccount(
+      [
+        vm('key:a', 1),
+        pool('small', 1),
+        pool('large', 2),
+        pool('small', 0.5),
+        vm('key:a', 0.25),
+        {
+          kind: 'testSnapshots',
+          owner: 'instance',
+          item: 'ts-a@sfo3',
+          account: 'do',
+          category: 'testMachines',
+          dollars: 0.125,
+        },
+        vm('key:a', 0, 'host:fp'),
+        {
+          kind: 'deviceFarm',
+          owner: 'key:a',
+          account: 'aws',
+          category: 'deviceFarm',
+          dollars: 3,
+        },
+        { kind: 'pending', owner: 'testMachines', dollars: 9 },
+      ],
+      nameOf,
+    )
+    assert.deepEqual(split, {
+      do: {
+        total: 4.875,
+        categories: {
+          buildPools: {
+            dollars: 3.5,
+            items: [
+              { name: 'large', dollars: 2 },
+              { name: 'small', dollars: 1.5 },
+            ],
+          },
+          testMachines: {
+            dollars: 1.375,
+            items: [
+              { name: '<key:a>', dollars: 1.25 },
+              { name: 'VM snapshots', dollars: 0.125 },
+            ],
+          },
+        },
+      },
+      aws: {
+        total: 3,
+        categories: {
+          deviceFarm: {
+            dollars: 3,
+            items: [{ name: 'Phone sessions', dollars: 3 }],
+          },
+        },
+      },
+    })
+    assert.deepEqual(Object.keys(split.do!.categories), [
+      'buildPools',
+      'testMachines',
+    ])
+    assert.deepEqual(asked, ['key:a'])
+    // Twenty owners: the eight listed are the only ones named.
+    asked.length = 0
+    const many = spendByAccount(
+      Array.from({ length: 20 }, (_, index) => vm(`key:${index}`, 1)),
+      nameOf,
+    ).do!.categories.testMachines!
+    assert.equal(many.items.length, 8)
+    assert.deepEqual(many.more, { count: 12, dollars: 12 })
+    assert.equal(asked.length, 8)
+    assert.deepEqual(spendByAccount([], nameOf), {})
+  })
 
   it('U3.1 adds live reservations to the total and lists them as pending, until released or past their two minutes; $0 reserves nothing', async () => {
     const clock = { now }

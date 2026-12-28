@@ -75,7 +75,7 @@ import {
   monthEnd,
   monthOf,
   type CloudSpend,
-  type SpendRow,
+  type ChargedRow,
   type SpendSource,
 } from './spend.js'
 import { parseRange } from './versions.js'
@@ -1838,17 +1838,19 @@ export class TestMachines extends EventEmitter {
             'SELECT 1 FROM test_machines WHERE destroyed_at IS NULL OR destroyed_at>? LIMIT 1',
           )
           .get(start) != null,
-      rows: (start, end): Promise<SpendRow[]> =>
+      rows: (start, end): Promise<ChargedRow[]> =>
         Promise.resolve(
           (
             this.db
               .prepare(
-                'SELECT id,owner,project,price_hourly,created_at,destroyed_at FROM test_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+                'SELECT id,owner,project,provider,account,price_hourly,created_at,destroyed_at FROM test_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
               )
               .all(end, start) as Array<{
               id: string
               owner: string
               project: string | null
+              provider: string
+              account: string | null
               price_hourly: number
               created_at: number
               destroyed_at: number | null
@@ -1867,6 +1869,9 @@ export class TestMachines extends EventEmitter {
               hours,
               dollars: hours * row.price_hourly,
               item: row.id,
+              // One of no account is its provider's.
+              account: row.account ?? row.provider,
+              category: 'testMachines',
             }
           }),
         ),

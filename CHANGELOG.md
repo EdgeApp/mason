@@ -18,6 +18,7 @@
 - changed: A pool's maximum counts its test machines with its build machines. `GET /api/v2/cloud/pools` answers how many as `testMachines`. While every pool that fits is full, a create answers 503 with `Retry-After: 30` and `code: "pools-full"`: nothing was made, and it may be sent again. Test machines made before the upgrade count in no pool.
 - removed: `testMachines.accounts`. The tester pools say where test machines are made. The upgrade drops the stored value, and a write that names it is refused.
 - added: The Nodes page shows what each pool's machines cost an hour, and counts the test machines of a pool that serves them (`1 build and 2 test of at most 3 machines`) as they come and go. The Labels help explains `tester`.
+- added: `GET /api/v2/cloud/budget` answers `byAccount`: what each cloud account was charged this month, split into build pools, browser pools, test machines, test storage and Device Farm, each with the pools, people, keys or Spaces that cost the most.
 
 ## 2.14.1 (2026-12-26)
 

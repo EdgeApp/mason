@@ -46,7 +46,12 @@ import {
   type TesterPool,
 } from './providers.js'
 import { Reaper } from './reaper.js'
-import { BudgetRefusal, CloudSpend, type SpendRow } from './spend.js'
+import {
+  BudgetRefusal,
+  CloudSpend,
+  type ChargedRow,
+  type SpendRow,
+} from './spend.js'
 import type { TestMachinesSetting } from './settings.js'
 import { cloudPool, poolsOver } from '../../test/testerPools.js'
 
@@ -973,9 +978,15 @@ describe('Snapshots of test machines', function () {
     r.spend.register({
       kind: 'pools',
       spends: (): boolean => true,
-      rows: async (): Promise<SpendRow[]> =>
+      rows: async (): Promise<ChargedRow[]> =>
         await Promise.resolve([
-          { kind: 'pools', owner: 'pools', dollars: 200 },
+          {
+            kind: 'pools',
+            account: 'do',
+            category: 'buildPools',
+            owner: 'pools',
+            dollars: 200,
+          },
         ]),
     })
     await rejects(
@@ -1013,7 +1024,7 @@ describe('Snapshots of test machines', function () {
     r.spend.register({
       kind: 'broken',
       spends: (): boolean => true,
-      rows: async (): Promise<SpendRow[]> =>
+      rows: async (): Promise<ChargedRow[]> =>
         await Promise.reject(new Error('the meter is down')),
     })
     await assert.rejects(r.snapshots.take(r.lease.actor, id, {}), (error) => {
@@ -1041,7 +1052,7 @@ describe('Snapshots of test machines', function () {
     r.spend.register({
       kind: 'gate',
       spends: (): boolean => true,
-      rows: async (): Promise<SpendRow[]> => {
+      rows: async (): Promise<ChargedRow[]> => {
         waiting++
         await gate
         return []
@@ -4380,6 +4391,14 @@ describe('Copying a snapshot to another region: transfer', function () {
     )
     close(rows[0]!.dollars, 10 * 0.06)
     close(rows[1]!.dollars, 10 * 0.06 * 0.75)
+    // U15: the copy is its snapshot's account's too.
+    const { account } = row(r, s)
+    assert.notEqual(account, null)
+    for (const entry of rows)
+      assert.deepEqual(
+        [entry.account, entry.category],
+        [account, 'testMachines'],
+      )
     assert.equal(rows[1]!.owner, 'instance')
     assert.equal(rows[1]!.kind, 'testSnapshots')
     // Deleted mid-December: both end there.

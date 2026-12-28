@@ -5,6 +5,13 @@
  * create checks it through `CloudSpend.checkBudget`.
  */
 
+import {
+  SPEND_CATEGORIES,
+  type AccountSpend,
+  type CategorySpend,
+  type SpendCategory,
+} from '../../shared/api/admin.js'
+
 /** One charge this month: whose it is and how much. */
 export interface SpendRow {
   /** The source's kind: `pools`, `testMachines`, … */
@@ -15,15 +22,25 @@ export interface SpendRow {
   project?: string
   dollars: number
   hours?: number
-  /** The resource it is for: a machine id. */
+  /** The resource it is for: a machine's or snapshot's id, or a pool's or Space's name. */
   item?: string
+  /** The cloud account charged; none on a reservation. */
+  account?: string
+  /** What it is for; none on a reservation. */
+  category?: SpendCategory
+}
+
+/** A source's own charge: always some account's, for something. */
+export interface ChargedRow extends SpendRow {
+  account: string
+  category: SpendCategory
 }
 
 /** A kind of resource that costs money, priced over a span of time. */
 export interface SpendSource {
   kind: string
   /** The charges between `monthStart` and `end` (milliseconds). */
-  rows(monthStart: number, end: number): Promise<SpendRow[]>
+  rows(monthStart: number, end: number): Promise<ChargedRow[]>
   /** Whether it has had anything to charge since `monthStart`, read cheaply (no prices). */
   spends(monthStart: number): boolean
 }
@@ -52,6 +69,84 @@ export function hoursWithin(
   end: number,
 ): number {
   return Math.max(0, Math.min(to, end) - Math.max(from, start)) / 3_600_000
+}
+
+/** Dollars to a millionth, as every answer rounds them. */
+export const roundDollars = (value: number): number =>
+  Math.round(value * 1e6) / 1e6
+
+/** The most of a category's items an answer lists. */
+const ITEMS_SHOWN = 8
+
+/** What a charge is listed under in its category. */
+function itemOf(row: SpendRow): { key: string; owner?: string } {
+  if (row.category === 'deviceFarm') return { key: 'Phone sessions' }
+  if (row.kind === 'testSnapshots') return { key: 'VM snapshots' }
+  if (row.category === 'testMachines')
+    return { key: `owner ${row.owner}`, owner: row.owner }
+  return { key: row.item ?? row.owner }
+}
+
+/**
+ * Splits a month's charges by account, then category, in one pass.
+ * Reservations are no account's, and a charge of nothing makes no entry.
+ * `nameOf` names a test machine's owner, asked only for the owners listed.
+ */
+export function spendByAccount(
+  rows: SpendRow[],
+  nameOf: (owner: string) => string,
+): Record<string, AccountSpend> {
+  interface Line {
+    owner?: string
+    dollars: number
+  }
+  const accounts = new Map<string, Map<SpendCategory, Map<string, Line>>>()
+  for (const row of rows) {
+    if (row.account == null || row.category == null || row.dollars === 0)
+      continue
+    let categories = accounts.get(row.account)
+    if (categories == null) accounts.set(row.account, (categories = new Map()))
+    let lines = categories.get(row.category)
+    if (lines == null) categories.set(row.category, (lines = new Map()))
+    const { key, owner } = itemOf(row)
+    const line = lines.get(key)
+    if (line == null) lines.set(key, { owner, dollars: row.dollars })
+    else line.dollars += row.dollars
+  }
+  const sum = (lines: Array<{ dollars: number }>): number =>
+    lines.reduce((total, line) => total + line.dollars, 0)
+  const categorySpend = (lines: Map<string, Line>): CategorySpend => {
+    const sorted = [...lines]
+      .map(([key, line]) => ({ key, ...line }))
+      .sort((a, b) => b.dollars - a.dollars || a.key.localeCompare(b.key))
+    const rest = sorted.slice(ITEMS_SHOWN)
+    return {
+      dollars: roundDollars(sum(sorted)),
+      items: sorted.slice(0, ITEMS_SHOWN).map(({ key, owner, dollars }) => ({
+        name: owner == null ? key : nameOf(owner),
+        dollars: roundDollars(dollars),
+      })),
+      ...(rest.length === 0
+        ? {}
+        : { more: { count: rest.length, dollars: roundDollars(sum(rest)) } }),
+    }
+  }
+  return Object.fromEntries(
+    [...accounts].map(([account, categories]) => [
+      account,
+      {
+        total: roundDollars(
+          sum([...categories.values()].flatMap((lines) => [...lines.values()])),
+        ),
+        categories: Object.fromEntries(
+          SPEND_CATEGORIES.flatMap((category) => {
+            const lines = categories.get(category)
+            return lines == null ? [] : [[category, categorySpend(lines)]]
+          }),
+        ),
+      },
+    ]),
+  )
 }
 
 /** The one sentence of a spent budget, for every kind of create. */

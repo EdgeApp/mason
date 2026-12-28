@@ -80,6 +80,36 @@ export interface DeviceFarmMonth {
   running: number
 }
 
+/** What cloud spend is for, in the order it is shown. */
+export const SPEND_CATEGORIES = [
+  'buildPools',
+  'browserPools',
+  'testMachines',
+  'testStorage',
+  'deviceFarm',
+] as const
+export type SpendCategory = (typeof SPEND_CATEGORIES)[number]
+
+/** One category of an account's month: what it cost, and what makes it up. */
+export interface CategorySpend {
+  dollars: number
+  /**
+   * What cost the most, largest first, eight at most: pools and Spaces by
+   * name, test machines by who made them, `VM snapshots` and `Phone
+   * sessions` as one line each.
+   */
+  items: Array<{ name: string; dollars: number }>
+  /** The rest, when there are more than eight. */
+  more?: { count: number; dollars: number }
+}
+
+/** What one cloud account was charged this month. */
+export interface AccountSpend {
+  total: number
+  /** The categories with spend. */
+  categories: Partial<Record<SpendCategory, CategorySpend>>
+}
+
 /** What `GET /api/v2/cloud/budget` answers. */
 export interface CloudBudget {
   /** Dollars a month the pools, test machines, test storage and Device Farm may spend together. */
@@ -107,6 +137,12 @@ export interface CloudBudget {
    * outside `spent` and the budget.
    */
   addressPairs?: number
+  /**
+   * `spent` less `pending`, by the ID of the cloud account charged; only
+   * accounts with spend, a removed one included. VM hosts cost nothing. An
+   * older master does not answer it.
+   */
+  byAccount?: Record<string, AccountSpend>
   /** This month's Device Farm share, in all and by `aws` account. */
   deviceFarm?: DeviceFarmMonth & {
     byAccount: Record<
@@ -208,6 +244,22 @@ const deviceFarmMonthShape = {
 }
 export const asDeviceFarmMonth = asObject<DeviceFarmMonth>(deviceFarmMonthShape)
 
+const asCategorySpend = asObject<CategorySpend>({
+  dollars: asNumber,
+  items: asArray(asObject({ name: asString, dollars: asNumber })),
+  more: asOptional(asObject({ count: asNumber, dollars: asNumber })),
+})
+const asAccountSpend = asObject<AccountSpend>({
+  total: asNumber,
+  categories: asObject({
+    buildPools: asOptional(asCategorySpend),
+    browserPools: asOptional(asCategorySpend),
+    testMachines: asOptional(asCategorySpend),
+    testStorage: asOptional(asCategorySpend),
+    deviceFarm: asOptional(asCategorySpend),
+  }),
+})
+
 export const asCloudBudget = asObject<CloudBudget>({
   monthly: asNumber,
   notice: asOptional(asString),
@@ -217,6 +269,7 @@ export const asCloudBudget = asObject<CloudBudget>({
   testStorage: asOptional(asNumber),
   pending: asOptional(asNumber),
   addressPairs: asOptional(asNumber),
+  byAccount: asOptional(asRecord(asAccountSpend)),
   deviceFarm: asOptional(
     asObject({
       ...deviceFarmMonthShape,
