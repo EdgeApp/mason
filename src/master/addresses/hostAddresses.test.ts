@@ -28,6 +28,9 @@ import {
   NoFreeAddress,
   type LeaseRow,
 } from './hostAddresses.js'
+import { hostPool } from '../../test/testerPools.js'
+
+const POOL = hostPool('vmh4-tests')
 
 const VMH4 = 'fp-vmh4'
 const VMH3 = 'fp-vmh3'
@@ -395,7 +398,9 @@ describe('VM hosts’ public addresses (HostAddresses)', () => {
   it('U3.7 and U3.8 offers carry publicIp only on a Proxmox host with addresses and a gateway; a publicIp request resolves where one is free', () => {
     const r = rig()
     const capability = (facts: ProxmoxFacts): boolean[] =>
-      vmHostOffers(facts, 'vmh4').map((offer) => offer.capabilities.publicIp)
+      vmHostOffers(facts, 'vmh4', [POOL]).map(
+        (offer) => offer.capabilities.publicIp,
+      )
     assert.deepEqual(capability(vmh4()), [true])
     assert.deepEqual(capability(vmh4({ wan: null })), [false])
     assert.deepEqual(
@@ -415,7 +420,7 @@ describe('VM hosts’ public addresses (HostAddresses)', () => {
       account: 'do-a',
     } as MachineProvider
     const dropletOffer: PlatformOffer = {
-      ...vmHostOffers(vmh4(), 'vmh4')[0]!,
+      ...vmHostOffers(vmh4(), 'vmh4', [POOL])[0]!,
       region: 'fra1',
       image: 'ubuntu-24-04-x64',
       sizes: [
@@ -441,7 +446,7 @@ describe('VM hosts’ public addresses (HostAddresses)', () => {
           : []),
         {
           provider: host,
-          catalog: { offers: vmHostOffers(vmh4(), 'vmh4'), skipped: 0 },
+          catalog: { offers: vmHostOffers(vmh4(), 'vmh4', [POOL]), skipped: 0 },
         },
       ],
     })

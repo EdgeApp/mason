@@ -22,18 +22,13 @@ import { hostOf, IdentityResetFailed } from '../cloud/vmhost.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import type { Actor } from '../roles.js'
+import { noneAnswered, snapshotOffers, type OfferFilter } from './catalog.js'
 import {
-  noneAnswered,
-  NoPlatform,
-  resolve,
-  snapshotOffers,
-  type OfferFilter,
-  type Resolved,
-} from './catalog.js'
-import {
+  chooser,
   HELD,
   MachineRefusal,
   masterActor,
+  type Choose,
   type MachineRequest,
   type MachineRow,
   type ResumeOutcome,
@@ -255,7 +250,7 @@ export interface TestSnapshotsOptions {
   database: MasterDatabase
   machines: TestMachines
   /** The test-machine providers: a machine made from a snapshot is made in the snapshot's account. */
-  providers: Pick<MachineProviders, 'list' | 'cpuClass'>
+  providers: Pick<MachineProviders, 'list' | 'poolsOf' | 'cpuClass'>
   /** A cloud account's provider while it has a key (`Pools.providerOf`). */
   cloudOf: (account: string) => CloudProvider | undefined
   /** The `testMachines` setting. */
@@ -981,17 +976,18 @@ export class TestSnapshots implements SnapshotUse {
    * whoever took it (404 for none or a deleted one, 409 for one in another
    * state); a platform the request gives must be the snapshot's (422),
    * and a region it gives one of the snapshot's (422, naming them).
-   * Then P10's resolution over the snapshot's platform in each of its
-   * regions its account's catalog lists, with the request's minimums and
-   * flags and the disk raised to the snapshot's minimum, and, for a
-   * request with an address pair, only regions that have a free one
-   * (`accept`, the address pool's filter).
+   * Then the choice over the tester pools of its account in its regions,
+   * with the request's minimums and flags and the disk raised to the
+   * snapshot's minimum, and, for a request with an address pair, only
+   * regions that have a free one (`accept`, the address pool's filter). A
+   * snapshot stays in its account, so its full pools pass the request to
+   * no other.
    */
   async resolveFrom(
     key: string,
     request: MachineRequest,
     accept?: OfferFilter,
-  ): Promise<{ snapshot: string; resolved: Resolved }> {
+  ): Promise<{ snapshot: string; choose: Choose }> {
     const found = this.find(key)
     if (found == null || found.state === 'deleted')
       throw new NotFound(`No snapshot ${key}`)
@@ -1026,12 +1022,13 @@ export class TestSnapshots implements SnapshotUse {
           `Snapshot ${found.id}'s cloud account ${account ?? '-'} has no key`,
         )
       throw new Conflict(
-        `Snapshot ${found.id}'s cloud account ${account} is not in testMachines.accounts`,
+        `Snapshot ${found.id}'s cloud account ${account} has no tester pool`,
       )
     }
+    const pools = this.options.providers.poolsOf(provider.account)
     let catalog: PlatformCatalog
     try {
-      catalog = await provider.platforms()
+      catalog = await provider.platforms(pools)
     } catch (error) {
       const failed: ProviderFailure[] = [
         {
@@ -1050,14 +1047,27 @@ export class TestSnapshots implements SnapshotUse {
       regions,
       image: found.provider_id!,
     })
-    if (offers.length === 0)
+    if (offers.length === 0) {
+      const macos = found.os === 'macos'
+      // A VM host is one region, which its pools do not name.
+      const there = pools.filter(
+        (pool) => hostOf(pool.account) != null || regions.includes(pool.region),
+      )
       throw new MachineRefusal(
         422,
-        `No region of snapshot ${found.id} is offered now`,
+        pools.length === 0
+          ? `No region of snapshot ${found.id} is offered now`
+          : there.length === 0
+            ? `No tester pool of ${account} is in a region of snapshot ${found.id}: ${regions.join(', ')}`
+            : there.every((pool) => pool.macos !== macos)
+              ? `No tester pool of ${account} in ${regions.join(', ')} makes ${macos ? 'macOS' : 'Linux'} machines, as snapshot ${found.id} needs`
+              : `No tester pool of ${account} in ${regions.join(', ')} has a size that can make snapshot ${found.id} now`,
       )
+    }
     const minDiskGb = Math.max(request.minDiskGb ?? 0, found.min_disk_gb ?? 0)
-    try {
-      const resolved = resolve(
+    return {
+      snapshot: found.id,
+      choose: chooser(
         {
           os: found.os,
           version: found.version,
@@ -1076,15 +1086,14 @@ export class TestSnapshots implements SnapshotUse {
             ),
           ),
         },
-        { answered: [{ provider, catalog: { offers, skipped: 0 } }] },
+        {
+          answered: [{ provider, catalog: { offers, skipped: 0 } }],
+          failed: [],
+          pools: pools.map((pool) => pool.name),
+        },
         this.options.setting()?.regions ?? [],
         accept,
-      )
-      return { snapshot: found.id, resolved }
-    } catch (error) {
-      if (error instanceof NoPlatform)
-        throw new MachineRefusal(422, error.message, [])
-      throw error
+      ),
     }
   }
 

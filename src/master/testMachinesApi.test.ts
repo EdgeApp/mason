@@ -24,6 +24,7 @@ import { sshKeyPair } from './relay/onward.js'
 import { parseCertificate } from './relay/sshCert.js'
 import { UNBACKED_CA } from './relay/sshCa.js'
 import {
+  asPools,
   asTestMachine,
   asTestMachineLogs,
   asTestMachinePlatforms,
@@ -130,7 +131,33 @@ describe('The test-machine platforms route', function () {
     api.server.close()
   })
 
+  /** Sets the tester pools; with none, no test machine is made. */
+  const pooled = async (
+    pools: Array<{
+      name: string
+      account: string
+      region: string
+      size: string
+    }>,
+    labels = ['tester'],
+  ): Promise<void> => {
+    await c.master.master!.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 200,
+      pools: pools.map((pool) => ({
+        ...pool,
+        provider: 'digitalocean',
+        image: 'ubuntu-24-04-x64',
+        labels,
+        maxNodes: 1,
+      })),
+    })
+  }
+  /**
+   * The accounts the master holds, with a tester pool for each region and
+   * size of do-test, named `<region>-<size>`, and one for any other.
+   */
   const holding = async (accounts: string[]): Promise<void> => {
+    await pooled([])
     await c.master.master!.settings.set(localOperator, 'cloudAccounts', {
       accounts: accounts.map((id) => ({
         id,
@@ -139,6 +166,21 @@ describe('The test-machine platforms route', function () {
         key: TOKENS[id],
       })),
     })
+    const { regions, sizes } = recorded.digitalocean
+    await pooled(
+      accounts.flatMap((account) =>
+        account === 'do-test'
+          ? regions.flatMap(({ slug: region }) =>
+              sizes.map(({ slug: size }) => ({
+                name: `${region}-${size}`,
+                account,
+                region,
+                size,
+              })),
+            )
+          : [{ name: account, account, region: 'nyc1', size: 's-1vcpu-1gb' }],
+      ),
+    )
   }
   const get = async (route: string, key = keys.lease): Promise<Json> =>
     await c.api('GET', route, undefined, key)
@@ -271,7 +313,7 @@ describe('The test-machine platforms route', function () {
     )
     assert.equal(none.status, 422)
     assert.deepEqual(none.json, {
-      error: 'No region sfo1 offers debian@*',
+      error: 'No region sfo1 offers debian@* in the tester pools',
       failed: [],
     })
     assert.equal(
@@ -358,7 +400,8 @@ describe('The test-machine platforms route', function () {
     )
     assert.equal(paired.status, 422)
     assert.deepEqual(paired.json, {
-      error: 'No region offers addressPair for ubuntu 26.04',
+      error:
+        'No region offers addressPair for ubuntu 26.04 in the tester pools',
       failed: [],
     })
     assert.equal(
@@ -379,61 +422,112 @@ describe('The test-machine platforms route', function () {
     )
     assert.equal(arm.status, 422)
     assert.deepEqual(arm.json, {
-      error: 'No platform satisfies ubuntu@* on arm64',
+      error: 'No platform satisfies ubuntu@* on arm64 in the tester pools',
       failed: [],
     })
     const big = await get(
       '/api/v2/test-machines/platforms?request=debian&minCores=64',
     )
-    assert.equal(big.json.error, 'No size has 64 cores for debian 13')
+    assert.equal(
+      big.json.error,
+      'No size has 64 cores for debian 13 in the tester pools',
+    )
   })
 
-  it('with no provider at all, lists no platforms and resolves nothing', async () => {
-    await holding([])
+  it('U13 with no tester pool, lists no platforms, and a resolution and a create are 409', async () => {
+    await holding(['do-test'])
+    const { account, region, size } = {
+      account: 'do-test',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+    }
+    // A pool without the label serves builds alone.
+    await pooled([{ name: 'builds', account, region, size }], ['builder'])
     const listing = await get('/api/v2/test-machines/platforms')
     assert.equal(listing.status, 200)
     assert.deepEqual(listing.json, { platforms: [], skipped: 0, failed: [] })
     const request = await get('/api/v2/test-machines/platforms?request=ubuntu')
-    assert.equal(request.status, 422)
-    assert.deepEqual(request.json, {
-      error: 'No platform satisfies ubuntu@*',
-      failed: [],
-    })
+    const refused = recorded.createNoPool!
+    assert.equal(request.status, 409)
+    assert.deepEqual(request.json, refused.answer)
+    const create = await c.api(
+      refused.method,
+      refused.path,
+      refused.body,
+      keys.lease,
+    )
+    assert.equal(create.status, refused.status, create.text)
+    assert.deepEqual(create.json, refused.answer)
+    assert.equal(create.headers.get('retry-after'), null)
+    // A pool whose size its region does not sell makes nothing: a 422.
+    await pooled([{ name: 'unsold', account, region: 'sfo1', size }])
+    assert.deepEqual(
+      (await get('/api/v2/test-machines/platforms?request=ubuntu')).json,
+      {
+        error: 'No platform satisfies ubuntu@* in the tester pools',
+        failed: [],
+      },
+    )
   })
 
-  it('keeps the testMachines setting to stored DigitalOcean accounts, regions and the TTL bound, edited with testMachines.manage', async () => {
+  it('U13 a create whose pool is full is 503 with Retry-After and a code, while the resolution still names the pool', async () => {
+    const full = recorded.createPoolsFull!
+    await holding(full.accounts)
+    const db = c.master.master!.database.db
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,pool,created_at,expires_at)
+       VALUES('tm-full000000','key:k1','p','[]','{}','ubuntu','24.04','x64','digitalocean','do-test','ams3','s-8vcpu-16gb',8,16,320,0,'{"publicIp":true,"addressPair":false,"snapshot":true}','inbound','k','k','ready','d-9','ams3-s-8vcpu-16gb',?,?)`,
+    ).run(now, now + 3_600_000)
+    const create = async (): Promise<Json> =>
+      await c.api(full.method, full.path, full.body, keys.lease)
+    const refused = await create()
+    assert.equal(refused.status, full.status, refused.text)
+    assert.deepEqual(refused.json, full.answer)
+    assert.equal(refused.headers.get('retry-after'), '30')
+    // The resolution says what a request would get, and holds nothing.
+    const would = await get(
+      '/api/v2/test-machines/platforms?request=debian&region=ams3&minCores=8',
+    )
+    assert.equal(would.json.resolution.pool, 'ams3-s-8vcpu-16gb')
+    // The machine answers its pool, alone and listed, and the pool counts it.
+    const one = asTestMachine(
+      (await get('/api/v2/test-machines/tm-full000000', keys.admin)).json,
+    )
+    assert.equal(one.pool, 'ams3-s-8vcpu-16gb')
+    assert.deepEqual(
+      asTestMachines(
+        (await get('/api/v2/test-machines?all=1', keys.admin)).json,
+      ).map((machine) => machine.pool),
+      ['ams3-s-8vcpu-16gb'],
+    )
+    const pools = await c.api(
+      'GET',
+      '/api/v2/cloud/pools',
+      undefined,
+      keys.admin,
+    )
+    assert.equal(pools.status, 200, pools.text)
+    assert.deepEqual(
+      asPools(pools.json)
+        .filter((pool) => pool.testMachines !== 0)
+        .map((pool) => [pool.name, pool.testMachines, pool.machines.length]),
+      [['ams3-s-8vcpu-16gb', 1, 0]],
+    )
+    db.prepare(
+      "UPDATE test_machines SET state='destroyed', destroyed_at=? WHERE id='tm-full000000'",
+    ).run(now)
+  })
+
+  it('keeps the testMachines setting to regions and the TTL bounds, naming no account, edited with testMachines.manage', async () => {
     const master = c.master.master!
     await holding(['do-test'])
-    await master.settings.set(localOperator, 'cloudAccounts', {
-      accounts: [
-        {
-          id: 'do-test',
-          name: 'do-test',
-          provider: 'digitalocean',
-          key: TOKENS['do-test'],
-        },
-        {
-          id: 'mac',
-          name: 'mac',
-          provider: 'nomac',
-          key: 'nmk_' + 'm'.repeat(20),
-        },
-      ],
-    })
     const put = async (body: Json, key = keys.admin): Promise<Json> =>
       await c.api('PUT', '/api/v2/settings/testMachines', body, key)
     for (const [body, sentence] of [
       [
-        { accounts: ['gone'] },
-        'testMachines.accounts: no cloud account named gone',
-      ],
-      [
-        { accounts: ['mac'] },
-        'testMachines.accounts: mac is not a DigitalOcean account',
-      ],
-      [
-        { accounts: 'do-test' },
-        'testMachines.accounts is a list of cloud account IDs',
+        { accounts: ['do-test'] },
+        'testMachines.accounts is not a setting: label a pool tester',
       ],
       [
         { regions: ['NYC 3'] },
@@ -481,13 +575,11 @@ describe('The test-machine platforms route', function () {
       'testMachines.regions is a list of region slugs',
     )
     const saved = await put({
-      accounts: ['do-test', 'do-test'],
       regions: ['nyc3', 'ams3', host],
       maxTtlMinutes: 43200,
     })
     assert.equal(saved.status, 200, saved.text)
     assert.deepEqual(master.settings.value('testMachines'), {
-      accounts: ['do-test'],
       regions: ['nyc3', 'ams3', host],
       maxTtlMinutes: 43200,
     })
@@ -506,6 +598,8 @@ describe('The test-machine platforms route', function () {
 
   it('refuses to remove an account while a test machine in it is not destroyed', async () => {
     await holding(['do-test'])
+    // An account no pool uses is held by its machines alone.
+    await pooled([])
     const db = c.master.master!.database.db
     const now = Date.now()
     db.prepare(
@@ -526,33 +620,6 @@ describe('The test-machine platforms route', function () {
     db.prepare(
       "UPDATE test_machines SET state='destroyed', destroyed_at=? WHERE id='tm-uuuuuuuuuu'",
     ).run(now)
-    const removed = await c.api(
-      'DELETE',
-      '/api/v2/cloud/accounts/do-test',
-      undefined,
-      keys.admin,
-    )
-    assert.equal(removed.status, 200, removed.text)
-  })
-
-  it('refuses to remove an account the testMachines setting names', async () => {
-    await holding(['do-test'])
-    const master = c.master.master!
-    await master.settings.set(localOperator, 'testMachines', {
-      accounts: ['do-test'],
-    })
-    const refused = await c.api(
-      'DELETE',
-      '/api/v2/cloud/accounts/do-test',
-      undefined,
-      keys.admin,
-    )
-    assert.equal(refused.status, 400, refused.text)
-    assert.equal(
-      refused.json.error,
-      'Account do-test is used by the testMachines setting; change or remove it first',
-    )
-    await master.settings.set(localOperator, 'testMachines', {})
     const removed = await c.api(
       'DELETE',
       '/api/v2/cloud/accounts/do-test',
@@ -1012,6 +1079,7 @@ describe('The test-machine routes', function () {
               'initExit',
               'restore',
               'fromSnapshot',
+              'pool',
             ].includes(key),
         )
         .sort()

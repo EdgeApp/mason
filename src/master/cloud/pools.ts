@@ -7,7 +7,14 @@ import type { SettingsArea, SettingValue } from '../settings.js'
 import type { Duplex } from 'node:stream'
 import type { CloudAccount, CloudProviderName } from './accounts.js'
 import { NoMac, type NoMacOptions } from './nomac.js'
-import { HOST_ACCOUNT, hostOf, localSize, VmHostProvider } from './vmhost.js'
+import {
+  HOST_ACCOUNT,
+  hostOf,
+  localSize,
+  poolTag,
+  poolVmName,
+  VmHostProvider,
+} from './vmhost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import {
@@ -39,6 +46,8 @@ import {
 } from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { poolCap } from './poolCap.js'
+import { PoolRoom, type PoolCount } from './poolRoom.js'
+import type { TesterPool } from '../machines/providers.js'
 import {
   DigitalOcean,
   isTransient,
@@ -469,7 +478,14 @@ function asPool(
     throw new Error(
       'a pool with browsers runs no builds; remove the builder and setup labels',
     )
-  if (browsers != null && labels.includes(TESTER_LABEL))
+  // Only a save that adds the label is refused: a pool stored with it from
+  // before it meant this keeps it, to no effect (`servesTests`).
+  const had = stored?.labels.includes(TESTER_LABEL) === true
+  if (
+    browsers != null &&
+    labels.includes(TESTER_LABEL) &&
+    !(had && isBrowserPool(stored!))
+  )
     throw new Error(
       'a pool with browsers serves no test machines; remove the tester label',
     )
@@ -517,7 +533,11 @@ function asPool(
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
   const nomac = account.provider === 'nomac'
-  if (nomac && labels.includes(TESTER_LABEL))
+  if (
+    nomac &&
+    labels.includes(TESTER_LABEL) &&
+    !(had && stored!.provider === 'nomac')
+  )
     throw new Error(
       'a NoMac pool cannot serve test machines; remove the tester label',
     )
@@ -637,6 +657,19 @@ const SNAPSHOT_SETUP_FAILURES = 3
 
 /** A pool, or a machine in it, that is not there. */
 export class PoolMachineMissing extends Error {}
+
+/**
+ * Whether test machines are made in a pool: it is labelled `tester`, and its
+ * machines are neither for browsers nor NoMac's, where the label does nothing.
+ */
+const servesTests = (pool: PoolSetting): boolean =>
+  pool.labels.includes(TESTER_LABEL) &&
+  !isBrowserPool(pool) &&
+  pool.provider !== 'nomac'
+
+/** Whether a pool makes test machines and runs no builds; its `setup` label still counts. */
+const testsOnly = (pool: PoolSetting): boolean =>
+  servesTests(pool) && !pool.labels.includes(BUILDER_LABEL)
 
 /** A pool machine as a public address's lease names it: by its `cloud_machines` id. */
 const poolHolder = (id: number): LeaseHolder => ({
@@ -1197,6 +1230,8 @@ export class Pools {
     number,
     { since: number; asked?: number; stopped?: boolean }
   >()
+  /** The places taken in each pool, by its own machines and by test machines. */
+  readonly room: PoolRoom
   /** Each paid account's sizes as last read, and when they are read next. */
   private readonly prices = new Map<
     string,
@@ -1234,7 +1269,13 @@ export class Pools {
   /** Hears each pool machine's events: created, first boot, paired, destroyed, backoff. */
   readonly events = new Set<(event: PoolEvent) => void>()
 
-  constructor(private readonly options: PoolsOptions) {}
+  constructor(private readonly options: PoolsOptions) {
+    this.room = new PoolRoom({
+      db: (): MasterDatabase['db'] => this.db,
+      pools: (): PoolSetting[] => this.pools(),
+      leaving: (): Set<number> => this.retiring,
+    })
+  }
 
   /**
    * Tells each listener, best effort: a listener that throws (a stage log
@@ -1294,7 +1335,7 @@ export class Pools {
 
   /** The tag on this master's pool machines, and its snapshots' name prefix. */
   private tag(): string {
-    return `${TAG}-${this.options.masterId}`
+    return poolTag(this.options.masterId)
   }
 
   /**
@@ -1369,6 +1410,25 @@ export class Pools {
     return this.pools().find((pool) => pool.name === name)
   }
 
+  /** The pools labelled `tester`, as test machines are made in them. */
+  testerPools(): TesterPool[] {
+    return this.pools().flatMap((pool) => {
+      if (!servesTests(pool)) return []
+      return [
+        {
+          name: pool.name,
+          account: pool.account,
+          region: pool.region,
+          size: pool.size,
+          ...(pool.cpus == null ? {} : { cpus: pool.cpus }),
+          ...(pool.memoryGb == null ? {} : { memoryGb: pool.memoryGb }),
+          ...(pool.diskGb == null ? {} : { diskGb: pool.diskGb }),
+          macos: poolMakesMacs(pool),
+        },
+      ]
+    })
+  }
+
   /**
    * Reads the prices of the paid accounts that pools use, one call each:
    * when a pool first names the account, then each hour. A read that fails
@@ -1436,11 +1496,7 @@ export class Pools {
     const matches = this.pools().filter((pool) => {
       // A browser pool's machines run no builds.
       if (isBrowserPool(pool) || pool.type !== on.type) return false
-      if (
-        pool.labels.includes(TESTER_LABEL) &&
-        !pool.labels.includes(BUILDER_LABEL)
-      )
-        return false
+      if (testsOnly(pool)) return false
       if (!(on.labels ?? []).every((label) => pool.labels.includes(label)))
         return false
       // The system comes from the pool alone; only an architecture asked
@@ -1802,6 +1858,17 @@ export class Pools {
     )
   }
 
+  /** Whether a node is a machine of a pool that makes test machines and runs no builds. */
+  testsOnly(fingerprint: string): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT pool FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+      )
+      .get(fingerprint) as { pool: string } | undefined
+    const pool = row == null ? undefined : this.pool(row.pool)
+    return pool != null && testsOnly(pool)
+  }
+
   /** Whether a node is one of this master's pool machines. */
   owns(fingerprint: string): boolean {
     return (
@@ -2035,6 +2102,10 @@ export class Pools {
     const live = this.startingPools(owner)
     const starting = pools.findIndex((pool) => live.has(pool.name))
     let full: PoolAnswer | undefined
+    // Every pool's machines, counted once for the whole ask.
+    let counted: ((pool: string) => PoolCount) | undefined
+    const count = (pool: string): PoolCount =>
+      (counted ??= this.room.count())(pool)
     for (const [index, pool] of pools.entries()) {
       // Before the pool with a machine starting, a pool that could serve
       // starts nothing: the stage waits for that machine instead.
@@ -2042,6 +2113,7 @@ export class Pools {
         pool,
         start && (starting < 0 || index >= starting),
         owner,
+        count,
       )
       if (answer == null) continue
       const { full: atLimit, ...rest } = answer
@@ -2118,8 +2190,9 @@ export class Pools {
    */
   private demandPool(
     pool: PoolSetting,
-    start = true,
-    owner?: string,
+    start: boolean,
+    owner: string | undefined,
+    count: (pool: string) => PoolCount,
   ):
     | {
         reason: string
@@ -2136,27 +2209,14 @@ export class Pools {
     // A release still being checked serves once GitHub answers: wait for it.
     if ('reason' in installer)
       return { reason: installer.reason, serving: installer.pending }
-    const machines = this.machines(pool.name)
-    if (
-      machines.some(
-        (machine) =>
-          machine.state === 'creating' || machine.state === 'pairing',
-      )
-    )
+    const { machines, tests, starting } = count(pool.name)
+    if (starting > 0)
       return {
         reason: `Waiting for a ${pool.name} machine to start`,
         serving: true,
       }
-    if (
-      machines.filter(
-        (machine) =>
-          // One retiring now goes soon; one whose destroy failed counts.
-          !(
-            (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
-            machine.state === 'snapshotting'
-          ),
-      ).length >= pool.maxNodes
-    )
+    // Its test machines share its maximum.
+    if (machines + tests >= pool.maxNodes)
       return {
         reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
         serving: true,
@@ -2208,6 +2268,7 @@ export class Pools {
       gate?: { reason: string } | Installer
     }
     const states = new Map<string, PoolState>()
+    let count: ((pool: string) => PoolCount) | undefined
     const stateOf = (
       pool: PoolSetting & { browsers: BrowserCounts },
     ): PoolState => {
@@ -2234,19 +2295,14 @@ export class Pools {
           (machine.fingerprint == null || !listed(machine.fingerprint))
         )
       }).length
+      const counted = (count ??= this.room.count())(pool.name)
       const spare = {} as BrowserCounts
       for (const set of BROWSER_SETS) spare[set] = effective[set] * coming
       state = {
         effective,
         spare,
         // Counted as demandPool counts them.
-        live: machines.filter(
-          (machine) =>
-            !(
-              (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
-              machine.state === 'snapshotting'
-            ),
-        ).length,
+        live: counted.machines + counted.tests,
         started: 0,
       }
       states.set(pool.name, state)
@@ -2643,7 +2699,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
     // this master's VMs by theirs: this master's own.
     const name =
       pool.provider === 'nomac' || onVmHost(pool)
-        ? `${this.tag()}-${pool.name}-${id}`
+        ? poolVmName(this.options.masterId, pool.name, id)
         : `mason-${pool.name}-${id}`
     if (onVmHost(pool))
       this.named.set(name, { pool: pool.name, machine: id, held: [] })
@@ -3944,7 +4000,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       this.pending.delete(row.id)
       this.sweepMade(
         row.id,
-        `${this.tag()}-${row.pool}-${row.id}`,
+        poolVmName(this.options.masterId, row.pool, row.id),
         account,
         why,
       )
@@ -4069,18 +4125,21 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
    * `address` stays the link address (`vm:<name>` on a VM host);
    * `publicAddress` is the public address a machine holds. A browser pool
    * carries its probe record while it is of the pool's image and size.
-   * `priceHourly` is absent until a paid pool's price is read.
+   * `priceHourly` is absent until a paid pool's price is read, and
+   * `testMachines` counts the live test machines made in it.
    */
   listing(): Array<
     PoolSetting & {
       priceHourly?: number
       browserProbe?: PoolBrowserProbe
+      testMachines: number
       machines: PoolMachineAnswer[]
     }
   > {
     const leases =
       this.options.hostAddresses?.()?.openPool() ?? new Map<string, string>()
     const machines = this.machines()
+    const count = this.room.count()
     const probes = new Map(
       (
         this.db
@@ -4097,6 +4156,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         ...pool,
         ...(priceHourly == null ? {} : { priceHourly }),
         ...(browserProbe == null ? {} : { browserProbe }),
+        testMachines: count(pool.name).tests,
         machines: machines
           .filter((machine) => machine.pool === pool.name)
           .map((machine): PoolMachineAnswer => {

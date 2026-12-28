@@ -39,13 +39,15 @@ func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
 
 Test machines are asked for by platform and version range, never by
-provider: the master resolves a request against its providers' catalog.
-platforms lists every platform the providers offer, with the capabilities
-(publicIp, addressPair, snapshot) some region of it has. Given
+provider: the master makes them in its pools labelled tester, each request
+in the cheapest pool that fits it, and in the next cheapest while that one
+is full. platforms lists every platform those pools offer, with the
+capabilities (publicIp, addressPair, snapshot) some region of it has. Given
 <os>@<range> (ubuntu@'>=24.04 <26', debian@12, rockylinux@^9) and the
 minimums and flags, it prints what the request resolves to: the exact
-version, the provider, region and size, and its hourly price; a request
-nothing satisfies exits 1 with the reason. A provider that did not answer
+version, the provider, region and size, its hourly price and the pool,
+whether or not that pool is full now; a request nothing satisfies exits 1
+with the reason. A provider that did not answer
 is named on stderr. --region <region> (sfo3) keeps only that region's
 offers, for the listing and the resolution alike. --cpu-class <class>
 (regular, premium-amd, premium-intel, cpu-optimized, cpu-optimized-intel,
@@ -56,10 +58,11 @@ class either way. --arch <arch> (arm64) resolves for that architecture,
 as create does; without it a request resolves for x64.
 
 create asks for a machine for --ttl (30m, 2h; whole minutes, rounded up)
-and prints its id, then follows it: the init script's (--init) output and
+and prints its id and the pool it is made in, then follows it: the init script's (--init) output and
 each state (creating, initializing, ready) as it comes, until it is ready
 (exit 0) or its init failed or it is being or was destroyed (exit 1, with
-the reason).
+the reason). While every pool that fits is full nothing is made: it names
+them and exits 1, and the same create may be run again.
 --no-wait prints the id alone; --json prints only the final machine as JSON
 on stdout, and the rest on stderr. --purpose defaults to "mason machine
 create <this computer's name>"; --label may be given more than once.
@@ -150,6 +153,7 @@ type machinePlatforms struct {
 		Version      string              `json:"version"`
 		Provider     string              `json:"provider"`
 		Region       string              `json:"region"`
+		Pool         string              `json:"pool"` // the tester pool that makes it, "" when none does
 		Size         string              `json:"size"`
 		CPUClass     string              `json:"cpuClass"`
 		Cores        float64             `json:"cores"`
@@ -396,6 +400,9 @@ func machinePlatformsCommand(env Env, a *args) error {
 		}
 		fmt.Fprintf(env.Stdout, "%s %s %s on %s: %s in %s\n", name, res.Version, arch, res.Provider, size, res.Region)
 		fmt.Fprintf(env.Stdout, "  %s cores, %s GB memory, %s GB disk, $%s an hour\n", number(res.Cores), number(res.MemoryGb), number(res.DiskGb), number(res.PriceHourly))
+		if res.Pool != "" {
+			fmt.Fprintf(env.Stdout, "  pool: %s\n", res.Pool)
+		}
 		fmt.Fprintf(env.Stdout, "  capabilities: %s\n", res.Capabilities.words())
 		return nil
 	}
@@ -496,6 +503,7 @@ type testMachine struct {
 	Size         string              `json:"size"`     // the provider's size slug
 	CPUClass     string              `json:"cpuClass"` // that size's CPU class
 	Provider     string              `json:"provider"`
+	Pool         string              `json:"pool"` // the pool it was made in, "" when none made it
 	Capabilities machineCapabilities `json:"capabilities"`
 	Address      string              `json:"address"` // its public IPv4, once the provider gives one
 	AddressPair  *machinePair        `json:"addressPair"`
@@ -707,6 +715,9 @@ func machineCreate(env Env, a *args) error {
 		out.w = env.Stderr
 	}
 	out.line(created.ID)
+	if created.Pool != "" {
+		out.line("pool: " + created.Pool)
+	}
 	out.line(created.State)
 	printed, after := created.State, int64(0)
 	var logs machineLogs
@@ -840,6 +851,9 @@ func machineShow(env Env, a *args) error {
 		field("public ip", m.Address)
 	}
 	field("provider", m.Provider)
+	if m.Pool != "" {
+		field("pool", m.Pool)
+	}
 	field("capabilities", m.Capabilities.words())
 	if m.AddressPair != nil {
 		field("address", fmt.Sprintf("%s (%s)", m.AddressPair.Name, m.AddressPair.IP))

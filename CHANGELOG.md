@@ -14,6 +14,9 @@
 - added: A pool can be labelled `tester`. One labelled `tester` and not `builder` runs no builds. NoMac and browser pools refuse the label.
 - changed: A pool's maximum is any whole number, where it was 50 at the most. NoMac pools and macOS VM pools stay at two. A VM host with no room still refuses a machine, and its stage goes to the next pool.
 - changed: A stage takes the lowest-priced matching pool, where it took the first one listed. Pools on VM hosts cost nothing and come first; equal prices go to the smaller machine. `GET /api/v2/cloud/pools` answers each pool's `priceHourly`.
+- changed: Test machines are made only in pools labelled `tester`. **Before upgrading, know which pools should serve them, and label them right after:** until one is labelled, every create answers 409 `No pool serves test machines: add the tester label to a pool`. Machines already running are not touched. A request goes to the cheapest pool that fits, in that pool's size, so no machine is larger than the largest tester pool. `mason machine platforms`, `show` and `create` print the pool, and the API answers it as `pool`.
+- changed: A pool's maximum counts its test machines with its build machines. `GET /api/v2/cloud/pools` answers how many as `testMachines`. While every pool that fits is full, a create answers 503 with `Retry-After: 30` and `code: "pools-full"`: nothing was made, and it may be sent again. Test machines made before the upgrade count in no pool.
+- removed: `testMachines.accounts`. The tester pools say where test machines are made. The upgrade drops the stored value, and a write that names it is refused.
 
 ## 2.14.1 (2026-12-26)
 

@@ -29,6 +29,9 @@ import { withAddressPairs } from './capabilities.js'
 import { HostAddresses } from './hostAddresses.js'
 import { AddressPairs, AddressRefusal, DNS_CHECK_MS } from './pairs.js'
 import { addressPairsArea } from './settings.js'
+import { hostPool } from '../../test/testerPools.js'
+
+const POOL = hostPool('vmh4-tests')
 
 const root = (): string =>
   mkdtempSync(
@@ -135,7 +138,7 @@ const hostProvider = (host = VMH4): MachineProvider => ({
   account: `host:${host}`,
   platforms: async () =>
     await Promise.resolve({
-      offers: vmHostOffers(vmh4(), host === VMH4 ? 'vmh4' : 'vmh3'),
+      offers: vmHostOffers(vmh4(), host === VMH4 ? 'vmh4' : 'vmh3', [POOL]),
       skipped: 0,
     }),
   create: async () => await Promise.reject(new Error('not here')),
@@ -145,7 +148,7 @@ const hostProvider = (host = VMH4): MachineProvider => ({
   list: async () => await Promise.resolve([]),
 })
 
-const offer = (): PlatformOffer => vmHostOffers(vmh4(), 'vmh4')[0]!
+const offer = (): PlatformOffer => vmHostOffers(vmh4(), 'vmh4', [POOL])[0]!
 
 describe('Address pairs on host addresses', () => {
   let clock: number
@@ -599,12 +602,14 @@ describe('Address pairs on host addresses', () => {
     // The wrapper sets addressPair on vmh4's offers only, while a pair is usable.
     const wrapped = withAddressPairs(hostProvider(), pairs)
     assert.deepEqual(
-      (await wrapped.platforms()).offers.map((o) => o.capabilities.addressPair),
+      (await wrapped.platforms([POOL])).offers.map(
+        (o) => o.capabilities.addressPair,
+      ),
       [true],
     )
     assert.equal(wrapped.account, `host:${VMH4}`)
     assert.deepEqual(
-      (await withAddressPairs(vmh3, pairs).platforms()).offers.map(
+      (await withAddressPairs(vmh3, pairs).platforms([POOL])).offers.map(
         (o) => o.capabilities.addressPair,
       ),
       [false],

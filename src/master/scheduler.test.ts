@@ -4100,6 +4100,45 @@ describe('Placement walks the on list, entry by entry', () => {
     assert.deepEqual(mac.created, ['tart-mac'])
   })
 
+  it('U2 a tester pool’s machine without builder runs a setup and no stage; a permanent node with its labels runs both', async () => {
+    const asked: string[] = []
+    const h = new SchedulerHarness({
+      cloud: {
+        demand: (): undefined => undefined,
+        draining: (): boolean => false,
+        testsOnly: (fingerprint): boolean => {
+          asked.push(fingerprint)
+          return pool.has(fingerprint)
+        },
+      },
+    })
+    const pool = new Set<string>()
+    const labels = ['tester', 'setup']
+    h.worker({ name: 'tests', os: 'linux', labels })
+    // Paired while its pool was labelled builder, which it no longer is.
+    h.worker({ name: 'was-builds', os: 'linux', labels: ['builder', 'setup'] })
+    pool.add('fp-tests').add('fp-was-builds')
+    const ids = [
+      h.run([{ name: 'any' }]),
+      h.run([{ name: 'typed', on: 'linux' }]),
+      h.run([{ name: 'labelled', on: { labels: ['setup'] } }]),
+    ]
+    await h.pass()
+    const names = ['any', 'typed', 'labelled']
+    assert.deepEqual(
+      ids.map((id, i) => h.row(id, names[i]!).status),
+      ['queued', 'queued', 'queued'],
+    )
+    // One pass asks once for each worker, however many stages wait.
+    assert.deepEqual(asked.sort(), ['fp-tests', 'fp-was-builds'])
+    pool.delete('fp-tests')
+    await h.pass()
+    assert.deepEqual(h.row(ids[0]!, 'any'), {
+      status: 'running',
+      worker: 'tests',
+    })
+  })
+
   it('U2.9 one pass reads each connected worker’s inventory once and the busy stages once, however many stages wait', async () => {
     const apt = Array.from({ length: 1500 }, (_, i) => `package-${i}`)
     const harness = (stages: number): SchedulerHarness => {

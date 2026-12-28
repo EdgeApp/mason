@@ -1395,8 +1395,9 @@ describe('Master database, setup and import', function () {
         .prepare('SELECT * FROM test_machines ORDER BY id')
         .all()
         .map((row) => {
-          const { from_snapshot, ...rest } = row as Json
+          const { from_snapshot, pool, ...rest } = row as Json
           assert.equal(from_snapshot, null)
+          assert.equal(pool, null)
           return rest
         }),
       before.machines.map((row) => ({ ...row })),
@@ -1447,6 +1448,7 @@ describe('Master database, setup and import', function () {
       names('index').filter((name) => !name.startsWith('sqlite_autoindex')),
       [
         'test_machines_owner',
+        'test_machines_pool',
         'test_machines_state',
         'test_restores_machine',
         'test_snapshot_transfers_snapshot',
@@ -1929,6 +1931,62 @@ describe('Master database, setup and import', function () {
           .get() as Json
       ).cors,
       '{"origins":["*"]}',
+    )
+    db.close()
+  })
+
+  it('U3 migration 61 adds test_machines.pool to a schema 60 database, keeps its machines, drops testMachines.accounts, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-61.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db.exec(`
+      DROP INDEX test_machines_pool;
+      ALTER TABLE test_machines DROP COLUMN pool;
+      INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at)
+        VALUES('tm-aaaaaaaaaa','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','k','k','ready',1,2),
+              ('tm-bbbbbbbbbb','key:k2','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','k','k','destroyed',1,2);
+      INSERT INTO settings(area,value,updated_at,updated_by)
+        VALUES('testMachines','{"accounts":["do"],"regions":["nyc3"],"maxTtlMinutes":600}',1,'paul');
+      UPDATE meta SET value='60' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    const upgraded = (): unknown[] => [
+      db.prepare("SELECT value FROM meta WHERE key='master_schema'").get()!
+        .value,
+      JSON.parse(
+        String(
+          db
+            .prepare("SELECT value FROM settings WHERE area='testMachines'")
+            .get()!.value,
+        ),
+      ),
+      db
+        .prepare('SELECT id,owner,state,pool FROM test_machines ORDER BY id')
+        .all()
+        .map((row) => Object.values(row)),
+    ]
+    migrateMaster(db)
+    const after = [
+      String(MASTER_SCHEMA),
+      { regions: ['nyc3'], maxTtlMinutes: 600 },
+      [
+        ['tm-aaaaaaaaaa', 'key:k1', 'ready', null],
+        ['tm-bbbbbbbbbb', 'key:k2', 'destroyed', null],
+      ],
+    ]
+    assert.deepEqual(upgraded(), after)
+    db.exec("UPDATE meta SET value='60' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.deepEqual(upgraded(), after)
+    // The count reads the live machines' index, not the table.
+    const plan = db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT pool,COUNT(*) AS n FROM test_machines WHERE state<>'destroyed' AND pool IS NOT NULL GROUP BY pool",
+      )
+      .all()
+      .map((row) => String(row.detail))
+    assert(
+      plan.every((step) => /test_machines_pool/.test(step)),
+      plan.join('; '),
     )
     db.close()
   })

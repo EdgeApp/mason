@@ -134,6 +134,11 @@ export interface WorkerSpec {
   webOrigin?: string
 }
 
+/** A reply's headers, read by name. */
+export interface ReplyHeaders {
+  get(name: string): string | null
+}
+
 export interface Cluster {
   root: string
   master: RunningNode
@@ -166,7 +171,7 @@ export interface Cluster {
     key?: string,
     // API responses are read field by field in assertions.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ): Promise<{ status: number; json: any; text: string }>
+  ): Promise<{ status: number; json: any; text: string; headers: ReplyHeaders }>
   until<T>(
     check: () => T | undefined | false,
     ms?: number,
@@ -485,7 +490,12 @@ export async function cluster(
       } catch {
         json = undefined
       }
-      return { status: response.status, json, text }
+      return {
+        status: response.status,
+        json,
+        text,
+        headers: response.headers,
+      }
     },
     until,
     async close() {

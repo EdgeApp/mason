@@ -11,6 +11,7 @@ import {
   noneAnswered,
   NoPlatform,
   platformOfSlug,
+  PoolsFull,
   regionOf,
   REGION_REFUSAL,
   resolve,
@@ -383,6 +384,144 @@ describe('The DigitalOcean platform catalog and resolution', () => {
     )
     assert.equal(ask({ os: 'debian' }, two).answer.provider, 'digitalocean two')
     assert.equal(ask({ os: 'debian' }, two, ['ams3']).answer.region, 'ams3')
+  })
+
+  it('U7 takes the cheapest pool, then the smaller, then the regions setting, then the pools’ order; a full one is passed over', () => {
+    const entry = (
+      pool: string,
+      size: [cores: number, memoryGb: number, diskGb: number, price: number],
+      extra: Partial<PlatformOffer> = {},
+    ): PlatformOffer => ({
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      image: 'i',
+      region: 'nyc1',
+      sizes: [
+        {
+          slug: `s-${size.join('-')}`,
+          cores: size[0],
+          memoryGb: size[1],
+          diskGb: size[2],
+          priceHourly: size[3],
+          cpuClass: 'regular',
+        },
+      ],
+      capabilities: all,
+      reach: 'inbound',
+      pool,
+      ...extra,
+    })
+    const pick = (
+      offers: PlatformOffer[],
+      options: {
+        request?: Partial<PlatformRequest>
+        pools?: string[]
+        regions?: string[]
+        full?: Map<string, number>
+      } = {},
+    ): string | undefined => {
+      const catalog = { offers, skipped: 0 }
+      return resolve(
+        { os: 'ubuntu', version: '*', ...options.request },
+        {
+          ...answered([digitalocean(catalog), catalog]),
+          pools: options.pools ?? offers.map((offer) => offer.pool!),
+        },
+        options.regions ?? [],
+        undefined,
+        options.full,
+      ).answer.pool
+    }
+    const paid = entry('paid', [1, 1, 10, 0.01])
+    // A larger free pool before a smaller paid one.
+    assert.equal(pick([paid, entry('free', [4, 18, 40, 0])]), 'free')
+    // Equal prices: fewer cores, less memory, the smaller disk.
+    assert.equal(
+      pick([entry('a', [4, 4, 40, 0]), entry('b', [2, 8, 80, 0])]),
+      'b',
+    )
+    assert.equal(
+      pick([entry('a', [2, 8, 40, 0]), entry('b', [2, 4, 80, 0])]),
+      'b',
+    )
+    assert.equal(
+      pick([entry('a', [2, 4, 80, 0]), entry('b', [2, 4, 40, 0])]),
+      'b',
+    )
+    // Equal sizes: the regions setting, then the pools' listed order.
+    const twins = [
+      entry('a', [2, 4, 40, 0]),
+      entry('b', [2, 4, 40, 0], { region: 'ams3' }),
+    ]
+    assert.equal(pick(twins), 'a')
+    assert.equal(pick(twins, { pools: ['b', 'a'] }), 'b')
+    assert.equal(pick(twins, { regions: ['ams3'] }), 'b')
+    assert.equal(pick(twins, { request: { region: 'ams3' } }), 'b')
+
+    // A full pool is passed over for the next price.
+    const three = [
+      paid,
+      entry('middle', [4, 8, 80, 0.05]),
+      entry('host', [4, 18, 40, 0], { hostFull: true }),
+    ]
+    const full = new Map<string, number>()
+    assert.equal(pick(three, { full }), 'paid')
+    full.set('paid', 2)
+    assert.equal(pick(three, { full }), 'middle')
+    // With no map, how full they are does not matter.
+    assert.equal(pick(three), 'host')
+    full.set('middle', 3)
+    assert.throws(
+      () => pick(three, { full }),
+      (error: unknown) =>
+        error instanceof PoolsFull &&
+        error.message ===
+          "No room for this test machine: host's host is full, paid is at its 2-machine limit, middle is at its 3-machine limit",
+    )
+    // Only the pools that fit are named.
+    assert.throws(() => pick(three, { full, request: { minMemoryGb: 9 } }), {
+      message: "No room for this test machine: host's host is full",
+    })
+    // What fits no pool, full or not, is refused for good.
+    assert.throws(
+      () => pick(three, { full, request: { minCores: 32 } }),
+      (error: unknown) =>
+        error instanceof NoPlatform &&
+        error.message ===
+          'No size has 32 cores for ubuntu 24.04 in the tester pools',
+    )
+
+    // An older version in range serves when the newest cannot: its pools
+    // are full, or too small.
+    const versions = [
+      entry('new', [2, 4, 40, 0.02], { version: '24.10' }),
+      entry('old', [8, 16, 80, 0]),
+    ]
+    const version = (
+      request: Partial<PlatformRequest>,
+      over?: Map<string, number>,
+    ): string | undefined => pick(versions, { request, full: over })
+    assert.equal(version({}), 'new')
+    assert.equal(version({ minCores: 8 }), 'old')
+    assert.equal(version({}, new Map([['new', 1]])), 'old')
+    assert.throws(
+      () =>
+        version(
+          {},
+          new Map([
+            ['new', 1],
+            ['old', 2],
+          ]),
+        ),
+      {
+        message:
+          'No room for this test machine: new is at its 1-machine limit, old is at its 2-machine limit',
+      },
+    )
+    assert.throws(() => version({ minCores: 16 }), {
+      message: 'No size has 16 cores for ubuntu 24.10 in the tester pools',
+    })
   })
 
   it('with a region, resolves among that region’s offers alone, its own newest version first', () => {
@@ -767,6 +906,50 @@ describe('The DigitalOcean platform catalog and resolution', () => {
       ask({ os: 'debian', publicIp: true }, from).answer.provider,
       'digitalocean do',
     )
+  })
+
+  it('U11 offers a snapshot’s platform once per pool in its regions, macOS from macOS pools alone', () => {
+    const at = (
+      pool: string,
+      region: string,
+      os = 'ubuntu',
+      extra: Partial<PlatformOffer> = {},
+    ): PlatformOffer => ({
+      os,
+      version: '1',
+      arch: 'x64',
+      image: 'base',
+      region,
+      sizes: [],
+      capabilities: all,
+      reach: 'inbound',
+      pool,
+      ...extra,
+    })
+    const catalog = {
+      skipped: 0,
+      offers: [
+        at('a', 'nyc1'),
+        at('a', 'nyc1', 'debian'),
+        at('b', 'nyc1', 'ubuntu', { hostFull: true }),
+        at('c', 'ams3'),
+        at('mac', 'nyc1', 'macos'),
+      ],
+    }
+    const offered = (os: string): unknown[] =>
+      snapshotOffers(catalog, {
+        os,
+        version: '12',
+        arch: 'x64',
+        image: 'snap',
+        regions: ['sfo1', 'ams3', 'nyc1'],
+      }).map((offer) => [offer.pool, offer.region, offer.image, offer.hostFull])
+    assert.deepEqual(offered('debian'), [
+      ['c', 'ams3', 'snap', undefined],
+      ['a', 'nyc1', 'snap', undefined],
+      ['b', 'nyc1', 'snap', true],
+    ])
+    assert.deepEqual(offered('macos'), [['mac', 'nyc1', 'snap', undefined]])
   })
 
   it('names the first failed provider when none answered', () => {

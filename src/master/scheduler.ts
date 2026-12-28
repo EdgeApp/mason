@@ -193,6 +193,8 @@ export interface SchedulerOptions {
     /** Whether the pools matching an entry make Macs; undefined when none does. */
     makesMacs?(entry: NodeSelector): boolean | undefined
     draining(fingerprint: string): boolean
+    /** Whether a worker is a machine of a pool that makes test machines and runs no builds; it still runs setup. */
+    testsOnly?(fingerprint: string): boolean
     /** A setup with no connected worker asks a pool for a machine. */
     setupDemand?(): PoolAnswer | undefined
   }
@@ -356,6 +358,8 @@ interface PassView {
   busy: Map<string, BusyStage[]>
   /** The workers whose link is down, as the node records read once. */
   offline: NodeRecord[]
+  /** Whether a worker is a tester pool's machine that runs no builds, once asked. */
+  testsOnly: Map<string, boolean>
   /** Any worker's inventory, a disconnected one's read once when asked. */
   inventory(fingerprint: string): FullInventory | undefined
 }
@@ -1882,6 +1886,7 @@ export class Scheduler {
       ),
       busy,
       offline,
+      testsOnly: new Map(),
       inventory: (fingerprint) => {
         if (!inventories.has(fingerprint))
           inventories.set(fingerprint, this.inventory(fingerprint))
@@ -2125,12 +2130,15 @@ export class Scheduler {
       const matches =
         stage == null
           ? node.labels.includes(SETUP_LABEL)
-          : on == null ||
-            (on.type !== 'master' &&
-              (on.type == null || node.type === on.type) &&
-              on.os == null &&
-              on.arch == null &&
-              (on.labels ?? []).every((label) => node.labels.includes(label)))
+          : !this.testsOnly(node) &&
+            (on == null ||
+              (on.type !== 'master' &&
+                (on.type == null || node.type === on.type) &&
+                on.os == null &&
+                on.arch == null &&
+                (on.labels ?? []).every((label) =>
+                  node.labels.includes(label),
+                )))
       if (matches) states.push({ name: node.name, state: 'offline' })
     }
     return states
@@ -2542,12 +2550,28 @@ export class Scheduler {
     return this.selectorMatches(on, node, inventory)
   }
 
+  /**
+   * Whether a worker is a machine of a tester pool that runs no builds. The
+   * pool says so, not the node's labels: those are set as the machine pairs,
+   * and the pool's may have changed since. Read once a pass for each worker.
+   */
+  private testsOnly(node: NodeRecord): boolean {
+    const ask = (): boolean =>
+      this.options.cloud?.testsOnly?.(node.fingerprint) === true
+    const known = this.passView?.testsOnly
+    if (known == null) return ask()
+    let answer = known.get(node.fingerprint)
+    if (answer == null) known.set(node.fingerprint, (answer = ask()))
+    return answer
+  }
+
   /** Whether a worker's type, system, architecture and labels match an entry, whatever its slots. */
   private selectorMatches(
     on: NodeSelector | undefined,
     node: NodeRecord,
     inventory: FullInventory,
   ): boolean {
+    if (this.testsOnly(node)) return false
     if (on == null) return true
     if (typeof on === 'string')
       return on === 'master' ? node.host === IN_PROCESS : node.type === on

@@ -23,7 +23,7 @@ import {
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
 import { localOperator } from '../roles.js'
-import { cpuClassOf } from './catalog.js'
+import { cpuClassOf, type Resolved } from './catalog.js'
 import {
   MachineRefusal,
   type MachineAddresses,
@@ -37,15 +37,18 @@ import {
   type SnapshotRow,
   type TransferRow,
 } from './snapshots.js'
-import type {
-  MachineProvider,
-  PlatformCatalog,
-  PlatformOffer,
-  SizeOffer,
+import {
+  poolOffers,
+  type MachineProvider,
+  type PlatformCatalog,
+  type PlatformOffer,
+  type SizeOffer,
+  type TesterPool,
 } from './providers.js'
 import { Reaper } from './reaper.js'
 import { BudgetRefusal, CloudSpend, type SpendRow } from './spend.js'
 import type { TestMachinesSetting } from './settings.js'
+import { cloudPool, poolsOver } from '../../test/testerPools.js'
 
 const HOUR = 3_600_000
 
@@ -115,11 +118,11 @@ class DoTest implements MachineProvider {
   createGate: Promise<void> | undefined
   fail: Error | undefined
   constructor(private readonly fakes: FakeMachines) {}
-  platforms = async (): Promise<PlatformCatalog> => {
+  platforms = async (pools: TesterPool[]): Promise<PlatformCatalog> => {
     this.asked++
     await this.gate
     if (this.fail != null) throw this.fail
-    return { skipped: 0, offers: this.offers }
+    return poolOffers({ skipped: 0, offers: this.offers }, pools)
   }
   create = async (
     spec: MachineSpec,
@@ -153,6 +156,8 @@ interface Rig {
   doTest: DoTest
   /** The providers create-from lists: do-test, unless a test takes it out. */
   providers: MachineProvider[]
+  /** The tester pools: one in every size of every region do-test offers, unless set. */
+  pools?: TesterPool[]
   /** Another TestSnapshots on the same database and cloud, as after a restart. */
   restart(): TestSnapshots
   /** The VM hosts' providers, by `host:<fingerprint>` account. */
@@ -187,12 +192,25 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
   const doTest = new DoTest(relay.provider)
   const providers: MachineProvider[] = [doTest]
   const hosts = new Map<string, CloudProvider>()
+  // A pool in every size of every region, sfo3's listed first, unless a
+  // test names its own.
+  const poolsOf = (account: string | undefined): TesterPool[] =>
+    (out.pools ?? poolsOver('do-test', [...doTest.offers].reverse())).filter(
+      (pool) => pool.account === account,
+    )
+  // The machines are made in the same pools.
+  const machineOptions = (
+    relay.machines as unknown as { options: TestMachinesOptions }
+  ).options
+  machineOptions.providers.serves = (pool, account): boolean =>
+    poolsOf(account).some((entry) => entry.name === pool)
   const make = (): TestSnapshots =>
     new TestSnapshots({
       database: relay.database,
       machines: relay.machines,
       providers: {
         list: (): MachineProvider[] => providers,
+        poolsOf,
         cpuClass: (_provider: string, size: string) => cpuClassOf(size),
       },
       cloudOf: (account) =>
@@ -2773,11 +2791,12 @@ describe('Making a test machine from a snapshot', function () {
     const resolved = async (
       extra: Record<string, unknown> = {},
     ): Promise<{ region: string; size: string; offer: PlatformOffer }> => {
-      const { resolved } = await r.snapshots.resolveFrom(s, {
+      const { choose } = await r.snapshots.resolveFrom(s, {
         ...from(s),
         labels: [],
         ...extra,
       } as never)
+      const resolved = choose(new Map())
       return {
         region: resolved.offer.region,
         size: resolved.size.slug,
@@ -2800,6 +2819,7 @@ describe('Making a test machine from a snapshot', function () {
         version: '24.04',
         arch: 'x64',
         lts: true,
+        pool: 'do-test-sfo3-s-50gb',
         image: row(r, s).provider_id,
         region: 'sfo3',
         sizes: undefined,
@@ -2839,22 +2859,10 @@ describe('Making a test machine from a snapshot', function () {
       sentence: string,
       status?: number,
     ): Promise<void> => {
-      await rejects(
-        r.snapshots.resolveFrom(s, {
-          ...from(s),
-          labels: [],
-          ...extra,
-        } as never),
-        type,
-        sentence,
-      )
+      await rejects(resolved(extra), type, sentence)
       if (status != null)
         await assert.rejects(
-          r.snapshots.resolveFrom(s, {
-            ...from(s),
-            labels: [],
-            ...extra,
-          } as never),
+          resolved(extra),
           (error: MachineRefusal) => error.status === status,
         )
     }
@@ -2877,7 +2885,7 @@ describe('Making a test machine from a snapshot', function () {
     await refused(
       { minCores: 64 },
       MachineRefusal,
-      'No size has 64 cores for ubuntu 24.04',
+      'No size has 64 cores for ubuntu 24.04 in the tester pools',
       422,
     )
     r.doTest.offers = [
@@ -2888,7 +2896,7 @@ describe('Making a test machine from a snapshot', function () {
     await refused(
       { addressPair: true },
       MachineRefusal,
-      'No region offers addressPair for ubuntu 24.04',
+      'No region offers addressPair for ubuntu 24.04 in the tester pools',
       422,
     )
     // An LTS snapshot takes lts; a 25.04 one is refused with the (LTS) sentence.
@@ -2897,7 +2905,7 @@ describe('Making a test machine from a snapshot', function () {
     await refused(
       { lts: true },
       MachineRefusal,
-      'No platform satisfies ubuntu@25.04 (LTS)',
+      'No platform satisfies ubuntu@25.04 (LTS) in the tester pools',
       422,
     )
     // No region of the snapshot is offered now.
@@ -2905,15 +2913,15 @@ describe('Making a test machine from a snapshot', function () {
     await refused(
       {},
       MachineRefusal,
-      `No region of snapshot ${s} is offered now`,
+      `No tester pool of do-test is in a region of snapshot ${s}: ams3`,
       422,
     )
-    // The account: not in testMachines.accounts, no key, or not answering.
+    // The account: no tester pool, no key, or not answering.
     r.providers.splice(0)
     await refused(
       {},
       Conflict,
-      `Snapshot ${s}'s cloud account do-test is not in testMachines.accounts`,
+      `Snapshot ${s}'s cloud account do-test has no tester pool`,
     )
     setRow('account=?', 'do-gone')
     await refused(
@@ -2941,17 +2949,17 @@ describe('Making a test machine from a snapshot', function () {
     r.relay.database.db
       .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
       .run(JSON.stringify(['ams3', 'sfo3', 'nyc3']), s)
-    const resolve = (
-      region: string,
-    ): ReturnType<typeof r.snapshots.resolveFrom> =>
-      r.snapshots.resolveFrom(s, {
+    const resolve = async (region: string): Promise<Resolved> => {
+      const { choose } = await r.snapshots.resolveFrom(s, {
         ...from(s),
         labels: [],
         region,
       } as never)
+      return choose(new Map())
+    }
     // sfo3 would win without a region; with one, the machine is made there.
-    assert.equal((await resolve('nyc3')).resolved.offer.region, 'nyc3')
-    assert.equal((await resolve('sfo3')).resolved.offer.region, 'sfo3')
+    assert.equal((await resolve('nyc3')).offer.region, 'nyc3')
+    assert.equal((await resolve('sfo3')).offer.region, 'sfo3')
     await rejects(
       resolve('fra1'),
       MachineRefusal,
@@ -2965,7 +2973,7 @@ describe('Making a test machine from a snapshot', function () {
     await rejects(
       resolve('ams3'),
       MachineRefusal,
-      'No region ams3 offers ubuntu@24.04',
+      'No region ams3 offers ubuntu@24.04 in the tester pools',
     )
     // A snapshot from before regions were kept is in the region it was
     // taken in, for --region as for a copy.
@@ -2978,7 +2986,7 @@ describe('Making a test machine from a snapshot', function () {
       )
       .run(s)
     assert.deepEqual(r.snapshots.get(s).regions, ['sfo3'])
-    assert.equal((await resolve('sfo3')).resolved.offer.region, 'sfo3')
+    assert.equal((await resolve('sfo3')).offer.region, 'sfo3')
     await rejects(
       resolve('nyc3'),
       MachineRefusal,
@@ -3006,6 +3014,74 @@ describe('Making a test machine from a snapshot', function () {
     assert.equal(r.doTest.made.at(-1)!.offer.region, 'nyc3')
   })
 
+  it('U11 makes a snapshot’s machine in the cheapest pool of its account and regions with its minimum disk', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-pools')
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
+      .run(JSON.stringify(['nyc3']), s)
+    const at = (name: string, extra: Partial<TesterPool> = {}): TesterPool =>
+      cloudPool(name, { account: 'do-test', size: 's-50gb', ...extra })
+    const pools = [
+      at('large', { size: 's-160gb' }),
+      // 10 GB is under the snapshot's 25.
+      at('small-disk', { size: 's-10gb' }),
+      at('fits'),
+      at('elsewhere', { region: 'sfo3' }),
+      at('other-account', { account: 'do-other' }),
+    ]
+    r.pools = pools
+    const made = await r.relay.machines.create(r.lease.actor, from(s))
+    assert.deepEqual([made.pool, made.region], ['fits', 'nyc3'])
+    const resolve = async (
+      full = new Map<string, number>(),
+    ): Promise<string | undefined> =>
+      (
+        await r.snapshots.resolveFrom(s, { ...from(s), labels: [] } as never)
+      ).choose(full).answer.pool
+    assert.equal(await resolve(new Map([['fits', 1]])), 'large')
+    // Full there, it passes to no other account or region.
+    await rejects(
+      resolve(
+        new Map([
+          ['fits', 1],
+          ['large', 2],
+        ]),
+      ),
+      MachineRefusal,
+      'No room for this test machine: fits is at its 1-machine limit, large is at its 2-machine limit',
+    )
+    r.pools = [pools[1]!]
+    await rejects(
+      resolve(),
+      MachineRefusal,
+      'No size has 25 GB of disk for ubuntu 24.04 in the tester pools',
+    )
+    r.pools = [pools[3]!]
+    await rejects(
+      resolve(),
+      MachineRefusal,
+      `No tester pool of do-test is in a region of snapshot ${s}: nyc3`,
+    )
+    // Pools in its region that make the other system, or no size of it.
+    const linux = r.doTest.offers
+    r.pools = [{ ...pools[2]!, macos: true }]
+    r.doTest.offers = [baseOffer('nyc3', { os: 'macos', version: '26' })]
+    await rejects(
+      resolve(),
+      MachineRefusal,
+      `No tester pool of do-test in nyc3 makes Linux machines, as snapshot ${s} needs`,
+    )
+    r.doTest.offers = linux
+    r.pools = [{ ...pools[2]!, size: 'withdrawn' }]
+    await rejects(
+      resolve(),
+      MachineRefusal,
+      `No tester pool of do-test in nyc3 has a size that can make snapshot ${s} now`,
+    )
+  })
+
   it('U8.5 U8.6 with a CPU class, resolves to the class’s cheapest size, and the snapshot answers its class', async () => {
     const r = rig()
     const a = await machine(r)
@@ -3018,17 +3094,19 @@ describe('Making a test machine from a snapshot', function () {
       .prepare('UPDATE test_snapshots SET size=? WHERE id=?')
       .run('s-2vcpu-4gb-amd', s)
     assert.equal(r.snapshots.view(row(r, s)).cpuClass, 'premium-amd')
-    const resolve = (
+    const resolve = async (
       extra: Record<string, unknown>,
-    ): ReturnType<typeof r.snapshots.resolveFrom> =>
-      r.snapshots.resolveFrom(s, {
+    ): Promise<Resolved> => {
+      const { choose } = await r.snapshots.resolveFrom(s, {
         ...from(s),
         labels: [],
         ...extra,
       } as never)
-    const plain = (await resolve({})).resolved
+      return choose(new Map())
+    }
+    const plain = await resolve({})
     assert.equal(plain.size.cpuClass, 'regular')
-    const amd = (await resolve({ cpuClass: 'premium-amd' })).resolved
+    const amd = await resolve({ cpuClass: 'premium-amd' })
     assert.deepEqual(
       [amd.size.slug, amd.answer.cpuClass],
       ['s-4vcpu-8gb-amd', 'premium-amd'],
@@ -3036,12 +3114,12 @@ describe('Making a test machine from a snapshot', function () {
     await rejects(
       resolve({ cpuClass: 'gpu' }),
       MachineRefusal,
-      'No gpu size has 25 GB of disk for ubuntu 24.04',
+      'No gpu size has 25 GB of disk for ubuntu 24.04 in the tester pools',
     )
     await rejects(
       resolve({ cpuClass: 'premium-amd', minCores: 8 }),
       MachineRefusal,
-      'No premium-amd size has 8 cores, 25 GB of disk for ubuntu 24.04',
+      'No premium-amd size has 8 cores, 25 GB of disk for ubuntu 24.04 in the tester pools',
     )
   })
 
@@ -3270,7 +3348,7 @@ describe('Snapshot expiry, the reaper and spend', function () {
       ...from(s),
       labels: [],
     } as never)
-    assert.equal(plain.resolved.offer.region, 'sfo3')
+    assert.equal(plain.choose(new Map()).offer.region, 'sfo3')
     // With one, its region that has a free pair, held in the insert.
     const made = await r.relay.machines.create(
       r.lease.actor,

@@ -3,6 +3,7 @@ import type { ProviderMachine } from '../cloud/digitalocean.js'
 import {
   HOST_ACCOUNT,
   localSize,
+  testVmName,
   type VmHostProvider,
 } from '../cloud/vmhost.js'
 import type {
@@ -15,10 +16,11 @@ import { distroByTemplate } from '../../vmhost/proxmoxCatalog.js'
 import { isLts } from './catalog.js'
 import type {
   Capabilities,
+  HostFree,
   MachineProvider,
   PlatformCatalog,
   PlatformOffer,
-  SizeOffer,
+  TesterPool,
 } from './providers.js'
 
 /**
@@ -46,142 +48,179 @@ export function hostRegion(name: string): string {
   return `local-${slug === '' ? 'host' : slug}`.slice(0, 40).replace(/-+$/, '')
 }
 
-/** `min`, then doubling below `max`, then `max` itself; none when `max` is below `min`. */
-function doubling(min: number, max: number): number[] {
-  const out: number[] = []
-  for (let value = min; value < max; value *= 2) out.push(value)
-  if (max >= min) out.push(max)
-  return out
+/** What a host can give its VMs in all, and a new one now. */
+interface HostRoom {
+  most: { cores: number; memoryGb: number; diskGb: number }
+  free: { cores: number; memoryGb: number; diskGb: number }
+  /** How many more macOS VMs the host may run. */
+  macos: number
+  vms: HostFree['vms']
 }
 
-/** Disk sizes up to which a request's disk is its own, rounded up to 10 GB. */
-const FINE_DISK_GB = 200
+/** The names of the VMs a host's facts count. */
+const namesOf = (facts: VmHostFacts): Set<string> =>
+  new Set(facts.vms.map((vm) => vm.name))
 
 /**
- * Disk sizes from the image's own up to the free disk: 10 GB steps up to
- * 200 GB, then doubling, and the whole free disk (in tens) last. A large
- * disk adds a few sizes, not one per 10 GB of it.
+ * One image's offers, one per pool that makes it, in the pool's size at $0:
+ * none from a pool smaller than the image needs or larger than the host
+ * can ever hold. A host that only has no room now is `hostFull`.
  */
-function diskSteps(minDiskGb: number, freeDiskGb: number): number[] {
-  const most = Math.floor(freeDiskGb / 10) * 10
-  const out: number[] = []
-  let gb = Math.max(10, Math.ceil(minDiskGb / 10) * 10)
-  for (; gb <= Math.min(most, FINE_DISK_GB); gb += 10) out.push(gb)
-  for (gb = Math.max(gb, FINE_DISK_GB * 2); gb < most; gb *= 2) out.push(gb)
-  if (out.length > 0 && out.at(-1)! < most) out.push(most)
-  return out
-}
-
-/**
- * A host's sizes for one image, smallest first, so a request gets the
- * smallest that meets it: vCPUs and memory doubling from the image's least
- * (2 and 4 GB for macOS, else 1 and 1) up to what the host can give a new VM
- * now, and disk from the image's own size up to the free disk (a request's
- * `minDiskGb`, rounded up to 10 up to 200 GB). All at $0.
- */
-export function hostSizes(
-  free: { cores: number; memoryGb: number; diskGb: number },
-  minDiskGb: number,
-  least: { cpus: number; memoryGb: number } = { cpus: 1, memoryGb: 1 },
-): SizeOffer[] {
-  const disks = diskSteps(minDiskGb, free.diskGb)
-  const sizes: SizeOffer[] = []
-  for (const cores of doubling(least.cpus, Math.floor(free.cores)))
-    for (const memoryGb of doubling(least.memoryGb, Math.floor(free.memoryGb)))
-      for (const diskGb of disks)
-        sizes.push({
-          slug: localSize({ cpus: cores, memoryGb, diskGb }),
-          cores,
-          memoryGb,
-          diskGb,
-          priceHourly: 0,
-          cpuClass: 'regular',
-        })
-  return sizes
-}
-
-function offer(
+function offers(
   platform: { os: string; version: string; arch: string },
-  image: string,
+  image: { id: string; minDiskGb: number },
+  least: { cpus: number; memoryGb: number },
   region: string,
-  sizes: SizeOffer[],
+  room: HostRoom,
+  pools: TesterPool[],
   publicIp = false,
 ): PlatformOffer[] {
-  if (sizes.length === 0) return []
-  return [
-    {
-      ...platform,
-      ...(isLts(platform.os, platform.version) ? { lts: true } : {}),
-      image,
-      region,
-      sizes,
-      capabilities: { ...CAPABILITIES, publicIp },
-      reach: 'inbound',
-    },
-  ]
+  const macos = platform.os === 'macos'
+  const hostRoom: HostFree = {
+    cores: room.free.cores,
+    memoryGb: room.free.memoryGb,
+    macos: room.macos,
+    vms: room.vms,
+  }
+  return pools.flatMap((pool): PlatformOffer[] => {
+    const { cpus, memoryGb, diskGb } = pool
+    if (cpus == null || memoryGb == null || diskGb == null) return []
+    if (pool.macos !== macos) return []
+    if (
+      cpus < least.cpus ||
+      memoryGb < least.memoryGb ||
+      diskGb < image.minDiskGb ||
+      cpus > room.most.cores ||
+      memoryGb > room.most.memoryGb ||
+      // A host whose storage was not read says 0: full, not too small.
+      (room.most.diskGb > 0 && diskGb > room.most.diskGb)
+    )
+      return []
+    const hostFull =
+      cpus > room.free.cores ||
+      memoryGb > room.free.memoryGb ||
+      diskGb > room.free.diskGb ||
+      (macos && room.macos <= 0)
+    return [
+      {
+        ...platform,
+        ...(isLts(platform.os, platform.version) ? { lts: true } : {}),
+        image: image.id,
+        region,
+        sizes: [
+          {
+            slug: localSize({ cpus, memoryGb, diskGb }),
+            cores: cpus,
+            memoryGb,
+            diskGb,
+            priceHourly: 0,
+            cpuClass: 'regular',
+          },
+        ],
+        capabilities: { ...CAPABILITIES, publicIp },
+        reach: 'inbound',
+        pool: pool.name,
+        ...(hostFull ? { hostFull } : {}),
+        hostRoom,
+      },
+    ]
+  })
 }
 
 /**
- * A Mac's offers: one per catalog image whose release is known (Ubuntu as
- * `ubuntu`, macOS as `macos`), on arm64; macOS only while the Mac runs
- * fewer than two macOS VMs, Apple's limit.
+ * A Mac's offers: its catalog images whose release is known (Ubuntu as
+ * `ubuntu`, macOS as `macos`), on arm64. Two macOS VMs, Apple's limit,
+ * fill it for macOS.
  */
-function tartOffers(facts: TartFacts, region: string): PlatformOffer[] {
+function tartOffers(
+  facts: TartFacts,
+  region: string,
+  pools: TesterPool[],
+): PlatformOffer[] {
   if (facts.tartVersion == null) return []
-  const free = {
-    cores: facts.freeCores,
-    memoryGb: facts.freeMemoryGb,
-    diskGb: facts.freeDiskGb,
+  const room: HostRoom = {
+    most: {
+      cores: facts.cores,
+      memoryGb: facts.subscribableGb,
+      diskGb: facts.diskGb,
+    },
+    free: {
+      cores: facts.freeCores,
+      memoryGb: facts.freeMemoryGb,
+      diskGb: facts.freeDiskGb,
+    },
+    macos: facts.maxMacosGuests - facts.macosGuests,
+    vms: namesOf(facts),
   }
   return facts.images.flatMap((image) => {
     const entry = imageById(image.id)
     if (entry?.version == null) return []
-    const macos = entry.os === 'darwin'
-    if (macos && facts.macosGuests >= facts.maxMacosGuests) return []
-    return offer(
-      { os: macos ? 'macos' : image.id, version: entry.version, arch: 'arm64' },
-      image.id,
+    return offers(
+      {
+        os: entry.os === 'darwin' ? 'macos' : image.id,
+        version: entry.version,
+        arch: 'arm64',
+      },
+      image,
+      imageMinimums(image.id),
       region,
-      hostSizes(free, image.minDiskGb, imageMinimums(image.id)),
+      room,
+      pools,
     )
   })
 }
 
 /**
- * A Proxmox node's offers: one per Mason template, on the node's
- * architecture, with `publicIp` while it has addresses and a gateway (what
- * it can give; a request resolves only where one is free).
+ * A Proxmox node's offers: its Mason templates, on the node's architecture,
+ * with `publicIp` while it has addresses and a gateway (what it can give; a
+ * request resolves only where one is free).
  */
-function proxmoxOffers(facts: ProxmoxFacts, region: string): PlatformOffer[] {
+function proxmoxOffers(
+  facts: ProxmoxFacts,
+  region: string,
+  pools: TesterPool[],
+): PlatformOffer[] {
   if (!facts.setUp) return []
   const publicIp = givesPublicIp(facts)
-  const free = {
-    cores: Math.min(facts.freeCores, facts.maxCpus),
-    memoryGb: facts.freeMemoryGb,
-    diskGb: facts.freeDiskGb,
+  const room: HostRoom = {
+    most: {
+      cores: facts.maxCpus,
+      memoryGb: facts.subscribableGb,
+      diskGb: facts.diskGb,
+    },
+    free: {
+      cores: Math.min(facts.freeCores, facts.maxCpus),
+      memoryGb: facts.freeMemoryGb,
+      diskGb: facts.freeDiskGb,
+    },
+    macos: 0,
+    vms: namesOf(facts),
   }
   return facts.images.flatMap((image) => {
     const distro = distroByTemplate(image.ref)
     if (distro == null) return []
-    return offer(
+    return offers(
       { os: distro.os, version: distro.version, arch: facts.arch },
-      image.id,
+      image,
+      { cpus: 1, memoryGb: 1 },
       region,
-      hostSizes(free, image.minDiskGb),
+      room,
+      pools,
       publicIp,
     )
   })
 }
 
-/** A VM host's test-machine offers, from its facts. */
+/** What a VM host's tester pools can make, from its facts. */
 export function vmHostOffers(
   facts: VmHostFacts,
   hostName: string,
+  pools: TesterPool[],
 ): PlatformOffer[] {
   const region = hostRegion(hostName)
   return facts.backend === 'proxmox'
-    ? proxmoxOffers(facts, region)
-    : tartOffers(facts, region)
+    ? proxmoxOffers(facts, region, pools)
+    : tartOffers(facts, region, pools)
 }
 
 /**
@@ -198,7 +237,7 @@ export function vmHostMachineProvider(
   masterId: string,
 ): MachineProvider {
   const host = vms.host
-  const prefix = `mason-${masterId}-`
+  const prefix = testVmName(masterId)
   const machine = (made: ProviderMachine): ProviderMachine => ({
     ...made,
     ...(made.address == null ? {} : { port: 22 }),
@@ -206,8 +245,8 @@ export function vmHostMachineProvider(
   return {
     name: host.backend() === 'proxmox' ? 'proxmox' : 'tart',
     account: `${HOST_ACCOUNT}${host.fingerprint}`,
-    platforms: async (): Promise<PlatformCatalog> => ({
-      offers: vmHostOffers(await vms.facts(), hostName),
+    platforms: async (pools): Promise<PlatformCatalog> => ({
+      offers: vmHostOffers(await vms.facts(), hostName, pools),
       skipped: 0,
     }),
     create: async (spec, offer): Promise<ProviderMachine> => ({

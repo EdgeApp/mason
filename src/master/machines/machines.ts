@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import type { Duplex } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import type { Client as SshClient } from 'ssh2'
+import { POOLS_FULL } from '../../shared/api/testMachines.js'
 import type {
   TestMachine,
   TestMachineCapabilities,
@@ -25,7 +26,13 @@ import {
   type MachineSpec,
   type ProviderError,
 } from '../cloud/digitalocean.js'
-import { hostOf } from '../cloud/vmhost.js'
+import {
+  hostOf,
+  parseLocalSize,
+  poolVmName,
+  testVmName,
+} from '../cloud/vmhost.js'
+import type { PoolRoom } from '../cloud/poolRoom.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import { can } from '../permissions.js'
@@ -40,14 +47,19 @@ import {
   cpuClassFrom,
   noneAnswered,
   NoPlatform,
+  PoolsFull,
   regionOf,
   resolve,
   type OfferFilter,
+  type PlatformRequest,
+  type PoolLimit,
   type Resolved,
 } from './catalog.js'
 import {
   CAPABILITIES,
+  NO_TESTER_POOL,
   providerLabel,
+  type GatheredOffers,
   type MachineProvider,
   type MachineProviders,
   type PlatformOffer,
@@ -83,14 +95,60 @@ export const OUTPUT_BYTES = 4 * 1_048_576
 export const OUTPUT_CUT =
   '\n[mason] The init output passed 4 MiB; the rest is dropped.\n'
 
-/** A request the route answers with its own status: 413, 422 or 502. */
+/** A request the route answers with its own status: 413, 422, 502 or 503. */
 export class MachineRefusal extends Error {
   constructor(
     readonly status: number,
     message: string,
     readonly failed?: TestMachineProviderFailure[],
+    /** `pools-full` on the 503: nothing was made, and the same request may be sent again. */
+    readonly code?: typeof POOLS_FULL,
   ) {
     super(message)
+  }
+}
+
+/** The chosen pool's last place, or its host's, went to another machine: the create looks again without it. */
+class PoolTaken extends Error {
+  constructor(
+    readonly pool: string,
+    readonly limit: PoolLimit,
+  ) {
+    super(`The ${pool} pool is full`)
+  }
+}
+
+/** The chosen pool stopped serving test machines: the create starts over. */
+class PoolGone extends Error {}
+
+/**
+ * Picks the cheapest of the offers already read whose pool is not in
+ * `full`; a `MachineRefusal` when none fits or every one is full.
+ */
+export type Choose = (full: ReadonlyMap<string, PoolLimit>) => Resolved
+
+/** A request resolved over the offers read for it, its refusals as the route answers them. */
+export function chooser(
+  request: PlatformRequest,
+  gathered: Omit<GatheredOffers, 'asked'>,
+  regions: string[],
+  accept: OfferFilter | undefined,
+): Choose {
+  return (full) => {
+    try {
+      return resolve(request, gathered, regions, accept, full)
+    } catch (error) {
+      if (error instanceof NoPlatform)
+        throw new MachineRefusal(422, error.message, gathered.failed)
+      if (error instanceof PoolsFull)
+        throw new MachineRefusal(
+          503,
+          error.message,
+          gathered.failed,
+          POOLS_FULL,
+        )
+      throw error
+    }
   }
 }
 
@@ -148,6 +206,8 @@ export interface MachineRow {
   init_exit: number | null
   /** The snapshot (`ts-…`) the machine was made from, if any. */
   from_snapshot: string | null
+  /** The pool it was made in, whose maximum it counts toward; null for one made before pools made them. */
+  pool: string | null
   created_at: number
   ready_at: number | null
   expires_at: number
@@ -196,16 +256,16 @@ export type ResumeOutcome = 'resumed' | 'unreachable' | 'gone' | 'stopped'
 export interface SnapshotUse {
   /**
    * Before the insert: 404 or 409 for a snapshot that cannot be used, a
-   * platform the snapshot does not satisfy (422), then the resolution over
-   * the snapshot's own account and regions (409, 422 or 502), narrowed by
+   * platform the snapshot does not satisfy (422), then the offers of the
+   * snapshot's own account and regions (409, 422 or 502), narrowed by
    * `accept`, the address pool's filter, for a request with a pair.
-   * Answers the snapshot's id with it.
+   * Answers the snapshot's id with the choice over them.
    */
   resolveFrom(
     key: string,
     request: MachineRequest,
     accept?: OfferFilter,
-  ): Promise<{ snapshot: string; resolved: Resolved }>
+  ): Promise<{ snapshot: string; choose: Choose }>
   /**
    * In create's insert transaction: the snapshot re-read (409 when it is
    * no longer available, 404 when deleted), its expiry renewed, and the
@@ -473,6 +533,8 @@ export interface TestMachinesOptions {
   database: MasterDatabase
   providers: MachineProviders
   setting: () => TestMachinesSetting | undefined
+  /** The room left in the pools, which builds share. */
+  room?: PoolRoom
   /** The `cloud.monthlyBudget`. */
   budget: () => number
   spend: CloudSpend
@@ -642,6 +704,7 @@ export class TestMachines extends EventEmitter {
         name: row.provider,
         ...(row.account == null ? {} : { account: row.account }),
       }),
+      ...(row.pool == null ? {} : { pool: row.pool }),
       capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
       // A VM host's machine (`vm:<name>`) has no address of its own, only
       // the public address it leased.
@@ -788,19 +851,37 @@ export class TestMachines extends EventEmitter {
   }
 
   /**
-   * Makes a machine: checks the request, the budget and the resolution
-   * (over every provider, or with `fromSnapshot` over the snapshot's own
-   * account and regions), reserves the resolved size's first hour against
-   * the budget, writes the row `creating` and answers it; the
-   * provider, the onward connection and the init script run in the
-   * background.
+   * Makes a machine: checks the request, that something makes test
+   * machines, the budget and the resolution (over every tester pool, or
+   * with `fromSnapshot` over those of the snapshot's own account and
+   * regions), reserves the resolved size's first hour against the budget,
+   * writes the row `creating` and answers it; the provider, the onward
+   * connection and the init script run in the background. A create that
+   * loses its pool's last place, or its host's room, to another looks
+   * again, over the offers it has, without that pool; one whose pool stops
+   * serving test machines meanwhile starts over.
    */
   async create(actor: Actor, input: unknown): Promise<TestMachine> {
+    for (let tries = 1; ; tries++)
+      try {
+        return await this.createOnce(actor, input)
+      } catch (error) {
+        if (!(error instanceof PoolGone)) throw error
+        if (tries === 3)
+          throw new Conflict(
+            `${error.message} any more; send the request again`,
+          )
+      }
+  }
+
+  /** `create`, but for a pool that stops serving meanwhile: that is `PoolGone`. */
+  private async createOnce(actor: Actor, input: unknown): Promise<TestMachine> {
     const setting = this.options.setting()
     const request = machineRequest(
       input,
       setting?.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES,
     )
+    if (!this.options.providers.any()) throw new Conflict(NO_TESTER_POOL)
     const budget = this.options.budget()
     // Before any provider is asked: a spent or unreadable budget refuses,
     // unless the request resolves to a VM host, whose machines cost
@@ -825,8 +906,10 @@ export class TestMachines extends EventEmitter {
     // A `publicIp` request without a pair: a VM host resolves only while it
     // has a free address.
     const accept = pairAccept ?? this.options.hostAddresses?.()?.filter(request)
+    let choose: Choose
     let resolved: Resolved
     let snapshot: string | undefined
+    let full = new Map<string, PoolLimit>()
     try {
       if (request.fromSnapshot != null) {
         if (
@@ -836,14 +919,19 @@ export class TestMachines extends EventEmitter {
           throw spent
         if (this.snapshots == null)
           throw new NotFound(`No snapshot ${request.fromSnapshot}`)
-        ;({ snapshot, resolved } = await this.snapshots.resolveFrom(
+        ;({ snapshot, choose } = await this.snapshots.resolveFrom(
           request.fromSnapshot,
           request,
           accept,
         ))
-      } else
-        resolved = await this.resolveRequest(request, accept, spent != null)
+      } else choose = await this.offersFor(request, accept, spent != null)
+      // Read once the providers have answered: a place may have freed since.
+      full = new Map(this.options.room?.full())
+      resolved = choose(full)
     } catch (error) {
+      // A free VM host's pool that is only full: the budget is not why.
+      if (error instanceof MachineRefusal && error.code === POOLS_FULL)
+        throw error
       // A VM host's snapshot passed the budget, so its own refusal (a
       // snapshot that does not fit the request, or is not available, or a
       // host that is away) is the answer.
@@ -854,48 +942,52 @@ export class TestMachines extends EventEmitter {
         throw error
       throw spent ?? error
     }
-    const onVmHost = hostOf(resolved.provider.account) != null
-    if (spent != null && !onVmHost) throw spent
-    // The first hour at the resolved size's price, held for a fixed two
-    // minutes: concurrent creates are checked one at a time, so the ones
-    // past the budget are refused. The hold is no hand-off to the row's
-    // own spend, which prorates its minutes: while it lasts the full hour
-    // is counted on top of them, an over-count that fails closed. A VM
-    // host's machine, at $0, holds nothing.
-    const reservation = !onVmHost
-      ? await this.options.spend.checkBudget(
-          budget,
-          'testMachines',
-          resolved.size.priceHourly,
+    for (;;) {
+      const onVmHost = hostOf(resolved.provider.account) != null
+      if (spent != null && !onVmHost) throw spent
+      // The first hour at the resolved size's price, held for a fixed two
+      // minutes: concurrent creates are checked one at a time, so the ones
+      // past the budget are refused. The hold is no hand-off to the row's
+      // own spend, which prorates its minutes: while it lasts the full hour
+      // is counted on top of them, an over-count that fails closed. A VM
+      // host's machine, at $0, holds nothing.
+      const reservation = !onVmHost
+        ? await this.options.spend.checkBudget(
+            budget,
+            'testMachines',
+            resolved.size.priceHourly,
+          )
+        : undefined
+      try {
+        // Re-checked after the last await, with nothing awaited before the
+        // insert: a create that ran across stop() writes no row.
+        if (this.stopped)
+          throw new Conflict(
+            'The master is stopping; make the machine once it is back',
+          )
+        return this.insert(
+          actor,
+          request,
+          resolved,
+          snapshot,
+          pairAccept == null ? undefined : addresses,
         )
-      : undefined
-    try {
-      // Re-checked after the last await, with nothing awaited before the
-      // insert: a create that ran across stop() writes no row.
-      if (this.stopped)
-        throw new Conflict(
-          'The master is stopping; make the machine once it is back',
-        )
-      return this.insert(
-        actor,
-        request,
-        resolved,
-        snapshot,
-        pairAccept == null ? undefined : addresses,
-      )
-    } catch (error) {
-      reservation?.release()
-      throw error
+      } catch (error) {
+        reservation?.release()
+        if (!(error instanceof PoolTaken)) throw error
+        // One more pool is full each time, so this ends.
+        full.set(error.pool, error.limit)
+        resolved = choose(full)
+      }
     }
   }
 
-  /** P10's resolution of a request over every provider's offers. */
-  private async resolveRequest(
+  /** The offers of every tester pool for a request, to choose among. */
+  private async offersFor(
     request: MachineRequest,
     accept: OfferFilter | undefined,
     vmHostsOnly = false,
-  ): Promise<Resolved> {
-    const setting = this.options.setting()
+  ): Promise<Choose> {
     const gathered = await this.options.providers.gather({ vmHostsOnly })
     if (gathered.asked > 0 && gathered.answered.length === 0)
       throw new MachineRefusal(
@@ -903,37 +995,32 @@ export class TestMachines extends EventEmitter {
         noneAnswered(gathered.failed),
         gathered.failed,
       )
-    try {
-      return resolve(
-        {
-          os: request.os!,
-          version: request.version!,
-          ...(request.arch == null ? {} : { arch: request.arch }),
-          ...(request.lts == null ? {} : { lts: request.lts }),
-          ...(request.region == null ? {} : { region: request.region }),
-          ...(request.cpuClass == null ? {} : { cpuClass: request.cpuClass }),
-          ...Object.fromEntries(
-            (
-              ['minCores', 'minMemoryGb', 'minDiskGb', ...CAPABILITIES] as const
-            ).flatMap((name) =>
-              request[name] == null ? [] : [[name, request[name]]],
-            ),
+    return chooser(
+      {
+        os: request.os!,
+        version: request.version!,
+        ...(request.arch == null ? {} : { arch: request.arch }),
+        ...(request.lts == null ? {} : { lts: request.lts }),
+        ...(request.region == null ? {} : { region: request.region }),
+        ...(request.cpuClass == null ? {} : { cpuClass: request.cpuClass }),
+        ...Object.fromEntries(
+          (
+            ['minCores', 'minMemoryGb', 'minDiskGb', ...CAPABILITIES] as const
+          ).flatMap((name) =>
+            request[name] == null ? [] : [[name, request[name]]],
           ),
-        },
-        gathered,
-        setting?.regions ?? [],
-        accept,
-      )
-    } catch (error) {
-      if (error instanceof NoPlatform)
-        throw new MachineRefusal(422, error.message, gathered.failed)
-      throw error
-    }
+        ),
+      },
+      gathered,
+      this.options.setting()?.regions ?? [],
+      accept,
+    )
   }
 
   /**
-   * Writes the row `creating` (with `from_snapshot`, the snapshot used, and
-   * the address pair held, both in the same transaction) and answers it;
+   * Writes the row `creating` (with `from_snapshot`, the snapshot used, its
+   * pool's place and the address pair held, all in the same transaction)
+   * and answers it;
    * the provider, the onward connection and the init script run in the
    * background.
    */
@@ -982,10 +1069,20 @@ export class TestMachines extends EventEmitter {
     let leased: string | undefined
     const now = this.now()
     this.options.database.transaction(() => {
+      // Counted again with the row's own insert: a build or another create
+      // may have taken the last place since the pool was chosen, or a
+      // settings save the pool itself.
+      if (offer.pool != null) {
+        if (!this.options.providers.serves(offer.pool, provider.account))
+          throw new PoolGone(`The ${offer.pool} pool serves no test machines`)
+        const limit = this.options.room?.full().get(offer.pool)
+        if (limit != null) throw new PoolTaken(offer.pool, limit)
+        if (!this.hostHolds(resolved)) throw new PoolTaken(offer.pool, 'host')
+      }
       this.db
         .prepare(
-          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at,from_snapshot)
-           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?,?)`,
+          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at,from_snapshot,pool)
+           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?)`,
         )
         .run(
           id,
@@ -1019,6 +1116,7 @@ export class TestMachines extends EventEmitter {
           now,
           now + request.ttlMinutes * 60_000,
           snapshot ?? null,
+          offer.pool ?? null,
         )
       this.options.database.audit(actor, 'testMachine.create', id)
       if (addresses != null) addresses.hold(id, request, provider, offer, actor)
@@ -1064,6 +1162,51 @@ export class TestMachines extends EventEmitter {
   }
 
   /**
+   * Whether a VM host still has room for a machine once those begun since
+   * its facts were read have theirs: the test and pool machines being made
+   * there whose VMs the facts do not count. Disk is left out, as the host
+   * holds none back for a VM still being copied. The host checks the exact
+   * room again as it makes the VM.
+   */
+  private hostHolds({ provider, offer, size }: Resolved): boolean {
+    const free = offer.hostRoom
+    if (free == null || provider.account == null) return true
+    const { masterId } = this.options
+    const making = (
+      this.db
+        .prepare(
+          `SELECT id,NULL AS pool,size,os='macos' AS macos FROM test_machines WHERE state='creating' AND account=?
+           UNION ALL SELECT id,pool,size,image LIKE 'macos%' FROM cloud_machines WHERE state IN ('creating','pairing') AND account=?`,
+        )
+        .all(provider.account, provider.account) as Array<{
+        id: string | number
+        pool: string | null
+        size: string
+        macos: number
+      }>
+    ).filter(
+      ({ id, pool }) =>
+        !free.vms.has(
+          pool == null
+            ? testVmName(masterId, String(id))
+            : poolVmName(masterId, pool, Number(id)),
+        ),
+    )
+    let { cores, memoryGb, macos } = free
+    for (const machine of making) {
+      const taken = parseLocalSize(machine.size)
+      cores -= taken?.cpus ?? 0
+      memoryGb -= taken?.memoryGb ?? 0
+      macos -= machine.macos
+    }
+    return (
+      size.cores <= cores &&
+      size.memoryGb <= memoryGb &&
+      (offer.os !== 'macos' || macos > 0)
+    )
+  }
+
+  /**
    * Leases a public address of a VM host to a machine being made, in its
    * transaction: none free now (another create took the last) is a 422.
    */
@@ -1082,7 +1225,7 @@ export class TestMachines extends EventEmitter {
     }
   }
 
-  /** The provider a row names, whether or not the setting still names its account. */
+  /** The provider a row names, whether or not a tester pool still uses its account. */
   private providerOf(row: MachineRow): MachineProvider | undefined {
     return this.options.providers
       .all()

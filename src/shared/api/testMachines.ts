@@ -89,6 +89,8 @@ export interface TestMachineResolution {
   version: string
   provider: string
   region: string
+  /** The tester pool that makes it; absent for the fixture provider's. */
+  pool?: string
   size: string
   /** The size's CPU class. */
   cpuClass: TestMachineCpuClass
@@ -158,6 +160,7 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
       version: asString,
       provider: asString,
       region: asString,
+      pool: asOptional(asString),
       size: asString,
       cpuClass: asTestMachineCpuClass,
       cores: asNumber,
@@ -168,6 +171,14 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
     }),
   ),
 })
+
+/**
+ * The `code` of a create's 503 when every pool that fits is full: nothing
+ * was made, and the same request may be sent again.
+ */
+export const POOLS_FULL = 'pools-full'
+/** That 503's `Retry-After`. */
+export const POOLS_FULL_RETRY_SECONDS = 30
 
 /** `/api/v2/test-machines`: create (POST) and list (GET, `?all=1` for every machine). */
 export const TEST_MACHINES_PATH = '/api/v2/test-machines'
@@ -255,8 +266,10 @@ export interface TestMachine {
   size: string
   /** The size's CPU class. */
   cpuClass: TestMachineCpuClass
-  /** `digitalocean <account>` or `fixture`. */
+  /** `digitalocean <account>`, `proxmox host:<fingerprint>` or `fixture`. */
   provider: string
+  /** The pool it was made in, and counts in; absent when none made it. */
+  pool?: string
   capabilities: TestMachineCapabilities
   /**
    * The machine's public IPv4, also its egress address, once the provider
@@ -364,6 +377,7 @@ export const asTestMachine = asObject<TestMachine>({
   size: asString,
   cpuClass: asTestMachineCpuClass,
   provider: asString,
+  pool: asOptional(asString),
   capabilities: asTestMachineCapabilities,
   address: asOptional(asString),
   addressPair: asOptional(asObject({ name: asString, ip: asString })),

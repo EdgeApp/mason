@@ -15,8 +15,9 @@ import {
   type MachineProvider,
   type PlatformCatalog,
   type PlatformOffer,
+  type TesterPool,
 } from './providers.js'
-import type { TestMachinesSetting } from './settings.js'
+import { cloudPool } from '../../test/testerPools.js'
 
 const none = { publicIp: false, addressPair: false, snapshot: false }
 const offer = (
@@ -81,6 +82,10 @@ const account = (
   provider: CloudAccount['provider'] = 'digitalocean',
 ): CloudAccount => ({ id, name: id, provider, key: `key-${id}` })
 
+/** A tester pool where the fake cloud offers its platform. */
+const pool = (name: string, extra: Partial<TesterPool> = {}): TesterPool =>
+  cloudPool(name, { region: 'nyc1', ...extra })
+
 const fixture = (catalog: PlatformCatalog): MachineProvider => ({
   name: 'fixture',
   platforms: async () => catalog,
@@ -93,14 +98,17 @@ const fixture = (catalog: PlatformCatalog): MachineProvider => ({
 
 const providers = (options: {
   accounts: CloudAccount[]
-  setting?: TestMachinesSetting
+  /** Each account's pool, every account's when absent. */
+  pools?: TesterPool[]
   clouds: Record<string, FakeCloud | undefined>
   fixture?: MachineProvider
 }): MachineProviders =>
   new MachineProviders({
     ...(options.fixture == null ? {} : { fixture: () => options.fixture }),
     accounts: () => options.accounts,
-    setting: () => options.setting,
+    testerPools: () =>
+      options.pools ??
+      options.accounts.map(({ id }) => pool(id, { account: id })),
     providerOf: (id) =>
       options.clouds[id] as unknown as CloudProvider | undefined,
   })
@@ -127,11 +135,13 @@ describe('Test-machine providers', () => {
       'digitalocean a',
       'digitalocean b',
     ])
-    // The setting names the accounts and their order; an unknown or NoMac one is left out.
+    // The pools name the accounts, once each, and their order; an unknown or NoMac one is left out.
     const named = providers({
       accounts: [account('a'), account('mac', 'nomac'), account('b')],
       clouds,
-      setting: { accounts: ['b', 'gone', 'mac', 'a'] },
+      pools: ['b', 'gone', 'mac', 'a', 'b'].map((id, index) =>
+        pool(`p${index}`, { account: id }),
+      ),
     }).list()
     assert.deepEqual(named.map(providerLabel), [
       'digitalocean b',
@@ -260,12 +270,80 @@ describe('Test-machine providers', () => {
     )
   })
 
+  it('U6 asks only the accounts with a tester pool, once each, and offers each pool’s one size', async () => {
+    const a = new FakeCloud('a')
+    const b = new FakeCloud('b')
+    const large = {
+      ...offer('24.04').sizes[0]!,
+      slug: 's-2',
+      cores: 2,
+      priceHourly: 0.02,
+    }
+    a.answer = async (): Promise<PlatformCatalog> => ({
+      offers: [
+        offer('24.04', { sizes: [...offer('24.04').sizes, large] }),
+        offer('24.04', { region: 'sfo3' }),
+      ],
+      skipped: 2,
+    })
+    const accounts = [account('a'), account('b')]
+    const set = providers({
+      accounts,
+      clouds: { a, b },
+      pools: [
+        pool('large', { account: 'a', size: 's-2' }),
+        pool('small', { account: 'a' }),
+        // Not sold where the pool is: no offer.
+        pool('unsold', { account: 'a', region: 'sfo3', size: 's-2' }),
+      ],
+    })
+    const gathered = await set.gather()
+    assert.deepEqual([a.calls, b.calls], [['platforms'], []])
+    assert.deepEqual(gathered.pools, ['large', 'small', 'unsold'])
+    assert.equal(gathered.asked, 1)
+    assert.deepEqual(
+      gathered.answered[0]!.catalog.offers.map((o) => [
+        o.pool,
+        o.region,
+        o.sizes.map((size) => size.slug),
+      ]),
+      [
+        ['large', 'nyc1', ['s-2']],
+        ['small', 'nyc1', ['s-1']],
+      ],
+    )
+    assert.equal(gathered.answered[0]!.catalog.skipped, 2)
+    assert.equal(
+      resolve({ os: 'ubuntu', version: '*' }, gathered).answer.pool,
+      'small',
+    )
+    assert.equal(set.any(), true)
+    const bare = providers({ accounts, clouds: { a, b }, pools: [] })
+    assert.equal(bare.any(), false)
+    assert.deepEqual(await bare.gather(), {
+      answered: [],
+      failed: [],
+      asked: 0,
+      pools: [],
+    })
+    // The fixture provider makes machines with no pool.
+    assert.equal(
+      providers({
+        accounts: [],
+        clouds: {},
+        pools: [],
+        fixture: fixture({ offers: [], skipped: 0 }),
+      }).any(),
+      true,
+    )
+  })
+
   it('wraps a cloud provider for test machines', async () => {
     const cloud = new FakeCloud('a')
     const wrapped = machineProvider(cloud as unknown as CloudProvider, 'a')
     assert.equal(wrapped.name, 'digitalocean')
     assert.equal(wrapped.account, 'a')
-    assert.equal((await wrapped.platforms()).skipped, 1)
+    assert.equal((await wrapped.platforms([])).skipped, 1)
     const machine = await wrapped.create(
       {
         name: 'tm-x',
@@ -292,7 +370,7 @@ describe('Test-machine providers', () => {
     ])
     const bare = machineProvider({} as CloudProvider, 'b')
     await assert.rejects(
-      bare.platforms(),
+      bare.platforms([]),
       (error: unknown) =>
         error instanceof ProviderError &&
         error.kind === 'other' &&

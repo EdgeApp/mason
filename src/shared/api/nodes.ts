@@ -197,6 +197,8 @@ export interface Pool {
   browsers?: BrowserCounts
   /** A browser pool's last probe record, once one of its machines has reported one. */
   browserProbe?: PoolBrowserProbe
+  /** The live test machines made in it, which count toward `maxNodes`. */
+  testMachines?: number
   machines: PoolMachine[]
 }
 
@@ -404,6 +406,7 @@ export const asPool = asObject<Pool>({
   priceHourly: asOptional(asNumber),
   browsers: asOptional(asBrowserCounts),
   browserProbe: asOptional(asPoolBrowserProbe),
+  testMachines: asOptional(asNumber),
   machines: asOptional(asArray(asPoolMachine), () => []),
 })
 export const asPools = asArray(asPool)

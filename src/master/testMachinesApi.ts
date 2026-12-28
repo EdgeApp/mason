@@ -12,12 +12,17 @@ import {
 import type { TestMachinesSetting } from './machines/settings.js'
 import { parseRange } from './machines/versions.js'
 import { allow } from './permissions.js'
+import { NO_TESTER_POOL } from './machines/providers.js'
 import { MachineRefusal } from './machines/machines.js'
 import { BackupFailed } from './backup.js'
 import { sshCertHoursOf } from './hostSettings.js'
 import { Forbidden } from './roles.js'
 import { UNBACKED_CA } from './relay/sshCa.js'
 import type { Master } from './runtime.js'
+import {
+  POOLS_FULL,
+  POOLS_FULL_RETRY_SECONDS,
+} from '../shared/api/testMachines.js'
 import type {
   TestMachine,
   TestMachineCpuClass,
@@ -133,6 +138,8 @@ export function testMachinesApi(master: Master): Router {
       const cpuClass = cpuClassQuery(req)
       if (request != null && region != null) request.region = region
       if (request != null && cpuClass != null) request.cpuClass = cpuClass
+      if (request != null && !master.machineProviders.any())
+        throw new Conflict(NO_TESTER_POOL)
       const gathered = await master.machineProviders.gather()
       try {
         if (gathered.asked > 0 && gathered.answered.length === 0)
@@ -212,8 +219,12 @@ export function testMachinesApi(master: Master): Router {
         return machine
       } catch (error) {
         if (!(error instanceof MachineRefusal)) throw error
+        // Mason keeps no queue: a full pool's client asks again.
+        if (error.code === POOLS_FULL)
+          res.set('Retry-After', String(POOLS_FULL_RETRY_SECONDS))
         res.status(error.status).json({
           error: error.message,
+          ...(error.code == null ? {} : { code: error.code }),
           ...(error.failed == null ? {} : { failed: error.failed }),
         })
         return undefined

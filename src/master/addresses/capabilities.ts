@@ -20,8 +20,8 @@ export function withAddressPairs(
   const account = provider.account
   const out: MachineProvider = {
     ...provider,
-    platforms: async (): Promise<PlatformCatalog> => {
-      const catalog = await provider.platforms()
+    platforms: async (testerPools): Promise<PlatformCatalog> => {
+      const catalog = await provider.platforms(testerPools)
       // Read once per listing, not once per offer.
       const usable =
         account == null ? new Set<string>() : pairs.usableRegions(account)

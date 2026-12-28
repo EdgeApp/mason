@@ -34,15 +34,22 @@ import { OnwardConnections } from '../relay/onward.js'
 import { localOperator, type Actor } from '../roles.js'
 import { Settings } from '../settings.js'
 import type { RemoteVmHost } from '../vmhosts.js'
-import { resolve, type Resolved } from './catalog.js'
-import { MachineRefusal, TestMachines, type SnapshotUse } from './machines.js'
+import {
+  chooser,
+  MachineRefusal,
+  TestMachines,
+  type Choose,
+  type SnapshotUse,
+} from './machines.js'
 import {
   MachineProviders,
   type MachineProvider,
   type PlatformOffer,
+  type TesterPool,
 } from './providers.js'
 import { CloudSpend } from './spend.js'
 import { vmHostMachineProvider, vmHostOffers } from './vmHostProvider.js'
+import { hostPool } from '../../test/testerPools.js'
 
 const root = (): string =>
   mkdtempSync(
@@ -116,6 +123,7 @@ async function until(check: () => boolean, what: string): Promise<void> {
 
 const HOST = 'fake-vm-host'
 const ACCOUNT = `host:${HOST}`
+const POOL = hostPool('vmh4-tests', { account: ACCOUNT })
 
 interface Rig {
   machines: TestMachines
@@ -250,7 +258,7 @@ async function rig(options: { pairs?: boolean } = {}): Promise<Rig> {
       fixture: (): MachineProvider | undefined =>
         droplet.offers == null ? undefined : dropletProvider,
       accounts: (): CloudAccount[] => [],
-      setting: (): undefined => undefined,
+      testerPools: (): TesterPool[] => [POOL],
       providerOf: (): undefined => undefined,
       vmHosts: (): MachineProvider[] => [
         pairs == null ? provider : withAddressPairs(provider, pairs),
@@ -363,7 +371,7 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
 
   it('U3.10 a request without publicIp on the same host takes no lease, and stores and answers publicIp false', async () => {
     const r = await rig()
-    const offers = vmHostOffers(vmh4(), 'vmh4')
+    const offers = vmHostOffers(vmh4(), 'vmh4', [POOL])
     assert.equal(offers[0]!.capabilities.publicIp, true)
     const made = await r.machines.create(
       lease,
@@ -514,7 +522,10 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
     assert(refusal instanceof MachineRefusal)
     assert.deepEqual(
       [refusal.status, refusal.message],
-      [422, 'No free public address in a region that offers ubuntu 24.04'],
+      [
+        422,
+        'No free public address in a region that offers ubuntu 24.04 in the tester pools',
+      ],
     )
     assert.equal(
       (
@@ -527,7 +538,9 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
     // A full host and a droplet account: the droplet, with no lease.
     r.droplet.offers = [
       {
-        ...vmHostOffers(vmh4(), 'vmh4')[0]!,
+        ...vmHostOffers(vmh4(), 'vmh4', [POOL])[0]!,
+        pool: undefined,
+        hostRoom: undefined,
         region: 'fra1',
         image: 'ubuntu-24-04-x64',
         reach: 'inbound',
@@ -568,7 +581,9 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
     assert.deepEqual(r.addresses.free(HOST), [])
     r.droplet.offers = [
       {
-        ...vmHostOffers(vmh4(), 'vmh4')[0]!,
+        ...vmHostOffers(vmh4(), 'vmh4', [POOL])[0]!,
+        pool: undefined,
+        hostRoom: undefined,
         region: 'fra1',
         image: 'ubuntu-24-04-x64',
         reach: 'inbound',
@@ -607,17 +622,17 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
     await r.fake.snapshot(vm, 'mason-tm-m0-ts-1', { keep: true })
     // The snapshot holds no address of its own.
     assert.equal(r.fake.vms.get('mason-tm-m0-ts-1')!.wanIp, undefined)
-    const offer = vmHostOffers(vmh4(), 'vmh4')[0]!
+    const offer = vmHostOffers(vmh4(), 'vmh4', [POOL])[0]!
     const host = r.host
     r.machines.useSnapshots({
       resolveFrom: async (
         _snapshot,
         request,
         accept,
-      ): Promise<{ snapshot: string; resolved: Resolved }> =>
+      ): Promise<{ snapshot: string; choose: Choose }> =>
         await Promise.resolve({
           snapshot: 'ts-1',
-          resolved: resolve(
+          choose: chooser(
             {
               os: 'ubuntu',
               version: '24.04',
@@ -635,6 +650,8 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
                   },
                 },
               ],
+              failed: [],
+              pools: [POOL.name],
             },
             [],
             accept,
@@ -723,7 +740,7 @@ describe('Test machines with public addresses on Proxmox hosts', () => {
         error instanceof MachineRefusal &&
         error.status === 422 &&
         error.message ===
-          'No free public address in a region that offers ubuntu 24.04',
+          'No free public address in a region that offers ubuntu 24.04 in the tester pools',
     )
     // By name: the pair's address, its MAC, and the pair's environment.
     const named = await r.machines.create(

@@ -1401,10 +1401,24 @@ export async function work(ctx: Stage) {
       return { start, share: (now - start) / (end - start) }
     }
     const budget = Math.ceil(await master.cloudSpend.total()) + 10
-    const cloudSetting = master.settings.value('cloud') as Json
+    const cloudSetting = master.settings.value('cloud') as Json | undefined
     await master.settings.set(admin, 'cloud', {
       ...cloudSetting,
       monthlyBudget: budget,
+      // Somewhere to make the test machine, were the budget not spent.
+      pools: [
+        ...((cloudSetting?.pools as Json[] | undefined) ?? []),
+        {
+          name: 'budget-tests',
+          provider: 'digitalocean',
+          account: 'do',
+          region: 'nyc3',
+          size: 's-1vcpu-1gb',
+          image: 'ubuntu-24-04-x64',
+          labels: ['tester'],
+          maxNodes: 1,
+        },
+      ],
     })
     const readBudget = async (): Promise<Json> => {
       const reply = await c.api(
@@ -3702,6 +3716,82 @@ describe('Pools matched to an entry by selector', () => {
     assert.deepEqual(u.created, ['pve'])
   })
 
+  it('U10 test machines take places of a pool’s maximum: a stage overflows past them, or waits at the limit', () => {
+    const pool = (name: string, maxNodes: number): UnitPool => ({
+      name,
+      type: 'on-prem',
+      provider: 'proxmox',
+      labels: ['builder', 'tester'],
+      maxNodes,
+    })
+    const u = unitPools([pool('first', 3), pool('second', 1)])
+    let next = 0
+    const test = (name: string | null, state = 'ready'): void => {
+      u.master.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,pool,created_at,expires_at)
+           VALUES(?,'key:k1','p','[]','{}','ubuntu','24.04','x64','proxmox','r','s',1,1,1,0,'{}','inbound','k','k',?,?,1,2)`,
+        )
+        .run(`tm-${String(next++).padStart(10, '0')}`, state, name)
+    }
+    test('first')
+    test('first', 'destroying')
+    // Neither takes a place: a destroyed one, and one made before pools were.
+    test('first', 'destroyed')
+    test(null)
+    const ask = (): string | undefined =>
+      u.pools.demand({ type: 'on-prem' })?.pool
+    assert.equal(ask(), 'first')
+    u.machine('first')
+    assert.equal(ask(), 'second')
+    assert.deepEqual(u.created, ['first', 'second'])
+    u.machine('second')
+    assert.match(
+      u.pools.demand({ type: 'on-prem' })!.reason,
+      /The \w+ pool is at its \d-machine limit/,
+    )
+    assert.deepEqual(
+      u.pools
+        .listing()
+        .map((entry) => [
+          entry.name,
+          entry.testMachines,
+          entry.machines.length,
+        ]),
+      [
+        ['first', 2, 1],
+        ['second', 0, 1],
+      ],
+    )
+  })
+
+  it('U10 a waiting stage counts every pool with one query a table, however many pools it matches', () => {
+    const asked = (count: number): number => {
+      const u = unitPools(
+        Array.from({ length: count }, (_, index) => ({
+          name: `pool-${index}`,
+          type: 'on-prem',
+          provider: 'proxmox' as const,
+        })),
+      )
+      for (let index = 0; index < count; index++) u.machine(`pool-${index}`)
+      const prepare = u.master.db.prepare.bind(u.master.db)
+      let queries = 0
+      u.master.db.prepare = (sql: string): ReturnType<typeof prepare> => {
+        if (/FROM (cloud|test)_machines/.test(sql)) queries++
+        return prepare(sql)
+      }
+      for (let stage = 0; stage < 10; stage++)
+        assert.match(
+          u.pools.demand({ type: 'on-prem' })!.reason,
+          /at its 1-machine limit/,
+        )
+      return queries / 10
+    }
+    assert.equal(asked(8), asked(1))
+    assert(asked(8) <= 3, String(asked(8)))
+  })
+
   it('U3.5 makesMacs answers over the pools an entry matches', () => {
     const u = onPrem()
     assert.equal(u.pools.makesMacs('on-prem'), true)
@@ -3735,6 +3825,18 @@ describe('Pools matched to an entry by selector', () => {
       'builds',
     ])
     assert.equal(u.pools.setupDemand(), 'Starting a tests-setup machine')
+    // A machine of theirs runs no builds either, though it runs a setup.
+    const machine = u.master.db.prepare(
+      "INSERT INTO cloud_machines(pool,size,state,created_at,fingerprint) VALUES(?,'s','ready',1,?)",
+    )
+    for (const name of ['tests-setup', 'both', 'plain', 'removed'])
+      machine.run(name, `fp-${name}`)
+    assert.deepEqual(
+      ['tests-setup', 'both', 'plain', 'removed', 'none'].filter((name) =>
+        u.pools.testsOnly(`fp-${name}`),
+      ),
+      ['tests-setup'],
+    )
     const only = unitPools([pool('tests', ['tester'])])
     assert.equal(only.pools.demand({ type: 'on-prem' }), undefined)
     assert.deepEqual(only.created, [])
@@ -4308,6 +4410,39 @@ describe('Browser pools: the setting', () => {
         message:
           'Pool p: a NoMac pool cannot serve test machines; remove the tester label',
       })
+  })
+
+  it('U1 a browser or NoMac pool stored with the tester label still saves, and serves no test machines', () => {
+    const labels = ['tester']
+    const web = {
+      ...one({ ...cloudPool, browsers: { generic: 2 } }),
+      name: 'web',
+      labels,
+    }
+    const mac = { ...one({ name: 'mac', account: 'nomac' }), labels }
+    const saved = save([{ ...web }, { ...mac, ttlMinutes: 30 }], [web, mac])
+    assert.deepEqual(
+      saved.map((pool) => pool.labels),
+      [labels, labels],
+    )
+    // A tester pool given browsers adds what is refused.
+    assert.throws(
+      () =>
+        one(
+          { ...cloudPool, labels, browsers: { generic: 2 } },
+          {
+            ...one({ ...cloudPool, labels }),
+          },
+        ),
+      /serves no test machines/,
+    )
+    const u = unitPools(saved)
+    assert.deepEqual(u.pools.testerPools(), [])
+    // The label means nothing on the Mac's pool: its builds still find it.
+    assert.deepEqual(
+      u.pools.poolsFor(mac.type).map((pool) => pool.name),
+      ['mac'],
+    )
   })
 
   it('U1 a maximum is any whole number of at least 1, but two for macOS VMs and NoMac', () => {

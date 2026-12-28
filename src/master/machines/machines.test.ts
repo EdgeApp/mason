@@ -47,12 +47,16 @@ import {
 } from './machines.js'
 import {
   MachineProviders,
+  type HostFree,
   type MachineProvider,
   type PlatformCatalog,
   type PlatformOffer,
+  type SizeOffer,
+  type TesterPool,
 } from './providers.js'
-import type { TestMachinesSetting } from './settings.js'
 import { BudgetRefusal, CloudSpend } from './spend.js'
+import { PoolRoom } from '../cloud/poolRoom.js'
+import { cloudPool } from '../../test/testerPools.js'
 
 const lease: Actor = {
   role: 'manager',
@@ -177,7 +181,7 @@ async function rig(
     providers: new MachineProviders({
       fixture: (): FakeProvider => provider,
       accounts: (): [] => [],
-      setting: (): undefined => undefined,
+      testerPools: (): [] => [],
       providerOf: (): undefined => undefined,
     }),
     setting: (): undefined => undefined,
@@ -2104,9 +2108,9 @@ describe('Test machines', function () {
       assert.deepEqual(r.machines.usedBy('do-test'), [])
     })
 
-    it('destroys a machine in an account the setting no longer names', async () => {
+    it('destroys a machine in an account no tester pool uses any more', async () => {
       const cloud: { provider?: FakeProvider } = {}
-      const setting: TestMachinesSetting = {}
+      let pools = [cloudPool('a', { account: 'do-a', size: 's-1vcpu-1gb' })]
       const account = (id: string): CloudAccount => ({
         id,
         name: id,
@@ -2116,7 +2120,7 @@ describe('Test machines', function () {
       const r = await rig({
         providers: new MachineProviders({
           accounts: (): CloudAccount[] => [account('do-a'), account('do-b')],
-          setting: (): TestMachinesSetting => setting,
+          testerPools: (): TesterPool[] => pools,
           providerOf: (id): CloudProvider | undefined =>
             id === 'do-a'
               ? (cloud.provider as unknown as CloudProvider)
@@ -2128,11 +2132,324 @@ describe('Test machines', function () {
       await until(() => state(r, id).state === 'ready', 'ready')
       assert.equal(state(r, id).account, 'do-a')
       // New machines go to do-b only; the one in do-a is still torn down there.
-      setting.accounts = ['do-b']
+      pools = [cloudPool('b', { account: 'do-b' })]
       await r.machines.destroy(lease, id)
       await r.machines.settled(id)
       assert.equal(state(r, id).state, 'destroyed')
       assert.deepEqual(r.provider.destroyed, ['p-1'])
+    })
+
+    describe('in tester pools', () => {
+      /**
+       * Two pools of one account, a at $0.01 and b at $0.02 an hour, and
+       * one on a VM host when `host` is given, over one shared count.
+       */
+      const pooled = async (
+        options: {
+          dollars?: number
+          host?: boolean
+          maximum?: [number, number]
+          /** The VM host's free room, as its facts have it. */
+          room?: HostFree
+          /** Called while the account answers its catalog. */
+          asked?: () => void | Promise<void>
+        } = {},
+      ): Promise<{
+        r: Rig
+        limits: Array<{ name: string; maxNodes: number }>
+      }> => {
+        const size = (
+          slug: string,
+          cores: number,
+          priceHourly: number,
+        ): SizeOffer => ({
+          ...offer().sizes[0]!,
+          slug,
+          cores,
+          priceHourly,
+        })
+        const offers = [
+          offer({ sizes: [size('s-1', 1, 0.01), size('s-2', 2, 0.02)] }),
+        ]
+        const [a, b] = options.maximum ?? [1, 1]
+        const limits = [
+          { name: 'a', maxNodes: a },
+          { name: 'b', maxNodes: b },
+          { name: 'vms', maxNodes: 1 },
+        ]
+        const box: { r?: Rig } = {}
+        const made = {
+          create: async (spec: MachineSpec): Promise<ProviderMachine> =>
+            await box.r!.provider.create(spec),
+          get: async (): Promise<undefined> => await Promise.resolve(undefined),
+          destroy: async (id: string): Promise<void> => {
+            await box.r!.provider.destroy(id)
+          },
+          priceHourly: async (): Promise<number> => await Promise.resolve(0),
+          list: async (): Promise<ProviderMachine[]> =>
+            await Promise.resolve([]),
+        }
+        const cloud = {
+          ...made,
+          platforms: async (): Promise<PlatformCatalog> => {
+            await options.asked?.()
+            return { offers, skipped: 0 }
+          },
+        } as unknown as CloudProvider
+        const host: MachineProvider = {
+          ...made,
+          name: 'proxmox',
+          account: 'host:pve',
+          platforms: async () =>
+            await Promise.resolve({
+              offers: [
+                offer({
+                  region: 'local-pve',
+                  pool: 'vms',
+                  sizes: [{ ...size('4c-18g-40d', 4, 0), memoryGb: 18 }],
+                  ...(options.room == null ? {} : { hostRoom: options.room }),
+                }),
+              ],
+              skipped: 0,
+            }),
+        }
+        const r = await rig({
+          ...(options.dollars == null ? {} : { dollars: options.dollars }),
+          providers: new MachineProviders({
+            accounts: (): CloudAccount[] => [
+              { id: 'do', name: 'do', provider: 'digitalocean', key: 'k' },
+            ],
+            testerPools: (): TesterPool[] =>
+              limits.flatMap(({ name }) => {
+                if (name === 'vms')
+                  return options.host === true
+                    ? [
+                        cloudPool(name, {
+                          account: 'host:pve',
+                          size: '4c-18g-40d',
+                        }),
+                      ]
+                    : []
+                return [cloudPool(name, { size: name === 'a' ? 's-1' : 's-2' })]
+              }),
+            providerOf: (): CloudProvider => cloud,
+            vmHosts: (): MachineProvider[] => [host],
+          }),
+          room: new PoolRoom({
+            db: (): DatabaseSync => box.r!.database.db,
+            pools: (): typeof limits => limits,
+            leaving: (): [] => [],
+          }),
+        })
+        box.r = r
+        return { r, limits }
+      }
+      const full =
+        (sentence: string) =>
+        (error: unknown): boolean =>
+          error instanceof MachineRefusal &&
+          error.status === 503 &&
+          error.code === 'pools-full' &&
+          error.message === `No room for this test machine: ${sentence}`
+
+      it('U9 makes the pool’s size and stores the pool; the last place of two creates at once goes to one, the other to the next pool, and past them all it is a 503 with no budget held', async () => {
+        const { r } = await pooled()
+        const both = await Promise.all([
+          r.machines.create(lease, body()),
+          r.machines.create(lease, body()),
+        ])
+        assert.deepEqual(both.map((made) => made.pool).sort(), ['a', 'b'])
+        assert.deepEqual(both.map((made) => state(r, made.id).pool).sort(), [
+          'a',
+          'b',
+        ])
+        // b's size is its own, whatever the request's minimums.
+        assert.equal(both.find((made) => made.pool === 'b')!.cores, 2)
+        const held = await r.spend.total()
+        await assert.rejects(
+          r.machines.create(lease, body()),
+          full('a is at its 1-machine limit, b is at its 1-machine limit'),
+        )
+        await assert.rejects(
+          r.machines.create(lease, body({ minCores: 2 })),
+          full('b is at its 1-machine limit'),
+        )
+        assert.equal(await r.spend.total(), held)
+      })
+
+      it('U9 with one place left, two creates at once give one machine and one 503, and only its own hour is held', async () => {
+        const { r } = await pooled()
+        const raced = await Promise.allSettled([
+          r.machines.create(lease, body({ minCores: 2 })),
+          r.machines.create(lease, body({ minCores: 2 })),
+        ])
+        const lost = raced.filter((result) => result.status === 'rejected')
+        assert.equal(lost.length, 1)
+        assert(full('b is at its 1-machine limit')(lost[0]!.reason))
+        const { n } = r.database.db
+          .prepare('SELECT COUNT(*) AS n FROM test_machines')
+          .get() as { n: number }
+        assert.equal(n, 1)
+        // The winner's first hour alone: the loser's hold was given back.
+        const held = await r.spend.total()
+        assert(held < 0.03, String(held))
+      })
+
+      it('U9 every state but destroyed holds a place', async () => {
+        const { r } = await pooled({ maximum: [1, 0] })
+        const { id } = await r.machines.create(lease, body())
+        await until(() => state(r, id).state === 'ready', 'ready')
+        const set = (value: string): void => {
+          r.database.db
+            .prepare('UPDATE test_machines SET state=? WHERE id=?')
+            .run(value, id)
+        }
+        for (const held of [
+          'creating',
+          'initializing',
+          'ready',
+          'init-failed',
+          'snapshotting',
+          'restoring',
+          'destroying',
+        ]) {
+          set(held)
+          await assert.rejects(
+            r.machines.create(lease, body()),
+            full('a is at its 1-machine limit, b is at its 0-machine limit'),
+            held,
+          )
+        }
+        set('ready')
+        await r.machines.destroy(lease, id)
+        await r.machines.settled(id)
+        assert.equal((await r.machines.create(lease, body())).pool, 'a')
+      })
+
+      it('U9 a spent budget still allows a VM host’s pool, whose full pool is a 503, and refuses a paid one', async () => {
+        const { r, limits } = await pooled({ dollars: 0, host: true })
+        const made = await r.machines.create(lease, body())
+        assert.deepEqual([made.pool, made.cores], ['vms', 4])
+        await assert.rejects(
+          r.machines.create(lease, body()),
+          full('vms is at its 1-machine limit'),
+        )
+        limits[2]!.maxNodes = 2
+        assert.equal((await r.machines.create(lease, body())).pool, 'vms')
+        const paid = await pooled({ dollars: 0 })
+        await assert.rejects(paid.r.machines.create(lease, body()), {
+          message: 'The monthly cloud budget of $0 is spent',
+        })
+      })
+
+      it('U9 two creates over one reading of a VM host’s room share it: a machine begun since counts until the host’s facts do', async () => {
+        const vms = new Set<string>()
+        const room = { cores: 4, memoryGb: 20, macos: 0, vms }
+        const { r, limits } = await pooled({ host: true, room })
+        limits[2]!.maxNodes = 9
+        let release!: () => void
+        r.provider.createWaits = new Promise((resolve) => (release = resolve))
+        const both = await Promise.all([
+          r.machines.create(lease, body()),
+          r.machines.create(lease, body()),
+        ])
+        assert.deepEqual(both.map((made) => made.pool).sort(), ['a', 'vms'])
+        await assert.rejects(
+          r.machines.create(lease, body({ minCores: 4 })),
+          full("vms's host is full"),
+        )
+        // Facts that list the VM already took its room off.
+        const { id } = both.find((made) => made.pool === 'vms')!
+        vms.add(`mason-m0-${id}`)
+        const next = await r.machines.create(lease, body({ minCores: 4 }))
+        assert.equal(next.pool, 'vms')
+        vms.add(`mason-m0-${next.id}`)
+        // A build's machine being made there counts as well.
+        r.database.db.exec(
+          "INSERT INTO cloud_machines(id,pool,account,state,size,image,created_at) VALUES(7,'builds','host:pve','creating','1c-4g-20d','9000',1)",
+        )
+        await assert.rejects(
+          r.machines.create(lease, body({ minCores: 4 })),
+          full("vms's host is full"),
+        )
+        vms.add('mason-pool-m0-builds-7')
+        assert.equal(
+          (await r.machines.create(lease, body({ minCores: 4 }))).pool,
+          'vms',
+        )
+        release()
+      })
+
+      it('U9 a place that frees while the providers answer is taken, and a pool that stops serving meanwhile is not used', async () => {
+        let asked: (() => void) | undefined
+        const { r, limits } = await pooled({
+          maximum: [1, 1],
+          asked: () => asked?.(),
+        })
+        const { id } = await r.machines.create(lease, body())
+        asked = (): void => {
+          r.database.db
+            .prepare("UPDATE test_machines SET state='destroyed' WHERE id=?")
+            .run(id)
+        }
+        assert.equal((await r.machines.create(lease, body())).pool, 'a')
+        limits[0]!.maxNodes = 5
+        asked = (): void => {
+          limits.splice(0, 1)
+          asked = undefined
+        }
+        assert.equal((await r.machines.create(lease, body())).pool, 'b')
+        // One that changes under every try is refused, never tried for good.
+        let times = 0
+        asked = (): void => {
+          limits[0]!.name = `renamed-${++times}`
+        }
+        await assert.rejects(r.machines.create(lease, body()), {
+          message:
+            'The renamed-2 pool serves no test machines any more; send the request again',
+        })
+        assert.equal(times, 3)
+        asked = (): void => {
+          limits.splice(0)
+        }
+        await assert.rejects(r.machines.create(lease, body()), {
+          message:
+            'No pool serves test machines: add the tester label to a pool',
+        })
+      })
+
+      it('U12 a pool removed, or its maximum lowered, ends no machine; one added back under its name counts it', async () => {
+        const { r, limits } = await pooled({ maximum: [2, 0] })
+        const ready = async (): Promise<string> => {
+          const { id } = await r.machines.create(lease, body())
+          await until(() => state(r, id).state === 'ready', 'ready')
+          return id
+        }
+        const first = await ready()
+        const second = await ready()
+        limits[0]!.maxNodes = 1
+        await assert.rejects(
+          r.machines.create(lease, body()),
+          full('a is at its 1-machine limit, b is at its 0-machine limit'),
+        )
+        const pools = limits.splice(0)
+        await assert.rejects(r.machines.create(lease, body()), {
+          message:
+            'No pool serves test machines: add the tester label to a pool',
+        })
+        for (const id of [first, second])
+          assert.equal(r.machines.get(lease, id).state, 'ready')
+        // Its provider is still reached: every provider a machine is in is.
+        await r.machines.destroy(lease, first)
+        await r.machines.settled(first)
+        assert.equal(state(r, first).state, 'destroyed')
+        // Back under its name, it counts the machine left in it.
+        limits.push(...pools)
+        await assert.rejects(
+          r.machines.create(lease, body()),
+          full('a is at its 1-machine limit, b is at its 0-machine limit'),
+        )
+      })
     })
 
     it('destroys a machine whose provider call was still running', async () => {
