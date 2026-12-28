@@ -926,12 +926,12 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-table .m-growrow > td { transition: padding var(--m-dur-base) var(--m-ease-gentle), border-bottom-width var(--m-dur-base) var(--m-ease-gentle); }
 .m-table .m-growrow:last-child > td { border-bottom: 0 solid var(--m-border-subtle); }
 .m-table .m-growrow:not([data-open]) > td { padding-top: 0; padding-bottom: 0; border-bottom-width: 0; }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:only-child { margin: 0; }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child { margin: 0; }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
 .m-resize { transition: height var(--m-dur-base) var(--m-ease-gentle); }
 /* clip, not hidden: a clipping box that does not scroll keeps its flex minimum,
    so a flex column (a sheet's body) cannot shrink it below the height it is
@@ -962,6 +962,9 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-resize--width { display: inline-flex; transition: width var(--m-dur-base) var(--m-ease-gentle); }
 .m-resize.m-resize--width > * { flex-shrink: 0; max-width: none; }
 .m-resize.m-resize--width > [data-ghost] { inset: 0 auto auto 0; width: max-content; }
+/* A value that is empty now keeps a line's height, so the old one fades on
+   its line rather than off it. */
+.m-resize--width > .m-arrive:empty::before { content: '\200b'; }
 /* Content keyed to what it shows: the new content cross-fades in. Its
    children keep the spacing of the page they would otherwise sit in. */
 .m-swap { display: flex; flex-direction: column; gap: var(--m-gap); animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }

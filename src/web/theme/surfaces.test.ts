@@ -529,6 +529,7 @@ const GAP_PARENTS = [
   '.m-approval',
   '.m-howto > li > div',
   '.m-testdevices__card',
+  '.m-testdevices__text',
 ]
 const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
 
@@ -1051,6 +1052,17 @@ describe('The Devices tab’s table and cards', () => {
         value('.m-table td', 'padding'),
         property,
       )
+  })
+
+  it('eases the width of a VM’s value only where something follows it, and of its state', () => {
+    assert.equal(
+      value(
+        '[data-vm] .m-resize--width:last-child:not(.m-testdevices__state)',
+        'transition',
+      ),
+      'none',
+    )
+    assert.match(value('.m-resize--width', 'transition') ?? '', /^width /)
   })
 
   it('keeps the preparation line’s space, and a card’s padding, gap and divider, inside their Reveals', () => {

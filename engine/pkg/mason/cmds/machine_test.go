@@ -888,7 +888,7 @@ func TestMachineMonitor(t *testing.T) {
 	want := "cpu:          12% (peak 48% in the last 2 minutes)\n" +
 		"load:         0.42 0.30 0.10\n" +
 		"memory:       3.1 of 7.8 GB (40%)\n" +
-		"disk:         50.0 of 80.0 GB (62%)\n" +
+		"disk:         50.0 of 80.0 GB (63%)\n" +
 		"network:      26 kbps in, 1.7 Mbps out\n" +
 		"read at:      2026-11-30T09:01:00Z\n"
 	if got := show(busyMonitor); got != want {
@@ -934,12 +934,38 @@ func TestMachineMonitor(t *testing.T) {
 	}
 }
 
-func TestBitRate(t *testing.T) {
-	for kbps, want := range map[float64]string{0: "0.0 kbps", 1.74: "1.7 kbps", 9.96: "10 kbps", 26.2: "26 kbps", 999.4: "999 kbps", 999.6: "1.0 Mbps", 1712: "1.7 Mbps", 1.2e6: "1.2 Gbps"} {
-		if got := bitRate(kbps); got != want {
-			t.Errorf("bitRate(%v) = %q, want %q", kbps, got, want)
+// The table is the web app's too: src/shared/format.test.ts checks it there.
+func TestFiguresMatchTheWebApp(t *testing.T) {
+	data, err := os.ReadFile("testdata/format.api.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Percent []formatted `json:"percent"`
+		BitRate []formatted `json:"bitRate"`
+	}
+	if err := json.Unmarshal(data, &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Percent) == 0 || len(table.BitRate) == 0 {
+		t.Fatal("the table is empty")
+	}
+	for _, c := range table.Percent {
+		if got := percent(c.Value); got != c.Text {
+			t.Errorf("percent(%v) = %q, want %q", c.Value, got, c.Text)
 		}
 	}
+	for _, c := range table.BitRate {
+		if got := bitRate(c.Value); got != c.Text {
+			t.Errorf("bitRate(%v) = %q, want %q", c.Value, got, c.Text)
+		}
+	}
+}
+
+// formatted is a figure and how it is printed.
+type formatted struct {
+	Value float64 `json:"value"`
+	Text  string  `json:"text"`
 }
 
 func TestMachineLogs(t *testing.T) {

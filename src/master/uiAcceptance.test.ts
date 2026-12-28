@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
+import ssh2 from 'ssh2'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
 import { fixture } from '../auth/providers.test.js'
 import {
@@ -52,9 +53,13 @@ import {
   connectMason,
   type MasonDaemon as Daemon,
 } from '../test/masonBrowser.js'
+import type { FakeMonitor } from '../test/fakeMachine.js'
+import { certAuth } from '../test/ssh2ProxyClient.js'
 import { testerRig } from '../test/testerRig.js'
 import type { NodeRecord } from './nodes.js'
 import { monthStart } from './machines/spend.js'
+import { sshKeyPair } from './relay/onward.js'
+import { certKey } from './relay/sshCert.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -6681,7 +6686,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const row = (id: string): string =>
         `document.querySelector('[data-vm="${id}"]')`
       const purposes =
-        "[...document.querySelectorAll('[data-vm] .m-testdevices__text > :first-child')].map((e) => e.textContent).filter((t) => !['DigitalOcean', 'VM host'].includes(t)).join()"
+        "[...document.querySelectorAll('[data-vm] .m-testdevices__text > strong')].map((e) => e.textContent).join()"
       const settle = async (): Promise<void> =>
         await new Promise((resolve) => setTimeout(resolve, 700))
       // 1. An admin sees all six, newest first, with their count and sum.
@@ -6754,6 +6759,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         30_000,
       )
       await holds(wide, `${row(added)}.textContent.includes('Ready')`, 'Ready')
+      const height = await value(wide, `${row(added)}.offsetHeight`)
       const gone = await n19.api('DELETE', `/api/v2/test-machines/${added}`)
       assert.equal(gone.status, 202, gone.text)
       await holds(
@@ -6761,7 +6767,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         `${row(added)}.textContent.includes('Removing')`,
         'Removing',
       )
+      await holds(
+        wide,
+        `${row(added)}.lastElementChild.textContent === '—'`,
+        'no time left while it is removed',
+      )
       await settle()
+      assert.equal(await value(wide, `${row(added)}.offsetHeight`), height)
       await sampled(
         'Destroyed, its row collapses',
         () => added,
@@ -6789,7 +6801,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       assert.equal(await value(manager, sum), '2 running · $0.14 an hour')
       await manager.visible(
-        'The VMs you started. Each is removed when its time ends.',
+        'Your active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
       )
       await settle()
       await manager.shot('vms-manager.png')
@@ -6808,7 +6820,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'true',
       )
       // 5. The smallest window with the table shows every column and id whole.
-      const small = await signedIn('mason-n19-small', 'ada', '834x1112')
+      const small = await signedIn('mason-n19-small', 'ada', '1280x900')
       await holds(small, `${rows} === 6`, 'six rows')
       assert.equal(
         await value(
@@ -6858,6 +6870,324 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       }
     } finally {
       release()
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N20 the VMs tab says how busy each VM is: a figure fades to its next, and an idle line collapses once its VM is used', async () => {
+    // The master's clock starts behind, so the VMs have readings and an idle
+    // time once it has caught up with the browser's.
+    const MINUTE = 60_000
+    let behind = 24 * MINUTE
+    const now = (): number => Date.now() - behind
+    const rig = await testerRig(path.join(root, 'n20'), {
+      now,
+      testMachines: { monitorMs: 3_600_000, reaperMs: 3_600_000 },
+    })
+    const { c: n20 } = rig
+    const master = n20.master.master!
+    const pages: Browser[] = []
+    let used: InstanceType<typeof ssh2.Client> | undefined
+    try {
+      const p = clientParameters(
+        Buffer.from('n20-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          {
+            name: 'linux-cloud',
+            type: 'linux',
+            account: 'do',
+            region: 'nyc3',
+            size: 's-4vcpu-8gb',
+            image: 'ubuntu-24-04-x64',
+            labels: ['tester'],
+            maxNodes: 10,
+          },
+        ],
+      })
+      const make = async (purpose: string): Promise<string> => {
+        const reply = await n20.api('POST', '/api/v2/test-machines', {
+          platform: { os: 'ubuntu', version: '24.04' },
+          ttlMinutes: 180,
+          purpose,
+        })
+        assert.equal(reply.status, 201, reply.text)
+        const id = String(reply.json.id)
+        await n20.until(
+          () => master.testMachines.get(localOperator, id).state === 'ready',
+          30_000,
+        )
+        return id
+      }
+      const started = now()
+      const monitorOf = (id: string): FakeMonitor => {
+        const { monitor } = rig.cloud.guests.get(id)!
+        monitor.uptime = (): number => 60 + (now() - started) / 1000
+        return monitor
+      }
+      const mac = await make('Checkout on macOS')
+      master.database.db
+        .prepare("UPDATE test_machines SET os='macos' WHERE id=?")
+        .run(mac)
+      behind -= MINUTE
+      const busy = await make('Test run 408')
+      behind -= MINUTE
+      const idle = await make('Preview stack 1')
+      const [busyMonitor, idleMonitor] = [monitorOf(busy), monitorOf(idle)]
+      const GB = 2 ** 30
+      for (const [monitor, used, disk] of [
+        [busyMonitor, 5.4, 98e9],
+        [idleMonitor, 1.1, 21e9],
+      ] as const)
+        Object.assign(monitor.reading, {
+          cores: 4,
+          memoryTotalBytes: 7.8 * GB,
+          memoryUsedBytes: used * GB,
+          diskTotalBytes: 160e9,
+          diskUsedBytes: disk,
+        })
+      let last = started
+      /** Two minutes on: what each VM did since the last collection, and the next. */
+      const pass = async (busyShare: number): Promise<void> => {
+        behind -= 2 * MINUTE
+        const seconds = (now() - last) / 1000
+        last += seconds * 1000
+        const { reading } = busyMonitor
+        reading.busySeconds += busyShare * 4 * seconds
+        reading.receivedBytes += (26 * 1000 * seconds) / 8
+        reading.sentBytes += (1700 * 1000 * seconds) / 8
+        reading.cpuPeakPercent = Math.min(100, busyShare * 130)
+        reading.load = [busyShare * 4, 1.2, 0.9]
+        idleMonitor.reading.busySeconds += 0.002 * 4 * seconds
+        idleMonitor.reading.sentBytes += (0.4 * 1000 * seconds) / 8
+        idleMonitor.reading.receivedBytes += (0.6 * 1000 * seconds) / 8
+        await master.monitors.tick()
+      }
+      while (behind > 2 * MINUTE) await pass(0.38)
+      const fresh = await make('Test run 409')
+
+      trust(n20.master)
+      const signedIn = async (name: string, size: string): Promise<Browser> => {
+        const page = await browser(name, n20.master, size, { scale: 2 })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/test-devices?tab=vms')
+        await page.script("document.documentElement.dataset.theme = 'light'")
+        await holds(
+          page,
+          "document.querySelectorAll('[data-vm]').length === 4",
+          'four VMs',
+        )
+        return page
+      }
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const row = (id: string): string =>
+        `document.querySelector('[data-vm="${id}"]')`
+      /** A row's CPU, Memory, Network and Ends in, as they read. */
+      const figures = async (page: Browser, id: string): Promise<string[]> =>
+        JSON.parse(
+          await value(
+            page,
+            `JSON.stringify([...${row(id)}.children].slice(5).map((e) => [...e.querySelector('.m-testdevices__text').children].map((line) => line.textContent).filter(Boolean).join(' / ')))`,
+          ),
+        ) as string[]
+      const settle = async (): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, 700))
+
+      // 1. Each VM's figures, and how long the idle one has been.
+      const wide = await signedIn('mason-n20', '1440x900')
+      await wide.visible(
+        'Currently active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
+      )
+      assert.deepEqual((await figures(wide, busy)).slice(0, 3), [
+        '38% / Load 1.52',
+        '69% / Disk 61%',
+        '↓ 26 kbps / ↑ 1.7 Mbps',
+      ])
+      const quiet = await figures(wide, idle)
+      assert.deepEqual(quiet.slice(0, 3), [
+        '0.2% / Load 0.00',
+        '14% / Disk 13%',
+        '↓ 0.6 kbps / ↑ 0.4 kbps',
+      ])
+      assert.match(quiet[3]!, /^\d h( \d+ m)? \/ Idle \d+ m of 30$/)
+      for (const id of [fresh, mac])
+        assert.deepEqual((await figures(wide, id)).slice(0, 3), ['—', '—', '—'])
+      await settle()
+      await wide.shot('vms-tab-after.png')
+
+      // 2. A new reading fades in, with no reload.
+      const log: string[] = []
+      const sampled = async (
+        what: string,
+        reads: Record<string, string>,
+        act: () => Promise<void>,
+        done: string,
+      ): Promise<N14Frame[]> => {
+        await wide.script(n14SampleScript(reads, 8_000))
+        await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+        await act()
+        const from = Date.now()
+        await holds(wide, done, what)
+        assert(Date.now() - from < 6_500, `${what} within 6 s`)
+        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        return JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+      }
+      const cpu = `${row(busy)}.children[5].querySelector('.m-arrive:not([data-ghost])')`
+      await wide.script('window.masonN20 = true')
+      await wide.command('startRecording', 'n20-vms')
+      await settle()
+      const faded = await sampled(
+        'The CPU figure',
+        {
+          opacity: `100 * getComputedStyle(${cpu}).opacity`,
+          next: `${cpu}.textContent === '91%' ? 1 : 0`,
+        },
+        async () => await pass(0.91),
+        `${cpu}.textContent === '91%'`,
+      )
+      assert(
+        faded.some((f) => f.next === 1 && f.opacity! > 0 && f.opacity! < 100),
+        'the new figure fades in',
+      )
+      log.push(...frameLog('The CPU figure fades to its next', faded, []))
+
+      // 3. An SSH session on the idle VM: its line collapses. The table's row
+      // keeps its two lines; on a phone the cards below move up.
+      const narrow = await signedIn('mason-n20-narrow', '390x844')
+      const still = `!${row(idle)}.textContent.includes('Idle')`
+      const pair = sshKeyPair()
+      const trade = await n20.api(
+        'POST',
+        `/api/v2/test-machines/${idle}/ssh-certificate`,
+        { publicKey: pair.public },
+      )
+      const moved = await sampled(
+        'The idle line gone',
+        {
+          line: `${row(idle)}.children[8].querySelector('.m-testdevices__text > .m-grow').getBoundingClientRect().height`,
+          below: `${row(busy)}.getBoundingClientRect().top`,
+        },
+        async () => {
+          await narrow.script(
+            n14SampleScript(
+              {
+                card: `${row(idle)}.getBoundingClientRect().height`,
+                below: `${row(busy)}.getBoundingClientRect().top`,
+              },
+              8_000,
+            ),
+          )
+          const client = new ssh2.Client()
+          used = client
+          await new Promise<void>((resolve, reject) => {
+            client.once('ready', resolve)
+            client.once('error', reject)
+            client.connect({
+              sock: master.relay.connect(idle),
+              username: idle,
+              authHandler: certAuth(
+                idle,
+                certKey(pair.private, trade.json.certificate as string),
+              ),
+              hostVerifier: () => true,
+            })
+          })
+        },
+        still,
+      )
+      await holds(narrow, still, 'the card’s idle line gone')
+      await holds(narrow, 'window.masonN14.done === true', 'the card’s frames')
+      const cards = JSON.parse(
+        await value(narrow, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      assert.equal(
+        new Set(moved.map((frame) => frame.below)).size,
+        1,
+        'no row of the table moves',
+      )
+      const moves = (
+        [
+          [moved, 'line'],
+          [cards, 'card'],
+          [cards, 'below'],
+        ] as const
+      ).map(([frames, key]) => {
+        const m = n14MovesSmoothly(frames, key)
+        return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+      })
+      log.push(
+        ...frameLog('The idle line collapses in the table', moved, moves),
+        ...frameLog('It collapses on the cards', cards, []),
+      )
+      writeFileSync(path.join(root, 'n20-vms-frames.log'), log.join('\n'))
+      await settle()
+      await wide.command('stopRecording')
+      keepRecording('n20-vms', 'vms-figures-motion.mp4')
+      assert.equal(await value(wide, 'window.masonN20'), 'true', 'no reload')
+
+      // 4. The table fits its card from its smallest window up, each cell whole.
+      const whole =
+        "(() => { const wrap = document.querySelector('.m-table-wrap'); return wrap.scrollWidth <= wrap.clientWidth && [...wrap.querySelectorAll('.m-grow__clip')].every((e) => e.scrollWidth <= e.clientWidth) })()"
+      assert.equal(await value(wide, whole), 'true', 'the table fits at 1440')
+      for (const width of [1366, 1280]) {
+        const page = await signedIn(`mason-n20-${width}`, `${width}x900`)
+        assert.equal(await value(page, whole), 'true', `it fits at ${width}`)
+        assert.equal(await value(page, fits), 'true', `the page at ${width}`)
+        await settle()
+        await page.shot(`vms-tab-${width}.png`)
+      }
+
+      // 5. The same as cards on a phone; both themes, and text at twice its size.
+      assert.equal(
+        await value(
+          narrow,
+          `[...${row(busy)}.querySelectorAll('dt')].map((e) => e.textContent).join()`,
+        ),
+        'Provider,Size,State,Running,CPU,Memory,Disk,Network,Ends in',
+      )
+      await narrow.script(
+        `${row(busy)}.scrollIntoView({ block: 'start', behavior: 'instant' })`,
+      )
+      await settle()
+      await narrow.shot('vms-tab-narrow.png')
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [narrow, 'narrow'],
+      ] as const) {
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          await settle()
+          await page.shot(`n20-${name}-${look}.png`)
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await settle()
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        await page.shot(`n20-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      used?.end()
       for (const page of pages) await page.close()
       await rig.close()
     }

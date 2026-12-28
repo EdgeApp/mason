@@ -140,6 +140,23 @@ export function bytes(size: number): string {
   return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`
 }
 
+/** A share of the whole, with one decimal under 10%: `0.4%`, `12%`. */
+export const percent = (value: number): string =>
+  `${value.toFixed(value < 9.95 ? 1 : 0)}%`
+
+/** Kilobits a second in the unit that keeps it short: `0 kbps`, `1.7 kbps`, `26 kbps`, `1.7 Mbps`, `1.2 Gbps`. */
+export function bitRate(kbps: number): string {
+  const units = ['kbps', 'Mbps', 'Gbps']
+  let value = kbps
+  let unit = 0
+  while (value >= 999.5 && unit < units.length - 1) {
+    value /= 1000
+    unit++
+  }
+  const digits = value >= 0.05 && value < 9.95 ? 1 : 0
+  return `${value.toFixed(digits)} ${units[unit]}`
+}
+
 /** A build chip's age, as short as it can be: `now`, `5m`, `3h`, `6d`, `2w`, `1mo`, `2y`. */
 export function shortAge(at: number, now: number): string {
   const minutes = Math.max(0, Math.floor((now - at) / 60_000))

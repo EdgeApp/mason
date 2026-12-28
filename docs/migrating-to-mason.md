@@ -447,7 +447,7 @@ The last integration of Mason 2.0's branches joins its parts together:
 - **One budget for every create.** The creates that cost money are checked
   against `cloud.monthlyBudget` one at a time, and a machine holds its
   first hour while it is made (section 9). The budget's answer and the
-  Nodes page's pools card show each kind's share, and `pending` while a
+  Cloud page show each kind's share, and `pending` while a
   machine's first hour is held. See [Cloud budget](api.md#cloud-budget).
 - **The Test commands tab.** The Test devices page on the master and the
   host has a Test commands tab (`/test-devices?tab=commands`, for

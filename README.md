@@ -152,8 +152,8 @@ second node's service again with one.
 
 A worker on an Apple silicon Mac, the master's own `--worker` included, and
 a worker installed on a Proxmox VE node can host VMs: pool machines and test
-machines that cost nothing and count toward no budget. The Nodes page's
-Cloud pools card offers **Add a pool on <host>** for each one.
+machines that cost nothing and count toward no budget. The Cloud page
+has a card with **Add a pool** for each one.
 
 - **A Mac** runs its VMs with [Tart](https://tart.run), as the worker's
   user. Where Tart is missing, the sheet's **Install Tart** installs it from
@@ -259,7 +259,7 @@ traffic leaves from it. The node is prepared once, as root, in this order:
    (Datacenter → Firewall → Options), leaving `ebtables` on. Mason refuses
    to add an address while either is off, and makes, restores or starts no
    VM with an address then.
-4. **Add each address with its MAC.** In **Add a pool on <node>**, the
+4. **Add each address with its MAC.** In **Add a pool** on the node's card on the Cloud page, the
    Public addresses section takes an address and its virtual MAC (**Add
    address**) and lists who holds each; `PUT
    /api/v2/cloud/vm-hosts/<fingerprint>/wan/<ip>` with `{"mac": "…"}` does

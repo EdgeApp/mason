@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, it } from 'mocha'
-import type { TestMachine } from '../../../shared/api/testMachines.js'
+import type {
+  TestMachine,
+  TestMachineMonitor,
+} from '../../../shared/api/testMachines.js'
 import type { Role } from '../../../shared/permissions.js'
 import {
   matchMedia,
@@ -29,7 +32,7 @@ import { glyph } from '../../ui/icons.js'
 import { held } from '../../test/settings.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
-import { vmsPoll } from './VmsTab.js'
+import { shownAt, vmsPoll } from './VmsTab.js'
 import { liveStep, makeRetimer, media, play } from './Viewer.js'
 
 const API = '/api/v2/test-devices'
@@ -504,7 +507,17 @@ describe('Test devices', () => {
       const list = await vms()
       assert.deepEqual(
         [...list.querySelectorAll('th')].map((head) => head.textContent),
-        ['Purpose', 'Provider', 'Size', 'State', 'Running', 'Ends in'],
+        [
+          'Purpose',
+          'Provider',
+          'Size',
+          'State',
+          'Running',
+          'CPU',
+          'Memory',
+          'Network',
+          'Ends in',
+        ],
       )
       assert.deepEqual(cells('tm-a'), [
         'Preview tm-atm-a',
@@ -512,6 +525,9 @@ describe('Test devices', () => {
         's-4vcpu-8gb',
         'Creating',
         '1 h 5 m',
+        '—',
+        '—',
+        '—',
         '30 m',
       ])
       assert.equal(
@@ -532,10 +548,10 @@ describe('Test devices', () => {
         'VM hostlocal-corona',
         'vm-4x18',
       ])
-      assert.equal(cells('tm-b')[5], '0 m', 'past its end')
+      assert.equal(cells('tm-b')[8], '0 m', 'past its end')
       assert.equal(sum().textContent, '2 running · $0.07 an hour')
       screen.getByText(
-        'Every VM the cluster is running for tests. Each is removed when its time ends.',
+        'Currently active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
       )
       assert.equal(
         within(list).queryAllByRole('button').length +
@@ -547,7 +563,7 @@ describe('Test devices', () => {
       openVms('manager', MINE, [vm('tm-c')])
       await vms()
       screen.getByText(
-        'The VMs you started. Each is removed when its time ends.',
+        'Your active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
       )
       assert.equal(sum().textContent, '1 running · $0.07 an hour')
     })
@@ -629,6 +645,253 @@ describe('Test devices', () => {
           within(card).getByText(part)
         within(card).getByText('DigitalOcean · sfo3')
         assert(screen.queryByRole('table') == null)
+      } finally {
+        restore()
+      }
+    })
+
+    /** A reading of an 8 GB machine: 3.1 GB of memory in use, 61% of its disk. */
+    const monitor = (
+      fields: Partial<TestMachineMonitor> = {},
+    ): TestMachineMonitor => ({
+      at: Date.now() - 20_000,
+      cpuPercent: 12.4,
+      cpuPeakPercent: 48.2,
+      load: [0.42, 0.3, 0.2],
+      memoryUsedBytes: 3.1 * 2 ** 30,
+      memoryTotalBytes: 8 * 2 ** 30,
+      diskUsedBytes: 61e9,
+      diskTotalBytes: 100e9,
+      receivedKbps: 26.2,
+      sentKbps: 1700,
+      ...fields,
+    })
+    const minutesAgo = (minutes: number): number =>
+      Date.now() - minutes * 60_000 - 5_000
+    /** The names of a row's or card's figures. */
+    const names = (id: string): Array<string | null> =>
+      [...document.querySelectorAll(`[data-vm="${id}"] [role="img"]`)]
+        .map((part) => part.getAttribute('aria-label'))
+        .filter((name) => name != null)
+
+    it('U12 shows what each VM’s monitor says, how long it has been idle, and a dash for none', async () => {
+      const since = minutesAgo(12)
+      openVms('admin', ALL, [
+        vm('tm-busy', { monitor: monitor() }),
+        vm('tm-idle', {
+          monitor: monitor({
+            cpuPercent: 0.4,
+            load: [12.44, 9, 8],
+            receivedKbps: 0,
+            sentKbps: 0.3,
+          }),
+          idleSince: since,
+          idleEndsAt: since + 30 * 60_000,
+        }),
+        vm('tm-own', { monitor: monitor(), idleSince: minutesAgo(125) }),
+        vm('tm-loaded', { monitor: monitor({ load: [123.4, 9, 8] }) }),
+        vm('tm-quiet', { monitor: monitor(), idleSince: minutesAgo(1) }),
+        vm('tm-first', {
+          monitor: monitor({
+            cpuPercent: undefined,
+            receivedKbps: undefined,
+            sentKbps: undefined,
+          }),
+        }),
+        vm('tm-new'),
+        vm('tm-mac', {
+          platform: { os: 'macos', version: '26', arch: 'arm64' },
+        }),
+        vm('tm-failed', {
+          monitor: monitor(),
+          monitorError: 'The monitor wrote nothing for 5 minutes',
+        }),
+      ])
+      await vms()
+      const figures = (id: string): string[] => cells(id).slice(5)
+      assert.deepEqual(figures('tm-busy'), [
+        '12%Load 0.42',
+        '39%Disk 61%',
+        '↓ 26 kbps↑ 1.7 Mbps',
+        '30 m',
+      ])
+      assert.deepEqual(names('tm-busy'), [
+        'CPU 12%, peak 48% in the last 2 minutes',
+        'Memory 3.1 of 8 GB',
+        'Receives 26 kbps',
+        'Sends 1.7 Mbps',
+      ])
+      assert.deepEqual(figures('tm-idle'), [
+        '0.4%Load 12.4',
+        '39%Disk 61%',
+        '↓ 0 kbps↑ 0.3 kbps',
+        '30 mIdle 12 m of 30',
+      ])
+      assert.equal(figures('tm-own')[3], '30 mIdle 2 h 5 m', 'no pool ends it')
+      assert.equal(figures('tm-loaded')[0], '12%Load 123', 'fits its column')
+      assert.equal(figures('tm-quiet')[3], '30 m', 'under 2 minutes')
+      assert.deepEqual(
+        figures('tm-first').slice(0, 3),
+        ['—Load 0.42', '39%Disk 61%', '—'],
+        'the first reading has no averages',
+      )
+      for (const id of ['tm-new', 'tm-mac', 'tm-failed'])
+        assert.deepEqual(figures(id), ['—', '—', '—', '30 m'], id)
+      assert.deepEqual(names('tm-new'), [])
+      const failed = within(
+        document.querySelector<HTMLElement>('tr[data-vm="tm-failed"]')!,
+      ).getAllByRole('img', {
+        name: 'No reading',
+        description: 'The monitor wrote nothing for 5 minutes',
+      })
+      assert.equal(failed.length, 3)
+    })
+
+    it('U12 a new reading changes its own figure alone, and a second line comes and goes with its reading', async () => {
+      const app = openVms('admin', ALL, [
+        vm('tm-a', { monitor: monitor(), idleSince: minutesAgo(5) }),
+      ])
+      await vms()
+      const part = (text: string): Element | undefined =>
+        [...document.querySelectorAll('tr[data-vm="tm-a"] .m-arrive')].findLast(
+          (line) => line.textContent === text,
+        )
+      const memory = part('39%')
+      const cpu = part('12%')
+      assert(memory != null && cpu != null)
+      app.node.set(ALL, [
+        vm('tm-a', {
+          monitor: monitor({ cpuPercent: 97, cpuPeakPercent: 100 }),
+        }),
+      ])
+      await until(() => part('97%') != null, 'the new CPU')
+      assert.notEqual(part('97%'), cpu, 'a new figure is keyed by its text')
+      assert.equal(part('39%'), memory, 'an unchanged one stays')
+      await until(() => cells('tm-a')[8] === '30 m', 'the idle line gone')
+      app.node.set(ALL, [vm('tm-a', { monitorError: 'Timed out' })])
+      await until(() => cells('tm-a')[5] === '—', 'no figures')
+      assert.deepEqual(cells('tm-a').slice(6), ['—', '—', '30 m'])
+      app.node.set(ALL, [vm('tm-a', { monitor: monitor() })])
+      await until(() => cells('tm-a')[5] === '12%Load 0.42', 'figures again')
+    })
+
+    it('U12 has no figures while a snapshot or a restore holds the VM', async () => {
+      const app = openVms('admin', ALL, [vm('tm-a', { monitor: monitor() })])
+      await vms()
+      assert.equal(cells('tm-a')[5], '12%Load 0.42')
+      const state = async (
+        to: TestMachine['state'],
+        cpu: string,
+      ): Promise<void> => {
+        app.node.set(ALL, [vm('tm-a', { state: to, monitor: monitor() })])
+        await until(() => cells('tm-a')[5] === cpu, to)
+      }
+      for (const held of ['snapshotting', 'restoring', 'destroying'] as const) {
+        await state(held, '—')
+        assert.deepEqual(cells('tm-a').slice(6, 8), ['—', '—'], held)
+        await state('init-failed', '12%Load 0.42')
+      }
+    })
+
+    it('U12 has a dash for its time left while it is being removed, which fades in alone', async () => {
+      const app = openVms('admin', ALL, [vm('tm-a')])
+      await vms()
+      const line = (text: string): Element | undefined =>
+        [...document.querySelectorAll('tr[data-vm="tm-a"] .m-arrive')].findLast(
+          (part) => part.textContent === text,
+        )
+      const age = cells('tm-a')[4]!
+      const [time, running] = [line('30 m'), line(age)]
+      assert(time != null && running != null)
+      // The master answers the end of its TTL again.
+      const going = vm('tm-a', {
+        state: 'destroying',
+        expiresAt: Date.now() + 16 * 60 * 60_000,
+      })
+      app.node.set(ALL, [going])
+      await until(() => cells('tm-a')[3] === 'Removing', 'Removing')
+      assert.equal(cells('tm-a')[8], '—')
+      assert.equal(line('30 m'), undefined)
+      assert.equal(line(age), running, 'its other text stays')
+      assert.equal(shownAt(going, Date.now()).endsIn, undefined)
+    })
+
+    it('U12 other idle minutes of its pool fade in, and the time it has been idle stays', async () => {
+      const since = minutesAgo(12)
+      const idle = (minutes: number): TestMachine =>
+        vm('tm-a', {
+          monitor: monitor(),
+          idleSince: since,
+          idleEndsAt: since + minutes * 60_000,
+        })
+      const app = openVms('admin', ALL, [idle(30)])
+      await vms()
+      const part = (text: string): Element | undefined =>
+        [...document.querySelectorAll('tr[data-vm="tm-a"] .m-arrive')].find(
+          (line) => line.textContent === text,
+        )
+      const [time, of] = [part('12 m'), part('of 30')]
+      assert(time != null && of != null)
+      app.node.set(ALL, [idle(120)])
+      await until(() => part('of 120') != null, 'the new minutes')
+      assert.notEqual(part('of 120'), of)
+      assert.equal(part('12 m'), time)
+    })
+
+    it('U12 what a row is given is text that is the same until what it shows changes', () => {
+      const now = Date.now()
+      const machine = vm('tm-a', {
+        createdAt: now - 60 * 60_000,
+        expiresAt: now + 60 * 60_000,
+        monitor: monitor(),
+        idleSince: now - 12.2 * 60_000,
+        idleEndsAt: now + 17.8 * 60_000,
+      })
+      const shown = shownAt(machine, now)
+      assert(Object.values(shown).every((value) => typeof value === 'string'))
+      assert.deepEqual(
+        shownAt(
+          { ...machine, monitor: monitor({ at: now, cpuPercent: 12.1 }) },
+          now,
+        ),
+        shown,
+      )
+      const none = { ...machine, monitor: monitor({ memoryTotalBytes: 0 }) }
+      assert.equal(shownAt(none, now).memory, '0%')
+    })
+
+    it('U12 shows the same figures on a card, each under its own label', async () => {
+      const restore = matchMedia((query) => query.includes('max-width'))
+      try {
+        const since = minutesAgo(12)
+        openVms('admin', ALL, [
+          vm('tm-a', {
+            monitor: monitor(),
+            idleSince: since,
+            idleEndsAt: since + 30 * 60_000,
+          }),
+          vm('tm-b', { monitorError: 'Timed out' }),
+        ])
+        await screen.findByRole('list', { name: 'VMs' })
+        const facts = (id: string): string[] =>
+          [...document.querySelectorAll(`li[data-vm="${id}"] dt`)].map(
+            (term) =>
+              `${term.textContent}: ${term.nextElementSibling?.textContent}`,
+          )
+        assert.deepEqual(facts('tm-a').slice(4), [
+          'CPU: 12%Load 0.42',
+          'Memory: 39%',
+          'Disk: 61%',
+          'Network: ↓ 26 kbps↑ 1.7 Mbps',
+          'Ends in: 30 mIdle 12 m of 30',
+        ])
+        assert.deepEqual(facts('tm-b').slice(4), [
+          'CPU: —',
+          'Memory: —',
+          'Disk: —',
+          'Network: —',
+          'Ends in: 30 m',
+        ])
       } finally {
         restore()
       }

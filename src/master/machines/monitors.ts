@@ -206,9 +206,12 @@ export class MachineMonitors implements MonitorUse {
     const watched = this.machines.get(id)
     if (watched == null) return
     watched.epoch++
-    // The idle time starts again at the first reading after the hold.
+    // The idle time starts again at the first reading after the hold. The
+    // figures until then would be of before it, a restored disk's of the old.
     watched.samples = []
     delete watched.idleSince
+    delete watched.latest
+    delete watched.error
     // A restore may put back a disk without the monitor: it is installed at once.
     delete watched.installedAt
     delete watched.installError

@@ -561,12 +561,13 @@ type machineMonitor struct {
 	SentKbps         *float64  `json:"sentKbps"`
 }
 
-// percent prints a share as the VMs tab does: one decimal under 10%.
+// percent prints a share as the VMs tab does (src/shared/format.ts): one
+// decimal under 10%.
 func percent(x float64) string {
 	if x < 9.95 {
-		return strconv.FormatFloat(x, 'f', 1, 64) + "%"
+		return toFixed(x, 1) + "%"
 	}
-	return strconv.FormatFloat(x, 'f', 0, 64) + "%"
+	return toFixed(x, 0) + "%"
 }
 
 // cpu is the CPU figure, or "-" when there is none.
@@ -586,7 +587,8 @@ func gigabytes(used, total float64) string {
 	return line
 }
 
-// bitRate prints kilobits a second: "1.7 kbps", "26 kbps", "1.7 Mbps".
+// bitRate prints kilobits a second as the VMs tab does
+// (src/shared/format.ts): "0 kbps", "1.7 kbps", "26 kbps", "1.7 Mbps".
 func bitRate(kbps float64) string {
 	unit := "kbps"
 	for _, next := range []string{"Mbps", "Gbps"} {
@@ -596,10 +598,10 @@ func bitRate(kbps float64) string {
 		kbps, unit = kbps/1000, next
 	}
 	digits := 0
-	if kbps < 9.95 {
+	if kbps >= 0.05 && kbps < 9.95 {
 		digits = 1
 	}
-	return strconv.FormatFloat(kbps, 'f', digits, 64) + " " + unit
+	return toFixed(kbps, digits) + " " + unit
 }
 
 // fields prints the reading's lines of machine show.

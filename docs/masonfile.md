@@ -249,7 +249,7 @@ until it has been idle for an hour:
   public install command does, so it needs to trust no certificate but
   GitHub's. A master that runs no GitHub release (one built from source), or
   whose release has no tarball for the machine's platform, starts no
-  machine and says why. Pools are added and edited on the Nodes page, where the region, size and image lists come from the
+  machine and says why. Pools are added and edited on the Cloud page, where the region, size and image lists come from the
   provider. A master with no node labelled `setup` connected starts a machine
   to run a run's setup from a pool whose machines carry the label: the
   lowest-priced first and the Macs' last, and past one that is full or cannot

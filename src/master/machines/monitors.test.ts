@@ -725,6 +725,34 @@ describe('Test machine monitors', function () {
       assert.equal(r.show(id).monitor?.cpuPercent, 0)
     })
 
+    it('has none from before a hold, nor its error, until the first reading after it', async () => {
+      const r = rig()
+      const { id, monitor } = await r.vm()
+      monitor.version = MONITOR_VERSION
+      await r.pass()
+      await r.pass(2 * MINUTE)
+      assert.notEqual(r.show(id).monitor?.cpuPercent, undefined)
+      const none = (): void => {
+        const { monitor: figures, monitorError } = r.show(id)
+        assert.deepEqual([figures, monitorError], [undefined, undefined])
+      }
+      r.machines.hold(id, 'restoring')
+      none()
+      await r.machines.resume(id, 'ready', { waitSsh: true })
+      none()
+      monitor.reading.diskUsedBytes = 1_000_000_000
+      await r.pass(MINUTE)
+      assert.equal(r.show(id).monitor?.diskUsedBytes, 1_000_000_000)
+      assert.equal(r.show(id).monitor?.cpuPercent, undefined)
+      monitor.answer = `${MONITOR_VERSION}\n900\n{\n`
+      await r.pass(2 * MINUTE)
+      assert.notEqual(r.show(id).monitorError, undefined)
+      r.machines.hold(id, 'snapshotting')
+      none()
+      await r.machines.resume(id, 'ready', { waitSsh: true })
+      none()
+    })
+
     it('says when the VM wrote the reading, not when it was fetched', async () => {
       const r = rig()
       const { id, monitor } = await r.vm()

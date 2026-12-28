@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'mocha'
 import {
   absoluteTime,
+  bitRate,
   bytes,
   count,
   duration,
+  percent,
   relativeTime,
   shortAge,
   tryAgainAt,
@@ -111,5 +114,27 @@ describe('The design language’s formats', () => {
     assert.equal(shortAge(now - 40 * day, now), '5w')
     assert.equal(shortAge(now - 70 * day, now), '2mo')
     assert.equal(shortAge(now - 800 * day, now), '2y')
+  })
+
+  // The Go CLI prints the same figures: machine_test.go checks this table there.
+  it('writes a share and a bandwidth, with one decimal under ten', () => {
+    const table = JSON.parse(
+      readFileSync(
+        new URL(
+          '../../engine/pkg/mason/cmds/testdata/format.api.json',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    ) as Record<'percent' | 'bitRate', Array<{ value: number; text: string }>>
+    for (const [name, write] of Object.entries({ percent, bitRate })) {
+      const cases = table[name as keyof typeof table]
+      assert(cases.length > 0)
+      assert.deepEqual(
+        cases.map(({ value }) => write(value)),
+        cases.map(({ text }) => text),
+        name,
+      )
+    }
   })
 })

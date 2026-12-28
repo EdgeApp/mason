@@ -2133,9 +2133,9 @@ export const addresses: VmHostAddress[] = [
   its `vms` also has `vmid` and `wanIps`, the public addresses it holds.
 
 A pool on a host is checked when it is saved: a Mac needs Tart (`<host>
-has no Tart yet: install it from Add a pool on <host>, on the Nodes page,
+has no Tart yet: install it from Add a pool on <host>, on the Cloud page,
 first`) and a Proxmox node setup (`<host> is not set up for Mason yet: run
-Set up Proxmox in Add a pool on <host>, on the Nodes page, first`). `cpus`
+Set up Proxmox in Add a pool on <host>, on the Cloud page, first`). `cpus`
 is 1 to the Mac's `cores` or the node's `maxCpus`, `memoryGb` 1 to
 `subscribableGb`, and `diskGb` from the image's `minDiskGb` (rounded up to
 10) to the host's `freeDiskGb`, since each VM's whole disk must fit what is
@@ -3381,8 +3381,8 @@ out, each address sends to sign in.
 
 | Method and path   | What it shows                                                                         | Permission       |
 | ----------------- | ------------------------------------------------------------------------------------- | ---------------- |
-| `GET /nodes`      | Nodes: paired nodes, the host, cloud hosts and nodes, pools, storage.                 | `nodes.read`     |
-| `GET /cloud`      | Cloud accounts and their checks.                                                      | `settings.read`  |
+| `GET /nodes`      | Nodes: paired nodes, conditioners, cloud nodes, node types, the host and its storage. | `nodes.read`     |
+| `GET /cloud`      | Cloud: the budget, then each account and VM host with its pools and spend.            | `settings.read`  |
 | `GET /settings`   | Settings: API keys, GitHub, Apple, sign-in methods, the host, node types, the budget. | `settings.read`  |
 | `GET /people`     | People.                                                                               | `people.read`    |
 | `GET /groups`     | Groups.                                                                               | `groups.read`    |
@@ -5354,8 +5354,12 @@ one shows the first). Moving between tabs keeps the address's `device` and
   `PUT /api/v2/nodes/:fingerprint/devices`.
 - **VMs** (master, `testMachines.lease`): the test machines running now
   (`GET /api/v2/test-machines?live=1`), newest first, each with its purpose,
-  provider, size, state, how long it has run and when its time ends, and how
-  many there are and what they cost an hour together. With
+  provider, size, state, how long it has run, its CPU and load, memory and
+  disk, and bandwidth each way from `monitor`, and when its time ends, with
+  how long it has been idle from two minutes on (`Idle 12 m of 30`). A dash
+  stands for a figure it lacks: before its first reading, on macOS, and after
+  a failed one. Its header has how many there are and what they cost an hour
+  together. Under 1280 px each is a card. With
   `testMachines.manage` it shows everyone's (`&all=1`), otherwise the
   viewer's own and those their API keys made. It is read 5 s after each
   answer while the page shows, less often while reads fail, and has no
@@ -6215,9 +6219,10 @@ A machine's answer then has `monitor`:
 and on the first after a reboot. `monitorError` says why the last visit
 failed (the machine did not answer, the monitor could not be installed, its
 answer was not a reading); `monitor` is then the reading before it, whose
-`at` tells its age. A failed visit changes nothing else. Readings are kept in
-the master's memory alone: after a restart each machine has one again within
-one pass, and they are gone once a machine is destroyed.
+`at` tells its age. A failed visit changes nothing else. A snapshot or restore
+that holds the machine drops both, until the first visit after it. Readings
+are kept in the master's memory alone: after a restart each machine has one
+again within one pass, and they are gone once a machine is destroyed.
 
 ### When a machine is idle
 
@@ -6333,14 +6338,14 @@ A category has its `dollars` and up to eight `items`, the largest first;
 machine keeps the category it was made as when its pool gains or drops
 browsers. A master before `byAccount` leaves the field out.
 
-The Nodes page's Cloud pools card reads `$<spent> of $<monthly> this
-month` over a bar, with what is left or over the budget and, while a
-reservation is held, `$<pending> held for new machines`. Under it each
-cloud account and VM host is a section: its pools, Add a pool, and
-`Cloud spend this month` with a button for each category, which opens its
-items. A VM host's section says it has no cloud spend. An `aws` account is
-a section when it has spend this month or Device Farm uses it, and a
-removed account while it has spend, as `<id> (removed)`.
+The Cloud page starts with `$<spent> of $<monthly> this month` over a bar,
+with what is left or over the budget and, while a reservation is held,
+`$<pending> held for new machines`. Under it each cloud account and VM host
+is a card: its pools, Add a pool, and `Cloud spend this month` with a button
+for each category, which opens its items. A VM host's card says it has no
+cloud spend. An `aws` account has no pools, and its spend shows when it has
+some this month or Device Farm uses it. A removed account keeps a card while
+it has a pool or spend, as `<id> (removed)`.
 
 ```ts
 import type { CloudBudget } from "@mason/api";
