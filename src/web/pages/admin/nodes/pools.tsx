@@ -14,7 +14,6 @@
 // while the line eases to its width (`Resize` with `axis="width"`); a line
 // that wraps onto more or fewer lines eases its height (`Resize`).
 import {
-  useEffect,
   useId,
   useMemo,
   useRef,
@@ -55,7 +54,8 @@ import {
   type PoolSaveAnswer,
 } from '../../../../shared/api/nodes.js'
 import { useApi } from '../../../api/context.js'
-import { useResource, type Resource } from '../../../hooks/useResource.js'
+import { usePolled } from '../../../hooks/usePolled.js'
+import type { Resource } from '../../../hooks/useResource.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
@@ -106,7 +106,6 @@ import {
   browsers,
   Notice,
 } from '../../testDevices/BrowserSetRows.js'
-import { lastingFailure, pollDelay } from '../../testDevices/NodeBrowsers.js'
 
 const plural = (n: number, word: string): string =>
   `${n} ${word}${n === 1 ? '' : 's'}`
@@ -221,55 +220,23 @@ export const browsersPerMachine = (counts: BrowserCounts): string =>
 /** How long after each pools read lands the next one starts, while a browser or tester pool exists. */
 export const poolsPoll = { ms: 5_000 }
 
-/** Whether the page is hidden (another tab, a minimized window), as it changes. */
-function usePageHidden(): boolean {
-  const [hidden, setHidden] = useState(() => document.hidden)
-  useEffect(() => {
-    const changed = (): void => setHidden(document.hidden)
-    document.addEventListener('visibilitychange', changed)
-    return (): void => document.removeEventListener('visibilitychange', changed)
-  }, [])
-  return hidden
-}
-
 /**
  * The Nodes page's pools listing. While the page shows, it is read again
  * on each status change, as the nodes are, and `poolsPoll.ms` after each
- * answer while any pool is a browser pool or serves test machines: a
- * machine can start for a lease or a create at any time, and its row's
- * state, address and browsers, or its pool's count, change as it does. The next poll is armed only once the last read has landed; a
- * 4xx stops it, and any other failure backs off, doubling up to 30 s.
- * Nothing is read while the page is hidden, and it is read once when the
- * page shows again.
+ * answer (`usePolled`) while any pool is a browser pool or serves test
+ * machines: a machine can start for a lease or a create at any time, and
+ * its row's state, address and browsers, or its pool's count, change as it
+ * does.
  */
-export function useBrowserPools(): Resource<Pool[]> {
-  const hidden = usePageHidden()
-  const read = useResource(CLOUD_POOLS_PATH, asPools, {
-    invalidatedBy: hidden ? [] : ['status'],
+export const useBrowserPools = (): Resource<Pool[]> =>
+  usePolled(CLOUD_POOLS_PATH, asPools, {
+    everyMs: poolsPoll.ms,
+    invalidatedBy: ['status'],
+    active: (pools) =>
+      pools?.some(
+        (pool) => pool.browsers != null || capacityKind(pool) !== 'build',
+      ) === true,
   })
-  const { reload, loading, error } = read
-  const wasHidden = useRef(hidden)
-  useEffect(() => {
-    if (wasHidden.current && !hidden) reload()
-    wasHidden.current = hidden
-  }, [hidden, reload])
-  const active =
-    read.data?.some(
-      (pool) => pool.browsers != null || capacityKind(pool) !== 'build',
-    ) === true
-  const [failures, setFailures] = useState(0)
-  useEffect(() => {
-    if (loading) return
-    setFailures((n) => (error == null ? 0 : n + 1))
-  }, [loading, error])
-  const stopped = lastingFailure(error)
-  useEffect(() => {
-    if (!active || loading || stopped || hidden) return undefined
-    const timer = setTimeout(reload, pollDelay(poolsPoll.ms, failures))
-    return (): void => clearTimeout(timer)
-  }, [active, loading, stopped, hidden, failures, reload])
-  return read
-}
 
 /** `linux-x86 · sfo3 · s-2vcpu-4gb · setup`; a NoMac pool has no region or size. Its section names its account. */
 export const poolSummary = (

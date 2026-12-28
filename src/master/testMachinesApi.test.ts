@@ -4,8 +4,9 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { after, before, describe, it } from 'mocha'
+import { after, afterEach, before, describe, it } from 'mocha'
 import { cluster, type Cluster } from '../test/cluster.js'
+import type { Actor } from './roles.js'
 import {
   DigitalOcean,
   type MachineSpec,
@@ -1282,5 +1283,225 @@ describe('The test-machine routes', function () {
     await api('DELETE', `/api/v2/test-machines/${id}`)
     await until(id, 'destroyed')
     assert.equal((await trade(id)).status, 409)
+  })
+
+  describe('U19 the live listing', () => {
+    /** Copies one real machine's row: another id, owner, state, price and account. */
+    const copy = (id: string, fields: Record<string, unknown>): void => {
+      const { db } = c.master.master!.database
+      const row = {
+        ...db.prepare('SELECT * FROM test_machines LIMIT 1').get(),
+        destroyed_at: null,
+        provider_id: `none-${id}`,
+        expires_at: Date.now() + 3_600_000,
+        created_at: Date.now(),
+        ready_at: Date.now(),
+        state: 'ready',
+        ...fields,
+        id,
+      } as Record<string, string | number | null>
+      const names = Object.keys(row)
+      db.prepare(
+        `INSERT INTO test_machines(${names.join(',')}) VALUES(${names.map(() => '?').join(',')})`,
+      ).run(...Object.values(row))
+    }
+    /** A person of a role, and their session's reads. */
+    const person = (
+      name: string,
+      role: 'manager' | 'admin' | 'tester',
+    ): {
+      id: number
+      get: (route: string) => Promise<{ status: number; json: Json }>
+    } => {
+      const master = c.master.master!
+      const id = Number(
+        master.database.db
+          .prepare(
+            'INSERT INTO accounts(username,name,role,created_at) VALUES(?,?,?,?)',
+          )
+          .run(name, name, role, Date.now()).lastInsertRowid,
+      )
+      const { token } = master.auth.start(id, '127.0.0.1')
+      const origin = c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
+      return {
+        id,
+        get: async (route): Promise<{ status: number; json: Json }> => {
+          const reply = await pinnedFetch(
+            `${origin}${route}`,
+            { headers: { cookie: `${MASTER_SESSION_COOKIE}=${token}` } },
+            master.identity.pin,
+          )
+          return { status: reply.status, json: (await reply.json()) as Json }
+        },
+      }
+    }
+    const LIVE = '/api/v2/test-machines?live=1'
+    const ids = (json: Json): string[] =>
+      asTestMachines(json)
+        .map((machine) => machine.id)
+        .filter((id) => id.startsWith('u19-'))
+        .sort()
+    const states = [
+      'creating',
+      'initializing',
+      'ready',
+      'init-failed',
+      'snapshotting',
+      'restoring',
+      'destroying',
+    ]
+    before(async () => {
+      const made = await api('POST', '/api/v2/test-machines', create)
+      assert.equal(typeof made.json.priceHourly, 'number', 'on create')
+      await until(made.json.id, 'ready')
+      await api('DELETE', `/api/v2/test-machines/${made.json.id}`)
+      await until(made.json.id, 'destroyed')
+    })
+    afterEach(() => {
+      c.master
+        .master!.database.db.prepare(
+          "DELETE FROM test_machines WHERE id LIKE 'u19-%'",
+        )
+        .run()
+    })
+
+    it('leaves out only destroyed machines, needs manage for all, and refuses another value', async () => {
+      const owner = `key:${c.master.master!.keys.list().find((key) => key.name === 'lease')!.id}`
+      for (const state of [...states, 'destroyed'])
+        copy(`u19-${state}`, { state, owner })
+      const own = await api('GET', LIVE)
+      assert.equal(own.status, 200, own.text)
+      assert.deepEqual(ids(own.json), states.map((s) => `u19-${s}`).sort())
+      const all = await api('GET', `${LIVE}&all=1`, undefined, keys.admin)
+      assert.deepEqual(ids(all.json), ids(own.json))
+      assert.equal((await api('GET', `${LIVE}&all=1`)).status, 403)
+      // Without live, as before: the destroyed one too.
+      const plain = await api('GET', '/api/v2/test-machines')
+      assert.equal(ids(plain.json).length, states.length + 1)
+      for (const value of ['2', '0', 'true', '']) {
+        const bad = await api('GET', `/api/v2/test-machines?live=${value}`)
+        assert.equal(bad.status, 400, value)
+        assert.equal(bad.json.error, 'live is 1 or absent')
+      }
+    })
+
+    it('shows a person their own machines and their keys’, a key its own, and leaves showing one as it was', async () => {
+      const ann = person('u19-ann', 'manager')
+      const bob = person('u19-bob', 'manager')
+      const cli = c.master.master!.keys.create(
+        { role: 'manager', accountId: ann.id, label: `account:${ann.id}` },
+        { name: 'u19 CLI', role: 'manager' },
+      )
+      copy('u19-page', { owner: `account:${ann.id}`, creator_account: ann.id })
+      copy('u19-cli', { owner: `key:${cli.id}`, creator_account: ann.id })
+      copy('u19-bob', { owner: `account:${bob.id}`, creator_account: bob.id })
+      assert.deepEqual(ids((await ann.get(LIVE)).json), ['u19-cli', 'u19-page'])
+      assert.deepEqual(ids((await bob.get(LIVE)).json), ['u19-bob'])
+      assert.deepEqual(
+        ids((await api('GET', LIVE, undefined, cli.token)).json),
+        ['u19-cli'],
+      )
+      // The plain listing and showing one keep the owner rule.
+      assert.deepEqual(ids((await ann.get('/api/v2/test-machines')).json), [
+        'u19-page',
+      ])
+      assert.equal((await ann.get('/api/v2/test-machines/u19-cli')).status, 404)
+      assert.equal(
+        (await ann.get('/api/v2/test-machines/u19-page')).status,
+        200,
+      )
+      assert.equal((await person('u19-tess', 'tester').get(LIVE)).status, 403)
+    })
+
+    it('answers each machine’s hourly price, 0 on a VM host', async () => {
+      copy('u19-paid', { price_hourly: 0.0625 })
+      copy('u19-host', {
+        price_hourly: 0,
+        provider: 'proxmox',
+        account: 'host:abc',
+        region: 'local-corona',
+      })
+      const listed = asTestMachines(
+        (await api('GET', `${LIVE}&all=1`, undefined, keys.admin)).json,
+      )
+      const price = (id: string): number | undefined =>
+        listed.find((machine) => machine.id === id)?.priceHourly
+      assert.equal(price('u19-paid'), 0.0625)
+      assert.equal(price('u19-host'), 0)
+      const shown = await api(
+        'GET',
+        '/api/v2/test-machines/u19-paid',
+        undefined,
+        keys.admin,
+      )
+      assert.equal(shown.json.priceHourly, 0.0625)
+    })
+
+    it('takes as many queries for 40 machines as for one, and reads none of 15,000 destroyed', () => {
+      const master = c.master.master!
+      const { db } = master.database
+      const admin = { role: 'admin' as const, label: 'account:1', accountId: 1 }
+      const key = { role: 'admin' as const, label: 'account:1', keyId: 'k1' }
+      const recorded = (
+        all: boolean,
+        actor: Actor = admin,
+      ): { count: number; sql: string[] } => {
+        const sql: string[] = []
+        const { prepare } = db
+        db.prepare = ((text: string) => {
+          sql.push(text)
+          return prepare.call(db, text)
+        }) as typeof db.prepare
+        try {
+          return {
+            count: master.testMachines.list(actor, all, true).length,
+            sql,
+          }
+        } finally {
+          db.prepare = prepare
+        }
+      }
+      copy('u19-n0', { creator_account: 1 })
+      const one = recorded(true)
+      for (let n = 1; n < 40; n++) copy(`u19-n${n}`, { creator_account: 1 })
+      const forty = recorded(true)
+      assert.equal(forty.count - one.count, 39)
+      assert.equal(forty.sql.length, one.sql.length)
+      copy('u19-gone', { state: 'destroyed' })
+      const names = Object.keys(
+        db.prepare("SELECT * FROM test_machines WHERE id='u19-gone'").get()!,
+      )
+      db.exec(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15000)
+         INSERT INTO test_machines(${names.join(',')}) SELECT ${names
+           .map((name) => (name === 'id' ? "'u19-gone-'||i" : name))
+           .join(',')} FROM test_machines, n WHERE id='u19-gone'`,
+      )
+      for (const [all, actor, values] of [
+        [true, admin, []],
+        [false, admin, ['account:1', 1]],
+        // An API key sees its own machines alone.
+        [false, key, ['account:1']],
+      ] as Array<[boolean, Actor, Array<string | number>]>) {
+        const read = recorded(all, actor)
+        if (actor === admin) assert.equal(read.count, forty.count)
+        assert(read.sql.every((text) => !/\*|init_script/.test(text)))
+        for (const sql of read.sql.filter((text) =>
+          text.includes('FROM test_machines'),
+        )) {
+          const plan = db
+            .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+            .all(...values)
+            .map((step) => String(step.detail))
+            .filter((detail) => detail.includes('test_machines'))
+          assert(plan.length > 0, sql)
+          for (const detail of plan)
+            assert.match(
+              detail,
+              /SEARCH test_machines USING .*test_machines_state/,
+            )
+        }
+      }
+    })
   })
 })

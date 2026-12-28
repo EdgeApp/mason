@@ -214,6 +214,39 @@ export interface MachineRow {
   destroyed_at: number | null
 }
 
+/** The columns `view` reads: never the init script, up to 1 MiB, or a key. */
+const VIEW_COLUMNS = [
+  'id',
+  'owner',
+  'purpose',
+  'labels',
+  'os',
+  'version',
+  'arch',
+  'provider',
+  'account',
+  'region',
+  'size',
+  'cores',
+  'memory_gb',
+  'disk_gb',
+  'price_hourly',
+  'capabilities',
+  'reach',
+  'address',
+  'state',
+  'reason',
+  'init_sha256',
+  'init_exit',
+  'from_snapshot',
+  'pool',
+  'created_at',
+  'ready_at',
+  'expires_at',
+  'destroyed_at',
+] as const satisfies ReadonlyArray<keyof MachineRow>
+type ViewRow = Pick<MachineRow, (typeof VIEW_COLUMNS)[number]>
+
 /** How often the orphan reap lists the providers' accounts. */
 const ORPHAN_LIST_MS = 5 * 60_000
 
@@ -514,10 +547,25 @@ export interface MachineAddresses {
   initEnv(id: string): Record<string, string> | undefined
   /** The pair a machine holds (pending or assigned). */
   pairOf(id: string): { name: string; ip: string } | undefined
+  /** The pair each machine holds, by machine id, in one query. */
+  openPairs(): Map<string, { name: string; ip: string }>
 }
 
 /** A word in single quotes, as a POSIX shell reads it. */
 const quoted = (word: string): string => `'${word.replaceAll("'", `'\\''`)}'`
+
+/** Every state but `destroyed`, as SQL: named, so the state index is used. */
+const LIVE_STATES = [
+  'creating',
+  'initializing',
+  'ready',
+  'init-failed',
+  'snapshotting',
+  'restoring',
+  'destroying',
+]
+  .map((state) => `'${state}'`)
+  .join(',')
 
 /** `tm-` and ten lowercase base32 characters. */
 export function machineId(): string {
@@ -684,12 +732,15 @@ export class TestMachines extends EventEmitter {
   /**
    * The answer for a row: never a key, token or script. `restore` is the
    * machine's latest restore when the caller read it already (`null`: it
-   * has none); otherwise it is read here.
+   * has none), as `leased` and `pair` are; otherwise each is read here.
    */
   view(
-    row: MachineRow,
+    row: ViewRow,
     restore: LatestRestore | null = this.latestRestore(row.id),
     leased: string | null = this.leasedIp(row),
+    pair: { name: string; ip: string } | null = this.options
+      .addresses?.()
+      ?.pairOf(row.id) ?? null,
   ): TestMachine {
     return {
       id: row.id,
@@ -697,6 +748,7 @@ export class TestMachines extends EventEmitter {
       cores: row.cores,
       memoryGb: row.memory_gb,
       diskGb: row.disk_gb,
+      priceHourly: row.price_hourly,
       region: row.region,
       size: row.size,
       cpuClass: this.options.providers.cpuClass(row.provider, row.size),
@@ -715,7 +767,7 @@ export class TestMachines extends EventEmitter {
             !row.address.startsWith('vm:')
           ? { address: row.address }
           : {}),
-      ...this.pairView(row.id),
+      ...(pair == null ? {} : { addressPair: pair }),
       state: row.state,
       ...(row.reason == null ? {} : { reason: row.reason }),
       purpose: row.purpose,
@@ -733,7 +785,7 @@ export class TestMachines extends EventEmitter {
   }
 
   /** The public address a VM host's machine leased; null when it holds none. */
-  private leasedIp(row: MachineRow): string | null {
+  private leasedIp(row: Pick<MachineRow, 'id' | 'account'>): string | null {
     if (hostOf(row.account) == null) return null
     return (
       this.options.hostAddresses?.()?.addressOf(testHolder(row.id))?.ip ?? null
@@ -747,12 +799,6 @@ export class TestMachines extends EventEmitter {
   wanOf(id: string): MachineSpec['wan'] {
     const lease = this.options.hostAddresses?.()?.addressOf(testHolder(id))
     return lease == null ? undefined : { ip: lease.ip, inbound: 'open' }
-  }
-
-  /** The pair a machine holds, as its answer carries it. */
-  private pairView(id: string): Pick<TestMachine, 'addressPair'> {
-    const pair = this.options.addresses?.()?.pairOf(id)
-    return pair == null ? {} : { addressPair: pair }
   }
 
   /** A machine's latest restore; null when it has none. */
@@ -783,37 +829,57 @@ export class TestMachines extends EventEmitter {
     return this.view(this.access(actor, id))
   }
 
-  /** The actor's own machines, newest first; every machine with `all`. */
-  list(actor: Actor, all: boolean): TestMachine[] {
-    const rows = (all
-      ? this.db
-          .prepare('SELECT * FROM test_machines ORDER BY created_at DESC, id')
-          .all()
-      : this.db
-          .prepare(
-            'SELECT * FROM test_machines WHERE owner=? ORDER BY created_at DESC, id',
-          )
-          .all(actor.label)) as unknown as MachineRow[]
+  /**
+   * The actor's own machines, newest first; every machine with `all`. With
+   * `live`, only those not destroyed, read through the state index (a
+   * master keeps every destroyed machine's row), and a signed-in person's
+   * own then include those their API keys made.
+   */
+  list(actor: Actor, all: boolean, live = false): TestMachine[] {
+    const where: string[] = []
+    const values: Array<string | number> = []
+    if (live) where.push(`state IN (${LIVE_STATES})`)
+    if (!all) {
+      const person = live && actor.keyId == null ? actor.accountId : undefined
+      // `+owner` keeps its index out: with `live` the state index reads less.
+      where.push(
+        person != null
+          ? '(owner=? OR creator_account=?)'
+          : live
+            ? '+owner=?'
+            : 'owner=?',
+      )
+      values.push(actor.label, ...(person == null ? [] : [person]))
+    }
+    const listed = where.length === 0 ? '' : ` WHERE ${where.join(' AND ')}`
+    const rows = this.db
+      .prepare(
+        `SELECT ${VIEW_COLUMNS.join(',')} FROM test_machines${listed} ORDER BY created_at DESC, id`,
+      )
+      .all(...values) as unknown as ViewRow[]
     // Each listed machine's latest restore, in one query.
-    const latest = `SELECT ${RESTORE_COLUMNS} FROM test_restores WHERE id IN (SELECT MAX(id) FROM test_restores`
     const restores = new Map(
       (
-        (all
-          ? this.db.prepare(`${latest} GROUP BY machine)`).all()
-          : this.db
-              .prepare(
-                `${latest} WHERE machine IN (SELECT id FROM test_machines WHERE owner=?) GROUP BY machine)`,
-              )
-              .all(actor.label)) as unknown as LatestRestore[]
+        this.db
+          .prepare(
+            `SELECT ${RESTORE_COLUMNS} FROM test_restores WHERE id IN (SELECT MAX(id) FROM test_restores${
+              listed === ''
+                ? ''
+                : ` WHERE machine IN (SELECT id FROM test_machines${listed})`
+            } GROUP BY machine)`,
+          )
+          .all(...values) as unknown as LatestRestore[]
       ).map((restore) => [restore.machine, restore]),
     )
-    // Every open lease, in one query.
+    // Every open lease and every held pair, in one query each.
     const leases = this.options.hostAddresses?.()?.openTest() ?? new Map()
+    const pairs = this.options.addresses?.()?.openPairs() ?? new Map()
     return rows.map((row) =>
       this.view(
         row,
         restores.get(row.id) ?? null,
         hostOf(row.account) == null ? null : (leases.get(row.id) ?? null),
+        pairs.get(row.id) ?? null,
       ),
     )
   }

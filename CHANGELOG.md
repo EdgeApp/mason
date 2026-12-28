@@ -20,6 +20,7 @@
 - added: The Nodes page shows what each pool's machines cost an hour, and counts the test machines of a pool that serves them (`1 build and 2 test of at most 3 machines`) as they come and go. The Labels help explains `tester`.
 - added: `GET /api/v2/cloud/budget` answers `byAccount`: what each cloud account was charged this month, split into build pools, browser pools, test machines, test storage and Device Farm, each with the pools, people, keys or Spaces that cost the most.
 - changed: The Nodes page's Cloud pools card groups pools under their cloud account or VM host, each with its own Add a pool, and shows what each account spent this month by type. A type opens the pools, keys or Spaces behind its amount. The month's total is a bar against the budget. `GET /api/v2/cloud/budget` answers `deviceFarm.account`, the `aws` account Device Farm uses.
+- added: Test devices has a VMs tab on the master, for `testMachines.lease`: the test machines running now, with their size, state, time left and hourly cost. Managers of test machines see everyone's; others see their own and those their API keys made. `GET /api/v2/test-machines?live=1` lists only machines not destroyed, and every machine's answer has `priceHourly`.
 
 ## 2.14.1 (2026-12-26)
 

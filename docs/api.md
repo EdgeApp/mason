@@ -5275,6 +5275,14 @@ one shows the first). Moving between tabs keeps the address's `device` and
   WebDriverAgent's status; its editor shows the devices the node found
   beside the ones it shares, and saves with one
   `PUT /api/v2/nodes/:fingerprint/devices`.
+- **VMs** (master, `testMachines.lease`): the test machines running now
+  (`GET /api/v2/test-machines?live=1`), newest first, each with its purpose,
+  provider, size, state, how long it has run and when its time ends, and how
+  many there are and what they cost an hour together. With
+  `testMachines.manage` it shows everyone's (`&all=1`), otherwise the
+  viewer's own and those their API keys made. It is read 5 s after each
+  answer while the page shows, less often while reads fail, and has no
+  action.
 - **Test commands** (master and host, `audit.read`: managers and admins):
   the device-command records of `GET /api/v2/logs/device-commands`, newest
   first, filtered by the address's `device` and `node` (every record
@@ -5996,6 +6004,7 @@ export const machine: TestMachine = {
   cores: 2,
   memoryGb: 4,
   diskGb: 80,
+  priceHourly: 0.03571,
   region: "nyc1",
   pool: "testers",
   size: "s-2vcpu-4gb",
@@ -6063,7 +6072,13 @@ machine has answered, a connection that meets another host key destroys it
 with reason `host-key-mismatch`.
 
 **Reading.** `GET /api/v2/test-machines` lists the caller's machines,
-newest first; with `?all=1` and `testMachines.manage`, every machine.
+newest first; with `?all=1` and `testMachines.manage`, every machine. That
+is every machine ever made. `?live=1` leaves out the `destroyed` ones, for a
+page or a script that asks often; without `all` it also answers a signed-in
+person the machines their own API keys made, where the plain listing keeps
+to those they made signed in. Any other value of `live` is 400 `live is 1 or
+absent`. Each machine's `priceHourly` is what it costs in dollars an hour, 0
+on a VM host.
 `GET /api/v2/test-machines/:id` answers one. A machine is its owner's (the
 key, or the signed-in person, that made it) and any `testMachines.manage`
 holder's. Any other caller is 404 `No test machine <id>`, whether or not it
@@ -6832,6 +6847,7 @@ export const paired: TestMachine = {
   cores: 1,
   memoryGb: 1,
   diskGb: 25,
+  priceHourly: 0.00893,
   region: "nyc3",
   size: "s-1vcpu-1gb",
   cpuClass: "regular",

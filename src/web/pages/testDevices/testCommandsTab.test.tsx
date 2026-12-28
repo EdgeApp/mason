@@ -45,8 +45,8 @@ function reading(): { reply: Reply; reads: string[] } {
 }
 
 describe('Test devices → Test commands', () => {
-  it('is the third tab: audit.read, on the master and the host', () => {
-    assert.equal(testDevicesTabs[2], commandsTab)
+  it('is the last tab: audit.read, on the master and the host', () => {
+    assert.equal(testDevicesTabs.at(-1), commandsTab)
     assert.deepEqual(
       [
         commandsTab.id,

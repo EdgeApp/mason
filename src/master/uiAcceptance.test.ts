@@ -4069,7 +4069,11 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await masterSignIn(tester, 'tess', PASSWORDS.tess!)
       await tester.visible('Install apps')
       await tester.open('/test-devices')
-      await tester.visible('No shared devices')
+      await holds(
+        tester,
+        "document.querySelector('.m-card[aria-label=Devices]') != null",
+        'Devices',
+      )
       await holds(
         tester,
         'document.querySelector(\'nav[aria-label="Test devices"]\') == null && document.querySelector(\'[data-device^="n8-1@"]\') == null',
@@ -4078,7 +4082,11 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       note('tester: Devices only; n8-1 not listed before sharing')
       // A tester asking for Nodes gets Devices.
       await tester.open('/test-devices?tab=nodes')
-      await tester.visible('No shared devices')
+      await holds(
+        tester,
+        "document.querySelector('.m-card[aria-label=Devices]') != null",
+        'Devices',
+      )
       await holds(
         tester,
         "!document.body.textContent.includes('Found on')",
@@ -5728,6 +5736,315 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await top(narrow)
       await narrow.shot('cloud-pools-narrow.png')
     } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N19 the VMs tab: every VM and its cost for an admin, a manager’s own, a row growing in, turning to Removing and collapsing, and no tab for a tester', async () => {
+    const rig = await testerRig(path.join(root, 'n19'))
+    const { c: n19 } = rig
+    const master = n19.master.master!
+    const pages: Browser[] = []
+    // A destroy waits here, so the page is read while the VM is going.
+    let release: () => void = () => undefined
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { destroy } = rig.cloud
+    rig.cloud.destroy = async (id: string): Promise<void> => {
+      await released
+      await destroy.call(rig.cloud, id)
+    }
+    try {
+      const p = clientParameters(
+        Buffer.from('n19-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      for (const [username, name, role] of [
+        ['ada', 'Ada Admin', 'admin'],
+        ['mona', 'Mona Manager', 'manager'],
+        ['tess', 'Tess Tester', 'tester'],
+      ] as const)
+        await master.people.create(localOperator, {
+          name,
+          username,
+          role,
+          emails: [`${username}@example.test`],
+          password: {
+            clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+            clientParameters: p,
+          },
+        })
+      const { id: mona } = master.database.db
+        .prepare("SELECT id FROM accounts WHERE username='mona'")
+        .get() as { id: number }
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          {
+            name: 'linux-cloud',
+            type: 'linux',
+            account: 'do',
+            region: 'nyc3',
+            size: 's-4vcpu-8gb',
+            image: 'ubuntu-24-04-x64',
+            labels: ['tester'],
+            maxNodes: 10,
+          },
+          {
+            name: 'proxmox-tests',
+            type: 'pve',
+            account: rig.hostAccount,
+            image: '9000',
+            cpus: 4,
+            memoryGb: 18,
+            diskGb: 40,
+            labels: ['tester'],
+            maxNodes: 1,
+          },
+        ],
+      })
+      const person = {
+        role: 'manager',
+        accountId: mona,
+        label: `account:${mona}`,
+      } as const
+      const cli = master.keys.create(person, {
+        name: 'mona CLI',
+        role: 'manager',
+      })
+      const wanted = (purpose: string): Json => ({
+        platform: { os: 'ubuntu', version: '24.04' },
+        ttlMinutes: 180,
+        purpose,
+      })
+      const make = async (purpose: string, key?: string): Promise<string> => {
+        const reply = await n19.api(
+          'POST',
+          '/api/v2/test-machines',
+          wanted(purpose),
+          key,
+        )
+        assert.equal(reply.status, 201, reply.text)
+        return String(reply.json.id)
+      }
+      // The first goes to the VM host, which is free; the rest to droplets.
+      const made = [
+        await make('Preview stack 1'),
+        await make('Test run 408'),
+        await make('Test run 409'),
+        await make('Preview stack 2'),
+        (await master.testMachines.create(person, wanted('Checkout tests'))).id,
+        await make('Upgrade test', cli.token),
+      ]
+      for (const [n, id] of made.entries()) {
+        await n19.until(
+          () => master.testMachines.get(localOperator, id).state === 'ready',
+          30_000,
+        )
+        master.database.db
+          .prepare(
+            'UPDATE test_machines SET created_at=created_at-?1, expires_at=expires_at-?1 WHERE id=?2',
+          )
+          .run((made.length - n) * 17 * 60_000, id)
+      }
+      trust(n19.master)
+      const signedIn = async (
+        name: string,
+        who: string,
+        size: string,
+      ): Promise<Browser> => {
+        const page = await browser(name, n19.master, size, { scale: 2 })
+        pages.push(page)
+        await masterSignIn(page, who, PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/test-devices?tab=vms')
+        return page
+      }
+      const rows = "document.querySelectorAll('[data-vm]').length"
+      const sum = "document.querySelector('.m-testdevices__sum').textContent"
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const row = (id: string): string =>
+        `document.querySelector('[data-vm="${id}"]')`
+      const purposes =
+        "[...document.querySelectorAll('[data-vm] .m-testdevices__text > :first-child')].map((e) => e.textContent).filter((t) => !['DigitalOcean', 'VM host'].includes(t)).join()"
+      const settle = async (): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      // 1. An admin sees all six, newest first, with their count and sum.
+      const wide = await signedIn('mason-n19', 'ada', '1440x900')
+      await holds(wide, `${rows} === 6`, 'six VMs')
+      assert.equal(
+        await value(wide, purposes),
+        'Upgrade test,Checkout tests,Preview stack 2,Test run 409,Test run 408,Preview stack 1',
+      )
+      assert.equal(await value(wide, sum), '6 running · $0.36 an hour')
+      assert.equal(
+        await value(
+          wide,
+          `${row(made[0]!)}.children[1].textContent + ' ' + ${row(made[1]!)}.children[1].textContent`,
+        ),
+        'VM hostlocal-pve DigitalOceannyc3',
+      )
+      assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
+      await settle()
+      await wide.shot('test-devices-tabs-after.png')
+      // 2. One made through the API grows in; destroyed, it says so, then collapses.
+      const log: string[] = []
+      const sampled = async (
+        what: string,
+        id: () => string,
+        act: () => Promise<void>,
+        done: () => string,
+      ): Promise<void> => {
+        await wide.script(
+          n14SampleScript(
+            {
+              list: "document.querySelector('.m-testdevices__vms').getBoundingClientRect().height",
+              last: `${row(made[0]!)}.getBoundingClientRect().top`,
+            },
+            8_000,
+          ),
+        )
+        await act()
+        const from = Date.now()
+        await holds(wide, done(), `${what}: ${id()}`)
+        assert(Date.now() - from < 6_500, `${what} within 6 s`)
+        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        const frames = JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        const moves = ['list', 'last'].map((key) => {
+          const m = n14MovesSmoothly(frames, key)
+          return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+        })
+        log.push(...frameLog(what, frames, moves))
+      }
+      await wide.command('startRecording', 'n19-vms')
+      await settle()
+      let added = ''
+      await sampled(
+        'A VM made through the API grows in',
+        () => added,
+        async () => {
+          added = await make('Test run 410')
+        },
+        () => `${row(added)}?.dataset.open === ''`,
+      )
+      await holds(
+        wide,
+        `${sum} === '7 running · $0.43 an hour'`,
+        'the count and the sum',
+      )
+      await n19.until(
+        () => master.testMachines.get(localOperator, added).state === 'ready',
+        30_000,
+      )
+      await holds(wide, `${row(added)}.textContent.includes('Ready')`, 'Ready')
+      const gone = await n19.api('DELETE', `/api/v2/test-machines/${added}`)
+      assert.equal(gone.status, 202, gone.text)
+      await holds(
+        wide,
+        `${row(added)}.textContent.includes('Removing')`,
+        'Removing',
+      )
+      await settle()
+      await sampled(
+        'Destroyed, its row collapses',
+        () => added,
+        async () => {
+          release()
+          await Promise.resolve()
+        },
+        () => `${row(added)} == null`,
+      )
+      await holds(
+        wide,
+        `${sum} === '6 running · $0.36 an hour'`,
+        'the sum again',
+      )
+      await settle()
+      await wide.command('stopRecording')
+      keepRecording('n19-vms', 'vms-motion.mp4')
+      writeFileSync(path.join(root, 'n19-vms-frames.log'), log.join('\n'))
+      // 3. A manager sees the two they made, one with their own key.
+      const manager = await signedIn('mason-n19-mona', 'mona', '1440x900')
+      await holds(manager, `${rows} === 2`, 'their two')
+      assert.equal(
+        await value(manager, purposes),
+        'Upgrade test,Checkout tests',
+      )
+      assert.equal(await value(manager, sum), '2 running · $0.14 an hour')
+      await manager.visible(
+        'The VMs you started. Each is removed when its time ends.',
+      )
+      await settle()
+      await manager.shot('vms-manager.png')
+      // 4. A tester has no VMs tab, and its address shows Devices.
+      const tester = await signedIn('mason-n19-tess', 'tess', '1440x900')
+      await holds(
+        tester,
+        "document.querySelector('.m-card[aria-label=Devices]') != null",
+        'Devices',
+      )
+      assert.equal(
+        await value(
+          tester,
+          "document.querySelector('nav[aria-label=\"Test devices\"]') == null && document.querySelector('.m-testdevices__sum') == null",
+        ),
+        'true',
+      )
+      // 5. The smallest window with the table shows every column and id whole.
+      const small = await signedIn('mason-n19-small', 'ada', '834x1112')
+      await holds(small, `${rows} === 6`, 'six rows')
+      assert.equal(
+        await value(
+          small,
+          "(() => { const wrap = document.querySelector('.m-table-wrap'); return wrap.scrollWidth <= wrap.clientWidth && [...wrap.querySelectorAll('.m-grow__clip')].every((e) => e.scrollWidth <= e.clientWidth) })()",
+        ),
+        'true',
+        'the table fits its card',
+      )
+      await settle()
+      await small.shot('vms-small.png')
+      // 6. Cards on a phone; both themes, and text at twice its size.
+      const narrow = await signedIn('mason-n19-narrow', 'ada', '390x844')
+      await holds(narrow, `${rows} === 6`, 'six cards')
+      assert.equal(
+        await value(narrow, "document.querySelector('table') == null"),
+        'true',
+      )
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [narrow, 'narrow'],
+      ] as const) {
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          if (process.env.MASON_N19_SHOTS != null) {
+            await settle()
+            await page.shot(`n19-${name}-${look}.png`)
+          }
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await settle()
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        assert.equal(
+          await value(
+            page,
+            "[...document.querySelectorAll('[data-vm] .m-status')].every((e) => e.getBoundingClientRect().right <= e.closest('.m-grow__clip').getBoundingClientRect().right + 0.5)",
+          ),
+          'true',
+          `${name} at 200%: each state shows whole`,
+        )
+        if (process.env.MASON_N19_SHOTS != null)
+          await page.shot(`n19-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      release()
       for (const page of pages) await page.close()
       await rig.close()
     }

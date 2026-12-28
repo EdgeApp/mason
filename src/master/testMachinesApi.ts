@@ -240,7 +240,9 @@ export function testMachinesApi(master: Master): Router {
         throw new Error('all is 1 or absent')
       const every = all === '1' || all === 'true'
       allow(actor, every ? 'testMachines.manage' : 'testMachines.lease')
-      return master.testMachines.list(actor, every)
+      const live = field(req, 'live')
+      if (live != null && live !== '1') throw new Error('live is 1 or absent')
+      return master.testMachines.list(actor, every, live === '1')
     }),
   )
   router.get(

@@ -928,6 +928,7 @@ describe('Test machines', function () {
         'memoryGb',
         'owner',
         'platform',
+        'priceHourly',
         'provider',
         'purpose',
         'region',

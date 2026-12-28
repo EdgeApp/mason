@@ -9,8 +9,9 @@
 .m-testdevices__actions { flex-wrap: wrap; }
 .m-testdevices__actions .m-btn, .m-testdevices__prep .m-btn { max-width: none; white-space: nowrap; }
 .m-testdevices__cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
-/* A card's padding, gaps and divider are inside its item's Reveal, so a closed one leaves nothing. */
-.m-testdevices__card { --m-gap: var(--m-space-4); display: flex; flex-direction: column; gap: var(--m-gap); padding: var(--m-space-4) var(--m-space-5); }
+/* A card's padding, gaps and divider are inside its item's Reveal, so a closed one leaves nothing. Its sides are the card header's, at each width. */
+.m-testdevices__card { --m-gap: var(--m-space-4); display: flex; flex-direction: column; gap: var(--m-gap); padding: var(--m-space-4) var(--m-space-6); }
+@container main (max-width: 37.49rem) { .m-testdevices__card { padding-left: var(--m-space-5); padding-right: var(--m-space-5); } }
 .m-testdevices__item + .m-testdevices__item .m-testdevices__card { border-top: 1px solid var(--m-border-subtle); }
 .m-testdevices__card .m-testdevices__actions { justify-content: flex-start; }
 .m-testdevices__viewer { display: flex; flex-direction: column; align-items: center; gap: var(--m-space-3); }
@@ -96,3 +97,24 @@
 .m-testdevices__panel { animation: m-panel-in var(--m-dur-fast) var(--m-ease-stiff); }
 @keyframes m-panel-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .m-testdevices__panel { animation: m-fade-in 200ms ease-out; } }
+/* The VMs tab. The sum fades out with the last row and keeps its place. */
+.m-testdevices__sum { margin: 0; opacity: 0; visibility: hidden; font-variant-numeric: tabular-nums; transition: opacity var(--m-dur-fast) var(--m-ease-stiff), visibility var(--m-dur-fast); }
+.m-testdevices__sum[data-shown] { opacity: 1; visibility: visible; }
+/* Fixed columns, so a VM with a long purpose moves none of them: its text wraps, and past the width the table scrolls in its card. */
+.m-testdevices__vms { table-layout: fixed; min-width: 53.5rem; }
+.m-testdevices__vmprovider { width: 9rem; }
+.m-testdevices__vmsize { width: 11rem; }
+.m-testdevices__vmstate { width: 10rem; }
+.m-testdevices__vmtime { width: 6.5rem; }
+/* On a small window the columns are as narrow as their words allow, so all six show; a size wraps at its hyphens, under the two lines a purpose has. */
+@container main (max-width: 59.99rem) {
+  .m-testdevices__vms { min-width: 43rem; }
+  .m-testdevices__vmprovider { width: 7.25rem; }
+  .m-testdevices__vmsize { width: 5.75rem; }
+  .m-testdevices__vmstate { width: 9.25rem; }
+  .m-testdevices__vmtime { width: 6.25rem; }
+  .m-testdevices__vmtime:last-child { width: 6.75rem; }
+}
+.m-testdevices__vms td { overflow-wrap: anywhere; }
+.m-testdevices__vms td:first-child code { max-width: none; overflow: visible; white-space: normal; }
+.m-table.m-testdevices__vms { font-variant-numeric: tabular-nums; }

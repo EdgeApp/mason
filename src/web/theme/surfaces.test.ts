@@ -1029,7 +1029,7 @@ describe('The Devices tab’s table and cards', () => {
     assert.equal(value('.m-testdevices__card', 'gap'), 'var(--m-gap)')
     assert.equal(
       value('.m-testdevices__card', 'padding'),
-      'var(--m-space-4) var(--m-space-5)',
+      'var(--m-space-4) var(--m-space-6)',
     )
     assert.equal(value('.m-testdevices__card', 'border-top'), undefined)
     assert.equal(

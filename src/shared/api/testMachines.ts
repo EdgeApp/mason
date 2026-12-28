@@ -261,6 +261,8 @@ export interface TestMachine {
   cores: number
   memoryGb: number
   diskGb: number
+  /** Dollars per hour, as it was made; 0 on a VM host. */
+  priceHourly: number
   region: string
   /** The size it was made in: the provider's slug (a fixture entry's name). */
   size: string
@@ -373,6 +375,7 @@ export const asTestMachine = asObject<TestMachine>({
   cores: asNumber,
   memoryGb: asNumber,
   diskGb: asNumber,
+  priceHourly: asNumber,
   region: asString,
   size: asString,
   cpuClass: asTestMachineCpuClass,
