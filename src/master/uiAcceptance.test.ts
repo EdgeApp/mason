@@ -51,6 +51,7 @@ import {
   connectMason,
   type MasonDaemon as Daemon,
 } from '../test/masonBrowser.js'
+import { testerRig } from '../test/testerRig.js'
 import type { NodeRecord } from './nodes.js'
 import { localOperator } from './roles.js'
 
@@ -5041,7 +5042,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await holds(
         b,
-        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
+        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
         'Type cloud, Labels builder, the help naming both, no warning',
       )
       await new Promise((resolve) => setTimeout(resolve, 400))
@@ -5113,6 +5114,247 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       }
       for (const id of accounts)
         await master.cloudAccounts.remove(localOperator, id)
+    }
+  })
+
+  /** The newest recording `name` (.mp4) under the daemon's output, copied to the artifacts as `file`. */
+  const keepRecording = (name: string, file: string): void => {
+    const output = path.join(realpathSync(parent!), 'mason-output')
+    const newest = readdirSync(output, { recursive: true, encoding: 'utf8' })
+      // A name recorded before gets a number: n17-pool-count-2.mp4.
+      .filter((entry) =>
+        new RegExp(`^${name}(-\\d+)?\\.mp4$`).test(path.basename(entry)),
+      )
+      .map((entry) => path.join(output, entry))
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
+    if (newest == null) throw new Error(`no recording ${name}.mp4`)
+    copyFileSync(newest, path.join(artifacts!, file))
+  }
+
+  it('N17 a pool labelled tester on Nodes: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
+    const rig = await testerRig(path.join(root, 'n17'))
+    const { c: n17 } = rig
+    const master = n17.master.master!
+    const pages: Browser[] = []
+    try {
+      const p = clientParameters(
+        Buffer.from('n17-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const droplets = (
+        name: string,
+        size: string,
+        maxNodes: number,
+      ): Json => ({
+        name,
+        type: 'linux',
+        account: 'do',
+        region: 'nyc3',
+        size,
+        image: 'ubuntu-24-04-x64',
+        labels: ['builder'],
+        maxNodes,
+      })
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          droplets('linux-large', 's-16vcpu-32gb', 2),
+          droplets('linux-cloud', 's-4vcpu-8gb', 3),
+          {
+            name: 'proxmox-tests',
+            type: 'pve',
+            account: rig.hostAccount,
+            image: '9000',
+            cpus: 4,
+            memoryGb: 18,
+            diskGb: 40,
+            labels: ['tester'],
+            maxNodes: 2,
+          },
+        ],
+      })
+      trust(n17.master)
+      const wide = await browser('mason-n17', n17.master, '1440x900', {
+        scale: 2,
+      })
+      pages.push(wide)
+      await masterSignIn(wide, 'ada', PASSWORDS.paul!)
+      await holds(wide, "location.pathname !== '/sign-in'", 'signed in')
+      await wide.open('/nodes')
+      const row = (name: string): string =>
+        `document.querySelector('[data-pool="${name}"]')`
+      const LINE = '.m-resize > .m-swap > .m-list__sub'
+      const says = (name: string): string =>
+        `(${row(name)}?.querySelector('${LINE}')?.textContent.replace(/\\s+/g, ' ').trim() ?? '')`
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const WORK =
+        '1 stage at a time · retire after 60 idle minutes or 24 hours'
+      // The prices arrive with the master's first read of them.
+      await holds(
+        wide,
+        `${says('linux-cloud')} === '0 of at most 3 machines · ${WORK} · $0.0714 an hour each'`,
+        'the build pool’s line and price',
+      )
+      await holds(
+        wide,
+        `${says('proxmox-tests')} === '0 build and 0 test of at most 2 machines · Free'`,
+        'the tester pool’s line',
+      )
+      // 1. The Labels help says what tester does; the label is added there.
+      // The rows are in view first, so the recording below shows them.
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await wide.script(
+        `${row('linux-cloud')}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
+      )
+      const help = 'one labelled tester serves test machines'
+      await holds(
+        wide,
+        `document.querySelector('.m-largesheet')?.textContent.includes('${help}') && document.querySelector('.m-largesheet .m-resize[data-resizing]') == null`,
+        'the Labels help',
+      )
+      await wide.script(
+        `[...document.querySelectorAll('.m-largesheet input')].find((e) => e.value === 'builder').id = 'n17-labels'; document.getElementById('n17-labels').scrollIntoView({ block: 'center' })`,
+      )
+      await wide.shot('pool-sheet-labels-after.png')
+      await fill(wide, '#n17-labels', 'builder, tester')
+      const reads = {
+        opacity: `100 * getComputedStyle(${row('linux-cloud')}.querySelector('${LINE}').parentElement).opacity`,
+        counts: `${says('linux-cloud')}.includes(' build and ') ? 1 : 0`,
+        below: `${row('proxmox-tests')}.getBoundingClientRect().top - ${row('linux-cloud')}.getBoundingClientRect().top`,
+      }
+      // Bringing the field into view may have moved the page behind the sheet.
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await wide.command('startRecording', 'n17-pool-count')
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      await wide.script(n14SampleScript(reads, 4000))
+      await press(wide, 'Save', '.m-largesheet')
+      await holds(
+        wide,
+        `${says('linux-cloud')} === '0 build and 0 test of at most 3 machines · ${WORK} · $0.0714 an hour each'`,
+        'the line counting test machines',
+      )
+      await holds(wide, 'window.masonN14.done === true', 'the swap’s frames')
+      const frames = JSON.parse(
+        await value(wide, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      const at = frames.findIndex((frame) => frame.counts === 1)
+      writeFileSync(
+        path.join(root, 'n17-pool-count-frames.log'),
+        frameLog('The label saved: the line swaps', frames, []).join('\n'),
+      )
+      assert(
+        frames.slice(at).filter((f) => f.opacity! > 0 && f.opacity! < 100)
+          .length >= 1 && frames.at(-1)!.opacity === 100,
+        'the new line fades in',
+      )
+      // Labelled by someone else, a row in plain view swaps its line too, and back.
+      const large = droplets('linux-large', 's-16vcpu-32gb', 2)
+      for (const [labels, starts] of [
+        [['builder', 'tester'], '0 build and 0 test of at most 2 machines'],
+        [['builder'], '0 of at most 2 machines'],
+      ] as const) {
+        const saved = await n17.api('PUT', '/api/v2/cloud/pools/linux-large', {
+          ...large,
+          labels,
+        })
+        assert.equal(saved.status, 200, saved.text)
+        await holds(
+          wide,
+          `${says('linux-large')}.startsWith('${starts}')`,
+          `linux-large labelled ${labels.join(', ')}`,
+        )
+        await new Promise((resolve) => setTimeout(resolve, 600))
+      }
+      // 2. A test machine made through the API is counted without a reload.
+      await wide.script('window.masonSamePage = true')
+      const make = async (minCores: number): Promise<Json> => {
+        const reply = await n17.api('POST', '/api/v2/test-machines', {
+          platform: { os: 'ubuntu', version: '24.04' },
+          minCores,
+          region: 'nyc3',
+          ttlMinutes: 30,
+          purpose: 'n17',
+        })
+        assert.equal(reply.status, 201, reply.text)
+        return reply.json
+      }
+      const started = Date.now()
+      assert.equal((await make(1)).pool, 'linux-cloud')
+      await holds(
+        wide,
+        `${says('linux-cloud')}.startsWith('0 build and 1 test of at most 3 machines')`,
+        'the test machine counted',
+      )
+      const took = Date.now() - started
+      assert(took < 7_000, `counted after ${took} ms`)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      assert.equal(
+        await value(
+          wide,
+          `(() => { const r = ${row('linux-cloud')}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight ? 'in view' : 'top ' + r.top + ', bottom ' + r.bottom + ', scrolled ' + scrollY })()`,
+        ),
+        'in view',
+        'the recorded row is in view',
+      )
+      await wide.command('stopRecording')
+      keepRecording('n17-pool-count', 'pool-count-motion.mp4')
+      // 3. A build and a second test machine fill it.
+      const run = await n17.api('POST', '/api/v2/runs', {
+        project: 'tests',
+        branch: 'master',
+      })
+      assert.equal(run.status, 202, run.text)
+      await holds(
+        wide,
+        `${says('linux-cloud')}.startsWith('1 build and 1 test')`,
+        'the build machine counted',
+      )
+      assert.equal((await make(1)).pool, 'linux-cloud')
+      await holds(
+        wide,
+        `${says('linux-cloud')}.startsWith('1 build and 2 test of at most 3 machines')`,
+        'the second test machine counted',
+      )
+      await holds(wide, 'window.masonSamePage === true', 'never reloaded')
+      await holds(
+        wide,
+        `${row('linux-cloud')}.querySelector('.m-status')?.textContent.includes('Ready')`,
+        'the build machine ready',
+      )
+      assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await wide.shot('nodes-pools-after.png')
+      // 4. On a phone's width the same line wraps, and nothing scrolls sideways.
+      const narrow = await browser('mason-n17-narrow', n17.master, '390x844')
+      pages.push(narrow)
+      await masterSignIn(narrow, 'ada', PASSWORDS.paul!)
+      await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
+      await narrow.open('/nodes')
+      await holds(
+        narrow,
+        `${says('linux-cloud')}.startsWith('1 build and 2 test of at most 3 machines')`,
+        'the narrow line',
+      )
+      assert.equal(await value(narrow, fits), 'true', 'no sideways scroll')
+    } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
     }
   })
 

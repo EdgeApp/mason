@@ -6,7 +6,9 @@
 // (hostPools.tsx); Remove is a tier-2 Alert. A VM host pool's machines
 // offer Screen sharing. A browser pool (a count in its sheet's Browsers per
 // machine) takes no node type or labels; its row says its browsers per
-// machine, and each ready machine's leased and offered browsers per set.
+// machine, and each ready machine's leased and offered browsers per set. A
+// row's capacity line counts the test machines of a pool that serves them,
+// and ends with what a machine costs an hour.
 // Machine rows grow in and out (`Reveal`, kept while they leave by
 // `useLeaving`), and a value that changes in a row cross-fades in place
 // while the line eases to its width (`Resize` with `axis="width"`); a line
@@ -47,6 +49,7 @@ import {
   cloudPoolPath,
   ON_PREM_TYPE,
   SETUP_LABEL,
+  TESTER_LABEL,
   type Pool,
   type PoolMachine,
   type PoolRequest,
@@ -100,25 +103,101 @@ import { lastingFailure, pollDelay } from '../../testDevices/NodeBrowsers.js'
 const plural = (n: number, word: string): string =>
   `${n} ${word}${n === 1 ? '' : 's'}`
 
+/** The test machines made in a pool that live now. */
+const testsIn = (pool: Pool): number => pool.testMachines ?? 0
+
+/** Whether test machines are made in a pool, as the master decides it: the label does nothing on a browser or NoMac pool. */
+const servesTests = (pool: Pool): boolean =>
+  pool.labels.includes(TESTER_LABEL) &&
+  pool.browsers == null &&
+  pool.provider !== 'nomac'
+
+/** What a pool's capacity line counts: `build` its own machines, `both` with its test machines, `tests` for a pool that takes no builds. */
+const capacityKind = (pool: Pool): 'build' | 'both' | 'tests' =>
+  !servesTests(pool) && testsIn(pool) === 0
+    ? 'build'
+    : pool.labels.includes(BUILDER_LABEL)
+      ? 'both'
+      : 'tests'
+
 /**
- * The capacity line after its machine count: `of at most 3 machines · …`.
- * A browser pool's machines run no stage, so its line has no stages part.
+ * The capacity line after its counts: `of at most 3 machines · …`. A
+ * browser pool's machines run no stage, so its line has no stages part;
+ * stages and retirement say nothing of test machines, so the line of a pool
+ * that takes no builds has neither.
  */
 const capacityRest = (pool: Pool): string =>
   [
     `of at most ${plural(pool.maxNodes, 'machine')}`,
-    ...(pool.browsers == null
+    ...(pool.browsers == null && capacityKind(pool) !== 'tests'
       ? [`${plural(pool.slots, 'stage')} at a time`]
       : []),
-    `retire after ${pool.ttlMinutes} idle minutes or ${pool.maxHoursPerNode} hours`,
+    ...(capacityKind(pool) === 'tests'
+      ? []
+      : [
+          `retire after ${pool.ttlMinutes} idle minutes or ${pool.maxHoursPerNode} hours`,
+        ]),
   ].join(' · ')
 
+/** What one of a pool's machines costs: `Free`, `$0.0714 an hour each`; none until the master has read it. */
+export const poolPrice = (pool: Pool): string | undefined =>
+  pool.priceHourly == null
+    ? undefined
+    : pool.priceHourly === 0
+      ? 'Free'
+      : `$${pool.priceHourly.toFixed(4).replace(/0{1,2}$/, '')} an hour each`
+
+/** A value within a line: a new one fades in while the line eases to its width. */
+function Shifting({ value }: { value: number | string }): JSX.Element {
+  return (
+    <Resize axis="width">
+      <span key={value} className="m-arrive">
+        {value}
+      </span>
+    </Resize>
+  )
+}
+
 /**
- * `1 of at most 3 machines · 1 stage at a time · retire after 60 idle minutes or 24 hours`;
- * a browser pool's `1 of at most 2 machines · retire after 2 idle minutes or 24 hours`.
+ * A pool's capacity: `1 of at most 3 machines · 1 stage at a time · retire
+ * after 60 idle minutes or 24 hours · $0.0714 an hour each`; one that
+ * serves test machines counts them too, `1 build and 2 test of at most 3
+ * machines · …`. A label that changes what is counted, and a price that
+ * becomes known or stops being known, cross-fade the line while its height
+ * eases.
  */
-export const poolCapacity = (pool: Pool): string =>
-  `${pool.machines.length} ${capacityRest(pool)}`
+function CapacityLine({ pool }: { pool: Pool }): JSX.Element {
+  const kind = capacityKind(pool)
+  const price = poolPrice(pool)
+  return (
+    <Resize>
+      <div className="m-swap" key={`${kind} ${price != null}`}>
+        <span className="m-list__sub">
+          <Shifting value={pool.machines.length} />
+          {kind !== 'build' && (
+            <>
+              {' build and '}
+              <Shifting value={testsIn(pool)} />
+              {' test'}
+            </>
+          )}{' '}
+          {capacityRest(pool)}
+          {price != null && (
+            <>
+              {/* The dot stays on the line before, when the price wraps. */}
+              {'\u00a0· '}
+              <Resize axis="width">
+                <span key={price} className="m-arrive">
+                  {price}
+                </span>
+              </Resize>
+            </>
+          )}
+        </span>
+      </div>
+    </Resize>
+  )
+}
 
 /** No browsers: a build pool's counts. */
 const NO_BROWSERS: BrowserCounts = {
@@ -142,7 +221,7 @@ export const browsersPerMachine = (counts: BrowserCounts): string =>
     .map((set) => `${counts[set]} ${BROWSER_SET_LABELS[set]}`)
     .join(', ')
 
-/** How long after each pools read lands the next one starts, while a browser pool exists. */
+/** How long after each pools read lands the next one starts, while a browser or tester pool exists. */
 export const poolsPoll = { ms: 5_000 }
 
 /** Whether the page is hidden (another tab, a minimized window), as it changes. */
@@ -159,9 +238,9 @@ function usePageHidden(): boolean {
 /**
  * The Nodes page's pools listing. While the page shows, it is read again
  * on each status change, as the nodes are, and `poolsPoll.ms` after each
- * answer while any pool is a browser pool: a machine can start for a
- * lease at any time, and its row's state, address and browsers change as
- * it does. The next poll is armed only once the last read has landed; a
+ * answer while any pool is a browser pool or serves test machines: a
+ * machine can start for a lease or a create at any time, and its row's
+ * state, address and browsers, or its pool's count, change as it does. The next poll is armed only once the last read has landed; a
  * 4xx stops it, and any other failure backs off, doubling up to 30 s.
  * Nothing is read while the page is hidden, and it is read once when the
  * page shows again.
@@ -177,7 +256,10 @@ export function useBrowserPools(): Resource<Pool[]> {
     if (wasHidden.current && !hidden) reload()
     wasHidden.current = hidden
   }, [hidden, reload])
-  const active = read.data?.some((pool) => pool.browsers != null) === true
+  const active =
+    read.data?.some(
+      (pool) => pool.browsers != null || capacityKind(pool) !== 'build',
+    ) === true
   const [failures, setFailures] = useState(0)
   useEffect(() => {
     if (loading) return
@@ -609,7 +691,7 @@ export function PoolSheet({
                   mono
                   verbatim
                   autoComplete="off"
-                  help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+                  help={`Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup${mac ? '' : `; one labelled ${TESTER_LABEL} serves test machines`}.`}
                 />
               )}
               {offersPublicIp && (
@@ -915,14 +997,7 @@ function PoolRow({
             </Resize>
           )}
         </Reveal>
-        <span className="m-list__sub">
-          <Resize axis="width">
-            <span key={pool.machines.length} className="m-arrive">
-              {pool.machines.length}
-            </span>
-          </Resize>{' '}
-          {capacityRest(pool)}
-        </span>
+        <CapacityLine pool={pool} />
         <Reveal
           open={pool.machines.length > 0}
           // The list settled closed: the rows that left with it are gone.

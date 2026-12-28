@@ -34,7 +34,12 @@ import type {
 import { fitsAtOnce, hostLimits, localPoolSummary } from './hostPools.js'
 import { glyph } from '../../../ui/icons.js'
 import type { Pool } from '../../../../shared/api/nodes.js'
-import { browsersPerMachine, poolsPoll, poolSummary } from './pools.js'
+import {
+  browsersPerMachine,
+  poolPrice,
+  poolsPoll,
+  poolSummary,
+} from './pools.js'
 
 afterEach(() => {
   cleanup()
@@ -421,6 +426,170 @@ describe('Cloud pools', () => {
     )
   })
 
+  it('U14 the capacity line counts test machines of a pool that serves them, and ends with the price', async () => {
+    const named = (name: string, fields: Partial<Pool>): Pool =>
+      pool({ name, machines: [], ...fields })
+    openNodes({
+      [PATHS.pools]: [
+        named('builds', { labels: ['builder'], priceHourly: 0.5 }),
+        named('both', {
+          labels: ['builder', 'tester'],
+          testMachines: 2,
+          priceHourly: 0.07143,
+          machines: [{ id: 9, state: 'ready' }],
+        }),
+        named('tests', { labels: ['tester'], testMachines: 0, priceHourly: 0 }),
+        // Its label was removed while a test machine runs.
+        named('was-tests', { labels: [], testMachines: 1, maxNodes: 1 }),
+        named('was-both', { labels: ['builder'], testMachines: 1 }),
+        // Saved with the label before it was refused there: it does nothing.
+        named('macs', {
+          labels: ['builder', 'tester'],
+          provider: 'nomac',
+          testMachines: 0,
+          priceHourly: 0.5,
+        }),
+      ],
+    })
+    const card = await poolsCard()
+    await within(card).findByText('builds')
+    const work = '1 stage at a time · retire after 60 idle minutes or 24 hours'
+    for (const [name, line] of [
+      ['builds', `0 of at most 3 machines · ${work} · $0.50 an hour each`],
+      [
+        'both',
+        `1 build and 2 test of at most 3 machines · ${work} · $0.0714 an hour each`,
+      ],
+      ['tests', '0 build and 0 test of at most 3 machines · Free'],
+      ['was-tests', '0 build and 1 test of at most 1 machine'],
+      ['was-both', `0 build and 1 test of at most 3 machines · ${work}`],
+      ['macs', `0 of at most 3 machines · ${work} · $0.50 an hour each`],
+    ] as const)
+      sub(row(card, name), line)
+  })
+
+  it('U14 poolPrice reads Free, dollars to a hundredth of a cent, or nothing until it is known', () => {
+    assert.deepEqual(
+      [undefined, 0, 0.5, 0.07, 0.01786, 1.2].map((priceHourly) =>
+        poolPrice(pool(priceHourly == null ? {} : { priceHourly })),
+      ),
+      [
+        undefined,
+        'Free',
+        '$0.50 an hour each',
+        '$0.07 an hour each',
+        '$0.0179 an hour each',
+        '$1.20 an hour each',
+      ],
+    )
+  })
+
+  it('U14 a count that arrives fades in within its line, and a price that comes or goes, or a label that changes what is counted, swaps the line whole', async () => {
+    const saved = poolsPoll.ms
+    poolsPoll.ms = 30
+    try {
+      const both = (fields: Partial<Pool>): Pool =>
+        pool({ labels: ['builder', 'tester'], machines: [], ...fields })
+      const app = openNodes({ [PATHS.pools]: [both({ testMachines: 0 })] })
+      const card = await poolsCard()
+      await within(card).findByText('linux-cloud')
+      const line = (): HTMLElement =>
+        [
+          ...row(card, 'linux-cloud').querySelectorAll<HTMLElement>(
+            '.m-resize > .m-swap > .m-list__sub',
+          ),
+        ].at(-1)!
+      const first = line()
+      const parts = (): Element[] => [
+        ...line().querySelectorAll(':scope > .m-resize--width > .m-arrive'),
+      ]
+      assert.deepEqual(parts().map(text), ['0', '0'])
+      const [builds, tests] = parts()
+      // Read again by itself: a test machine's start raises no status event.
+      app.node.set(PATHS.pools, [both({ testMachines: 1 })])
+      await until(() => text(parts()[1]!) === '1', 'the count')
+      assert.equal(line(), first, 'the same line')
+      assert.equal(parts()[0], builds, 'an unchanged count stays')
+      assert.notEqual(parts()[1], tests, 'a new one is keyed by its number')
+      app.node.set(PATHS.pools, [both({ testMachines: 1, priceHourly: 0.5 })])
+      await until(() => parts().length === 3, 'the price')
+      const priced = line()
+      assert.notEqual(priced, first, 'another line, for the price that came')
+      app.node.set(PATHS.pools, [both({ testMachines: 1, priceHourly: 0 })])
+      await until(() => text(parts()[2]!) === 'Free', 'the new price')
+      assert.equal(line(), priced, 'a changed price stays in its line')
+      app.node.set(PATHS.pools, [both({ testMachines: 1 })])
+      await until(() => parts().length === 2, 'the price gone')
+      assert.notEqual(line(), priced, 'another line, for the price that went')
+      app.node.set(PATHS.pools, [pool({ machines: [], priceHourly: 0 })])
+      await until(() => !text(line()).includes('test'), 'the label gone')
+      assert.notEqual(line(), first, 'another line, keyed by what it counts')
+      // No pool serves test machines now, so it is not read again.
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      const settled = reads(app, PATHS.pools)
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert.equal(reads(app, PATHS.pools), settled)
+    } finally {
+      poolsPoll.ms = saved
+    }
+  })
+
+  it('U14 the pools are not read again while the page is hidden, though one serves test machines', async () => {
+    const saved = poolsPoll.ms
+    poolsPoll.ms = 30
+    try {
+      const app = openNodes({ [PATHS.pools]: [pool({ labels: ['tester'] })] })
+      await within(await poolsCard()).findByText('linux-cloud')
+      await until(() => reads(app, PATHS.pools) >= 3, 'read again')
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => true,
+      })
+      try {
+        act(() => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        const before = reads(app, PATHS.pools)
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        assert.equal(reads(app, PATHS.pools), before)
+      } finally {
+        delete (document as { hidden?: boolean }).hidden
+        act(() => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+      }
+    } finally {
+      poolsPoll.ms = saved
+    }
+  })
+
+  it('U14 the pool sheet’s Labels help explains tester, except on NoMac, which refuses it', async () => {
+    openNodes()
+    const card = await poolsCard()
+    for (const [account, says] of [
+      ['DigitalOcean', true],
+      ['NoMac', false],
+    ] as const) {
+      fireEvent.click(
+        await within(card).findByRole('button', {
+          name: `Add a pool on ${account}`,
+        }),
+      )
+      const sheet = await screen.findByRole('dialog', {
+        name: `Add a pool on ${account}`,
+      })
+      assert.equal(
+        within(sheet).queryByText(/one labelled tester serves test machines/) !=
+          null,
+        says,
+        account,
+      )
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+      await until(() => screen.queryByRole('dialog') == null, 'closed')
+    }
+  })
+
   it('shows the budget notice, and a pool whose account is gone', async () => {
     openNodes({
       [PATHS.budget]: {
@@ -565,7 +734,7 @@ describe('Cloud pools', () => {
       'builder',
     )
     within(sheet).getByText(
-      'Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup.',
+      'Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.',
     )
     fireEvent.change(
       within(sheet).getByLabelText('Retire after idle minutes'),
