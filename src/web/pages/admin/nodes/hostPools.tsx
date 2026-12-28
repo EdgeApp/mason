@@ -41,7 +41,7 @@ import { FormSection } from '../../../ui/LargeSheet.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
-import { SubmitError, useSubmit } from './parts.js'
+import { SubmitError, SwapText, useSubmit } from './parts.js'
 
 /** Machine states whose VM is running, so its screen can be shared. */
 const SHAREABLE = new Set(['pairing', 'ready', 'retiring'])
@@ -250,7 +250,7 @@ function imageOptions(
   return groups.filter((group) => group.options.length > 0)
 }
 
-/** The sheet's machine fields for a host: base image, vCPUs, memory, storage, max machines. */
+/** The sheet's machine fields for a host: base image, vCPUs, memory, storage, max machines. A help that follows the image or the size swaps in place. */
 export function LocalMachineFields({
   host,
   facts,
@@ -327,9 +327,13 @@ export function LocalMachineFields({
         max={limits.cpus}
         unit="vCPUs"
         help={
-          facts.backend === 'tart'
-            ? `${limits.minCpus}–${limits.cpus}, the Mac’s cores${limits.minCpus > 1 ? '; macOS runs on 2 at the least' : ''}.`
-            : `${limits.minCpus}–${limits.cpus}: the node’s ${facts.cores} cores less what its other VMs hold.`
+          <SwapText
+            text={
+              facts.backend === 'tart'
+                ? `${limits.minCpus}–${limits.cpus}, the Mac’s cores${limits.minCpus > 1 ? '; macOS runs on 2 at the least' : ''}.`
+                : `${limits.minCpus}–${limits.cpus}: the node’s ${facts.cores} cores less what its other VMs hold.`
+            }
+          />
         }
       />
       <StepperInput
@@ -342,7 +346,11 @@ export function LocalMachineFields({
         min={limits.minMemoryGb}
         max={limits.memoryGb}
         unit="GB of memory"
-        help={`${limits.minMemoryGb > 1 ? `${limits.minMemoryGb}–${limits.memoryGb} GB, macOS needing ${limits.minMemoryGb} at the least` : `Up to ${limits.memoryGb} GB`}: ${kept} GB is kept for the host, Mason${facts.backend === 'proxmox' ? ', the ZFS cache' : ''} and the VMs already running.`}
+        help={
+          <SwapText
+            text={`${limits.minMemoryGb > 1 ? `${limits.minMemoryGb}–${limits.memoryGb} GB, macOS needing ${limits.minMemoryGb} at the least` : `Up to ${limits.memoryGb} GB`}: ${kept} GB is kept for the host, Mason${facts.backend === 'proxmox' ? ', the ZFS cache' : ''} and the VMs already running.`}
+          />
+        }
       />
       <StepperInput
         label="Storage (GB)"
@@ -355,7 +363,11 @@ export function LocalMachineFields({
         max={limits.maxDiskGb}
         step={10}
         unit="GB of storage"
-        help={`${limits.minDiskGb}–${limits.maxDiskGb}, in tens: ${Math.floor(facts.freeDiskGb)} GB is free${facts.backend === 'proxmox' && facts.storage != null ? ` on ${facts.storage}` : ''}.`}
+        help={
+          <SwapText
+            text={`${limits.minDiskGb}–${limits.maxDiskGb}, in tens: ${Math.floor(facts.freeDiskGb)} GB is free${facts.backend === 'proxmox' && facts.storage != null ? ` on ${facts.storage}` : ''}.`}
+          />
+        }
       />
     </>
   )
@@ -384,9 +396,13 @@ export function LocalMaxMachines({
       max={limits.maxNodes}
       unit="machines"
       help={
-        limits.maxNodes == null
-          ? `Spin up no more than this many at once. This host has room for ${runs} of these at once.`
-          : `1–${limits.maxNodes}. This host runs ${runs} of these at once; a Mac runs at most two macOS VMs.`
+        <SwapText
+          text={
+            limits.maxNodes == null
+              ? `Spin up no more than this many at once. This host has room for ${runs} of these at once.`
+              : `1–${limits.maxNodes}. This host runs ${runs} of these at once; a Mac runs at most two macOS VMs.`
+          }
+        />
       }
     />
   )

@@ -1,6 +1,8 @@
-// The Nodes page under test: a cluster's answers (paired nodes, the cloud
-// host and nodes, pools, the budget, accounts, catalogs, node types and the
-// host setting), and the app opened at /nodes for a role.
+// The Nodes and Cloud pages under test: a cluster's answers (paired nodes,
+// the cloud host and nodes, pools, the budget, accounts, catalogs, node
+// types and the host setting), and the app opened at either for a role.
+import assert from 'node:assert/strict'
+import { fireEvent } from '@testing-library/react'
 import type { CloudAccountView, CloudCatalog } from '../../shared/api/cloud.js'
 import type { ConditionerView } from '../../shared/api/conditioners.js'
 import type {
@@ -21,6 +23,7 @@ import {
   renderApp,
   sessionFor,
   shellReplies,
+  until,
   type Reply,
 } from './render.js'
 
@@ -504,16 +507,47 @@ export const nodesReplies = (
   ...extra,
 })
 
-/** The app at /nodes for a role, with these answers. */
-export const openNodes = (
-  extra: Record<string, Reply> = {},
-  role: Role = 'admin',
-): ReturnType<typeof renderApp> =>
-  renderApp({
-    node: nodeInfo('master'),
-    path: '/nodes',
-    replies: shellReplies(role, 'master', nodesReplies(extra)),
-  })
+/** The app at a page for a role, with these answers. */
+const openAt =
+  (path: string) =>
+  (
+    extra: Record<string, Reply> = {},
+    role: Role = 'admin',
+  ): ReturnType<typeof renderApp> =>
+    renderApp({
+      node: nodeInfo('master'),
+      path,
+      replies: shellReplies(role, 'master', nodesReplies(extra)),
+    })
+
+/** The app at /nodes, or at /cloud, for a role, with these answers. */
+export const openNodes = openAt('/nodes')
+export const openCloud = openAt('/cloud')
+
+/** The `Reveal` a thing is in. */
+export const revealOf = (element: Element): HTMLElement =>
+  element.closest<HTMLElement>('.m-grow')!
+
+/**
+ * What `change` takes away collapses first: its Reveal is leaving with its
+ * content still drawn, and once it has settled `gone` holds.
+ */
+export async function collapses(
+  reveal: HTMLElement,
+  change: () => void,
+  gone: () => boolean,
+): Promise<void> {
+  reveal.style.transitionDuration = '220ms'
+  change()
+  await until(() => reveal.hasAttribute('data-leaving'), 'it collapsing')
+  assert(!gone(), 'its content still drawn')
+  fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
+  await until(gone, 'it gone')
+}
+
+/** Whether a thing is in a `Resize`'s keyed swap, so what replaces it cross-fades. */
+export const swaps = (element: Element): boolean =>
+  element.closest('.m-resize > .m-swap') != null
 
 /** A reply that never answers: a read or a request still under way. */
 export const pending = (): Promise<Response> =>
@@ -544,19 +578,23 @@ export function held(): {
 export const isBusy = (button: HTMLElement): boolean =>
   button.getAttribute('aria-busy') === 'true'
 
-/** The app at /nodes for a manager whose session lacks these permissions. */
-export const openNodesWithout = (
-  missing: string[],
-  extra: Record<string, Reply> = {},
-): ReturnType<typeof renderApp> => {
-  const session = sessionFor('manager')
-  return openNodes({
-    '/api/v2/session': {
-      ...session,
-      permissions: session.permissions.filter(
-        (permission) => !missing.includes(permission),
-      ),
-    },
-    ...extra,
-  })
-}
+/** The app at a page for a manager whose session lacks these permissions. */
+const openWithout =
+  (open: typeof openNodes) =>
+  (
+    missing: string[],
+    extra: Record<string, Reply> = {},
+  ): ReturnType<typeof renderApp> => {
+    const session = sessionFor('manager')
+    return open({
+      '/api/v2/session': {
+        ...session,
+        permissions: session.permissions.filter(
+          (permission) => !missing.includes(permission),
+        ),
+      },
+      ...extra,
+    })
+  }
+export const openNodesWithout = openWithout(openNodes)
+export const openCloudWithout = openWithout(openCloud)

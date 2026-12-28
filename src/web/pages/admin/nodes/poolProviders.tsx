@@ -1,12 +1,12 @@
-// The Cloud pools card's money and its sections: the month's budget as a
-// bar, and one section per provider (a cloud account, a VM host, the AWS
-// account Device Farm uses, or one since removed that still has pools or
-// spend), each with its Add a pool, its pools and what it spent this month
-// by type. A type's button opens what makes it up, one at a time on the
-// card. Bars ease to a new share, a changed amount fades in, details and
-// sections grow in and out (`Reveal`, `useLeaving`), and a type that arrives
-// or leaves cross-fades the types while their height eases (`Resize`).
-import { useState, type JSX, type ReactNode } from 'react'
+// The Cloud page's money and its cards: the month's budget as a bar, and one
+// card per provider (a cloud account, a VM host, or one since removed that
+// still has pools or spend), each with what its own page part puts at its
+// top, its Pools part with Add a pool, and what it spent this month by
+// type. A type's button opens what makes it up, one at a time on the page.
+// Bars ease to a new share, a changed amount fades in, details and cards
+// grow in and out (`Reveal`, `useLeaving`), and a type that arrives or
+// leaves cross-fades the types while their height eases (`Resize`).
+import type { JSX, ReactNode } from 'react'
 import {
   SPEND_CATEGORIES,
   type AccountSpend,
@@ -20,12 +20,13 @@ import {
   HOST_ACCOUNT,
   type VmHostView,
 } from '../../../../shared/api/vmHosts.js'
+import type { Resource } from '../../../hooks/useResource.js'
 import { Button } from '../../../ui/Button.js'
 import { cx } from '../../../ui/cx.js'
-import { Resize, Reveal, useLeaving } from '../../../ui/Grow.js'
+import { Resize, Reveal, showsEmpty, useLeaving } from '../../../ui/Grow.js'
 import { ShareToggle } from '../../../ui/ShareToggle.js'
 import { Meter } from '../../../ui/StatTile.js'
-import { Shifting } from './parts.js'
+import { CardError, CardLoading, readState, Shifting } from './parts.js'
 
 /** Where a pool's machines are made: a cloud account, or a VM host of the master's. */
 export type PoolTarget =
@@ -123,36 +124,41 @@ export function BudgetBar({
   )
 }
 
-/** One provider on the card. */
+/** One provider's card. */
 export interface Provider {
   /** The account's id, or `host:<fingerprint>`. */
   key: string
   name: string
-  /** What it is, after its name: its account's id, or the kind of VM host. */
-  kind?: string
   /** Where Add a pool makes one; none on AWS and on one since removed. */
   target?: PoolTarget
   /** A VM host, whose machines cost nothing. */
   host: boolean
   pools: Pool[]
+  /** Whether it shows what it spent: all but a VM host, and AWS with no spend and no Device Farm. */
+  spends: boolean
   /** What it was charged this month, when anything. */
   spend?: AccountSpend
 }
 
+/** The page's cards, each kind in its order. */
+export interface Providers {
+  accounts: Array<Provider & { account: CloudAccountView }>
+  hosts: Array<Provider & { vmHost: VmHostView }>
+  /** Accounts and hosts that are gone and still have spend or a pool. */
+  gone: Provider[]
+}
+
 /**
- * The card's sections: the targets in their order, then an AWS account with
- * spend this month or that Device Farm uses, then each account or host that
- * is gone and still has spend or a pool. With the accounts not known
- * (`accounts` undefined) none is called removed, and with the VM hosts still
- * being read (`hostsRead` false) a host's pools and spend wait for its name.
+ * The page's cards: every account, every VM host, then each account or host
+ * that is gone and still has spend or a pool. With the accounts not known
+ * (`accounts` undefined) none is called removed.
  */
 export function providersOf(
-  targets: PoolTarget[],
   accounts: CloudAccountView[] | undefined,
+  hosts: VmHostView[],
   pools: Pool[],
   money: CloudBudget | undefined,
-  hostsRead = true,
-): Provider[] {
+): Providers {
   const spends = money?.byAccount ?? {}
   const poolsOf = new Map<string, Pool[]>()
   for (const pool of pools) {
@@ -162,50 +168,54 @@ export function providersOf(
   }
   const provider = (
     key: string,
-    rest: Pick<Provider, 'name' | 'kind' | 'target'>,
+    name: string,
+    target?: PoolTarget,
   ): Provider => ({
     key,
-    ...rest,
+    name,
+    target,
     host: key.startsWith(HOST_ACCOUNT),
     pools: poolsOf.get(key) ?? [],
+    spends: !key.startsWith(HOST_ACCOUNT),
     spend: spends[key],
   })
-  const known = [
-    ...targets.map((target) =>
-      provider(targetKey(target), {
-        name: targetName(target),
-        kind:
-          target.kind === 'account'
-            ? target.account.id
-            : target.host.facts.backend === 'proxmox'
-              ? 'Proxmox host'
-              : 'Tart VM host',
-        target,
+  const own = (accounts ?? []).map((account) => {
+    // Pools run on DigitalOcean and NoMac only; an AWS account is Device Farm's.
+    const aws = account.provider === 'aws'
+    return {
+      ...provider(
+        account.id,
+        account.name,
+        aws ? undefined : { kind: 'account', account },
+      ),
+      ...(aws && {
+        spends:
+          spends[account.id] != null ||
+          money?.deviceFarm?.account === account.id,
       }),
-    ),
-    ...(accounts ?? [])
-      .filter(
-        ({ id, provider: cloud }) =>
-          cloud === 'aws' &&
-          (spends[id] != null || money?.deviceFarm?.account === id),
-      )
-      .map(({ id, name }) => provider(id, { name, kind: id })),
-  ]
-  const shown = new Set(known.map(({ key }) => key))
+      account,
+    }
+  })
+  const local = hosts.map((vmHost) => {
+    const target: PoolTarget = { kind: 'host', host: vmHost }
+    return { ...provider(targetKey(target), vmHost.name, target), vmHost }
+  })
+  const shown = new Set([...own, ...local].map(({ key }) => key))
   const gone = new Set(
     [...Object.keys(spends), ...poolsOf.keys()].filter(
-      (key) => !shown.has(key) && (hostsRead || !key.startsWith(HOST_ACCOUNT)),
+      (key) => !shown.has(key),
     ),
   )
-  return [
-    ...known,
-    ...[...gone].map((key) =>
-      provider(key, {
-        name:
-          accounts != null && spends[key] != null ? `${key} (removed)` : key,
-      }),
+  return {
+    accounts: own,
+    hosts: local,
+    gone: [...gone].map((key) =>
+      provider(
+        key,
+        accounts != null && spends[key] != null ? `${key} (removed)` : key,
+      ),
     ),
-  ]
+  }
 }
 
 /** The one type whose details are open on the card. */
@@ -314,52 +324,24 @@ function SpendPanel({
   )
 }
 
-/** One provider: its heading and Add a pool, its pools, and what it spent. */
-function ProviderSection({
+/** The pools of one provider, or that there are none yet. */
+function PoolRows({
   provider,
-  split,
-  open,
-  onOpen,
-  onAdd,
   children,
 }: {
   provider: Provider
-  /** Whether the master says what each account spent. */
-  split: boolean
-  open: SpendCategory | undefined
-  onOpen: (category: SpendCategory | undefined) => void
-  /** Opens the sheet for a pool here; none where the viewer or the provider can have none. */
-  onAdd: (() => void) | undefined
   children: (pool: Pool) => ReactNode
 }): JSX.Element {
   const pools = useLeaving(provider.pools, (pool) => pool.name)
   return (
-    <section className="m-nodes__provider" aria-label={provider.name}>
-      <div className="m-card__header m-card__header--plain">
-        <h3 className="m-t-headline m-wrap-any m-nodes__providername">
-          {provider.name}
-          {provider.kind != null && (
-            <span className="m-t-subhead m-secondary"> {provider.kind}</span>
-          )}
-        </h3>
-        {onAdd != null && (
-          <Button
-            variant="tinted"
-            size="sm"
-            icon="add"
-            aria-haspopup="dialog"
-            aria-label={`Add a pool on ${provider.name}`}
-            onClick={onAdd}
-          >
-            Add a pool
-          </Button>
-        )}
-      </div>
-      {provider.target != null && (
-        <Reveal open={provider.pools.length === 0}>
-          <p className="m-t-subhead m-secondary m-nodes__none">No pools yet.</p>
-        </Reveal>
-      )}
+    <>
+      <Reveal
+        open={
+          provider.target != null && showsEmpty(pools, provider.pools.length)
+        }
+      >
+        <p className="m-t-subhead m-secondary m-nodes__none">No pools yet.</p>
+      </Reveal>
       <Reveal
         open={provider.pools.length > 0}
         // The list settled closed: the rows that left with it are gone.
@@ -379,60 +361,89 @@ function ProviderSection({
           </ul>
         )}
       </Reveal>
-      <Reveal open={split}>
-        <div className="m-nodes__spendpad">
-          {provider.host ? (
-            <p className="m-t-subhead m-secondary m-nodes__free">
-              No cloud spend. Machines here run on your own hardware.
-            </p>
-          ) : (
-            <SpendPanel spend={provider.spend} open={open} onOpen={onOpen} />
-          )}
-        </div>
-      </Reveal>
-    </section>
+    </>
   )
 }
 
-/** Every provider's section, `children` drawing each pool's row. */
-export function ProviderSections({
-  providers,
+/** One provider's card: its top, its Pools part, and what it spent. */
+export function ProviderSection({
+  provider,
+  top,
+  read,
   split,
-  canChange,
+  open,
+  onOpen,
   onAdd,
   children,
 }: {
-  providers: Provider[]
+  provider: Provider
+  /** The card's header, and an account's facts. */
+  top: ReactNode
+  /** The pools' read, whose state the Pools part shows. */
+  read: Resource<Pool[]>
+  /** Whether the master says what each account spent. */
   split: boolean
-  canChange: boolean
-  onAdd: (key: string) => void
+  open: SpendCategory | undefined
+  onOpen: (category: SpendCategory | undefined) => void
+  /** Opens the sheet for a pool here; none where the viewer or the provider can have none. */
+  onAdd: (() => void) | undefined
   children: (pool: Pool) => ReactNode
 }): JSX.Element {
-  const [open, setOpen] = useState<OpenSpend | undefined>()
-  const sections = useLeaving(providers, ({ key }) => key)
+  const state = readState(read)
   return (
-    <>
-      {sections.map(({ key, item, present, onClosed }) => (
-        <Reveal key={key} open={present} onClosed={onClosed}>
-          <ProviderSection
-            provider={item}
-            split={split}
-            open={open?.account === item.key ? open.category : undefined}
-            onOpen={(category) =>
-              setOpen(
-                category == null ? undefined : { account: item.key, category },
-              )
-            }
-            onAdd={
-              canChange && item.target != null
-                ? (): void => onAdd(item.key)
-                : undefined
-            }
-          >
-            {children}
-          </ProviderSection>
+    <section
+      className="m-card"
+      aria-label={provider.name}
+      data-provider={provider.key}
+    >
+      {top}
+      <Reveal open={provider.target != null || provider.pools.length > 0}>
+        <div className="m-nodes__part">
+          <div className="m-card__header m-card__header--plain">
+            <h3 className="m-t-headline m-nodes__parttitle">Pools</h3>
+            {onAdd != null && (
+              <Button
+                variant="tinted"
+                size="sm"
+                icon="add"
+                aria-haspopup="dialog"
+                aria-label={`Add a pool on ${provider.name}`}
+                onClick={onAdd}
+              >
+                Add a pool
+              </Button>
+            )}
+          </div>
+          <Resize>
+            <div key={state} className="m-swap">
+              {state === 'loading' && <CardLoading label="Loading the pools" />}
+              {state === 'failed' && (
+                <CardError
+                  what="The pools"
+                  message={read.error?.message ?? ''}
+                  retry={read.reload}
+                />
+              )}
+              {state === 'read' && (
+                <PoolRows provider={provider}>{children}</PoolRows>
+              )}
+            </div>
+          </Resize>
+        </div>
+      </Reveal>
+      {provider.host ? (
+        <div className="m-nodes__spendpad">
+          <p className="m-t-subhead m-secondary m-nodes__free">
+            No cloud spend. Machines here run on your own hardware.
+          </p>
+        </div>
+      ) : (
+        <Reveal open={split && provider.spends}>
+          <div className="m-nodes__spendpad">
+            <SpendPanel spend={provider.spend} open={open} onOpen={onOpen} />
+          </div>
         </Reveal>
-      ))}
-    </>
+      )}
+    </section>
   )
 }

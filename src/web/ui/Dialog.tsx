@@ -53,6 +53,12 @@ export interface DialogProps {
 /** The element that opened each overlay, while it is open or leaving. */
 const openers = new WeakMap<HTMLDialogElement, HTMLElement | null>()
 
+/** What opened the overlay an element is in, and has focus back when it closes; none outside one. */
+export const openerOf = (element: Element | null): HTMLElement | null => {
+  const dialog = element?.closest<HTMLDialogElement>('dialog.m-dialog')
+  return dialog == null ? null : (openers.get(dialog) ?? null)
+}
+
 /** A leaving overlay: still drawn, but inert. */
 const leavingDialog = (element: Element | null): HTMLDialogElement | null => {
   const dialog = element?.closest<HTMLDialogElement>('dialog.m-dialog')

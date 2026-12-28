@@ -2,6 +2,8 @@
 // on DigitalOcean, each with its state, type, labels, place and error;
 // Create a node on an account (a form sheet), Reconcile, and Remove (tier
 // 3: its name typed). Without `settings.change` the cards are read-only.
+// Rows and the card itself grow in and out (`Reveal`, `useLeaving`), and
+// the card eases from its skeleton to its list (`Resize`).
 import { useId, useState, type FormEvent, type JSX } from 'react'
 import { asUnknown } from 'cleaners'
 import type { CloudAccountView } from '../../../../shared/api/cloud.js'
@@ -22,10 +24,9 @@ import { Alert } from '../../../ui/Alert.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { TextInput } from '../../../ui/Field.js'
-import { Resize } from '../../../ui/Grow.js'
+import { KeyedGroup, Resize, Reveal, useLeaving } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { Sheet } from '../../../ui/Sheet.js'
-import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import { digitalOcean } from './host.js'
 import {
@@ -36,9 +37,11 @@ import {
   machineLine,
   MachineError,
   MachineFields,
+  readState,
   RevealedSubmitError,
   SLUG,
-  SubmitError,
+  StatePill,
+  SwapText,
   UpdatingNotice,
   useCatalog,
   useSubmit,
@@ -219,19 +222,24 @@ function CloudNodeRow({
     (part) => part !== '',
   )
   return (
-    <li className="m-list__row m-nodes__row" data-cloud-node={node.name}>
-      <span className="m-list__main m-stack m-nodes__tight">
+    <div className="m-list__row m-nodes__row" data-cloud-node={node.name}>
+      <span className="m-list__main m-stack m-nodes__tight m-nodes__pool">
         <span className="m-row">
           <span className="m-t-mono m-nodes__name">{node.name}</span>
-          <StatusPill status={node.state} quiet />
+          <StatePill status={node.state} quiet />
         </span>
-        <span className="m-list__sub m-t-mono-sm">
-          {machineLine(node, kind)}
-        </span>
-        <UpdatingNotice machine={node} />
-        <MachineError machine={node} />
-        <SubmitError submit={reconcile} />
-        <SubmitError submit={remove} />
+        <SwapText
+          text={machineLine(node, kind)}
+          className="m-list__sub m-t-mono-sm"
+        />
+        <Reveal open={node.state === 'updating' && node.version != null}>
+          <UpdatingNotice machine={node} />
+        </Reveal>
+        <Reveal open={node.error != null}>
+          <MachineError machine={node} />
+        </Reveal>
+        <RevealedSubmitError submit={reconcile} />
+        <RevealedSubmitError submit={remove} />
       </span>
       {canChange && (
         <span className="m-list__end">
@@ -295,7 +303,35 @@ function CloudNodeRow({
           />
         </span>
       )}
-    </li>
+    </div>
+  )
+}
+
+/** The cloud nodes' rows, each growing in as it is made and collapsing as it goes. */
+function CloudNodeRows({
+  nodes,
+  canChange,
+  onChanged,
+}: {
+  nodes: CloudMachine[]
+  canChange: boolean
+  onChanged: () => void
+}): JSX.Element {
+  const rows = useLeaving(nodes, (node) => node.name)
+  return (
+    <ul className="m-list m-nodes__rows">
+      {rows.map(({ key, item, present, onClosed }) => (
+        <li key={key}>
+          <Reveal open={present} onClosed={onClosed}>
+            <CloudNodeRow
+              node={item}
+              canChange={canChange}
+              onChanged={onChanged}
+            />
+          </Reveal>
+        </li>
+      ))}
+    </ul>
   )
 }
 
@@ -310,63 +346,70 @@ export function CloudNodesCard({
   accounts: CloudAccountView[]
   canChange: boolean
   onChanged: () => void
-}): JSX.Element | null {
+}): JSX.Element {
   const [creating, setCreating] = useState<string | undefined>()
   const ocean = canChange ? digitalOcean(accounts) : []
-  if (read.data != null && read.data.length === 0 && ocean.length === 0)
-    return null
+  const empty = read.data?.length === 0
+  const state = empty ? 'empty' : readState(read)
   return (
-    <section className="m-card" aria-labelledby="nodes-cloud-title">
-      <header className="m-card__header">
-        <div className="m-card__title">
-          <Icon name="dns" />
-          <h2 className="m-t-title3" id="nodes-cloud-title">
-            Cloud nodes
-          </h2>
-        </div>
-        {ocean.length > 0 && (
-          <div className="m-btngroup">
-            {ocean.map((account) => (
-              <Button
-                key={account.id}
-                variant="tinted"
-                size="sm"
-                icon="add"
-                aria-haspopup="dialog"
-                onClick={() => setCreating(account.id)}
-              >
-                Create a node on {account.name}
-              </Button>
-            ))}
-          </div>
-        )}
-      </header>
-      {read.data == null ? (
-        read.error != null ? (
-          <CardError
-            what="The cloud nodes"
-            message={read.error.message}
-            retry={read.reload}
-          />
-        ) : (
-          <CardLoading label="Loading the cloud nodes" />
-        )
-      ) : read.data.length === 0 ? (
-        <EmptyState icon="dns" title="None yet.">
-          A DigitalOcean machine that stays a worker until you remove it.
-        </EmptyState>
-      ) : (
-        <ul className="m-list">
-          {read.data.map((node) => (
-            <CloudNodeRow
-              key={node.name}
-              node={node}
-              canChange={canChange}
-              onChanged={onChanged}
-            />
-          ))}
-        </ul>
-      )}
+    <>
+      <Reveal open={!empty || ocean.length > 0} unclipped>
+        <section className="m-card" aria-labelledby="nodes-cloud-title">
+          <header className="m-card__header">
+            <div className="m-card__title">
+              <Icon name="dns" />
+              <h2 className="m-t-title3" id="nodes-cloud-title">
+                Cloud nodes
+              </h2>
+            </div>
+            <KeyedGroup
+              id={ocean.map((account) => account.id).join(' ')}
+              className="m-btngroup"
+            >
+              {ocean.map((account) => (
+                <Button
+                  key={account.id}
+                  variant="tinted"
+                  size="sm"
+                  icon="add"
+                  data-action={account.id}
+                  aria-haspopup="dialog"
+                  onClick={() => setCreating(account.id)}
+                >
+                  Create a node on {account.name}
+                </Button>
+              ))}
+            </KeyedGroup>
+          </header>
+          <Resize>
+            <div key={state} className="m-swap">
+              {state === 'loading' && (
+                <CardLoading label="Loading the cloud nodes" />
+              )}
+              {state === 'failed' && (
+                <CardError
+                  what="The cloud nodes"
+                  message={read.error?.message ?? ''}
+                  retry={read.reload}
+                />
+              )}
+              {state === 'empty' && (
+                <EmptyState icon="dns" title="None yet.">
+                  A DigitalOcean machine that stays a worker until you remove
+                  it.
+                </EmptyState>
+              )}
+              {state === 'read' && (
+                <CloudNodeRows
+                  nodes={read.data ?? []}
+                  canChange={canChange}
+                  onChanged={onChanged}
+                />
+              )}
+            </div>
+          </Resize>
+        </section>
+      </Reveal>
       {ocean.map((account) => (
         <CreateNodeSheet
           key={account.id}
@@ -376,6 +419,6 @@ export function CloudNodesCard({
           onCreated={onChanged}
         />
       ))}
-    </section>
+    </>
   )
 }

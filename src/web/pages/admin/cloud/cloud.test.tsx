@@ -16,7 +16,21 @@ import {
   sessionWithout,
   text,
 } from '../../../test/admin.js'
+import {
+  collapses,
+  doAccount as clusterAccount,
+  macPool,
+  openCloud,
+  openCloudWithout,
+  PATHS,
+  pending,
+  pool,
+  proxmoxHost,
+  revealOf,
+  swaps,
+} from '../../../test/nodes.js'
 import { until } from '../../../test/render.js'
+import { poolsPoll } from '../nodes/pools.js'
 import { checkStatus, checkWords, credit, KEY_HELP, lastFour } from './Cloud.js'
 
 afterEach(() => cleanup())
@@ -34,6 +48,16 @@ const failing = (
     adminKeyed: false,
     check: { state, checkedAt: NOW - 3 * 3_600_000, message },
   })
+
+/** A DigitalOcean check that found it well, `ago` milliseconds back. */
+const checked = (
+  ago: number,
+  dropletLimit = 10,
+): CloudAccountView['check'] => ({
+  state: 'ok',
+  checkedAt: Date.now() - ago,
+  digitalocean: { email: 'ops@example.test', dropletLimit, status: 'active' },
+})
 
 const card = (name: string): HTMLElement => screen.getByRole('region', { name })
 
@@ -53,7 +77,7 @@ describe('Cloud', () => {
     await heading('Cloud')
     assert.equal(crumbs().at(-1), 'Cloud')
     screen.getByText(
-      'The provider accounts cloud pools, hosts and Device Farm phones run in.',
+      'The accounts Mason runs machines in, the pools it makes in each, and what they cost.',
     )
     const main = await screen.findByRole('region', { name: 'DigitalOcean' })
     assert.match(text(main), /DigitalOcean · do-main/)
@@ -143,10 +167,14 @@ describe('Cloud', () => {
     const failed = openAdmin('/cloud', {
       [ACCOUNTS]: { status: 500, body: { error: 'Database locked' } },
     })
-    await screen.findByText('The cloud accounts could not be read')
+    const title = await screen.findByText(
+      'The cloud accounts could not be read',
+    )
     screen.getByText('Database locked')
     failed.node.set(ACCOUNTS, [doAccount()])
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(
+      within(title.closest('section')!).getByRole('button', { name: 'Retry' }),
+    )
     await screen.findByRole('region', { name: 'DigitalOcean' })
     assert.ok(app.node.requests.includes(`GET ${ACCOUNTS}`))
   })
@@ -196,6 +224,277 @@ describe('Cloud', () => {
       within(updated).getByRole('button', { name: 'Check Account do-main' }),
     )
     await within(updated).findByText('No such cloud account')
+  })
+
+  it('U14 an account’s card has its actions at its header’s end, then its facts, Pools and spend; AWS has no Pools part', async () => {
+    openCloud({
+      [ACCOUNTS]: [
+        clusterAccount(),
+        clusterAccount({ id: 'df', name: 'Amazon', provider: 'aws' }),
+      ],
+      [PATHS.budget]: {
+        monthly: 200,
+        spent: 5,
+        byAccount: {
+          df: {
+            total: 5,
+            categories: {
+              deviceFarm: {
+                dollars: 5,
+                items: [{ name: 'Phone sessions', dollars: 5 }],
+              },
+            },
+          },
+        },
+      },
+    })
+    const main = await screen.findByRole('region', { name: 'DigitalOcean' })
+    await within(main).findByText('linux-cloud')
+    await within(main).findByText('Cloud spend this month')
+    const buttons = main.querySelectorAll('header .m-btngroup button')
+    assert.deepEqual(
+      [...buttons].map((button) => button.getAttribute('aria-label')),
+      [
+        'Check DigitalOcean',
+        'Replace the key of DigitalOcean',
+        'Remove DigitalOcean',
+      ],
+    )
+    assert.match(
+      text(main),
+      /Not checked yet\..*Pools.*linux-cloud.*Cloud spend this month/,
+    )
+    const amazon = card('Amazon')
+    await within(amazon).findByText('Cloud spend this month')
+    assert.equal(within(amazon).queryByRole('heading', { name: 'Pools' }), null)
+  })
+
+  it('U14 an account added shows at once with its Pools part, and one removed collapses; the first replaces the empty card', async () => {
+    openCloud({
+      [ACCOUNTS]: [],
+      [PATHS.pools]: [],
+      [`POST ${ACCOUNTS}`]: { status: 201, body: clusterAccount() },
+      [`DELETE ${ACCOUNTS}/do-main`]: { status: 200, body: {} },
+    })
+    const empty = await screen.findByText('No cloud accounts yet.')
+    const add = async (): Promise<HTMLElement> => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add account' }))
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Add a cloud account',
+      })
+      for (const [label, value] of [
+        ['Name', 'DigitalOcean'],
+        ['API key', 'dop_v1_example'],
+      ] as const)
+        fireEvent.change(within(sheet).getByLabelText(label), {
+          target: { value },
+        })
+      fireEvent.click(
+        within(sheet).getByRole('button', { name: 'Add account' }),
+      )
+      return await screen.findByRole('region', { name: 'DigitalOcean' })
+    }
+    const emptyCard = revealOf(empty)
+    assert(emptyCard.matches('.m-grow--unclipped'))
+    let added: HTMLElement | undefined
+    await collapses(
+      emptyCard,
+      () => void add().then((region) => (added = region)),
+      () => screen.queryByText('No cloud accounts yet.') == null,
+    )
+    await until(() => added != null, 'the card')
+    within(added!).getByText('No pools yet.')
+    within(added!).getByRole('button', { name: 'Add a pool on DigitalOcean' })
+    const reveal = revealOf(added!)
+    assert(reveal.matches('.m-grow--unclipped'))
+    await until(() => reveal.hasAttribute('data-open'), 'the card grown in')
+    await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+    fireEvent.click(
+      within(added!).getByRole('button', { name: 'Remove DigitalOcean' }),
+    )
+    const alert = await screen.findByRole('alertdialog')
+    await collapses(
+      reveal,
+      () =>
+        void fireEvent.click(
+          within(alert).getByRole('button', { name: 'Remove' }),
+        ),
+      () => screen.queryByRole('region', { name: 'DigitalOcean' }) == null,
+    )
+    await screen.findByText('No cloud accounts yet.')
+  })
+
+  it('U14 the accounts show while the pools, the budget and the VM hosts still load, and with each failing alone', async () => {
+    openCloud({
+      [PATHS.pools]: pending,
+      [PATHS.budget]: pending,
+      [PATHS.vmHosts]: pending,
+    })
+    const main = await screen.findByRole('region', { name: 'DigitalOcean' })
+    within(main).getByLabelText('Loading the pools')
+    screen.getByLabelText('Loading the budget')
+    screen.getByLabelText('Loading the VM hosts')
+    for (const [path, what] of [
+      [PATHS.pools, 'The pools'],
+      [PATHS.budget, 'The budget'],
+      [PATHS.vmHosts, 'The VM hosts'],
+    ] as const) {
+      cleanup()
+      const app = openCloud({
+        [path]: { status: 500, body: { error: 'Down' } },
+      })
+      const [error] = await screen.findAllByText(
+        new RegExp(`${what} could not be read: Down`),
+      )
+      assert(swaps(error!) || path === PATHS.budget)
+      within(card('DigitalOcean')).getByText('Not checked yet.')
+      // The others are read.
+      if (path !== PATHS.pools)
+        within(card('DigitalOcean')).getByText('linux-cloud')
+      if (path !== PATHS.budget) screen.getByText('Monthly budget: $200.')
+      app.node.set(path, path === PATHS.budget ? { monthly: 90 } : [])
+      for (const retry of screen.getAllByRole('button', { name: 'Retry' }))
+        fireEvent.click(retry)
+      await until(
+        () =>
+          screen.queryAllByText(new RegExp(`${what} could not`)).length === 0,
+        'read again',
+      )
+    }
+  })
+
+  it('U14 a VM host’s card links to Nodes and says it costs nothing; a pool’s link to its test VMs comes and goes with its label', async () => {
+    const saved = poolsPoll.ms
+    poolsPoll.ms = 30
+    try {
+      const app = openCloud({
+        [PATHS.vmHosts]: [proxmoxHost()],
+        [PATHS.pools]: [
+          pool({ labels: ['builder', 'tester'] }),
+          macPool({ labels: ['builder'] }),
+        ],
+      })
+      const host = await screen.findByRole('region', { name: 'lanpve2' })
+      assert.equal(
+        within(host)
+          .getByRole('link', { name: 'View node' })
+          .getAttribute('href'),
+        '/nodes',
+      )
+      within(host).getByText('Proxmox host')
+      within(host).getByText(
+        'No cloud spend. Machines here run on your own hardware.',
+      )
+      assert.ok(host.querySelector('header.m-nodes__nodehead .m-glyphbox'))
+      const link = await screen.findByRole('link', {
+        name: 'View its test VMs',
+      })
+      assert.equal(link.getAttribute('href'), '/test-devices?tab=vms')
+      assert.equal(
+        link.closest<HTMLElement>('[data-pool]')!.dataset.pool,
+        'linux-cloud',
+      )
+      // Another pool serves tests, so the pools are still read again.
+      await collapses(
+        revealOf(link),
+        () =>
+          app.node.set(PATHS.pools, [
+            pool({ labels: ['builder'] }),
+            macPool({ labels: ['builder'], testMachines: 1 }),
+          ]),
+        () => screen.queryByRole('link', { name: 'View its test VMs' }) == null,
+      )
+      // Its host gone from the list, its pools stay in a card of their own.
+      cleanup()
+      openCloudWithout(['testMachines.lease'], {
+        [PATHS.pools]: [pool({ labels: ['tester'] })],
+      })
+      await screen.findByText('linux-cloud')
+      assert.equal(
+        screen.queryByRole('link', { name: 'View its test VMs' }),
+        null,
+      )
+    } finally {
+      poolsPoll.ms = saved
+    }
+  })
+
+  it('U14 a pools answer renders no account’s facts again', async () => {
+    const saved = poolsPoll.ms
+    poolsPoll.ms = 30
+    const clock = Date.now
+    try {
+      const app = openCloud({
+        [ACCOUNTS]: [clusterAccount({ check: checked(5 * 60_000) })],
+        [PATHS.pools]: [pool({ labels: ['tester'] })],
+      })
+      const main = await screen.findByRole('region', { name: 'DigitalOcean' })
+      await within(main).findByText('linux-cloud')
+      within(main).getByText('5m ago')
+      // A facts render from here on would say another time.
+      Date.now = (): number => clock() + 3 * 3_600_000
+      app.node.set(PATHS.pools, [
+        pool({ labels: ['tester'], name: 'linux-next' }),
+      ])
+      await within(main).findByText('linux-next')
+      within(main).getByText('5m ago')
+    } finally {
+      Date.now = clock
+      poolsPoll.ms = saved
+    }
+  })
+
+  it('U14 a check’s new status, facts and failure ease: the pill in a width Resize, the facts in a keyed swap, errors in a Reveal', async () => {
+    const key = `POST ${ACCOUNTS}/do-main/check`
+    const app = openCloud({
+      [ACCOUNTS]: [clusterAccount()],
+      [key]: { status: 200, body: clusterAccount({ check: checked(0) }) },
+      [`DELETE ${ACCOUNTS}/do-main`]: {
+        status: 409,
+        body: { error: 'The pool linux-cloud uses it' },
+      },
+    })
+    const main = await screen.findByRole('region', { name: 'DigitalOcean' })
+    const pill = main.querySelector('header .m-resize--width')!
+    const swap = within(main).getByText('Not checked yet.').parentElement!
+    assert(swap.matches('.m-resize > .m-swap'))
+    const check = within(main).getByRole('button', {
+      name: 'Check DigitalOcean',
+    })
+    fireEvent.click(check)
+    await within(pill as HTMLElement).findByText('OK')
+    assert(pill.firstElementChild!.matches('.m-arrive'))
+    assert(!swap.isConnected, 'other facts replaced them')
+    // Figures alone fade in their place, in the same facts.
+    const facts = within(main).getByText('Droplet limit').closest('.m-swap')!
+    app.node.set(key, {
+      status: 200,
+      body: clusterAccount({ check: checked(0, 25) }),
+    })
+    fireEvent.click(check)
+    const figure = await within(main).findByText('25')
+    assert(figure.matches('.m-resize--width > .m-arrive'))
+    assert(facts.contains(figure))
+    app.node.set(key, { status: 502, body: { error: 'No answer' } })
+    fireEvent.click(check)
+    assert(
+      revealOf(await within(main).findByText('No answer')).hasAttribute(
+        'data-open',
+      ),
+    )
+    // The master refuses to remove an account a pool uses; the card says so.
+    fireEvent.click(
+      within(main).getByRole('button', { name: 'Remove DigitalOcean' }),
+    )
+    fireEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Remove',
+      }),
+    )
+    const refused = await within(main).findByText(
+      'The pool linux-cloud uses it',
+    )
+    assert(revealOf(refused).hasAttribute('data-open'))
   })
 
   it('replaces a key in a form sheet: required, a refusal kept in the sheet, then the card updated', async () => {

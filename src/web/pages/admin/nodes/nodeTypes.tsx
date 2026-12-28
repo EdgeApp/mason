@@ -1,12 +1,13 @@
-// The Nodes page's aside (screen-09-nodes): each node type by name, with
+// The Nodes page's Node types card: each node type by name, with
 // what it installs in a few words, and a link to edit them in Settings.
 import type { JSX } from 'react'
 import { Link } from 'react-router'
 import type { NodeTypeSoftware } from '../../../../shared/api/nodes.js'
 import type { Resource } from '../../../hooks/useResource.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
+import { Resize } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
-import { CardError, CardLoading } from './parts.js'
+import { CardError, CardLoading, readState } from './parts.js'
 
 /** `3 Homebrew packages`: a count of a list, none when empty. */
 const counted = (items: unknown[], word: string): string[] =>
@@ -49,6 +50,8 @@ export function NodeTypesCard({
   read: Resource<Record<string, NodeTypeSoftware>>
 }): JSX.Element {
   const types = Object.entries(read.data ?? {})
+  const state =
+    read.data != null && types.length === 0 ? 'empty' : readState(read)
   return (
     <section className="m-card" aria-labelledby="nodes-types-title">
       <header className="m-card__header">
@@ -62,30 +65,34 @@ export function NodeTypesCard({
           Edit in Settings
         </Link>
       </header>
-      {read.data == null ? (
-        read.error != null ? (
-          <CardError
-            what="The node types"
-            message={read.error.message}
-            retry={read.reload}
-          />
-        ) : (
-          <CardLoading label="Loading the node types" />
-        )
-      ) : types.length === 0 ? (
-        <EmptyState icon="tune" title="None yet." />
-      ) : (
-        <ul className="m-list">
-          {types.map(([name, software]) => (
-            <li key={name} className="m-list__row">
-              <span className="m-list__main">
-                <span className="m-t-mono m-nodes__name">{name}</span>
-                <span className="m-list__sub">{nodeTypeSummary(software)}</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      <Resize>
+        <div key={state} className="m-swap">
+          {state === 'failed' ? (
+            <CardError
+              what="The node types"
+              message={read.error?.message ?? ''}
+              retry={read.reload}
+            />
+          ) : state === 'loading' ? (
+            <CardLoading label="Loading the node types" />
+          ) : state === 'empty' ? (
+            <EmptyState icon="tune" title="None yet." />
+          ) : (
+            <ul className="m-list">
+              {types.map(([name, software]) => (
+                <li key={name} className="m-list__row">
+                  <span className="m-list__main">
+                    <span className="m-t-mono m-nodes__name">{name}</span>
+                    <span className="m-list__sub">
+                      {nodeTypeSummary(software)}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Resize>
     </section>
   )
 }

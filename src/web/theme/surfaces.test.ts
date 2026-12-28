@@ -520,6 +520,7 @@ const NARROW_MEDIA = '@media (max-width: 46.49em)'
 /** The parents whose gap a Reveal takes inside its collapsing area. */
 const GAP_PARENTS = [
   '.m-stack',
+  '.m-swap',
   '.m-form',
   '.m-fieldset',
   '.m-field',
@@ -671,6 +672,34 @@ describe('Motion pieces', () => {
         )
       }
     }
+  })
+
+  it('takes no press on a Reveal’s own boxes, which may lie over a neighbour, only on its content', () => {
+    assert.equal(value('.m-grow', 'pointer-events'), 'none')
+    // No weight, so content that takes no press of its own still takes none.
+    assert.equal(value(':where(.m-grow__pad > *)', 'pointer-events'), 'auto')
+  })
+
+  it('wraps a long name anywhere, over its title’s own style, and keeps a card in a Reveal as wide as its column', () => {
+    assert.equal(value('.m-wrap-any', 'overflow-wrap'), 'anywhere')
+    assert.equal(
+      declared(
+        ':where(.m-t-title1, .m-t-title2, .m-t-title3, .m-t-headline)',
+        'overflow-wrap',
+      ),
+      'break-word',
+    )
+    assert.equal(
+      declared(
+        '.m-t-title1, .m-t-title2, .m-t-title3, .m-t-headline',
+        'overflow-wrap',
+      ),
+      undefined,
+    )
+    assert.equal(
+      value('.m-grow--unclipped', 'grid-template-columns'),
+      'minmax(0, 1fr)',
+    )
   })
 
   it('takes a Reveal’s parent gap inside its collapsing area, on its end side when first, none when alone', () => {
@@ -993,6 +1022,12 @@ describe('The Devices tab’s table and cards', () => {
       value('.m-grow--reach > .m-grow__clip', 'transition'),
       `padding ${motion}, margin ${motion}`,
     )
+  })
+
+  it('scrolls a refused save’s error into view with its focus ring and the sheet’s end padding', () => {
+    const error = '.m-grow--reach .m-field__error[tabindex]'
+    assert.equal(value(error, 'scroll-margin'), '4px 0 var(--m-space-6)')
+    assert.equal(value('.m-formsheet__body', 'padding'), 'var(--m-space-6)')
   })
 
   it('closes a row’s padding and divider with its cells, and holds the padding through a Reduce Motion fade', () => {

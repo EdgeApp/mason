@@ -1,19 +1,14 @@
-// Nodes, on the master for managers and administrators (screen-09-nodes,
-// screen-09b-nodes-host): the paired nodes with their checklists and Edit,
-// Pair a node (a worker, or a UDM conditioner by its `masonudm1:` key), the
-// UDM conditioners, the cloud nodes and pools in the main column; the host in
-// every state, its storage and the node types in the aside. Pairing and
-// editing need `nodes.change`; the host's making, reconciling and removal
-// `hosts.change` (administrators); cloud nodes, pools and the host's Space
-// `settings.change`. Every card loads, fails and empties on its own. The
-// pools card reads its own pools (`useBrowserPools`), again every 5 s while
-// one is a browser pool, so their answers re-render that card alone.
-import { useState, type ComponentProps, type JSX } from 'react'
-import {
-  asCloudBudget,
-  CLOUD_BUDGET_PATH,
-  NODES_PATH,
-} from '../../../../shared/api/admin.js'
+// Nodes, on the master for managers and administrators, in one column: the
+// paired nodes with their checklists and Edit, Pair a node (a worker, or a
+// UDM conditioner by its `masonudm1:` key), the UDM conditioners, the
+// permanent cloud nodes, the node types, then the host in every state and
+// where it stores builds. Pairing and editing need `nodes.change`; the
+// host's making, reconciling and removal `hosts.change` (administrators);
+// cloud nodes and the host's storage `settings.change`. Every card loads,
+// fails and empties on its own, and whatever changes its height eases, as
+// the cards below it move with it. Pools are on the Cloud page.
+import { useState, type JSX } from 'react'
+import { NODES_PATH } from '../../../../shared/api/admin.js'
 import {
   asConditionerViews,
   CONDITIONERS_PATH,
@@ -38,40 +33,20 @@ import type { Permission } from '../../../../shared/permissions.js'
 import { useResource } from '../../../hooks/useResource.js'
 import { Page } from '../../../layout/Page.js'
 import { useShell } from '../../../layout/ShellContext.js'
+import { useInvalidations } from '../../../live/LiveProvider.js'
 import { Button } from '../../../ui/Button.js'
+import { StorageCard } from '../storage.js'
 import { CloudNodesCard } from './cloudNodes.js'
 import { ConditionersSection } from './conditioners.js'
-import { HostCard } from './host.js'
+import { HostCard, hostStateOf } from './host.js'
 import { EditNodeSheet, NodeList, PairNodeSheet } from './nodeCards.js'
 import { NodeTypesCard } from './nodeTypes.js'
 import type { Allowed } from './parts.js'
-import { PoolsCard, useBrowserPools } from './pools.js'
-import { asVmHostViews, VM_HOSTS_PATH } from '../../../../shared/api/vmHosts.js'
-
-/**
- * The pools card with its own pools read: a pools answer (each status
- * change, each browser pool poll) re-renders this card, not the page.
- */
-function PoolsSection(
-  props: Omit<ComponentProps<typeof PoolsCard>, 'read' | 'onChanged'>,
-): JSX.Element {
-  const pools = useBrowserPools()
-  const { budget } = props
-  return (
-    <PoolsCard
-      {...props}
-      read={pools}
-      onChanged={() => {
-        pools.reload()
-        budget.reload()
-      }}
-    />
-  )
-}
 
 /** `/nodes`, the master only. */
 export function NodesPage(): JSX.Element {
   const { session } = useShell()
+  const invalidations = useInvalidations()
   const may = (permission: Permission): boolean =>
     session.permissions.includes(permission)
   const allowed: Allowed = {
@@ -85,9 +60,7 @@ export function NodesPage(): JSX.Element {
   const conditioners = useResource(CONDITIONERS_PATH, asConditionerViews)
   const hosts = useResource(CLOUD_HOSTS_PATH, asCloudMachines)
   const cloudNodes = useResource(CLOUD_NODES_PATH, asCloudMachines)
-  const budget = useResource(CLOUD_BUDGET_PATH, asCloudBudget)
   const accounts = useResource(CLOUD_ACCOUNTS_PATH, asCloudAccountViews)
-  const vmHosts = useResource(VM_HOSTS_PATH, asVmHostViews)
   const types = useResource(NODE_TYPES_PATH, asNodeTypes)
   const origin = useResource(HOST_SETTINGS_PATH, asHostSettings)
   const node = useResource(NODE_PATH, asNodeInfo)
@@ -95,17 +68,24 @@ export function NodesPage(): JSX.Element {
   const [editing, setEditing] = useState<NodeCard | undefined>()
   const release = node.data?.release
   const hostNode = nodes.data?.find((entry) => entry.role === 'host')
-  /** The host changed: it, its origin, the nodes and the storage. */
-  const hostChanged = (): void => {
+  // The Host card says when a later read fails; the storage under it stays.
+  const hostState = hostStateOf(hosts, origin, hostNode)
+  const hostFailed = hosts.error ?? origin.error
+  const readHost = (): void => {
     hosts.reload()
     origin.reload()
+  }
+  /** The host changed: it, its origin, the nodes and where it stores builds. */
+  const hostChanged = (): void => {
+    readHost()
     nodes.reload()
+    invalidations.invalidate('storage')
   }
   return (
     <Page
       crumbs={[{ label: 'Nodes' }]}
       title="Nodes"
-      description="Workers and the host, their software, and what each still needs from a person."
+      description="The computers connected to this master, and the host."
       actions={
         allowed.nodes && (
           <Button
@@ -119,49 +99,51 @@ export function NodesPage(): JSX.Element {
         )
       }
     >
-      <div className="m-split">
-        <div className="m-stack m-stack--lg">
-          <NodeList
-            read={nodes}
-            canChange={allowed.nodes}
-            onPair={() => setPairing(true)}
-            onEdit={setEditing}
-          />
-          <ConditionersSection
-            read={conditioners}
-            canChange={allowed.nodes}
-            onChanged={conditioners.reload}
-          />
-          <CloudNodesCard
-            read={cloudNodes}
-            accounts={accounts.data ?? []}
-            canChange={allowed.settings}
-            onChanged={() => {
-              cloudNodes.reload()
-              nodes.reload()
+      <div className="m-stack m-stack--lg">
+        <NodeList
+          read={nodes}
+          canChange={allowed.nodes}
+          onPair={() => setPairing(true)}
+          onEdit={setEditing}
+        />
+        <ConditionersSection
+          read={conditioners}
+          canChange={allowed.nodes}
+          onChanged={conditioners.reload}
+        />
+        <CloudNodesCard
+          read={cloudNodes}
+          accounts={accounts.data ?? []}
+          canChange={allowed.settings}
+          onChanged={() => {
+            cloudNodes.reload()
+            nodes.reload()
+          }}
+        />
+        <NodeTypesCard read={types} />
+        <HostCard
+          state={hostFailed == null ? hostState : 'failed'}
+          hosts={hosts}
+          origin={origin}
+          hostNode={hostNode}
+          accounts={accounts}
+          allowed={allowed}
+          release={release}
+          onChanged={hostChanged}
+          retry={readHost}
+        />
+        {allowed.settings && (
+          <StorageCard
+            host={{
+              state:
+                hostState === 'cloud' || hostState === 'hand'
+                  ? 'here'
+                  : hostState,
+              message: hostFailed?.message,
+              retry: readHost,
             }}
           />
-          <PoolsSection
-            budget={budget}
-            accounts={accounts}
-            vmHosts={vmHosts}
-            canChange={allowed.settings}
-            canSetUp={allowed.nodes}
-            onHostsChanged={vmHosts.reload}
-          />
-        </div>
-        <aside className="m-stack" aria-label="Host and node types">
-          <HostCard
-            hosts={hosts}
-            origin={origin}
-            hostNode={hostNode}
-            accounts={accounts}
-            allowed={allowed}
-            release={release}
-            onChanged={hostChanged}
-          />
-          <NodeTypesCard read={types} />
-        </aside>
+        )}
       </div>
       {allowed.nodes && (
         <>

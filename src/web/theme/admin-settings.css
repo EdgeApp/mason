@@ -1,6 +1,7 @@
 /* settings pages (DESIGN-LANGUAGE.md §14), on tokens only: the section
    index's cards, the GitHub choice, the Apple forms, signing rows, sign-in
-   callbacks, and the Storage card (Settings, and compact on Nodes). */
+   callbacks, and the Storage card (Settings' Storage, and the Nodes page's
+   Host storage). */
 .m-settings__card {
   scroll-margin-top: calc(var(--m-topbar-height) + var(--m-space-5));
 }
@@ -105,20 +106,105 @@
 .m-storage__intro {
   padding-bottom: 0;
 }
-.m-storage--compact {
-  display: flex;
-  flex-direction: column;
-  gap: var(--m-space-3);
+/* The locations table: fixed columns, so nothing moves sideways as new
+   builds move to another place or a Space goes. */
+.m-storage__table {
+  table-layout: fixed;
 }
-.m-storage--compact .m-card__body {
-  padding-left: 0;
-  padding-right: 0;
+.m-storage__usecol {
+  width: 12rem;
 }
-.m-storage__head h3 {
-  margin: 0;
+.m-storage__filescol {
+  width: 5rem;
+}
+.m-storage__sizecol {
+  width: 6rem;
+}
+.m-storage__actionscol {
+  width: 9.25rem;
+}
+/* As high as the button, so a row keeps its height when it takes new builds. */
+.m-storage__use {
   display: flex;
   align-items: center;
-  gap: var(--m-space-2);
+  min-height: var(--m-control-sm);
+}
+@media (pointer: coarse) {
+  .m-storage__use {
+    min-height: var(--m-target-min);
+  }
+}
+.m-storage__label {
+  display: none;
+}
+/* Below the table's columns each place is a card of labelled cells. All of a
+   card's space is inside its cells, whose Reveals close, so one that leaves
+   closes to nothing; the third column holds the button and never changes. */
+@container table (max-width: 41.99rem) {
+  .m-storage__table,
+  .m-storage__table tbody,
+  .m-storage__table td {
+    display: block;
+  }
+  /* A cell's Reveal reaches past it for a focus ring, which must not make the
+     table scroll. */
+  .m-storage__table {
+    overflow: clip;
+  }
+  .m-storage__table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+  .m-storage__table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 8rem;
+    align-items: start;
+  }
+  .m-storage__table .m-growrow > td {
+    padding: 0;
+    border: 0;
+    text-align: left;
+    min-width: 0;
+  }
+  .m-storage__cell {
+    padding: 0 var(--m-space-4) var(--m-space-4) var(--m-space-5);
+  }
+  .m-storage__label {
+    display: block;
+    margin-bottom: 2px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--m-text-tertiary);
+  }
+  .m-storage__table .m-storage__place {
+    grid-column: 1 / 3;
+  }
+  .m-storage__table .m-storage__actions {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .m-storage__place .m-storage__cell,
+  .m-storage__actions .m-storage__cell {
+    padding-top: var(--m-space-4);
+  }
+  .m-storage__actions .m-storage__cell {
+    padding-left: 0;
+    padding-right: var(--m-space-5);
+  }
+  .m-storage__table tr + tr .m-storage__place,
+  .m-storage__table tr + tr .m-storage__actions {
+    box-shadow: inset 0 1px 0 var(--m-border-subtle);
+  }
+}
+@container table (max-width: 29.99rem) {
+  .m-storage__table
+    .m-growrow
+    > td:not(.m-storage__place, .m-storage__actions) {
+    grid-column: 1 / -1;
+  }
 }
 
 /* API keys: Limit permissions' areas, each a short column of checkboxes. */

@@ -1,11 +1,15 @@
-// Cloud, on the master (screen-11-cloud): one card per provider account
-// with its last check as the master stored it (the page never asks the
-// provider on load), and whether an administrator keyed a DigitalOcean
-// account, which a host needs. An AWS account shows its access key id's
-// last four characters, its region and its Device Farm project. Check asks again and shows what it found;
-// managers replace a key or add an account in a form sheet, and remove an
-// account after a confirm (tier 2). A key is write-only once stored.
+// Cloud, on the master: the month's budget, then a card per provider account
+// and per VM host with its pools and what it spent (`CloudProviders`). An
+// account's card has its last check as the master stored it (the page never
+// asks the provider on load), and whether an administrator keyed a
+// DigitalOcean account, which a host needs; an AWS account shows its access
+// key id's last four characters, its region and its Device Farm project.
+// Check asks again and shows what it found; managers replace a key or add
+// an account in a form sheet, and remove an account after a confirm (tier
+// 2). A key is write-only once stored.
 import {
+  memo,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -27,6 +31,7 @@ import {
   type CloudProviderName,
 } from '../../../../shared/api/cloud.js'
 import { relativeTime } from '../../../../shared/format.js'
+import type { Permission } from '../../../../shared/permissions.js'
 import { useApi } from '../../../api/context.js'
 import { useResource } from '../../../hooks/useResource.js'
 import { Page } from '../../../layout/Page.js'
@@ -34,13 +39,13 @@ import { useShell } from '../../../layout/ShellContext.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
-import { EmptyState } from '../../../ui/EmptyState.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
+import { Resize, Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { Sheet } from '../../../ui/Sheet.js'
-import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
-import { Failed, Loading } from '../../projects/project.js'
+import { Shifting, StatePill } from '../nodes/parts.js'
+import { CloudProviders } from '../nodes/pools.js'
 
 export const PROVIDERS: Record<CloudProviderName, string> = {
   digitalocean: 'DigitalOcean',
@@ -88,10 +93,8 @@ export const credit = (dollars: number, seconds: number): string =>
 /** What the last check found: the provider's facts, or why it failed. */
 function CheckState({
   check,
-  now,
 }: {
   check: CloudAccountCheck | undefined
-  now: number
 }): JSX.Element {
   if (check == null)
     return <p className="m-t-callout m-cloud__line">Not checked yet.</p>
@@ -99,7 +102,7 @@ function CheckState({
     <span className="m-t-subhead m-tertiary">
       Checked{' '}
       <time dateTime={new Date(check.checkedAt).toISOString()}>
-        {relativeTime(check.checkedAt, now)}
+        <Shifting value={relativeTime(check.checkedAt, Date.now())} />
       </time>
     </span>
   )
@@ -119,7 +122,9 @@ function CheckState({
           <dt>Account</dt>
           <dd>{check.digitalocean.email}</dd>
           <dt>Droplet limit</dt>
-          <dd className="m-num">{check.digitalocean.dropletLimit}</dd>
+          <dd className="m-num">
+            <Shifting value={check.digitalocean.dropletLimit} />
+          </dd>
           <dt>Status</dt>
           <dd>{check.digitalocean.status}</dd>
         </dl>
@@ -130,17 +135,13 @@ function CheckState({
             <>
               <dt>Trial minutes</dt>
               <dd className="m-num">
-                {check.aws.trialMinutes.remaining} of{' '}
-                {check.aws.trialMinutes.total} left
+                <Shifting value={check.aws.trialMinutes.remaining} /> of{' '}
+                <Shifting value={check.aws.trialMinutes.total} /> left
               </dd>
             </>
           )}
           <dt>Unmetered devices</dt>
-          <dd className="m-num">
-            {Object.entries(check.aws.unmeteredDevices)
-              .map(([platform, count]) => `${count} ${platform.toLowerCase()}`)
-              .join(', ') || 'none'}
-          </dd>
+          <dd className="m-num">{unmetered(check.aws.unmeteredDevices)}</dd>
           <dt>Project</dt>
           <dd>
             {'missing' in check.aws.project
@@ -153,10 +154,14 @@ function CheckState({
         <dl className="m-kv">
           <dt>Credit</dt>
           <dd className="m-num">
-            {credit(check.nomac.credit, check.nomac.spendableSeconds)}
+            <Shifting
+              value={credit(check.nomac.credit, check.nomac.spendableSeconds)}
+            />
           </dd>
           <dt>Macs at a time</dt>
-          <dd className="m-num">{check.nomac.concurrency}</dd>
+          <dd className="m-num">
+            <Shifting value={check.nomac.concurrency} />
+          </dd>
           {check.nomac.spendingBlocked && (
             <>
               <dt>Spending</dt>
@@ -170,10 +175,36 @@ function CheckState({
   )
 }
 
-/** One account: its name, provider and id, the keying notice, its last check and its actions. */
-function AccountCard({
+/** AWS's unmetered devices: `2 android, 1 ios`. */
+const unmetered = (devices: Record<string, number>): string =>
+  Object.entries(devices)
+    .map(([platform, count]) => `${count} ${platform.toLowerCase()}`)
+    .join(', ') || 'none'
+
+/**
+ * Which facts an account's card shows, and those that are words: a change of
+ * these cross-fades the facts, where a changed figure fades in its place.
+ */
+const factsShown = ({ adminKeyed, check }: CloudAccountView): string =>
+  JSON.stringify([
+    adminKeyed,
+    check?.state,
+    check?.state === 'ok' ? undefined : check?.message,
+    check?.digitalocean?.email,
+    check?.digitalocean?.status,
+    check?.aws?.trialMinutes != null,
+    check?.aws?.project,
+    check?.aws == null ? undefined : unmetered(check.aws.unmeteredDevices),
+    check?.nomac?.spendingBlocked,
+  ])
+
+/**
+ * The top of an account's card: its name, provider and id, status and
+ * actions, then the keying notice and its last check. It renders again only
+ * for its own account, not for each answer about the pools below it.
+ */
+const AccountCard = memo(function AccountCard({
   account,
-  now,
   check,
   change,
   removeError,
@@ -184,20 +215,18 @@ function AccountCard({
   account: CloudAccountView
   /** Why the last Remove was refused. */
   removeError: string | undefined
-  now: number
   /** May ask the provider again (settings.read). */
   check: boolean
   /** May replace the key and remove the account (settings.change). */
   change: boolean
   onChanged: (account: CloudAccountView) => void
-  onReplace: () => void
-  onRemove: () => void
+  onReplace: (account: CloudAccountView) => void
+  onRemove: (account: CloudAccountView) => void
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | undefined>()
-  const titleId = useId()
   const ask = async (): Promise<void> => {
     setBusy(true)
     setFailed(undefined)
@@ -218,101 +247,105 @@ function AccountCard({
     }
   }
   return (
-    <section
-      className="m-card"
-      aria-labelledby={titleId}
-      data-account={account.id}
-    >
-      <header className="m-card__header m-cloud__head">
+    <>
+      <header
+        className="m-card__header m-nodes__nodehead m-nodes__statushead"
+        data-account={account.id}
+      >
         <span className="m-glyphbox">
           <Icon name="cloud" />
         </span>
         <div className="m-list__main">
-          <h2 className="m-t-title3" id={titleId}>
-            {account.name}
-          </h2>
+          <h2 className="m-t-title3 m-wrap-any">{account.name}</h2>
           <span className="m-t-subhead m-secondary">
             {PROVIDERS[account.provider]} ·{' '}
             <span className="m-t-mono-sm">{account.id}</span>
           </span>
         </div>
-        <StatusPill status={checkStatus(account.check)} />
-      </header>
-      <div className="m-card__body m-stack">
-        {account.provider === 'digitalocean' &&
-          (account.adminKeyed ? (
-            <p className="m-t-subhead m-secondary m-cloud__line">
-              Its key was entered by an administrator, so a host may be made in
-              it.
-            </p>
-          ) : (
-            <Banner tone="warning" title="Not keyed by an administrator">
-              No administrator entered this key, so no host is made in it until
-              one replaces it.
-            </Banner>
-          ))}
-        {account.provider === 'aws' && (
-          <dl className="m-kv">
-            <dt>Access key</dt>
-            <dd className="m-t-mono-sm">
-              {lastFour(account.accessKeyId ?? '')}
-            </dd>
-            <dt>Region</dt>
-            <dd>{account.region ?? AWS_DEFAULTS.region}</dd>
-            <dt>Device Farm project</dt>
-            <dd className="m-cloud__project">
-              {account.deviceFarmProject ?? AWS_DEFAULTS.project}
-            </dd>
-          </dl>
-        )}
-        <CheckState check={account.check} now={now} />
-        {failed != null && <FormError>{failed}</FormError>}
-        {removeError != null && <FormError>{removeError}</FormError>}
-      </div>
-      {(check || change) && (
-        <footer className="m-card__footer m-cloud__actions">
-          {check && (
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="refresh"
-              busy={busy}
-              aria-label={`Check ${account.name}`}
-              onClick={() => void ask()}
-            >
-              Check
-            </Button>
-          )}
-          {change && (
-            <>
+        <StatePill status={checkStatus(account.check)} />
+        {(check || change) && (
+          <div className="m-btngroup">
+            {check && (
               <Button
                 variant="secondary"
                 size="sm"
-                icon="key"
-                aria-haspopup="dialog"
-                aria-label={`Replace the key of ${account.name}`}
-                onClick={onReplace}
+                icon="refresh"
+                busy={busy}
+                aria-label={`Check ${account.name}`}
+                onClick={() => void ask()}
               >
-                Replace key
+                Check
               </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                icon="delete"
-                aria-haspopup="dialog"
-                aria-label={`Remove ${account.name}`}
-                className="m-cloud__remove"
-                onClick={onRemove}
-              >
-                Remove
-              </Button>
-            </>
-          )}
-        </footer>
-      )}
-    </section>
+            )}
+            {change && (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="key"
+                  aria-haspopup="dialog"
+                  aria-label={`Replace the key of ${account.name}`}
+                  onClick={() => onReplace(account)}
+                >
+                  Replace key
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  icon="delete"
+                  aria-haspopup="dialog"
+                  aria-label={`Remove ${account.name}`}
+                  onClick={() => onRemove(account)}
+                >
+                  Remove
+                </Button>
+              </>
+            )}
+          </div>
+        )}
+      </header>
+      <div className="m-card__body m-stack">
+        <Resize>
+          <div className="m-swap" key={factsShown(account)}>
+            {account.provider === 'digitalocean' &&
+              (account.adminKeyed ? (
+                <p className="m-t-subhead m-secondary m-cloud__line">
+                  Its key was entered by an administrator, so a host may be made
+                  in it.
+                </p>
+              ) : (
+                <Banner tone="warning" title="Not keyed by an administrator">
+                  No administrator entered this key, so no host is made in it
+                  until one replaces it.
+                </Banner>
+              ))}
+            {account.provider === 'aws' && (
+              <dl className="m-kv">
+                <dt>Access key</dt>
+                <dd className="m-t-mono-sm">
+                  <Shifting value={lastFour(account.accessKeyId ?? '')} />
+                </dd>
+                <dt>Region</dt>
+                <dd>{account.region ?? AWS_DEFAULTS.region}</dd>
+                <dt>Device Farm project</dt>
+                <dd className="m-cloud__project">
+                  {account.deviceFarmProject ?? AWS_DEFAULTS.project}
+                </dd>
+              </dl>
+            )}
+            <CheckState check={account.check} />
+          </div>
+        </Resize>
+        <Reveal open={failed != null}>
+          {failed != null && <FormError>{failed}</FormError>}
+        </Reveal>
+        <Reveal open={removeError != null}>
+          {removeError != null && <FormError>{removeError}</FormError>}
+        </Reveal>
+      </div>
+    </>
   )
-}
+})
 
 /** The help under each provider's key. */
 export const KEY_HELP: Record<CloudProviderName, string> = {
@@ -667,8 +700,10 @@ export function CloudPage(): JSX.Element {
   const { session } = useShell()
   const client = useApi()
   const toast = useToast()
-  const check = session.permissions.includes('settings.read')
-  const change = session.permissions.includes('settings.change')
+  const may = (permission: Permission): boolean =>
+    session.permissions.includes(permission)
+  const check = may('settings.read')
+  const change = may('settings.change')
   const read = useResource(CLOUD_ACCOUNTS_PATH, asCloudAccountViews)
   // The list as the actions since its read left it.
   const [list, setList] = useState<CloudAccountView[] | undefined>()
@@ -676,21 +711,27 @@ export function CloudPage(): JSX.Element {
     if (read.data != null) setList(read.data)
   }, [read.data])
   const accounts = list ?? read.data
-  const edit = (
-    change: (was: CloudAccountView[]) => CloudAccountView[],
-  ): void => setList((was) => change(was ?? read.data ?? []))
   const [adding, setAdding] = useState(false)
   const [replacing, setReplacing] = useState<CloudAccountView | undefined>()
   const [removing, setRemoving] = useState<CloudAccountView | undefined>()
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<Record<string, string>>({})
-  const update = (account: CloudAccountView): void =>
-    edit((was) => was.map((one) => (one.id === account.id ? account : one)))
+  const update = useCallback(
+    (account: CloudAccountView): void =>
+      setList((was) =>
+        was?.map((one) => (one.id === account.id ? account : one)),
+      ),
+    [],
+  )
+  const askRemove = useCallback((account: CloudAccountView): void => {
+    setFailed(({ [account.id]: _, ...rest }) => rest)
+    setRemoving(account)
+  }, [])
   const remove = async (account: CloudAccountView): Promise<void> => {
     setBusy(true)
     try {
       await client.delete(cloudAccountPath(account.id), asUnknown)
-      edit((was) => was.filter((one) => one.id !== account.id))
+      setList((was) => was?.filter((one) => one.id !== account.id))
       toast({ text: `${account.name} removed`, icon: 'delete' })
     } catch (reason) {
       setFailed((was) => ({
@@ -702,12 +743,25 @@ export function CloudPage(): JSX.Element {
       setRemoving(undefined)
     }
   }
-  const now = Date.now()
+  const drawAccount = useCallback(
+    (account: CloudAccountView): JSX.Element => (
+      <AccountCard
+        account={account}
+        check={check}
+        change={change}
+        removeError={failed[account.id]}
+        onChanged={update}
+        onReplace={setReplacing}
+        onRemove={askRemove}
+      />
+    ),
+    [check, change, failed, update, askRemove],
+  )
   return (
     <Page
       crumbs={[{ label: 'Cloud' }]}
       title="Cloud"
-      description="The provider accounts cloud pools, hosts and Device Farm phones run in."
+      description="The accounts Mason runs machines in, the pools it makes in each, and what they cost."
       actions={
         change ? (
           <Button
@@ -721,50 +775,25 @@ export function CloudPage(): JSX.Element {
         ) : undefined
       }
     >
-      {accounts != null ? (
-        accounts.length === 0 ? (
-          <section className="m-card">
-            <EmptyState icon="cloud" title="No cloud accounts yet.">
-              {change
-                ? 'Add a DigitalOcean or NoMac account to make pools and a host in, or an AWS account for Device Farm.'
-                : undefined}
-            </EmptyState>
-          </section>
-        ) : (
-          <div className="m-grid-2 m-cloud">
-            {accounts.map((account) => (
-              <AccountCard
-                key={account.id}
-                account={account}
-                now={now}
-                check={check}
-                change={change}
-                removeError={failed[account.id]}
-                onChanged={update}
-                onReplace={() => setReplacing(account)}
-                onRemove={() => {
-                  setFailed(({ [account.id]: _, ...rest }) => rest)
-                  setRemoving(account)
-                }}
-              />
-            ))}
-          </div>
-        )
-      ) : read.error != null ? (
-        <Failed
-          what="The cloud accounts"
-          message={read.error.message}
-          retry={read.reload}
-        />
-      ) : (
-        <Loading label="Loading the cloud accounts" />
-      )}
+      <CloudProviders
+        accounts={accounts}
+        error={read.error?.message}
+        reload={read.reload}
+        canChange={change}
+        canSetUp={may('nodes.change')}
+        // Test devices opens with the first; its VMs tab with the second.
+        seesTests={may('testDevices.read') && may('testMachines.lease')}
+      >
+        {drawAccount}
+      </CloudProviders>
       {change && (
         <>
           <AddAccountSheet
             open={adding}
             onClose={() => setAdding(false)}
-            onAdded={(account) => edit((was) => [...was, account])}
+            onAdded={(account) =>
+              setList((was) => [...(was ?? read.data ?? []), account])
+            }
           />
           <ReplaceKeySheet
             account={replacing}

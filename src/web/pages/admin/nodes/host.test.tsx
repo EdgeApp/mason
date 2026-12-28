@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { nodeInfo, until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
+import { diskLocation, spaceLocation } from '../../../test/settings.js'
 import {
   cloudHost,
+  collapses,
   doAccount,
   held,
   hostNode,
   isBusy,
   nomacAccount,
   openNodes,
+  openNodesWithout,
   PATHS,
   pending,
+  revealOf,
+  swaps,
   workerNode,
 } from '../../../test/nodes.js'
 
@@ -63,8 +68,8 @@ describe('The host', () => {
       null,
       'it has a Space',
     )
-    // Where it stores builds, inside the host card.
-    within(card).getByRole('region', { name: 'Storage' })
+    // Where it stores builds is the card after it.
+    screen.getByRole('region', { name: 'Host storage' })
   })
 
   it('shows a manager an updating host waiting for its certificate, its error and the Space form, without Reconcile or Remove', async () => {
@@ -108,7 +113,7 @@ describe('The host', () => {
     within(card).getByRole('button', {
       name: 'Store builds in a new DigitalOcean Space',
     })
-    within(card).getByRole('region', { name: 'Storage' })
+    screen.getByRole('region', { name: 'Host storage' })
   })
 
   it('gives a manager’s host a Space made at its next check', async () => {
@@ -206,7 +211,8 @@ describe('The host', () => {
     )
     await until(() => space.body() != null, 'the request')
     space.answer(400, { error: 'The bucket name is taken' })
-    await within(sheet).findByText('The bucket name is taken')
+    const refusal = await within(sheet).findByText('The bucket name is taken')
+    assert(revealOf(refusal).hasAttribute('data-open'))
     fireEvent.change(within(sheet).getByLabelText('Space name'), {
       target: { value: 'mason-other' },
     })
@@ -390,6 +396,218 @@ describe('The host', () => {
   })
 })
 
+describe('Host storage on the Nodes page', () => {
+  const STORAGE = '/api/v2/storage'
+  const disk = { id: 'disk', kind: 'disk', active: true }
+
+  it('U14 says to set up the host first and reads nothing, turns to its table as one is paired, and back as it goes', async () => {
+    const app = openNodes({
+      ...noHost,
+      [PATHS.nodes]: [workerNode()],
+      [STORAGE]: { locations: [disk] },
+    })
+    const storage = await screen.findByRole('region', { name: 'Host storage' })
+    const says =
+      'Set up the host first. Its builds can then stay on its own disk or go to a Space in one of your cloud accounts.'
+    const words = await within(storage).findByText(says)
+    assert(swaps(words))
+    assert.equal(within(storage).queryAllByRole('button').length, 0)
+    assert(!app.node.requests.includes(`GET ${STORAGE}`))
+    const host = await hostCard()
+    const pill = host.querySelector('header .m-resize--width') as HTMLElement
+    within(pill).getByText('No host yet')
+    const body = within(host).getByText(/A Mason host holds the builds/)
+    assert(swaps(body))
+    const pair = (nodes: unknown[]) => (): void => {
+      app.node.set(PATHS.nodes, nodes)
+      act(() => app.invalidations.invalidate('status'))
+    }
+    pair([workerNode(), hostNode({ status: 'idle' })])()
+    await within(storage).findByText('Host’s disk')
+    assert(!words.isConnected && !body.isConnected)
+    within(pill).getByText('Idle')
+    within(host).getByText('Installed and paired by hand.')
+    // Its two buttons come as one group.
+    const add = await within(storage).findByRole('button', {
+      name: 'Add an existing Space',
+    })
+    const group = add.closest('.m-btngroup')!
+    assert.equal(group.children.length, 2)
+    assert(group.matches('.m-resize > .m-arrive'))
+    pair([workerNode()])()
+    await within(storage).findByText(says)
+    assert.equal(within(storage).queryByRole('table'), null)
+    assert.equal(within(storage).queryAllByRole('button').length, 0)
+  })
+
+  it('U14 loads and fails with the host, and is not there without settings.change', async () => {
+    openNodes({ [PATHS.hosts]: pending })
+    const waiting = await screen.findByRole('region', { name: 'Host storage' })
+    within(waiting).getByLabelText('Loading the host')
+    cleanup()
+    const app = openNodes({
+      [PATHS.hosts]: { status: 500, body: { error: 'Down' } },
+      [STORAGE]: { locations: [disk] },
+    })
+    const failed = await screen.findByRole('region', { name: 'Host storage' })
+    await within(failed).findByText(/The host could not be read: Down/)
+    app.node.set(PATHS.hosts, [cloudHost()])
+    fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }))
+    await within(failed).findByText('Host’s disk')
+    cleanup()
+    openNodesWithout(['settings.change'])
+    await within(await hostCard()).findByText('builds')
+    assert.equal(screen.queryByRole('region', { name: 'Host storage' }), null)
+  })
+})
+
+describe('Host storage while the host cannot be read again', () => {
+  it('U14 keeps its table and its open sheet with what was typed, and the Host card says why', async () => {
+    const app = openNodes({
+      [PATHS.hosts]: [cloudHost()],
+      '/api/v2/storage': {
+        locations: [{ id: 'disk', kind: 'disk', active: true }],
+      },
+      [`POST ${PATHS.hosts}/builds/reconcile`]: cloudHost(),
+    })
+    const storage = await screen.findByRole('region', { name: 'Host storage' })
+    await within(storage).findByText('Host’s disk')
+    fireEvent.click(
+      await within(storage).findByRole('button', {
+        name: 'Add an existing Space',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add an existing Space',
+    })
+    const field = within(sheet).getAllByRole<HTMLInputElement>('textbox')[0]!
+    fireEvent.change(field, { target: { value: 'https://builds.example' } })
+    app.node.set(PATHS.hosts, { status: 500, body: { error: 'Down' } })
+    const host = await hostCard()
+    fireEvent.click(
+      within(host).getByRole('button', { name: 'Reconcile', hidden: true }),
+    )
+    await within(host).findByText(/The host could not be read: Down/)
+    assert(field.isConnected)
+    assert.equal(field.value, 'https://builds.example')
+    within(storage).getByText('Host’s disk')
+    assert.equal(within(storage).queryByText(/could not be read/), null)
+    // The next read that comes puts the Host card right, and moves nothing else.
+    app.node.set(PATHS.hosts, [cloudHost()])
+    fireEvent.click(
+      within(host).getByRole('button', { name: 'Retry', hidden: true }),
+    )
+    await within(host).findByText('builds')
+    assert(field.isConnected)
+  })
+})
+
+describe('Host storage as the host changes', () => {
+  const STORAGE = '/api/v2/storage'
+  const disk = diskLocation({ active: true })
+  const moved = {
+    locations: [diskLocation(), spaceLocation({ origin: 'host' })],
+  }
+  const spaceless = cloudHost({
+    space_bucket: undefined,
+    space_region: undefined,
+  })
+  const table = async (): Promise<[HTMLElement, HTMLElement]> => {
+    const storage = await screen.findByRole('region', { name: 'Host storage' })
+    const place = await within(storage).findByText('Host’s disk')
+    return [storage, place.closest('tr')!]
+  }
+
+  it('U14 a Space made for the host grows in as a row and takes the pill, the table there while it is read', async () => {
+    const again = held()
+    const app = openNodes({
+      [PATHS.hosts]: [spaceless],
+      [STORAGE]: { locations: [disk] },
+      [`POST ${PATHS.hosts}/builds/space`]: cloudHost(),
+    })
+    const [storage, row] = await table()
+    within(row).getByText('New builds go here')
+    fireEvent.click(
+      await within(await hostCard()).findByRole('button', {
+        name: 'Store builds in a new DigitalOcean Space',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog')
+    app.node.set(STORAGE, again.reply)
+    const before = reads(app, STORAGE)
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Make the Space' }),
+    )
+    await until(() => reads(app, STORAGE) > before, 'the storage read again')
+    assert(row.isConnected)
+    within(row).getByText('New builds go here')
+    assert.equal(within(storage).queryByLabelText(/^Loading/), null)
+    again.answer(200, moved)
+    const space = (await within(storage).findByText('mason-builds')).closest(
+      'tr',
+    )!
+    await until(() => space.hasAttribute('data-open'), 'the row grown in')
+    within(space).getByText('New builds go here')
+    assert(row.isConnected)
+    assert.equal(within(row).queryByText('New builds go here'), null)
+    assert.equal(reads(app, STORAGE), before + 1)
+  })
+
+  it('U14 a Reconcile reads it again under an open sheet, which keeps what is typed; a failed read keeps the table, and a refused Reconcile reads nothing', async () => {
+    const key = `POST ${PATHS.hosts}/builds/reconcile`
+    const app = openNodes({
+      [PATHS.hosts]: [cloudHost({ space_pending: 1 })],
+      [STORAGE]: { locations: [disk] },
+      [key]: cloudHost(),
+    })
+    const [storage, row] = await table()
+    fireEvent.click(
+      await within(storage).findByRole('button', {
+        name: 'Add an existing Space',
+      }),
+    )
+    const field = within(
+      await screen.findByRole('dialog', { name: 'Add an existing Space' }),
+    ).getAllByRole<HTMLInputElement>('textbox')[0]!
+    fireEvent.change(field, { target: { value: 'https://builds.example' } })
+    const button = within(await hostCard()).getByRole('button', {
+      name: 'Reconcile',
+      hidden: true,
+    })
+    const reconcile = async (): Promise<void> => {
+      fireEvent.click(button)
+      await until(() => isBusy(button), 'the busy button')
+      await until(() => !isBusy(button), 'its answer')
+    }
+    const kept = (): void => {
+      assert(row.isConnected && field.isConnected)
+      assert.equal(field.value, 'https://builds.example')
+      assert.equal(within(storage).queryByText(/could not be read/), null)
+      assert.equal(within(storage).queryByLabelText(/^Loading/), null)
+    }
+    const before = reads(app, STORAGE)
+    const down = held()
+    app.node.set(STORAGE, down.reply)
+    await reconcile()
+    await until(() => reads(app, STORAGE) === before + 1, 'the read')
+    kept()
+    await act(async () => {
+      down.answer(500, { error: 'Down' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    kept()
+    app.node.set(STORAGE, moved)
+    await reconcile()
+    await within(storage).findByText('mason-builds')
+    kept()
+    app.node.set(key, { status: 409, body: { error: 'Not now' } })
+    await reconcile()
+    await screen.findByText('Not now')
+    assert.equal(reads(app, STORAGE), before + 2)
+    kept()
+  })
+})
+
 describe('No host yet', () => {
   it('tells a manager only an administrator adds the host', async () => {
     openNodes(noHost, 'manager')
@@ -453,7 +671,14 @@ describe('No host yet', () => {
       [PATHS.accounts]: { status: 500, body: { error: 'Down' } },
     })
     const again = await hostCard()
-    await within(again).findByText(/The cloud accounts could not be read: Down/)
+    const why = await within(again).findByText(
+      /The cloud accounts could not be read: Down/,
+    )
+    // Inside the card's body, whose inset it shares with the text above it.
+    assert.equal(
+      why.closest('.m-card__body'),
+      within(again).getByText(/^A Mason host holds/).parentElement,
+    )
     app.node.set(PATHS.accounts, [doAccount()])
     fireEvent.click(within(again).getAllByRole('button', { name: 'Retry' })[0]!)
     await within(again).findByRole('button', {
@@ -520,6 +745,11 @@ describe('No host yet', () => {
     fireEvent.change(within(sheet).getByLabelText('Name'), {
       target: { value: 'builds' },
     })
+    // With a domain the record is no longer optional.
+    assert.equal(
+      text(within(sheet).getByText(/^Record name/, { selector: 'label' })),
+      'Record name in the domain',
+    )
     fireEvent.change(within(sheet).getByLabelText(/^Record name/), {
       target: { value: 'builds' },
     })
@@ -581,6 +811,20 @@ describe('No host yet', () => {
       image: 'ubuntu-24-04-x64',
     })
     create.answer(400, { error: 'The master has no GitHub release' })
+    const refusal = await within(sheet).findByText(
+      'The master has no GitHub release',
+    )
+    assert(revealOf(refusal).hasAttribute('data-open'))
+    // Asked again, the refusal collapses.
+    await collapses(
+      revealOf(refusal),
+      () =>
+        fireEvent.click(
+          within(sheet).getByRole('button', { name: 'Create host' }),
+        ),
+      () => !refusal.isConnected,
+    )
+    create.answer(400, { error: 'The master has no GitHub release' })
     await within(sheet).findByText('The master has no GitHub release')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
     fireEvent.click(
@@ -597,6 +841,64 @@ describe('No host yet', () => {
       '',
       'discarded',
     )
+  })
+
+  it('focuses a refusal and brings it into view once it has grown, unless focus has gone on', async () => {
+    const create = held()
+    openNodes({ ...noHost, [`POST ${PATHS.hosts}`]: create.reply })
+    fireEvent.click(
+      await within(await hostCard()).findByRole('button', {
+        name: 'Create a host on DigitalOcean',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create a host on DigitalOcean',
+    })
+    const name = within(sheet).getByLabelText('Name')
+    fireEvent.change(name, { target: { value: 'builds' } })
+    const button = within(sheet).getByRole('button', { name: 'Create host' })
+    const style = document.createElement('style')
+    style.textContent = '.m-grow { transition-duration: 0.22s; }'
+    const seen: Element[] = []
+    const prototype = window.HTMLElement.prototype
+    const real = Object.getOwnPropertyDescriptor(prototype, 'scrollIntoView')
+    prototype.scrollIntoView = function (this: HTMLElement): void {
+      seen.push(this)
+    }
+    const refuse = async (words: string): Promise<HTMLElement> => {
+      act(() => button.focus())
+      fireEvent.click(button)
+      await until(() => isBusy(button), 'the busy button')
+      if (words === 'Later') act(() => name.focus())
+      create.answer(400, { error: words })
+      const line = await within(sheet).findByText(words)
+      // Focus moves in an effect that may run after the text is drawn.
+      await act(async () => {})
+      return line.closest<HTMLElement>('.m-field__error')!
+    }
+    try {
+      const first = await refuse('Now')
+      assert.ok(document.activeElement === first, 'the first has focus')
+      assert.equal(seen.length, 1)
+      assert.ok(seen[0] === first, 'the first is shown')
+      document.head.append(style)
+      const second = await refuse('Grown')
+      assert.ok(document.activeElement === second, 'the second has focus')
+      assert.equal(seen.length, 1)
+      fireEvent.transitionEnd(second)
+      assert.equal(seen.length, 1)
+      fireEvent.transitionEnd(revealOf(second))
+      assert.equal(seen.length, 2)
+      assert.ok(seen[1] === second, 'the second is shown')
+      // Another field in use keeps its focus.
+      await refuse('Later')
+      assert.ok(document.activeElement === name, 'the name keeps focus')
+      assert.equal(seen.length, 2)
+    } finally {
+      style.remove()
+      if (real == null) Reflect.deleteProperty(prototype, 'scrollIntoView')
+      else Object.defineProperty(prototype, 'scrollIntoView', real)
+    }
   })
 
   it('shows the not-keyed notice instead of the form, and text fields when the catalog fails', async () => {
@@ -642,7 +944,13 @@ describe('No host yet', () => {
     const warning = await within(failed).findByText(
       'Could not list DigitalOcean’s regions and sizes: DigitalOcean is down',
     )
-    await within(failed).findByText('The domains could not be read: No DNS')
+    assert(
+      swaps(
+        await within(failed).findByText(
+          'The domains could not be read: No DNS',
+        ),
+      ),
+    )
     // The warning grows in above the Machine section, in the form's stack,
     // never in the section's grid; the section follows its fields' height.
     const reveal = warning.closest('.m-grow') as HTMLElement
@@ -743,7 +1051,10 @@ describe('No host yet', () => {
       target: { value: 'k' },
     })
     fireEvent.click(within(again).getByRole('button', { name: 'Pair host' }))
-    await within(again).findByText('Only an administrator pairs a host')
+    const refusal = await within(again).findByText(
+      'Only an administrator pairs a host',
+    )
+    assert(revealOf(refusal).hasAttribute('data-open'))
     fireEvent.click(within(again).getByRole('button', { name: 'Close' }))
     fireEvent.click(
       within(

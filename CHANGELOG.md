@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: On the Nodes page, Host storage shows a new Space, and that new builds go there, as soon as the host is given one. It kept showing the disk alone until the page was loaded again.
+
 ## 2.16.0 (2026-12-29)
 
 - added: A lease can forward toward the device, so a tool on the lessee's machine reaches a leased device. `mason forward add --to-device <target> [--local 127.0.0.1:<port>]` listens on the lessee's machine (a free port by default) and carries each connection made there, through the master, to the target: `tcp:<port>` on an Android device, iPhone, iPad or iOS simulator, `localabstract:<name>` on Android, or `devtools` on a browser. `POST …/forwards` takes `direction` (`toAgent`, the default, or `toDevice`) and `target`, and answers and lists carry both. A simulator's port is reached only while one of the simulator's own processes listens on it and takes the connection.

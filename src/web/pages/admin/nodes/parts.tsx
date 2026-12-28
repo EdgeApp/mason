@@ -2,7 +2,14 @@
 // request with its busy flag and inline error, the install how-to, and the
 // region, size and image fields every cloud sheet takes from its account's
 // catalog (text fields when the catalog cannot be read).
-import { useRef, useState, type JSX, type RefObject } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   asCloudCatalog,
   cloudCatalogPath,
@@ -14,10 +21,13 @@ import { useResource, type Resource } from '../../../hooks/useResource.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { CopyField } from '../../../ui/CopyField.js'
+import { openerOf } from '../../../ui/Dialog.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
-import { Resize, Reveal } from '../../../ui/Grow.js'
+import { cx } from '../../../ui/cx.js'
+import { durationMs, Resize, Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
+import { StatusPill } from '../../../ui/StatusPill.js'
 
 /** Who may do what on the page, from the session's permissions. */
 export interface Allowed {
@@ -32,27 +42,35 @@ export interface Allowed {
 /** The release the master runs, for the install commands. */
 export type Release = { repository: string; version: string } | undefined
 
-/** A card's body while its read is under way. */
-export function CardLoading({ label }: { label: string }): JSX.Element {
+/** A card's body while its read is under way; `inside` a body that has the inset already. */
+export function CardLoading({
+  label,
+  inside = false,
+}: {
+  label: string
+  inside?: boolean
+}): JSX.Element {
   return (
-    <div className="m-card__body">
+    <div className={inside ? undefined : 'm-card__body'}>
       <SkeletonText lines={3} label={label} />
     </div>
   )
 }
 
-/** A card's body when its read failed: why, and Retry. */
+/** A card's body when its read failed: why, and Retry; `inside` a body that has the inset already. */
 export function CardError({
   what,
   message,
   retry,
+  inside = false,
 }: {
   what: string
   message: string
   retry: () => void
+  inside?: boolean
 }): JSX.Element {
   return (
-    <div className="m-card__body m-stack">
+    <div className={cx(!inside && 'm-card__body', 'm-stack')}>
       <FormError>
         {what} could not be read: {message}
       </FormError>
@@ -76,6 +94,53 @@ export function Shifting({ value }: { value: number | string }): JSX.Element {
   )
 }
 
+/** A status pill at a line's or header's end: a new state fades in while its box eases to its width. */
+export function StatePill({
+  status,
+  ...rest
+}: {
+  /** The status table's key; none shows no pill. */
+  status: string | undefined
+  label?: string
+  quiet?: boolean
+}): JSX.Element {
+  return (
+    <Resize axis="width">
+      {status != null && (
+        <span key={`${status} ${rest.label ?? ''}`} className="m-arrive">
+          <StatusPill status={status} {...rest} />
+        </span>
+      )}
+    </Resize>
+  )
+}
+
+/** Text on lines of its own: new text fades in over the old while the height eases. */
+export function SwapText({
+  text,
+  className,
+  children,
+}: {
+  text: string
+  className?: string
+  /** What draws the text; the text itself when left out. */
+  children?: ReactNode
+}): JSX.Element {
+  return (
+    <Resize>
+      <div className="m-swap" key={text}>
+        <span className={className}>{children ?? text}</span>
+      </div>
+    </Resize>
+  )
+}
+
+/** What a read shows now: its skeleton, why it failed, or its data. */
+export const readState = (
+  read: Pick<Resource<unknown>, 'data' | 'error'>,
+): 'loading' | 'failed' | 'read' =>
+  read.data != null ? 'read' : read.error != null ? 'failed' : 'loading'
+
 export interface Submit {
   busy: boolean
   failed: string | undefined
@@ -86,17 +151,57 @@ export interface Submit {
   clear: () => void
 }
 
-/** A request from a sheet or a button: busy while it runs, its failure kept and focused. */
+/** Shows the whole of a failure that has focus, once the `Reveal` it is in has grown. */
+function bringIntoView(shown: HTMLElement): void {
+  const show = (behavior: ScrollBehavior): void => {
+    if (document.activeElement === shown)
+      shown.scrollIntoView?.({ block: 'nearest', behavior })
+  }
+  const grow = shown.closest('.m-grow')
+  if (
+    grow == null ||
+    durationMs(getComputedStyle(grow).transitionDuration) === 0
+  ) {
+    show('instant')
+    return
+  }
+  const grown = (event: Event): void => {
+    if (event.target !== grow) return
+    grow.removeEventListener('transitionend', grown)
+    show('smooth')
+  }
+  grow.addEventListener('transitionend', grown)
+}
+
+/**
+ * A request from a sheet or a button: busy while it runs, its failure kept,
+ * focused and brought into view, unless focus has gone on to another field.
+ * One confirmed in an alert leaves focus on what opened the alert, which is
+ * no move of the user's.
+ */
 export function useSubmit(): Submit {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | undefined>()
   const error = useRef<HTMLParagraphElement>(null)
+  /** What had focus as the request was made, and what an alert it was made in gives focus back to. */
+  const asked = useRef<Array<Element | null>>([])
+  // Once the failure is drawn.
+  useEffect(() => {
+    const shown = error.current
+    const active = document.activeElement
+    if (failed == null || shown == null) return
+    if (active !== document.body && !asked.current.includes(active)) return
+    shown.focus({ preventScroll: true })
+    bringIntoView(shown)
+  }, [failed])
   return {
     busy,
     failed,
     error,
     clear: (): void => setFailed(undefined),
     run: async (request): Promise<boolean> => {
+      const active = document.activeElement
+      asked.current = [active, openerOf(active)]
       setBusy(true)
       setFailed(undefined)
       try {
@@ -104,7 +209,6 @@ export function useSubmit(): Submit {
         return true
       } catch (reason) {
         setFailed((reason as Error).message)
-        setTimeout(() => error.current?.focus(), 0)
         return false
       } finally {
         setBusy(false)
@@ -116,7 +220,7 @@ export function useSubmit(): Submit {
 /**
  * A submit's failure under the fields, growing in and out: a closing one
  * keeps its text as it collapses. For a sheet whose fields sit in a flex
- * column with a gap.
+ * column with a gap. It takes focus, so its box reaches its focus ring.
  */
 export function RevealedSubmitError({
   submit,
@@ -124,7 +228,7 @@ export function RevealedSubmitError({
   submit: Submit
 }): JSX.Element {
   return (
-    <Reveal open={submit.failed != null}>
+    <Reveal open={submit.failed != null} reach>
       {submit.failed != null && (
         <FormError ref={submit.error}>{submit.failed}</FormError>
       )}

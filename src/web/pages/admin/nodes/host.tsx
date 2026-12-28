@@ -1,11 +1,11 @@
-// The Host card (screen-09-nodes's aside, screen-09b-nodes-host): the one
-// host in every state. No host yet: an administrator creates one on a
+// The Nodes page's Host card (screen-09b-nodes-host): the one host in every
+// state. No host yet: an administrator creates one on a
 // DigitalOcean account (a large sheet) or installs one and pairs it; a
 // manager reads who may. A cloud host: its state, where it is, its update,
 // certificate, origin, Space and error; a Space for its builds (managers),
 // Reconcile, and Remove (tier 3: its name typed, and what becomes of the
-// Space). A host installed by hand: what it serves. With a host, managers
-// see where it stores builds (the compact Storage card).
+// Space). A host installed by hand: what it serves. One state cross-fades
+// into the next while the card eases to its height (`Resize`).
 import { useId, useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import { asUnknown } from 'cleaners'
@@ -37,8 +37,7 @@ import { FormSection, LargeSheet, useDraft } from '../../../ui/LargeSheet.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
-import { StorageCard } from '../storage.js'
-import { Resize } from '../../../ui/Grow.js'
+import { KeyedGroup, Resize } from '../../../ui/Grow.js'
 import {
   CardError,
   CardLoading,
@@ -48,8 +47,12 @@ import {
   machineLine,
   MachineError,
   MachineFields,
+  readState,
+  RevealedSubmitError,
+  Shifting,
   SLUG,
-  SubmitError,
+  StatePill,
+  SwapText,
   UpdatingNotice,
   useCatalog,
   useSubmit,
@@ -240,14 +243,24 @@ export function CreateHostSheet({
                 ...(domains.data ?? []),
               ]}
               help={
-                domains.error != null
-                  ? `The domains could not be read: ${domains.error.message}`
-                  : 'A domain the account’s DNS holds; the host then gets a Let’s Encrypt certificate.'
+                <SwapText
+                  text={
+                    domains.error != null
+                      ? `The domains could not be read: ${domains.error.message}`
+                      : 'A domain the account’s DNS holds; the host then gets a Let’s Encrypt certificate.'
+                  }
+                />
               }
             />
             <TextInput
-              label="Record name in the domain"
-              optional={form.domain === ''}
+              label={
+                <>
+                  Record name in the domain
+                  <span className="m-tertiary">
+                    <Shifting value={form.domain === '' ? '(optional)' : ''} />
+                  </span>
+                </>
+              }
               value={form.record}
               onChange={(record) => set({ record })}
               mono
@@ -279,7 +292,7 @@ export function CreateHostSheet({
               mono
             />
           </FormSection>
-          <SubmitError submit={submit} />
+          <RevealedSubmitError submit={submit} />
         </form>
       )}
     </LargeSheet>
@@ -393,7 +406,7 @@ export function InstallHostSheet({
                 placeholder="mason1:…"
                 error={errors.key}
               />
-              <SubmitError submit={submit} />
+              <RevealedSubmitError submit={submit} />
             </div>
           </li>
         </ol>
@@ -524,7 +537,7 @@ export function SpaceSheet({
           options={SPACES_REGIONS}
           mono
         />
-        <SubmitError submit={submit} />
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )
@@ -657,6 +670,7 @@ function CloudHost({
   const [spacing, setSpacing] = useState(false)
   const [removing, setRemoving] = useState(false)
   const dns = dnsName(host)
+  const spaceButton = allowed.settings && host.space_bucket == null
   const removeHost = async (removal: HostRemoval): Promise<void> => {
     if (
       await remove.run(async () => {
@@ -673,41 +687,60 @@ function CloudHost({
   return (
     <div className="m-card__body m-stack" data-host={host.name}>
       <span className="m-t-mono m-nodes__name">{host.name}</span>
-      <span className="m-t-mono-sm m-secondary">{machineLine(host)}</span>
-      <UpdatingNotice machine={host} />
-      {host.origin != null && (
-        <span className="m-t-subhead">
-          Serves <a href={host.origin}>{host.origin}</a>
-        </span>
-      )}
-      {host.certificate === 'waiting' && (
-        <div className="m-row">
-          <StatusPill status="waiting_cert" />
-          <span className="m-t-subhead m-secondary">
-            Caddy asks Let’s Encrypt once {dns ?? 'the DNS name'} resolves.
-          </span>
+      {/* Keyed by what they say: new facts cross-fade in while the height eases. */}
+      <Resize>
+        <div
+          className="m-swap"
+          key={JSON.stringify([
+            machineLine(host),
+            host.state === 'updating',
+            host.origin,
+            host.certificate,
+            host.space_bucket,
+            host.space_region,
+            host.space_pending,
+            host.error,
+          ])}
+        >
+          <span className="m-t-mono-sm m-secondary">{machineLine(host)}</span>
+          <UpdatingNotice machine={host} />
+          {host.origin != null && (
+            <span className="m-t-subhead">
+              Serves <a href={host.origin}>{host.origin}</a>
+            </span>
+          )}
+          {host.certificate === 'waiting' && (
+            <div className="m-row">
+              <StatusPill status="waiting_cert" />
+              <span className="m-t-subhead m-secondary">
+                Caddy asks Let’s Encrypt once {dns ?? 'the DNS name'} resolves.
+              </span>
+            </div>
+          )}
+          {host.certificate === 'trusted' && (
+            <div>
+              <StatusPill status="trusted" quiet />
+            </div>
+          )}
+          {host.space_bucket != null && (
+            <span className="m-t-subhead m-secondary">
+              Builds Space{' '}
+              <span className="m-t-mono-sm">{host.space_bucket}</span>
+              {host.space_region == null ? '' : ` (${host.space_region})`}
+              {host.space_pending === 1 ? ' · waiting to be made' : ''}
+            </span>
+          )}
+          <MachineError machine={host} />
         </div>
-      )}
-      {host.certificate === 'trusted' && (
-        <div>
-          <StatusPill status="trusted" quiet />
-        </div>
-      )}
-      {host.space_bucket != null && (
-        <span className="m-t-subhead m-secondary">
-          Builds Space <span className="m-t-mono-sm">{host.space_bucket}</span>
-          {host.space_region == null ? '' : ` (${host.space_region})`}
-          {host.space_pending === 1 ? ' · waiting to be made' : ''}
-        </span>
-      )}
-      <MachineError machine={host} />
+      </Resize>
       {(allowed.settings || allowed.hosts) && (
-        <div className="m-row">
-          {allowed.settings && host.space_bucket == null && (
+        <KeyedGroup id={spaceButton ? 'space' : ''} className="m-row">
+          {spaceButton && (
             <Button
               variant="secondary"
               size="sm"
               icon="storage"
+              data-action="space"
               aria-haspopup="dialog"
               onClick={() => setSpacing(true)}
             >
@@ -720,6 +753,7 @@ function CloudHost({
                 variant="secondary"
                 size="sm"
                 icon="refresh"
+                data-action="reconcile"
                 busy={reconcile.busy}
                 onClick={() =>
                   void reconcile
@@ -745,6 +779,7 @@ function CloudHost({
                 variant="danger"
                 size="sm"
                 icon="delete"
+                data-action="remove"
                 aria-haspopup="dialog"
                 busy={remove.busy}
                 onClick={() => setRemoving(true)}
@@ -753,10 +788,10 @@ function CloudHost({
               </Button>
             </>
           )}
-        </div>
+        </KeyedGroup>
       )}
-      <SubmitError submit={reconcile} />
-      <SubmitError submit={remove} />
+      <RevealedSubmitError submit={reconcile} />
+      <RevealedSubmitError submit={remove} />
       {allowed.settings && (
         <SpaceSheet
           host={spacing ? host : undefined}
@@ -806,43 +841,51 @@ function NoHost({
         </p>
       ) : (
         <>
-          {accounts.data == null ? (
-            accounts.error != null ? (
-              <CardError
-                what="The cloud accounts"
-                message={accounts.error.message}
-                retry={accounts.reload}
-              />
-            ) : (
-              <CardLoading label="Loading the cloud accounts" />
-            )
-          ) : ocean.length === 0 ? (
-            <p className="m-t-subhead m-secondary m-nodes__flush">
-              Add a DigitalOcean account on the <Link to="/cloud">Cloud</Link>{' '}
-              page to create a host there.
-            </p>
-          ) : null}
-          <div className="m-row">
-            {ocean.map((account) => (
-              <Button
-                key={account.id}
-                variant="primary"
-                icon="add"
-                aria-haspopup="dialog"
-                onClick={() => setCreating(account.id)}
-              >
-                Create a host on {account.name}
-              </Button>
-            ))}
-            <Button
-              variant="secondary"
-              icon="terminal"
-              aria-haspopup="dialog"
-              onClick={() => setInstalling(true)}
+          <Resize>
+            <div
+              className="m-swap"
+              key={`${readState(accounts)} ${ocean.map(({ id }) => id).join(' ')}`}
             >
-              Install a host yourself
-            </Button>
-          </div>
+              {accounts.data == null ? (
+                accounts.error != null ? (
+                  <CardError
+                    what="The cloud accounts"
+                    message={accounts.error.message}
+                    retry={accounts.reload}
+                    inside
+                  />
+                ) : (
+                  <CardLoading label="Loading the cloud accounts" inside />
+                )
+              ) : ocean.length === 0 ? (
+                <p className="m-t-subhead m-secondary m-nodes__flush">
+                  Add a DigitalOcean account on the{' '}
+                  <Link to="/cloud">Cloud</Link> page to create a host there.
+                </p>
+              ) : null}
+              <div className="m-row">
+                {ocean.map((account) => (
+                  <Button
+                    key={account.id}
+                    variant="primary"
+                    icon="add"
+                    aria-haspopup="dialog"
+                    onClick={() => setCreating(account.id)}
+                  >
+                    Create a host on {account.name}
+                  </Button>
+                ))}
+                <Button
+                  variant="secondary"
+                  icon="terminal"
+                  aria-haspopup="dialog"
+                  onClick={() => setInstalling(true)}
+                >
+                  Install a host yourself
+                </Button>
+              </div>
+            </div>
+          </Resize>
           {ocean.map((account) => (
             <CreateHostSheet
               key={account.id}
@@ -864,8 +907,27 @@ function NoHost({
   )
 }
 
+/** What is known of the host: a cloud one, one paired by hand, none, or not read yet. */
+export type HostState = 'loading' | 'failed' | 'none' | 'cloud' | 'hand'
+
+/**
+ * The host's state, from its cloud machines, its settings and the paired
+ * nodes, as last read: `failed` only when one of them never was.
+ */
+export function hostStateOf(
+  hosts: Resource<CloudMachine[]>,
+  origin: Resource<{ origin?: string }>,
+  hostNode: NodeCard | undefined,
+): HostState {
+  if (hosts.data == null || origin.data == null)
+    return hosts.error != null || origin.error != null ? 'failed' : 'loading'
+  if (hosts.data.length > 0) return 'cloud'
+  return origin.data.origin != null || hostNode != null ? 'hand' : 'none'
+}
+
 /** The Host card in every state. */
 export function HostCard({
+  state,
   hosts,
   origin,
   hostNode,
@@ -873,7 +935,9 @@ export function HostCard({
   allowed,
   release,
   onChanged,
+  retry,
 }: {
+  state: HostState
   hosts: Resource<CloudMachine[]>
   /** The host's public origin, from the `host` settings. */
   origin: Resource<{ origin?: string }>
@@ -884,19 +948,12 @@ export function HostCard({
   release: Release
   /** The host changed: read it, the nodes and the storage again. */
   onChanged: () => void
+  /** Reads the host again after a failed read. */
+  retry: () => void
 }): JSX.Element {
   const cloud = hosts.data ?? []
   const served = origin.data?.origin
-  const ready = hosts.data != null && origin.data != null
-  const hasHost = cloud.length > 0 || served != null || hostNode != null
-  const pill =
-    cloud[0] != null ? (
-      <StatusPill status={cloud[0].state} />
-    ) : hostNode != null ? (
-      <StatusPill status={hostNode.status} />
-    ) : ready && served == null ? (
-      <StatusPill status="no_host" label="No host yet" />
-    ) : null
+  const noHost = state === 'none'
   return (
     <section className="m-card" aria-labelledby="nodes-host-title">
       <header className="m-card__header">
@@ -906,55 +963,66 @@ export function HostCard({
             Host
           </h2>
         </div>
-        {pill}
+        <StatePill
+          status={
+            cloud[0]?.state ??
+            hostNode?.status ??
+            (noHost ? 'no_host' : undefined)
+          }
+          label={noHost ? 'No host yet' : undefined}
+        />
       </header>
-      {hosts.error != null || origin.error != null ? (
-        <CardError
-          what="The host"
-          message={(hosts.error ?? origin.error)!.message}
-          retry={() => {
-            hosts.reload()
-            origin.reload()
-          }}
-        />
-      ) : !ready ? (
-        <CardLoading label="Loading the host" />
-      ) : cloud.length > 0 ? (
-        cloud.map((host) => (
-          <CloudHost
-            key={host.name}
-            host={host}
-            allowed={allowed}
-            onChanged={onChanged}
-          />
-        ))
-      ) : served != null || hostNode != null ? (
-        <div className="m-card__body m-stack">
-          {hostNode != null && (
-            <span className="m-t-mono m-nodes__name">{hostNode.name}</span>
+      <Resize>
+        <div
+          className="m-swap"
+          key={
+            state === 'hand'
+              ? `hand ${hostNode?.name ?? ''} ${served ?? ''}`
+              : state
+          }
+        >
+          {state === 'failed' && (
+            <CardError
+              what="The host"
+              message={(hosts.error ?? origin.error)?.message ?? ''}
+              retry={retry}
+            />
           )}
-          {served != null && (
-            <span className="m-t-subhead">
-              Serves <a href={served}>{served}</a>
-            </span>
+          {state === 'loading' && <CardLoading label="Loading the host" />}
+          {state === 'cloud' &&
+            cloud.map((host) => (
+              <CloudHost
+                key={host.name}
+                host={host}
+                allowed={allowed}
+                onChanged={onChanged}
+              />
+            ))}
+          {state === 'hand' && (
+            <div className="m-card__body m-stack">
+              {hostNode != null && (
+                <span className="m-t-mono m-nodes__name">{hostNode.name}</span>
+              )}
+              {served != null && (
+                <span className="m-t-subhead">
+                  Serves <a href={served}>{served}</a>
+                </span>
+              )}
+              <span className="m-t-subhead m-secondary">
+                Installed and paired by hand.
+              </span>
+            </div>
           )}
-          <span className="m-t-subhead m-secondary">
-            Installed and paired by hand.
-          </span>
+          {noHost && (
+            <NoHost
+              accounts={accounts}
+              allowed={allowed}
+              release={release}
+              onChanged={onChanged}
+            />
+          )}
         </div>
-      ) : (
-        <NoHost
-          accounts={accounts}
-          allowed={allowed}
-          release={release}
-          onChanged={onChanged}
-        />
-      )}
-      {ready && hasHost && allowed.settings && (
-        <div className="m-card__body m-nodes__storage">
-          <StorageCard compact />
-        </div>
-      )}
+      </Resize>
     </section>
   )
 }
