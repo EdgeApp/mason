@@ -538,7 +538,8 @@ export interface StepperInputProps extends Frame {
   value: number
   onChange: (value: number) => void
   min: number
-  max: number
+  /** None: + is never disabled, and a typed number is kept as typed. */
+  max?: number | undefined
   /** What one step is of, for the buttons' names: "slots" → "Fewer slots". */
   unit: string
   /** What − and + add or take; a typed value rounds to a multiple of it. 1 by default. */
@@ -547,7 +548,7 @@ export interface StepperInputProps extends Frame {
   name?: string
 }
 
-/** A small integer range (slots, machines): − and + around the number. */
+/** A whole number, in a range or with no most: − and + around it. */
 export function StepperInput({
   label,
   optional,
@@ -563,7 +564,8 @@ export function StepperInput({
   name,
 }: StepperInputProps): JSX.Element {
   const [text, setText] = useState<string | undefined>(undefined)
-  const clamp = (n: number): number => Math.min(max, Math.max(min, n))
+  const clamp = (n: number): number =>
+    Math.min(max ?? Infinity, Math.max(min, n))
   const round = (n: number): number => clamp(Math.round(n / step) * step)
   return (
     <FieldFrame
@@ -600,7 +602,7 @@ export function StepperInput({
           <button
             type="button"
             aria-label={`More ${unit}`}
-            disabled={value >= max}
+            disabled={max != null && value >= max}
             onClick={() => onChange(clamp(value + step))}
           >
             +

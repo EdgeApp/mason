@@ -23,6 +23,7 @@ import {
   type VmImageOffer,
 } from '../../../../shared/api/vmHosts.js'
 import type { Pool, PoolMachine } from '../../../../shared/api/nodes.js'
+import { poolCap } from '../../../../master/cloud/poolCap.js'
 import { useApi } from '../../../api/context.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
@@ -41,9 +42,6 @@ import { Sheet } from '../../../ui/Sheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import { SubmitError, useSubmit } from './parts.js'
-
-/** The most VMs of one Linux pool a host runs, as the master allows. */
-export const MAX_LOCAL_LINUX = 50
 
 /** Machine states whose VM is running, so its screen can be shared. */
 const SHAREABLE = new Set(['pairing', 'ready', 'retiring'])
@@ -97,7 +95,8 @@ export function hostLimits(
   memoryGb: number
   minDiskGb: number
   maxDiskGb: number
-  maxNodes: number
+  /** Two for a Mac's macOS VMs; none otherwise. */
+  maxNodes: number | undefined
 } {
   const macos = image?.os === 'darwin'
   // Tart runs a macOS VM with 2 vCPUs and 4 GB at the least, as the master
@@ -122,10 +121,7 @@ export function hostLimits(
       Math.max(minDiskGb, Math.floor(facts.freeDiskGb / 10) * 10),
       stored?.diskGb,
     ),
-    maxNodes:
-      facts.backend === 'tart' && macos
-        ? facts.maxMacosGuests
-        : MAX_LOCAL_LINUX,
+    maxNodes: poolCap(facts.backend, macos ? 'darwin' : 'linux'),
   }
 }
 
@@ -291,7 +287,7 @@ export function LocalMachineFields({
         nextLimits.maxDiskGb,
         Math.max(value.diskGb, nextLimits.minDiskGb),
       ),
-      maxNodes: Math.min(value.maxNodes, nextLimits.maxNodes),
+      maxNodes: Math.min(value.maxNodes, nextLimits.maxNodes ?? Infinity),
     })
   }
   const kept = facts.memoryGb - facts.subscribableGb
@@ -383,12 +379,16 @@ export function LocalMaxMachines({
   return (
     <StepperInput
       label="Max machines"
-      value={Math.min(value.maxNodes, limits.maxNodes)}
+      value={Math.min(value.maxNodes, limits.maxNodes ?? Infinity)}
       onChange={(maxNodes) => onChange({ maxNodes })}
       min={1}
       max={limits.maxNodes}
       unit="machines"
-      help={`1–${limits.maxNodes}. This host runs ${runs} of these at once${macos ? '; a Mac runs at most two macOS VMs' : ''}.`}
+      help={
+        limits.maxNodes == null
+          ? `Spin up no more than this many at once. This host has room for ${runs} of these at once.`
+          : `1–${limits.maxNodes}. This host runs ${runs} of these at once; a Mac runs at most two macOS VMs.`
+      }
     />
   )
 }

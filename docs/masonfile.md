@@ -263,7 +263,9 @@ until it has been idle for an hour:
   it finishes the one it is running, then retires, and the next machine
   installs the master's release. The master does not push updates to pool
   machines.
-- `maxNodes` caps concurrent machines; stages wait rather than exceed it.
+- `maxNodes` caps concurrent machines; stages wait rather than exceed it. It
+  is any whole number of at least 1, but two at most for a NoMac pool and for
+  macOS VMs on a Mac.
   `maxHoursPerNode` retires a machine after its current stage even if it never
   goes idle. On startup the master lists the provider's machines and snapshots
   tagged with its pools and deletes any it has no record of, so a crash cannot

@@ -13,6 +13,7 @@ import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import {
   BROWSERS_TYPE,
   BUILDER_LABEL,
+  TESTER_LABEL,
   CLOUD_TYPE,
   ON_PREM_TYPE,
   type PoolBrowserProbe,
@@ -37,7 +38,7 @@ import {
   takeBrowsers,
 } from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
-import { NOMAC_MAX_MACS } from './nomacLimits.js'
+import { poolCap } from './poolCap.js'
 import {
   DigitalOcean,
   isTransient,
@@ -236,9 +237,6 @@ export type VmHostLookup = (
   fingerprint: string,
 ) => { name: string; facts: VmHostFacts } | undefined
 
-/** The most VMs of one Linux pool a host runs. */
-const MAX_LOCAL_LINUX = 50
-
 export interface CloudSetting {
   /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage, Device Farm). */
   monthlyBudget: number
@@ -260,7 +258,7 @@ function proxmoxPool(
   fingerprint: string,
   labels: string[],
   text: (field: string, pattern?: RegExp) => string,
-  count: (field: string, fallback: number, min: number, max: number) => number,
+  count: (field: string, fallback: number, min: number, max?: number) => number,
 ): PoolSetting {
   if (!facts.setUp)
     throw new Error(
@@ -295,7 +293,7 @@ function proxmoxPool(
     size: localSize(size),
     image,
     labels,
-    maxNodes: count('maxNodes', 1, 1, MAX_LOCAL_LINUX),
+    maxNodes: count('maxNodes', 1, 1, poolCap('proxmox', 'linux')),
     slots: count('slots', 1, 1, 64),
     ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
     maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
@@ -354,7 +352,7 @@ function keptHostPool(
   stored: PoolSetting | undefined,
   labels: string[],
   text: (field: string, pattern?: RegExp) => string,
-  count: (field: string, fallback: number, min: number, max: number) => number,
+  count: (field: string, fallback: number, min: number, max?: number) => number,
 ): PoolSetting | undefined {
   if (
     stored == null ||
@@ -365,7 +363,10 @@ function keptHostPool(
     return undefined
   for (const field of ['cpus', 'memoryGb', 'diskGb'] as const)
     if ((input[field] ?? stored[field]) !== stored[field]) return undefined
-  const macos = poolMakesMacs(stored)
+  const cap = poolCap(
+    stored.provider,
+    poolMakesMacs(stored) ? 'darwin' : 'linux',
+  )
   return {
     ...stored,
     name: text('name', slug),
@@ -375,7 +376,7 @@ function keptHostPool(
       'maxNodes',
       1,
       1,
-      Math.max(stored.maxNodes, macos ? 2 : MAX_LOCAL_LINUX),
+      cap == null ? undefined : Math.max(stored.maxNodes, cap),
     ),
     slots: count('slots', 1, 1, 64),
     ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
@@ -429,16 +430,18 @@ function asPool(
     field: string,
     fallback: number,
     min: number,
-    max: number,
+    max?: number,
   ): number => {
     const out = input[field] ?? fallback
     if (
       typeof out !== 'number' ||
-      !Number.isInteger(out) ||
+      !Number.isSafeInteger(out) ||
       out < min ||
-      out > max
+      (max != null && out > max)
     )
-      throw new Error(`pool.${field} is a whole number from ${min} to ${max}`)
+      throw new Error(
+        `pool.${field} is a whole number ${max == null && !(Number(out) > Number.MAX_SAFE_INTEGER) ? `of at least ${min}` : `from ${min} to ${max ?? Number.MAX_SAFE_INTEGER}`}`,
+      )
     return out
   }
   const publicIp = input.publicIp ?? false
@@ -464,6 +467,10 @@ function asPool(
   )
     throw new Error(
       'a pool with browsers runs no builds; remove the builder and setup labels',
+    )
+  if (browsers != null && labels.includes(TESTER_LABEL))
+    throw new Error(
+      'a pool with browsers serves no test machines; remove the tester label',
     )
   if (fingerprint != null)
     return withBrowsers(
@@ -509,6 +516,10 @@ function asPool(
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
   const nomac = account.provider === 'nomac'
+  if (nomac && labels.includes(TESTER_LABEL))
+    throw new Error(
+      'a NoMac pool cannot serve test machines; remove the tester label',
+    )
   return withBrowsers(
     {
       name: text('name', slug),
@@ -519,7 +530,12 @@ function asPool(
       size: nomac ? 'standard' : text('size', /^[a-z0-9-]{2,40}$/),
       image: nomac ? 'macos' : text('image'),
       labels: labels as string[],
-      maxNodes: count('maxNodes', 1, 1, nomac ? NOMAC_MAX_MACS : 50),
+      maxNodes: count(
+        'maxNodes',
+        1,
+        1,
+        poolCap(account.provider, nomac ? 'darwin' : 'linux'),
+      ),
       slots: count('slots', 1, 1, 64),
       ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
       maxHoursPerNode: count(
@@ -539,7 +555,7 @@ function hostPool(
   fingerprint: string,
   labels: string[],
   text: (field: string, pattern?: RegExp) => string,
-  count: (field: string, fallback: number, min: number, max: number) => number,
+  count: (field: string, fallback: number, min: number, max?: number) => number,
   hosts: VmHostLookup | undefined,
   stored: PoolSetting | undefined,
 ): PoolSetting {
@@ -606,7 +622,7 @@ function hostPool(
       'maxNodes',
       1,
       1,
-      macos ? facts.maxMacosGuests : MAX_LOCAL_LINUX,
+      poolCap('tart', offer.os === 'darwin' ? 'darwin' : 'linux'),
     ),
     slots: count('slots', 1, 1, 64),
     ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
@@ -1341,6 +1357,7 @@ export class Pools {
    * The pools whose machines match a node selector, in settings order: the
    * same type, the system and architecture it names, and every label it
    * names. A string names a type; `master`, or no type, matches no pool.
+   * A pool labelled `tester` and not `builder` matches none.
    */
   poolsFor(entry: NodeSelector): PoolSetting[] {
     const on = typeof entry === 'string' ? { type: entry } : entry
@@ -1348,6 +1365,11 @@ export class Pools {
     return this.pools().filter((pool) => {
       // A browser pool's machines run no builds.
       if (isBrowserPool(pool) || pool.type !== on.type) return false
+      if (
+        pool.labels.includes(TESTER_LABEL) &&
+        !pool.labels.includes(BUILDER_LABEL)
+      )
+        return false
       if (!(on.labels ?? []).every((label) => pool.labels.includes(label)))
         return false
       // The system comes from the pool alone; only an architecture asked

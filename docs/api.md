@@ -1721,8 +1721,8 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
-| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool) |
-| `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
+| `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool). `builder` and `setup` say what its machines run; `tester` that it may make test machines, which a NoMac pool and a browser pool refuse |
+| `maxNodes`                | any whole number of at least 1 (default 1); NoMac 1–2; a macOS image on a Mac 1–2 |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
 | `maxHoursPerNode`         | 1–720 (default 24); NoMac 1–8 (default 8)                             |
@@ -1748,7 +1748,8 @@ entry's `os` and `arch` (a NoMac pool's and a macOS image's machines are
 droplet `linux` `x64`, and a Proxmox VM its node's architecture, `x64` until
 the node reports), and every one of the entry's `labels`. The first pool
 that starts or is starting a machine serves the stage; one that cannot
-start one now is passed over for the next. A pool at its `maxNodes` limit
+start one now is passed over for the next. A pool labelled `tester` and not
+`builder` serves no stage's entry. A pool at its `maxNodes` limit
 is passed over too, for a later pool of the entry that can start a
 machine, and serves the stage only when none can: list a paid pool after a
 free one and the stage overflows to it whenever the free one is full. A

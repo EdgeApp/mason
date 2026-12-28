@@ -1176,7 +1176,10 @@ describe('Pools on VM hosts', () => {
     fireEvent.blur(disk)
     assert.equal(disk.value, '40')
     const max = field(sheet, 'Max machines')
-    assert.equal(helpOf(max), '1–50. This host runs 2 of these at once.')
+    assert.equal(
+      helpOf(max),
+      'Spin up no more than this many at once. This host has room for 2 of these at once.',
+    )
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'More machines' }),
     )
@@ -1205,6 +1208,44 @@ describe('Pools on VM hosts', () => {
     add.answer(201, localPool())
     await screen.findByText('linux-local added')
     await until(() => reads(app, PATHS.pools) > before, 'read again')
+  })
+
+  it('U1 both sheets save a maximum of 200, and neither says a most', async () => {
+    const add = held()
+    openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await openSheet('macmini')
+    const max = field(sheet, 'Max machines')
+    fireEvent.change(max, { target: { value: '200' } })
+    fireEvent.blur(max)
+    assert.equal(max.value, '200')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'More machines',
+        }) as HTMLButtonElement
+      ).disabled,
+      false,
+    )
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'many' } })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.equal((add.body() as { maxNodes: number }).maxNodes, 200)
+    add.answer(201, localPool({ name: 'many', maxNodes: 200 }))
+    await screen.findByText('many added')
+    cleanup()
+
+    const paid = held()
+    openNodes({ [`POST ${PATHS.pools}`]: paid.reply })
+    const droplets = await openSheet('DigitalOcean')
+    const most = field(droplets, 'Max machines')
+    assert.equal(helpOf(most), 'Spin up no more than this many at once.')
+    fireEvent.change(most, { target: { value: '200' } })
+    fireEvent.change(field(droplets, 'Name'), { target: { value: 'many' } })
+    fireEvent.click(within(droplets).getByRole('button', { name: 'Add pool' }))
+    await until(() => paid.body() != null, 'the request')
+    assert.equal((paid.body() as { maxNodes: number }).maxNodes, 200)
+    paid.answer(201, pool({ name: 'many', maxNodes: 200 }))
+    await screen.findByText('many added')
   })
 
   it('U7.4 a macOS image raises storage to its own, vCPUs and memory to the 2 and 4 GB Tart runs it with, and caps Max machines at two', async () => {
@@ -1525,7 +1566,7 @@ describe('Pools on VM hosts', () => {
     assert.equal(disk.value, '510')
     assert.equal(
       helpOf(field(sheet, 'Max machines')),
-      '1–50. This host runs 1 of these at once.',
+      'Spin up no more than this many at once. This host has room for 1 of these at once.',
     )
     const distro = within(sheet).getByRole('combobox', {
       name: 'Add template',
@@ -1749,7 +1790,7 @@ describe('Pools on VM hosts', () => {
       memoryGb: 58,
       minDiskGb: 10,
       maxDiskGb: 210,
-      maxNodes: 50,
+      maxNodes: undefined,
     })
     // A macOS image runs on 2 vCPUs and 4 GB at the least.
     const macos = facts.images.find((image) => image.os === 'darwin')!

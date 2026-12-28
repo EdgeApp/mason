@@ -181,7 +181,7 @@ describe('VM host pools', function () {
       /pool.maxNodes is a whole number from 1 to 2/,
     )
     assert.equal(validate({ maxNodes: 50 }).pools[0]!.maxNodes, 50)
-    assert.throws(() => validate({ maxNodes: 51 }), /from 1 to 50/)
+    assert.equal(validate({ maxNodes: 200 }).pools[0]!.maxNodes, 200)
     assert.throws(
       () => validate({ image: 'windows' }),
       /pool.image: macmini offers no image windows/,

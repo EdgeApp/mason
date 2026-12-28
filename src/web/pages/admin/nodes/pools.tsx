@@ -23,7 +23,7 @@ import {
 import { Link } from 'react-router'
 import { asUnknown } from 'cleaners'
 import type { CloudBudget } from '../../../../shared/api/admin.js'
-import { NOMAC_MAX_MACS } from '../../../../master/cloud/nomacLimits.js'
+import { poolCap } from '../../../../master/cloud/poolCap.js'
 import { probeWarning, setNames } from '../../../../master/nodeBrowsers.js'
 import { relativeTime } from '../../../../shared/format.js'
 import {
@@ -309,6 +309,11 @@ export function PoolSheet({
   const account = target.kind === 'account' ? target.account : undefined
   const host = target.kind === 'host' ? target.host : undefined
   const mac = account?.provider === 'nomac'
+  /** The most machines an account's pool may have: NoMac's two, else none. */
+  const maxCap =
+    account == null
+      ? undefined
+      : poolCap(account.provider, mac ? 'darwin' : 'linux')
   // What a setup step answered, until the host's next read says the same.
   const [fresh, setFresh] = useState<VmHostFacts | undefined>()
   const facts = host == null ? undefined : (fresh ?? host.facts)
@@ -415,11 +420,10 @@ export function PoolSheet({
         ? local
         : { region: form.region, size: form.size, image: form.image }),
       ...(browserPool ? {} : { labels: listOf(form.labels) }),
-      maxNodes: mac
-        ? Math.min(form.maxNodes, NOMAC_MAX_MACS)
-        : limits == null
-          ? form.maxNodes
-          : Math.min(form.maxNodes, limits.maxNodes),
+      maxNodes: Math.min(
+        form.maxNodes,
+        (limits == null ? maxCap : limits.maxNodes) ?? Infinity,
+      ),
       slots: form.slots,
       ttlMinutes: Number(form.ttlMinutes),
       maxHoursPerNode: Number(form.maxHoursPerNode),
@@ -692,25 +696,19 @@ export function PoolSheet({
                     onChange={(fields) => set(fields)}
                   />
                 )
-              ) : mac ? (
-                <StepperInput
-                  label="Max machines"
-                  value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
-                  onChange={(maxNodes) => set({ maxNodes })}
-                  min={1}
-                  max={NOMAC_MAX_MACS}
-                  unit="machines"
-                  help={`1–${NOMAC_MAX_MACS}. The second starts beside the first when NoMac has a Mac to spare.`}
-                />
               ) : (
                 <StepperInput
                   label="Max machines"
-                  value={form.maxNodes}
+                  value={Math.min(form.maxNodes, maxCap ?? Infinity)}
                   onChange={(maxNodes) => set({ maxNodes })}
                   min={1}
-                  max={50}
+                  max={maxCap}
                   unit="machines"
-                  help="1–50. Spin up no more than this many at once."
+                  help={
+                    maxCap == null
+                      ? 'Spin up no more than this many at once.'
+                      : `1–${maxCap}. The second starts beside the first when NoMac has a Mac to spare.`
+                  }
                 />
               )}
               {!browserPool && (

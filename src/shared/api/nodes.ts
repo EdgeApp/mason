@@ -58,6 +58,9 @@ export const SETUP_LABEL = 'setup'
 /** The label Edge's and TeamStation's Masonfiles pick builders by. */
 export const BUILDER_LABEL = 'builder'
 
+/** The label of a pool whose account, region and size may make test machines. */
+export const TESTER_LABEL = 'tester'
+
 /** The type of a node on the cluster's own hardware: a paired worker, a VM-host pool, a new master's own worker. */
 export const ON_PREM_TYPE = 'on-prem'
 

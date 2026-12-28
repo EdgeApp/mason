@@ -70,6 +70,8 @@ import {
   type UnitPool,
   type UnitPools,
 } from '../../test/unitPools.js'
+import type { NodeSelector } from '../../../types/mason/index.js'
+import { poolCap } from './poolCap.js'
 import { DatabaseSync } from 'node:sqlite'
 import { LinkError } from '../../link/link.js'
 import { MasterDatabase } from '../database.js'
@@ -1219,7 +1221,10 @@ export async function work(ctx: Stage) {
       admin,
     )
     assert.equal(bad.status, 400)
-    assert.match(bad.json.error, /pool.maxNodes is a whole number from 1 to 50/)
+    assert.match(
+      bad.json.error,
+      /pool.maxNodes is a whole number of at least 1$/,
+    )
     const added = await c.api('POST', '/api/v2/cloud/pools', form, admin)
     assert.equal(added.status, 201, added.text)
     assert.deepEqual(added.json, {
@@ -3707,6 +3712,49 @@ describe('Pools matched to an entry by selector', () => {
     assert.deepEqual(u.created, [])
   })
 
+  it('U2 a pool labelled tester and not builder matches no entry; one with both does; its setup label still answers a setup', () => {
+    const pool = (name: string, labels: string[]): UnitPool => ({
+      name,
+      type: 'on-prem',
+      provider: 'proxmox',
+      labels,
+    })
+    const u = unitPools([
+      pool('tests', ['tester']),
+      pool('tests-setup', ['tester', 'setup']),
+      pool('both', ['builder', 'tester']),
+      pool('builds', ['builder']),
+      pool('plain', []),
+    ])
+    const names = (entry: NodeSelector): string[] =>
+      u.pools.poolsFor(entry).map((match) => match.name)
+    assert.deepEqual(names('on-prem'), ['both', 'builds', 'plain'])
+    assert.deepEqual(names({ type: 'on-prem', labels: ['tester'] }), ['both'])
+    assert.deepEqual(names({ type: 'on-prem', labels: ['builder'] }), [
+      'both',
+      'builds',
+    ])
+    assert.equal(u.pools.setupDemand(), 'Starting a tests-setup machine')
+    const only = unitPools([pool('tests', ['tester'])])
+    assert.equal(only.pools.demand({ type: 'on-prem' }), undefined)
+    assert.deepEqual(only.created, [])
+  })
+
+  it('U1 a pool of 200 whose host is full waits out its refusal, and the stage takes the next pool', () => {
+    const u = unitPools([
+      { name: 'host', type: 'cloud', provider: 'proxmox', maxNodes: 200 },
+      { name: 'paid', type: 'cloud', provider: 'digitalocean' },
+    ])
+    u.machine('host')
+    u.backOff('host', 'The host needs 2 vCPUs; 1 are free')
+    const answer = u.pools.demand('cloud')
+    assert.equal(answer?.pool, 'paid')
+    assert.deepEqual(answer?.skipped, [
+      { pool: 'host', reason: 'The host needs 2 vCPUs; 1 are free' },
+    ])
+    assert.deepEqual(u.created, ['paid'])
+  })
+
   it('U3.6 setupDemand asks the non-Mac pool labelled setup, not the first of its type', () => {
     const u = unitPools([
       { name: 'mac', type: 'build', provider: 'nomac', labels: ['setup'] },
@@ -3899,6 +3947,12 @@ describe('Browser pools: the setting', () => {
     provider: 'digitalocean',
     key: 'dop_v1_' + 'a'.repeat(64),
   } as never
+  const nomacAccount = {
+    id: 'nomac',
+    name: 'NoMac',
+    provider: 'nomac',
+    key: 'nomac-key',
+  } as never
   /** pve's facts: set up, with template 9001; any other host is gone. */
   const hosts: VmHostLookup = (fingerprint) =>
     fingerprint === 'pve-fp'
@@ -3922,7 +3976,40 @@ describe('Browser pools: the setting', () => {
             ],
           } as unknown as VmHostFacts,
         }
-      : undefined
+      : fingerprint === 'mac-fp'
+        ? {
+            name: 'macmini',
+            facts: {
+              backend: 'tart',
+              tartVersion: '2.30.0',
+              cores: 8,
+              subscribableGb: 32,
+              freeDiskGb: 400,
+              images: [
+                {
+                  id: 'ubuntu',
+                  label: 'Ubuntu 24.04',
+                  os: 'linux',
+                  minDiskGb: 20,
+                },
+                {
+                  id: 'macos-tahoe-base',
+                  label: 'macOS Tahoe',
+                  os: 'darwin',
+                  minDiskGb: 50,
+                },
+              ],
+            } as unknown as VmHostFacts,
+          }
+        : undefined
+  const tartPool = {
+    name: 'p',
+    account: 'host:mac-fp',
+    image: 'ubuntu',
+    cpus: 2,
+    memoryGb: 4,
+    diskGb: 20,
+  }
   const cloudPool = {
     name: 'p',
     account: 'do',
@@ -3946,7 +4033,7 @@ describe('Browser pools: the setting', () => {
     live: LiveMachines = () => 0,
   ): Saved[] =>
     (
-      cloudArea(() => [account], hosts, live).validate(
+      cloudArea(() => [account, nomacAccount], hosts, live).validate(
         { pools },
         stored == null ? undefined : { pools: stored },
         { actor: admin, now: 0 },
@@ -4009,6 +4096,68 @@ describe('Browser pools: the setting', () => {
         .labels,
       ['chrome'],
     )
+  })
+
+  it('U1 the tester label saves alone or beside builder, on a cloud account and a VM host, and is no pool’s default', () => {
+    for (const pool of [cloudPool, pvePool, tartPool])
+      for (const labels of [['tester'], ['builder', 'tester']])
+        assert.deepEqual(one({ ...pool, labels }).labels, labels)
+    assert.deepEqual(one(cloudPool).labels, ['builder'])
+    assert.deepEqual(one(pvePool).labels, ['builder', 'setup'])
+  })
+
+  it('U1 refuses the tester label on a browser pool and a NoMac pool, naming the pool', () => {
+    for (const pool of [cloudPool, pvePool])
+      assert.throws(
+        () => one({ ...pool, labels: ['tester'], browsers: { generic: 2 } }),
+        {
+          message:
+            'Pool p: a pool with browsers serves no test machines; remove the tester label',
+        },
+      )
+    for (const labels of [['tester'], ['builder', 'tester']])
+      assert.throws(() => one({ name: 'p', account: 'nomac', labels }), {
+        message:
+          'Pool p: a NoMac pool cannot serve test machines; remove the tester label',
+      })
+  })
+
+  it('U1 a maximum is any whole number of at least 1, but two for macOS VMs and NoMac', () => {
+    const macVm = { ...tartPool, image: 'macos-tahoe-base', diskGb: 50 }
+    const nomac = { name: 'p', account: 'nomac' }
+    for (const pool of [
+      cloudPool,
+      pvePool,
+      tartPool,
+      { ...cloudPool, browsers: { generic: 1 } },
+    ]) {
+      const saved = one({ ...pool, maxNodes: 200 })
+      assert.equal(saved.maxNodes, 200)
+      // Read back and saved again, its host asked for or not.
+      assert.equal(one({ ...pool, maxNodes: 200 }, saved).maxNodes, 200)
+      assert.equal(one({ ...pool, maxNodes: 300 }, saved).maxNodes, 300)
+      for (const maxNodes of [0, -1, 1.5])
+        assert.throws(() => one({ ...pool, maxNodes }), {
+          message: 'Pool p: pool.maxNodes is a whole number of at least 1',
+        })
+      // Past what a number holds exactly, the refusal names the bound.
+      assert.throws(() => one({ ...pool, maxNodes: 1e16 }), {
+        message: `Pool p: pool.maxNodes is a whole number from 1 to ${Number.MAX_SAFE_INTEGER}`,
+      })
+    }
+    for (const pool of [macVm, nomac]) {
+      const saved = one({ ...pool, maxNodes: 2 })
+      assert.equal(saved.maxNodes, 2)
+      for (const stored of [undefined, saved])
+        assert.throws(() => one({ ...pool, maxNodes: 3 }, stored), {
+          message: 'Pool p: pool.maxNodes is a whole number from 1 to 2',
+        })
+    }
+    assert.equal(poolCap('amazon', 'linux'), undefined)
+    assert.equal(poolCap('proxmox', 'linux'), undefined)
+    assert.equal(poolCap('tart', 'linux'), undefined)
+    assert.equal(poolCap('tart', 'darwin'), 2)
+    assert.equal(poolCap('nomac', 'darwin'), 2)
   })
 
   it('gives a browser pool no labels and the browsers type unless it was a browser pool already', () => {
