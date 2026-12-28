@@ -1,6 +1,12 @@
 // The Material Symbols Outlined glyphs Mason's subset font ships
 // (assets/fonts/material-symbols-outlined-subset.woff2), by name. A new
 // glyph is added to the subset font and to this table, never drawn ad hoc.
+//
+// The font is cut from Material Symbols Outlined 2.978 (four axes: FILL, GRAD,
+// opsz, wght), google/material-design-icons at commit
+// 10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7, by fontTools.subset with this
+// table's code points and flavor='woff2', layout_features=[], name_IDs=['*'],
+// notdef_outline=True. The same version keeps every earlier glyph as it is.
 export const icons = {
   search: 0xe8b6,
   notifications: 0xe7f4,
@@ -64,6 +70,7 @@ export const icons = {
   receipt_long: 0xef6e,
   content_copy: 0xe14d,
   filter_list: 0xe152,
+  filter_alt: 0xef4f,
   open_in_new: 0xe895,
   link: 0xe157,
   storage: 0xe1db,

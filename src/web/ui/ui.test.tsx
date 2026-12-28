@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { brotliDecompressSync } from 'node:zlib'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import type { JSX } from 'react'
@@ -32,7 +34,72 @@ import { Toggletip, Tooltip } from './Tooltip.js'
 
 afterEach(cleanup)
 
+/**
+ * The code points a WOFF2 font's own character map gives a glyph: its table
+ * directory, the one Brotli stream its tables share, then the `cmap`'s
+ * format 4 subtables.
+ */
+function woff2CodePoints(font: Buffer): Set<number> {
+  let at = 48
+  const base128 = (): number => {
+    let value = 0
+    for (;;) {
+      const byte = font[at++]!
+      value = value * 128 + (byte & 127)
+      if ((byte & 128) === 0) return value
+    }
+  }
+  let start = 0
+  let cmapAt: number | undefined
+  for (let left = font.readUInt16BE(12); left > 0; left--) {
+    const flags = font[at++]!
+    const tag = flags & 63
+    if (tag === 63) at += 4
+    const version = flags >> 6
+    const length = base128()
+    // glyf and loca (tags 10 and 11) are transformed unless the version is 3.
+    const transformed = tag === 10 || tag === 11 ? version !== 3 : version !== 0
+    const stored = transformed ? base128() : length
+    if (tag === 0) cmapAt = start
+    start += stored
+  }
+  assert(cmapAt != null, 'the font has a cmap')
+  const cmap = brotliDecompressSync(
+    font.subarray(at, at + font.readUInt32BE(20)),
+  ).subarray(cmapAt)
+  const codes = new Set<number>()
+  for (let n = 0; n < cmap.readUInt16BE(2); n++) {
+    const table = cmap.readUInt32BE(4 + n * 8 + 4)
+    if (cmap.readUInt16BE(table) !== 4) continue
+    const twice = cmap.readUInt16BE(table + 6)
+    for (let i = 0; i < twice; i += 2) {
+      const ends = table + 14 + i
+      const starts = ends + 2 + twice
+      const delta = cmap.readUInt16BE(starts + twice)
+      const offsetAt = starts + 2 * twice
+      const offset = cmap.readUInt16BE(offsetAt)
+      const first = cmap.readUInt16BE(starts)
+      for (let code = first; code <= cmap.readUInt16BE(ends); code++) {
+        const glyphId =
+          offset === 0
+            ? (code + delta) & 0xffff
+            : cmap.readUInt16BE(offsetAt + offset + 2 * (code - first))
+        if (glyphId !== 0) codes.add(code)
+      }
+    }
+  }
+  return codes
+}
+
 describe('The icon table', () => {
+  it('lists only glyphs the subset font holds', () => {
+    const held = woff2CodePoints(
+      readFileSync('assets/fonts/material-symbols-outlined-subset.woff2'),
+    )
+    const missing = Object.entries(icons).filter(([, code]) => !held.has(code))
+    assert.deepEqual(missing, [])
+  })
+
   it('names each glyph of the subset font once, in the private use area', () => {
     const codes = Object.values(icons)
     assert.equal(new Set(codes).size, codes.length)
