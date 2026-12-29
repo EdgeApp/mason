@@ -1271,8 +1271,8 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 // peerHeaders are the headers of a request this hub sends a peer: the
 // client's, less hop-by-hop ones, with the mesh's client token. A cluster
 // node sends no credential and no API version: the link is mutually
-// authenticated, the frame names the caller, and peers one minor release
-// apart may speak different API versions.
+// authenticated, the frame names the caller, and a peer of another release
+// may speak a different API version.
 func (m *Mesh) peerHeaders(h http.Header) http.Header {
 	out := http.Header{}
 	for k, v := range h {

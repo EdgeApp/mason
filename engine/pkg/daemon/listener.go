@@ -143,8 +143,8 @@ func ForwardedPrincipalFrom(ctx context.Context) *ForwardedPrincipal {
 }
 
 // knownPerms keeps the test-device permission names this engine knows, in
-// Mason's order: a peer one minor release ahead may send a name this one
-// does not have, and it is dropped, as the principal verifier drops it.
+// Mason's order: a peer of a later release may send a name this one does
+// not have, and it is dropped, as the principal verifier drops it.
 func knownPerms(perms []string) []string {
 	out := []string{}
 	for _, name := range TestDevicePerms {

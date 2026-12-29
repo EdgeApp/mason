@@ -64,9 +64,6 @@ func TestCluster_Helpers(t *testing.T) {
 	if st := m.clusterStatus(); st.Certificate != nil || st.Listen != "" || st.Revoked == nil {
 		t.Fatalf("empty cluster status: %+v", st)
 	}
-	if ok, _ := MasonCompatible("1.-1.0", "1.0.0"); ok {
-		t.Fatal("a negative minor")
-	}
 }
 
 // verifyPeer's checks, on a crafted connection state.
@@ -246,7 +243,6 @@ func TestCluster_DialChecksTheHello(t *testing.T) {
 	}{
 		{nil, "hello"},
 		{&Frame{T: frameHello, Name: "zed", MasonVersion: testMasonVersion}, "node zed answered where node b was dialed"},
-		{&Frame{T: frameHello, Name: "b", MasonVersion: "9.0.0"}, "node b runs Mason 9.0.0; this node runs 1.4.2 (another major version)"},
 	} {
 		addr := fakeHelloServer(t, b, c.hello)
 		if e := m.SetCluster(ClusterConfig{CA: ca.Cert, Certificate: own.TLS, Peers: []ClusterPeer{{Name: "b", Addr: addr, Version: testMasonVersion}}}); e != nil {
@@ -275,4 +271,22 @@ func TestCluster_ExpiredDialerWaits(t *testing.T) {
 		p, _ := a.peerStatus(t, "b")
 		return strings.HasPrefix(p.Error, "mesh certificate expired at")
 	})
+}
+
+// A peer with no address dials this node, unless it runs Mason 2.17 or
+// earlier and its own rule refuses this node's version: the status says so.
+func TestNotDialed_NamesAReleasedPeersRule(t *testing.T) {
+	for _, x := range []struct {
+		peer, own string
+		refuses   bool
+	}{
+		{"2.13.2", "2.18.0", true}, {"2.15.0", "3.0.0", true}, {"1.9.0", "2.10.0", true}, {"2.15.0", "2.13.0", true}, {"2.17.0", "2.30.0", true},
+		{"2.17.0", "2.18.0", false}, {"2.18.0", "2.30.0", false}, {"3.0.0", "2.17.0", false}, {"", "2.18.0", false}, {"2.13.2", "dev", false},
+	} {
+		m := &Mesh{cfg: Config{MasonVersion: x.own}}
+		why := m.notDialed(ClusterPeer{Name: "p", Version: x.peer})
+		if !strings.HasPrefix(why, "no address: it links by dialing this node") || strings.Contains(why, "which its Mason "+x.peer+" does not do while this node runs "+x.own+": upgrade it") != x.refuses {
+			t.Errorf("%s at %s: %s", x.peer, x.own, why)
+		}
+	}
 }
