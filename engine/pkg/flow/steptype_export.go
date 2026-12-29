@@ -146,4 +146,5 @@ var stepTypeOrder = []StepType{
 	StepJavascriptDialog, StepAnswerJavascriptDialog,
 	StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle,
 	StepAddInitScript, StepRemoveInitScript,
+	StepSwitchFrame,
 }

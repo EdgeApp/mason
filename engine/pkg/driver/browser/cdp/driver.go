@@ -161,6 +161,13 @@ type Driver struct {
 	choosers fileChooserTracker
 	stopCh   chan struct{}
 
+	// maestro-d: the selected frame, nil for the tab's document, and the
+	// sessions on frames in a process of their own (frame.go). Only the
+	// flow's goroutine uses them.
+	frame         *selectedFrame
+	frameSessions map[proto.TargetTargetID]*rod.Page
+	crashedFrames crashedFrames // any goroutine's
+
 	// Tab management
 	tabLabels map[string]*rod.Page // label → page mapping
 
@@ -1042,6 +1049,20 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	defer d.beginStep(step)()         // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
 	followed := d.followForStep(step) // maestro-d: the page's size may have changed (viewport.go)
 
+	run := func() *core.CommandResult { return d.runStep(step) }
+	var result *core.CommandResult
+	if d.frame != nil && usesFrame(step) { // maestro-d: frame.go
+		result = d.inFrame(step, run)
+	} else {
+		result = run()
+	}
+	followed(result) // maestro-d
+	result.Duration = time.Since(start)
+	return result
+}
+
+// runStep hands step to its implementation.
+func (d *Driver) runStep(step flow.Step) *core.CommandResult {
 	var result *core.CommandResult
 	switch s := step.(type) {
 	// Tap commands
@@ -1229,8 +1250,6 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		}
 	}
 
-	followed(result) // maestro-d
-	result.Duration = time.Since(start)
 	return result
 }
 
@@ -1399,17 +1418,72 @@ func elementBounds(elem *rod.Element) (core.Bounds, error) {
 	return core.Bounds{X: int(left), Y: int(top), Width: int(right - left), Height: int(bottom - top)}, nil
 }
 
-// Hierarchy returns the full accessibility tree as JSON.
+// Hierarchy returns the full accessibility tree as JSON: the selected
+// frame's while one is selected (frame.go), else the page's.
 func (d *Driver) Hierarchy() ([]byte, error) {
 	if err := d.stalledRead("hierarchy"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
+	if d.frame != nil { // maestro-d
+		if err := d.followFrame(); err != nil {
+			return nil, err
+		}
+		nodes, err := d.frameHierarchy(d.frame.last())
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(nodes)
+	}
+	nodes, err := d.tabHierarchy()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(nodes)
+}
+
+// PageHierarchy implements core.PageHierarchy: the tab's tree followed by
+// that of each document down to the selected frame, without those of frames
+// that are gone. maestro-d
+func (d *Driver) PageHierarchy() ([]byte, error) {
+	if err := d.stalledRead("hierarchy"); err != nil {
+		return nil, err
+	}
+	gone := d.followFrame()
+	if gone != nil && !errors.Is(gone, core.ErrFrameGone) {
+		return nil, gone
+	}
+	nodes, err := d.tabHierarchy()
+	if err != nil {
+		return nil, err
+	}
+	for i := range d.selectedLevels() {
+		inside, err := d.frameHierarchy(d.frame.levels[i])
+		if err != nil && gone == nil { // it may have moved, or gone, since
+			if gone = d.followFrame(); gone == nil {
+				inside, err = d.frameHierarchy(d.frame.levels[i])
+			} else if !errors.Is(gone, core.ErrFrameGone) {
+				return nil, gone
+			}
+		}
+		if err != nil {
+			if gone != nil {
+				break // the removed frame, and all inside it
+			}
+			return nil, err
+		}
+		nodes = append(nodes, inside...)
+	}
+	return json.Marshal(nodes)
+}
+
+// tabHierarchy is the accessibility tree of the tab's document.
+func (d *Driver) tabHierarchy() ([]*proto.AccessibilityAXNode, error) {
 	page, held, done := d.readPage(0)
 	result, err := proto.AccessibilityGetFullAXTree{}.Call(page)
 	if err = done(err); err != nil {
 		return nil, fmt.Errorf("failed to get AX tree: %w", heldDialogError("hierarchy", held, err))
 	}
-	return json.Marshal(result.Nodes)
+	return result.Nodes, nil
 }
 
 // GetState returns the current browser state. Its orientation is the view's

@@ -31,7 +31,13 @@ func (d *Driver) AnswerJavascriptDialog(step *flow.AnswerJavascriptDialogStep) *
 
 // HoverOn implements core.Hoverer (pointer.go).
 func (d *Driver) HoverOn(step *flow.HoverOnStep) *core.CommandResult {
-	return d.watchFollowing(step, func() *core.CommandResult { return d.hoverOn(step) })
+	return d.watchFollowing(step, func() *core.CommandResult {
+		run := func() *core.CommandResult { return d.hoverOn(step) }
+		if d.frame != nil && usesFrame(step) { // frame.go
+			return d.inFrame(step, run)
+		}
+		return run()
+	})
 }
 
 // DragPath implements core.PathDragger (pointer.go).

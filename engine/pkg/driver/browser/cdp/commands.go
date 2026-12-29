@@ -1187,8 +1187,13 @@ func (d *Driver) waitForPageReady(page *rod.Page, tracker *networkTracker) {
 	_ = page.WaitLoad()
 	p := page.Timeout(5 * time.Second)
 	_ = p.WaitDOMStable(300*time.Millisecond, 0)
-	tracker.waitForIdle(5*time.Second, 500*time.Millisecond)
+	tracker.waitForIdle(networkIdleWait, 500*time.Millisecond)
 }
+
+// networkIdleWait is how long waitForPageReady waits for the network to go
+// idle. maestro-d: a variable, since a page that holds a frame with a process of
+// its own never does, and a test need not sit that out.
+var networkIdleWait = 5 * time.Second
 
 // back navigates back in browser history.
 func (d *Driver) back(step *flow.BackStep) *core.CommandResult {
@@ -1301,6 +1306,7 @@ func (d *Driver) killApp(step *flow.KillAppStep) *core.CommandResult {
 // navigateBlank navigates to about:blank (shared by stopApp/killApp).
 func (d *Driver) navigateBlank() *core.CommandResult {
 	watch := d.netlog.crashes(d.page.TargetID) // maestro-d: a crashed tab works again after it (crash.go)
+	d.leaveFrame()                             // maestro-d: frame.go
 	if err := d.page.Navigate("about:blank"); err != nil {
 		return errorResult(err, "Failed to navigate to about:blank")
 	}
