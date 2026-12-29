@@ -42,6 +42,7 @@ import {
 } from './serve.js'
 import {
   hostSystem,
+  installProblem,
   installService,
   serviceDataDir,
   uninstallService,
@@ -1423,6 +1424,178 @@ describe('Configuration-free nodes', function () {
       )
       assert(![...system.files.keys()].some((file) => file.includes('update')))
     }
+  })
+
+  it('U16 worker --install adds no helper that root would run from files another account can change, and renews them first', async () => {
+    const helpers = {
+      darwin: '/Library/LaunchDaemons/app.mason.helper.plist',
+      linux: '/etc/systemd/system/mason-helper.service',
+    }
+    const made = createCertificate(['helper'])
+    const install = async (
+      platform: 'darwin' | 'linux',
+      found: NonNullable<ReturnType<ServiceSystem['changeable']>>,
+      renews: boolean,
+    ): Promise<{ text: string; helper: boolean; commands: string[] }> => {
+      let renewed = false
+      const system = fakeSystem({
+        platform,
+        users: { ada: { uid: 501, gid: 20, home: '/Users/ada' } },
+        changeable: () => (renewed ? undefined : found),
+      })
+      // An earlier install's helper.
+      system.files.set(helpers[platform], { content: 'old', uid: 0, mode: 0 })
+      const pairing = path.join(root, 'helper-pairing.json')
+      writeFileSync(
+        pairing,
+        JSON.stringify({
+          cert: made.cert,
+          key: made.key,
+          secret: 'p'.repeat(43),
+        }),
+      )
+      const io = testIO({
+        program: () => ['/opt/mason/current/bin/masond'],
+        install: () => ({
+          kind: 'system',
+          appRoot: '/opt/mason/2.17.0',
+          prefix: '/opt/mason',
+        }),
+        renew: async () => {
+          if (!renews)
+            throw new Error('/opt/mason/2.17.0/release has no tarball')
+          renewed = true
+        },
+        system: () => system,
+      })
+      const data = path.join(root, 'helper data')
+      const args = ['--user', 'ada', '--data', data, '--pairing-file', pairing]
+      assert.equal(await nodeMain(['worker', '--install', ...args], io), 0)
+      const text = [...io.lines, ...io.errors].join('\n')
+      assert.match(text, /Installed (app\.mason\.|mason-)worker for ada/)
+      const helper = system.files.get(helpers[platform])
+      return {
+        text,
+        helper: helper != null && helper.content !== 'old',
+        commands: system.commands,
+      }
+    }
+    const builders = {
+      file: '/opt/mason/2.17.0/bin',
+      uid: 501,
+      renewable: true,
+    }
+    for (const platform of ['darwin', 'linux'] as const) {
+      const done = await install(platform, builders, true)
+      assert(done.helper)
+      assert.match(done.text, /again as root’s\.[^]*Installed .*helper/)
+      const failed = await install(platform, builders, false)
+      assert(!failed.helper)
+      assert.match(
+        failed.text,
+        /The worker runs, but without its privileged helper: root runs Mason only from files that root alone can change, and user 501 can change \/opt\/mason\/2\.17\.0\/bin\. Without the helper, it installs no Xcode, .* Run sudo mason update, .* then this command again\./,
+      )
+      assert(
+        failed.commands.includes(
+          platform === 'darwin'
+            ? 'launchctl bootout system/app.mason.helper'
+            : 'systemctl disable --now mason-helper',
+        ),
+        'the earlier helper stops',
+      )
+      const prefix = { file: '/opt/mason', uid: 501, renewable: false }
+      const above = await install(platform, prefix, true)
+      assert(!above.helper)
+      assert.match(
+        above.text,
+        /without its privileged helper: .*Make it root’s: sudo chown root \/opt\/mason && sudo chmod go-w \/opt\/mason, then run this command again\./,
+      )
+    }
+  })
+
+  it('U16 a worker reports files that are not root’s only when the installed helper runs from them', () => {
+    const program = ['/opt/mason/current/bin/masond']
+    const found = { file: '/opt/mason/2.17.0/bin', uid: 501, renewable: true }
+    const ask = (
+      unit: string | undefined,
+      changeable: ServiceSystem['changeable'],
+    ): ReturnType<typeof installProblem> =>
+      installProblem(program, {
+        platform: 'linux',
+        readFile: (file) =>
+          file === '/etc/systemd/system/mason-helper.service'
+            ? unit
+            : undefined,
+        changeable,
+      })
+    const unit = `ExecStart=${program[0]!} helper --user ada\n`
+    assert.deepEqual(
+      ask(unit, () => found),
+      {
+        renewable: true,
+        problem:
+          'root runs Mason only from files that root alone can change, and user 501 can change /opt/mason/2.17.0/bin. Run sudo mason update on it, which installs the files again as root',
+      },
+    )
+    assert.match(
+      ask(unit, () => ({ file: '/opt', uid: 0, renewable: false }))!.problem,
+      /other accounts can change \/opt\. Make it root’s: .*, then run sudo mason update$/,
+    )
+    for (const none of [
+      ask(undefined, () => found),
+      ask('ExecStart=/srv/other/bin/masond helper', () => found),
+      ask(unit, () => undefined),
+      ask(unit, () => {
+        throw new Error('EACCES')
+      }),
+    ])
+      assert.equal(none, undefined)
+  })
+
+  it('U16 a helper started from files that are not root’s installs them again and starts anew, or serves and says what to do', async () => {
+    const run = async (
+      renews: boolean,
+    ): Promise<{ lines: string[]; served: boolean }> => {
+      let renewed = false
+      const socket = path.join(root, `h${renews ? 1 : 0}`, 'h.sock')
+      const io = testIO({
+        program: () => ['/opt/mason/current/bin/masond'],
+        install: () => ({
+          kind: 'system',
+          appRoot: '/opt/mason/2.17.0',
+          prefix: '/opt/mason',
+        }),
+        renew: async () => {
+          if (!renews) throw new Error('no tarball')
+          renewed = true
+        },
+        system: () =>
+          fakeSystem({
+            users: { ada: { uid: 501, gid: 20, home: root } },
+            readFile: () => '<string>/opt/mason/current/bin/masond</string>',
+            changeable: () =>
+              renewed
+                ? undefined
+                : { file: '/opt/mason/2.17.0', uid: 501, renewable: true },
+          }),
+      })
+      const helping = nodeMain(
+        ['helper', '--user', 'ada', '--socket', socket],
+        io,
+      )
+      if (!renews) io.stop()
+      assert.equal(await helping, 0, io.errors.join('\n'))
+      return {
+        lines: io.lines,
+        served: io.lines.includes('Mason helper serving ada'),
+      }
+    }
+    const renewed = await run(true)
+    assert(!renewed.served)
+    assert.match(renewed.lines.at(-1)!, /^Starting again/)
+    const kept = await run(false)
+    assert(kept.served)
+    assert.match(kept.lines.join('\n'), /Notice: .*Run sudo mason update on it/)
   })
 
   it('U13 a host whose updater launchd refuses still runs, and says so', () => {

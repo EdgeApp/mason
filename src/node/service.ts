@@ -280,11 +280,60 @@ export function updaterObstacle(
     : `${notForRoot(found)}. ${rootRemedy(found, program, `sudo masond ${role} --install`)}`
 }
 
+/** The privileged helper's LaunchDaemon or systemd unit. */
+export const helperUnit = (platform: ServiceSystem['platform']): string =>
+  platform === 'darwin'
+    ? `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
+    : '/etc/systemd/system/mason-helper.service'
+
+/**
+ * What a worker tells its master when root runs its helper from files that
+ * another account can change: why it should not, with what a person does,
+ * and whether installing the release again corrects it, which the master
+ * then has the helper do. Undefined for a program no installed helper runs.
+ */
+export function installProblem(
+  program: string[],
+  system: Pick<ServiceSystem, 'platform' | 'changeable' | 'readFile'>,
+): { problem: string; renewable: boolean } | undefined {
+  const unit = readWith(system)(helperUnit(system.platform))
+  const word = system.platform === 'darwin' ? xml : systemdWord
+  if (unit == null || !program.every((part) => unit.includes(word(part))))
+    return undefined
+  let found
+  try {
+    found = system.changeable(program)
+  } catch {
+    // This account cannot read every file; the helper, as root, can.
+  }
+  if (found == null) return undefined
+  return {
+    renewable: found.renewable,
+    problem: `${notForRoot(found)}. ${
+      found.renewable
+        ? 'Run sudo mason update on it, which installs the files again as root'
+        : rootRemedy(found, program, 'sudo mason update')
+    }`,
+  }
+}
+
 const SYSTEM_INSTALL =
   'Install Mason with install.sh as root, without --user, in a directory that root alone can change (/opt/mason, the default), and install the service from there'
 
 const inHome = (program: string[], home: string): boolean =>
   program.some((word) => word.startsWith(home + path.sep))
+
+/** How a system reads a file: from disk, unless a test stands in. */
+const readWith =
+  (system: Pick<ServiceSystem, 'readFile'>) =>
+  (name: string): string | undefined => {
+    if (system.readFile != null) return system.readFile(name)
+    try {
+      return readFileSync(name, 'utf8')
+    } catch {
+      return undefined
+    }
+  }
 
 /** The role whose installed updater takes its requests from `file`, if any. */
 export function requestingRole(
@@ -292,15 +341,7 @@ export function requestingRole(
   system: Pick<ServiceSystem, 'platform' | 'readFile'>,
   user: { uid: number; home: string },
 ): Role | undefined {
-  const read =
-    system.readFile ??
-    ((name: string): string | undefined => {
-      try {
-        return readFileSync(name, 'utf8')
-      } catch {
-        return undefined
-      }
-    })
+  const read = readWith(system)
   const line =
     system.platform === 'darwin'
       ? `<string>${xml(file)}</string>`
@@ -754,14 +795,32 @@ export function hostSystem(
 
 export const HELPER_LABEL = 'app.mason.helper'
 
+/** What a worker without the privileged helper does not do. */
+export const WITHOUT_HELPER =
+  'it installs no Xcode, simulator runtime, Homebrew, Tart, Docker or system package, changes no system setting, sets up no Proxmox, and an install outside its user’s home takes no release from the master'
+
+/** What a person runs to give a worker its helper: `inMaster` is a master's own worker, which has no service of its own. */
+export const helperCommand = (inMaster: boolean): string =>
+  inMaster
+    ? 'sudo masond master --install --worker'
+    : 'sudo masond worker --install'
+
+/** Why a system install without the helper takes no release from the master, and what to run. */
+export const noHelperForRelease = (inMaster: boolean): string =>
+  `This worker has no privileged helper, which installs the master’s releases on it. Run ${helperCommand(inMaster)} on it, with the options the ${
+    inMaster ? 'master' : 'worker'
+  } was installed with`
+
 /**
  * Installs the privileged helper as a root LaunchDaemon (macOS) or systemd
- * unit (Linux) serving the given user's Mason service.
+ * unit (Linux) serving the given user's Mason service. Root runs it only
+ * from files that root alone can change: with others there is none, one
+ * installed before goes, and `notice` says why and what to do.
  */
 export function installHelperService(
   request: Pick<ServiceRequest, 'user' | 'program'>,
   system: ServiceSystem,
-): { label: string; file: string } {
+): { label: string; file: string; notice?: string } {
   const user = serviceUser(
     {
       role: 'worker',
@@ -771,10 +830,16 @@ export function installHelperService(
     },
     system,
   )
+  const found = system.changeable(request.program)
+  if (found != null)
+    return {
+      ...removeHelperService(system),
+      notice: `The worker runs, but without its privileged helper: ${notForRoot(found)}. Without the helper, ${WITHOUT_HELPER}. ${thenAgain(found, request.program)}`,
+    }
   const command = [...request.program, 'helper', '--user', user.name]
   const root = { uid: 0, gid: 0 }
   if (system.platform === 'darwin') {
-    const file = `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
+    const file = helperUnit('darwin')
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -798,7 +863,7 @@ ${command.map((word) => `    <string>${xml(word)}</string>`).join('\n')}
     system.run('launchctl', ['bootstrap', 'system', file])
     return { label: HELPER_LABEL, file }
   }
-  const file = '/etc/systemd/system/mason-helper.service'
+  const file = helperUnit('linux')
   const content = `[Unit]
 Description=Mason privileged helper for ${user.name}
 
@@ -825,13 +890,21 @@ export function uninstallHelperService(
   if (system.euid !== 0)
     throw new Error('Removing a service needs root: run it with sudo')
   system.removeFile(keyFile)
+  return removeHelperService(system)
+}
+
+/** Stops and removes the helper's service alone. */
+function removeHelperService(system: ServiceSystem): {
+  label: string
+  file: string
+} {
   if (system.platform === 'darwin') {
-    const file = `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
+    const file = helperUnit('darwin')
     system.run('launchctl', ['bootout', `system/${HELPER_LABEL}`], true)
     system.removeFile(file)
     return { label: HELPER_LABEL, file }
   }
-  const file = '/etc/systemd/system/mason-helper.service'
+  const file = helperUnit('linux')
   system.run('systemctl', ['disable', '--now', 'mason-helper'], true)
   system.removeFile(file)
   system.run('systemctl', ['daemon-reload'])

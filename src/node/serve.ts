@@ -62,6 +62,7 @@ import {
   hostSystem,
   ownHome,
   reinstallCommand,
+  installProblem,
   updaterObstacle,
   updateObstacle,
 } from './service.js'
@@ -1036,8 +1037,13 @@ export async function startNode(
               })
         },
         ...(options.slots == null ? {} : { slots: options.slots }),
+        inMaster: coWorker,
         // An update waits for a WebDriverAgent build too.
         wdaBusy: (): boolean => testDevicesNode.wdaBusy(),
+        installProblem: (): ReturnType<typeof installProblem> =>
+          options.serviceProgram == null
+            ? undefined
+            : installProblem(options.serviceProgram.words, hostSystem()),
         log,
         ...(options.vmHostOnly === true ? { vmHostOnly: true } : {}),
         // A Mac with Apple silicon hosts Tart VMs as the worker's user; a

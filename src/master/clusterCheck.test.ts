@@ -335,6 +335,47 @@ describe('Cluster check', function () {
     }
   })
 
+  it('U16 names a worker whose files are not root’s, unless the master is sending the release again', async () => {
+    const problem = 'root runs Mason only from …. Run sudo mason update on it'
+    const check = async (
+      state: UpdateState | undefined,
+      files: string | null,
+    ): Promise<unknown[]> => {
+      const db = new DatabaseSync(':memory:')
+      db.exec(
+        'CREATE TABLE worker_inventory(fingerprint,inventory,quarantine,updated)',
+      )
+      db.prepare('INSERT INTO worker_inventory VALUES(?,?,NULL,0)').run(
+        'w',
+        JSON.stringify(
+          files == null ? {} : { files: { problem: files, renewable: true } },
+        ),
+      )
+      const { nodes } = await clusterCheck({
+        changes: { revision: () => 1 },
+        registry: {
+          list: () => [
+            { name: 'w', role: 'worker', fingerprint: 'w', host: 'h', version },
+          ],
+          link: () => ({}),
+        },
+        updates: { current: () => version, state: () => state },
+        database: { db },
+      } as unknown as Master)
+      db.close()
+      return [nodes[0]!.updating, ...nodes[0]!.problems]
+    }
+    assert.deepEqual(await check(undefined, null), [undefined])
+    assert.deepEqual(await check(undefined, problem), [
+      undefined,
+      `has files that are not root’s: ${problem}`,
+    ])
+    assert.deepEqual(
+      await check({ version, status: 'sending', at: Date.now() }, problem),
+      [version],
+    )
+  })
+
   it('U12 reads the nodes once, and a tick the current release once, however many nodes are behind', async () => {
     const counts = async (each: number): Promise<number[]> => {
       let lists = 0

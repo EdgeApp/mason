@@ -47,6 +47,7 @@ import {
   UPDATE_WAIT_MS,
   Updates,
 } from '../master/updates.js'
+import { IN_PROCESS } from '../master/nodes.js'
 import { LinkError } from '../link/link.js'
 import { migrateMaster } from '../master/schema.js'
 import { loadIdentity } from '../node/identity.js'
@@ -56,6 +57,7 @@ import {
   installHelperService,
   uninstallHelperService,
   type ServiceSystem,
+  noHelperForRelease,
 } from '../node/service.js'
 import { cluster } from '../test/cluster.js'
 import { stdinFailure, stoppableScript, stopped } from '../test/stdinError.js'
@@ -4431,11 +4433,17 @@ exec /bin/rm "$@"
         hostname?: string
         version?: string
         cloud?: boolean
+        /** The master's own worker. */
+        own?: boolean
       }>,
     ) {
       const state = {
         now: 1_000_000,
         current: '2.18.0',
+        /** Workers whose files are not root's, and whether an install corrects them. */
+        files: new Map<string, boolean>(),
+        /** What a worker's inventory says of its helper and its install. */
+        inventory: new Map<string, Json>(),
         busy: new Set<string>(),
         away: new Set<string>(),
         versions: new Map(
@@ -4449,6 +4457,9 @@ exec /bin/rm "$@"
         asked: [] as string[],
         pushed: [] as string[],
         answer: async (): Promise<unknown> => ({}),
+        /** Whether a push ends in a refusal. */
+        fails: false,
+        reason: 'refused',
         /** Ends the pushes in progress. */
         finish: [] as Array<() => void>,
       }
@@ -4458,6 +4469,7 @@ exec /bin/rm "$@"
           name: spec.name,
           role: spec.role ?? 'host',
           version: state.versions.get(spec.name),
+          host: spec.own === true ? IN_PROCESS : 'one.example',
         }))
       const file = path.join(root(), 'tarball')
       writeFileSync(file, 'tarball')
@@ -4485,6 +4497,10 @@ exec /bin/rm "$@"
                       end: (): void => undefined,
                     })
                     state.finish.push(() => {
+                      if (state.fails) {
+                        stream.emit('abort', state.reason)
+                        return
+                      }
                       stream.emit('data', Buffer.from('{"installed":"x"}'))
                       stream.emit('end')
                     })
@@ -4502,6 +4518,11 @@ exec /bin/rm "$@"
             version: state.versions.get(name),
             os: 'linux',
             arch: 'x64',
+            helper: 'ready',
+            ...(state.files.has(name)
+              ? { files: { problem: 'x', renewable: state.files.get(name) } }
+              : {}),
+            ...state.inventory.get(name),
           }) as never,
         (name) => state.busy.has(name),
         () => state.now,
@@ -4752,6 +4773,114 @@ exec /bin/rm "$@"
       }
     })
 
+    it('U16 sends a worker the release it runs once more when its files are not root’s, and again an hour after a failure', async () => {
+      const { updates, state } = rig([
+        { name: 'w', role: 'worker', version: '2.18.0' },
+        { name: 'clean', role: 'worker', version: '2.18.0' },
+        { name: 'person', role: 'worker', version: '2.18.0' },
+      ])
+      state.files.set('w', true).set('person', false)
+      state.busy.add('w')
+      await updates.tick()
+      assert.deepEqual(state.pushed, [], 'not while it is busy')
+      state.busy.clear()
+      const tick = async (): Promise<void> => {
+        const ticking = updates.tick()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        // Another tick while the tarball goes out sends nothing more.
+        await updates.tick()
+        for (const finish of state.finish.splice(0)) finish()
+        await ticking
+      }
+      state.fails = true
+      await tick()
+      assert.deepEqual(state.pushed, ['w'])
+      state.now += HOST_RETRY_MS - 1
+      await tick()
+      assert.equal(state.pushed.length, 1)
+      state.now += 1
+      state.fails = false
+      await tick()
+      assert.deepEqual(state.pushed, ['w', 'w'])
+      // It took the release and its files are still not root's: a person's now.
+      state.now += 48 * HOST_RETRY_MS
+      await tick()
+      assert.equal(state.pushed.length, 2)
+      // The next release is sent as ever.
+      state.current = '2.19.0'
+      await tick()
+      assert.deepEqual(state.pushed.slice(2).sort(), ['clean', 'person', 'w'])
+    })
+
+    it('U16 sends a worker the release again an hour after a second push whose link closed and that corrected nothing', async () => {
+      const { updates, state } = rig([
+        { name: 'w', role: 'worker', version: '2.18.0' },
+      ])
+      /** Sends the release; the link closes once it is out. */
+      const push = async (): Promise<void> => {
+        const ticking = updates.tick()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        for (const finish of state.finish.splice(0)) finish()
+        await ticking
+      }
+      state.fails = true
+      state.reason = 'Link closed'
+      state.files.set('w', true)
+      await push()
+      assert.deepEqual(state.pushed, ['w'])
+      assert.equal(updates.state('w')?.status, 'sending')
+      // Away, then back as it was: its helper may still be installing.
+      state.away.add('w')
+      state.now += UPDATE_WAIT_MS / 2
+      await updates.tick()
+      state.away.delete('w')
+      await updates.tick()
+      assert.equal(updates.state('w')?.status, 'sending')
+      state.now += UPDATE_WAIT_MS / 2
+      await updates.tick()
+      const failed = {
+        version: '2.18.0',
+        status: 'failed',
+        reason: 'Its files are still not root’s after it was sent 2.18.0 again',
+        at: state.now,
+      }
+      assert.deepEqual(updates.state('w'), failed)
+      state.now += HOST_RETRY_MS - 1
+      await updates.tick()
+      assert.deepEqual(updates.state('w'), failed)
+      assert.equal(state.pushed.length, 1)
+      state.now += 1
+      await push()
+      assert.deepEqual(state.pushed, ['w', 'w'])
+      assert.equal(updates.state('w')?.status, 'sending')
+      // This time it comes back corrected: installed, and sent nothing more.
+      state.files.delete('w')
+      await updates.tick()
+      assert.equal(updates.state('w')?.status, 'installed')
+      state.now += 2 * HOST_RETRY_MS
+      await updates.tick()
+      assert.equal(updates.state('w')?.status, 'installed')
+      assert.equal(state.pushed.length, 2)
+    })
+
+    it('U16 a worker corrected after its second push failed reads installed', async () => {
+      const { updates, state } = rig([
+        { name: 'w', role: 'worker', version: '2.18.0' },
+      ])
+      state.files.set('w', true)
+      state.fails = true
+      const ticking = updates.tick()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      state.finish[0]!()
+      await ticking
+      await updates.tick()
+      assert.equal(updates.state('w')?.reason, 'refused')
+      state.files.delete('w')
+      await updates.tick()
+      assert.equal(updates.state('w')?.status, 'installed')
+      assert.deepEqual(state.pushed, ['w'])
+    })
+
     it('U9.13 is done with a worker that answers and comes back on a later release than it was sent', async () => {
       const { updates, state } = rig([{ name: 'w', role: 'worker' }])
       const ticking = updates.tick()
@@ -4765,6 +4894,66 @@ exec /bin/rm "$@"
         assert.equal(updates.state('w')?.status, 'installed')
       }
       assert.deepEqual(state.pushed, ['w'])
+    })
+
+    it('U15 sends no release to a system install without the helper, says why, and sends it soon after the helper appears', async () => {
+      const { updates, state } = rig(
+        ['system', 'old'].map((name) => ({ name, role: 'worker' as const })),
+      )
+      const helper = (name: string, value: string): void => {
+        state.inventory.set(name, {
+          helper: value,
+          ...(name === 'old' ? {} : { install: 'system' }),
+        })
+      }
+      for (const name of ['system', 'old']) helper(name, 'missing')
+      const tick = async (): Promise<string[]> => {
+        const ticking = updates.tick()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        for (const finish of state.finish.splice(0)) finish()
+        await ticking
+        return state.pushed.splice(0).sort()
+      }
+      // Mason 2.17 or earlier does not say how it was installed: it is asked.
+      state.fails = true
+      state.reason =
+        'The privileged helper is not installed: run sudo mason worker --install'
+      assert.deepEqual(await tick(), ['old'])
+      state.fails = false
+      const why = {
+        version: '2.18.0',
+        status: 'failed',
+        reason: noHelperForRelease(false),
+        at: state.now,
+      }
+      assert.deepEqual(updates.state('system'), why)
+      // Never each minute, and the reason stays.
+      state.now += HOST_RETRY_MS - 1
+      assert.deepEqual(await tick(), [])
+      assert.deepEqual(updates.state('system'), why)
+      state.now += 1
+      assert.deepEqual(await tick(), ['old'])
+      assert.equal(updates.state('system')?.reason, noHelperForRelease(false))
+      state.now += 60_000
+      helper('system', 'ready')
+      assert.deepEqual(await tick(), ['system'])
+      assert.equal(updates.state('system')?.status, 'installed')
+      // The master's own worker is installed again with the master.
+      const own = rig([{ name: 'own', role: 'worker', own: true }])
+      own.state.inventory.set('own', { helper: 'missing', install: 'system' })
+      await own.updates.tick()
+      assert.match(
+        own.updates.state('own')!.reason!,
+        / Run sudo masond master --install --worker on it, with the options the master was installed with$/,
+      )
+      // An install in its user's home needs no helper.
+      const home = rig([{ name: 'w', role: 'worker' }])
+      home.state.inventory.set('w', { helper: 'missing', install: 'user' })
+      const ticking = home.updates.tick()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      home.state.finish[0]!()
+      await ticking
+      assert.equal(home.updates.state('w')?.status, 'installed')
     })
 
     it('U11 asks a host that refused again once it links again, at most once a minute; one that timed out keeps its pause', async () => {
@@ -5395,6 +5584,7 @@ exec /bin/rm "$@"
           ({
             euid: 0,
             platform: 'darwin',
+            changeable: () => undefined,
             user: () => ({
               uid: process.getuid!(),
               gid: process.getgid!(),
@@ -5524,6 +5714,16 @@ exec /bin/rm "$@"
           return (error as Error).message
         }
       }
+      // Without the helper a system install refuses it, and says what to run.
+      assert.equal(refused({}), noHelperForRelease(false))
+      assert.equal(refused({ inMaster: true }), noHelperForRelease(true))
+      assert.equal(
+        refused({
+          install: { kind: 'user', appRoot: dir, prefix: dir, bindir: dir },
+        }),
+        'accepted',
+      )
+      writeFileSync(base.helperSocket, '')
       assert.equal(refused({}), 'accepted')
       assert.match(refused({ masterKey: () => undefined }), /no master key/)
       assert.match(
@@ -5532,6 +5732,15 @@ exec /bin/rm "$@"
       )
       assert.match(refused({ version: '3.0.0' }), /another major version/)
       assert.match(refused({ version: '2.99.2' }), /not newer/)
+      // The same release again, when root must install its files anew; never an older one.
+      assert.equal(
+        refused({ version: '2.99.2', renew: () => true }),
+        'accepted',
+      )
+      assert.match(
+        refused({ version: '2.99.3', renew: () => true }),
+        /not newer/,
+      )
       // A release is newer than its own prereleases.
       assert.equal(refused({ version: '2.99.2-dev.3' }), 'accepted')
       const foreign = {

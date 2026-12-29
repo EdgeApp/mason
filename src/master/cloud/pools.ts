@@ -1135,17 +1135,22 @@ fi`
  * it, as a clone of its pool's snapshot does. install.sh reads the release
  * from GitHub's API, whose limit for requests without a token (60 an hour)
  * every machine behind one address shares: a VM host's VMs, and the rest
- * of its site.
+ * of its site. It installs as root in /opt/mason: the script runs as root,
+ * or as an account that has `sudo` without a password.
  */
-export function installRelease(installer: Installer, user: boolean): string {
-  const prefix = user ? '$HOME/.mason/app' : '/opt/mason'
-  const file = user ? '~/mason-install.sh' : '/root/mason-install.sh'
+export function installRelease(
+  installer: Installer,
+  account: 'root' | 'sudo',
+): string {
+  const prefix = '/opt/mason'
+  const file =
+    account === 'sudo' ? '~/mason-install.sh' : '/root/mason-install.sh'
   const version = installer.version
   return `if [ "$(readlink "${prefix}/current" 2>/dev/null)" = '${version}' ] && [ -x "${prefix}/${version}/bin/mason" ]; then
   echo "Mason ${version} is already installed"
 else
   curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o ${file}
-  bash ${file} ${user ? '--user ' : ''}--version ${version}
+  ${account === 'sudo' ? 'sudo -n ' : ''}bash ${file} --version ${version}
   rm -f ${file}
 fi`
 }
@@ -2692,7 +2697,7 @@ export class Pools {
     return `#!/bin/bash
 set -euo pipefail
 ${INSTALL_GIT}
-${browsers ? `${INSTALL_BROWSER_LIBS}\n${ALLOW_CHROMIUM_USERNS}\n` : ''}${installRelease(installer, false)}
+${browsers ? `${INSTALL_BROWSER_LIBS}\n${ALLOW_CHROMIUM_USERNS}\n` : ''}${installRelease(installer, 'root')}
 umask 077
 cat > /root/mason-pairing.json <<'MASON_PAIRING'
 ${pairing}
@@ -2730,13 +2735,15 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
 
   /**
    * A macOS VM's first boot, run over SSH as the image's account (who has
-   * passwordless sudo): Mason installed for the user from the master's
-   * GitHub release (a clone of the pool's snapshot already has it), then
-   * the worker installed as a LaunchAgent, with the privileged helper. A
-   * VM made from the pool's snapshot still runs the worker it retired
-   * with: it is stopped first, and the install waits until launchd has let
-   * it go, since a bootstrap straight after a bootout fails with
-   * "Bootstrap failed: 5".
+   * passwordless sudo): Mason installed as root in /opt/mason from the
+   * master's GitHub release (a clone of the pool's snapshot already has it),
+   * then the worker installed as the account's LaunchAgent, with its data in
+   * ~/.mason, and with the privileged helper, which root runs only from
+   * files that root alone can change. A VM made from the pool's snapshot
+   * still runs the worker it retired with: it is stopped first, and the
+   * install waits until launchd has let it go, since a bootstrap straight
+   * after a bootout fails with "Bootstrap failed: 5". A snapshot made by Mason 2.17 or earlier has
+   * Mason in the account's home: those programs go, and the data stays.
    */
   macUserData(installer: Installer, pairing: string, slots: number): string {
     const port = this.options.linkPort ?? 9310
@@ -2749,14 +2756,16 @@ if launchctl print "$worker" >/dev/null 2>&1; then
     sleep 1
   done
 fi
+sudo -n rm -rf "$HOME/.mason/app"
+rm -f ~/.local/bin/mason ~/.local/bin/masond
 mkdir -p ~/.mason
 chmod 700 ~/.mason
-${installRelease(installer, true)}
+${installRelease(installer, 'sudo')}
 umask 077
 cat > ~/mason-pairing.json <<'MASON_PAIRING'
 ${pairing}
 MASON_PAIRING
-sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pairing.json" --link-port ${port} --listen 0.0.0.0 --slots ${slots}
+sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairing.json" --link-port ${port} --listen 0.0.0.0 --slots ${slots}
 # Mason ${installer.version}
 `
   }

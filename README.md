@@ -322,6 +322,27 @@ master pushes do the same: the helper answers the push, restarts the worker,
 and restarts itself once no other request is in progress, taking no new one
 meanwhile.
 
+Root runs the helper only from files that root alone can change: the release,
+its Node runtime, and every directory and link on the way to them. `sudo masond
+worker --install` makes the files of an install in `/opt/mason` root's when it
+can. Otherwise it installs the worker without the helper, removes a helper
+installed before, and says which file is in the way and what to do. Without the
+helper the worker runs builds with what the computer already has. It installs
+no Xcode, simulator runtime, Homebrew, Tart, Docker or system package, changes
+no system setting, sets up no Proxmox, and an install outside its user's home
+takes no release from the master, whose `mason cluster check` says what to run.
+
+A macOS VM of a pool has Mason in `/opt/mason`, installed as root by its first
+boot, and the helper; its worker runs as the image's account, with its data in
+`~/.mason`. A VM made from an older snapshot, which has Mason in that account's
+home, is moved there as it starts.
+
+A worker upgraded from Mason 2.17 or earlier has files that belong to another
+account until they are installed once more by this release. Its new helper does
+that as it starts, or the master sends the release a second time. Where neither
+can, `mason cluster check` and the worker's log name the command to run, such as
+`sudo mason update`, and the helper goes on serving meanwhile.
+
 ## Pairing nodes
 
 A new worker or host prints a pairing key when it first starts. Pair it from

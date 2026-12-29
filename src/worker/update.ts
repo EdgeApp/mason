@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
 import type { KeyObject } from 'node:crypto'
-import { createWriteStream, mkdirSync, rmSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import type { Stream } from '../link/link.js'
 import { helperRequest } from '../helper/server.js'
+import { noHelperForRelease } from '../node/service.js'
 import {
   anotherMajor,
   compareSemver,
@@ -26,6 +27,10 @@ export interface UpdateContext {
   install: RunningInstall
   scratch: string
   helperSocket: string
+  /** Whether this is a master's own worker, which runs in its service. */
+  inMaster?: boolean
+  /** Whether the running release is taken again: root must install its files anew. */
+  renew?: () => boolean
   /** Restarts into the new release once the master has the answer. */
   restart: () => void
   log?: (line: string) => void
@@ -45,7 +50,8 @@ export function checkOffer(
     throw new Error('The release signature does not verify with the master key')
   if (major(manifest.version) !== major(context.version))
     throw new Error(anotherMajor(manifest.version, context.version))
-  if (compareSemver(manifest.version, context.version) <= 0)
+  const order = compareSemver(manifest.version, context.version)
+  if (order < 0 || (order === 0 && context.renew?.() !== true))
     throw new Error(
       `Release ${manifest.version} is not newer than ${context.version}`,
     )
@@ -65,6 +71,9 @@ export function checkOffer(
       : currentRelease(context.install.prefix)
   if (installed != null && major(manifest.version) !== major(installed))
     throw new Error(anotherMajor(manifest.version, installed))
+  // Only the helper writes a system install's files.
+  if (context.install.kind === 'system' && !existsSync(context.helperSocket))
+    throw new Error(noHelperForRelease(context.inMaster === true))
   if (context.busy())
     throw new Error(
       'A stage, a WebDriverAgent build or work on its VMs is running; the update waits until the worker is idle',

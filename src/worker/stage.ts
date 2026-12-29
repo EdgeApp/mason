@@ -72,6 +72,7 @@ import {
 import { launchingXcode } from './tools/versions.js'
 import type { KeyObject } from 'node:crypto'
 import { helperPaths, helperRequest } from '../helper/server.js'
+import { helperCommand, WITHOUT_HELPER } from '../node/service.js'
 import { runningInstall, type RunningInstall } from '../release/install.js'
 import { receiveUpdate, restartProcess } from './update.js'
 import type { NodeType } from '../master/nodeTypes.js'
@@ -177,6 +178,10 @@ export interface WorkerOptions {
   masterKey?: () => KeyObject | undefined
   /** The privileged helper's socket. */
   helperSocket?: string
+  /** Whether this is a master's own worker, which runs in its service. */
+  inMaster?: boolean
+  /** Why root should not run the helper from the installed files, if it should not. */
+  installProblem?: () => FullInventory['files']
   /** How often the worker checks whether its helper appeared. Default 15 s. */
   helperWatchMs?: number
   /** How this Mason was installed; the running process's install by default. */
@@ -397,6 +402,9 @@ export class WorkerRuntime {
   private timer: NodeJS.Timeout | undefined
   private helperTimer: NodeJS.Timeout | undefined
   private helperSeen = false
+  private helperSaid = false
+  /** What is wrong with the installed files, read at the start and until it is corrected. */
+  private files: FullInventory['files']
   private flushing: Promise<void> | undefined
   private again = false
   private stopped = false
@@ -458,6 +466,7 @@ export class WorkerRuntime {
     // Nothing runs yet: every stage directory is a dead stage's.
     await this.sweepStageDirs()
     this.trustMaster()
+    this.checkFiles()
     // The VM host's facts on their own: a slow system scan does not hold them.
     void this.vmHostChanged()
     void this.refreshSystem()
@@ -485,11 +494,37 @@ export class WorkerRuntime {
     // not list this host, and sends nothing that would read them again.
     if (this.options.vmHost != null && this.vmFacts == null)
       void this.vmHostChanged()
+    const corrected = this.files != null && this.checkFiles()
     const ready = this.helperReady()
-    if (ready === this.helperSeen) return
+    if (!ready && !this.helperSaid) {
+      const inMaster = this.options.inMaster === true
+      this.helperSaid = true
+      this.options.log?.(
+        `This worker has no privileged helper: ${WITHOUT_HELPER}. Run ${helperCommand(inMaster)} to add it, with the options the ${inMaster ? 'master' : 'worker'} was installed with.`,
+      )
+    }
+    if (ready === this.helperSeen) {
+      if (corrected) void this.refreshSystem()
+      return
+    }
     this.helperSeen = ready
     if (ready) this.trustMaster()
+    this.checkFiles()
     void this.refreshSystem()
+  }
+
+  /** Reads what is wrong with the installed files; whether that changed. */
+  private checkFiles(): boolean {
+    const before = this.files?.problem
+    this.files = this.options.installProblem?.()
+    const now = this.files?.problem
+    if (now === before) return false
+    this.options.log?.(
+      now == null
+        ? 'Mason’s installed files are root’s now.'
+        : `Notice: ${now}.`,
+    )
+    return true
   }
 
   async stop(): Promise<void> {
@@ -694,6 +729,8 @@ export class WorkerRuntime {
         },
       ),
       helper: this.helperReady() ? 'ready' : 'missing',
+      install: (this.options.install ?? runningInstall()).kind,
+      ...(this.files == null ? {} : { files: this.files }),
     }
   }
 
@@ -1131,6 +1168,8 @@ export class WorkerRuntime {
             install,
             scratch: this.path('tmp', 'updates'),
             helperSocket: this.helperSocket,
+            inMaster: this.options.inMaster === true,
+            renew: () => this.files?.renewable === true,
             restart: () => {
               ;(this.options.restart ?? ((): void => restartProcess(install)))()
             },

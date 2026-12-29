@@ -4,8 +4,11 @@ import { spawnSync } from 'node:child_process'
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -347,12 +350,13 @@ describe('VM host pools', function () {
       `#!/bin/sh\necho curl >> "${home}/asked"\nexit 22\n`,
       { mode: 0o755 },
     )
+    const app = path.join(home, 'opt/mason')
     const install = (): { code: number | null; stdout: string } => {
       const result = spawnSync(
         '/bin/bash',
         [
           '-c',
-          `set -euo pipefail\n${installRelease({ repository: 'EdgeApp/mason', version: '2.5.0' }, true)}`,
+          `set -euo pipefail\n${installRelease({ repository: 'EdgeApp/mason', version: '2.5.0' }, 'sudo').replaceAll('/opt/mason', app)}`,
         ],
         {
           env: { HOME: home, PATH: `${home}/bin:/usr/bin:/bin` },
@@ -365,7 +369,6 @@ describe('VM host pools', function () {
     assert.notEqual(install().code, 0)
     assert.equal(readFileSync(path.join(home, 'asked'), 'utf8'), 'curl\n')
     // A clone already has it: nothing is asked of GitHub.
-    const app = path.join(home, '.mason/app')
     mkdirSync(path.join(app, '2.5.0/bin'), { recursive: true })
     writeFileSync(path.join(app, '2.5.0/bin/mason'), '#!/bin/sh\n', {
       mode: 0o755,
@@ -379,7 +382,7 @@ describe('VM host pools', function () {
     // Another release is installed over it.
     const other = installRelease(
       { repository: 'EdgeApp/mason', version: '2.6.0' },
-      false,
+      'root',
     )
     assert.match(other, /readlink "\/opt\/mason\/current"/)
     assert.match(
@@ -1481,31 +1484,121 @@ export async function work(ctx: Stage) { console.log('working'); await ctx.sh('s
         )
     })
 
-    it('U4.9 a macOS pool makes Macs, and its first boot installs Mason for the user and the worker with sudo', async () => {
+    it('U4.9 a macOS pool makes Macs, and its first boot installs Mason as root and the worker for the account, also over an install in its home', async () => {
       await setPools({ image: 'macos-tahoe-base', memoryGb: 4, diskGb: 50 })
       assert.equal(pools().makesMacs('linux-local'), true)
       const userData = pools().macUserData(
         { repository: 'EdgeApp/mason', version: '2.5.0' },
-        '{}',
+        '{"secret":"s"}',
         1,
       )
-      assert.match(
-        userData,
-        /bash ~\/mason-install\.sh --user --version 2\.5\.0/,
-      )
-      // A VM from the pool's snapshot: the worker it retired with is stopped,
-      // and gone from launchd, before the install bootstraps the new one.
-      const stop = userData.indexOf('sudo -n launchctl bootout "$worker"')
-      const gone = userData.indexOf(
-        'launchctl print "$worker" >/dev/null 2>&1 || break',
-      )
-      const install = userData.indexOf('mason-install.sh')
-      assert.ok(stop > 0 && stop < gone && gone < install, userData)
-      assert.match(userData, /worker="gui\/\$\(id -u\)\/app\.mason\.worker"/)
-      assert.match(
-        userData,
-        /sudo -n "\$HOME\/\.local\/bin\/mason" worker --install --pairing-file "\$HOME\/mason-pairing\.json" --link-port 9310 --listen 0\.0\.0\.0 --slots 1/,
-      )
+      /** Runs the script in a home of its own, with stand-ins for what it calls. */
+      const boot = (
+        prepare: (home: string, opt: string) => void,
+      ): { home: string; opt: string; calls: string[] } => {
+        const home = mkdtempSync(
+          path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'mac-'),
+        )
+        const opt = path.join(home, 'opt-mason')
+        const bin = path.join(home, 'usr-local-bin')
+        const log = path.join(home, 'calls')
+        const tools = path.join(home, 'tools')
+        mkdirSync(tools)
+        mkdirSync(bin)
+        const tool = (dir: string, name: string, body: string): void => {
+          writeFileSync(path.join(dir, name), `#!/bin/bash\n${body}\n`, {
+            mode: 0o755,
+          })
+        }
+        // sudo runs the command and says so; the worker is loaded while the
+        // file `loaded` is there, and stops a moment after its bootout.
+        tool(
+          tools,
+          'sudo',
+          `[ "$1" = -n ] || exit 9\nshift\necho "sudo $*" >> '${log}'\nexec "$@"`,
+        )
+        tool(
+          tools,
+          'launchctl',
+          `case $1 in\n  print) [ -e '${home}/loaded' ] || exit 113; [ ! -e '${home}/stopping' ] || rm '${home}/loaded' ;;\n  bootout) touch '${home}/stopping' ;;\nesac`,
+        )
+        tool(tools, 'sleep', 'exit 0')
+        // The installer it downloads: root's, so without --user.
+        tool(
+          home,
+          'installer',
+          `[ "$*" = '--version 2.5.0' ] || exit 8\nmkdir -p '${opt}/2.5.0/bin'\ntouch '${opt}/2.5.0/bin/mason'\nchmod 755 '${opt}/2.5.0/bin/mason'\nln -sfn 2.5.0 '${opt}/current'`,
+        )
+        tool(
+          tools,
+          'curl',
+          `echo curl >> '${log}'\nwhile [ "$1" != -o ]; do shift; done\ncp '${home}/installer' "$2"`,
+        )
+        tool(bin, 'mason', `[ ! -e '${home}/loaded' ] && cat "$4" >> '${log}'`)
+        prepare(home, opt)
+        const result = spawnSync(
+          '/bin/bash',
+          [
+            '-c',
+            userData
+              .replaceAll('/opt/mason', opt)
+              .replaceAll('/usr/local/bin', bin),
+          ],
+          {
+            env: { HOME: home, PATH: `${tools}:/usr/bin:/bin` },
+            encoding: 'utf8',
+          },
+        )
+        assert.equal(result.status, 0, result.stdout + result.stderr)
+        assert.equal(readlinkSync(path.join(opt, 'current')), '2.5.0')
+        assert.equal(statSync(path.join(home, '.mason')).mode & 0o777, 0o700)
+        return {
+          home,
+          opt,
+          calls: readFileSync(log, 'utf8')
+            .replaceAll(home, '~')
+            .trim()
+            .split('\n'),
+        }
+      }
+      const clean = 'sudo rm -rf ~/.mason/app'
+      const install = ['curl', 'sudo bash ~/mason-install.sh --version 2.5.0']
+      const worker = [
+        'sudo ~/usr-local-bin/mason worker --install --pairing-file ~/mason-pairing.json --link-port 9310 --listen 0.0.0.0 --slots 1',
+        '{"secret":"s"}',
+      ]
+      const stop = `sudo launchctl bootout gui/${process.getuid!()}/app.mason.worker`
+      // The base image, with nothing of Mason's.
+      const fresh = boot(() => undefined)
+      assert.deepEqual(fresh.calls, [clean, ...install, ...worker])
+      // The pool's snapshot, with this release: the worker it retired with is
+      // stopped, and gone from launchd, before the new one is installed.
+      const same = boot((home, opt) => {
+        writeFileSync(path.join(home, 'loaded'), '')
+        mkdirSync(path.join(opt, '2.5.0/bin'), { recursive: true })
+        writeFileSync(path.join(opt, '2.5.0/bin/mason'), '', { mode: 0o755 })
+        symlinkSync('2.5.0', path.join(opt, 'current'))
+      })
+      assert.deepEqual(same.calls, [stop, clean, ...worker])
+      // A snapshot made by Mason 2.17 or earlier, installed in the home.
+      const older = boot((home) => {
+        writeFileSync(path.join(home, 'loaded'), '')
+        const app = path.join(home, '.mason/app')
+        mkdirSync(path.join(app, '2.5.0/bin'), { recursive: true })
+        writeFileSync(path.join(app, '2.5.0/bin/mason'), '', { mode: 0o755 })
+        symlinkSync('2.5.0', path.join(app, 'current'))
+        writeFileSync(path.join(home, '.mason/data'), 'kept')
+        const links = path.join(home, '.local/bin')
+        mkdirSync(links, { recursive: true })
+        for (const name of ['mason', 'masond'])
+          symlinkSync(`${app}/current/bin/${name}`, path.join(links, name))
+        writeFileSync(path.join(links, 'other'), 'kept')
+      })
+      assert.deepEqual(older.calls, [stop, clean, ...install, ...worker])
+      assert.deepEqual(readdirSync(path.join(older.home, '.mason')), ['data'])
+      assert.deepEqual(readdirSync(path.join(older.home, '.local/bin')), [
+        'other',
+      ])
       await c.master.master!.settings.set(admin, 'cloud', {
         monthlyBudget: 0,
         pools: [],

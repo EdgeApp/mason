@@ -1437,10 +1437,12 @@ minutes at most, and is asked again an hour after a failure (a day, after three
 in a row, for one on 2.17 or earlier). It installs the release from GitHub, so
 one that only the master has (`mason releases add`) must be published there
 first; a worker takes it from the master. A host that refused is asked again
-once it links again, a minute after the refusal at the earliest. A failure for
-a release that is no longer the current one is not listed. A worker whose link
-closes as it installs the release also stays `sending`, for 20 minutes at most.
-A cloud host has no `update`: its state is in its cloud host's own entry.
+once it links again, a minute after the refusal at the earliest. A worker
+installed in `/opt/mason` without the privileged helper is `failed`, with the
+command to run as its `reason`, and is sent nothing until it has one. A failure
+for a release that is no longer the current one is not listed. A worker whose
+link closes as it installs the release also stays `sending`, for 20 minutes at
+most. A cloud host has no `update`: its state is in its cloud host's own entry.
 
 **`POST /api/v2/nodes`** takes `{ "address": "192.168.1.20:9310", "key":
 "mason1:mldsa65:…" }`: the node's address and the pairing key it printed on

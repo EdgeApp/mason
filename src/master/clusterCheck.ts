@@ -103,10 +103,10 @@ export async function clusterCheck(
     if (node.role === 'worker') {
       const row = master.database.db
         .prepare(
-          'SELECT quarantine,updated FROM worker_inventory WHERE fingerprint=?',
+          "SELECT quarantine,updated,json_extract(inventory,'$.files.problem') AS files FROM worker_inventory WHERE fingerprint=?",
         )
         .get(node.fingerprint) as
-        | { quarantine: string | null; updated: number }
+        | { quarantine: string | null; updated: number; files?: string | null }
         | undefined
       if (row == null) check.problems.push('has sent no inventory')
       else check.inventoryAt = row.updated
@@ -114,6 +114,9 @@ export async function clusterCheck(
         check.quarantine = row.quarantine
         check.problems.push(`is quarantined: ${row.quarantine}`)
       }
+      // Corrected without a person while the master sends the release again.
+      if (row?.files != null && check.updating == null)
+        check.problems.push(`has files that are not root’s: ${row.files}`)
     } else if (link != null) {
       try {
         const status = (await link.request(

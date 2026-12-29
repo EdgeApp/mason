@@ -1,8 +1,9 @@
 import { createReadStream } from 'node:fs'
 import { compareSemver, major } from '../release/install.js'
 import type { FullInventory } from '../worker/inventory.js'
+import { noHelperForRelease } from '../node/service.js'
 import { LINK_CLOSED, LinkError } from '../link/link.js'
-import type { NodeRecord, NodeRegistry } from './nodes.js'
+import { IN_PROCESS, type NodeRecord, type NodeRegistry } from './nodes.js'
 import type { Releases } from './releases.js'
 
 /** A node's last update by this master. A host's stays `sending` until it links on the release. */
@@ -28,6 +29,10 @@ export const UPDATE_WAIT_MS = 20 * 60_000
 export const HOST_RETRY_MS = 60 * 60_000
 /** How long after its refusal a host that links again is asked again. */
 export const RELINK_RETRY_MS = 60_000
+/** How long after a failed push a worker is sent the release again. */
+const PUSH_RETRY_MS = 60_000
+/** A refusal for want of the helper, in the words of any Mason release. */
+const lacksHelper = /no privileged helper|privileged helper is not installed/
 /**
  * After this many timeouts in a row for one release, a host whose update
  * holds its computer's workers is asked once a day.
@@ -48,7 +53,9 @@ const restartsAll = (version: string): boolean =>
  * are left to their pools, which replace one older than the master. A
  * master that updated itself holds only its own platform's tarball: when a
  * worker needs another, the whole release is downloaded once (again after
- * `FETCH_RETRY_MS` when that fails) and the worker gets it on that tick.
+ * `FETCH_RETRY_MS` when that fails) and the worker gets it on that tick. A
+ * system install without the privileged helper, which would install the
+ * release, is sent nothing until it has one.
  *
  * A host that no cloud account manages is asked to install the release
  * itself (`node.update`): its updater downloads and installs it as root and
@@ -71,6 +78,11 @@ export class Updates {
   >()
   /** Hosts whose last update was refused, not timed out, and whether each has linked again since. */
   private readonly refused = new Map<string, boolean>()
+  /** The release a worker runs that it was sent again, to correct its files, and when that failed. */
+  private readonly resent = new Map<
+    string,
+    { version: string; failedAt?: number }
+  >()
   private timer: NodeJS.Timeout | undefined
 
   constructor(
@@ -275,6 +287,42 @@ export class Updates {
   }
 
   /**
+   * Whether a worker is sent the release it runs again: the root helper of
+   * Mason 2.17 or earlier installed it with files of another account, and the
+   * helper that runs now installs them as root's. Once for a release, and
+   * again an hour after a push that failed, one whose link closed and that
+   * left the files as they were included.
+   */
+  private resends(node: NodeRecord, current: string): boolean {
+    const inventory = this.inventory(node.fingerprint)
+    if (
+      node.host === IN_PROCESS ||
+      inventory?.version !== current ||
+      inventory.files?.renewable !== true ||
+      inventory.helper !== 'ready'
+    )
+      return false
+    const last = this.resent.get(node.fingerprint)
+    return (
+      last?.version !== current ||
+      (last.failedAt != null && this.now() - last.failedAt >= HOST_RETRY_MS)
+    )
+  }
+
+  /** Whether a worker still has the files that the release it was sent again was to correct. */
+  private uncorrected(
+    fingerprint: string,
+    inventory: FullInventory,
+    state: UpdateState | undefined,
+  ): boolean {
+    return (
+      state?.version === inventory.version &&
+      this.resent.get(fingerprint)?.version === state.version &&
+      inventory.files?.renewable === true
+    )
+  }
+
+  /**
    * A node linked again. A person may have done what a host's refusal asked
    * for, so it is asked again then, a minute after the refusal at the
    * earliest. One that did not come back in time keeps its pause.
@@ -396,19 +444,51 @@ export class Updates {
             return
           let state = this.states.get(node.fingerprint)
           if (compareSemver(current, inventory.version) <= 0) {
+            const uncorrected = this.uncorrected(
+              node.fingerprint,
+              inventory,
+              state,
+            )
+            // Its link closed as it was sent the release again. The helper may
+            // still be installing it, and says nothing when it is not.
+            if (
+              uncorrected &&
+              state?.status === 'sending' &&
+              !this.inFlight.has(node.fingerprint) &&
+              !this.sending(node.fingerprint)
+            ) {
+              this.set(
+                node.fingerprint,
+                state.version,
+                'failed',
+                `Its files are still not root’s after it was sent ${state.version} again`,
+              )
+              this.resent.set(node.fingerprint, {
+                version: state.version,
+                failedAt: this.now(),
+              })
+              return
+            }
             // The helper restarts a system install before its worker can
             // answer; the worker coming back on that version is the answer.
             if (
               state != null &&
               state.status !== 'installed' &&
-              compareSemver(inventory.version, state.version) >= 0
+              !uncorrected &&
+              compareSemver(inventory.version, state.version) >= 0 &&
+              !(
+                this.inFlight.has(node.fingerprint) &&
+                this.resent.has(node.fingerprint)
+              )
             )
               this.states.set(node.fingerprint, {
                 version: state.version,
                 status: 'installed',
                 at: this.now(),
               })
-            return
+            if (!this.resends(node, current)) return
+            // A state for this release is of the push that installed it.
+            state = undefined
           }
           if (
             state?.status === 'sending' &&
@@ -423,8 +503,17 @@ export class Updates {
               `It did not come back on ${state.version}`,
             )
           if (state?.version === current && state.status !== 'failed') return
-          // A failed push is retried after a minute, in case the worker was only busy.
-          if (state?.version === current && this.now() - state.at < 60_000)
+          // A failed push is retried after a minute, in case the worker was
+          // only busy, but one refused for want of the helper after an hour,
+          // or once the helper is there.
+          const helperless = inventory.helper === 'missing'
+          if (
+            state?.version === current &&
+            this.now() - state.at <
+              (helperless && lacksHelper.test(state.reason ?? '')
+                ? HOST_RETRY_MS
+                : PUSH_RETRY_MS)
+          )
             return
           if (major(current) !== major(inventory.version)) {
             this.states.set(node.fingerprint, {
@@ -433,6 +522,15 @@ export class Updates {
               reason: `${node.name} runs ${inventory.version}; ${current} is another major version`,
               at: this.now(),
             })
+            return
+          }
+          if (helperless && inventory.install === 'system') {
+            this.set(
+              node.fingerprint,
+              current,
+              'failed',
+              noHelperForRelease(node.host === IN_PROCESS),
+            )
             return
           }
           if (
@@ -462,7 +560,18 @@ export class Updates {
               this.besideUpdate(node.fingerprint)
             )
               return
-            await this.push(node.fingerprint, current, platform)
+            const again = inventory.version === current
+            if (again) this.resent.set(node.fingerprint, { version: current })
+            const { status } = await this.push(
+              node.fingerprint,
+              current,
+              platform,
+            )
+            if (again && status === 'failed')
+              this.resent.set(node.fingerprint, {
+                version: current,
+                failedAt: this.now(),
+              })
           } finally {
             this.inFlight.delete(node.fingerprint)
           }

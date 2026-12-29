@@ -45,6 +45,7 @@ import { PAIRING_FILE, readPairingFile } from './identity.js'
 import { masterRecordsWorker } from './masterWorker.js'
 import {
   HELPER_LABEL,
+  helperUnit,
   hostSystem,
   installService,
   requestingRole,
@@ -54,6 +55,7 @@ import {
   CHECKOUT_UPDATES,
   installCommand,
   installHelperService,
+  installProblem,
   uninstallHelperService,
 } from './service.js'
 
@@ -302,7 +304,7 @@ async function roleCommand(
     const installHelper = system().euid === 0 && helped(true)
     if (
       system().euid === 0 &&
-      (role === 'host' || system().platform === 'linux')
+      (role === 'host' || installHelper || system().platform === 'linux')
     )
       await renewProgram(system(), io)
     const installed = installService(
@@ -341,7 +343,7 @@ async function roleCommand(
         },
         system(),
       )
-      io.out(`Installed ${helper.label} (${helper.file}).`)
+      io.out(helper.notice ?? `Installed ${helper.label} (${helper.file}).`)
     }
     if (command.pairingFile != null) return 0
     if (role === 'master') {
@@ -388,22 +390,27 @@ async function roleCommand(
 }
 
 /**
- * Before root is given an updater to run: a system install whose files
- * another account can change, as Mason 2.17 and earlier installed them, is
- * unpacked again as root's. `installService` says what is left to do when it
- * could not be.
+ * Before root is given an updater or a helper to run: a system install whose
+ * files another account can change, as Mason 2.17 and earlier installed them,
+ * is unpacked again as root's. `installService` and `installHelperService`
+ * say what is left to do when it could not be. True when it was unpacked.
  */
-async function renewProgram(system: ServiceSystem, io: MainIO): Promise<void> {
+async function renewProgram(
+  system: ServiceSystem,
+  io: MainIO,
+): Promise<boolean> {
   const install = io.install?.() ?? runningInstall()
-  if (install.kind !== 'system' || install.prefix == null) return
-  if (system.changeable(io.program())?.renewable !== true) return
+  if (install.kind !== 'system' || install.prefix == null) return false
+  if (system.changeable(io.program())?.renewable !== true) return false
   try {
     await (io.renew ?? renewRelease)(install.prefix)
     io.out(`Installed the files in ${install.prefix} again as root’s.`)
+    return true
   } catch (error) {
     io.out(
       `Could not install the files in ${install.prefix} again as root’s: ${(error as Error).message}.`,
     )
+    return false
   }
 }
 
@@ -488,6 +495,18 @@ async function helperCommand(argv: string[], io: MainIO): Promise<number> {
     throw new Error('The helper runs as root, from its service')
   const user = name == null ? undefined : system.user(name)
   if (user == null) throw new Error('Usage: mason helper --user <name>')
+  // The helper of Mason 2.17 or earlier installed this release with files of
+  // another account. Corrected, it starts again from root's: its service
+  // manager sees to that. Otherwise it serves, since it is also what installs
+  // the release again when the master sends it.
+  if (await renewProgram(system, io)) {
+    if (system.changeable(io.program()) == null) {
+      io.out('Starting again from the files installed as root’s.')
+      return 0
+    }
+  }
+  const wrong = installProblem(io.program(), system)
+  if (wrong != null) io.out(`Notice: ${wrong.problem}.`)
   // A helper beside another Mason's keeps its own socket, key and work.
   const keyFile = single(args, '--key-file')
   const work = single(args, '--work')
@@ -615,12 +634,6 @@ async function updateCommand(argv: string[], io: MainIO): Promise<number> {
     )
   return 0
 }
-
-/** The privileged helper's LaunchDaemon or systemd unit. */
-const helperUnit = (platform: ServiceSystem['platform']): string =>
-  platform === 'darwin'
-    ? `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
-    : '/etc/systemd/system/mason-helper.service'
 
 /**
  * After an update, the root helper too, once the services it serves run
