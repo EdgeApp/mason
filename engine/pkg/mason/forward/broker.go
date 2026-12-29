@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -84,6 +85,9 @@ type Options struct {
 type entry struct {
 	info    Info
 	addedAt time.Time
+	// ln is where the broker listens for a forward toward the device, for
+	// as long as it has the forward; nil for one toward the agent.
+	ln net.Listener
 	// link is the forward's stream while it is open, and opening is set
 	// while one is being opened.
 	link    *link
@@ -91,6 +95,8 @@ type entry struct {
 	// lastErr is why the forward has no stream, when the node or the
 	// session said so.
 	lastErr error
+	// endErr is why its node ended the forward for good, when it said so.
+	endErr error
 	// removing is why the forward is to go, once it is, and since when:
 	// it is kept, without a stream, until its node has deleted it.
 	removing string
@@ -99,8 +105,17 @@ type entry struct {
 
 func (e *entry) key() leaseKey { return leaseKey{lease: e.info.Lease, device: e.info.Device} }
 
+// unlisten closes the local listener of a forward toward the device, which
+// frees its port.
+func (e *entry) unlisten() {
+	if e.ln != nil {
+		_ = e.ln.Close()
+	}
+}
+
 // link is a forward's stream on the session, and the inner session over
-// it whose streams are the device's connections.
+// it whose streams are the forward's connections: the node opens them for a
+// forward toward the agent, the broker for one toward the device.
 type link struct {
 	st     *yamux.Stream
 	inner  *yamux.Session
@@ -447,7 +462,7 @@ func (b *Broker) waitSession(d time.Duration) (*yamux.Session, error) {
 
 // openStream opens e's stream on sess unless it has one, or one is being
 // opened: the header, then the inner session whose streams are the
-// device's connections. A failure is e's lastErr, and is retried.
+// forward's connections. A failure is e's lastErr, and is retried.
 func (b *Broker) openStream(sess *yamux.Session, e *entry) {
 	b.mu.Lock()
 	if b.forwards[e.info.Forward] != e || e.removing != "" || e.link != nil || e.opening {
@@ -499,15 +514,27 @@ func dialLink(sess *yamux.Session, h wire.Header) (*link, error) {
 }
 
 // serveInner carries l's connections to e's local port until the forward
-// ends (dropped) or the stream closes or is refused (reconciled).
+// ends (dropped) or the stream closes or is refused (reconciled). The node
+// opens none for a forward toward the device: there it only waits for the
+// end.
 func (b *Broker) serveInner(e *entry, l *link) {
 	var refused *wire.Refusal
 	for {
 		st, ended, err := wire.AcceptStream(l.inner)
 		switch {
 		case ended != "":
-			b.drop(e, "ended: "+ended)
+			why := "ended: " + ended
+			if errors.As(err, &refused) {
+				why += ": " + refused.Error()
+				b.mu.Lock()
+				e.endErr = daemon.Errorf(daemon.Code(refused.Code), "%s", refused.Message)
+				b.mu.Unlock()
+			}
+			b.drop(e, why)
 			return
+		case err == nil && e.ln != nil:
+			wire.Refuse(st, wire.Refusal{Code: string(daemon.CodeUsage), Message: "the forward is toward the device"})
+			continue
 		case err == nil:
 			go bridge(st, e.info.Local)
 			continue
@@ -630,7 +657,65 @@ func bridge(st *yamux.Stream, local string) {
 	wire.Pipe(c, st)
 }
 
-// drop forgets e, closing its stream.
+// acceptRetry is the wait after a listener failed to accept a connection:
+// the machine is out of descriptors, say.
+const acceptRetry = 50 * time.Millisecond
+
+// acceptLocal carries each connection made to e's listener to the device,
+// until the listener closes. One made while the forward has no stream is
+// closed at once: the listener stays through a reconnect.
+func (b *Broker) acceptLocal(e *entry) {
+	for {
+		c, err := e.ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			b.log.printf("forward %s: accepting on %s: %v", e.info.Forward, e.info.Local, err)
+			time.Sleep(acceptRetry)
+			continue
+		}
+		b.mu.Lock()
+		l := e.link
+		b.mu.Unlock()
+		if l == nil {
+			_ = c.Close()
+			continue
+		}
+		go b.carryToDevice(e, l, c)
+	}
+}
+
+// carryToDevice carries c, made to e's listener, over a stream of its own on
+// l. The node refuses the stream when it cannot reach the target, or carries
+// as many connections as one forward may: that ends c alone.
+func (b *Broker) carryToDevice(e *entry, l *link, c net.Conn) {
+	st, err := wire.OpenConn(l.inner)
+	if err != nil {
+		wire.Reset(c)
+		return
+	}
+	wire.Pipe(c, &toDeviceConn{Conn: st, refused: func(r *wire.Refusal) {
+		b.log.printf("forward %s: a connection to %s was refused: %v", e.info.Forward, e.info.Target, r)
+	}})
+}
+
+// toDeviceConn is a wire.Conn that tells refused when the node refused it.
+type toDeviceConn struct {
+	*wire.Conn
+	refused func(*wire.Refusal)
+}
+
+func (c *toDeviceConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	var r *wire.Refusal
+	if errors.As(err, &r) {
+		c.refused(r)
+	}
+	return n, err
+}
+
+// drop forgets e, closing its stream and its listener.
 func (b *Broker) drop(e *entry, why string) {
 	b.mu.Lock()
 	if b.forwards[e.info.Forward] != e {
@@ -651,6 +736,7 @@ func (b *Broker) drop(e *entry, why string) {
 		b.idleSince = time.Now()
 	}
 	b.mu.Unlock()
+	e.unlisten()
 	if l != nil {
 		l.close()
 	}
@@ -722,7 +808,8 @@ func (b *Broker) deleteAll() {
 	}
 }
 
-// remove closes e's stream and deletes it on its node, then drops it. A
+// remove closes e's stream and listener and deletes it on its node, then
+// drops it. A
 // deletion that fails is returned, and tried again by the owner loop, and
 // by the next rm, until the node confirms it or RemoveFor has passed: until
 // then the forward holds a port of the node and a slot of its lease.
@@ -739,6 +826,7 @@ func (b *Broker) remove(e *entry, why string) error {
 	l := e.link
 	e.link = nil
 	b.mu.Unlock()
+	e.unlisten()
 	if l != nil {
 		l.close()
 	}
@@ -829,7 +917,7 @@ func (b *Broker) answer(req Request) *Response {
 		return &Response{OK: true, Status: b.status()}
 	case OpList:
 		return &Response{OK: true, Forwards: b.list(req.Lease)}
-	case OpAdd:
+	case OpAdd, OpAddToDevice:
 		info, err := b.add(req)
 		if errors.Is(err, errExiting) {
 			return exitingResponse()
@@ -850,7 +938,7 @@ func (b *Broker) answer(req Request) *Response {
 		}
 		return &Response{OK: true, Forward: b.infoOf(e)}
 	}
-	return failed(daemon.Errorf(daemon.CodeUsage, "forward broker: unknown op %q", req.Op))
+	return failed(unknownOp(req.Op))
 }
 
 func (b *Broker) status() *Status {
@@ -893,11 +981,70 @@ func (b *Broker) list(lease string) []Info {
 // errExiting is an add that came as the broker decided to exit.
 var errExiting = errors.New("the forward broker is exiting")
 
+// DefaultListen is where a forward toward the device listens when no
+// address is given: a port the system picks.
+const DefaultListen = "127.0.0.1:0"
+
+// CheckToDevice is USAGE unless target is one a forward toward the device
+// takes, and listen, when given, a port of 127.0.0.1 (0 for one the system
+// picks).
+func CheckToDevice(target, listen string) *daemon.Error {
+	if _, e := daemon.ParseForwardTarget(target); e != nil {
+		return e
+	}
+	if listen == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil || host != "127.0.0.1" {
+		return daemon.Errorf(daemon.CodeUsage, "--local %q: a forward toward the device listens on 127.0.0.1:<port> only", listen)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+		return daemon.Errorf(daemon.CodeUsage, "--local %q: the port is not 0-65535", listen)
+	}
+	return nil
+}
+
+// listenLocal opens the listener req's forward toward the device takes its
+// connections on. A given port that already answers is in use: macOS would
+// let this listener bind beside a service on every address (Go sets
+// SO_REUSEADDR) and take its local clients.
+func listenLocal(req Request) (net.Listener, error) {
+	if e := CheckToDevice(req.Target, req.Local); e != nil {
+		return nil, e
+	}
+	listen := req.Local
+	if listen == "" {
+		listen = DefaultListen
+	}
+	if _, port, _ := net.SplitHostPort(listen); strings.Trim(port, "0") != "" && answers(listen) {
+		return nil, daemon.Errorf(daemon.CodeCommandFailed, "listen tcp4 %s: address already in use", listen)
+	}
+	ln, err := net.Listen("tcp4", listen)
+	if err != nil {
+		return nil, daemon.WrapErr(daemon.CodeCommandFailed, err)
+	}
+	return ln, nil
+}
+
+// answers reports whether something accepts a connection to addr, on this
+// machine.
+func answers(addr string) bool {
+	c, err := net.DialTimeout("tcp4", addr, dialLocal)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
 // add creates the forward on its node, opens its stream and waits until
 // the node sees it attached. On a failure after the creation the forward
-// is deleted again.
+// is deleted again. For a forward toward the device it listens first, so a
+// port in use fails with nothing to undo.
 func (b *Broker) add(req Request) (*Info, error) {
-	if req.Device == "" || req.Lease == "" || req.Local == "" {
+	toDevice := req.Op == OpAddToDevice
+	if req.Device == "" || req.Lease == "" || req.Local == "" && !toDevice {
 		return nil, daemon.Errorf(daemon.CodeUsage, "forward add needs a device, a lease and a local address")
 	}
 	b.mu.Lock()
@@ -915,12 +1062,26 @@ func (b *Broker) add(req Request) (*Info, error) {
 		}
 		b.mu.Unlock()
 	}()
+	ask := daemon.ForwardRequest{Label: req.Label}
+	direction, local := daemon.ForwardToAgent, req.Local
+	var ln net.Listener
+	if toDevice {
+		var err error
+		if ln, err = listenLocal(req); err != nil {
+			return nil, err
+		}
+		direction, local = daemon.ForwardToDevice, ln.Addr().String()
+		ask.Direction, ask.Target = direction, req.Target
+	}
 	// Past the broker's own life: a creation cut short may have been done,
 	// and nobody would know its id.
 	ctx, cancel := context.WithTimeout(b.requests, requestTimeout)
-	f, err := b.o.Remote.Create(ctx, req.Device, req.Lease, req.Label)
+	f, err := b.o.Remote.Create(ctx, req.Device, req.Lease, ask)
 	cancel()
 	if err != nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
 		return nil, err
 	}
 	// The whole id its node answered with: a mesh that has just started
@@ -930,8 +1091,8 @@ func (b *Broker) add(req Request) (*Info, error) {
 		device = f.Device
 	}
 	now := time.Now()
-	e := &entry{addedAt: now, info: Info{Forward: f.ID, Device: device, Lease: req.Lease, Label: f.Label,
-		DeviceHost: f.DeviceHost, DevicePort: f.DevicePort, Local: req.Local, OwnerPid: req.OwnerPid,
+	e := &entry{addedAt: now, ln: ln, info: Info{Forward: f.ID, Device: device, Lease: req.Lease, Label: f.Label,
+		Direction: direction, DeviceHost: f.DeviceHost, DevicePort: f.DevicePort, Target: ask.Target, Local: local, OwnerPid: req.OwnerPid,
 		AddedAt: now.UTC().Format(time.RFC3339)}}
 	if e.info.Label == "" {
 		e.info.Label = req.Label
@@ -939,7 +1100,18 @@ func (b *Broker) add(req Request) (*Info, error) {
 	b.mu.Lock()
 	b.forwards[f.ID] = e
 	b.mu.Unlock()
-	b.log.printf("forward %s added: %s:%d on %s (lease %s) to %s, owner %d", f.ID, f.DeviceHost, f.DevicePort, device, req.Lease, req.Local, req.OwnerPid)
+	if toDevice {
+		if f.Direction != ask.Direction || f.Target != ask.Target {
+			// An engine that does not know the direction ignored it, and made
+			// a forward toward the agent.
+			_ = b.remove(e, "its node made no forward toward the device")
+			return nil, daemon.Errorf(daemon.CodeCapabilityUnavailable, "%s's node runs a Mason without forwarding toward the device", device)
+		}
+		b.log.printf("forward %s added: %s to %s on %s (lease %s), owner %d", f.ID, local, req.Target, device, req.Lease, req.OwnerPid)
+		go b.acceptLocal(e)
+	} else {
+		b.log.printf("forward %s added: %s:%d on %s (lease %s) to %s, owner %d", f.ID, f.DeviceHost, f.DevicePort, device, req.Lease, req.Local, req.OwnerPid)
+	}
 	if err := b.attach(e); err != nil {
 		_ = b.remove(e, "its stream did not attach: "+err.Error())
 		return nil, err
@@ -980,12 +1152,16 @@ func (b *Broker) attach(e *entry) error {
 		}
 		b.mu.Lock()
 		dropped := b.forwards[e.info.Forward] != e || e.removing != ""
-		last := e.lastErr
+		last, ended := e.lastErr, e.endErr
 		b.mu.Unlock()
 		if last == nil {
 			last = err
 		}
 		if dropped {
+			var de *daemon.Error
+			if errors.As(ended, &de) {
+				return daemon.Errorf(de.Code, "forward %s ended before its stream attached: %s", e.info.Forward, de.Message)
+			}
 			return daemon.Errorf(daemon.CodeDeviceNotFound, "forward %s ended before its stream attached", e.info.Forward)
 		}
 		if time.Now().After(deadline) {

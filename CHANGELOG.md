@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: A lease can forward toward the device, so a tool on the lessee's machine reaches a leased device. `mason forward add --to-device <target> [--local 127.0.0.1:<port>]` listens on the lessee's machine (a free port by default) and carries each connection made there, through the master, to the target: `tcp:<port>` on an Android device, iPhone, iPad or iOS simulator, `localabstract:<name>` on Android, or `devtools` on a browser. `POST …/forwards` takes `direction` (`toAgent`, the default, or `toDevice`) and `target`, and answers and lists carry both. A simulator's port is reached only while one of the simulator's own processes listens on it and takes the connection.
 - added: Chrome DevTools on a leased browser. A forward to `devtools` serves `/json/version`, `/json/list` and a WebSocket per page (up to 16), while Mason keeps driving the browser and its network conditions, device emulation and clipboard grants stay in force. It needs `testDevices.shell`, checked again whenever the forward's stream attaches. Requests from web pages are refused.
 - added: Each device lists `forwardTargets`, the kinds of target a forward toward it may name, or `forwardTargetsReason` (`cloud device`, `TV`, `computer device`).
 - changed: A lease that names a phone with no known address and asks for `require: ["portForward"]` is granted, for forwards toward the device; a forward toward the agent there is still `CAPABILITY_UNAVAILABLE`, and a selector still passes over the phone.

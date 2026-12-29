@@ -28,13 +28,14 @@ import (
 // Each subcommand's usage, once.
 const (
 	forwardAddUsage    = "mason forward add --device <id@node> --lease <lease id> --local 127.0.0.1:<port> [--owner-pid <pid>] [--label <text>] [--json]"
+	forwardToUsage     = "mason forward add --device <id@node> --lease <lease id> --to-device <target> [--local 127.0.0.1:<port>] [--owner-pid <pid>] [--label <text>] [--json]"
 	forwardListUsage   = "mason forward ls [--lease <lease id>] [--json]"
 	forwardRemoveUsage = "mason forward rm <forward id> [--json]"
 	forwardStatusUsage = "mason forward status [--json]"
 	forwardBrokerUsage = "mason forward broker [--idle <duration>]"
 )
 
-const forwardUsage = forwardAddUsage + "\n   " + forwardListUsage + "\n   " + forwardRemoveUsage + "\n   " + forwardStatusUsage + "\n   " + forwardBrokerUsage + `
+const forwardUsage = forwardAddUsage + "\n   " + forwardToUsage + "\n   " + forwardListUsage + "\n   " + forwardRemoveUsage + "\n   " + forwardStatusUsage + "\n   " + forwardBrokerUsage + `
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // callTimeout bounds a call to the broker: an add waits for the node to
@@ -51,11 +52,16 @@ var forwardSpawn = func(p forward.Paths, args, environ []string) forward.Spawner
 }
 
 func forwardCommand(version string) *cli.Command {
-	return command("forward", "Forward TCP ports from a leased device to this machine", forwardUsage+`
+	return command("forward", "Forward TCP ports between a leased device and this machine", forwardUsage+`
 
 A lease taken with mason lease --forward can carry up to 6 forwards: the
 device's node listens on deviceHost:devicePort, and every connection the
-device makes there reaches --local on this machine. add hands the forward
+device makes there reaches --local on this machine. With --to-device the
+forward runs the other way: this machine's broker listens on --local
+(default 127.0.0.1:0, a port the system picks), and every connection made
+there reaches the target on the device: tcp:<port>, localabstract:<name>
+(Android) or devtools (a browser; the key needs testDevices.shell).
+add hands the forward
 to this machine's broker, one per user, master and API key, which keeps a
 single WebSocket to the master for all of them; add starts it when none
 runs. The broker deletes a forward whose owner (--owner-pid, default the
@@ -194,23 +200,32 @@ func defaultOwner(env Env) int {
 }
 
 func forwardAdd(env Env, environ, argv []string) error {
-	a, err := parseArgs(argv, valued("--device", "--lease", "--local", "--owner-pid", "--label"), []string{"--json"})
+	a, err := parseArgs(argv, valued("--device", "--lease", "--local", "--to-device", "--owner-pid", "--label"), []string{"--json"})
 	if err != nil {
 		return err
 	}
 	if len(a.positional) > 0 {
 		return usagef("usage: %s", forwardAddUsage)
 	}
-	v, err := a.singles("--device", "--lease", "--local", "--owner-pid", "--label")
+	v, err := a.singles("--device", "--lease", "--local", "--owner-pid", "--label", "--to-device")
 	if err != nil {
 		return err
 	}
-	device, lease, local, ownerText, label := v[0], v[1], v[2], v[3], v[4]
-	if device == "" || lease == "" || local == "" {
-		return usagef("mason forward add needs --device, --lease and --local")
-	}
-	if err := checkLocal(local); err != nil {
-		return err
+	device, lease, local, ownerText, label, target := v[0], v[1], v[2], v[3], v[4], v[5]
+	if toDevice := len(a.values["--to-device"]) > 0; toDevice {
+		if device == "" || lease == "" {
+			return usagef("mason forward add --to-device needs --device and --lease")
+		}
+		if e := forward.CheckToDevice(target, local); e != nil {
+			return usagef("%s", e.Message)
+		}
+	} else {
+		if device == "" || lease == "" || local == "" {
+			return usagef("mason forward add needs --device, --lease and --local")
+		}
+		if err := checkLocal(local); err != nil {
+			return err
+		}
 	}
 	owner := defaultOwner(env)
 	if ownerText != "" {
@@ -226,14 +241,27 @@ func forwardAdd(env Env, environ, argv []string) error {
 		return err
 	}
 	res, err := forward.Add(t.paths, forwardSpawn(t.paths, t.args, environ),
-		forward.Request{Device: device, Lease: lease, Local: local, OwnerPid: owner, Label: label}, callTimeout)
+		forward.Request{Device: device, Lease: lease, Local: local, OwnerPid: owner, Label: label, Target: target}, callTimeout)
 	if err != nil {
-		return err
+		return brokerError(err)
 	}
 	if err := res.Err(); err != nil {
 		return brokerError(err)
 	}
 	f := res.Forward
+	if target != "" {
+		if a.flags["--json"] {
+			return printJSONLine(env.Stdout, struct {
+				Forward      string `json:"forward"`
+				Direction    string `json:"direction"`
+				Target       string `json:"target"`
+				LocalAddress string `json:"localAddress"`
+				Label        string `json:"label"`
+			}{f.Forward, f.Direction, f.Target, f.Local, f.Label})
+		}
+		_, err = fmt.Fprintf(env.Stdout, "Forward %s: %s reaches %s on %s%s\n", f.Forward, f.Local, f.Target, f.Device, labelSuffix(f.Label))
+		return err
+	}
 	if a.flags["--json"] {
 		return printJSONLine(env.Stdout, struct {
 			Forward    string `json:"forward"`
@@ -299,6 +327,11 @@ func forwardList(env Env, argv []string) error {
 	if res != nil && res.Forwards != nil {
 		forwards = res.Forwards
 	}
+	for i := range forwards {
+		if forwards[i].Direction == "" { // an older broker's
+			forwards[i].Direction = daemon.ForwardToAgent
+		}
+	}
 	if a.flags["--json"] {
 		return printJSONLine(env.Stdout, struct {
 			Forwards []forward.Info `json:"forwards"`
@@ -309,7 +342,7 @@ func forwardList(env Env, argv []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "FORWARD\tLABEL\tDEVICE\tADDRESS\tLOCAL\tLEASE\tOWNER")
+	fmt.Fprintln(tw, "FORWARD\tLABEL\tDEVICE\tDIRECTION\tADDRESS\tTARGET\tLOCAL\tLEASE\tOWNER")
 	for _, f := range forwards {
 		owner := strconv.Itoa(f.OwnerPid)
 		if !f.OwnerAlive {
@@ -318,7 +351,11 @@ func forwardList(env Env, argv []string) error {
 		if f.Removing {
 			owner += " (removing)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s:%d\t%s\t%s\t%s\n", f.Forward, orDash(f.Label), f.Device, f.DeviceHost, f.DevicePort, f.Local, f.Lease, owner)
+		address := ""
+		if f.DeviceHost != "" {
+			address = fmt.Sprintf("%s:%d", f.DeviceHost, f.DevicePort)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f.Forward, orDash(f.Label), f.Device, f.Direction, orDash(address), orDash(f.Target), f.Local, f.Lease, owner)
 	}
 	return tw.Flush()
 }

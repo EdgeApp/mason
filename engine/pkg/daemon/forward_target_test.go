@@ -1,6 +1,11 @@
 package daemon
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -48,5 +53,20 @@ func TestForwardRequest_Check(t *testing.T) {
 		if e == nil && toDevice && target.Port != 80 {
 			t.Errorf("%+v: %+v", c.req, target)
 		}
+	}
+}
+
+// The client sends the request whole, under the lease.
+func TestClient_CreateForward(t *testing.T) {
+	var body, lease string
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body, lease = string(data), r.Header.Get(HeaderLease)
+		_ = json.NewEncoder(w).Encode(ForwardResult{Envelope: Envelope{OK: true}, Forward: Forward{ID: "f", Direction: ForwardToDevice, Target: "devtools"}})
+	}))
+	defer hs.Close()
+	f, err := NewHTTPClient(hs.URL, "", nil).CreateForward(context.Background(), "b", "l1", ForwardRequest{Label: "x", Direction: ForwardToDevice, Target: "devtools"})
+	if err != nil || f.Target != "devtools" || lease != "l1" || strings.TrimSpace(body) != `{"label":"x","direction":"toDevice","target":"devtools"}` {
+		t.Fatalf("%+v %v, sent %s under %s", f, err, body, lease)
 	}
 }

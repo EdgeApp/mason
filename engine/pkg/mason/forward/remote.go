@@ -16,7 +16,7 @@ import (
 // forward's stream. Its errors are *daemon.Error when the master or node
 // answered with one.
 type Remote interface {
-	Create(ctx context.Context, device, lease, label string) (daemon.Forward, error)
+	Create(ctx context.Context, device, lease string, req daemon.ForwardRequest) (daemon.Forward, error)
 	List(ctx context.Context, device, lease string) ([]daemon.Forward, error)
 	Delete(ctx context.Context, device, lease, fid string) error
 	Session(ctx context.Context) (net.Conn, error)
@@ -58,9 +58,9 @@ func answered(ctx context.Context, err error) error {
 	return err
 }
 
-// Create opens a forward on device under lease.
-func (r *HTTPRemote) Create(ctx context.Context, device, lease, label string) (daemon.Forward, error) {
-	f, err := r.devices.CreateForward(ctx, device, lease, label)
+// Create opens the forward req asks for on device under lease.
+func (r *HTTPRemote) Create(ctx context.Context, device, lease string, req daemon.ForwardRequest) (daemon.Forward, error) {
+	f, err := r.devices.CreateForward(ctx, device, lease, req)
 	if err != nil {
 		return daemon.Forward{}, answered(ctx, err)
 	}
