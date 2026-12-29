@@ -1451,9 +1451,12 @@ export async function work(ctx: Stage) { console.log('working'); await ctx.sh('s
       say(
         `$ POST /api/v2/runs/first/cancel\n  ${cancel.status}; the run is still ${(c.master.master!.run(first) as Json).status}`,
       )
-      // Two minutes with no link, then two reads a minute apart.
+      // Two minutes with no link, then two reads a minute apart. The clock
+      // stops once the run has ended: the new machine may be done by then,
+      // and a minute more would retire it as idle before it is looked for.
       for (let i = 0; i < 4; i++) {
         await new Promise((resolve) => setTimeout(resolve, 500))
+        if ((c.master.master!.run(first) as Json).status === 'cancelled') break
         offset += 61_000
       }
       const ended = await finish(first)
