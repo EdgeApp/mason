@@ -107,7 +107,7 @@ func resolveForward(env Env, a *args) (*forwardTarget, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := currentHolder()
+	id, err := currentHolder(origin, ep.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -127,8 +127,9 @@ func resolveForward(env Env, a *args) (*forwardTarget, error) {
 	return t, nil
 }
 
-// currentHolder is the holder session this process runs under.
-var currentHolder = holder.Current
+// currentHolder is the holder session this process runs under at a master
+// with a key.
+var currentHolder = holder.For
 
 // brokerEnviron is environ for the broker, which runs in a directory of its
 // own: the paths a relative HOME and MASON_CONFIG mean here. The broker has

@@ -121,7 +121,7 @@ func hookBrand(n *testNode) Brand {
 		if pin == "" && n != nil {
 			pin = n.pin
 		}
-		url := ""
+		url := "https://node.test:9300"
 		if n != nil {
 			url = n.url
 		}
@@ -601,6 +601,10 @@ func TestResolveRemote_ClientLabel(t *testing.T) {
 	if got := o.Remote.Headers[HeaderClientLabel]; got != defaultHolder() || got == "" || o.Remote.Headers["X-Mason-Cli-Version"] != "2.0.0-test" {
 		t.Errorf("default label: %v", o.Remote.Headers)
 	}
+	// The holder session is the one of the target's master.
+	old := currentHolder
+	t.Cleanup(func() { currentHolder = old })
+	currentHolder = func(origin, key string) (string, error) { return "session at " + origin + " with " + key, nil }
 	o = &daemonOpts{remoteName: "t"}
 	o.lease.holder = "ci run 42"
 	if err := resolveRemote(hook, o); err != nil {
@@ -608,6 +612,9 @@ func TestResolveRemote_ClientLabel(t *testing.T) {
 	}
 	if got := o.Remote.Headers[HeaderClientLabel]; got != "ci run 42" {
 		t.Errorf("--holder label: %q", got)
+	}
+	if got := o.Remote.Headers["X-Mason-Holder"]; got != "session at https://node.test:9300 with node-key" {
+		t.Errorf("holder session: %q", got)
 	}
 	// A --holder is cleaned as a lease's label is: control characters
 	// dropped, trimmed, 64 characters; one left empty sends no label

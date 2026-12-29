@@ -45,6 +45,8 @@ type Client struct {
 	key     string
 	version string
 	http    *http.Client
+	// noHolder is whether its requests name no holder session.
+	noHolder bool
 }
 
 // New is a client for origin. With a pin, the TLS handshake checks the
@@ -71,6 +73,23 @@ func New(origin, pin, key, version string) (*Client, error) {
 }
 
 var errPin = tlspin.ErrMismatch
+
+// HolderID is the holder session c's requests name, "" for none.
+func (c *Client) HolderID() (string, error) {
+	if c.noHolder {
+		return "", nil
+	}
+	return currentHolder(c.origin, c.key)
+}
+
+// WithoutHolder is c with requests that name no holder session and look none
+// up: for the routes whose path names one, which act on it whatever session
+// the command runs under.
+func (c *Client) WithoutHolder() *Client {
+	bare := *c
+	bare.noHolder = true
+	return &bare
+}
 
 // Origin is the origin the client sends to.
 func (c *Client) Origin() string { return c.origin }
@@ -103,14 +122,15 @@ func (c *Client) UserAgent() string {
 	return fmt.Sprintf("mason-cli/%s (%s/%s)", c.version, runtime.GOOS, runtime.GOARCH)
 }
 
-// currentHolder is the holder session this process runs under.
-var currentHolder = holder.Current
+// currentHolder is the holder session this process runs under at a master
+// with a key.
+var currentHolder = holder.For
 
 // setHeaders puts on h what every request to the origin carries: the key,
-// the CLI's version, its User-Agent and the holder session it runs under. A
-// malformed MASON_HOLDER is the error.
+// the CLI's version, its User-Agent and the holder session it runs under,
+// but for WithoutHolder's. A malformed MASON_HOLDER is the error.
 func (c *Client) setHeaders(h http.Header) error {
-	id, err := currentHolder()
+	id, err := c.HolderID()
 	if err != nil {
 		return err
 	}
@@ -179,7 +199,9 @@ func (e *VersionRefused) UnmarshalJSON(data []byte) error {
 type StatusError struct {
 	Status  int
 	Message string
-	Body    []byte
+	// Code is the answer's failure class, when it names one.
+	Code string
+	Body []byte
 }
 
 func (e *StatusError) Error() string {
@@ -193,9 +215,10 @@ func (e *StatusError) Error() string {
 func AsStatusError(r *Response) *StatusError {
 	var e struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	_ = json.Unmarshal(r.Body, &e)
-	return &StatusError{Status: r.Status, Message: e.Error, Body: r.Body}
+	return &StatusError{Status: r.Status, Message: e.Error, Code: e.Code, Body: r.Body}
 }
 
 // JSON sends in (when not nil) as JSON and reads a 2xx answer into out

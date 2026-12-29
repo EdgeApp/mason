@@ -1504,7 +1504,7 @@ func TestHTTPRemote_Holder(t *testing.T) {
 		w.WriteHeader(http.StatusConflict)
 	}))
 	defer hs.Close()
-	id := "hs_" + strings.Repeat("a", 26)
+	id := holder.NewID()
 	for _, c := range []struct{ holder, want string }{{id, id}, {"", ""}} {
 		got = nil
 		r, err := NewHTTPRemote(hs.URL, "", "k", "v", c.holder)

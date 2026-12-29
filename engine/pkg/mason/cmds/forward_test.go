@@ -411,8 +411,8 @@ func TestForwardAdd_BrokerOfItsHolder(t *testing.T) {
 		return func(*os.File) error { return errors.New("not started") }
 	}
 	fe.env = append(fe.env, holder.Env+"=stale")
-	for _, id := range []string{"", "hs_" + strings.Repeat("a", 26), "hs_" + strings.Repeat("b", 26)} {
-		currentHolder = func() (string, error) { return id, nil }
+	for _, id := range []string{"", holder.NewID(), holder.NewID()} {
+		currentHolder = func(string, string) (string, error) { return id, nil }
 		if _, err := fe.run("add", "--device", "d", "--lease", "l", "--local", "127.0.0.1:1"); err == nil || !strings.Contains(err.Error(), "not started") {
 			t.Fatal(err)
 		}
@@ -429,7 +429,7 @@ func TestForwardAdd_BrokerOfItsHolder(t *testing.T) {
 	if len(socks) != 3 {
 		t.Errorf("no session and two sessions: brokers %v, want 3", socks)
 	}
-	currentHolder = func() (string, error) { return "", errors.New("malformed") }
+	currentHolder = func(string, string) (string, error) { return "", errors.New("malformed") }
 	if _, err := fe.run("ls"); err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Errorf("ls with a malformed MASON_HOLDER: %v", err)
 	}

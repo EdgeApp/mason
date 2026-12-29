@@ -8199,6 +8199,14 @@ routes below are the master's, and a host forwards them. They need
 `testDevices.lease` or `testMachines.lease`, and a session belongs to the
 caller that first beat it.
 
+**Older nodes.** Update every host and worker before clients use sessions. A
+host from before holder sessions forwards the beats but drops
+`X-Mason-Holder` from every other request, and a worker from before them
+ignores the session. What is leased or made through one is under no session,
+though the session itself is live: a lease then lasts its whole window and a
+test machine its `ttlMinutes`, also when the client dies. The answer shows it:
+the lease has no `holderId`, or the test machine no `holder`.
+
 **`POST /api/v2/holders/:id/heartbeat`** starts the session, or keeps it
 alive. The body is optional: `{ "label": "<name>" }` names the session for
 people, and a beat without one keeps the name. Beat every `intervalSec`

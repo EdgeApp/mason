@@ -39,7 +39,12 @@ func TestRequestsCarryTheHolderSession(t *testing.T) {
 	const id = "hs_aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	for _, want := range []string{id, ""} {
 		got = nil
-		currentHolder = func() (string, error) { return want, nil }
+		currentHolder = func(origin, key string) (string, error) {
+			if origin != s.URL || key != "k" {
+				t.Errorf("the session of %q with %q, not of %q", origin, key, s.URL)
+			}
+			return want, nil
+		}
 		if errs := send(); errs[0] != nil || errs[1] != nil {
 			t.Fatal(errs)
 		}
@@ -53,7 +58,9 @@ func TestRequestsCarryTheHolderSession(t *testing.T) {
 		}
 	}
 	before := n.Load()
-	currentHolder = func() (string, error) { return "", daemon.Errorf(daemon.CodeUsage, "MASON_HOLDER is malformed") }
+	currentHolder = func(string, string) (string, error) {
+		return "", daemon.Errorf(daemon.CodeUsage, "MASON_HOLDER is malformed")
+	}
 	for i, err := range send() {
 		if err == nil || !strings.Contains(err.Error(), "MASON_HOLDER") {
 			t.Errorf("request %d: %v", i, err)
@@ -61,5 +68,18 @@ func TestRequestsCarryTheHolderSession(t *testing.T) {
 	}
 	if n.Load() != before {
 		t.Error("a request was sent")
+	}
+	// A client without one looks none up, and leaves the one it is made
+	// from as it was.
+	got = nil
+	bare := c.WithoutHolder()
+	if _, err := bare.Do(ctx, "GET", "/x", nil, ""); err != nil {
+		t.Error(err)
+	}
+	if len(got) != 1 || got[0].Get("Authorization") != "Bearer k" || len(got[0][holder.Header]) != 0 {
+		t.Errorf("without a session: %v", got)
+	}
+	if _, err := c.Do(ctx, "GET", "/x", nil, ""); err == nil {
+		t.Error("the client it was made from looks none up either")
 	}
 }

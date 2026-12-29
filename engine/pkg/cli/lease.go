@@ -906,6 +906,9 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 	l := res.Lease
 	recordLeaseTarget(key, l, o.Device)
 	c.SetLease(l.Device, l.ID)
+	if o.holderID() != "" && l.HolderID == "" {
+		common.Progress("warning: lease %s was taken under no holder session: a Mason node on its way is from before them. It lasts its whole window, also when this agent dies", l.ID)
+	}
 	info := res.Device
 	if !o.lease.noAttach && (info == nil || !info.Attached) {
 		if info, err = ensureAttached(ctx, c, o, l.Device); err != nil {

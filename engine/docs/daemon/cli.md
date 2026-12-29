@@ -388,9 +388,10 @@ process is found. Which leases are the client's own:
   under the same **holder session**, or under none when the command runs
   under none. `MASON_HOLDER` names the session (`hs_` and 26 lowercase
   letters or digits; a malformed one is `USAGE`); without it, the command
-  uses the session file of the nearest process above it that has one, in
-  `~/.mason/holders/`. Every request then carries it in `X-Mason-Holder`,
-  and no other session of the key can use, renew or release the lease.
+  uses the session file, for that master and API key, of the nearest process
+  above it that has one, in `~/.mason/holders/`. Every request then carries it
+  in `X-Mason-Holder`, and no other session of the key can use, renew or
+  release the lease.
 
 `release --all`, and `renew` with neither `--device` nor `--lease`, act on
 all of the holder session's leases, plus those in `leases.json` that belong
@@ -415,10 +416,78 @@ do so only when that hub may hold the device's lease. A hub that was shut down
 cleanly is not named, here or in `device list`; a lease on it is listed again
 once it is back.
 
+[`mason session`](#an-agents-holder-session-mason-session) starts a
+session and keeps it alive.
+
 A hub that predates `mine=1` lists every client's leases, and says nothing
 of having filtered them; `leases.json` alone is used there. `release` then
 cannot tell another API key's lease on file from this one's, nor can it with a
 key that may not list leases: it warns on stderr and asks the hub to release it.
+
+#### An agent's holder session: `mason session`
+
+One API key often serves many agents. A **holder session** is one of them:
+the leases and test machines it takes are its own, and when it dies, however
+it dies, the master ends its leases and destroys its test machines. (Test
+storage is kept for its own time.) An agent's first command:
+
+```sh
+eval "$(mason session start --target lab)"   # sets MASON_HOLDER
+mason lease --platform ios --target lab      # taken under the session
+mason session end --target lab               # frees everything it still holds
+```
+
+| command | |
+| --- | --- |
+| `mason session start [--pid PID] [--label TEXT] [--json]` | begin a session, watching the nearest process above the command that is not a shell or a wrapper (`sh`, `bash`, `zsh`, `dash`, `fish`, `ksh`, `env`, `timeout`, `nohup`, `script`), or `--pid`. A shell script is a shell, also when it is run by its own name: an agent that is one needs `--pid`. On Linux, stderr names each script skipped and the `--pid` that watches it, if the script's `#!` line names the shell itself: one with `#!/usr/bin/env bash` looks like any `bash`, as every script does on macOS. Prints `export MASON_HOLDER=<id>`, or `{ok, holder, pid, beater}` with `--json`, and names the watched process on stderr. The master must accept the first beat, else it fails and leaves nothing behind. Run again under the same process, it prints the session that process has at that master with that API key, whose label it changes only when `--label` is given. `--label` is the session's display name (default `user@host`) |
+| `mason session status [--json]` | the session this command runs under, where it came from (`MASON_HOLDER` or a file), the watched process, whether the beater runs, and what the master says of it |
+| `mason session end [--json]` | end it now, and print what was freed |
+
+Each takes the usual `--target`, or `--url` with `--key-file` and `--pin`,
+and needs a master's HTTPS address.
+
+`start` leaves a background process, the beater, which beats the master as
+often as the master asks (60 s) and looks at the watched process every 2 s.
+When that process is gone it ends the session at once. If the beater dies
+too, or this computer goes away, the master ends the session once two beats
+are missed and the next is 15 s late, as it does when this computer sleeps that
+long. When only the master's computer was asleep or down, that time is counted
+from its return. A session the
+master has ended stays ended. The agent's next `lease` or `machine create` is
+then refused `HOLDER_ENDED` (exit 5), whether it runs under `MASON_HOLDER` or
+the session's file: `eval "$(mason session start)"` again makes a new session.
+
+The session is also written to a file under `~/.mason/holders/`, so every
+`mason` command the watched process starts is under it, even when its
+harness runs each one in a fresh shell that lost the variable. The
+JavaScript client reads only `MASON_HOLDER`. The files are kept apart by
+computer (by each boot of it) and by container, so a home that several share
+serves each its own agents. A file names its API key by a SHA-256 hash alone. A
+command in a container or sandbox with processes of its own does not see the
+agent outside it: pass it `MASON_HOLDER`. Where there are files and the processes
+cannot be read at all, or an ancestor's file cannot be read, a command stops
+with a usage error rather than run under no session. The beater goes on beating
+while it cannot read its session's file, and stops once the file is gone.
+
+A session belongs to one master and one API key. An agent that uses several
+starts a session with each: every command then goes under the session of the
+master it talks to and the key it sends, and under none where the agent started
+none. An agent whose key is replaced starts one with the new key; the master ends
+the old one once its beats are refused. `MASON_HOLDER`, when set, is used at every
+master with every key, so leave it unset there and let the files name the
+sessions. A command to another address with the same key (a host of the master's
+cluster, say) goes under the key's only session, and is a usage error when the
+agent started several with that key.
+
+Update every Mason host and worker before agents use sessions. One from before
+them takes leases and test machines under none, and nothing ends those early when
+the agent dies: `mason lease` and `mason machine create` then print a warning
+that names what was taken under no session.
+
+In a container the watched process can be process 1, when that is the agent itself
+and not an init such as `tini`. A watched process that ends
+with the command, such as `npx`, ends the session with it: name the agent
+with `--pid`.
 
 ## Daemon lifecycle
 

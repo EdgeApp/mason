@@ -25,6 +25,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/holder"
+	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
 )
@@ -591,8 +592,9 @@ func resolved(hook *RemoteTarget, fn func(context.Context, *daemonOpts, []string
 // into the request's principal.
 const HeaderClientLabel = "X-Mason-Client-Label"
 
-// currentHolder is the holder session this process runs under.
-var currentHolder = holder.Current
+// currentHolder is the holder session this process runs under at a master
+// with a key.
+var currentHolder = holder.For
 
 // resolveRemote sets o.Remote from the hook's flags, with the client's
 // label and its holder session in its headers.
@@ -626,7 +628,11 @@ func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
 	if label := daemon.LeaseLabel(o.holder()); label != "" {
 		headers[HeaderClientLabel] = label
 	}
-	id, err := currentHolder()
+	origin, err := httporigin.Of(t.URL)
+	if err != nil {
+		return daemon.WrapErr(daemon.CodeUsage, err)
+	}
+	id, err := currentHolder(origin, t.Token)
 	if err != nil {
 		return err
 	}

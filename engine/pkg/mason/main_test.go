@@ -2,6 +2,7 @@ package mason
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 
 	engine "github.com/devicelab-dev/maestro-runner/pkg/cli"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 	"github.com/devicelab-dev/maestro-runner/pkg/version"
 )
 
@@ -114,7 +116,7 @@ func TestTree(t *testing.T) {
 		}
 	}
 	want := []string{"test", "devices", "device", "lease", "reserve", "claim", "renew", "release", "stream", "screenshot",
-		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "cloud", "pools", "nodes", "conditioners", "people", "groups", "settings", "releases", "apple", "cluster", "recover", "host", "backup", "storage", "machine", "ssh", "scp", "ssh-config", "machine-agent", "address", "snapshot", "forward", "daemon", "version"}
+		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "cloud", "pools", "nodes", "conditioners", "people", "groups", "settings", "releases", "apple", "cluster", "recover", "host", "backup", "storage", "machine", "ssh", "scp", "ssh-config", "machine-agent", "address", "snapshot", "forward", "session", "daemon", "version"}
 	if !slices.Equal(visible, want) {
 		t.Errorf("commands = %v, want %v", visible, want)
 	}
@@ -349,6 +351,16 @@ func TestExitCode(t *testing.T) {
 	usage := daemon.Errorf(daemon.CodeUsage, "MASON_HOLDER is malformed")
 	if code := exitCode(usage, &stderr); code != 2 || stderr.String() != "Error: MASON_HOLDER is malformed\n" {
 		t.Errorf("USAGE: %d %q", code, stderr.String())
+	}
+	stderr.Reset()
+	ended := client.AsStatusError(&client.Response{Status: 410, Body: []byte(`{"error":"holder session hs_x has ended","code":"HOLDER_ENDED"}`)})
+	if code := exitCode(fmt.Errorf("create: %w", ended), &stderr); code != 5 || stderr.String() != "Error: create: HTTP 410: holder session hs_x has ended (HOLDER_ENDED)\n" {
+		t.Errorf("HOLDER_ENDED: %d %q", code, stderr.String())
+	}
+	stderr.Reset()
+	gone := client.AsStatusError(&client.Response{Status: 410, Body: []byte(`{"error":"gone","code":7}`)})
+	if code := exitCode(gone, &stderr); code != 1 || stderr.String() != "Error: HTTP 410: gone\n" {
+		t.Errorf("another 410: %d %q", code, stderr.String())
 	}
 	stderr.Reset()
 	if code := exitCode(io.EOF, &stderr); code != 1 || stderr.String() != "Error: EOF\n" {

@@ -192,7 +192,7 @@ func (n *scopedNode) elsewhere(device, hid string) string {
 // as runs mason under the holder session hid, against the node.
 func (n *scopedNode) as(hid string, args ...string) (string, string, int) {
 	n.t.Helper()
-	currentHolder = func() (string, error) { return hid, nil }
+	currentHolder = func(string, string) (string, error) { return hid, nil }
 	return runApp(n.t, n.app, append([]string{args[0], "--target", "scratch"}, args[1:]...)...)
 }
 
@@ -776,7 +776,9 @@ func TestLeaseListingHolderAndErrors(t *testing.T) {
 	}
 	// A malformed MASON_HOLDER stops the command before any request.
 	asked := len(n.holders)
-	currentHolder = func() (string, error) { return "", daemon.Errorf(daemon.CodeUsage, "MASON_HOLDER is malformed") }
+	currentHolder = func(string, string) (string, error) {
+		return "", daemon.Errorf(daemon.CodeUsage, "MASON_HOLDER is malformed")
+	}
 	if _, errOut, code := runApp(t, n.app, "renew", "--target", "scratch"); code != 2 || !strings.Contains(errOut, "MASON_HOLDER") || len(n.holders) != asked {
 		t.Errorf("malformed: %d %q", code, errOut)
 	}
