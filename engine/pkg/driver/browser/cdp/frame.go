@@ -162,6 +162,7 @@ func (d *Driver) dropFrameSessions(keep ...frameLevel) {
 			continue
 		}
 		delete(d.frameSessions, id)
+		d.forgetFileChoosers(id)
 		d.browser.RemoveState(id)
 		if page.GetContext().Err() == nil {
 			detachSession(d.browser, page.SessionID)
@@ -220,14 +221,16 @@ func (d *Driver) inFrame(step flow.Step, run func() *core.CommandResult) (result
 
 // goneDuring is the error of a step that failed while the page removed its
 // frame, which shows as whatever the step asked next, or nil. A script's own
-// error stays its answer.
+// error, such as one it threw, stays its answer.
 func (d *Driver) goneDuring(step flow.Step, result *core.CommandResult, limit time.Duration) error {
-	switch step.(type) {
-	case *flow.EvalBrowserScriptStep, *flow.RunBrowserScriptStep:
-		return nil
-	}
 	if result.Success || errors.Is(result.Error, core.ErrFrameGone) {
 		return nil
+	}
+	switch step.(type) {
+	case *flow.EvalBrowserScriptStep, *flow.RunBrowserScriptStep:
+		if !lostDocument(result.Error) && !errors.Is(result.Error, context.Canceled) {
+			return nil
+		}
 	}
 	err := d.followWithin(d.frameLimit(min(limit, frameAliveWait)))
 	if !errors.Is(err, core.ErrFrameGone) {
@@ -442,6 +445,7 @@ func (d *Driver) openTarget(ctx context.Context, id proto.TargetTargetID) (*rod.
 			return page, nil
 		}
 		delete(d.frameSessions, id)
+		d.forgetFileChoosers(id)
 		d.browser.RemoveState(id)
 	}
 	if d.crashedFrames.has(id) {
@@ -489,6 +493,7 @@ func (d *Driver) openTarget(ctx context.Context, id proto.TargetTargetID) (*rod.
 		d.frameSessions = map[proto.TargetTargetID]*rod.Page{}
 	}
 	d.frameSessions[id] = page
+	d.watchFileChoosers(page)
 	return page, nil
 }
 

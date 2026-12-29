@@ -59,6 +59,14 @@ func (d *Driver) tapOn(step *flow.TapOnStep) *core.CommandResult {
 		return successResult(fmt.Sprintf("Selected option %s", step.Selector.DescribeQuoted()), info)
 	}
 
+	if d.frame != nil { // maestro-d
+		press := d.clicks(1)
+		if point := tapPoint(step); point != "" && (step.LongPress || step.DurationMs > 0) {
+			press = d.holdFor(longPressDuration(&flow.LongPressOnStep{DurationMs: step.DurationMs}))
+		}
+		return d.pressInFrame(elem, info, step.Selector.DescribeQuoted(), tapPoint(step), "Tapped", press)
+	}
+
 	// A point on a selector is relative to the element's bounds, as on
 	// the other drivers: it goes through coordinates, since the element
 	// click always lands on the centre.
@@ -376,6 +384,10 @@ func (d *Driver) doubleTapOn(step *flow.DoubleTapOnStep) *core.CommandResult {
 		return errorResult(err, fmt.Sprintf("Element not actionable: %s", step.Selector.DescribeQuoted()))
 	}
 
+	if d.frame != nil { // maestro-d
+		return d.pressInFrame(elem, info, step.Selector.DescribeQuoted(), step.Selector.Point, "Double tapped", d.clicks(2))
+	}
+
 	// Iframe / shadow-root branch — same coord-translation issue as tapOn.
 	// Top-frame elements keep the existing Rod path (correct for them).
 	inIframe, _ := elem.Eval(`() => window.__maestro._isInIframe(this)`)
@@ -433,6 +445,10 @@ func (d *Driver) longPressOn(step *flow.LongPressOnStep) *core.CommandResult {
 
 	if err := d.waitForActionable(elem, defaultActionableTimeoutMs); err != nil {
 		return errorResult(err, fmt.Sprintf("Element not actionable: %s", step.Selector.DescribeQuoted()))
+	}
+
+	if d.frame != nil { // maestro-d
+		return d.pressInFrame(elem, info, step.Selector.DescribeQuoted(), step.Selector.Point, "Long pressed", d.holdFor(longPressDuration(step)))
 	}
 
 	// Iframe / shadow-root branch — coord translation + hit-target verify.
@@ -786,7 +802,11 @@ func (d *Driver) inputText(step *flow.InputTextStep) (result *core.CommandResult
 		if err := d.waitForActionable(elem, defaultActionableTimeoutMs); err != nil {
 			return errorResult(err, fmt.Sprintf("Element not actionable: %s", step.Selector.DescribeQuoted()))
 		}
-		if err := elem.Input(step.Text); err != nil {
+		enter := elem.Input
+		if d.frame != nil { // maestro-d
+			enter = func(text string) error { return d.inputInFrame(elem, text) }
+		}
+		if err := enter(step.Text); err != nil {
 			return errorResult(err, "Failed to input text")
 		}
 	} else {
@@ -875,6 +895,13 @@ func (d *Driver) scroll(step *flow.ScrollStep) *core.CommandResult {
 		dx = 300
 	}
 
+	if d.frame != nil { // maestro-d
+		if err := d.wheelInFrame(dx, dy); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to scroll: %v", err))
+		}
+		return successResult(fmt.Sprintf("Scrolled %s", dir), nil)
+	}
+
 	mouse := d.page.Mouse
 	if err := mouse.MoveTo(d.viewportCenter()); err != nil {
 		return errorResult(err, "Failed to move mouse for scroll")
@@ -916,6 +943,10 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 		dy = 300
 	case "up":
 		dy = -300
+	}
+
+	if d.frame != nil { // maestro-d
+		return d.scrollUntilVisibleInFrame(step, dy)
 	}
 
 	center := d.viewportCenter()
@@ -1044,6 +1075,11 @@ func parseCSSPoint(point string, w, h int) (float64, float64, error) {
 // mouse events, so pages built solely on the HTML5 drag-and-drop API won't
 // move; that is a Chromium limitation, not a selector problem.
 func (d *Driver) dragAndDrop(step *flow.DragAndDropStep) *core.CommandResult {
+	if d.frame != nil { // maestro-d
+		if err := d.revealDragEnds(step); err != nil {
+			return errorResult(err, fmt.Sprintf("dragAndDrop: %v", err))
+		}
+	}
 	fromX, fromY, fromInfo, err := d.resolveDragEnd(step.From, step.TimeoutMs)
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("dragAndDrop from: %v", err))
@@ -1053,7 +1089,7 @@ func (d *Driver) dragAndDrop(step *flow.DragAndDropStep) *core.CommandResult {
 		return errorResult(err, fmt.Sprintf("dragAndDrop to: %v", err))
 	}
 
-	mouse := d.page.Mouse
+	mouse := d.mouseFor(step) // maestro-d
 	if err := mouse.MoveTo(proto.NewPoint(fromX, fromY)); err != nil {
 		return errorResult(err, "Failed to move mouse for drag")
 	}
@@ -1090,7 +1126,7 @@ func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 		return res
 	}
 
-	mouse := d.page.Mouse
+	mouse := d.mouseFor(step) // maestro-d
 	if err := mouse.MoveTo(proto.NewPoint(startX, startY)); err != nil {
 		return errorResult(err, "Failed to move mouse for swipe")
 	}
@@ -1144,6 +1180,10 @@ func (d *Driver) swipeCoords(step *flow.SwipeStep) (startX, startY, endX, endY f
 	dir, err := core.NormalizeSwipeDirection(step.Direction)
 	if err != nil {
 		return 0, 0, 0, 0, "", errorResult(err, "Invalid swipe direction")
+	}
+
+	if d.frame != nil { // maestro-d
+		return d.swipeInFrame(step, dir)
 	}
 
 	center := d.viewportCenter()
@@ -2091,7 +2131,7 @@ func (d *Driver) uploadFile(step *flow.UploadFileStep) *core.CommandResult {
 		}
 		abs[i] = a
 	}
-	page := d.page
+	page := d.sessionPage() // maestro-d: a frame in a process of its own opens its choosers on its session
 	d.watchFileChoosers(page)
 	wait := uploadChooserWait
 	if step.TimeoutMs > 0 {
@@ -2099,10 +2139,11 @@ func (d *Driver) uploadFile(step *flow.UploadFileStep) *core.CommandResult {
 	}
 
 	if step.Selector.IsEmpty() {
-		if e := d.awaitChooser(page, -1, wait); e != nil {
-			return d.fillChooser(page, e, abs, "the open file chooser", nil)
+		// maestro-d: a tap at a bare point opens the page's own, whatever is selected.
+		if from, e := d.awaitOpenChooser(wait, page, d.page); e != nil {
+			return d.fillChooser(from, e, abs, "the open file chooser", nil)
 		}
-		inputs, err := page.Elements(`input[type=file]`)
+		inputs, err := d.doc().Elements(`input[type=file]`)
 		if err != nil || len(inputs) != 1 {
 			return errorResult(fmt.Errorf("uploadFile: no file chooser opened within %v and the page has %d file inputs; name the input or the control that opens the chooser", wait, len(inputs)), "")
 		}
@@ -2117,6 +2158,10 @@ func (d *Driver) uploadFile(step *flow.UploadFileStep) *core.CommandResult {
 		return errorResult(err, fmt.Sprintf("Failed to find file input %s", step.Selector.DescribeQuoted()))
 	}
 	desc := step.Selector.DescribeQuoted()
+	if session := d.sessionPage(); session != page { // maestro-d: the frame moved to another process meanwhile
+		page = session
+		d.watchFileChoosers(page)
+	}
 
 	// The input itself, or the one a label or container holds.
 	if input := fileInputOf(elem); input != nil {
@@ -2128,7 +2173,11 @@ func (d *Driver) uploadFile(step *flow.UploadFileStep) *core.CommandResult {
 
 	// A control that opens a chooser: click it and fill what it opens.
 	mark := d.chooserMark(page)
-	if err := nativeClick(elem, defaultClickTimeout); err != nil {
+	if d.frame != nil { // maestro-d
+		if r := d.pressInFrame(elem, info, desc, "", "Tapped", d.clicks(1)); !r.Success {
+			return r
+		}
+	} else if err := nativeClick(elem, defaultClickTimeout); err != nil {
 		return errorResult(err, fmt.Sprintf("uploadFile: failed to click %s: %v", desc, err))
 	}
 	e := d.awaitChooser(page, mark, wait)

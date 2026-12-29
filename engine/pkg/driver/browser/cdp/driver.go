@@ -214,6 +214,8 @@ type Driver struct {
 
 	// maestro-d: the pointer and keys held between steps (pointerhold.go)
 	hold holdState
+	// maestro-d: where each tab's mouse is (pointerhold.go)
+	mice *mousePlaces
 
 	// maestro-d: the stall watchdog (stall.go)
 	stall stallGuard
@@ -316,7 +318,7 @@ func New(cfg Config) (*Driver, error) {
 		return nil, err
 	}
 	// maestro-d: the network log records from before the first tab opens.
-	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog)}
+	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog), mice: client.mice}
 	d.devtools = newDevtoolsEndpoint(d, client.tap)
 	d.recorder = startRecorder(client, d.netlog, cfg.InitScripts, d.reapplyNetworkConditions)
 	cfg.InitScripts = nil // maestro-d: the recorder keeps them, and a removed one's text goes
@@ -1407,7 +1409,13 @@ func (d *Driver) screenshotBounds(page *rod.Page, elem *rod.Element) (core.Bound
 	var bounds core.Bounds
 	err := d.withContentLayout(page, func() error {
 		var err error
-		bounds, err = elementBounds(elem.Context(page.GetContext()))
+		elem := elem.Context(page.GetContext())
+		if d.frame != nil { // maestro-d: frame_geometry.go
+			box, err := d.capturedBox(elem)
+			bounds = box.covering()
+			return err
+		}
+		bounds, err = elementBounds(elem)
 		return err
 	})
 	return bounds, err

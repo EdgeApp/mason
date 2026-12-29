@@ -31,6 +31,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	rodcdp "github.com/go-rod/rod/lib/cdp"
+	"github.com/go-rod/rod/lib/proto"
 )
 
 // recordCallWait bounds each call the recorder makes: a session's set-up, a
@@ -60,10 +61,11 @@ type recordingClient struct {
 	events chan *rodcdp.Event
 	rec    atomic.Pointer[networkRecorder]
 	tap    *devtoolsTap // under the client (devtools_tap.go)
+	mice   *mousePlaces // pointerhold.go
 }
 
 func newRecordingClient(real postingClient) *recordingClient {
-	c := &recordingClient{postingClient: real, events: make(chan *rodcdp.Event)}
+	c := &recordingClient{postingClient: real, events: make(chan *rodcdp.Event), mice: &mousePlaces{}}
 	go func() {
 		defer close(c.events)
 		for e := range real.Event() {
@@ -77,6 +79,25 @@ func newRecordingClient(real postingClient) *recordingClient {
 		}
 	}()
 	return c
+}
+
+// Call notes where each mouse event that Chrome took left its tab's mouse. A
+// node whose document is gone is answered as an object that is: go-rod takes the
+// other answer for a frame between two documents, and asks for the document in
+// the node, an <iframe>, again and again, past the end of the caller's context.
+func (c *recordingClient) Call(ctx context.Context, sessionID, method string, params any) ([]byte, error) {
+	res, err := c.postingClient.Call(ctx, sessionID, method, params)
+	switch asked := params.(type) {
+	case proto.InputDispatchMouseEvent:
+		if err == nil {
+			c.mice.moved(sessionID, proto.NewPoint(asked.X, asked.Y))
+		}
+	case proto.DOMDescribeNode:
+		if asked.ObjectID != "" && errors.Is(err, rodcdp.ErrCtxNotFound) {
+			err = rodcdp.ErrObjNotFound
+		}
+	}
+	return res, err
 }
 
 // Event is what go-rod reads: every event but the recorder's sessions'.

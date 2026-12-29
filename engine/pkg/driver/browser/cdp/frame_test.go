@@ -475,6 +475,48 @@ func TestSwitchFrame_Follows(t *testing.T) {
 			b.failure(b.script(`return 1`), "is gone")
 		})
 
+		// The step has found its frame by then, and asks for its document.
+		b.at(t, "loses the page around it as a step asks", func(t *testing.T) {
+			for _, step := range []flow.Step{
+				&flow.EvalBrowserScriptStep{BaseStep: flow.BaseStep{StepType: flow.StepEvalBrowserScript}, Script: `return 1`},
+				assertVisible(flow.Selector{Text: "a"}, 3000),
+			} {
+				for _, js := range []string{`location.href = '{embed}/b'; new Promise(() => {})`,
+					`new Promise((r) => { const f = document.getElementById('f'); f.onload = r; f.src = '{embed}/b' })`} {
+					b.open(`<iframe id="f" src="{embed}/nest"></iframe>`)
+					ok(t, b.SwitchFrame(b.byURL("{deep}/a")))
+					end, top, ended := proto.RuntimeEvaluate{Expression: b.url(js), AwaitPromise: true}, string(b.page.SessionID), false
+					b.calls.set(func() {
+						b.calls.fail = func(call cdpCall) error {
+							if ended || call.method != "Runtime.callFunctionOn" {
+								return nil
+							}
+							ended = true
+							_, _ = b.calls.Browser.Call(b.page.GetContext(), top, end.ProtoReq(), end)
+							return nil
+						}
+					})
+					result := make(chan *core.CommandResult, 1)
+					go func() { result <- b.Execute(step) }()
+					select {
+					case r := <-result:
+						// A process of its own hears of the page's end a moment later, and
+						// may answer before that.
+						if !r.Success || !b.isolated {
+							b.failure(r, "the selected frame ({deep}/a) is gone")
+						}
+					case <-time.After(15 * time.Second):
+						t.Fatalf("%s goes on without its frame", step.Type())
+					}
+					b.calls.set(func() { b.calls.fail = nil })
+					if !ended {
+						t.Fatalf("%s asked nothing", step.Type())
+					}
+					ok(t, b.SwitchFrame(toTop()))
+				}
+			}
+		})
+
 		b.at(t, "removed during a read of the hierarchy", func(t *testing.T) {
 			b.open(`page text<iframe id="f" src="{embed}/nest"></iframe>`)
 			ok(t, b.SwitchFrame(b.byURL("{deep}/a")))

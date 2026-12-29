@@ -322,6 +322,18 @@ window.__maestro = {
     return n;
   },
 
+  // _ownerIframes: the iframes between el's document and the document root
+  // iframes deep, outermost first. maestro-d
+  _ownerIframes: function(el, root) {
+    var owners = [];
+    var w = el.ownerDocument.defaultView;
+    while (w && this._iframeDepth(w) > root) {
+      owners.unshift(w.frameElement);
+      w = w.frameElement.ownerDocument.defaultView;
+    }
+    return owners;
+  },
+
   // Find elements matching selector config and return true if any are visible.
   // selectorType: "text", "id", "css", "textContains", "textRegex", "textPattern", or attribute types
   _isAnyVisible: function(selectorType, selectorValue) {
@@ -867,16 +879,24 @@ window.__maestro = {
     var pre = this.expectHitTarget(localPoint, targetElement);
     if (pre !== 'done') return { error: pre.hitTargetDescription };
 
-    var self = this;
     var token = this._hitTargetNextToken++;
+    var state = this._listenForPress(targetElement);
+    if (!state) return { error: '<target window unavailable>' };
+    this._hitTargetState[token] = state;
+    return { token: token };
+  },
+
+  // _listenForPress: the one-shot listener setupHitTargetInterceptor
+  // describes, and the state it fills; null without a window.
+  _listenForPress: function(targetElement) {
+    var self = this;
     var win = targetElement.ownerDocument && targetElement.ownerDocument.defaultView;
-    if (!win) return { error: '<target window unavailable>' };
+    if (!win) return null;
     var inFlutter = this._isInFlutterContext(targetElement);
     var state = {
       captured: false, result: undefined, target: targetElement, win: win,
       inFlutter: inFlutter
     };
-    this._hitTargetState[token] = state;
 
     var listener = function(ev) {
       if (state.captured) return;
@@ -900,7 +920,77 @@ window.__maestro = {
     state.listener = listener;
     win.addEventListener('pointerdown', listener, true);
     win.addEventListener('mousedown', listener, true);
-    return { token: token };
+    return state;
+  },
+
+  // _coveredAt: what a press at point, in el's own viewport, reaches instead
+  // of el, or ''. maestro-d
+  _coveredAt: function(el, point) {
+    var w = el.ownerDocument.defaultView;
+    if (point.x < 0 || point.y < 0 || point.x >= w.innerWidth || point.y >= w.innerHeight) {
+      return 'the edge of the view';
+    }
+    var hit = this.expectHitTarget(point, el);
+    return hit === 'done' ? '' : hit.hitTargetDescription;
+  },
+
+  // _innerDocumentAt: whether a press at point, in el's own viewport, goes to a
+  // document inside el's, whose events el's window never sees. maestro-d
+  _innerDocumentAt: function(el, point) {
+    var hit = this._hitAt(el.ownerDocument, point);
+    return !!hit && /^(IFRAME|FRAME|OBJECT|EMBED)$/.test(hit.tagName);
+  },
+
+  // _hitAt: the element at point in root, a document or a shadow root, and in
+  // the open shadow roots inside it. maestro-d
+  _hitAt: function(root, point) {
+    var hit = root.elementFromPoint(point.x, point.y);
+    while (hit && hit.shadowRoot) {
+      var inner = hit.shadowRoot.elementFromPoint(point.x, point.y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  },
+
+  // _mayBeClosedHost: whether el is of a kind that can have a shadow root, and
+  // shows none: a closed one looks the same. maestro-d
+  _mayBeClosedHost: function(el) {
+    return !!el && !el.shadowRoot &&
+      /-|^(ARTICLE|ASIDE|BLOCKQUOTE|BODY|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/i.test(el.tagName);
+  },
+
+  // armHitTarget: setupHitTargetInterceptor for the frame switchFrame
+  // selected, with the point already in el's own viewport. The caller keeps
+  // the returned object, whose poll and dispose need nothing of the document
+  // the frame shows later. poll answers pollHitTargetResult's statuses, and
+  // 'blocked' when el is covered and nothing listens. maestro-d
+  armHitTarget: function(el, point) {
+    var covered = this._coveredAt(el, point);
+    if (covered) {
+      return {
+        poll: function() { return { status: 'blocked', hitTargetDescription: covered }; },
+        dispose: function() {}
+      };
+    }
+    // A document sandboxed without scripts runs no listener.
+    var listens = false, probe = new EventTarget();
+    probe.addEventListener('probe', function() { listens = true; });
+    probe.dispatchEvent(new Event('probe'));
+    if (this._innerDocumentAt(el, point)) listens = false;
+    var closed = listens && this._mayBeClosedHost(this._hitAt(el.ownerDocument, point));
+    var state = this._listenForPress(el);
+    return {
+      poll: function() {
+        if (!state.captured) return { status: 'pending', inFlutter: state.inFlutter, listens: listens, mayBeClosedHost: closed };
+        if (state.result === 'done') return { status: 'done' };
+        return { status: 'failed', hitTargetDescription: state.result.hitTargetDescription };
+      },
+      dispose: function() {
+        state.win.removeEventListener('pointerdown', state.listener, true);
+        state.win.removeEventListener('mousedown', state.listener, true);
+      }
+    };
   },
 
   // pollHitTargetResult: returns the captured verify outcome for a token.

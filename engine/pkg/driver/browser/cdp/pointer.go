@@ -28,6 +28,17 @@ func (d *Driver) pointerTarget(sel flow.Selector, timeoutMs int) (float64, float
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("element not found: %s: %w", sel.Describe(), err)
 	}
+	if d.frame != nil {
+		r, err := d.reveal(elem, sel.Point, time.Now().Add(restWait))
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		p, err := r.place.point(sel.Point)
+		if err == nil {
+			err = d.aim(p, elem)
+		}
+		return p.X, p.Y, info, err
+	}
 	// The element's box once scrolled into view, in viewport pixels.
 	_ = elem.ScrollIntoView()
 	b := info.Bounds
@@ -47,7 +58,11 @@ func (d *Driver) hoverOn(step *flow.HoverOnStep) *core.CommandResult {
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("hoverOn: %v", err))
 	}
-	if err := d.page.Mouse.MoveTo(proto.NewPoint(x, y)); err != nil {
+	mouse := d.mouseFor(step)
+	if m, ok := mouse.(*frameMouse); ok {
+		defer m.stop()
+	}
+	if err := mouse.MoveTo(proto.NewPoint(x, y)); err != nil {
 		return errorResult(err, fmt.Sprintf("hoverOn: failed to move the mouse: %v", err))
 	}
 	time.Sleep(time.Duration(step.DurationMs) * time.Millisecond)

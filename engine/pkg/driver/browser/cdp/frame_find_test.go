@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/cdp"
 )
 
 func assertVisible(sel flow.Selector, ms int) *flow.AssertVisibleStep {
@@ -255,6 +258,96 @@ func TestFrame_FindsWithinItsTimeout(t *testing.T) {
 	}
 }
 
+// behindScripts tells the driver of init scripts that are still to be sent, for
+// three seconds more, and has page answer nothing for two and a half. It answers what takes
+// the scripts away.
+func (b *frameBrowser) behindScripts(page *rod.Page) func() {
+	const bytes = 48 << 20
+	page.MustEval(`() => { setTimeout(() => { for (const end = Date.now() + 2500; Date.now() < end;); }, 50) }`)
+	time.Sleep(200 * time.Millisecond)
+	b.recorder.client.load().add(bytes)
+	return func() { b.recorder.client.load().add(-bytes) }
+}
+
+// A frame that was between two processes is asked for again, however long the
+// first answer took.
+func TestFrame_FollowsAfterASlowAnswer(t *testing.T) {
+	b := newFrameBrowser(t, true)
+	b.serve("/go", goButton)
+	b.open(`<iframe src="{embed}/go"></iframe>`)
+	ok(t, b.SwitchFrame(b.byURL("{embed}/go")))
+	var once sync.Once
+	b.calls.set(func() {
+		b.calls.fail = func(cdpCall) (err error) {
+			once.Do(func() {
+				time.Sleep(frameSwapWait + 100*time.Millisecond)
+				err = errors.New("refused by the test")
+			})
+			return err
+		}
+	})
+	if err := b.followFrame(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Calls that wait behind init scripts have longer for their answer than the
+// step's timeout, in a frame as on the page, and no more looks for it.
+func TestFrame_WaitsBehindInitScripts(t *testing.T) {
+	setWait(t, &viewportReadWait, 200*time.Millisecond) // before each step
+	b := newFrameBrowser(t, true)
+	b.serve("/go", goButton)
+	b.open(`<iframe src="{embed}/go"></iframe>`)
+	ok(t, b.SwitchFrame(b.byURL("{embed}/go")))
+	for name, step := range map[string]func() error{
+		"assertVisible": func() error { return b.Execute(assertVisible(flow.Selector{Text: "Go"}, 200)).Error },
+		"a wait":        func() error { return b.waitInFrame(flow.Selector{Text: "Go"}, true, 200) },
+		"a find": func() error {
+			_, _, err := b.findElement(flow.Selector{Text: "Go"}, false, 200)
+			return err
+		},
+	} {
+		sent := b.behindScripts(b.doc())
+		if err := step(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		sent()
+	}
+
+	ok(t, b.SwitchFrame(toTop()))
+	sent := b.behindScripts(b.page)
+	ok(t, b.SwitchFrame(within(b.byURL("{embed}/go"), 300)))
+	sent()
+
+	// A lazy frame has no document at the first look, which waits longest.
+	b.open(`<div style="height: 9000px"></div><iframe loading="lazy" src="{embed}/go"></iframe>`)
+	sent = b.behindScripts(b.page)
+	ok(t, b.SwitchFrame(within(b.byURL("{embed}/go"), 500)))
+	sent()
+
+	sent = b.behindScripts(b.page)
+	if !b.documentEnded(b.page, cdp.ErrCtxNotFound) {
+		t.Error("the tab counts as gone")
+	}
+	b.frame.ends = time.Now().Add(time.Minute)
+	if got := b.treeWait(); got != frameTreeWait+3*time.Second {
+		t.Errorf("a reading of the tree may take %s", got)
+	}
+	b.config.StallTimeout = 2 * time.Second
+	if got := b.frameLimit(time.Second); got != 2*time.Second {
+		t.Errorf("a look may take %s, past the stall limit", got)
+	}
+	b.config.StallTimeout = 0
+
+	start := time.Now()
+	b.failure(b.SwitchFrame(within(b.byURL("{embed}/never"), 300)), "no frame matches")
+	b.failure(b.Execute(assertVisible(flow.Selector{Text: "Never"}, 300)), "not visible")
+	if took := time.Since(start); took > 2500*time.Millisecond {
+		t.Errorf("two misses of 300ms took %s", took)
+	}
+	sent()
+}
+
 func TestFrame_Waits(t *testing.T) {
 	quickSteps(t)
 	forEachFrameBrowser(t, func(t *testing.T, b *frameBrowser) {
@@ -335,6 +428,9 @@ func TestFrame_Waits(t *testing.T) {
 		})
 
 		b.at(t, "removed", func(t *testing.T) {
+			scroll := func(sel flow.Selector) flow.Step {
+				return &flow.ScrollUntilVisibleStep{BaseStep: flow.BaseStep{StepType: flow.StepScrollUntilVisible}, Element: sel, Direction: "down"}
+			}
 			for _, sel := range []flow.Selector{{Text: "Here"}, re2Text("Here")} {
 				none := flow.Selector{Text: "Never"}
 				if strings.HasPrefix(sel.Text, `\A`) {
@@ -342,7 +438,7 @@ func TestFrame_Waits(t *testing.T) {
 				}
 				for name, step := range map[string]flow.Step{
 					"assertNotVisible": assertNotVisible(sel, 8000), "not visible": waitUntilStep(sel, false, 8000),
-					"visible": waitUntilStep(none, true, 8000), "assertVisible": assertVisible(none, 8000),
+					"visible": waitUntilStep(none, true, 8000), "assertVisible": assertVisible(none, 8000), "scroll": scroll(none),
 				} {
 					b.open(`<iframe id="f" src="{embed}/words"></iframe>`)
 					ok(t, b.SwitchFrame(b.byURL("{embed}/words")))

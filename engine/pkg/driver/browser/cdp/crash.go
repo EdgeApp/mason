@@ -96,8 +96,7 @@ func (l *networkLog) whileAlive(page *rod.Page, call func(*rod.Page) error) erro
 
 // evalScript runs a browser script, in the selected frame while there is one
 // (frame.go). The stall watchdog does not end it when it names no timeout
-// (ownRunTime), but it ends with its frame: go-rod asks for the document of a
-// frame that is gone again and again.
+// (ownRunTime), but it ends with its frame.
 func (d *Driver) evalScript(js string) (obj *proto.RuntimeRemoteObject, err error) {
 	err = d.netlog.whileAlive(d.page, func(tab *rod.Page) (err error) {
 		ctx := tab.GetContext()

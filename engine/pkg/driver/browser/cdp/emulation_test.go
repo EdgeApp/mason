@@ -134,6 +134,7 @@ type callRecorder struct {
 	refuse map[string]error
 	fail   func(cdpCall) error // the refusal of one call
 	after  func(cdpCall)
+	early  func(cdpCall) <-chan error // what answers a call that Chrome has not answered yet
 }
 
 func (c *callRecorder) Event() <-chan *rodcdp.Event { return nil }
@@ -153,15 +154,43 @@ func (c *callRecorder) Call(ctx context.Context, session, method string, params 
 		err = c.fail(call)
 	}
 	after := c.after
+	var early <-chan error
+	if c.early != nil {
+		early = c.early(call)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if early != nil {
+		return c.callUntil(ctx, early, session, method, params)
 	}
 	res, err := c.Browser.Call(ctx, session, method, params)
 	if after != nil {
 		after(call)
 	}
 	return res, err
+}
+
+// callUntil is a call that early may answer before Chrome does.
+func (c *callRecorder) callUntil(ctx context.Context, early <-chan error, session, method string, params interface{}) ([]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		res []byte
+		err error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		res, err := c.Browser.Call(ctx, session, method, params)
+		answered <- answer{res, err}
+	}()
+	select {
+	case a := <-answered:
+		return a.res, a.err
+	case err := <-early:
+		return nil, err
+	}
 }
 
 // take returns the emulation calls since the last take, those to page only

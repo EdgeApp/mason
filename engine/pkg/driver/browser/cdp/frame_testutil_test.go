@@ -3,8 +3,12 @@
 package cdp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +47,8 @@ func setWait(t *testing.T, wait *time.Duration, to time.Duration) {
 // quickSteps shortens the waits a step in a frame sits out whole.
 func quickSteps(t *testing.T) {
 	setWait(t, &answerWait, 250*time.Millisecond)
+	setWait(t, &revealGap, 15*time.Millisecond)
+	setWait(t, &scrollGap, 150*time.Millisecond)
 	setWait(t, &networkIdleWait, time.Second)
 }
 
@@ -313,4 +319,44 @@ func (b *frameBrowser) holdsSessions(want int) {
 	if got := held(); got != want {
 		b.t.Errorf("the driver holds %d sessions on frames, want %d", got, want)
 	}
+}
+
+// capture is a screenshot of the whole page with the selected frame drawn and
+// the page at rest: the same twice in a row. Some captures lack a part of the
+// page, a frame, a scrollbar or a word, whether a frame is selected or not. sel
+// is an element of the frame that is not white.
+func (b *frameBrowser) capture(sel flow.Selector) []byte {
+	b.t.Helper()
+	at, err := b.LocateElement(sel)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	width, _, err := core.ScreenshotSpace(b.Driver)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	var last []byte
+	for range 20 {
+		data := capturePage(b.t, b.Driver)
+		if !bytes.Equal(data, last) {
+			if last != nil {
+				b.t.Log("a capture lacks a part of the page")
+			}
+			last = data
+			continue
+		}
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			b.t.Fatal(err)
+		}
+		scale := float64(img.Bounds().Dx()) / float64(width)
+		x, y := float64(at.Bounds.X)+4, float64(at.Bounds.Y)+float64(at.Bounds.Height)/2
+		r, g, bl, _ := img.At(int(x*scale), int(y*scale)).RGBA()
+		if min(r, g, bl) < 0xf800 {
+			return data
+		}
+		b.t.Log("two captures lack the frame")
+	}
+	b.t.Fatal("no two captures in a row are the same and show the frame")
+	return nil
 }
