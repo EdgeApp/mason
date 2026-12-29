@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,7 @@ type fake struct {
 	mu      sync.Mutex
 	version string
 	noCLI   bool     // a node from before CLI sign-in
+	refuse  string   // the 426 sentence of a node that refuses this CLI
 	polls   []string // each poll's answer: an error name, or "token"
 	started int
 	client  string
@@ -55,6 +57,11 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"role":"master","version":%q,"cli":{"oldest":"1.1.0"}}`, f.version)
 	case startPath:
+		if f.refuse != "" {
+			w.WriteHeader(http.StatusUpgradeRequired)
+			fmt.Fprintf(w, `{"error":%q,"oldest":"2.0.0","version":%q}`, f.refuse, f.version)
+			return
+		}
 		f.started++
 		var body struct{ Client string }
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -235,14 +242,39 @@ func TestOtherAnswers(t *testing.T) {
 	}
 }
 
+func TestSignsInToAnOlderMajor(t *testing.T) {
+	for _, node := range []string{"0.9.0", "0.9.0-rc.1", "dev"} {
+		f := newFake(t, node, "token")
+		r := newRun(t, f, t.TempDir())
+		r.opts.Name = "far"
+		if err := Run(context.Background(), r.opts); err != nil {
+			t.Errorf("mason 1.2.2 to a node on %s: %v", node, err)
+			continue
+		}
+		if got := load(t, r.opts.ConfigPath).Targets["far"]; got.KeyID != "k1" || f.started != 1 {
+			t.Errorf("%s: target %+v, started %d", node, got, f.started)
+		}
+	}
+}
+
+// A node of a newer major refuses the CLI itself; its sentence is printed.
+func TestANewerMajorRefuses(t *testing.T) {
+	f := newFake(t, "2.0.1", "token")
+	f.refuse = "This mason CLI (1.2.2) speaks Mason 1; this master runs 2.0.1. Run `mason update`."
+	r := newRun(t, f, t.TempDir())
+	err := Run(context.Background(), r.opts)
+	var refused *client.VersionRefused
+	if !errors.As(err, &refused) || !strings.HasPrefix(err.Error(), f.refuse) {
+		t.Errorf("err = %v, want the node's own refusal", err)
+	}
+	if _, statErr := os.Stat(r.opts.ConfigPath); !os.IsNotExist(statErr) {
+		t.Errorf("a refused sign-in wrote %s: %v", r.opts.ConfigPath, statErr)
+	}
+}
+
 func TestRefusedBeforeStarting(t *testing.T) {
 	f := newFake(t, "2.0.1")
 	home := t.TempDir()
-	r := newRun(t, f, home)
-	err := Run(context.Background(), r.opts)
-	if err == nil || !strings.Contains(err.Error(), "runs Mason 2.0.1, and this mason CLI is 1.2.2, of another major version: use a mason 2.x CLI") || f.started != 0 {
-		t.Errorf("other major: %v (started %d)", err, f.started)
-	}
 	for _, c := range []struct {
 		mod  func(*Options)
 		want string
@@ -273,7 +305,7 @@ func TestRefusedBeforeStarting(t *testing.T) {
 	// A node from before CLI sign-in has no cli: the start is never asked.
 	old := newFake(t, "1.2.1")
 	old.noCLI = true
-	r = newRun(t, old, t.TempDir())
+	r := newRun(t, old, t.TempDir())
 	if err := Run(context.Background(), r.opts); err == nil || err.Error() != old.server.URL+" runs Mason 1.2.1, which predates mason login: update it, or use --key-file / MASON_API_KEY" || old.started != 0 {
 		t.Errorf("no cli: %v (started %d)", err, old.started)
 	}
@@ -386,7 +418,7 @@ func TestStoreFailsOnARefusedConfig(t *testing.T) {
 	}
 }
 
-func TestLabelMajorDesktop(t *testing.T) {
+func TestLabelDesktop(t *testing.T) {
 	label := Label()
 	host, _ := os.Hostname()
 	if !strings.HasSuffix(label, "@"+host) && len(label) != clientMax {
@@ -408,11 +440,6 @@ func TestLabelMajorDesktop(t *testing.T) {
 		got := fitLabel(c.in)
 		if got != c.want || !utf8.ValidString(got) || len(utf16.Encode([]rune(got))) > clientMax {
 			t.Errorf("fitLabel(%q) = %q", c.in, got)
-		}
-	}
-	for v, want := range map[string]int{"1.2.2": 1, "2.0.0-rc.1": 2, "0.0.0-dev": 0, "x": -1, "": -1} {
-		if major(v) != want {
-			t.Errorf("major(%q) = %d", v, major(v))
 		}
 	}
 	t.Setenv("DISPLAY", "")

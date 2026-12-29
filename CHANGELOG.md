@@ -9,6 +9,7 @@
 - fixed: The CLI and the JavaScript client refuse to pack or upload a named pipe. They used to wait for a writer, for ever if none came (EdgeApp/mason#80).
 - fixed: The JavaScript client's inline steps carry characters that YAML refuses or reads as line breaks, such as U+2028 and U+FFFE, as given (EdgeApp/mason#80).
 - changed: The nodes of a cluster's mesh link with each other whatever Mason versions they run. A node of another major version, or more than one minor version away, was refused, and its test devices were missing from the cluster until it was upgraded. `GET /api/v2/mesh` no longer sends `refused` on a member. A node on 2.17 or earlier keeps its own rule until it is upgraded: it refuses mesh links with a distant version, while its link to the master, and its upgrade, go on working (EdgeApp/mason#135).
+- changed: `mason login` signs in to a node of an older major version. A node of a newer major refuses the CLI itself, with its `mason update` message (EdgeApp/mason#135).
 
 ## 2.17.0 (2026-12-30)
 
