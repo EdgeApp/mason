@@ -719,6 +719,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       assert.deepEqual(saved.emails, [
         { email: 'nora2@example.test', confirmed: true },
       ])
+      // The save's confirm fades out first: a press finds the first alert in the page.
+      await holds(
+        b,
+        "document.querySelector('[role=alertdialog]') == null",
+        'the save’s confirm closed',
+      )
       // Remove, then Cancel: Dev stays.
       await b.tap(`${row('dev')} button[aria-label="Remove Dev Developer"]`)
       await b.visible('^Remove Dev Developer\\?$')
