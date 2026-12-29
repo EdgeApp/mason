@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/forward/wire"
 	"github.com/devicelab-dev/maestro-runner/pkg/fsage"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/forward/forwardtest"
 	"golang.org/x/sys/unix"
@@ -43,13 +45,13 @@ func TestMain(m *testing.M) {
 }
 
 func runChild(url string) int {
-	r, err := NewHTTPRemote(url, "", forwardtest.Key, "test")
+	r, err := NewHTTPRemote(url, "", forwardtest.Key, "test", "")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	idle, _ := time.ParseDuration(os.Getenv("FORWARD_TEST_IDLE"))
-	b := NewBroker(Options{Paths: PathsFor(os.Getenv("FORWARD_TEST_HOME"), url, forwardtest.Key, ""), Remote: r, Master: url,
+	b := NewBroker(Options{Paths: PathsFor(os.Getenv("FORWARD_TEST_HOME"), url, forwardtest.Key, "", ""), Remote: r, Master: url,
 		Idle: idle, Lock: InheritedLock(os.Getenv)})
 	if err := b.Run(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -78,7 +80,7 @@ func newNode(t *testing.T) *forwardtest.Node {
 
 func remoteOf(t *testing.T, n *forwardtest.Node) *HTTPRemote {
 	t.Helper()
-	r, err := NewHTTPRemote(n.URL, "", forwardtest.Key, "test")
+	r, err := NewHTTPRemote(n.URL, "", forwardtest.Key, "test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +125,7 @@ func codeOf(err error) daemon.Code {
 func startBroker(t *testing.T, n *forwardtest.Node, mutate func(*Options)) *running {
 	t.Helper()
 	log := &syncBuf{}
-	o := Options{Paths: PathsFor(shortHome(t), n.URL, forwardtest.Key, ""), Remote: remoteOf(t, n), Master: n.URL,
+	o := Options{Paths: PathsFor(shortHome(t), n.URL, forwardtest.Key, "", ""), Remote: remoteOf(t, n), Master: n.URL,
 		Idle: time.Minute, OwnerEvery: 50 * time.Millisecond, BackoffMin: 20 * time.Millisecond, BackoffMax: 100 * time.Millisecond,
 		AttachWait: 3 * time.Second, Log: log}
 	if mutate != nil {
@@ -187,7 +189,7 @@ func TestEnsure_ConcurrentCallersStartOneBroker(t *testing.T) {
 	n := newNode(t)
 	n.Lease("L1", "emulator-5554@node-a")
 	home := shortHome(t)
-	p := PathsFor(home, n.URL, forwardtest.Key, "")
+	p := PathsFor(home, n.URL, forwardtest.Key, "", "")
 	var spawns atomic.Int32
 	exe, err := os.Executable()
 	if err != nil {
@@ -295,7 +297,7 @@ func TestEnsure_ConcurrentCallersStartOneBroker(t *testing.T) {
 // U11: a stale socket file, left by a broker that died, is replaced.
 func TestBroker_ReplacesAStaleSocket(t *testing.T) {
 	n := newNode(t)
-	p := PathsFor(shortHome(t), n.URL, forwardtest.Key, "")
+	p := PathsFor(shortHome(t), n.URL, forwardtest.Key, "", "")
 	if err := p.ensureDir(); err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +340,7 @@ func TestBroker_ReplacesAStaleSocket(t *testing.T) {
 // Ensure's failures: a spawn that fails, and a broker that never answers.
 func TestEnsure_Failures(t *testing.T) {
 	n := newNode(t)
-	p := PathsFor(shortHome(t), n.URL, forwardtest.Key, "")
+	p := PathsFor(shortHome(t), n.URL, forwardtest.Key, "", "")
 	if err := Ensure(p, func(*os.File) error { return errors.New("no exec") }, time.Second); err == nil || !strings.Contains(err.Error(), "no exec") {
 		t.Fatalf("spawn failure: %v", err)
 	}
@@ -819,8 +821,8 @@ func TestAdd_CorrectedPin(t *testing.T) {
 	n.Lease("L1", "sim-1@node-a")
 	home, spawns := shortHome(t), 0
 	try := func(pin string) error {
-		p := PathsFor(home, n.URL, forwardtest.Key, pin)
-		remote, err := NewHTTPRemote(n.URL, pin, forwardtest.Key, "test")
+		p := PathsFor(home, n.URL, forwardtest.Key, pin, "")
+		remote, err := NewHTTPRemote(n.URL, pin, forwardtest.Key, "test", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1124,7 +1126,7 @@ func TestAdd_AsTheBrokerExits(t *testing.T) {
 func TestAdd_BrokerExitsAfterThePing(t *testing.T) {
 	n := newNode(t)
 	n.Lease("L1", "sim-1@node-a")
-	p := PathsFor(shortHome(t), n.URL, forwardtest.Key, "")
+	p := PathsFor(shortHome(t), n.URL, forwardtest.Key, "", "")
 	if err := p.ensureDir(); err != nil {
 		t.Fatal(err)
 	}
@@ -1414,7 +1416,7 @@ func TestBroker_PinnedMaster(t *testing.T) {
 	t.Cleanup(n.Close)
 	n.Lease("L1", "sim-1@node-a")
 	pinned := func(pin string) *HTTPRemote {
-		r, err := NewHTTPRemote(n.URL, pin, forwardtest.Key, "test")
+		r, err := NewHTTPRemote(n.URL, pin, forwardtest.Key, "test", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1452,16 +1454,22 @@ func TestNextBackoff(t *testing.T) {
 }
 
 func TestPathsFor(t *testing.T) {
-	p := PathsFor("/h", "https://m:9300", "k", "")
-	q := PathsFor("/h", "https://m:9300", "other", "")
+	p := PathsFor("/h", "https://m:9300", "k", "", "")
+	q := PathsFor("/h", "https://m:9300", "other", "", "")
 	h := strings.TrimSuffix(filepath.Base(p.Sock), ".sock")
 	if p.Sock == q.Sock || len(h) != 12 || p.Sock != "/h/.mason/forward/"+h+".sock" || p.Lock != "/h/.mason/forward/"+h+".lock" || p.Log != "/h/.mason/forward/"+h+".log" {
 		t.Fatalf("%+v %+v", p, q)
 	}
-	if a, b := PathsFor("/h", "https://m:9300", "k", "p1"), PathsFor("/h", "https://m:9300", "k", "p2"); a == b || a == p {
+	if a, b := PathsFor("/h", "https://m:9300", "k", "p1", ""), PathsFor("/h", "https://m:9300", "k", "p2", ""); a == b || a == p {
 		t.Fatalf("two pins share a broker: %+v", a)
 	}
-	if secret := PathsFor("/h", "https://m:9300", "s3cret-key", ""); strings.Contains(fmt.Sprint(secret), "s3cret") {
+	if a, b := PathsFor("/h", "https://m:9300", "k", "", "hs_a"), PathsFor("/h", "https://m:9300", "k", "", "hs_b"); a == b || a == p {
+		t.Fatalf("two holder sessions share a broker: %+v", a)
+	}
+	if a, b := PathsFor("/h", "https://m:9300", "k", "p1", "hs_a"), PathsFor("/h", "https://m:9300", "k", "p1", ""); a == b {
+		t.Fatalf("a session's broker is its key's: %+v", a)
+	}
+	if secret := PathsFor("/h", "https://m:9300", "s3cret-key", "", ""); strings.Contains(fmt.Sprint(secret), "s3cret") {
 		t.Fatalf("the key is in a path: %+v", secret)
 	}
 }
@@ -1487,6 +1495,31 @@ func TestRotatingLog(t *testing.T) {
 	(*logger)(nil).printf("nothing")
 }
 
+// Every lease route is asked under the remote's holder session, and none is
+// named without one.
+func TestHTTPRemote_Holder(t *testing.T) {
+	var got []string
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+strings.Join(r.Header.Values(holder.Header), ","))
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer hs.Close()
+	id := "hs_" + strings.Repeat("a", 26)
+	for _, c := range []struct{ holder, want string }{{id, id}, {"", ""}} {
+		got = nil
+		r, err := NewHTTPRemote(hs.URL, "", "k", "v", c.holder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = r.Create(t.Context(), "d", "l", daemon.ForwardRequest{})
+		_, _ = r.List(t.Context(), "d", "l")
+		_ = r.Delete(t.Context(), "d", "l", "f")
+		if want := []string{"POST " + c.want, "GET " + c.want, "DELETE " + c.want}; !slices.Equal(got, want) {
+			t.Errorf("under %q: %q, want %q", c.holder, got, want)
+		}
+	}
+}
+
 // The remote's failures carry the codes every other command gives them.
 func TestHTTPRemote_Errors(t *testing.T) {
 	status, body := 0, ""
@@ -1495,7 +1528,7 @@ func TestHTTPRemote_Errors(t *testing.T) {
 		_, _ = io.WriteString(w, body)
 	}))
 	defer hs.Close()
-	r, err := NewHTTPRemote(hs.URL, "", "k", "v")
+	r, err := NewHTTPRemote(hs.URL, "", "k", "v", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1514,10 +1547,10 @@ func TestHTTPRemote_Errors(t *testing.T) {
 			t.Errorf("%d %s: %v, want %s", c.status, c.body, err, c.want)
 		}
 	}
-	if _, err := NewHTTPRemote("ftp://x", "", "k", "v"); err == nil {
+	if _, err := NewHTTPRemote("ftp://x", "", "k", "v", ""); err == nil {
 		t.Error("an ftp origin")
 	}
-	if _, err := NewHTTPRemote("https://x", "nope", "k", "v"); err == nil {
+	if _, err := NewHTTPRemote("https://x", "nope", "k", "v", ""); err == nil {
 		t.Error("a bad pin")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
@@ -1546,7 +1579,7 @@ func TestGone(t *testing.T) {
 
 // The broker runs in its own directory, not its first caller's.
 func TestSpawnCommand_Directory(t *testing.T) {
-	p := PathsFor(shortHome(t), "http://x", "k", "")
+	p := PathsFor(shortHome(t), "http://x", "k", "", "")
 	if err := p.ensureDir(); err != nil {
 		t.Fatal(err)
 	}
@@ -1571,7 +1604,7 @@ func TestSpawnCommand_Directory(t *testing.T) {
 // The broker runs in a session of its own, so a signal to its starter's
 // process group (a Ctrl-C there) does not reach it.
 func TestSpawnCommand_Session(t *testing.T) {
-	p := PathsFor(shortHome(t), "http://x", "k", "")
+	p := PathsFor(shortHome(t), "http://x", "k", "", "")
 	if err := p.ensureDir(); err != nil {
 		t.Fatal(err)
 	}
@@ -1600,7 +1633,7 @@ func TestSpawnCommand_Session(t *testing.T) {
 // Call's failures: a socket that closes without an answer, and one that
 // answers with something other than JSON.
 func TestCall_BadAnswers(t *testing.T) {
-	p := PathsFor(shortHome(t), "http://x", "k", "")
+	p := PathsFor(shortHome(t), "http://x", "k", "", "")
 	if err := p.ensureDir(); err != nil {
 		t.Fatal(err)
 	}

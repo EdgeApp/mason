@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
 	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
@@ -102,9 +103,30 @@ func (c *Client) UserAgent() string {
 	return fmt.Sprintf("mason-cli/%s (%s/%s)", c.version, runtime.GOOS, runtime.GOARCH)
 }
 
-// Do sends one request and reads the whole answer. Every request carries
-// the key, the CLI's version and its User-Agent. A 426 is a
-// *VersionRefused; a connection or pin failure names the origin.
+// currentHolder is the holder session this process runs under.
+var currentHolder = holder.Current
+
+// setHeaders puts on h what every request to the origin carries: the key,
+// the CLI's version, its User-Agent and the holder session it runs under. A
+// malformed MASON_HOLDER is the error.
+func (c *Client) setHeaders(h http.Header) error {
+	id, err := currentHolder()
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		h.Set(holder.Header, id)
+	}
+	if c.key != "" {
+		h.Set("Authorization", "Bearer "+c.key)
+	}
+	h.Set(VersionHeader, c.version)
+	h.Set("User-Agent", c.UserAgent())
+	return nil
+}
+
+// Do sends one request and reads the whole answer, with setHeaders' headers.
+// A 426 is a *VersionRefused; a connection or pin failure names the origin.
 func (c *Client) Do(ctx context.Context, method, path string, body []byte, contentType string) (*Response, error) {
 	var rd io.Reader
 	if body != nil {
@@ -114,11 +136,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body []byte, conte
 	if err != nil {
 		return nil, err
 	}
-	if c.key != "" {
-		req.Header.Set("Authorization", "Bearer "+c.key)
+	if err := c.setHeaders(req.Header); err != nil {
+		return nil, err
 	}
-	req.Header.Set(VersionHeader, c.version)
-	req.Header.Set("User-Agent", c.UserAgent())
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -217,11 +237,9 @@ func (c *Client) Open(ctx context.Context, path string) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
-	if c.key != "" {
-		req.Header.Set("Authorization", "Bearer "+c.key)
+	if err := c.setHeaders(req.Header); err != nil {
+		return nil, err
 	}
-	req.Header.Set(VersionHeader, c.version)
-	req.Header.Set("User-Agent", c.UserAgent())
 	stream := &http.Client{
 		Transport: c.http.Transport,
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {

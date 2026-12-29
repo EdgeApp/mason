@@ -92,6 +92,10 @@ type daemonOpts struct {
 	stream streamOpts // stream
 	// installURL: installApp --url, --headers-file, --app-id.
 	installURL installURLOpts
+
+	// noList is set once the hub has refused this command the listing of
+	// its own leases (ownLeases).
+	noList bool
 }
 
 // leaseOpts are lease's switches.

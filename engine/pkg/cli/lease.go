@@ -35,16 +35,21 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/fsage"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 )
 
 // leaseRecord is one entry of leases.json.
 type leaseRecord struct {
 	// Hub is the hub's address (its base URL, or unix:<daemon> for a hub
 	// reached over its unix socket).
-	Hub             string               `json:"hub"`
-	Device          string               `json:"device"`
-	ID              string               `json:"id"`
-	Holder          string               `json:"holder,omitempty"`
+	Hub    string `json:"hub"`
+	Device string `json:"device"`
+	ID     string `json:"id"`
+	Holder string `json:"holder,omitempty"`
+	// HolderID is the holder session the lease was taken under, "" for
+	// none (every reservation, and the lease it starts). Homes are shared:
+	// a record of another session is that agent's.
+	HolderID        string               `json:"holderId,omitempty"`
 	RequestedDevice string               `json:"requestedDevice,omitempty"`
 	OriginalDevice  string               `json:"originalDevice,omitempty"`
 	Attach          *daemon.AttachConfig `json:"attach,omitempty"`
@@ -55,6 +60,8 @@ type leaseRecord struct {
 	// (moved only by an explicit renew).
 	ExpiresAt string `json:"expiresAt,omitempty"`
 	TTLSec    int    `json:"ttlSec,omitempty"`
+	// listed is whether the hub has just listed it as the caller's own.
+	listed bool
 }
 
 // startedAt reports whether r's window has started by now, and its start
@@ -200,10 +207,208 @@ func leasesFor(hub string) []leaseRecord {
 	return out
 }
 
-// findLease returns the lease on file to use for device on one hub
-// (currentLease).
-func findLease(hub, device string) *leaseRecord {
-	return currentLease(leasesFor(hub), device, time.Now())
+// holderID is the holder session this command's requests carry, "" for
+// none: only a --target's do.
+func (o *daemonOpts) holderID() string {
+	if o.Remote == nil {
+		return ""
+	}
+	return o.Remote.Headers[holder.Header]
+}
+
+// usable is recs without the ones another holder session took, which the
+// hub refuses this one. A command under no session keeps every record, so
+// that the hub's refusal names the session.
+func (o *daemonOpts) usable(recs []leaseRecord) []leaseRecord {
+	if o.holderID() == "" {
+		return recs
+	}
+	return o.own(recs)
+}
+
+// own is recs without the ones another holder session took, also for a
+// command under none: what `lease` may answer with in place of a new lease.
+func (o *daemonOpts) own(recs []leaseRecord) []leaseRecord {
+	return slices.DeleteFunc(recs, func(r leaseRecord) bool { return r.HolderID != "" && r.HolderID != o.holderID() })
+}
+
+// heldLeases is every lease this client holds on the hub, on device when
+// it is given: its records on file and the leases the hub lists as the
+// caller's own, whichever process or home took them. A lease in both keeps
+// the file's record, which has the attach settings. Under a holder session
+// the hub's listing is the authority on that session's leases, so one on
+// file that it lacks has ended; a record with no session is never in that
+// listing and stays. An answer that is not marked as filtered comes from a
+// hub that predates the filter and holds every client's leases: the file
+// alone is used. The peers are the hubs that did not answer the listing,
+// whose leases it lacks. A key that may take leases and not list them has the
+// file alone too.
+func heldLeases(ctx context.Context, c *daemon.Client, o *daemonOpts, device string) ([]leaseRecord, silentHubs, error) {
+	key := leaseKey(c, o)
+	recs := o.usable(leasesFor(key))
+	res, err := o.ownLeases(ctx, c, device)
+	if err != nil {
+		return nil, nil, err
+	}
+	if res == nil || !res.Mine {
+		return recs, nil, nil
+	}
+	listed := map[string]bool{}
+	for _, l := range res.Leases {
+		listed[l.ID] = true
+	}
+	// A hub that is away lists nothing: its leases on file may be live.
+	if len(res.Unreachable) == 0 {
+		recs = slices.DeleteFunc(recs, func(r leaseRecord) bool { return r.HolderID != "" && r.HolderID == o.holderID() && !listed[r.ID] })
+	}
+	onFile := map[string]bool{}
+	for i, r := range recs {
+		onFile[r.ID] = true
+		recs[i].listed = listed[r.ID]
+	}
+	for _, l := range res.Leases {
+		if !onFile[l.ID] {
+			recs = append(recs, leaseRecord{Hub: key, Device: l.Device, ID: l.ID, Holder: l.Holder, HolderID: l.HolderID, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt, TTLSec: l.TTLSec, listed: true})
+		}
+	}
+	return recs, res.Unreachable, nil
+}
+
+// ownLeases is the hub's listing of the caller's own leases, as OwnLeases
+// asks for it, or nil for a key that may not list leases
+// (testDevices.lease without testDevices.read). The command warns of that
+// once, and does not ask again.
+func (o *daemonOpts) ownLeases(ctx context.Context, c *daemon.Client, device string, without ...string) (*daemon.LeasesResult, error) {
+	if o.noList {
+		return nil, nil
+	}
+	res, err := c.OwnLeases(ctx, device, o.holder(), without...)
+	if isCode(err, daemon.CodeForbidden) {
+		o.noList = true
+		common.Progress("warning: this key may not list leases: only the ones in %s are known, and another key's there cannot be told from its own", leasesPath())
+		return nil, nil
+	}
+	return res, err
+}
+
+// silentHubs are the hubs that did not answer a listing of the caller's
+// leases: it may hold more there.
+type silentHubs []daemon.UnreachablePeer
+
+// err is nil when every hub answered. Else it names the silent ones on
+// stderr, as `device list` does, and is the command's error once the leases
+// that were listed are done.
+func (s silentHubs) err(did string, done []string) error {
+	if len(s) == 0 {
+		return nil
+	}
+	hubs := make([]string, len(s))
+	for i, u := range s {
+		fmt.Fprintf(os.Stderr, "unreachable: hub %s (%s)\n", u.Hub, u.Error)
+		hubs[i] = u.Hub
+	}
+	return daemon.Errorf(daemon.CodePeerUnavailable, "hub %s did not answer: leases held there are not %s; retry", strings.Join(hubs, ", "), did).
+		WithDetails(did, done, "unreachable", hubs)
+}
+
+// holds is whether the lease id is one of a silent hub's. The id names its hub
+// when the lease's device does not: an emulator that is not running has none.
+func (s silentHubs) holds(id string) bool {
+	_, hub, _ := strings.Cut(id, "@")
+	return slices.ContainsFunc(s, func(u daemon.UnreachablePeer) bool { return strings.EqualFold(u.Hub, hub) })
+}
+
+// passOver is recs without the ones of another holder session, or of another
+// API key that shares this home, which `release --device` and `release --all`
+// leave alone and add to refused. The hub is not left to refuse them: it lets
+// a key with testDevices.manage end any lease, and `release --lease` is the way
+// to ask for that. Another session's that the hub says has ended leaves the
+// file. When the listing that tells whose a lease is fails, the leases it was
+// to tell of are refused, and its error is the command's.
+func (o *daemonOpts) passOver(ctx context.Context, c *daemon.Client, recs []leaseRecord, refused *leaseRefusals) []leaseRecord {
+	unlisted, silent, err := o.unlisted(ctx, c, recs)
+	var failed *daemon.Error
+	if err != nil {
+		failed = daemon.WrapErr(daemon.CodeInternal, err)
+		refused.first = failed
+	}
+	var kept []leaseRecord
+	for _, r := range recs {
+		session := len(o.own([]leaseRecord{r})) == 0
+		if !session && !unlisted[r.ID] {
+			kept = append(kept, r)
+			continue
+		}
+		if !session && failed != nil {
+			refused.add(r, daemon.Errorf(failed.Code, "whose lease %s is cannot be told: %s", r.ID, failed.Message))
+			continue
+		}
+		res, err := c.Lease(ctx, r.ID)
+		ended := isCode(err, daemon.CodeLeaseExpired)
+		switch {
+		case session && ended:
+			dropLease(r.Hub, r.ID)
+		case session:
+			refused.add(r, daemon.Forbidden("lease %s is held under holder %s", r.ID, r.HolderID).
+				WithDetails("lease", r.ID, "holder", r.Holder, "holderId", r.HolderID))
+		case ended:
+			// Released already: whose it was no longer matters.
+			kept = append(kept, r)
+		case err != nil:
+			refused.add(r, daemon.WrapErr(daemon.CodeInternal, err))
+		case !daemon.PrincipalHolder(res.Lease.Holder):
+			// Not a Mason node's: there the id is all it takes.
+			kept = append(kept, r)
+		case silent.holds(res.Lease.ID):
+			refused.add(r, daemon.Errorf(daemon.CodePeerUnavailable, "whose lease %s is cannot be told: its hub did not answer; retry", r.ID).WithDetails("lease", r.ID))
+		default:
+			refused.add(r, daemon.Forbidden("lease %s is held by %s", r.ID, res.Lease.Holder).
+				WithDetails("lease", r.ID, "holder", res.Lease.Holder))
+		}
+	}
+	return kept
+}
+
+// unlisted are those of recs, by id, that a Mason node may hold for another
+// API key: taken under no session, and not among the leases that the node
+// lists as this key's under none. leases.json is every key's that uses this
+// home. The hubs are those whose leases that listing lacks. Where no listing
+// tells, every lease counts as this key's, as it did before there was one.
+// With an error they are all the ones the listing was to tell of.
+func (o *daemonOpts) unlisted(ctx context.Context, c *daemon.Client, recs []leaseRecord) (map[string]bool, silentHubs, error) {
+	ids := map[string]bool{}
+	for _, r := range recs {
+		if !r.listed && r.HolderID == "" && (r.Holder == "" || daemon.PrincipalHolder(r.Holder)) {
+			ids[r.ID] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	res, err := o.ownLeases(ctx, c, "", holder.Header)
+	switch {
+	case err != nil:
+		return ids, nil, err
+	case res == nil:
+		return nil, nil, nil
+	case !res.Mine:
+		common.Progress("warning: %s does not say whose a lease is, so another key's in %s cannot be told from this one's", targetLabel(o), leasesPath())
+		return nil, nil, nil
+	}
+	for _, l := range res.Leases {
+		delete(ids, l.ID)
+	}
+	return ids, res.Unreachable, nil
+}
+
+// allLeases is what `release --all` and `renew` with no flag act on: every
+// lease of the holder session, or, under none, the file's alone, since
+// other clients of the same key may hold the rest.
+func allLeases(ctx context.Context, c *daemon.Client, o *daemonOpts) ([]leaseRecord, silentHubs, error) {
+	if o.holderID() == "" {
+		return leasesFor(leaseKey(c, o)), nil, nil
+	}
+	return heldLeases(ctx, c, o, "")
 }
 
 // recordLease records l for one hub, replacing the record of the same
@@ -289,6 +494,9 @@ func (u *leaseFileUpdate) apply(recs []leaseRecord) []leaseRecord {
 	if l.Holder != "" {
 		rec.Holder = l.Holder
 	}
+	if l.HolderID != "" {
+		rec.HolderID = l.HolderID
+	}
 	if l.StartsAt != "" {
 		rec.StartsAt = l.StartsAt
 	}
@@ -340,12 +548,12 @@ func wireLeases(c *daemon.Client, o *daemonOpts) {
 	key := leaseKey(c, o)
 	c.StoredLeases = func() []string {
 		var ids []string
-		for _, r := range leasesFor(key) {
+		for _, r := range o.usable(leasesFor(key)) {
 			ids = append(ids, r.ID)
 		}
 		return ids
 	}
-	recs := leasesFor(key)
+	recs := o.usable(leasesFor(key))
 	now := time.Now()
 	for _, r := range recs {
 		if cur := currentLease(recs, r.Device, now); cur != nil {
@@ -357,7 +565,7 @@ func wireLeases(c *daemon.Client, o *daemonOpts) {
 	// and the next one's start, a refused request goes once more with the
 	// other.
 	c.OtherLease = func(device, failed string) string {
-		if alt := otherLeaseRecord(key, device, failed); alt != nil {
+		if alt := otherLeaseRecord(o, key, device, failed); alt != nil {
 			return alt.ID
 		}
 		return ""
@@ -375,12 +583,12 @@ func wireLeases(c *daemon.Client, o *daemonOpts) {
 }
 
 // Other windows are safe to try only when the device ID cannot be recycled.
-func otherLeaseRecord(hub, device, failed string) *leaseRecord {
+func otherLeaseRecord(o *daemonOpts, hub, device, failed string) *leaseRecord {
 	if emulatorTarget(device) {
 		return nil
 	}
 	var rest []leaseRecord
-	for _, r := range leasesFor(hub) {
+	for _, r := range o.usable(leasesFor(hub)) {
 		if r.ID != failed {
 			rest = append(rest, r)
 		}
@@ -451,7 +659,7 @@ func resolveEmulatorTarget(ctx context.Context, c *daemon.Client, o *daemonOpts,
 	if !o.remote() || !emulatorTarget(target) {
 		return target, nil
 	}
-	rec, err := targetLeaseRecord(leaseKey(c, o), target)
+	rec, err := targetLeaseRecord(o, leaseKey(c, o), target)
 	if err != nil || rec == nil {
 		return target, err
 	}
@@ -475,7 +683,7 @@ func heldLease(ctx context.Context, c *daemon.Client, o *daemonOpts, id string) 
 		return id, nil, err
 	}
 	if c.LeaseOf(id) == "" {
-		if rec := findLease(leaseKey(c, o), id); rec != nil {
+		if rec := currentLease(o.usable(leasesFor(leaseKey(c, o))), id, time.Now()); rec != nil {
 			c.SetLease(id, rec.ID)
 		}
 	}
@@ -540,6 +748,10 @@ func leaseWaitSeconds(v string) (int, error) {
 	return int(d / time.Second), nil
 }
 
+// holderFlag is lease's, renew's and release's --holder.
+var holderFlag = common.StringFlag("holder", "Who holds the lease, as listings show it (default user@host)", nil,
+	func(o *daemonOpts, v string) { o.lease.holder = v })
+
 var leaseDescriptionFlag = common.StringFlag("description", "What the lease is for (up to 200 characters in listings)", nil,
 	func(o *daemonOpts, v string) { o.lease.description = v })
 
@@ -567,8 +779,7 @@ var leaseFlags = common.FlagSet(daemonSelectFlags, daemonSpawnFlags[:1], common.
 	ttlFlag("The lease's window: a duration (8h, 90m) or seconds (default the hub's, 8h or the device's maximum); using the lease never extends it"),
 	leaseWaitFlag,
 	leaseDescriptionFlag,
-	common.StringFlag("holder", "Who holds the lease, as listings show it (default user@host)", nil,
-		func(o *daemonOpts, v string) { o.lease.holder = v }),
+	holderFlag,
 	common.BoolFlag("forward", "Lease a device whose node can forward ports (require portForward), so the lease may carry `mason forward add`", nil,
 		func(o *daemonOpts, v bool) { o.lease.forward = v }),
 	{Name: "attach", Kind: common.Bool, Value: "true", Usage: "Attach the device once leased (default true; --no-attach only reserves it)",
@@ -638,11 +849,11 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 	}
 	if o.Device != "" {
 		if emulatorTarget(o.Device) {
-			held, err := targetLeaseRecord(key, o.Device)
+			held, err := targetLeaseRecord(o, key, o.Device)
 			if err != nil {
 				return err
 			}
-			if held != nil && startedRecord(*held) {
+			if held != nil && startedRecord(*held) && len(o.own([]leaseRecord{*held})) != 0 {
 				live, err := resolveGrant(ctx, c, o, *held)
 				if err == nil {
 					return printHeldLease(ctx, c, o, live)
@@ -658,7 +869,7 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		}
 		// A reservation on file does not stand in for a lease: the hub
 		// is asked, and refuses a window that reaches it.
-		if rec := findLease(key, id); rec != nil && startedRecord(*rec) {
+		if rec := currentLease(o.own(leasesFor(key)), id, time.Now()); rec != nil && startedRecord(*rec) {
 			if res, err := c.Lease(ctx, rec.ID); err == nil {
 				refreshLease(key, res.Lease)
 				return printHeldLease(ctx, c, o, res.Lease)
@@ -881,6 +1092,8 @@ func ttlFlag(usage string) dflag {
 
 var renewFlags = common.FlagSet(daemonSelectFlags, common.One(deviceFlag), targetFlags, []dflag{
 	ttlFlag("The new window from now: a duration (8h, 90m) or seconds (default the lease's own)"),
+	common.StringFlag("lease", "Renew this one lease, by id", nil, func(o *daemonOpts, v string) { o.lease.id = v }),
+	holderFlag,
 })
 
 var renewCommand = &cli.Command{
@@ -889,16 +1102,27 @@ var renewCommand = &cli.Command{
 	ArgsUsage: " ",
 	Description: common.FlagHelp(`A lease's window is fixed: using the device never extends it. renew sets
 its end to now plus --ttl (default the lease's own window); a window over
-the device's maximum is refused. Without --device it renews every lease
-this client holds on the hub.
+the device's maximum is refused. --device renews this client's lease on
+that device, whichever process or home took it: a hub is asked for the
+leases of this --holder, a Mason node for the API key's under this holder
+session, or under none when there is none, whatever --holder says.
+--lease renews that one lease. With neither it renews every lease this
+client holds on the hub: under a holder session (`+"`mason session start`"+`)
+all of the session's and the ones in this home's leases.json that were
+taken under none, else the ones in leases.json. There, a lease that has
+ended or is another holder's is reported and passed over.
 
   maestro-d renew --device <udid> --target-hub=hub.lan
+  maestro-d renew --lease <lease id> --target-hub=hub.lan
   maestro-d renew --device <udid> --ttl 30m --target-hub=hub.lan`, renewFlags),
 	SkipFlagParsing: true,
 	Action:          withArgs(renewFlags, runRenew),
 }
 
 func runRenew(ctx context.Context, o *daemonOpts, args []string) error {
+	if o.Device != "" && o.lease.id != "" {
+		return daemon.Errorf(daemon.CodeUsage, "renew: give one of --device ID or --lease ID")
+	}
 	var c *daemon.Client
 	var err error
 	if o.remote() {
@@ -910,50 +1134,71 @@ func runRenew(ctx context.Context, o *daemonOpts, args []string) error {
 		return err
 	}
 	key := leaseKey(c, o)
+	one := o.Device != "" || o.lease.id != ""
 	var recs []leaseRecord
-	if o.Device != "" {
-		matches, err := leaseRecordsForTarget(ctx, c, key, o.Device)
+	var silent silentHubs
+	switch {
+	case o.lease.id != "":
+		recs = []leaseRecord{{Hub: key, ID: o.lease.id}}
+	case o.Device != "":
+		matches, away, err := leaseRecordsForTarget(ctx, c, o, o.Device)
 		if err != nil {
 			return err
 		}
 		rec := currentLease(matches, "", time.Now())
 		if rec == nil {
-			return daemon.Errorf(daemon.CodeLeaseRequired, "no lease on %s on file for %s; take one with `%s --device %s`",
-				o.Device, targetLabel(o), daemon.Cmd("lease"), o.Device).WithDetails("hint", daemon.Cmd("lease")+" --device "+o.Device)
+			if err := away.err("renewed", []string{}); err != nil {
+				return err
+			}
+			return daemon.Errorf(daemon.CodeLeaseRequired, "%s holds no lease on %s on %s; take one with `%s --device %s`",
+				o.holder(), o.Device, targetLabel(o), daemon.Cmd("lease"), o.Device).WithDetails("hint", daemon.Cmd("lease")+" --device "+o.Device)
 		}
 		recs = append(recs, *rec)
-	} else {
+	default:
+		held, away, err := allLeases(ctx, c, o)
+		if err != nil {
+			return err
+		}
+		silent = away
 		// Reservations that have not started are not renewed.
-		for _, r := range leasesFor(key) {
+		for _, r := range held {
 			if startedRecord(r) {
 				recs = append(recs, r)
 			}
 		}
-		if len(recs) == 0 {
+		if len(recs) == 0 && len(silent) == 0 {
 			return daemon.Errorf(daemon.CodeLeaseRequired, "no lease on file for %s; take one with `%s --device ID`", targetLabel(o), daemon.Cmd("lease"))
 		}
 	}
 	renewed := []daemon.Lease{}
-	var expired error
+	var ended error
+	var refused leaseRefusals
 	for _, r := range recs {
 		res, err := c.RenewLease(ctx, r.ID, o.lease.ttl)
 		if err != nil {
-			// Without --device, a lease on file that has ended (one a later
-			// lease on its device followed) is dropped, and a reservation the
-			// hub says has not started (this machine's clock may be ahead of
-			// the hub's) is passed over; the rest are renewed, and it fails
-			// only when nothing was.
-			de, _ := err.(*daemon.Error)
-			notStarted := de != nil && de.Code == daemon.CodeUsage && de.Details["startsAt"] != nil
 			if isCode(err, daemon.CodeLeaseExpired) {
 				dropLease(key, r.ID)
-			} else if !notStarted {
+			}
+			if one {
 				return err
 			}
-			if o.Device != "" {
+			// Of several, one that has ended (a later lease on its device
+			// followed it), one the hub says has not started (this machine's
+			// clock may be ahead of the hub's) and one that is another
+			// holder's are passed over, and the rest are renewed. Nothing
+			// renewed, or another holder's among them, is the error.
+			de, _ := err.(*daemon.Error)
+			switch {
+			case isCode(err, daemon.CodeForbidden):
+				refused.add(r, de)
+			case isCode(err, daemon.CodeLeaseExpired):
+				common.Progress("%s not renewed: lease %s has ended", r.Device, r.ID)
+				ended = err
+			case de != nil && de.Code == daemon.CodeUsage && de.Details["startsAt"] != nil:
+				ended = err
+			default:
 				return err
 			}
-			expired = err
 			continue
 		}
 		refreshLease(key, res.Lease)
@@ -963,17 +1208,57 @@ func runRenew(ctx context.Context, o *daemonOpts, args []string) error {
 			fmt.Printf("%s renewed: lease %s, expires %s (%s)\n", l.Device, l.ID, l.ExpiresAt, untilExpiry(l.ExpiresAt))
 		}
 	}
-	if len(renewed) == 0 && expired != nil {
-		return expired
+	unheard := silent.err("renewed", leaseIDs(renewed))
+	if err := refused.err("renewed", leaseIDs(renewed)); err != nil {
+		return err
+	}
+	if unheard != nil {
+		return unheard
+	}
+	if len(renewed) == 0 && ended != nil {
+		return ended
 	}
 	if o.JSON {
-		if len(renewed) == 1 && o.Device != "" {
+		if one {
 			common.PrintJSON(os.Stdout, daemon.LeaseResult{Envelope: daemon.Envelope{OK: true}, Lease: renewed[0]})
 		} else {
 			common.PrintJSON(os.Stdout, daemon.LeasesResult{Envelope: daemon.Envelope{OK: true}, Leases: renewed})
 		}
 	}
 	return nil
+}
+
+// leaseRefusals are the leases a command over several was refused as
+// another holder's: each is reported on its own line and passed over, and
+// the command ends with the first one's error once the rest are done.
+type leaseRefusals struct {
+	first *daemon.Error
+	ids   []string
+}
+
+func (f *leaseRefusals) add(r leaseRecord, err *daemon.Error) {
+	common.Progress("%s skipped: %s", r.Device, err.Message)
+	f.ids = append(f.ids, r.ID)
+	if f.first == nil {
+		f.first = err
+	}
+}
+
+// err is nil when nothing was refused, else the first refusal, its details
+// naming the leases that were done and the ones that were not.
+func (f *leaseRefusals) err(did string, done []string) error {
+	if f.first == nil {
+		return nil
+	}
+	return f.first.WithDetails(did, done, "skipped", f.ids)
+}
+
+func leaseIDs(leases []daemon.Lease) []string {
+	ids := make([]string, len(leases))
+	for i, l := range leases {
+		ids[i] = l.ID
+	}
+	return ids
 }
 
 // untilExpiry is the time left on a lease, for listings: "9m58s", or
@@ -993,6 +1278,7 @@ func untilExpiry(expiresAt string) string {
 var releaseFlags = common.FlagSet(daemonSelectFlags, common.One(deviceFlag), targetFlags, []dflag{
 	common.BoolFlag("all", "Release every lease this client holds on the hub", nil, func(o *daemonOpts, v bool) { o.lease.all = v }),
 	common.StringFlag("lease", "Release this one lease, by id (a reservation is cancelled)", nil, func(o *daemonOpts, v string) { o.lease.id = v }),
+	holderFlag,
 })
 
 var releaseCommand = &cli.Command{
@@ -1000,10 +1286,19 @@ var releaseCommand = &cli.Command{
 	Usage:     "End this client's leases on a device (or one lease, or --all): the hub detaches it",
 	ArgsUsage: " ",
 	Description: common.FlagHelp(`--device releases every lease this client holds on that device, its
-reservations included; --lease releases that one lease (a reservation is
-cancelled, and nothing is detached); --all every lease on the hub. Against
-a daemon that has no leases (not a hub), release does nothing and
-succeeds.
+reservations included, whichever process or home took it: a hub is asked
+for the leases of this --holder, a Mason node for the API key's under this
+holder session, or under none when there is none, whatever --holder says.
+So under no session it also ends one that another job of the key took under
+none. --lease releases that one lease (a reservation is cancelled, and
+nothing is detached). --all releases every lease this client holds on the
+hub: under a holder session (`+"`mason session start`"+`) all of the
+session's and the ones in this home's leases.json that were taken under
+none, else the ones in leases.json. With --device or --all, a lease that is
+another holder's, or another API key's that uses this home, is reported and
+passed over, also with a key that may end it (testDevices.manage): --lease
+does that. Against a daemon that has no leases (not a hub), release does
+nothing and succeeds.
 
   maestro-d release --device <udid> --target-hub=hub.lan
   maestro-d release --lease <lease id> --target-hub=hub.lan
@@ -1045,9 +1340,12 @@ func runRelease(ctx context.Context, o *daemonOpts, args []string) error {
 	}
 	key := leaseKey(c, o)
 	var recs []leaseRecord
+	var silent silentHubs
 	switch {
 	case o.lease.all:
-		recs = leasesFor(key)
+		if recs, silent, err = allLeases(ctx, c, o); err != nil {
+			return err
+		}
 	case o.lease.id != "":
 		for _, r := range leasesFor(key) {
 			if r.ID == o.lease.id {
@@ -1069,17 +1367,25 @@ func runRelease(ctx context.Context, o *daemonOpts, args []string) error {
 			recs = []leaseRecord{{Hub: key, ID: l.ID, Device: l.Device, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt}}
 		}
 	default:
-		recs, err = leaseRecordsForTarget(ctx, c, key, o.Device)
+		recs, silent, err = leaseRecordsForTarget(ctx, c, o, o.Device)
 		if err != nil {
 			return err
 		}
 	}
-	if len(recs) == 0 {
+	var refused leaseRefusals
+	if o.lease.id == "" {
+		recs = o.passOver(ctx, c, recs, &refused)
+	}
+	if len(recs) == 0 && len(silent) == 0 && refused.first == nil {
 		return done("No lease on file to release.")
 	}
 	minutes := map[string]*cloudprov.DeviceMinutes{}
 	for _, r := range recs {
 		res, err := c.ReleaseLease(ctx, r.ID)
+		if o.lease.id == "" && isCode(err, daemon.CodeForbidden) {
+			refused.add(r, err.(*daemon.Error))
+			continue
+		}
 		if err != nil && !isCode(err, daemon.CodeLeaseExpired) {
 			return err
 		}
@@ -1099,6 +1405,13 @@ func runRelease(ctx context.Context, o *daemonOpts, args []string) error {
 			}
 			fmt.Printf("%s %s (lease %s)%s\n", r.Device, how, r.ID, note)
 		}
+	}
+	unheard := silent.err("released", released)
+	if err := refused.err("released", released); err != nil {
+		return err
+	}
+	if unheard != nil {
+		return unheard
 	}
 	if o.JSON && len(minutes) > 0 {
 		common.PrintJSON(os.Stdout, map[string]any{"ok": true, "exitCode": 0, "released": released, "deviceMinutes": minutes})

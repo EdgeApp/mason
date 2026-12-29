@@ -4485,13 +4485,17 @@ upgrades, so this is the only way in.
 on the lessee's machine, which keeps the WebSocket open and connects each
 incoming connection to the local port, or, for a forward toward the
 device, listens on the local port. One broker runs per OS user,
-master URL (with its pin) and API key, so agents sharing a key share it:
+master URL (with its pin), API key and holder session, so agents that share
+a key and hold no session share it:
 
 - **Files.** `~/.mason/forward/<h>.sock` (mode 0600, in a 0700
   directory), `<h>.lock` and `<h>.log` (rotated at 10 MB), where `<h>` is
   the first 12 hex digits of the SHA-256 of the master URL, a NUL byte and
   the key's fingerprint, and, for a master known by its pin, another NUL
-  byte and the pin: a corrected pin starts a broker of its own.
+  byte and the pin: a corrected pin starts a broker of its own. Under a
+  [holder session](#23-holder-sessions) its id follows, so each session has a
+  broker of its own, which acts under that session: `ls`, `rm` and `status`
+  reach the broker of the session they run under.
 - **One at a time.** `mason forward add` connects to the socket; when
   nothing answers it takes an exclusive lock on `<h>.lock`, tries again,
   and otherwise starts `mason forward broker --target <t>` detached in its

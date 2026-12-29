@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,25 +49,50 @@ func targetLeaseRecords(records []leaseRecord, target string) ([]leaseRecord, er
 	return current, nil
 }
 
-func targetLeaseRecord(hub, target string) (*leaseRecord, error) {
-	records, err := targetLeaseRecords(leasesFor(hub), target)
+func targetLeaseRecord(o *daemonOpts, hub, target string) (*leaseRecord, error) {
+	records, err := targetLeaseRecords(o.usable(leasesFor(hub)), target)
 	return currentLease(records, "", time.Now()), err
 }
 
-// Renew and release address the lease IDs even when the original AVD is offline.
-func leaseRecordsForTarget(ctx context.Context, c *daemon.Client, hub, target string) ([]leaseRecord, error) {
-	records := leasesFor(hub)
+// leaseRecordsForTarget is every lease this client holds on target: its
+// records on file, and the leases the hub lists as its own. Renew and
+// release address the lease IDs even when the original AVD is offline. The
+// hubs are those that did not answer and may hold more of them.
+func leaseRecordsForTarget(ctx context.Context, c *daemon.Client, o *daemonOpts, target string) ([]leaseRecord, silentHubs, error) {
 	if emulatorTarget(target) {
+		// A serial moves between AVDs, so the hub is asked for every lease
+		// and the target is matched here, against the aliases on file.
+		records, silent, err := heldLeases(ctx, c, o, "")
+		if err != nil {
+			return nil, nil, err
+		}
 		matches, err := targetLeaseRecords(records, target)
 		if err != nil || len(matches) != 0 {
-			return matches, err
+			return matches, nil, err
 		}
+		id, _, err := lookupDevice(ctx, c, target)
+		if err != nil {
+			return nil, nil, err
+		}
+		if matches, err = targetLeaseRecords(records, id); err != nil || len(matches) != 0 {
+			return matches, nil, err
+		}
+		// The hub that the serial names is the only one that can hold it.
+		if _, hub, named := strings.Cut(id, "@"); named {
+			silent = slices.DeleteFunc(silent, func(u daemon.UnreachablePeer) bool { return !strings.EqualFold(u.Hub, hub) })
+		}
+		return nil, silent, nil
 	}
 	id, _, err := lookupDevice(ctx, c, target)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return targetLeaseRecords(records, id)
+	records, silent, err := heldLeases(ctx, c, o, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	matches, err := targetLeaseRecords(records, id)
+	return matches, silent, err
 }
 
 func resolveGrant(ctx context.Context, c *daemon.Client, o *daemonOpts, rec leaseRecord) (daemon.Lease, error) {
@@ -102,7 +128,7 @@ func resolveGrant(ctx context.Context, c *daemon.Client, o *daemonOpts, rec leas
 func resolveSessionGrant(ctx context.Context, c *daemon.Client, o *daemonOpts, rec *leaseRecord) (*leaseRecord, daemon.Lease, error) {
 	held, err := resolveGrant(ctx, c, o, *rec)
 	if isCode(err, daemon.CodeLeaseExpired) || (err == nil && held.State == daemon.LeaseScheduled) {
-		if alt := otherLeaseRecord(leaseKey(c, o), rec.Device, rec.ID); alt != nil {
+		if alt := otherLeaseRecord(o, leaseKey(c, o), rec.Device, rec.ID); alt != nil {
 			held, err = resolveGrant(ctx, c, o, *alt)
 			rec = alt
 			if err == nil && held.State != daemon.LeaseActive && held.State != daemon.LeaseScheduled {

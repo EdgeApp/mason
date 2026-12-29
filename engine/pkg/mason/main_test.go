@@ -346,6 +346,11 @@ func TestExitCode(t *testing.T) {
 		t.Errorf("exit: %d %q", code, stderr.String())
 	}
 	stderr.Reset()
+	usage := daemon.Errorf(daemon.CodeUsage, "MASON_HOLDER is malformed")
+	if code := exitCode(usage, &stderr); code != 2 || stderr.String() != "Error: MASON_HOLDER is malformed\n" {
+		t.Errorf("USAGE: %d %q", code, stderr.String())
+	}
+	stderr.Reset()
 	if code := exitCode(io.EOF, &stderr); code != 1 || stderr.String() != "Error: EOF\n" {
 		t.Errorf("error: %d %q", code, stderr.String())
 	}

@@ -254,6 +254,12 @@ func exitCode(err error, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Error: %s\n", ce.Msg)
 		return 2
 	}
+	// A malformed MASON_HOLDER, which every request is refused for.
+	var de *daemon.Error
+	if errors.As(err, &de) && de.Code == daemon.CodeUsage {
+		fmt.Fprintf(stderr, "Error: %s\n", de.Message)
+		return 2
+	}
 	var ec cli.ExitCoder
 	if errors.As(err, &ec) {
 		if msg := ec.Error(); msg != "" {

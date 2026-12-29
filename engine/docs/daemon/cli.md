@@ -311,8 +311,8 @@ maestro-d claim --lease "$LEASE" --target-hub=192.168.64.1          # from its s
 | `lease [--device ID \| --platform P --kind K --name N --os V --hub H [--boot]] [--ttl DURATION] [--holder H] [--description TEXT] [--forward] [--no-attach] [attach flags] [--json]` | lease a device, by id or by selector, and attach it (`--no-attach` only reserves it). `--ttl` is the window, a duration (`2h`, `90m`) or seconds; default 8h, or the device's maximum when that is shorter, and over the maximum is `USAGE` (exit 2) naming it. A selector takes the first free match: ready, neither leased nor attached; with `--boot`, else a shut-down simulator or AVD, which the hub boots and shuts down again when the lease ends. With `--device` while this client already holds a live lease on it, it prints that lease instead. `--json` prints `{lease: {id, device, holder, description?, startsAt, expiresAt, state, ttlSec, maxSec}, device}`. A reservation on file for the device does not stand in for a lease: the hub is asked, and a window that reaches a reservation is `DEVICE_IN_USE` naming `nextStartsAt`. `--forward` (Mason's engine) asks for a device whose node can forward ports (`require: ["portForward"]`): a selector passes over the others, and `--device` naming one that cannot, or one this client already holds under a lease taken without `--forward`, is `CAPABILITY_UNAVAILABLE` (exit 2) with the reason; a phone with no known address is passed over by a selector and leased by `--device`, for forwards toward the device only; only such a lease may add forwards ([Forwards](rest.md#forwards-masons-engine)) |
 | `reserve (--device ID \| --platform P --kind K --name N --os V --os-min V --os-max V --hub H) --start-at TIME [--ttl DURATION] [--holder H] [--description TEXT] [--json]` | reserve a device for a window that starts later (`POST /v1/reservations`). `--start-at` is an RFC 3339 time or a duration from now (`90m`, `2h`), by this machine's clock, which must be within 60 s of the hub's (`USAGE` with `reason: clock-skew` otherwise); at most the hub's lead ahead (24h by default). `--ttl` as for `lease`. A selector takes the first device free for the whole window, ready now. The reservation is recorded in `leases.json`; before its start a command on the device is `LEASE_NOT_STARTED` (exit 5), and from it the command sends it and attaches the device. A hub that predates reservations is `USAGE` "does not take reservations" |
 | `claim --lease ID [--no-attach] [attach flags] [--json]` | take a lease by its id, from any machine: a reservation once it has started, or a lease handed over. It records it in `leases.json` and attaches the device (`--no-attach` only records it). A reservation that has not started is `LEASE_NOT_STARTED` (exit 5), and nothing is recorded |
-| `renew [--device ID] [--ttl DURATION] [--json]` | renew this client's lease on a device explicitly (without `--device`, every lease it holds on that hub that has started): its end moves to now plus `--ttl` (default the lease's own window). Over the device's maximum is `USAGE`, into the device's next reservation `DEVICE_IN_USE`; with no lease on file, `LEASE_REQUIRED` (exit 5) |
-| `release --device ID \| --lease ID \| --all` | end this client's leases on a device, its reservations included (or one lease by id, which the hub is asked about even when it is not on file, or all of them on that hub); the hub detaches the device, and a reservation is cancelled without touching it. Against a daemon without leases it does nothing and exits 0 |
+| `renew [--device ID \| --lease ID] [--ttl DURATION] [--holder H] [--json]` | renew this client's lease on a device, or one lease by its id, on file or not (with neither, every lease it holds on that hub that has started): its end moves to now plus `--ttl` (default the lease's own window). Over the device's maximum is `USAGE`, into the device's next reservation `DEVICE_IN_USE`; with no lease to renew, `LEASE_REQUIRED` (exit 5). With neither flag, a lease that has ended or is another holder's is reported and passed over ([Whose leases](#whose-leases-renew-and-release-act-on)) |
+| `release --device ID \| --lease ID \| --all [--holder H] [--json]` | end this client's leases on a device, its reservations included (or one lease by id, which the hub is asked about even when it is not on file, or all of them on that hub: [Whose leases](#whose-leases-renew-and-release-act-on)); the hub detaches the device, and a reservation is cancelled without touching it. Against a daemon without leases it does nothing and exits 0 |
 
 **A mesh of hubs.** Hubs link with each other ([hub.md](hub.md)), and any hub
 serves every hub's devices. On a hub every device id is `<localId>@<hub>` and
@@ -352,6 +352,9 @@ How leases work:
   Processes that share the home (parallel shards) update
   it under an advisory lock on `leases.json.lock`, so none loses another's
   lease.
+  A record names the holder session its lease was taken under; a command
+  under another session passes it over, and `lease` never answers with it
+  in place of a new lease, under another session or none.
 - **A fixed window.** A lease lasts `--ttl` from its grant, used or not;
   using it never extends it. Only `maestro-d renew` moves its end. Each
   device has a maximum window (8 hours, or the hub's `--lease-max`);
@@ -370,6 +373,52 @@ LEASE=$(maestro-d lease --platform ios --kind simulator --ttl 30m --target-hub=h
 curl -H "Authorization: Bearer $T" -H "X-Maestro-Lease: $LEASE" \
   -X POST http://hub.lan:7433/v1/devices/$UDID/commands/tapOn -d '"General"'
 ```
+
+#### Whose leases renew and release act on
+
+`renew --device` and `release --device` ask the hub for this client's own
+leases on the device (`GET /v1/leases?mine=1`, [rest.md](rest.md)) and join
+them to the ones in `leases.json`, so a lease taken from another home or
+process is found. Which leases are the client's own:
+
+- On a `maestro-d-hub`, those taken with the same `--holder` text
+  (default `user@host`). `renew` and `release` take `--holder` for a lease
+  taken under another.
+- On a Mason node (`mason --target`), those of the API key or account taken
+  under the same **holder session**, or under none when the command runs
+  under none. `MASON_HOLDER` names the session (`hs_` and 26 lowercase
+  letters or digits; a malformed one is `USAGE`); without it, the command
+  uses the session file of the nearest process above it that has one, in
+  `~/.mason/holders/`. Every request then carries it in `X-Mason-Holder`,
+  and no other session of the key can use, renew or release the lease.
+
+`release --all`, and `renew` with neither `--device` nor `--lease`, act on
+all of the holder session's leases, plus those in `leases.json` that belong
+to no session: the home's reservations, the leases they started, and any
+lease a command in the same home took under no session, a person's or
+another agent's. Give agents that must not end each other's a session each,
+or a `MAESTRO_D_HOME` each. Under no session they act on `leases.json`
+alone, so one job's `release --all` never ends another's leases on the same
+key. In these and in `release --device`, a lease that is another holder's is
+reported and passed over; the command goes on with the rest, then exits with
+`FORBIDDEN` (exit 2), whose `details` list the leases that were done and
+`skipped`. A lease in `leases.json` that another API key took from the same home
+is another holder's too. That goes for a key with `testDevices.manage` as well:
+to end another holder's lease, name it with `release --lease`.
+
+A hub that does not answer the listing is named on stderr (`unreachable: hub
+bench (...)`), as `device list` names it, and the leases that were listed are
+done. As the client may hold more there, the command then exits with
+`PEER_UNAVAILABLE` (exit 3), whose `details` list the leases that were done and
+the `unreachable` hubs: run it again. `renew --device` and `release --device`
+do so only when that hub may hold the device's lease. A hub that was shut down
+cleanly is not named, here or in `device list`; a lease on it is listed again
+once it is back.
+
+A hub that predates `mine=1` lists every client's leases, and says nothing
+of having filtered them; `leases.json` alone is used there. `release` then
+cannot tell another API key's lease on file from this one's, nor can it with a
+key that may not list leases: it warns on stderr and asks the hub to release it.
 
 ## Daemon lifecycle
 
@@ -518,6 +567,7 @@ maestro-d get artifacts --device "$UDID" --target-hub=192.168.64.1 -o artifacts/
 | `MAESTRO_D_HUB` | default `--target-hub` (a TCP daemon or hub to talk to instead of the local one) |
 | `MAESTRO_D_TOKEN` | default `--token` |
 | `MAESTRO_D_CA` | default `--ca` |
+| `MASON_HOLDER` | the holder session `--target` requests are made under ([Whose leases](#whose-leases-renew-and-release-act-on)) |
 | `MAESTRO_D_TLS_CERT`, `MAESTRO_D_TLS_KEY` | default `maestro-d-hub start` `--tls-cert`/`--tls-key` |
 | `MAESTRO_D_LISTEN` | default `hub start --listen` |
 | `MAESTRO_D_MOCK_DEVICES` | tests only: `mock-1,mock-2` lists those mock-driver devices as ready, so leases and selectors see them (the mock driver attaches any id but lists none) |

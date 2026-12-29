@@ -20,6 +20,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/forward"
@@ -61,10 +62,9 @@ forward runs the other way: this machine's broker listens on --local
 (default 127.0.0.1:0, a port the system picks), and every connection made
 there reaches the target on the device: tcp:<port>, localabstract:<name>
 (Android) or devtools (a browser; the key needs testDevices.shell).
-add hands the forward
-to this machine's broker, one per user, master and API key, which keeps a
-single WebSocket to the master for all of them; add starts it when none
-runs. The broker deletes a forward whose owner (--owner-pid, default the
+add hands the forward to this machine's broker, one per user, master, API
+key and holder session, which keeps a single WebSocket to the master for
+all of them; add starts it when none runs. The broker deletes a forward whose owner (--owner-pid, default the
 process that ran the command) has exited, drops one whose lease ended,
 reconnects when the WebSocket drops, and exits once it has held no forward
 for --idle (default 60s). Under npx, in a pipeline and in $(...) the process
@@ -85,6 +85,8 @@ type forwardTarget struct {
 	ep     client.Endpoint
 	origin string
 	paths  forward.Paths
+	// holder is the holder session the command runs under, "" for none.
+	holder string
 	// args are the remote options as given, for the broker add starts,
 	// which runs in a directory of its own: --key-file is absolute.
 	args []string
@@ -105,7 +107,11 @@ func resolveForward(env Env, a *args) (*forwardTarget, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &forwardTarget{ep: ep, origin: origin, paths: forward.PathsFor(env.Home, origin, ep.Key, ep.Pin)}
+	id, err := currentHolder()
+	if err != nil {
+		return nil, err
+	}
+	t := &forwardTarget{ep: ep, origin: origin, holder: id, paths: forward.PathsFor(env.Home, origin, ep.Key, ep.Pin, id)}
 	for _, name := range []string{"--url", "--key-file", "--pin", "--target"} {
 		v, _ := a.single(name)
 		if v == "" {
@@ -121,10 +127,18 @@ func resolveForward(env Env, a *args) (*forwardTarget, error) {
 	return t, nil
 }
 
+// currentHolder is the holder session this process runs under.
+var currentHolder = holder.Current
+
 // brokerEnviron is environ for the broker, which runs in a directory of its
-// own: the paths a relative HOME and MASON_CONFIG mean here.
-func brokerEnviron(environ []string) ([]string, error) {
-	out := slices.Clone(environ)
+// own: the paths a relative HOME and MASON_CONFIG mean here. The broker has
+// no agent among its ancestors to find a session by, so MASON_HOLDER names
+// holderID's.
+func brokerEnviron(environ []string, holderID string) ([]string, error) {
+	out := slices.DeleteFunc(slices.Clone(environ), func(kv string) bool { return strings.HasPrefix(kv, holder.Env+"=") })
+	if holderID != "" {
+		out = append(out, holder.Env+"="+holderID)
+	}
 	for i, kv := range out {
 		k, v, _ := strings.Cut(kv, "=")
 		if (k != "HOME" && k != "MASON_CONFIG") || v == "" {
@@ -237,7 +251,7 @@ func forwardAdd(env Env, environ, argv []string) error {
 	if err != nil {
 		return err
 	}
-	if environ, err = brokerEnviron(environ); err != nil {
+	if environ, err = brokerEnviron(environ, t.holder); err != nil {
 		return err
 	}
 	res, err := forward.Add(t.paths, forwardSpawn(t.paths, t.args, environ),
@@ -449,7 +463,7 @@ func forwardBroker(env Env, argv []string) error {
 	if err != nil {
 		return err
 	}
-	remote, err := forward.NewHTTPRemote(t.origin, t.ep.Pin, t.ep.Key, env.Version)
+	remote, err := forward.NewHTTPRemote(t.origin, t.ep.Pin, t.ep.Key, env.Version, t.holder)
 	if err != nil {
 		return err
 	}

@@ -350,7 +350,7 @@ func TestToDevice_GoneAfterARefusal(t *testing.T) {
 // U20: a broker that does not know addToDevice makes Add fail with the
 // sentence that says so; its other refusals pass through.
 func TestAdd_OlderBroker(t *testing.T) {
-	p := PathsFor(shortHome(t), "https://m", "k", "")
+	p := PathsFor(shortHome(t), "https://m", "k", "", "")
 	if err := p.ensureDir(); err != nil {
 		t.Fatal(err)
 	}
