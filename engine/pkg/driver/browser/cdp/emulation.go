@@ -23,9 +23,18 @@ package cdp
 // within otherTabWait, and one that does not answer is left alone until it
 // is made current.
 //
+// A DevTools frontend may share a tab, and what the tab holds is sent again
+// once it has gone (devtools.go). So that no old value goes last, whatever
+// writes to a tab holds the tab's send lock (tabNotes) around its writes and
+// the record of them: giveTab, clearTab, emulateFocus, resendTab, and
+// tabView's send, clear and layOut (viewport.go). Each takes the lock of the one tab
+// it writes to. giveTab keeps its own while clearHolders takes the others',
+// which leave that tab out. Driver.followMu, where it is held too, is taken
+// first: who holds a send lock never waits for it.
+//
 // emulation.mu guards the state in memory and is never held across a CDP
-// call, so getDeviceEmulation and the session's end answer at once while a
-// step is stuck.
+// call or a wait for a send lock, so getDeviceEmulation and the session's
+// end answer at once while a step is stuck.
 
 import (
 	"context"
@@ -47,8 +56,8 @@ import (
 )
 
 // otherTabWait bounds all the calls a step makes to one tab that is not the
-// current one.
-const otherTabWait = 2 * time.Second
+// current one. Tests shorten it.
+var otherTabWait = 2 * time.Second
 
 // cdpMethodNotFound is the code of a CDP method the browser does not have.
 const cdpMethodNotFound = -32601
@@ -108,6 +117,95 @@ type emulation struct {
 	ended bool
 	state flow.DeviceEmulation
 	tabs  map[proto.TargetTargetID]*emulatedTab
+	notes map[proto.TargetTargetID]*tabNotes
+}
+
+// tabNotes is a tab's send lock, and what Mason has set on the tab beside
+// its emulation. Unlike an emulatedTab, which goes once the tab holds
+// nothing, it is kept from its first use until the tab closes: a lock that
+// was made anew would not hold off who has the old one.
+type tabNotes struct {
+	page *rod.Page
+	held chan struct{} // the lock: full while it is held
+
+	// focus is set once a clipboard grant has turned focus emulation on,
+	// for good. emulation.mu guards it.
+	focus bool
+	// owed is set while the end of a frontend's session has left the tab's
+	// viewport to be sent (resendTab). emulation.mu guards it.
+	owed bool
+}
+
+func (n *tabNotes) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case n.held <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (n *tabNotes) unlock() { <-n.held }
+
+// notesOn returns the notes of page's tab.
+func (d *Driver) notesOn(page *rod.Page) *tabNotes {
+	e := &d.emulation
+	e.mu.Lock()
+	n := e.notes[page.TargetID]
+	e.mu.Unlock()
+	if n != nil {
+		return n
+	}
+	// page may be a copy with a time limit of its own. go-rod keeps the
+	// tab's.
+	if tab, err := page.Browser().PageFromTarget(page.TargetID); err == nil {
+		page = tab
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if n = e.notes[page.TargetID]; n == nil {
+		e.pruneLocked()
+		n = &tabNotes{page: page, held: make(chan struct{}, 1)}
+		if e.notes == nil {
+			e.notes = map[proto.TargetTargetID]*tabNotes{}
+		}
+		e.notes[page.TargetID] = n
+	}
+	return n
+}
+
+// heldOn is what a tab holds, and whether Mason emulates focus there. One
+// that did not answer a clear holds nothing: Chrome does the clear once the
+// tab is free.
+func (d *Driver) heldOn(target string) (holds tabSettings, focus bool) {
+	e := &d.emulation
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if tab := e.tabs[proto.TargetTargetID(target)]; tab != nil && !tab.unanswered {
+		holds = tab.holds.clone()
+	}
+	n := e.notes[proto.TargetTargetID(target)]
+	return holds, n != nil && n.focus
+}
+
+// emulateFocus makes page answer as the focused one until it closes.
+func (d *Driver) emulateFocus(page *rod.Page) error {
+	n := d.notesOn(page)
+	if err := n.lock(page.GetContext()); err != nil {
+		return err
+	}
+	defer n.unlock()
+	if err := (proto.EmulationSetFocusEmulationEnabled{Enabled: true}).Call(page); err != nil {
+		return err
+	}
+	d.emulation.mu.Lock()
+	n.focus = true
+	d.emulation.mu.Unlock()
+	d.devtools.focusHeld(page.TargetID)
+	return nil
 }
 
 // emulationWrite is one CDP call of an emulation, and what it leaves the
@@ -172,11 +270,7 @@ func emulationWrites(holds, want tabSettings) []emulationWrite {
 // sendSafeAreaInsets overrides env(safe-area-inset-*), or with nil insets
 // removes the override. go-rod has no type for the method.
 func sendSafeAreaInsets(page *rod.Page, insets *flow.SafeAreaInsets) error {
-	params := map[string]any{}
-	if insets != nil {
-		params = map[string]any{"top": insets.Top, "bottom": insets.Bottom, "left": insets.Left, "right": insets.Right}
-	}
-	_, err := page.Call(page.GetContext(), string(page.SessionID), "Emulation.setSafeAreaInsetsOverride", map[string]any{"insets": params})
+	_, err := page.Call(page.GetContext(), string(page.SessionID), methodInsets, map[string]any{"insets": insetsOf(insets)})
 	var cdpErr *rodcdp.Error
 	if errors.As(err, &cdpErr) && cdpErr.Code == cdpMethodNotFound {
 		return &core.UnsupportedError{Msg: core.UnsupportedEmulationMessage("web", []string{flow.EmulationSafeAreaInsets})}
@@ -202,11 +296,16 @@ func sendMedia(page *rod.Page, media string, features map[string]string) error {
 // the open page has no pointer and no hover until its next document. No CDP
 // call sets them.
 func sendTouch(page *rod.Page, touch *flow.TouchEmulation) error {
+	return touchCall(touch).Call(page)
+}
+
+// touchCall is the call that emulates touch, or none.
+func touchCall(touch *flow.TouchEmulation) proto.EmulationSetTouchEmulationEnabled {
 	req := proto.EmulationSetTouchEmulationEnabled{}
 	if touch != nil && touch.Enabled {
 		req.Enabled, req.MaxTouchPoints = true, &touch.MaxTouchPoints
 	}
-	return req.Call(page)
+	return req
 }
 
 // sendLanguage makes navigator.language(s) and Accept-Language follow
@@ -260,9 +359,11 @@ func (d *Driver) emulationReady(page *rod.Page) error {
 // pruneLocked forgets the tabs that have closed. e.mu is held.
 func (e *emulation) pruneLocked() {
 	maps.DeleteFunc(e.tabs, func(_ proto.TargetTargetID, t *emulatedTab) bool { return t.page.GetContext().Err() != nil })
+	maps.DeleteFunc(e.notes, func(_ proto.TargetTargetID, n *tabNotes) bool { return n.page.GetContext().Err() != nil })
 }
 
-// forget drops a closed tab.
+// forget drops a closed tab. Its notes go with its page (pruneLocked): one
+// that did not close after all keeps its lock.
 func (e *emulation) forget(page *rod.Page) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -285,7 +386,7 @@ func (e *emulation) inForce() bool {
 }
 
 // writeTab sends one write to tab and records what it left there, and with
-// inForce in the state too.
+// inForce in the state too. The caller holds the tab's send lock.
 func (d *Driver) writeTab(page *rod.Page, tab *emulatedTab, w emulationWrite, inForce bool) error {
 	if err := d.emulationReady(page); err != nil {
 		return err
@@ -295,13 +396,18 @@ func (d *Driver) writeTab(page *rod.Page, tab *emulatedTab, w emulationWrite, in
 	}
 	e := &d.emulation
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	before := tab.holds.clone()
 	w.done(&tab.holds)
+	media := before.Media != tab.holds.Media || !maps.Equal(before.MediaFeatures, tab.holds.MediaFeatures)
+	insets := !reflect.DeepEqual(before.SafeAreaInsets, tab.holds.SafeAreaInsets)
+	touch := !reflect.DeepEqual(before.Touch, tab.holds.Touch)
 	if inForce && !e.ended {
 		state := settingsOf(e.state)
 		w.done(&state)
 		e.state = state.DeviceEmulation
 	}
+	e.mu.Unlock()
+	d.devtools.emulationChanged(page.TargetID, media, insets, touch)
 	return nil
 }
 
@@ -310,6 +416,11 @@ func (d *Driver) writeTab(page *rod.Page, tab *emulatedTab, w emulationWrite, in
 // force from then on. It stops at the first write that fails, or with
 // keepGoing sends the rest too and answers the first error.
 func (d *Driver) giveTab(page *rod.Page, want tabSettings, inForce, keepGoing bool) error {
+	n := d.notesOn(page)
+	if err := n.lock(page.GetContext()); err != nil {
+		return err
+	}
+	defer n.unlock()
 	e := &d.emulation
 	e.mu.Lock()
 	if e.ended {
@@ -391,8 +502,15 @@ func (d *Driver) clearTabs(page *rod.Page, keep func(tabSettings) tabSettings) {
 // clearTab sends one tab its writes within otherTabWait. A tab that fails
 // one is logged and marked unanswered, never the step's failure. The time
 // zone and the locale go first and side by side, so that both are cleared
-// once a busy tab is free, whether or not it answered in time.
+// once a busy tab is free, whether or not it answered in time. The time
+// starts once it has the tab's send lock, which resendTab holds for no
+// longer than recordCallWait, so both are always sent.
 func (d *Driver) clearTab(tab *emulatedTab, writes []emulationWrite) {
+	n := d.notesOn(tab.page)
+	if n.lock(tab.page.GetContext()) != nil {
+		return // it has closed
+	}
+	defer n.unlock()
 	ctx, cancel := context.WithTimeout(tab.page.GetContext(), otherTabWait)
 	defer cancel()
 	page := tab.page.Context(ctx)

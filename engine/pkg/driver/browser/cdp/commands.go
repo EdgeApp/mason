@@ -2310,7 +2310,7 @@ func (d *Driver) grantPermissions(step *flow.GrantPermissionsStep) *core.Command
 	// The Clipboard API refuses a document without focus, which a headless
 	// or background tab never has: emulate focus on the page.
 	if d.page != nil && grantsClipboard(perms) {
-		if err := (proto.EmulationSetFocusEmulationEnabled{Enabled: true}).Call(d.page); err != nil {
+		if err := d.emulateFocus(d.page); err != nil { // maestro-d: emulation.go
 			return errorResult(fmt.Errorf("grantPermissions: emulate page focus for the clipboard: %w", err), "")
 		}
 	}

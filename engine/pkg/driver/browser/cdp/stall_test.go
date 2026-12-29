@@ -305,6 +305,14 @@ func TestStallAfter_CountsTheStepsOwnWaits(t *testing.T) {
 			t.Errorf("%T %s: stallAfter %s, want %s", tc.step, tc.step.Describe(), got, tc.want)
 		}
 	}
+	// With DevTools to serve, a tab's settings may be on their way back to it.
+	served := &Driver{findTimeoutMs: defaultFindTimeoutMs, config: d.config, devtools: &devtoolsEndpoint{}}
+	for _, step := range []flow.Step{&flow.SwitchTabStep{}, &flow.CloseTabStep{}, &flow.OpenTabStep{}, &flow.SetDeviceEmulationStep{},
+		&flow.ResetDeviceEmulationStep{}, &flow.SetDarkModeStep{}, &flow.GrantPermissionsStep{}} {
+		if got := served.stallAfter(step) - d.stallAfter(step); got != recordCallWait {
+			t.Errorf("%T: %s more beside DevTools, want %s", step, got, recordCallWait)
+		}
+	}
 	if (&Driver{}).stallLimit() != defaultStallTimeout {
 		t.Error("a zero StallTimeout is not 60 s")
 	}

@@ -210,6 +210,8 @@ type Driver struct {
 	// maestro-d: what setDeviceEmulation and setDarkMode have in force
 	// (emulation.go)
 	emulation emulation
+	// maestro-d: DevTools on the browser's pages (devtools.go)
+	devtools *devtoolsEndpoint
 
 	closeOnce sync.Once
 	closeErr  error
@@ -301,6 +303,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 	// maestro-d: the network log records from before the first tab opens.
 	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog)}
+	d.devtools = newDevtoolsEndpoint(d, client.tap)
 	d.recorder = startRecorder(client, d.netlog, d.reapplyNetworkConditions)
 	abandon := func() {
 		d.recorder.stop()
@@ -375,7 +378,8 @@ func New(cfg Config) (*Driver, error) {
 // loopback guard (webguard.go) and speaks CDP over a pipe (pipe.go); any
 // other browser has a DevTools port. On a Mac that coalesces this process's
 // timers either one runs in a launchd job (browserjob.go). go-rod gets the
-// CDP client through recordingClient (netlog_record.go). maestro-d
+// CDP client through recordingClient (netlog_record.go), and that reads the
+// connection through the DevTools endpoint's tap (devtools_tap.go). maestro-d
 func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, *recordingClient, profileLauncher, *webGuard, error) {
 	if !cfg.WebOnly {
 		l, controlURL, err := launchBrowser(func() *launcher.Launcher {
@@ -384,13 +388,13 @@ func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, *reco
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		// maestro-d: the client Connect would make, wrapped.
-		real, err := rodcdp.StartWithURL(context.Background(), controlURL, nil)
-		if err != nil {
+		// maestro-d: the connection Connect would make, wrapped.
+		ws := &rodcdp.WebSocket{}
+		if err := ws.Connect(context.Background(), controlURL, nil); err != nil {
 			abandonLaunch(l, ownsProfile)
 			return nil, nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
 		}
-		client := newRecordingClient(real)
+		client := newTappedClient(ws)
 		browser := rod.New().Client(client).NoDefaultDevice()
 		if err := browser.Connect(); err != nil {
 			abandonLaunch(l, ownsProfile)
@@ -410,7 +414,7 @@ func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, *reco
 		guard.Close()
 		return nil, nil, nil, nil, err
 	}
-	client := newRecordingClient(rodcdp.New().Start(p))
+	client := newTappedClient(p)
 	browser := rod.New().Client(client).NoDefaultDevice()
 	if err := browser.Connect(); err != nil {
 		abandonLaunch(p, ownsProfile)
@@ -418,6 +422,14 @@ func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, *reco
 		return nil, nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
 	}
 	return browser, client, p, guard, nil
+}
+
+// newTappedClient is the CDP client go-rod gets, over ws. maestro-d
+func newTappedClient(ws rodcdp.WebSocketable) *recordingClient {
+	tap := newDevtoolsTap(ws)
+	client := newRecordingClient(rodcdp.New().Start(tap))
+	client.tap = tap
+	return client
 }
 
 // browserLauncher is the launcher for one attempt at starting bin. go-rod's

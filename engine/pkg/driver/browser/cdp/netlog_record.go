@@ -29,10 +29,11 @@ import (
 	rodcdp "github.com/go-rod/rod/lib/cdp"
 )
 
+// recordCallWait bounds each call the recorder makes: a session's set-up, a
+// body read, and one pass over the network conditions. Tests shorten it.
+var recordCallWait = 5 * time.Second
+
 const (
-	// recordCallWait bounds each call the recorder makes: a session's
-	// set-up, a body read, and one pass over the network conditions.
-	recordCallWait = 5 * time.Second
 	// recordStopWait bounds how long Close waits for the recorder.
 	recordStopWait = time.Second
 
@@ -54,6 +55,7 @@ type recordingClient struct {
 	rod.CDPClient
 	events chan *rodcdp.Event
 	rec    atomic.Pointer[networkRecorder]
+	tap    *devtoolsTap // under the client (devtools_tap.go)
 }
 
 func newRecordingClient(real rod.CDPClient) *recordingClient {
@@ -104,8 +106,8 @@ func (s *netSession) under(target string) bool {
 type networkRecorder struct {
 	client rod.CDPClient
 	log    *networkLog
-	// reapply applies the network conditions in force again; conditions
-	// asks for it, once however many ask.
+	// reapply applies the network conditions in force again; conditions asks
+	// for it, once however many ask.
 	reapply    func(context.Context)
 	conditions chan struct{}
 
@@ -442,10 +444,16 @@ func (r *networkRecorder) detached(s *netSession) {
 	// The end of a session with Network on clears the connection override
 	// of its renderer process, except a dedicated worker's.
 	if s.kind != sourceWorker {
-		select {
-		case r.conditions <- struct{}{}:
-		default:
-		}
+		r.reapplyConditions()
+	}
+}
+
+// reapplyConditions asks for the network conditions in force to be applied
+// again. It never waits.
+func (r *networkRecorder) reapplyConditions() {
+	select {
+	case r.conditions <- struct{}{}:
+	default:
 	}
 }
 
