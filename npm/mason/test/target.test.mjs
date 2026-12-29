@@ -31,6 +31,7 @@ process.env.MASON_DAEMON_HOME = process.env.MAESTRO_D_HOME = path.join(
 process.env.MASON_CLI_BIN = bin
 for (const k of [
   'MASON_DEVICE',
+  'MASON_HOLDER',
   'MASON_DAEMON',
   'MAESTRO_D_HUB',
   'MAESTRO_D_TOKEN',
@@ -167,6 +168,10 @@ function daemonPost(rest, body) {
 
 function handler(req, res) {
   const url = new URL(req.url, 'https://x')
+  // A master without holder sessions, so each connection here has none
+  // (holder.test.mjs has the sessions).
+  if (url.pathname.startsWith('/api/v2/holders/'))
+    return json(res, 404, { error: 'Not found' })
   const record = { method: req.method, url: req.url, headers: req.headers }
   seen.push(record)
   if (!url.pathname.startsWith(PREFIX + '/'))
@@ -798,7 +803,7 @@ describe('a full pool on a transport of a Mason client', () => {
     const server = https.createServer(
       { key: pair.key, cert: pair.cert },
       (req, res) => {
-        if (req.url.includes('hold')) held.push(res)
+        if (/\/hold\d/.test(req.url)) held.push(res)
         else json(res, 200, { ok: true, exitCode: 0 })
       },
     )

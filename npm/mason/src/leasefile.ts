@@ -31,6 +31,8 @@ export interface LeaseRecord {
   originalDevice?: string
   attach?: AttachOptions
   holder?: string
+  /** The holder session the lease was taken under: no other can use it. */
+  holderId?: string
   /** The window's start: later than now for a reservation. A record without it has started. */
   startsAt?: string
   expiresAt?: string

@@ -8,6 +8,7 @@ import type { IncomingMessage } from 'node:http'
 
 import { readCA } from './daemon.js'
 import { codeFromHeaders, isMasonError, MasonError } from './errors.js'
+import { type Holder, joinHolder } from './holder.js'
 import { isHeaderValue, type RequestOptions, Transport } from './transport.js'
 import type {
   AddressPair,
@@ -54,6 +55,14 @@ export interface MasterConnectOptions {
   signal?: AbortSignal
   /** Milliseconds before each retry (default 500, 1000, 2000); [] for none. */
   retryDelays?: number[]
+  /**
+   * The holder session the client's requests are made under, as for
+   * `Mason.connect`: this process's own by default (or `$MASON_HOLDER`), an
+   * id, or `false` for none. A test machine made under a session is
+   * destroyed when the session ends, at the last `close()` or this process's
+   * death; made under none, it lives to its `ttlMinutes`.
+   */
+  holderSession?: string | false
 }
 
 export interface MasterCallOptions {
@@ -137,7 +146,9 @@ export interface MasterTestMachines {
    * once it has read the budget and the providers' catalogs. So a machine
    * missing from `list` may still appear, and creating again can make a
    * second one. Give each request a label or `purpose` of its own, to
-   * recognise its machine by.
+   * recognise its machine by. The machine is destroyed with the client's
+   * holder session; connect with `holderSession: false` for one that a later
+   * process uses.
    */
   create(
     body: TestMachineRequest,
@@ -202,7 +213,7 @@ export interface MasterSnapshots {
  *   const master = MasonMaster.connect({ url: 'https://mason.example.com', token })
  *   const [build] = await master.builds.list({ project: 'phones', latest: true })
  *   await master.builds.download(build.id, '/tmp/app.apk')
- *   master.close()
+ *   await master.close()
  *
  * Every failure is a `MasonError`, whose `httpStatus` is the status the
  * master answered: `DAEMON_UNAVAILABLE` when nothing did, `INTERRUPTED` on
@@ -212,7 +223,9 @@ export interface MasterSnapshots {
  * is empty or only whitespace or that a header cannot carry, and a `stallMs`
  * not above 0 reject with a `TypeError`, and nothing is sent. Reads are sent
  * again after a dropped link or a 502/504. A request with nothing
- * sent or received for 120 s fails `DAEMON_UNAVAILABLE`.
+ * sent or received for 120 s fails `DAEMON_UNAVAILABLE`. Once the master has
+ * ended the client's holder session, every call rejects `HOLDER_ENDED` but
+ * `testMachines.delete` and `testMachines.keep`.
  */
 export class MasonMaster {
   /** The calls in progress, each with what ends it. */
@@ -227,11 +240,18 @@ export class MasonMaster {
       'ca' | 'retryDelays' | 'signal'
     >,
     private readonly requestLimit = REQUEST_LIMIT,
-  ) {}
+    private readonly holder?: Holder,
+  ) {
+    if (holder) {
+      transport.holder = (keeps) => holder.header(keeps)
+      transport.onHolderEnded = (id) => holder.ended(id)
+    }
+  }
 
   /**
-   * A client of the master at `url`. Nothing is sent until the first call,
-   * so a wrong pin or key shows there. Bad options throw `USAGE`.
+   * A client of the master at `url`. Nothing is sent until the first call, so
+   * a wrong pin or key shows there. `testMachines.create` begins the holder
+   * session, and any call begins one that `holderSession` names. Bad options, a malformed `$MASON_HOLDER` included, throw `USAGE`.
    */
   static connect(opts: MasterConnectOptions): MasonMaster {
     if (!opts.token) throw MasonError.of('USAGE', 'token: an API key is needed')
@@ -257,29 +277,43 @@ export class MasonMaster {
       throw badURL()
     const { token, pin, signal, retryDelays } = opts
     const ca = readCA(opts.ca)
+    const transport = new Transport({
+      url: url.origin,
+      token,
+      pin,
+      ca,
+      retryDelays,
+      bounded: true,
+      node: true,
+    })
+    const holder = joinHolder({
+      url: `${url.origin}/api/v2`,
+      token,
+      pin,
+      ca,
+      retryDelays,
+      holderSession: opts.holderSession,
+    })
     return new MasonMaster(
-      new Transport({
-        url: url.origin,
-        token,
-        pin,
-        ca,
-        retryDelays,
-        bounded: true,
-        node: true,
-      }),
+      transport,
       { ca, signal, retryDelays },
+      REQUEST_LIMIT,
+      holder,
     )
   }
 
   /**
    * End the client: every call in progress rejects `DAEMON_UNAVAILABLE` at
    * once, as does every later one, which sends nothing, and its sockets
-   * close.
+   * close. The last connection of this process's holder session ends that
+   * too: the promise resolves once the master has answered, and never
+   * rejects.
    */
-  close(): void {
+  async close(): Promise<void> {
     this.closed = true
     for (const call of [...this.calls]) call.abort(this.closedError())
     this.transport.close()
+    await this.holder?.close()
   }
 
   readonly runs: MasterRuns = {
@@ -333,10 +367,12 @@ export class MasonMaster {
 
   readonly testMachines: MasterTestMachines = {
     create: async (body, opts) =>
-      await this.json('/api/v2/test-machines', opts?.signal, {
-        method: 'POST',
-        body,
-      }),
+      await this.json(
+        '/api/v2/test-machines',
+        opts?.signal,
+        { method: 'POST', body },
+        true,
+      ),
     get: async (id, opts) =>
       await this.json(
         `/api/v2/test-machines/${segment('id', id)}`,
@@ -402,6 +438,8 @@ export class MasonMaster {
   private async call<T>(
     signal: AbortSignal | undefined,
     run: (call: AbortController) => Promise<T>,
+    /** Whether the call takes something the holder session then holds. */
+    takes = false,
   ): Promise<T> {
     if (this.closed) throw this.closedError()
     const call = new AbortController()
@@ -414,6 +452,9 @@ export class MasonMaster {
     }
     this.calls.add(call)
     try {
+      await (takes
+        ? this.holder?.begin(call.signal)
+        : this.holder?.ready(call.signal))
       return await run(call)
     } catch (err) {
       if (call.signal.aborted && isMasonError(err, 'INTERRUPTED'))
@@ -433,33 +474,42 @@ export class MasonMaster {
       RequestOptions,
       'body' | 'method' | 'requestId' | 'resend'
     > = {},
+    takes = false,
   ): Promise<T> {
     const method = request.method ?? 'GET'
-    return await this.call(signal, async (call) => {
-      const res = await this.transport.raw(path, {
-        ...request,
-        ownSocket: method !== 'GET',
-        signal: call.signal,
-        timeout: this.requestLimit,
-      })
-      const body = res.body.toString('utf8')
-      if (res.status < 200 || res.status >= 300)
-        throw await this.transport.refusal(
-          MasonError.fromMaster(res.status, body, codeFromHeaders(res.headers)),
-          res.status,
-          body,
-          call.signal,
-        )
-      try {
-        return JSON.parse(body) as T
-      } catch {
-        // The parser's message quotes the body, which can be a secret.
-        throw MasonError.of(
-          'INTERNAL',
-          `${method} ${path}: the answer is not JSON`,
-        )
-      }
-    })
+    return await this.call(
+      signal,
+      async (call) => {
+        const res = await this.transport.raw(path, {
+          ...request,
+          ownSocket: method !== 'GET',
+          signal: call.signal,
+          timeout: this.requestLimit,
+        })
+        const body = res.body.toString('utf8')
+        if (res.status < 200 || res.status >= 300)
+          throw await this.transport.refusal(
+            MasonError.fromMaster(
+              res.status,
+              body,
+              codeFromHeaders(res.headers),
+            ),
+            res.status,
+            body,
+            call.signal,
+          )
+        try {
+          return JSON.parse(body) as T
+        } catch {
+          // The parser's message quotes the body, which can be a secret.
+          throw MasonError.of(
+            'INTERNAL',
+            `${method} ${path}: the answer is not JSON`,
+          )
+        }
+      },
+      takes,
+    )
   }
 
   /** Download `route` to `path` through a part file beside it. */

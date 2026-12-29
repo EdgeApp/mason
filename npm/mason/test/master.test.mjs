@@ -23,6 +23,7 @@ import {
 } from '../dist/esm/transport.js'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mason-master-'))
+delete process.env.MASON_HOLDER
 const KEY = 'master-api-key'
 /** Bigger than the sockets' buffers, so a held body keeps its connection. */
 const CHUNK = Buffer.alloc(64 * 1024, 7)
@@ -161,13 +162,17 @@ const json = (res, status, body, headers = {}) => {
   res.end(typeof body === 'string' ? body : JSON.stringify(body))
 }
 
-/** A client of a fake, pinned unless told otherwise, closed after the test. */
+/**
+ * A client of a fake, pinned unless told otherwise, closed after the test.
+ * It has no holder session unless asked, so `seen` holds its calls alone.
+ */
 function connect(server, opts = {}) {
   const trust = 'ca' in opts || 'pin' in opts ? {} : { pin: pair.pin }
   const master = MasonMaster.connect({
     url: server.url,
     token: KEY,
     retryDelays: [],
+    holderSession: false,
     ...trust,
     ...opts,
   })
@@ -484,6 +489,54 @@ describe('requests', () => {
   })
 })
 
+describe('test machines and the holder session', () => {
+  /** A master that destroys a session's machines when it ends. */
+  async function masterWithMachines() {
+    const machines = new Map()
+    const s = await fake((req, res) => {
+      const holder = req.headers['x-mason-holder']
+      const [, session] = /^\/api\/v2\/holders\/([^/]+)/.exec(req.url) ?? []
+      if (session !== undefined) {
+        if (req.method === 'DELETE')
+          for (const m of machines.values())
+            if (m.holder === session) m.state = 'destroying'
+        return json(res, 200, { holder: { id: session, intervalSec: 60 } })
+      }
+      if (req.method === 'POST') {
+        const id = `tm-${machines.size + 1}`
+        machines.set(id, { id, state: 'creating', holder })
+        return json(res, 200, machines.get(id))
+      }
+      json(res, 200, machines.get(req.url.split('/').pop()))
+    })
+    return { s, machines }
+  }
+  const body = { ttlMinutes: 5, purpose: 'test' }
+
+  test('a machine is destroyed when the last close() ends its session', async () => {
+    const { s, machines } = await masterWithMachines()
+    const a = connect(s, { holderSession: undefined })
+    const b = connect(s, { holderSession: undefined })
+    const { id, holder } = await a.testMachines.create(body)
+    assert.match(holder, /^hs_[0-9a-z]{26}$/)
+    assert.equal(s.seen[0].url, `/api/v2/holders/${holder}/heartbeat`)
+    await a.close()
+    assert.equal((await b.testMachines.get(id)).state, 'creating')
+    await b.close()
+    assert.equal(machines.get(id).state, 'destroying')
+  })
+
+  test('one made with holderSession: false outlives close()', async () => {
+    const { s } = await masterWithMachines()
+    const a = connect(s)
+    const { id, holder } = await a.testMachines.create(body)
+    assert.equal(holder, undefined)
+    await a.close()
+    assert.equal((await connect(s).testMachines.get(id)).state, 'creating')
+    assert.ok(s.seen.every((r) => !r.url.includes('/holders/')))
+  })
+})
+
 describe('connect', () => {
   test('answers a client at once, and nothing is sent', async () => {
     const s = await fake((_req, res) => json(res, 200, []))
@@ -623,6 +676,19 @@ describe('errors', () => {
       assert.equal(err.httpStatus, 418)
       assert.equal(err.exitCode, 4)
     })
+  })
+
+  test("a known code beside the master's message is the error's; another is only a detail", async () => {
+    const ended = await answering(410, { error: 'over', code: 'HOLDER_ENDED' })
+    await rejectsWith(ended.projects.list(), 'HOLDER_ENDED', (err) => {
+      assert.equal(err.reason, 'over')
+      assert.equal(err.exitCode, 5)
+      assert.equal(err.httpStatus, 410)
+    })
+    const full = await answering(503, { error: 'full', code: 'pools-full' })
+    await rejectsWith(full.projects.list(), 'DAEMON_UNAVAILABLE', (err) =>
+      assert.deepEqual(err.details, { code: 'pools-full' }),
+    )
   })
 
   test("a body that is no envelope gives the status and the body's start", async () => {

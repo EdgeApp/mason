@@ -36,6 +36,7 @@ export type {
   Scalar,
   ScreenshotOptions,
 } from './device.js'
+export { ENV_HOLDER } from './holder.js'
 export { MasonMaster } from './master.js'
 export type {
   BuildDownload,

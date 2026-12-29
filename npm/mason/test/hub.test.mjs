@@ -498,6 +498,7 @@ describe('error codes', () => {
     NO_FORWARD_PORT: [3, 503],
     // The client's own; the daemon has no such code.
     DOWNLOAD_STALLED: [3, 504],
+    HOLDER_ENDED: [5, 410],
   }
   test('EXIT_CODES and HTTP_STATUS agree with the daemon for every code', () => {
     assert.deepEqual(Object.keys(EXIT_CODES).sort(), Object.keys(TABLE).sort())

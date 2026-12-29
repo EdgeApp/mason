@@ -168,6 +168,8 @@ export interface TestMachine {
   labels: string[]
   /** The caller that made it: `key:<id>`, `account:<id>` or `local operator`. */
   owner: string
+  /** The holder session (`hs_…`) it was made under: that session's end destroys it. */
+  holder?: string
   createdAt: number
   readyAt?: number
   /** The end of its TTL, or once it is up its pool's hours up when that is earlier. */

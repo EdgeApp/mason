@@ -18,6 +18,7 @@ import {
   recordLease,
   type LeaseRecord,
 } from './leasefile.js'
+import { type Holder, joinHolder } from './holder.js'
 import { uploadPaths } from './pack.js'
 import { ENV_DEVICE, readHubInfo, pidAlive, resolveName } from './runfiles.js'
 import {
@@ -120,6 +121,23 @@ export interface ConnectOptions extends SpawnOptions {
    * `ca`.
    */
   pin?: string
+  /**
+   * The holder session of a connection to a Mason target
+   * (`…/api/v2/test-devices`). By default this process has one of its own
+   * per master and API key, shared with its `MasonMaster` clients, which
+   * begins at its first `lease()` or test machine: leases
+   * taken under it are closed to every other holder of the key, and the
+   * master ends them (and the session's test machines) at the last
+   * `close()`, or within 3 minutes of this process's death.
+   * `$MASON_HOLDER`, when set, names the session instead, which this process
+   * then neither beats nor ends. An id joins that session, beating it, and
+   * ends it only when this process began it; it begins at once, and connect
+   * rejects when the master refuses it. `false` takes leases under
+   * none, which every caller of the key may use: for a lease another process
+   * takes over with `claim(lease.id)`. A key that may not lease, and a master
+   * without holder sessions, go on with none.
+   */
+  holderSession?: string | false
   /** Aborts every request made through this handle. */
   signal?: AbortSignal
 }
@@ -282,6 +300,7 @@ export class Mason {
     info?: DaemonInfo,
     signal?: AbortSignal,
     private readonly bin?: string,
+    private readonly holder?: Holder,
   ) {
     this.name = name
     this.transport = transport
@@ -290,6 +309,10 @@ export class Mason {
     this.devicefarm = new DeviceFarmUtilities(transport, () => this.signal)
     if (info) this.info = info
     if (signal) this.signal = signal
+    if (holder) {
+      transport.holder = (keeps) => holder.header(keeps)
+      transport.onHolderEnded = (id) => holder.ended(id)
+    }
     // Which of a device's leases has started is judged by this machine's
     // clock, which may be up to a minute off the hub's: at one lease's end
     // and the next one's start, a refused request goes once more with the
@@ -298,7 +321,7 @@ export class Mason {
       if (isEmulatorTarget(device)) return undefined
       try {
         return currentLease(
-          loadLeases().filter((r) => r.hub === leaseKey && r.id !== failed),
+          this.records().filter((r) => r.id !== failed),
           device,
         )?.id
       } catch {
@@ -318,6 +341,17 @@ export class Mason {
   static async connect(opts: ConnectOptions = {}): Promise<Mason> {
     if (opts.hub === false && opts.hubSocket)
       throw new TypeError('hub: false and hubSocket cannot be combined')
+    if (
+      typeof opts.holderSession === 'string' &&
+      (opts.hubSocket ||
+        typeof opts.hub === 'string' ||
+        opts.url === undefined ||
+        !isMasonTargetURL(opts.url))
+    )
+      throw MasonError.of(
+        'USAGE',
+        "holderSession: a holder session needs a Mason target's url (https://<origin>/api/v2/test-devices)",
+      )
     if (opts.hubSocket) {
       const info = readHubInfo()
       if (!info || !pidAlive(info.pid))
@@ -356,6 +390,16 @@ export class Mason {
       const token = opts.token ?? (process.env[ENV_TOKEN] || undefined)
       const ca = readCA(opts.ca ?? (process.env[ENV_CA] || undefined))
       const t = new Transport({ url, token, ca, pin: opts.pin, hub: hubMode })
+      const holder =
+        target && isMasonTargetURL(url)
+          ? joinHolder({
+              url: t.describe.slice(0, -'/test-devices'.length),
+              token,
+              ca,
+              pin: opts.pin,
+              holderSession: opts.holderSession,
+            })
+          : undefined
       const d = new Mason(
         hubMode ? t.describe : name,
         t,
@@ -364,9 +408,16 @@ export class Mason {
         undefined,
         opts.signal,
         opts.bin,
+        holder,
       )
-      const st = await d.status()
-      d.info = st.daemon
+      try {
+        await holder?.ready(opts.signal)
+        const st = await d.status()
+        d.info = st.daemon
+      } catch (err) {
+        void holder?.close()
+        throw err
+      }
       return d
     }
     const { info, transport, started } = await ensureDaemon(name, {
@@ -396,6 +447,7 @@ export class Mason {
       url,
       ca,
       pin,
+      holderSession,
       signal,
       spawn,
       idleTimeout,
@@ -429,6 +481,7 @@ export class Mason {
       url: pageURL ? undefined : url,
       ca,
       pin,
+      holderSession,
       signal,
       spawn,
       idleTimeout,
@@ -492,7 +545,9 @@ export class Mason {
 
   /**
    * Release every lease this handle holds (on a hub), then close idle
-   * connections; the daemon keeps running.
+   * connections; the daemon keeps running. The last connection of this
+   * process's holder session ends that too, and with it the test machines
+   * made under it.
    */
   async close(): Promise<void> {
     const held = [...this.leased.values()]
@@ -502,7 +557,16 @@ export class Mason {
     } finally {
       this.bound.clear()
       this.transport.close()
+      await this.holder?.close()
     }
+  }
+
+  /**
+   * The id of the holder session this connection takes leases under, if any,
+   * known before the session begins at the first of them.
+   */
+  get holderSession(): string | undefined {
+    return this.holder?.id
   }
 
   /** True when the daemon is a hub: it leases its devices (`maestro-d hub start`). */
@@ -518,7 +582,8 @@ export class Mason {
    * `<home>/leases.json`, like `mason lease`, and ends with
    * `device.release()`, `release(lease.id)` or `close()`. A call repeated
    * with the same `requestId` resolves with the lease the first one got,
-   * while that lease lasts.
+   * while that lease lasts; one that another holder session took, a process
+   * that died say, rejects `FORBIDDEN` (`details.holderId`).
    */
   async lease(opts: LeaseOptions): Promise<MasonDevice> {
     if (!opts || (opts.device === undefined) === (opts.select === undefined)) {
@@ -558,6 +623,7 @@ export class Mason {
       cfg !== undefined &&
       (hasScriptText(cfg) || (this.transport.hub && localFiles(cfg).length > 0))
     if (cfg !== undefined && !later) body.attach = cfg
+    await this.holder?.begin(signal)
     const { value: res, headers } = await this.transport.jsonAnswer<
       Envelope & { lease: Lease; device?: DeviceInfo }
     >('/v1/leases', {
@@ -575,6 +641,18 @@ export class Mason {
     const replayed =
       opts.requestId !== undefined &&
       headers[REPLAYED_HEADER.toLowerCase()] === 'true'
+    const { holderId } = res.lease
+    // Request ids are the key's, and a lease is its session's: this
+    // connection could neither use nor release it.
+    if (replayed && holderId && holderId !== this.holderSession)
+      throw namingLease(
+        MasonError.of(
+          'FORBIDDEN',
+          `requestId ${opts.requestId}: its lease ${res.lease.id} belongs to another holder session, ${holderId}; lease with a new requestId, or connect with that holderSession`,
+          { details: { holderId } },
+        ),
+        res.lease.id,
+      )
     const lease = replayed
       ? await this.activeGrant(res.lease.id, signal).catch((err: unknown) => {
           throw namingLease(err, res.lease.id)
@@ -621,9 +699,10 @@ export class Mason {
    * `lease.id`, and from the start take the device with `claim(lease.id)`,
    * in this process or any other. It is recorded in `<home>/leases.json`
    * like `mason reserve`. Before the start, requests with it reject
-   * LEASE_NOT_STARTED. Cancel it with `DELETE /v1/leases/{id}` or
-   * `mason release --lease`. A hub that predates reservations rejects
-   * USAGE "does not take reservations".
+   * LEASE_NOT_STARTED. It is held under no holder session, so neither
+   * `close()` nor this process's death ends it. Cancel it with
+   * `DELETE /v1/leases/{id}` or `mason release --lease`. A hub that predates
+   * reservations rejects USAGE "does not take reservations".
    */
   async reserve(opts: ReserveOptions): Promise<Lease> {
     if (!opts || (opts.device === undefined) === (opts.select === undefined)) {
@@ -690,7 +769,9 @@ export class Mason {
    * sending the lease, recorded in `<home>/leases.json`, and released by
    * `device.release()` or `close()` as a `lease()` handle is. A reservation
    * that has not started rejects LEASE_NOT_STARTED (`details.startsAt`), and
-   * nothing is held.
+   * nothing is held. A lease another process took under its holder session is
+   * FORBIDDEN here: one handed over by id is taken with
+   * `holderSession: false`.
    */
   async claim(leaseId: string, opts: ClaimOptions = {}): Promise<MasonDevice> {
     if (!leaseId) throw new TypeError('claim() needs a lease id')
@@ -738,6 +819,48 @@ export class Mason {
   }
 
   /**
+   * Renew a lease by its id, with or without a handle on its device: its
+   * window starts again now and lasts `ttlSec` seconds (default the lease's
+   * own window). Every handle bound to the lease and its entry in
+   * `<home>/leases.json` take the new window. Over the device's maximum
+   * (`maxSec`) rejects USAGE; an id the hub does not know, or a lease that
+   * has ended, LEASE_EXPIRED, and the lease is then forgotten.
+   */
+  async renew(
+    leaseId: string,
+    opts: { ttlSec?: number; signal?: AbortSignal } = {},
+  ): Promise<Lease> {
+    if (!leaseId) throw new TypeError('renew() needs a lease id')
+    let lease: Lease
+    try {
+      const res = await this.transport.json<Envelope & { lease: Lease }>(
+        `/v1/leases/${encodeURIComponent(leaseId)}/renew`,
+        {
+          method: 'POST',
+          body: opts.ttlSec !== undefined ? { ttlSec: opts.ttlSec } : {},
+          signal: this.sig(opts.signal),
+        },
+      )
+      lease = res.lease
+    } catch (err) {
+      if (err instanceof MasonError && err.code === 'LEASE_EXPIRED')
+        await this.forgetGrant(leaseId)
+      throw err
+    }
+    const handles = this.handlesOf(leaseId)
+    const held =
+      handles.find((dev) => dev.lease)?.lease ??
+      this.records().find((r) => r.id === leaseId)
+    // A lease that is neither bound nor on file is another process's to record.
+    if (!held) return lease
+    // A restored emulator renewed while absent has no device; it keeps its target.
+    if (!lease.device) lease = { ...lease, device: held.device }
+    for (const dev of handles) dev.updateLease(lease)
+    await this.recordLease(lease, undefined, false)
+    return lease
+  }
+
+  /**
    * End a lease by its id, with or without a handle on its device: one a
    * `lease()` whose answer was lost took, or one another process recorded.
    * The lease is forgotten (by this client, by every handle of it bound to
@@ -766,6 +889,12 @@ export class Mason {
         err instanceof MasonError ? err.code : undefined
       if (code !== 'LEASE_EXPIRED' && code !== 'LEASE_NOT_FOUND') throw err
     }
+    await this.forgetGrant(leaseId)
+    return minutes ? { deviceMinutes: minutes } : {}
+  }
+
+  /** The handles bound to a lease that are still in use. */
+  private handlesOf(leaseId: string): MasonDevice[] {
     const handles = new Set<MasonDevice>()
     for (const ref of this.bound.get(leaseId) ?? []) {
       const dev = ref.deref()
@@ -773,14 +902,18 @@ export class Mason {
     }
     const owned = this.leased.get(leaseId)
     if (owned) handles.add(owned)
-    for (const dev of handles) {
+    return [...handles]
+  }
+
+  /** Forget a lease that has ended: in every handle, this client and leases.json. */
+  private async forgetGrant(leaseId: string): Promise<void> {
+    for (const dev of this.handlesOf(leaseId)) {
       dev.unbindLease()
       dev.info = { ...dev.info, attached: false }
     }
     this.leased.delete(leaseId)
     this.bound.delete(leaseId)
     await this.forgetLease({ id: leaseId })
-    return minutes ? { deviceMinutes: minutes } : {}
   }
 
   private async bindDevice(
@@ -923,14 +1056,26 @@ export class Mason {
   }
 
   /**
+   * This hub's leases on file that this client may use: one taken under
+   * another holder session is that session's alone, though agents may share
+   * a home.
+   */
+  private records(): LeaseRecord[] {
+    return loadLeases().filter(
+      (r) =>
+        r.hub === this.leaseKey &&
+        (!r.holderId || r.holderId === this.holderSession),
+    )
+  }
+
+  /**
    * The lease this client holds on a hub's device: one taken in this
    * process, else one in leases.json (from `mason lease` in the same
    * home), which is then sent with the device's requests. Undefined when
    * it holds none.
    */
   private heldLease(id: string): LeaseRecord | undefined {
-    const records = loadLeases().filter((r) => r.hub === this.leaseKey)
-    const matches = records.filter(
+    const matches = this.records().filter(
       (r) =>
         r.device === id ||
         (!isEmulatorTarget(id) && r.device.split('@')[0] === id),
@@ -995,8 +1140,8 @@ export class Mason {
       ).devices
     if (!this.leasing) return list()
     const leases = new Set(this.transport.leases.values())
-    for (const record of loadLeases()) {
-      if (record.hub === this.leaseKey && record.id) leases.add(record.id)
+    for (const record of this.records()) {
+      if (record.id) leases.add(record.id)
     }
     if (leases.size === 0) return list()
     const devices = new Map<string, DeviceInfo>()
@@ -1201,11 +1346,8 @@ export class Mason {
     for (const [key, aliases] of this.emulatorAliases) {
       if ([...aliases].some(matches)) grants.add(key)
     }
-    for (const r of loadLeases()) {
-      if (
-        r.hub === this.leaseKey &&
-        [r.device, r.originalDevice, r.requestedDevice].some(matches)
-      )
+    for (const r of this.records()) {
+      if ([r.device, r.originalDevice, r.requestedDevice].some(matches))
         grants.add(r.id)
     }
     for (const [device, key] of this.transport.leases) {
@@ -1326,10 +1468,8 @@ export class Mason {
         // Match the saved target before discovery: the serial may now belong to another AVD.
         const matches = (v?: string) =>
           v !== undefined && (v === id || v.split('@')[0] === id)
-        const candidates = loadLeases().filter(
-          (r) =>
-            r.hub === this.leaseKey &&
-            [r.device, r.originalDevice, r.requestedDevice].some(matches),
+        const candidates = this.records().filter((r) =>
+          [r.device, r.originalDevice, r.requestedDevice].some(matches),
         )
         if (new Set(candidates.map((r) => r.device.split('@')[1])).size > 1)
           throw MasonError.of(

@@ -39,6 +39,7 @@ process.env.MASON_DAEMON_HOME = process.env.MAESTRO_D_HOME = path.join(
 process.env.MASON_CLI_BIN = bin
 delete process.env.MASON_DEVICE
 delete process.env.MASON_DAEMON
+delete process.env.MASON_HOLDER
 // A shell set up to target a hub must not reach the local-daemon cases;
 // the hub case below sets these for itself.
 delete process.env.MAESTRO_D_HUB
@@ -1087,6 +1088,35 @@ describe('leases', () => {
     )
     await e.release()
     assert.equal(await e.renew(), undefined, 'nothing to renew once released')
+    await md.close()
+  })
+
+  test('renew(leaseId) renews by id: the handle and leases.json take the window; an unknown id is LEASE_EXPIRED', async () => {
+    const onFile = (id) =>
+      JSON.parse(
+        fs.readFileSync(
+          path.join(process.env.MASON_DAEMON_HOME, 'leases.json'),
+          'utf8',
+        ),
+      ).leases.find((r) => r.id === id)
+    const md = await connectHub()
+    const d = await md.lease({ device: 'mock-h1', ttlSec: 30, attach: false })
+    const before = d.lease
+    const renewed = await md.renew(before.id, { ttlSec: 600 })
+    assert.equal(renewed.id, before.id)
+    assert.equal(renewed.ttlSec, 600)
+    assert.ok(Date.parse(renewed.expiresAt) > Date.parse(before.expiresAt))
+    assert.deepEqual(d.lease, renewed)
+    assert.equal(onFile(before.id).expiresAt, renewed.expiresAt)
+    await rejects(
+      () => md.renew(before.id, { ttlSec: 28801 }),
+      (err) => assert.ok(isMasonError(err, 'USAGE'), String(err)),
+    )
+    assert.deepEqual(d.lease, renewed, 'a refused renewal changes nothing')
+    await rejects(
+      () => md.renew('no-such-lease'),
+      (err) => assert.ok(isMasonError(err, 'LEASE_EXPIRED'), String(err)),
+    )
     await md.close()
   })
 
