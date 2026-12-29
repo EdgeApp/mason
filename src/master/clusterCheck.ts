@@ -1,5 +1,7 @@
 import { version as masonVersion } from '../version.js'
+import { compareSemver } from '../release/install.js'
 import type { Master } from './runtime.js'
+import { UPDATE_WAIT_MS } from './updates.js'
 
 /** One node's line in `mason cluster check`. */
 export interface NodeCheck {
@@ -11,7 +13,7 @@ export interface NodeCheck {
   /** Workers: when the master last heard the node's inventory. */
   inventoryAt?: number
   quarantine?: string
-  /** A cloud host restarting into the release the master asked it for. */
+  /** The release the master sent the node, or asked it for, while it installs that and restarts. */
   updating?: string
   /** The host: how many changes it has yet to apply, its outbox and refused messages. */
   cache?: { revision: number; lag: number; outbox: number; refused: number }
@@ -49,7 +51,9 @@ export async function clusterCheck(
   const cloudHosts = new Map(
     (master.cloudHosts?.list('all') ?? []).map((row) => [row.fingerprint, row]),
   )
-  for (const node of master.registry.list()) {
+  const list = master.registry.list()
+  const releases = { current: master.updates?.current() }
+  for (const node of list) {
     const link = master.registry.link(node.fingerprint)
     const linked = link != null || node.host === 'in-process'
     const check: NodeCheck = {
@@ -64,15 +68,36 @@ export async function clusterCheck(
     if (cloud?.state === 'updating' && cloud.version != null)
       check.updating = cloud.version
     else if (cloud?.error != null) check.problems.push(cloud.error)
-    // An updating host is not linked, or on its old release, for a while.
+    // A worker or a host installed by hand: until it is back on the release
+    // the master last sent it, and the master has seen so.
+    const update = master.updates?.state(node.fingerprint, releases)
+    const recent =
+      update != null &&
+      update.status !== 'failed' &&
+      Date.now() - update.at < UPDATE_WAIT_MS
+    if (update != null && node.version != null) {
+      const older = compareSemver(node.version, update.version) < 0
+      if (older && update.status === 'failed')
+        check.problems.push(
+          `could not update to ${update.version}: ${update.reason ?? 'no reason given'}`,
+        )
+      else if (recent && (older || update.status === 'sending'))
+        check.updating = update.version
+    }
+    // An updating node is not linked, or on its old release, for a while.
     if (!linked && check.updating == null) check.problems.push('not linked')
     const behind = (running: string): void => {
       if (
         running !== masonVersion &&
         check.updating == null &&
         !check.problems.some((problem) => problem.startsWith('runs Mason'))
-      )
-        check.problems.push(`runs Mason ${running}, the master ${masonVersion}`)
+      ) {
+        const waits = master.updates?.waitsFor(node.fingerprint, list, releases)
+        check.problems.push(
+          `runs Mason ${running}, the master ${masonVersion}` +
+            (waits == null ? '' : `; waits to update until ${waits} is idle`),
+        )
+      }
     }
     if (node.version != null) behind(node.version)
     if (node.role === 'worker') {
@@ -104,19 +129,22 @@ export async function clusterCheck(
         }
         check.version = status.version
         behind(status.version)
-        // An updating host relinks and syncs on its new release for a while.
+        // An updated host relinks and catches up on its new release for a while.
+        if (recent && status.online === false) check.updating = update.version
         if (status.online === false && check.updating == null)
           check.problems.push(
             'has not finished its opening sync with the master',
           )
-        if (check.cache.lag > 0)
+        if (check.cache.lag > 0 && check.updating == null)
           check.problems.push(`is ${check.cache.lag} changes behind`)
         if (status.outbox > 0)
           check.problems.push(`has ${status.outbox} outbox messages waiting`)
         if (status.refused > 0)
           check.problems.push(`has ${status.refused} refused outbox messages`)
       } catch (error) {
-        check.problems.push(`did not answer: ${(error as Error).message}`)
+        // It may restart between the question and the answer.
+        if (check.updating == null)
+          check.problems.push(`did not answer: ${(error as Error).message}`)
       }
     }
     nodes.push(check)

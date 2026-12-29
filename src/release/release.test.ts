@@ -25,6 +25,8 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { syncBuiltinESMExports } from 'node:module'
+import os from 'node:os'
 import { gunzipSync } from 'node:zlib'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
@@ -37,7 +39,15 @@ import {
 } from '../helper/server.js'
 import { MasterDatabase } from '../master/database.js'
 import { Releases } from '../master/releases.js'
-import { FETCH_RETRY_MS, Updates } from '../master/updates.js'
+import {
+  FETCH_RETRY_MS,
+  HELD_TRIES,
+  HOST_RETRY_MS,
+  RELINK_RETRY_MS,
+  UPDATE_WAIT_MS,
+  Updates,
+} from '../master/updates.js'
+import { LinkError } from '../link/link.js'
 import { migrateMaster } from '../master/schema.js'
 import { loadIdentity } from '../node/identity.js'
 import { controlRequest } from '../node/control.js'
@@ -2086,6 +2096,70 @@ exec /bin/rm "$@"
       assert.deepEqual(readdirSync(path.join(prefix, aside!)), ['old'])
     })
 
+    it('U15 a release that the helper of Mason 2.17 unpacked is corrected by its own mason update', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const dest = path.join(prefix, '2.99.2')
+      const tarball = path.join(
+        releases['2.99.2']!,
+        tarballName('2.99.2', here as never),
+      )
+      // What that helper did: no release/ of its own, and the builder's modes.
+      mkdirSync(dest, { recursive: true })
+      execFileSync('tar', ['-xzf', tarball, '-C', dest, '--strip-components=1'])
+      writeFileSync(path.join(dest, '.sha256'), sha256(tarball) + '\n')
+      symlinkSync('2.99.2', path.join(prefix, 'current'))
+      assert.deepEqual(readdirSync(path.join(dest, 'release')), ['install.sh'])
+      await assert.rejects(
+        renewRelease(prefix, { changeable: () => undefined }),
+        /has no tarball/,
+      )
+      // The command itself; the services it would restart are a stand-in's.
+      const before = { ...process.env }
+      Object.assign(process.env, {
+        HOME: home,
+        TMPDIR: path.join(home, 'tmp'),
+        MASON_GITHUB_API: github.base,
+        MASON_BIN: path.join(home, 'bin'),
+      })
+      const ran: string[][] = []
+      const out = io({
+        install: () => ({ kind: 'system', appRoot: dest, prefix }),
+        processes: () => [],
+        system: () =>
+          ({
+            platform: 'linux',
+            euid: 0,
+            exists: () => false,
+            run: (command: string, args: string[]) => {
+              ran.push([command, ...args])
+            },
+          }) as unknown as ServiceSystem,
+      })
+      try {
+        assert.equal(await nodeMain(['update'], out), 0, out.errors.join('\n'))
+      } finally {
+        for (const name of ['HOME', 'TMPDIR', 'MASON_GITHUB_API', 'MASON_BIN'])
+          if (before[name] == null) delete process.env[name]
+          else process.env[name] = before[name]
+      }
+      assert.equal(ran.length, 3)
+      assert.deepEqual(readdirSync(path.join(dest, 'release')).sort(), [
+        'SHA256SUMS',
+        'install.sh',
+        tarballName('2.99.2', here as never),
+      ])
+      await renewRelease(prefix, { changeable: () => undefined })
+      // With no install.sh at all, the message names a command that works.
+      rmSync(path.join(dest, 'release'), { recursive: true })
+      assert.equal(await nodeMain(['update'], out), 1)
+      assert.match(
+        out.errors.join('\n'),
+        /Install the release again: curl -fsSL https:\/\/github\.com\/EdgeApp\/mason\/releases\/latest\/download\/install\.sh \| sudo bash$/,
+      )
+    })
+
     it('U15 installers that run at the same time leave one whole release, and files only their owner writes', async () => {
       const home = root()
       mkdirSync(path.join(home, 'tmp'))
@@ -3013,16 +3087,11 @@ exec /bin/rm "$@"
       const ran: string[][] = []
       const asked: string[][] = []
       try {
-        for (const [body, refusal] of [
-          ['{"version":"2.99.2 --user"}', /not a release version/],
-          ['{"version":"0.1.0"}', /older than the running 2\.99\.1/],
-        ] as const) {
-          writeFileSync(request, body)
-          const refused = await update(['--request', request])
-          assert.equal(refused.status, 1)
-          assert.match(refused.out.errors.join(''), refusal)
-          assert(!existsSync(request))
-        }
+        writeFileSync(request, '{"version":"2.99.2 --user"}')
+        const refused = await update(['--request', request])
+        assert.equal(refused.status, 1)
+        assert.match(refused.out.errors.join(''), /not a release version/)
+        assert(!existsSync(request))
         const missing = await update(['--request', request])
         assert.equal(missing.status, 1)
         assert.match(missing.out.errors.join(''), /No update request/)
@@ -3030,11 +3099,14 @@ exec /bin/rm "$@"
         const both = await update(['--request', request, '--version', '2.99.2'])
         assert.equal(both.status, 1)
         assert.match(both.out.errors.join(''), /not both/)
-        writeFileSync(request, '{"version":"2.99.1"}')
-        const same = await update(['--request', request])
-        assert.equal(same.status, 0)
-        assert.match(same.out.lines.join('\n'), /Already on 2\.99\.1/)
-        assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.1')
+        // An older one never goes back.
+        for (const version of ['2.99.1', '0.1.0']) {
+          writeFileSync(request, JSON.stringify({ version }))
+          const same = await update(['--request', request])
+          assert.equal(same.status, 0)
+          assert.match(same.out.lines.join('\n'), /Already on 2\.99\.1/)
+          assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.1')
+        }
         writeFileSync(request, '{"version":"2.99.2","at":1}')
         const updated = await update(['--request', request])
         assert.equal(updated.status, 0, updated.out.errors.join('\n'))
@@ -3785,6 +3857,7 @@ exec /bin/rm "$@"
         removeFile: (file) => removed.push(file),
         makeDirectory: () => undefined,
         run: (command, args) => ran.push([command, ...args]),
+        changeable: () => undefined,
       })
       const mac = installHelperService(
         { program: ['/opt/mason/current/mason'] },
@@ -3844,17 +3917,137 @@ exec /bin/rm "$@"
     })
   })
 
-  it('U9.13 records an update installed when the worker comes back on its version after the link closed', async () => {
+  it('U13 update --request restarts only the node that asked, into a new release or one already installed', async () => {
+    const home = root()
+    const data = path.join(home, 'data')
+    mkdirSync(data)
+    const request = path.join(data, 'update-request.json')
+    const appRoot = path.join(home, 'app', '2.99.1')
+    mkdirSync(path.join(appRoot, 'release'), { recursive: true })
+    // install.sh stands in: it only makes the release current.
+    writeFileSync(
+      path.join(appRoot, 'release', 'install.sh'),
+      'mkdir -p "$MASON_PREFIX/2.99.2" && ln -sfn 2.99.2 "$MASON_PREFIX/current"\n',
+    )
+    const uid = statSync(data).uid
+    for (const [platform, file, line, restart] of [
+      [
+        'linux',
+        '/etc/systemd/system/mason-host-update.path',
+        `PathExists=${request}`,
+        ['systemctl', 'try-restart', 'mason-host'],
+      ],
+      [
+        'darwin',
+        `/Library/LaunchDaemons/app.mason.host-update-${uid}.plist`,
+        `    <string>${request}</string>`,
+        ['launchctl', 'kickstart', '-k', `gui/${uid}/app.mason.host`],
+      ],
+      [
+        'darwin',
+        path.join(
+          os.homedir(),
+          `Library/LaunchAgents/app.mason.host-update-${uid}.plist`,
+        ),
+        `    <string>${request}</string>`,
+        ['launchctl', 'kickstart', '-k', `gui/${uid}/app.mason.host`],
+      ],
+    ] as const)
+      for (const [asked, named] of [
+        ['2.99.2', true],
+        ['2.99.1', true],
+        // The computer has a later release than this node's master.
+        ['2.99.0', true],
+        ['2.99.2', false],
+        ['2.99.1', false],
+      ] as const) {
+        const ran: string[][] = []
+        writeFileSync(request, JSON.stringify({ version: asked }))
+        const out = io({
+          version: '2.99.1',
+          install: () => ({
+            kind: 'system',
+            appRoot,
+            prefix: path.join(home, 'app'),
+          }),
+          processes: () => [],
+          system: () =>
+            ({
+              platform,
+              euid: 0,
+              exists: () => false,
+              readFile: (name: string) =>
+                name !== file
+                  ? undefined
+                  : named
+                    ? `[Path]\n${line}\n`
+                    : `[Path]\n${line.replace('data', 'other')}\n`,
+              run: (command: string, args: string[]) => {
+                ran.push([command, ...args])
+              },
+            }) as unknown as ServiceSystem,
+        })
+        assert.equal(
+          await nodeMain(['update', '--request', request], out),
+          0,
+          out.errors.join('\n'),
+        )
+        assert(!existsSync(request))
+        const text = out.lines.join('\n')
+        const what = `${platform} ${asked} ${named}`
+        if (named) {
+          assert.deepEqual(ran, [restart], what)
+          assert.match(text, /Restarted the host into the new release/)
+        } else assert.equal(ran.length, asked === '2.99.2' ? 3 : 0, what)
+        assert.equal(/Already on 2\.99\.1\./.test(text), asked !== '2.99.2')
+      }
+    // A node that could not be restarted is reported, and the updater fails.
+    for (const version of ['2.99.1', '2.99.2']) {
+      writeFileSync(request, JSON.stringify({ version }))
+      const out = io({
+        version: '2.99.1',
+        install: () => ({
+          kind: 'system',
+          appRoot,
+          prefix: path.join(home, 'app'),
+        }),
+        processes: () => [],
+        system: () =>
+          ({
+            platform: 'linux',
+            euid: 0,
+            readFile: () => `PathExists=${request}`,
+            run: (_command: string, _args: string[], allowFailure: boolean) => {
+              if (!allowFailure) throw new Error('Unit is masked')
+            },
+          }) as unknown as ServiceSystem,
+      })
+      assert.equal(await nodeMain(['update', '--request', request], out), 1)
+      assert.match(
+        out.errors.join('\n'),
+        /the master could not be restarted into it: Unit is masked/,
+      )
+      assert.doesNotMatch(out.lines.join('\n'), /Restarted/)
+    }
+  })
+
+  it('U9.13 keeps an update sending when the link closes once the tarball is out, for 20 minutes or until the worker is back', async () => {
     const dir = root()
     const file = path.join(dir, 'mason-2.99.1-linux-x64.tar.gz')
     writeFileSync(file, 'tarball')
     let version = '2.99.0'
+    let now = 1_000_000
+    let breaks = false
     const node = { fingerprint: 'fp', role: 'worker', name: 'pool-1' }
     // The helper installs and restarts the worker: the link closes before the answer.
     const link = {
       openStream: (): EventEmitter => {
         const stream = Object.assign(new EventEmitter(), {
-          write: async (): Promise<void> => undefined,
+          write: async (): Promise<void> => {
+            if (!breaks) return
+            stream.emit('abort', 'Link closed')
+            throw new Error('Link closed')
+          },
           end: (): void => {
             setImmediate(() => stream.emit('abort', 'Link closed'))
           },
@@ -3877,12 +4070,25 @@ exec /bin/rm "$@"
       } as never,
       () => ({ version, os: 'linux', arch: 'x64' }) as never,
       () => false,
+      () => now,
     )
+    const sending = { version: '2.99.1', status: 'sending', at: now }
     await updates.tick()
-    assert.deepEqual(
-      { ...updates.state('fp'), at: 0 },
-      { version: '2.99.1', status: 'failed', reason: 'Link closed', at: 0 },
-    )
+    assert.deepEqual(updates.state('fp'), sending)
+    now += UPDATE_WAIT_MS - 1
+    await updates.tick()
+    assert.deepEqual(updates.state('fp'), sending)
+    // It came back on its old release: it failed, and is tried again a minute later.
+    now += 1
+    await updates.tick()
+    assert.equal(updates.state('fp')?.reason, 'It did not come back on 2.99.1')
+    now += 60_000
+    await updates.tick()
+    assert.deepEqual(updates.state('fp'), { ...sending, at: now })
+    // A link that closes before the whole tarball went is a failure.
+    breaks = true
+    await updates.push('fp', '2.99.1', 'linux-x64')
+    assert.equal(updates.state('fp')?.reason, 'Link closed')
     version = '2.99.1'
     await updates.tick()
     assert.equal(updates.state('fp')?.status, 'installed')
@@ -4213,6 +4419,491 @@ exec /bin/rm "$@"
     } finally {
       await c.close()
     }
+  })
+
+  describe('U11 hosts installed by hand', () => {
+    /** Nodes with a link each, a clock, and what each host was asked for. */
+    // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+    function rig(
+      specs: Array<{
+        name: string
+        role?: 'worker' | 'host'
+        hostname?: string
+        version?: string
+        cloud?: boolean
+      }>,
+    ) {
+      const state = {
+        now: 1_000_000,
+        current: '2.18.0',
+        busy: new Set<string>(),
+        away: new Set<string>(),
+        versions: new Map(
+          specs.map((spec) => [spec.name, spec.version ?? '2.14.0']),
+        ),
+        hostnames: new Map(
+          specs.flatMap((spec) =>
+            spec.hostname == null ? [] : [[spec.name, spec.hostname]],
+          ),
+        ),
+        asked: [] as string[],
+        pushed: [] as string[],
+        answer: async (): Promise<unknown> => ({}),
+        /** Ends the pushes in progress. */
+        finish: [] as Array<() => void>,
+      }
+      const list = (): Json[] =>
+        specs.map((spec) => ({
+          fingerprint: spec.name,
+          name: spec.name,
+          role: spec.role ?? 'host',
+          version: state.versions.get(spec.name),
+        }))
+      const file = path.join(root(), 'tarball')
+      writeFileSync(file, 'tarball')
+      const updates = new Updates(
+        {
+          list,
+          hostname: (name: string) => state.hostnames.get(name),
+          link: (name: string) =>
+            state.away.has(name)
+              ? undefined
+              : {
+                  peer: { version: state.versions.get(name) },
+                  request: async (
+                    method: string,
+                    params: Json,
+                  ): Promise<unknown> => {
+                    assert.equal(method, 'node.update')
+                    state.asked.push(`${name} ${params.version}`)
+                    return await state.answer()
+                  },
+                  openStream: (): EventEmitter => {
+                    state.pushed.push(name)
+                    const stream = Object.assign(new EventEmitter(), {
+                      write: async (): Promise<void> => undefined,
+                      end: (): void => undefined,
+                    })
+                    state.finish.push(() => {
+                      stream.emit('data', Buffer.from('{"installed":"x"}'))
+                      stream.emit('end')
+                    })
+                    return stream
+                  },
+                },
+        } as never,
+        {
+          current: () => state.current,
+          platforms: () => ['linux-x64'],
+          signed: async () => ({ signature: 's', file }),
+        } as never,
+        (name) =>
+          ({
+            version: state.versions.get(name),
+            os: 'linux',
+            arch: 'x64',
+          }) as never,
+        (name) => state.busy.has(name),
+        () => state.now,
+        undefined,
+        undefined,
+        (name) => specs.find((spec) => spec.name === name)?.cloud === true,
+      )
+      return { updates, state }
+    }
+
+    it('asks a host once for the current release; it is installed once it links on it', async () => {
+      const { updates, state } = rig([{ name: 'h', hostname: 'one' }])
+      await Promise.all([updates.tick(), updates.tick()])
+      await updates.tick()
+      assert.deepEqual(state.asked, ['h 2.18.0'])
+      assert.deepEqual(updates.state('h'), {
+        version: '2.18.0',
+        status: 'sending',
+        at: 1_000_000,
+      })
+      // It restarts, and a newer release waits for it to come back.
+      state.away.add('h')
+      state.current = '2.19.0'
+      await updates.tick()
+      state.away.delete('h')
+      state.versions.set('h', '2.18.0')
+      state.now += 1000
+      await updates.tick()
+      assert.deepEqual(state.asked, ['h 2.18.0', 'h 2.19.0'])
+      state.versions.set('h', '2.19.1')
+      await updates.tick()
+      assert.equal(updates.state('h')?.status, 'installed')
+      // A person who puts an older release back has it upgraded again.
+      state.versions.set('h', '2.14.0')
+      await updates.tick()
+      assert.equal(state.asked.length, 3)
+    })
+
+    it('fails a host that is not back in 20 minutes, also an unlinked one, and asks it again an hour later', async () => {
+      const { updates, state } = rig([{ name: 'h', hostname: 'one' }])
+      await updates.tick()
+      state.away.add('h')
+      state.now += UPDATE_WAIT_MS - 1
+      await updates.tick()
+      assert.equal(updates.state('h')?.status, 'sending')
+      state.now += 1
+      await updates.tick()
+      assert.deepEqual(updates.state('h'), {
+        version: '2.18.0',
+        status: 'failed',
+        reason:
+          'It did not come back on 2.18.0, which a host installs from GitHub: the release must be published there',
+        at: state.now,
+      })
+      state.away.delete('h')
+      state.now += HOST_RETRY_MS - 1
+      await updates.tick()
+      assert.equal(state.asked.length, 1)
+      state.now += 1
+      await updates.tick()
+      assert.equal(state.asked.length, 2)
+      // One that comes back late is installed all the same.
+      state.now += UPDATE_WAIT_MS
+      await updates.tick()
+      assert.equal(updates.state('h')?.status, 'failed')
+      state.versions.set('h', '2.18.0')
+      await updates.tick()
+      assert.equal(updates.state('h')?.status, 'installed')
+    })
+
+    it('keeps a host’s own refusal for an hour, or until another release; no answer is not a refusal', async () => {
+      const { updates, state } = rig([{ name: 'h', hostname: 'one' }])
+      state.answer = async (): Promise<never> => {
+        throw new LinkError('This node updates only by hand', 'failed')
+      }
+      await updates.tick()
+      await updates.tick()
+      assert.equal(state.asked.length, 1)
+      assert.equal(updates.state('h')?.status, 'failed')
+      assert.equal(updates.state('h')?.reason, 'This node updates only by hand')
+      state.current = '2.19.0'
+      await updates.tick()
+      assert.deepEqual(state.asked, ['h 2.18.0', 'h 2.19.0'])
+      state.now += HOST_RETRY_MS
+      for (const code of ['closed', 'timeout'] as const) {
+        state.answer = async (): Promise<never> => {
+          throw new LinkError('Link closed', code)
+        }
+        await updates.tick()
+        assert.equal(updates.state('h')?.status, 'sending', code)
+        state.now += UPDATE_WAIT_MS
+        await updates.tick()
+        assert.equal(updates.state('h')?.status, 'failed', code)
+        state.now += HOST_RETRY_MS
+      }
+    })
+
+    it('asks no host of another major version, on the release or a later one, unlinked, or a cloud account’s', async () => {
+      const { updates, state } = rig([
+        { name: 'major', hostname: 'a', version: '1.9.0' },
+        { name: 'same', hostname: 'b', version: '2.18.0' },
+        { name: 'newer', hostname: 'c', version: '2.19.0' },
+        { name: 'cloud', hostname: 'd', cloud: true },
+        { name: 'away', hostname: 'e' },
+      ])
+      state.away.add('away')
+      await updates.tick()
+      assert.deepEqual(state.asked, [])
+      assert.equal(updates.state('major')?.status, 'failed')
+      assert.match(
+        updates.state('major')!.reason!,
+        /^major runs 1\.9\.0; 2\.18\.0 is another major version$/,
+      )
+      for (const name of ['same', 'newer', 'cloud', 'away'])
+        assert.equal(updates.state(name), undefined, name)
+      for (const name of ['major', 'cloud', 'away', 'nobody'])
+        assert.equal(updates.waitsFor(name), undefined, name)
+    })
+
+    it('holds a worker on the host’s computer, and waits for one that is busy or being pushed', async () => {
+      const { updates, state } = rig([
+        { name: 'h', hostname: 'one' },
+        { name: 'beside', role: 'worker', hostname: 'one' },
+        {
+          name: 'elsewhere',
+          role: 'worker',
+          hostname: 'two',
+          version: '2.18.0',
+        },
+        { name: 'unknown', role: 'worker', version: '2.18.0' },
+      ])
+      state.busy.add('beside').add('elsewhere')
+      await updates.tick()
+      assert.deepEqual(state.asked, [])
+      assert.equal(updates.state('h'), undefined)
+      assert.equal(updates.waitsFor('h'), 'beside')
+      assert.equal(updates.holds('beside'), false)
+      // One not linked since the master started counts while it is busy.
+      state.busy.delete('beside')
+      state.busy.add('unknown')
+      state.versions.set('beside', '2.18.0')
+      await updates.tick()
+      assert.deepEqual(state.asked, [])
+      assert.equal(updates.waitsFor('h'), 'unknown')
+      state.busy.delete('unknown')
+      state.versions.set('beside', '2.14.0')
+      // Idle: the host is asked, and the worker held from before the busy check.
+      let held: boolean | undefined
+      const busy = state.busy
+      const has = busy.has.bind(busy)
+      busy.has = (name): boolean => {
+        if (name === 'beside') held ??= updates.holds('beside')
+        return has(name)
+      }
+      await updates.tick()
+      assert.equal(held, true)
+      assert.deepEqual(state.asked, ['h 2.18.0'])
+      assert.deepEqual(
+        ['beside', 'elsewhere', 'unknown'].map((name) => updates.holds(name)),
+        [true, false, false],
+      )
+      await updates.tick()
+      assert.deepEqual(state.pushed, [], 'no push to a held worker')
+      // The host is back: the worker gets its own update, and a host that
+      // is behind again waits for that.
+      state.versions.set('h', '2.18.0')
+      const pushing = updates.tick()
+      assert.equal(updates.holds('beside'), false)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.deepEqual(state.pushed, ['beside'])
+      state.versions.set('h', '2.14.0')
+      await updates.tick()
+      assert.deepEqual(state.asked, ['h 2.18.0'])
+      assert.equal(updates.waitsFor('h'), 'beside')
+      assert.equal(updates.state('h'), undefined, 'no longer installed')
+      for (const finish of state.finish) finish()
+      await pushing
+      assert.equal(updates.state('beside')?.status, 'installed')
+      await updates.tick()
+      assert.equal(state.asked.length, 2)
+      // The hold ends with the wait, though no tick has said so yet.
+      assert.equal(updates.holds('beside'), true)
+      state.now += UPDATE_WAIT_MS
+      assert.equal(updates.holds('beside'), false)
+    })
+
+    it('neither waits for a stage nor stops one for a host whose updater restarts it alone, but updates one node of a computer at a time', async () => {
+      const { updates, state } = rig([
+        { name: 'h', hostname: 'one', version: '2.18.0' },
+        { name: 'beside', role: 'worker', hostname: 'one', version: '2.18.0' },
+        { name: 'unknown', role: 'worker', version: '2.19.0' },
+      ])
+      state.current = '2.19.0'
+      state.busy.add('beside').add('unknown')
+      await updates.tick()
+      assert.deepEqual(state.asked, ['h 2.19.0'])
+      assert.equal(updates.holds('beside'), false)
+      // The worker is idle now, but its release waits for the host's.
+      state.busy.clear()
+      await updates.tick()
+      assert.deepEqual(state.pushed, [])
+      state.versions.set('h', '2.19.0')
+      const pushing = updates.tick()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.deepEqual(state.pushed, ['beside'])
+      state.versions.set('h', '2.18.0')
+      await updates.tick()
+      assert.equal(state.asked.length, 1)
+      assert.equal(updates.waitsFor('h'), 'beside')
+      for (const finish of state.finish) finish()
+      await pushing
+      await updates.tick()
+      assert.equal(state.asked.length, 2)
+    })
+
+    it('asks a host whose updates never succeed once a day after three timeouts, when each stops its computer’s workers', async () => {
+      for (const [version, pause] of [
+        ['2.17.0', 24 * HOST_RETRY_MS],
+        ['2.18.0', HOST_RETRY_MS],
+      ] as const) {
+        const { updates, state } = rig([
+          { name: 'h', hostname: 'one', version },
+        ])
+        state.current = '2.19.0'
+        const fail = async (): Promise<void> => {
+          await updates.tick()
+          state.now += UPDATE_WAIT_MS
+          await updates.tick()
+          assert.equal(updates.state('h')?.status, 'failed')
+        }
+        for (let i = 1; i < HELD_TRIES; i++) {
+          await fail()
+          state.now += HOST_RETRY_MS
+        }
+        await fail()
+        assert.equal(state.asked.length, HELD_TRIES)
+        state.now += pause - 1
+        await updates.tick()
+        assert.equal(state.asked.length, HELD_TRIES, version)
+        state.now += 1
+        await updates.tick()
+        assert.equal(state.asked.length, HELD_TRIES + 1, version)
+        // Another release is asked for as the first was.
+        state.now += UPDATE_WAIT_MS
+        state.current = '2.19.0'
+        await updates.tick()
+        assert.equal(state.asked.at(-1), 'h 2.19.0')
+      }
+    })
+
+    it('U9.13 is done with a worker that answers and comes back on a later release than it was sent', async () => {
+      const { updates, state } = rig([{ name: 'w', role: 'worker' }])
+      const ticking = updates.tick()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      state.finish[0]!()
+      await ticking
+      for (const version of ['2.14.0', '2.19.0']) {
+        state.versions.set('w', version)
+        state.now += HOST_RETRY_MS
+        await updates.tick()
+        assert.equal(updates.state('w')?.status, 'installed')
+      }
+      assert.deepEqual(state.pushed, ['w'])
+    })
+
+    it('U11 asks a host that refused again once it links again, at most once a minute; one that timed out keeps its pause', async () => {
+      const { updates, state } = rig([{ name: 'h', hostname: 'one' }])
+      state.answer = async (): Promise<never> => {
+        throw new LinkError('This node updates only by hand', 'failed')
+      }
+      await updates.tick()
+      assert.equal(state.asked.length, 1)
+      // It flaps: not asked on each link.
+      for (let i = 0; i < 3; i++) {
+        updates.linked('h')
+        await updates.tick()
+      }
+      assert.equal(state.asked.length, 1)
+      assert.equal(updates.state('h')?.status, 'failed')
+      state.now += RELINK_RETRY_MS
+      await updates.tick()
+      assert.equal(state.asked.length, 2)
+      // Refused again, and not linked again: the hour holds.
+      state.now += HOST_RETRY_MS - 1
+      await updates.tick()
+      assert.equal(state.asked.length, 2)
+      // A person ran the command it gave, and its service started again.
+      state.answer = async (): Promise<unknown> => ({})
+      updates.linked('h')
+      await updates.tick()
+      assert.equal(state.asked.length, 3)
+      assert.equal(updates.state('h')?.status, 'sending')
+      state.now += UPDATE_WAIT_MS
+      await updates.tick()
+      assert.equal(updates.state('h')?.status, 'failed')
+      updates.linked('h')
+      state.now += HOST_RETRY_MS - 1
+      await updates.tick()
+      assert.equal(state.asked.length, 3)
+      state.now += 1
+      await updates.tick()
+      assert.equal(state.asked.length, 4)
+    })
+
+    it('drops a failure for a release that is no longer the current one', async () => {
+      const { updates, state } = rig([{ name: 'h', hostname: 'one' }])
+      state.answer = async (): Promise<never> => {
+        throw new LinkError('No disk', 'failed')
+      }
+      await updates.tick()
+      assert.equal(updates.state('h')?.reason, 'No disk')
+      state.current = '2.14.0'
+      assert.equal(updates.state('h'), undefined)
+    })
+
+    it('ends the hold when the host refuses', async () => {
+      const { updates, state } = rig([
+        { name: 'h', hostname: 'one' },
+        {
+          name: 'beside',
+          role: 'worker',
+          hostname: 'one',
+          version: '2.18.0',
+        },
+      ])
+      let refuse!: () => void
+      state.answer = async (): Promise<unknown> =>
+        await new Promise((_resolve, reject) => {
+          refuse = (): void => {
+            reject(new Error('No'))
+          }
+        })
+      const tick = updates.tick()
+      assert.equal(updates.holds('beside'), true)
+      refuse()
+      await tick
+      assert.equal(updates.holds('beside'), false)
+    })
+
+    it('knows a node’s computer from the links the registry makes, the master’s own worker’s included', async () => {
+      const real = os.hostname
+      const c = await cluster(root(), {
+        coWorker: true,
+        workers: [{ name: 'beside' }],
+      })
+      try {
+        await c.startHost('h', { updaterExists: () => true })
+        // The node side of this handshake runs in this process too.
+        os.hostname = (): string => 'another-computer'
+        syncBuiltinESMExports()
+        await c.startWorker({ name: 'elsewhere' })
+        os.hostname = real
+        syncBuiltinESMExports()
+        const master = c.master.master!
+        const { registry, scheduler } = master
+        const own = c.master.identity.fingerprint
+        const [host, beside, elsewhere] = ['h', 'beside', 'elsewhere'].map(
+          (name) => c.fingerprint(name),
+        ) as [string, string, string]
+        assert.equal(registry.hostname(elsewhere), 'another-computer')
+        for (const name of [host, beside, own])
+          assert.equal(registry.hostname(name), real())
+        assert.equal(registry.link(host)?.peer?.hostname, real())
+        // Its updater would restart the workers beside it.
+        registry.link(host)!.peer!.version = '2.17.0'
+        const busy = new Set<string>()
+        const updates = new Updates(
+          registry,
+          { current: () => '2.99.9', platforms: () => [] } as never,
+          () => undefined,
+          (name) => busy.has(name),
+        )
+        assert.equal(scheduler.busy(beside), false)
+        for (const [worker, name] of [
+          [beside, 'beside'],
+          [own, registry.get(own)!.name],
+        ] as const) {
+          busy.add(worker)
+          await updates.tick()
+          assert.equal(updates.state(host), undefined)
+          assert.equal(updates.waitsFor(host), name)
+          busy.clear()
+        }
+        // Its last host name stays once it is away; a restarted master has none.
+        busy.add(elsewhere)
+        await updates.tick()
+        assert.equal(updates.state(host)?.status, 'sending')
+        assert.deepEqual(
+          [beside, own, elsewhere].map((name) => updates.holds(name)),
+          [true, true, false],
+        )
+        await c.stopWorker('beside')
+        await c.until(() => registry.link(beside) == null, 5000, 'beside away')
+        assert.equal(updates.holds(beside), true)
+        registry.remove(beside)
+        assert.equal(registry.hostname(beside), undefined)
+      } finally {
+        os.hostname = real
+        syncBuiltinESMExports()
+        await c.close()
+      }
+    })
   })
 
   describe('release tooling paths', () => {
@@ -4851,10 +5542,6 @@ exec /bin/rm "$@"
         refused({}, foreign, signRelease(foreign, master.privateKey)),
         /does not run on/,
       )
-      assert.match(
-        refused({ install: { kind: 'checkout', appRoot: repo } }),
-        /source checkout/,
-      )
       // Another node of this computer installed a release of another major.
       mkdirSync(path.join(dir, 'next'))
       symlinkSync('3.0.0', path.join(dir, 'next', 'current'))
@@ -4867,6 +5554,10 @@ exec /bin/rm "$@"
           },
         }),
         'Release 2.99.2 is another major version than 3.0.0',
+      )
+      assert.match(
+        refused({ install: { kind: 'checkout', appRoot: repo } }),
+        /source checkout/,
       )
       assert.match(
         refused({ busy: () => true }),

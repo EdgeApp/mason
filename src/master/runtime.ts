@@ -585,6 +585,7 @@ export class Master {
       excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
       addresses: (fingerprint): VmHostAddress[] | undefined =>
         this.hostAddresses.view(fingerprint),
+      held: (fingerprint): boolean => this.updates.holds(fingerprint),
     })
     this.hostAddresses = new HostAddresses({
       database: this.database,
@@ -802,12 +803,14 @@ export class Master {
       inventoryStored: (fingerprint): void => {
         storedFacts.forget(fingerprint)
       },
+      holds: (fingerprint): boolean => this.updates.holds(fingerprint),
       cloud: {
         demand: (entry, start, owner): PoolAnswer | undefined =>
           this.pools.demand(entry, start, owner),
         starting: (entry, owner): boolean => this.pools.starting(entry, owner),
         makesMacs: (entry): boolean | undefined => this.pools.makesMacs(entry),
-        draining: (fingerprint): boolean => this.pools.draining(fingerprint),
+        draining: (fingerprint): boolean =>
+          this.pools.draining(fingerprint) || this.updates.holds(fingerprint),
         testsOnly: (fingerprint): boolean => this.pools.testsOnly(fingerprint),
         setupDemand: (): PoolAnswer | undefined => this.pools.setupAnswer(),
       },
@@ -1665,16 +1668,19 @@ export class Master {
       this.registry,
       this.releases,
       (fingerprint) => this.scheduler.inventoryOf(fingerprint),
-      (fingerprint) => this.scheduler.busy(fingerprint),
+      (fingerprint) =>
+        this.scheduler.busy(fingerprint) || this.vmHosts.busy(fingerprint),
       Date.now,
       (fingerprint) => this.pools.owns(fingerprint),
       async (version) => await this.fetchRelease(`v${version}`),
+      (fingerprint) => this.cloudHosts.providerKindOf(fingerprint) != null,
     )
     this.registry.on('retyped', (fingerprint: string) => {
       this.nodeStates.reconcile(fingerprint)
     })
-    // A worker that reconnects may be behind the current release.
+    // A worker or host that reconnects may be behind the current release.
     this.registry.on('connected', (fingerprint: string) => {
+      this.updates.linked(fingerprint)
       setTimeout(() => {
         if (!this.stopped) void this.updates.tick()
       }, 2000).unref()
@@ -2293,10 +2299,18 @@ export class Master {
     return undefined
   }
 
-  /** A node's last inventory summary and update state, for the nodes API. */
-  nodeDetails(fingerprint: string): Record<string, unknown> {
+  /**
+   * A node's last inventory summary and update state, for the nodes API. A
+   * caller that asks about many nodes reads the current release once.
+   */
+  nodeDetails(
+    fingerprint: string,
+    releases: { current: string | undefined } = {
+      current: this.updates.current(),
+    },
+  ): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
-    const update = this.updates.state(fingerprint)
+    const update = this.updates.state(fingerprint, releases)
     const nomac = this.registry.get(fingerprint)?.host.startsWith('nomac:')
     const checklist = [
       ...(inventory?.checklist ?? []).map((item) =>

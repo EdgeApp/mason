@@ -48,9 +48,28 @@ export interface VmHostsOptions {
   factsTimeoutMs?: number
   /** A Proxmox node's public addresses and their holders, for the listing. */
   addresses?: (fingerprint: string) => VmHostAddress[] | undefined
+  /** Whether a node starts no VM work now: its worker is about to be restarted. */
+  held?: (fingerprint: string) => boolean
 }
 
 const MINUTE = 60_000
+
+/** The requests that only read, as `vmHostMethods` counts them on the node. */
+const READS = new Set([
+  'vmhost.facts',
+  'vmhost.get',
+  'vmhost.list',
+  'vmhost.hasSnapshot',
+  'vmhost.snapshots',
+  'vmhost.vnc',
+])
+
+/** What a node's VM work passes through, for `VmHosts.busy`. */
+export interface VmWork {
+  held: () => boolean
+  /** Counts the work until it is told that it ended. */
+  begin: () => () => void
+}
 
 /**
  * One node's VM host, over its link. Every call fails with
@@ -63,6 +82,7 @@ export class RemoteVmHost {
     private readonly link: () => Link | undefined,
     /** The node's last reported facts, read when asked. */
     private readonly lastFacts: () => VmHostFacts | undefined = () => undefined,
+    private readonly work?: VmWork,
   ) {}
 
   /** Tart on a Mac or a Proxmox node, as the node last reported. */
@@ -78,7 +98,18 @@ export class RemoteVmHost {
     const link = this.link()
     if (link == null)
       throw new VmHostUnavailable(`VM host ${this.fingerprint} is offline`)
-    return (await link.request(method, params, timeoutMs)) as T
+    if (this.work == null || READS.has(method))
+      return (await link.request(method, params, timeoutMs)) as T
+    if (this.work.held())
+      throw new VmHostUnavailable(
+        `VM host ${this.fingerprint} is about to restart for an update`,
+      )
+    const ended = this.work.begin()
+    try {
+      return (await link.request(method, params, timeoutMs)) as T
+    } finally {
+      ended()
+    }
   }
 
   async facts(): Promise<VmHostFacts> {
@@ -236,7 +267,24 @@ export class VmHosts {
   /** Each node's facts request still out, shared by the listings that wait on it. */
   private readonly asking = new Map<string, Promise<VmHostFacts | undefined>>()
 
+  /** How many requests that change a node's VMs or setup are out, by node. */
+  private readonly working = new Map<string, number>()
+
   constructor(private readonly options: VmHostsOptions) {}
+
+  /** Whether a node is making, changing or removing a VM, or setting itself up to. */
+  busy(fingerprint: string): boolean {
+    return this.working.has(fingerprint)
+  }
+
+  private begin(fingerprint: string): () => void {
+    this.working.set(fingerprint, (this.working.get(fingerprint) ?? 0) + 1)
+    return () => {
+      const left = this.working.get(fingerprint)! - 1
+      if (left === 0) this.working.delete(fingerprint)
+      else this.working.set(fingerprint, left)
+    }
+  }
 
   /** A node that hosts VMs, with its name and last reported facts. */
   private hostingNode(node: {
@@ -278,6 +326,10 @@ export class VmHosts {
       fingerprint,
       () => this.options.nodes.link(fingerprint),
       () => this.facts(fingerprint),
+      {
+        held: () => this.options.held?.(fingerprint) === true,
+        begin: () => this.begin(fingerprint),
+      },
     )
   }
 

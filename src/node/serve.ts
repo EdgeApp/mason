@@ -2,7 +2,7 @@ import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { RequestListener, Server } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import type { Socket } from 'node:net'
-import { hostname, networkInterfaces } from 'node:os'
+import { hostname, networkInterfaces, userInfo } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Duplex } from 'node:stream'
@@ -58,6 +58,13 @@ import { createPublicKey, type KeyObject } from 'node:crypto'
 import type { Server as HttpsServer } from 'node:https'
 import { Link, streamDuplex, type MethodTable } from '../link/link.js'
 import { Pairing, serveNodeLinks, type NodeLinks } from '../link/nodeSide.js'
+import {
+  hostSystem,
+  ownHome,
+  reinstallCommand,
+  updaterObstacle,
+  updateObstacle,
+} from './service.js'
 import { requestUpdate } from './update.js'
 import { memoryPair } from '../link/wire.js'
 import {
@@ -173,8 +180,12 @@ export interface NodeOptions {
   /** Methods a worker or host accepts from its master. */
   nodeMethods?: MethodTable
   heartbeatMs?: number
-  /** Whether a file exists, for the updater unit `--install` writes (tests). */
-  updaterExists?: (file: string) => boolean
+  /** The options an installed service of this command line has, for the command that installs it again. */
+  serviceArgs?: string[]
+  /** The program this node runs as, when it is an installed release's. */
+  serviceProgram?: { words: string[]; onPath: boolean }
+  /** Whether the node has an updater, in place of the files `--install` writes (tests). */
+  updaterExists?: () => boolean
   redialBaseMs?: number
   /** Master internals for tests: GitHub API origin, branch heads, repository remotes, pass interval. */
   masterOptions?: Pick<
@@ -454,6 +465,15 @@ function boundPort(server: Server): number {
   if (address == null || typeof address === 'string')
     throw new Error('Listener has no port')
   return address.port
+}
+
+/** This process's account, or undefined for a user ID with no name (a container's). */
+function userName(): string | undefined {
+  try {
+    return userInfo().username
+  } catch {
+    return undefined
+  }
 }
 
 /** Starts a node: takes the data directory, then serves its roles. */
@@ -1185,10 +1205,34 @@ export async function startNode(
           testDevicesNode.clear()
         },
         onUpdate: (version) => {
+          const program = options.serviceProgram
           const requested = requestUpdate(dir, options.role, version, {
+            unable: () =>
+              program == null
+                ? undefined
+                : updateObstacle(program.words, ownHome()),
+            command: () =>
+              reinstallCommand({
+                role: options.role,
+                user: userName(),
+                data: path.resolve(dir),
+                serviceArgs: options.serviceArgs ?? [],
+                ...(program == null || program.onPath
+                  ? {}
+                  : { program: program.words }),
+              }),
+            obstacle: () =>
+              program == null
+                ? undefined
+                : updaterObstacle(
+                    options.role,
+                    program.words,
+                    ownHome(),
+                    hostSystem(),
+                  ),
             ...(options.updaterExists == null
               ? {}
-              : { exists: options.updaterExists }),
+              : { updater: options.updaterExists }),
           })
           log(
             `The master asked for ${requested.requested}; the updater installs it`,
