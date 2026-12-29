@@ -67,6 +67,9 @@ type fakeView struct {
 	lost     int           // metrics this high are taken and never answered
 	undrawn  bool          // a capture waits for a frame that never comes
 	stopped  bool          // the browser answers nothing
+	unheard  string        // the next call of this method does nothing and is never answered
+	behind   int           // the next metrics are never answered, and reach the page this many reads later
+	coming   *fakeMetrics  // those metrics, until then
 	state    string        // the window's, "" for normal
 	moved    int           // how often the window was resized
 	looks    int           // the taps asked for, also with a context that is over
@@ -132,6 +135,10 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 	if f.stopped {
 		return f.unanswered(ctx)
 	}
+	if method == f.unheard {
+		f.unheard = ""
+		return f.unanswered(ctx)
+	}
 	switch method {
 	case "Page.createIsolatedWorld":
 		return []byte(`{"executionContextId":7}`), nil
@@ -147,6 +154,12 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 			return answer(f.still == pageSize{})
 		}
 		f.calls = append(f.calls, "read")
+		if f.coming != nil {
+			if f.behind--; f.behind == 0 {
+				f.hold(f.coming)
+				f.last, f.coming = f.coming, nil
+			}
+		}
 		if f.reads != nil {
 			select {
 			case f.reads <- struct{}{}:
@@ -222,6 +235,10 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 		f.calls = append(f.calls, fmt.Sprintf("set %dx%d r%g m%t", m.W, m.H, m.Ratio, m.Mobile))
 		if f.refuse != nil {
 			return nil, f.refuse
+		}
+		if f.behind > 0 && f.coming == nil {
+			f.coming = &m
+			return f.unanswered(ctx)
 		}
 		if f.busy = f.busy || m.W == f.lateW; f.busy {
 			f.pending = &m
@@ -738,6 +755,53 @@ func TestFollowForStep_SettlesBeforeALeave(t *testing.T) {
 	d.followForStep(&flow.OpenLinkStep{})
 	wantCalls(t, f, "set 1440x900 r1 mfalse")
 	wantView(t, d, 1440, 900)
+}
+
+// A page that was let go has the session's own viewport before a step leaves
+// it, also when the short limit ends while the page is being given it.
+func TestFollowForStep_FinishesALetGoBeforeALeave(t *testing.T) {
+	for _, method := range []string{"Emulation.clearDeviceMetricsOverride", "Emulation.setDeviceMetricsOverride"} {
+		t.Run(method, func(t *testing.T) {
+			// The first follow must get as far as method on a loaded machine too.
+			shortReads(t, 10*time.Second, time.Second)
+			f := chromeWindow()
+			d := viewDriver(t, f, phone)
+			f.other(&fakeMetrics{W: 1440, H: 900, Ratio: 1})
+			f.other(nil)
+			f.with(func() { f.unheard = method })
+			d.followForStep(&flow.OpenLinkStep{})
+			f.with(func() {
+				if f.unheard != "" {
+					t.Error("the page was not let go")
+				}
+				if f.force == nil || f.force.W != 390 || f.force.H != 844 {
+					t.Errorf("the page is left with %+v", f.force)
+				}
+			})
+			wantView(t, d, 390, 844)
+		})
+	}
+}
+
+// The session's own size, sent without an answer, may reach the page only while
+// the next follow finds out whose the size is. It is still the session's own.
+func TestFollowForStep_ASizeThatArrivesLateIsOwn(t *testing.T) {
+	shortReads(t, 10*time.Second, time.Second)
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.other(&fakeMetrics{W: 1440, H: 900, Ratio: 1})
+	f.other(nil)
+	f.with(func() { f.behind = 2 })
+	d.followForStep(&flow.OpenLinkStep{})
+	f.with(func() {
+		if f.coming != nil || f.behind != 0 {
+			t.Error("the size did not arrive late")
+		}
+	})
+	if tab := d.tabs[d.page.TargetID]; tab.adopted || tab.unsure || tab.sent == nil || tab.sent.viewport != phone {
+		t.Errorf("the tab holds %+v, adopted=%t unsure=%t", tab.sent, tab.adopted, tab.unsure)
+	}
+	wantView(t, d, 390, 844)
 }
 
 // A page with a dialog open is not read.

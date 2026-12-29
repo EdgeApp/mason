@@ -101,7 +101,19 @@ var (
 	// errUnsettled is a follow whose limit was too short to tell whose the
 	// page's new size is. The view has that size; the next follow settles it.
 	errUnsettled = errors.New("the page's size has just changed")
+	// errUnfinished is a follow whose limit ended while it gave the page a size.
+	// The page may be left at its window's; the next follow finishes it.
+	errUnfinished = errors.New("the page was not given its size in time")
 )
+
+// unfinished is err, from giving a page a size, as errUnfinished when ctx's
+// limit ended it.
+func unfinished(ctx context.Context, err error) error {
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", errUnfinished, err)
+	}
+	return err
+}
 
 // viewport is a page's size in CSS pixels, with its pixel ratio (0 is the
 // browser's own) and whether it has a mobile layout.
@@ -948,14 +960,10 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 		r = now // yet another client's size is over the frontend's
 	} else if tab.ofFrontend() {
 		d.setView(page, r.size(), r.points)
-		return d.release(ctx, page, tab)
+		return unfinished(ctx, d.release(ctx, page, tab))
 	}
-	// The page may have taken a send that was not answered: the size is then this
-	// session's, and no other client's.
-	if t := tab.tried; tab.unsure && tab.refused == nil && !t.adopted && (&tabView{sent: t.sent, woken: tab.woken}).asSent(r) {
-		if err := tab.send(ctx, page, *t.sent, false); err != nil {
-			return err
-		}
+	if _, err := tab.tookTried(ctx, page, r); err != nil {
+		return err
 	}
 	by := heldByUs
 	switch {
@@ -971,6 +979,14 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 		return err
 	}
 	if by == heldByOther {
+		// Such a send may also have reached the page only now.
+		if own, err := tab.tookTried(ctx, page, r); err != nil {
+			return err
+		} else if own {
+			by = heldByUs
+		}
+	}
+	if by == heldByOther {
 		return tab.send(ctx, page, r.asRead(tab.isMobile(r)), true)
 	}
 	if by == heldByUs && (!tab.sized || tab.adopted || tab.sent.viewport == d.own) {
@@ -979,9 +995,20 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	// The page was let go, or the own viewport changed while another tab was
 	// current.
 	if by == released {
-		return d.release(ctx, page, tab)
+		return unfinished(ctx, d.release(ctx, page, tab))
 	}
-	return d.giveOwn(ctx, page, tab)
+	return unfinished(ctx, d.giveOwn(ctx, page, tab))
+}
+
+// tookTried reports whether the page, read as r, took a send of this session's
+// that was not answered: the size is then this session's, and no other
+// client's. It is sent again, for the answer. followMu is held.
+func (tab *tabView) tookTried(ctx context.Context, page *rod.Page, r viewReading) (bool, error) {
+	t := tab.tried
+	if !tab.unsure || tab.refused != nil || t.adopted || !(&tabView{sent: t.sent, woken: tab.woken}).asSent(r) {
+		return false, nil
+	}
+	return true, tab.send(ctx, page, *t.sent, false)
 }
 
 // ofFrontend reports whether a tab holds a DevTools frontend's metrics.
@@ -1175,7 +1202,8 @@ const (
 	// followLeaving is a step that leaves the page: a read within
 	// leaveReadWait, so the new document loads at the right size, and one
 	// more after the step when that one was missed. A page that answers, and
-	// whose size has just changed, is followed within viewportReadWait.
+	// whose size has just changed or was not given back in time, is followed
+	// within viewportReadWait.
 	followLeaving
 	// followTab is a step that changes the current tab, and follows the
 	// one it made current itself, within leaveReadWait.
@@ -1255,7 +1283,7 @@ func (d *Driver) followForStep(step flow.Step) (after func(*core.CommandResult))
 		d.follow(d.pageOf(step), viewportReadWait)
 	case followLeaving:
 		err := d.tryFollow(d.page, leaveReadWait)
-		if errors.Is(err, errUnsettled) {
+		if errors.Is(err, errUnsettled) || errors.Is(err, errUnfinished) {
 			err = d.tryFollow(d.page, viewportReadWait)
 		}
 		if err != nil {
