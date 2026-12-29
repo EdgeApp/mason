@@ -91,7 +91,7 @@ func newFakeControl(t *testing.T, reply string) *fakeControl {
 			}
 			line, _ := bufio.NewReader(conn).ReadString('\n')
 			f.mu.Lock()
-			f.lines = append(f.lines, strings.TrimSpace(line))
+			f.lines = append(f.lines, withoutVersion(line))
 			f.mu.Unlock()
 			fmt.Fprint(conn, reply)
 			conn.Close()

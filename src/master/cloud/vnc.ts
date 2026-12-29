@@ -111,7 +111,7 @@ export function serveVnc(
       pool = decodeURIComponent(match[1]!)
       machine = decodeURIComponent(match[2]!)
     } catch {
-      refuseUpgrade(socket, 404, 'Not found')
+      refuseUpgrade(socket, 404, 'No machine has that ID')
       return
     }
     void vncCaller(

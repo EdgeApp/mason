@@ -182,7 +182,7 @@ func released(evs []daemon.Event, reason string) []daemon.Event {
 // never show the secret, and DELETE puts everything back.
 func TestDeviceFarm_AdminRoutes(t *testing.T) {
 	fakeDeviceFarm(t)
-	e := startEngine(t, nil, "")
+	e := startEngine(t, func(o *Options) { o.MasonVersion = "2.18.0" }, "")
 	e.ready()
 	before := func(when string) {
 		t.Helper()
@@ -211,6 +211,9 @@ func TestDeviceFarm_AdminRoutes(t *testing.T) {
 		}
 	}
 	before("before a push")
+	if a := e.admin("POST", "/v1/cloud/devicefarm/budget", nil); a.message() != "no route for POST /v1/cloud/devicefarm/budget (this node runs Mason 2.18.0)" {
+		t.Fatalf("a route it does not have: %+v", a)
+	}
 	// Each bad field is refused, named.
 	for _, c := range []struct {
 		field string

@@ -275,6 +275,21 @@ describe('Host web API: node and session', function () {
       })
       assert.equal(bad.status, 426, route)
     }
+    // The master lacks the route, so its answer names the master.
+    const authorization = `Bearer ${
+      c.master.master!.keys.create(localOperator, {
+        role: 'developer',
+        name: 'missing route probe',
+      }).token
+    }`
+    const missing = await b.send('GET', '/api/v2/example?x=1', {
+      headers: { authorization, [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+    })
+    assert.equal(missing.status, 404)
+    assert.deepEqual(missing.json, {
+      error: `This master runs Mason ${version} and has no GET /api/v2/example, which mason ${major + 1}.0.0 asked for. Update this master.`,
+      version,
+    })
     // Waiting for its master, it still judges the CLI.
     const server = hostApp({ role: 'host', testEndpoints: false }).listen(
       0,

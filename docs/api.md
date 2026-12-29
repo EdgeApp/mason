@@ -306,6 +306,34 @@ A request without the header (a browser, curl, an older client) is not a
 CLI's, and is unchanged. The host forwards the header with the request, so
 the master's own rule also judges what the host passed.
 
+**A call the node does not have.** The CLI may call a route that this node's
+Mason does not have. The 404 then names both versions, which side to update,
+and the node's version as `version`:
+
+```json
+{
+  "error": "This master runs Mason 2.18.0 and has no GET /api/v2/example, which mason 2.11.1 asked for. Run `mason update`.",
+  "version": "2.18.0"
+}
+```
+
+For a CLI newer than the node, the last sentence is `Update this master.`
+(`host`); with the same version there is none. A worker lacks most calls at
+every version, so its last sentence is always `A worker serves only calls
+about itself; ask a master or a host.` A refused WebSocket
+upgrade has the sentence as its text. A request with no CLI version is
+answered `{"error": "Not found"}`. The control socket answers an unknown
+command with `Unknown control command "example": this master runs Mason
+2.18.0; the client is mason 2.11.1`, and the device engine names both in its
+own error ([test-devices](#test-devices)).
+
+A node on Mason 2.17 or earlier names no version. The `mason` CLI and
+`@edge.app/mason` add both to the message they report, reading the node's from
+`GET /api/v2/node`: `Not found (https://mason.example:9300 runs Mason 2.13.2;
+this mason CLI is 2.18.0)`. Through a host the master is the node that lacks the
+call, so the host names its master's version: `Not found (this master runs Mason
+2.13.2; mason is 2.18.0)`.
+
 ### Roles and permissions
 
 Every account and key has one of four roles. Each role includes the ones
@@ -3538,7 +3566,7 @@ envelope. Bodies stream both ways with no limit of the node's own, so
 `GET /api/v2/test-devices/devices/<id>/stream` (a `video/mp4` stream)
 reach the client as the engine writes them, and a client that disconnects
 ends the engine's request. The caller's `Authorization`, cookies and
-Mason's own headers stop at the node; the engine is told who the caller is
+Mason's own headers stop at the node, except `X-Mason-Cli-Version`; the engine is told who the caller is
 (`account:<id>` or `key:<id>`, its role and its `testDevices.*`
 permissions) in a header the node signs, and treats every caller as
 remote: it reads no path on the node's computer, never stops, and runs a

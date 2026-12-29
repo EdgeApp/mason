@@ -188,7 +188,8 @@ export function accountsApi(
   router.use(['/api/v2/people', '/api/v2/groups'], body, auth)
   const id = (value: unknown): number => {
     const out = Number(value)
-    if (!Number.isSafeInteger(out) || out < 1) throw new NotFound('Not found')
+    if (!Number.isSafeInteger(out) || out < 1)
+      throw new NotFound('No person or group has that ID')
     return out
   }
   router.get(

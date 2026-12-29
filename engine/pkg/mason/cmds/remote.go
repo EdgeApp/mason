@@ -49,7 +49,7 @@ func open(env Env, ep client.Endpoint) (*remote, error) {
 	r := &remote{ep: ep}
 	var err error
 	if !ep.HTTPS() {
-		r.ctl, err = client.NewControl(ep.Data)
+		r.ctl, err = client.NewControl(ep.Data, env.Version)
 		return r, err
 	}
 	if ep.Key == "" {
@@ -100,7 +100,7 @@ func controlOn(env Env, a *args, command, role string) (*client.Control, error) 
 	if err != nil {
 		return nil, err
 	}
-	return client.NewControl(dir)
+	return client.NewControl(dir, env.Version)
 }
 
 // call runs one request: the control command over the socket, else the

@@ -17,7 +17,7 @@ import {
   isRunAction,
   isRunRead,
 } from '../master/forward.js'
-import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
+import { CLI_VERSION_HEADER, cliVersionOf } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 
 /**
@@ -41,15 +41,21 @@ export function sessionRequestProven(
   return sameOrigin && typeof proof === 'string' && sameSecret(proof, csrf)
 }
 
+/** A released master's whole answer to a route it does not have. */
+const BARE_NOT_FOUND = Buffer.from('{"error":"Not found"}')
+
 /**
  * Reads the forwarded response: a JSON header line, then the body. With
  * `hold`, the whole answer waits for it once the master has answered: the
- * host first catches up with what the request changed.
+ * host first catches up with what the request changed. A master of Mason
+ * 2.17 or earlier answers a call it lacks with `Not found` alone; `missing`,
+ * when given, is the message in its place.
  */
 async function relay(
   stream: Stream,
   res: Response,
   hold?: () => Promise<void>,
+  missing?: string,
 ): Promise<void> {
   let header: Buffer | undefined = Buffer.alloc(0)
   const held: Buffer[] = []
@@ -62,11 +68,13 @@ async function relay(
     if (meta!.disposition != null)
       res.set('Content-Disposition', meta!.disposition)
   }
+  const waits = (): boolean =>
+    hold != null || (missing != null && meta?.status === 404)
   await new Promise<void>((resolve, reject) => {
     stream.on('data', (chunk: Buffer) => {
       if (header == null) {
-        if (hold == null) res.write(chunk)
-        else held.push(chunk)
+        if (waits()) held.push(chunk)
+        else res.write(chunk)
         return
       }
       header = Buffer.concat([header, chunk])
@@ -81,7 +89,7 @@ async function relay(
       meta = JSON.parse(header.subarray(0, end).toString()) as typeof meta
       const rest = header.subarray(end + 1)
       header = undefined
-      if (hold != null) {
+      if (waits()) {
         if (rest.length > 0) held.push(rest)
         return
       }
@@ -96,10 +104,16 @@ async function relay(
       reject(new Error(reason))
     })
   })
-  if (hold != null && meta != null) {
-    if (meta.status < 300) await hold().catch(() => undefined)
+  if (meta != null && waits()) {
+    if (hold != null && meta.status < 300) await hold().catch(() => undefined)
     start()
-    for (const chunk of held) res.write(chunk)
+    if (
+      missing != null &&
+      meta.status === 404 &&
+      Buffer.concat(held).equals(BARE_NOT_FOUND)
+    )
+      res.write(JSON.stringify({ error: missing }))
+    else for (const chunk of held) res.write(chunk)
   }
   res.end()
 }
@@ -189,6 +203,8 @@ export function forwardRoutes(host: HostRuntime): Router {
         }
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
         const cliVersion = req.get(CLI_VERSION_HEADER)
+        const client = cliVersionOf(req)
+        const running = link.peer?.version
         const stream = link.openStream('api.forward', {
           method: req.method,
           path: req.originalUrl,
@@ -217,6 +233,9 @@ export function forwardRoutes(host: HostRuntime): Router {
                   await host.catchUp()
                 }
               : undefined,
+            client == null || running == null
+              ? undefined
+              : `Not found (this master runs Mason ${running}; mason is ${client})`,
           )
         } catch (error) {
           if (!res.headersSent)

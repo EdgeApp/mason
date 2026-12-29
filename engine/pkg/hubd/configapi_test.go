@@ -432,7 +432,7 @@ func TestConfigAPI_NotMountedWithNoConfigAPI(t *testing.T) {
 	before := configFileBytes(t, path)
 	for _, c := range []*daemon.Client{env.local, env.remote} {
 		for _, test := range []struct{ method, path, body string }{{"GET", "", ""}, {"PUT", "/mock-2", `{"description": "x"}`}, {"DELETE", "/mock-1", ""}} {
-			if b := configRequest(t, c, test.method, test.path, test.body, 404); !bytes.Contains(b, []byte("this engine has no config API")) {
+			if b := configRequest(t, c, test.method, test.path, test.body, 404); !bytes.Contains(b, []byte("this engine has no config API ("+test.method+" /v1/config/devices"+test.path+")")) || bytes.Contains(b, []byte("no route for")) {
 				t.Fatalf("%s %s: %s", test.method, test.path, b)
 			}
 		}

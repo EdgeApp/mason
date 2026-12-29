@@ -160,7 +160,7 @@ export function serveReach(
     try {
       id = decodeURIComponent(match[1]!)
     } catch {
-      refuseUpgrade(socket, 404, 'Not found')
+      refuseUpgrade(socket, 404, 'No machine has that ID')
       return
     }
     const token = bearer(req.headers.authorization)

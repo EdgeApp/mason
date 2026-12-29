@@ -166,7 +166,7 @@ export interface NodeOptions {
   webOrigin?: string
   newKey?: boolean
   testEndpoints?: boolean
-  /** Tests: the version the web listener answers and judges CLIs by, in place of this release's. */
+  /** Tests: the version the web listener answers, in place of this release's. */
   webVersion?: string
   /** Methods the master accepts from each peer role (later milestones add them). */
   masterMethods?: (role: 'worker' | 'host') => MethodTable
@@ -917,6 +917,10 @@ export async function startNode(
       if (accept != null) {
         const live = serveLive(server, accept, {
           others: liveOthers(master != null),
+          node: {
+            role: options.role,
+            version: options.webVersion ?? version,
+          },
         })
         cleanup.push(() => live.close())
       }
@@ -1388,11 +1392,11 @@ export async function startNode(
             },
           }),
     }
-    const control = await serveControl(dir, {
-      status,
-      ...nodeHandlers,
-      ...handlers,
-    })
+    const control = await serveControl(
+      dir,
+      { status, ...nodeHandlers, ...handlers },
+      { role: options.role, version },
+    )
     cleanup.push(() => control.close())
 
     log(`Mason ${version} ${coWorker ? 'master with a worker' : options.role}`)

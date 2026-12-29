@@ -14,6 +14,7 @@ import {
   type BrowserSet,
   type LeaseWait,
 } from '../shared/api/testDevices.js'
+import { CLI_VERSION_HEADER, cliVersionOf } from '../shared/cliVersion.js'
 import type { EngineStatus } from './engine.js'
 import { clientAddress } from '../master/forward.js'
 import {
@@ -203,13 +204,16 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ])
 
-/** The client's credentials and Mason's own headers, which stop at the proxy. */
+/**
+ * The client's credentials and Mason's own headers, which stop at the
+ * proxy. The CLI's version goes on once it has been read (`engineHeaders`).
+ */
 const STRIPPED = new Set([
   'host',
   'authorization',
   'cookie',
   PRINCIPAL_HEADER,
-  'x-mason-cli-version',
+  CLI_VERSION_HEADER.toLowerCase(),
   'x-mason-csrf',
 ])
 
@@ -338,6 +342,19 @@ function endToEnd(
     )
       out[name] = value
   return out
+}
+
+/**
+ * The headers of a client's request that go to the engine. The CLI's
+ * version is among them when it reads as one, so the node that lacks a
+ * call can name it.
+ */
+function engineHeaders(req: express.Request): OutgoingHttpHeaders {
+  const cli = cliVersionOf(req)
+  return {
+    ...endToEnd(req.headers, STRIPPED),
+    ...(cli == null ? {} : { [CLI_VERSION_HEADER.toLowerCase()]: cli }),
+  }
 }
 
 /** The actor's principal subject: `account:<id>` or `key:<id>`, nothing else. */
@@ -509,7 +526,7 @@ function stream(
     body?: Buffer
   },
 ): void {
-  const headers = endToEnd(req.headers, STRIPPED)
+  const headers = engineHeaders(req)
   headers[PRINCIPAL_HEADER] = principalFor(to.key, to.engine, to.caller, to.now)
   // A body with no length is framed again for the engine: Node chunks a
   // GET or DELETE body only when told to, and would otherwise write its
@@ -574,7 +591,7 @@ async function leaseBody(
   },
 ): Promise<void> {
   const path = '/v1' + req.url
-  const headers = endToEnd(req.headers, STRIPPED)
+  const headers = engineHeaders(req)
   // The first try is the client's own request: as a streamed one, it has
   // no time limit (an `attach` lease can take minutes), and a client that
   // leaves during it ends the engine's request. A waiter's later tries

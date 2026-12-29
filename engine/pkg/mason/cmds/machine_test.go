@@ -115,7 +115,8 @@ func newMachinesAPI(t *testing.T, exchanges ...exchange) *machinesAPI {
 			m.answers[key] = queue[1:]
 		}
 		m.mu.Unlock()
-		if r.Header.Get("Authorization") != "Bearer test-key" {
+		// A master tells anyone what it runs.
+		if r.URL.Path != "/api/v2/node" && r.Header.Get("Authorization") != "Bearer test-key" {
 			w.WriteHeader(401)
 			fmt.Fprint(w, `{"error":"Unauthorized"}`)
 			return
@@ -834,10 +835,19 @@ func TestMachineKeep(t *testing.T) {
 	path := rec.Show.Path + "/keep"
 	run := func(status int, answer json.RawMessage, flags ...string) (string, error) {
 		t.Helper()
-		m := newMachinesAPI(t, exchange{Method: "POST", Path: path, Status: status, Answer: answer})
+		m := newMachinesAPI(t, exchange{Method: "POST", Path: path, Status: status, Answer: answer},
+			exchange{Method: "GET", Path: "/api/v2/node", Status: 200, Answer: json.RawMessage(`{"role":"master","version":"2.17.0"}`)})
 		out, _, err := runMachine(machineEnv(t), append(append([]string{"machine", "keep", "tm-abcdefghij"}, flags...), m.args()...)...)
-		if got := strings.Join(m.seen(), " "); got != "POST "+path {
-			t.Errorf("requests = %v", got)
+		// Only a master without keep is asked for its version.
+		want := "POST " + path
+		if string(answer) == `{"error":"Not found"}` {
+			want += " GET /api/v2/node"
+		}
+		if got := strings.Join(m.seen(), " "); got != want {
+			t.Errorf("requests = %v, want %v", got, want)
+		}
+		if err != nil {
+			err = cli.Exit(strings.ReplaceAll(err.Error(), m.URL, "ORIGIN"), exitCode(err))
 		}
 		return out, err
 	}
@@ -854,7 +864,7 @@ func TestMachineKeep(t *testing.T) {
 		answer, want string
 	}{
 		{404, `{"error":"No test machine tm-abcdefghij"}`, "HTTP 404: No test machine tm-abcdefghij"},
-		{404, `{"error":"Not found"}`, "this master does not have keep: it is older than this mason, and destroys no machine for being idle"},
+		{404, `{"error":"Not found"}`, "this master does not have keep: it is older than this mason, and destroys no machine for being idle (ORIGIN runs Mason 2.17.0; this mason CLI is 1.2.2)"},
 		{403, `{"error":"Forbidden"}`, "HTTP 403: Forbidden"},
 		{409, `{"error":"Test machine tm-abcdefghij is destroyed"}`, "HTTP 409: Test machine tm-abcdefghij is destroyed"},
 		{200, `[]`, "the test machine answer is not the JSON expected: json: cannot unmarshal array into Go value of type cmds.testMachine"},

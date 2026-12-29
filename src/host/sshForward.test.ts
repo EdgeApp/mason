@@ -374,7 +374,10 @@ describe('The host’s SSH WebSocket over ssh.forward', function () {
       heartbeatMs: 0,
       methods: {},
     }).openStream('ssh.forward', { machine: 7 })
-    await assert.rejects(stream.collect(), /^Error: 404 Not found$/)
+    await assert.rejects(
+      stream.collect(),
+      /^Error: 404 No test machine has that name$/,
+    )
     assert.equal(r.records.starts.length, 0)
   })
 

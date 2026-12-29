@@ -468,6 +468,42 @@ describe('Master web API: node and session', function () {
       426,
     )
   })
+
+  it('tells a mason CLI both versions for a route it does not have, and anyone else Not found', async () => {
+    const [major] = version.split('.').map(Number) as [number]
+    const newer = `${major + 1}.0.0`
+    const authorization = `Bearer ${
+      master().keys.create(localOperator, {
+        role: 'developer',
+        name: 'missing route probe',
+      }).token
+    }`
+    const missing = await request(
+      c.master,
+      'POST',
+      '/api/v2/example/route?secret=1',
+      { authorization, [CLI_VERSION_HEADER]: newer },
+    )
+    assert.equal(missing.status, 404)
+    assert.deepEqual(missing.json, {
+      error: `This master runs Mason ${version} and has no POST /api/v2/example/route, which mason ${newer} asked for. Update this master.`,
+      version,
+    })
+    const plain = await request(c.master, 'GET', '/api/v2/example', {
+      authorization,
+    })
+    assert.equal(plain.status, 404)
+    assert.deepEqual(plain.json, { error: 'Not found' })
+    // A path the test-devices proxy hides stays hidden.
+    const hidden = await request(
+      c.master,
+      'GET',
+      '/api/v2/test-devices/config/devices',
+      { authorization, [CLI_VERSION_HEADER]: newer },
+    )
+    assert.equal(hidden.status, 404)
+    assert.deepEqual(hidden.json, { error: 'Not found' })
+  })
 })
 
 describe('Master web API: the audit log through the master’s app', function () {

@@ -107,6 +107,8 @@ var newDeviceFarmProvider = func(o devicefarm.Options) (cloudprov.RemoteProvider
 // deviceFarm serves the routes for one engine.
 type deviceFarm struct {
 	mesh *hub.Mesh
+	// masonVersion is the node's, which a route it lacks is refused with.
+	masonVersion string
 	// srv is set once the daemon exists (newServer).
 	srv *daemon.Server
 
@@ -114,7 +116,9 @@ type deviceFarm struct {
 	cur *DeviceFarmBody
 }
 
-func newDeviceFarm(mesh *hub.Mesh) *deviceFarm { return &deviceFarm{mesh: mesh} }
+func newDeviceFarm(mesh *hub.Mesh, masonVersion string) *deviceFarm {
+	return &deviceFarm{mesh: mesh, masonVersion: masonVersion}
+}
 
 func (d *deviceFarm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
@@ -136,7 +140,7 @@ func (d *deviceFarm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "%s", daemon.NoRouteMessage(r.Method, r.URL.Path)))
+	daemon.WriteError(w, daemon.MissingCall(r, d.masonVersion, daemon.NoRouteMessage(r.Method, r.URL.Path)))
 }
 
 // decode reads a JSON body of at most 64 KB into v.

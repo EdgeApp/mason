@@ -108,12 +108,23 @@ func controlNode(t *testing.T, status string) (dir string, commands *[]string) {
 				return
 			}
 			line, _ := bufio.NewReader(conn).ReadString('\n')
-			seen = append(seen, strings.TrimSpace(line))
+			seen = append(seen, withoutVersion(line))
 			fmt.Fprintf(conn, `{"ok":true,"result":%s}`, status)
 			conn.Close()
 		}
 	}()
 	return d, &seen
+}
+
+// withoutVersion is a control request's line without the CLI's version,
+// which every request ends with; one without it is marked.
+func withoutVersion(line string) string {
+	line = strings.TrimSpace(line)
+	rest, ok := strings.CutSuffix(line, `,"version":"1.2.2"}`)
+	if !ok {
+		return "no CLI version: " + line
+	}
+	return rest + "}"
 }
 
 func TestAPIWithURL(t *testing.T) {

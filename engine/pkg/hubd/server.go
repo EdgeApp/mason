@@ -154,10 +154,11 @@ func noPrepareRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 // noConfigAPI answers every /v1/config/devices request on a hub with
-// NoConfigAPI: 404, as a route it does not have.
+// NoConfigAPI: 404. The cause is its configuration, not its version, so the
+// message does not open as a missing route's, which clients add versions to.
 func noConfigAPI(w http.ResponseWriter, r *http.Request) {
-	e := daemon.Errorf(daemon.CodeUsage, "%s: this engine has no config API; its devices are configured on the Mason master",
-		daemon.NoRouteMessage(r.Method, r.URL.Path))
+	e := daemon.Errorf(daemon.CodeUsage, "this engine has no config API (%s %s): its devices are configured on the Mason master",
+		r.Method, r.URL.Path)
 	w.Header().Set(daemon.HeaderErrorCode, string(e.Code))
 	daemon.WriteJSON(w, http.StatusNotFound, daemon.FailureEnvelope(e))
 }

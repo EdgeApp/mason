@@ -145,7 +145,7 @@ export function serveSsh(
     try {
       machine = decodeURIComponent(match[1]!)
     } catch {
-      refuseUpgrade(socket, 404, 'Not found')
+      refuseUpgrade(socket, 404, 'No test machine has that name')
       return
     }
     const caller = sshCaller(
@@ -203,7 +203,7 @@ export function acceptForwardedSsh(
     Record<keyof ForwardedSsh, unknown>
   >
   if (typeof machine !== 'string' || machine === '') {
-    stream.abort('404 Not found')
+    stream.abort('404 No test machine has that name')
     return
   }
   const caller = sshCaller(

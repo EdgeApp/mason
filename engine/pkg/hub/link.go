@@ -91,6 +91,9 @@ type Link struct {
 	// device too. Both are set before the link is registered, never after.
 	forward         bool
 	forwardToDevice bool
+	// masonVersion is the Mason version a cluster peer's hello named. Set
+	// as forward is.
+	masonVersion string
 	// sentCloud is the cloud list this hub last sent the peer (in its
 	// hello or a cloud frame). cloudMu orders those sends (Mesh.syncCloud).
 	cloudMu   sync.Mutex
