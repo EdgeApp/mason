@@ -71,7 +71,9 @@ import { EventEmitter } from 'node:events'
 import { createConnection, createServer as createSocketServer } from 'node:net'
 import {
   compareSemver,
+  copyAnew,
   installTarball,
+  renewRelease,
   releasePlatform,
   runningInstall,
   serviceProgram,
@@ -352,6 +354,22 @@ function appleDouble(tarball: string): string[] {
   return names.filter((name) => /(^|\/)\._/.test(name))
 }
 
+/** What another account cannot read (or enter), or can change, in a directory, itself included. */
+const unreadable = (dir: string): string[] =>
+  [
+    dir,
+    ...readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((name) =>
+      path.join(dir, name),
+    ),
+  ].filter((file) => {
+    const stat = lstatSync(file)
+    const wanted = stat.isDirectory() ? 0o055 : 0o044
+    return (
+      !stat.isSymbolicLink() &&
+      (stat.mode & 0o077 & (wanted | 0o022)) !== wanted
+    )
+  })
+
 describe('Releases, install.sh and updates', function () {
   this.timeout(300000)
   let work: string
@@ -486,6 +504,8 @@ describe('Releases, install.sh and updates', function () {
       'mason-2.99.1/drivers/ios/runner.txt',
       'mason-2.99.1/node/bin/node',
       'mason-2.99.1/lib/cli.js',
+      // For mason update and a host's updater, however it is installed.
+      'mason-2.99.1/release/install.sh',
       // The web app: its shell, theme boot script and fonts.
       'mason-2.99.1/lib/web/bundles/index.html',
       'mason-2.99.1/lib/web/bundles/theme-boot.js',
@@ -547,6 +567,20 @@ describe('Releases, install.sh and updates', function () {
     assert(
       !list.includes('node_modules/argon2/build/'),
       'no argon2 compiled for the building computer',
+    )
+    // Root follows a release's links when it checks who can change its files:
+    // none leads to the directory it was built in.
+    const links = execFileSync(
+      'tar',
+      ['-tvzf', path.join(out, tarballName('2.99.1', 'linux-x64'))],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    )
+      .split('\n')
+      .filter((entry) => entry.startsWith('l'))
+    assert(links.some((entry) => entry.includes('/node_modules/.bin/')))
+    assert.deepEqual(
+      links.filter((entry) => entry.includes(' -> /')),
+      [],
     )
     assert.deepEqual(
       appleDouble(path.join(out, tarballName('2.99.1', 'linux-x64'))),
@@ -1129,6 +1163,8 @@ describe('Releases, install.sh and updates', function () {
         named?: boolean
         body?: string
         linked?: boolean
+        /** Built under umask 002: the group can write its files. */
+        shared?: boolean
       } = {},
     ): Promise<{
       file: string
@@ -1150,6 +1186,9 @@ describe('Releases, install.sh and updates', function () {
       } else printing(path.join(top, 'node', 'bin', 'node'), options.body)
       if (options.named !== false)
         writeFileSync(path.join(top, 'node-version'), `${node}\n`)
+      mkdirSync(path.join(top, 'release'))
+      writeFileSync(path.join(top, 'release', 'install.sh'), 'exit 0\n')
+      if (options.shared === true) execFileSync('chmod', ['-R', 'g+w,o+w', top])
       const file = path.join(source, `mason-${version}.tar.gz`)
       execFileSync('tar', ['-czf', file, '-C', source, `mason-${version}`])
       return {
@@ -1170,15 +1209,18 @@ describe('Releases, install.sh and updates', function () {
       )
     }
 
-    it("U7.2 installTarball under umask 077 (a pool VM's first boot) leaves the shared node/ readable by the service's user", async () => {
-      const prefix = fixturePrefix()
+    it("U7.2 installTarball and renewRelease under umask 077 (a pool VM's first boot) leave all they install readable by the service's user", async () => {
+      const top = fixturePrefix()
+      const prefix = path.join(top, 'opt', 'mason')
       const before = process.umask(0o077)
       try {
         await install(prefix, await tarball('2.99.1'))
+        assert.deepEqual(unreadable(path.join(top, 'opt')), [])
+        await renewRelease(prefix, { changeable: () => undefined })
+        assert.deepEqual(unreadable(path.join(top, 'opt')), [])
       } finally {
         process.umask(before)
       }
-      assert.equal(statSync(path.join(prefix, 'node')).mode & 0o777, 0o755)
     })
 
     it('U7.2–U7.5 installTarball moves the runtime to node/<v>, links releases with the same one, leaves a different one, and adds a new version beside', async () => {
@@ -1238,6 +1280,300 @@ describe('Releases, install.sh and updates', function () {
       )
       assert.equal(launch(prefix), `${prefix}/node/v24.23.0/bin/node`)
       assert.equal(statSync(shared).ino, inode)
+    })
+
+    it('U15 installTarball as root replaces a release, and a shared runtime, that another account can change', async () => {
+      const prefix = fixturePrefix()
+      const release = await tarball('2.99.1')
+      await install(prefix, release)
+      const program = path.join(prefix, '2.99.1', 'bin', 'masond')
+      const node = path.join(prefix, 'node', runtime, 'bin', 'node')
+      const inodes = (): number[] =>
+        [program, node].map((file) => statSync(file).ino)
+      const first = inodes()
+      await install(prefix, release)
+      assert.deepEqual(inodes(), first, 'installed already')
+      // The files are this account's, which is not root.
+      const euid = process.geteuid
+      process.geteuid = (): number => 0
+      try {
+        await install(prefix, release)
+      } finally {
+        process.geteuid = euid
+      }
+      const again = inodes()
+      assert.notEqual(again[0], first[0])
+      assert.notEqual(again[1], first[1])
+      assert.equal(launch(prefix), `${prefix}/node/${runtime}/bin/node`)
+    })
+
+    it('U15 renewRelease unpacks the current release again from the tarball it keeps, unless that is not root’s or not the one installed', async () => {
+      const prefix = fixturePrefix()
+      const release = await tarball('2.99.1')
+      await install(prefix, release)
+      const dest = path.join(prefix, '2.99.1')
+      const kept = path.join(dest, 'release')
+      // As the worker of Mason 2.17 or earlier left it.
+      rmSync(kept, { recursive: true })
+      await assert.rejects(
+        renewRelease(prefix, { changeable: () => undefined }),
+        /has no tarball/,
+      )
+      mkdirSync(kept)
+      const file = path.join(kept, `mason-2.99.1-${here}.tar.gz`)
+      cpSync(release.file, file)
+      writeFileSync(path.join(kept, 'install.sh'), 'exit 0\n')
+      const masond = path.join(dest, 'bin', 'masond')
+      const shipped = readFileSync(masond, 'utf8')
+      writeFileSync(masond, 'changed')
+      const node = path.join(prefix, 'node', runtime, 'bin', 'node')
+      const inode = statSync(node).ino
+      // As this account the tarball is not root's.
+      await assert.rejects(renewRelease(prefix), /user \d+ can change/)
+      await renewRelease(prefix, {
+        changeable: ([first]) =>
+          first === path.join(prefix, 'node', runtime)
+            ? { file: first, uid: 501 }
+            : undefined,
+      })
+      assert.equal(readFileSync(masond, 'utf8'), shipped)
+      assert.notEqual(statSync(node).ino, inode)
+      assert.deepEqual(readdirSync(kept).sort(), [
+        'install.sh',
+        `mason-2.99.1-${here}.tar.gz`,
+      ])
+      assert.equal(launch(prefix), node)
+      assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.1')
+      assert.deepEqual(
+        readdirSync(prefix).filter((name) => name.includes('partial')),
+        [],
+      )
+      writeFileSync(file, 'another')
+      await assert.rejects(
+        renewRelease(prefix, { changeable: () => undefined }),
+        /is not the release that was installed/,
+      )
+      await assert.rejects(renewRelease(root()), /has no current release/)
+    })
+
+    it('U15 renewRelease leaves the current link that an update repointed while it worked', async () => {
+      const prefix = fixturePrefix()
+      await install(prefix, await tarball('2.99.2'))
+      await install(prefix, await tarball('2.99.1'))
+      const current = path.join(prefix, 'current')
+      const link = (): number => lstatSync(current).ino
+      const first = link()
+      await renewRelease(prefix, { changeable: () => undefined })
+      assert.equal(readlinkSync(current), '2.99.1')
+      assert.notEqual(link(), first, 'made anew, so that it is root’s')
+      await renewRelease(prefix, {
+        changeable: ([asked]) => {
+          // The last thing it asks about, once the release is unpacked.
+          if (asked === path.join(prefix, 'node', runtime)) {
+            rmSync(current)
+            symlinkSync('2.99.2', current)
+          }
+          return undefined
+        },
+      })
+      assert.equal(readlinkSync(current), '2.99.2')
+    })
+
+    it('U15 copies a tarball into a new file that no other account can read, and only from a regular file', async () => {
+      const dir = root()
+      const from = path.join(dir, 'from')
+      const to = path.join(dir, 'to')
+      writeFileSync(from, 'release', { mode: 0o644 })
+      await copyAnew(from, to)
+      assert.equal(readFileSync(to, 'utf8'), 'release')
+      assert.equal(statSync(to).mode & 0o777, 0o600)
+      await assert.rejects(copyAnew(from, to), /EEXIST/)
+      const link = path.join(dir, 'link')
+      symlinkSync(from, link)
+      const fifo = path.join(dir, 'fifo')
+      execFileSync('mkfifo', [fifo])
+      const other = path.join(dir, 'other')
+      await assert.rejects(copyAnew(link, other), /ELOOP/)
+      await assert.rejects(copyAnew(fifo, other), /is not a regular file/)
+      await assert.rejects(copyAnew(dir, other), /is not a regular file/)
+      assert(!existsSync(other))
+    })
+
+    it('U15 installTarball keeps the tarball, its sums and install.sh in release/, and leaves no file others can write', async () => {
+      const prefix = fixturePrefix()
+      const release = await tarball('2.99.1', { shared: true })
+      chmodSync(release.file, 0o600)
+      await install(prefix, release)
+      const dest = path.join(prefix, '2.99.1')
+      const kept = path.join(dest, 'release')
+      const name = `mason-2.99.1-${here}.tar.gz`
+      assert.equal(sha256(path.join(kept, name)), release.manifest.sha256)
+      assert.equal(statSync(path.join(kept, name)).mode & 0o777, 0o644)
+      assert.equal(
+        readFileSync(path.join(kept, 'SHA256SUMS'), 'utf8'),
+        `${release.manifest.sha256}  ${name}\n${sha256(path.join(kept, 'install.sh'))}  install.sh\n`,
+      )
+      const writable = (dir: string): string[] =>
+        readdirSync(dir, { recursive: true, encoding: 'utf8' })
+          .map((file) => path.join(dir, file))
+          .filter((file) => {
+            const stat = lstatSync(file)
+            return !stat.isSymbolicLink() && (stat.mode & 0o022) !== 0
+          })
+      assert.deepEqual(writable(dest), [])
+      assert.deepEqual(writable(path.join(prefix, 'node')), [])
+      // One that lacks release/ gets it; one that has it is left as it is.
+      const inode = (): number => statSync(path.join(dest, 'bin')).ino
+      const first = inode()
+      await install(prefix, release)
+      assert.equal(inode(), first)
+      rmSync(kept, { recursive: true })
+      await install(prefix, release)
+      assert(existsSync(path.join(kept, 'install.sh')))
+      await assert.rejects(
+        installTarball(
+          release.file,
+          { prefix, bindir: path.join(prefix, 'bin') },
+          { ...release.manifest, platform: '../x' },
+        ),
+        /Invalid release platform/,
+      )
+    })
+
+    it('U9.13 a release that a master offers never takes the place of a later one, also one installed while it unpacks', async () => {
+      const prefix = fixturePrefix()
+      const current = path.join(prefix, 'current')
+      const offer = async (
+        release: Awaited<ReturnType<typeof tarball>>,
+        foreign: (dir: string) => boolean = () => false,
+      ): Promise<string> =>
+        await installTarball(
+          release.file,
+          { prefix, bindir: path.join(prefix, 'bin') },
+          release.manifest,
+          { offered: true, foreign },
+        )
+      await install(prefix, await tarball('2.99.1'))
+      const second = await tarball('2.99.2')
+      const dest = path.join(prefix, '2.99.2')
+      assert.equal(await offer(second), dest)
+      assert.equal(readlinkSync(current), '2.99.2')
+      // Another install makes 2.99.4 current while 2.99.3 unpacks.
+      assert.equal(
+        await offer(await tarball('2.99.3'), (dir) => {
+          if (dir === path.join(prefix, 'node', runtime)) {
+            cpSync(dest, path.join(prefix, '2.99.4'), {
+              recursive: true,
+              verbatimSymlinks: true,
+            })
+            rmSync(current)
+            symlinkSync('2.99.4', current)
+            // It is being installed again: away for a moment.
+            const away = path.join(prefix, 'away')
+            renameSync(path.join(prefix, '2.99.4'), away)
+            setTimeout(() => {
+              renameSync(away, path.join(prefix, '2.99.4'))
+            }, 300)
+          }
+          return false
+        }),
+        path.join(prefix, '2.99.4'),
+      )
+      assert.equal(readlinkSync(current), '2.99.4')
+      const inode = statSync(dest).ino
+      assert.equal(await offer(second), path.join(prefix, '2.99.4'))
+      assert.equal(readlinkSync(current), '2.99.4')
+      assert.equal(statSync(dest).ino, inode)
+      // A later one that is missing, or there in part, is not installed.
+      for (const lost of ['lib', '.']) {
+        rmSync(current)
+        symlinkSync('2.99.4', current)
+        rmSync(path.join(prefix, '2.99.4', lost), {
+          recursive: true,
+          force: true,
+        })
+        assert.equal(await offer(second), dest)
+        assert.equal(readlinkSync(current), '2.99.2')
+      }
+      // Nor does an offer that waits for one overlook the next that is installed.
+      rmSync(current)
+      symlinkSync('2.99.4', current)
+      cpSync(dest, path.join(prefix, '2.99.5'), {
+        recursive: true,
+        verbatimSymlinks: true,
+      })
+      let away = false
+      assert.equal(
+        await offer(second, (dir) => {
+          // Asked between its two looks: 2.99.5 comes during the second.
+          if (dir === dest && !away) {
+            away = true
+            setTimeout(() => {
+              rmSync(current)
+              symlinkSync('2.99.5', current)
+            }, 300)
+          }
+          return false
+        }),
+        path.join(prefix, '2.99.5'),
+      )
+      assert.equal(readlinkSync(current), '2.99.5')
+      for (const installed of ['3.0.0', '1.9.0']) {
+        rmSync(current)
+        symlinkSync(installed, current)
+        await assert.rejects(
+          offer(second),
+          new RegExp(`2\\.99\\.2 is another major version than ${installed}`),
+        )
+        assert.equal(readlinkSync(current), installed)
+      }
+    })
+
+    it('U15 installs that run at the same time leave one whole release and nothing half made', async () => {
+      const prefix = fixturePrefix()
+      const release = await tarball('2.99.1')
+      const next = await tarball('2.99.2')
+      for (const foreign of [
+        (): boolean => false,
+        // Root that replaces files of another account: each install does.
+        (): boolean => true,
+      ])
+        await Promise.all(
+          [release, release, release, next].map(
+            async (each) =>
+              await installTarball(
+                each.file,
+                { prefix, bindir: path.join(prefix, 'bin') },
+                each.manifest,
+                { foreign },
+              ),
+          ),
+        )
+      await Promise.all([
+        renewRelease(prefix, { changeable: () => undefined }),
+        renewRelease(prefix, { changeable: () => undefined }),
+      ])
+      for (const version of ['2.99.1', '2.99.2']) {
+        const dest = path.join(prefix, version)
+        assert.deepEqual(readdirSync(dest).sort(), [
+          '.sha256',
+          'bin',
+          'lib',
+          'node',
+          'node-version',
+          'release',
+        ])
+        assert.equal(
+          readlinkSync(path.join(dest, 'node')),
+          `../node/${runtime}`,
+        )
+      }
+      assert.equal(launch(prefix), `${prefix}/node/${runtime}/bin/node`)
+      assert.deepEqual(readdirSync(path.join(prefix, 'node')), [runtime])
+      assert.deepEqual(
+        readdirSync(prefix).filter((name) => name.includes('partial')),
+        [],
+      )
     })
 
     it('U7.7 installTarball never moves the runtime of a release without node-version, nor one whose node/ is a link', async () => {
@@ -1430,6 +1766,402 @@ describe('Releases, install.sh and updates', function () {
         ),
       )
       assert(!lstatSync(path.join(other, '2.99.1', 'node')).isSymbolicLink())
+    })
+
+    it('U15 as root, unpacks files as root’s and installs again a release and a runtime that another account can change', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      // Root, as far as the script can tell; what it installs is this account's.
+      const tools = path.join(home, 'tools')
+      mkdirSync(tools)
+      const log = path.join(home, 'tar.log')
+      writeFileSync(path.join(tools, 'id'), '#!/bin/sh\necho 0\n', {
+        mode: 0o755,
+      })
+      writeFileSync(
+        path.join(tools, 'tar'),
+        `#!/bin/sh\necho "$*" >> '${log}'\nexec /usr/bin/env -i PATH=/usr/bin:/bin tar "$@"\n`,
+        { mode: 0o755 },
+      )
+      const env = { MASON_PREFIX: prefix, MASON_BIN: path.join(home, 'bin') }
+      const first = await bash(['--version', '2.99.1'], env, home)
+      assert.equal(first.status, 0, first.out)
+      const masond = path.join(prefix, '2.99.1', 'bin', 'masond')
+      const node = path.join(prefix, 'node', 'v24.22.0', 'bin', 'node')
+      const shipped = readFileSync(masond, 'utf8')
+      const inode = statSync(node).ino
+      writeFileSync(masond, 'changed')
+      // Without root the installer owns the files, and leaves them.
+      const same = await bash(['--version', '2.99.1'], env, home)
+      assert.match(same.out, /already installed/)
+      assert.equal(readFileSync(masond, 'utf8'), 'changed')
+      const again = await bash(
+        ['--version', '2.99.1'],
+        { ...env, PATH: `${tools}:/usr/bin:/bin:/usr/sbin:/sbin` },
+        home,
+      )
+      assert.equal(again.status, 0, again.out)
+      assert.match(again.out, /Installed Mason 2\.99\.1 in/)
+      assert.equal(readFileSync(masond, 'utf8'), shipped)
+      assert.notEqual(statSync(node).ino, inode)
+      assert.match(readFileSync(log, 'utf8'), /-xzf .* --no-same-owner/)
+    })
+
+    it('U15 links again when another installer put its link there in between', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const bin = path.join(home, 'bin')
+      const tools = path.join(home, 'tools')
+      mkdirSync(tools)
+      const log = path.join(home, 'ln.log')
+      // ln removes the old link, then finds the other installer's: once a link.
+      writeFileSync(
+        path.join(tools, 'ln'),
+        `#!/bin/sh
+[ "$1" = -sfn ] || exec /bin/ln "$@"
+touch '${log}'
+if ! grep -qxF "$3" '${log}'; then
+  echo "$3" >> '${log}'
+  /bin/ln "$@"
+  echo "ln: $3: File exists" >&2
+  exit 1
+fi
+[ -z "$BROKEN" ] || { echo "ln: $3: Permission denied" >&2; exit 1; }
+exec /bin/ln "$@"
+`,
+        { mode: 0o755 },
+      )
+      const env = {
+        MASON_PREFIX: prefix,
+        MASON_BIN: bin,
+        PATH: `${tools}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      }
+      const done = await bash(['--version', '2.99.1'], env, home)
+      assert.equal(done.status, 0, done.out)
+      assert.doesNotMatch(done.out, /File exists/)
+      assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [
+        path.join(prefix, 'current'),
+        path.join(bin, 'mason'),
+        path.join(bin, 'masond'),
+      ])
+      assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.1')
+      assert.equal(
+        readlinkSync(path.join(bin, 'masond')),
+        path.join(prefix, 'current', 'bin', 'masond'),
+      )
+      // One that cannot be made at all ends the installer, with ln's reason.
+      const broken = await bash(
+        ['--version', '2.99.1'],
+        { ...env, BROKEN: '1' },
+        home,
+      )
+      assert.equal(broken.status, 1, broken.out)
+      assert.match(
+        broken.out,
+        /install\.sh: could not link .*current: ln: .*Permission denied/,
+      )
+    })
+
+    it('U15 keeps its own files when another installer puts a directory there in between and takes it away again', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const tools = path.join(home, 'tools')
+      mkdirSync(tools)
+      // Before the move into $PLACE another installer's directory is there, and
+      // right after it that is moved away, with all in it: once.
+      writeFileSync(
+        path.join(tools, 'mv'),
+        `#!/bin/sh
+to=$2
+[ ! -d "$2" ] || to=$2/\${1##*/}
+if [ "$to" = "$PLACE" ] && [ ! -e "$PLACE" ] && [ ! -e "$PLACE.taken" ]; then
+  mkdir "$PLACE"
+  : > "$PLACE/other"
+  /bin/mv "$@"
+  status=$?
+  /bin/mv "$PLACE" "$PLACE.taken"
+  exit $status
+fi
+exec /bin/mv "$@"
+`,
+        { mode: 0o755 },
+      )
+      const dest = path.join(prefix, '2.99.1')
+      const shared = path.join(prefix, 'node', 'v24.22.0')
+      for (const place of [shared, dest]) {
+        const { status, out } = await bash(
+          ['--version', '2.99.1'],
+          {
+            MASON_PREFIX: prefix,
+            MASON_BIN: path.join(home, 'bin'),
+            PATH: `${tools}:/usr/bin:/bin:/usr/sbin:/sbin`,
+            PLACE: place,
+          },
+          home,
+        )
+        assert.equal(status, 0, out)
+        assert.deepEqual(readdirSync(`${place}.taken`), ['other'])
+        assert(existsSync(path.join(shared, 'bin', 'node')))
+        assert(existsSync(path.join(dest, 'bin', 'masond')))
+        assert.deepEqual(
+          readdirSync(prefix).filter((name) => name.includes('partial')),
+          [],
+        )
+        rmSync(prefix, { recursive: true })
+      }
+    })
+
+    it('U15 under umask 077, leaves all it installs readable by the service’s user', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const opt = path.join(home, 'opt')
+      const before = process.umask(0o077)
+      try {
+        const done = await bash(
+          ['--version', '2.99.1'],
+          {
+            MASON_PREFIX: path.join(opt, 'mason'),
+            MASON_BIN: path.join(opt, 'bin'),
+          },
+          home,
+        )
+        assert.equal(done.status, 0, done.out)
+      } finally {
+        process.umask(before)
+      }
+      assert.deepEqual(unreadable(opt), [])
+    })
+
+    it('U15 fails, and changes nothing, when the release or the runtime there cannot be replaced', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const tools = path.join(home, 'tools')
+      mkdirSync(tools)
+      // A directory that cannot be renamed, as one with an immutable flag.
+      writeFileSync(
+        path.join(tools, 'mv'),
+        '#!/bin/sh\n[ "$1" != "$STUCK" ] || exit 1\nexec /bin/mv "$@"\n',
+        { mode: 0o755 },
+      )
+      const attempt = async (
+        stuck: string,
+      ): Promise<{ status: number; out: string }> =>
+        await bash(
+          ['--version', '2.99.2'],
+          {
+            MASON_PREFIX: prefix,
+            MASON_BIN: path.join(home, 'bin'),
+            PATH: `${tools}:/usr/bin:/bin:/usr/sbin:/sbin`,
+            STUCK: stuck,
+          },
+          home,
+        )
+      const kept = (dir: string): void => {
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(path.join(dir, 'old'), 'old')
+      }
+      mkdirSync(prefix)
+      symlinkSync('2.99.1', path.join(prefix, 'current'))
+      const dest = path.join(prefix, '2.99.2')
+      const shared = path.join(prefix, 'node', 'v24.22.0')
+      for (const [stuck, message] of [
+        [shared, /could not replace the Node\.js runtime in /],
+        [dest, /could not replace the release in /],
+      ] as const) {
+        kept(stuck)
+        const { status, out } = await attempt(stuck)
+        assert.equal(status, 1, out)
+        assert.match(out, message)
+        assert.doesNotMatch(out, /Installed Mason/)
+        assert.deepEqual(readdirSync(stuck), ['old'])
+        assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.1')
+        assert.deepEqual(
+          readdirSync(prefix).filter((name) => name.includes('partial')),
+          [],
+        )
+        rmSync(stuck, { recursive: true })
+      }
+    })
+
+    it('U15 puts back the release or the runtime it moved aside when it ends before the new one is in its place', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const tools = path.join(home, 'tools')
+      mkdirSync(tools)
+      // The move of the new directory into $PLACE does not happen: it fails,
+      // or the installer is interrupted there. The next move there does.
+      writeFileSync(
+        path.join(tools, 'mv'),
+        `#!/bin/sh
+to=$2
+[ ! -d "$2" ] || to=$2/\${1##*/}
+if [ "$to" = "$PLACE" ] && [ ! -e "$PLACE" ] && [ ! -e "$PLACE.ended" ]; then
+  : > "$PLACE.ended"
+  [ "$ENDS" = fails ] || kill -s "$ENDS" $PPID
+  [ "$ENDS" != INT ] || kill -s INT $$
+  exit 1
+fi
+[ "$BACK" != stuck ] || [ "$to" != "$PLACE" ] || exit 1
+exec /bin/mv "$@"
+`,
+        { mode: 0o755 },
+      )
+      // Deleting the half-made release fails when told to.
+      writeFileSync(
+        path.join(tools, 'rm'),
+        `#!/bin/sh
+case "$BACK $*" in "undeleted "*.partial) exit 1 ;; esac
+exec /bin/rm "$@"
+`,
+        { mode: 0o755 },
+      )
+      const attempt = async (
+        place: string,
+        ends: string,
+        back = '',
+      ): Promise<{ status: number; out: string }> =>
+        await bash(
+          ['--version', '2.99.2'],
+          {
+            MASON_PREFIX: prefix,
+            MASON_BIN: path.join(home, 'bin'),
+            PATH: `${tools}:/usr/bin:/bin:/usr/sbin:/sbin`,
+            PLACE: place,
+            ENDS: ends,
+            BACK: back,
+          },
+          home,
+        )
+      const partials = (): string[] =>
+        readdirSync(prefix).filter((name) => name.includes('partial'))
+      mkdirSync(prefix)
+      symlinkSync('2.99.1', path.join(prefix, 'current'))
+      const dest = path.join(prefix, '2.99.2')
+      const shared = path.join(prefix, 'node', 'v24.22.0')
+      for (const place of [shared, dest])
+        for (const ends of ['fails', 'TERM', 'INT']) {
+          mkdirSync(place, { recursive: true })
+          writeFileSync(path.join(place, 'old'), 'old')
+          const { status, out } = await attempt(place, ends)
+          assert.notEqual(status, 0, out)
+          assert(existsSync(`${place}.ended`), `${place} ${ends}: ${out}`)
+          assert.doesNotMatch(out, /Installed Mason/)
+          assert.deepEqual(readdirSync(place), ['old'], `${ends}: ${out}`)
+          assert.equal(readlinkSync(path.join(prefix, 'current')), '2.99.1')
+          assert.deepEqual(partials(), [])
+          assert.deepEqual(readdirSync(path.join(home, 'tmp')), [])
+          rmSync(place, { recursive: true })
+          rmSync(`${place}.ended`)
+        }
+      // Nor does it matter to them that what it unpacked cannot be deleted.
+      for (const place of [shared, dest]) {
+        rmSync(place, { recursive: true, force: true })
+        mkdirSync(place, { recursive: true })
+        writeFileSync(path.join(place, 'old'), 'old')
+        const { status, out } = await attempt(place, 'fails', 'undeleted')
+        assert.notEqual(status, 0, out)
+        assert(existsSync(`${place}.ended`), out)
+        assert.deepEqual(readdirSync(place), ['old'], out)
+        assert.deepEqual(readdirSync(path.join(home, 'tmp')), [])
+        for (const name of partials())
+          rmSync(path.join(prefix, name), { recursive: true })
+        rmSync(place, { recursive: true })
+        rmSync(`${place}.ended`)
+      }
+      // One that cannot be put back is kept, and it says where.
+      mkdirSync(dest)
+      writeFileSync(path.join(dest, 'old'), 'old')
+      const { status, out } = await attempt(dest, 'fails', 'stuck')
+      assert.equal(status, 1, out)
+      const [aside, ...others] = partials()
+      assert.deepEqual(others, [])
+      assert(
+        out.includes(`could not put ${dest} back; it is in ${prefix}/${aside}`),
+      )
+      assert.deepEqual(readdirSync(path.join(prefix, aside!)), ['old'])
+    })
+
+    it('U15 installers that run at the same time leave one whole release, and files only their owner writes', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const env = { MASON_PREFIX: prefix, MASON_BIN: path.join(home, 'bin') }
+      const before = process.umask(0o002)
+      try {
+        const file = path.join(
+          releases['2.99.1']!,
+          tarballName('2.99.1', here as never),
+        )
+        // A worker's push beside the updaters: another program's install.
+        const push = async (): Promise<string> => {
+          // Until an install.sh works in the prefix.
+          while (!existsSync(prefix))
+            await new Promise((resolve) => setTimeout(resolve, 5))
+          return await installTarball(
+            file,
+            { prefix, bindir: path.join(home, 'bin') },
+            { version: '2.99.1', platform: here, sha256: sha256(file) },
+            { log: () => undefined },
+          )
+        }
+        const [done] = await Promise.all([
+          Promise.all(
+            [1, 2, 3].map(
+              async () => await bash(['--version', '2.99.1'], env, home),
+            ),
+          ),
+          push(),
+          push(),
+        ])
+        for (const each of done) assert.equal(each.status, 0, each.out)
+      } finally {
+        process.umask(before)
+      }
+      const dest = path.join(prefix, '2.99.1')
+      assert.deepEqual(
+        readdirSync(prefix).filter((name) => name.includes('partial')),
+        [],
+      )
+      assert.deepEqual(
+        readdirSync(dest).filter((name) => name.startsWith('2.99.1')),
+        [],
+      )
+      assert.deepEqual(readdirSync(path.join(prefix, 'node')), ['v24.22.0'])
+      assert.equal(readlinkSync(path.join(dest, 'node')), '../node/v24.22.0')
+      assert(
+        !existsSync(path.join(prefix, 'node', 'v24.22.0', 'node')),
+        'no runtime inside the runtime',
+      )
+      const writable = execFileSync(
+        'find',
+        [
+          path.join(dest, 'bin'),
+          path.join(dest, 'lib'),
+          path.join(prefix, 'node', 'v24.22.0'),
+          '!',
+          '-type',
+          'l',
+          '(',
+          '-perm',
+          '-020',
+          '-o',
+          '-perm',
+          '-002',
+          ')',
+        ],
+        { encoding: 'utf8' },
+      )
+      assert.equal(writable, '')
+      // One whose tarball is gone is installed again.
+      rmSync(path.join(dest, 'release'), { recursive: true })
+      const again = await bash(['--version', '2.99.1'], env, home)
+      assert.match(again.out, /Installed Mason 2\.99\.1 in/)
+      assert(existsSync(path.join(dest, 'release', 'install.sh')))
     })
 
     it('U9.1 installs from the public releases with no token, needs one for a private repository, refuses a mismatch, and has no host install', async () => {
@@ -2733,21 +3465,37 @@ describe('Releases, install.sh and updates', function () {
           path.join(releases['2.99.1']!, tarballName('2.99.1', here as never)),
         ),
       }
+      const offer = {
+        tarball: path.join(
+          releases['2.99.1']!,
+          tarballName('2.99.1', here as never),
+        ),
+        manifest: older,
+      }
       await assert.rejects(
         perform(
           'release.install',
-          {
-            tarball: path.join(
-              releases['2.99.1']!,
-              tarballName('2.99.1', here as never),
-            ),
-            manifest: older,
-            signature: signRelease(older, master.privateKey),
-          },
+          { ...offer, signature: signRelease(older, other.privateKey) },
           ctx,
         ),
-        /older than 2\.99\.2/,
+        /does not verify with the master key/,
       )
+      // A later release is installed: it stays, and both restart into it.
+      assert.deepEqual(
+        await perform(
+          'release.install',
+          { ...offer, signature: signRelease(older, master.privateKey) },
+          ctx,
+        ),
+        { installed: path.join(ctx.paths.prefix, '2.99.2') },
+      )
+      assert.equal(
+        readlinkSync(path.join(ctx.paths.prefix, 'current')),
+        '2.99.2',
+      )
+      assert(!existsSync(path.join(ctx.paths.prefix, '2.99.1')))
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      assert.deepEqual(ctx.restarts, ['worker', 'helper', 'worker', 'helper'])
       const next = { ...manifest, version: '3.0.0' }
       await assert.rejects(
         perform(
@@ -4107,6 +4855,19 @@ describe('Releases, install.sh and updates', function () {
         refused({ install: { kind: 'checkout', appRoot: repo } }),
         /source checkout/,
       )
+      // Another node of this computer installed a release of another major.
+      mkdirSync(path.join(dir, 'next'))
+      symlinkSync('3.0.0', path.join(dir, 'next', 'current'))
+      assert.equal(
+        refused({
+          install: {
+            kind: 'system',
+            appRoot: path.join(dir, 'next', '2.99.1'),
+            prefix: path.join(dir, 'next'),
+          },
+        }),
+        'Release 2.99.2 is another major version than 3.0.0',
+      )
       assert.match(
         refused({ busy: () => true }),
         /A stage, a WebDriverAgent build or work on its VMs is running/,
@@ -4191,6 +4952,65 @@ describe('Releases, install.sh and updates', function () {
           readFileSync(helper.paths.keyFile, 'utf8').trim(),
           spki(master.publicKey),
         )
+        // Another node of this computer has installed a later release: the
+        // worker restarts into that one, which stays.
+        const current = path.join(dir, 'opt', 'current')
+        const later: UpdateContext[] = [
+          base,
+          {
+            ...base,
+            install: {
+              kind: 'user',
+              appRoot: path.join(dir, 'opt', '2.99.1'),
+              prefix: path.join(dir, 'opt'),
+              bindir: path.join(dir, 'bin'),
+            },
+            restart: (): void => {
+              restarted++
+            },
+          },
+        ]
+        cpSync(
+          path.join(dir, 'opt', '2.99.2'),
+          path.join(dir, 'opt', '2.99.3'),
+          { recursive: true, verbatimSymlinks: true },
+        )
+        rmSync(current)
+        symlinkSync('2.99.3', current)
+        for (const [i, context] of later.entries()) {
+          const said: string[] = []
+          stream.written = []
+          const behind = Object.assign(new EventEmitter(), {
+            write: stream.write,
+            end: stream.end,
+            abort: stream.abort,
+          }) as typeof stream
+          const taking = receiveUpdate(
+            behind as never,
+            { manifest, signature },
+            { ...context, log: (line) => said.push(line) },
+          )
+          await new Promise((resolve) => setImmediate(resolve))
+          behind.emit('data', readFileSync(tarball))
+          behind.emit('end')
+          await taking
+          assert.equal(stream.aborted, undefined)
+          assert.deepEqual(
+            JSON.parse(Buffer.concat(stream.written).toString()),
+            { installed: '2.99.3' },
+          )
+          assert.match(said.join(), /^Mason 2\.99\.3 is already installed, /)
+          assert.equal(readlinkSync(current), '2.99.3')
+          const until = Date.now() + 5000
+          while (restarted < 2 + i && Date.now() < until)
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          assert.equal(restarted, 2 + i)
+        }
+        restarted = 1
+        rmSync(current)
+        symlinkSync('2.99.2', current)
+        server.close()
+        server = await serveHelper(base.helperSocket, helper)
         // A tarball that does not match its digest is refused.
         const bad = Object.assign(new EventEmitter(), {
           write: stream.write,

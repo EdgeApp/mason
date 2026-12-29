@@ -70,10 +70,16 @@ fail() { echo "install.sh: $*" >&2; exit 1; }
 [[ -z $role || $user == 0 ]] || fail "a $role service needs root: leave out --user"
 [[ $print_version == 0 || ( -z $role && $uninstall == 0 ) ]] || fail "--print-version installs and uninstalls nothing: leave out the role and uninstall"
 
+# What root installs here every account may read, whatever the umask: the
+# service's user runs it. The service's own files keep the caller's umask.
+own_umask=$(umask)
+[[ $user == 1 ]] || umask 022
+
 # The role's service is installed as root; sudo keeps who ran this in SUDO_USER.
-as_admin() {
+as_admin() (
+  umask "$own_umask"
   if [[ $(id -u) == 0 ]]; then "$@"; else ${MASON_SUDO:-sudo} "$@"; fi
-}
+)
 
 udm=0
 [[ $role != udm-conditioner ]] || udm=1
@@ -178,8 +184,39 @@ if [[ $uninstall == 1 ]]; then
   exit 0
 fi
 
+run() { ${as_root[@]+"${as_root[@]}"} "$@"; }
+# Points link $2 at $1. ln takes the old link away before it makes the new one,
+# so it fails when another installer makes its own in between.
+link() {
+  local tries=0 out
+  until out=$(run ln -sfn "$1" "$2" 2>&1); do
+    [[ $((tries += 1)) -lt 5 ]] || fail "could not link $2: $out"
+  done
+}
 work=$(mktemp -d "${TMPDIR:-/tmp}/mason-install.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# What replace moves aside, and the places it came from.
+partial='' old='' hold='' dest='' shared=''
+# Puts $2 back in $1 when that is empty: the installer ended before what it
+# installs was in its place.
+put_back() {
+  [[ -n $1 && -e $2 && ! -e $1 ]] || return 0
+  run mv "$2" "$1" && return 0
+  echo "install.sh: could not put $1 back; it is in $2" >&2
+  return 1
+}
+cleanup() {
+  local gone=("$partial" "$old" "$hold") dir
+  if [[ -n $partial ]]; then
+    # Both go back before anything is deleted, which takes longer and can fail.
+    put_back "$shared" "$partial/node-replaced" || gone[0]=''
+    put_back "$dest" "$old" || gone[1]=''
+    for dir in "${gone[@]}"; do
+      [[ -z $dir || ! -e $dir ]] || run rm -rf "$dir" || true
+    done
+  fi
+  rm -rf "$work" || true
+}
+trap cleanup EXIT
 
 fetch() { # fetch <url> <file> [curl options…]
   local url=$1 file=$2
@@ -229,46 +266,106 @@ actual=$(sha256_of "$work/$tarball")
 
 # The conditioner keeps its releases beside its certificate, state and env.
 if [[ $udm == 1 ]]; then dest=$prefix/releases/$release; else dest=$prefix/$release; fi
+# Root's services run what root installed, so no other account may change it.
+# An installer of Mason 2.17 or earlier kept the owner the tarball was built
+# with. Prints the first file under the given paths another account can change.
+foreign() {
+  [[ $(id -u) == 0 || ${#as_root[@]} != 0 ]] || return 0
+  find "$@" \( ! -user 0 -o ! -type l \( -perm -020 -o -perm -002 \) \) -print 2>/dev/null | head -1 || true
+}
 # A 1.x release (an older master installing its own version) has only the
-# root mason launcher, which also runs the service.
-if [[ ( -x $dest/$launcher || -x $dest/mason ) && -f $dest/.sha256 && $(cat "$dest/.sha256") == "$actual" ]]; then
+# root mason launcher, which also runs the service. A release that a worker of
+# Mason 2.17 or earlier was sent has no release/ with its tarball.
+installed() {
+  [[ ( -x $dest/$launcher || -x $dest/mason ) && -f $dest/.sha256 && $(cat "$dest/.sha256") == "$actual" ]] || return 1
+  [[ -f $dest/release/$tarball && -z $(foreign "$dest" "$dest/node/") ]]
+}
+# Puts directory $1 in place of $2, which moves to $3 first and then goes.
+# When it ends in between, cleanup puts $2 back.
+# When $2 is still there, because another installer put its own there in
+# between or because it cannot be moved, $1 stays and this returns 1.
+# $1 has the name of $2 before it is moved into its directory: mv then renames
+# it or refuses. Given $2 itself, mv would put $1 inside another installer's
+# directory, which may be gone, with $1, before it is taken out again.
+replace() {
+  local name=${2##*/}
+  run mkdir -p "$hold"
+  run mv "$1" "$hold/$name"
+  if [[ -e $2 ]]; then run mv "$2" "$3" 2>/dev/null || true; fi
+  if LC_ALL=C run mv "$hold/$name" "${2%/*}" 2>"$work/mv" </dev/null; then
+    run rm -rf "$3"
+    return 0
+  fi
+  [[ -e $2 ]] || grep -qE 'not empty|exists' "$work/mv" || fail "could not move $1 to $2: $(cat "$work/mv")"
+  run rm -rf "$3"
+  run mv "$hold/$name" "$1"
+  return 1
+}
+if installed; then
   if [[ $udm == 1 ]]; then echo "The Mason UDM conditioner $release is already installed in $dest"
   else echo "Mason $release is already installed in $dest"; fi
 else
-  ${as_root[@]+"${as_root[@]}"} mkdir -p "$prefix"
-  ${as_root[@]+"${as_root[@]}"} rm -rf "$dest.partial"
-  ${as_root[@]+"${as_root[@]}"} mkdir -p "$dest.partial"
-  ${as_root[@]+"${as_root[@]}"} tar -xzf "$work/$tarball" -C "$dest.partial" --strip-components=1
+  # Directories of this installer's own: another one may install into the same
+  # prefix at the same time, as each host of a computer has its own updater.
+  # No lock is taken, so a crash leaves none; mason update removes old .partial
+  # directories.
+  partial=$dest-$$$RANDOM.partial
+  old=$dest-$$$RANDOM-old.partial
+  hold=$dest-$$$RANDOM-hold.partial
+  run mkdir -p "$prefix"
+  run mkdir -p "$partial"
+  run tar -xzf "$work/$tarball" -C "$partial" --strip-components=1 --no-same-owner
   # The release stays beside the install, so a master here can serve and push it.
-  ${as_root[@]+"${as_root[@]}"} mkdir -p "$dest.partial/release"
-  ${as_root[@]+"${as_root[@]}"} cp "$work/$sums" "$work/$tarball" "$work/install.sh" "$dest.partial/release/"
+  run mkdir -p "$partial/release"
+  run cp "$work/$sums" "$work/$tarball" "$work/install.sh" "$partial/release/"
+  # Whatever the umask and the modes the release was built with, every account
+  # reads its files, and only the owner writes them.
+  run chmod -R go=rX "$partial"
   # Releases that ship the same Node.js share $prefix/node/<its version>, so
   # its path, and a macOS Local Network grant to it, outlasts updates. A
   # different runtime of that version stays where it is, and the release
   # keeps and runs its own node/.
-  node_version=$(cat "$dest.partial/node-version" 2>/dev/null || true)
-  if [[ $node_version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -e $dest.partial/node/bin/node && ! -L $dest.partial/node ]]; then
+  node_version=$(cat "$partial/node-version" 2>/dev/null || true)
+  if [[ $node_version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -e $partial/node/bin/node && ! -L $partial/node ]]; then
     shared=$prefix/node/$node_version
-    if [[ ! -e $shared/bin/node ]]; then
-      ${as_root[@]+"${as_root[@]}"} rm -rf "$shared"
-      ${as_root[@]+"${as_root[@]}"} mkdir -p "$prefix/node"
-      # 755 whatever the umask: the service's user must reach the runtime.
-      ${as_root[@]+"${as_root[@]}"} chmod 755 "$prefix/node"
-      ${as_root[@]+"${as_root[@]}"} mv "$dest.partial/node" "$shared"
-      ${as_root[@]+"${as_root[@]}"} ln -s "../node/$node_version" "$dest.partial/node"
-    elif [[ $(sha256_of "$shared/bin/node") == "$(sha256_of "$dest.partial/node/bin/node")" ]]; then
-      ${as_root[@]+"${as_root[@]}"} rm -rf "$dest.partial/node"
-      ${as_root[@]+"${as_root[@]}"} ln -s "../node/$node_version" "$dest.partial/node"
-    else
-      echo "Node $node_version in $prefix/node differs from this release's: the release runs its own"
-    fi
+    tries=0
+    while :; do
+      # Each try that fails lost to another installer, unless the runtime
+      # there cannot be moved.
+      [[ $((tries += 1)) -le 5 ]] || fail "could not replace the Node.js runtime in $shared"
+      same=0
+      if [[ -e $shared/bin/node && $(sha256_of "$shared/bin/node") == "$(sha256_of "$partial/node/bin/node")" ]]; then same=1; fi
+      if [[ ! -e $shared/bin/node || ( $same == 1 && -n $(foreign "$shared") ) ]]; then
+        run mkdir -p "$prefix/node"
+        # 755 whatever the umask: the service's user must reach the runtime.
+        run chmod 755 "$prefix/node"
+        replace "$partial/node" "$shared" "$partial/node-replaced" || continue
+        run ln -s "../node/$node_version" "$partial/node"
+      elif [[ $same == 1 ]]; then
+        run rm -rf "$partial/node"
+        run ln -s "../node/$node_version" "$partial/node"
+      else
+        echo "Node $node_version in $prefix/node differs from this release's: the release runs its own"
+      fi
+      break
+    done
   fi
-  echo "$actual" | ${as_root[@]+"${as_root[@]}"} tee "$dest.partial/.sha256" >/dev/null
-  ${as_root[@]+"${as_root[@]}"} rm -rf "$dest"
-  ${as_root[@]+"${as_root[@]}"} mv "$dest.partial" "$dest"
+  echo "$actual" | run tee "$partial/.sha256" >/dev/null
+  # Another installer may have put this release there meanwhile: it stays.
+  # A try that fails lost to one, or the release there cannot be moved.
+  tries=0
+  until installed || replace "$partial" "$dest" "$old"; do
+    [[ $((tries += 1)) -lt 5 ]] || fail "could not replace the release in $dest"
+  done
+  run rm -rf "$partial" "$hold"
   if [[ $udm == 1 ]]; then echo "Installed the Mason UDM conditioner $release in $dest"
   elif [[ $cli == 1 ]]; then echo "Installed the Mason CLI $release in $dest"
   else echo "Installed Mason $release in $dest"; fi
+fi
+# The directory of the shared runtimes is root's too.
+if [[ -n $(foreign "$prefix/node" -prune) ]]; then
+  run chown 0 "$prefix/node" 2>/dev/null || true
+  run chmod 755 "$prefix/node"
 fi
 if [[ $udm == 1 ]]; then
   # setup points current at the release only once it compiles, so a failed
@@ -279,7 +376,7 @@ if [[ $udm == 1 ]]; then
 fi
 # Services run $prefix/current/bin/masond (1.x ones $prefix/current/mason,
 # a link to bin/mason), so an update only repoints these links.
-${as_root[@]+"${as_root[@]}"} ln -sfn "$release" "$prefix/current"
+link "$release" "$prefix/current"
 ${as_root[@]+"${as_root[@]}"} mkdir -p "$bindir"
 for program in "${programs[@]}"; do
   if [[ -e $dest/bin/$program ]]; then target=$prefix/current/bin/$program
@@ -291,7 +388,7 @@ for program in "${programs[@]}"; do
     fi
     continue
   fi
-  ${as_root[@]+"${as_root[@]}"} ln -sfn "$target" "$bindir/$program"
+  link "$target" "$bindir/$program"
   echo "Linked $bindir/$program"
 done
 # masond runs the service; in a 1.x release, mason did.
