@@ -443,6 +443,30 @@ describe('The forward session', function () {
     assert.equal(changes.size, 2)
   })
 
+  it('ends a session once its key gains a test-device permission, and for no other', async () => {
+    const holding = (...permissions: Permission[]): Actor => ({
+      role: 'admin',
+      label: 'key:good',
+      keyId: 'good',
+      permissions,
+    })
+    const opened = holding('testDevices.lease')
+    let now = opened
+    const r = await rig(undefined, {
+      keys: { ...keys, actor: () => opened, current: () => now },
+      checkMs: 20,
+    })
+    const { ws } = await upgrade(r.url, { Authorization: 'Bearer good' })
+    let closed = false
+    ws!.once('close', () => (closed = true))
+    now = holding('testDevices.lease', 'runs.request')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(closed, false)
+    now = holding('testDevices.lease', 'testDevices.shell')
+    await until('the session to end', () => closed)
+    await until('the engine side to end', () => r.engine.wss.clients.size === 0)
+  })
+
   it('ends a session whose key was revoked while the engine answered', async () => {
     let now: Actor | undefined = keys.actor({ id: 'good' } as MasterKey)
     const r = await rig(undefined, {

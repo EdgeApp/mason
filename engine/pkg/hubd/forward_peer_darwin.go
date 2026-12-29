@@ -12,7 +12,9 @@ package hubd
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"net/netip"
 	"syscall"
 	"unsafe"
 
@@ -37,6 +39,16 @@ const (
 	soiProtoOff = 24 + 240
 	sockinfoIn  = 1 // SOCKINFO_IN
 	sockinfoTCP = 2 // SOCKINFO_TCP
+	// Offsets in struct in_sockinfo: insi_vflag, whose bits are INI_IPV4
+	// and INI_IPV6, and insi_laddr, an in6_addr or, for an IPv4 socket, an
+	// in4in6_addr with the address in its last four bytes. tcpsi_state
+	// follows the in_sockinfo of a tcp_sockinfo.
+	insiVflagOff  = 24
+	insiLaddrOff  = 48
+	tcpsiStateOff = 80
+	iniIPv4       = 1
+	iniIPv6       = 2
+	tcpsListen    = 1 // TSI_S_LISTEN
 )
 
 type darwinReads struct{}
@@ -81,19 +93,64 @@ func pidSockets(pid int) ([]int32, error) {
 	return out, nil
 }
 
+// pidSocketInfo reads socket fd of pid: its soi_kind and its soi_proto.
+func pidSocketInfo(pid int, fd int32) (kind int32, proto []byte, ok bool) {
+	buf := make([]byte, socketFDInfoSize)
+	n, err := procInfo(procInfoCallPIDFDInfo, pid, procPIDFDSocketInfo, uint64(fd), buf)
+	if err != nil || n < soiProtoOff+tcpsiStateOff+4 {
+		return 0, nil, false
+	}
+	return int32(binary.NativeEndian.Uint32(buf[soiKindOff:])), buf[soiProtoOff:n], true
+}
+
 // pidTCPPorts reads socket fd of pid: its local and remote ports when it
 // is an IP or TCP socket.
 func pidTCPPorts(pid int, fd int32) (lport, fport int, ok bool) {
-	buf := make([]byte, socketFDInfoSize)
-	n, err := procInfo(procInfoCallPIDFDInfo, pid, procPIDFDSocketInfo, uint64(fd), buf)
-	if err != nil || n < soiProtoOff+8 {
+	kind, proto, ok := pidSocketInfo(pid, fd)
+	if !ok || kind != sockinfoIn && kind != sockinfoTCP {
 		return 0, 0, false
 	}
-	kind := int32(binary.NativeEndian.Uint32(buf[soiKindOff:]))
-	if kind != sockinfoIn && kind != sockinfoTCP {
-		return 0, 0, false
+	return netPort(proto[4:]), netPort(proto), true
+}
+
+func (darwinReads) listeners(ctx context.Context, pids []int, port int) ([]listenSocket, error) {
+	var out []listenSocket
+	for _, pid := range pids {
+		fds, err := pidSockets(pid)
+		if err != nil {
+			continue // the process has gone
+		}
+		for _, fd := range fds {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			kind, proto, ok := pidSocketInfo(pid, fd)
+			if !ok || kind != sockinfoTCP {
+				continue
+			}
+			if v4, v6 := loopbackListener(proto, port); v4 || v6 {
+				out = append(out, listenSocket{pid: pid, v4: v4, v6: v6})
+			}
+		}
 	}
-	return netPort(buf[soiProtoOff+4:]), netPort(buf[soiProtoOff:]), true
+	return out, nil
+}
+
+// loopbackListener reads a tcp_sockinfo: whether it listens on port at
+// 127.0.0.1 and at ::1, on every address or on that one.
+func loopbackListener(tcp []byte, port int) (v4, v6 bool) {
+	if binary.NativeEndian.Uint32(tcp[tcpsiStateOff:]) != tcpsListen || netPort(tcp[4:]) != port {
+		return false, false
+	}
+	flags := tcp[insiVflagOff]
+	laddr := netip.AddrFrom16([16]byte(tcp[insiLaddrOff : insiLaddrOff+16]))
+	if flags&iniIPv6 != 0 {
+		// One that takes IPv4 too has both flags.
+		any6 := laddr.IsUnspecified()
+		return any6 && flags&iniIPv4 != 0, any6 || laddr == netip.IPv6Loopback()
+	}
+	a4 := netip.AddrFrom4([4]byte(tcp[insiLaddrOff+12 : insiLaddrOff+16]))
+	return a4.IsUnspecified() || a4 == netip.AddrFrom4([4]byte{127, 0, 0, 1}), false
 }
 
 // netPort is an in_sockinfo port: an int holding the port in network

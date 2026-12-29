@@ -584,6 +584,13 @@ type DeviceInfo struct {
 	// Capabilities, never operator-written.
 	PortForward       bool   `json:"portForward,omitempty"`
 	PortForwardReason string `json:"portForwardReason,omitempty"`
+	// ForwardTargets are the kinds of target a forward toward the device
+	// may name (ForwardTargetTCP and the rest), by the kind of device
+	// alone: a phone with no known address has them too, with PortForward
+	// false. ForwardTargetsReason says why there are none. Set as
+	// PortForward is.
+	ForwardTargets       []string `json:"forwardTargets,omitempty"`
+	ForwardTargetsReason string   `json:"forwardTargetsReason,omitempty"`
 	// Location is where the device is, relative to the caller's computer:
 	// local, mesh or cloud. It is computed per request (location.go).
 	Location string `json:"location,omitempty"`

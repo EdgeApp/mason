@@ -2,19 +2,24 @@ package hubd
 
 // forward.go (Mason's engine): lease-scoped TCP port forwards. A lease
 // granted with require portForward may hold up to maxForwardsPerLease
-// forwards. Each is a listener this node opens where the leased device
-// reaches it (deviceHost:devicePort): every connection the device makes
-// there is carried, as one inner stream of the forward's yamux session
-// (pkg/forward/wire), to the holder's broker, which dials its own loopback
-// port. The node neither parses nor logs the bytes.
+// forwards, in either direction. One toward the agent is a listener this
+// node opens where the leased device reaches it (deviceHost:devicePort):
+// every connection the device makes there is carried, as one inner stream
+// of the forward's yamux session (pkg/forward/wire), to the holder's
+// broker, which dials its own loopback port. One toward the device has no
+// listener here: the broker listens, and opens an inner stream for each
+// connection made to it, which this node connects to the forward's target
+// on the device (forward_dial.go). The node neither parses nor logs the
+// bytes, but for a browser's devtools target, whose endpoint it serves
+// itself (forward_devtools.go).
 //
 // A forward lives inside its lease: every end of the lease, and a hub stop
 // that suspends it, closes the lease's forwards (closeForwards) before
 // anything else of its teardown, outside the lease locks, one goroutine per
 // forward, each ended frame under its 1 s write deadline.
 //
-// Who may connect: a physical phone's listener binds the node's address on
-// the phone's route and accepts only the phone's own address; a
+// Who may connect to a listener here: a physical phone's binds the node's
+// address on the phone's route and accepts only the phone's own address; a
 // simulator's, emulator's or browser's binds loopback and accepts only a
 // connection from the device's own processes (forward_peer.go) or, for a
 // browser, one its lease's network guard made and recorded
@@ -41,6 +46,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/yamux"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/adbsock"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/forward/wire"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -51,6 +57,9 @@ import (
 // configuration: at 6 per lease the default range serves over 160
 // forwarding leases on one node.
 const maxForwardsPerLease = 6
+
+// maxForwardConns is how many connections one forward carries at once.
+const maxForwardConns = 64
 
 // forwardCheckDeadline bounds the check of one accepted connection's
 // owner; a check past it closes the connection.
@@ -78,6 +87,10 @@ type forwardState struct {
 	// routeAddr is the node's address on the route to a physical device's
 	// address.
 	routeAddr func(dev net.IP) (net.IP, error)
+	// adbServer is the adb server's address, and iosDialer a dialer for a
+	// port of an iPhone (forward_dial.go).
+	adbServer func() string
+	iosDialer func(udid string, port uint16) func(ctx context.Context) (net.Conn, error)
 	// sessions are the brokers' forward sessions this engine carries
 	// (forward_session.go).
 	sessions forwardSessions
@@ -98,7 +111,8 @@ func (s *Server) initForwards() {
 		}
 		lo, hi, _ = daemon.ParsePortRange(daemon.DefaultForwardPorts)
 	}
-	s.fwd = forwardState{ports: newPortPool(lo, hi), reads: platformPeerReads(), routeAddr: routeAddr}
+	s.fwd = forwardState{ports: newPortPool(lo, hi), reads: platformPeerReads(), routeAddr: routeAddr,
+		adbServer: adbsock.Server, iosDialer: iosPortDialer}
 }
 
 // routeAddr is this node's address on its route to dev: the source a UDP
@@ -218,15 +232,18 @@ func closeForwards(fs []*forward, reason string) {
 	wg.Wait()
 }
 
-// forward is one port forward: its listener, its accepted connections,
-// and its link to the holder's broker, when attached.
+// forward is one port forward: its listener or its dialer, its
+// connections, and its link to the holder's broker, when attached.
 type forward struct {
 	s                        *Server
 	id, device, lease, label string
-	host                     string // deviceHost
-	port                     int
-	created                  time.Time
-	kind                     forwardKind
+	// to is what a forward toward the device connects to; nil for one
+	// toward the agent, which alone has the fields up to ln.
+	to      *toDevice
+	host    string // deviceHost
+	port    int
+	created time.Time
+	kind    forwardKind
 	// source is a physical device's address when the forward was made:
 	// the only source accepted, until the node holds another for it.
 	source net.IP
@@ -238,8 +255,10 @@ type forward struct {
 
 	mu     sync.Mutex
 	closed bool
-	conns  map[net.Conn]struct{}
-	link   *forwardLink
+	// conns are the connections it carries, each with its heldConn once its
+	// client has ended the sending side (clientEnded), else nil.
+	conns map[net.Conn]*heldConn
+	link  *forwardLink
 }
 
 // forwardLink is a forward's link to the broker: the forward's stream and
@@ -259,8 +278,20 @@ func (f *forward) view() daemon.Forward {
 	f.mu.Lock()
 	attached := f.link != nil
 	f.mu.Unlock()
-	return daemon.Forward{ID: f.id, Device: f.device, DeviceHost: f.host, DevicePort: f.port, Label: f.label,
+	v := daemon.Forward{ID: f.id, Device: f.device, Direction: daemon.ForwardToAgent, DeviceHost: f.host, DevicePort: f.port, Label: f.label,
 		CreatedAt: f.created.UTC().Format(time.RFC3339), Attached: attached}
+	if f.to != nil {
+		v.Direction, v.Target = daemon.ForwardToDevice, f.to.target
+	}
+	return v
+}
+
+// where is what the log calls the forward's end on the device.
+func (f *forward) where() string {
+	if f.to != nil {
+		return "to " + f.to.target
+	}
+	return "at " + net.JoinHostPort(f.host, strconv.Itoa(f.port))
 }
 
 // attach makes stream the forward's link, replacing (and closing) the one
@@ -288,6 +319,9 @@ func (f *forward) attach(stream io.ReadWriteCloser) (*forwardLink, error) {
 		<-sess.CloseChan()
 		f.detach(l)
 	}()
+	if f.to != nil {
+		go f.acceptStreams(l)
+	}
 	return l, nil
 }
 
@@ -329,9 +363,11 @@ func (l *forwardLink) end(reason string) {
 }
 
 // close closes the forward for reason (wire.EndedLease, EndedRemoved):
-// its listener at once, its link with an ended frame, its connections, its
-// guard allow and its port. It returns within about
-// wire.EndedWriteDeadline; a second call does nothing.
+// its listener at once, its connections, its link with an ended frame, its
+// guard allow and its port. One toward the device has neither listener,
+// allow nor port, and its streams stop but stay open until the link closes
+// (towardStream). It returns within about wire.EndedWriteDeadline; a second
+// call does nothing.
 func (f *forward) close(reason string) {
 	f.mu.Lock()
 	if f.closed {
@@ -344,9 +380,17 @@ func (f *forward) close(reason string) {
 	conns := f.conns
 	f.conns = nil
 	f.mu.Unlock()
-	_ = f.ln.Close()
+	if f.to != nil {
+		f.to.end()
+	} else {
+		_ = f.ln.Close()
+	}
 	for c := range conns {
-		wire.Reset(c)
+		if f.to != nil {
+			_ = c.SetDeadline(time.Now())
+		} else {
+			wire.Reset(c)
+		}
 	}
 	if link != nil {
 		link.end(reason)
@@ -354,21 +398,61 @@ func (f *forward) close(reason string) {
 	if f.scope != "" {
 		netguard.RemoveForward(f.scope, f.port)
 	}
-	f.s.fwd.ports.free(f.port)
-	logger.Info("lease %s: forward %s on %s at %s:%d closed (%s)", f.lease, f.id, f.device, f.host, f.port, reason)
+	if f.to == nil {
+		f.s.fwd.ports.free(f.port)
+	}
+	logger.Info("lease %s: forward %s on %s %s closed (%s)", f.lease, f.id, f.device, f.where(), reason)
 }
 
-// track records c until untrack; false once the forward is closed.
-func (f *forward) track(c net.Conn) bool {
+// errForwardClosed is a connection that arrived as its forward closed.
+var errForwardClosed = errors.New("the forward is closed")
+
+// track records c until untrack. It refuses c once the forward is closed
+// (errForwardClosed), and past maxForwardConns, which it logs, unless one
+// whose client may have gone gives up its place (dropEndedLocked).
+func (f *forward) track(c net.Conn) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
-		return false
+		return errForwardClosed
+	}
+	if len(f.conns) >= maxForwardConns && !f.dropEndedLocked() {
+		logger.Info("lease %s: forward %s on %s closed a connection on arrival: it carries %d already", f.lease, f.id, f.device, maxForwardConns)
+		return fmt.Errorf("the forward already carries %d connections", maxForwardConns)
 	}
 	if f.conns == nil {
-		f.conns = map[net.Conn]struct{}{}
+		f.conns = map[net.Conn]*heldConn{}
 	}
-	f.conns[c] = struct{}{}
+	f.conns[c] = nil
+	return nil
+}
+
+// clientEnded notes that the client of c, which h carries, has ended its
+// sending side, or closed: the device is not told, and nothing here can tell
+// which.
+func (f *forward) clientEnded(c net.Conn, h *heldConn) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.conns[c]; ok {
+		f.conns[c] = h
+	}
+}
+
+// dropEndedLocked resets, of the connections whose client has ended its
+// sending side, the one the device has been silent on for longest; false
+// when there is none. f.mu is held.
+func (f *forward) dropEndedLocked() bool {
+	var oldest net.Conn
+	for c, h := range f.conns {
+		if h != nil && (oldest == nil || h.heard.Load() < f.conns[oldest].heard.Load()) {
+			oldest = c
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	wire.Reset(f.conns[oldest])
+	delete(f.conns, oldest)
 	return true
 }
 
@@ -387,9 +471,12 @@ func (f *forward) acceptLoop() {
 		if err != nil {
 			return
 		}
-		if !f.track(c) {
+		if err := f.track(c); err != nil {
 			_ = c.Close()
-			return
+			if errors.Is(err, errForwardClosed) {
+				return
+			}
+			continue
 		}
 		go f.serve(c)
 	}
@@ -557,11 +644,11 @@ func (s *Server) forwardable(d daemon.DeviceInfo) (bool, string) {
 	return true, ""
 }
 
-// forwardRefusal refuses a lease of d that requires portForward when d
-// cannot forward; nil when it can. A phone that has no address while its
-// preparation keeps it from any lease is refused for that, DEVICE_IN_USE:
-// it may forward once prepared.
-func (s *Server) forwardRefusal(d daemon.DeviceInfo) *daemon.Error {
+// toAgentRefusal is why device d cannot carry forwards toward the agent;
+// nil when it can. A phone that has no address while its preparation keeps
+// it from any lease is refused for that, DEVICE_IN_USE: it may forward once
+// prepared.
+func (s *Server) toAgentRefusal(d daemon.DeviceInfo) *daemon.Error {
 	// Asked first: a preparation that ends in between leaves an address.
 	preparing := s.prepRefusal(d.ID)
 	ok, why := s.forwardable(d)
@@ -574,19 +661,37 @@ func (s *Server) forwardRefusal(d daemon.DeviceInfo) *daemon.Error {
 	return forwardIncapable(d.ID, why)
 }
 
-// forwardableOnly is matches without the devices that cannot forward; one
-// that is only being prepared stays, not available.
+// forwardRefusal refuses a lease by id of d that requires portForward when
+// d cannot forward in either direction, or is being prepared. A phone with
+// no known address is leased: forwards toward the device need none.
+func (s *Server) forwardRefusal(d daemon.DeviceInfo) *daemon.Error {
+	e := s.toAgentRefusal(d)
+	if e == nil || e.Code == daemon.CodeDeviceInUse {
+		return e
+	}
+	if targets, _ := forwardTargets(d); len(targets) > 0 {
+		return nil
+	}
+	return e
+}
+
+// forwardableOnly is matches without the devices that cannot carry
+// forwards toward the agent, so that a selector's caller never gets one
+// that lacks either direction; one that is only being prepared stays, not
+// available.
 func (s *Server) forwardableOnly(matches []daemon.DeviceInfo) []daemon.DeviceInfo {
 	return slices.DeleteFunc(matches, func(d daemon.DeviceInfo) bool {
-		e := s.forwardRefusal(d)
+		e := s.toAgentRefusal(d)
 		return e != nil && e.Code != daemon.CodeDeviceInUse
 	})
 }
 
-// annotateForward sets d's portForward and its reason.
+// annotateForward sets d's portForward and forwardTargets and their
+// reasons.
 func (s *Server) annotateForward(d *daemon.DeviceInfo) {
 	ok, why := s.forwardable(*d)
 	d.PortForward, d.PortForwardReason = ok, why
+	d.ForwardTargets, d.ForwardTargetsReason = forwardTargets(*d)
 }
 
 // forwardIncapable is CAPABILITY_UNAVAILABLE for device, which cannot
@@ -705,6 +810,11 @@ func (s *Server) handleCreateForward(w http.ResponseWriter, r *http.Request, e *
 		daemon.WriteError(w, de)
 		return
 	}
+	toDevice, target, de := req.Check()
+	if de != nil {
+		daemon.WriteError(w, de)
+		return
+	}
 	// The request's id, not e.device: a restored emulator lease names the
 	// serial from before the restart.
 	id := r.PathValue("id")
@@ -718,6 +828,17 @@ func (s *Server) handleCreateForward(w http.ResponseWriter, r *http.Request, e *
 	if why := neverForwards(d); why != "" {
 		daemon.WriteError(w, forwardIncapable(d.ID, why))
 		return
+	}
+	if toDevice {
+		if te := targetRefusal(d, target.Kind); te != nil {
+			daemon.WriteError(w, te)
+			return
+		}
+		if fe := devToolsForbidden(r, target.Kind); fe != nil {
+			s.LogForbidden(r, fe)
+			s.refuse(w, r, id, fe)
+			return
+		}
 	}
 	// A slot first: six creations racing on one lease get six.
 	s.leases.mu.Lock()
@@ -734,7 +855,13 @@ func (s *Server) handleCreateForward(w http.ResponseWriter, r *http.Request, e *
 	}
 	e.fwd.creating++
 	s.leases.mu.Unlock()
-	f, fe := s.openForward(r.Context(), d, forwardKindOf(d), e, daemon.LeaseLabel(req.Label))
+	var f *forward
+	var fe *daemon.Error
+	if toDevice {
+		f, fe = s.openToDevice(r.Context(), d, target, req.Target, e, daemon.LeaseLabel(req.Label))
+	} else {
+		f, fe = s.openForward(r.Context(), d, forwardKindOf(d), e, daemon.LeaseLabel(req.Label))
+	}
 	s.leases.mu.Lock()
 	e.fwd.creating--
 	if fe == nil && e.fwd.taken {
@@ -757,12 +884,17 @@ func (s *Server) handleCreateForward(w http.ResponseWriter, r *http.Request, e *
 		daemon.WriteError(w, fe)
 		return
 	}
-	go f.acceptLoop()
-	logger.Info("lease %s: forward %s on %s at %s:%d (bound %s)", e.id, f.id, f.device, f.host, f.port, f.ln.Addr())
+	if f.to != nil {
+		logger.Info("lease %s: forward %s on %s %s", e.id, f.id, f.device, f.where())
+	} else {
+		go f.acceptLoop()
+		logger.Info("lease %s: forward %s on %s %s (bound %s)", e.id, f.id, f.device, f.where(), f.ln.Addr())
+	}
 	daemon.WriteJSON(w, http.StatusOK, daemon.ForwardResult{Envelope: daemon.Envelope{OK: true}, Forward: f.view()})
 }
 
-// openForward binds the listener of a new forward on d under lease e.
+// openForward binds the listener of a new forward toward the agent on d
+// under lease e.
 func (s *Server) openForward(ctx context.Context, d daemon.DeviceInfo, kind forwardKind, e *leaseEntry, label string) (*forward, *daemon.Error) {
 	f := &forward{s: s, id: uuid.New().String(), device: d.ID, lease: e.id, label: label, created: s.leases.now(), kind: kind}
 	bind := "127.0.0.1"
@@ -819,7 +951,11 @@ func (s *Server) handleListForwards(w http.ResponseWriter, r *http.Request, e *l
 		if c := strings.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
 			return c
 		}
-		return a.DevicePort - b.DevicePort
+		// Forwards toward the device have no port.
+		if c := a.DevicePort - b.DevicePort; c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
 	})
 	daemon.WriteJSON(w, http.StatusOK, daemon.ForwardsResult{Envelope: daemon.Envelope{OK: true}, Forwards: out})
 }
@@ -843,12 +979,19 @@ func (s *Server) leaseForward(w http.ResponseWriter, r *http.Request, e *leaseEn
 	return f, true
 }
 
-func (s *Server) handleDeleteForward(w http.ResponseWriter, r *http.Request, e *leaseEntry) {
-	fid := r.PathValue("fid")
+// takeForward takes forward fid off lease e, for the caller to close; nil
+// when e has none by that id.
+func (s *Server) takeForward(e *leaseEntry, fid string) *forward {
 	s.leases.mu.Lock()
+	defer s.leases.mu.Unlock()
 	f := e.fwd.byID[fid]
 	delete(e.fwd.byID, fid)
-	s.leases.mu.Unlock()
+	return f
+}
+
+func (s *Server) handleDeleteForward(w http.ResponseWriter, r *http.Request, e *leaseEntry) {
+	fid := r.PathValue("fid")
+	f := s.takeForward(e, fid)
 	if f == nil {
 		daemon.WriteError(w, noForward(e, fid))
 		return

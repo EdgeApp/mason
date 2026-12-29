@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- added: Chrome DevTools on a leased browser. A forward to `devtools` serves `/json/version`, `/json/list` and a WebSocket per page (up to 16), while Mason keeps driving the browser and its network conditions, device emulation and clipboard grants stay in force. It needs `testDevices.shell`, checked again whenever the forward's stream attaches. Requests from web pages are refused.
+- added: Each device lists `forwardTargets`, the kinds of target a forward toward it may name, or `forwardTargetsReason` (`cloud device`, `TV`, `computer device`).
+- changed: A lease that names a phone with no known address and asks for `require: ["portForward"]` is granted, for forwards toward the device; a forward toward the agent there is still `CAPABILITY_UNAVAILABLE`, and a selector still passes over the phone.
+- changed: A lease's 6 forwards count both directions together, and a forward carries at most 64 connections at once: a further one is closed on arrival.
+- added: The mesh `hello` carries `forwardToDevice`. A forward toward a device on a node without it is refused `CAPABILITY_UNAVAILABLE`, "<device>'s node runs a Mason without forwarding toward the device".
+
 ## 2.15.0 (2026-12-28)
 
 - fixed: On a browser, taps, swipes, screenshots, recordings and streams use the size the page has now when another DevTools client, such as a test harness, resized it, and the page gets the session's own size back when that client lets go. A tap past the size the session was attached with was refused, and screenshots kept that size (EdgeApp/mason#68).

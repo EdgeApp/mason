@@ -194,17 +194,100 @@ func ParsePortRange(v string) (lo, hi int, err *Error) {
 type ForwardRequest struct {
 	// Label names the forward for its holder (64 characters at most).
 	Label string `json:"label,omitempty"`
+	// Direction is ForwardToAgent (the default) or ForwardToDevice.
+	Direction string `json:"direction,omitempty"`
+	// Target is what a ForwardToDevice forward connects to on the device
+	// (ParseForwardTarget); a ForwardToAgent one takes none.
+	Target string `json:"target,omitempty"`
 }
 
-// Forward is one port forward of a lease: the node listens on
-// DeviceHost:DevicePort, where the leased device reaches it, and carries
-// each connection to the holder's broker. Attached is true while the
-// broker's stream for it is open.
+// The directions of a port forward: connections the device makes are
+// carried to the holder's machine, or the holder's to the device.
+const (
+	ForwardToAgent  = "toAgent"
+	ForwardToDevice = "toDevice"
+)
+
+// The kinds of target of a forward toward the device
+// (DeviceInfo.ForwardTargets).
+const (
+	// ForwardTargetTCP is a TCP port on a phone or simulator.
+	ForwardTargetTCP = "tcp"
+	// ForwardTargetAbstract is an abstract Unix socket on an Android
+	// device, such as Chrome's DevTools socket.
+	ForwardTargetAbstract = "localabstract"
+	// ForwardTargetDevTools is a browser's DevTools endpoint, which its
+	// node serves.
+	ForwardTargetDevTools = "devtools"
+)
+
+// maxAbstractName is the longest abstract socket name: sun_path's 108
+// bytes less the leading NUL.
+const maxAbstractName = 107
+
+// ForwardTarget is a parsed target: its kind, and the port of a tcp one or
+// the socket name of a localabstract one.
+type ForwardTarget struct {
+	Kind string
+	Port int
+	Name string
+}
+
+// ParseForwardTarget reads "tcp:<1-65535>", "localabstract:<name>" (1 to
+// 107 bytes, no NUL) or "devtools"; anything else is USAGE.
+func ParseForwardTarget(v string) (ForwardTarget, *Error) {
+	kind, arg, hasArg := strings.Cut(v, ":")
+	switch {
+	case v == ForwardTargetDevTools:
+		return ForwardTarget{Kind: ForwardTargetDevTools}, nil
+	case hasArg && kind == ForwardTargetTCP:
+		if n, err := strconv.Atoi(arg); err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == arg {
+			return ForwardTarget{Kind: ForwardTargetTCP, Port: n}, nil
+		}
+	case hasArg && kind == ForwardTargetAbstract:
+		if arg != "" && len(arg) <= maxAbstractName && !strings.Contains(arg, "\x00") {
+			return ForwardTarget{Kind: ForwardTargetAbstract, Name: arg}, nil
+		}
+	}
+	return ForwardTarget{}, Errorf(CodeUsage, "forward target %q: want tcp:<1-65535>, localabstract:<name> (1 to %d bytes) or devtools", v, maxAbstractName).
+		WithDetails("field", "target")
+}
+
+// Check reads the request's direction and target: whether it asks for a
+// forward toward the device, and to what. An unknown direction, a target
+// missing or malformed on a forward toward the device, and one given for a
+// forward toward the agent are USAGE.
+func (q ForwardRequest) Check() (toDevice bool, target ForwardTarget, e *Error) {
+	switch q.Direction {
+	case "", ForwardToAgent:
+		if q.Target != "" {
+			return false, ForwardTarget{}, Errorf(CodeUsage, "forwards: target applies only with direction %s", ForwardToDevice).WithDetails("field", "target")
+		}
+		return false, ForwardTarget{}, nil
+	case ForwardToDevice:
+		if q.Target == "" {
+			return true, ForwardTarget{}, Errorf(CodeUsage, "forwards: direction %s needs a target", ForwardToDevice).WithDetails("field", "target")
+		}
+		target, e = ParseForwardTarget(q.Target)
+		return true, target, e
+	}
+	return false, ForwardTarget{}, Errorf(CodeUsage, "forwards: direction %q: want %s or %s", q.Direction, ForwardToAgent, ForwardToDevice).
+		WithDetails("field", "direction")
+}
+
+// Forward is one port forward of a lease. Toward the agent, the node
+// listens on DeviceHost:DevicePort, where the leased device reaches it,
+// and carries each connection to the holder's broker. Toward the device,
+// the broker listens, and the node connects each connection to Target on
+// the device; it has no DeviceHost or DevicePort. Attached is true while
+// the broker's stream for it is open.
 type Forward struct {
 	ID         string `json:"id"`
 	Device     string `json:"device"`
-	DeviceHost string `json:"deviceHost"`
-	DevicePort int    `json:"devicePort"`
+	Direction  string `json:"direction,omitempty"`
+	Target     string `json:"target,omitempty"`
+	DeviceHost string `json:"deviceHost,omitempty"`
+	DevicePort int    `json:"devicePort,omitempty"`
 	Label      string `json:"label,omitempty"`
 	CreatedAt  string `json:"createdAt"`
 	Attached   bool   `json:"attached"`

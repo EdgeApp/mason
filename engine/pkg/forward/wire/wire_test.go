@@ -258,6 +258,20 @@ func TestAcceptStream_OutlivesTheOpenLineWait(t *testing.T) {
 	}
 }
 
+// The ended frame of a refused connect carries the refusal, and is an end
+// first: a reader that looks at the reason alone drops the forward.
+func TestSendEndedBy(t *testing.T) {
+	eng, brk := innerPair(t)
+	go func() {
+		_ = SendEndedBy(eng, EndedRemoved, Refusal{Code: "FORBIDDEN", Message: "no"}, time.Now().Add(5*time.Second))
+	}()
+	st, ended, err := AcceptStream(brk)
+	var r *Refusal
+	if st != nil || ended != EndedRemoved || !errors.As(err, &r) || r.Message != "no" {
+		t.Fatalf("%v %q %v", st, ended, err)
+	}
+}
+
 // SendEnded returns only once the other end has taken the frame, so a
 // caller that closes the session next does not lose it, and at its
 // deadline when nobody reads.

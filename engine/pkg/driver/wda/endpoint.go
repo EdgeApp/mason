@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
@@ -322,7 +323,13 @@ var devicectlInfoTimeout = 10 * time.Second
 // DevicectlDeviceInfo reads udid's details from devicectl. It works for
 // devices usbmuxd does not list.
 func DevicectlDeviceInfo(udid string) (DevicectlDevice, error) {
-	data, err := core.RunDevicectlJSON(context.Background(), devicectlInfoTimeout, "device", "info", "details", "--device", udid)
+	return devicectlDeviceInfo(context.Background(), udid)
+}
+
+// devicectlDeviceInfo is DevicectlDeviceInfo under ctx, whose end ends the
+// devicectl process.
+func devicectlDeviceInfo(ctx context.Context, udid string) (DevicectlDevice, error) {
+	data, err := core.RunDevicectlJSON(ctx, devicectlInfoTimeout, "device", "info", "details", "--device", udid)
 	if err != nil {
 		return DevicectlDevice{}, err
 	}
@@ -365,4 +372,359 @@ func tunnelIP(dev DevicectlDevice, err error) (string, error) {
 		return "", errors.New("devicectl reports no connected tunnel")
 	}
 	return dev.TunnelIP, nil
+}
+
+// PortDialer opens raw connections to one TCP port of a physical device,
+// over the paths and in the order reachWDA uses: usbmux, the go-ios
+// tunnel, the CoreDevice tunnel address. The first connection finds the
+// path, by connecting over each in order, and the dialer keeps it: later
+// ones ask neither the go-ios agent nor devicectl, only usbmuxd for its id of
+// the device. A connection that fails on the kept path, or gets no answer there
+// within pathTryTimeout, forgets it and looks for one once more. A go-ios userspace tunnel is not kept: it takes a
+// connection whether or not it still reaches the device, so its failure would
+// never show, and each connection tries usbmux first.
+type PortDialer struct {
+	udid string
+	port uint16
+	deps dialDeps
+
+	mu      sync.Mutex
+	path    *devicePath
+	running *pathSearch
+}
+
+// NewPortDialer is a dialer for port on the device udid. It connects to
+// nothing yet.
+func NewPortDialer(udid string, port uint16) *PortDialer {
+	return &PortDialer{udid: udid, port: port, deps: defaultDialDeps()}
+}
+
+// USBMuxConn is a PortDialer's connection through usbmuxd, which closes the
+// whole of it, with what the device has yet to answer, once its client ends
+// the sending side. The tunnels' connections carry such an end to the device.
+type USBMuxConn struct{ net.Conn }
+
+// ErrPortRefused is a connection the device itself refused: the path to it
+// works, and nothing listens on the port.
+var ErrPortRefused = errors.New("connection refused by the device")
+
+// pathSearchTimeout bounds one search for a path.
+var pathSearchTimeout = 10 * time.Second
+
+// pathTryTimeout bounds each path of a search but the last, and a try on the
+// kept path, so that one that hangs (usbmuxd lists a phone it cannot connect
+// to) leaves the next its time. usbmuxd and a go-ios tunnel answer well within it; the last path,
+// which runs devicectl, has the rest.
+var pathTryTimeout = 3 * time.Second
+
+// dialDeps are the device-facing operations a PortDialer chooses between.
+// Each connect answers ErrPortRefused when the device refused the port, as
+// far as its path can tell.
+type dialDeps struct {
+	// usbmuxDevice is usbmuxd's id of the device; it fails when usbmuxd
+	// does not list it.
+	usbmuxDevice  func(udid string) (int, error)
+	usbmuxConnect func(ctx context.Context, device int, port uint16) (net.Conn, error)
+	agentTunnel   func(udid string) (goIOSTunnel, error)
+	tunnelConnect func(ctx context.Context, t goIOSTunnel, port uint16) (net.Conn, error)
+	devicectlInfo func(ctx context.Context, udid string) (DevicectlDevice, error)
+	addrConnect   func(ctx context.Context, addr string, port uint16) (net.Conn, error)
+}
+
+func defaultDialDeps() dialDeps {
+	return dialDeps{
+		usbmuxDevice: func(udid string) (int, error) {
+			entry, err := goios.GetDevice(udid)
+			return entry.DeviceID, err
+		},
+		usbmuxConnect: usbmuxConnect,
+		agentTunnel:   agentTunnel,
+		tunnelConnect: tunnelConnect,
+		devicectlInfo: devicectlDeviceInfo,
+		addrConnect:   addrConnect,
+	}
+}
+
+// devicePath is a way to the device's port that was found to work. once is
+// set for one that serves only the connections whose search found it.
+type devicePath struct {
+	name string
+	dial func(ctx context.Context) (net.Conn, error)
+	once bool
+}
+
+// pathSearch is one search for a path, shared by every connection that
+// waits for it. waiting is under PortDialer.mu, as is conn, the connection
+// that found the path, until a waiter takes it. The rest is set before
+// done is closed.
+type pathSearch struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiting int
+	path    *devicePath
+	conn    net.Conn
+	err     error
+}
+
+// Dial opens a connection to the device's port, a USBMuxConn when it goes
+// through usbmuxd. ctx ends the wait and the connecting, not the connection.
+func (d *PortDialer) Dial(ctx context.Context) (net.Conn, error) {
+	d.mu.Lock()
+	kept := d.path
+	d.mu.Unlock()
+	if kept != nil {
+		tctx, cancel := context.WithTimeout(ctx, pathTryTimeout)
+		c, err := d.dialKept(tctx, kept)
+		cancel()
+		if err == nil || errors.Is(err, ErrPortRefused) || ctx.Err() != nil {
+			return c, err
+		}
+		logger.Info("port %d of %s: %s failed: %v; looking for a path again", d.port, d.udid, kept.name, err)
+	}
+	path, c, err := d.search(ctx)
+	if c != nil || err != nil {
+		return c, err
+	}
+	return d.dialKept(ctx, path)
+}
+
+// dialKept connects over path, and forgets it when that failed for another
+// reason than the device's refusal or the caller's leaving.
+func (d *PortDialer) dialKept(ctx context.Context, path *devicePath) (net.Conn, error) {
+	c, err := path.dial(ctx)
+	if err == nil || errors.Is(err, ErrPortRefused) || errors.Is(ctx.Err(), context.Canceled) {
+		return c, err
+	}
+	d.mu.Lock()
+	if d.path == path {
+		d.path = nil
+	}
+	d.mu.Unlock()
+	return nil, err
+}
+
+// search returns the kept path when there is one by now, else waits for a
+// search, one at a time, and shares its result: the path, with the
+// connection that found it for the first to ask, or the failure. A search
+// that nobody waits for any more ends.
+func (d *PortDialer) search(ctx context.Context) (*devicePath, net.Conn, error) {
+	d.mu.Lock()
+	for {
+		if d.path != nil {
+			defer d.mu.Unlock()
+			return d.path, nil, nil
+		}
+		if d.running == nil || d.running.waiting > 0 {
+			break
+		}
+		// One everybody left is ending: the next starts after it.
+		ending := d.running
+		d.mu.Unlock()
+		select {
+		case <-ending.done:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+		d.mu.Lock()
+	}
+	run := d.running
+	if run == nil {
+		sctx, cancel := context.WithTimeout(context.Background(), pathSearchTimeout)
+		run = &pathSearch{done: make(chan struct{}), cancel: cancel}
+		d.running = run
+		go d.runSearch(sctx, run)
+	}
+	run.waiting++
+	d.mu.Unlock()
+	var err error
+	select {
+	case <-run.done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	run.waiting--
+	if err != nil {
+		if run.waiting == 0 {
+			run.cancel()
+			if run.conn != nil {
+				_ = run.conn.Close()
+				run.conn = nil
+			}
+		}
+		return nil, nil, err
+	}
+	c := run.conn
+	run.conn = nil
+	return run.path, c, run.err
+}
+
+// runSearch finds a path for run and keeps it, a path on which the device
+// refused the port included, unless it is for this run's connections only.
+func (d *PortDialer) runSearch(ctx context.Context, run *pathSearch) {
+	defer run.cancel()
+	path, c, err := d.findPath(ctx)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.running = nil
+	if path != nil {
+		if !path.once {
+			d.path = path
+		}
+		logger.Info("port %d of %s: reached over %s", d.port, d.udid, path.name)
+	}
+	if c != nil && run.waiting == 0 {
+		_ = c.Close()
+		c = nil
+	}
+	run.path, run.conn, run.err = path, c, err
+	close(run.done)
+}
+
+// findPath connects over each path in order. It returns the first that
+// connected, with its connection, or on which the device refused the port,
+// with ErrPortRefused. One that hangs is given up after pathTryTimeout.
+func (d *PortDialer) findPath(ctx context.Context) (*devicePath, net.Conn, error) {
+	type connect = func(context.Context) (net.Conn, error)
+	unproven := false // the go-ios tunnel is a userspace one
+	paths := []struct {
+		name string
+		find func(context.Context) (connect, error)
+	}{
+		{reachUSBMux, func(ctx context.Context) (connect, error) {
+			// Looked up for each connection: usbmuxd gives its ids out anew
+			// when it restarts, so an old one may be another phone's.
+			return func(ctx context.Context) (net.Conn, error) {
+				id, err := within(ctx, func() (int, error) { return d.deps.usbmuxDevice(d.udid) })
+				if err != nil {
+					return nil, err
+				}
+				c, err := d.deps.usbmuxConnect(ctx, id, d.port)
+				if err != nil {
+					return nil, err
+				}
+				return USBMuxConn{c}, nil
+			}, nil
+		}},
+		{reachGoIOSTunnel, func(ctx context.Context) (connect, error) {
+			t, err := within(ctx, func() (goIOSTunnel, error) { return d.deps.agentTunnel(d.udid) })
+			unproven = t.UserspaceTUN
+			return func(ctx context.Context) (net.Conn, error) { return d.deps.tunnelConnect(ctx, t, d.port) }, err
+		}},
+		{reachCoreDevice, func(ctx context.Context) (connect, error) {
+			ip, err := tunnelIP(d.deps.devicectlInfo(ctx, d.udid))
+			return func(ctx context.Context) (net.Conn, error) { return d.deps.addrConnect(ctx, ip, d.port) }, err
+		}},
+	}
+	// try finds a path and connects over it, within limit.
+	try := func(find func(context.Context) (connect, error), limit time.Duration) (connect, net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		dial, err := find(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		c, err := dial(ctx)
+		return dial, c, err
+	}
+	var tried []string
+	for i, p := range paths {
+		if ctx.Err() != nil {
+			tried = append(tried, ctx.Err().Error())
+			break
+		}
+		limit := pathTryTimeout
+		if i == len(paths)-1 {
+			limit = pathSearchTimeout // all that is left
+		}
+		dial, c, err := try(p.find, limit)
+		if err == nil {
+			return &devicePath{p.name, dial, unproven && p.name == reachGoIOSTunnel}, c, nil
+		}
+		if errors.Is(err, ErrPortRefused) {
+			return &devicePath{p.name, dial, false}, nil, err
+		}
+		tried = append(tried, fmt.Sprintf("%s: %v", p.name, err))
+	}
+	return nil, nil, fmt.Errorf("device %s not reachable: %s", d.udid, strings.Join(tried, "; "))
+}
+
+// within is f's answer, or ctx's error once it ends first: f, which takes
+// no context, is then left to finish on its own.
+func within[T any](ctx context.Context, f func() (T, error)) (T, error) {
+	type answer struct {
+		v   T
+		err error
+	}
+	ch := make(chan answer, 1)
+	go func() {
+		v, err := f()
+		ch <- answer{v, err}
+	}()
+	select {
+	case a := <-ch:
+		return a.v, a.err
+	case <-ctx.Done():
+		var none T
+		return none, ctx.Err()
+	}
+}
+
+// usbmuxRefused is how go-ios words usbmuxd's result 3, connection refused
+// by the device.
+const usbmuxRefused = "error code:3"
+
+// usbmuxConnect opens one raw connection to port on usbmuxd's device id.
+func usbmuxConnect(ctx context.Context, id int, port uint16) (net.Conn, error) {
+	mux, err := goios.NewUsbMuxConnectionSimple()
+	if err != nil {
+		return nil, fmt.Errorf("usbmuxd: %w", err)
+	}
+	dev := mux.ReleaseDeviceConnection()
+	c := dev.Conn()
+	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(1, 0)) })
+	err = goios.NewUsbMuxConnection(dev).Connect(id, port)
+	if !stop() {
+		err = ctx.Err()
+	}
+	switch {
+	case err == nil:
+		return c, nil
+	case strings.HasSuffix(err.Error(), usbmuxRefused):
+		err = fmt.Errorf("usbmuxd: port %d: %w", port, ErrPortRefused)
+	}
+	_ = c.Close()
+	return nil, err
+}
+
+// tunnelConnect opens one connection to port through go-ios tunnel t. A
+// userspace tunnel is entered at the agent's own loopback port, whose
+// refusal is the agent's, not the device's.
+func tunnelConnect(ctx context.Context, t goIOSTunnel, port uint16) (net.Conn, error) {
+	if !t.UserspaceTUN {
+		return addrConnect(ctx, t.Address, port)
+	}
+	entry := goios.DeviceEntry{UserspaceTUN: true, UserspaceTUNPort: t.UserspaceTUNPort}
+	c, err := goios.ConnectTUNDevice(t.Address, int(port), entry)
+	if err != nil {
+		if c != nil {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// addrConnect opens one connection to port at the device's address ip.
+func addrConnect(ctx context.Context, ip string, port uint16) (net.Conn, error) {
+	var nd net.Dialer
+	c, err := nd.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(int(port))))
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return nil, fmt.Errorf("port %d: %w", port, ErrPortRefused)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
 }

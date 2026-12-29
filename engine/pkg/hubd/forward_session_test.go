@@ -48,7 +48,13 @@ type testBroker struct {
 // dialSession opens a forward session on env's front socket as sub.
 func dialSession(t *testing.T, env *hubEnv, sub string) *testBroker {
 	t.Helper()
-	u := sessionURL(t, env, sub, permsUse)
+	return dialSessionAs(t, env, sub, permsUse)
+}
+
+// dialSessionAs is dialSession for a caller that holds perms.
+func dialSessionAs(t *testing.T, env *hubEnv, sub, perms string) *testBroker {
+	t.Helper()
+	u := sessionURL(t, env, sub, perms)
 	conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(u, "http"), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -96,11 +102,11 @@ func (bf *brokerForward) serve() {
 	defer inner.Close()
 	for {
 		st, ended, err := wire.AcceptStream(inner)
-		if err != nil {
+		if ended != "" { // with the refusal behind it, if any, as err
+			bf.ended <- ended
 			return
 		}
-		if ended != "" {
-			bf.ended <- ended
+		if err != nil {
 			return
 		}
 		bf.conns.Add(1)
@@ -509,10 +515,11 @@ func TestForwardSession_StreamWriter(t *testing.T) {
 		t.Fatalf("refusal %+v", e)
 	}
 	for e, want := range map[*daemon.Error]string{
-		daemon.Errorf(daemon.CodePeerUnavailable, "x"):                        "",
-		daemon.Errorf(daemon.CodeForbidden, "x"):                              wire.EndedLease,
-		daemon.Errorf(daemon.CodeDeviceNotFound, "x"):                         wire.EndedRemoved,
-		daemon.Errorf(daemon.CodeDeviceNotFound, "x").WithDetails("hub", "h"): "",
+		daemon.Errorf(daemon.CodePeerUnavailable, "x"):                          "",
+		daemon.Errorf(daemon.CodeForbidden, "x"):                                wire.EndedLease,
+		daemon.Errorf(daemon.CodeForbidden, "x").WithDetails("permission", "p"): wire.EndedRemoved,
+		daemon.Errorf(daemon.CodeDeviceNotFound, "x"):                           wire.EndedRemoved,
+		daemon.Errorf(daemon.CodeDeviceNotFound, "x").WithDetails("hub", "h"):   "",
 	} {
 		if got := endedFor(e); got != want {
 			t.Errorf("%v: ended %q, want %q", e, got, want)

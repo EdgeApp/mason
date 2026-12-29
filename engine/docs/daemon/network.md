@@ -207,10 +207,12 @@ USB. Android keeps its real airplane mode (adb).
 
 ## Port forwarding listeners (Mason's engine)
 
-A forward ([rest.md](rest.md#forwards-masons-engine)) opens a TCP
+A forward toward the agent ([rest.md](rest.md#forwards-masons-engine)) opens a TCP
 listener on the leased device's node, which the app on the device
 connects to at the answer's `deviceHost:devicePort`. Each connection is
 carried to the lessee's machine; the node never parses or logs the bytes.
+A forward toward the device opens no listener on the node and takes no
+port from the range: [below](#connections-toward-the-device).
 
 **Ports.** `devicePort` comes from `mason-engine serve --forward-ports
 <lo>-<hi>` (environment `MASON_FORWARD_PORTS`, default `41000-41999`),
@@ -232,7 +234,7 @@ refuses the forward `NO_FORWARD_PORT`.
 | Browser on the node | `127.0.0.1` | `127.0.0.1` | loopback connections whose peer process belongs to that browser's process tree, or that its lease's network guard made |
 
 Cloud devices, Apple TVs, the computer device and a physical phone with
-no known address cannot forward (`portForward: false`).
+no known address cannot forward toward the agent (`portForward: false`).
 
 **The loopback peer check.** Every process on the node can reach a
 loopback listener, another lease's simulator or browser included, so the
@@ -289,6 +291,38 @@ address is read only while it is idle, so its stored address is used.
 A phone whose address changes during the lease has its connections closed,
 each with a line in the engine's log, until the node reads the new
 address: an Android phone's when its next forward is created.
+
+### Connections toward the device
+
+On a forward toward the device the lessee's broker listens, on
+`127.0.0.1` of the lessee's machine, and the node connects each
+connection made there to the forward's target within 10 s. How depends on
+the device:
+
+| Device kind | Target | The node connects |
+| --- | --- | --- |
+| Android phone or emulator | `tcp:<port>`, `localabstract:<name>` | through its adb server, with no `adb forward` listener: the server `ADB_SERVER_SOCKET` (`tcp:<host>:<port>`) names, else `ANDROID_ADB_SERVER_ADDRESS` and `ANDROID_ADB_SERVER_PORT`, else `127.0.0.1:5037` |
+| Physical iPhone or iPad | `tcp:<port>` | through usbmux; when usbmux does not have the phone, the go-ios tunnel, then the CoreDevice tunnel, the order WebDriverAgent is reached in; one that hangs is given up after 3 s. The path found is kept for the forward's life and looked for again when it fails, but for a go-ios tunnel in userspace, whose failure does not show: over one, each connection tries usbmux first; usbmuxd's id of the phone is asked for on each connection |
+| iOS simulator | `tcp:<port>` | to the node's own `127.0.0.1` or `[::1]`, after the check below |
+| Browser on the node | `devtools` | to nothing: the engine serves it ([hub.md](hub.md#devtools-of-a-leased-browser)) |
+
+None of these needs the phone's Wi-Fi address.
+
+**The simulator's port check.** A simulator shares the node's loopback, so
+a port there may belong to the node itself, to another lease's simulator
+or to another agent's server. The node therefore connects only where one
+of the leased simulator's own processes (the pid set of the loopback peer
+check above) listens, on the address family it listens on. It checks when
+the forward is made and again for each connection, within 250 ms
+("nothing in <simulator> listens on port <port>").
+
+Another process may still listen on `127.0.0.1` at the same port beside an
+app that listens on every address, and macOS gives it the connection. So
+after connecting, the node looks every 50 ms for the accepted end among
+the simulator's processes, and passes no byte before it is found. When it
+is not found within the 10 s, because another process took the connection
+or the app has not accepted it, the connection is closed ("no process of
+<simulator> accepted the connection on port <port>").
 
 ## Troubleshooting
 

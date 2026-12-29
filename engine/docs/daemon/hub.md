@@ -644,6 +644,17 @@ capability set as its `config.json`'s `browsers` block asks for
   (display capture, local fonts, MIDI, idle detection, window
   management, and geolocation, which would read the host's own location;
   `setLocation` still gives the page a synthetic position).
+
+  These limits are on flows. The holder of a `devtools` forward
+  ([below](#devtools-of-a-leased-browser)) speaks Chrome's own protocol on
+  the browser's pages, and gets past them: `Page.navigate`
+  opens `file:` and Chrome's own pages, `DOM.setFileInputFiles` puts any
+  file the hub's user can read into a page, and whatever `Target` calls
+  Chrome allows on a page session work. Only the calls that set the
+  download behaviour (`Browser.setDownloadBehavior` and
+  `Page.setDownloadBehavior`) are refused, so the browser still saves only
+  what `waitForDownload` does. So such a forward needs `testDevices.shell`, the
+  permission that already reaches the host.
 - **Download cap.** A lease's browser downloads at most 5 GB (5 × 1024³
   bytes) in all, counted across every download of every `waitForDownload`
   under the lease, re-attaches included. A download that would take the
@@ -659,8 +670,10 @@ capability set as its `config.json`'s `browsers` block asks for
   own host, its link-local network or a cloud metadata address, with one
   exception: the port forwards of its own lease
   ([below](#port-forwarding-masons-engine)), at `127.0.0.1:<devicePort>`
-  exactly. No other lease's browser reaches them. The hub
-  drives it over a CDP pipe, so it has no DevTools port, and every
+  exactly. No other lease's browser reaches them. This holds under a
+  `devtools` forward too: whatever a page session asks for, the browser's
+  connections go through the guard below. The hub
+  drives the browser over a CDP pipe, so it has no DevTools port, and every
   connection its pages make (frames, workers, WebSockets, downloads) goes
   through a guard on the hub that resolves the name itself and refuses
   the address it would connect to when it is:
@@ -734,14 +747,23 @@ capability set as its `config.json`'s `browsers` block asks for
 
 ## Port forwarding (Mason's engine)
 
-Mason's engine (`mason-engine serve`) lets a lease forward TCP ports: an
-app on the leased device connects to a port on the device's node, and the
-connection is carried to a service on the lessee's machine
-([rest.md](rest.md#forwards-masons-engine) has the routes,
+Mason's engine (`mason-engine serve`) lets a lease forward TCP
+connections, in either direction:
+
+- **toward the agent** (`toAgent`, the default): an app on the leased
+  device connects to a port on the device's node, and the connection is
+  carried to a service on the lessee's machine, such as a JavaScript
+  bundler;
+- **toward the device** (`toDevice`): the lessee connects to a port on
+  its own machine, and the connection is carried to the device's node,
+  which connects it to a target on the leased device: a TCP port, an
+  Android abstract socket or a browser's DevTools.
+
+[rest.md](rest.md#forwards-masons-engine) has the routes,
 [network.md](network.md#port-forwarding-listeners-masons-engine) the
-listeners). `maestro-d-hub` shares the lease code and opens forwards the
-same way, its port range from `MASON_FORWARD_PORTS` or the default
-41000-41999.
+listeners and how a node reaches a target. `maestro-d-hub` shares the
+lease code and opens forwards the same way, its port range from
+`MASON_FORWARD_PORTS` or the default 41000-41999.
 
 **Which devices.** Each listing entry carries `portForward: true` when its
 node can open a listener the device reaches: a physical phone with a
@@ -751,19 +773,54 @@ why: `cloud device`, `TV`, `computer device` or `no known address` (an
 iPhone has an address only when its node has `engine.wda`). These are
 top-level fields set by the owner, never part of `capabilities`.
 
+`portForward` says whether the device can reach its node, which only a
+forward toward the agent needs. What a forward toward the device may
+connect to is `forwardTargets`, by the kind of device alone:
+
+| Device | `forwardTargets` |
+| --- | --- |
+| Android phone or emulator | `tcp`, `localabstract` |
+| Physical iPhone or iPad, iOS simulator | `tcp` |
+| Browser on the node | `devtools` |
+| Cloud device, TV, computer device | none; `forwardTargetsReason` is `cloud device`, `TV` or `computer device` |
+
+A target kind the device does not list is refused `CAPABILITY_UNAVAILABLE`
+("<device> cannot forward to localabstract: iOS simulator").
+
 **Leasing for it.** A lease asks for the capability with `require:
 ["portForward"]` (`lease --forward` on the CLI):
 
 - a selector passes over devices without it;
 - a lease naming one is refused `CAPABILITY_UNAVAILABLE` with the owner's
-  sentence ("<device> cannot forward ports: cloud device");
+  sentence ("<device> cannot forward ports: cloud device"), unless it is a
+  phone with no known address, next;
 - with `location: "cloud"` it is refused at the entry before any cloud
   launch;
 - the lease keeps `require` in `leases.json`, so a lease restored after a
   restart keeps it too.
 
+**A phone with no known address** (every iPhone on a node without
+`engine.wda`) has `portForward: false`, "no known address", and still
+lists its `forwardTargets`: adb and usbmux need no Wi-Fi address. A lease
+that names it by id with `require: ["portForward"]` is granted. Forwards
+toward it work; one toward the agent is refused `CAPABILITY_UNAVAILABLE`,
+"<device> cannot forward ports: no known address". A selector still
+passes over it, so a caller that needs forwards toward the agent never
+gets a phone that cannot carry them.
+
 Only a lease granted with `require: ["portForward"]` may use the forward
 routes; any other is `CAPABILITY_UNAVAILABLE`.
+
+**What a forward toward the device reaches.** `tcp:` and `localabstract:`
+need only the lease, whatever the port or name. That includes the ports
+Mason itself uses on the device: adbd, which gives a shell on a device
+that has adb over TCP, WebDriverAgent and UIAutomator. `devtools` needs
+`testDevices.shell` as well (`--allow-remote-shell` on a hub), because it
+is unfiltered (["Web addresses only"](#browser-devices)); without it the
+create is `FORBIDDEN`, "a devtools forward needs testDevices.shell". The
+owner checks it again each time the forward's stream attaches: when the
+caller has lost the permission, the forward is removed and the broker is
+told that sentence.
 
 **Older nodes.** An engine that can forward says so in the `hello` that
 opens each mesh link (`"forward": true`, beside its version and API
@@ -781,17 +838,34 @@ an older node never grants a lease that cannot forward. `forward` is a
 flag, not a version comparison, because development builds carry the
 released version string and peers link across one minor version.
 
-**Six per lease.** A lease holds up to 6 forwards at once
-(`FORWARD_LIMIT` beyond), each with its own port, stream and connections;
-closing one leaves the others open.
+An engine that can forward toward the device says so with a second flag,
+`"forwardToDevice": true`. One that does not would open a forward toward
+the agent instead, so the entry refuses the create without asking it:
+`CAPABILITY_UNAVAILABLE`, "<device>'s node runs a Mason without forwarding
+toward the device". Toward such an owner a create larger than 1 MiB is
+`USAGE`. When the entry itself is that old, the lessee's broker sees that
+the answer lacks `direction: "toDevice"`, deletes the forward and fails
+with the same code and sentence.
+
+**Six per lease.** A lease holds up to 6 forwards at once, of both
+directions together (`FORWARD_LIMIT` beyond), each with its own stream and
+connections; closing one leaves the others open. A forward of either
+direction carries at most 64 connections at once; a further one is closed
+on arrival, with a line in the engine's log. Toward an Android device, or an
+iPhone reached through usbmux, it first takes the place of a connection whose
+client has ended its sending side or closed, the one the device has been
+silent on for longest: adb and usbmuxd cannot pass that end on, so such a
+connection stays open for the answer. It ends once the device has been silent
+for 10 s; one on which the device keeps sending can stay open after its client
+has gone ([rest.md](rest.md#post-v1devicesidforwardsfidconnect)).
 
 **Lifetime.** A forward lives inside its lease and only in the owner's
 memory:
 
-- Every end of the lease closes its forwards first, before the teardown
-  waits for work in flight: released, expired, removed, attach failed,
-  device stopped, device deleted, cloud released. Each listener closes and
-  its connections drop. Forward connections are not lease work, so that
+- Every end of the lease closes its forwards, of both directions, before
+  the teardown waits for work in flight: released, expired, removed,
+  attach failed, device stopped, device deleted, cloud released. Each
+  listener closes and its connections drop. Forward connections are not lease work, so that
   wait never waits on them.
 - A hub stop suspends durable leases rather than ending them, and closes
   their forwards too; a lease restored at the next start has none, and
@@ -808,8 +882,64 @@ memory:
 docs/api.md) opens one WebSocket to the master; the master's engine
 bridges each forward's stream to `/v1/devices/{id}/forwards/{fid}/connect`
 on the owner, which runs a yamux session over it and opens one stream per
-connection its listener accepts, each starting with the line `{}`, which the broker answers. The connect is
+connection its listener accepts, each starting with the line `{}`, which the broker answers. On a
+forward toward the device the broker opens those streams, one per
+connection its own listener accepts, and the owner answers each once it
+has connected to the target (10 s at most) or refuses it with the reason.
+When such a forward closes in the middle of a connection, the lessee's
+connection is reset, never ended as if the answer were whole. When only the
+device's side of the connection fails, the lessee's client may read a normal
+end instead, so one that must know checks the length it was promised.
+A refused connection closes alone; the forward stays. The connect is
 a long-lived bulk exchange (Routing, below).
+
+### DevTools of a leased browser
+
+A forward to the target `devtools` gives the lessee the leased browser's
+pages in Chrome DevTools, or in any tool that speaks its protocol, while
+Mason keeps driving them. The browser has no debugging port: the engine
+serves the protocol itself, over the pipe it drives the browser through.
+The forward may be made before a browser is attached; until then, and
+after a detach, its connections are refused "no browser is open on
+<device>", and a request on a connection the client kept open is answered
+502 with that sentence. Each request goes to the browser attached at that
+moment. An engine without browser devices refuses connections "this node
+serves no DevTools".
+
+At the forward's local address:
+
+| Path | |
+| --- | --- |
+| `GET /json/version` | `Browser` and `Protocol-Version` |
+| `GET /json/list`, `GET /json` | The open pages: `id`, `type`, `title`, `url`, `webSocketDebuggerUrl` and `devtoolsFrontendUrl`, both at the address the request was made to. Open `devtoolsFrontendUrl` in Chrome |
+| `GET /devtools/page/<id>` | The page's WebSocket: a session of its own, with its workers and cross-site frames |
+| Any other, `/devtools/browser/…` included | 404: browser-level DevTools is not served |
+
+- **Requests from web pages are refused** (403): a `Host` that is neither
+  an IP address nor `localhost`, and a WebSocket whose `Origin` is `http:`
+  or `https:`. So a page open in the lessee's own browser cannot drive the
+  leased one.
+- **16 page sockets** at once per browser; the next is 503.
+- **Traffic that outruns the link.** The page sockets of one browser share
+  128 MiB of messages waiting to be sent. When another would pass that,
+  the socket with the most waiting is closed. So a heap snapshot or a
+  performance trace that runs more than 128 MiB ahead of the lessee's link
+  loses its socket, and sooner while other sockets hold part of the
+  budget.
+- **A debugger pause pauses Mason too.** While a page is paused in
+  DevTools, steps that run script on it wait, then fail at their own time
+  limit. `evalBrowserScript` and `runBrowserScript` without a `timeout`
+  have [no limit](rest.md#browser-stalls): they wait until the pause ends,
+  and the device's later steps wait behind them. Resuming the page or
+  closing DevTools frees the step.
+- **What Mason set stays set.** Network conditions, media and dark mode,
+  safe-area insets, touch, time zone, locale, viewport and the focus a
+  clipboard grant needs hold while DevTools is attached and after it
+  closes. A value set in DevTools itself wins until DevTools clears it or
+  closes; when one of two frontends on a page closes, the other keeps the
+  viewport, media, safe-area insets and touch it has in force. A time zone or locale is refused there while Mason holds one.
+  The exception is geolocation: a position set in DevTools is not put back
+  to Mason's when it closes, so run `setLocation` again.
 
 ## Routing
 
@@ -944,9 +1074,12 @@ a long-lived bulk exchange (Routing, below).
   so a name that resolves to one, and a redirect to one, fail too, and the
   request goes to the site directly, through no proxy. It holds in
   `/eval`, `evalScript`, `runScript`, `${…}` in any step field and the
-  attach's own `${…}`, on phones and browser devices alike. So a phone's
-  WebDriverAgent or UIAutomator port, a browser's DevTools port and an
-  instance's metadata credentials stay out of a lessee's reach. A local
+  attach's own `${…}`, on phones and browser devices alike. So session
+  JavaScript reaches no phone's WebDriverAgent or UIAutomator port, no
+  browser's DevTools port and no instance's metadata credentials. A
+  lessee does reach WebDriverAgent, UIAutomator and a browser's DevTools
+  on its own leased device, through a
+  [forward toward it](#port-forwarding-masons-engine), and on no other. A local
   caller, and a remote one allowed `runShell` (which reaches the host
   anyway), keep `http` unrestricted.
 - Use `maestro-d-hub devices` on the owner to list or change its configured

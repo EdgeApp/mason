@@ -674,6 +674,44 @@ func forwardUnsupported(device string) *daemon.Error {
 		WithDetails("device", device, "reason", "node-predates-forwarding")
 }
 
+// isForwardCreate reports whether r creates a port forward,
+// POST /v1/devices/{id}/forwards.
+func isForwardCreate(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	seg := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	return len(seg) == 4 && seg[0] == "v1" && seg[1] == "devices" && seg[3] == "forwards"
+}
+
+// refuseToDevice is the entry's refusal of the forward create r, with
+// body, on hub's device, when hub's engine has no forwards toward the
+// device: of one that asks for that, of one whose direction or target that
+// engine would ignore, and of one too large to read here. nil for any
+// other, which is routed as ever.
+func refuseToDevice(r *http.Request, hub string, body []byte) *daemon.Error {
+	if len(body) > maxInlineBody {
+		return daemon.Errorf(daemon.CodeUsage, "forwards: the body is larger than %d bytes", maxInlineBody)
+	}
+	var req daemon.ForwardRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(body, &object) != nil {
+			return nil // the owner refuses it
+		}
+		// The owner would ignore a direction or target of the wrong type.
+		return daemon.Errorf(daemon.CodeUsage, "forwards: %v", err)
+	}
+	toDevice, _, e := req.Check()
+	if e != nil || !toDevice {
+		return e
+	}
+	local, _ := splitID(strings.Split(strings.Trim(r.URL.Path, "/"), "/")[2])
+	device := qualify(local, hub)
+	return daemon.Errorf(daemon.CodeCapabilityUnavailable, "%s's node runs a Mason without forwarding toward the device", device).
+		WithDetails("device", device, "reason", "node-predates-forwarding-to-device")
+}
+
 func mustJSON(v any) []byte {
 	data, _ := json.Marshal(v)
 	return data
@@ -1673,6 +1711,14 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 		case err != nil:
 			writeError(w, 0, daemon.WrapErr(daemon.CodeUsage, err))
 			return
+		case isForwardCreate(r) && !l.forwardToDevice:
+			// maestro-d: the owner's engine predates forwards toward the
+			// device, and would make one toward the agent instead.
+			if e := refuseToDevice(r, h, head); e != nil {
+				writeError(w, 0, e)
+				return
+			}
+			req.Body = head
 		case len(head) <= maxInlineBody:
 			req.Body = dropAIKeys(r.Method, r.URL.Path, head)
 		default:

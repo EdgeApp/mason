@@ -84,6 +84,10 @@ type Frame struct {
 	// devices (router.go). A flag rather than a version, since
 	// development builds carry a released version string.
 	Forward bool `json:"forward,omitempty"`
+	// ForwardToDevice is true in the hello of an engine that also carries
+	// forwards toward the device. One that predates them would read such a
+	// create as one toward the agent, so none is routed to it (router.go).
+	ForwardToDevice bool `json:"forwardToDevice,omitempty"`
 	// Instance is a random id per hub process: a hello from a known name
 	// with a new instance is that hub restarted.
 	Instance string `json:"instance,omitempty"`
