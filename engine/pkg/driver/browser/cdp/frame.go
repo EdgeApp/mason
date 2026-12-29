@@ -50,6 +50,16 @@ var errFrameCrashed = errors.New("its page crashed")
 type selectedFrame struct {
 	url    string       // of its document when it was selected
 	levels []frameLevel // from the outermost frame to the selected one
+
+	// What one look of a finder read of the accessibility tree: the whole
+	// tree, and the browser's answers to queries, or why it can read no more,
+	// and when the look ends. undrawn is that the browser left a query without
+	// an answer in this step (frame_find.go).
+	nodes   []*proto.AccessibilityAXNode
+	answers map[proto.AccessibilityQueryAXTree][]*proto.AccessibilityAXNode
+	failed  error
+	ends    time.Time
+	undrawn bool
 }
 
 func (f *selectedFrame) ids() []proto.PageFrameID {
@@ -71,7 +81,10 @@ type frameLevel struct {
 	// frame has a process of its own.
 	document proto.DOMBackendNodeID
 	page     *rod.Page
-	release  context.CancelFunc // ends page's context; nil for a page of its own process
+	// root is the helper's _iframeDepth of the document, read when the
+	// selected frame's was opened: the iframes above it clip nothing in it.
+	root    int
+	release context.CancelFunc // ends page's context; nil for a page of its own process
 }
 
 func (l frameLevel) drop() {
@@ -95,6 +108,14 @@ func (d *Driver) tab() *rod.Page {
 		return d.locating
 	}
 	return d.page
+}
+
+// frameRoot is the _iframeDepth of the document steps work in.
+func (d *Driver) frameRoot() int {
+	if d.frame != nil {
+		return d.frame.last().root
+	}
+	return 0
 }
 
 // selectFrame makes levels the selection, or, when there are none, the
@@ -160,9 +181,16 @@ func (d *Driver) frameError(err error) error {
 	return fmt.Errorf("the selected frame (%s): %w", where, err)
 }
 
-// inFrame runs step in the selected frame's present document.
+// inFrame runs step in the selected frame's present document. A step with a
+// wait of its own waits no longer than that, and the time one look may take
+// past it, for the frame to answer.
 func (d *Driver) inFrame(step flow.Step, run func() *core.CommandResult) (result *core.CommandResult) {
+	d.frame.undrawn = false
 	limit := d.stallLimit()
+	if wait := d.stepWait(step); wait > 0 {
+		limit = min(limit, wait+frameLookExtra)
+	}
+	limit = d.frameLimit(limit)
 	if err := d.followWithin(limit); err != nil {
 		return errorResult(err, err.Error())
 	}
@@ -201,7 +229,7 @@ func (d *Driver) goneDuring(step flow.Step, result *core.CommandResult, limit ti
 	if result.Success || errors.Is(result.Error, core.ErrFrameGone) {
 		return nil
 	}
-	err := d.followWithin(min(limit, frameAliveWait))
+	err := d.followWithin(d.frameLimit(min(limit, frameAliveWait)))
 	if !errors.Is(err, core.ErrFrameGone) {
 		return nil
 	}
@@ -220,6 +248,14 @@ func frameLost(p any) error {
 		return errFrameSwapping
 	}
 	panic(p)
+}
+
+// frameLimit is limit for calls to the selected frame, with the allowance of the
+// init scripts that go before them on the connection (withTime, initscript.go),
+// though not past the stall limit. It is for the answers of one look: when the
+// last look starts does not change.
+func (d *Driver) frameLimit(limit time.Duration) time.Duration {
+	return max(limit, min(limit+d.recorder.allowance(), d.stallLimit()))
 }
 
 // followFrame resolves the selection to the frames' present documents. Its
@@ -262,9 +298,9 @@ func (d *Driver) followWithin(limit time.Duration, keep ...frameLevel) error {
 // is waited for. On an error the levels it did open are returned with it.
 func (d *Driver) resolveFrame(ctx context.Context, ids []proto.PageFrameID, last []frameLevel) ([]frameLevel, error) {
 	deadline := time.Now().Add(frameSwapWait)
-	for {
+	for first := true; ; first = false { // the first may itself take that long
 		levels, err := d.tryFrame(ctx, ids, last)
-		if err == nil || errors.Is(err, core.ErrFrameGone) || errors.Is(err, errFrameCrashed) || ctx.Err() != nil || time.Now().After(deadline) {
+		if err == nil || errors.Is(err, core.ErrFrameGone) || errors.Is(err, errFrameCrashed) || ctx.Err() != nil || !first && time.Now().After(deadline) {
 			return levels, err
 		}
 		dropReplaced(levels, last)
@@ -297,23 +333,35 @@ func (d *Driver) tryFrame(ctx context.Context, ids []proto.PageFrameID, last []f
 	// The registered helper does not run in a sandbox without scripts, and
 	// a document that was open before the session has none.
 	if level := levels[len(levels)-1]; len(last) != len(levels) || last[len(last)-1].page != level.page || level.document == 0 {
-		if err := ensureHelper(ctx, level.page); err != nil {
+		root, err := ensureHelper(ctx, level.page)
+		if err != nil {
 			return levels, err
 		}
+		levels[len(levels)-1].root = root
 	}
 	return levels, nil
 }
 
-// ensureHelper gives page's document the page helper when it has none.
-func ensureHelper(ctx context.Context, page *rod.Page) error {
+// ensureHelper gives page's document the page helper when it has none, and
+// answers the document's _iframeDepth.
+func ensureHelper(ctx context.Context, page *rod.Page) (int, error) {
 	page, done := boundPage(ctx, page)
 	defer done()
-	has, err := page.Eval(`() => !!window.__maestro`)
-	if err != nil || has.Value.Bool() {
-		return err
+	const depth = `() => window.__maestro ? window.__maestro._iframeDepth(window) : -1`
+	res, err := page.Eval(depth)
+	if err != nil {
+		return 0, err
 	}
-	_, err = page.Eval("() => { " + jsHelperCode + " }")
-	return err
+	if n := res.Value.Int(); n >= 0 {
+		return n, nil
+	}
+	if _, err = page.Eval("() => { " + jsHelperCode + " }"); err != nil {
+		return 0, err
+	}
+	if res, err = page.Eval(depth); err != nil {
+		return 0, err
+	}
+	return res.Value.Int(), nil
 }
 
 // boundPage is page with its calls ended by ctx as well as by its session.

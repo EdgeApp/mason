@@ -1339,15 +1339,32 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 	// The find may take its own timeout, whatever pageReadTimeout is.
 	page, held, done := d.readPage(d.calculateTimeout(isOptional(sel.Optional), 0))
 	d.locating = page
-	defer func() { d.locating = nil }()
-	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
-	if err == nil {
-		info.Bounds, err = d.screenshotBounds(page, elem)
+	if d.frame != nil { // maestro-d: a step of its own (frame_find.go)
+		d.frame.undrawn = false
 	}
+	defer func() { d.locating = nil }()
+	info, err := d.locate(page, sel)
 	if err = done(err); err != nil {
 		return nil, heldDialogError("locate element", held, err)
 	}
 	return info, nil
+}
+
+// locate is LocateElement's work on page, its view of the tab. maestro-d: a
+// selected frame may lose its document at any call.
+func (d *Driver) locate(page *rod.Page, sel flow.Selector) (info *core.ElementInfo, err error) {
+	if d.frame != nil {
+		defer func() {
+			if lost := frameLost(recover()); lost != nil {
+				info, err = nil, d.frameError(lost)
+			}
+		}()
+	}
+	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
+	if err == nil {
+		info.Bounds, err = d.screenshotBounds(page, elem)
+	}
+	return info, err
 }
 
 // ScreenshotSize is the size, in CSS pixels, of the page a screenshot covers:
