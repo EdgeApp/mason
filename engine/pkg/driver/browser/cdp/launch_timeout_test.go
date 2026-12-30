@@ -215,6 +215,28 @@ func TestChromiumBinDoesNotWaitOnAStalledCheck(t *testing.T) {
 	}
 }
 
+// A Chromium that fails its first check and hangs in the second, taken under
+// the download lock, is bounded too: go-rod's own check there has no deadline.
+func TestChromiumBinDoesNotWaitOnAStalledSecondCheck(t *testing.T) {
+	shortLaunch(t)
+	ran := filepath.Join(t.TempDir(), "ran")
+	b := fakeDownload(t, fmt.Sprintf("[ -e %q ] && exec sleep 600\ntouch %q\nexit 1", ran, ran))
+	start := time.Now()
+	if bin, err := chromiumBin(b); err != nil || bin != b.BinPath() {
+		t.Errorf("chromiumBin = %q, %v; want %q", bin, err, b.BinPath())
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("chromiumBin took %s on a stalled second check", elapsed)
+	}
+}
+
+func TestChromiumBinKeepsADownloadWithoutItsLibraries(t *testing.T) {
+	b := fakeDownload(t, "echo 'error while loading shared libraries: libnss3.so' >&2; exit 127")
+	if bin, err := chromiumBin(b); err != nil || bin != b.BinPath() {
+		t.Errorf("chromiumBin = %q, %v; want %q", bin, err, b.BinPath())
+	}
+}
+
 func TestChromiumBinDownloadsABrokenBinaryAgain(t *testing.T) {
 	for _, body := range []string{"exit 1", "echo not headless"} {
 		b := fakeDownload(t, body)

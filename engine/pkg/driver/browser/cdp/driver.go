@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"math"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/ysmood/leakless"
 )
 
 const (
@@ -237,8 +239,6 @@ type Driver struct {
 // under it. The browser removes the copy only when it exits cleanly and is
 // left to finish; one that Mason kills leaves it behind for good. Every
 // browser session, the GPU probe and validateChromium turn the feature off.
-// go-rod's own check inside Get, which chromiumBin falls back to, does not:
-// a copy it leaves is the housekeeping sweep's to remove (pkg/daemon).
 // maestro-d
 const noCodeSignClone = "MacAppCodeSignClone"
 
@@ -716,22 +716,36 @@ func chromiumHosts(goos, goarch string) []launcher.Host {
 }
 
 // chromiumBin returns b's Chromium, downloading it first when it is
-// missing or broken. go-rod's Get checks a downloaded Chromium by running
-// it with --dump-dom and no deadline, and on a loaded machine that run now
-// and then never ends; validateChromium makes the same check within
-// launchTimeout. A Chromium that only outlasts the check is kept, not
-// downloaded again: the launch, which retries, deals with a slow start.
+// missing or broken. It is go-rod's Browser.Get with validateChromium for
+// its check: go-rod's runs a downloaded Chromium with --dump-dom and no
+// deadline, and on a loaded machine that run now and then never ends. A
+// Chromium that only outlasts the check is kept, not downloaded again: the
+// launch, which retries, deals with a slow start.
 func chromiumBin(b *launcher.Browser) (string, error) {
 	bin := b.BinPath()
-	err := validateChromium(bin)
-	if err == nil {
+	usable := func() bool {
+		err := validateChromium(bin)
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[browser] %v; launching it anyway", err)
+			return true
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("[browser] the Chromium check failed: %v", err)
+		}
+		return err == nil
+	}
+	if usable() {
 		return bin, nil
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("[browser] %v; launching it anyway", err)
+	// One process downloads at a time, and the next one finds it here.
+	defer leakless.LockPort(b.LockPort)()
+	if usable() {
 		return bin, nil
 	}
-	return b.Get()
+	if err := os.RemoveAll(b.Dir()); err != nil {
+		return "", fmt.Errorf("remove the broken Chromium: %w", err)
+	}
+	return bin, b.Download()
 }
 
 // validateChromium is go-rod's Browser.Validate within launchTimeout: bin
@@ -758,7 +772,12 @@ func validateChromium(bin string) error {
 		return fmt.Errorf("%s printed no page within %s: %w", bin, launchTimeout, ctx.Err())
 	}
 	if err != nil {
-		return fmt.Errorf("failed to run %s: %w", bin, err)
+		// A system without Chromium's libraries has a sound download that a
+		// new one would not mend.
+		if strings.Contains(string(out), "error while loading shared libraries") {
+			return nil
+		}
+		return fmt.Errorf("failed to run %s: %w\n%s", bin, err, out)
 	}
 	if !strings.Contains(string(out), "<html><head></head><body></body></html>") {
 		return fmt.Errorf("%s does not run headless", bin)

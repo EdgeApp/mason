@@ -51,6 +51,7 @@
 - added: `mason renew --lease <id>`, and `mason.renew(leaseId)` in the JavaScript client, renew one lease by its id (EdgeApp/mason#95).
 - fixed: `mason release --device` and `renew --device` find the caller's leases by asking the hub, so a lease taken from another home or process is renewed or released. They said "No lease on file to release." (EdgeApp/mason#95).
 - fixed: A lease comes with a clean device. What an earlier lease left attached is detached first, so the first command no longer fails with `DEVICE_IN_USE` (EdgeApp/mason#95).
+- fixed: Starting a browser no longer hangs for good when Mason's Chromium fails its check and then stalls in the second one. Both checks now have the launch's time limit, and the log says why a check failed.
 
 ## 2.17.0 (2026-12-30)
 
