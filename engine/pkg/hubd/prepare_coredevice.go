@@ -438,8 +438,9 @@ func (p *preparer) cdRefusalLocked(id string) *daemon.Error {
 // Apple devices are idle, and records what a drain could end (blockedBy,
 // reserved). The tick calls it first, so the tick's own retries and wakes
 // do not keep the machine busy, and holds the retries of the iPhones that
-// want it while it is due (cdHoldsRetryLocked).
-func (p *preparer) maybeReset() {
+// want it while it is due (cdHoldsRetryLocked). It reports whether it
+// started one.
+func (p *preparer) maybeReset() bool {
 	now := p.now()
 	p.mu.Lock()
 	ids := p.cdRefreshLocked(now)
@@ -460,7 +461,7 @@ func (p *preparer) maybeReset() {
 	}
 	p.mu.Unlock()
 	if !due {
-		return
+		return false
 	}
 	s := p.s
 	s.leaseMu.Lock()
@@ -517,19 +518,20 @@ func (p *preparer) maybeReset() {
 	}
 	ids = p.cdRefreshLocked(now)
 	if len(ids) == 0 || p.cd.resetting || p.recovering || now.Before(p.cdDueLocked()) || p.ctx.Err() != nil {
-		return
+		return false
 	}
 	if busy != "" {
 		if !p.cd.waitLogged {
 			p.cd.waitLogged = true
 			logger.Info("prepare: CoreDevice reset waits for this machine's Apple devices to be idle: %s", busy)
 		}
-		return
+		return false
 	}
 	draining = p.cd.draining
 	p.cd.resetting, p.cd.started, p.cd.blockedBy, p.cd.reserved = true, now, nil, false
 	p.runs.add()
 	go p.runReset(ids, draining, now)
+	return true
 }
 
 // runReset restarts CoreDeviceService, then ends the reset and prepares

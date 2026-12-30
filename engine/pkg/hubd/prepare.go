@@ -791,8 +791,10 @@ func (p *preparer) takeHoldLocked(rec *prepState) {
 // that is due.
 func (p *preparer) tick() {
 	p.observe(p.s.Registry().List(""), true)
-	p.maybeReset()
-	if p.resettingNow() {
+	started := p.maybeReset()
+	// A reset this tick started may have ended by now: the phones are its to
+	// prepare all the same.
+	if started || p.resettingNow() {
 		return
 	}
 	now := p.now()
