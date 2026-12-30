@@ -709,6 +709,9 @@ func TestBroker_AttachFailures(t *testing.T) {
 	n := newNode(t)
 	n.Lease("L1", "sim-1@node-a")
 	r := startBroker(t, n, func(o *Options) { o.AttachWait = 300 * time.Millisecond })
+	// The broker answers before its session is up: one still being accepted
+	// would be neither refused nor dropped.
+	waitFor(t, "the session", func() bool { return n.Sessions() == 1 })
 	n.RefuseSessions(1 << 20)
 	n.DropSessions()
 	waitFor(t, "the session to drop", func() bool {
