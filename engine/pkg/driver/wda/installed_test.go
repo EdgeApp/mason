@@ -2,8 +2,10 @@ package wda
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -202,4 +204,63 @@ func TestInstalledRestartOutlivesCallerAndCoalesces(t *testing.T) {
 		t.Fatalf("launched %d runners", launches.Load())
 	}
 	r.Cleanup()
+}
+
+func TestInstalledTunnelCancellation(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var d goios.DeviceEntry
+	d.Properties.SerialNumber = "phone"
+	tun := goIOSTunnel{Udid: "phone", Address: "fd00::1", RsdPort: 123, UserspaceTUN: true, UserspaceTUNPort: ln.Addr().(*net.TCPAddr).Port}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- attachInstalledTunnel(ctx, &d, tun) }()
+	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second))
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	var header [20]byte
+	if _, err := io.ReadFull(c, header[:]); err != nil || !net.IP(header[:16]).Equal(net.ParseIP(tun.Address)) || binary.LittleEndian.Uint32(header[16:]) != 123 {
+		t.Fatalf("destination %x: %v", header, err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("accepted stalled tunnel")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled handshake ignored cancellation")
+	}
+}
+
+func TestInstalledServices(t *testing.T) {
+	var d goios.DeviceEntry
+	d.Properties.SerialNumber = "phone"
+	tun := goIOSTunnel{Udid: "phone", Address: "fd00::1", RsdPort: 123}
+	if err := attachInstalledTunnel(context.Background(), &d, goIOSTunnel{Udid: "wrong", Address: tun.Address, RsdPort: 123}); err == nil {
+		t.Fatal("wrong device")
+	}
+	props := map[string]any{"UniqueDeviceID": "other"}
+	service := map[string]any{"Port": "1234"}
+	msg := map[string]any{"MessageType": "Handshake", "Properties": props, "Services": map[string]any{"test": service}}
+	if applyInstalledServices(&d, tun, msg) == nil {
+		t.Fatal("wrong RSD device")
+	}
+	props["UniqueDeviceID"] = "phone"
+	service["Port"] = "65536"
+	if applyInstalledServices(&d, tun, msg) == nil {
+		t.Fatal("invalid port")
+	}
+	service["Port"] = "1234"
+	if err := applyInstalledServices(&d, tun, msg); err != nil || d.Address != tun.Address || d.Rsd.GetPort("test") != 1234 {
+		t.Fatalf("invalid services: %v", err)
+	}
 }

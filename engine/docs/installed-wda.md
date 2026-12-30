@@ -31,12 +31,10 @@ Do not supply the suffix twice. Empty uses Mason's normal default runner ID.
 - A physical iPhone or iPad with a compatible WDA runner. There is no
   tested-version allowlist: go-ios selects the XCTest protocol for the OS.
   Physical proof currently covers iOS 16 only, not all accepted versions.
-- iOS 17+ requires a tunnel address and Remote Service Discovery (RSD) connection.
-  This adapter currently obtains devices through usbmux only and does not attach
-  tunnel/RSD metadata. Consequently iOS 17+ launch remains blocked by that missing
-  transport, even if an external tunnel exists; removing the version allowlist
-  does not implement newer-iOS support. The go-ios launch error names the missing
-  tunnel address/RSD port. Normal Mac Xcode launch remains available.
+- For iOS 17+, provision a running go-ios tunnel with its local HTTP agent
+  before launch. Mason looks up the USB device's tunnel and checks its identity
+  through Remote Service Discovery on each launch. It does not start the agent.
+  This integration is fixture-tested only; Mac Xcode remains the default.
 - A correctly signed, device-eligible Mason WDA runner already installed.
 - Device pairing/trust, Developer Mode, and the matching developer image
   already set up. This change does not download or distribute Apple images.

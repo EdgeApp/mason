@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,13 +30,14 @@ var (
 
 type InstalledRunner struct {
 	*Runner
-	mu         sync.Mutex
-	lifetimeMu sync.Mutex
-	validated  bool
-	bundle     string
-	cancel     context.CancelFunc
-	done       chan struct{}
-	runErr     error
+	mu          sync.Mutex
+	lifetimeMu  sync.Mutex
+	validated   bool
+	needsTunnel bool
+	bundle      string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	runErr      error
 }
 
 func NewInstalledRunner(udid, bundle string) *InstalledRunner {
@@ -68,6 +70,12 @@ func (r *InstalledRunner) Build(ctx context.Context) error {
 	if err := validateInstalledDevice(values.Value); err != nil {
 		return err
 	}
+	major, _, _ := strings.Cut(values.Value.ProductVersion, ".")
+	version, err := strconv.Atoi(major)
+	if err != nil {
+		return fmt.Errorf("invalid iOS version: %w", err)
+	}
+	r.needsTunnel = version >= 17
 	r.validated = true
 	return nil
 }
@@ -115,18 +123,31 @@ func (r *InstalledRunner) startInstalled(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Bind only loopback and reuse the existing TCP forwarding implementation.
-	closer, err := forwardTCP(r.port, func() (net.Conn, error) {
-		mux, e := goios.NewUsbMuxConnectionSimple()
-		if e != nil {
-			return nil, e
+	var closer io.Closer
+	if r.needsTunnel {
+		var t goIOSTunnel
+		t, err = agentTunnel(r.deviceUDID)
+		if err != nil {
+			return fmt.Errorf("iOS 17+ requires a running go-ios tunnel: %w", err)
 		}
-		if e = mux.Connect(device.DeviceID, r.port); e != nil {
-			_ = mux.Close()
-			return nil, e
+		if err := attachInstalledTunnel(r.runCtx, &device, t); err != nil {
+			return err
 		}
-		return mux.ReleaseDeviceConnection().Conn(), nil
-	})
+		closer, err = tunnelForward(t, r.port)
+	} else {
+		// Bind only loopback and reuse the existing TCP forwarding implementation.
+		closer, err = forwardTCP(r.port, func() (net.Conn, error) {
+			mux, e := goios.NewUsbMuxConnectionSimple()
+			if e != nil {
+				return nil, e
+			}
+			if e = mux.Connect(device.DeviceID, r.port); e != nil {
+				_ = mux.Close()
+				return nil, e
+			}
+			return mux.ReleaseDeviceConnection().Conn(), nil
+		})
+	}
 	if err != nil {
 		return err
 	}

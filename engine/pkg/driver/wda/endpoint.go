@@ -51,6 +51,7 @@ type wdaEndpoint struct {
 // goIOSTunnel is the go-ios agent's description of a device tunnel
 // (GET /tunnel/<udid> on the agent's HTTP API).
 type goIOSTunnel struct {
+	RsdPort          int    `json:"rsdPort"`
 	Address          string `json:"address"`
 	Udid             string `json:"udid"`
 	UserspaceTUN     bool   `json:"userspaceTun"`
