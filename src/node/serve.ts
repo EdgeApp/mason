@@ -95,6 +95,7 @@ import { openLogsDb } from './logsDb.js'
 import { LogOutbox, OUTBOX_BOUND_BYTES } from './logOutbox.js'
 import { AuditPump } from './auditPump.js'
 import { LogForwarder, logNodeMethods } from './logForwarder.js'
+import { NodeMonitor, type NodeMonitorSettings } from './nodeMonitor.js'
 import {
   daemonLogPath,
   SystemLogCapture,
@@ -231,6 +232,8 @@ export interface NodeOptions {
   engine?: EngineOptions
   /** Tests: the most `data` a worker's or host's log outbox holds before it drops system lines. */
   logOutboxBound?: number
+  /** Tests: shorter times for the reader of how busy this node is, and a stand-in for its readings. */
+  monitor?: NodeMonitorSettings
   /** Worker internals for tests. */
   workerOptions?: Pick<
     WorkerOptions,
@@ -1157,6 +1160,16 @@ export async function startNode(
         ...logMethods.streams,
       },
     })
+    // How busy this computer is, for the Nodes page: on every worker and
+    // host, and on a master with a worker.
+    const monitor =
+      options.role === 'master' && !coWorker
+        ? undefined
+        : new NodeMonitor({
+            ...options.monitor,
+            link: (): Link | undefined => workerLink(),
+            log,
+          })
     if (link != null) {
       pairing = new Pairing(dir, identity)
       if (options.newKey) pairing.reset()
@@ -1198,6 +1211,7 @@ export async function startNode(
               log(`The opening sync stopped: ${(error as Error).message}`),
             )
         },
+        onConfigured: (configured) => monitor?.configured(configured),
         ...(options.heartbeatMs == null
           ? {}
           : { heartbeatMs: options.heartbeatMs }),
@@ -1316,8 +1330,9 @@ export async function startNode(
             ...methods,
             requests: {
               ...methods.requests,
-              'node.configure': (params): unknown => {
+              'node.configure': (params, link): unknown => {
                 localAssignment = params as typeof localAssignment
+                monitor?.configured(link)
                 return params
               },
             },
@@ -1368,6 +1383,10 @@ export async function startNode(
             ),
           )
       }
+    }
+    if (monitor != null) {
+      monitor.start()
+      cleanup.push(async () => await monitor.stop())
     }
     if (options.role === 'master' && !configured())
       setupCode = newSetupCode(dir)

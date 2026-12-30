@@ -3,6 +3,7 @@
 ## Unreleased
 
 - changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
+- added: Every worker and host, the master's own worker included, reads its computer's CPU, load, memory, disk and bandwidth every 2 minutes and sends them to the master, which keeps the latest in memory. `GET /api/v2/nodes` answers them as each node's `monitor`, on Linux and macOS. Nodes of an earlier Mason have none.
 
 ## 2.18.0 (2026-12-31)
 
