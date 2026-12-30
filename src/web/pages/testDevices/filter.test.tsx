@@ -935,10 +935,10 @@ describe('The funnel and its sheet', () => {
     })
     observer.observe(sheet()!, { subtree: true, childList: true })
     engine.tell()
-    await until(() => primary() === 'Show 4 devices', 'the new count')
-    await frame()
-    await frame()
+    // The button said 4 before too: only the new option shows the refresh landed.
+    await until(() => group('Node').includes('aa 1'), 'the new node, open')
     observer.disconnect()
+    assert.equal(primary(), 'Show 4 devices')
     assert.equal(first, false, 'it mounts closed')
     assert.deepEqual(group('Node'), ['a 0', '*b 4', 'aa 1'])
     assert.deepEqual(group('Type').at(-1), 'Web browser 0')
