@@ -104,6 +104,10 @@ type Config struct {
 	// --name=value, applied after the driver's own (launchargs.go). A
 	// web-only browser takes none.
 	LaunchArgs []string
+	// maestro-d: InitScripts run in each new document of every tab before
+	// the document's own scripts, in this order, from the start URL on
+	// (initscript.go).
+	InitScripts []core.InitScript
 
 	// proxyServer is the web guard a web-only browser connects through.
 	proxyServer string
@@ -275,6 +279,9 @@ func New(cfg Config) (*Driver, error) {
 	if err := CheckLaunchArgs(cfg.LaunchArgs); err != nil {
 		return nil, err
 	}
+	if err := core.CheckInitScripts(cfg.InitScripts); err != nil { // maestro-d
+		return nil, err
+	}
 
 	// Cache downloaded browsers in ~/.maestro-d/browsers/
 	useBrowserDir()
@@ -304,7 +311,8 @@ func New(cfg Config) (*Driver, error) {
 	// maestro-d: the network log records from before the first tab opens.
 	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog)}
 	d.devtools = newDevtoolsEndpoint(d, client.tap)
-	d.recorder = startRecorder(client, d.netlog, d.reapplyNetworkConditions)
+	d.recorder = startRecorder(client, d.netlog, cfg.InitScripts, d.reapplyNetworkConditions)
+	cfg.InitScripts = nil // maestro-d: the recorder keeps them, and a removed one's text goes
 	abandon := func() {
 		d.recorder.stop()
 		abandonLaunch(l, ownsProfile)
@@ -361,6 +369,12 @@ func New(cfg Config) (*Driver, error) {
 	// Start background handlers
 	d.watchDialogs(page)
 	d.startConsoleHandler()
+
+	// maestro-d: the first document is to have the init scripts.
+	if err := d.recorder.ready(string(page.TargetID)); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 
 	// Navigate to initial URL if provided
 	if cfg.URL != "" {
@@ -427,7 +441,7 @@ func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, *reco
 // newTappedClient is the CDP client go-rod gets, over ws. maestro-d
 func newTappedClient(ws rodcdp.WebSocketable) *recordingClient {
 	tap := newDevtoolsTap(ws)
-	client := newRecordingClient(rodcdp.New().Start(tap))
+	client := newRecordingClient(newSocketClient(tap))
 	client.tap = tap
 	return client
 }

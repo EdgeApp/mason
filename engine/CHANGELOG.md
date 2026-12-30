@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- fixed: On a browser, a tab that a `target=_blank` link or `window.open` with `noopener` opens loads at once. It used to stay blank for about 10 seconds (EdgeApp/mason#80).
 - added: A browser session records its network traffic: every request, response, failure and WebSocket event of its tabs, frames, workers and popups, from before the first page loads. `getNetworkLog` answers the entries (`since`, `url` and `types` choose them; `entries: false` answers only the position) and `clearNetworkLog` empties the log, in flows, the CLI, REST and both JavaScript clients. The attach's `extra.networkLog` sets how much it keeps and, with `bodies: true`, adds response bodies. Entries hold credentials as sent and go only to the caller, never into reports, logs or audit records. Other devices answer `UNSUPPORTED` (EdgeApp/mason#77).
 - added: Browser steps that wait on the network log. `waitForResponse` answers a request with its response (`outcome: failed` or `any` with its failure; `body: true` with its body), and with `since` counts one already answered, so a test can tap first and wait after. `waitForNetworkIdle` waits until the current tab, its frames and workers have been quiet for `idleMs`, leaving out WebSockets, event streams and `ignore` patterns. `waitForRequest` takes `since` (EdgeApp/mason#77).
 - changed: A hub passes a step result's `data` on as the device answered it. It used to add `@<hub>` to any string in it named `device` or `lease` (EdgeApp/mason#77).

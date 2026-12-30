@@ -1438,7 +1438,7 @@ func (tab *tabView) leftByClient(ctx context.Context, page *rod.Page) bool {
 // its own.
 func (d *Driver) setViewport(step *flow.SetViewportStep) *core.CommandResult {
 	v := viewport{W: step.Width, H: step.Height, Ratio: step.DeviceScaleFactor, Mobile: step.Mobile}
-	if err := d.setOwn(v, viewportReadWait); err != nil {
+	if err := d.setOwn(v, viewportReadWait+d.recorder.allowance()); err != nil {
 		return errorResult(err, "Failed to set the viewport")
 	}
 	return successResult(fmt.Sprintf("Set viewport: %dx%d", v.W, v.H), nil)

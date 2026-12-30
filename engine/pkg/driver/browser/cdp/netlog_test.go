@@ -25,6 +25,7 @@ type recordTransport struct {
 	events chan *rodcdp.Event
 	mu     sync.Mutex
 	calls  []recordedCall
+	weight callLoad
 	answer func(ctx context.Context, session, method string, params any) ([]byte, error)
 }
 
@@ -36,8 +37,36 @@ type recordedCall struct {
 func (f *recordTransport) Event() <-chan *rodcdp.Event { return f.events }
 
 func (f *recordTransport) Call(ctx context.Context, session, method string, params any) ([]byte, error) {
+	f.record(session, method, params)
+	return f.reply(ctx, session, method, params)
+}
+
+// post records the call at once, in its order, and answers it as Call would.
+func (f *recordTransport) post(ctx context.Context, session, method string, params any, then func([]byte, error)) *pendingCall {
+	f.record(session, method, params)
+	return answerLater(ctx, method, params, then, func() ([]byte, error) { return f.reply(ctx, session, method, params) })
+}
+
+func (f *recordTransport) load() *callLoad { return &f.weight }
+
+func (f *recordTransport) record(session, method string, params any) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, recordedCall{session, method, params})
+}
+
+// answerLater is a posted call that call answers, or the end of ctx.
+func answerLater(ctx context.Context, method string, params any, then func([]byte, error), call func() ([]byte, error)) *pendingCall {
+	c := newPendingCall(method, params, then)
+	go func() {
+		data, err := call()
+		c.end(data, err, ctx.Err() == nil)
+	}()
+	return c
+}
+
+func (f *recordTransport) reply(ctx context.Context, session, method string, params any) ([]byte, error) {
+	f.mu.Lock()
 	answer := f.answer
 	f.mu.Unlock()
 	if answer != nil {
@@ -76,7 +105,7 @@ type logRig struct {
 func newLogRig(t *testing.T, cfg NetworkLogConfig, answer func(context.Context, string, string, any) ([]byte, error)) *logRig {
 	t.Helper()
 	g := &logRig{t: t, f: &recordTransport{events: make(chan *rodcdp.Event), answer: answer}, l: newNetworkLog(cfg)}
-	g.r = startRecorder(newRecordingClient(g.f), g.l, func(context.Context) {
+	g.r = startRecorder(newRecordingClient(g.f), g.l, nil, func(context.Context) {
 		g.mu.Lock()
 		g.passes++
 		g.mu.Unlock()
@@ -724,7 +753,7 @@ func TestNetworkRecorderWithoutAutoAttach(t *testing.T) {
 		return nil, nil
 	}}
 	c := newRecordingClient(f)
-	r := startRecorder(c, newNetworkLog(NetworkLogConfig{}), func(context.Context) {})
+	r := startRecorder(c, newNetworkLog(NetworkLogConfig{}), nil, func(context.Context) {})
 	defer r.stop()
 	f.events <- &rodcdp.Event{Method: "Target.attachedToTarget", Params: json.RawMessage(`{"sessionId":"late","waitingForDebugger":true,"targetInfo":{"targetId":"T","type":"page"}}`)}
 	if e := <-c.Event(); e.Method != "Target.attachedToTarget" {
@@ -748,7 +777,7 @@ func TestNetworkRecorderPasses(t *testing.T) {
 	block := make(chan struct{})
 	entered := make(chan struct{}, 100)
 	d.netlog = newNetworkLog(NetworkLogConfig{})
-	d.recorder = startRecorder(&recordingClient{CDPClient: f}, d.netlog, d.reapplyNetworkConditions)
+	d.recorder = startRecorder(&recordingClient{postingClient: f}, d.netlog, nil, d.reapplyNetworkConditions)
 	defer d.recorder.stop()
 	d.recorder.conditions <- struct{}{} // no hold: nothing is sent
 	offline := proto.NetworkEmulateNetworkConditions{Offline: true, DownloadThroughput: -1, UploadThroughput: -1}
@@ -952,6 +981,69 @@ func TestNetworkLogBodyDeadline(t *testing.T) {
 	}
 }
 
+// 3.harness-review.2: a body read shares the connection with the init scripts
+// that are posted, and has the time they take beyond its own. Those posted
+// after it count too.
+func TestNetworkLogBodyBehindInitScripts(t *testing.T) {
+	for name, late := range map[string]bool{"posted before the read": false, "posted during the read": true} {
+		t.Run(name, func(t *testing.T) {
+			shorten(t, &recordCallWait, 200*time.Millisecond)
+			asked := make(chan struct{}, 1)
+			g := newLogRig(t, NetworkLogConfig{Bodies: true}, func(ctx context.Context, _, method string, params any) ([]byte, error) {
+				if method != "Network.getResponseBody" {
+					return nil, nil
+				}
+				if params.(map[string]any)["requestId"] == "never" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				asked <- struct{}{}
+				select {
+				case <-time.After(700 * time.Millisecond):
+					return []byte(`{"body":"late"}`), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			const scripts = 32 << 20 // two seconds
+			if !late {
+				g.f.weight.add(scripts)
+			}
+			read := func(id string) netEntry {
+				g.fetch(id)
+				g.respond("s1", id, 200, "")
+				g.finish("s1", id)
+				if late && id == "slow" {
+					<-asked
+					g.f.weight.add(scripts)
+				}
+				var got netEntry
+				g.await("the read of "+id, func() bool {
+					for _, e := range g.entries() {
+						if e.RequestID == id && (e.Body != nil || e.BodyError != "") {
+							got = e
+							return true
+						}
+					}
+					return false
+				})
+				return got
+			}
+			if e := read("slow"); e.Body == nil || *e.Body != "late" {
+				t.Errorf("a read behind the scripts: %+v", e)
+			}
+			g.f.weight.add(-scripts)
+			start := time.Now()
+			if e := read("never"); !strings.Contains(e.BodyError, "did not answer within 200ms") {
+				t.Errorf("a read nobody answered: %+v", e)
+			}
+			if took := time.Since(start); took > time.Second {
+				t.Errorf("with the scripts gone it took %s", took)
+			}
+		})
+	}
+}
+
 // R15
 func TestNetworkLogConcurrent(t *testing.T) {
 	g := newLogRig(t, NetworkLogConfig{MaxEntries: 50}, nil)
@@ -1028,7 +1120,7 @@ func TestRecordingClientKeepsRecordedEventsFromRod(t *testing.T) {
 		if err := b.Connect(); err != nil {
 			t.Fatal(err)
 		}
-		r := startRecorder(c, newNetworkLog(NetworkLogConfig{}), func(context.Context) {})
+		r := startRecorder(c, newNetworkLog(NetworkLogConfig{}), nil, func(context.Context) {})
 		events := b.Event()
 		for i := range tabs {
 			f.events <- &rodcdp.Event{Method: "Target.attachedToTarget", Params: json.RawMessage(
@@ -1288,7 +1380,7 @@ func TestNetworkLogPin(t *testing.T) {
 func TestNetworkRecorderStopsBesideEvents(t *testing.T) {
 	for range 200 {
 		f := &recordTransport{events: make(chan *rodcdp.Event)}
-		r := startRecorder(newRecordingClient(f), newNetworkLog(NetworkLogConfig{Bodies: true}), func(context.Context) {})
+		r := startRecorder(newRecordingClient(f), newNetworkLog(NetworkLogConfig{Bodies: true}), nil, func(context.Context) {})
 		attach := func(id string) {
 			r.take(&rodcdp.Event{Method: "Target.attachedToTarget", Params: json.RawMessage(fmt.Sprintf(`{"sessionId":%q,"waitingForDebugger":true,"targetInfo":{"targetId":%q,"type":"page"}}`, id, id))})
 		}

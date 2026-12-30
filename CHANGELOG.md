@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: On a browser, a tab that a `target=_blank` link or `window.open` with `noopener` opens loads at once. It used to stay blank for about 10 seconds (EdgeApp/mason#80).
+
 ## 2.17.0 (2026-12-30)
 
 - added: Mason runs a small monitor on every Linux test machine, those already running at the upgrade included, and reads it every 2 minutes over the master's own SSH connection. A machine's answer has `monitor`, its CPU, load, memory, disk and bandwidth, or `monitorError`, why the last read failed. `mason machine show` prints them and `mason machine list` has a `CPU` column. It is a systemd service, `mason-monitor`, that needs only `sh`, `awk` and `df`, and holds no credential. macOS test machines have none.

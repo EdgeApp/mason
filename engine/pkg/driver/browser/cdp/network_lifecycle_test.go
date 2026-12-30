@@ -35,6 +35,8 @@ type networkTransport struct {
 	failures map[string]error
 	sessions int
 	hook     func(string)
+	weight   callLoad
+	left     time.Duration // the most a call with a deadline had
 }
 
 func (f *networkTransport) Event() <-chan *rodcdp.Event { return f.events }
@@ -51,6 +53,9 @@ func (f *networkTransport) Call(ctx context.Context, session, method string, par
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, networkCall{session, method})
+	if end, ok := ctx.Deadline(); ok {
+		f.left = max(f.left, time.Until(end))
+	}
 	if err := f.failures[method]; err != nil {
 		return nil, err
 	}
@@ -68,6 +73,10 @@ func (f *networkTransport) Call(ctx context.Context, session, method string, par
 		return []byte(`{}`), nil
 	}
 }
+func (f *networkTransport) post(ctx context.Context, session, method string, params any, then func([]byte, error)) *pendingCall {
+	return answerLater(ctx, method, params, then, func() ([]byte, error) { return f.Call(ctx, session, method, params) })
+}
+func (f *networkTransport) load() *callLoad { return &f.weight }
 func (f *networkTransport) fail(method string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -171,6 +180,60 @@ func TestNetworkObservationSharedListeners(t *testing.T) {
 	}
 	if d.page.LoadState(&proto.NetworkEnable{}) {
 		t.Fatal("Network remains enabled")
+	}
+}
+
+// 3.harness-review.2: init scripts that are posted go first on the connection.
+// A wait that a step's result depends on has the time they take beyond its own.
+func TestNetworkObservationWaitsBehindInitScripts(t *testing.T) {
+	wait := func(what string, own time.Duration, run func(*testing.T, *Driver)) {
+		t.Run(what, func(t *testing.T) {
+			d, f := fakeNetworkDriver(t)
+			d.recorder = &networkRecorder{client: f}
+			for bytes, more := range map[int64]time.Duration{0: 0, 32 << 20: 2 * time.Second} {
+				f.weight.add(bytes)
+				f.left = 0
+				run(t, d)
+				f.weight.add(-bytes)
+				if f.left > own+more || f.left <= own+more-2*time.Second {
+					t.Errorf("behind %d bytes a call has %s, want %s", bytes, f.left, own+more)
+				}
+			}
+		})
+	}
+	button := flow.Selector{CSS: "button"}
+	wait("the release of the Network domain", 5*time.Second, func(t *testing.T, d *Driver) {
+		if err := observeForTest(t, d, d.page).close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	wait("assertVisible", 4*time.Second, func(_ *testing.T, d *Driver) {
+		d.assertVisible(&flow.AssertVisibleStep{BaseStep: flow.BaseStep{TimeoutMs: 3000}, Selector: button})
+	})
+	wait("assertNotVisible", 4*time.Second, func(_ *testing.T, d *Driver) {
+		d.assertNotVisible(&flow.AssertNotVisibleStep{BaseStep: flow.BaseStep{TimeoutMs: 3000}, Selector: button})
+	})
+	wait("waitUntil visible", 4*time.Second, func(_ *testing.T, d *Driver) { d.waitUntilVisible(button, 3000) })
+	wait("waitUntil notVisible", 4*time.Second, func(_ *testing.T, d *Driver) { d.waitUntilNotVisible(button, 3000) })
+	wait("a find by role", 2*time.Second, func(_ *testing.T, d *Driver) { _, _, _ = d.findElementOnce(flow.Selector{Role: "button"}) })
+	wait("setViewport", viewportReadWait, func(_ *testing.T, d *Driver) { d.setViewport(&flow.SetViewportStep{Width: 500, Height: 400}) })
+}
+
+// 4.review-perf.1: a text that is not there is asked for again for 2 s,
+// whatever the load: its allowance is for an answer, not for more questions.
+func TestNetworkObservationSearchMissBehindInitScripts(t *testing.T) {
+	d, f := fakeNetworkDriver(t)
+	d.recorder = &networkRecorder{client: f}
+	f.weight.add(160 << 20) // ten seconds
+	start := time.Now()
+	if _, _, err := d.findBySearch("missing", flow.Selector{Text: "missing"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a miss = %v", err)
+	}
+	if took := time.Since(start); took < 1900*time.Millisecond || took > 5*time.Second {
+		t.Errorf("a miss took %s, want 2 s", took)
+	}
+	if n := f.count("DOM.performSearch"); n < 2 {
+		t.Errorf("asked %d times", n)
 	}
 }
 func TestNetworkObservationUncertainResponses(t *testing.T) {
