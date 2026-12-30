@@ -1033,12 +1033,15 @@ its unfinished leases and boot duties still cover.`, deviceStopFlags),
 		},
 		{
 			Name:      "prepare",
-			Usage:     "Prepare a shared phone again on a Mason node: WebDriverAgent, then its Wi-Fi address",
+			Usage:     "Prepare a shared phone again on a Mason node, or put an Apple TV whose attach failed back in the pool",
 			ArgsUsage: "<device-id>",
 			Description: common.FlagHelp(`On a Mason node, a shared iPhone or Android phone is prepared before it can
 be leased: an iPhone's WebDriverAgent is checked, then the phone's Wi-Fi
 address is read. This runs it again at once, for a phone that is not ready
-or has no address. It needs testDevices.manage, and the phone must be idle.`, devicePrepareFlags),
+or has no address. An Apple TV is never prepared: one listed as failed
+because an attach of it could not start WebDriverAgent is made available
+again, and its next attach decides. It needs testDevices.manage, and the
+device must be idle.`, devicePrepareFlags),
 			SkipFlagParsing: true,
 			Action: withArgs(devicePrepareFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 				if len(args) != 1 {
@@ -1055,6 +1058,11 @@ or has no address. It needs testDevices.manage, and the phone must be idle.`, de
 				if o.JSON {
 					res.Envelope = daemon.Envelope{OK: true}
 					common.PrintJSON(os.Stdout, res)
+					return nil
+				}
+				if res.Device.Prep == nil {
+					// Nothing runs: only its failed attach was forgotten.
+					fmt.Printf("%s is available again; its next attach decides\n", args[0])
 					return nil
 				}
 				fmt.Printf("Preparing %s\n", args[0])

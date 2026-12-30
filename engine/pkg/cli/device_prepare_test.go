@@ -214,7 +214,8 @@ func TestRemoteDevicesPrepAndLeaseReasons(t *testing.T) {
 }
 
 // devices prepare sends POST <prefix>/devices/<id>/prepare and prints
-// "Preparing <id>", or the node's 400, 403 or 409 message, exiting non-zero.
+// "Preparing <id>", or, for an Apple TV whose failed attach it forgot, that
+// it is available again, or the node's 400, 403 or 409 message, exiting non-zero.
 func TestRemoteDevicePrepare(t *testing.T) {
 	brandEnv(t)
 	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
@@ -223,6 +224,7 @@ func TestRemoteDevicePrepare(t *testing.T) {
 		body   string
 	}{
 		"R5CT":  {200, `{"ok":true,"device":{"id":"R5CT","platform":"android","prep":{"state":"preparing","step":"address"}}}`},
+		"tv":    {200, `{"ok":true,"device":{"id":"tv","platform":"ios","kind":"tv","available":true}}`},
 		"busy":  {409, `{"ok":false,"error":{"code":"DEVICE_IN_USE","message":"device busy is in use"}}`},
 		"nope":  {403, `{"ok":false,"error":{"code":"FORBIDDEN","message":"preparing device nope needs testDevices.manage"}}`},
 		"sim-1": {400, `{"ok":false,"error":{"code":"USAGE","message":"device sim-1 is not prepared"}}`},
@@ -245,6 +247,10 @@ func TestRemoteDevicePrepare(t *testing.T) {
 	if out, _, code := runApp(t, app, "device", "prepare", "R5CT", "--target", "t", "--json"); code != 0 || !strings.Contains(out, `"step": "address"`) {
 		t.Errorf("prepare --json: exit %d %q", code, out)
 	}
+	// With no prep in the answer nothing runs: an attach mark was cleared.
+	if out, _, code := runApp(t, app, "device", "prepare", "tv", "--target", "t"); code != 0 || strings.TrimSpace(out) != "tv is available again; its next attach decides" {
+		t.Errorf("prepare tv: exit %d %q", code, out)
+	}
 	for id, msg := range map[string]string{"busy": "device busy is in use", "nope": "preparing device nope needs testDevices.manage", "sim-1": "device sim-1 is not prepared"} {
 		if _, errOut, code := runApp(t, app, "device", "prepare", id, "--target", "t"); code == 0 || !strings.Contains(errOut, msg) {
 			t.Errorf("prepare %s: exit %d %q", id, code, errOut)
@@ -253,7 +259,7 @@ func TestRemoteDevicePrepare(t *testing.T) {
 	if _, errOut, code := runApp(t, app, "device", "prepare", "--target", "t"); code != 2 || !strings.Contains(errOut, "usage: mason devices prepare <device-id>") {
 		t.Errorf("no id: exit %d %q", code, errOut)
 	}
-	if out := appHelp(t, hookBrand(n), "device", "prepare"); !strings.Contains(out, "Prepare a shared phone again") || !strings.Contains(out, "--target") {
+	if out := appHelp(t, hookBrand(n), "device", "prepare"); !strings.Contains(out, "Prepare a shared phone again") || !strings.Contains(out, "An Apple TV is never prepared") || !strings.Contains(out, "--target") {
 		t.Errorf("device prepare --help:\n%s", out)
 	}
 }

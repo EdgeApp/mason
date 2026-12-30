@@ -969,6 +969,12 @@ export const asEngineLeases = asObject({
   leases: asOptional(asArray(asEngineLease), () => []),
 })
 
+/**
+ * `POST /api/v2/test-devices/devices/:id/prepare`: the device as it starts to
+ * prepare, or with no `prep` when only its failed attach was forgotten.
+ */
+export const asDevicePrepareAnswer = asObject({ device: asEngineDevice })
+
 /** `POST /api/v2/test-devices/leases`. */
 export const asEngineLeaseAnswer = asObject({ lease: asEngineLease })
 

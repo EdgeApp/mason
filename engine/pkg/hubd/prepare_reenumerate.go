@@ -169,9 +169,13 @@ func destinationFailure(msg string) bool {
 			break
 		}
 	}
-	if !found {
-		return false
-	}
+	return found && unfixableReason(msg) == ""
+}
+
+// unfixableReason is the ineligible destination's reason in a WebDriverAgent
+// failure's whole text that gives one of ineligibleUnfixable's states, which
+// neither re-enumerating nor a CoreDevice reset fixes; "" when none does.
+func unfixableReason(msg string) string {
 	for _, line := range strings.Split(msg, "\n") {
 		reason, ok := strings.CutPrefix(strings.TrimSpace(line), ineligiblePrefix)
 		if !ok {
@@ -179,11 +183,11 @@ func destinationFailure(msg string) bool {
 		}
 		for _, state := range ineligibleUnfixable {
 			if state.MatchString(reason) {
-				return false
+				return reason
 			}
 		}
 	}
-	return true
+	return ""
 }
 
 // usbEpisode is one phone's recovery attempts, from its first destination
@@ -211,13 +215,20 @@ type usbEpisode struct {
 	// the phone, and then for its preparation.
 	relistBy time.Time
 	stopped  bool // no attempts in this episode: the host cannot re-enumerate
+	// notUSB is set when usbmux answered without the phone on USB (it is
+	// on the network only), until an attempt finds it on USB: no
+	// re-enumeration reaches it, so a destination failure wants a
+	// CoreDevice reset at once (wantsReset).
+	notUSB bool
 	// wantsReset is set once a preparation failed on its destination after
-	// its usbAttemptsMax attempt's hold ended, and cleared by a failure on
+	// its usbAttemptsMax attempt's hold ended, or while the phone is on the
+	// network only (notUSB), and cleared by a failure on
 	// anything else (a locked or untrusted phone), by the phone's no
 	// longer being shared, or by its being listed not ready for longer
 	// than a re-enumeration takes: its phone wants a CoreDevice reset
 	// while its record, if it has one, is not ready. resets counts the resets run
-	// while it wanted one; drained is set once one ran after a drain, which no
+	// while it wanted one; drained is set once one ran after a drain, or a
+	// drain for it or for a wedge it was a member of ran its course, which no
 	// later reset of this episode starts again (prepare_coredevice.go).
 	wantsReset bool
 	resets     int
@@ -243,12 +254,13 @@ func spellEnd(inRecovery bool) time.Duration {
 	return usbAbsentEnd
 }
 
-// episodeLocked is id's episode, created when it has none. The caller
-// holds p.mu.
+// episodeLocked is id's episode, created when it has none: one created for a
+// member of a wedge whose drain is spent has drained the machine with it.
+// The caller holds p.mu.
 func (p *preparer) episodeLocked(id string) *usbEpisode {
 	ep := p.episodes[id]
 	if ep == nil {
-		ep = &usbEpisode{}
+		ep = &usbEpisode{drained: p.cd.wedgeDrained && p.wedgeMemberLocked(id)}
 		if p.episodes == nil {
 			p.episodes = map[string]*usbEpisode{}
 		}
@@ -302,8 +314,8 @@ func (p *preparer) heldDevice(id string) (daemon.DeviceInfo, bool) {
 	return p.episodes[id].device, true
 }
 
-// readyLocked ends id's episode: its preparation worked. The caller holds
-// p.mu.
+// readyLocked ends id's episode: its preparation, or an attach of it,
+// worked. The caller holds p.mu.
 func (p *preparer) readyLocked(id string) {
 	if ep := p.episodes[id]; ep != nil && !ep.inFlight {
 		delete(p.episodes, id)
@@ -331,14 +343,14 @@ func (p *preparer) failedRetryLocked(id string, now time.Time, destination bool)
 // usbDueLocked reports whether rec's phone may be recovered at now by its
 // record and episode alone: failed on its destination at least
 // usbFailedAge ago, nothing running, not a member of a latched CoreDevice
-// wedge (prepare_wedge.go), and its episode neither stopped,
+// wedge that the reset holds (cdHoldsLocked), and its episode neither stopped,
 // passed over, in flight nor waiting out its backoff. The caller holds
 // p.mu.
 func (p *preparer) usbDueLocked(id string, rec *prepState, now time.Time) bool {
 	if rec == nil || rec.state != daemon.PrepFailed || !rec.destination || rec.running || rec.probing ||
-		now.Sub(rec.failedAt) < usbFailedAge || p.wedgeMemberLocked(id) {
-		// A wedge member waits for the CoreDevice reset: a re-enumeration
-		// would prepare it again before the reset ran.
+		now.Sub(rec.failedAt) < usbFailedAge || p.wedgeMemberLocked(id) && p.cdHoldsLocked(id, now) {
+		// A wedge member waits for a CoreDevice reset that is about to run:
+		// a re-enumeration would prepare it again before the reset ran.
 		return false
 	}
 	ep := p.episodes[id]
@@ -403,6 +415,10 @@ func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
 		p.followNotReadyLocked(id, ep, listed[id] && !ready[id], now)
 	}
 	p.followDestNotReadyLocked(listed, ready, now)
+	// A device that went off or was unplugged lowers the threshold, which
+	// the failures already noted may then reach.
+	p.wedgeCheckLocked(now)
+	p.followUnhealedLocked(listed, now)
 	p.cdRefreshLocked(now)
 	if p.gateLocked(now) {
 		for _, d := range phones {
@@ -455,6 +471,7 @@ func (p *preparer) followNotReadyLocked(id string, ep *usbEpisode, notReady bool
 		ep.notReadySince, ep.notReadyInRecovery = now, ep.inFlight
 	case ep.wantsReset && !ep.inFlight && now.Sub(ep.notReadySince) > spellEnd(ep.notReadyInRecovery):
 		ep.wantsReset = false
+		p.forgetDestinationLocked(id)
 		logger.Info("prepare %s: listed not ready since %s (not trusted, or locked since a reboot); it no longer wants a CoreDevice reset, until a preparation fails on its destination again",
 			id, ep.notReadySince.UTC().Format(time.RFC3339))
 	}
@@ -524,6 +541,17 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		first := !ep.notUSBLogged
 		ep.notUSBLogged = true
 		ep.skipUntil = p.now().Add(usbNotUSBSkip)
+		if listErr == nil {
+			// usbmux answered without it on USB: it is on the network
+			// only, which no re-enumeration reaches, so its destination
+			// failure wants the CoreDevice reset now.
+			ep.notUSB = true
+			if rec := p.recs[id]; rec != nil && rec.state == daemon.PrepFailed && rec.destination && !ep.wantsReset {
+				ep.wantsReset = true
+				logger.Warn("prepare %s: on the network only, and its preparation failed on its destination; it wants a CoreDevice reset", id)
+				p.cdRefreshLocked(p.now())
+			}
+		}
 		p.mu.Unlock()
 		if first && listErr != nil {
 			logger.Info("prepare %s: USB recovery skipped: %v", id, listErr)
@@ -534,6 +562,14 @@ func (p *preparer) recover(id string, ep *usbEpisode, reason string) {
 		return
 	}
 	p.mu.Lock()
+	if ep.notUSB {
+		// On USB again: USB recovery applies, and the reset is wanted
+		// after its usbAttemptsMax attempt, as for any USB phone: still,
+		// when those are already spent.
+		ep.notUSB = false
+		ep.wantsReset = ep.wantsReset && ep.attempts >= usbAttemptsMax
+		p.cdRefreshLocked(p.now())
+	}
 	ep.attempts++
 	ep.lastAttempt = p.now()
 	attempt := ep.attempts
@@ -594,11 +630,11 @@ func (p *preparer) sleep(d time.Duration) bool {
 	}
 }
 
-// endWithoutAttempt ends the recovery hold of a phone no attempt was made
-// on (usbmux does not list it over USB, the host cannot re-enumerate, or
-// the hub stopped first): a failed record stays for the tick's retry, and a
-// record a reappearance made during the hold is prepared when the phone is
-// idle.
+// endWithoutAttempt ends the recovery hold of a phone no attempt was made on
+// (usbmux does not list it over USB, the host cannot re-enumerate, or the hub
+// stopped first): a failed record stays for the tick's retry, unless an attach
+// worked during the hold (workedInRecoveryLocked), and a record a reappearance
+// made during the hold is prepared when the phone is idle.
 func (p *preparer) endWithoutAttempt(id string, ep *usbEpisode) {
 	s := p.s
 	s.leaseMu.Lock()
@@ -607,6 +643,7 @@ func (p *preparer) endWithoutAttempt(id string, ep *usbEpisode) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ep.inFlight, p.recovering = false, false
+	p.workedInRecoveryLocked(id)
 	rec := p.recs[id]
 	if rec == nil || rec.state != "" || p.ctx.Err() != nil {
 		return
@@ -616,7 +653,22 @@ func (p *preparer) endWithoutAttempt(id string, ep *usbEpisode) {
 		p.startLocked(id, rec, false)
 		return
 	}
-	p.inUseLocked(id, rec, "its USB recovery")
+	p.inUseLocked(id, rec, "its USB recovery ended")
+}
+
+// workedInRecoveryLocked follows the end of id's recovery hold when nothing
+// prepares the phone after it: an attach that worked during the hold, its last
+// answer, ends its episode and readies its failed record. The caller holds
+// p.mu.
+func (p *preparer) workedInRecoveryLocked(id string) {
+	if p.last[id].State != daemon.PrepReady {
+		return
+	}
+	p.readyLocked(id)
+	if rec := p.recs[id]; rec != nil && rec.state == daemon.PrepFailed && !rec.running {
+		p.readyAgainLocked(id, rec, p.now())
+		p.cdRefreshLocked(p.now())
+	}
 }
 
 // restart ends the recovery hold and prepares id again: the registry is
@@ -663,12 +715,13 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 			p.cdRefreshLocked(p.now())
 		}
 	case !idle:
+		p.workedInRecoveryLocked(id)
 		switch {
 		case rec == nil:
 			// The listing that lists it next records it in use.
 			logger.Info("prepare %s: in use after USB re-enumeration; it is recorded when it is listed again", id)
 		case rec.state == "":
-			p.inUseLocked(id, rec, "its USB recovery")
+			p.inUseLocked(id, rec, "its USB recovery ended")
 			logger.Info("prepare %s: in use after USB re-enumeration; it is prepared again once it is idle", id)
 		case rec.state == daemon.PrepFailed:
 			// Its failed record waits for its retry, which an attempt
@@ -685,14 +738,4 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 		logger.Info("prepare %s: preparing again after USB re-enumeration", id)
 		p.startLocked(id, rec, false)
 	}
-}
-
-// inUseLocked gives a record a reappearance made during a recovery hold
-// or a CoreDevice reset the form appear gives a phone in use: ready, its
-// address read once it is idle. ended says what ended ("its USB recovery",
-// "the CoreDevice reset") for the log. The caller holds p.mu.
-func (p *preparer) inUseLocked(id string, rec *prepState, ended string) {
-	rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepReady, "", "", p.now(), nil
-	logger.Info("prepare %s: in use as %s ended; its address is read once it is idle", id, ended)
-	p.cdRefreshLocked(p.now())
 }

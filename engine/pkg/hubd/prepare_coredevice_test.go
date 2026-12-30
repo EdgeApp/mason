@@ -156,7 +156,7 @@ func TestCoreDeviceReset_RunsWhenIdleAndHeals(t *testing.T) {
 		"prepare: CoreDevice reset for IPHONE-1: restarting CoreDeviceService",
 		"prepare: CoreDevice reset: devicectl answers again after",
 		"prepare: preparing 2 iPhones again after the CoreDevice reset",
-		"prepare: CoreDevice reset no longer wanted: every iPhone that wanted it is ready, gone, no longer shared or listed not ready",
+		"prepare: CoreDevice reset no longer wanted: every device that wanted it is ready, gone, no longer shared or listed not ready, or had its attach mark cleared",
 	} {
 		if countIn(log, want) != 1 {
 			t.Fatalf("%q logged %d times:\n%s", want, countIn(log, want), log)

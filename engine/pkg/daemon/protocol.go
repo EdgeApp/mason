@@ -715,18 +715,21 @@ const (
 // every such iPhone is ready or gone, and while the machine's CoreDevice
 // looks wedged: at least half of its Apple devices, and never fewer than
 // 2, failed on their destination within 10 minutes (Wedge lists them,
-// and the drain starts at DueAt). State is wanted (it waits for the
+// and the drain starts at DueAt). It is also wanted for an Apple device whose
+// attach failed on its destination, until it has run, and for an iPhone on
+// the network only whose preparation failed on its destination. State is wanted (it waits for the
 // machine's Apple devices to be idle), draining (none was idle by DrainAt:
 // new leases of them are refused until it runs, or until DrainEndsAt) or
 // resetting. Devices are the Apple devices it is for; BlockedBy the Apple
 // devices in use (leased, attached, booting, being torn down or another
 // daemon's) that kept the last check from running it. Times are RFC 3339:
 // WantedSince, DueAt (the earliest it may run: 30 minutes after the last,
-// then 1 hour, 2 hours and 4 hours after each later one that has not
-// ended the want), DrainAt (the earliest the machine drains, if a lease,
+// then 1 hour, 2 hours and 4 hours after each later one, until every
+// device one ran for has worked since), DrainAt (the earliest the machine drains, if a lease,
 // attach, boot, teardown or reservation keeps it off then, never the
-// hub's own work; while draining, when it began; absent once every iPhone
-// it is for has drained the machine), DrainEndsAt (while draining: when the drain gives up and
+// hub's own work; while draining, when it began; absent once every device
+// it is for has drained the machine, or the machine has drained for 2 hours
+// since DueAt), DrainEndsAt (while draining: when the drain gives up and
 // the reset waits for an idle gap), and the last reset's LastResetAt, with
 // LastResetError when it failed.
 type CoreDeviceReset struct {

@@ -26,6 +26,7 @@ import {
 import { asUnknown } from 'cleaners'
 import { Link, useSearchParams } from 'react-router'
 import {
+  asDevicePrepareAnswer,
   asDeviceWorkers,
   asEngineDevices,
   asEngineLeaseAnswer,
@@ -1043,12 +1044,17 @@ export function DevicesTab(): JSX.Element {
   const prepare = useCallback(
     async (device: EngineDevice): Promise<void> => {
       try {
-        await client.post(
+        const answer = await client.post(
           `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}/prepare`,
-          asUnknown,
+          asDevicePrepareAnswer,
         )
+        const name = device.name ?? device.id
         toast({
-          text: `Preparing ${device.name ?? device.id}`,
+          // With no prep nothing runs: a failed attach was forgotten.
+          text:
+            answer.device.prep != null
+              ? `Preparing ${name}`
+              : `${name} is available again; its next attach decides`,
           icon: 'check_circle',
         })
         refresh()

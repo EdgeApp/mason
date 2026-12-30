@@ -1180,9 +1180,16 @@ func TestPrepare_RestoredLeaseKeepsItsAddress(t *testing.T) {
 	// The iPhone was never prepared before it.
 	f := env.s.prep.readPrepared()
 	delete(f.Devices, "IPHONE-1")
-	if err := writePrepared(env.s.prep.preparedPath(), f); err != nil {
+	data, err := json.Marshal(f)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := writePrepared(env.s.prep.preparedPath(), data); err != nil {
+		t.Fatal(err)
+	}
+	env.s.prep.mu.Lock()
+	env.s.prep.last = env.s.prep.readPrepared().Devices
+	env.s.prep.mu.Unlock()
 	env.s.prep.drop("PIXEL-1", "restart")
 	env.s.prep.drop("IPHONE-1", "restart")
 	shells, sessions := env.shells.Load(), env.sessions.Load()

@@ -380,7 +380,12 @@ export interface DeviceInfo {
 /**
  * A prepared phone's state: `preparing` (`step` names the step under way),
  * `failed` (an iPhone whose WebDriverAgent did not work; `reason` says why)
- * or `ready` (leasable; `reason` says why it has no `address`).
+ * or `ready` (leasable; `reason` says why it has no `address`). An Apple
+ * device the node does not prepare (an Apple TV) carries a `failed` prep
+ * (`step` `webdriveragent`, xcodebuild's `reason`, `since` when it failed)
+ * while an attach of it that failed on its destination keeps it out of the
+ * pool, until its machine's CoreDevice reset has run, an attach of it
+ * works, or a Retry clears it.
  */
 export interface DevicePrep {
   state: 'preparing' | 'ready' | 'failed' | string
@@ -420,11 +425,14 @@ export interface DeviceRecovery {
  * third USB recovery attempt has not made it ready, until every such
  * iPhone is ready or gone, and while the machine's CoreDevice looks wedged:
  * at least half of its Apple devices, and never fewer than 2, failed on
- * their destination within 10 minutes (`wedge`). `wanted`: it waits for the
- * machine's Apple devices to be idle. `draining`: none was idle by
- * `drainAt` (for a wedge, as soon as it is due), so new leases of them are
- * refused (`DEVICE_IN_USE`, with this in `details.coreDeviceReset`) until
- * it runs, or until `drainEndsAt`. `resetting`: it is running.
+ * their destination within 10 minutes (`wedge`). It is also wanted for an
+ * Apple device whose attach failed on its destination, until it has run,
+ * and for an iPhone on the network only whose preparation failed on its
+ * destination. `wanted`: it waits for the machine's Apple devices to be
+ * idle. `draining`: none was idle by `drainAt` (for a wedge, as soon as it
+ * is due), so new leases of them are refused (`DEVICE_IN_USE`, with this in
+ * `details.coreDeviceReset`) until it runs, or until `drainEndsAt`.
+ * `resetting`: it is running.
  */
 export interface CoreDeviceReset {
   state: 'wanted' | 'draining' | 'resetting' | string
@@ -434,15 +442,16 @@ export interface CoreDeviceReset {
   wantedSince?: string
   /**
    * RFC 3339: the earliest it may run: 30 minutes after the last reset, then
-   * 1 hour, 2 hours and every 4 hours after each later one that has not
-   * ended the want.
+   * 1 hour, 2 hours and every 4 hours after each later one, until every
+   * device one ran for has worked since.
    */
   dueAt?: string
   /**
    * RFC 3339: the earliest the machine drains if it has not run, should a
    * lease, attach, boot, teardown or reservation keep it off then (never
    * the hub's own preparations); while draining, when it began; absent
-   * once every iPhone it is for has drained it.
+   * once every device it is for has drained it, or it has drained for 2
+   * hours since `dueAt`.
    */
   drainAt?: string
   /** RFC 3339, while draining: when the drain gives up and it waits for an idle gap. */
