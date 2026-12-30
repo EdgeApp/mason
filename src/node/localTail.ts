@@ -5,7 +5,7 @@ import {
   ftruncateSync,
   openSync,
   readSync,
-  writeSync,
+  writevSync,
 } from 'node:fs'
 import path from 'node:path'
 import type { LogFlags } from '../master/logs/host.js'
@@ -61,34 +61,48 @@ export function trimToTail(
     return false
   }
   try {
-    let size = fstatSync(fd).size
+    const size = fstatSync(fd).size
     if (size <= overBytes) return false
-    // Read to the end as it stands, then once more for what the writer
-    // added meanwhile, so only a line written in the instant between the
-    // last read and the truncation can be lost.
+    // Read to the end as it stands, then again for what the writer added
+    // meanwhile, until nothing is left, and truncate at once: only what
+    // another process writes between the last look and the truncation is
+    // lost. The parts are never joined on the way: copying the whole tail
+    // there takes long enough for the writer to add lines that are then cut.
+    // The passes are bounded for a writer faster than the reads, which loses
+    // what it adds after the last one.
     // One byte before the tail too, to see whether it starts a line.
-    let tail = Buffer.alloc(0)
+    const parts: Buffer[] = []
     let from = Math.max(0, size - keepBytes - 1)
-    for (let pass = 0; pass < 3; pass++) {
-      const more = Buffer.alloc(size - from)
+    let end = size
+    let length = 0
+    for (let pass = 0; pass < 100 && end > from; pass++) {
+      const more = Buffer.allocUnsafe(end - from)
       const n = readSync(fd, more, 0, more.length, from)
-      tail = Buffer.concat([tail, more.subarray(0, n)])
+      parts.push(more.subarray(0, n))
       from += n
-      size = fstatSync(fd).size
-      if (size <= from) break
-    }
-    const newline = tail.indexOf(0x0a)
-    let body =
-      newline < 0
-        ? tail.subarray(Math.max(0, tail.length - keepBytes))
-        : tail.subarray(newline + 1)
-    if (body.length > keepBytes) {
-      // The writer added more meanwhile: start at the first line within the last keepBytes.
-      const at = body.indexOf(0x0a, body.length - keepBytes - 1)
-      if (at >= 0) body = body.subarray(at + 1)
+      length += n
+      end = fstatSync(fd).size
     }
     ftruncateSync(fd, 0)
-    writeSync(fd, body)
+    // Start at the first line within the last keepBytes, or at that byte
+    // when no line starts there.
+    const over = Math.max(0, length - keepBytes)
+    let skip = over
+    let at = 0
+    for (const part of parts) {
+      const newline = part.indexOf(0x0a, Math.max(0, over - 1 - at))
+      if (newline >= 0) {
+        skip = at + newline + 1
+        break
+      }
+      at += part.length
+    }
+    const body: Buffer[] = []
+    for (const part of parts) {
+      if (skip < part.length) body.push(part.subarray(skip))
+      skip = Math.max(0, skip - part.length)
+    }
+    if (body.length > 0) writevSync(fd, body)
     return true
   } finally {
     closeSync(fd)
