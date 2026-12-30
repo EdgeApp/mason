@@ -688,7 +688,7 @@ export interface AttachOptions {
   /** Base directory for relative paths in steps. */
   flowDir?: string
   /**
-   * Driver-specific extras: headed, browser, windowSize, browserArgs, userDataDir, androidTcpForward, capsFile, newCommandTimeout, networkLog (`NetworkLogOptions`).
+   * Driver-specific extras: headed, browser, windowSize, browserArgs, userDataDir, androidTcpForward, capsFile, newCommandTimeout, networkLog (`NetworkLogOptions`), initScripts (a list of `InitScriptOptions`, or of files).
    * browserArgs is a list of flags for the browser, each `--name` or `--name=value`; a remote caller cannot set it.
    * A hub refuses capsFile, driver appium and appiumUrl as FORBIDDEN: Appium attaches only over the unix socket.
    */
@@ -701,6 +701,26 @@ export interface AttachOptions {
    * sends them with the attach and keeps them nowhere.
    */
   ai?: AIKeys
+}
+
+/**
+ * One of `extra.initScripts`: a script a browser runs in each new document,
+ * in every tab, before the document's own. It has exactly one of `source` and
+ * `file`. At most 32 scripts, 4 MiB each and 16 MiB together.
+ */
+export interface InitScriptOptions {
+  /** What removes or replaces the script; no two scripts share one. */
+  name?: string
+  /** The script's text. Nothing in it is expanded. */
+  source?: string
+  /**
+   * The script's file, or a `blob:` ref. A relative one starts from the
+   * attach's `flowDir`, else from this process's working directory. On a hub
+   * the client uploads it.
+   */
+  file?: string
+  /** Run in every frame, not only in each tab's top document. */
+  allFrames?: boolean
 }
 
 /** The AI checks' keys an attach may carry. */

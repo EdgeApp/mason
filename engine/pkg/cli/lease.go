@@ -233,11 +233,19 @@ type leaseFileUpdate struct {
 	Attach          *daemon.AttachConfig `json:"attach,omitempty"`
 	RequestedDevice string               `json:"requestedDevice,omitempty"`
 	ReplaceStarted  bool                 `json:"replaceStarted,omitempty"`
-	KeepAttach      bool                 `json:"keepAttach,omitempty"`
-	Drop            string               `json:"drop,omitempty"`
+	// KeepAttach leaves an attach that is on file, and records Attach only
+	// when there is none.
+	KeepAttach bool   `json:"keepAttach,omitempty"`
+	Drop       string `json:"drop,omitempty"`
 }
 
+// apply is recs after the update. It leaves in u.Attach the command's answer:
+// the attach that was on file before and was kept, else none. Attach itself is
+// never the answer: what is recorded of it has lost its init scripts' text,
+// which the caller still has.
 func (u *leaseFileUpdate) apply(recs []leaseRecord) []leaseRecord {
+	attach := withoutScriptText(u.Attach)
+	u.Attach = nil
 	if u.Drop != "" {
 		return slices.DeleteFunc(recs, func(r leaseRecord) bool { return r.Hub == u.Hub && r.ID == u.Drop })
 	}
@@ -275,8 +283,8 @@ func (u *leaseFileUpdate) apply(recs []leaseRecord) []leaseRecord {
 	}
 	if u.KeepAttach && rec.Attach != nil {
 		u.Attach = rec.Attach
-	} else if u.Attach != nil {
-		rec.Attach = u.Attach
+	} else if attach != nil {
+		rec.Attach = attach
 	}
 	if l.Holder != "" {
 		rec.Holder = l.Holder

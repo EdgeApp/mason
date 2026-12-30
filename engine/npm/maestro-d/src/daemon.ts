@@ -11,8 +11,9 @@ import { randomUUID } from 'node:crypto'
 import { MaestroError } from './errors.js'
 import { MaestroDevice, anySignal } from './device.js'
 import { currentLease, dropLease, isEmulatorTarget, loadLeases, recordLease, type LeaseRecord } from './leasefile.js'
-import { uploadPath } from './pack.js'
+import { uploadPaths } from './pack.js'
 import { ENV_DEVICE, readHubInfo, pidAlive, resolveName } from './runfiles.js'
+import { SavedAttaches, checkScriptText, hasScriptText, localFiles, savedAttach, withoutScriptText, withRefs } from './saved.js'
 import { ensureDaemon, waitForExit, type SpawnOptions } from './spawn.js'
 import { devicePath, type DeviceBase, Transport } from './transport.js'
 import type {
@@ -175,6 +176,8 @@ export class MaestroD {
   // A serial previously returned by this client can still be held by a caller.
   // Keep those aliases even when leases.json cannot be written.
   private readonly emulatorAliases = new Map<string, Set<string>>()
+  /** What each lease's handles attach again with, after a hub restart. */
+  private readonly savedAttaches = new SavedAttaches()
   /** leases.json writes, one after another in the order they were made. */
   private leaseWrites: Promise<unknown> = Promise.resolve()
   /**
@@ -337,15 +340,17 @@ export class MaestroD {
     if (!this.info?.hub) {
       throw MaestroError.of('USAGE', `daemon ${this.name} is not a hub and has no leases (start one with \`maestro-d hub start\`)`)
     }
+    const cfg = this.leasedAttach(opts.attach)
     const signal = this.sig(opts.signal)
     const body: Record<string, unknown> = { ttlSec: opts.ttlSec, holder: opts.holder ?? defaultHolder(), description: opts.description }
     if (opts.device !== undefined) body.device = await this.normalize(opts.device, signal)
     else body.select = featuresAreWeb(opts.select)
     if (opts.cloud) body.cloud = opts.cloud
-    const cfg = opts.attach === false ? undefined : savedAttach(opts.attach ?? {})
-    // Files to upload need the lease first (a hub's blob routes do), so
-    // such an attach follows the lease; any other goes in the same call.
-    const later = cfg !== undefined && this.transport.hub && hasLocalFiles(cfg)
+    // Files to upload need the lease first (a hub's blob routes do), and a
+    // hub's lease file keeps the request, so an attach with either files or
+    // an init script's text follows the lease; any other goes in the same
+    // call.
+    const later = cfg !== undefined && (hasScriptText(cfg) || (this.transport.hub && localFiles(cfg).length > 0))
     if (cfg !== undefined && !later) body.attach = cfg
     const res = await this.transport.json<Envelope & { lease: Lease; device?: DeviceInfo }>('/v1/leases', {
       method: 'POST',
@@ -422,6 +427,7 @@ export class MaestroD {
    */
   async claim(leaseId: string, opts: ClaimOptions = {}): Promise<MaestroDevice> {
     if (!leaseId) throw new TypeError('claim() needs a lease id')
+    const cfg = this.leasedAttach(opts.attach)
     const signal = this.sig(opts.signal)
     const lease = await this.lookupGrant(leaseId, signal)
     if (lease.state === 'scheduled') {
@@ -438,9 +444,9 @@ export class MaestroD {
     let info: DeviceInfo
     try {
       info =
-        opts.attach === false
+        cfg === undefined
           ? (await this.transport.json<Envelope & { device: DeviceInfo }>(devicePath(base), { signal })).device
-          : await this.openAttach(base, { ...(opts.attach ?? {}) }, signal)
+          : await this.openAttach(base, cfg, signal)
     } catch (err) {
       if (this.transport.leases.get(lease.device) === lease.id) {
         if (previous === undefined) this.transport.leases.delete(lease.device)
@@ -448,7 +454,7 @@ export class MaestroD {
       }
       throw err
     }
-    return this.bindDevice(info, lease, opts.attach === false ? undefined : savedAttach(opts.attach ?? {}), signal, true)
+    return this.bindDevice(info, lease, cfg, signal, true)
   }
 
   private async bindDevice(info: DeviceInfo, lease: Lease, cfg: AttachOptions | undefined, signal: AbortSignal | undefined, owned: boolean, requestedDevice?: string): Promise<MaestroDevice> {
@@ -461,7 +467,10 @@ export class MaestroD {
     // file references so either client can reopen it after a hub restart.
     // Older hubs omit attachReused on a redundant plain attach.
     const keepAttach = cfg !== undefined && (info.attachReused ?? Object.keys(cfg).length === 0)
-    cfg = (await this.recordLease(lease, cfg, owned, requestedDevice, keepAttach)) ?? cfg
+    const saved = cfg && this.savedAttaches.of(lease)
+    if (saved && !keepAttach) saved.attach = cfg
+    const onFile = await this.recordLease(lease, cfg && withoutScriptText(cfg), owned, requestedDevice, keepAttach)
+    if (saved) saved.attach ??= onFile ?? cfg
     const dev = new MaestroDevice(this.transport, this, info, signal)
     dev.holdLease(lease, {
       onRenew: async (l) => {
@@ -470,7 +479,11 @@ export class MaestroD {
       onRebind: async (l) => {
         await this.recordLease(l, undefined, false)
       },
-      reattach: cfg && ((base, sig) => this.openAttach(base, cfg, sig)),
+      reattach: saved && ((base, sig) => {
+        const attach = saved.attach ?? {}
+        checkScriptText(attach)
+        return this.openAttach(base, attach, sig)
+      }),
       onRelease: async (_d, l) => {
         this.leased.delete(l.id)
         await this.forgetLease(l)
@@ -494,7 +507,11 @@ export class MaestroD {
     return run
   }
 
-  /** Record a lease in leases.json (best effort: the hub is the authority). */
+  /**
+   * Record a lease in leases.json (best effort: the hub is the authority).
+   * With keepAttach, answers the attach that was on file before. The binary's
+   * answer alone does not tell: some versions answer what they were sent.
+   */
   private async recordLease(lease: Lease, attach?: AttachOptions, replaceStarted = true, requestedDevice?: string, keepAttach = false): Promise<AttachOptions | undefined> {
     if (isEmulatorTarget(lease.device)) {
       const aliases = this.emulatorAliases.get(lease.id) ?? new Set<string>()
@@ -502,13 +519,19 @@ export class MaestroD {
       if (requestedDevice) aliases.add(requestedDevice)
       this.emulatorAliases.set(lease.id, aliases)
     }
-    return await this.writeLeaseFile(`record lease ${lease.id}`, () =>
-      recordLease(this.leaseKey, lease, attach, replaceStarted, requestedDevice, this.bin, keepAttach),
-    )
+    this.savedAttaches.seen(lease)
+    let before: AttachOptions | undefined
+    const kept = await this.writeLeaseFile(`record lease ${lease.id}`, async () => {
+      if (keepAttach) before = loadLeases().find((r) => r.hub === this.leaseKey && r.id === lease.id)?.attach
+      return await recordLease(this.leaseKey, lease, attach, replaceStarted, requestedDevice, this.bin, keepAttach)
+    })
+    this.savedAttaches.dropEnded(lease, () => loadLeases().filter((r) => r.hub === this.leaseKey))
+    return before && (kept ?? before)
   }
 
   private async forgetLease(lease: Pick<Lease, 'id'>): Promise<void> {
     this.emulatorAliases.delete(lease.id)
+    this.savedAttaches.drop(lease)
     for (const [device, credential] of this.transport.leases) {
       if (credential === lease.id) this.transport.leases.delete(device)
     }
@@ -789,6 +812,7 @@ export class MaestroD {
    */
   async attach(opts: DeviceAttachOptions = {}): Promise<MaestroDevice> {
     const { device, signal, ...cfg } = opts
+    this.checkFlowDir(cfg)
     let id = await this.resolveDevice(device, signal)
     const sig = this.sig(signal)
     let lease: Lease | undefined
@@ -835,13 +859,32 @@ export class MaestroD {
       : `/v1/devices/${encodeURIComponent(id)}`
   }
 
-  /** POST …/attach, uploading the app file first on a hub. */
+  /** The saved copy of lease()'s and claim()'s attach; undefined for `false`. */
+  private leasedAttach(attach: AttachOptions | false | undefined): AttachOptions | undefined {
+    if (attach === false) return undefined
+    this.checkFlowDir(attach ?? {})
+    return savedAttach(attach ?? {})
+  }
+
+  /**
+   * Refuse a flowDir a hub would refuse, before anything is leased or
+   * uploaded: over TCP it names a directory of the hub's machine.
+   */
+  private checkFlowDir(cfg: AttachOptions): void {
+    if (!cfg.flowDir || !this.info?.hub || !this.transport.tcp) return
+    throw MaestroError.of(
+      'FORBIDDEN',
+      "a remote caller cannot set flowDir (a directory on the daemon's host); an init script's relative file starts from this process's working directory",
+      { details: { field: 'flowDir' } },
+    )
+  }
+
+  /** POST …/attach, uploading its files first on a hub. */
   private async openAttach(base: DeviceBase, cfg: AttachOptions, signal?: AbortSignal): Promise<DeviceInfo> {
-    cfg = { ...cfg }
-    if (this.transport.hub && cfg.appFile && !cfg.appFile.startsWith('blob:')) {
-      // The app file is on this machine: upload it and send a blob ref (a
-      // hub refuses its own host paths, and any Appium extra.capsFile).
-      cfg.appFile = (await uploadPath(this.transport, base, path.resolve(cfg.appFile), this.sig(signal))).ref
+    if (this.transport.hub) {
+      // The files are on this machine: upload them and send blob refs (a hub
+      // refuses its own host paths, and any Appium extra.capsFile).
+      cfg = withRefs(cfg, await uploadPaths(this.transport, base, localFiles(cfg), this.sig(signal)))
     }
     const res = await this.transport.json<Envelope & { device: DeviceInfo }>(devicePath(base, '/attach'), {
       method: 'POST',
@@ -987,17 +1030,6 @@ function readCA(ca: string | Buffer | undefined): string | Buffer | undefined {
 function baseURL(url: string): string {
   const u = url.replace(/\/+$/, '')
   return u.includes('://') ? u : `http://${u}`
-}
-
-function savedAttach(config: AttachOptions): AttachOptions {
-  const copy = structuredClone(config)
-  if (copy.appFile && !copy.appFile.startsWith('blob:')) copy.appFile = path.resolve(copy.appFile)
-  return copy
-}
-
-/** True when an attach would upload a file of this machine (a hub refuses host paths). */
-function hasLocalFiles(cfg: AttachOptions): boolean {
-  return typeof cfg.appFile === 'string' && cfg.appFile !== '' && !cfg.appFile.startsWith('blob:')
 }
 
 /**

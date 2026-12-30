@@ -1013,7 +1013,9 @@ At the forward's local address:
 - Uploads over 1 MiB, artifacts, screenshots, screen streams and event
   streams travel on a short-lived link of their own, so a large APK never
   delays another device's `tapOn` or the pings. At most 4 transfers run at
-  once per peer; event streams, screen streams and forward connects
+  once per peer: an upload, or any request with a body, counts until its body
+  is sent, not while the owner works on it, so attaches with large scripts
+  hold up no screenshot. Event streams, screen streams and forward connects
   (`/forwards/{fid}/connect`), which last as long as their client, do not
   count against that, so open streams never hold up a download. A hub
   that dialed in gets

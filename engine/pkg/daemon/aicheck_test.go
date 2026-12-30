@@ -180,10 +180,7 @@ func TestAI_NoKeyAnywhere(t *testing.T) {
 	vars, _ := env.c.Vars(ctx, "mock-1")
 	add(vars)
 	a := env.s.getAttached("mock-1")
-	add(a.cfg)
-	if a.cfg.AI != nil {
-		t.Fatal("attach keys stored in the session's config")
-	}
+	add(a.info)
 	reportDir := a.reportDir
 	if err := env.c.Detach(ctx, "mock-1"); err != nil {
 		t.Fatal(err)

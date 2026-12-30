@@ -2,10 +2,12 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,6 +71,50 @@ func TestPeerListsAddedConfigDevice(t *testing.T) {
 	for deadline := time.Now().Add(wait); !hasB2(); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("peer did not list b2 after its cached response expired")
+		}
+	}
+}
+
+// A10: a lease request holds at most 64 KiB of init script source, whichever
+// way it names its device; one over is refused before it is stored or sent.
+func TestLeaseRequestScriptLimit(t *testing.T) {
+	journal := &testSelectorJournal{}
+	owner, entry := twoHubs(t, func(c *Config, _ *daemon.Config) { c.SelectorJournal = journal })
+	body := func(target string, size int) string {
+		half := strings.Repeat("é", size/4)
+		rest := strings.Repeat("\n", size-len(half))
+		return string(mustJSON(map[string]any{"ttlSec": 60, "attach": map[string]any{"platform": "mock", "extra": map[string]any{"initScripts": []any{
+			map[string]any{"name": "a", "source": half}, "blob:sha256:x/b.js", map[string]any{"source": rest},
+		}}}, target: map[string]any{"device": any("a1"), "select": map[string]any{"platform": "mock", "hub": "hub-a"}}[target]}))
+	}
+	for _, target := range []string{"device", "select"} {
+		var reached atomic.Int32
+		owner.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/leases" {
+				return false
+			}
+			reached.Add(1)
+			mockSelectorGrant(w)
+			return true
+		})
+		_ = journal.FinishSelectorAttempt("", nil)
+		code, data := entry.do(t, http.MethodPost, "/v1/leases", body(target, 64<<10+1), daemon.HeaderRequestID, "over-"+target)
+		var env daemon.Envelope
+		if err := json.Unmarshal(data, &env); err != nil || code != http.StatusBadRequest || env.Error == nil || env.Error.Code != daemon.CodeUsage ||
+			env.Error.Details["field"] != "attach.extra.initScripts" || !strings.Contains(env.Error.Message, "/attach") {
+			t.Errorf("%s: %d %s", target, code, data)
+		}
+		if replay, pending, _ := journal.SelectorOutcome(""); reached.Load() != 0 || replay != nil || pending != nil {
+			t.Errorf("%s: a refused request was stored or sent on", target)
+		}
+		if code, data := entry.do(t, http.MethodPost, "/v1/leases", body(target, 64<<10), daemon.HeaderRequestID, "fits-"+target); code != http.StatusOK || reached.Load() != 1 {
+			t.Errorf("%s with 64 KiB: %d %s", target, code, data)
+		}
+	}
+	// What is no list of scripts is left to the attach's own check.
+	for _, other := range []string{"[" + strings.Repeat(" ", 64<<10) + "]", `{"attach": {"extra": {"initScripts": "` + strings.Repeat("x", 64<<10) + `"}}}`} {
+		if e := checkLeaseScripts([]byte(other)); e != nil {
+			t.Error(e)
 		}
 	}
 }

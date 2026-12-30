@@ -18,8 +18,8 @@ func (s *Server) TCPCaller(addr string, clientOutputs bool) daemon.Caller {
 
 // checkRemoteAttach refuses the attach settings that would give a remote
 // caller the hub's host: a web session, a report or flow directory, a
-// browser profile, an app file that is not a blob ref, or Appium (its
-// driver, server URL or capabilities file).
+// browser profile, an app or init script file that is not a blob ref, or
+// Appium (its driver, server URL or capabilities file).
 func checkRemoteAttach(cfg *daemon.AttachConfig) *daemon.Error {
 	return checkRemoteAttachTo(cfg, false, false)
 }
@@ -56,6 +56,16 @@ func checkRemoteAttachTo(cfg *daemon.AttachConfig, computerShared, browserShared
 	if v, ok := cfg.Extra["userDataDir"]; ok && v != "" && v != nil {
 		return daemon.Forbidden("a remote caller cannot set extra.userDataDir (a browser profile on the daemon's host)").
 			WithDetails("field", "extra.userDataDir")
+	}
+	scripts, e := daemon.ParseInitScripts(cfg.Extra)
+	if e != nil {
+		return e
+	}
+	for _, s := range scripts {
+		if s.File != "" && !daemon.IsBlobFile(s.File) {
+			return daemon.Forbidden("%s is a path on the daemon's host; a remote caller must upload it (a blob: ref)", s.Field).
+				WithDetails("field", s.Field)
+		}
 	}
 	// A browser device's window and GPU are its set's: the hub sets them.
 	for _, f := range []string{"headed", "gpu", "gpuBackend"} {

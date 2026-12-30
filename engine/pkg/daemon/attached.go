@@ -39,7 +39,6 @@ type DriverInfo struct {
 type attached struct {
 	id         string
 	lease      <-chan struct{} // owning grant window, nil on a plain daemon
-	cfg        AttachConfig
 	session    *executor.Session
 	cleanup    func()
 	info       DeviceInfo
@@ -65,8 +64,9 @@ var unsafePath = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 // attachDevice opens the driver and session for one device.
 func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) (*attached, *Error) {
-	// The caller's AI keys go to the session alone, never into the stored
-	// config, the driver factory or a log (aicheck.go).
+	// The caller's AI keys go to the session alone, never to the driver
+	// factory or into a log (aicheck.go). The config itself is not kept: its
+	// init scripts are up to 16 MiB of text, which only the driver holds.
 	attachAI := cfg.AI
 	cfg.AI = nil
 	if id == "" {
@@ -259,7 +259,7 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 	if name, ok := strings.CutPrefix(shaper.Alias, AVDPrefix); ok && name != "" {
 		info.Kind, info.Name = "emulator", name
 	}
-	a := &attached{id: id, lease: leaseEnded(ctx), cfg: cfg, session: session, cleanup: cleanup, info: info,
+	a := &attached{id: id, lease: leaseEnded(ctx), session: session, cleanup: cleanup, info: info,
 		reportDir: reportDir, attachedAt: time.Now(), base: base, cancel: cancel}
 	daemonOwned, discard := cfg.OutputDir == "", cfg.DiscardReports
 	a.release = func() { s.releaseReportDir(reportKey, blobDir, daemonOwned && discard) }
@@ -274,7 +274,7 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 // cloudAttachConfig checks an attach of a cloud device against the driver
 // the daemon holds for it, and defaults the app id to the one it was
 // launched with. A driver, Appium server, platform or capabilities file
-// that differs from the held driver is USAGE.
+// that differs from the held driver is USAGE, and so are init scripts.
 func cloudAttachConfig(rd *remoteDevice, cfg *AttachConfig) *Error {
 	rd.mu.Lock()
 	gone := rd.ended
@@ -290,6 +290,9 @@ func cloudAttachConfig(rd *remoteDevice, cfg *AttachConfig) *Error {
 		return Errorf(CodeUsage, "cloud device %s is %s, not %s", rd.id, rd.dinfo.Platform, cfg.Platform).WithDetails("field", "platform")
 	case cfg.Extra["capsFile"] != nil:
 		return Errorf(CodeUsage, "cloud device %s was launched with its capabilities; a caps file does not apply", rd.id).WithDetails("field", "extra.capsFile")
+	}
+	if e := RefuseInitScripts(cfg.Extra, "cloud device "+rd.id); e != nil {
+		return e
 	}
 	if cfg.AppID == "" {
 		cfg.AppID = rd.appID
@@ -489,8 +492,9 @@ func keys(m map[string]any) []string {
 	return out
 }
 
-// mapAttachBlobs replaces a blob: appFile or extra.capsFile with the
-// session's copy of that blob.
+// mapAttachBlobs replaces a blob: appFile, extra.capsFile or init script file
+// with the session's copy of that blob. It refuses an extra.initScripts of
+// the wrong shape.
 func (s *Server) mapAttachBlobs(cfg *AttachConfig, dir string) *Error {
 	mapRef := func(field, ref string) (string, *Error) {
 		if _, _, err := executor.ParseBlobRef(ref); err != nil {
@@ -518,5 +522,20 @@ func (s *Server) mapAttachBlobs(cfg *AttachConfig, dir string) *Error {
 		extra["capsFile"] = local
 		cfg.Extra = extra
 	}
-	return nil
+	extra, e := MapInitScriptFiles(cfg.Extra, func(field, file string) (string, *Error) { // maestro-d
+		if !IsBlobFile(file) {
+			return file, nil
+		}
+		local, e := mapRef(field, file)
+		if e != nil {
+			return "", e
+		}
+		// A relative report directory's copies are the daemon's, not flowDir's.
+		if abs, err := filepath.Abs(local); err == nil {
+			local = abs
+		}
+		return local, nil
+	})
+	cfg.Extra = extra
+	return e
 }
