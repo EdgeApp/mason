@@ -1350,6 +1350,15 @@ func (s *Server) holdOnly(d daemon.DeviceInfo, reserved bool) <-chan struct{} {
 	return s.prep.hold(d.ID)
 }
 
+// freeSinceListed reports whether device d, listed as not available, is
+// idle by now: the attachment or probe hold its listing saw ended before
+// the caller took the lock, so there is no hold left to wait for. Whether
+// it may be leased is still leaseDeviceLocked's to say. The caller holds
+// s.leaseMu.
+func (s *Server) freeSinceListed(d daemon.DeviceInfo) bool {
+	return freeButAttached(d) && (s.prep == nil || s.prep.hold(d.ID) == nil) && s.idleLocked(d.ID)
+}
+
 // dev guards a /v1/devices/{id} route: an unshared device is not found for
 // a remote caller, and on a hub the request must carry the device's lease.
 func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFunc {
@@ -2216,7 +2225,7 @@ list:
 			s.leases.mu.Lock()
 			reserved := s.leases.reservedLocked(d)
 			s.leases.mu.Unlock()
-			if !d.Available || reserved {
+			if reserved || !d.Available && !s.freeSinceListed(d) {
 				if h := s.holdOnly(d, reserved); held == nil && h != nil {
 					held, heldID = h, d.ID
 				}
