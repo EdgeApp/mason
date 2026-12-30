@@ -88,6 +88,18 @@ func (e *remoteEnv) driver(i int) *daemontest.RemoteDriver {
 	return e.drivers[i]
 }
 
+// forgotten reports whether the daemon dropped the cloud device id and wrote
+// devices.json without it. The release drops the device before its record, and
+// the registry writes the file under the lock Record takes: a test that waits
+// for the device alone can end, and remove its home, during that write.
+func (e *remoteEnv) forgotten(id string) bool {
+	if e.s.remote(id) != nil {
+		return false
+	}
+	_, ok := e.s.registry.Record(id)
+	return !ok
+}
+
 func waitUntil(t *testing.T, d time.Duration, what string, ok func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(d)
@@ -297,6 +309,7 @@ func TestRemoteIdle_LongStepAndRelease(t *testing.T) {
 	if _, err := e.c.Command(ctx, dev.ID, "tapOn", "Login", true); err == nil {
 		t.Fatal("a step on a released device passed")
 	}
+	waitUntil(t, 5*time.Second, "the released device's record to be dropped", func() bool { return e.forgotten(dev.ID) })
 }
 
 func TestRemoteIdle_OverlappingRequestsAndBlobs(t *testing.T) {
@@ -315,7 +328,7 @@ func TestRemoteIdle_OverlappingRequestsAndBlobs(t *testing.T) {
 		t.Fatal("released while a request was in flight")
 	}
 	done2()
-	waitUntil(t, 3*time.Second, "release after the last request", func() bool { return e.s.remote(dev.ID) == nil })
+	waitUntil(t, 3*time.Second, "release after the last request", func() bool { return e.forgotten(dev.ID) })
 	// A non-cloud id: cloudBusy does nothing.
 	done, err := e.s.CloudBusy("mock-1")
 	if err != nil {
@@ -459,6 +472,7 @@ func TestRemoteSessionCap(t *testing.T) {
 			}
 		}
 	})
+	waitUntil(t, 5*time.Second, "the released device's record to be dropped", func() bool { return e.forgotten(dev.ID) })
 }
 
 func TestRemote_LedgerWriteFailsTheLaunch(t *testing.T) {
@@ -819,7 +833,7 @@ func TestRemote_InfoDoesNotHoldTheIdleClock(t *testing.T) {
 			}
 		}
 	}()
-	waitUntil(t, 5*time.Second, "the idle release while info is polled", func() bool { return e.s.remote(dev.ID) == nil })
+	waitUntil(t, 5*time.Second, "the idle release while info is polled", func() bool { return e.forgotten(dev.ID) })
 }
 
 // The create answer is the launched device even when a device scan takes
@@ -832,7 +846,7 @@ func TestRemote_CreateAnswerOutlivesASlowScan(t *testing.T) {
 	if !strings.HasPrefix(dev.ID, "df-") || dev.Platform != "android" || dev.ProviderRef == "" || dev.State != "allocated" || dev.Machine == "" {
 		t.Fatalf("create answered %+v", dev)
 	}
-	waitUntil(t, 5*time.Second, "the idle release", func() bool { return e.s.remote(dev.ID) == nil })
+	waitUntil(t, 5*time.Second, "the idle release", func() bool { return e.forgotten(dev.ID) })
 
 	// So is the stop answer when the idle release runs out during it: the
 	// stop has found the device, then the release drops its record before
