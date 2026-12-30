@@ -52,6 +52,7 @@
 - fixed: `mason release --device` and `renew --device` find the caller's leases by asking the hub, so a lease taken from another home or process is renewed or released. They said "No lease on file to release." (EdgeApp/mason#95).
 - fixed: A lease comes with a clean device. What an earlier lease left attached is detached first, so the first command no longer fails with `DEVICE_IN_USE` (EdgeApp/mason#95).
 - fixed: Starting a browser no longer hangs for good when Mason's Chromium fails its check and then stalls in the second one. Both checks now have the launch's time limit, and the log says why a check failed.
+- fixed: An engine or hub no longer misses a change to `config.json` saved within milliseconds of the one before it, at the same length. It kept the earlier one until the file changed again.
 
 ## 2.17.0 (2026-12-30)
 
