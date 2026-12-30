@@ -16,6 +16,7 @@ import {
   asStatusInfo,
   STATUS_PATH,
   type SessionInfo,
+  type StatusInfo,
 } from '../../shared/api/index.js'
 import { useApi } from '../api/context.js'
 import { ApiError } from '../api/client.js'
@@ -59,6 +60,32 @@ function ShellLoading(): JSX.Element {
   )
 }
 
+/**
+ * The newest status the shell has had: /live's while it is up and, once it
+ * has dropped, each answer of the status read as it lands. Neither a drop nor
+ * a return steps back to an older one: the last stays until the next comes.
+ */
+function useNewestStatus(
+  live: StatusInfo | undefined,
+  read: StatusInfo | undefined,
+  polling: boolean,
+): StatusInfo | undefined {
+  const last = useRef<{
+    live: StatusInfo | undefined
+    read: StatusInfo | undefined
+    newest: StatusInfo | undefined
+  }>({ live: undefined, read: undefined, newest: undefined })
+  const was = last.current
+  const newest =
+    live !== was.live
+      ? live
+      : read !== was.read && (polling || live == null)
+        ? read
+        : was.newest
+  last.current = { live, read, newest }
+  return newest
+}
+
 /** The signed-in frame around every page. */
 export function AppShell(): JSX.Element {
   const client = useApi()
@@ -99,8 +126,8 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
   const read = useResource(STATUS_PATH, asStatusInfo)
   const live = useLiveStatus()
   // While /live is down (a host refuses it while its master is unreachable)
-  // its last status is stale, so the status read stands in, read again now
-  // and every few seconds until the socket is back.
+  // its last status goes stale, so the status is read again now and every few
+  // seconds until the socket is back.
   const socket = useLiveState()
   const polling = socket === 'reconnecting' || socket === 'closed'
   const { reload } = read
@@ -110,7 +137,7 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
     const timer = setInterval(reload, STATUS_POLL_MS)
     return (): void => clearInterval(timer)
   }, [polling, reload])
-  const status = (polling ? undefined : live) ?? read.data
+  const status = useNewestStatus(live, read.data, polling)
   const nav = useMemo(
     () => navFor(profile.role, session.permissions),
     [profile.role, session.permissions],

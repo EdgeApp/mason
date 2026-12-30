@@ -51,6 +51,19 @@ export interface StatusInfo {
   /** The host's link to the master. */
   link?: LinkStatus
   banners: Banner[]
+  /**
+   * The master's cloud spend this month: the highest share of the budget
+   * passed that warns, in percent (100: spent). For managers and
+   * administrators; absent under every share and while the spend cannot be
+   * read.
+   */
+  cloudBudget?: 50 | 80 | 95 | 100
+  /**
+   * `cloudBudget` is absent because the master, just started, has not read
+   * the spend yet: it says nothing about the level. For the same viewers;
+   * absent once a pass has read the spend or failed to.
+   */
+  cloudBudgetPending?: true
 }
 
 /** Something that needs the viewer: an approval, or a master notice. */
@@ -92,6 +105,8 @@ export const asStatusInfo = asObject<StatusInfo>({
   cluster: asOptional(asClusterStatus),
   link: asOptional(asLinkStatus),
   banners: asArray(asBanner),
+  cloudBudget: asOptional(asValue(50, 80, 95, 100)),
+  cloudBudgetPending: asOptional(asValue(true)),
 })
 
 export const asNotificationItem = asObject<NotificationItem>({

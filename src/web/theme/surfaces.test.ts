@@ -946,9 +946,9 @@ describe('The Devices tab’s filter', () => {
     assert.equal(declared(`${form} .m-filter`, 'gap', NARROW_MEDIA), '0')
   })
 
-  it('U9 scales the funnel’s badge in from the button’s corner and out faster, the notifications’ badge as it was', () => {
-    const badge = '.m-iconbadge--out > .m-badge'
-    const on = '.m-iconbadge--out[data-on] > .m-badge'
+  it('U9 scales a live badge in from its corner and out faster, the funnel’s from the button’s, the notifications’ at its own place', () => {
+    const badge = '.m-iconbadge--live > .m-badge'
+    const on = '.m-iconbadge--live[data-on] > .m-badge'
     assert.equal(value(badge, 'opacity'), '0')
     assert.equal(value(badge, 'transform'), 'scale(0)')
     assert.equal(value(on, 'opacity'), '1')
@@ -964,7 +964,11 @@ describe('The Devices tab’s filter', () => {
       `color ${fast}`,
     )
     assert.equal(value('.m-iconbadge > .m-badge', 'top'), '2px')
-    assert.equal(value('.m-iconbadge > .m-badge', 'transition'), undefined)
+    assert.equal(value(badge, 'transform-origin'), '100% 0')
+    const funnel = '.m-iconbadge--out > .m-badge'
+    assert.equal(value(funnel, 'transform-origin'), 'calc(100% - 9px) 7px')
+    for (const property of ['opacity', 'transform', 'transition'])
+      assert.equal(value(funnel, property), undefined, property)
   })
 })
 

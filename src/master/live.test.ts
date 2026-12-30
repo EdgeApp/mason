@@ -29,6 +29,7 @@ import {
 } from './live.js'
 import type { Actor } from './roles.js'
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
+import type { StatusInfo } from '../shared/api/shell.js'
 
 const developer: Actor = { role: 'developer', accountId: 2, label: 'account:2' }
 
@@ -277,6 +278,35 @@ describe('Live socket sessions', () => {
     late.session.receive(JSON.stringify({ subscribe: 'run', run: 'r' }))
     assert.equal(logText(late.frames), 'building\nmore\n')
     assert.equal(followed([liveStage('a', 'queued')], undefined), undefined)
+  })
+
+  it('U3 sends the shell’s status when the budget passes a threshold, and nothing for new dollars at the same one', () => {
+    let cloudBudget: StatusInfo['cloudBudget']
+    let reads = 0
+    const spending = Object.assign(
+      new FakeLiveSource(realpathSync(process.env.MASON_TEST_ROOT!)),
+      {
+        status: (): StatusInfo => {
+          reads++
+          return {
+            node: 'master' as const,
+            banners: [],
+            ...(cloudBudget == null ? {} : { cloudBudget }),
+          }
+        },
+      },
+    )
+    const page = open(spending, () => ({ role: 'admin', label: 'account:1' }))
+    page.session.receive(JSON.stringify({ subscribe: 'status', key: 'shell' }))
+    const levels = (): unknown[] =>
+      page.frames.map((frame) => (frame.data as StatusInfo).cloudBudget)
+    for (const level of [undefined, 80, 80, 95] as const) {
+      cloudBudget = level
+      spending.notify({ kind: 'run', run: 'other' })
+    }
+    assert.equal(reads, 5)
+    assert.deepEqual(levels(), [undefined, 80, 95])
+    page.session.end()
   })
 
   it('says gone for a run that is deleted or never was, and refuses what the viewer may not read', () => {

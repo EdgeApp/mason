@@ -2609,6 +2609,28 @@ at or over the budget they start no machine and retire idle ones, and
 while it cannot be read they start no machine; Device Farm launches no new
 phone while either holds.
 
+**The warnings.** The same read warns managers and administrators, in the
+master's notices (`GET /api/v2/notifications`, `mason status`) and as
+`notice` in `GET /api/v2/cloud/budget`, when the month's spend is at or past
+80% and 95% of the budget. 50% warns only when it was reached on days 1 to
+10 of the month; reached on day 11 or later, it warns nobody. Test storage
+in those ten days' spend is priced at its size when the master reads them,
+which is after day 10 and again after each restart, so storage that has grown
+since can bring that warning late. Days are counted in UTC, as the month is.
+There is one line, for the highest threshold passed, with the day the budget
+runs out if the rest of the month costs what it has so far, or that it lasts
+until the reset:
+
+- `Cloud spend this month is $812.40 of the $1000 budget, past 80%; at this
+  rate it is spent on 2026-12-19 (UTC)`
+- `Cloud spend this month is $960.00 of the $1000 budget, past 95%; at this
+  rate it lasts until the reset on 2027-01-01 (UTC)`
+
+At the budget the line is the refusal's sentence, and while the spend cannot
+be read it says so. The line goes when the month turns, or when the budget
+is raised above the threshold. The warnings count what has been charged:
+unlike the refusal, they leave out reservations.
+
 While a $1-an-hour machine's first hour is held, `GET /api/v2/cloud/budget`
 answers each kind's share and the hold:
 
@@ -2959,8 +2981,27 @@ did, and whether it is past its grace window. `banners` holds what the shell
 shows above every page: `testEndpoints` on a node with test endpoints, the
 master's `backup` reminder for those with `settings.read` (and, for an
 administrator who has not confirmed the backup key, that reminder), and a
-host's `offline` banner while its master is unreachable. The `/live`
-`status` subscription sends the same object when it changes.
+host's `offline` banner while its master is unreachable. `cloudBudget`, on
+the master and for those with `settings.read` (managers and administrators),
+is the highest share of the monthly cloud budget passed that warns: `50`,
+`80`, `95`, or `100` once it is spent (section 12, Cloud budget). It is
+absent under all of them and while the spend cannot be read. While it is
+absent only because a master that has just started has not read the spend
+yet, `cloudBudgetPending` is `true` for the same callers, and a client keeps
+the level it last had. The `/live`
+`status` subscription sends the same object when it changes, so a page
+hears of each threshold as it is passed.
+
+```ts
+import type { StatusInfo } from "@mason/api";
+
+export const master: StatusInfo = {
+  node: "master",
+  cluster: { idle: 2, total: 3, healthy: true },
+  banners: [],
+  cloudBudget: 80,
+};
+```
 
 ```ts
 import type { StatusInfo } from "@mason/api";
@@ -6466,9 +6507,9 @@ included), `testStorage` and `deviceFarm`, `pending` (dollars creates
 have reserved and not yet written as their own rows, present only while
 one is held), and `addressPairs` (the address pool's dollars, outside
 `spent` and the budget; §21). `deviceFarm.account` is the `aws` account
-Device Farm launches phones in, present while it is on. The budget
-warnings (80% and spent) show in the master's notices whether or not it
-has a pool.
+Device Farm launches phones in, present while it is on. `notice` is the
+budget's warning, when there is one (section 12, Cloud budget); it shows in
+the master's notices whether or not it has a pool.
 
 `byAccount` splits the same spend, less `pending`, by the ID of the cloud
 account charged. Only an account with spend this month has an entry, a

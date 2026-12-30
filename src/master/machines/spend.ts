@@ -292,22 +292,44 @@ export class CloudSpend {
   }
 
   /**
-   * Dollars spent this month, up to `now`, across every source, and the
-   * live reservations. Rejects, naming the source, when one cannot be read.
+   * Dollars spent this month, up to `now`, across every source, from one
+   * read: `charged`, and `total` with the live reservations. Rejects, naming
+   * the source, when one cannot be read.
    */
-  async total(now = this.options.now()): Promise<number> {
-    const { rows, failed } = await this.read(
+  async spent(
+    now = this.options.now(),
+  ): Promise<{ total: number; charged: number }> {
+    const charged = await this.charged(
       monthStart(now),
       Math.min(now, monthEnd(now)),
     )
+    return {
+      charged,
+      total: this.pending(now).reduce((sum, row) => sum + row.dollars, charged),
+    }
+  }
+
+  /** `spent`'s total: what the budget is checked against. */
+  async total(now = this.options.now()): Promise<number> {
+    return (await this.spent(now)).total
+  }
+
+  /**
+   * Dollars charged from the start of the month `end` is in up to `end`,
+   * without reservations. Rejects as `spent` does.
+   */
+  async until(end: number): Promise<number> {
+    return await this.charged(monthStart(end), end)
+  }
+
+  /** Every source's charges in a span; rejects, naming the source, when one cannot be read. */
+  private async charged(start: number, end: number): Promise<number> {
+    const { rows, failed } = await this.read(start, end)
     if (failed.length > 0)
       throw new Error(
         `The cloud spend of ${failed.map(({ kind, error }) => `${kind} (${error.message})`).join(', ')} could not be read`,
       )
-    return [...rows, ...this.pending(now)].reduce(
-      (sum, row) => sum + row.dollars,
-      0,
-    )
+    return rows.reduce((sum, row) => sum + row.dollars, 0)
   }
 
   private async read(

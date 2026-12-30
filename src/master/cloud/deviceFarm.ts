@@ -195,7 +195,8 @@ const minutesBetween = (from: number, to: number): number =>
  * A row's minutes and dollars: a running one counts its minutes so far, up
  * to its own session length (else its account's current one, `limit`),
  * since Device Farm stops a session at the length it started with. A row
- * left open (a missed release) so stops growing.
+ * left open (a missed release) so stops growing. One released after `now`,
+ * read for an earlier moment, counts no more than its minutes until then.
  */
 function cost(
   row: SessionRow,
@@ -208,7 +209,12 @@ function cost(
           minutesBetween(row.started_at, now),
           row.session_minutes ?? limit,
         )
-      : (row.metered_minutes ?? row.total_minutes ?? 0)
+      : Math.min(
+          row.metered_minutes ?? row.total_minutes ?? 0,
+          row.released_at > now
+            ? minutesBetween(row.started_at, now)
+            : Infinity,
+        )
   return { minutes, dollars: minutes * row.price_per_minute }
 }
 

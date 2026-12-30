@@ -64,7 +64,8 @@ export function dollars(amount: number): string {
 /**
  * The month against the budget: `$132.04 of $200 this month`, what is left
  * or over and what creates hold, over a bar that turns to the warning
- * colour from 80%, where the master's notice starts.
+ * colour from 80%. The master's notice starts there too, and at 50% when
+ * that is reached in the month's first ten days.
  */
 export function BudgetBar({
   money,

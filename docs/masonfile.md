@@ -276,7 +276,9 @@ until it has been idle for an hour:
   the cap). The master counts pool machine running time at each size's price
   plus snapshot storage, test machines' hours at theirs, and test Spaces'
   stored bytes, since the provider account also pays for other machines. At
-  80% it warns administrators on the master. At the cap pools create no new
+  80% and 95% it warns managers and administrators on the master, with the
+  day the budget runs out at this rate, and at 50% when that is reached in
+  the month's first ten days (UTC). At the cap pools create no new
   machines: running stages finish, idle machines retire, and stages that need
   a cloud type wait with the reason "monthly cloud budget reached" until the
   next month or a raised cap. Test machine and test Space creates are then

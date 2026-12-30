@@ -80,6 +80,12 @@ import {
   type ChargedRow,
   type SpendSource,
 } from '../machines/spend.js'
+import {
+  budgetLevel,
+  budgetWarning,
+  earlyEnd,
+  type BudgetLevel,
+} from '../machines/budgetWarning.js'
 import { TESTER_SETTINGS } from './testerLimits.js'
 
 /**
@@ -2067,10 +2073,14 @@ export class Pools {
    * which adds every other source.
    */
   async spend(now = this.now()): Promise<number> {
-    const rows = await this.spendRows(
+    return await this.spendBetween(
       monthStart(now),
       Math.min(now, monthEnd(now)),
     )
+  }
+
+  private async spendBetween(start: number, end: number): Promise<number> {
+    const rows = await this.spendRows(start, end)
     return rows.reduce((sum, row) => sum + row.dollars, 0)
   }
 
@@ -2157,12 +2167,26 @@ export class Pools {
     return out
   }
 
-  private spent: { at: number; dollars: number } | undefined
+  /** The month's spend as the last pass read it: `total` with the creates' reservations, `charged` without. */
+  private spent: { at: number; total: number; charged: number } | undefined
+  /** The spend of a month's first ten days, read once after them. */
+  private early: { month: number; dollars: number } | undefined
+  /** Why the last read of `early` failed. */
+  private earlyFailure: string | undefined
   /** Why the last pass could not read the spend; the budget stays closed until one can. */
   private spendFailure: string | undefined
-  /** The month's spend as the last pass found it. */
+  /** Whether a pass since the start has read the spend, or failed to. */
+  private measured = false
+  /** Whether the spend is not known only because no pass has read it yet. */
+  budgetPending(): boolean {
+    return !this.measured
+  }
+  /** The month's spend as the last pass found it, reservations included. */
   spentDollars(): number | undefined {
-    return this.spent?.dollars
+    return this.spent?.total
+  }
+  private monthlyBudget(): number {
+    return this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
   }
   /**
    * Why the one budget is closed, as of the last pass: spent, or not read.
@@ -2170,23 +2194,40 @@ export class Pools {
    */
   budgetReason(): string | undefined {
     if (this.spendFailure != null) return this.spendFailure
-    const budget =
-      this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
+    const budget = this.monthlyBudget()
     // A $0 budget is spent before any pass has read the spend.
-    if (budget === 0 || (this.spent != null && this.spent.dollars >= budget))
+    if (budget === 0 || (this.spent != null && this.spent.total >= budget))
       return budgetSpent(budget)
     return undefined
   }
-  /** The budget warning, for the master's notices. */
+  /**
+   * The highest share of the budget passed that warns, as of the last pass;
+   * none while the spend cannot be read. It counts what is charged, not the
+   * creates' reservations, which come and go within two minutes.
+   */
+  budgetLevel(budget = this.monthlyBudget()): BudgetLevel | undefined {
+    if (this.spendFailure != null) return undefined
+    // A $0 budget is spent before any pass has read the spend.
+    if (budget === 0) return 100
+    if (this.spent == null) return undefined
+    const { at, charged } = this.spent
+    return budgetLevel({
+      spent: charged,
+      budget,
+      now: at,
+      early:
+        this.early?.month === monthStart(at) ? this.early.dollars : undefined,
+    })
+  }
+  /** The budget warning, for the master's notices: one line, for the highest threshold passed. */
   notice(): string | undefined {
     if (this.spendFailure != null) return this.spendFailure
-    const budget =
-      this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
-    if (this.spent == null || budget === 0) return this.budgetReason()
-    if (this.spent.dollars >= budget) return this.budgetReason()
-    if (this.spent.dollars >= 0.8 * budget)
-      return `Cloud spend this month is $${this.spent.dollars.toFixed(2)} of the $${budget} budget`
-    return undefined
+    const budget = this.monthlyBudget()
+    const level = this.budgetLevel(budget)
+    if (level === 100) return budgetSpent(budget)
+    if (level == null || this.spent == null) return undefined
+    const { at, charged } = this.spent
+    return budgetWarning({ spent: charged, budget, now: at, level })
   }
 
   /**
@@ -3641,17 +3682,49 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
    * no machine is made on a figure that may be short, until a pass reads it.
    */
   private async measure(): Promise<void> {
+    const at = this.now()
     try {
-      const dollars =
-        this.options.spend == null
-          ? await this.spend()
-          : await this.options.spend.total(this.now())
-      this.spent = { at: this.now(), dollars }
+      const { spend } = this.options
+      let spent: { total: number; charged: number }
+      if (spend != null) spent = await spend.spent(at)
+      else {
+        const dollars = await this.spend(at)
+        spent = { total: dollars, charged: dollars }
+      }
+      // Before the figures are taken up, so a standing 50% warning does not
+      // go for as long as the first read after day 10 takes.
+      await this.measureEarly(at)
+      this.spent = { at, ...spent }
       this.spendFailure = undefined
     } catch (error) {
       const reason = budgetUnreadable((error as Error).message)
       if (reason !== this.spendFailure) this.log(reason)
       this.spendFailure = reason
+    }
+    this.measured = true
+  }
+
+  /**
+   * Reads the spend of the month's first ten days, once they are over and
+   * once a month: whether half the budget was reached in them. A read that
+   * fails only leaves the 50% warning out, and the next pass tries again.
+   */
+  private async measureEarly(now: number): Promise<void> {
+    const month = monthStart(now)
+    const end = earlyEnd(now)
+    if (now < end || this.early?.month === month) return
+    try {
+      const { spend } = this.options
+      const dollars =
+        spend == null
+          ? await this.spendBetween(month, end)
+          : await spend.until(end)
+      this.early = { month, dollars }
+      this.earlyFailure = undefined
+    } catch (error) {
+      const reason = `Whether half the cloud budget was spent by day 10 cannot be told: ${(error as Error).message}`
+      if (reason !== this.earlyFailure) this.log(reason)
+      this.earlyFailure = reason
     }
   }
 
@@ -3677,6 +3750,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       else {
         this.spent = undefined
         this.spendFailure = undefined
+        this.measured = true
       }
       return
     }

@@ -1357,6 +1357,26 @@ describe('Device Farm: the ledger', function () {
     ])
   })
 
+  it('U1 read for an earlier moment, a session released since counts its minutes until then', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const db = f.master.database.db
+    const started = Date.UTC(2026, 10, 10, 23)
+    const minutes = (now: number, metered = 120): number => {
+      db.exec('DELETE FROM device_farm_sessions')
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('arn:cut','df','df-b','Pixel','ANDROID',?,?,?,?,0.17)",
+      ).run(started, started + 120 * MINUTE, metered, metered)
+      return deviceFarmSpend(db, () => now).month(monthStart(started), now)
+        .minutes
+    }
+    // Day 10 ends an hour into it.
+    assert.equal(minutes(Date.UTC(2026, 10, 11)), 60)
+    assert.equal(minutes(started + 120 * MINUTE), 120)
+    assert.equal(minutes(Date.UTC(2026, 10, 20)), 120)
+    // Metered for less than it was open: never more than that.
+    assert.equal(minutes(Date.UTC(2026, 10, 11), 45), 45)
+  })
+
   it('an open row counts at most its account’s session length, and with Device Farm off the hourly reconcile closes a stale one at it', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     // Far enough into the month for a row 200 minutes old, and far enough
