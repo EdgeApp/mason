@@ -1084,6 +1084,9 @@ func TestBrowsers_ConfigRewrittenDuringSlowListing(t *testing.T) {
 	if got := env.s.BrowserCounts(); got.Generic != 1 {
 		t.Fatalf("counts at the start = %+v", got)
 	}
+	// Each rewrite gets a time of its own: two of one size within a tick of
+	// the file system's clock look like one unchanged file.
+	written := time.Now()
 	write := func(block string) {
 		t.Helper()
 		var ids []map[string]string
@@ -1092,6 +1095,10 @@ func TestBrowsers_ConfigRewrittenDuringSlowListing(t *testing.T) {
 		}
 		cfg, _ := json.Marshal(map[string]any{"hubDevices": ids, "browsers": json.RawMessage(block)})
 		if err := os.WriteFile(daemon.DeviceConfigPath(""), cfg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		written = written.Add(time.Second)
+		if err := os.Chtimes(daemon.DeviceConfigPath(""), written, written); err != nil {
 			t.Fatal(err)
 		}
 		env.s.config.mu.Lock()
