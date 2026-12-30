@@ -278,7 +278,8 @@ until it has been idle for an hour:
   stored bytes, since the provider account also pays for other machines. At
   80% and 95% it warns managers and administrators on the master, with the
   day the budget runs out at this rate, and at 50% when that is reached in
-  the month's first ten days (UTC). At the cap pools create no new
+  the month's first ten days (UTC). Each warning also goes once a month to
+  the browsers subscribed to [pop-ups](api.md#pop-ups). At the cap pools create no new
   machines: running stages finish, idle machines retire, and stages that need
   a cloud type wait until the next month or a raised cap, with a reason that
   says so: "The monthly cloud budget of $200 is spent. It resets on

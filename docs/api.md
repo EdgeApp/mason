@@ -3330,6 +3330,39 @@ or fragment, at one of the browsers' own push services:
 Another host is 400: `Mason does not know this browser's push service
 (<host>)`. No setting adds one.
 
+The master itself connects to these hosts, on port 443, to send. A firewall
+between the master and the internet must let it reach those of the browsers in
+use, or it sends no pop-up; the notice in the web app does not depend on them.
+The master checks the address again at each send, connects only when every
+address the name has is a public one, follows no redirect, and gives a push
+service 5 seconds to connect and 10 in all.
+
+**What is sent, and when.** Each threshold of the
+[monthly cloud budget](#cloud-budget), 50% (when it is reached on days 1 to
+10), 80%, 95% and the whole budget, goes once a month to every subscribed
+browser whose person still has `settings.read`:
+
+- The text is the notice's own, under the title `Mason cloud budget`. The
+  screen shows the dollars spent to whoever is at it. The push service sees
+  only sizes and times: the text is encrypted for the one browser (RFC 8291).
+- A month that passes several thresholds at once sends the highest one. A
+  browser turned on while a warning stands gets that one within a pass, about
+  15 seconds.
+- Raising the budget drops what is still to send for a threshold no longer
+  reached. A threshold already sent, or passed by a higher one, is not sent
+  again in the month.
+- When a push service cannot be reached, its name has an address that is not
+  a public one, or it answers 429 or 5xx, the master tries again after 1, 5,
+  15 and 60 minutes and then hourly, or when `Retry-After` says (1 minute to 6
+  hours), for 24 hours or until the month ends. Nothing else waits for it.
+- A message is recorded before it is sent and never sent twice, through a
+  restart, an upgrade or a restore. One that got no answer, or that the master
+  stopped in the middle of, may be lost; the notice in the web app still
+  stands.
+- Any other answer (a redirect, 400, 401, 403, 413) ends the message and is
+  logged once per push service and status. 401 and 403 can mean that the
+  master's clock is wrong.
+
 **What ends a subscription.**
 
 | What happens                                                                                                              | The subscription                                             |

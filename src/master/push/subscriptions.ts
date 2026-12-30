@@ -176,6 +176,9 @@ export class PushSubscriptions {
     private readonly options: PushOptions = {},
   ) {}
 
+  /** Counts the browsers turned on, or gone over to another account, since the master started. */
+  turnedOn = 0
+
   /** The key pair, made at the first call and kept from then on. */
   key(): PushKeyPair {
     const stored = (): PushKeyPair | undefined =>
@@ -250,6 +253,7 @@ export class PushSubscriptions {
         )
         .run(id, accountId, session, endpoint, keys.p256dh, keys.auth, now, now)
       if (same) return
+      this.turnedOn++
       this.master.audit(actor, 'push.on', `${accountId} ${shortId(id)}`)
       end(
         this.master,
@@ -277,6 +281,11 @@ export class PushSubscriptions {
       [subscriptionId(endpoint), subscriber.accountId],
       subscriber.actor,
     )
+  }
+
+  /** Ends a subscription its push service no longer knows. */
+  gone(id: string): void {
+    end(this.master, 's.id=?', [id], masterActor)
   }
 
   /** Forgets browsers not seen for 90 days, and what was sent more than 62 days ago. */

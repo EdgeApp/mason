@@ -64,6 +64,9 @@ export function masterSignIn(from: string): string {
     : `/sign-in?return=${encodeURIComponent(from)}`
 }
 
+/** The page with the monthly cloud budget, which its pop-ups open. */
+export const BUDGET_PATH = '/cloud'
+
 /** A run's page. */
 export const runHref = (id: string): string => `/runs/${encodeURIComponent(id)}`
 

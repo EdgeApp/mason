@@ -41,6 +41,7 @@
 - added: The spend answer names the person and key of its eight largest rows by key (`name`), takes `limit` to sum the smaller rows as `more`, and lists the kinds whose spend could not be read as `unread`, which the command prints as `Not read: …` (EdgeApp/mason#98).
 - added: The Cloud page's Monthly budget card shows administrators who spent the month's budget: the eight largest keys, labels or projects, and the rest as one line (EdgeApp/mason#98).
 - added: `GET /api/v2/push` and `PUT` and `DELETE /api/v2/push/subscription` keep the browsers of managers and administrators that subscribe to the master's notices. A subscription ends with the sign-out, a new password, a changed role or a disabled or removed account. The master makes its signing key, in the new `webPush` setting; the key is backed up, the subscriptions are not (EdgeApp/mason#98).
+- added: The master sends each cloud budget threshold (50% in the month's first ten days, 80%, 95% and the whole budget) once a month to every subscribed browser of a manager or an administrator, encrypted, through the browser maker's push service. A push service that is down is tried again for up to 24 hours and holds up nothing else. The master must be able to reach the push services on port 443 (EdgeApp/mason#98).
 
 ## 2.17.0 (2026-12-30)
 

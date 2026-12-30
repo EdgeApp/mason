@@ -6,7 +6,8 @@
 import { dayOf, monthEnd, monthStart } from './spend.js'
 
 /** The highest share of the budget that warns now, in percent; 100 is spent. */
-export type BudgetLevel = 50 | 80 | 95 | 100
+export const BUDGET_LEVELS = [50, 80, 95, 100] as const
+export type BudgetLevel = (typeof BUDGET_LEVELS)[number]
 
 const DAY_MS = 86_400_000
 

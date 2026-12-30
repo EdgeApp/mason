@@ -2668,6 +2668,33 @@ describe('Pools and test machines share one budget', () => {
     assert.deepEqual(m.logs, [])
   })
 
+  it('U16 says which month the standing warning is for, with its level and the notice’s text; nothing while the spend cannot be read', async () => {
+    const m = measured(Date.UTC(2026, 11, 5))
+    await m.pools.tick()
+    assert.deepEqual(m.pools.budgetStanding(), { at: Date.UTC(2026, 11, 5) })
+    for (const [dollars, level] of [
+      [80, 80],
+      [100, 100],
+    ] as const) {
+      m.dollars.now = dollars
+      await m.pools.tick()
+      // The month has turned and no pass has read the new one yet.
+      m.clock.now = Date.UTC(2027, 0, 1)
+      assert.deepEqual(m.pools.budgetStanding(), {
+        at: Date.UTC(2026, 11, 5),
+        warning: { level, text: m.pools.notice() },
+      })
+      m.clock.now = Date.UTC(2026, 11, 5)
+    }
+    m.broken.now = new Error('the meter is down')
+    await m.pools.tick()
+    assert.equal(m.pools.budgetStanding(), undefined)
+    // A $0 budget is spent before any pass.
+    const zero = measured(Date.UTC(2026, 11, 5))
+    zero.setting.monthlyBudget = 0
+    assert.equal(zero.pools.budgetStanding()?.warning?.level, 100)
+  })
+
   it('U4 a spent budget’s reason is the same text at every pass of a month, dated by the month that was measured', async () => {
     const m = measured(Date.UTC(2026, 11, 20))
     const reasons = new Set<string | undefined>()

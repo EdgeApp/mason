@@ -115,7 +115,9 @@ import { SshRelay } from './relay/relay.js'
 import { acceptForwardedSsh } from './relay/websocket.js'
 import { OutboundReaches } from './relay/outbound.js'
 import { SshCa, sshCaArea } from './relay/sshCa.js'
+import { BudgetPush } from './push/budgetPush.js'
 import type { PushOptions } from './push/endpoints.js'
+import { PushSender } from './push/sender.js'
 import {
   PUSH_AREA,
   PushSubscriptions,
@@ -265,7 +267,7 @@ export interface MasterOptions {
   appleSleep?: (ms: number) => Promise<void>
   /** How the master reaches sign-in providers; a fixture in tests. */
   providerFetch?: typeof fetch
-  /** Push services besides the browsers' own; a fake on loopback in tests. */
+  /** Push services besides the browsers' own, and how they are reached; a fake on loopback in tests. */
   push?: PushOptions
   /** Cloud pool internals for tests: the provider, the master's address, timings. */
   cloud?: Pick<
@@ -410,6 +412,9 @@ export class Master {
   readonly settings: Settings
   /** The browsers that get the master's notices as pop-ups, and the key it signs with. */
   readonly push: PushSubscriptions
+  /** What is still to send to those browsers. */
+  private readonly pushSender: PushSender
+  private readonly budgetPush: BudgetPush
   readonly registry: NodeRegistry
   /** The workers that host VMs: Macs with Tart. */
   readonly vmHosts: VmHosts
@@ -533,6 +538,19 @@ export class Master {
       this.settings,
       options.push,
     )
+    this.pushSender = new PushSender({
+      master: this.database,
+      subscriptions: this.push,
+      push: options.push,
+      log: (line): void => (options.log ?? console.log)(line),
+    })
+    this.budgetPush = new BudgetPush({
+      standing: (): ReturnType<Pools['budgetStanding']> =>
+        this.pools.budgetStanding(),
+      turnedOn: (): number => this.push.turnedOn,
+      sender: this.pushSender,
+      log: (line): void => (options.log ?? console.log)(line),
+    })
     this.providerSignIn = new ProviderSignIn({
       database: this.database,
       settings: this.settings,
@@ -1386,7 +1404,10 @@ export class Master {
         return response.ok ? (await response.text()).trim() : undefined
       },
       log: (line): void => console.log(line),
-      afterPass: (): void => this.deviceFarm.gate(),
+      afterPass: (): void => {
+        this.budgetPush.check()
+        this.deviceFarm.gate()
+      },
       // The node is a pool's now: its browsers come from the pool.
       paired: (fingerprint): void => {
         if (this.stopped) return
@@ -1731,6 +1752,8 @@ export class Master {
     this.updates.start()
     this.hosts.start()
     this.workerAuth.start()
+    // Before the first pass offers it anything.
+    this.pushSender.start()
     this.pools.start()
     this.testMachines.start()
     // The start pass reconciles the pool before the reaper's first tick.
@@ -2116,6 +2139,8 @@ export class Master {
     this.reaches.removeAllListeners()
     this.reaches.close()
     await this.pools.stop()
+    // After the last pass, which may offer it something.
+    await this.pushSender.stop()
     await this.deviceFarm.stop()
     await this.cloudHosts.stop()
     await this.testStorage.stop()

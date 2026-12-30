@@ -264,6 +264,7 @@ describe('Push subscriptions', function () {
         },
       )
     assert.equal(written(r), before)
+    assert.equal(r.push.turnedOn, 0)
     assert.deepEqual([rows(r), audits(r)], [[], []])
     r.push.put(ann, other)
     assert.deepEqual(

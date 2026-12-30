@@ -1051,7 +1051,7 @@ export interface PoolsOptions {
   spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
-  /** After each pass, with the month's spend known: Device Farm's budget gate. */
+  /** After each pass, with the month's spend known: Device Farm's budget gate, and the budget's pop-ups. */
   afterPass?: () => void
   /**
    * A browser pool machine's row turned `ready`, naming its node: the
@@ -2315,15 +2315,32 @@ export class Pools {
         this.early?.month === monthStart(at) ? this.early.dollars : undefined,
     })
   }
-  /** The budget warning, for the master's notices: one line, for the highest threshold passed. */
-  notice(): string | undefined {
-    if (this.spendFailure != null) return this.spendFailure
+  /**
+   * The month the last pass measured, and the warning that stands in it with
+   * its level, when one does; nothing while the spend cannot be read.
+   */
+  budgetStanding():
+    | { at: number; warning?: { level: BudgetLevel; text: string } }
+    | undefined {
+    if (this.spendFailure != null) return undefined
     const budget = this.monthlyBudget()
     const level = this.budgetLevel(budget)
-    if (level === 100) return budgetSpent(budget, this.spent?.at ?? this.now())
-    if (level == null || this.spent == null) return undefined
-    const { at, charged } = this.spent
-    return budgetWarning({ spent: charged, budget, now: at, level })
+    const at = this.spent?.at ?? this.now()
+    if (level === 100)
+      return { at, warning: { level, text: budgetSpent(budget, at) } }
+    if (level == null || this.spent == null) return { at }
+    const spent = this.spent.charged
+    return {
+      at,
+      warning: {
+        level,
+        text: budgetWarning({ spent, budget, now: at, level }),
+      },
+    }
+  }
+  /** The budget warning, for the master's notices: one line, for the highest threshold passed. */
+  notice(): string | undefined {
+    return this.spendFailure ?? this.budgetStanding()?.warning?.text
   }
   /**
    * What the month has been charged and what is left, in one line, as the

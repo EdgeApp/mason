@@ -20,8 +20,9 @@ import {
 import type { LiveFrame } from '../shared/live.js'
 import type { Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { FakeClock } from '../test/fakeClock.js'
 import { FakeCloud } from '../test/fakeCloud.js'
-import { FakePushService } from '../test/fakePushService.js'
+import { FakePushService, type FakeBrowser } from '../test/fakePushService.js'
 import { FakeMachines } from '../test/relayRig.js'
 import { newPassword, signInAs, type WebSession } from '../test/webSession.js'
 import { monthEnd, monthStart } from './machines/spend.js'
@@ -35,6 +36,8 @@ describe('The monthly cloud budget', function () {
   let log: string[] = []
   const machinesMade = new FakeMachines()
   const pushService = new FakePushService()
+  /** The pop-ups' queue waits on this clock, so a test need not. */
+  const pushClock = new FakeClock()
   /** Every line the master printed. */
   const printed: string[] = []
 
@@ -44,11 +47,16 @@ describe('The monthly cloud budget', function () {
     )
     cloud = new FakeCloud(root)
     await pushService.start()
+    pushClock.time = Date.now()
     c = await cluster(path.join(root, 'cluster'), {
       masterOptions: {
         cloud: { tickMs: 100, provider: () => cloud },
         testMachines: { fixture: machinesMade },
-        push: { services: [pushService.origin] },
+        push: {
+          services: [pushService.origin],
+          ca: pushService.certificate.cert,
+          clock: pushClock,
+        },
       },
       print: (line) => printed.push(line),
     })
@@ -579,6 +587,10 @@ describe('The monthly cloud budget', function () {
 
   it('E7 a manager’s browser subscribes and loses it with the sign-out or the role; no developer, key or other address gets in; no answer or log shows a private key or an endpoint', async () => {
     const master = c.master.master!
+    // No warning stands, so subscribing alone sends nothing.
+    await setBudget(1_000_000)
+    await pass()
+    log = []
     const password = await newPassword('Manager-Horse-9')
     const people = { mia: 'manager', dev: 'developer', root: 'admin' } as const
     const ids: Record<string, number> = {}
@@ -748,5 +760,177 @@ describe('The monthly cloud budget', function () {
       '# no answer, log line or audit entry holds the private key, the endpoint or its keys',
     )
     saveLog('push-access.log')
+  })
+
+  it('E8 each threshold reaches every subscribed browser once, through restarts, a push service that is down, one that never answers and a browser that is gone', async () => {
+    const { db } = c.master.master!.database
+    // Nothing spent this month but what this test spends.
+    for (const table of [
+      'cloud_machines',
+      'device_farm_sessions',
+      'test_snapshots',
+      'test_storage',
+    ])
+      db.exec(`DELETE FROM ${table}`)
+    db.exec("DELETE FROM test_machines WHERE state='destroyed'")
+    await setBudget(100)
+    await pass()
+    const password = await newPassword('Manager-Horse-9')
+    const names = new Map<FakeBrowser, string>()
+    const subscribe = async (
+      username: string,
+      name = username,
+    ): Promise<FakeBrowser> => {
+      const session = await signInAs(c.master, username, 'Manager-Horse-9')
+      const browser = pushService.subscribe()
+      const { status, text } = await session.request(
+        'PUT',
+        '/api/v2/push/subscription',
+        browser,
+      )
+      assert.equal(status, 200, text)
+      names.set(browser, name)
+      say(`$ PUT /api/v2/push/subscription  as ${name}`, `  ${status}`)
+      return browser
+    }
+    for (const username of ['ana', 'ben'])
+      await c.master.master!.people.create(localOperator, {
+        name: username,
+        username,
+        role: 'manager',
+        password,
+      })
+    const ana = await subscribe('ana')
+    const ben = await subscribe('ben')
+
+    /** Three more passes, and whatever they would have sent. */
+    const quiet = async (): Promise<void> => {
+      for (let i = 0; i < 3; i++) await pass()
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    let seen = 0
+    /** Waits until the push service has had `count` more requests, and no further one comes. */
+    const pushed = async (count: number): Promise<void> => {
+      await c.until(
+        () => pushService.requests.length >= seen + count,
+        10_000,
+        `${count} more pushes`,
+      )
+      await quiet()
+      assert.equal(pushService.requests.length, seen + count)
+      assert.equal(pushService.pushes.length, seen + count)
+      const made = pushService.pushes.slice(seen)
+      seen += count
+      say(
+        ...(made.length === 0
+          ? ['  the push service got nothing']
+          : made.map(
+              ({ browser, message }) =>
+                `  push to ${names.get(browser)}: ${message.title}: ${message.body}`,
+            )),
+      )
+    }
+    const answers = (what: string, answer: FakePushService['answer']): void => {
+      say(`# the push service ${what}`)
+      pushService.answer = answer
+    }
+    const restart = async (): Promise<void> => {
+      say('$ mason serve  stopped and started')
+      await c.restartMaster()
+    }
+
+    spend(85)
+    await pass()
+    await pushed(2)
+    const [at80] = await lines('manager')
+    assert.match(at80!, /past 80%/)
+    for (const browser of [ana, ben])
+      assert.deepEqual(pushService.texts(browser), [at80])
+    say('# three more passes')
+    await pushed(0)
+    await restart()
+    await pushed(0)
+
+    answers('answers 503', () => 503)
+    spend(11)
+    const from = Date.now()
+    await pass()
+    const took = Date.now() - from
+    assert(took < 5_000, `the passes took ${took} ms`)
+    await pushed(2)
+    const [at95] = await lines('manager')
+    assert.match(at95!, /past 95%/)
+    const made = await c.api(
+      'POST',
+      '/api/v2/test-machines',
+      {
+        platform: { os: 'ubuntu', version: '24.04' },
+        ttlMinutes: 30,
+        purpose: 'budget',
+      },
+      keys.admin,
+    )
+    assert.equal(made.status, 201, made.text)
+    say('$ POST /api/v2/test-machines', `  ${made.status}`)
+    answers('answers 201 again, a minute later', () => 201)
+    pushClock.advance(60_000)
+    await pushed(2)
+    for (const browser of [ana, ben])
+      assert.deepEqual(pushService.texts(browser), [at80, at95, at95])
+    say('# an hour later')
+    pushClock.advance(3_600_000)
+    await pushed(0)
+
+    answers('takes a request and never answers', () => 'hold')
+    const phone = await subscribe('ben', 'ben’s second browser')
+    await pushed(1)
+    await restart()
+    pushClock.advance(3_600_000)
+    await pushed(0)
+    assert.deepEqual(pushService.texts(phone), [at95])
+
+    answers('answers 410 for ana, 201 for the others', (browser) =>
+      browser === ana ? 410 : 201,
+    )
+    spend(5)
+    await pass()
+    await pushed(3)
+    const [spent] = await lines('manager')
+    assert.match(spent!, /^The monthly cloud budget of \$100 is spent\. /)
+    for (const browser of [ana, ben, phone])
+      assert.equal(pushService.texts(browser).at(-1), spent)
+    const left = (): string[] =>
+      c.master
+        .master!.database.db.prepare('SELECT endpoint FROM push_subscriptions')
+        .all()
+        .map((row) => String(row.endpoint))
+        .sort()
+    assert.deepEqual(left(), [ben.endpoint, phone.endpoint].sort())
+    say('# the master has 2 browsers: ana’s is gone')
+
+    // Its page sends the dead address again, then one the browser made anew,
+    // which gets the warning that stands.
+    const page = await signInAs(c.master, 'ana', 'Manager-Horse-9')
+    const again = await page.request('PUT', '/api/v2/push/subscription', ana)
+    assert.equal(again.status, 410, again.text)
+    assert(!again.text.includes(new URL(ana.endpoint).pathname))
+    say(
+      '$ PUT /api/v2/push/subscription  as ana, the same address',
+      `  ${again.status} ${again.text}`,
+    )
+    assert.deepEqual(left(), [ben.endpoint, phone.endpoint].sort())
+    await pushed(0)
+    const renewed = await subscribe('ana', 'ana’s new address')
+    await pushed(1)
+    assert.deepEqual(pushService.texts(renewed), [spent])
+    assert.equal(left().length, 3)
+
+    await setBudget(1000)
+    await pass()
+    await pushed(0)
+    assert.deepEqual(pushService.problems, [])
+    for (const browser of names.keys())
+      assert(!printed.join('\n').includes(new URL(browser.endpoint).pathname))
+    saveLog('push-once.log')
   })
 })
