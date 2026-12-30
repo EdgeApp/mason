@@ -1357,6 +1357,40 @@ describe('Device Farm: the ledger', function () {
     ])
   })
 
+  it('U8 asks for an account’s session length once a read, and only for rows that have none of their own', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    await change(f, { account: 'df' })
+    const { ledger } = f.master.deviceFarm
+    const add = (from: number, to: number): void => {
+      for (let n = from; n < to; n++)
+        ledger.apply(event('device.created', `arn:s${1000 + n}`, {}, {}))
+    }
+    const db = f.master.database.db
+    const asked: string[] = []
+    const spend = deviceFarmSpend(db, f.now, (account) => {
+      asked.push(account)
+      return 30
+    })
+    const range = [monthStart(f.now()), monthEnd(f.now())] as const
+    const count = (): number[] =>
+      [
+        (): number => spend.rows(...range).length,
+        (): number => spend.month(...range).sessions,
+        (): number => spend.byAccount(...range).df!.sessions,
+      ].flatMap((read) => {
+        asked.length = 0
+        return [read(), asked.length]
+      })
+    add(0, 3)
+    assert.deepEqual(count(), [3, 0, 3, 0, 3, 0])
+    // Rows from before migration 46 have no length of their own.
+    db.exec('UPDATE device_farm_sessions SET session_minutes=NULL')
+    assert.deepEqual(count(), [3, 1, 3, 1, 3, 1])
+    add(3, 60)
+    db.exec('UPDATE device_farm_sessions SET session_minutes=NULL')
+    assert.deepEqual(count(), [60, 1, 60, 1, 60, 1])
+  })
+
   it('U1 read for an earlier moment, a session released since counts its minutes until then', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     const db = f.master.database.db

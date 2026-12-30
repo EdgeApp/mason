@@ -102,6 +102,60 @@ describe('Cloud spend', () => {
     assert.equal(await whole.total(), 2)
   })
 
+  it('U8 reports the charges with their callers and the kinds it could not read, from one read of each; the budget asks for no caller', async () => {
+    const lines: string[] = []
+    const spend = new CloudSpend({
+      now: (): number => now,
+      log: (line): void => {
+        lines.push(line)
+      },
+    })
+    const asked: unknown[] = []
+    let down = true
+    spend.register({
+      kind: 'testMachines',
+      spends: () => true,
+      rows: async (_start, _end, options) => {
+        asked.push(options)
+        return await Promise.resolve([
+          {
+            kind: 'testMachines',
+            account: 'do',
+            category: 'testMachines' as const,
+            owner: 'key:k1',
+            dollars: 1,
+          },
+        ])
+      },
+    })
+    spend.register({
+      kind: 'pools',
+      spends: () => true,
+      rows: async () =>
+        down
+          ? await Promise.reject(new Error('no prices'))
+          : await Promise.resolve([]),
+    })
+    const { rows, unread } = await spend.report(0, now)
+    assert.deepEqual(
+      rows.map((row) => row.owner),
+      ['key:k1'],
+    )
+    assert.deepEqual(unread, ['pools'])
+    assert.deepEqual(lines, [
+      'Cloud spend of pools could not be read: no prices',
+    ])
+    assert.deepEqual(asked, [{ callers: true }])
+    down = false
+    assert.deepEqual((await spend.report(0, now)).unread, [])
+    asked.length = 0
+    await spend.spent()
+    await spend.until(now)
+    await spend.month()
+    ;(await spend.checkBudget(100, 'testMachines', 0)).release()
+    assert.deepEqual(asked, [undefined, undefined, undefined, undefined])
+  })
+
   it('says whether any source spends this month, a source that cannot say counting as one that does', () => {
     const spend = new CloudSpend({ now: (): number => now })
     assert.equal(spend.spends(), false)

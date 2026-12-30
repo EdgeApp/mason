@@ -1,5 +1,5 @@
 {
-  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401; each region and size of do-test has a tester pool named <region>-<size>. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image. platformsRegion is the platforms route with ?region=ams3 and a request: the listing keeps the platforms offered in ams3 (every one, in these pages) and the request resolves among ams3's offers alone (without the region, debian resolves in nyc1). createRegionRefused is a create (POST /api/v2/test-machines, its body recorded) asking for sfo1, a region DigitalOcean lists as unavailable, so nothing is offered there. address is the machine's public IPv4 (TEST-NET-2), on every answer once DigitalOcean has given the droplet one: create and createFailed answer a machine still waiting for it, so they have none. Every platform lists cpuClasses, the CPU classes of the sizes offered for it (regular and premium-amd in these pages); every resolution names its size's cpuClass, and every machine answer its size (the slug; a fixture entry's name) and that size's cpuClass. platformsCpuClass is the resolution exchange with ?cpuClass=premium-amd: the listing keeps the platforms with a premium-amd size, each listing that class alone, and the cheapest premium-amd size meeting the minimums wins over the cheaper regular one. createCpuClassRefused is a create (its body recorded) asking for cpu-optimized, a class no size in these pages is of.",
+  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401; each region and size of do-test has a tester pool named <region>-<size>. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes; spendLabel is a month whose pools and test storage could not be read. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image. platformsRegion is the platforms route with ?region=ams3 and a request: the listing keeps the platforms offered in ams3 (every one, in these pages) and the request resolves among ams3's offers alone (without the region, debian resolves in nyc1). createRegionRefused is a create (POST /api/v2/test-machines, its body recorded) asking for sfo1, a region DigitalOcean lists as unavailable, so nothing is offered there. address is the machine's public IPv4 (TEST-NET-2), on every answer once DigitalOcean has given the droplet one: create and createFailed answer a machine still waiting for it, so they have none. Every platform lists cpuClasses, the CPU classes of the sizes offered for it (regular and premium-amd in these pages); every resolution names its size's cpuClass, and every machine answer its size (the slug; a fixture entry's name) and that size's cpuClass. platformsCpuClass is the resolution exchange with ?cpuClass=premium-amd: the listing keeps the platforms with a premium-amd size, each listing that class alone, and the cheapest premium-amd size meeting the minimums wins over the cheaper regular one. createCpuClassRefused is a create (its body recorded) asking for cpu-optimized, a class no size in these pages is of.",
   "digitalocean": {
     "regions": [
       {
@@ -2242,12 +2242,14 @@
       "rows": [
         {
           "key": "key:k1",
+          "name": "Ada Admin · key \"nightly\" (k1)",
           "machines": 3,
           "hours": 4.5,
           "dollars": 0.16
         },
         {
           "key": "key:k2",
+          "name": "Ada Admin · key \"gate\" (k2)",
           "machines": 1,
           "hours": 0.5,
           "dollars": 0.0045
@@ -2256,8 +2258,46 @@
       "total": 0.1645,
       "snapshots": {
         "count": 2,
-        "dollars": 0.0123
+        "dollars": 0.0123,
+        "included": true
       }
+    }
+  },
+  "spendLabel": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/spend?by=label",
+    "status": 200,
+    "answer": {
+      "month": "2026-11",
+      "by": "label",
+      "rows": [
+        {
+          "label": "sweep",
+          "machines": 3,
+          "hours": 4.5,
+          "dollars": 0.16
+        },
+        {
+          "label": "gate",
+          "machines": 1,
+          "hours": 2,
+          "dollars": 0.08
+        },
+        {
+          "label": "none",
+          "machines": 1,
+          "hours": 0.5,
+          "dollars": 0.0045
+        }
+      ],
+      "total": 0.1645,
+      "snapshots": {
+        "count": 2,
+        "dollars": 0.0123,
+        "included": true
+      },
+      "unread": ["pools", "testStorage"]
     }
   },
   "spendProject": {
@@ -2285,7 +2325,8 @@
       "total": 0.44643,
       "snapshots": {
         "count": 1,
-        "dollars": 0.144
+        "dollars": 0.144,
+        "included": true
       }
     }
   },

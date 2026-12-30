@@ -6496,15 +6496,46 @@ that name a live machine which has a different droplet (a second one made by
 a create whose answer was lost), in the accounts machines were made in, once
 two listings a tick apart both show them.
 
-**`GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`**
-(`testMachines.lease`; default `by=key` and this month, UTC) answers each
-machine's hours alive in the month times its hourly price, summed by the
-key (owner) or project (`none` until a run names one). A
-`testMachines.manage` holder sees every machine; anyone else only their
-own. Nothing is refused on these totals. Beside the rows and their
-`total`, `snapshots` is one instance-wide line: the snapshots of test
-machines stored in the month and their storage (see [section
-22](#22-snapshots-of-test-machines)), the same in every answer.
+**`GET /api/v2/test-machines/spend?by=key|label|project&month=YYYY-MM&limit=<n>`**
+(`testMachines.lease`; default `by=key` and this month, UTC) answers what
+the month's cloud spend went to, over every kind the budget pays for:
+
+| Charge | By key | By label | By project |
+| --- | --- | --- | --- |
+| Test machine | Its owner | Its own labels | Its own, `none` until a run names one |
+| Snapshot of a test machine, and each copy | Who took it | Its source machine's | Its source machine's |
+| Test Space | Its owner | Its own labels | `none` |
+| Device Farm session | Its lease's holder, `deviceFarm` when not known | `none` | `none` |
+| Pool machine or pool snapshot | `pools` | `pools` | The projects whose stages ran on the machine, `pools` for the rest |
+
+The rows are sorted by dollars, the largest first, then by name:
+
+- A row has `key`, `label` or `project`, its `dollars` over every kind of
+  charge, and `machines` and `hours`, which count test and pool machines
+  alone. By key, the eight largest rows also have `name`: the person and the
+  key's name.
+- A charge with several labels counts whole in each label's row, and once in
+  `total`. One with none is under `none`.
+- A project's part of a pool machine is its stages' time over the longer of
+  the machine's time alive and all its stages' time. What is left is `pools`:
+  idle time, browser pools, the runs deleted since, and the attempts of a
+  stage before its last. A stage a restarted run reused counts once. A
+  machine counts as one in every row that has a part of it.
+- `limit` (1 or more) answers that many of the largest rows and sums the rest
+  as `more: {count, dollars}`; it leaves out rows of $0. Without it every row
+  is answered, a caller who used only a VM host's machines at $0 too.
+- `total` is every charge once, whatever the `limit`.
+- `unread` lists the kinds whose spend could not be read (`pools`,
+  `testMachines`, `testSnapshots`, `testStorage`, `deviceFarm`), which are in
+  no figure; absent when all were.
+
+A `testMachines.manage` holder sees every charge; anyone else only their
+own, and no `pools`. Nothing is refused on these totals. `snapshots` is one
+instance-wide line, the same in every answer: the snapshots of test machines
+stored in the month and their storage (see [section
+22](#22-snapshots-of-test-machines)). `included` is true when those dollars
+are also in the rows and `total`, as they are for a `testMachines.manage`
+holder; a master of 2.17 or older counts them in neither and leaves it out.
 
 ```ts
 import type { TestMachineSpend } from "@mason/api";
@@ -6512,9 +6543,18 @@ import type { TestMachineSpend } from "@mason/api";
 export const spend: TestMachineSpend = {
   month: "2026-12",
   by: "key",
-  rows: [{ key: "key:3f2a9c1d", machines: 3, hours: 5.5, dollars: 0.196 }],
-  total: 0.196,
-  snapshots: { count: 2, dollars: 0.0123 },
+  rows: [
+    {
+      key: "key:3f2a9c1d",
+      name: 'Ada Admin · key "nightly" (3f2a9c)',
+      machines: 3,
+      hours: 5.5,
+      dollars: 0.196,
+    },
+    { key: "pools", name: "pools", machines: 1, hours: 2, dollars: 0.0179 },
+  ],
+  total: 0.2139,
+  snapshots: { count: 2, dollars: 0.0123, included: true },
 };
 ```
 
@@ -6691,7 +6731,7 @@ ready
 
 `mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
-for `destroyed`) and `mason machine spend [--by key|project] [--month
+for `destroyed`) and `mason machine spend [--by key|label|project] [--month
 YYYY-MM] [--json]` read and end machines as the routes above do; `show`
 prints `size slug: <slug> (<class>)` after its `size:` line, and `public
 ip: <address>` after `region:` once the machine has one. Once the machine's
@@ -6701,8 +6741,12 @@ when the last visit failed. `list` has `CPU` and `IDLE` columns before
 `PURPOSE` when any machine listed has either. `mason machine keep <id>
 [--json]` says a machine is in use and prints it as `show` does; a master older
 than the command is named as such, exit 1. `spend`
-prints its rows and `Total $<dollars> for <month>`, then the instance-wide
-`snapshots  <count> $<dollars>` line.
+prints its rows, the largest first, and `Total $<dollars> for <month>`, by
+label with ` (a charge with several labels is in each label's row)` after it;
+then the instance-wide `snapshots  <count> $<dollars>` line, ending
+` (included above, for whoever took them)` when the answer's `included` is
+true. `Not read: <kinds>` on stderr names the kinds whose spend could not be
+read, and the exit is still 0. `--json` prints the answer as it came.
 
 ### SSH certificates
 
@@ -7865,10 +7909,11 @@ the pools and test machines. Each copy to another region is billed as
 storage of its own, at the same size and price, from when the copy was
 `done` until the snapshot is `deleted`. A snapshot or a copy is refused once
 that budget is spent; a restore costs nothing and is not. `GET
-/api/v2/test-machines/spend` answers the month's snapshots as one
-`snapshots: {count, dollars}` line beside the per-key or per-project rows
-(`count` is the snapshots stored, each once whatever its copies; `dollars`
-includes the copies),
+/api/v2/test-machines/spend` counts each snapshot and copy in the row of
+whoever took it, or of its source machine's labels or project, and answers
+the month's snapshots as one `snapshots: {count, dollars, included}` line
+beside the rows (`count` is the snapshots stored, each once whatever its
+copies; `dollars` includes the copies),
 and `GET /api/v2/cloud/budget` counts them in its `testMachines` share.
 
 ### mason machine snapshot and mason snapshot

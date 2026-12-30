@@ -78,6 +78,7 @@ import {
   monthStart,
   type CloudSpend,
   type ChargedRow,
+  type SpendOptions,
   type SpendSource,
 } from '../machines/spend.js'
 import {
@@ -1060,6 +1061,22 @@ export interface PoolsOptions {
   paired?: (fingerprint: string) => void
   log?: (line: string) => void
 }
+
+/**
+ * The time each project's stages ran on each pool machine alive between ?1
+ * and ?2, inside both the span and the machine's life; a stage with no end
+ * is still running. `CROSS JOIN` keeps the order: the machines first, then
+ * their own stages by `job_stages_worker`, so it scans neither `job_stages`
+ * nor `jobs`. A stage a restarted run reused ran once, for the first run.
+ */
+export const PROJECT_TIME_SQL = `SELECT m.id machine, m.created_at, m.destroyed_at, p.slug project,
+    SUM(MIN(COALESCE(s.finished,?2),COALESCE(m.destroyed_at,?2),?2)-MAX(s.started,m.created_at,?1)) ms
+  FROM cloud_machines m CROSS JOIN job_stages s CROSS JOIN jobs j CROSS JOIN projects p
+  WHERE m.created_at<?2 AND (m.destroyed_at IS NULL OR m.destroyed_at>?1)
+    AND s.worker=m.fingerprint AND s.reused=0
+    AND MIN(COALESCE(s.finished,?2),COALESCE(m.destroyed_at,?2),?2)>MAX(s.started,m.created_at,?1)
+    AND j.id=s.job_id AND p.id=j.project_id
+  GROUP BY m.id, p.id`
 
 /** The GitHub release a machine installs Mason from. */
 type Installer = { repository: string; version: string }
@@ -2095,18 +2112,95 @@ export class Pools {
             'SELECT 1 FROM cloud_machines WHERE destroyed_at IS NULL OR destroyed_at>? UNION ALL SELECT 1 FROM cloud_snapshots WHERE deleted_at IS NULL OR deleted_at>? LIMIT 1',
           )
           .get(start, start) != null,
-      rows: async (start, end): Promise<ChargedRow[]> =>
-        await this.spendRows(start, end),
+      rows: async (start, end, options): Promise<ChargedRow[]> =>
+        await this.spendRows(start, end, options),
     }
   }
 
-  private async spendRows(start: number, end: number): Promise<ChargedRow[]> {
+  /**
+   * The part of each pool machine alive in the span that each project's
+   * stages used: their time on it, over the longer of its time alive and
+   * all of its stages' time, so stages side by side never use more than the
+   * machine. The rest of it is nobody's: idle time, a deleted run's stages,
+   * and a stage's attempts before its last.
+   */
+  projectShares(start: number, end: number): Map<number, Map<string, number>> {
+    const machines = new Map<
+      number,
+      { alive: number; busy: number; stages: Map<string, number> }
+    >()
+    for (const row of this.db
+      .prepare(PROJECT_TIME_SQL)
+      .all(start, end) as Array<{
+      machine: number
+      created_at: number
+      destroyed_at: number | null
+      project: string
+      ms: number
+    }>) {
+      let machine = machines.get(row.machine)
+      if (machine == null)
+        machines.set(
+          row.machine,
+          (machine = {
+            alive: hoursWithin(
+              row.created_at,
+              row.destroyed_at ?? end,
+              start,
+              end,
+            ),
+            busy: 0,
+            stages: new Map(),
+          }),
+        )
+      const hours = row.ms / 3_600_000
+      machine.busy += hours
+      machine.stages.set(row.project, hours)
+    }
+    return new Map(
+      [...machines].map(([id, { alive, busy, stages }]) => [
+        id,
+        new Map(
+          [...stages].map(([project, hours]) => [
+            project,
+            hours / Math.max(alive, busy),
+          ]),
+        ),
+      ]),
+    )
+  }
+
+  private async spendRows(
+    start: number,
+    end: number,
+    { callers = false }: SpendOptions = {},
+  ): Promise<ChargedRow[]> {
     const out: ChargedRow[] = []
+    // The settings are read for each account and pool once, whatever the
+    // number of machines: a busy month has hundreds.
+    const providers = new Map<string, CloudProvider | undefined>()
+    const providerOf = (account: string): CloudProvider | undefined => {
+      if (!providers.has(account))
+        providers.set(account, this.providerOf(account))
+      return providers.get(account)
+    }
+    const accounts = new Map<string, string | undefined>()
+    /** A row's account: its own, or its pool's for rows made before accounts. */
+    const accountOf = (row: {
+      pool: string
+      account: string | null
+    }): string | undefined => {
+      if (row.account != null) return row.account
+      if (!accounts.has(row.pool))
+        accounts.set(row.pool, this.pool(row.pool)?.account)
+      return accounts.get(row.pool)
+    }
     for (const row of this.db
       .prepare(
-        'SELECT pool,account,size,browsers,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+        `SELECT pool,account,size,browsers,created_at,destroyed_at${callers ? ',id' : ''} FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)`,
       )
       .all(end, start) as Array<{
+      id?: number
       pool: string
       account: string | null
       size: string
@@ -2114,11 +2208,11 @@ export class Pools {
       created_at: number
       destroyed_at: number | null
     }>) {
-      const account = row.account ?? this.pool(row.pool)?.account
+      const account = accountOf(row)
       // A VM host's machine costs nothing, so it adds no spend row.
       if (hostOf(account) != null) continue
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
-      const provider = this.providerOf(account)
+      const provider = account == null ? undefined : providerOf(account)
       if (account == null || provider == null) continue
       const hours = hoursWithin(
         row.created_at,
@@ -2132,6 +2226,7 @@ export class Pools {
         hours,
         dollars: hours * (await provider.priceHourly(row.size)),
         item: row.pool,
+        ...(row.id == null ? {} : { poolMachine: row.id }),
         account,
         category: row.browsers === 1 ? 'browserPools' : 'buildPools',
       })
@@ -2149,7 +2244,7 @@ export class Pools {
       deleted_at: number | null
       browsers: number | null
     }>) {
-      const account = row.account ?? this.pool(row.pool)?.account
+      const account = accountOf(row)
       // A VM host's snapshot is on the host's own disk.
       if (hostOf(account) != null) continue
       const share =

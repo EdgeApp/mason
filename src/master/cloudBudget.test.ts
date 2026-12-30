@@ -11,7 +11,11 @@ import { WebSocket } from 'ws'
 import {
   asNotifications,
   asStatusInfo,
+  asTestMachineSpend,
+  TEST_MACHINE_SPEND_BY,
   type StatusInfo,
+  type TestMachineSpend,
+  type TestMachineSpendBy,
 } from '../shared/api/index.js'
 import type { LiveFrame } from '../shared/live.js'
 import type { Role } from '../shared/permissions.js'
@@ -24,6 +28,7 @@ import { localOperator } from './roles.js'
 describe('The monthly cloud budget', function () {
   this.timeout(120_000)
   let c: Cluster
+  let cloud: FakeCloud
   const keys = {} as Record<Role, string>
   let log: string[] = []
   const machinesMade = new FakeMachines()
@@ -32,7 +37,7 @@ describe('The monthly cloud budget', function () {
     const root = mkdtempSync(
       path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'cloud-budget-'),
     )
-    const cloud = new FakeCloud(root)
+    cloud = new FakeCloud(root)
     c = await cluster(path.join(root, 'cluster'), {
       masterOptions: {
         cloud: { tickMs: 100, provider: () => cloud },
@@ -313,5 +318,253 @@ describe('The monthly cloud budget', function () {
       'Cloud budget: $100.00 of $1000 spent this month, $900.00 left',
     ])
     saveLog('refusal-and-status.log')
+  })
+
+  /** E3's keys: name, labels, project, machines, and their part of the test machines' dollars. */
+  const CALLERS = [
+    ['nightly-sweep', ['sweep'], 'web', 6, 0.34],
+    ['release-gate', ['sweep', 'gate'], null, 3, 0.21],
+    ['ios-regressions', ['gate'], null, 2, 0.13],
+    ['web-e2e', ['e2e'], 'web', 4, 0.1],
+    ['android-soak', ['soak'], null, 2, 0.07],
+    ['docs-previews', [], null, 1, 0.05],
+    ['perf-bench', ['bench'], null, 1, 0.04],
+    ['installer-checks', ['gate'], null, 2, 0.03],
+    ['api-smoke', [], null, 1, 0.02],
+    ['scratch', [], null, 1, 0.01],
+  ] as const
+  const SPENT = 850
+  type Row = [name: string, machines: number, dollars: number]
+  interface Month {
+    /** The rows each choice should answer, largest first. */
+    expected: Record<TestMachineSpendBy, Row[]>
+    /** Each key's token, by its name. */
+    tokens: Record<string, string>
+    /** Each key's owner label, by its name. */
+    owners: Record<string, string>
+  }
+  let month: Month | undefined
+  /** The month so far, $850 across every kind of spend, all of it ended so that it stands still. */
+  const spendMonth = async (): Promise<Month> => {
+    if (month != null) return month
+    const master = c.master.master!
+    const { db } = master.database
+    const now = master.database.now()
+    const start = monthStart(now)
+    const at = (share: number): number =>
+      start + Math.floor((now - start) * share)
+    const hours = (from: number, to: number): number => (to - from) / 3_600_000
+    // What E1 and E2 spent ended before this month.
+    db.prepare(
+      "UPDATE test_machines SET state='destroyed', created_at=?, destroyed_at=?",
+    ).run(start - 2, start - 1)
+    const owners: Record<string, string> = {}
+    const tokens: Record<string, string> = {}
+    for (const [name] of CALLERS) {
+      const made = await c.api(
+        'POST',
+        '/api/v2/keys',
+        { name, role: 'manager', permissions: ['testMachines.lease'] },
+        keys.admin,
+      )
+      assert.equal(made.status, 201, made.text)
+      owners[name] = `key:${made.json.id}`
+      tokens[name] = made.json.token
+    }
+    // A pool machine that ran a stage of project web for half its life.
+    cloud.sizes.set('s-16vcpu-32gb', { priceHourly: 0.28571 })
+    db.prepare(
+      "INSERT INTO cloud_machines(pool,size,state,account,browsers,fingerprint,created_at,destroyed_at) VALUES('linux-cloud','s-16vcpu-32gb','destroyed','do',0,'e3-worker',?,?)",
+    ).run(start, at(0.4))
+    const project = db
+      .prepare(
+        "INSERT INTO projects(slug,name,repository,format,timeout_seconds,enabled,created_at) VALUES('web','Web','https://example.test/web.git','pipeline',60,0,?)",
+      )
+      .run(start).lastInsertRowid
+    db.prepare(
+      "INSERT INTO jobs(id,project_id,number,branch,trigger,status,created,started,finished,request) VALUES('e3-job',?,1,'master','request','succeeded',?,?,?,'{}')",
+    ).run(project, start, start, at(0.2))
+    db.prepare(
+      "INSERT INTO job_stages(job_id,name,position,kind,status,attempt,worker,assigned,started,finished) VALUES('e3-job','linux',0,'stage','succeeded',1,'e3-worker',?,?,?)",
+    ).run(start, start, at(0.2))
+    const pool = hours(start, at(0.4)) * 0.28571
+    const used = pool * ((at(0.2) - start) / (at(0.4) - start))
+    db.prepare(
+      "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com',?,'web-e2e','deleted',?,?,?,900000000000)",
+    ).run(owners['web-e2e']!, start, now, at(0.9))
+    const whole = hours(start, monthEnd(now))
+    const stored = hours(start, at(0.9)) / whole
+    const space = (stored * 900000000000 * 0.02) / 2 ** 30
+    db.prepare(
+      "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('e3','do','arn:e3','Pixel 9','android',?,?,120,125,0.17)",
+    ).run(start, now)
+    const phones = 120 * 0.17
+    db.prepare(
+      "INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at,deleted_at,deleted_via) VALUES('ts-e3','web-base','tm-e3-0-0',?,'digitalocean','do','e3','ubuntu','24.04','x64','s-4vcpu-8gb','nyc3',60,'stop','deleted',?,?,?,?,'request')",
+    ).run(owners['nightly-sweep']!, start, start, now, at(0.9))
+    const snapshot = stored * 60 * 0.06
+    const left = SPENT - pool - space - phones - snapshot
+    CALLERS.forEach(([name, labels, slug, machines, share], n) => {
+      for (let k = 0; k < machines; k++) {
+        const until = at(0.9 * share + 0.05 * (k + 1))
+        db.prepare(
+          `INSERT INTO test_machines(id,owner,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+           VALUES(?,?,?,'e3',?,'{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,?,'{}','inbound','','','destroyed',?,?,?)`,
+        ).run(
+          `tm-e3-${n}-${k}`,
+          owners[name]!,
+          slug,
+          JSON.stringify(labels),
+          (left * share) / machines / hours(start, until),
+          start,
+          until,
+          until,
+        )
+      }
+    })
+    const largest = (rows: Row[]): Row[] =>
+      rows.sort(([, , a], [, , b]) => b - a)
+    month = {
+      owners,
+      tokens,
+      expected: {
+        key: largest([
+          ...CALLERS.map(
+            ([name, , , machines, share]): Row => [
+              owners[name]!,
+              machines,
+              left * share +
+                (name === 'nightly-sweep' ? snapshot : 0) +
+                (name === 'web-e2e' ? space : 0),
+            ],
+          ),
+          ['pools', 1, pool],
+          ['deviceFarm', 0, phones],
+        ]),
+        label: largest([
+          ['sweep', 9, left * 0.55 + snapshot],
+          ['gate', 7, left * 0.37],
+          ['e2e', 4, left * 0.1],
+          ['soak', 2, left * 0.07],
+          ['bench', 1, left * 0.04],
+          ['none', 3, left * 0.08 + space + phones],
+          ['pools', 1, pool],
+        ]),
+        project: largest([
+          ['web', 11, left * 0.44 + snapshot + used],
+          ['none', 13, left * 0.56 + space + phones],
+          ['pools', 1, pool - used],
+        ]),
+      },
+    }
+    return month
+  }
+  const near = (actual: number, expected: number, what: string): void =>
+    assert(
+      Math.abs(actual - expected) < 1e-3,
+      `${what}: ${actual}, not ${expected}`,
+    )
+  const spendBy = async (
+    by: TestMachineSpendBy,
+    key: string,
+  ): Promise<TestMachineSpend> => {
+    const reply = await c.api(
+      'GET',
+      `/api/v2/test-machines/spend?by=${by}`,
+      undefined,
+      key,
+    )
+    assert.equal(reply.status, 200, reply.text)
+    return asTestMachineSpend(reply.json)
+  }
+
+  it('E3 the month’s spend by key, label and project covers every kind, largest first, with one total; a key that manages nothing sees its own', async () => {
+    const { expected, owners, tokens } = await spendMonth()
+    for (const by of TEST_MACHINE_SPEND_BY) {
+      const answer = await spendBy(by, keys.admin)
+      assert.deepEqual(
+        answer.rows.map((row) => [row[by], row.machines]),
+        expected[by].map(([name, machines]) => [name, machines]),
+        by,
+      )
+      for (const [index, row] of answer.rows.entries())
+        near(row.dollars, expected[by][index]![2], `${by} ${row[by]}`)
+      near(answer.total, SPENT, `the total by ${by}`)
+      assert.equal(answer.unread, undefined)
+      assert.equal(answer.snapshots.count, 1)
+    }
+    const names = (await spendBy('key', keys.admin)).rows.map((row) => row.name)
+    assert.equal(names.filter((name) => name != null).length, 8)
+    assert.match(names[0]!, /key "nightly-sweep" \(\w{6}\)$/)
+    // It holds testMachines.lease alone: its own machines and Space.
+    const own = await spendBy('key', tokens['web-e2e']!)
+    assert.deepEqual(
+      own.rows.map((row) => [row.key, row.machines]),
+      [[owners['web-e2e'], 4]],
+    )
+    const mine = expected.key.find(([name]) => name === owners['web-e2e'])!
+    near(own.total, mine[2], 'its own total')
+    assert.deepEqual(
+      (await spendBy('project', tokens['web-e2e']!)).rows.map(
+        (row) => row.project,
+      ),
+      ['web', 'none'],
+    )
+  })
+
+  it('E3 the mason command prints the same rows and the one total by each', async function () {
+    const bin = process.env.MASON_BIN
+    if (bin == null) return this.skip()
+    const { expected } = await spendMonth()
+    log = [`# $${SPENT} spent this month, across every kind of cloud spend`]
+    const keyFile = path.join(c.root, 'spend-key')
+    writeFileSync(keyFile, keys.admin, { mode: 0o600 })
+    const web = c.master.web!
+    for (const by of TEST_MACHINE_SPEND_BY) {
+      const child = spawn(
+        bin,
+        [
+          ...['machine', 'spend', '--by', by],
+          ...['--url', web.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')],
+          ...['--pin', web.certificate!.pin, '--key-file', keyFile],
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      let out = ''
+      let errors = ''
+      child.stdout.on('data', (chunk: Buffer) => (out += chunk))
+      child.stderr.on('data', (chunk: Buffer) => (errors += chunk))
+      const [code] = (await once(child, 'close')) as [number]
+      assert.equal(code, 0, errors)
+      assert.equal(errors, '')
+      say(`$ mason machine spend --by ${by}`, out.trimEnd(), '  exit 0', '')
+      const lines = out.trimEnd().split('\n')
+      assert.match(
+        lines[0]!,
+        new RegExp(`^${by.toUpperCase()} +MACHINES +HOURS +DOLLARS$`),
+      )
+      const rows = lines.slice(1, -2).map((line) => line.split(/ +/))
+      assert.deepEqual(
+        rows.map(([name, machines]) => [name, Number(machines)]),
+        expected[by].map(([name, machines]) => [name, machines]),
+      )
+      for (const [index, row] of rows.entries())
+        near(
+          Number(row[3]!.slice(1)),
+          expected[by][index]![2],
+          `${by} ${row[0]}`,
+        )
+      assert.match(
+        lines.at(-2)!,
+        by === 'label'
+          ? /^Total \$850\.0000 for \d{4}-\d\d \(a charge with several labels is in each label's row\)$/
+          : /^Total \$850\.0000 for \d{4}-\d\d$/,
+      )
+      assert.match(
+        lines.at(-1)!,
+        /^snapshots {2}1 \$\d+\.\d{4} \(included above, for whoever took them\)$/,
+      )
+    }
+    saveLog('spend-by-caller.log')
   })
 })

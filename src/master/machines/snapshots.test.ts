@@ -52,6 +52,8 @@ import {
   type ChargedRow,
   type SpendRow,
 } from './spend.js'
+import { spendReport, spendSpan } from './spendReport.js'
+import type { TestMachineSpendSnapshots } from '../../shared/api/testMachines.js'
 import type { TestMachinesSetting } from './settings.js'
 import { cloudPool, poolsOver } from '../../test/testerPools.js'
 
@@ -3307,6 +3309,16 @@ const providerSnapshot = (r: Rig, id: string, name: string): void => {
   })
 }
 
+/** The spend answer's line of the snapshots stored in a month, from their own source. */
+const stored = async (
+  r: Rig,
+  month: string,
+): Promise<TestMachineSpendSnapshots> => {
+  const { start, end } = spendSpan(month, r.clock.now())
+  const rows = await r.snapshots.spendSource().rows(start, end)
+  return spendReport(rows, 'key', { month, nameOf: (owner) => owner }).snapshots
+}
+
 describe('Snapshot expiry, the reaper and spend', function () {
   this.timeout(60_000)
 
@@ -3827,21 +3839,35 @@ describe('Snapshot expiry, the reaper and spend', function () {
     // The line up to now: both, for 1.5 days of December's 31.
     const now = r.clock.now()
     assert.equal(now, Date.UTC(2026, 11, 2, 12))
-    const line = await r.snapshots.spendLine('2026-12')
+    const line = await stored(r, '2026-12')
     assert.equal(line.count, 2)
     close(line.dollars, Math.round(2 * 10 * 0.06 * (1.5 / 31) * 1e6) / 1e6)
-    assert.deepEqual(await r.snapshots.spendLine('2026-11'), {
+    assert.deepEqual(await stored(r, '2026-11'), {
       count: 1,
       dollars: 0.3,
+      included: true,
     })
-    assert.deepEqual(await r.snapshots.spendLine('2027-01'), {
+    assert.deepEqual(await stored(r, '2027-01'), {
       count: 0,
       dollars: 0,
+      included: true,
     })
-    await rejects(
-      () => r.snapshots.spendLine('2026-1'),
-      Error,
-      'month is YYYY-MM',
+    // U8: with callers, each is its taker's, its labels and project its machine's.
+    r.relay.database.db
+      .prepare(
+        `UPDATE test_machines SET labels='["sweep","gate"]', project='web' WHERE id=?`,
+      )
+      .run(a)
+    const asked = await source.rows(dec, jan, { callers: true })
+    assert.equal(asked.length, 2)
+    for (const entry of asked)
+      assert.deepEqual(
+        [entry.owner, entry.labels, entry.project],
+        [r.lease.actor.label, ['sweep', 'gate'], 'web'],
+      )
+    assert.deepEqual(
+      asked.map((entry) => entry.dollars),
+      december.map((entry) => entry.dollars),
     )
     // CloudSpend's total counts them beside the machines.
     const machines = (
@@ -4406,6 +4432,21 @@ describe('Copying a snapshot to another region: transfer', function () {
       )
     assert.equal(rows[1]!.owner, 'instance')
     assert.equal(rows[1]!.kind, 'testSnapshots')
+    // U8: with callers, the copy too is its taker's, under the machine's labels.
+    r.relay.database.db
+      .prepare(`UPDATE test_machines SET labels='["sweep"]' WHERE id=?`)
+      .run(a)
+    assert.deepEqual(
+      (await r.snapshots.spendSource().rows(dec, jan, { callers: true })).map(
+        ({ item, owner, labels, project }) => [item, owner, labels, project],
+      ),
+      [s, `${s}@sfo3`].map((item) => [
+        item,
+        r.lease.actor.label,
+        ['sweep'],
+        undefined,
+      ]),
+    )
     // Deleted mid-December: both end there.
     r.relay.database.db
       .prepare('UPDATE test_snapshots SET deleted_at=? WHERE id=?')
@@ -4423,7 +4464,7 @@ describe('Copying a snapshot to another region: transfer', function () {
         "UPDATE test_snapshot_transfers SET ended_at=? WHERE snapshot=? AND state='done'",
       )
       .run(dec + HOUR * 12, s)
-    const line = await r.snapshots.spendLine('2026-12')
+    const line = await stored(r, '2026-12')
     assert.equal(line.count, 1)
     const hours = (now - dec) / HOUR
     close(

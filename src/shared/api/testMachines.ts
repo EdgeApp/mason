@@ -183,7 +183,7 @@ export const POOLS_FULL_RETRY_SECONDS = 30
 /** `/api/v2/test-machines`: create (POST) and list (GET, `?all=1` for every machine). */
 export const TEST_MACHINES_PATH = '/api/v2/test-machines'
 
-/** `GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`. */
+/** `GET /api/v2/test-machines/spend?by=key|label|project&month=YYYY-MM&limit=<n>`. */
 export const TEST_MACHINE_SPEND_PATH = '/api/v2/test-machines/spend'
 
 /**
@@ -378,12 +378,27 @@ export interface TestMachineLogs {
   done: boolean
 }
 
-/** One row of the spend answer: a key (an owner label) or a project (`none` for none). */
+/** What the spend answer's rows are: who made the charge, its labels, or its project. */
+export const TEST_MACHINE_SPEND_BY = ['key', 'label', 'project'] as const
+
+export type TestMachineSpendBy = (typeof TEST_MACHINE_SPEND_BY)[number]
+
+/**
+ * One row of the spend answer: a key (an owner label), a label or a
+ * project. `none` is the charges with no label or project, `pools` the
+ * pools' own.
+ */
 export interface TestMachineSpendRow {
   key?: string
+  label?: string
   project?: string
+  /** Who the key is, on the eight largest rows by key: a person, and a key's name. */
+  name?: string
+  /** The test and pool machines, each counted once in every row that has a part of it. */
   machines: number
+  /** Those machines' hours. */
   hours: number
+  /** Every kind of charge. */
   dollars: number
 }
 
@@ -397,17 +412,28 @@ export interface TestMachineSpendSnapshots {
   count: number
   /** Their storage, each region copy billed as storage of its own from when its copy was done. */
   dollars: number
+  /**
+   * True when the rows and `total` hold these dollars too, for whoever took
+   * the snapshots: a `testMachines.manage` holder's answer, from a master
+   * that counts them there.
+   */
+  included?: boolean
 }
 
 /** What the spend route answers. */
 export interface TestMachineSpend {
   /** `YYYY-MM`, UTC. */
   month: string
-  by: 'key' | 'project'
+  by: TestMachineSpendBy
+  /** The largest first. */
   rows: TestMachineSpendRow[]
-  /** The machines' dollars: the rows' sum. */
+  /** The rows past `limit`, summed. */
+  more?: { count: number; dollars: number }
+  /** Every charge once: by label, less than the rows' sum when a charge has several. */
   total: number
   snapshots: TestMachineSpendSnapshots
+  /** The kinds whose spend could not be read, left out of every figure. */
+  unread?: string[]
 }
 
 export const asTestMachineState = asValue(
@@ -488,18 +514,26 @@ export const asTestMachineLogs = asObject<TestMachineLogs>({
 
 export const asTestMachineSpend = asObject<TestMachineSpend>({
   month: asString,
-  by: asValue('key', 'project'),
+  by: asValue(...TEST_MACHINE_SPEND_BY),
   rows: asArray(
     asObject({
       key: asOptional(asString),
+      label: asOptional(asString),
       project: asOptional(asString),
+      name: asOptional(asString),
       machines: asNumber,
       hours: asNumber,
       dollars: asNumber,
     }),
   ),
+  more: asOptional(asObject({ count: asNumber, dollars: asNumber })),
   total: asNumber,
-  snapshots: asObject({ count: asNumber, dollars: asNumber }),
+  snapshots: asObject({
+    count: asNumber,
+    dollars: asNumber,
+    included: asOptional(asBoolean),
+  }),
+  unread: asOptional(asArray(asString)),
 })
 
 /**

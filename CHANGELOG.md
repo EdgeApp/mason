@@ -36,6 +36,9 @@
 - changed: The bell's count, the notifications in its open panel and the Monthly budget card's notice animate as they arrive, change and go (EdgeApp/mason#98).
 - changed: A create, lease or stage held back by a spent budget says when the budget resets (at 00:00 UTC on the next month's first day) and that an administrator can raise it in Settings, under Cloud budget. The sentence still begins `The monthly cloud budget of $<n> is spent`, and the status is still 409 (EdgeApp/mason#98).
 - added: `mason status` on a master prints the month's cloud spend and what is left of the budget, or how far over it is; `--json` has the same as `cloudBudget` (EdgeApp/mason#98).
+- changed: `mason machine spend` and `GET /api/v2/test-machines/spend` count everything the cloud budget pays for: test machines, their snapshots (for whoever took them), test Spaces, Device Farm sessions and pool machines, which go to `pools` or, by project, to the projects whose stages ran on them. `total` grows accordingly. Rows are sorted by dollars, the largest first (EdgeApp/mason#98).
+- added: `mason machine spend --by label` (`by=label`). A charge with several labels is in each label's row and once in the total; one with none is under `none` (EdgeApp/mason#98).
+- added: The spend answer names the person and key of its eight largest rows by key (`name`), takes `limit` to sum the smaller rows as `more`, and lists the kinds whose spend could not be read as `unread`, which the command prints as `Not read: …` (EdgeApp/mason#98).
 
 ## 2.17.0 (2026-12-30)
 

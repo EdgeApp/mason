@@ -193,7 +193,7 @@ const minutesBetween = (from: number, to: number): number =>
 
 /**
  * A row's minutes and dollars: a running one counts its minutes so far, up
- * to its own session length (else its account's current one, `limit`),
+ * to its own session length (else its account's current one, `limitOf`),
  * since Device Farm stops a session at the length it started with. A row
  * left open (a missed release) so stops growing. One released after `now`,
  * read for an earlier moment, counts no more than its minutes until then.
@@ -201,13 +201,13 @@ const minutesBetween = (from: number, to: number): number =>
 function cost(
   row: SessionRow,
   now: number,
-  limit: number,
+  limitOf: (account: string) => number,
 ): { minutes: number; dollars: number } {
   const minutes =
     row.released_at == null
       ? Math.min(
           minutesBetween(row.started_at, now),
-          row.session_minutes ?? limit,
+          row.session_minutes ?? limitOf(row.account),
         )
       : Math.min(
           row.metered_minutes ?? row.total_minutes ?? 0,
@@ -240,11 +240,21 @@ export function deviceFarmSpend(
         'SELECT * FROM device_farm_sessions WHERE started_at>=? AND started_at<? ORDER BY started_at, ref',
       )
       .all(start, end) as unknown as SessionRow[]
+  /** `sessionMinutes` for one read of the ledger: asked once for each account whose rows need it. */
+  const limits = (): ((account: string) => number) => {
+    const known = new Map<string, number>()
+    return (account) => {
+      const limit = known.get(account) ?? sessionMinutes(account)
+      known.set(account, limit)
+      return limit
+    }
+  }
   const sum = (rows: SessionRow[]): DeviceFarmMonthView => {
     const at = now()
+    const limitOf = limits()
     const out = { dollars: 0, minutes: 0, sessions: 0, running: 0 }
     for (const row of rows) {
-      const { minutes, dollars } = cost(row, at, sessionMinutes(row.account))
+      const { minutes, dollars } = cost(row, at, limitOf)
       out.dollars += dollars
       out.minutes += minutes
       out.sessions++
@@ -255,12 +265,13 @@ export function deviceFarmSpend(
   return {
     rows: (start, end): DeviceFarmSpendRow[] => {
       const at = now()
+      const limitOf = limits()
       return sessions(start, end).map((row) => ({
         kind: 'deviceFarm',
         owner: row.holder ?? 'deviceFarm',
         account: row.account,
         category: 'deviceFarm',
-        ...cost(row, at, sessionMinutes(row.account)),
+        ...cost(row, at, limitOf),
       }))
     },
     month: (start, end) => sum(sessions(start, end)),

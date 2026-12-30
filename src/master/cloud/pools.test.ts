@@ -34,6 +34,7 @@ import {
   isBrowserPool,
   Pools,
   probeRuledOut,
+  PROJECT_TIME_SQL,
   providerLabel,
   refusalBackoff,
   testerSettings,
@@ -77,6 +78,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { LinkError } from '../../link/link.js'
 import { MasterDatabase } from '../database.js'
 import { budgetSpent, CloudSpend, monthEnd } from '../machines/spend.js'
+import { spendReport } from '../machines/spendReport.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -2323,6 +2325,239 @@ describe('Pools and test machines share one budget', () => {
       [2, 2, 2],
     )
     assert(rows.every((row) => row.dollars > 0))
+    // U8: which machine each is for, only when callers are asked for.
+    assert(rows.every((row) => !('poolMachine' in row)))
+    const callers = await pools
+      .spendSource()
+      .rows(Date.UTC(2026, 11, 1), now, { callers: true })
+    assert.deepEqual(
+      callers.map((row) => row.poolMachine),
+      [1, 2, 3, ...Array.from({ length: 5 }, () => undefined)],
+    )
+    assert.deepEqual(
+      callers.map((row) => row.dollars),
+      rows.map((row) => row.dollars),
+    )
+  })
+
+  it('U8 reads the settings for each account and pool once, whatever the number of machines and snapshots', async () => {
+    const hour = 3_600_000
+    const now = Date.UTC(2026, 11, 19)
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    let reads = 0
+    const pools = new Pools({
+      master,
+      registry: {},
+      setting: () => {
+        reads++
+        return {
+          monthlyBudget: 100,
+          pools: [
+            { ...pool, name: 'web', account: 'do' },
+            { ...pool, name: 'linux', account: 'do2' },
+          ],
+        }
+      },
+      accountKey: (id: string) => {
+        reads++
+        return id === 'gone' ? undefined : 'key'
+      },
+      accountProvider: () => {
+        reads++
+        return 'digitalocean'
+      },
+      provider: () => ({
+        priceHourly: async (): Promise<number> => await Promise.resolve(2),
+      }),
+      busy: () => false,
+      masterId: 'abc',
+      spend: new CloudSpend({ now: (): number => now }),
+    } as unknown as PoolsOptions)
+    const add = (times: number): void => {
+      for (let n = 0; n < times; n++)
+        for (const [name, account] of [
+          ['web', 'do'],
+          ['linux', null],
+          ['old', 'gone'],
+        ] as const) {
+          master.db
+            .prepare(
+              "INSERT INTO cloud_machines(pool,account,state,size,created_at,destroyed_at,browsers) VALUES(?,?,'destroyed','s',?,?,0)",
+            )
+            .run(name, account, now - 2 * hour, now - hour)
+          master.db
+            .prepare(
+              "INSERT INTO cloud_snapshots(pool,account,provider_id,size_gb,version,created_at) VALUES(?,?,'s',10,'1.0.0',?)",
+            )
+            .run(name, account, now - hour)
+        }
+    }
+    const count = async (): Promise<[rows: number, reads: number]> => {
+      reads = 0
+      const rows = await pools.spendSource().rows(Date.UTC(2026, 11, 1), now)
+      return [rows.length, reads]
+    }
+    add(1)
+    const [few, first] = await count()
+    // Two machines with a price and three snapshots.
+    assert.equal(few, 5)
+    assert(first > 0)
+    add(99)
+    assert.deepEqual(await count(), [500, first])
+  })
+
+  it('U7 splits each pool machine between the projects whose stages ran on it, by one statement that scans no stage or run', () => {
+    const hour = 3_600_000
+    const dec = Date.UTC(2026, 11, 1)
+    const at = (hours: number): number => dec + hours * hour
+    const now = at(24)
+    const db = new MasterDatabase(new DatabaseSync(':memory:'), () => now).db
+    const pools = new Pools({
+      master: { db, now: () => now },
+      registry: {},
+      setting: () => ({ monthlyBudget: 100, pools: [] }),
+      accountKey: () => undefined,
+      busy: () => false,
+      masterId: 'abc',
+    } as unknown as PoolsOptions)
+    for (const [id, slug] of [
+      [1, 'web'],
+      [2, 'app'],
+    ])
+      db.prepare(
+        "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(?,?,'P','https://example.test/p.git','pipeline',60,0)",
+      ).run(id!, slug!)
+    /** A machine alive from one hour to another; none is still alive. */
+    const machine = (
+      id: number,
+      from: number,
+      to: number | null,
+      browsers = 0,
+    ): void => {
+      db.prepare(
+        "INSERT INTO cloud_machines(id,pool,account,state,size,fingerprint,created_at,destroyed_at,browsers) VALUES(?,'linux','do','ready','s',?,?,?,?)",
+      ).run(id, `fp-${id}`, at(from), to == null ? null : at(to), browsers)
+    }
+    let runs = 0
+    /** A run's stage on a machine; answers the run. */
+    const stage = (
+      on: number,
+      project: 1 | 2,
+      from: number,
+      to: number | null,
+      reused = 0,
+    ): string => {
+      const id = `job-${++runs}`
+      db.prepare(
+        "INSERT INTO jobs(id,project_id,number,branch,trigger,status,created,request) VALUES(?,?,?,'master','request','succeeded',0,'{}')",
+      ).run(id, project, runs)
+      db.prepare(
+        "INSERT INTO job_stages(job_id,name,position,kind,status,worker,started,finished,reused) VALUES(?,'build',0,'stage','succeeded',?,?,?,?)",
+      ).run(id, `fp-${on}`, at(from), to == null ? null : at(to), reused)
+      return id
+    }
+    // 1: one stage for half its life. 2: two projects in turn.
+    machine(1, 0, 4)
+    stage(1, 1, 0, 2)
+    machine(2, 0, 10)
+    stage(2, 1, 0, 2)
+    stage(2, 2, 2, 7)
+    // 3: two stages side by side, 8 hours of them in its 5.
+    machine(3, 0, 5)
+    stage(3, 1, 0, 5)
+    stage(3, 2, 0, 3)
+    // 4: alive, with a stage still running. 5: both began before the month.
+    machine(4, 14, null)
+    stage(4, 1, 19, null)
+    machine(5, -10, 10)
+    stage(5, 2, -5, 5)
+    // 6: its run was deleted. 7: a browser pool's. 8: gone before the month.
+    machine(6, 0, 4)
+    const deleted = stage(6, 1, 0, 4)
+    db.prepare('DELETE FROM job_stages WHERE job_id=?').run(deleted)
+    db.prepare('DELETE FROM jobs WHERE id=?').run(deleted)
+    machine(7, 0, 4, 1)
+    machine(8, -9, -1)
+    stage(8, 1, -9, -1)
+    const shares = (): Record<string, Record<string, number>> =>
+      Object.fromEntries(
+        [...pools.projectShares(dec, now)].map(([id, projects]) => [
+          id,
+          Object.fromEntries(projects),
+        ]),
+      )
+    const expected = {
+      1: { web: 0.5 },
+      2: { web: 0.2, app: 0.5 },
+      3: { web: 5 / 8, app: 3 / 8 },
+      4: { web: 0.5 },
+      5: { app: 0.5 },
+    }
+    assert.deepEqual(shares(), expected)
+    // Restarted twice from a later stage: each copy says it was reused.
+    stage(1, 1, 0, 2, 1)
+    stage(1, 1, 0, 2, 1)
+    assert.deepEqual(shares(), expected)
+    // A machine's parts add up to what it cost.
+    for (const by of pools.projectShares(dec, now).keys()) {
+      const answer = spendReport(
+        [
+          {
+            kind: 'pools',
+            owner: 'pool linux',
+            poolMachine: by,
+            hours: 7,
+            dollars: 3.7,
+          },
+        ],
+        'project',
+        {
+          month: '2026-12',
+          shares: pools.projectShares(dec, now),
+          nameOf: (owner) => owner,
+        },
+      )
+      const sum = (field: 'dollars' | 'hours'): number =>
+        answer.rows.reduce((total, row) => total + row[field], 0)
+      assert(Math.abs(sum('dollars') - 3.7) < 1e-5)
+      assert(Math.abs(sum('hours') - 7) < 1e-5)
+    }
+    // One statement, for these machines and for 40 more.
+    const prepare = db.prepare.bind(db)
+    const count = (): number => {
+      let statements = 0
+      db.prepare = ((sql: string) => {
+        statements++
+        return prepare(sql)
+      }) as typeof db.prepare
+      try {
+        pools.projectShares(dec, now)
+      } finally {
+        db.prepare = prepare
+      }
+      return statements
+    }
+    assert.equal(count(), 1)
+    for (let id = 9; id < 49; id++) {
+      machine(id, 0, 4)
+      stage(id, 1, 0, 1)
+    }
+    assert.equal(count(), 1)
+    assert.equal(pools.projectShares(dec, now).size, 45)
+    const plan = db
+      .prepare(`EXPLAIN QUERY PLAN ${PROJECT_TIME_SQL}`)
+      .all(dec, now)
+      .map((row) => String(row.detail))
+    assert(
+      plan.some((detail) =>
+        detail.startsWith('SEARCH s USING INDEX job_stages_worker (worker=?'),
+      ),
+      plan.join('\n'),
+    )
+    assert(
+      plan.every((detail) => !/SCAN (s|j|p)\b/.test(detail)),
+      plan.join('\n'),
+    )
   })
 
   it('U3.9 a $0 budget is spent before any pass: budgetReason() and notice() answer the one sentence', () => {

@@ -33,6 +33,7 @@ import {
   monthEnd,
   monthStart,
   type ChargedRow,
+  type SpendOptions,
   type SpendSource,
 } from './machines/spend.js'
 import { creatorLimitedRole } from './keys.js'
@@ -1493,17 +1494,21 @@ export class TestStorage {
             'SELECT 1 FROM test_storage WHERE bytes>0 AND (deleted_at IS NULL OR deleted_at>?) LIMIT 1',
           )
           .get(start) != null,
-      rows: async (start, end): Promise<ChargedRow[]> =>
-        await Promise.resolve(this.spendRows(start, end)),
+      rows: async (start, end, options): Promise<ChargedRow[]> =>
+        await Promise.resolve(this.spendRows(start, end, options)),
     }
   }
 
-  private spendRows(start: number, end: number): ChargedRow[] {
+  private spendRows(
+    start: number,
+    end: number,
+    { callers = false }: SpendOptions = {},
+  ): ChargedRow[] {
     const monthHours = (monthEnd(start) - monthStart(start)) / 3_600_000
     return (
       this.db
         .prepare(
-          'SELECT name,account,owner,bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?) ORDER BY name',
+          `SELECT name,account,owner,bytes,created_at,deleted_at${callers ? ',labels' : ''} FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?) ORDER BY name`,
         )
         .all(end, start) as Array<{
         name: string
@@ -1512,11 +1517,15 @@ export class TestStorage {
         bytes: number
         created_at: number
         deleted_at: number | null
+        labels?: string
       }>
     ).map((row) => ({
       kind: 'testStorage',
       owner: row.owner,
       item: row.name,
+      ...(row.labels == null
+        ? {}
+        : { labels: JSON.parse(row.labels) as string[] }),
       account: row.account,
       category: 'testStorage',
       dollars:

@@ -20,10 +20,14 @@ export interface SpendRow {
   owner: string
   /** The project it ran for, when one is known. */
   project?: string
+  /** What its maker labelled it; filled in only for `callers`. */
+  labels?: string[]
   dollars: number
   hours?: number
   /** The resource it is for: a machine's or snapshot's id, or a pool's or Space's name. */
   item?: string
+  /** The pools' machine it is for, by its row's id; filled in only for `callers`. */
+  poolMachine?: number
   /** The cloud account charged; none on a reservation. */
   account?: string
   /** What it is for; none on a reservation. */
@@ -36,11 +40,25 @@ export interface ChargedRow extends SpendRow {
   category: SpendCategory
 }
 
+/** What a read of the charges asks for beside their dollars. */
+export interface SpendOptions {
+  /**
+   * Who and what each charge was for: a snapshot's taker, with its source
+   * machine's labels and project, the labels of the rest, and which pool
+   * machine. Only the spend report asks: the budget's reads need none of it.
+   */
+  callers?: boolean
+}
+
 /** A kind of resource that costs money, priced over a span of time. */
 export interface SpendSource {
   kind: string
   /** The charges between `monthStart` and `end` (milliseconds). */
-  rows(monthStart: number, end: number): Promise<ChargedRow[]>
+  rows(
+    monthStart: number,
+    end: number,
+    options?: SpendOptions,
+  ): Promise<ChargedRow[]>
   /** Whether it has had anything to charge since `monthStart`, read cheaply (no prices). */
   spends(monthStart: number): boolean
 }
@@ -78,6 +96,10 @@ export function hoursWithin(
 /** Dollars to a millionth, as every answer rounds them. */
 export const roundDollars = (value: number): number =>
   Math.round(value * 1e6) / 1e6
+
+/** The dollars of `lines` together. */
+export const spendSum = (lines: ReadonlyArray<{ dollars: number }>): number =>
+  lines.reduce((total, line) => total + line.dollars, 0)
 
 /** The most of a category's items an answer lists. */
 const ITEMS_SHOWN = 8
@@ -117,22 +139,22 @@ export function spendByAccount(
     if (line == null) lines.set(key, { owner, dollars: row.dollars })
     else line.dollars += row.dollars
   }
-  const sum = (lines: Array<{ dollars: number }>): number =>
-    lines.reduce((total, line) => total + line.dollars, 0)
   const categorySpend = (lines: Map<string, Line>): CategorySpend => {
     const sorted = [...lines]
       .map(([key, line]) => ({ key, ...line }))
       .sort((a, b) => b.dollars - a.dollars || a.key.localeCompare(b.key))
     const rest = sorted.slice(ITEMS_SHOWN)
     return {
-      dollars: roundDollars(sum(sorted)),
+      dollars: roundDollars(spendSum(sorted)),
       items: sorted.slice(0, ITEMS_SHOWN).map(({ key, owner, dollars }) => ({
         name: owner == null ? key : nameOf(owner),
         dollars: roundDollars(dollars),
       })),
       ...(rest.length === 0
         ? {}
-        : { more: { count: rest.length, dollars: roundDollars(sum(rest)) } }),
+        : {
+            more: { count: rest.length, dollars: roundDollars(spendSum(rest)) },
+          }),
     }
   }
   return Object.fromEntries(
@@ -140,7 +162,9 @@ export function spendByAccount(
       account,
       {
         total: roundDollars(
-          sum([...categories.values()].flatMap((lines) => [...lines.values()])),
+          spendSum(
+            [...categories.values()].flatMap((lines) => [...lines.values()]),
+          ),
         ),
         categories: Object.fromEntries(
           SPEND_CATEGORIES.flatMap((category) => {
@@ -220,12 +244,19 @@ export class CloudSpend {
   }
 
   async rows(start: number, end: number): Promise<SpendRow[]> {
-    const { rows, failed } = await this.read(start, end)
-    for (const { kind, error } of failed)
-      this.options.log?.(
-        `Cloud spend of ${kind} could not be read: ${error.message}`,
-      )
-    return rows
+    return (await this.logged(start, end)).rows
+  }
+
+  /**
+   * The span's charges with their callers, and the kinds whose spend could
+   * not be read, from one read of each source.
+   */
+  async report(
+    start: number,
+    end: number,
+  ): Promise<{ rows: SpendRow[]; unread: string[] }> {
+    const { rows, failed } = await this.logged(start, end, { callers: true })
+    return { rows, unread: failed.map(({ kind }) => kind) }
   }
 
   /**
@@ -347,9 +378,24 @@ export class CloudSpend {
     return rows.reduce((sum, row) => sum + row.dollars, 0)
   }
 
+  /** `read`, with a log line for each source that could not be read. */
+  private async logged(
+    start: number,
+    end: number,
+    options?: SpendOptions,
+  ): ReturnType<CloudSpend['read']> {
+    const read = await this.read(start, end, options)
+    for (const { kind, error } of read.failed)
+      this.options.log?.(
+        `Cloud spend of ${kind} could not be read: ${error.message}`,
+      )
+    return read
+  }
+
   private async read(
     start: number,
     end: number,
+    options?: SpendOptions,
   ): Promise<{
     rows: SpendRow[]
     failed: Array<{ kind: string; error: Error }>
@@ -358,7 +404,7 @@ export class CloudSpend {
     const failed: Array<{ kind: string; error: Error }> = []
     for (const source of this.sources)
       try {
-        rows.push(...(await source.rows(start, end)))
+        rows.push(...(await source.rows(start, end, options)))
       } catch (error) {
         failed.push({
           kind: source.kind,

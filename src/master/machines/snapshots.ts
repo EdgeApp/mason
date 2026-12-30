@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type {
   TestMachine,
-  TestMachineSpendSnapshots,
   TestMachineState,
   TestSnapshot,
   TestSnapshotMode,
@@ -1736,8 +1735,9 @@ export class TestSnapshots implements SnapshotUse {
    * snapshot alive in the span, from `completed_at` (when it has a size)
    * to `deleted_at`, at its size × `SNAPSHOT_GB_MONTH` × its share of the
    * month's hours; and one row per done copy to another region, item
-   * `<id>@<region>`, priced the same from the copy's `ended_at`. No row
-   * has a key or a project.
+   * `<id>@<region>`, priced the same from the copy's `ended_at`. With
+   * `callers` each is its taker's, with its source machine's labels and
+   * project; without, it is the instance's.
    */
   spendSource(): SpendSource {
     return {
@@ -1745,13 +1745,20 @@ export class TestSnapshots implements SnapshotUse {
       // So the pools' pass reads the budget with no pool while snapshots
       // are stored this month (landed P10 asks each source, not a hook).
       spends: (start): boolean => this.storedSince(start),
-      rows: (start, end): Promise<ChargedRow[]> => {
+      rows: (start, end, { callers = false } = {}): Promise<ChargedRow[]> => {
         const monthHours = (monthEnd(start) - monthStart(start)) / 3_600_000
+        // Machine rows are never deleted, and each is found by its id.
+        const select = (sql: string): string =>
+          callers
+            ? `SELECT c.*,m.labels,m.project FROM (${sql}) c LEFT JOIN test_machines m ON m.id=c.machine`
+            : sql
         return Promise.resolve(
           (
             this.db
               .prepare(
-                `SELECT id,provider,account,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?) AND ${BILLED}`,
+                select(
+                  `SELECT id,provider,account,size_gb,completed_at,deleted_at${callers ? ',creator,machine' : ''} FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?) AND ${BILLED}`,
+                ),
               )
               .all(end, start) as Array<{
               id: string
@@ -1760,6 +1767,9 @@ export class TestSnapshots implements SnapshotUse {
               size_gb: number
               completed_at: number
               deleted_at: number | null
+              creator?: string
+              labels?: string | null
+              project?: string | null
             }>
           )
             .map((row) => ({ ...row, item: row.id, from: row.completed_at }))
@@ -1767,11 +1777,13 @@ export class TestSnapshots implements SnapshotUse {
               (
                 this.db
                   .prepare(
-                    `SELECT s.id, s.provider, s.account, t.region, s.size_gb, t.ended_at, s.deleted_at
+                    select(
+                      `SELECT s.id, s.provider, s.account, t.region, s.size_gb, t.ended_at, s.deleted_at${callers ? ', s.creator, s.machine' : ''}
                      FROM test_snapshot_transfers t JOIN test_snapshots s ON s.id=t.snapshot
                      WHERE t.state='done' AND t.ended_at IS NOT NULL AND s.size_gb IS NOT NULL
                        AND t.ended_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?)
                      ORDER BY t.id`,
+                    ),
                   )
                   .all(end, start) as Array<{
                   id: string
@@ -1781,6 +1793,9 @@ export class TestSnapshots implements SnapshotUse {
                   size_gb: number
                   ended_at: number
                   deleted_at: number | null
+                  creator?: string
+                  labels?: string | null
+                  project?: string | null
                 }>
               ).map((row) => ({
                 ...row,
@@ -1798,7 +1813,11 @@ export class TestSnapshots implements SnapshotUse {
               )
               return {
                 kind: 'testSnapshots',
-                owner: 'instance',
+                owner: row.creator ?? 'instance',
+                ...(row.labels == null
+                  ? {}
+                  : { labels: JSON.parse(row.labels) as string[] }),
+                ...(row.project == null ? {} : { project: row.project }),
                 hours,
                 dollars: (row.size_gb * SNAPSHOT_GB_MONTH * hours) / monthHours,
                 item: row.item,
@@ -1808,27 +1827,6 @@ export class TestSnapshots implements SnapshotUse {
             }),
         )
       },
-    }
-  }
-
-  /**
-   * The spend answer's instance-wide line for a month (`YYYY-MM`, UTC, up
-   * to now): the snapshots alive in it and their storage, the same for
-   * every caller.
-   */
-  async spendLine(month: string): Promise<TestMachineSpendSnapshots> {
-    const match = /^(\d{4})-(\d{2})$/.exec(month)
-    if (match == null) throw new Error('month is YYYY-MM')
-    const start = Date.UTC(Number(match[1]), Number(match[2]) - 1)
-    const end = Math.min(monthEnd(start), Math.max(this.now(), start))
-    const rows = (await this.spendSource().rows(start, end)).filter(
-      (row) => (row.hours ?? 0) > 0,
-    )
-    return {
-      // The snapshots stored: a copy's row is its snapshot's, not another.
-      count: new Set(rows.map((row) => row.item!.split('@')[0])).size,
-      dollars:
-        Math.round(rows.reduce((sum, row) => sum + row.dollars, 0) * 1e6) / 1e6,
     }
   }
 

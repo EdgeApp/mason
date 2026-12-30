@@ -2222,6 +2222,24 @@ describe('Test storage', function () {
           category: 'testStorage',
         })),
       )
+      // U8: its labels, only when they are asked for.
+      database.db
+        .prepare(`UPDATE test_storage SET labels='["e2e"]' WHERE name='half'`)
+        .run()
+      const source = storage.spendSource()
+      assert.deepEqual(
+        (await source.rows(start, end, { callers: true })).map((row) => [
+          row.item,
+          row.owner,
+          row.labels,
+          row.project,
+        ]),
+        [
+          ['half', 'account:1', ['e2e'], undefined],
+          ['late', 'account:1', [], undefined],
+        ],
+      )
+      assert((await source.rows(start, end)).every((row) => !('labels' in row)))
     })
 
     it('TS34c a create whose budget read outlasts the master’s stop is refused, writing no row and making no key', async () => {

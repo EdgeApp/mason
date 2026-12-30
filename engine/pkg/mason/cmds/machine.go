@@ -27,7 +27,7 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>]
    mason machine logs <id> [--follow]
    mason machine keep <id> [--json]
    mason machine destroy <id>
-   mason machine spend [--by key|project] [--month YYYY-MM] [--json]
+   mason machine spend [--by key|label|project] [--month YYYY-MM] [--json]
    mason machine address claim <id> [<name>] [--json]
    mason machine address release <id>
    mason machine snapshot <id> [--name <name>] [--ttl <duration>] [--live | --stop] [--no-wait] [--json]
@@ -35,7 +35,7 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // machineLine is the one-line usage a usage error prints.
-const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | create --from-snapshot <s> --ttl <duration> [<os>@<range>] | list [--all] | show <id> | logs <id> [--follow] | keep <id> | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop] | restore <id> <s>"
+const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | create --from-snapshot <s> --ttl <duration> [<os>@<range>] | list [--all] | show <id> | logs <id> [--follow] | keep <id> | destroy <id> | spend [--by key|label|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop] | restore <id> <s>"
 
 func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
@@ -83,9 +83,15 @@ read about every 2 minutes, or why that failed, and since when it is idle),
 logs its init output (--follow until the script ends), keep says a machine
 is in use, for a run that waits with nothing passing over SSH: its pool
 destroys an idle one, and keep starts the idle time again. destroy ends a
-machine and waits until it is destroyed, and spend sums a month's spend (UTC; this month by
-default) by key or by project, then prints one instance-wide line for the
-snapshots stored that month and their storage.
+machine and waits until it is destroyed, and spend sums a month's cloud
+spend (UTC; this month by default) by key, by label or by project, the
+largest first: test machines and their snapshots, test Spaces, Device Farm
+sessions and the pools' machines. Someone who may not manage test machines
+sees their own alone. A charge with several labels is in each label's row
+and once in the total; none is the charges with no label or project, and
+pools the pools' own. MACHINES and HOURS are the machines' alone. One
+instance-wide line for the snapshots stored that month and their storage
+follows, and stderr names any kind whose spend could not be read.
 --address-pair gives the machine one of the master's DNS/IP address pairs
 (mason address), in a region that has a free one; --address-pair-name
 names the pair, and --address-pair-label <label> asks for a free pair
@@ -662,6 +668,7 @@ type machineSpendAnswer struct {
 	By    string `json:"by"`
 	Rows  []struct {
 		Key      string  `json:"key"`
+		Label    string  `json:"label"`
 		Project  string  `json:"project"`
 		Machines float64 `json:"machines"`
 		Hours    float64 `json:"hours"`
@@ -669,9 +676,11 @@ type machineSpendAnswer struct {
 	} `json:"rows"`
 	Total     float64 `json:"total"`
 	Snapshots *struct {
-		Count   float64 `json:"count"`
-		Dollars float64 `json:"dollars"`
+		Count    float64 `json:"count"`
+		Dollars  float64 `json:"dollars"`
+		Included bool    `json:"included"`
 	} `json:"snapshots"`
+	Unread []string `json:"unread"`
 }
 
 // machineFinal is whether a state is one create stops following a machine
@@ -1113,8 +1122,8 @@ func machineSpend(env Env, a *args) error {
 	if by == "" {
 		by = "key"
 	}
-	if by != "key" && by != "project" {
-		return usagef("--by is key or project, not %q", by)
+	if by != "key" && by != "label" && by != "project" {
+		return usagef("--by is key, label or project, not %q", by)
 	}
 	query.Set("by", by)
 	if v[1] != "" {
@@ -1141,21 +1150,32 @@ func machineSpend(env Env, a *args) error {
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(w, "%s\tMACHINES\tHOURS\tDOLLARS\n", strings.ToUpper(by))
 	for _, row := range s.Rows {
-		name := row.Key
-		if by == "project" {
-			name = row.Project
-		}
+		name := map[string]string{"key": row.Key, "label": row.Label, "project": row.Project}[by]
 		fmt.Fprintf(w, "%s\t%s\t%.2f\t$%.4f\n", name, number(row.Machines), row.Hours, row.Dollars)
 	}
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(env.Stdout, "Total $%.4f for %s\n", s.Total, s.Month); err != nil {
+	note := ""
+	if by == "label" {
+		note = " (a charge with several labels is in each label's row)"
+	}
+	if _, err := fmt.Fprintf(env.Stdout, "Total $%.4f for %s%s\n", s.Total, s.Month, note); err != nil {
 		return err
 	}
-	// Snapshot storage is billed to the Mason instance: one line for everyone.
+	// The instance's snapshots, one line for everyone. An older master's rows
+	// leave them out, and a caller who sees only their own has not got them all.
 	if s.Snapshots != nil {
-		_, err = fmt.Fprintf(env.Stdout, "snapshots  %s $%.4f\n", number(s.Snapshots.Count), s.Snapshots.Dollars)
+		note = ""
+		if s.Snapshots.Included {
+			note = " (included above, for whoever took them)"
+		}
+		if _, err := fmt.Fprintf(env.Stdout, "snapshots  %s $%.4f%s\n", number(s.Snapshots.Count), s.Snapshots.Dollars, note); err != nil {
+			return err
+		}
+	}
+	if len(s.Unread) > 0 {
+		_, err = fmt.Fprintf(env.Stderr, "Not read: %s\n", strings.Join(s.Unread, ", "))
 	}
 	return err
 }
