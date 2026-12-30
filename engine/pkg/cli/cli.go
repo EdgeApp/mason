@@ -75,6 +75,11 @@ var GlobalFlags = []cli.Flag{
 		EnvVars: []string{"MAESTRO_TEAM_ID", "DEVELOPMENT_TEAM"},
 	},
 	&cli.StringFlag{
+		Name:    "wda-launcher",
+		Usage:   "WDA launcher: auto (Xcode on Mac, installed on Linux), xcode, installed",
+		EnvVars: []string{"MAESTRO_WDA_LAUNCHER"},
+	},
+	&cli.StringFlag{
 		Name:    "wda-bundle-id",
 		Usage:   "Custom WDA bundle identifier for code signing (iOS)",
 		EnvVars: []string{"MAESTRO_WDA_BUNDLE_ID"},

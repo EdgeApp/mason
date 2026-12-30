@@ -102,7 +102,7 @@ func ReorderArgs(argv []string, flags []cli.Flag, always bool, commands ...strin
 func hubTestAttachConfig(cfg *RunConfig, artifacts string) daemon.AttachConfig {
 	return daemon.AttachConfig{
 		Platform: cfg.Platform, AppID: cfg.AppID, AppFile: cfg.AppFile,
-		Env: cfg.Env, TeamID: cfg.TeamID, WDABundleID: cfg.WDABundleID,
+		Env: cfg.Env, TeamID: cfg.TeamID, WDABundleID: cfg.WDABundleID, WDALauncher: cfg.WDALauncher,
 		NoAppInstall: cfg.NoAppInstall, NoDriverInstall: cfg.NoDriverInstall,
 		DriverStartTimeout: cfg.DriverStartTimeout, WaitForIdleTimeout: &cfg.WaitForIdleTimeout,
 		ConditionTimeout: cfg.ConditionTimeout, StepDelay: cfg.StepDelay,
