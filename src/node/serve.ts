@@ -202,6 +202,7 @@ export interface NodeOptions {
     | 'appleFetch'
     | 'appleSleep'
     | 'providerFetch'
+    | 'push'
     | 'cloud'
     | 'cloudAccounts'
     | 'cloudHosts'

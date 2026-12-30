@@ -115,6 +115,12 @@ import { SshRelay } from './relay/relay.js'
 import { acceptForwardedSsh } from './relay/websocket.js'
 import { OutboundReaches } from './relay/outbound.js'
 import { SshCa, sshCaArea } from './relay/sshCa.js'
+import type { PushOptions } from './push/endpoints.js'
+import {
+  PUSH_AREA,
+  PushSubscriptions,
+  webPushArea,
+} from './push/subscriptions.js'
 import {
   testMachinesArea,
   type TestMachinesSetting,
@@ -259,6 +265,8 @@ export interface MasterOptions {
   appleSleep?: (ms: number) => Promise<void>
   /** How the master reaches sign-in providers; a fixture in tests. */
   providerFetch?: typeof fetch
+  /** Push services besides the browsers' own; a fake on loopback in tests. */
+  push?: PushOptions
   /** Cloud pool internals for tests: the provider, the master's address, timings. */
   cloud?: Pick<
     PoolsOptions,
@@ -400,6 +408,8 @@ export class Master {
   /** The API socket for requests the host forwards. */
   readonly forwarder = new Forwarder()
   readonly settings: Settings
+  /** The browsers that get the master's notices as pop-ups, and the key it signs with. */
+  readonly push: PushSubscriptions
   readonly registry: NodeRegistry
   /** The workers that host VMs: Macs with Tart. */
   readonly vmHosts: VmHosts
@@ -517,6 +527,12 @@ export class Master {
     this.auth = new MasterAuth(this.database)
     this.people = new People(this.database)
     this.settings = new Settings(this.database)
+    this.settings.register(PUSH_AREA, webPushArea)
+    this.push = new PushSubscriptions(
+      this.database,
+      this.settings,
+      options.push,
+    )
     this.providerSignIn = new ProviderSignIn({
       database: this.database,
       settings: this.settings,
@@ -2217,6 +2233,7 @@ export class Master {
    */
   async backupTick(): Promise<void> {
     this.auth.prune()
+    this.push.prune()
     this.mesh.prune()
     if (!this.configured()) return
     if (this.backups.status().configured)

@@ -21,7 +21,9 @@ import type { LiveFrame } from '../shared/live.js'
 import type { Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
+import { FakePushService } from '../test/fakePushService.js'
 import { FakeMachines } from '../test/relayRig.js'
+import { newPassword, signInAs, type WebSession } from '../test/webSession.js'
 import { monthEnd, monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
@@ -32,17 +34,23 @@ describe('The monthly cloud budget', function () {
   const keys = {} as Record<Role, string>
   let log: string[] = []
   const machinesMade = new FakeMachines()
+  const pushService = new FakePushService()
+  /** Every line the master printed. */
+  const printed: string[] = []
 
   before(async () => {
     const root = mkdtempSync(
       path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'cloud-budget-'),
     )
     cloud = new FakeCloud(root)
+    await pushService.start()
     c = await cluster(path.join(root, 'cluster'), {
       masterOptions: {
         cloud: { tickMs: 100, provider: () => cloud },
         testMachines: { fixture: machinesMade },
+        push: { services: [pushService.origin] },
       },
+      print: (line) => printed.push(line),
     })
     await c.master.master!.settings.set(localOperator, 'cloudAccounts', {
       accounts: [
@@ -62,6 +70,7 @@ describe('The monthly cloud budget', function () {
   })
   after(async () => {
     await c?.close()
+    await pushService.close()
     for (const machine of machinesMade.machines.values()) await machine.close()
   })
 
@@ -566,5 +575,178 @@ describe('The monthly cloud budget', function () {
       )
     }
     saveLog('spend-by-caller.log')
+  })
+
+  it('E7 a manager’s browser subscribes and loses it with the sign-out or the role; no developer, key or other address gets in; no answer or log shows a private key or an endpoint', async () => {
+    const master = c.master.master!
+    const password = await newPassword('Manager-Horse-9')
+    const people = { mia: 'manager', dev: 'developer', root: 'admin' } as const
+    const ids: Record<string, number> = {}
+    for (const [username, role] of Object.entries(people))
+      ids[username] = (
+        await master.people.create(localOperator, {
+          name: username,
+          username,
+          role,
+          password,
+        })
+      ).id
+    const browser = pushService.subscribe()
+    /** Every answer's text, to look for what must not be there. */
+    const answers: string[] = []
+    /** One line per call; an endpoint is shown by its origin alone. */
+    const call = async (
+      as: string,
+      method: string,
+      route: string,
+      send: () => Promise<{ status: number; text: string }>,
+      body?: { endpoint: string },
+    ): Promise<number> => {
+      const { status, text } = await send()
+      answers.push(text)
+      say(
+        `$ ${method} ${route}${body == null ? '' : ` {"endpoint":"${body.endpoint === browser.endpoint ? '<the browser’s>' : body.endpoint}",…}`}  as ${as}`,
+        `  ${status} ${text}`,
+      )
+      return status
+    }
+    const web = async (
+      session: WebSession,
+      method: string,
+      route: string,
+      body?: { endpoint: string },
+    ): Promise<number> =>
+      await call(
+        `${session.username}, signed in`,
+        method,
+        route,
+        async () => await session.request(method, route, body),
+        body,
+      )
+    /** How many browsers the master has. */
+    const browsers = (): number => {
+      const count = Number(
+        master.database.db
+          .prepare('SELECT COUNT(*) n FROM push_subscriptions')
+          .get()!.n,
+      )
+      say(`# the master has ${count} browser${count === 1 ? '' : 's'}`)
+      return count
+    }
+    const KEY = '/api/v2/push'
+    const SUBSCRIPTION = '/api/v2/push/subscription'
+
+    let mia = await signInAs(c.master, 'mia', 'Manager-Horse-9')
+    assert.equal(await web(mia, 'GET', KEY), 200)
+    assert.equal(
+      Buffer.from(JSON.parse(answers[0]!).publicKey, 'base64url').length,
+      65,
+    )
+    assert.equal(await web(mia, 'PUT', SUBSCRIPTION, browser), 200)
+    assert.equal(browsers(), 1)
+
+    const dev = await signInAs(c.master, 'dev', 'Manager-Horse-9')
+    for (const [method, route, body] of [
+      ['GET', KEY, undefined],
+      ['PUT', SUBSCRIPTION, browser],
+      ['DELETE', SUBSCRIPTION, browser],
+    ] as const) {
+      assert.equal(await web(dev, method, route, body), 403)
+      assert.equal(
+        await call(
+          'an administrator’s API key',
+          method,
+          route,
+          async () => await c.api(method, route, body, keys.admin),
+          body,
+        ),
+        403,
+      )
+    }
+    assert.equal(browsers(), 1)
+
+    // A master as it is run, without the test's option.
+    const plain = await cluster(path.join(c.root, 'plain'))
+    try {
+      const paul = await signInAs(plain.master, 'paul', 'Correct-Horse-9')
+      for (const address of [
+        'https://127.0.0.1/',
+        'https://169.254.169.254/',
+        'https://localhost/',
+        `${pushService.origin}/`,
+      ])
+        assert.equal(
+          await web(paul, 'PUT', SUBSCRIPTION, {
+            ...browser,
+            endpoint: address,
+          }),
+          400,
+          address,
+        )
+      assert.equal(
+        plain.master
+          .master!.database.db.prepare(
+            'SELECT COUNT(*) n FROM push_subscriptions',
+          )
+          .get()!.n,
+        0,
+      )
+    } finally {
+      await plain.close()
+    }
+
+    assert.equal(await web(mia, 'DELETE', '/api/v2/session'), 200)
+    assert.equal(browsers(), 0)
+    assert.equal(await web(mia, 'PUT', SUBSCRIPTION, browser), 401)
+
+    say('# mia signs in again, in the same browser')
+    mia = await signInAs(c.master, 'mia', 'Manager-Horse-9')
+    assert.equal(await web(mia, 'PUT', SUBSCRIPTION, browser), 200)
+    assert.equal(browsers(), 1)
+    const root = await signInAs(c.master, 'root', 'Manager-Horse-9')
+    const changed = await root.request('PUT', `/api/v2/people/${ids.mia}`, {
+      role: 'developer',
+    })
+    assert.equal(changed.status, 200, changed.text)
+    say('# an administrator makes mia a developer')
+    assert.equal(browsers(), 0)
+
+    assert.equal(await web(root, 'GET', '/api/v2/settings/webPush'), 200)
+    const key = master.push.key()
+    assert.deepEqual(JSON.parse(answers.at(-1)!), {
+      publicKey: key.publicKey,
+      privateKey: { set: true },
+    })
+    assert.equal(
+      (
+        await root.request('PUT', '/api/v2/settings/webPush', {
+          privateKey: key.privateKey,
+        })
+      ).status,
+      400,
+    )
+    const audit = JSON.stringify(
+      master.database.db.prepare('SELECT * FROM audit').all(),
+    )
+    assert.match(audit, /push\.on/)
+    assert(printed.length > 0)
+    const secret = [
+      key.privateKey,
+      browser.endpoint,
+      browser.keys.auth,
+      browser.keys.p256dh,
+    ]
+    for (const [where, text] of [
+      ['an answer', answers.join('\n')],
+      ['the log', printed.join('\n')],
+      ['the audit', audit],
+    ] as const)
+      for (const part of secret) assert(!text.includes(part), where)
+    // The master called nobody.
+    assert.deepEqual(pushService.requests, [])
+    say(
+      '# no answer, log line or audit entry holds the private key, the endpoint or its keys',
+    )
+    saveLog('push-access.log')
   })
 })

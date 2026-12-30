@@ -16,6 +16,7 @@ import { snapshotsApi } from './snapshotsApi.js'
 import { appleApi } from '../apple/api.js'
 import { masterPages } from './pages.js'
 import { invitationRoutes } from './invitations.js'
+import { pushApi } from './push/api.js'
 import { projectsApi } from './projectsApi.js'
 import { providerSignInRoutes } from './providerSignIn.js'
 import { wizardApi } from './wizard.js'
@@ -117,6 +118,8 @@ export function masterApp(context: MasterWebContext): express.Express {
       ...(context.restore == null ? {} : { restore: context.restore }),
     }),
   )
+  // Before masterApi, whose /api/v2 catch-all takes API keys and larger bodies.
+  app.use(pushApi(master))
   app.use(backupApi(master))
   app.use(cloudHostsApi(master))
   app.use(vmHostsApi(master))

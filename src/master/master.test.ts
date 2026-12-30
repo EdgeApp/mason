@@ -2050,6 +2050,59 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  // Schema 61 is 2.17.0's: both upgrades run on it, in order.
+  for (const from of [61, 62])
+    it(`U13 migration 63 adds the push tables to a schema ${from} database, and replaying it keeps their rows`, () => {
+      const file = path.join(root, `migration-63-${from}.sqlite`)
+      const made = new MasterDatabase(new DatabaseSync(file))
+      made.db.exec(`
+      DROP TABLE push_subscriptions;
+      DROP TABLE push_deliveries;
+      INSERT INTO accounts(id,name,created_at) VALUES(7,'Ann',1);
+      UPDATE meta SET value='${from}' WHERE key='master_schema';`)
+      if (from === 61)
+        made.db.exec('ALTER TABLE test_machines DROP COLUMN attempt')
+      made.db.close()
+      const db = new DatabaseSync(file)
+      db.exec('PRAGMA foreign_keys=ON')
+      migrateMaster(db)
+      assert(MASTER_SCHEMA >= 63)
+      db.prepare('SELECT attempt FROM test_machines').all()
+      const schema = (): unknown =>
+        db.prepare("SELECT value FROM meta WHERE key='master_schema'").get()!
+          .value
+      assert.equal(schema(), String(MASTER_SCHEMA))
+      db.exec(`
+      INSERT INTO push_subscriptions VALUES('s1',7,'h','https://p.example/1','k','a',1,1);
+      INSERT INTO push_deliveries(subscription,notice,occasion,state,expires_at,created_at)
+        VALUES('s1','cloudBudget','2026-12:80','sent',9,1);`)
+      // One row per occasion, and only the states the sender knows.
+      for (const [occasion, state] of [
+        ['2026-12:80', 'due'],
+        ['2026-12:95', 'lost'],
+      ])
+        assert.throws(
+          () =>
+            db
+              .prepare(
+                "INSERT INTO push_deliveries(subscription,notice,occasion,state,expires_at,created_at) VALUES('s1','cloudBudget',?,?,9,1)",
+              )
+              .run(occasion!, state!),
+          /constraint failed/,
+        )
+      db.exec(`UPDATE meta SET value='${from}' WHERE key='master_schema'`)
+      migrateMaster(db)
+      assert.equal(schema(), String(MASTER_SCHEMA))
+      const count = (table: string): unknown =>
+        db.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n
+      assert.equal(count('push_subscriptions'), 1)
+      // An account's row takes its browsers; what they were sent stays.
+      db.exec('DELETE FROM accounts WHERE id=7')
+      assert.equal(count('push_subscriptions'), 0)
+      assert.equal(count('push_deliveries'), 1)
+      db.close()
+    })
+
   it('U5.8 migration 48 adds test_snapshot_transfers to a schema 47 database, keeps its snapshots, and runs again as a no-op', () => {
     const file = path.join(root, 'migration-48.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))

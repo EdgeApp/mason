@@ -8,6 +8,7 @@ import { Conflict, NotFound } from './api.js'
 import type { MasterDatabase } from './database.js'
 import { createPasswordRecord } from './passwords.js'
 import { allow, can } from './permissions.js'
+import { endSubscriptions } from './push/subscriptions.js'
 import { asRole, type Actor, type Role } from './roles.js'
 
 /** A person on the master, as the people API shows them. */
@@ -324,8 +325,9 @@ export class People {
 
   /**
    * Changes a person's name, role, disabled state, addresses or password;
-   * each bumps their permission version, which ends their sessions. The
-   * last enabled admin cannot be disabled or demoted.
+   * each bumps their permission version, which ends their sessions, and
+   * their browsers' pop-ups end with it. The last enabled admin cannot be
+   * disabled or demoted.
    */
   async update(
     actor: Actor,
@@ -414,6 +416,7 @@ export class People {
           Number(ends),
           id,
         )
+      if (ends) endSubscriptions(this.master, { account: id }, actor)
       // A disabled person's invitation link stops working, and so does one
       // a password set another way makes needless: revoked once, and
       // audited when a password ended it.
@@ -454,6 +457,7 @@ export class People {
           'UPDATE accounts SET username=NULL,password=NULL,disabled=1,removed_at=?,permission_version=permission_version+1 WHERE id=?',
         )
         .run(this.master.now(), id)
+      endSubscriptions(this.master, { account: id }, actor)
       const keys = this.db
         .prepare('SELECT id FROM api_keys WHERE creator=? AND revoked=0')
         .all(id)
@@ -548,7 +552,8 @@ export class People {
   /**
    * Uses an invitation token once: the person keeps their username or
    * chooses one, and their password becomes the client hash the browser
-   * made. Their permission version is bumped, which ends their sessions.
+   * made. Their permission version is bumped, which ends their sessions,
+   * and their browsers' pop-ups end.
    * Answers their account.
    */
   async acceptInvitation(
@@ -582,6 +587,7 @@ export class People {
           'UPDATE accounts SET username=?,password=?,permission_version=permission_version+1 WHERE id=?',
         )
         .run(username ?? null, record, id)
+      endSubscriptions(this.master, { account: id })
       this.master.audit(
         { role: asRole(row.role), accountId: id, label: `account:${id}` },
         'person.invite.accept',

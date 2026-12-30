@@ -40,6 +40,7 @@
 - added: `mason machine spend --by label` (`by=label`). A charge with several labels is in each label's row and once in the total; one with none is under `none` (EdgeApp/mason#98).
 - added: The spend answer names the person and key of its eight largest rows by key (`name`), takes `limit` to sum the smaller rows as `more`, and lists the kinds whose spend could not be read as `unread`, which the command prints as `Not read: …` (EdgeApp/mason#98).
 - added: The Cloud page's Monthly budget card shows administrators who spent the month's budget: the eight largest keys, labels or projects, and the rest as one line (EdgeApp/mason#98).
+- added: `GET /api/v2/push` and `PUT` and `DELETE /api/v2/push/subscription` keep the browsers of managers and administrators that subscribe to the master's notices. A subscription ends with the sign-out, a new password, a changed role or a disabled or removed account. The master makes its signing key, in the new `webPush` setting; the key is backed up, the subscriptions are not (EdgeApp/mason#98).
 
 ## 2.17.0 (2026-12-30)
 

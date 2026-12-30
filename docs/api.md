@@ -47,6 +47,7 @@ the builds routes and the pages' reads itself (see [Builds](#14-builds) and
   | the wizard's routes: `POST /api/v2/projects/check` (that path alone, so a project slugged `check` takes the next limit), `…/:slug/discover`, `…/:slug/wizard/…`, `…/:slug/webhook` | 64 KB |
   | other `/api/v2/projects…`                                                                                                                                                          | 1 MB  |
   | `/api/v2/build-numbers/…`                                                                                                                                                          | 1 MB  |
+  | `/api/v2/push…`                                                                                                                                                                    | 8 KB  |
   | `/api/v2/runs…`, `/api/v2/queue…`                                                                                                                                                  | 16 KB |
   | `/api/v2/session…`, `/api/v2/people…`, `/api/v2/groups…`, `/api/v2/settings/backup…`, `/api/v2/backups`, `/api/v2/storage…`, `/api/v2/test-storage…`, `/api/v2/cloud…`             | 64 KB |
   | every other `/api/v2/…` route                                                                                                                                                      | 1 MB  |
@@ -128,7 +129,8 @@ session's CSRF token.
 
 A session ends when it expires, when the person signs out, and when their
 permission version changes: a change of role, name, password, addresses,
-disabled state or group membership.
+disabled state or group membership. Some of these also end the browser's
+[pop-ups](#pop-ups).
 
 Every request from a session that is not `GET`, `HEAD` or `OPTIONS` must
 pass the CSRF check (`checkCsrf`):
@@ -2329,7 +2331,8 @@ backup's files, which are of one moment. A file whose rows did not change
 keeps its git blob, and the days share it. Left out is what a restored
 master makes again: sign-in sessions and lockouts, the change log that hosts
 follow, the copies of runs' Masonfiles (a restored master reads one from the
-project's repository), and what a worker reports of itself on connecting.
+project's repository), the browsers that get [pop-ups](#pop-ups) (each puts
+itself back when its person signs in), and what a worker reports of itself on connecting.
 The reports of quarantined workers stay, and so do those of every node that
 can host VMs, with or without one: every Proxmox node, and every Mac with
 Apple silicon that is not itself a VM, Tart installed or not. Only a small
@@ -2494,6 +2497,7 @@ a cloud host was made in needs `hosts.change`. The areas:
 | `buildNumbers`  | `{ "countBase": 0 }`, 0–9999.                                                                                                                                                                                                                                                                                   |
 | `testDevices`   | The [engine settings](#engine-settings) every node gets: `leaseMaxMinutes`, `reservationLeadHours`, `appleTeam`, `aiChecks` …; changing it needs `testDevices.manage`.                                                                                                                                          |
 | `testSecrets`   | The write-only [test secrets](#test-secrets) nodes use; changing it needs `testDevices.manage`.                                                                                                                                                                                                                 |
+| `webPush`       | `{ "publicKey", "privateKey" }`: the key pair the master signs [pop-ups](#pop-ups) with. The master makes it; `privateKey` is never shown, and a write is refused (400).                                                                                                                                        |
 
 ### Sign-in methods
 
@@ -3264,6 +3268,92 @@ export const account: AccountInfo = {
   passwordHere: true,
 };
 ```
+
+### Pop-ups
+
+A manager's or an administrator's browser can subscribe to the master's
+notices, to show them as pop-ups of the operating system. These routes keep
+the subscription: the browser's address at its maker's push service, and the
+keys that messages to it are encrypted with.
+
+| Method and path                    | What it does                                                    |
+| ---------------------------------- | --------------------------------------------------------------- |
+| `GET /api/v2/push`                 | `{ "publicKey" }`: the key the browser subscribes with.         |
+| `PUT /api/v2/push/subscription`    | Subscribes this browser, or renews it. `null`.                  |
+| `DELETE /api/v2/push/subscription` | Ends one of the caller's own browsers, by `endpoint`. `null`.   |
+
+They need `settings.read` and the browser's own session on the master, with
+its CSRF proof for a change. An API key, even beside a session, and a
+request through the host are 403. No route answers an endpoint or a
+subscription's keys: whoever holds an endpoint may send to it.
+
+`PUT` takes what the browser's `PushSubscription` gives as JSON. `endpoint`
+is at most 2048 characters, `p256dh` a point on P-256 (65 bytes, base64url)
+and `auth` 16 bytes, base64url; anything else is 400.
+
+```ts
+import type { PushKey, PushSubscriptionRequest } from "@mason/api";
+
+export const key: PushKey = {
+  publicKey:
+    "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+};
+export const subscription: PushSubscriptionRequest = {
+  endpoint: "https://fcm.googleapis.com/fcm/send/example",
+  keys: {
+    p256dh:
+      "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+    auth: "BTBZMqHH6r4Tts7J_aSIgg",
+  },
+};
+```
+
+It is safe to repeat: the master writes only when the session, the account or
+the keys changed, or after a day. A browser that another account subscribed
+goes over to the caller. An account has at most 10; one more removes the one
+renewed longest ago.
+
+`PUT` answers 410 for an endpoint whose push service answered 404 or 410 to a
+message, and writes nothing: that address is dead for good. The browser then
+calls `unsubscribe()` and `subscribe()` for a new one and sends that, which
+Mason's own page does once by itself. The master remembers a dead address, by
+its hash, for 62 days.
+
+**Which addresses.** The endpoint is an `https://` address with no user, port
+or fragment, at one of the browsers' own push services:
+
+- `fcm.googleapis.com` (Chrome, and Chromium browsers that use Google's)
+- `updates.push.services.mozilla.com` (Firefox)
+- a name under `push.apple.com` (Safari)
+- a name under `notify.windows.com` (Edge)
+
+Another host is 400: `Mason does not know this browser's push service
+(<host>)`. No setting adds one.
+
+**What ends a subscription.**
+
+| What happens                                                                                                              | The subscription                                             |
+| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `DELETE`                                                                                                                  | Ends                                                         |
+| The person signs out                                                                                                      | That browser's ends                                          |
+| The session reaches its 14 days                                                                                           | Stays, until 90 days after the browser last renewed it       |
+| A new password, a changed role, an account disabled or enabled, a confirmed address taken away by someone else            | All of the account's end                                     |
+| The person is removed                                                                                                     | All of the account's end                                     |
+| The person's groups change                                                                                                | Stays: the sessions restart, but the right is the same       |
+| The push service answers that the browser is gone (404 or 410)                                                            | Ends, and the same endpoint is refused with 410              |
+| The master is restored from a backup                                                                                      | None come back                                               |
+
+Turning one on and ending it are audited as `push.on` and `push.off`, with the
+person's id and the first 8 characters of the subscription's id, a hash of the
+endpoint.
+
+**Backup and restore.** The master makes its key pair at the first
+`GET /api/v2/push` and keeps it in the [`webPush` setting](#12-settings),
+which is in every backup, so a restored master has the same key. The
+subscriptions are in no backup: a test master restored from a production
+backup can send to nobody. The record of what was sent to each, by the same
+hash, is backed up for 62 days. A backup older than the key brings none, and
+the master makes a new one.
 
 ### Install apps and Devices
 

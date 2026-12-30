@@ -21,6 +21,7 @@ import {
 import { cluster, type Cluster } from '../test/cluster.js'
 import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
+import { FakePushService } from '../test/fakePushService.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import {
@@ -158,14 +159,17 @@ const HOURLY = [
   'test_snapshot_transfers',
   // What each browser pool's machines last offered: a machine's probe writes it.
   'pool_browser_probes',
+  // Which budget warnings each browser was sent: hashes, no address.
+  'push_deliveries',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_parts', 'backup_runs']
 /**
  * Left out: a master rebuilds them. The log of changes starts anew with the
- * restore's own row, and a run's Masonfile is read from its repository.
+ * restore's own row, a run's Masonfile is read from its repository, and a
+ * browser that gets pop-ups puts itself back when its person signs in.
  */
-const REBUILT = ['change_log', 'masonfiles']
+const REBUILT = ['change_log', 'masonfiles', 'push_subscriptions']
 /** Emptied by a restore: sessions and lockouts belong to the master that made them. */
 const CLEARED_ON_RESTORE = ['master_sessions', 'sign_in_failures']
 /** Every settings area a running master registers. */
@@ -189,6 +193,7 @@ const SETTINGS_AREAS = [
   'logShipping',
   'testDevices',
   'testSecrets',
+  'webPush',
 ]
 /** A placeholder pool pair: the `addressPairs` area refuses API writes. */
 const POOL_PAIR = {
@@ -699,7 +704,26 @@ describe('Backup coverage of the 1.x master schema', function () {
         clock + 86_400_000,
         clock,
       )
-      for (const table of [...CONFIGURATION, ...CLEARED_ON_RESTORE])
+      // The push key, a browser subscribed with it, and what it was sent.
+      const pushKey = master.push.key()
+      const browser = new FakePushService().subscribe()
+      const endpoint = 'https://fcm.googleapis.com/fcm/send/coverage'
+      master.push.put(
+        {
+          actor: { role: 'admin', accountId: ann.id, label: 'account:ann' },
+          accountId: ann.id,
+          session: 'h',
+        },
+        { ...browser, endpoint },
+      )
+      db.prepare(
+        "INSERT INTO push_deliveries(subscription,notice,occasion,state,expires_at,created_at) SELECT id,'cloudBudget','2026-12:80','sent',?,? FROM push_subscriptions",
+      ).run(clock, clock)
+      for (const table of [
+        ...CONFIGURATION,
+        ...CLEARED_ON_RESTORE,
+        'push_subscriptions',
+      ])
         assert(
           db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() != null,
           `${table} has a row`,
@@ -770,6 +794,14 @@ describe('Backup coverage of the 1.x master schema', function () {
           'testDevices.read',
           'testDevices.lease',
         ])
+        // The same push key and what was sent; not one browser's address.
+        assert.deepEqual(values.webPush, { ...pushKey })
+        assert.equal(rowsOf(db, 'push_deliveries').length, 1)
+        assert.deepEqual(
+          rowsOf(restored.db, 'push_deliveries'),
+          rowsOf(db, 'push_deliveries'),
+        )
+        assert(!readFileSync(target).includes(endpoint))
         // What is left out restores empty, but for the restore's own rows:
         // the change log's first, and the run of the backup it opened.
         assert.deepEqual(
