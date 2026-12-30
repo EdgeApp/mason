@@ -353,15 +353,17 @@ describe('Master and host pages for runs, projects, nodes, settings and people',
       ).status,
       400,
     )
+    // The automatic branch is one the repository lacks: saving the rule polls,
+    // and a push run of master would hold its queue against the later runs.
     const rules = await request(
       c.master,
       'POST',
       '/api/v2/projects/wizard/wizard/rules',
-      { ...manager, body: { rules: 'master automatic\n\n* request' } },
+      { ...manager, body: { rules: 'release automatic\n\n* request' } },
     )
     assert.deepEqual(
       rules.json.rules.map((rule: Json) => `${rule.pattern} ${rule.mode}`),
-      ['master automatic', '* request'],
+      ['release automatic', '* request'],
     )
     const webhook = await request(
       c.master,
@@ -397,7 +399,7 @@ describe('Master and host pages for runs, projects, nodes, settings and people',
     assert.deepEqual(
       third.json.rules.map((rule: Json) => [rule.pattern, rule.mode]),
       [
-        ['master', 'automatic'],
+        ['release', 'automatic'],
         ['*', 'request'],
       ],
     )
@@ -1210,8 +1212,8 @@ describe('Master and host pages for runs, projects, nodes, settings and people',
     )
     const developerOverview = await overview('developer')
     assert.deepEqual(
-      developerOverview.rules.find((rule: Json) => rule.pattern === 'master'),
-      { pattern: 'master', mode: 'automatic' },
+      developerOverview.rules.find((rule: Json) => rule.pattern === 'release'),
+      { pattern: 'release', mode: 'automatic' },
     )
     assert.equal(developerOverview.canSeed, false)
     assert.equal(
