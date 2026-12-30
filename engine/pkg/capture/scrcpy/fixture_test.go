@@ -32,7 +32,11 @@ func TestRecordedFixture_EndToEnd(t *testing.T) {
 	cfg := want.packets()[0].Video
 
 	// The dumps are replayed in real time, each media packet when its PTS
-	// comes due on a clock both sockets share, as the device sent them.
+	// comes due on a clock both sockets share, as the device sent them. The
+	// audio waits for the subscriber's first frame: a session drops audio
+	// that comes before the keyframe, and on a busy machine the audio socket
+	// can overtake the video one.
+	keyed := make(chan struct{})
 	start := time.Now()
 	base := firstPTS(video)
 	dev := &fakeDevice{serial: "FIXTURE", shellOut: ServerSHA256, serve: func(i int, c net.Conn) {
@@ -42,6 +46,11 @@ func TestRecordedFixture_EndToEnd(t *testing.T) {
 			_, _ = c.Write([]byte{0})
 			paced(c, video, start, base)
 		case 1:
+			select {
+			case <-keyed:
+			case <-t.Context().Done():
+				return
+			}
 			paced(c, audio, start, base)
 		}
 		_, _ = io.Copy(io.Discard, c)
@@ -65,6 +74,9 @@ func TestRecordedFixture_EndToEnd(t *testing.T) {
 		case p, ok := <-sub.Packets():
 			if !ok {
 				t.Fatalf("subscriber ended: %v", sub.Err())
+			}
+			if p.Kind == capture.Video && got.count(capture.Video) == 0 {
+				close(keyed)
 			}
 			got.emit(p)
 		case <-timeout:
