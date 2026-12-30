@@ -135,7 +135,7 @@ type viewReading struct {
 	orientation      proto.EmulationScreenOrientation
 	display          float64 // the display's own pixel ratio, 0 when unknown
 	scale            float64 // the view's size over the page's: the zoom, pinched or not
-	hidden           bool    // the tab is behind another, and draws nothing
+	hidden           bool    // the tab is behind another, and should draw nothing
 }
 
 func (r viewReading) size() pageSize { return pageSize{r.W, r.H} }
@@ -508,7 +508,8 @@ func besides(s pageSize) pageSize { return pageSize{s.w + 3, max(s.h-2, 1)} }
 
 // draws waits for the page to draw a few frames, by when a size its view had
 // before has reached it, and reports whether it did within frameWait. A tab
-// behind another draws none, nor does a headed window while the screen is locked.
+// behind another should draw none, nor does a headed window while the screen is
+// locked. A call that fails counts as drawn.
 func draws(ctx context.Context, page *rod.Page) bool {
 	p := page.Context(ctx)
 	world, err := proto.PageCreateIsolatedWorld{FrameID: page.FrameID, WorldName: viewWorld}.Call(p)
@@ -544,8 +545,11 @@ const (
 // viewportSettle, and has drawn since, is held by another client. A page that
 // draws nothing takes no size from its view either way; one let go is then
 // told by a view that had left the page's size already, or leaves the one given
-// to it here (viewLeft), or by atWindowsSize. A client that keeps resizing the
-// page holds it.
+// to it here (viewLeft), or by atWindowsSize. A tab behind another should
+// draw nothing, so one that says it drew is asked once more, and that answer
+// counts: a held one that stops drawing in between is judged as one that draws
+// nothing, and can lose its client's size. A client that keeps resizing the page
+// holds it.
 //
 // A page at the adopted size takes none either, since this session holds it:
 // its client let go if the view left that size and stays at that of the
@@ -560,7 +564,7 @@ const (
 // nothing on it. followMu is held.
 func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (_ viewReading, by holder, err error) {
 	nudges := map[pageSize]bool{}
-	var nudged, wasAt, waited, drew bool
+	var nudged, wasAt, waited, drew, behind, again bool
 	var to, window pageSize // the view's size last given, and the window's then
 	defer func() {
 		if len(nudges) > 0 && by == released {
@@ -598,8 +602,9 @@ func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r view
 				nudges[to] = true
 				setVisibleSize(ctx, page, to)
 			}
-		case nudged && !waited && time.Since(since) >= viewportSettle:
-			waited, drew = true, draws(ctx, page) // then one more look
+		case nudged && (!waited || drew && behind && !again) && time.Since(since) >= viewportSettle:
+			again, waited, behind = waited, true, r.hidden
+			drew = draws(ctx, page) // then one more look
 		case time.Since(since) >= viewportSettle, time.Since(start) >= 5*viewportSettle:
 			if tab.asSent(r) {
 				now, err := windowSize(page.Context(ctx))
