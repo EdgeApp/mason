@@ -192,10 +192,49 @@
 .m-nodes__details .m-nodes__sum {
   flex: none;
 }
+/* Who spent it, on the budget's card. Its answer is in one box, which dims
+   (Stale), and each part's gap to the one above is inside the part. */
+.m-nodes__callers > .m-stale > .m-stack > :is(.m-grow, .m-resize) {
+  margin-top: calc(-1 * var(--m-gap));
+}
+.m-nodes__callers > .m-stale > .m-stack > .m-grow > .m-grow__clip > .m-grow__pad {
+  padding-top: var(--m-gap);
+}
+/* The list's height snaps under Reduce Motion, so a line that leaves gives up
+   its height in the same frame, and fades out where it ends up. */
+@media (prefers-reduced-motion: reduce) {
+  .m-nodes__callers > .m-stale > .m-stack > .m-grow[data-leaving] {
+    grid-template-rows: 0fr;
+  }
+  .m-nodes__callers > .m-stale > .m-stack > .m-grow[data-leaving] > .m-grow__clip {
+    overflow: visible;
+  }
+}
+/* The thumb eases to its end here; the shared curve passes it. */
+.m-nodes__callers .m-seg[data-thumb]::before {
+  transition-duration: var(--m-dur-fast);
+  transition-timing-function: var(--m-ease-stiff);
+}
 @container main (max-width: 37.49rem) {
   .m-nodes__none,
   .m-nodes__spendpad {
     padding-left: var(--m-space-5);
     padding-right: var(--m-space-5);
+  }
+  /* The slider goes under its heading, as wide as the panel; it scrolls only
+     when the text is too large for it, its focus ring inside the clip. */
+  .m-nodes__callers .m-seg {
+    display: flex;
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .m-nodes__callers .m-seg__opt {
+    flex: 1 0 auto;
+    padding: 0 var(--m-space-2);
+    white-space: nowrap;
+  }
+  .m-nodes__callers .m-seg__opt:focus-visible {
+    outline-offset: -2px;
   }
 }

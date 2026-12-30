@@ -4758,7 +4758,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
 
   /**
    * Samples every painted frame for `ms`: each named expression, a number
-   * (a height or a top in px), into `window.masonN14`.
+   * (a height or a top in px), into `window.masonN14`, whose `stop` ends it
+   * sooner.
    */
   const n14SampleScript = (
     reads: Record<string, string>,
@@ -4776,7 +4777,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         )
         .join('\n      ')}
       state.list.push(frame)
-      if (performance.now() - t0 < ${ms}) next()
+      if (performance.now() - t0 < ${ms} && !state.stop) next()
       else state.done = true
     }
     // Read after each frame is painted, once Resize's observer has run.
@@ -5216,8 +5217,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  /** The newest recording `name` (.mp4) under the daemon's output, copied to the artifacts as `file`. */
-  const keepRecording = (name: string, file: string): void => {
+  /** The newest recording `name` (.mp4) under the daemon's output. */
+  const recordingOf = (name: string): string => {
     const output = path.join(realpathSync(parent!), 'mason-output')
     const newest = readdirSync(output, { recursive: true, encoding: 'utf8' })
       // A name recorded before gets a number: n17-pool-count-2.mp4.
@@ -5227,7 +5228,24 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       .map((entry) => path.join(output, entry))
       .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
     if (newest == null) throw new Error(`no recording ${name}.mp4`)
-    copyFileSync(newest, path.join(artifacts!, file))
+    return newest
+  }
+  /** That recording, copied to the artifacts as `file`. */
+  const keepRecording = (name: string, file: string): void =>
+    copyFileSync(recordingOf(name), path.join(artifacts!, file))
+  /** The recordings `names` of one page, one after another, as `file` in the artifacts. */
+  const joinRecordings = (names: string[], file: string): void => {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      ...names.flatMap((name) => ['-i', recordingOf(name)]),
+      '-filter_complex',
+      `concat=n=${names.length}:v=1:a=0`,
+      '-pix_fmt',
+      'yuv420p',
+      path.join(artifacts!, file),
+    ])
   }
 
   it('N17 a pool labelled tester on Cloud: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
@@ -6557,6 +6575,566 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await rig.close()
       }
     })
+
+  it('N24 who spent it on the budget card, by key, label and project, and the budget’s warnings on an open page: the bell, its panel, the card and an open pool sheet', async () => {
+    const rig = await testerRig(path.join(root, 'n24'))
+    const { c: n24 } = rig
+    const master = n24.master.master!
+    const pages: Browser[] = []
+    // The rest of what the master would tell of (its backups) is left out,
+    // so the bell counts the budget's notice alone.
+    const notices = master.notices.bind(master)
+    let noticesFail = false
+    master.notices = (): string[] => {
+      if (noticesFail) throw new Error('The notices could not be read')
+      return notices().filter((text) => /cloud (spend|budget)/i.test(text))
+    }
+    // The budget route's own read, held or failed while a step asks for it.
+    const month = master.cloudSpend.month.bind(master.cloudSpend)
+    let budgetGate: Promise<void> = Promise.resolve()
+    let budgetFails = false
+    master.cloudSpend.month = async (now): ReturnType<typeof month> => {
+      await budgetGate
+      if (budgetFails) throw new Error('The spend could not be read')
+      return await month(now)
+    }
+    try {
+      const p = clientParameters(
+        Buffer.from('n24-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const repo = n24.repo('fixtures/web')
+      repo.commit({ 'README.md': 'web\n' })
+      master.saveProject(localOperator, 'web', {
+        repository: repo.url,
+        rules: [{ pattern: '*', mode: 'request' }],
+      })
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'a'.repeat(64),
+          },
+        ],
+      })
+      /** The master's next pass, with the spend and budget as they are now. */
+      const pass = async (): Promise<void> => {
+        await master.pools.tick()
+        await master.pools.tick()
+      }
+      const setBudget = async (monthlyBudget: number): Promise<void> => {
+        await master.settings.set(localOperator, 'cloud', {
+          monthlyBudget,
+          pools: [
+            {
+              name: 'linux-cloud',
+              type: 'linux',
+              account: 'do',
+              region: 'nyc3',
+              size: 's-16vcpu-32gb',
+              image: 'ubuntu-24-04-x64',
+              labels: ['builder', 'tester'],
+              maxNodes: 3,
+            },
+            {
+              name: 'proxmox-tests',
+              type: 'pve',
+              account: rig.hostAccount,
+              image: '9000',
+              cpus: 4,
+              memoryGb: 18,
+              diskGb: 40,
+              labels: ['tester'],
+              maxNodes: 2,
+            },
+          ],
+        })
+        await pass()
+      }
+      // The month so far, the before shot's rows: ten keys' machines, a pool
+      // machine that ran a stage of project web for half its life, a Space, a
+      // phone session and a snapshot. All are gone, so the total stands still.
+      const { db } = master.database
+      const now = master.database.now()
+      const from = monthStart(now)
+      const at = (share: number): number =>
+        from + Math.floor((now - from) * share)
+      const callers = [
+        ['nightly-sweep', ['sweep'], 'web', 6, 0.34],
+        ['release-gate', ['sweep', 'gate'], null, 3, 0.21],
+        ['ios-regressions', ['gate'], null, 2, 0.13],
+        ['web-e2e', ['e2e'], 'web', 4, 0.1],
+        ['android-soak', ['soak'], null, 2, 0.07],
+        ['docs-previews', [], null, 1, 0.05],
+        ['perf-bench', ['bench'], null, 1, 0.04],
+        ['installer-checks', ['gate'], null, 2, 0.03],
+        ['api-smoke', [], null, 1, 0.02],
+        ['scratch', [], null, 1, 0.01],
+      ] as const
+      const keys = new Map<string, string>()
+      for (const [name] of callers) {
+        const made = await n24.api('POST', '/api/v2/keys', {
+          name,
+          role: 'developer',
+        })
+        assert.equal(made.status, 201, made.text)
+        keys.set(name, `key:${String(made.json.id)}`)
+      }
+      db.prepare(
+        "INSERT INTO cloud_machines(pool,size,state,account,browsers,fingerprint,created_at,destroyed_at) VALUES('linux-cloud','s-16vcpu-32gb','destroyed','do',0,'n24-worker',?,?)",
+      ).run(from, at(0.4))
+      db.prepare(
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,started,finished,request) VALUES('n24-job',(SELECT id FROM projects WHERE slug='web'),'build',1,'master','request','succeeded',?,?,?,'{}')",
+      ).run(from, from, at(0.2))
+      db.prepare(
+        "INSERT INTO job_stages(job_id,name,position,kind,status,attempt,worker,assigned,started,finished) VALUES('n24-job','linux',0,'stage','succeeded',1,'n24-worker',?,?,?)",
+      ).run(from, from, at(0.2))
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com',?,'web-e2e','deleted',?,?,?,900000000000)",
+      ).run(keys.get('web-e2e')!, from, now, at(0.9))
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('n24','do','arn:n24','Pixel 9','android',?,?,120,125,0.17)",
+      ).run(from, Math.min(now, from + 125 * 60_000))
+      db.prepare(
+        "INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at,deleted_at,deleted_via) VALUES('ts-n24','web-base','tm-n24-0-0',?,'digitalocean','do','n24','ubuntu','24.04','x64','s-4vcpu-8gb','nyc3',60,'stop','deleted',?,?,?,?,'request')",
+      ).run(keys.get('nightly-sweep')!, from, from, now, at(0.9))
+      const machine = db.prepare(
+        `INSERT INTO test_machines(id,owner,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+         VALUES(?,?,?,'n24',?,'{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,?,'{}','inbound','','','destroyed',?,?,?)`,
+      )
+      // Together the machines cost $1, which `spend` then multiplies.
+      callers.forEach(([name, labels, project, count, share], n) => {
+        for (let k = 0; k < count; k++) {
+          const until = at(0.9 * share + 0.05 * (k + 1))
+          machine.run(
+            `tm-n24-${n}-${k}`,
+            keys.get(name)!,
+            project,
+            JSON.stringify(labels),
+            share / count / ((until - from) / 3_600_000),
+            from,
+            until,
+            until,
+          )
+        }
+      })
+      /** Makes the month's spend `total` dollars, each key's part of the machines' the same. */
+      const spend = async (total: number): Promise<void> => {
+        const cost = Number(
+          db
+            .prepare(
+              'SELECT SUM(price_hourly*(destroyed_at-created_at)/3600000.0) AS dollars FROM test_machines',
+            )
+            .get()!.dollars,
+        )
+        const rest = (await master.cloudSpend.total()) - cost
+        db.prepare('UPDATE test_machines SET price_hourly=price_hourly*?').run(
+          (total - rest) / cost,
+        )
+        await pass()
+      }
+
+      trust(n24.master)
+      const card = `document.querySelector('section[aria-label="Monthly budget"]')`
+      /** What the card shows: its skeleton, then the budget. */
+      const shown = `${card}.querySelector(':scope > .m-resize > .m-swap:not([data-ghost])')`
+      const notice = `${shown}.querySelector(':scope > .m-card__body > .m-grow')`
+      const block = `${shown}.querySelector('.m-nodes__callers')`
+      const failed = `${card}.querySelector(':scope > .m-grow')`
+      const height = (element: string): string =>
+        `(${element}?.getBoundingClientRect().height ?? 0)`
+      const opacity = (element: string): string =>
+        `100 * getComputedStyle(${element}).opacity`
+      /** The first provider's card, below the budget's. */
+      const provider = `document.querySelector('section[data-provider]').getBoundingClientRect().top - ${card}.getBoundingClientRect().top`
+      const list = `${block}.querySelector('.m-stale > .m-stack > .m-resize > .m-swap:not([data-ghost])')`
+      const names = `[...${list}.querySelectorAll('.m-nodes__details li')].map((e) => e.firstElementChild.textContent).join('|')`
+      const bell = "document.querySelector('button.m-iconbadge--live')"
+      const badge = `${bell}.querySelector('.m-badge')`
+      const bellSays = (count: number): string =>
+        `${bell}.getAttribute('aria-label') === '${count === 0 ? 'Notifications, nothing needs you' : `Notifications, ${count} needs you`}'`
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const log: string[] = []
+      const sleep = async (ms: number): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, ms))
+      /** Every painted frame around `act`, until `shows` holds and the page has come to rest. */
+      const film = async (
+        b: Browser,
+        what: string,
+        reads: Record<string, string>,
+        act: () => Promise<unknown>,
+        shows: string,
+      ): Promise<N14Frame[]> => {
+        await b.script(n14SampleScript(reads, 60_000))
+        await holds(b, 'window.masonN14.list.length >= 3', `${what}: sampling`)
+        await act()
+        await holds(b, shows, what)
+        await sleep(900)
+        await b.script('window.masonN14.stop = true')
+        await holds(b, 'window.masonN14.done === true', `${what}: frames`)
+        const frames = JSON.parse(
+          await value(b, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+        log.push(...frameLog(what, frames, []))
+        writeFileSync(path.join(root, 'n24-frames.log'), log.join('\n'))
+        return frames
+      }
+      /** Content that cross-fades in is seen part way, and ends whole. */
+      const fades = (frames: N14Frame[], key: string, what: string): void => {
+        assert(
+          frames.some((frame) => frame[key]! > 0 && frame[key]! < 100),
+          `${what}: seen mid cross-fade`,
+        )
+        assert.equal(frames.at(-1)![key], 100, `${what}: whole at the end`)
+      }
+      /** The thumb or a badge goes from one value to the other and never past it. */
+      const within = (frames: N14Frame[], key: string, what: string): void => {
+        const { from: first, to } = n14MovesSmoothly(frames, key)
+        const [low, high] = [Math.min(first, to), Math.max(first, to)]
+        for (const frame of frames)
+          assert(
+            frame[key]! >= low - 0.5 && frame[key]! <= high + 0.5,
+            `${what} passes its end: ${frame[key]} outside ${low} to ${high}`,
+          )
+      }
+      const closePanel = async (b: Browser): Promise<void> => {
+        await b.script(
+          `const close = document.querySelector('.m-formsheet__head button'); (close ?? ${bell}).click()`,
+        )
+        await holds(
+          b,
+          "document.querySelector('[role=dialog]') == null",
+          'the panel closed',
+        )
+      }
+      const cardInView = async (b: Browser): Promise<void> => {
+        await b.script(
+          `${card}.scrollIntoView({ block: 'start' }); scrollBy(0, -80)`,
+        )
+        await sleep(300)
+      }
+
+      for (const [view, size, scale] of [
+        ['wide', '1440x900', 2],
+        ['narrow', '390x844', 1],
+      ] as const) {
+        const recorded = view === 'wide'
+        await setBudget(1000)
+        await spend(400)
+        const b = await browser(`mason-n24-${view}`, n24.master, size, {
+          scale,
+        })
+        pages.push(b)
+        const record = async (
+          name: string,
+          steps: () => Promise<void>,
+        ): Promise<void> => {
+          if (recorded) await b.command('startRecording', name)
+          await sleep(600)
+          await steps()
+          await sleep(600)
+          if (recorded) await b.command('stopRecording')
+        }
+        await masterSignIn(b, 'ada', PASSWORDS.paul!)
+        await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+
+        // 1. The budget's answer is held and the notifications' first read fails.
+        let openGate: () => void = () => undefined
+        budgetGate = new Promise((resolve) => {
+          openGate = resolve
+        })
+        noticesFail = true
+        await b.open('/cloud')
+        await b.script(
+          `document.documentElement.dataset.theme = '${view === 'wide' ? 'light' : 'dark'}'; window.masonSamePage = true`,
+        )
+        await holds(
+          b,
+          `document.querySelectorAll('section[data-provider]').length === 2`,
+          'the providers',
+        )
+        assert.equal(await value(b, height(block)), '0', 'no block yet')
+        await cardInView(b)
+        await record('n24-block', async () => {
+          const frames = await film(
+            b,
+            `${view}: the budget lands, with who spent it`,
+            {
+              card: height(card),
+              budget: `${block} == null ? 0 : ${opacity(shown)}`,
+              provider,
+            },
+            async () => openGate(),
+            `${names}.includes('nightly-sweep')`,
+          )
+          assert.equal(frames[0]!.budget, 0)
+          fades(frames, 'budget', 'the budget')
+          for (const key of ['card', 'provider']) n14MovesSmoothly(frames, key)
+        })
+        assert.equal(await value(b, height(notice)), '0', 'no notice at 40%')
+        const byKey = (await value(b, names)).split('|')
+        assert.equal(byKey.length, 9)
+        assert.match(byKey[0]!, /nightly-sweep/)
+        assert(byKey.some((name) => name.includes('release-gate')))
+        assert.match(byKey[8]!, /^\d+ more$/)
+
+        await record('n24-warnings-1', async () => {
+          // 2. The panel opens on its error, which becomes the empty list.
+          // Its re-read's body is held in the page a moment, so both are seen.
+          await b.script(
+            `const read = Response.prototype.text; Response.prototype.text = async function () { if (this.url.includes('/api/v2/notifications')) { Response.prototype.text = read; await new Promise((resolve) => setTimeout(resolve, 900)) } return await read.call(this) }`,
+          )
+          noticesFail = false
+          const body =
+            "document.querySelector(':is(.m-popover, .m-formsheet__body) > .m-resize > .m-swap:not([data-ghost])')"
+          const frames = await film(
+            b,
+            `${view}: the panel’s error becomes nothing`,
+            {
+              empty: `${body}.textContent.includes('Nothing needs you.') ? ${opacity(body)} : -1`,
+              error: `${body}.textContent.includes('Nothing needs you.') ? 0 : 1`,
+            },
+            async () => await b.script(`${bell}.click()`),
+            `${body}?.textContent.includes('Nothing needs you.')`,
+          )
+          assert(
+            frames.some((frame) => frame.error === 1),
+            'the error was there',
+          )
+          fades(frames, 'empty', 'the empty list')
+          await closePanel(b)
+
+          // 3. 85%: the bell's badge comes in and the card's notice grows in.
+          const passed = await film(
+            b,
+            `${view}: 80% is passed`,
+            {
+              badge: `${badge}.getBoundingClientRect().width`,
+              badgeOpacity: opacity(badge),
+              notice: height(notice),
+              provider,
+            },
+            async () => await spend(850),
+            `${bellSays(1)} && ${notice}.textContent.includes('$850.00 of the $1000 budget, past 80%')`,
+          )
+          within(passed, 'badge', 'the badge')
+          fades(passed, 'badgeOpacity', 'the badge')
+          n14MovesSmoothly(passed, 'notice')
+          n14MovesSmoothly(passed, 'provider')
+        })
+
+        // 4. A tenfold budget takes both back; put back, an open sheet's
+        // budget line becomes the notice.
+        const raised = await film(
+          b,
+          `${view}: the budget is raised`,
+          {
+            badge: `${badge}.getBoundingClientRect().width`,
+            notice: height(notice),
+          },
+          async () => await setBudget(10_000),
+          `${bellSays(0)} && ${height(notice)} === 0`,
+        )
+        within(raised, 'badge', 'the badge')
+        n14MovesSmoothly(raised, 'notice')
+        await addPool(b, 'DigitalOcean')
+        const form = "document.querySelector('.m-largesheet form')"
+        await holds(
+          b,
+          `document.querySelector('.m-largesheet select') != null && ${form}.textContent.includes('Monthly budget across pools')`,
+          'the sheet’s budget line',
+        )
+        await sleep(800)
+        const line = `[...${form}.querySelectorAll('.m-resize > .m-swap:not([data-ghost])')].find((e) => /Monthly budget|past 80%/.test(e.textContent))`
+        await record('n24-sheet', async () => {
+          const frames = await film(
+            b,
+            `${view}: 80% is passed under the open sheet`,
+            {
+              line: opacity(line),
+              form: `${form}.querySelector('fieldset').getBoundingClientRect().top`,
+            },
+            async () => await setBudget(1000),
+            `${line}.textContent.includes('past 80%')`,
+          )
+          fades(frames, 'line', 'the sheet’s notice')
+          n14MovesSmoothly(frames, 'form')
+        })
+        await press(b, 'Cancel', '.m-largesheet')
+        await sheetGone(b)
+
+        await cardInView(b)
+        const rows = "document.querySelector('.m-notices')"
+        const text = (scope: string): string =>
+          `${scope}.querySelector('.m-resize > .m-swap:not([data-ghost])')`
+        await record('n24-warnings-2', async () => {
+          // 5. The open panel's one line and the card's notice become 95%'s.
+          await b.script(`${bell}.click()`)
+          await holds(
+            b,
+            `${rows}?.children.length === 1 && ${rows}.textContent.includes('past 80%')`,
+            'the 80% line',
+          )
+          await sleep(600)
+          const at95 = await film(
+            b,
+            `${view}: 95% is passed under the open panel`,
+            {
+              line: opacity(text(rows)),
+              notice: opacity(text(notice)),
+              rows: `${rows}.children.length`,
+            },
+            async () => await spend(960),
+            `${rows}.textContent.includes('past 95%') && ${notice}.textContent.includes('past 95%')`,
+          )
+          fades(at95, 'line', 'the panel’s line')
+          fades(at95, 'notice', 'the card’s notice')
+          assert(at95.every((frame) => frame.rows === 1))
+          assert.equal(await value(b, bellSays(1)), 'true', 'still one')
+        })
+        // Between recordings: the shot is of the whole page, and leaves it
+        // at its top.
+        if (recorded) await b.shot('notifications-95.png')
+        await cardInView(b)
+        await record('n24-warnings-3', async () => {
+          // 6. 100%, while the budget's next read fails.
+          budgetFails = true
+          await b.script(`window.masonOld = ${rows}.children[0]`)
+          const spent = await film(
+            b,
+            `${view}: 100% is passed, the budget unread`,
+            {
+              old: 'window.masonOld.isConnected ? window.masonOld.getBoundingClientRect().height : 0',
+              fresh: height(
+                `[...${rows}.children].find((e) => e !== window.masonOld)`,
+              ),
+              failed: height(failed),
+            },
+            async () => await spend(1005),
+            `${rows}.children.length === 1 && ${rows}.textContent.includes('is spent') && ${failed}.textContent.includes('The budget could not be read')`,
+          )
+          for (const key of ['old', 'fresh', 'failed'])
+            n14MovesSmoothly(spent, key)
+          assert.equal(await value(b, bellSays(1)), 'true', 'one at the end')
+          assert.equal(
+            await value(b, `${notice}.textContent.includes('past 95%')`),
+            'true',
+            'the kept notice stays',
+          )
+          await closePanel(b)
+          budgetFails = false
+          const retried = await film(
+            b,
+            `${view}: Retry`,
+            { failed: height(failed), notice: opacity(text(notice)) },
+            async () =>
+              await b.script(`${failed}.querySelector('button').click()`),
+            `${height(failed)} === 0 && ${notice}.textContent.includes('is spent')`,
+          )
+          n14MovesSmoothly(retried, 'failed')
+          fades(retried, 'notice', 'the spent notice')
+        })
+
+        // 7. Label, then Project: the thumb slides, the list cross-fades.
+        await b.script(`${block}.scrollIntoView({ block: 'center' })`)
+        await sleep(300)
+        await record('n24-choices', async () => {
+          for (const [choice, first] of [
+            ['Label', 'sweep'],
+            ['Project', 'web'],
+          ] as const) {
+            const frames = await film(
+              b,
+              `${view}: by ${choice}`,
+              {
+                thumb: `new DOMMatrix(getComputedStyle(${block}.querySelector('.m-seg'), '::before').transform).m41`,
+                list: opacity(list),
+                block: height(block),
+                provider,
+              },
+              async () =>
+                await b.script(
+                  `[...${block}.querySelectorAll('.m-seg__opt')].find((e) => e.textContent === '${choice}').click()`,
+                ),
+              `${names}.split('|').includes('${first}')`,
+            )
+            within(frames, 'thumb', 'the thumb')
+            fades(frames, 'list', `the list by ${choice}`)
+            for (const key of ['block', 'provider'])
+              n14MovesSmoothly(frames, key)
+            assert.equal(
+              await value(
+                b,
+                `${block}.textContent.includes('Something with several labels counts under each.')`,
+              ),
+              String(choice === 'Label'),
+            )
+          }
+        })
+        assert.equal(
+          await value(b, 'window.masonSamePage'),
+          'true',
+          'never reloaded',
+        )
+
+        // 8. The before shot's month, both looks, and text at twice its size.
+        await spend(850)
+        await b.open('/cloud')
+        await holds(
+          b,
+          `${card} != null && ${notice}?.textContent.includes('$850.00 of the $1000 budget, past 80%') && ${names}.includes('nightly-sweep')`,
+          'the card at 85%',
+        )
+        for (const look of ['dark', 'light']) {
+          await b.script(`document.documentElement.dataset.theme = '${look}'`)
+          assert.equal(await value(b, fits), 'true', `${view}, ${look}`)
+          const shows = path.join(root, `n24-${view}-${look}.png`)
+          await cardInView(b)
+          await b.shot(path.relative(artifacts!, shows))
+        }
+        await b.shot(
+          view === 'wide' ? 'budget-card-after.png' : 'budget-card-narrow.png',
+        )
+        // Every option is whole in its track at the page's own text size.
+        assert.equal(
+          await value(
+            b,
+            `(() => { const e = ${block}.querySelector('.m-seg'); return e.scrollWidth <= e.clientWidth })()`,
+          ),
+          'true',
+          `${view}: the slider fits`,
+        )
+        await b.script("document.documentElement.style.fontSize = '200%'")
+        await sleep(600)
+        assert.equal(await value(b, fits), 'true', `${view} at 200%`)
+        await b.shot(
+          path.relative(artifacts!, path.join(root, `n24-${view}-200.png`)),
+        )
+        await b.close()
+      }
+      joinRecordings(
+        ['n24-warnings-1', 'n24-warnings-2', 'n24-warnings-3'],
+        'warnings-motion.mp4',
+      )
+      keepRecording('n24-sheet', 'pool-sheet-motion.mp4')
+      joinRecordings(['n24-block', 'n24-choices'], 'spend-by-motion.mp4')
+    } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
 
   it('N19 the VMs tab: every VM and its cost for an admin, a manager’s own, a row growing in, turning to Removing and collapsing, and no tab for a tester', async () => {
     const rig = await testerRig(path.join(root, 'n19'))

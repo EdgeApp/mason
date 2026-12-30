@@ -6591,12 +6591,15 @@ browsers. A master before `byAccount` leaves the field out.
 
 The Cloud page starts with `$<spent> of $<monthly> this month` over a bar,
 with what is left or over the budget and, while a reservation is held,
-`$<pending> held for new machines`. Under it each cloud account and VM host
-is a card: its pools, Add a pool, and `Cloud spend this month` with a button
-for each category, which opens its items. A VM host's card says it has no
-cloud spend. An `aws` account has no pools, and its spend shows when it has
-some this month or Device Farm uses it. A removed account keeps a card while
-it has a pool or spend, as `<id> (removed)`.
+`$<pending> held for new machines`. An administrator sees `Who spent it this
+month` there: the eight largest keys, labels or projects of [the spend
+answer](#the-reaper-and-spend), and the rest as one line. Under it each
+cloud account and VM host is a card: its pools, Add a pool, and `Cloud spend
+this month` with a button for each category, which opens its items. A VM
+host's card says it has no cloud spend. An `aws` account has no pools, and
+its spend shows when it has some this month or Device Farm uses it. A
+removed account keeps a card while it has a pool or spend, as `<id>
+(removed)`.
 
 ```ts
 import type { CloudBudget } from "@mason/api";

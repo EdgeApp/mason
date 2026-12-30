@@ -1,6 +1,6 @@
-// The Cloud page's cards: the monthly budget and its notice, then one per
-// provider (poolProviders.tsx) with its pools, machines made on demand for a
-// node type. Each pool lists its machines, and one that serves tests links
+// The Cloud page's cards: the monthly budget, its notice and who spent it
+// (spendByCaller.tsx), then one per provider (poolProviders.tsx) with its
+// pools, machines made on demand for a node type. Each pool lists its machines, and one that serves tests links
 // to its test VMs. Add a pool on an account or a VM host and Edit are a large
 // sheet (Machine; Capacity and retirement), NoMac's variant without
 // region, size and image, a host's with its vCPUs, memory and storage
@@ -133,6 +133,7 @@ import {
   type PoolTarget,
   type Provider,
 } from './poolProviders.js'
+import { SpendByCaller, useSpendByCaller } from './spendByCaller.js'
 import {
   BrowserSetRows,
   browsers,
@@ -1321,6 +1322,7 @@ function BudgetSection({ read }: { read: Resource<CloudBudget> }): JSX.Element {
     lastLevel.current = { level }
     if (last != null && last.level !== level) reload()
   }, [known, pending, level, reload])
+  const callers = useSpendByCaller(read)
   const money = read.data
   const state = readState(read)
   return (
@@ -1349,6 +1351,7 @@ function BudgetSection({ read }: { read: Resource<CloudBudget> }): JSX.Element {
                   </Resize>
                 )}
               </Reveal>
+              <SpendByCaller budget={money} read={callers} />
             </div>
           )}
         </div>

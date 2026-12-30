@@ -21,6 +21,8 @@ export interface Resource<T> {
   loading: boolean
   /** Loads it again now. */
   reload: () => void
+  /** It has been loaded again since its first load began. */
+  restarted: boolean
 }
 
 export interface ResourceOptions {
@@ -131,5 +133,6 @@ export function useResource<T>(
     error: state.error,
     loading: state.loading,
     reload,
+    restarted: generation > 0,
   }
 }

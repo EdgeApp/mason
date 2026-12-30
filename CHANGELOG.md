@@ -39,6 +39,7 @@
 - changed: `mason machine spend` and `GET /api/v2/test-machines/spend` count everything the cloud budget pays for: test machines, their snapshots (for whoever took them), test Spaces, Device Farm sessions and pool machines, which go to `pools` or, by project, to the projects whose stages ran on them. `total` grows accordingly. Rows are sorted by dollars, the largest first (EdgeApp/mason#98).
 - added: `mason machine spend --by label` (`by=label`). A charge with several labels is in each label's row and once in the total; one with none is under `none` (EdgeApp/mason#98).
 - added: The spend answer names the person and key of its eight largest rows by key (`name`), takes `limit` to sum the smaller rows as `more`, and lists the kinds whose spend could not be read as `unread`, which the command prints as `Not read: …` (EdgeApp/mason#98).
+- added: The Cloud page's Monthly budget card shows administrators who spent the month's budget: the eight largest keys, labels or projects, and the rest as one line (EdgeApp/mason#98).
 
 ## 2.17.0 (2026-12-30)
 

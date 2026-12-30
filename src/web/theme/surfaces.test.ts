@@ -74,6 +74,7 @@ const FILES = [
   'shell.css',
   'catalog.css',
   'admin.css',
+  'admin-nodes.css',
   'admin-settings.css',
   'run.css',
   'test-devices.css',
@@ -1119,6 +1120,81 @@ describe('The Devices tab’s table and cards', () => {
     assert.equal(
       value('.m-testdevices__chips', 'border-bottom'),
       '1px solid var(--m-border-subtle)',
+    )
+  })
+})
+
+describe('Stale content', () => {
+  it('U10 dims and comes back over the same time, on its children’s own boxes', () => {
+    // `display: contents` has no box a compositor could fade.
+    assert.equal(value('.m-stale', 'display'), 'contents')
+    assert.equal(value('.m-stale', 'transition'), undefined)
+    assert.equal(
+      value('.m-stale > *', 'transition'),
+      'opacity var(--m-dur-fast)',
+    )
+    assert.equal(value('.m-stale[data-stale] > *', 'opacity'), '0.55')
+    assert.equal(value('.m-stale[data-stale] > *', 'transition'), undefined)
+  })
+})
+
+describe('Who spent it, on the budget card', () => {
+  const block = '.m-nodes__callers'
+  const NARROW = '@container main (max-width: 37.49rem)'
+
+  it('U10 eases its slider’s thumb to its end, and leaves the shared thumb’s curve', () => {
+    const thumb = `${block} .m-seg[data-thumb]::before`
+    assert.equal(value(thumb, 'transition-duration'), 'var(--m-dur-fast)')
+    assert.equal(
+      value(thumb, 'transition-timing-function'),
+      'var(--m-ease-stiff)',
+    )
+    const shared = 'var(--m-dur-slow) var(--m-ease-snappy)'
+    assert.equal(
+      value('.m-seg[data-thumb]::before', 'transition'),
+      `transform ${shared}, width ${shared}, height ${shared}`,
+    )
+  })
+
+  it('U10 fills a narrow panel with the slider, which scrolls inside itself when its text is too large', () => {
+    const track = `${block} .m-seg`
+    assert.equal(declared(track, 'width', NARROW), '100%')
+    assert.equal(declared(track, 'overflow-x', NARROW), 'auto')
+    const option = `${block} .m-seg__opt`
+    assert.equal(declared(option, 'flex', NARROW), '1 0 auto')
+    assert.equal(declared(option, 'padding', NARROW), '0 var(--m-space-2)')
+    assert.equal(
+      declared(`${option}:focus-visible`, 'outline-offset', NARROW),
+      '-2px',
+    )
+    assert.equal(value(track, 'width'), undefined)
+  })
+
+  it('U10 takes the gap above each part of the answer inside its collapsing area', () => {
+    const inside = `${block} > .m-stale > .m-stack >`
+    assert.equal(
+      declared(`${inside} :is(.m-grow, .m-resize)`, 'margin-top'),
+      'calc(-1 * var(--m-gap))',
+    )
+    assert.equal(
+      declared(
+        `${inside} .m-grow > .m-grow__clip > .m-grow__pad`,
+        'padding-top',
+      ),
+      'var(--m-gap)',
+    )
+    assert.equal(
+      declared('.m-nodes__spend .m-swap:not(:empty)', 'padding-top'),
+      'var(--m-gap)',
+    )
+  })
+
+  it('U10 takes a leaving line’s height away with the list’s, under Reduce Motion, while it fades', () => {
+    const line = `${block} > .m-stale > .m-stack > .m-grow[data-leaving]`
+    assert.equal(declared(line, 'grid-template-rows', REDUCED), '0fr')
+    assert.equal(
+      declared(`${line} > .m-grow__clip`, 'overflow', REDUCED),
+      'visible',
     )
   })
 })

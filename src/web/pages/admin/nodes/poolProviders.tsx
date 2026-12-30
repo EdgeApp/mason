@@ -225,8 +225,12 @@ export interface OpenSpend {
   category: SpendCategory
 }
 
-/** What makes up a type: names and dollars, the largest first, then the rest as one. */
-function SpendDetails({ spend }: { spend: CategorySpend }): JSX.Element {
+/** What makes up a type, or who spent it: names and dollars, the largest first, then the rest as one. */
+export function SpendDetails({
+  spend,
+}: {
+  spend: Pick<CategorySpend, 'items' | 'more'>
+}): JSX.Element {
   return (
     <ul className="m-nodes__details">
       {spend.items.map((item, index) => (
