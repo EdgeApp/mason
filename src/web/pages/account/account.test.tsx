@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 import { resetAppearance } from '../../hooks/useAppearance.js'
 import { APPEARANCE_KEY } from '../../theme/theme-boot.js'
 import { recording, sent, text } from '../../test/projects.js'
-import { ACCOUNT, never, openAccount } from '../../test/people.js'
+import {
+  ACCOUNT,
+  accountFixture,
+  never,
+  openAccount,
+} from '../../test/people.js'
 import { until } from '../../test/render.js'
 
 afterEach(() => cleanup())
@@ -35,7 +40,7 @@ describe('Your account', () => {
     openAccount()
     await screen.findByRole('heading', { level: 1, name: 'Your account' })
     screen.getByText(
-      'Your name and email addresses, how you sign in, and how Mason looks.',
+      'Your name and email addresses, how you sign in, how Mason looks and what it tells you.',
     )
     const form = await profile()
     assert.equal(
@@ -87,9 +92,9 @@ describe('Your account', () => {
     type(within(sheet).getByLabelText('Email address'), 'me@example.test')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Add' }))
     await until(() => screen.queryByRole('dialog') == null, 'added')
-    within(
+    await within(
       form.querySelector<HTMLElement>('li[data-email="me@example.test"]')!,
-    ).getByText('Unconfirmed')
+    ).findByText('Unconfirmed')
     within(form).getByText('3 changes to save')
     fireEvent.click(within(form).getByRole('button', { name: 'Save' }))
     const alert = await screen.findByRole('alertdialog', {
@@ -243,7 +248,8 @@ describe('Your account', () => {
 
   it('is read-only on a host that cannot reach its master', async () => {
     openAccount({ editable: false, role: 'tester' }, 'host', 'tester')
-    await screen.findByText('Your account is read-only here')
+    const banner = await screen.findByText('Your account is read-only here')
+    assert(banner.closest('.m-page > .m-grow[data-open]') != null)
     screen.getByText(
       'The host cannot reach the master right now, so your account cannot be changed. Try again shortly.',
     )
@@ -313,5 +319,71 @@ describe('Your account', () => {
     })
     fireEvent.click(button('Retry'))
     await screen.findByText('No email addresses.')
+  })
+
+  it('U17 swaps Sign-in’s skeleton for its text, and its buttons as one group, keeping the focus on Sign out', async () => {
+    let answer: () => void = () => undefined
+    openAccount({}, 'master', 'admin', {
+      [ACCOUNT]: async () => {
+        await new Promise<void>((resolve) => {
+          answer = resolve
+        })
+        return Response.json(accountFixture())
+      },
+    })
+    await screen.findByRole('status', { name: 'Loading your sign-in' })
+    const card = screen.getByRole('region', { name: 'Sign-in' })
+    const swap = (): Element => card.querySelector('.m-resize > .m-swap')!
+    const buttons = (): Element => card.querySelector('.m-resize > .m-row')!
+    const [loading, alone] = [swap(), buttons()]
+    button('Sign out').focus()
+    answer()
+    await screen.findByText(
+      'Password set. Changing it ends your other sessions.',
+    )
+    assert.notEqual(swap(), loading)
+    assert.notEqual(buttons(), alone)
+    assert.deepEqual([...buttons().querySelectorAll('button')].map(text), [
+      'Change password',
+      'Sign out',
+    ])
+    assert.equal(document.activeElement, button('Sign out'))
+  })
+
+  it('U17 swaps the saved form for the old one under a confirm that is outside the swap, and grows a failure in', async () => {
+    const app = openAccount({}, 'master', 'admin', {
+      [PUT]: { status: 409, body: { error: 'Taken' } },
+    })
+    const form = await profile()
+    const save = async (): Promise<HTMLElement> => {
+      fireEvent.click(within(form).getByRole('button', { name: 'Save' }))
+      const alert = await screen.findByRole('alertdialog')
+      // Drawn in the swap it would vanish with the old form, mid-exit.
+      assert.equal(alert.closest('.m-swap'), null)
+      fireEvent.click(within(alert).getByRole('button', { name: 'Save' }))
+      return alert
+    }
+    const count = (): Element =>
+      form.querySelector('.m-account__count > .m-swap')!
+    const unchanged = count()
+    type(within(form).getByLabelText('Full name'), 'Paul P.')
+    assert.equal(text(count()), '1 change to save')
+    assert.notEqual(count(), unchanged)
+    const swap = form.closest('.m-swap')
+    await save()
+    const failure = await within(form).findByText('Taken')
+    // With the reach its focus ring needs, as a save that fails focuses it.
+    assert(failure.closest('form > .m-grow--reach[data-open]') != null)
+    assert.equal(form.closest('.m-swap'), swap, 'the same form')
+    app.node.set(PUT, {})
+    app.node.set(ACCOUNT, accountFixture({ name: 'Paul P.' }))
+    await save()
+    await until(() => !form.isConnected, 'the saved form')
+    const saved = await profile()
+    assert.equal(
+      (within(saved).getByLabelText('Full name') as HTMLInputElement).value,
+      'Paul P.',
+    )
+    assert.equal(within(saved).queryByText('Taken'), null)
   })
 })

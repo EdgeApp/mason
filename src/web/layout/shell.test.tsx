@@ -16,7 +16,9 @@ import {
   where,
   type Harness,
 } from '../test/render.js'
+import { FakePushBrowser, FakePushMaster, KEY } from '../test/push.js'
 import { overviewFixture, runsFixture } from '../test/projects.js'
+import { PUSH_STORE } from '../push/pushClient.js'
 import { APPEARANCE_KEY } from '../theme/theme-boot.js'
 import { glyph } from '../ui/icons.js'
 import { opensPalette } from './AppShell.js'
@@ -935,6 +937,38 @@ describe('The account menu', () => {
     await until(() => app.left.length > 0, 'the sign-out')
     assert(app.node.requests.includes('DELETE /api/v2/session'))
     assert.deepEqual(app.left, ['/auth/login?signed_out=1'])
+  })
+
+  it('U17 signs out from the menu after ending this browser’s pop-ups', async () => {
+    const browser = new FakePushBrowser().install()
+    try {
+      const master = new FakePushMaster()
+      const app = renderApp({
+        path: '/projects',
+        replies: shellReplies('admin', 'master', {
+          ...master.replies,
+          'DELETE /api/v2/session': () => {
+            browser.calls.push('sign out')
+            return Response.json(null)
+          },
+        }),
+      })
+      await page('Projects & apps')
+      browser.subscription = browser.subscribed(KEY)
+      localStorage.setItem(PUSH_STORE, '{"accountId":1,"publicKey":"k"}')
+      await act(async () =>
+        screen.getByRole('button', { name: 'Your account' }).click(),
+      )
+      await act(async () =>
+        screen.getByRole('menuitem', { name: 'Sign out' }).click(),
+      )
+      await until(() => app.left.length > 0, 'the sign-out')
+      assert.deepEqual(browser.calls, ['unsubscribe', 'sign out'])
+      assert.equal(localStorage.getItem(PUSH_STORE), null)
+      assert.deepEqual(app.left, ['/sign-in?signed_out=1'])
+    } finally {
+      browser.restore()
+    }
   })
 
   it('still leaves when the node cannot end the session', async () => {

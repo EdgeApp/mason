@@ -3,10 +3,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import { FLOW_META, type SignInFlow } from '../shared/api/index.js'
+import { PUSH_WORKER_PATH } from '../shared/api/push.js'
 import type { Permission, Role } from '../shared/permissions.js'
 import { roleCan } from '../master/permissions.js'
 import {
   masterContentSecurityPolicy,
+  pushWorkerContentSecurityPolicy,
   shellContentSecurityPolicy,
 } from './csp.js'
 
@@ -25,6 +27,9 @@ const types: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
 }
+
+/** The pop-ups' service worker, which `pushWorkerRoute` alone serves. */
+const PUSH_WORKER = 'push-worker.js'
 
 /** esbuild's `[name]-[hash]` file names, which never change content. */
 const hashed = /-[A-Z0-9]{8}\.(js|css)$/
@@ -94,6 +99,7 @@ export function webAppRoutes(options: { dir?: string } = {}): express.Router {
     const file = path.join(dir, name)
     if (
       type == null ||
+      name === PUSH_WORKER ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ||
       !existsSync(file)
     ) {
@@ -110,6 +116,29 @@ export function webAppRoutes(options: { dir?: string } = {}): express.Router {
   })
   router.get(['/_web', '/_web/{*path}'], (_req, res) => {
     sendShell(res, { dir })
+  })
+  return router
+}
+
+/**
+ * Serves the pop-ups' service worker, on the master alone: revalidated at
+ * each registration, and under a policy that leaves it the pop-up's icon.
+ */
+export function pushWorkerRoute(
+  options: { dir?: string } = {},
+): express.Router {
+  const file = path.join(options.dir ?? webBundlesDir, PUSH_WORKER)
+  const router = express.Router()
+  router.get(PUSH_WORKER_PATH, (_req, res) => {
+    if (!existsSync(file)) {
+      res.status(404).send('Not found')
+      return
+    }
+    res.set({
+      'Cache-Control': 'no-cache',
+      'Content-Security-Policy': pushWorkerContentSecurityPolicy,
+    })
+    res.type(types['.js']!).sendFile(file, { dotfiles: 'allow' })
   })
   return router
 }

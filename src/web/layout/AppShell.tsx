@@ -24,6 +24,7 @@ import { useResource } from '../hooks/useResource.js'
 import { useLiveState, useLiveStatus } from '../live/LiveProvider.js'
 import { navFor } from '../profile/navigation.js'
 import { useProfile } from '../profile/NodeProfile.js'
+import { renew } from '../push/pushClient.js'
 import { PAGE_TITLE_ID } from '../ui/PageHeader.js'
 import { Skeleton, SkeletonText } from '../ui/Skeleton.js'
 import { BareShell } from './BareShell.js'
@@ -122,7 +123,12 @@ export function AppShell(): JSX.Element {
 
 /** The frame once the viewer is known. */
 function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
+  const client = useApi()
   const profile = useProfile()
+  // This browser's pop-ups, if they are on, are renewed once per load.
+  useEffect(() => {
+    if (profile.role === 'master') void renew(client, session)
+  }, [client, profile.role, session])
   const read = useResource(STATUS_PATH, asStatusInfo)
   const live = useLiveStatus()
   // While /live is down (a host refuses it while its master is unreachable)

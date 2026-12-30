@@ -4,10 +4,12 @@ import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { subscriptionId } from './subscriptions.js'
 import type { Stream } from '../../link/link.js'
+import { pinnedFetch } from '../../node/pinnedFetch.js'
 import {
   asPushKey,
   PUSH_PATH,
   PUSH_SUBSCRIPTION_PATH,
+  PUSH_WORKER_PATH,
 } from '../../shared/api/push.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakePushService } from '../../test/fakePushService.js'
@@ -57,6 +59,18 @@ describe('The push routes', function () {
       .all()
       .map((row) => Number(row.account_id))
   const BAD = 'https://fcm.googleapis.com/secret-path'
+
+  it('U18 serves the pop-ups’ worker to a browser signed out, as its own check for a new one may be', async () => {
+    const web = c.master.web!
+    const reply = await pinnedFetch(
+      web.url.replace(/\/\/[^:]+:/, '//127.0.0.1:') + PUSH_WORKER_PATH,
+      {},
+      web.certificate?.pin,
+    )
+    assert.equal(reply.status, 200)
+    assert.match(reply.headers.get('content-type') ?? '', /^text\/javascript/)
+    assert.equal(reply.headers.get('cache-control'), 'no-cache')
+  })
 
   it('U12 two first requests at once are answered one key, whose private half no answer has', async () => {
     const replies = await Promise.all(

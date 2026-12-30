@@ -42,30 +42,36 @@ export function safeReturn(value: string | null | undefined): string {
   return value
 }
 
+/** The page with the monthly cloud budget, which its pop-ups open. */
+export const BUDGET_PATH = '/cloud'
+
+/** Where the master sends a browser back to after signing in. */
+const MASTER_RETURNS: readonly string[] = [
+  '/cli/login',
+  '/device-ticket',
+  BUDGET_PATH,
+]
+
 /**
  * Where the master's sign-in returns to: the CLI sign-in page, which a
- * person opens from `mason login` and must come back to, and
- * `/device-ticket`, which goes on to the worker a person opened; anywhere
- * else the master opens at its home, `/`. The path may carry the app's
- * `/_web` prefix.
+ * person opens from `mason login` and must come back to, `/device-ticket`,
+ * which goes on to the worker a person opened, and the budget's page, which
+ * a pop-up opens long after the session it was turned on in; anywhere else
+ * the master opens at its home, `/`. The path may carry the app's `/_web`
+ * prefix.
  */
 export function masterReturn(value: string | null | undefined): string {
   const target = safeReturn(value)
   const pathname = target.split(/[?#]/)[0]!.replace(/^\/_web(?=\/)/, '')
-  return pathname === '/cli/login' || pathname === '/device-ticket'
-    ? target
-    : '/'
+  return MASTER_RETURNS.includes(pathname) ? target : '/'
 }
 
-/** Where the master sends a signed-out viewer from `from`: sign-in, coming back to the CLI sign-in page or a device ticket. */
+/** Where the master sends a signed-out viewer from `from`: sign-in, coming back to the pages `masterReturn` keeps. */
 export function masterSignIn(from: string): string {
   return masterReturn(from) === '/'
     ? '/sign-in'
     : `/sign-in?return=${encodeURIComponent(from)}`
 }
-
-/** The page with the monthly cloud budget, which its pop-ups open. */
-export const BUDGET_PATH = '/cloud'
 
 /** A run's page. */
 export const runHref = (id: string): string => `/runs/${encodeURIComponent(id)}`

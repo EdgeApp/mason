@@ -10,14 +10,17 @@ import { hostApp } from '../host/web.js'
 import {
   contentSecurityPolicy,
   masterContentSecurityPolicy,
+  pushWorkerContentSecurityPolicy,
   shellContentSecurityPolicy,
 } from './csp.js'
+import { PUSH_WORKER_PATH } from '../shared/api/push.js'
 import { nodeWebApp } from './webApp.js'
 import { assertShell } from '../test/webShell.js'
 import {
   pageFallback,
   pageRoutes,
   PAGE_ROUTES,
+  pushWorkerRoute,
   sendShell,
   WEB_ASSETS,
   webAppRoutes,
@@ -150,6 +153,8 @@ describe('The React app on a node', () => {
       'missing-AAAAAAAA.js',
       '.hidden.js',
       'notes.txt',
+      // The pop-ups' worker has its own address, on the master alone.
+      'push-worker.js',
       '..%2Fbundles%2Findex.html',
     ])
       assert.equal(
@@ -199,6 +204,43 @@ describe('The React app on a node', () => {
       message: "$' $` $& $$ here",
     })
     assert.equal(patterns.text.match(/<div id="root">/g)?.length, 1)
+  })
+
+  it('U18 serves the pop-ups’ worker on the master alone, revalidated, under a policy of its icon', async () => {
+    const app = express()
+    app.use(pushWorkerRoute())
+    const { origin, server } = await serve(app)
+    servers.push(server)
+    const reply = await fetch(origin + PUSH_WORKER_PATH)
+    assert.equal(reply.status, 200)
+    assert.match(reply.headers.get('content-type') ?? '', /^text\/javascript/)
+    assert.equal(reply.headers.get('cache-control'), 'no-cache')
+    assert.equal(
+      reply.headers.get('content-security-policy'),
+      pushWorkerContentSecurityPolicy,
+    )
+    assert.equal(
+      pushWorkerContentSecurityPolicy,
+      "default-src 'none'; img-src 'self'",
+    )
+    // One classic script: a module would need `type: 'module'`, which Firefox lacks.
+    assert.doesNotMatch(await reply.text(), /\b(import|export)\b[ {*]/)
+    for (const route of [PUSH_WORKER_PATH, `${WEB_ASSETS}/push-worker.js`])
+      assert.equal(
+        (await fetch(waitingHost + route, { redirect: 'manual' })).ok,
+        false,
+        `the host answers ${route}`,
+      )
+    const empty = mkdtempSync(
+      path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'web-'),
+    )
+    try {
+      const bare = await serve(express().use(pushWorkerRoute({ dir: empty })))
+      servers.push(bare.server)
+      assert.equal((await fetch(bare.origin + PUSH_WORKER_PATH)).status, 404)
+    } finally {
+      rmSync(empty, { recursive: true, force: true })
+    }
   })
 
   it('says so when the app is not built', async () => {

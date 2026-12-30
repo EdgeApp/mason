@@ -1,5 +1,6 @@
 import type express from 'express'
 import { nodeWebApp, type WebAppContext } from '../node/webApp.js'
+import { pushWorkerRoute } from '../node/webRoutes.js'
 import { accountsApi } from './accountsApi.js'
 import { authenticate, masterApi } from './api.js'
 import { backupApi } from './backupApi.js'
@@ -120,6 +121,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   )
   // Before masterApi, whose /api/v2 catch-all takes API keys and larger bodies.
   app.use(pushApi(master))
+  app.use(pushWorkerRoute())
   app.use(backupApi(master))
   app.use(cloudHostsApi(master))
   app.use(vmHostsApi(master))

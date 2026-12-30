@@ -765,7 +765,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 }
 
 /* Inline-edit row while editing: one block, actions in its own footer. */
-.m-editblock { display: grid; gap: var(--m-space-4); padding: var(--m-space-5) var(--m-space-6); background: var(--m-surface-selected); box-shadow: inset 3px 0 0 var(--m-accent); border-top: 1px solid var(--m-border-subtle); }
+.m-editblock { display: flex; flex-direction: column; --m-gap: var(--m-space-4); gap: var(--m-gap); padding: var(--m-space-5) var(--m-space-6); background: var(--m-surface-selected); box-shadow: inset 3px 0 0 var(--m-accent); border-top: 1px solid var(--m-border-subtle); }
 .m-editblock__fields { display: grid; gap: var(--m-space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
 .m-editblock__foot { display: flex; gap: var(--m-space-3); justify-content: flex-end; flex-wrap: wrap; }
 
@@ -933,12 +933,12 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-table .m-growrow > td { transition: padding var(--m-dur-base) var(--m-ease-gentle), border-bottom-width var(--m-dur-base) var(--m-ease-gentle); }
 .m-table .m-growrow:last-child > td { border-bottom: 0 solid var(--m-border-subtle); }
 .m-table .m-growrow:not([data-open]) > td { padding-top: 0; padding-bottom: 0; border-bottom-width: 0; }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child { margin: 0; }
-:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-editblock, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow { margin-top: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-editblock, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow > .m-grow__clip > .m-grow__pad { padding-top: var(--m-gap); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-editblock, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child { margin-top: 0; margin-bottom: calc(-1 * var(--m-gap)); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-editblock, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:first-child > .m-grow__clip > .m-grow__pad { padding-top: 0; padding-bottom: var(--m-gap); }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-editblock, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child { margin: 0; }
+:is(.m-stack, .m-swap, .m-form, .m-fieldset, .m-field, .m-page, .m-page__heading, .m-approval, .m-editblock, .m-howto > li > div, .m-testdevices__card, .m-testdevices__text) > .m-grow:only-child > .m-grow__clip > .m-grow__pad { padding: 0; }
 /* A form section's grid with Reveals between its fields: each is a row of its
    own, and the row gap goes with the children, so a closed one leaves none.
    The fields after it fill the end of the row it follows, unless a note

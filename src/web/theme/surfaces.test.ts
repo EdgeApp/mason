@@ -528,6 +528,7 @@ const GAP_PARENTS = [
   '.m-page',
   '.m-page__heading',
   '.m-approval',
+  '.m-editblock',
   '.m-howto > li > div',
   '.m-testdevices__card',
   '.m-testdevices__text',
@@ -1135,6 +1136,125 @@ describe('Stale content', () => {
     )
     assert.equal(value('.m-stale[data-stale] > *', 'opacity'), '0.55')
     assert.equal(value('.m-stale[data-stale] > *', 'transition'), undefined)
+  })
+})
+
+describe('Sign-in, on Your account', () => {
+  it('U17 lets the old text fade out past a box that has nothing to say, under Reduce Motion', () => {
+    const box = '.m-account__signin > .m-resize:first-child'
+    const css = readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'admin-people.css'),
+      'utf8',
+    )
+    const rule = parseRules(css).find(
+      ({ media, selectors }) =>
+        media === REDUCED && selectors.includes(`${box}:has(> .m-swap:empty)`),
+    )
+    assert.equal(rule?.declarations.get('overflow'), 'visible')
+  })
+})
+
+describe('A row and its edit block, on People', () => {
+  const rules = parseRules(
+    readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'admin-people.css'),
+      'utf8',
+    ),
+  )
+  const say = (
+    selector: string,
+    property: string,
+    media = '',
+  ): string | undefined =>
+    rules
+      .filter((rule) => rule.media === media)
+      .filter((rule) => rule.selectors.includes(selector))
+      .map((rule) => rule.declarations.get(property))
+      .findLast((found) => found != null)
+  const STACKED = '@container table (max-width: 51.99rem)'
+  const PHONE = '@container table (max-width: 29.99rem)'
+  const eased = 'var(--m-dur-base) var(--m-ease-gentle)'
+
+  it('U17 clips the rows without a scroll container, so no column is narrower than its words and a field’s focus moves nothing', () => {
+    const clip = '> td > .m-grow > .m-grow__clip'
+    assert.equal(say(`.m-people .m-growrow ${clip}`, 'overflow'), 'clip')
+    assert.equal(say(`.m-people__editrow ${clip}`, 'margin'), '0')
+  })
+
+  it('U17 changes places under Reduce Motion as with motion on', () => {
+    // The setting takes the shared duration to 0; this table keeps its own.
+    assert.equal(say('.m-people .m-growrow', '--m-dur-base', REDUCED), '220ms')
+    const grow = '.m-people .m-growrow > td > .m-grow'
+    assert.equal(
+      say(grow, 'transition', REDUCED),
+      `grid-template-rows ${eased}`,
+    )
+    assert.equal(
+      say(`${grow}[data-leaving]`, 'grid-template-rows', REDUCED),
+      '0fr',
+    )
+  })
+
+  it('U17 keeps a stacked row’s cells as wide as the card, so a long address ends in an ellipsis', () => {
+    assert.equal(
+      say(
+        '.m-people .m-growrow > td > .m-grow',
+        'grid-template-columns',
+        STACKED,
+      ),
+      'minmax(0, 1fr)',
+    )
+    // As a table its columns are as wide as their words.
+    assert.equal(
+      say('.m-people .m-growrow > td > .m-grow', 'grid-template-columns'),
+      undefined,
+    )
+    assert.equal(value('.m-truncate', 'text-overflow'), 'ellipsis')
+  })
+
+  it('U17 eases no divider as a role or a search changes the list as one, and keeps the old list in the card under Reduce Motion', () => {
+    for (const part of ['.m-growrow', '.m-growrow > td'])
+      assert.equal(
+        say(`.m-people > tbody[data-whole] > ${part}`, 'transition'),
+        'none',
+      )
+    assert.equal(
+      say(
+        '.m-people__card > .m-resize:has(> [data-ghost])',
+        'overflow',
+        REDUCED,
+      ),
+      'clip',
+    )
+  })
+
+  it('U17 closes a stacked row’s space and its labels with it', () => {
+    const closed = '.m-people .m-growrow:not([data-open])'
+    for (const property of [
+      'row-gap',
+      'padding-top',
+      'padding-bottom',
+      'border-top-width',
+    ])
+      assert.equal(say(closed, property, STACKED), '0', property)
+    const label = `${closed} > td[data-label]::before`
+    assert.equal(say(label, 'height', STACKED), '0')
+    assert.equal(say(label, 'margin-bottom', STACKED), '0')
+  })
+
+  it('U17 gives “Nothing changed yet” a line of its own on a phone, which closes with its gap', () => {
+    const text = '.m-people__nochange'
+    assert.equal(say(text, 'flex', PHONE), '0 0 100%')
+    assert.equal(say(`${text}--out`, 'height', PHONE), '0')
+    assert.equal(
+      say(
+        '.m-people .m-editblock__foot:has(> .m-people__nochange--out)',
+        'margin-top',
+        PHONE,
+      ),
+      'calc(-1 * var(--m-space-3))',
+    )
+    assert.equal(value('.m-editblock__foot', 'gap'), 'var(--m-space-3)')
   })
 })
 

@@ -496,6 +496,12 @@ pages and the callback, and the master calls the provider's token endpoint.
 A provider signs someone in when it confirms an email address that a person
 on the People page has.
 
+The same certificate is what lets a browser show the master's cloud budget
+warnings as pop-ups of the operating system, which managers and administrators
+turn on under **Pop-up notifications** in Your account. Give it to the master
+with `--web-cert <file> --web-key <file>`. Clicking past the browser's warning
+is not enough.
+
 Someone added on the People page without a provider can be sent an
 invitation link instead (**Invite**, or **Make an invitation link** when
 adding them). Mason sends no email: copy the link to them. It opens on the

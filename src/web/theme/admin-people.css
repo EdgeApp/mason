@@ -24,7 +24,9 @@
   padding: 0;
   list-style: none;
 }
-.m-people__email {
+/* A read-only line is its own row; an edited one's is inside its Reveal. */
+.m-people__email,
+.m-people__line {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -34,9 +36,31 @@
 .m-people__address {
   min-width: 0;
   overflow-wrap: anywhere;
+  text-decoration: line-through transparent;
+  transition:
+    color var(--m-dur-fast) var(--m-ease-stiff),
+    text-decoration-color var(--m-dur-fast) var(--m-ease-stiff);
+}
+/* Lines that grow in and out: each one's space is inside its Reveal, the
+   first's included, which the list takes back above. */
+.m-people__emails--reveal {
+  gap: 0;
+  margin-top: calc(-1 * var(--m-space-2));
+}
+.m-people__emails--reveal > .m-people__email {
+  display: block;
+}
+.m-people__emails--reveal > li > .m-grow > .m-grow__clip > .m-grow__pad {
+  padding-top: var(--m-space-2);
+}
+/* The tags and buttons take the rest of the line, so old ones that fade out
+   over new, narrower ones keep their own width. */
+.m-people__line > .m-resize {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .m-people__email--removed .m-people__address {
-  text-decoration: line-through;
+  text-decoration-color: currentcolor;
   color: var(--m-text-tertiary);
 }
 .m-people__email--added .m-people__address {
@@ -55,16 +79,100 @@
   align-items: flex-start;
 }
 
-/* The edit block fills its row; a stacked table gives it the card's width. */
-.m-people__editcell {
-  padding: 0;
+/* The rows' Reveals clip without being scroll containers: a column is then
+   never narrower than its words, and an edit block's first field takes the
+   focus while the block is still closed without scrolling it. */
+.m-people .m-growrow > td > .m-grow > .m-grow__clip {
+  overflow: clip;
 }
+/* The edit block fills its row; a stacked table gives it the card's width.
+   Its own padding holds every focus ring, so its clip has no reach, which
+   would make the table scroll. */
 .m-people__editrow > td {
   padding: 0;
+}
+.m-people__editrow > td > .m-grow > .m-grow__clip {
+  margin: 0;
+  padding: 0;
+}
+/* A row and its edit block change places at once, one closing as the other
+   opens, so what is below moves one way. Reduce Motion keeps this small
+   movement: a row that held its height until it had faded would push the
+   rest down and then let it back. */
+@media (prefers-reduced-motion: reduce) {
+  .m-people .m-growrow {
+    --m-dur-base: 220ms;
+  }
+  .m-people .m-growrow > td > .m-grow {
+    transition: grid-template-rows var(--m-dur-base) var(--m-ease-gentle);
+  }
+  .m-people .m-growrow > td > .m-grow[data-leaving] {
+    grid-template-rows: 0fr;
+  }
+  .m-people .m-growrow > td > .m-grow > .m-grow__clip > .m-grow__pad {
+    animation: none;
+  }
+  .m-people .m-growrow:not([data-open]):has(> td > .m-grow[data-leaving]) > td {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+}
+/* A list a role or a search changed cross-fades as one: a row that stays and
+   is now the first or the last takes its divider's new width at once. */
+.m-people > tbody[data-whole] > .m-growrow,
+.m-people > tbody[data-whole] > .m-growrow > td {
+  transition: none;
+}
+/* The old list, taller than the new, fades out inside the card where the
+   height snaps. */
+@media (prefers-reduced-motion: reduce) {
+  .m-people__card > .m-resize:has(> [data-ghost]) {
+    overflow: clip;
+  }
+}
+/* A stacked row's own space and its cells' labels close with it. */
+@container table (max-width: 51.99rem) {
+  .m-people .m-growrow {
+    transition:
+      padding var(--m-dur-base) var(--m-ease-gentle),
+      row-gap var(--m-dur-base) var(--m-ease-gentle),
+      border-top-width var(--m-dur-base) var(--m-ease-gentle);
+  }
+  .m-people .m-growrow:not([data-open]) {
+    row-gap: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-top-width: 0;
+  }
+  /* A cell is as wide as the card, so a long address ends in an ellipsis. */
+  .m-people .m-growrow > td > .m-grow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .m-people tr:first-child + .m-people__editrow {
+    border-top-width: 0;
+  }
+  .m-people .m-growrow > td[data-label]::before {
+    height: 1lh;
+    overflow: hidden;
+    transition:
+      height var(--m-dur-base) var(--m-ease-gentle),
+      margin-bottom var(--m-dur-base) var(--m-ease-gentle);
+  }
+  .m-people .m-growrow:not([data-open]) > td[data-label]::before {
+    height: 0;
+    margin-bottom: 0;
+  }
 }
 .m-people__nochange {
   margin-right: auto;
   align-self: center;
+  transition:
+    opacity var(--m-dur-fast) var(--m-ease-stiff),
+    visibility var(--m-dur-fast);
+}
+.m-people__nochange--out {
+  opacity: 0;
+  visibility: hidden;
 }
 .m-people__errorrow > td {
   padding-top: 0;
@@ -121,4 +229,53 @@
 /* Row buttons keep their words on one line. */
 .m-people .m-btn {
   white-space: nowrap;
+}
+
+/* Your account: the text beside Save takes the rest of its line. */
+.m-account__count {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* What the Sign-in card says carries the gap under it, so it leaves none
+   when it says nothing. */
+.m-account__signin > .m-resize:first-child {
+  margin-bottom: calc(-1 * var(--m-gap));
+}
+.m-account__signin > .m-resize:first-child > .m-swap:not(:empty) {
+  padding-bottom: var(--m-gap);
+}
+/* With nothing to say its height snaps to none under Reduce Motion: the old
+   text fades out past it rather than being cut off at once. */
+@media (prefers-reduced-motion: reduce) {
+  .m-account__signin > .m-resize:first-child:has(> .m-swap:empty) {
+    overflow: visible;
+  }
+}
+
+/* Your account: a command's option is never broken at its dashes. */
+.m-account__option {
+  white-space: nowrap;
+}
+
+/* On a phone `Nothing changed yet` has a line of its own over Cancel and
+   Save, which fit on one, and closes with that line's gap. */
+@container table (max-width: 29.99rem) {
+  .m-people .m-editblock__foot {
+    transition: margin-top var(--m-dur-base) var(--m-ease-gentle);
+  }
+  .m-people .m-editblock__foot:has(> .m-people__nochange--out) {
+    margin-top: calc(-1 * var(--m-space-3));
+  }
+  .m-people__nochange {
+    flex: 0 0 100%;
+    height: 1lh;
+    overflow: hidden;
+    transition:
+      opacity var(--m-dur-fast) var(--m-ease-stiff),
+      visibility var(--m-dur-fast),
+      height var(--m-dur-base) var(--m-ease-gentle);
+  }
+  .m-people__nochange--out {
+    height: 0;
+  }
 }

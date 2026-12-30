@@ -4,7 +4,7 @@ import { userEvent } from '@testing-library/user-event'
 import { afterEach, describe, it } from 'mocha'
 import { clientParameters } from '../../../auth/passwordProtocol.js'
 import { tryAgainAt } from '../../../shared/format.js'
-import { safeReturn } from '../../../shared/routes.js'
+import { BUDGET_PATH, safeReturn } from '../../../shared/routes.js'
 import { FLOW_META, type SignInFlow } from '../../../shared/api/index.js'
 import { ApiClient, ApiError } from '../../api/client.js'
 import { App } from '../../main.js'
@@ -197,6 +197,23 @@ describe('Sign in', () => {
       'https://mason.example.test/auth/start/teamstation?return=%2F',
     )
     screen.getByText('or with a username or email')
+  })
+
+  it('U17 a provider’s button on the master comes back to the budget’s page, which a pop-up opened', async () => {
+    renderApp({
+      path: `/sign-in?return=${encodeURIComponent(BUDGET_PATH)}`,
+      node: nodeInfo('master', {
+        signIn: { password: true, providers: [{ id: 'gh', name: 'GitHub' }] },
+      }),
+      replies: {},
+    })
+    await heading('Sign in')
+    assert.equal(
+      screen
+        .getByRole('link', { name: 'Sign in with GitHub' })
+        .getAttribute('href'),
+      `/auth/start/gh?return=${encodeURIComponent(BUDGET_PATH)}`,
+    )
   })
 
   it('signs in on the host through its own session, back to the page that sent the browser', async () => {

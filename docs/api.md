@@ -3272,7 +3272,10 @@ export const account: AccountInfo = {
 ### Pop-ups
 
 A manager's or an administrator's browser can subscribe to the master's
-notices, to show them as pop-ups of the operating system. These routes keep
+notices, to show them as pop-ups of the operating system, even with Mason's
+window closed. Each person turns them on for each browser, with **Turn on
+pop-ups** under **Pop-up notifications** in Your account on the master. The
+host has none. These routes keep
 the subscription: the browser's address at its maker's push service, and the
 keys that messages to it are encrypted with.
 
@@ -3336,6 +3339,40 @@ use, or it sends no pop-up; the notice in the web app does not depend on them.
 The master checks the address again at each send, connects only when every
 address the name has is a public one, follows no redirect, and gives a push
 service 5 seconds to connect and 10 in all.
+
+**The certificate.** A browser subscribes only on a page whose certificate it
+trusts; clicking past its warning is not enough. Give the master one its
+browsers trust with `--web-cert` and `--web-key`, for the name they open it by.
+Without one the card says so and has no button.
+
+**The worker.** `GET /push/worker.js` is the service worker that shows a
+pop-up and opens its page when it is clicked. It is public and never cached
+unchecked, controls no page of Mason and keeps nothing offline. A click on a
+cloud budget pop-up opens `/cloud`, after a sign-in when there is none.
+
+**When a pop-up shows.** The master hands each message to the browser maker's
+push service, so the rest is up to the browser:
+
+| Browser                                    | Mason's window closed, the browser running                                       | The browser quit                                                                                | From                                                                                                        |
+| ------------------------------------------ | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Chrome, on macOS                           | Shown while Chrome has any window open. With none, held until one is next opened | Held until Chrome next runs                                                                    | Measured (below); quit: [Google](https://web.dev/articles/push-notifications-faq)                           |
+| Chrome, on Windows                         | Shown                                                                            | Held until Chrome next runs                                                                     | [Google](https://web.dev/articles/push-notifications-faq)                                                   |
+| Edge, on Windows                           | Shown                                                                            | Shown by Edge 85 and later on Windows 10 20H1 and later; people report that this fails at times | [Microsoft](https://blogs.windows.com/msedgedev/2020/11/16/improving-notifications-badging-microsoft-edge/) |
+| Edge, on macOS                             | Expect what Chrome does                                                          | Expect what Chrome does                                                                         | Not measured; no page of Microsoft's found                                                                  |
+| Firefox, on macOS, Linux and Windows       | Shown                                                                            | Not shown, except for some people on Windows in a trial that began in October 2026              | [Mozilla](https://support.mozilla.org/en-US/kb/push-notifications-firefox)                                  |
+| Safari 16 and later, on macOS 13 and later | Shown                                                                            | Shown: macOS receives the message itself                                                        | [WebKit](https://webkit.org/blog/12945/meet-web-push/)                                                      |
+| Safari, on iPhone and iPad, 16.4 and later | Only for a site added to the Home Screen and opened from there                   | Shown for such a site                                                                           | [WebKit](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)                            |
+
+Only Chrome on macOS was measured: Chrome 159.0.8154.113 on 2026-12-30, with
+real messages through Google's push service. With Mason's window closed and
+another Chrome window open the pop-up came at once. With Chrome running and no
+window open, Google accepted the message, nothing showed, and the pop-up came
+when a window was opened. The other rows are what the browsers' makers say.
+
+A held message lives until the end of the month (UTC), 28 days at the most,
+and is lost after that. A newer threshold takes the place of one still held at
+the push service. The notice in the web app stands either way. The computer's
+own notification settings, or a Focus, can also hold a pop-up back.
 
 **What is sent, and when.** Each threshold of the
 [monthly cloud budget](#cloud-budget), 50% (when it is reached on days 1 to
