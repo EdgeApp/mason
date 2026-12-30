@@ -58,6 +58,9 @@ export class FakeConditioner {
   shapeStatus: number | undefined
   /** The shapes in effect, by IP, as `merge` entries leave them. */
   readonly active = new Map<string, Record<string, unknown>>()
+  /** While set, a `PUT /v1/keys` gets no answer until `dropHeld()`. */
+  holdKeys = false
+  private readonly held: ServerResponse[] = []
   badProof: boolean
   private secret = randomNonce(32)
   private root: Buffer | undefined
@@ -120,6 +123,11 @@ export class FakeConditioner {
     server.closeAllConnections()
     server.close()
     await once(server, 'close')
+  }
+
+  /** Cuts the connections whose `PUT /v1/keys` was held. */
+  dropHeld(): void {
+    for (const res of this.held.splice(0)) res.destroy()
   }
 
   /** `mason-udm-conditioner --new-key`: forgets the master and makes a new key. */
@@ -238,6 +246,10 @@ export class FakeConditioner {
         maxSlots: this.maxSlots,
       })
     if (route === 'PUT /v1/keys' && master) {
+      if (this.holdKeys) {
+        this.held.push(res)
+        return
+      }
       const { keyIds } = JSON.parse(raw.toString()) as { keyIds: string[] }
       this.allowed = [...keyIds]
       this.keyPuts.push([...keyIds])

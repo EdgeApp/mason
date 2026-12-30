@@ -170,6 +170,25 @@ func TestCoreDeviceReset_RunsWhenIdleAndHeals(t *testing.T) {
 	}
 }
 
+// The tick that starts a reset does nothing else, even when the reset has
+// ended by the time it looks: maybeReset says it started one, and, with
+// nothing wanted, that it did not.
+func TestCoreDeviceReset_StartedIsReportedOnceItEnded(t *testing.T) {
+	env, f, r := newCDEnv(t)
+	if env.s.prep.maybeReset() {
+		t.Fatal("started a reset nothing wants")
+	}
+	exhaust(t, env, f, "IPHONE-1", 0)
+	started := env.s.prep.maybeReset()
+	env.settled()
+	if !started || r.n.Load() != 1 || env.s.prep.resettingNow() {
+		t.Fatalf("started %t, %d resets, resetting %t", started, r.n.Load(), env.s.prep.resettingNow())
+	}
+	if env.s.prep.maybeReset() {
+		t.Fatal("started a second reset")
+	}
+}
+
 // The want lasts until every iPhone that wants it is ready: one that heals
 // leaves the list, and the last one's healing ends it before any reset.
 func TestCoreDeviceReset_EveryPhoneMustHeal(t *testing.T) {

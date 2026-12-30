@@ -4,12 +4,15 @@ import path from 'node:path'
 
 /**
  * A shell script for `stdinFailure`: it writes `ready` once its SIGTERM trap
- * is set, and on SIGTERM writes `stopped`, ends its `sleep` and exits 0.
+ * is set, and on SIGTERM writes `stopped` and exits 0; without one it ends by
+ * itself after about 30 seconds. It sleeps in short steps: a shell runs its
+ * trap after each, where a `wait` for one long sleep misses a signal that
+ * comes just before it.
  */
 export function stoppableScript(dir: string): string {
   const ready = JSON.stringify(path.join(dir, 'ready'))
   const stopped = JSON.stringify(path.join(dir, 'stopped'))
-  return `trap 'echo stopped > ${stopped}; kill $! 2>/dev/null; exit 0' TERM; sleep 30 & echo > ${ready}; wait`
+  return `trap 'echo stopped > ${stopped}; exit 0' TERM; echo > ${ready}; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done`
 }
 
 /** Whether the `stoppableScript` in `dir` ran its SIGTERM trap. */

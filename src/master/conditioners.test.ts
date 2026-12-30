@@ -611,6 +611,29 @@ describe('ConditionerRegistry', function () {
     }
   })
 
+  it('does not send the list again when a send from before a re-pair fails after it', async () => {
+    await r.registry.pair(localOperator, fake.address, fake.key)
+    share(r.database, 'fp-a', 'pixel', { conditioner: 1 })
+    const puts = (): number =>
+      fake.requests.filter((q) => q.path === '/v1/keys').length
+    fake.holdKeys = true
+    r.database.edited()
+    await until(() => puts() === 2, 'the send that gets no answer')
+    fake.holdKeys = false
+    fake.newKey()
+    await r.registry.pair(localOperator, fake.address, fake.key)
+    assert.equal(puts(), 3)
+    fake.dropHeld()
+    await until(
+      () => r.logs.some((line) => line.includes('key list of conditioner 1')),
+      'the failure logged',
+    )
+    r.database.edited()
+    await new Promise((done) => setTimeout(done, 100))
+    assert.equal(puts(), 3)
+    assert.deepEqual(fake.allowedKeys, ['fp-a'])
+  })
+
   it('sends the key list again after a failure, on the next change', async () => {
     await r.registry.pair(localOperator, fake.address, fake.key)
     await fake.stop()
