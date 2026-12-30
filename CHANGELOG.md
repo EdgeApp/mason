@@ -8,6 +8,7 @@
 - fixed: A request with a large body counts against a peer hub's 4 transfers only until its body is sent, not until the owner has answered, so it no longer holds up screenshots and downloads meanwhile (EdgeApp/mason#80).
 - fixed: The CLI and the JavaScript client refuse to pack or upload a named pipe. They used to wait for a writer, for ever if none came (EdgeApp/mason#80).
 - fixed: The JavaScript client's inline steps carry characters that YAML refuses or reads as line breaks, such as U+2028 and U+FFFE, as given (EdgeApp/mason#80).
+- changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
 
 ## 2.17.0 (2026-12-30)
 

@@ -6874,7 +6874,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  it('N20 the VMs tab says how busy each VM is: a figure fades to its next, and an idle line collapses once its VM is used', async () => {
+  it('N20 the VMs tab says how busy each VM is: a figure fades to its next, and an idle line collapses once its VM is used, and the load averages take a second line where they need one', async () => {
     // The master's clock starts behind, so the VMs have readings and an idle
     // time once it has caught up with the browser's.
     const MINUTE = 60_000
@@ -6961,7 +6961,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         })
       let last = started
       /** Two minutes on: what each VM did since the last collection, and the next. */
-      const pass = async (busyShare: number): Promise<void> => {
+      const pass = async (
+        busyShare: number,
+        load = [busyShare * 4, 1.2, 0.9],
+      ): Promise<void> => {
         behind -= 2 * MINUTE
         const seconds = (now() - last) / 1000
         last += seconds * 1000
@@ -6970,7 +6973,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         reading.receivedBytes += (26 * 1000 * seconds) / 8
         reading.sentBytes += (1700 * 1000 * seconds) / 8
         reading.cpuPeakPercent = Math.min(100, busyShare * 130)
-        reading.load = [busyShare * 4, 1.2, 0.9]
+        reading.load = load
         idleMonitor.reading.busySeconds += 0.002 * 4 * seconds
         idleMonitor.reading.sentBytes += (0.4 * 1000 * seconds) / 8
         idleMonitor.reading.receivedBytes += (0.6 * 1000 * seconds) / 8
@@ -6980,8 +6983,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const fresh = await make('Test run 409')
 
       trust(n20.master)
-      const signedIn = async (name: string, size: string): Promise<Browser> => {
-        const page = await browser(name, n20.master, size, { scale: 2 })
+      let count = 4
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2 = 2,
+      ): Promise<Browser> => {
+        const page = await browser(name, n20.master, size, { scale })
         pages.push(page)
         await masterSignIn(page, 'ada', PASSWORDS.paul!)
         await holds(page, "location.pathname !== '/sign-in'", 'signed in')
@@ -6989,8 +6997,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await page.script("document.documentElement.dataset.theme = 'light'")
         await holds(
           page,
-          "document.querySelectorAll('[data-vm]').length === 4",
-          'four VMs',
+          `document.querySelectorAll('[data-vm]').length === ${count}`,
+          `${count} VMs`,
         )
         return page
       }
@@ -7014,13 +7022,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'Currently active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
       )
       assert.deepEqual((await figures(wide, busy)).slice(0, 3), [
-        '38% / Load 1.52',
+        '38% / 1.5 1.2 0.9',
         '69% / Disk 61%',
         '↓ 26 kbps / ↑ 1.7 Mbps',
       ])
       const quiet = await figures(wide, idle)
       assert.deepEqual(quiet.slice(0, 3), [
-        '0.2% / Load 0.00',
+        '0.2% / 0.0 0.0 0.0',
         '14% / Disk 13%',
         '↓ 0.6 kbps / ↑ 0.4 kbps',
       ])
@@ -7037,22 +7045,21 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         reads: Record<string, string>,
         act: () => Promise<void>,
         done: string,
+        page = wide,
       ): Promise<N14Frame[]> => {
-        await wide.script(n14SampleScript(reads, 8_000))
-        await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+        await page.script(n14SampleScript(reads, 8_000))
+        await holds(page, 'window.masonN14.list.length >= 3', 'sampling')
         await act()
         const from = Date.now()
-        await holds(wide, done, what)
+        await holds(page, done, what)
         assert(Date.now() - from < 6_500, `${what} within 6 s`)
-        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        await holds(page, 'window.masonN14.done === true', `${what}: frames`)
         return JSON.parse(
-          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+          await value(page, 'JSON.stringify(window.masonN14.list)'),
         ) as N14Frame[]
       }
       const cpu = `${row(busy)}.children[5].querySelector('.m-arrive:not([data-ghost])')`
       await wide.script('window.masonN20 = true')
-      await wide.command('startRecording', 'n20-vms')
-      await settle()
       const faded = await sampled(
         'The CPU figure',
         {
@@ -7064,7 +7071,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       assert(
         faded.some((f) => f.next === 1 && f.opacity! > 0 && f.opacity! < 100),
-        'the new figure fades in',
+        `the new figure fades in: ${faded.map((f) => `${f.next}/${f.opacity}@${f.t}`).join(' ')}`,
       )
       log.push(...frameLog('The CPU figure fades to its next', faded, []))
 
@@ -7136,25 +7143,105 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         ...frameLog('The idle line collapses in the table', moved, moves),
         ...frameLog('It collapses on the cards', cards, []),
       )
-      writeFileSync(path.join(root, 'n20-vms-frames.log'), log.join('\n'))
-      await settle()
-      await wide.command('stopRecording')
-      keepRecording('n20-vms', 'vms-figures-motion.mp4')
       assert.equal(await value(wide, 'window.masonN20'), 'true', 'no reload')
 
-      // 4. The table fits its card from its smallest window up, each cell whole.
+      // 4. In the table's narrower columns: a figure fades to its next, a VM's
+      // first reading grows its second lines in, and averages of 10 and more
+      // ease the row to a second line, the row below moving with it.
+      const added = await make('Test run 410')
+      count = 5
+      // This visit installs the new VM's monitor; the next one reads it.
+      await pass(0.4, [9.9, 9.8, 9.7])
+      // Recorded at one pixel a point: drawn without a GPU, twice that films a few frames a second.
+      const middle = await signedIn('mason-n20-1366', '1366x900', 1)
+      const line = (id: string): string =>
+        `${row(id)}.children[5].querySelector('.m-testdevices__text > .m-grow').getBoundingClientRect().height`
+      assert.match((await figures(middle, added))[0]!, /^—$/)
+      assert.equal((await figures(middle, busy))[0], '40% / 9.9 9.8 9.7')
+      await middle.command('startRecording', 'n20-load')
+      await settle()
+      const grown = await sampled(
+        'The first reading',
+        { line: line(added) },
+        async () => await pass(0.62, [9.9, 9.8, 9.7]),
+        `${row(added)}.querySelector('.m-testdevices__load') != null`,
+        middle,
+      )
+      const wrapped = await sampled(
+        'Averages of 10 and more',
+        {
+          line: line(busy),
+          row: `${row(busy)}.getBoundingClientRect().height`,
+          below: `${row(mac)}.getBoundingClientRect().top`,
+          load: `(() => { const e = ${row(busy)}.querySelector('.m-testdevices__load'); return e.textContent === '12.4 10.8 11.2' ? e.getBoundingClientRect().height : 0 })()`,
+        },
+        async () => await pass(0.97, [12.4, 10.8, 11.2]),
+        `${row(busy)}.textContent.includes('12.4 10.8 11.2')`,
+        middle,
+      )
+      const drawn = new Set(
+        wrapped.map((frame) => frame.load!).filter((height) => height > 0),
+      )
+      assert.equal(drawn.size, 1, 'each value is on its line from the first')
+      await settle()
+      await middle.command('stopRecording')
+      keepRecording('n20-load', 'vms-load-motion.mp4')
+      const eased = (
+        [
+          [grown, 'line'],
+          [wrapped, 'line'],
+          [wrapped, 'row'],
+          [wrapped, 'below'],
+        ] as const
+      ).map(([frames, key]) => {
+        const m = n14MovesSmoothly(frames, key)
+        assert(m.to > m.from, `${key} grows: ${m.from} → ${m.to}`)
+        return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+      })
+      log.push(
+        ...frameLog(
+          'A first reading grows its line in',
+          grown,
+          eased.slice(0, 1),
+        ),
+        ...frameLog('The load takes a second line', wrapped, eased.slice(1)),
+      )
+      writeFileSync(path.join(root, 'n20-vms-frames.log'), log.join('\n'))
+
+      // 5. The table fits its card from its smallest window up, each cell
+      // whole, beside a scroll bar that takes width too.
       const whole =
         "(() => { const wrap = document.querySelector('.m-table-wrap'); return wrap.scrollWidth <= wrap.clientWidth && [...wrap.querySelectorAll('.m-grow__clip')].every((e) => e.scrollWidth <= e.clientWidth) })()"
-      assert.equal(await value(wide, whole), 'true', 'the table fits at 1440')
-      for (const width of [1366, 1280]) {
-        const page = await signedIn(`mason-n20-${width}`, `${width}x900`)
-        assert.equal(await value(page, whole), 'true', `it fits at ${width}`)
-        assert.equal(await value(page, fits), 'true', `the page at ${width}`)
+      const small = await signedIn('mason-n20-1280', '1280x900')
+      for (const [page, width] of [
+        [wide, 1440],
+        [middle, 1366],
+        [small, 1280],
+      ] as const) {
+        await holds(
+          page,
+          `${row(busy)}.textContent.includes('12.4 10.8 11.2')`,
+          `the averages at ${width}`,
+        )
+        for (const bar of [0, 15]) {
+          await page.script(
+            `document.documentElement.style.width = 'calc(100vw - ${bar}px)'`,
+          )
+          await settle()
+          const at = `${width} less ${bar}`
+          assert.equal(await value(page, whole), 'true', `the table at ${at}`)
+          assert.equal(await value(page, fits), 'true', `the page at ${at}`)
+        }
+        await page.script("document.documentElement.style.width = ''")
         await settle()
+        if (page === wide) continue
+        // A picture leaves a scroll bar's width out, which at 1280 draws cards.
+        await page.script("document.documentElement.style.overflow = 'hidden'")
         await page.shot(`vms-tab-${width}.png`)
+        await page.script("document.documentElement.style.overflow = ''")
       }
 
-      // 5. The same as cards on a phone; both themes, and text at twice its size.
+      // 6. The same as cards on a phone; both themes, and text at twice its size.
       assert.equal(
         await value(
           narrow,

@@ -9,21 +9,29 @@
 // the sum fade in place, and a line under one grows in and collapses; the
 // list and the empty state cross-fade. A read that fails later
 // keeps the list, with why and a Retry growing in above it.
-import { memo, type JSX, type ReactNode } from 'react'
+import { memo, type JSX } from 'react'
 import {
   asTestMachines,
   TEST_MACHINES_PATH,
   type TestMachine,
   type TestMachineState,
 } from '../../../shared/api/testMachines.js'
-import { bitRate, percent } from '../../../shared/format.js'
 import { NARROW, useMedia } from '../../hooks/useMedia.js'
 import { usePolled } from '../../hooks/usePolled.js'
 import { useShell } from '../../layout/ShellContext.js'
-import { cx } from '../../ui/cx.js'
 import { EmptyState } from '../../ui/EmptyState.js'
 import { Resize, Reveal, RevealRow, useLeaving } from '../../ui/Grow.js'
 import { StatusPill } from '../../ui/StatusPill.js'
+import {
+  Cpu,
+  Figure,
+  Lines,
+  Memory,
+  monitorFigures,
+  Network,
+  Second,
+  type Figures,
+} from '../admin/nodes/monitor.js'
 import { CardError, Shifting } from '../admin/nodes/parts.js'
 import { dollars } from '../admin/nodes/poolProviders.js'
 import { duration } from './DevicesTab.js'
@@ -53,8 +61,12 @@ function providerOf(provider: string): string {
   return name === 'digitalocean' ? 'DigitalOcean' : name
 }
 
-/** What one VM's row or card shows, all text, so it renders again only when that changes. */
-interface Shown {
+/**
+ * What one VM's row or card shows, all text, so it renders again only when
+ * that changes. It has no figures before the first reading, on macOS, after a
+ * failed one and while a snapshot or restore holds it.
+ */
+interface Shown extends Figures {
   id: string
   purpose: string
   provider: string
@@ -68,17 +80,6 @@ interface Shown {
   idle?: string
   /** How many idle minutes its pool gives it. */
   idleOf?: string
-  /** The figures; absent before the first reading, on macOS, after a failed one and while a snapshot or restore holds it. */
-  cpu?: string
-  cpuName?: string
-  load?: string
-  memory?: string
-  memoryName?: string
-  disk?: string
-  received?: string
-  sent?: string
-  /** Why the last reading failed. */
-  error?: string
 }
 
 const MINUTE_MS = 60_000
@@ -86,34 +87,16 @@ const MINUTE_MS = 60_000
 /** A VM is called idle from here on: every VM is quiet between two readings. */
 const IDLE_SHOWN_MS = 2 * MINUTE_MS
 
-/** Part of a whole as a percentage: `38%`. */
-const share = (used: number, total: number): string =>
-  `${Math.round(total > 0 ? (used / total) * 100 : 0)}%`
-
 /** What a machine's last reading says; nothing without one, once a later one has failed, or while it is not up to be read. */
 function figuresOf({
   state,
   monitor,
   monitorError,
   memoryGb,
-}: TestMachine): Partial<Shown> {
+}: TestMachine): Figures {
   if (state !== 'ready' && state !== 'init-failed') return {}
   if (monitorError != null) return { error: monitorError }
-  if (monitor == null) return {}
-  const { cpuPercent, receivedKbps, sentKbps } = monitor
-  const load = monitor.load[0] ?? 0
-  return {
-    ...(cpuPercent != null && {
-      cpu: percent(cpuPercent),
-      cpuName: `CPU ${percent(cpuPercent)}, peak ${percent(monitor.cpuPeakPercent)} in the last 2 minutes`,
-    }),
-    load: `Load ${load.toFixed(load < 9.995 ? 2 : load < 99.95 ? 1 : 0)}`,
-    memory: share(monitor.memoryUsedBytes, monitor.memoryTotalBytes),
-    memoryName: `Memory ${(monitor.memoryUsedBytes / 2 ** 30).toFixed(1)} of ${memoryGb} GB`,
-    disk: share(monitor.diskUsedBytes, monitor.diskTotalBytes),
-    ...(receivedKbps != null && { received: bitRate(receivedKbps) }),
-    ...(sentKbps != null && { sent: bitRate(sentKbps) }),
-  }
+  return monitor == null ? {} : monitorFigures(monitor, memoryGb)
 }
 
 /** How long a machine has been idle at `now`, and of how long its pool gives it. */
@@ -161,102 +144,6 @@ function State({ state }: { state: TestMachineState }): JSX.Element {
   )
 }
 
-/** A value with a second line under it: a machine's name over its ID, or plain text. */
-function Lines({
-  first,
-  second,
-  name = false,
-}: {
-  first: ReactNode
-  second: ReactNode
-  name?: boolean
-}): JSX.Element {
-  return (
-    <span className="m-testdevices__text">
-      {name ? (
-        <>
-          <strong className="m-wrap-any">{first}</strong>
-          <code>{second}</code>
-        </>
-      ) : (
-        <>
-          <span className="m-wrap-any">{first}</span>
-          {second}
-        </>
-      )}
-    </span>
-  )
-}
-
-/** A second line of `Lines` that comes and goes: it grows in and collapses. */
-function Second({
-  shown,
-  children,
-}: {
-  shown: boolean
-  children: ReactNode
-}): JSX.Element {
-  return (
-    <Reveal open={shown}>
-      <span className="m-list__sub">{children}</span>
-    </Reveal>
-  )
-}
-
-/** A figure, or a dash while there is none: each fades into the next. `name` says it in full. */
-function Figure({
-  value,
-  name,
-  error,
-}: {
-  value: string | undefined
-  name?: string
-  /** Why there is none, when the last reading failed. */
-  error?: string
-}): JSX.Element {
-  const label = value == null ? error && 'No reading' : name
-  return (
-    <Resize axis="width">
-      <span
-        key={value ?? ''}
-        className={cx('m-arrive', value == null && 'm-tertiary')}
-        {...(label != null && { role: 'img', 'aria-label': label })}
-        title={value == null ? error : undefined}
-      >
-        {value ?? '—'}
-      </span>
-    </Resize>
-  )
-}
-
-const Cpu = ({ vm }: { vm: Shown }): JSX.Element => (
-  <Lines
-    first={<Figure value={vm.cpu} name={vm.cpuName} error={vm.error} />}
-    second={
-      <Second shown={vm.load != null}>
-        <Shifting value={vm.load ?? ''} />
-      </Second>
-    }
-  />
-)
-
-const Network = ({ vm }: { vm: Shown }): JSX.Element => (
-  <Lines
-    first={
-      <Figure
-        value={vm.received && `↓ ${vm.received}`}
-        name={`Receives ${vm.received}`}
-        error={vm.error}
-      />
-    }
-    second={
-      <Second shown={vm.sent != null}>
-        <Figure value={`↑ ${vm.sent}`} name={`Sends ${vm.sent}`} />
-      </Second>
-    }
-  />
-)
-
 const EndsIn = ({ vm }: { vm: Shown }): JSX.Element => (
   <Lines
     first={<Figure value={vm.endsIn} />}
@@ -300,26 +187,9 @@ const VmRow = memo(function VmRow({
         },
         { content: <State state={vm.state} /> },
         { content: <Shifting value={vm.running} /> },
-        { content: <Cpu vm={vm} /> },
-        {
-          content: (
-            <Lines
-              first={
-                <Figure
-                  value={vm.memory}
-                  name={vm.memoryName}
-                  error={vm.error}
-                />
-              }
-              second={
-                <Second shown={vm.disk != null}>
-                  Disk <Shifting value={vm.disk ?? ''} />
-                </Second>
-              }
-            />
-          ),
-        },
-        { content: <Network vm={vm} /> },
+        { content: <Cpu figures={vm} /> },
+        { content: <Memory figures={vm} /> },
+        { content: <Network figures={vm} /> },
         { content: <EndsIn vm={vm} /> },
       ]}
     />
@@ -353,7 +223,7 @@ const VmCard = memo(function VmCard({
             </dd>
             <dt>CPU</dt>
             <dd>
-              <Cpu vm={vm} />
+              <Cpu figures={vm} />
             </dd>
             <dt>Memory</dt>
             <dd>
@@ -365,7 +235,7 @@ const VmCard = memo(function VmCard({
             </dd>
             <dt>Network</dt>
             <dd>
-              <Network vm={vm} />
+              <Network figures={vm} />
             </dd>
             <dt>Ends in</dt>
             <dd>
@@ -400,8 +270,8 @@ function VmList({ vms }: { vms: readonly Shown[] }): JSX.Element {
             'size',
             'state',
             'running',
-            'figure',
-            'figure',
+            'cpu',
+            'memory',
             'network',
             'ends',
           ].map((name, at) => (
