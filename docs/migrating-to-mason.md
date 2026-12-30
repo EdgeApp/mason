@@ -364,8 +364,9 @@ The init script runs once as the machine comes up, with the claimed pair in
 
 Every create that costs money reads the one budget first. A machine, a
 snapshot or a Space over a spent budget is refused with 409
-`The monthly cloud budget of $<n> is spent`, or 503
-`The monthly cloud budget cannot be checked: <why>` when a part of it
+`The monthly cloud budget of $<n> is spent. It resets on <YYYY-MM-DD> at
+00:00 UTC; an administrator can raise it in Settings, under Cloud
+budget`, or 503 `The monthly cloud budget cannot be checked: <why>` when a part of it
 cannot be read, and a Device Farm lease with the same sentence. Creates are checked one at a time, and a machine's create holds its
 first hour at its size's price for two minutes while it is made, so of
 several stacks created at once only those the budget covers are made.

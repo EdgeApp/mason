@@ -76,7 +76,7 @@ import { poolCap } from './poolCap.js'
 import { DatabaseSync } from 'node:sqlite'
 import { LinkError } from '../../link/link.js'
 import { MasterDatabase } from '../database.js'
-import { CloudSpend, monthEnd } from '../machines/spend.js'
+import { budgetSpent, CloudSpend, monthEnd } from '../machines/spend.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -1376,7 +1376,10 @@ export async function work(ctx: Stage) {
           { role: 'admin', accountId: 1, label: 'account:1' },
           { region: 'sfo3', name: 'over-budget' },
         ),
-        { message: 'The monthly cloud budget of $0 is spent' },
+        {
+          message:
+            'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+        },
       )
       assert.equal(
         db
@@ -1431,7 +1434,7 @@ export async function work(ctx: Stage) {
       assert.equal(reply.status, 200, reply.text)
       return reply.json
     }
-    const refused = `The monthly cloud budget of $${budget} is spent`
+    const refused = budgetSpent(budget, Date.now() + offset)
     try {
       // Stored bytes worth twice the budget, since the month began.
       const { start, share } = month(Date.now() + offset)
@@ -2223,14 +2226,17 @@ describe('Pools and test machines share one budget', () => {
     await spent.pools.tick()
     assert.equal(
       spent.pools.notice(),
-      'The monthly cloud budget of $100 is spent',
+      'The monthly cloud budget of $100 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
     )
     // Nothing spent besides pools, and no pool: nothing is read, and a $0
     // budget is spent all the same.
     const idle = make({ monthlyBudget: 0, pools: [] }, 0, false)
     await idle.pools.tick()
     assert.equal(idle.asked(), 0)
-    assert.equal(idle.pools.notice(), 'The monthly cloud budget of $0 is spent')
+    assert.equal(
+      idle.pools.notice(),
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+    )
     // A snapshot kept this month is the pools' own spend: it is read.
     idle.master.db
       .prepare(
@@ -2323,9 +2329,12 @@ describe('Pools and test machines share one budget', () => {
     const zero = make({ monthlyBudget: 0, pools: [] }, 0, false)
     assert.equal(
       zero.pools.budgetReason(),
-      'The monthly cloud budget of $0 is spent',
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
     )
-    assert.equal(zero.pools.notice(), 'The monthly cloud budget of $0 is spent')
+    assert.equal(
+      zero.pools.notice(),
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+    )
     assert.deepEqual(zero.pools.demand('linux-cloud'), undefined)
     const open = make({ monthlyBudget: 1, pools: [] }, 0, false)
     assert.equal(open.pools.budgetReason(), undefined)
@@ -2398,7 +2407,7 @@ describe('Pools and test machines share one budget', () => {
       await m.pools.tick()
       return [
         m.pools.budgetLevel(),
-        /past \d+%|is spent$/.exec(m.pools.notice() ?? '')?.[0],
+        /past \d+%|is spent(?=\. )/.exec(m.pools.notice() ?? '')?.[0],
       ]
     }
     assert.deepEqual(await pass(49), [undefined, undefined])
@@ -2422,6 +2431,51 @@ describe('Pools and test machines share one budget', () => {
     assert.deepEqual(await pass(1), [undefined, undefined])
     assert.equal(m.pools.notice(), undefined)
     assert.deepEqual(m.logs, [])
+  })
+
+  it('U4 a spent budget’s reason is the same text at every pass of a month, dated by the month that was measured', async () => {
+    const m = measured(Date.UTC(2026, 11, 20))
+    const reasons = new Set<string | undefined>()
+    for (const dollars of [100, 104, 130]) {
+      m.dollars.now = dollars
+      m.clock.now += 24 * HOUR
+      await m.pools.tick()
+      reasons.add(m.pools.budgetReason())
+      reasons.add(m.pools.notice())
+    }
+    // The month has turned and no pass has read the new one yet.
+    m.clock.now = Date.UTC(2027, 0, 1, 1)
+    reasons.add(m.pools.budgetReason())
+    assert.deepEqual(
+      [...reasons],
+      [
+        'The monthly cloud budget of $100 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
+      ],
+    )
+    await m.pools.tick()
+    assert.equal(
+      m.pools.budgetReason(),
+      'The monthly cloud budget of $100 is spent. It resets on 2027-02-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
+    )
+  })
+
+  it('U5 sums the month up from the last pass, without reservations or a read of its own; nothing before a pass, at $0 spent, or while it cannot be read', async () => {
+    const m = measured(Date.UTC(2026, 11, 5))
+    assert.equal(m.pools.budgetSummary(), undefined)
+    await m.pools.tick()
+    assert.equal(m.pools.budgetSummary(), undefined)
+    m.dollars.now = 45
+    m.spend.reserve('testMachines', 55)
+    await m.pools.tick()
+    const reads = m.ends.length
+    assert.equal(
+      m.pools.budgetSummary(),
+      '$45.00 of $100 spent this month, $55.00 left',
+    )
+    assert.equal(m.ends.length, reads)
+    m.broken.now = new Error('the meter is down')
+    await m.pools.tick()
+    assert.equal(m.pools.budgetSummary(), undefined)
   })
 
   it('U3 the spend is pending until the first pass has read it or failed to, and never again', async () => {
@@ -2450,7 +2504,7 @@ describe('Pools and test machines share one budget', () => {
     await m.pools.tick()
     assert.equal(
       m.pools.budgetReason(),
-      'The monthly cloud budget of $100 is spent',
+      'The monthly cloud budget of $100 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
     )
     assert.equal(m.pools.notice(), undefined)
     assert.equal(m.pools.budgetLevel(), undefined)
@@ -2614,7 +2668,10 @@ describe('Pools and test machines share one budget', () => {
       },
     })
     await pools.tick()
-    assert.equal(pools.notice(), 'The monthly cloud budget of $100 is spent')
+    assert.equal(
+      pools.notice(),
+      'The monthly cloud budget of $100 is spent. It resets on 2026-12-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
+    )
     now = Date.UTC(2026, 11, 1, 1)
     await pools.tick()
     assert.equal(pools.notice(), undefined)
@@ -2637,7 +2694,8 @@ describe('Pools and test machines share one budget', () => {
     assert.deepEqual(pools.demand('linux-cloud'), {
       pool: 'linux-cloud',
       skipped: [],
-      reason: 'The monthly cloud budget of $50 is spent',
+      reason:
+        'The monthly cloud budget of $50 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
       serving: false,
     })
     assert.equal(await pools.spend(), 0)
@@ -2669,7 +2727,8 @@ describe('Pools and test machines share one budget', () => {
     assert.deepEqual(pools.demand('linux-cloud'), {
       pool: 'linux-cloud',
       skipped: [],
-      reason: 'The monthly cloud budget of $50 is spent',
+      reason:
+        'The monthly cloud budget of $50 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
       serving: false,
     })
     // Under budget once read, it no longer refuses for the budget.
@@ -2775,11 +2834,8 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     assert.equal(pools.budgetReason(), undefined)
     await budget(4)
     await pools.tick()
-    assert.equal(
-      pools.budgetReason(),
-      'The monthly cloud budget of $4 is spent',
-    )
-    assert(master.notices().includes('The monthly cloud budget of $4 is spent'))
+    assert.equal(pools.budgetReason(), budgetSpent(4, f.now()))
+    assert(master.notices().includes(budgetSpent(4, f.now())))
   })
 
   it('U11.14b a Device-Farm-only master’s spend is this month’s once the month turns, with Device Farm off and no session yet', async () => {
@@ -2788,10 +2844,7 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     session('arn:closed', 4, 1)
     await budget(4)
     await pools.tick()
-    assert.equal(
-      pools.budgetReason(),
-      'The monthly cloud budget of $4 is spent',
-    )
+    assert.equal(pools.budgetReason(), budgetSpent(4, f.now()))
     f.advance(monthEnd(f.now()) - f.now() + MINUTE)
     await pools.tick()
     // Nothing spends this month: last month's figure and refusal go.
@@ -2810,7 +2863,7 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     await until(() => fakeCloudPushes(f!.home).length === 2)
     assert.deepEqual(fakeCloudPushes(f.home)[1]!.body, {
       open: false,
-      reason: 'The monthly cloud budget of $5 is spent',
+      reason: budgetSpent(5, f.now()),
     })
     await budget(50)
     await until(() => fakeCloudPushes(f!.home).length === 3)
@@ -4447,7 +4500,11 @@ describe('Pools matched to an entry by selector', () => {
       })
       assert.deepEqual(alone.created, [])
     }
-    paid('The monthly cloud budget of $0 is spent', 'do', 0)
+    paid(
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+      'do',
+      0,
+    )
     paid(
       "The do-a pool's cloud account gone is gone: add it on the Cloud page",
       'gone',
@@ -6206,7 +6263,8 @@ describe('Browser pools: demand', () => {
     assert.deepEqual(budget.pools.browserDemand(asking('generic', 1), none), {
       generic: {
         pool: 'do-web',
-        reason: 'The monthly cloud budget of $0 is spent',
+        reason:
+          'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
       },
     })
     const offline = unitPools([pool('web', { generic: 1 })])

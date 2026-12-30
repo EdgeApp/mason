@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'mocha'
-import { budgetLevel, budgetWarning, earlyEnd } from './budgetWarning.js'
+import {
+  budgetLevel,
+  budgetSummary,
+  budgetWarning,
+  earlyEnd,
+} from './budgetWarning.js'
 
 describe('The budget warning', () => {
   const day = (date: number, hour = 0): number => Date.UTC(2026, 11, date, hour)
@@ -99,5 +104,16 @@ describe('The budget warning', () => {
     // The month's first moments: today.
     assert.match(text(500, day(1), 50), /is spent on 2026-12-01 \(UTC\)$/)
     assert.match(text(500, day(1) + 900, 50), /is spent on 2026-12-01 \(UTC\)$/)
+  })
+
+  it('U5 sums the month up to the cent: what is left, nothing left at the budget, or how far over', () => {
+    for (const [spent, budget, words] of [
+      [812.4, 1000, '$812.40 of $1000 spent this month, $187.60 left'],
+      [100, 100, '$100.00 of $100 spent this month, $0.00 left'],
+      [100.001, 100, '$100.00 of $100 spent this month, $0.00 left'],
+      [212, 200, '$212.00 of $200 spent this month, $12.00 over'],
+      [3, 0, '$3.00 of $0 spent this month, $3.00 over'],
+    ] as const)
+      assert.equal(budgetSummary(spent, budget), words)
   })
 })

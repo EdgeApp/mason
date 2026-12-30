@@ -371,7 +371,10 @@ describe('The snapshot routes', function () {
         {},
       )
       assert.equal(spent.status, 409, spent.text)
-      assert.equal(spent.json.error, 'The monthly cloud budget of $0 is spent')
+      assert.equal(
+        spent.json.error,
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+      )
     } finally {
       await master.settings.set(localOperator, 'cloud', {
         monthlyBudget: 200,
@@ -636,7 +639,10 @@ describe('The snapshot routes', function () {
         },
       )
       assert.equal(spent.status, 409, spent.text)
-      assert.equal(spent.json.error, 'The monthly cloud budget of $0 is spent')
+      assert.equal(
+        spent.json.error,
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+      )
     } finally {
       await master.settings.set(localOperator, 'cloud', {
         monthlyBudget: 200,

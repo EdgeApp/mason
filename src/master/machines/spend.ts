@@ -57,6 +57,10 @@ export const monthEnd = (now: number): number => {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
 }
 
+/** `YYYY-MM-DD` of `time`, UTC. */
+export const dayOf = (time: number): string =>
+  new Date(time).toISOString().slice(0, 10)
+
 /** `YYYY-MM` of `now`, UTC. */
 export const monthOf = (now: number): string =>
   new Date(now).toISOString().slice(0, 7)
@@ -149,9 +153,19 @@ export function spendByAccount(
   )
 }
 
-/** The one sentence of a spent budget, for every kind of create. */
-export const budgetSpent = (budget: number): string =>
-  `The monthly cloud budget of $${budget} is spent`
+/** Where an administrator raises the budget, as the refusal says it. */
+const BUDGET_PLACE = 'in Settings, under Cloud budget'
+
+/**
+ * The one sentence of a budget spent in `now`'s month, for every kind of
+ * create: when it resets, and who can raise it. No reset opens a $0 budget.
+ */
+export const budgetSpent = (budget: number, now: number): string =>
+  `The monthly cloud budget of $${budget} is spent. ` +
+  (budget === 0
+    ? 'An'
+    : `It resets on ${dayOf(monthEnd(now))} at 00:00 UTC; an`) +
+  ` administrator can raise it ${BUDGET_PLACE}`
 
 /** The one sentence of a budget whose spend cannot be read. */
 export const budgetUnreadable = (reason: string): string =>
@@ -256,14 +270,15 @@ export class CloudSpend {
     dollars: number,
   ): Promise<Reservation> {
     const check = this.checking.then(async (): Promise<Reservation> => {
+      const now = this.options.now()
       let spent: number
       try {
-        spent = await this.total()
+        spent = await this.total(now)
       } catch (error) {
         throw new BudgetRefusal(503, budgetUnreadable((error as Error).message))
       }
       if (spent >= budget || (dollars > 0 && spent + dollars > budget))
-        throw new BudgetRefusal(409, budgetSpent(budget))
+        throw new BudgetRefusal(409, budgetSpent(budget, now))
       return this.reserve(kind, dollars)
     })
     this.checking = check.catch(() => undefined)

@@ -34,6 +34,8 @@
 - changed: The master warns managers and administrators at 95% of the monthly cloud budget as well as at 80%, and at 50% when it is reached on days 1 to 10 of the month (UTC). The notice names the highest threshold passed and the day the budget runs out at this rate, or says that it lasts until the reset. Creates' two-minute reservations no longer bring a warning on; they still count when a create is checked against the budget (EdgeApp/mason#98).
 - added: An open page shows a new budget warning at once, on the bell and on the Cloud page's Monthly budget card. `GET /api/v2/status` and the `/live` `status` event answer `cloudBudget` (`50`, `80`, `95` or `100`) to managers and administrators, and `cloudBudgetPending` while a master that has just started has not read the spend yet (EdgeApp/mason#98).
 - changed: The bell's count, the notifications in its open panel and the Monthly budget card's notice animate as they arrive, change and go (EdgeApp/mason#98).
+- changed: A create, lease or stage held back by a spent budget says when the budget resets (at 00:00 UTC on the next month's first day) and that an administrator can raise it in Settings, under Cloud budget. The sentence still begins `The monthly cloud budget of $<n> is spent`, and the status is still 409 (EdgeApp/mason#98).
+- added: `mason status` on a master prints the month's cloud spend and what is left of the budget, or how far over it is; `--json` has the same as `cloudBudget` (EdgeApp/mason#98).
 
 ## 2.17.0 (2026-12-30)
 

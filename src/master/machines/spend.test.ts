@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { describe, it } from 'mocha'
 import {
   BudgetRefusal,
+  budgetSpent,
   CloudSpend,
   hoursWithin,
   monthEnd,
@@ -333,6 +334,26 @@ describe('Cloud spend', () => {
       )
   })
 
+  it('U4 a spent budget’s sentence names the next month’s first day and who can raise it; at $0 no reset helps', () => {
+    const raise =
+      'an administrator can raise it in Settings, under Cloud budget'
+    const last = Date.UTC(2026, 11, 31, 23, 59, 59, 999)
+    for (const [at, reset] of [
+      [now, '2027-01-01'],
+      [last, '2027-01-01'],
+      [last + 1, '2027-02-01'],
+      [Date.UTC(2027, 1, 28, 12), '2027-03-01'],
+    ] as const)
+      assert.equal(
+        budgetSpent(1000, at),
+        `The monthly cloud budget of $1000 is spent. It resets on ${reset} at 00:00 UTC; ${raise}`,
+      )
+    assert.equal(
+      budgetSpent(0, now),
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+    )
+  })
+
   it('U3.2 refuses past the budget with 409 and the sentence, allows $0 under it, and answers 503 naming a source it cannot read', async () => {
     const clock = { now }
     const spend = fixed(clock, [{ kind: 'pools', dollars: 19 }])
@@ -341,7 +362,10 @@ describe('Cloud spend', () => {
       (error) => {
         assert(error instanceof BudgetRefusal)
         assert.equal(error.status, 409)
-        assert.equal(error.message, 'The monthly cloud budget of $20 is spent')
+        assert.equal(
+          error.message,
+          'The monthly cloud budget of $20 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
+        )
         return true
       },
     )

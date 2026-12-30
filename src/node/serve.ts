@@ -273,6 +273,8 @@ export interface NodeStatus {
   testEndpoints?: boolean
   /** A master's backups in one line (`Backups.summary()`), once they are configured. */
   backup?: string
+  /** A master's cloud spend this month and what is left of the budget, in one line, once something is spent. */
+  cloudBudget?: string
   /** What needs a person, such as the Apple ID's two-factor code. */
   notices?: string[]
   /** A host's cache: whether its master's link is up, and how current it is. */
@@ -1397,6 +1399,7 @@ export async function startNode(
             },
           }),
       ...backupLine(master),
+      ...cloudBudgetLine(master),
       ...(engine == null ? {} : { engine: engine.status() }),
       ...(meshMember.status() == null ? {} : { mesh: meshMember.status()! }),
       ...(meshMember.bindFailed() ? { meshBindFailed: true } : {}),
@@ -1628,6 +1631,12 @@ export function workerWebNotice(port: number, error: unknown): string {
 function backupLine(master: Master | undefined): { backup?: string } {
   const backup = master?.backups.summary()
   return backup == null ? {} : { backup }
+}
+
+/** `NodeStatus.cloudBudget`, on a master that has spent something this month. */
+function cloudBudgetLine(master: Master | undefined): { cloudBudget?: string } {
+  const cloudBudget = master?.pools.budgetSummary()
+  return cloudBudget == null ? {} : { cloudBudget }
 }
 
 /** Status read from a data directory without a running node. */

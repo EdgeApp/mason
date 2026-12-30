@@ -1091,7 +1091,7 @@ describe('The test-machine routes', function () {
       assert.equal(refused.status, 409)
       assert.equal(
         refused.json.error,
-        'The monthly cloud budget of $0 is spent',
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
       )
     } finally {
       await master.settings.set(localOperator, 'cloud', {

@@ -717,7 +717,7 @@ describe('Notifications', () => {
   })
   const SPENT = {
     kind: 'notice',
-    text: 'The monthly cloud budget of $100 is spent',
+    text: 'The monthly cloud budget of $100 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
   }
   const APPROVAL = { kind: 'approval', text: 'Run 9 waits', href: '/runs/9' }
   /** The bell on a page with a live socket, and a way to change what it reads. */
@@ -807,10 +807,10 @@ describe('Notifications', () => {
     // The "spent" line is another: it grows in as the 95% line collapses.
     reveal(line).style.transitionDuration = '220ms'
     await change([APPROVAL, SPENT])
-    await until(() => row(/is spent$/) != null, 'the spent line')
+    await until(() => row(/is spent\. /) != null, 'the spent line')
     assert(reveal(line).hasAttribute('data-leaving'))
     assert.match(line.textContent, /past 95%/)
-    const spent = row(/is spent$/)!
+    const spent = row(/is spent\. /)!
     await until(() => reveal(spent).hasAttribute('data-open'), 'it opened')
     fireEvent.transitionEnd(reveal(line), {
       propertyName: 'grid-template-rows',

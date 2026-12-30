@@ -1611,7 +1611,11 @@ describe('Browser pools: the lease hook', function () {
     const reasons: Array<[BrowserSet, string, string]> = [
       ['generic', 'web', 'Waiting for a web machine to start'],
       ['gpu', 'hevc-web', 'The hevc-web pool is at its 2-machine limit'],
-      ['hevc', 'hevc-web', 'The monthly cloud budget of $0 is spent'],
+      [
+        'hevc',
+        'hevc-web',
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+      ],
     ]
     r.stub.answer = Object.fromEntries(
       reasons.map(([set, pool, reason]) => [set, { pool, reason }]),

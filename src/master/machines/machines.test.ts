@@ -1148,7 +1148,7 @@ describe('Test machines', function () {
       assert.equal(refused.reason.status, 409)
       assert.equal(
         refused.reason.message,
-        'The monthly cloud budget of $1.01 is spent',
+        'The monthly cloud budget of $1.01 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
       )
       assert.equal(rows(r), 1)
       // The made machine's first hour is held for two minutes.
@@ -1195,7 +1195,10 @@ describe('Test machines', function () {
       await assert.rejects(r.machines.create(lease, body()), (error) => {
         assert(error instanceof BudgetRefusal)
         assert.equal(error.status, 409)
-        assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+        assert.equal(
+          error.message,
+          'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+        )
         return true
       })
       assert.equal(asked, 0)
@@ -3832,7 +3835,8 @@ describe('Test machines', function () {
         assert.equal((await r.machines.create(lease, body())).pool, 'vms')
         const paid = await pooled({ dollars: 0 })
         await assert.rejects(paid.r.machines.create(lease, body()), {
-          message: 'The monthly cloud budget of $0 is spent',
+          message:
+            'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
         })
       })
 

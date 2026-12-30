@@ -3,7 +3,7 @@
  * the warning says. Days are counted in UTC, the clock the budget resets on.
  */
 
-import { monthEnd, monthStart } from './spend.js'
+import { dayOf, monthEnd, monthStart } from './spend.js'
 
 /** The highest share of the budget that warns now, in percent; 100 is spent. */
 export type BudgetLevel = 50 | 80 | 95 | 100
@@ -36,10 +36,6 @@ export function budgetLevel(m: {
     : undefined
 }
 
-/** `YYYY-MM-DD`, UTC. */
-const dayOf = (time: number): string =>
-  new Date(time).toISOString().slice(0, 10)
-
 /**
  * The warning at a level under the whole budget, with the day the budget
  * runs out at the month's rate so far, or that it lasts until the reset.
@@ -59,5 +55,14 @@ export function budgetWarning(m: {
     (out < reset
       ? `is spent on ${dayOf(out)} (UTC)`
       : `lasts until the reset on ${dayOf(reset)} (UTC)`)
+  )
+}
+
+/** The month's spend against the budget and what is left of it, or how far over it is. */
+export function budgetSummary(spent: number, budget: number): string {
+  const left = Math.round((budget - spent) * 100) / 100
+  return (
+    `$${spent.toFixed(2)} of $${budget} spent this month, ` +
+    (left < 0 ? `$${(-left).toFixed(2)} over` : `$${left.toFixed(2)} left`)
   )
 }

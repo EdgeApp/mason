@@ -280,8 +280,10 @@ until it has been idle for an hour:
   day the budget runs out at this rate, and at 50% when that is reached in
   the month's first ten days (UTC). At the cap pools create no new
   machines: running stages finish, idle machines retire, and stages that need
-  a cloud type wait with the reason "monthly cloud budget reached" until the
-  next month or a raised cap. Test machine and test Space creates are then
+  a cloud type wait until the next month or a raised cap, with a reason that
+  says so: "The monthly cloud budget of $200 is spent. It resets on
+  2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under
+  Cloud budget". Test machine and test Space creates are then
   refused (409), or refused 503 while part of the spend cannot be read.
 - A pool can also run on **NoMac** (Apple silicon Macs with Xcode, by the
   minute): the master starts a NoMac Mac, installs Mason on it for the user,

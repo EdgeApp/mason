@@ -2270,10 +2270,14 @@ describe('Test storage', function () {
     })
 
     it('TS34 a create is refused, writing no row, while the budget is spent', async () => {
-      budget = 'The monthly cloud budget of $0 is spent'
+      budget =
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget'
       await assert.rejects(create(mona, { name: 'over-budget' }), (error) => {
         assert(error instanceof Conflict)
-        assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+        assert.equal(
+          error.message,
+          'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+        )
         return true
       })
       assert.equal(

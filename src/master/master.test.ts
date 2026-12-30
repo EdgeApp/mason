@@ -3912,7 +3912,10 @@ describe('Master database, setup and import', function () {
           region: 'sfo3',
           name: 'over-budget',
         }),
-        { message: 'The monthly cloud budget of $0 is spent' },
+        {
+          message:
+            'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+        },
       )
       assert.equal(
         db()

@@ -82,6 +82,7 @@ import {
 } from '../machines/spend.js'
 import {
   budgetLevel,
+  budgetSummary,
   budgetWarning,
   earlyEnd,
   type BudgetLevel,
@@ -2197,7 +2198,7 @@ export class Pools {
     const budget = this.monthlyBudget()
     // A $0 budget is spent before any pass has read the spend.
     if (budget === 0 || (this.spent != null && this.spent.total >= budget))
-      return budgetSpent(budget)
+      return budgetSpent(budget, this.spent?.at ?? this.now())
     return undefined
   }
   /**
@@ -2224,10 +2225,21 @@ export class Pools {
     if (this.spendFailure != null) return this.spendFailure
     const budget = this.monthlyBudget()
     const level = this.budgetLevel(budget)
-    if (level === 100) return budgetSpent(budget)
+    if (level === 100) return budgetSpent(budget, this.spent?.at ?? this.now())
     if (level == null || this.spent == null) return undefined
     const { at, charged } = this.spent
     return budgetWarning({ spent: charged, budget, now: at, level })
+  }
+  /**
+   * What the month has been charged and what is left, in one line, as the
+   * last pass read it; none while nothing is charged or it cannot be read.
+   */
+  budgetSummary(): string | undefined {
+    if (this.spendFailure != null || this.spent == null) return undefined
+    const { charged } = this.spent
+    return charged > 0
+      ? budgetSummary(charged, this.monthlyBudget())
+      : undefined
   }
 
   /**

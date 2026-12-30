@@ -32,7 +32,7 @@ import {
   type Reply,
   type Who,
 } from '../test/readFixture.js'
-import { monthStart, type ChargedRow } from './machines/spend.js'
+import { budgetSpent, monthStart, type ChargedRow } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 const root = (): string =>
@@ -218,7 +218,7 @@ describe('Master web API: administration, Install apps and Devices', function ()
       await runtime.pools.tick()
       assert.equal(
         runtime.pools.notice(),
-        'The monthly cloud budget of $0.0001 is spent',
+        budgetSpent(0.0001, runtime.database.now()),
       )
     } finally {
       db.prepare("DELETE FROM test_snapshots WHERE id='ts-budgetaaaa'").run()

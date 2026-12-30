@@ -2,6 +2,8 @@
 // driven over HTTP and its live socket with a key of each role. Its spend is
 // rows written for the month so far, so nothing is bought.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
@@ -14,7 +16,9 @@ import {
 import type { LiveFrame } from '../shared/live.js'
 import type { Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { monthStart } from './machines/spend.js'
+import { FakeCloud } from '../test/fakeCloud.js'
+import { FakeMachines } from '../test/relayRig.js'
+import { monthEnd, monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 describe('The monthly cloud budget', function () {
@@ -22,13 +26,28 @@ describe('The monthly cloud budget', function () {
   let c: Cluster
   const keys = {} as Record<Role, string>
   let log: string[] = []
+  const machinesMade = new FakeMachines()
 
   before(async () => {
     const root = mkdtempSync(
       path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'cloud-budget-'),
     )
+    const cloud = new FakeCloud(root)
     c = await cluster(path.join(root, 'cluster'), {
-      masterOptions: { cloud: { tickMs: 100 } },
+      masterOptions: {
+        cloud: { tickMs: 100, provider: () => cloud },
+        testMachines: { fixture: machinesMade },
+      },
+    })
+    await c.master.master!.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        {
+          id: 'do',
+          name: 'do',
+          provider: 'digitalocean',
+          key: 'dop_v1_' + 'a'.repeat(64),
+        },
+      ],
     })
     for (const role of ['tester', 'developer', 'manager', 'admin'] as const)
       keys[role] = c.master.master!.keys.create(localOperator, {
@@ -38,6 +57,7 @@ describe('The monthly cloud budget', function () {
   })
   after(async () => {
     await c?.close()
+    for (const machine of machinesMade.machines.values()) await machine.close()
   })
 
   const say = (...lines: string[]): void => {
@@ -81,7 +101,7 @@ describe('The monthly cloud budget', function () {
         end,
         end,
       )
-    say(`# $${dollars} more spent`)
+    say(`# $${Number(dollars.toFixed(2))} more spent`)
   }
   /** The cloud budget's lines among what a role's key is notified of. */
   const lines = async (role: Role): Promise<string[]> => {
@@ -204,5 +224,94 @@ describe('The monthly cloud budget', function () {
       developer.close()
     }
     saveLog('warnings.log')
+  })
+
+  it('E2 a spent budget refuses a machine, a snapshot and a test Space with its reset and who can raise it; mason status prints what is spent and left; a raised budget opens it', async () => {
+    const master = c.master.master!
+    const { db } = master.database
+    db.prepare("DELETE FROM test_machines WHERE id LIKE 'tm-budget-%'").run()
+    const create = {
+      platform: { os: 'ubuntu', version: '24.04' },
+      ttlMinutes: 30,
+      purpose: 'budget',
+    }
+    /** A create as an administrator, and its answer's sentence. */
+    const send = async (
+      route: string,
+      body: unknown,
+    ): Promise<{ status: number; error?: string; id?: string }> => {
+      const { status, json } = await c.api('POST', route, body, keys.admin)
+      say(
+        `$ POST ${route.replace(/tm-\w+/, '<machine>')} ${JSON.stringify(body)}`,
+        `  ${status}${json.error == null ? '' : ` ${JSON.stringify({ error: json.error })}`}`,
+      )
+      return { status, error: json.error, id: json.id }
+    }
+    /** `mason status` on the master's data directory, as a person runs it. */
+    const status = async (): Promise<string[]> => {
+      const cli = new URL('../cli.js', import.meta.url).pathname
+      const child = spawn(
+        process.execPath,
+        [cli, 'status', '--data', c.master.dir],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      )
+      let out = ''
+      child.stdout.on('data', (chunk: Buffer) => (out += chunk))
+      const [code] = (await once(child, 'close')) as [number]
+      assert.equal(code, 0, out)
+      const found = out.split('\n').filter((line) => /cloud budget/i.test(line))
+      say(
+        '$ mason status  (its lines about the budget)',
+        ...(found.length === 0 ? ['  none'] : []),
+        ...found.map((line) => `  ${line}`),
+      )
+      return found
+    }
+
+    await setBudget(1000)
+    const made = await send('/api/v2/test-machines', create)
+    assert.equal(made.status, 201, made.error)
+    await c.until(
+      () => master.testMachines.row(made.id!)?.state === 'ready',
+      20_000,
+      'the machine',
+    )
+    // One whose provider takes snapshots, so only the budget refuses one.
+    db.prepare(
+      'UPDATE test_machines SET provider=\'digitalocean\', account=\'do\', price_hourly=0, capabilities=\'{"publicIp":true,"addressPair":true,"snapshot":true}\' WHERE id=?',
+    ).run(made.id!)
+    await pass()
+    assert.deepEqual(await status(), [])
+
+    await setBudget(100)
+    // A hair over, since a price times its hours may round to just under $100.
+    spend(100.000001)
+    await pass()
+    const reset = new Date(monthEnd(master.database.now()))
+      .toISOString()
+      .slice(0, 10)
+    const sentence = `The monthly cloud budget of $100 is spent. It resets on ${reset} at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget`
+    const snapshots = `/api/v2/test-machines/${made.id}/snapshots`
+    for (const [route, body] of [
+      ['/api/v2/test-machines', create],
+      [snapshots, {}],
+      ['/api/v2/test-storage', { region: 'sfo3', name: 'over-budget' }],
+    ] as const) {
+      const refused = await send(route, body)
+      assert.equal(refused.status, 409, route)
+      assert.equal(refused.error, sentence, route)
+    }
+    assert.deepEqual(await status(), [
+      'Cloud budget: $100.00 of $100 spent this month, $0.00 left',
+      `Notice: ${sentence}`,
+    ])
+
+    await setBudget(1000)
+    assert.equal((await send('/api/v2/test-machines', create)).status, 201)
+    await pass()
+    assert.deepEqual(await status(), [
+      'Cloud budget: $100.00 of $1000 spent this month, $900.00 left',
+    ])
+    saveLog('refusal-and-status.log')
   })
 })

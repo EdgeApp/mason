@@ -2591,8 +2591,8 @@ The month's spend counts pool machine time, snapshot storage, test
 machines' time (section 20) and their snapshots (section 22), test
 storage's stored bytes (section 19) at $0.02 per GiB-month, and Device
 Farm's sessions (Device Farm, below). A test machine, snapshot or test
-Space create reads it when it is asked, and is 409 `The monthly cloud
-budget of $<n> is spent` once it is at or over the budget, or 503 `The
+Space create reads it when it is asked, and is 409 with the budget's
+sentence (below) once it is at or over the budget, or 503 `The
 monthly cloud budget cannot be checked: <why>` when a part of it cannot be
 read. Creates are checked one at a time. A test machine's create checks
 before any provider is asked, then reserves its first hour at the
@@ -2608,6 +2608,22 @@ it every 15 seconds while there is a pool or anything has spent this month:
 at or over the budget they start no machine and retire idle ones, and
 while it cannot be read they start no machine; Device Farm launches no new
 phone while either holds.
+
+**The refusal.** One sentence says that the budget is spent, wherever it
+holds something back: a create's 409, a Device Farm lease's, the reason a
+stage or a browser lease waits, and the notice.
+
+- `The monthly cloud budget of $<n> is spent. It resets on <YYYY-MM-DD> at
+  00:00 UTC; an administrator can raise it in Settings, under Cloud budget`:
+  the date is the first day of the next month.
+- `The monthly cloud budget of $0 is spent. An administrator can raise it in
+  Settings, under Cloud budget`: no reset opens a $0 budget.
+
+**In `mason status`.** The master prints what the month has been charged and
+what is left, as its last read found them: `Cloud budget: $812.40 of $1000
+spent this month, $187.60 left`, or `$12.00 over`. With `--json` the same
+words, without the label, are `cloudBudget`. There is no line while nothing
+has been spent or the spend cannot be read, nor on a worker or a host.
 
 **The warnings.** The same read warns managers and administrators, in the
 master's notices (`GET /api/v2/notifications`, `mason status`) and as
@@ -2626,9 +2642,9 @@ until the reset:
 - `Cloud spend this month is $960.00 of the $1000 budget, past 95%; at this
   rate it lasts until the reset on 2027-01-01 (UTC)`
 
-At the budget the line is the refusal's sentence, and while the spend cannot
-be read it says so. The line goes when the month turns, or when the budget
-is raised above the threshold. The warnings count what has been charged:
+At the budget the line is the refusal's sentence (above), and while the
+spend cannot be read it says so. The line goes when the month turns, or when
+the budget is raised above the threshold. The warnings count what has been charged:
 unlike the refusal, they leave out reservations.
 
 While a $1-an-hour machine's first hour is held, `GET /api/v2/cloud/budget`
@@ -4130,10 +4146,11 @@ mesh has Device Farm credentials`.
   priced at its account's `pricePerMinute` against the one monthly cloud
   budget (section 12, Cloud budget), running sessions as they run. Once the
   budget is spent, a new cloud lease is 409 `BUSY` with the budget's
-  sentence, `The monthly cloud budget of $200 is spent`; phones already
-  held run to their lease's end. An account's own `monthlyBudget` closes
-  the gate the same way for that account. `GET /api/v2/cloud/budget`
-  shows Device Farm's share:
+  sentence, `The monthly cloud budget of $200 is spent. It resets on
+  2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under
+  Cloud budget`; phones already held run to their lease's end. An account's
+  own `monthlyBudget` closes the gate the same way for that account. `GET
+  /api/v2/cloud/budget` shows Device Farm's share:
 
 ```ts
 import type { CloudBudget } from "@mason/api";
@@ -5217,7 +5234,7 @@ paid machine.
 
 | Status | Code               | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, `The monthly cloud budget of $<n> is spent`, or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                              |
+| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, the spent budget's sentence (section 12, Cloud budget), or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                   |
 | 503    | `BUSY`             | `Too many browser leases are waiting (<n>); try again later`: 20 of the caller's leases, or 200 in all, already wait. `details` has `set`.                                                                                                                                                                                                                                                                                                                          |
 | 503    | `BUSY`             | `The master is shutting down`, to every waiting lease. The same request id sent again starts a new wait on the restarted master.                                                                                                                                                                                                                                                                                                                                    |
 | 404    | `DEVICE_NOT_FOUND` | Every pool whose counts offer the set is ruled out by its probe record, with the first one's reason: `The do-browsers pool's machines offer Generic only (no GPU)`, `The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack`, or `The <pool> pool's machines found no browser`. `details` has `pool` and `set`. It is answered at once, and to a waiting lease when a first probe rules out the last pool it waited on. |
@@ -5665,8 +5682,9 @@ keys.
   takes over a Space it did not make for test storage, such as the host's
   builds Space.
 - 409 `The Space name <name> is taken by another account; choose another`.
-- 409 `The monthly cloud budget of $<n> is spent`: the month's cloud spend
-  (section 12, "Cloud budget") is at or over the budget.
+- 409 `The monthly cloud budget of $<n> is spent. …`, the budget's sentence
+  (section 12, "Cloud budget"): the month's cloud spend is at or over the
+  budget.
 - 503 `The monthly cloud budget cannot be checked: <why>`: a part of the
   month's cloud spend cannot be read, so the budget is closed.
 - 409 `Test storage is at its limit of <n> Spaces; delete one first`: at
@@ -6136,8 +6154,9 @@ export const request: TestMachineRequest = {
   Farm share the one `cloud.monthlyBudget` (section 12). When this
   month's spend is at or over it, or the resolved size's first hour
   would pass it, the answer is 409 `The monthly cloud budget of $<n> is
-  spent`; while a part of it cannot be read, 503 `The monthly cloud
-  budget cannot be checked: <why>`. The first check comes before any
+  spent. …`, with its reset and who can raise it; while a part of it
+  cannot be read, 503 `The monthly cloud budget cannot be checked:
+  <why>`. The first check comes before any
   provider is asked; the first hour is reserved for two minutes once the
   request is resolved (section 12, "Cloud budget"). With the budget spent,
   or its spend unreadable, only VM hosts are asked, and a machine on one is
@@ -7533,8 +7552,8 @@ export const request: TestSnapshotRequest = {
   like `live`.
 - **Refusals**, in this order: the provider (409, above); the budget, when
   this month's cloud spend is at or over `cloud.monthlyBudget` (409 `The
-  monthly cloud budget of $<n> is spent`) or cannot be read (503 `The
-  monthly cloud budget cannot be checked: <why>`); a machine busy with another
+  monthly cloud budget of $<n> is spent. …`, section 12) or cannot be read
+  (503 `The monthly cloud budget cannot be checked: <why>`); a machine busy with another
   snapshot or a restore (409 `Test machine <id> is busy: snapshot ts-… is
   being taken`); a machine that is not `ready` or `init-failed` (409 `Test
   machine <id> is <state>`); a taken name (409). Any other body field is 400.
@@ -7785,8 +7804,8 @@ export const request: TestSnapshotTransferRequest = { region: "sfo3" };
 - **`region`** is a region slug, as `sfo3` (else 400 `region is a region
   slug, as sfo3`); any other body field is 400.
 - **Refusals,** in this order: the budget, spent (409 `The monthly cloud
-  budget of $<n> is spent`) or unreadable (503); an unknown or deleted
-  snapshot (404 `No snapshot <s>`); one that is not `available` (409
+  budget of $<n> is spent. …`, section 12) or unreadable (503); an unknown
+  or deleted snapshot (404 `No snapshot <s>`); one that is not `available` (409
   `Snapshot <id> is <state>`); one already in the region, its own
   `region` included (409 `Snapshot <id> is already in <region>`); one being copied (409 `Snapshot <id> is being
   copied to <region>`, one copy at a time); its cloud account without a key

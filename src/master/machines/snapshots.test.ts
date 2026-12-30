@@ -997,14 +997,14 @@ describe('Snapshots of test machines', function () {
     await rejects(
       r.snapshots.take(r.lease.actor, id, {}),
       BudgetRefusal,
-      'The monthly cloud budget of $200 is spent',
+      'The monthly cloud budget of $200 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
     )
     const fresh = await machine(r)
     const before = r.snapshots.list().length
     await rejects(
       r.snapshots.take(r.lease.actor, fresh, { mode: 'stop' }),
       BudgetRefusal,
-      'The monthly cloud budget of $200 is spent',
+      'The monthly cloud budget of $200 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
     )
     assert.equal(r.snapshots.list().length, before)
     assert.equal(machineState(r, fresh), 'ready')
@@ -1017,7 +1017,10 @@ describe('Snapshots of test machines', function () {
     await assert.rejects(r.snapshots.take(r.lease.actor, id, {}), (error) => {
       assert(error instanceof BudgetRefusal)
       assert.equal(error.status, 409)
-      assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+      assert.equal(
+        error.message,
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+      )
       return true
     })
     r.budget.dollars = 200
@@ -3162,7 +3165,7 @@ describe('Making a test machine from a snapshot', function () {
     await rejects(
       create(s),
       BudgetRefusal,
-      'The monthly cloud budget of $0 is spent',
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
     )
     budget.dollars = 200
     // Being taken.
@@ -3874,7 +3877,7 @@ describe('Snapshot expiry, the reaper and spend', function () {
     await rejects(
       r.snapshots.take(r.lease.actor, a, {}),
       BudgetRefusal,
-      'The monthly cloud budget of $2.9 is spent',
+      'The monthly cloud budget of $2.9 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
     )
     r.budget.dollars = 3
     const taken = await r.snapshots.take(r.lease.actor, a, {})
@@ -3924,7 +3927,7 @@ describe('Copying a snapshot to another region: transfer', function () {
     await rejects(
       r.snapshots.transfer(r.lease.actor, 'ts-aaaaaaaaaa', { region: 'sfo3' }),
       BudgetRefusal,
-      'The monthly cloud budget of $0 is spent',
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
     )
     r.budget.dollars = 200
     await rejects(

@@ -33,7 +33,7 @@ import {
   DeviceFarmConflict,
   type DeviceFarmSetting,
 } from './deviceFarm.js'
-import { monthEnd, monthStart } from '../machines/spend.js'
+import { budgetSpent, monthEnd, monthStart } from '../machines/spend.js'
 import type { CloudAccount } from './accounts.js'
 
 // Rows and answers are read field by field.
@@ -713,7 +713,7 @@ describe('Device Farm: the push to the master’s engine', function () {
         path: '/v1/cloud/devicefarm/budget',
         body: {
           open: false,
-          reason: 'The monthly cloud budget of $1 is spent',
+          reason: budgetSpent(1, f!.now()),
         },
         pid: f.engine.status().pid,
       },
@@ -1767,14 +1767,14 @@ describe('Device Farm: the budget and each account’s cap', function () {
     await change(f, { account: 'df' })
     await master.pools.tick()
     await until(
-      () => lastBudget()?.reason === 'The monthly cloud budget of $2 is spent',
+      () => lastBudget()?.reason === budgetSpent(2, f!.now()),
       5000,
       'the instance sentence',
     )
     assert.equal(lastBudget().open, false)
     assert.equal(
       master.deviceFarm.budgetFor('df').reason,
-      'The monthly cloud budget of $2 is spent',
+      budgetSpent(2, f!.now()),
     )
     // The budget card's share, by account.
     const month = master.deviceFarm.month()
