@@ -245,7 +245,7 @@ const VIEW_COLUMNS = [
   'expires_at',
   'destroyed_at',
 ] as const satisfies ReadonlyArray<keyof MachineRow>
-type ViewRow = Pick<MachineRow, (typeof VIEW_COLUMNS)[number]>
+export type ViewRow = Pick<MachineRow, (typeof VIEW_COLUMNS)[number]>
 
 /** How often the orphan reap lists the providers' accounts. */
 const ORPHAN_LIST_MS = 5 * 60_000
@@ -330,6 +330,78 @@ const restoreView = (restore: LatestRestore): TestMachineRestore => ({
   startedAt: restore.started_at,
   ...(restore.ended_at == null ? {} : { endedAt: restore.ended_at }),
 })
+
+/** What a machine's answer takes from its monitor and its pool's retirement settings. */
+export type MonitoredFields = Pick<
+  TestMachine,
+  'expiresAt' | 'monitor' | 'monitorError' | 'idleSince' | 'idleEndsAt'
+>
+
+/** What the answers take from `MachineMonitors`, which registers itself with `useMonitors`. */
+export interface MonitorUse {
+  /**
+   * Answers the fields of each row given it, from memory and at most one
+   * read of the pools for them all.
+   */
+  answers(): (row: ViewRow) => MonitoredFields
+  /** The machine is in use, whatever its readings say: its idle time starts again. */
+  touch(id: string): void
+}
+
+/** The columns that reach a machine: never its init script, which may be 1 MiB. */
+const REACH_COLUMNS =
+  'id,state,provider,account,reach,address,port,host_key,machine_key'
+type ReachRow = Pick<
+  MachineRow,
+  | 'id'
+  | 'state'
+  | 'provider'
+  | 'account'
+  | 'reach'
+  | 'address'
+  | 'port'
+  | 'host_key'
+  | 'machine_key'
+>
+
+/** One command `run` runs on a machine, with what it reads on stdin. */
+export interface MachineCommand {
+  command: string
+  input?: string
+}
+
+export interface RunOptions {
+  /**
+   * How it takes the onward connection. `session`, as a relay session does:
+   * another host key destroys the machine. `background`: on one of its own,
+   * kept between calls, where any failure to connect is only an error; the
+   * machine must be `ready` or `init-failed`.
+   */
+  as: 'session' | 'background'
+  input?: string
+  /** The most stdout and stderr each may hold; past it the command is ended. */
+  maxBytes?: number
+  /** Drops the output as it comes: none is kept, and no amount of it ends the command. */
+  discard?: boolean
+  /** How long the command may run before it is killed. */
+  timeoutMs: number
+  /** When the wait ends, connecting included, whatever the peer does then. */
+  giveUpMs: number
+  signal?: AbortSignal
+  /** A second command for the same connection, chosen from the first's outcome. */
+  next?: (ran: RunOutcome) => MachineCommand | undefined
+}
+
+/** How a command ended. */
+export interface RunOutcome {
+  /** Its exit status; absent when it ended without one. */
+  exit?: number
+  timedOut: boolean
+  /** Its output passed `maxBytes`. */
+  overflowed: boolean
+  stdout: string
+  stderr: string
+}
 
 /** The master's own actors, as its audit rows name them. */
 export const masterActor = (label: string): Actor => ({ role: 'admin', label })
@@ -656,6 +728,7 @@ export class TestMachines extends EventEmitter {
    */
   private readonly unanswered = new Set<string>()
   private snapshots: SnapshotUse | undefined
+  private monitors: MonitorUse | undefined
 
   constructor(private readonly options: TestMachinesOptions) {
     super()
@@ -664,6 +737,11 @@ export class TestMachines extends EventEmitter {
   /** Lets create make machines from snapshots. */
   useSnapshots(snapshots: SnapshotUse): void {
     this.snapshots = snapshots
+  }
+
+  /** Lets the answers show what the machines' monitors read. */
+  useMonitors(monitors: MonitorUse): void {
+    this.monitors = monitors
   }
 
   private get db(): MasterDatabase['db'] {
@@ -741,6 +819,7 @@ export class TestMachines extends EventEmitter {
     pair: { name: string; ip: string } | null = this.options
       .addresses?.()
       ?.pairOf(row.id) ?? null,
+    monitored = this.monitors?.answers(),
   ): TestMachine {
     return {
       id: row.id,
@@ -781,6 +860,7 @@ export class TestMachines extends EventEmitter {
       ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
       ...(restore == null ? {} : { restore: restoreView(restore) }),
       ...(row.from_snapshot == null ? {} : { fromSnapshot: row.from_snapshot }),
+      ...monitored?.(row),
     }
   }
 
@@ -874,14 +954,30 @@ export class TestMachines extends EventEmitter {
     // Every open lease and every held pair, in one query each.
     const leases = this.options.hostAddresses?.()?.openTest() ?? new Map()
     const pairs = this.options.addresses?.()?.openPairs() ?? new Map()
+    const monitored = this.monitors?.answers()
     return rows.map((row) =>
       this.view(
         row,
         restores.get(row.id) ?? null,
         hostOf(row.account) == null ? null : (leases.get(row.id) ?? null),
         pairs.get(row.id) ?? null,
+        monitored,
       ),
     )
+  }
+
+  /** Says a live machine is in use: its idle time starts again. */
+  keep(actor: Actor, id: string): TestMachine {
+    const { state } = this.access(actor, id)
+    if (state !== 'ready' && state !== 'init-failed' && !isHeld(state))
+      throw new Conflict(`Test machine ${id} is ${state}`)
+    this.touch(id)
+    return this.get(actor, id)
+  }
+
+  /** The machine is in use now, as when a snapshot of it is asked for or ends. */
+  touch(id: string): void {
+    this.monitors?.touch(id)
   }
 
   /**
@@ -1292,7 +1388,9 @@ export class TestMachines extends EventEmitter {
   }
 
   /** The provider a row names, whether or not a tester pool still uses its account. */
-  private providerOf(row: MachineRow): MachineProvider | undefined {
+  private providerOf(
+    row: Pick<MachineRow, 'provider' | 'account'>,
+  ): MachineProvider | undefined {
     return this.options.providers
       .all()
       .find(
@@ -1306,7 +1404,7 @@ export class TestMachines extends EventEmitter {
    * An inbound machine's reach: its address, or for a VM host's machine
    * (`vm:<name>`) a stream through the host's link.
    */
-  private inbound(row: MachineRow): MachineReach {
+  private inbound(row: ReachRow): MachineReach {
     const address = row.address!
     const port = row.port ?? 22
     if (!address.startsWith('vm:'))
@@ -1335,7 +1433,7 @@ export class TestMachines extends EventEmitter {
   }
 
   /** How the onward connection reaches a row's machine. */
-  private target(row: MachineRow): OnwardTarget {
+  private target(row: ReachRow): OnwardTarget {
     const reach: MachineReach =
       row.reach === 'outbound'
         ? {
@@ -1619,15 +1717,17 @@ export class TestMachines extends EventEmitter {
   }
 
   /**
-   * Runs one command on the machine: its stdin, its combined output to
-   * `onData`, its exit status (undefined when it ended without one).
+   * Runs one command on the machine: its stdin, its output to `onData`, its
+   * exit status (undefined when it ended without one). `timeoutMs` and
+   * `signal` kill it and close its channel.
    */
   private async exec(
     client: SshClient,
     command: string,
     input: string | undefined,
-    onData?: (text: string) => void,
+    onData?: (text: string, from: 'stdout' | 'stderr') => void,
     timeoutMs?: number,
+    abort?: AbortSignal,
   ): Promise<{ exit?: number; timedOut: boolean; signal?: string }> {
     return await new Promise((resolve, reject) => {
       client.exec(command, (error, stream) => {
@@ -1640,23 +1740,34 @@ export class TestMachines extends EventEmitter {
         let exit: number | undefined
         let signal: string | undefined
         let timedOut = false
+        const kill = (): void => {
+          stream.signal('KILL')
+          stream.close()
+        }
         const timer =
           timeoutMs == null
             ? undefined
             : setTimeout(() => {
                 timedOut = true
-                stream.signal('KILL')
-                stream.close()
+                kill()
               }, timeoutMs)
-        stream.on('data', (chunk: Buffer) => onData?.(out.write(chunk)))
-        stream.stderr.on('data', (chunk: Buffer) => onData?.(err.write(chunk)))
+        if (abort?.aborted === true) kill()
+        abort?.addEventListener('abort', kill, { once: true })
+        stream.on('data', (chunk: Buffer) =>
+          onData?.(out.write(chunk), 'stdout'),
+        )
+        stream.stderr.on('data', (chunk: Buffer) =>
+          onData?.(err.write(chunk), 'stderr'),
+        )
         stream.on('exit', (code: number | null, name?: string) => {
           if (code != null) exit = code
           if (name != null) signal = name
         })
         stream.on('close', () => {
           clearTimeout(timer)
-          onData?.(out.end() + err.end())
+          abort?.removeEventListener('abort', kill)
+          onData?.(out.end(), 'stdout')
+          onData?.(err.end(), 'stderr')
           resolve({
             ...(exit == null ? {} : { exit }),
             ...(signal == null ? {} : { signal }),
@@ -2300,45 +2411,136 @@ export class TestMachines extends EventEmitter {
   }
 
   /**
+   * Runs one command as root on a live machine's onward connection, with
+   * stdin, an output cap and a time limit; `gave-up` once `giveUpMs` has
+   * passed or `signal` aborted. Ending it closes only its own channel: the
+   * connection is shared, and its other users keep it. Throws when the
+   * machine cannot be reached.
+   */
+  async run(
+    id: string,
+    command: string,
+    options: RunOptions,
+  ): Promise<RunOutcome | 'gave-up'> {
+    const { signal } = options
+    const stop = new AbortController()
+    const ended = new Promise<'gave-up'>((resolve) => {
+      stop.signal.addEventListener('abort', () => resolve('gave-up'), {
+        once: true,
+      })
+    })
+    const giveUp = (): void => stop.abort()
+    const timer = setTimeout(giveUp, options.giveUpMs)
+    if (signal?.aborted === true) giveUp()
+    signal?.addEventListener('abort', giveUp, { once: true })
+    const body = async (client: SshClient): Promise<RunOutcome | 'gave-up'> => {
+      if (stop.signal.aborted) return 'gave-up'
+      const first = await Promise.race([
+        this.collect(client, command, options.input, options, stop.signal),
+        ended,
+      ])
+      if (first === 'gave-up') return first
+      const next = options.next?.(first)
+      if (next == null) return first
+      return await Promise.race([
+        this.collect(client, next.command, next.input, options, stop.signal),
+        ended,
+      ])
+    }
+    try {
+      const ran =
+        options.as === 'session'
+          ? this.connect(id, body)
+          : this.inBackground(id, body)
+      ran.catch(() => undefined)
+      return await Promise.race([ran, ended])
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', giveUp)
+    }
+  }
+
+  /**
+   * Reaches a machine for the master's own work, on a connection apart from
+   * the sessions': one that shows another host key is an error here, as in
+   * `resume`, never destroyed. After a command that ended the connection is
+   * kept for the next time.
+   */
+  private async inBackground(
+    id: string,
+    body: (client: SshClient) => Promise<RunOutcome | 'gave-up'>,
+  ): Promise<RunOutcome | 'gave-up'> {
+    const row = this.db
+      .prepare(`SELECT ${REACH_COLUMNS} FROM test_machines WHERE id=?`)
+      .get(id) as ReachRow | undefined
+    if (row == null || (row.state !== 'ready' && row.state !== 'init-failed'))
+      throw new Error(`machine ${id} is not ready`)
+    return await this.options.onward.use(
+      this.target(row),
+      body,
+      (ran) => ran !== 'gave-up' && ran.exit != null,
+    )
+  }
+
+  /** `exec`, with its output kept up to the cap, or dropped. */
+  private async collect(
+    client: SshClient,
+    command: string,
+    input: string | undefined,
+    options: Pick<RunOptions, 'maxBytes' | 'discard' | 'timeoutMs'>,
+    signal: AbortSignal,
+  ): Promise<RunOutcome> {
+    const kept = { stdout: '', stderr: '' }
+    const bytes = { stdout: 0, stderr: 0 }
+    const over = new AbortController()
+    const ran = await this.exec(
+      client,
+      command,
+      input,
+      options.discard === true
+        ? undefined
+        : (text, from): void => {
+            bytes[from] += Buffer.byteLength(text, 'utf8')
+            if (bytes[from] > (options.maxBytes ?? Infinity)) over.abort()
+            else kept[from] += text
+          },
+      options.timeoutMs,
+      AbortSignal.any([signal, over.signal]),
+    )
+    return {
+      ...(ran.exit == null ? {} : { exit: ran.exit }),
+      timedOut: ran.timedOut,
+      overflowed: over.signal.aborted,
+      ...kept,
+    }
+  }
+
+  /**
    * Runs `sync` as root on a live machine before a snapshot. A failing
    * `sync` is logged and answers false. It is killed after 60 s, and its
    * wait ends at 80 s (the onward handshake's 20 s and the 60 s) or when
    * `signal` aborts, whatever the channel or the peer does then; giving up
-   * closes nothing, so the shared onward connection and its relay sessions
-   * stay.
+   * leaves the shared onward connection and its relay sessions open.
    */
   async sync(
     id: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<boolean> {
     const timeoutMs = this.options.syncTimeoutMs ?? 60_000
+    const giveUpMs = this.options.syncGiveUpMs ?? 80_000
     const { signal } = options
-    let gaveUp = false
-    let giveUp!: () => void
-    const ended = new Promise<'gave-up'>((resolve) => {
-      giveUp = (): void => {
-        gaveUp = true
-        resolve('gave-up')
-      }
-    })
-    const timer = setTimeout(giveUp, this.options.syncGiveUpMs ?? 80_000)
-    if (signal?.aborted === true) giveUp()
-    signal?.addEventListener('abort', giveUp, { once: true })
     try {
-      const ran = this.connect(id, async (client) => {
-        if (gaveUp) return 'gave-up' as const
-        return await Promise.race([
-          this.exec(client, 'sync', undefined, undefined, timeoutMs),
-          ended,
-        ])
+      const outcome = await this.run(id, 'sync', {
+        as: 'session',
+        // Root's shell may print any amount as it starts, before `sync` runs.
+        discard: true,
+        timeoutMs,
+        giveUpMs,
+        ...(signal == null ? {} : { signal }),
       })
-      ran.catch(() => undefined)
-      const outcome = await Promise.race([ran, ended])
       if (outcome === 'gave-up') {
         if (signal?.aborted !== true)
-          this.log(
-            `sync on ${id} gave up after ${(this.options.syncGiveUpMs ?? 80_000) / 1000} s`,
-          )
+          this.log(`sync on ${id} gave up after ${giveUpMs / 1000} s`)
         return false
       }
       if (outcome.timedOut) {
@@ -2355,9 +2557,6 @@ export class TestMachines extends EventEmitter {
     } catch (error) {
       this.log(`sync on ${id} failed: ${(error as Error).message}`)
       return false
-    } finally {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', giveUp)
     }
   }
 

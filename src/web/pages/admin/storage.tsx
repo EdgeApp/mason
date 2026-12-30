@@ -4,9 +4,18 @@
 // builds; each keeps serving the builds already in it. Managers switch where
 // new builds go, make a new Space in a DigitalOcean account or add an
 // existing one (form sheets), and delete or forget a Space with a
-// type-to-confirm (tier 3). Settings shows it as a card; the Nodes page's
-// host panel shows it `compact`, as a titled part of that panel.
-import { useId, useState, type FormEvent, type JSX } from 'react'
+// type-to-confirm (tier 3). Settings shows it, and so does the Nodes page
+// as Host storage, under the host it belongs to: with no host it says so
+// and reads nothing. A Space's row grows in and collapses inside its cells,
+// and where new builds go cross-fades from row to row, in columns that never
+// move.
+import {
+  useId,
+  useState,
+  type FormEvent,
+  type JSX,
+  type ReactNode,
+} from 'react'
 import { asUnknown } from 'cleaners'
 import {
   asCloudAccountViews,
@@ -30,6 +39,7 @@ import { useResource } from '../../hooks/useResource.js'
 import { useShell } from '../../layout/ShellContext.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button } from '../../ui/Button.js'
+import { cx } from '../../ui/cx.js'
 import { EmptyState } from '../../ui/EmptyState.js'
 import {
   CheckboxInput,
@@ -37,11 +47,26 @@ import {
   SelectInput,
   TextInput,
 } from '../../ui/Field.js'
+import {
+  KeyedGroup,
+  Resize,
+  Reveal,
+  RevealRow,
+  useLeaving,
+} from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
-import { Failure, Read, SettingsCard, useActions } from './settings/parts.js'
+import {
+  CardError,
+  CardLoading,
+  readState,
+  RevealedSubmitError,
+  Shifting,
+  useSubmit,
+} from './nodes/parts.js'
+import { Read, SettingsCard, useActions } from './settings/parts.js'
 
 /** A Space's name, 3 to 63 lowercase letters, digits and dashes. */
 const BUCKET = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/
@@ -75,7 +100,7 @@ function NewSpaceSheet({
   const id = useId()
   const client = useApi()
   const toast = useToast()
-  const submit = useActions()
+  const submit = useSubmit()
   const [account, setAccount] = useState(accounts[0]?.id ?? '')
   const [bucket, setBucket] = useState('mason-builds')
   const [region, setRegion] = useState('sfo3')
@@ -101,7 +126,7 @@ function NewSpaceSheet({
       return
     }
     setError(undefined)
-    const done = await submit.run('new', async () => {
+    const done = await submit.run(async () => {
       await client.post(STORAGE_NEW_SPACE_PATH, asUnknown, {
         body: { account: chosen, bucket: name, region, use },
       })
@@ -128,7 +153,7 @@ function NewSpaceSheet({
             type="submit"
             form={formId}
             icon="storage"
-            busy={submit.busy === 'new'}
+            busy={submit.busy}
           >
             Make the Space
           </Button>
@@ -181,7 +206,7 @@ function NewSpaceSheet({
           checked={use}
           onChange={setUse}
         />
-        <Failure actions={submit} name="new" />
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )
@@ -200,7 +225,7 @@ function ExistingSpaceSheet({
   const id = useId()
   const client = useApi()
   const toast = useToast()
-  const submit = useActions()
+  const submit = useSubmit()
   const [url, setUrl] = useState('')
   const [accessKeyId, setAccessKeyId] = useState('')
   const [secret, setSecret] = useState('')
@@ -231,7 +256,7 @@ function ExistingSpaceSheet({
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
-    const done = await submit.run('add', async () => {
+    const done = await submit.run(async () => {
       await client.post(STORAGE_SPACE_PATH, asUnknown, {
         body: {
           url: url.trim(),
@@ -263,7 +288,7 @@ function ExistingSpaceSheet({
             type="submit"
             form={formId}
             icon="check"
-            busy={submit.busy === 'add'}
+            busy={submit.busy}
           >
             Check and add
           </Button>
@@ -317,7 +342,7 @@ function ExistingSpaceSheet({
           Mason writes, reads and deletes a check object with the key before
           saving; a key that cannot is refused and nothing changes.
         </p>
-        <Failure actions={submit} name="add" />
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )
@@ -335,6 +360,24 @@ function removeMessage(location: StorageLocation): string {
     : `Mason stops using ${name}; the Space and its files stay in DigitalOcean, and its ${files} builds and artifacts leave Mason.`
 }
 
+/** One cell of the table: under its column's name where the row is a stacked card. */
+function Cell({
+  label,
+  className,
+  children,
+}: {
+  label?: string
+  className?: string
+  children: ReactNode
+}): JSX.Element {
+  return (
+    <div className={cx('m-storage__cell', className)}>
+      {label != null && <span className="m-storage__label">{label}</span>}
+      {children}
+    </div>
+  )
+}
+
 /** The locations table: where new builds go, files, size, and removing a Space. */
 function Locations({
   locations,
@@ -349,6 +392,7 @@ function Locations({
   const toast = useToast()
   const actions = useActions()
   const [removing, setRemoving] = useState<StorageLocation | undefined>()
+  const rows = useLeaving(locations, (location) => location.id)
   const use = async (location: StorageLocation): Promise<void> => {
     const done = await actions.run(`use-${location.id}`, async () => {
       await client.post(
@@ -380,18 +424,23 @@ function Locations({
     })
     changed()
   }
-  if (locations.length === 0)
-    return <EmptyState icon="storage" title="No storage locations." />
-  const failed = locations.find(
-    (location) =>
-      actions.failed(`use-${location.id}`) != null ||
-      actions.failed(`remove-${location.id}`) != null,
-  )
+  const failed = locations
+    .map(
+      ({ id }) => actions.failed(`use-${id}`) ?? actions.failed(`remove-${id}`),
+    )
+    .find((message) => message != null)
   const deletes = removing?.bucketOwned === true
   return (
     <>
       <div className="m-table-wrap">
-        <table className="m-table m-table--stack m-storage__table">
+        <table className="m-table m-storage__table">
+          <colgroup>
+            <col />
+            <col className="m-storage__usecol" />
+            <col className="m-storage__filescol" />
+            <col className="m-storage__sizecol" />
+            {change && <col className="m-storage__actionscol" />}
+          </colgroup>
           <thead>
             <tr>
               <th scope="col">Location</th>
@@ -410,90 +459,142 @@ function Locations({
             </tr>
           </thead>
           <tbody>
-            {locations.map((location) => {
+            {rows.map(({ key, item: location, present, onClosed }) => {
               const removable =
                 change && location.kind === 'space' && !location.active
               const owned = location.bucketOwned === true
               return (
-                <tr key={location.id} data-location={location.id}>
-                  <td data-primary data-label="Location">
-                    {location.kind === 'disk' ? (
-                      <span className="m-t-headline">Host’s disk</span>
-                    ) : (
-                      <span className="m-list__main">
-                        <span className="m-t-mono m-storage__bucket">
-                          {location.bucket ?? location.id}
-                        </span>
-                        <span className="m-t-subhead m-secondary">
-                          {[location.region, originText(location)]
-                            .filter((part) => part != null)
-                            .join(' · ')}
-                        </span>
-                      </span>
-                    )}
-                  </td>
-                  <td data-label="New builds">
-                    {location.active ? (
-                      <StatusPill
-                        quiet
-                        status="active"
-                        label="New builds go here"
-                      />
-                    ) : change ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        busy={actions.busy === `use-${location.id}`}
-                        aria-label={`Use ${locationName(location)} for new builds`}
-                        onClick={() => void use(location)}
-                      >
-                        Use for new builds
-                      </Button>
-                    ) : (
-                      <span className="m-tertiary">—</span>
-                    )}
-                  </td>
-                  <td data-label="Files" className="m-right m-num">
-                    {location.usage == null ? '—' : count(location.usage.files)}
-                  </td>
-                  <td data-label="Size" className="m-right m-num">
-                    {location.usage == null ? '—' : bytes(location.usage.bytes)}
-                  </td>
-                  {change && (
-                    <td data-actions>
-                      {removable && (
-                        <div className="m-table__actions">
-                          <Button
-                            variant="danger"
-                            size="sm"
-                            icon="delete"
-                            aria-haspopup="dialog"
-                            aria-label={`${owned ? 'Delete' : 'Forget'} the Space ${location.bucket ?? location.id}`}
-                            onClick={() => {
-                              actions.clear()
-                              setRemoving(location)
-                            }}
-                          >
-                            {owned ? 'Delete' : 'Forget'}
-                          </Button>
-                        </div>
-                      )}
-                    </td>
-                  )}
-                </tr>
+                <RevealRow
+                  key={key}
+                  data-location={location.id}
+                  open={present}
+                  onClosed={onClosed}
+                  cells={[
+                    {
+                      className: 'm-storage__place',
+                      content: (
+                        <Cell>
+                          {location.kind === 'disk' ? (
+                            <span className="m-t-headline">Host’s disk</span>
+                          ) : (
+                            <span className="m-list__main">
+                              <span className="m-t-mono m-storage__bucket m-wrap-any">
+                                {location.bucket ?? location.id}
+                              </span>
+                              <span className="m-t-subhead m-secondary">
+                                {[location.region, originText(location)]
+                                  .filter((part) => part != null)
+                                  .join(' · ')}
+                              </span>
+                            </span>
+                          )}
+                        </Cell>
+                      ),
+                    },
+                    {
+                      content: (
+                        <Cell label="New builds">
+                          <div className="m-storage__use">
+                            <Resize axis="width">
+                              <span
+                                key={location.active ? 'active' : 'use'}
+                                className="m-arrive"
+                              >
+                                {location.active ? (
+                                  <StatusPill
+                                    quiet
+                                    status="active"
+                                    label="New builds go here"
+                                  />
+                                ) : change ? (
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    busy={actions.busy === `use-${location.id}`}
+                                    aria-label={`Use ${locationName(location)} for new builds`}
+                                    onClick={() => void use(location)}
+                                  >
+                                    Use for new builds
+                                  </Button>
+                                ) : (
+                                  <span className="m-tertiary">—</span>
+                                )}
+                              </span>
+                            </Resize>
+                          </div>
+                        </Cell>
+                      ),
+                    },
+                    {
+                      className: 'm-right m-num',
+                      content: (
+                        <Cell label="Files">
+                          <Shifting
+                            value={
+                              location.usage == null
+                                ? '—'
+                                : count(location.usage.files)
+                            }
+                          />
+                        </Cell>
+                      ),
+                    },
+                    {
+                      className: 'm-right m-num',
+                      content: (
+                        <Cell label="Size">
+                          <Shifting
+                            value={
+                              location.usage == null
+                                ? '—'
+                                : bytes(location.usage.bytes)
+                            }
+                          />
+                        </Cell>
+                      ),
+                    },
+                    ...(change
+                      ? [
+                          {
+                            className: 'm-storage__actions',
+                            content: (
+                              <Cell>
+                                <Reveal open={removable} reach>
+                                  <div className="m-table__actions">
+                                    <Button
+                                      variant="danger"
+                                      size="sm"
+                                      icon="delete"
+                                      aria-haspopup="dialog"
+                                      aria-label={`${owned ? 'Delete' : 'Forget'} the Space ${location.bucket ?? location.id}`}
+                                      onClick={() => {
+                                        actions.clear()
+                                        setRemoving(location)
+                                      }}
+                                    >
+                                      {owned ? 'Delete' : 'Forget'}
+                                    </Button>
+                                  </div>
+                                </Reveal>
+                              </Cell>
+                            ),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
               )
             })}
           </tbody>
         </table>
       </div>
-      {failed != null && (
-        <div className="m-card__body">
-          <FormError ref={actions.error}>
-            {actions.failed(`use-${failed.id}`) ??
-              actions.failed(`remove-${failed.id}`)}
-          </FormError>
-        </div>
-      )}
+      <Reveal open={failed != null}>
+        {failed != null && (
+          <div className="m-card__body">
+            <FormError ref={actions.error}>{failed}</FormError>
+          </div>
+        )}
+      </Reveal>
       <Alert
         open={removing != null}
         title={`${deletes ? 'Delete' : 'Forget'} the Space ${removing?.bucket ?? ''}?`}
@@ -512,64 +613,128 @@ function Locations({
   )
 }
 
-/** Settings → Storage, or (`compact`) the Nodes page's host panel's part. */
-export function StorageCard(props: { compact?: boolean }): JSX.Element {
-  const compact = props.compact === true
+/** What the Nodes page knows of the host the storage belongs to. */
+export interface StorageHost {
+  state: 'loading' | 'failed' | 'none' | 'here'
+  /** Why the host could not be read, and reading it again. */
+  message?: string
+  retry: () => void
+}
+
+/** Settings → Storage; and with `host`, the Nodes page's Host storage, which reads only once there is one. */
+export function StorageCard({ host }: { host?: StorageHost }): JSX.Element {
   const { session } = useShell()
   const change = session.permissions.includes('settings.change')
-  const read = useResource(STORAGE_PATH, asStorageView)
+  const here = host == null || host.state === 'here'
+  const read = useResource(here ? STORAGE_PATH : null, asStorageView, {
+    invalidatedBy: ['storage'],
+  })
   const accounts = useResource(
-    change ? CLOUD_ACCOUNTS_PATH : null,
+    change && here ? CLOUD_ACCOUNTS_PATH : null,
     asCloudAccountViews,
   )
   const [adding, setAdding] = useState<'new' | 'existing' | undefined>()
   const spaceAccounts = (accounts.data ?? [])
     .filter((account) => account.provider === 'digitalocean')
     .map((account) => ({ id: account.id, name: account.name }))
+  // Both buttons come together, once the accounts say whether there are two.
+  const ready = here && (accounts.data != null || accounts.error != null)
+  const makes = ready && spaceAccounts.length > 0
   const actions = change && (
-    <div className="m-btngroup">
-      {spaceAccounts.length > 0 && (
+    <KeyedGroup
+      id={ready ? (makes ? 'new existing' : 'existing') : ''}
+      className="m-btngroup"
+    >
+      {makes && (
         <Button
           variant="tinted"
           size="sm"
           icon="add"
+          data-action="new"
           aria-haspopup="dialog"
           onClick={() => setAdding('new')}
         >
           Make a new Space
         </Button>
       )}
-      <Button
-        variant="tinted"
-        size="sm"
-        icon="add"
-        aria-haspopup="dialog"
-        onClick={() => setAdding('existing')}
-      >
-        Add an existing Space
-      </Button>
-    </div>
-  )
-  const body = (
-    <>
-      {!compact && (
-        <div className="m-card__body m-storage__intro">
-          <p className="m-t-callout m-secondary">
-            Every place builds are stored. New builds go to one of them; each
-            keeps serving the builds already in it.
-          </p>
-        </div>
+      {ready && (
+        <Button
+          variant="tinted"
+          size="sm"
+          icon="add"
+          data-action="existing"
+          aria-haspopup="dialog"
+          onClick={() => setAdding('existing')}
+        >
+          Add an existing Space
+        </Button>
       )}
-      <Read read={read} what="Storage">
-        {(data) => (
-          <Locations
-            locations={data.locations}
-            change={change}
-            changed={read.reload}
-          />
-        )}
-      </Read>
-      {change && (
+    </KeyedGroup>
+  )
+  const state = readState(read)
+  return (
+    <SettingsCard
+      id="storage"
+      icon="storage"
+      title={host == null ? 'Storage' : 'Host storage'}
+      actions={actions}
+    >
+      <Resize>
+        <div key={host?.state ?? 'here'} className="m-swap">
+          {host?.state === 'none' && (
+            <div className="m-card__body">
+              <p className="m-t-callout m-secondary">
+                Set up the host first. Its builds can then stay on its own disk
+                or go to a Space in one of your cloud accounts.
+              </p>
+            </div>
+          )}
+          {host?.state === 'loading' && (
+            <CardLoading label="Loading the host" />
+          )}
+          {host?.state === 'failed' && (
+            <CardError
+              what="The host"
+              message={host.message ?? ''}
+              retry={host.retry}
+            />
+          )}
+          {here && (
+            <div>
+              <div className="m-card__body m-storage__intro">
+                <p className="m-t-callout m-secondary">
+                  Every place builds are stored. New builds go to one of them;
+                  each keeps serving the builds already in it.
+                </p>
+              </div>
+              <Resize>
+                <div
+                  key={read.data?.locations.length === 0 ? 'empty' : state}
+                  className="m-swap"
+                >
+                  <Read read={read} what="Storage">
+                    {({ locations }) =>
+                      locations.length === 0 ? (
+                        <EmptyState
+                          icon="storage"
+                          title="No storage locations."
+                        />
+                      ) : (
+                        <Locations
+                          locations={locations}
+                          change={change}
+                          changed={read.reload}
+                        />
+                      )
+                    }
+                  </Read>
+                </div>
+              </Resize>
+            </div>
+          )}
+        </div>
+      </Resize>
+      {change && here && (
         <>
           <NewSpaceSheet
             open={adding === 'new'}
@@ -584,26 +749,6 @@ export function StorageCard(props: { compact?: boolean }): JSX.Element {
           />
         </>
       )}
-    </>
-  )
-  if (compact)
-    return (
-      <section
-        className="m-storage m-storage--compact"
-        aria-labelledby="storage-compact-title"
-      >
-        <header className="m-row m-row--between m-storage__head">
-          <h3 className="m-t-headline" id="storage-compact-title">
-            <Icon name="storage" /> Storage
-          </h3>
-          {actions}
-        </header>
-        {body}
-      </section>
-    )
-  return (
-    <SettingsCard id="storage" icon="storage" title="Storage" actions={actions}>
-      {body}
     </SettingsCard>
   )
 }

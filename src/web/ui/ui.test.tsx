@@ -27,6 +27,8 @@ import {
   Resize,
   Reveal,
   RevealRow,
+  showsEmpty,
+  SteadyGroup,
   useLeaving,
 } from './Grow.js'
 import { Icon } from './Icon.js'
@@ -1009,6 +1011,27 @@ describe('Reveal', () => {
     assert.equal(grow().className, 'm-grow m-grow--reach')
   })
 
+  it('U14 leaves a card’s shadow unclipped at rest only when asked, clipping while it moves and while it is closed', () => {
+    const css = readFileSync('src/web/theme/components.css', 'utf8')
+    const { rerender } = render(<Reveal open>card</Reveal>)
+    assert.equal(grow().className, 'm-grow')
+    rerender(
+      <Reveal open unclipped>
+        card
+      </Reveal>,
+    )
+    assert.equal(grow().className, 'm-grow m-grow--unclipped')
+    const rule = (selector: string): string =>
+      css.split(`\n${selector} { `)[1]?.split(' }')[0] ?? ''
+    assert.match(rule('.m-grow__clip'), /overflow: hidden/)
+    // Closed or closing it clips at once; open, only once the row has grown.
+    assert.match(rule('.m-grow--unclipped > .m-grow__clip'), /overflow-y: clip/)
+    assert.match(
+      rule('.m-grow--unclipped[data-open] > .m-grow__clip'),
+      /overflow-y: visible; transition: overflow-y 0s linear var\(--m-dur-base\) allow-discrete/,
+    )
+  })
+
   it('opens again while it collapses, with its new children', () => {
     const { rerender } = render(draw(true))
     grow().style.transitionDuration = '220ms'
@@ -1145,6 +1168,99 @@ describe('KeyedGroup', () => {
   })
 })
 
+describe('SteadyGroup', () => {
+  const draw = (id: string, names: string[]): JSX.Element => (
+    <SteadyGroup id={id} className="m-swap">
+      {names.map((name) => (
+        <input key={name} id={name} name={name} defaultValue="linux" />
+      ))}
+      <select id="image" defaultValue="b">
+        <option>a</option>
+        <option>b</option>
+      </select>
+    </SteadyGroup>
+  )
+  const box = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-resize')!
+  const field = (name: string): HTMLInputElement =>
+    document.getElementById(name) as HTMLInputElement
+
+  it('keeps a field that stays as it changes: its focus, caret and typed text', () => {
+    const { rerender } = render(draw('one', ['name', 'type']))
+    const type = field('type')
+    type.focus()
+    fireEvent.change(type, { target: { value: 'half' } })
+    type.setSelectionRange(2, 2)
+    rerender(draw('two', ['type', 'cpus']))
+    assert.equal(field('type') === type, true)
+    assert.equal(document.activeElement === type, true)
+    assert.deepEqual([type.value, type.selectionStart], ['half', 2])
+    assert.equal(field('name') == null, true)
+    // With no fade to wait for, no picture of the old group is left.
+    assert.equal(box().children.length, 1)
+  })
+
+  it('fades a picture of the old group out over the new, held at its size, and fades in again each time', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    try {
+      const { rerender } = render(draw('one', ['name', 'type']))
+      const group = box().firstElementChild as HTMLElement
+      assert.equal(group.className, 'm-swap m-arrive')
+      act(() => triggerResize(group, 80))
+      box().style.transitionDuration = '220ms'
+      fireEvent.change(field('name'), { target: { value: 'typed' } })
+      // Drawn again with the same id, nothing moves.
+      rerender(draw('one', ['name', 'type']))
+      assert.equal(box().children.length, 1)
+      assert.equal(group.dataset.redrawn, undefined)
+      rerender(draw('two', ['type']))
+      assert.equal(box().firstElementChild === group, true)
+      assert.equal(group.dataset.redrawn, '')
+      assert.equal(box().style.height, '80px')
+      const picture = box().lastElementChild as HTMLElement
+      assert.equal(picture.dataset.ghost, '')
+      assert.equal(picture.dataset.redrawn, undefined)
+      assert.equal(picture.inert, true)
+      // As it was drawn, and answering for no field of the group's.
+      assert.deepEqual(
+        [...picture.querySelectorAll('input')].map((input) => input.value),
+        ['typed', 'linux'],
+      )
+      assert.equal(picture.querySelector('select')!.value, 'b')
+      assert.equal(picture.querySelector('[id], [name], [for]') == null, true)
+      act(() => triggerResize(group, 120))
+      assert.equal(box().style.height, '120px')
+      // A change on its way: the picture has no picture in it.
+      rerender(draw('three', ['type', 'cpus']))
+      assert.equal(group.dataset.redrawn, undefined)
+      assert.equal(box().querySelectorAll('[data-ghost]').length, 2)
+      assert.equal(
+        box().querySelectorAll('[data-ghost] [data-ghost]').length,
+        0,
+      )
+      for (const ghost of box().querySelectorAll('[data-ghost]'))
+        fireEvent.animationEnd(ghost)
+      assert.equal(box().children.length, 1)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('lets go when the new content is as tall as the old', () => {
+    const { rerender } = render(draw('one', ['name']))
+    const group = box().firstElementChild!
+    act(() => triggerResize(group, 80))
+    box().style.transitionDuration = '220ms'
+    rerender(draw('two', ['type']))
+    assert.equal(box().style.height, '80px')
+    act(() => triggerResize(group, 80))
+    assert.equal(box().style.height, '')
+  })
+})
+
 describe('useLeaving', () => {
   interface Item {
     id: string
@@ -1193,6 +1309,38 @@ describe('useLeaving', () => {
     await frame()
     assert.deepEqual(rows(), ['a:A', 'b:B', 'c:C'])
     assert.ok(growOf('b').hasAttribute('data-open'))
+  })
+
+  it('showsEmpty holds an empty state until the first arrival opens, so both move in one frame', async () => {
+    const seen: string[] = []
+    function Empty({ items }: { items: Item[] }): JSX.Element {
+      const list = useLeaving(items, (item) => item.id)
+      seen.push(
+        `${showsEmpty(list, items.length) ? 'empty' : '-'} ${list.map(({ key, present }) => `${key}${present ? '+' : ''}`).join()}`,
+      )
+      return (
+        <>
+          {list.map(({ key, present, onClosed }) => (
+            <Reveal key={key} open={present} onClosed={onClosed} />
+          ))}
+        </>
+      )
+    }
+    const { rerender } = render(<Empty items={[]} />)
+    rerender(<Empty items={[a]} />)
+    await frame()
+    assert.deepEqual(seen, ['empty ', 'empty a', '- a+'])
+    // Another arrival beside one that shows brings nothing back.
+    rerender(<Empty items={[a, b]} />)
+    assert.equal(seen.at(-1), '- a+,b')
+    await frame()
+    // One replaced by another: the old one still shows.
+    document.querySelector<HTMLElement>('.m-grow')!.style.transitionDuration =
+      '220ms'
+    rerender(<Empty items={[b]} />)
+    assert.equal(seen.at(-1), '- a,b+')
+    rerender(<Empty items={[]} />)
+    assert.equal(seen.at(-1)!.startsWith('empty '), true)
   })
 
   it('keeps a leaving row, not present, with its last value in its place until its Reveal settles on its grid-template-rows transitionend', () => {
@@ -1318,6 +1466,36 @@ describe('Resize', () => {
     fireEvent.transitionEnd(box(), { propertyName: 'height' })
     assert.equal(box().style.height, '')
     assert.equal(box().hasAttribute('data-resizing'), false)
+  })
+
+  it('holds a swap at its old size before any style is read, which could lay the page out', () => {
+    const draw = (name: string): JSX.Element => (
+      <Resize>
+        <div key={name}>{name}</div>
+      </Resize>
+    )
+    const { rerender } = render(draw('one'))
+    act(() => triggerResize(box().firstElementChild!, 60))
+    box().style.transitionDuration = '220ms'
+    const real = window.getComputedStyle
+    const heights: string[] = []
+    window.getComputedStyle = (element, pseudo): CSSStyleDeclaration => {
+      if (element === box()) heights.push(box().style.height)
+      return real.call(window, element, pseudo)
+    }
+    try {
+      rerender(draw('two'))
+      assert.deepEqual(heights, ['60px'])
+      assert.equal(box().hasAttribute('data-locked'), true)
+      // With no transition it is let go at once.
+      box().style.height = ''
+      box().style.transitionDuration = ''
+      rerender(draw('three'))
+      assert.deepEqual(heights, ['60px', '60px'])
+      assert.equal(box().style.height, '')
+    } finally {
+      window.getComputedStyle = real
+    }
   })
 
   it('writes the old height, then the new one', () => {
@@ -1470,7 +1648,7 @@ describe('Resize', () => {
     }
   })
 
-  it('begins every swap of a commit together: its reads, then its writes', () => {
+  it('begins every swap of a commit together: every size held, then the reads', () => {
     const style = document.createElement('style')
     style.textContent =
       '.m-resize { transition-duration: 220ms; } .m-resize > [data-ghost] { animation-duration: 100ms; }'
@@ -1503,7 +1681,7 @@ describe('Resize', () => {
       window.getComputedStyle = spy
       rerender(draw('b'))
       assert.deepEqual(seen, [
-        ...Array.from({ length: 3 }, () => '0 held, 0 ghosts'),
+        ...Array.from({ length: 3 }, () => '3 held, 0 ghosts'),
         ...Array.from({ length: 3 }, () => '3 held, 3 ghosts'),
       ])
       assert.deepEqual(
@@ -1744,6 +1922,48 @@ describe('Resize', () => {
       assert.equal(box().style.height, '200px')
       fireEvent.transitionEnd(box(), { propertyName: 'height' })
     }
+  })
+
+  it('goes on to each new height when its content begins to move while it is on its way', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key}>
+          <div className="m-resize">inner</div>
+        </div>
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    act(() => triggerResize(document.querySelector('.a')!, 60))
+    box().style.transitionDuration = '220ms'
+    rerender(draw('b'))
+    const content = document.querySelector('.b')!
+    act(() => triggerResize(content, 200))
+    assert.equal(box().style.height, '200px')
+    // What was being read arrives: a swap inside eases while this one does.
+    const moving = (target: Element): Animation =>
+      ({
+        transitionProperty: 'height',
+        effect: { target },
+        playState: 'running',
+      }) as unknown as Animation
+    const element = box() as HTMLElement & {
+      getAnimations: (options?: GetAnimationsOptions) => Animation[]
+    }
+    const inner = content.querySelector('.m-resize')!
+    let animations = [moving(element), moving(inner)]
+    element.getAnimations = (): Animation[] => animations
+    for (const height of [190, 188]) {
+      act(() => triggerResize(content, height))
+      assert.equal(box().style.height, `${height}px`)
+      assert.equal(box().hasAttribute('data-resizing'), true)
+    }
+    // So is the step it ends on, and this one then settles.
+    animations = [moving(element)]
+    act(() => triggerResize(content, 187))
+    assert.equal(box().style.height, '187px')
+    fireEvent.transitionEnd(box(), { propertyName: 'height' })
+    assert.equal(box().style.height, '')
+    assert.equal(box().hasAttribute('data-resizing'), false)
   })
 
   it('follows a new width’s height at once, and eases to it only when already moving', () => {

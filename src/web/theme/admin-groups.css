@@ -27,21 +27,9 @@
   margin: 0;
 }
 
-/* Cloud: the header aligns its glyph box to the name's first line; Remove sits apart. */
-.m-cloud {
-  align-items: start;
-}
-.m-cloud__head {
-  align-items: flex-start;
-}
+/* Cloud: an account's lines, spaced by the card's own gap. */
 .m-cloud__line {
   margin: 0;
-}
-.m-cloud__actions {
-  justify-content: flex-start;
-}
-.m-cloud__remove {
-  margin-left: auto;
 }
 
 /* Backups. */

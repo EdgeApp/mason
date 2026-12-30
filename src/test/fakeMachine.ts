@@ -8,6 +8,13 @@ import {
 } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import {
+  INSTALL_COMMAND,
+  MONITOR_VERSION,
+  READ_COMMAND,
+  READ_MARK,
+} from '../master/machines/monitorScript.js'
+import type { MonitorReading } from '../master/machines/monitors.js'
 import { sshKeyPair } from '../master/relay/onward.js'
 import ssh2, { type PseudoTtyInfo, type ServerChannel } from 'ssh2'
 
@@ -27,6 +34,67 @@ export function bootstrapFile(script: string, target: string): string {
   ).exec(script)
   if (match == null) throw new Error(`The bootstrap writes no ${target}`)
   return match[2]!
+}
+
+/**
+ * Mason's monitor on a `FakeMachine`, which answers its two commands itself:
+ * nothing is installed on the computer that runs the test.
+ */
+export class FakeMonitor {
+  /** The version on the disk; '' while there is none. */
+  version = ''
+  /** Every script the installer was given, in order. */
+  readonly installs: string[] = []
+  /** What an install fails with, when it should. */
+  installFails: string | undefined
+  /** How many times the master asked for a reading. */
+  reads = 0
+  /** Seconds since boot. */
+  uptime: () => number = () => 1000 + Math.floor(performance.now() / 1000)
+  /** The uptime the monitor stopped at, while it is stopped. */
+  stoppedAt: number | undefined
+  /** The figures it reads; `uptime` is filled in. */
+  reading: Omit<MonitorReading, 'uptime'> = {
+    boot: 'b0',
+    cores: 1,
+    busySeconds: 0,
+    cpuPeakPercent: 0.2,
+    load: [0, 0, 0],
+    memoryTotalBytes: 2_000_000_000,
+    memoryUsedBytes: 300_000_000,
+    diskTotalBytes: 50_000_000_000,
+    diskUsedBytes: 5_000_000_000,
+    receivedBytes: 0,
+    sentBytes: 0,
+  }
+  /** Stands for what follows the answer's mark, when set. */
+  answer: string | undefined
+  /** What root's shell prints as it starts, before any command. */
+  greeting = ''
+  /** An answer waits for this. */
+  waits: Promise<void> | undefined
+
+  /** What the master's visit prints. */
+  print(): string {
+    this.reads++
+    const start = `${this.greeting}\n${READ_MARK}\n`
+    if (this.answer != null) return `${start}${this.answer}`
+    const uptime = this.uptime()
+    const line =
+      this.version === ''
+        ? ''
+        : JSON.stringify({ ...this.reading, uptime: this.stoppedAt ?? uptime })
+    return `${start}${this.version}\n${uptime}\n${line}\n`
+  }
+
+  /** Installs a script, starting the monitor; answers why it failed. */
+  install(script: string): string | undefined {
+    this.installs.push(script)
+    if (this.installFails != null) return this.installFails
+    this.version = MONITOR_VERSION
+    this.stoppedAt = undefined
+    return undefined
+  }
 }
 
 /**
@@ -57,6 +125,10 @@ export class FakeMachine {
    * uninterruptible sleep under OpenSSH does.
    */
   readonly overrides = new Map<string, 'fail' | 'hang' | 'deaf'>()
+  /** What root's shell runs as it starts, before a command: its `.bashrc`. */
+  profile = ''
+  /** Mason's monitor on it. Its commands are in neither `commands` nor `overrides`. */
+  readonly monitor = new FakeMonitor()
   /** Refuses every new connection, as a machine that is off does. */
   down = false
   /** Takes every new connection and never answers it, as a hung machine does. */
@@ -117,6 +189,16 @@ export class FakeMachine {
     if (this.pinned != null) this.pinned.hostKey = sshKeyPair().private
   }
 
+  /** How many connections are open. */
+  get open(): number {
+    return this.sockets.size
+  }
+
+  /** Answers nothing more on the open connections and leaves them open, as a hard reset does. */
+  freeze(): void {
+    for (const socket of this.sockets) socket.removeAllListeners('data')
+  }
+
   /** Ends every open connection. */
   drop(): void {
     for (const socket of this.sockets) socket.destroy()
@@ -172,6 +254,13 @@ export class FakeMachine {
           acceptEnv?.()
         })
         session.on('exec', (acceptExec, _reject, info) => {
+          if (
+            info.command === READ_COMMAND ||
+            info.command === INSTALL_COMMAND
+          ) {
+            void this.monitored(info.command, acceptExec())
+            return
+          }
           this.commands.push(info.command)
           const override = this.overrides.get(info.command)
           if (override != null) {
@@ -189,7 +278,10 @@ export class FakeMachine {
           child = this.run(
             acceptExec(),
             'bash',
-            ['-c', info.command.replaceAll('/root/', `${this.dir}/`)],
+            [
+              '-c',
+              `${this.profile && `${this.profile}\n`}${info.command.replaceAll('/root/', `${this.dir}/`)}`,
+            ],
             env,
           )
         })
@@ -227,6 +319,26 @@ export class FakeMachine {
     })
     this.servers.set(hostKey, server)
     return server
+  }
+
+  /** Answers a command of the monitor's. */
+  private async monitored(
+    command: string,
+    stream: ServerChannel,
+  ): Promise<void> {
+    let input = ''
+    stream.on('data', (chunk: Buffer) => (input += chunk.toString()))
+    const sent = new Promise<void>((resolve) => stream.once('end', resolve))
+    await sent
+    const answer = command === READ_COMMAND ? this.monitor.print() : undefined
+    await this.monitor.waits
+    if (stream.destroyed || stream.writableEnded) return
+    const failed =
+      command === INSTALL_COMMAND ? this.monitor.install(input) : undefined
+    if (answer != null) stream.write(answer)
+    if (failed != null) stream.stderr.write(failed)
+    stream.exit(failed == null ? 0 : 1)
+    stream.end()
   }
 
   /** Runs a program for a channel in the machine's directory, piping both ways. */

@@ -18,11 +18,17 @@ import type { Resource } from '../../../hooks/useResource.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Button } from '../../../ui/Button.js'
 import { TextInput } from '../../../ui/Field.js'
+import { Resize, Reveal, useLeaving } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { Sheet } from '../../../ui/Sheet.js'
-import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
-import { CardError, SubmitError, useSubmit } from './parts.js'
+import {
+  CardError,
+  RevealedSubmitError,
+  StatePill,
+  SwapText,
+  useSubmit,
+} from './parts.js'
 
 /** The master reads each conditioner's health every minute: three missed reads make it stale. */
 export const CONDITIONER_STALE_MS = 3 * 60_000
@@ -65,6 +71,9 @@ export function ConditionerCard({
 }): JSX.Element {
   const titleId = `conditioner-${conditioner.id}`
   const interfaces = conditionerInterfaces(conditioner)
+  const networks = useLeaving(interfaces, (item) => item.name)
+  const { activeCount, maxSlots, lastError } = conditioner
+  const shapes = activeCount != null && maxSlots != null
   const stale =
     conditioner.lastSeen != null &&
     now - conditioner.lastSeen > CONDITIONER_STALE_MS
@@ -74,19 +83,25 @@ export function ConditionerCard({
       aria-labelledby={titleId}
       data-conditioner={conditioner.name}
     >
-      <header className="m-card__header m-nodes__nodehead">
+      <header className="m-card__header m-nodes__nodehead m-nodes__statushead">
         <span className="m-glyphbox">
           <Icon name="speed" />
         </span>
         <div className="m-list__main">
-          <h3 className="m-t-title3 m-wrap-any" id={titleId}>
-            {conditioner.name}
-          </h3>
+          <Resize>
+            <h3
+              key={conditioner.name}
+              className="m-t-title3 m-wrap-any m-arrive"
+              id={titleId}
+            >
+              {conditioner.name}
+            </h3>
+          </Resize>
           <span className="m-t-mono-sm m-secondary">
             UDM conditioner · {conditionerAt(conditioner)}
           </span>
         </div>
-        <StatusPill status={conditionerStatus(conditioner, now)} />
+        <StatePill status={conditionerStatus(conditioner, now)} />
         {onEdit != null && (
           <Button
             variant="secondary"
@@ -101,50 +116,76 @@ export function ConditionerCard({
         )}
       </header>
       <div className="m-card__body m-stack">
-        <dl className="m-kv">
-          <dt>Version</dt>
-          <dd className="m-t-mono-sm">
-            {conditioner.version ?? 'Not reported yet'}
-          </dd>
-          {conditioner.activeCount != null && conditioner.maxSlots != null && (
-            <>
-              <dt>Shaping</dt>
-              <dd>
-                {conditioner.activeCount} of {conditioner.maxSlots} slots in use
+        {/* Keyed by its rows, as a paired node's facts: one more cross-fades in while the height eases. */}
+        <Resize>
+          <div className="m-swap" key={shapes ? 'shaping' : ''}>
+            <dl className="m-kv">
+              <dt>Version</dt>
+              <dd className="m-t-mono-sm">
+                <SwapText text={conditioner.version ?? 'Not reported yet'} />
               </dd>
-            </>
-          )}
-          <dt>Last seen</dt>
-          <dd>
-            {conditioner.lastSeen == null
-              ? 'Never'
-              : relativeTime(conditioner.lastSeen, now)}
-            {stale && ' · stale: the master reads it every minute'}
-          </dd>
-        </dl>
-        {conditioner.lastError != null && (
-          <p className="m-t-subhead m-nodes__error">
-            Unreachable — {conditioner.lastError}. If the gateway was updated or
-            reinstalled, rerun the install command on it.
-          </p>
-        )}
-        {interfaces.length > 0 && (
-          <div>
-            <h4 className="m-t-eyebrow m-nodes__eyebrow">Test networks</h4>
-            <ul className="m-checklist">
-              {interfaces.map((item) => (
-                <li key={item.name}>
-                  <Icon
-                    name={item.hooked ? 'check_circle' : 'warning'}
-                    className={item.hooked ? 'done' : 'todo'}
-                    label={item.hooked ? 'Hooked' : 'Not hooked'}
-                  />
-                  <span className="m-t-mono-sm">{interfaceLine(item)}</span>
-                </li>
-              ))}
-            </ul>
+              {shapes && (
+                <>
+                  <dt>Shaping</dt>
+                  <dd>
+                    <SwapText
+                      text={`${activeCount} of ${maxSlots} slots in use`}
+                    />
+                  </dd>
+                </>
+              )}
+              <dt>Last seen</dt>
+              <dd>
+                <SwapText
+                  text={`${
+                    conditioner.lastSeen == null
+                      ? 'Never'
+                      : relativeTime(conditioner.lastSeen, now)
+                  }${stale ? ' · stale: the master reads it every minute' : ''}`}
+                />
+              </dd>
+            </dl>
           </div>
-        )}
+        </Resize>
+        <Reveal open={lastError != null}>
+          <SwapText
+            text={`Unreachable — ${lastError}. If the gateway was updated or reinstalled, rerun the install command on it.`}
+            className="m-t-subhead m-nodes__error"
+          />
+        </Reveal>
+        <Reveal
+          open={interfaces.length > 0}
+          // The list settled closed: the networks that left with it are gone.
+          onClosed={() => {
+            for (const row of networks) if (!row.present) row.onClosed()
+          }}
+        >
+          <h4 className="m-t-eyebrow m-nodes__checktitle">Test networks</h4>
+          <ul className="m-checklist m-nodes__checklist">
+            {networks.map(({ key, item, present, onClosed }) => (
+              <li key={key}>
+                <Reveal open={present} onClosed={onClosed}>
+                  <div className="m-nodes__check">
+                    <Resize axis="width">
+                      <Icon
+                        key={item.hooked ? 'done' : 'todo'}
+                        name={item.hooked ? 'check_circle' : 'warning'}
+                        className={`m-arrive ${item.hooked ? 'done' : 'todo'}`}
+                        label={item.hooked ? 'Hooked' : 'Not hooked'}
+                      />
+                    </Resize>
+                    <div className="m-list__main">
+                      <SwapText
+                        text={interfaceLine(item)}
+                        className="m-t-mono-sm"
+                      />
+                    </div>
+                  </div>
+                </Reveal>
+              </li>
+            ))}
+          </ul>
+        </Reveal>
       </div>
     </article>
   )
@@ -235,7 +276,6 @@ export function EditConditionerSheet({
         </>
       )}
     >
-      <SubmitError submit={remove} />
       <Alert
         open={removing}
         title={`Remove the conditioner ${conditioner?.name ?? ''}?`}
@@ -266,6 +306,7 @@ export function EditConditionerSheet({
         className="m-stack"
         onSubmit={(e) => void save(e)}
       >
+        <RevealedSubmitError submit={remove} />
         <TextInput
           label="Name"
           value={form.name}
@@ -285,9 +326,34 @@ export function EditConditionerSheet({
             .
           </p>
         )}
-        <SubmitError submit={submit} />
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
+  )
+}
+
+/** The conditioners' cards, each growing in as it is paired and collapsing as it goes. */
+function ConditionerCards({
+  conditioners,
+  onEdit,
+}: {
+  conditioners: ConditionerView[]
+  onEdit: ((conditioner: ConditionerView) => void) | undefined
+}): JSX.Element {
+  const cards = useLeaving(conditioners, (conditioner) => conditioner.id)
+  const now = Date.now()
+  return (
+    <>
+      {cards.map(({ key, item, present, onClosed }) => (
+        <Reveal key={key} open={present} onClosed={onClosed} unclipped>
+          <ConditionerCard
+            conditioner={item}
+            now={now}
+            onEdit={onEdit == null ? undefined : (): void => onEdit(item)}
+          />
+        </Reveal>
+      ))}
+    </>
   )
 }
 
@@ -304,42 +370,46 @@ export function ConditionersSection({
   read: Resource<ConditionerView[]>
   canChange: boolean
   onChanged: () => void
-}): JSX.Element | null {
+}): JSX.Element {
   const [editing, setEditing] = useState<ConditionerView | undefined>()
-  const now = Date.now()
-  if (read.data == null && (read.error == null || read.error.status === 404))
-    return null
-  if (read.data?.length === 0) return null
+  const failed =
+    read.data == null && read.error != null && read.error.status !== 404
   return (
-    <section
-      className="m-stack m-stack--lg"
-      aria-labelledby="nodes-conditioners-title"
-    >
-      <div className="m-card">
-        <header className="m-card__header">
-          <div className="m-card__title">
-            <Icon name="speed" />
-            <h2 className="m-t-title3" id="nodes-conditioners-title">
-              UDM conditioners
-            </h2>
+    <>
+      <Reveal
+        open={failed || (read.data != null && read.data.length > 0)}
+        unclipped
+      >
+        <section
+          className="m-stack m-stack--lg"
+          aria-labelledby="nodes-conditioners-title"
+        >
+          <div className="m-card">
+            <header className="m-card__header">
+              <div className="m-card__title">
+                <Icon name="speed" />
+                <h2
+                  className="m-t-title3 m-wrap-any"
+                  id="nodes-conditioners-title"
+                >
+                  UDM conditioners
+                </h2>
+              </div>
+            </header>
+            <Reveal open={failed}>
+              <CardError
+                what="The UDM conditioners"
+                message={read.error?.message ?? ''}
+                retry={read.reload}
+              />
+            </Reveal>
           </div>
-        </header>
-        {read.data == null && (
-          <CardError
-            what="The UDM conditioners"
-            message={read.error?.message ?? ''}
-            retry={read.reload}
+          <ConditionerCards
+            conditioners={read.data ?? []}
+            onEdit={canChange ? setEditing : undefined}
           />
-        )}
-      </div>
-      {read.data?.map((conditioner) => (
-        <ConditionerCard
-          key={conditioner.id}
-          conditioner={conditioner}
-          now={now}
-          onEdit={canChange ? (): void => setEditing(conditioner) : undefined}
-        />
-      ))}
+        </section>
+      </Reveal>
       {canChange && (
         <EditConditionerSheet
           conditioner={editing}
@@ -347,6 +417,6 @@ export function ConditionersSection({
           onSaved={onChanged}
         />
       )}
-    </section>
+    </>
   )
 }

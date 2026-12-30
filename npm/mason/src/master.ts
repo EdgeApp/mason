@@ -126,9 +126,9 @@ export interface MasterSecrets {
 }
 
 /**
- * `create`, `delete` and `snapshot` are never sent again. After a call that
- * ended with no answer from the master, a `delete` can be repeated; `create`
- * and `snapshot` each say what to do.
+ * `create`, `delete`, `keep` and `snapshot` are never sent again. After a call
+ * that ended with no answer from the master, a `delete` or a `keep` can be
+ * repeated; `create` and `snapshot` each say what to do.
  */
 export interface MasterTestMachines {
   /**
@@ -151,6 +151,15 @@ export interface MasterTestMachines {
   list(opts?: MasterCallOptions): Promise<TestMachine[]>
   /** Destroy a machine; it answers `destroying`. Deleting it again only answers it. */
   delete(id: string, opts?: MasterCallOptions): Promise<TestMachine>
+  /**
+   * Say the machine is in use, for a run that waits with nothing passing over
+   * SSH: its idle time starts again; its `expiresAt` stays. The answer has
+   * no `idleSince` or `idleEndsAt`, and `get` has none either until two
+   * later readings find the machine idle, up to about 4 minutes on. So call
+   * it every few minutes while the run waits, not by `idleEndsAt`. A machine
+   * that is not up is refused with a 409.
+   */
+  keep(id: string, opts?: MasterCallOptions): Promise<TestMachine>
   /**
    * One page of the init script's output: at most 1000 chunks after chunk
    * number `after` (default 0). Pass the last chunk's `seq` as the next
@@ -339,6 +348,12 @@ export class MasonMaster {
         `/api/v2/test-machines/${segment('id', id)}`,
         opts?.signal,
         { method: 'DELETE' },
+      ),
+    keep: async (id, opts) =>
+      await this.json(
+        `/api/v2/test-machines/${segment('id', id)}/keep`,
+        opts?.signal,
+        { method: 'POST' },
       ),
     logs: async (id, opts = {}) =>
       await this.json(

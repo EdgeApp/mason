@@ -858,9 +858,11 @@ describe('Test devices → Nodes → a node’s browsers', () => {
       }),
     })
     const form = await block('studio')
-    within(form).getByText(
+    const line = within(form).getByText(
       'No browser reported yet: 2 browsers set, offered once this node’s engine reports one',
     )
+    // Keyed by its count in a Resize, as the total is.
+    assert.ok(line.parentElement!.matches('.m-resize > .m-swap'))
     assert.equal(within(form).queryByText(/^Total:/), null)
   })
 
@@ -910,7 +912,7 @@ describe('Test devices → Nodes → a node’s browsers', () => {
     within(form).getByText('Total: 1 browser')
   })
 
-  it('U44a a pool machine’s node: its pool’s counts read-only, the notice with its link to the Nodes page, and Save sends no browsers', async () => {
+  it('U44a a pool machine’s node: its pool’s counts read-only, the notice with its link to the Cloud page, and Save sends no browsers', async () => {
     const devices = recorder(() => ({ status: 200, body: studio }))
     const write = recorder(() => ({ status: 200, body: browsersView() }))
     openNodes({
@@ -950,11 +952,11 @@ describe('Test devices → Nodes → a node’s browsers', () => {
       (_, element) =>
         element?.matches('.m-callout > span') === true &&
         element.textContent ===
-          'Set by the pve-browsers pool. Change it on the Nodes page.',
+          'Set by the pve-browsers pool. Change it on the Cloud page.',
     )
     assert.ok(revealOf(notice).hasAttribute('data-open'))
-    const link = within(notice).getByRole('link', { name: 'Nodes page' })
-    assert.equal(link.getAttribute('href'), '/nodes')
+    const link = within(notice).getByRole('link', { name: 'Cloud' })
+    assert.equal(link.getAttribute('href'), '/cloud')
     // Re-check stays.
     within(form).getByRole('button', { name: 'Re-check' })
     // A device change saves the devices alone.

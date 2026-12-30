@@ -1724,10 +1724,21 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool). `builder` and `setup` say what its machines run; `tester` that test machines are made in it (section 20), which a NoMac pool and a browser pool refuse |
 | `maxNodes`                | the most machines at once, its own and its test machines together: any whole number of at least 1 (default 1); NoMac 1–2; a macOS image on a Mac 1–2 |
 | `slots`                   | 1–64 (default 1)                                                      |
-| `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
-| `maxHoursPerNode`         | 1–720 (default 24); NoMac 1–8 (default 8)                             |
+| `ttlMinutes`              | idle minutes before a builder machine goes, 1–1440 (default 60)       |
+| `maxHoursPerNode`         | the hours a builder machine lives, 1–720 (default 24); NoMac 1–8 (default 8) |
+| `testerIdleMinutes`       | a `tester` pool's only: a test machine idle this many minutes is destroyed ([When a machine is idle](#when-a-machine-is-idle)), 10–1440 (default 30) |
+| `testerMaxHours`          | a `tester` pool's only: a test machine up this many hours is destroyed, even in use, 1–720 (default 8) |
+| `testerCpuPercent`        | a `tester` pool's only: idle is an average CPU below this percent of the machine, 0.1–100 with at most one decimal (default 0.5) |
+| `testerSentKbps`          | a `tester` pool's only: idle is sending fewer kilobits a second than this, 2–100000 (default 2) |
 | `publicIp`                | a Proxmox pool's only: `true` gives each machine one of its node's public addresses (below); default off |
 | `browsers`                | browsers per machine by set, `{ "generic", "gpu", "videoDecode", "hevc" }`, each a whole number from 0 to 16 (a set left out is 0); a count above 0 makes it a browser pool (below) |
+
+`ttlMinutes` and `maxHoursPerNode` are for the machines that build; the four
+`tester…` fields are for test machines. A pool without the `tester` label
+refuses them, and taking the label off drops them. One left out keeps its
+stored value, else takes the default, so a tester pool stored without them has
+the defaults. macOS machines have no monitor, so a macOS pool takes
+`testerMaxHours` alone. A change applies to the machines already running.
 
 Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
@@ -2122,9 +2133,9 @@ export const addresses: VmHostAddress[] = [
   its `vms` also has `vmid` and `wanIps`, the public addresses it holds.
 
 A pool on a host is checked when it is saved: a Mac needs Tart (`<host>
-has no Tart yet: install it from Add a pool on <host>, on the Nodes page,
+has no Tart yet: install it from Add a pool on <host>, on the Cloud page,
 first`) and a Proxmox node setup (`<host> is not set up for Mason yet: run
-Set up Proxmox in Add a pool on <host>, on the Nodes page, first`). `cpus`
+Set up Proxmox in Add a pool on <host>, on the Cloud page, first`). `cpus`
 is 1 to the Mac's `cores` or the node's `maxCpus`, `memoryGb` 1 to
 `subscribableGb`, and `diskGb` from the image's `minDiskGb` (rounded up to
 10) to the host's `freeDiskGb`, since each VM's whole disk must fit what is
@@ -3370,8 +3381,8 @@ out, each address sends to sign in.
 
 | Method and path   | What it shows                                                                         | Permission       |
 | ----------------- | ------------------------------------------------------------------------------------- | ---------------- |
-| `GET /nodes`      | Nodes: paired nodes, the host, cloud hosts and nodes, pools, storage.                 | `nodes.read`     |
-| `GET /cloud`      | Cloud accounts and their checks.                                                      | `settings.read`  |
+| `GET /nodes`      | Nodes: paired nodes, conditioners, cloud nodes, node types, the host and its storage. | `nodes.read`     |
+| `GET /cloud`      | Cloud: the budget, then each account and VM host with its pools and spend.            | `settings.read`  |
 | `GET /settings`   | Settings: API keys, GitHub, Apple, sign-in methods, the host, node types, the budget. | `settings.read`  |
 | `GET /people`     | People.                                                                               | `people.read`    |
 | `GET /groups`     | Groups.                                                                               | `groups.read`    |
@@ -5343,8 +5354,12 @@ one shows the first). Moving between tabs keeps the address's `device` and
   `PUT /api/v2/nodes/:fingerprint/devices`.
 - **VMs** (master, `testMachines.lease`): the test machines running now
   (`GET /api/v2/test-machines?live=1`), newest first, each with its purpose,
-  provider, size, state, how long it has run and when its time ends, and how
-  many there are and what they cost an hour together. With
+  provider, size, state, how long it has run, its CPU and load, memory and
+  disk, and bandwidth each way from `monitor`, and when its time ends, with
+  how long it has been idle from two minutes on (`Idle 12 m of 30`). A dash
+  stands for a figure it lacks: before its first reading, on macOS, and after
+  a failed one. Its header has how many there are and what they cost an hour
+  together. Under 1280 px each is a card. With
   `testMachines.manage` it shows everyone's (`&all=1`), otherwise the
   viewer's own and those their API keys made. It is read 5 s after each
   answer while the page shows, less often while reads fail, and has no
@@ -6111,7 +6126,7 @@ machine stays `creating` until the agent has connected.
 | `creating` | The provider is making it, or it does not answer SSH with the pinned host key yet. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. |
 | `initializing` | The init script runs, as root under a login shell. |
 | `ready` | It answered, and its script (if any) exited 0. |
-| `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays until its TTL. |
+| `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays, for you to look into, until its TTL ends or its pool retires it: after its idle minutes, or at its hours. |
 | `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 22): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
 | `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
 
@@ -6135,7 +6150,9 @@ a retry that would start past the window, destroys the machine with reason
 than one ran; no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
 key never matched the pinned key` when only the key was wrong). Once a
 machine has answered, a connection that meets another host key destroys it
-with reason `host-key-mismatch`.
+with reason `host-key-mismatch`. The monitor's own visits (below) are the
+exception: one that meets another host key is that reading's
+`monitorError`, and the machine lives.
 
 **Reading.** `GET /api/v2/test-machines` lists the caller's machines,
 newest first; with `?all=1` and `testMachines.manage`, every machine. That
@@ -6161,13 +6178,109 @@ dropped.
 The script is deleted then; only its SHA-256 (`initSha256`) stays. Rows are
 never deleted, so an id is never reused. Each create and destroy is in the
 audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
-`reaper ttl`, `reaper stuck`, `reaper orphan` or `master create-failed`).
+`reaper ttl`, `reaper idle`, `reaper hours`, `reaper stuck`, `reaper orphan`
+or `master create-failed`).
+
+### The monitor
+
+Mason runs a small monitor on every Linux test machine, whichever provider
+made it. It is a systemd service, `mason-monitor`, of a shell script that
+needs only `sh`, `awk`, `df`, `/proc` and `/sys`, and every 30 s it writes one
+reading on the machine. It holds no credential and opens no connection.
+
+Every 2 minutes the master fetches the reading of each `ready` and
+`init-failed` machine, 8 machines at once and at most 20 s each. It keeps one
+root SSH connection to each open for this, since a login each time would run
+the machine's login scripts, which on Ubuntu take more CPU than an idle
+machine may use. What those scripts print is skipped, up to 64 KB; past that
+the visit fails. No client's session uses that connection: a session logs in
+anew, and only sessions open at the same time share a login. A machine that
+dials the master has one connection for everything. The first visit installs
+the monitor, and so does a later one that finds it missing, of another Mason
+version, or stopped (its reading more than 60 s old); an install that fails is
+tried again every 10 minutes and never changes the machine's state. So a
+machine made before the upgrade, made from a snapshot, or restored in place
+gets it too, and a new machine has its first reading within about 4 minutes.
+Machines held by a snapshot or restore are not read, nor are macOS ones.
+
+A machine's answer then has `monitor`:
+
+| Field | Meaning |
+| --- | --- |
+| `at` | When the machine wrote the reading. |
+| `cpuPercent` | CPU used since the reading before, as a percentage of the whole machine. Waiting for I/O and time the hypervisor took are not use. |
+| `cpuPeakPercent` | The busiest 30 s of the last 2 minutes. |
+| `load` | The load averages over 1, 5 and 15 minutes. |
+| `memoryUsedBytes`, `memoryTotalBytes` | Memory not available to programs, and all of it. |
+| `diskUsedBytes`, `diskTotalBytes` | The root file system's. |
+| `receivedKbps`, `sentKbps` | Kilobits a second in and out, over at least 100 s, through the machine's network cards: the interfaces with a device behind them (`/sys/class/net/<name>/device`), a bond's members included. Bridges, bonds, VLANs, tunnels (WireGuard, Tailscale, OpenVPN) and containers' interfaces are left out, since what they carry outside the machine passes a card too. Where the kernel shows no card, every interface counts but the loopback, bridges, and those named as Docker, Podman, LXC, LXD, libvirt and Kubernetes networks name theirs. |
+
+`cpuPercent`, `receivedKbps` and `sentKbps` are absent on the first reading
+and on the first after a reboot. `monitorError` says why the last visit
+failed (the machine did not answer, the monitor could not be installed, its
+answer was not a reading); `monitor` is then the reading before it, whose
+`at` tells its age. A failed visit changes nothing else. A snapshot or restore
+that holds the machine drops both, until the first visit after it. Readings
+are kept in the master's memory alone: after a restart each machine has one
+again within one pass, and they are gone once a machine is destroyed.
+
+### When a machine is idle
+
+A Linux machine is idle while all of these hold:
+
+1. **No SSH traffic**: no client's session opened, and no byte passed either
+   way in one. A session left open with nothing passing, SSH's own keepalives
+   included, does not count as use, and ends with the machine. The cluster
+   mesh is no SSH traffic: a mesh link, or a lease on one of the machine's
+   devices or browsers, counts only by the CPU and bandwidth it uses, so a
+   run that waits with one calls `keep`, below.
+2. **CPU below the pool's `testerCpuPercent`**, averaged over the idle time
+   across the whole machine, so a system timer's busy minute does not count.
+3. **Outbound bandwidth below the pool's `testerSentKbps`** in every interval
+   between readings. What it receives does not count: a public address is
+   scanned all day. A system's own update jobs (Ubuntu's `apt-daily` and
+   `fwupd-refresh`, for instance) can send more than 2 kbps for one interval,
+   which starts the idle time again, so an unused machine may go later than
+   its pool's idle minutes.
+
+A machine's answer then has `idleSince`, and `idleEndsAt`, when its pool
+destroys it if it stays idle: `testerIdleMinutes` after `idleSince`. SSH
+traffic, an interval at the bandwidth limit, a `keep`, a reboot, a snapshot
+asked for and its end, a restore, more than 5 minutes without a reading and a
+restart of the master each start the idle time again. A machine whose pool is
+gone, or serves test machines no longer, is judged by the defaults and has no
+`idleEndsAt`: only its TTL ends it.
+
+**`POST /api/v2/test-machines/:id/keep`** (`testMachines.lease`, by whoever
+`GET` answers the machine to) says the machine is in use, and answers it. Call
+it every few minutes while a run waits for something and the machine does
+nothing. It starts the idle time again and moves neither the TTL nor the
+pool's hours. Its answer has no `idleSince` or `idleEndsAt`, and `GET` has none
+either until two later readings find the machine idle, up to about 4 minutes
+on: time the next call by a clock, not by `idleEndsAt`. A machine that is not
+`ready`, `init-failed`, `snapshotting` or `restoring` is 409. It is not audited.
 
 ### The reaper and spend
 
 Every 30 s the master's reaper destroys machines past their TTL (reason
-`ttl`) and machines `creating` for 15 minutes (`stuck`). It also destroys
-orphans: droplets tagged `mason-tm-<master>` that no live machine names, or
+`ttl`) and machines `creating` for 15 minutes (`stuck`). It destroys a machine
+idle for its pool's `testerIdleMinutes`, once a fresh reading says it is idle
+still (`idle: 30 minutes with no SSH traffic, CPU below 0.5% and outbound below
+2 kbps`); one that cannot be read is kept. And it destroys a machine up for
+its pool's `testerMaxHours`, even in use (`hours: up for 8 hours`), counted
+from when it became `ready`, or from its creation when it never did. Neither
+takes a machine while a snapshot of it, live or stopped, is being taken: one
+past its hours goes at the next tick after. The TTL waits for a stopped
+snapshot alone. A machine held by a snapshot or restore goes once the hold
+ends. Nothing is copied off a machine first.
+
+A machine's `expiresAt` is the end of its TTL, and once it is `ready` or
+`init-failed` the end of its pool's hours when that is earlier: a create may
+ask for a longer TTL than the pool's hours, and the create's answer still has
+the TTL's end. A machine that is being, or was, destroyed answers the end of
+its TTL again.
+
+The reaper also destroys orphans: droplets tagged `mason-tm-<master>` that no live machine names, or
 that name a live machine which has a different droplet (a second one made by
 a create whose answer was lost), in the accounts machines were made in, once
 two listings a tick apart both show them.
@@ -6225,14 +6338,14 @@ A category has its `dollars` and up to eight `items`, the largest first;
 machine keeps the category it was made as when its pool gains or drops
 browsers. A master before `byAccount` leaves the field out.
 
-The Nodes page's Cloud pools card reads `$<spent> of $<monthly> this
-month` over a bar, with what is left or over the budget and, while a
-reservation is held, `$<pending> held for new machines`. Under it each
-cloud account and VM host is a section: its pools, Add a pool, and
-`Cloud spend this month` with a button for each category, which opens its
-items. A VM host's section says it has no cloud spend. An `aws` account is
-a section when it has spend this month or Device Farm uses it, and a
-removed account while it has spend, as `<id> (removed)`.
+The Cloud page starts with `$<spent> of $<monthly> this month` over a bar,
+with what is left or over the budget and, while a reservation is held,
+`$<pending> held for new machines`. Under it each cloud account and VM host
+is a card: its pools, Add a pool, and `Cloud spend this month` with a button
+for each category, which opens its items. A VM host's card says it has no
+cloud spend. An `aws` account has no pools, and its spend shows when it has
+some this month or Device Farm uses it. A removed account keeps a card while
+it has a pool or spend, as `<id> (removed)`.
 
 ```ts
 import type { CloudBudget } from "@mason/api";
@@ -6365,7 +6478,13 @@ ready
 for `destroyed`) and `mason machine spend [--by key|project] [--month
 YYYY-MM] [--json]` read and end machines as the routes above do; `show`
 prints `size slug: <slug> (<class>)` after its `size:` line, and `public
-ip: <address>` after `region:` once the machine has one. `spend`
+ip: <address>` after `region:` once the machine has one. Once the machine's
+monitor has been read it ends with `cpu`, `load`, `memory`, `disk`,
+`network` and `read at` lines, `idle` while it is idle, and `monitor error`
+when the last visit failed. `list` has `CPU` and `IDLE` columns before
+`PURPOSE` when any machine listed has either. `mason machine keep <id>
+[--json]` says a machine is in use and prints it as `show` does; a master older
+than the command is named as such, exit 1. `spend`
 prints its rows and `Total $<dollars> for <month>`, then the instance-wide
 `snapshots  <count> $<dollars>` line.
 
@@ -7331,7 +7450,8 @@ it is off and, once SSH answers against the machine's own host key (the
 disk is its own), puts it back in the state it was in (`ready`, or
 `init-failed` with its old reason). If SSH does not answer within 15
 minutes the machine becomes `init-failed`, `Restore from <ts-id> left the
-machine unreachable`, and stays so until its TTL. A failed restore action
+machine unreachable`, and stays so until its TTL or its pool's hours end.
+While Mason cannot read it, it does not count as idle. A failed restore action
 also puts the machine back, so the machine's `state` alone cannot tell a
 failed restore from a done one. Every machine answer therefore carries its
 latest restore:

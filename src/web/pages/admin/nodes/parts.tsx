@@ -2,22 +2,38 @@
 // request with its busy flag and inline error, the install how-to, and the
 // region, size and image fields every cloud sheet takes from its account's
 // catalog (text fields when the catalog cannot be read).
-import { useRef, useState, type JSX, type RefObject } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   asCloudCatalog,
   cloudCatalogPath,
   type CloudAccountView,
   type CloudCatalog,
 } from '../../../../shared/api/cloud.js'
-import type { CloudMachine } from '../../../../shared/api/nodes.js'
+import {
+  BUILDER_LABEL,
+  SETUP_LABEL,
+  TESTER_LABEL,
+  type CloudMachine,
+} from '../../../../shared/api/nodes.js'
 import { useResource, type Resource } from '../../../hooks/useResource.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { CopyField } from '../../../ui/CopyField.js'
+import { openerOf } from '../../../ui/Dialog.js'
 import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
-import { Resize, Reveal } from '../../../ui/Grow.js'
+import { cx } from '../../../ui/cx.js'
+import { durationMs, Resize, Reveal, SteadyGroup } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
+import { StatusPill } from '../../../ui/StatusPill.js'
+import { ToggleGroup } from '../../../ui/ToggleGroup.js'
 
 /** Who may do what on the page, from the session's permissions. */
 export interface Allowed {
@@ -32,27 +48,35 @@ export interface Allowed {
 /** The release the master runs, for the install commands. */
 export type Release = { repository: string; version: string } | undefined
 
-/** A card's body while its read is under way. */
-export function CardLoading({ label }: { label: string }): JSX.Element {
+/** A card's body while its read is under way; `inside` a body that has the inset already. */
+export function CardLoading({
+  label,
+  inside = false,
+}: {
+  label: string
+  inside?: boolean
+}): JSX.Element {
   return (
-    <div className="m-card__body">
+    <div className={inside ? undefined : 'm-card__body'}>
       <SkeletonText lines={3} label={label} />
     </div>
   )
 }
 
-/** A card's body when its read failed: why, and Retry. */
+/** A card's body when its read failed: why, and Retry; `inside` a body that has the inset already. */
 export function CardError({
   what,
   message,
   retry,
+  inside = false,
 }: {
   what: string
   message: string
   retry: () => void
+  inside?: boolean
 }): JSX.Element {
   return (
-    <div className="m-card__body m-stack">
+    <div className={cx(!inside && 'm-card__body', 'm-stack')}>
       <FormError>
         {what} could not be read: {message}
       </FormError>
@@ -76,6 +100,53 @@ export function Shifting({ value }: { value: number | string }): JSX.Element {
   )
 }
 
+/** A status pill at a line's or header's end: a new state fades in while its box eases to its width. */
+export function StatePill({
+  status,
+  ...rest
+}: {
+  /** The status table's key; none shows no pill. */
+  status: string | undefined
+  label?: string
+  quiet?: boolean
+}): JSX.Element {
+  return (
+    <Resize axis="width">
+      {status != null && (
+        <span key={`${status} ${rest.label ?? ''}`} className="m-arrive">
+          <StatusPill status={status} {...rest} />
+        </span>
+      )}
+    </Resize>
+  )
+}
+
+/** Text on lines of its own: new text fades in over the old while the height eases. */
+export function SwapText({
+  text,
+  className,
+  children,
+}: {
+  text: string
+  className?: string
+  /** What draws the text; the text itself when left out. */
+  children?: ReactNode
+}): JSX.Element {
+  return (
+    <Resize>
+      <div className="m-swap" key={text}>
+        <span className={className}>{children ?? text}</span>
+      </div>
+    </Resize>
+  )
+}
+
+/** What a read shows now: its skeleton, why it failed, or its data. */
+export const readState = (
+  read: Pick<Resource<unknown>, 'data' | 'error'>,
+): 'loading' | 'failed' | 'read' =>
+  read.data != null ? 'read' : read.error != null ? 'failed' : 'loading'
+
 export interface Submit {
   busy: boolean
   failed: string | undefined
@@ -86,17 +157,57 @@ export interface Submit {
   clear: () => void
 }
 
-/** A request from a sheet or a button: busy while it runs, its failure kept and focused. */
+/** Shows the whole of a failure that has focus, once the `Reveal` it is in has grown. */
+function bringIntoView(shown: HTMLElement): void {
+  const show = (behavior: ScrollBehavior): void => {
+    if (document.activeElement === shown)
+      shown.scrollIntoView?.({ block: 'nearest', behavior })
+  }
+  const grow = shown.closest('.m-grow')
+  if (
+    grow == null ||
+    durationMs(getComputedStyle(grow).transitionDuration) === 0
+  ) {
+    show('instant')
+    return
+  }
+  const grown = (event: Event): void => {
+    if (event.target !== grow) return
+    grow.removeEventListener('transitionend', grown)
+    show('smooth')
+  }
+  grow.addEventListener('transitionend', grown)
+}
+
+/**
+ * A request from a sheet or a button: busy while it runs, its failure kept,
+ * focused and brought into view, unless focus has gone on to another field.
+ * One confirmed in an alert leaves focus on what opened the alert, which is
+ * no move of the user's.
+ */
 export function useSubmit(): Submit {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | undefined>()
   const error = useRef<HTMLParagraphElement>(null)
+  /** What had focus as the request was made, and what an alert it was made in gives focus back to. */
+  const asked = useRef<Array<Element | null>>([])
+  // Once the failure is drawn.
+  useEffect(() => {
+    const shown = error.current
+    const active = document.activeElement
+    if (failed == null || shown == null) return
+    if (active !== document.body && !asked.current.includes(active)) return
+    shown.focus({ preventScroll: true })
+    bringIntoView(shown)
+  }, [failed])
   return {
     busy,
     failed,
     error,
     clear: (): void => setFailed(undefined),
     run: async (request): Promise<boolean> => {
+      const active = document.activeElement
+      asked.current = [active, openerOf(active)]
       setBusy(true)
       setFailed(undefined)
       try {
@@ -104,7 +215,6 @@ export function useSubmit(): Submit {
         return true
       } catch (reason) {
         setFailed((reason as Error).message)
-        setTimeout(() => error.current?.focus(), 0)
         return false
       } finally {
         setBusy(false)
@@ -116,7 +226,7 @@ export function useSubmit(): Submit {
 /**
  * A submit's failure under the fields, growing in and out: a closing one
  * keeps its text as it collapses. For a sheet whose fields sit in a flex
- * column with a gap.
+ * column with a gap. It takes focus, so its box reaches its focus ring.
  */
 export function RevealedSubmitError({
   submit,
@@ -124,22 +234,11 @@ export function RevealedSubmitError({
   submit: Submit
 }): JSX.Element {
   return (
-    <Reveal open={submit.failed != null}>
+    <Reveal open={submit.failed != null} reach>
       {submit.failed != null && (
         <FormError ref={submit.error}>{submit.failed}</FormError>
       )}
     </Reveal>
-  )
-}
-
-/** A submit's failure under the fields, if any. */
-export function SubmitError({
-  submit,
-}: {
-  submit: Submit
-}): JSX.Element | null {
-  return submit.failed == null ? null : (
-    <FormError ref={submit.error}>{submit.failed}</FormError>
   )
 }
 
@@ -152,6 +251,166 @@ export const listOf = (text: string): string[] => [
       .filter((item) => item !== ''),
   ),
 ]
+
+/** The labels Mason itself reads, in the order they are sent, and what each does. */
+const FIXED_LABELS = [
+  { value: BUILDER_LABEL, label: 'Builder', does: 'Builder takes builds.' },
+  { value: TESTER_LABEL, label: 'Tester', does: 'Tester serves test VMs.' },
+  { value: SETUP_LABEL, label: 'Setup', does: 'Setup runs setup stages.' },
+] as const
+
+const NO_NOMAC_TESTS = 'NoMac Macs cannot serve test VMs.'
+
+/** What is labelled: only a pool may serve test VMs, and a NoMac one may not. */
+export type LabelKind = 'pool' | 'nomac' | 'node'
+
+const offeredTo = (kind: LabelKind): Array<(typeof FIXED_LABELS)[number]> =>
+  FIXED_LABELS.filter(({ value }) => kind === 'pool' || value !== TESTER_LABEL)
+
+/** The Labels fields: the buttons turned on, and Other labels as typed. */
+export interface Labelled {
+  on: string[]
+  other: string
+}
+
+/** A list of labels as the fields show it. */
+export const labelledAs = (
+  labels: readonly string[],
+  kind: LabelKind,
+): Labelled => {
+  const fixed: string[] = offeredTo(kind).map(({ value }) => value)
+  return {
+    on: fixed.filter((label) => labels.includes(label)),
+    other: labels.filter((label) => !fixed.includes(label)).join(', '),
+  }
+}
+
+/** The labels the fields hold, as they are sent: builder, tester, setup, then the others as typed. */
+export const labelsOf = ({ on, other }: Labelled): string[] => {
+  const all = [...new Set([...on, ...listOf(other)])]
+  const fixed: string[] = FIXED_LABELS.map(({ value }) => value)
+  return [
+    ...fixed.filter((label) => all.includes(label)),
+    ...all.filter((label) => !fixed.includes(label)),
+  ]
+}
+
+/** Whether two lists hold the same labels, in any order. */
+export const sameLabels = (
+  one: readonly string[],
+  other: readonly string[],
+): boolean =>
+  JSON.stringify([...new Set(one)].sort()) ===
+  JSON.stringify([...new Set(other)].sort())
+
+/** Whether two states of a sheet's form say the same: its labels in any order, the rest as it is. */
+export const sameForm = <Form extends { labelled: Labelled }>(
+  one: Form,
+  other: Form,
+): boolean =>
+  sameLabels(labelsOf(one.labelled), labelsOf(other.labelled)) &&
+  JSON.stringify({ ...one, labelled: null }) ===
+    JSON.stringify({ ...other, labelled: null })
+
+/**
+ * What is wrong with a pool's labels, under the buttons or the field; a node
+ * takes any, or none. The master keeps the labels a pool is `stored` with,
+ * none or a NoMac pool's `tester` too, so those are never wrong.
+ */
+export const labelsWrong = (
+  labelled: Labelled,
+  kind: LabelKind,
+  stored?: readonly string[],
+): { buttons?: string; other?: string } => {
+  if (kind === 'node') return {}
+  const labels = labelsOf(labelled)
+  if (stored != null && sameLabels(labels, stored)) return {}
+  if (labels.length === 0) return { buttons: 'Choose or enter at least one.' }
+  const bad = labels.find((label) => !SLUG.test(label))
+  if (bad != null)
+    return {
+      other: `${bad} is not a label: lowercase letters, digits and dashes, up to 40.`,
+    }
+  return kind === 'nomac' && labels.includes(TESTER_LABEL)
+    ? { other: NO_NOMAC_TESTS }
+    : {}
+}
+
+/** Moves the focus to the labels' error, if there is one: the first button or the field. */
+export const focusLabels = (
+  id: string,
+  { buttons, other }: { buttons?: string; other?: string },
+): void => {
+  if (buttons != null) document.getElementById(id)?.focus()
+  else if (other != null) document.getElementById(`${id}-other`)?.focus()
+}
+
+/**
+ * A pool's or a node's labels: a button for each label Mason reads, and a
+ * field for the others. One of those names typed in the field turns its
+ * button on, and turning the button off takes it out of the field. Once
+ * `checked` (a save was refused) an error shows until it is put right.
+ */
+export function LabelsInput({
+  id,
+  kind,
+  value,
+  onChange,
+  checked = false,
+  stored,
+}: {
+  id: string
+  kind: LabelKind
+  value: Labelled
+  onChange: (value: Labelled) => void
+  checked?: boolean
+  /** The labels a pool is stored with. */
+  stored?: readonly string[] | undefined
+}): JSX.Element {
+  const offered = offeredTo(kind)
+  const labels = labelsOf(value)
+  const wrong = checked ? labelsWrong(value, kind, stored) : {}
+  const toggle = (label: string, on: boolean): void =>
+    onChange({
+      on: FIXED_LABELS.map((fixed): string => fixed.value).filter((fixed) =>
+        fixed === label ? on : value.on.includes(fixed),
+      ),
+      other:
+        on || !listOf(value.other).includes(label)
+          ? value.other
+          : listOf(value.other)
+              .filter((typed) => typed !== label)
+              .join(', '),
+    })
+  return (
+    <>
+      <ToggleGroup
+        id={id}
+        label="Labels"
+        options={offered}
+        value={labels}
+        onToggle={toggle}
+        help={[
+          ...offered.map(({ does }) => does),
+          ...(kind === 'nomac' ? [NO_NOMAC_TESTS] : []),
+        ].join(' ')}
+        error={wrong.buttons}
+      />
+      <TextInput
+        id={`${id}-other`}
+        label="Other labels"
+        optional
+        value={value.other}
+        onChange={(other) => onChange({ ...value, other })}
+        mono
+        verbatim
+        autoComplete="off"
+        help="Separate them with commas, such as signing, gpu."
+        error={wrong.other}
+      />
+    </>
+  )
+}
 
 /** A slug: a name, a type or a label as the cloud routes take it. */
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -446,7 +705,53 @@ export function CatalogFailure({
   )
 }
 
-/** Region, size and image: selects from the catalog, text fields without one. */
+/**
+ * One of `MachineFields`: a text field until the catalog has its options,
+ * then a select. What is being typed is not taken away: a text field that
+ * has focus as they arrive becomes a select once it is left.
+ */
+function CatalogField({
+  help,
+  options,
+  ...field
+}: {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  placeholder?: string
+  help?: string | undefined
+  /** None until the catalog is read. */
+  options: Array<{ value: string; label: string }> | undefined
+}): JSX.Element {
+  const [typing, setTyping] = useState(false)
+  const select = options != null && !typing
+  return (
+    <SteadyGroup
+      id={`${select ? 'select' : 'text'} ${help ?? ''}`}
+      className="m-swap"
+    >
+      <div
+        onFocus={() => setTyping(!select)}
+        onBlur={(event) => {
+          // A window left with the field in use still holds it.
+          if (document.activeElement !== event.target) setTyping(false)
+        }}
+      >
+        {select ? (
+          <SelectInput {...field} options={keeping(field.value, options)} />
+        ) : (
+          <TextInput {...field} help={help} required mono verbatim />
+        )}
+      </div>
+    </SteadyGroup>
+  )
+}
+
+/**
+ * Region, size and image: selects from the catalog, text fields without one.
+ * Each field cross-fades in its own place as the catalog arrives, so the
+ * fields after them move with their heights.
+ */
 export function MachineFields({
   catalog,
   value,
@@ -463,82 +768,47 @@ export function MachineFields({
     (next: string): void =>
       onChange({ ...value, [field]: next })
   const data = catalog.data
-  if (data == null)
-    return (
-      <>
-        <TextInput
-          label="Region"
-          value={value.region}
-          onChange={set('region')}
-          required
-          mono
-          verbatim
-          placeholder="sfo3"
-          {...(catalog.loading ? { help: 'Reading the regions…' } : {})}
-        />
-        <TextInput
-          label="Size"
-          value={value.size}
-          onChange={set('size')}
-          required
-          mono
-          verbatim
-          placeholder="s-2vcpu-4gb"
-        />
-        <TextInput
-          label={imageLabel}
-          value={value.image}
-          onChange={set('image')}
-          required
-          mono
-          verbatim
-        />
-      </>
-    )
-  // Sizes the region offers, and the one chosen.
-  const sizes = data.sizes.filter(
-    (size) =>
-      size.slug === value.size ||
-      size.regions.length === 0 ||
-      size.regions.includes(value.region),
-  )
   return (
     <>
-      <SelectInput
+      <CatalogField
         label="Region"
         value={value.region}
         onChange={set('region')}
-        options={keeping(
-          value.region,
-          data.regions.map((region) => ({
-            value: region.slug,
-            label: `${region.name} (${region.slug})`,
-          })),
-        )}
+        placeholder="sfo3"
+        help={
+          data == null && catalog.loading ? 'Reading the regions…' : undefined
+        }
+        options={data?.regions.map((region) => ({
+          value: region.slug,
+          label: `${region.name} (${region.slug})`,
+        }))}
       />
-      <SelectInput
+      <CatalogField
         label="Size"
         value={value.size}
         onChange={set('size')}
-        options={keeping(
-          value.size,
-          sizes.map((size) => ({
+        placeholder="s-2vcpu-4gb"
+        // Sizes the region offers, and the one chosen.
+        options={data?.sizes
+          .filter(
+            (size) =>
+              size.slug === value.size ||
+              size.regions.length === 0 ||
+              size.regions.includes(value.region),
+          )
+          .map((size) => ({
             value: size.slug,
             label: `${size.slug} · ${size.description} · $${size.priceMonthly}/month`,
-          })),
-        )}
+          }))}
       />
-      <SelectInput
+      <CatalogField
         label={imageLabel}
         value={value.image}
         onChange={set('image')}
-        options={keeping(
-          value.image,
-          data.images.map((image) => ({
-            value: image.slug,
-            label: image.name,
-          })),
-        )}
+        options={data?.images.map((image) => ({
+          value: image.slug,
+          label: image.name,
+        }))}
       />
     </>
   )

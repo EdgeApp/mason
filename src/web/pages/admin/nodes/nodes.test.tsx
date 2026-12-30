@@ -17,14 +17,20 @@ import { spacesRegions } from '../../../../master/cloud/regions.js'
 import { nodeInfo, until } from '../../../test/render.js'
 import { crumbs, heading, text } from '../../../test/projects.js'
 import {
+  collapses,
+  conditionerView,
   held,
   hostNode,
   isBusy,
+  labelsShown,
   linuxNode,
   nodeTypes,
   openNodes,
   PATHS,
   pending,
+  revealOf,
+  setLabels,
+  swaps,
   workerNode,
 } from '../../../test/nodes.js'
 import { asPairAnswer } from '../../../../shared/api/conditioners.js'
@@ -57,9 +63,7 @@ describe('Nodes', () => {
     openNodes()
     await heading('Nodes')
     assert.deepEqual(crumbs(), ['Mason Master', 'Nodes'])
-    screen.getByText(
-      'Workers and the host, their software, and what each still needs from a person.',
-    )
+    screen.getByText('The computers connected to this master, and the host.')
     await screen.findByRole('article', { name: 'bern' })
     const bern = card('bern')
     within(bern).getByText(
@@ -92,13 +96,6 @@ describe('Nodes', () => {
     )
     assert.equal(within(android).queryByText('Xcode'), null)
     assert.equal(within(android).queryByText('Checklist'), null)
-    // The main column and the aside.
-    const aside = screen.getByRole('complementary', {
-      name: 'Host and node types',
-    })
-    within(aside).getByRole('heading', { name: 'Host' })
-    within(aside).getByRole('heading', { name: 'Node types' })
-    assert.ok(document.querySelector('.m-split > .m-stack > article'))
   })
 
   it('reads a node’s inventory loosely and words it', () => {
@@ -291,6 +288,145 @@ describe('Nodes', () => {
   })
 })
 
+describe('The Nodes page’s cards', () => {
+  it('U14 stand in one column that ends with Host, then Host storage, and read no pool, budget or VM host', async () => {
+    const app = openNodes({ [PATHS.conditioners]: [conditionerView()] })
+    await screen.findByRole('region', { name: 'Host storage' })
+    await screen.findByRole('article', { name: 'bern' })
+    await screen.findByRole('article', { name: 'UDM lab' })
+    assert.deepEqual(
+      [...document.querySelectorAll('.m-card h2')].map((title) => text(title)),
+      [
+        'bern',
+        'mason-android-1771',
+        'UDM conditioners',
+        'Cloud nodes',
+        'Node types',
+        'Host',
+        'Host storage',
+      ],
+    )
+    assert.equal(document.querySelector('.m-split'), null)
+    for (const path of [PATHS.pools, PATHS.budget, PATHS.vmHosts])
+      assert(!app.node.requests.includes(`GET ${path}`), path)
+  })
+
+  it('draws a node’s card again when its read answers, not when the page draws', async () => {
+    const app = openNodes({ [PATHS.nodes]: [workerNode()] })
+    const card = await screen.findByRole('article', { name: 'bern' })
+    /** What React last gave the card: another object each time it is drawn. */
+    const drawn = (): unknown =>
+      Object.entries(card).find(([name]) => name.startsWith('__reactProps'))![1]
+    await screen.findByRole('region', { name: 'Host storage' })
+    const first = drawn()
+    assert(first != null)
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit bern' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Edit bern' })
+    assert(drawn() === first, 'the page drew alone')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    app.node.set(PATHS.nodes, [workerNode({ status: 'busy' })])
+    act(() => app.invalidations.invalidate('status'))
+    await within(card).findByText('Busy', { selector: '.m-status' })
+    assert(drawn() !== first, 'its read answered')
+  })
+
+  it('U14 a paired node’s card grows in and collapses, and so does the empty card, each unclipped at rest', async () => {
+    const app = openNodes({ [PATHS.nodes]: [] })
+    const empty = await screen.findByText('No nodes are paired.')
+    const again = (nodes: unknown[]) => (): void => {
+      app.node.set(PATHS.nodes, nodes)
+      act(() => app.invalidations.invalidate('status'))
+    }
+    assert(revealOf(empty).matches('.m-grow--unclipped[data-open]'))
+    await collapses(
+      revealOf(empty),
+      again([workerNode()]),
+      () => screen.queryByText('No nodes are paired.') == null,
+    )
+    const reveal = (
+      await screen.findByRole('article', { name: 'bern' })
+    ).closest<HTMLElement>('.m-grow--unclipped')!
+    await until(() => reveal.hasAttribute('data-open'), 'the card grown in')
+    await collapses(
+      reveal,
+      again([]),
+      () => screen.queryByRole('article', { name: 'bern' }) == null,
+    )
+    await screen.findByText('No nodes are paired.')
+  })
+
+  it('U14 a node’s card eases as its status changes: its pill, its lines keyed by their text, a checklist item in and out', async () => {
+    const app = openNodes({ [PATHS.nodes]: [workerNode()] })
+    await screen.findByRole('article', { name: 'bern' })
+    const bern = card('bern')
+    const pill = bern.querySelector('header .m-resize--width')!
+    const lines = (): Element[] => [
+      bern.querySelector('header .m-swap')!,
+      ...bern.querySelectorAll('dd .m-swap'),
+    ]
+    const before = lines()
+    assert.equal(before.length, 4, 'the summary, Now, Xcode and Tools')
+    // An item's mark is in a Resize, which cross-fades the old with the new.
+    assert(
+      within(bern)
+        .getByRole('img', { name: 'To do' })
+        .matches('.m-resize--width > .m-arrive'),
+    )
+    const item = within(bern).getByText('Xcode 26.1 installed')
+    await collapses(
+      revealOf(item),
+      () => {
+        app.node.set(PATHS.nodes, [
+          workerNode({
+            status: 'busy',
+            stage: 'ec24b917 build-android',
+            slots: 3,
+            checklist: [{ id: 'android', title: 'Accept', done: true }],
+          }),
+        ])
+        act(() => app.invalidations.invalidate('status'))
+      },
+      () => within(bern).queryByText('Xcode 26.1 installed') == null,
+    )
+    within(pill as HTMLElement).getByText('Busy')
+    assert(pill.firstElementChild!.matches('.m-arrive'))
+    assert.deepEqual(
+      lines().map((line, n) => line === before[n]),
+      [false, false, true, true],
+      'only what changed is drawn again',
+    )
+    // The list closes whole with its last item.
+    await collapses(
+      revealOf(within(bern).getByRole('heading', { name: 'Checklist' })),
+      () => {
+        app.node.set(PATHS.nodes, [
+          workerNode({
+            checklist: [],
+            inventory: { os: 'macos', xcodes: [], tools: {} },
+          }),
+        ])
+        act(() => app.invalidations.invalidate('status'))
+      },
+      () => within(bern).queryByText('Accept') == null,
+    )
+    assert.equal(bern.querySelectorAll('dt').length, 1)
+  })
+
+  it('U14 the nodes, cloud nodes and node types swap from loading to what was read inside a Resize', async () => {
+    openNodes({
+      [PATHS.nodes]: pending,
+      [PATHS.cloudNodes]: pending,
+      [PATHS.types]: pending,
+    })
+    for (const label of [
+      'Loading the nodes',
+      'Loading the cloud nodes',
+      'Loading the node types',
+    ])
+      assert(swaps(await screen.findByLabelText(label)), label)
+  })
+})
+
 describe('Pair a node', () => {
   /** The sheet, opened, with a worker's address and key typed in. */
   const openPair = async (
@@ -310,12 +446,17 @@ describe('Pair a node', () => {
   }
 
   it('M9 sends only what differs from a worker’s defaults: the address and key as shown, a changed or cleared field with both', async () => {
-    const cases: Array<[Record<string, string>, Record<string, unknown>]> = [
+    const cases: Array<
+      [
+        { type?: string; on?: string[]; other?: string },
+        Record<string, unknown>,
+      ]
+    > = [
       [{}, {}],
       [{ type: 'linux' }, { type: 'linux' }],
-      [{ labels: 'setup,  builder ' }, { labels: ['setup', 'builder'] }],
-      [{ labels: 'builder,setup' }, {}],
-      [{ labels: 'docker' }, { labels: ['docker'] }],
+      [{ on: ['Builder', 'Setup'], other: ' builder ' }, {}],
+      [{ on: ['Setup'], other: '' }, { labels: ['setup'] }],
+      [{ on: [], other: 'docker' }, { labels: ['docker'] }],
       [{ type: '' }, { type: '' }],
     ]
     for (const [typed, sent] of cases) {
@@ -325,10 +466,7 @@ describe('Pair a node', () => {
         fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
           target: { value: typed.type },
         })
-      if (typed.labels != null)
-        fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-          target: { value: typed.labels },
-        })
+      if (typed.on != null) setLabels(sheet, typed.on, typed.other ?? '')
       const button = within(sheet).getByRole('button', { name: 'Pair node' })
       fireEvent.click(button)
       await until(() => isBusy(button), 'the busy button')
@@ -339,6 +477,26 @@ describe('Pair a node', () => {
       )
       cleanup()
     }
+  })
+
+  it('U15 Pair a node starts on Builder and Setup, and asks before losing a real change only', async () => {
+    const sheet = await openPair()
+    assert.deepEqual(labelsShown(sheet), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder', 'Setup'],
+      other: '',
+    })
+    for (const field of ['Address and port', 'Pairing key'])
+      fireEvent.change(within(sheet).getByLabelText(field), {
+        target: { value: '' },
+      })
+    setLabels(sheet, ['Builder'], '')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    const asked = await screen.findByRole('alertdialog')
+    fireEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }))
+    setLabels(sheet, ['Builder', 'Setup'], 'setup')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
   })
 
   it('M9 collapses Node type and Labels in one Reveal for a conditioner key, cross-fades the intro and install step in keyed swaps, and grows them back with their values', async () => {
@@ -393,10 +551,10 @@ describe('Pair a node', () => {
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
       'linux',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder, setup',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
   })
 
   it('M9 grows a failed pair’s error in, and keeps the host sheets’ install step as before', async () => {
@@ -439,13 +597,11 @@ describe('Pair a node', () => {
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
       'on-prem',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder, setup',
-    )
-    within(sheet).getByText(
-      'Comma-separated. A node labelled builder takes builds; one labelled setup runs setup.',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
+    within(sheet).getByText('Builder takes builds. Setup runs setup stages.')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Pair node' }))
     await within(sheet).findByText('Enter the node’s address and port.')
     within(sheet).getByText('Enter the pairing key.')
@@ -465,9 +621,7 @@ describe('Pair a node', () => {
     fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
       target: { value: 'linux-x64' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'android, setup' },
-    })
+    setLabels(sheet, ['Setup'], 'android')
     const button = within(sheet).getByRole('button', { name: 'Pair node' })
     fireEvent.click(button)
     await until(() => isBusy(button), 'the busy button')
@@ -475,7 +629,7 @@ describe('Pair a node', () => {
       address: '192.168.1.20:9310',
       key: 'mason1:abc',
       type: 'linux-x64',
-      labels: ['android', 'setup'],
+      labels: ['setup', 'android'],
     })
     const reads = app.node.requests.filter(
       (r) => r === `GET ${PATHS.nodes}`,
@@ -510,9 +664,7 @@ describe('Pair a node', () => {
     fireEvent.change(within(sheet).getByLabelText('Pairing key'), {
       target: { value: 'mason1:x' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: '' },
-    })
+    setLabels(sheet, [], '')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Pair node' }))
     const error = await within(sheet).findByText('The node did not answer')
     await until(
@@ -763,10 +915,10 @@ describe('Edit a node', () => {
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
       'macos-arm64',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'setup, mac-signing',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Setup'], 'mac-signing'])
+    }
     fireEvent.change(name, { target: { value: '  ' } })
     fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
       target: { value: '-bad' },
@@ -780,9 +932,7 @@ describe('Edit a node', () => {
     fireEvent.change(within(sheet).getByLabelText(/^Node type/), {
       target: { value: '' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'mac-signing' },
-    })
+    setLabels(sheet, [], 'mac-signing')
     fireEvent.click(within(sheet).getByRole('button', { name: 'More slots' }))
     const button = within(sheet).getByRole('button', { name: 'Save' })
     fireEvent.click(button)
@@ -857,6 +1007,51 @@ describe('Edit a node', () => {
     await screen.findByText('bern removed')
     await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
     await until(() => reads() > before, 'the nodes read again')
+  })
+
+  it('focuses a refused Remove’s error once its alert has given focus back, but not over a field gone to since', async () => {
+    const remove = held()
+    const key = `DELETE ${PATHS.nodes}/${encodeURIComponent('mldsa65:bern')}`
+    const app = openNodes({
+      [PATHS.nodes]: [workerNode()],
+      [key]: remove.reply,
+    })
+    await screen.findByText('bern')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit bern' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Edit bern' })
+    const button = within(sheet).getByRole('button', { name: 'Remove' })
+    const ask = async (times: number): Promise<HTMLElement> => {
+      button.focus()
+      fireEvent.click(button)
+      const alert = await screen.findByRole('alertdialog', {
+        name: 'Remove the node bern?',
+      })
+      const confirm = within(alert).getByRole('button', { name: 'Remove node' })
+      confirm.focus()
+      fireEvent.click(confirm)
+      await until(
+        () => app.node.requests.filter((r) => r === key).length === times,
+        'the request',
+      )
+      return alert
+    }
+    await ask(1)
+    remove.answer(503, { error: 'Try again' })
+    const error = await within(sheet).findByText('Try again')
+    await until(
+      () => document.activeElement === error.closest('.m-field__error'),
+      'the error focused',
+    )
+    assert(revealOf(error).matches('.m-grow--reach'))
+    // Its alert closed while it runs, and another field gone to.
+    const alert = await ask(2)
+    fireEvent.click(within(alert).getByRole('button', { name: 'Cancel' }))
+    await until(() => document.activeElement === button, 'focus back')
+    const name = within(sheet).getByLabelText('Name')
+    name.focus()
+    remove.answer(503, { error: 'Still busy' })
+    await within(sheet).findByText('Still busy')
+    assert.equal(document.activeElement, name)
   })
 
   it('offers no Remove for a node something else removes: a pool’s machine, a cloud node or the master’s worker', async () => {
@@ -958,5 +1153,44 @@ describe('Edit a node', () => {
     openNodes({}, 'developer')
     await screen.findByRole('heading', { level: 1 })
     assert.equal(screen.queryByRole('button', { name: 'Pair a node' }), null)
+  })
+})
+
+describe('A paired node’s labels', () => {
+  it('U15 Edit node shows Builder and Setup by button and any other in the field, sends one of another form as typed, and none at all', async () => {
+    const save = held()
+    const node = workerNode({ labels: ['tester', 'My.Label', 'builder'] })
+    openNodes({
+      [PATHS.nodes]: [node],
+      [`PUT ${PATHS.nodes}/${encodeURIComponent(node.fingerprint)}`]:
+        save.reply,
+    })
+    const open = async (): Promise<HTMLElement> => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit bern' }))
+      return await screen.findByRole('dialog', { name: 'Edit bern' })
+    }
+    let sheet = await open()
+    assert.deepEqual(labelsShown(sheet), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder'],
+      other: 'tester, My.Label',
+    })
+    within(sheet).getByText('Builder takes builds. Setup runs setup stages.')
+    // Another order is no change.
+    setLabels(sheet, ['Builder'], 'My.Label, tester')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
+    sheet = await open()
+    setLabels(sheet, [], 'My.Label')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => save.body() != null, 'the request')
+    assert.deepEqual((save.body() as { labels: string[] }).labels, ['My.Label'])
+    save.answer(500, { error: 'Not now' })
+    await within(sheet).findByText('Not now')
+    setLabels(sheet, [], '')
+    assert.equal(
+      within(sheet).queryByText('Choose or enter at least one.'),
+      null,
+    )
   })
 })

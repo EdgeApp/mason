@@ -2,13 +2,7 @@ import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { ShellContext } from '../../layout/ShellContext.js'
-import {
-  nodeInfo,
-  renderApp,
-  sessionFor,
-  shellReplies,
-  until,
-} from '../../test/render.js'
+import { nodeInfo, renderApp, shellReplies, until } from '../../test/render.js'
 import {
   ACCOUNTS,
   card,
@@ -24,6 +18,7 @@ import {
   text,
   toasted,
 } from '../../test/settings.js'
+import { collapses, revealOf } from '../../test/nodes.js'
 import { locationName, originText, StorageCard } from './storage.js'
 
 afterEach(() => cleanup())
@@ -55,6 +50,13 @@ describe('Storage', () => {
       text(list[0]!),
       /mason-builds.*sfo3 · made by Mason.*New builds go here.*1,284.*212\.4 GB/,
     )
+    // A new count or size fades in as its width eases.
+    for (const figure of ['1,284', '212.4 GB'])
+      assert(
+        within(list[0]!)
+          .getByText(figure)
+          .matches('.m-resize--width > .m-arrive'),
+      )
     // The location new builds go to cannot be removed.
     assert.equal(
       within(list[0]!).queryByRole('button', { name: /Delete|Forget/ }),
@@ -222,7 +224,10 @@ describe('Storage', () => {
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'Make the Space' }),
     )
-    await within(sheet).findByText('Nothing was saved: name taken')
+    const taken = await within(sheet).findByText(
+      'Nothing was saved: name taken',
+    )
+    assert(taken.closest('.m-grow--reach[data-open]'))
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'Make the Space' }),
     )
@@ -302,7 +307,10 @@ describe('Storage', () => {
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'Check and add' }),
     )
-    await within(sheet).findByText('Nothing was saved: the key cannot write')
+    const refused = await within(sheet).findByText(
+      'Nothing was saved: the key cannot write',
+    )
+    assert(refused.closest('.m-grow--reach[data-open]'))
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
     const discard = await screen.findByRole('alertdialog')
     fireEvent.click(within(discard).getByRole('button', { name: 'Discard' }))
@@ -365,40 +373,61 @@ describe('Storage', () => {
     const storage = await card('Storage')
     const list = await rows(storage)
     assert.equal(within(storage).queryAllByRole('button').length, 0)
-    assert.match(text(list[1]!), /Host’s disk—/)
+    assert.match(text(list[1]!), /Host’s diskNew builds—/)
     assert.ok(!app.node.requests.includes(`GET ${ACCOUNTS}`))
   })
 
-  it('compact, in the Nodes page’s host panel: a titled part with the same table and actions', async () => {
-    renderApp({
-      node: nodeInfo('master'),
-      path: '/',
-      element: (
-        <ShellContext.Provider
-          value={{
-            session: sessionFor('admin'),
-            status: undefined,
-            reloadStatus: () => undefined,
-            nav: [],
-            openPalette: () => undefined,
-            setMeta: () => undefined,
-          }}
-        >
-          <StorageCard compact />
-        </ShellContext.Provider>
-      ),
-      replies: shellReplies('admin', 'master', settingsReplies()),
+  it('U14 a Space’s row grows in and collapses in its cells, and the pill and buttons swap in place as new builds move', async () => {
+    const disk = diskLocation({ active: true })
+    const space = spaceLocation({ active: false, bucketOwned: false })
+    const app = openSettings({
+      [STORAGE]: { locations: [disk, space] },
+      'POST /api/v2/storage/locations/sp1/use': { status: 200, body: {} },
+      'POST /api/v2/storage/disk': { status: 200, body: {} },
+      'DELETE /api/v2/storage/locations/sp1': {
+        status: 200,
+        body: { files: 1, bucketDeleted: false },
+      },
     })
-    const storage = await screen.findByRole('region', { name: /Storage/ })
-    assert.ok(storage.classList.contains('m-storage--compact'))
-    assert.ok(!storage.classList.contains('m-card'))
-    screen.getByRole('heading', { level: 3, name: /Storage/ })
-    assert.equal(
-      within(storage).queryByText(/Every place builds are stored/),
-      null,
+    const storage = await card('Storage')
+    const row = (await rows(storage))[1]!
+    assert.equal(storage.querySelectorAll('colgroup col').length, 5)
+    const forget = within(row).getByRole('button', { name: /^Forget/ })
+    const use = within(row).getByRole('button', { name: /^Use mason-builds/ })
+    assert(use.closest('.m-arrive')!.parentElement!.matches('.m-resize--width'))
+    await collapses(
+      revealOf(forget),
+      () => {
+        app.node.set(STORAGE, {
+          locations: [
+            { ...disk, active: false },
+            { ...space, active: true },
+          ],
+        })
+        fireEvent.click(use)
+      },
+      () => within(row).queryByRole('button', { name: /^Forget/ }) == null,
     )
-    assert.equal((await rows(storage)).length, 4)
-    within(storage).getByRole('button', { name: 'Add an existing Space' })
+    within(row).getByText('New builds go here')
+    // Back to the disk, and then the Space goes.
+    app.node.set(STORAGE, { locations: [disk, space] })
+    fireEvent.click(
+      within(storage).getByRole('button', { name: /^Use Host’s disk/ }),
+    )
+    fireEvent.click(await within(row).findByRole('button', { name: /^Forget/ }))
+    const alert = await screen.findByRole('alertdialog')
+    fireEvent.change(within(alert).getByRole('textbox'), {
+      target: { value: 'mason-builds' },
+    })
+    app.node.set(STORAGE, { locations: [disk] })
+    await collapses(
+      row.querySelector<HTMLElement>('td > .m-grow')!,
+      () =>
+        void fireEvent.click(
+          within(alert).getByRole('button', { name: 'Forget the Space' }),
+        ),
+      () => !row.isConnected,
+    )
   })
 
   it('names locations and their origins', () => {

@@ -1204,7 +1204,7 @@ describe('A row that changes in place', () => {
       assert.equal(prep!.hasAttribute('data-open'), false)
       assert.equal(prep!.textContent, '')
       assert.equal(details!.tagName, 'DL')
-      assert.equal(actions!.className, 'm-resize')
+      assert.equal(actions!.className, 'm-resize m-resize--group')
       assert.equal(card.children.length, 4)
     } finally {
       restore()

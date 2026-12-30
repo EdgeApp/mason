@@ -8,6 +8,7 @@ import {
 import { until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
 import {
+  collapses,
   conditionerView,
   held,
   isBusy,
@@ -15,6 +16,8 @@ import {
   openNodes,
   openNodesWithout,
   PATHS,
+  revealOf,
+  swaps,
 } from '../../../test/nodes.js'
 import {
   conditionerAt,
@@ -79,9 +82,11 @@ describe('UDM conditioners', () => {
       within(fresh).getAllByRole('img', { name: 'Not hooked' }).length,
       2,
     )
-    // The section sits in the main column, after the nodes.
-    const main = document.querySelector('.m-split > .m-stack')!
-    assert.ok(main.contains(section))
+    // The section sits after the nodes, before the cards for cloud nodes.
+    const titles = [...document.querySelectorAll('.m-card h2')].map(
+      (title) => title.textContent,
+    )
+    assert.ok(titles.indexOf('UDM conditioners') < titles.indexOf('Node types'))
   })
 
   it('shows a stale last read and the error of one that does not answer', async () => {
@@ -110,6 +115,67 @@ describe('UDM conditioners', () => {
       'Unreachable — connect ECONNREFUSED 10.10.7.1:10443. If the gateway was updated or reinstalled, rerun the install command on it.',
     )
     assert.equal(within(gone).queryByText('Test networks'), null)
+  })
+
+  it('eases what a re-read changes: its name, its facts, why it does not answer and its test networks', async () => {
+    const network = (name: string, hooked = true): object => ({
+      name,
+      ssid: null,
+      present: true,
+      hooked,
+    })
+    const first = conditionerView({ interfaces: [network('br5')] })
+    const down = conditionerView({
+      name: 'Gateway',
+      activeCount: null,
+      lastError: 'timed out',
+      interfaces: [network('br5', false), network('br6')],
+    })
+    const app = openNodes({
+      [PATHS.conditioners]: [first],
+      [`PATCH ${PATHS.conditioners}/1`]: down,
+    })
+    /** Saves a rename, whose re-read answers `view`. */
+    const reread = async (from: string, view: unknown): Promise<void> => {
+      app.node.set(PATHS.conditioners, [view])
+      fireEvent.click(
+        await screen.findByRole('button', { name: `Edit ${from}` }),
+      )
+      const sheet = await screen.findByRole('dialog', { name: `Edit ${from}` })
+      fireEvent.change(within(sheet).getByLabelText('Name'), {
+        target: { value: 'Other' },
+      })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    }
+    await screen.findByRole('article', { name: 'UDM lab' })
+    assert(
+      card('UDM lab').querySelector('h3')!.matches('.m-resize > .m-arrive'),
+    )
+    await reread('UDM lab', down)
+    const why = await screen.findByText(/^Unreachable — timed out\./)
+    assert(revealOf(why).hasAttribute('data-open'))
+    assert.equal(
+      within(card('Gateway')).queryByText('Shaping', { selector: 'dt' }),
+      null,
+    )
+    assert(swaps(within(card('Gateway')).getByText('Version')))
+    assert(swaps(screen.getByText('br5: present, not hooked')))
+    const added = revealOf(await screen.findByText('br6: hooked'))
+    await until(() => added.hasAttribute('data-open'), 'the network grown in')
+    await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+    await collapses(
+      revealOf(why),
+      () => void reread('Gateway', first),
+      () => screen.queryByText(/^Unreachable/) == null,
+    )
+    assert.equal(screen.queryByText('br6: hooked'), null)
+    // The last networks go with their heading.
+    await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+    await collapses(
+      revealOf(screen.getByText('Test networks')),
+      () => void reread('UDM lab', conditionerView({ interfaces: [] })),
+      () => screen.queryByText('Test networks') == null,
+    )
   })
 
   it('words its status, address and interfaces, and reads a view loosely', () => {
@@ -240,9 +306,10 @@ describe('Edit a conditioner', () => {
       target: { value: 'x' },
     })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
-    await within(sheet).findByText(
+    const refusal = await within(sheet).findByText(
       "A conditioner's name is 1–128 characters, without control characters",
     )
+    assert(revealOf(refusal).hasAttribute('data-open'))
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
     const discard = await screen.findByRole('alertdialog', {
       name: 'Discard your changes?',
@@ -296,7 +363,10 @@ describe('Edit a conditioner', () => {
     const inUse =
       'conditioner UDM lab is used by 2 devices: kefir/pixel-8, kefir/iphone-13; set their traffic shaping to something else first'
     remove.answer(409, { error: inUse })
-    await within(sheet).findByText(inUse)
+    const refusal = await within(sheet).findByText(inUse)
+    // First in the form, so what is below moves with it.
+    assert.equal(revealOf(refusal), sheet.querySelector('form')!.firstChild)
+    assert(revealOf(refusal).hasAttribute('data-open'))
     await until(
       () => screen.queryByRole('alertdialog') == null,
       'the confirm closed',
@@ -321,5 +391,45 @@ describe('Edit a conditioner', () => {
     await screen.findByText('UDM lab removed')
     await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
     await until(() => reads() > before, 'the conditioners read again')
+  })
+
+  it('U14 the section grows in with its first conditioner and collapses whole with its last; one of several goes alone', async () => {
+    const two = [conditionerView(), conditionerView({ id: 2, name: 'Second' })]
+    const app = openNodes({
+      [PATHS.conditioners]: two,
+      [`DELETE ${PATHS.conditioners}/2`]: { status: 200, body: {} },
+      [`DELETE ${PATHS.conditioners}/1`]: { status: 200, body: {} },
+    })
+    const remove = async (name: string, left: unknown[]): Promise<void> => {
+      fireEvent.click(
+        await screen.findByRole('button', { name: `Edit ${name}` }),
+      )
+      fireEvent.click(
+        within(
+          await screen.findByRole('dialog', { name: `Edit ${name}` }),
+        ).getByRole('button', { name: 'Remove' }),
+      )
+      const alert = await screen.findByRole('alertdialog')
+      app.node.set(PATHS.conditioners, left)
+      fireEvent.click(
+        within(alert).getByRole('button', { name: 'Remove conditioner' }),
+      )
+    }
+    await screen.findByRole('article', { name: 'Second' })
+    const alone = card('Second').closest<HTMLElement>('.m-grow--unclipped')!
+    await collapses(
+      alone,
+      () => void remove('Second', two.slice(0, 1)),
+      () => screen.queryByRole('article', { name: 'Second' }) == null,
+    )
+    await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+    const section = screen
+      .getByRole('region', { name: 'UDM conditioners' })
+      .closest<HTMLElement>('.m-grow--unclipped')!
+    await collapses(
+      section,
+      () => void remove('UDM lab', []),
+      () => screen.queryByRole('region', { name: 'UDM conditioners' }) == null,
+    )
   })
 })

@@ -3248,5 +3248,37 @@ describe('Test machines', function () {
       assert.equal(await r.machines.sync(id, { signal: aborted.signal }), false)
       assert.equal(await r.machines.sync('tm-aaaaaaaaaa'), false)
     })
+
+    it('runs sync whatever root’s shell prints as it starts, and keeps none of it', async () => {
+      const r = await rig()
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      // More than an SSH channel holds unread, so it must be read to its end.
+      const banner = 'head -c 3000000 /dev/zero | tr "\\0" x'
+      for (const profile of [banner, `${banner} >&2`]) {
+        r.machine.profile = profile
+        assert.equal(await r.machines.sync(id), true, profile)
+        const options = {
+          as: 'session',
+          timeoutMs: 10_000,
+          giveUpMs: 10_000,
+        } as const
+        assert.deepEqual(
+          await r.machines.run(id, 'exit 3', { ...options, discard: true }),
+          {
+            exit: 3,
+            timedOut: false,
+            overflowed: false,
+            stdout: '',
+            stderr: '',
+          },
+        )
+        const capped = await r.machines.run(id, 'exit 3', {
+          ...options,
+          maxBytes: 4096,
+        })
+        assert(capped !== 'gave-up' && capped.overflowed)
+      }
+    })
   })
 })

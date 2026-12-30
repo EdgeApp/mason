@@ -254,6 +254,31 @@ export interface TestMachineRequest {
   fromSnapshot?: string
 }
 
+/**
+ * How busy a Linux test machine is, as Mason's monitor on it last said; the
+ * master reads it about every 2 minutes. The percentages are of the whole
+ * machine. CPU and bandwidth are averages between two readings, so they are
+ * absent on the first one and after a reboot.
+ */
+export interface TestMachineMonitor {
+  /** When the machine wrote the reading. */
+  at: number
+  cpuPercent?: number
+  /** The busiest 30 seconds of the last 2 minutes. */
+  cpuPeakPercent: number
+  /** The load averages over 1, 5 and 15 minutes. */
+  load: number[]
+  memoryUsedBytes: number
+  memoryTotalBytes: number
+  /** The root file system's. */
+  diskUsedBytes: number
+  diskTotalBytes: number
+  /** Kilobits a second in. */
+  receivedKbps?: number
+  /** Kilobits a second out. */
+  sentKbps?: number
+}
+
 /** A test machine as every route answers it: never a key, token or script. */
 export interface TestMachine {
   id: string
@@ -290,6 +315,7 @@ export interface TestMachine {
   owner: string
   createdAt: number
   readyAt?: number
+  /** The end of its TTL, or once it is up its pool's hours up when that is earlier. */
   expiresAt: number
   destroyedAt?: number
   /** The init script's SHA-256, kept after the script is deleted. */
@@ -304,6 +330,14 @@ export interface TestMachine {
   restore?: TestMachineRestore
   /** The snapshot (`ts-…`) the machine was made from, absent when none. */
   fromSnapshot?: string
+  /** The latest reading of its monitor; absent before the first, and on macOS. */
+  monitor?: TestMachineMonitor
+  /** Why the last collection of a reading failed; `monitor` is then the one before. */
+  monitorError?: string
+  /** Since when it is idle: no SSH traffic, and CPU and outbound bandwidth below its pool's limits. Absent while it is not. */
+  idleSince?: number
+  /** When its pool retires it, if it stays idle. */
+  idleEndsAt?: number
 }
 
 /** A restore of a test machine in place, as the machine's answer carries it. */
@@ -369,6 +403,19 @@ export const asTestMachineState = asValue(
   'restoring',
 )
 
+export const asTestMachineMonitor = asObject<TestMachineMonitor>({
+  at: asNumber,
+  cpuPercent: asOptional(asNumber),
+  cpuPeakPercent: asNumber,
+  load: asArray(asNumber),
+  memoryUsedBytes: asNumber,
+  memoryTotalBytes: asNumber,
+  diskUsedBytes: asNumber,
+  diskTotalBytes: asNumber,
+  receivedKbps: asOptional(asNumber),
+  sentKbps: asOptional(asNumber),
+})
+
 export const asTestMachine = asObject<TestMachine>({
   id: asString,
   platform: asObject({ os: asString, version: asString, arch: asString }),
@@ -406,6 +453,10 @@ export const asTestMachine = asObject<TestMachine>({
     }),
   ),
   fromSnapshot: asOptional(asString),
+  monitor: asOptional(asTestMachineMonitor),
+  monitorError: asOptional(asString),
+  idleSince: asOptional(asNumber),
+  idleEndsAt: asOptional(asNumber),
 })
 
 export const asTestMachines = asArray(asTestMachine)

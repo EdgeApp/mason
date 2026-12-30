@@ -500,6 +500,134 @@ describe('The SSH relay', function () {
     echo.server.close()
   })
 
+  describe('U7 when a machine’s SSH last carried anything', () => {
+    /** Moves the clock a minute, acts, and says whether that counted as traffic. */
+    const counts = async (
+      r: RelayRig,
+      id: string,
+      act: () => Promise<unknown>,
+    ): Promise<boolean> => {
+      r.clock.now += 60_000
+      await act()
+      return r.relay.trafficAt(id) === r.clock.now
+    }
+
+    it('is a session’s opening and each byte of a shell, a command, its stderr, sftp and a forward', async () => {
+      const r = rig()
+      const lease = r.key('manager', ['testMachines.lease'])
+      const id = await r.machine(lease.actor)
+      const other = await r.machine(lease.actor)
+      const cert = await r.cert(lease.actor, id)
+      assert.equal(r.relay.trafficAt(id), undefined)
+      let client!: SshClient
+      assert(
+        await counts(r, id, async () => {
+          client = await r.client(id, cert)
+        }),
+      )
+      const command = await new Promise<ssh2.ClientChannel>((resolve, reject) =>
+        client.exec('cat', (error, stream) =>
+          error != null ? reject(error) : resolve(stream),
+        ),
+      )
+      assert(
+        await counts(r, id, async () => {
+          command.write('x')
+          await once(command, 'data')
+        }),
+        'a command',
+      )
+      command.end()
+      assert(await counts(r, id, async () => await run(client, 'echo >&2')))
+      const shell = await new Promise<ssh2.ClientChannel>((resolve, reject) =>
+        client.shell((error, stream) =>
+          error != null ? reject(error) : resolve(stream),
+        ),
+      )
+      assert(
+        await counts(r, id, async () => {
+          shell.write('echo shell\n')
+          await once(shell, 'data')
+        }),
+        'a shell',
+      )
+      const files = await sftp(client)
+      assert(
+        await counts(r, id, async () => {
+          await new Promise((resolve) => files.stat('/', resolve))
+        }),
+        'sftp',
+      )
+      const echo = await echoServer()
+      const channel = await new Promise<ssh2.ClientChannel>((resolve, reject) =>
+        client.forwardOut(
+          '127.0.0.1',
+          1,
+          '127.0.0.1',
+          echo.port,
+          (e, stream) => (e != null ? reject(e) : resolve(stream)),
+        ),
+      )
+      assert(
+        await counts(r, id, async () => {
+          channel.write('ping')
+          await once(channel, 'data')
+        }),
+        'a forward',
+      )
+      echo.server.close()
+      assert.equal(r.relay.trafficAt(other), undefined)
+
+      // Another machine's, a refused login, the mesh's link and an open
+      // session that carries nothing are not this machine's use.
+      const last = r.relay.trafficAt(id)
+      const theirs = await r.client(other, await r.cert(lease.actor, other))
+      assert.equal(
+        await counts(r, id, async () => await run(theirs, 'echo hi')),
+        false,
+      )
+      assert.equal(r.relay.trafficAt(other), r.clock.now)
+      assert.equal(
+        await counts(r, id, async () => {
+          await refused(r.client(id, { password: 'no' }))
+          const link = await r.relay.forward(id, echo.port).catch(() => null)
+          link?.end()
+          await delay(50)
+        }),
+        false,
+      )
+      r.clock.now += 40 * 60_000
+      assert.equal(r.relay.trafficAt(id), last)
+    })
+
+    it('does not count the mesh’s bytes, and is forgotten with the machine, not with a hold', async () => {
+      const r = rig()
+      const lease = r.key('manager', ['testMachines.lease'])
+      const id = await r.machine(lease.actor)
+      const echo = await echoServer()
+      const link = await r.relay.forward(id, echo.port)
+      link.write('mesh')
+      await once(link, 'data')
+      link.end()
+      echo.server.close()
+      assert.equal(r.relay.trafficAt(id), undefined)
+
+      const client = await r.client(id, await r.cert(lease.actor, id))
+      const opened = r.relay.trafficAt(id)
+      assert.equal(opened, r.clock.now)
+      r.clock.now += 1000
+      const ended = once(client, 'close')
+      r.machines.hold(id, 'snapshotting')
+      await ended
+      assert.equal(r.relay.trafficAt(id), opened)
+      await r.machines.resume(id, 'ready', { waitSsh: true })
+      await r.client(id, await r.cert(lease.actor, id))
+      await r.machines.destroy(lease.actor, id)
+      await delay(50)
+      assert.equal(r.relay.trafficAt(id), undefined)
+    })
+  })
+
   it('records each session: one ssh.session audit row with the transport and principal, and the counts at its end', async () => {
     const r = rig({ records: undefined })
     const lease = r.key('manager', ['testMachines.lease'])

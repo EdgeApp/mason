@@ -520,6 +520,7 @@ const NARROW_MEDIA = '@media (max-width: 46.49em)'
 /** The parents whose gap a Reveal takes inside its collapsing area. */
 const GAP_PARENTS = [
   '.m-stack',
+  '.m-swap',
   '.m-form',
   '.m-fieldset',
   '.m-field',
@@ -528,6 +529,7 @@ const GAP_PARENTS = [
   '.m-approval',
   '.m-howto > li > div',
   '.m-testdevices__card',
+  '.m-testdevices__text',
 ]
 const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
 
@@ -673,6 +675,34 @@ describe('Motion pieces', () => {
     }
   })
 
+  it('takes no press on a Reveal’s own boxes, which may lie over a neighbour, only on its content', () => {
+    assert.equal(value('.m-grow', 'pointer-events'), 'none')
+    // No weight, so content that takes no press of its own still takes none.
+    assert.equal(value(':where(.m-grow__pad > *)', 'pointer-events'), 'auto')
+  })
+
+  it('wraps a long name anywhere, over its title’s own style, and keeps a card in a Reveal as wide as its column', () => {
+    assert.equal(value('.m-wrap-any', 'overflow-wrap'), 'anywhere')
+    assert.equal(
+      declared(
+        ':where(.m-t-title1, .m-t-title2, .m-t-title3, .m-t-headline)',
+        'overflow-wrap',
+      ),
+      'break-word',
+    )
+    assert.equal(
+      declared(
+        '.m-t-title1, .m-t-title2, .m-t-title3, .m-t-headline',
+        'overflow-wrap',
+      ),
+      undefined,
+    )
+    assert.equal(
+      value('.m-grow--unclipped', 'grid-template-columns'),
+      'minmax(0, 1fr)',
+    )
+  })
+
   it('takes a Reveal’s parent gap inside its collapsing area, on its end side when first, none when alone', () => {
     const grow = `${GAP_IS} > .m-grow`
     const pad = ' > .m-grow__clip > .m-grow__pad'
@@ -690,6 +720,22 @@ describe('Motion pieces', () => {
     assert.equal(declared(`${grow}:first-child${pad}`, 'padding-top'), '0')
     assert.equal(declared(`${grow}:only-child`, 'margin'), '0')
     assert.equal(declared(`${grow}:only-child${pad}`, 'padding'), '0')
+  })
+
+  it('keeps no row gap for a closed Reveal in a form section’s grid of rows', () => {
+    const rows = '.m-formsection__grid--rows'
+    const gap = 'var(--m-space-4)'
+    assert.equal(declared(rows, 'row-gap'), '0')
+    assert.equal(declared(rows, 'margin-top'), `calc(-1 * ${gap})`)
+    assert.equal(declared(`${rows} > :not(.m-grow)`, 'margin-top'), gap)
+    assert.equal(declared(`${rows} > .m-grow`, 'grid-column'), '1 / -1')
+    assert.equal(
+      declared(
+        `${rows} > .m-grow > .m-grow__clip > .m-grow__pad`,
+        'padding-top',
+      ),
+      gap,
+    )
   })
 
   it('lays a how-to step’s body out the same inside a Resize', () => {
@@ -995,6 +1041,12 @@ describe('The Devices tab’s table and cards', () => {
     )
   })
 
+  it('scrolls a refused save’s error into view with its focus ring and the sheet’s end padding', () => {
+    const error = '.m-grow--reach .m-field__error[tabindex]'
+    assert.equal(value(error, 'scroll-margin'), '4px 0 var(--m-space-6)')
+    assert.equal(value('.m-formsheet__body', 'padding'), 'var(--m-space-6)')
+  })
+
   it('closes a row’s padding and divider with its cells, and holds the padding through a Reduce Motion fade', () => {
     const cell = '.m-table .m-growrow > td'
     const motion = 'var(--m-dur-base) var(--m-ease-gentle)'
@@ -1016,6 +1068,17 @@ describe('The Devices tab’s table and cards', () => {
         value('.m-table td', 'padding'),
         property,
       )
+  })
+
+  it('eases the width of a VM’s value only where something follows it, and of its state', () => {
+    assert.equal(
+      value(
+        '[data-vm] .m-resize--width:last-child:not(.m-testdevices__state)',
+        'transition',
+      ),
+      'none',
+    )
+    assert.match(value('.m-resize--width', 'transition') ?? '', /^width /)
   })
 
   it('keeps the preparation line’s space, and a card’s padding, gap and divider, inside their Reveals', () => {

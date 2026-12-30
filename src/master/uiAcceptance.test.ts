@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
+import ssh2 from 'ssh2'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
 import { fixture } from '../auth/providers.test.js'
 import {
@@ -36,6 +37,7 @@ import { startNode, type RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
+import { FakeSpaces } from '../test/fakeSpaces.js'
 import {
   fakeEngineBinary,
   fakeEngineRequests,
@@ -51,9 +53,13 @@ import {
   connectMason,
   type MasonDaemon as Daemon,
 } from '../test/masonBrowser.js'
+import type { FakeMonitor } from '../test/fakeMachine.js'
+import { certAuth } from '../test/ssh2ProxyClient.js'
 import { testerRig } from '../test/testerRig.js'
 import type { NodeRecord } from './nodes.js'
 import { monthStart } from './machines/spend.js'
+import { sshKeyPair } from './relay/onward.js'
+import { certKey } from './relay/sshCert.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -719,6 +725,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       assert.deepEqual(saved.emails, [
         { email: 'nora2@example.test', confirmed: true },
       ])
+      // The save's confirm fades out first: a press finds the first alert in the page.
+      await holds(
+        b,
+        "document.querySelector('[role=alertdialog]') == null",
+        'the save’s confirm closed',
+      )
       // Remove, then Cancel: Dev stays.
       await b.tap(`${row('dev')} button[aria-label="Remove Dev Developer"]`)
       await b.visible('^Remove Dev Developer\\?$')
@@ -4771,11 +4783,41 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     const next = () => requestAnimationFrame(() => setTimeout(read, 0))
     next()
   `
+  /**
+   * Presses the button named `label` with the mouse, at its centre, once it is
+   * at rest: a pointer reaches it down its whole height, so nothing lies over it.
+   */
+  const pressAt = async (b: Browser, label: string): Promise<void> => {
+    const css = JSON.stringify(`button[aria-label=${JSON.stringify(label)}]`)
+    await holds(b, `document.querySelector(${css}) != null`, label)
+    const read = `(() => {
+      const button = document.querySelector(${css})
+      button.scrollIntoView({ block: 'center', behavior: 'instant' })
+      const box = button.getBoundingClientRect()
+      const x = box.left + box.width / 2
+      const over = [0.1, 0.25, 0.5, 0.75, 0.9]
+        .map((part) => [part, document.elementFromPoint(x, box.top + box.height * part)])
+        .filter(([, hit]) => !button.contains(hit))
+        .map(([part, hit]) => part * 100 + '% down is ' + (hit?.className || hit?.tagName))
+      return JSON.stringify({ x: Math.round(x), y: Math.round(box.top + box.height / 2), over })
+    })()`
+    let at = ''
+    for (let was = '-', tries = 0; at !== was && tries < 40; tries++) {
+      was = at
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      at = await value(b, read)
+    }
+    const { x, y, over } = JSON.parse(at) as {
+      x: number
+      y: number
+      over: string[]
+    }
+    assert.deepEqual(over, [], `what a press on ${label} reaches`)
+    await b.command('tapOnPoint', { x, y })
+  }
   /** Opens a provider's Add a pool, whose sheet carries the button's own name. */
   const addPool = async (b: Browser, name: string): Promise<void> => {
-    await b.script(
-      `document.querySelector('button[aria-label="Add a pool on ${name}"]').click()`,
-    )
+    await pressAt(b, `Add a pool on ${name}`)
     await holds(
       b,
       `document.querySelector('.m-largesheet')?.textContent.includes('Add a pool on ${name}')`,
@@ -4788,6 +4830,27 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       "document.querySelector('.m-largesheet') == null",
       'the sheet closed',
     )
+  }
+  /** Waits until each named expression has kept its value for half a second. */
+  const atRest = async (
+    b: Browser,
+    reads: Record<string, string>,
+    what: string,
+  ): Promise<void> => {
+    const read = `[${Object.values(reads)
+      .map(
+        (expression) =>
+          `(() => { try { return ${expression} } catch { return -1 } })()`,
+      )
+      .join()}].join()`
+    const deadline = Date.now() + 30_000
+    for (let was = '', since = Date.now(); Date.now() - since < 500; ) {
+      if (Date.now() > deadline) throw new Error(`Never at rest: ${what}`)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const now = await value(b, read)
+      if (now !== was) since = Date.now()
+      was = now
+    }
   }
   type N14Frame = Record<string, number>
   /** The frames strictly between a series' first and last value: it moved over several frames, never in one. */
@@ -4851,6 +4914,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     ]
   }
 
+  /** The Labels buttons that are on in a sheet, joined: "Builder, Setup". */
+  const labelsOn = (sheet: string): string =>
+    `[...document.querySelectorAll('${sheet} .m-toggles [aria-pressed="true"]')].map((e) => e.textContent).join(', ')`
+
   it('N14 new nodes and pools default their type and labels: Pair a node, the REST API, Add pool and the permanent node sheet', async () => {
     const master = c.master.master!
     const quiet = (): void => undefined
@@ -4888,7 +4955,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const pairKey = `${sheet} input[placeholder="mason1:…"]`
       await holds(
         b,
-        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && ${labelsOn(sheet)} === 'Builder, Setup'`,
         'Type on-prem and Labels builder, setup',
       )
       await new Promise((resolve) => setTimeout(resolve, 600))
@@ -4949,7 +5016,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await holds(
         b,
-        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && [...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'builder, setup')`,
+        `[...document.querySelectorAll('${sheet} input')].some((e) => e.value === 'on-prem') && ${labelsOn(sheet)} === 'Builder, Setup'`,
         'the two fields back with their values',
       )
       // 3. Paired with the fields left as shown: the body is {address, key}.
@@ -5029,8 +5096,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       }
       // 6. Add pool on do: the catalog's held answer lands while sampled.
       shutCatalog()
-      await b.open('/nodes')
-      await b.visible('^Nodes$')
+      await b.open('/cloud')
+      await b.visible('^Cloud$')
       await addPool(b, 'DigitalOcean')
       await holds(
         b,
@@ -5068,7 +5135,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await holds(
         b,
-        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'builder') && document.querySelector('.m-largesheet').textContent.includes('A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
+        `[...document.querySelectorAll('.m-largesheet input')].some((e) => e.value === 'cloud') && ${labelsOn('.m-largesheet')} === 'Builder' && document.querySelector('.m-largesheet').textContent.includes('Builder takes builds. Tester serves test VMs. Setup runs setup stages.') && !document.querySelector('.m-largesheet').textContent.includes('Could not list')`,
         'Type cloud, Labels builder, the help naming both, no warning',
       )
       await new Promise((resolve) => setTimeout(resolve, 400))
@@ -5077,6 +5144,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await sheetGone(b)
       // The permanent node sheet on do-node, its first read held.
       shutCatalog()
+      await b.open('/nodes')
+      await holds(
+        b,
+        "document.body.textContent.includes('Create a node on DO nodes')",
+        'the Cloud nodes card',
+      )
       await press(b, 'Create a node on DO nodes')
       await b.visible('^Create a node on DO nodes$')
       await holds(
@@ -5119,7 +5192,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.visible('^Create a node on DigitalOcean$')
       await holds(
         b,
-        "document.querySelector('.m-formsheet select') != null && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'cloud') && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'builder')",
+        `document.querySelector('.m-formsheet select') != null && [...document.querySelectorAll('.m-formsheet input')].some((e) => e.value === 'cloud') && ${labelsOn('.m-formsheet')} === 'Builder'`,
         'the permanent node sheet on cloud and builder',
       )
       await new Promise((resolve) => setTimeout(resolve, 400))
@@ -5157,7 +5230,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     copyFileSync(newest, path.join(artifacts!, file))
   }
 
-  it('N17 a pool labelled tester on Nodes: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
+  it('N17 a pool labelled tester on Cloud: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
     const rig = await testerRig(path.join(root, 'n17'))
     const { c: n17 } = rig
     const master = n17.master.master!
@@ -5216,7 +5289,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       pages.push(wide)
       await masterSignIn(wide, 'ada', PASSWORDS.paul!)
       await holds(wide, "location.pathname !== '/sign-in'", 'signed in')
-      await wide.open('/nodes')
+      await wide.open('/cloud')
       const row = (name: string): string =>
         `document.querySelector('[data-pool="${name}"]')`
       // The capacity line; the one above it, in monospace, names the labels.
@@ -5224,8 +5297,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const says = (name: string): string =>
         `(${row(name)}?.querySelector('${LINE}')?.textContent.replace(/\\s+/g, ' ').trim() ?? '')`
       const fits = 'document.documentElement.scrollWidth <= innerWidth'
-      const WORK =
-        '1 stage at a time · retire after 60 idle minutes or 24 hours'
+      const WORK = '1 stage at a time'
       // The prices arrive with the master's first read of them.
       await holds(
         wide,
@@ -5245,17 +5317,17 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await wide.script(
         `${row('linux-cloud')}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
       )
-      const help = 'one labelled tester serves test machines'
+      const help = 'Tester serves test VMs.'
       await holds(
         wide,
         `document.querySelector('.m-largesheet')?.textContent.includes('${help}') && document.querySelector('.m-largesheet .m-resize[data-resizing]') == null`,
         'the Labels help',
       )
       await wide.script(
-        `[...document.querySelectorAll('.m-largesheet input')].find((e) => e.value === 'builder').id = 'n17-labels'; document.getElementById('n17-labels').scrollIntoView({ block: 'center' })`,
+        `document.querySelector('.m-largesheet .m-toggles').scrollIntoView({ block: 'center' })`,
       )
       await wide.shot('pool-sheet-labels-after.png')
-      await fill(wide, '#n17-labels', 'builder, tester')
+      await press(wide, 'Tester', '.m-largesheet')
       const reads = {
         opacity: `100 * getComputedStyle(${row('linux-cloud')}.querySelector('${LINE}').parentElement).opacity`,
         counts: `${says('linux-cloud')}.includes(' build and ') ? 1 : 0`,
@@ -5366,13 +5438,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await wide.script(
         `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
       )
-      await wide.shot('nodes-pools-after.png')
+      await wide.shot('n17-pools.png')
       // 4. On a phone's width the same line wraps, and nothing scrolls sideways.
       const narrow = await browser('mason-n17-narrow', n17.master, '390x844')
       pages.push(narrow)
       await masterSignIn(narrow, 'ada', PASSWORDS.paul!)
       await holds(narrow, "location.pathname !== '/sign-in'", 'signed in')
-      await narrow.open('/nodes')
+      await narrow.open('/cloud')
       await holds(
         narrow,
         `${says('linux-cloud')}.startsWith('1 build and 2 test of at most 3 machines')`,
@@ -5385,136 +5457,145 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  it('N18 the Cloud pools card: the budget bar, a section per provider with its pools and spend by type, and a type’s details growing in', async () => {
+  /**
+   * A rig's admin, ada, its three cloud accounts and four pools, and the
+   * month so far: machines long gone, a Space, and phone sessions.
+   */
+  const cloudMonth = async (
+    rig: Awaited<ReturnType<typeof testerRig>>,
+  ): Promise<void> => {
+    const master = rig.c.master.master!
+    const p = clientParameters(
+      Buffer.from('ada-paul-padding').toString('hex').slice(0, 32),
+      DEFAULT_PASSWORD_COSTS,
+    )
+    await master.people.create(localOperator, {
+      name: 'Ada Admin',
+      username: 'ada',
+      role: 'admin',
+      emails: ['ada@example.test'],
+      password: {
+        clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+        clientParameters: p,
+      },
+    })
+    const droplet = 'dop_v1_' + 'a'.repeat(64)
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        {
+          id: 'do',
+          name: 'DigitalOcean',
+          provider: 'digitalocean',
+          key: droplet,
+        },
+        {
+          id: 'mac',
+          name: 'NoMac',
+          provider: 'nomac',
+          key: 'nmk_' + 'e'.repeat(40),
+        },
+        {
+          id: 'df',
+          name: 'Amazon',
+          provider: 'aws',
+          key: 'a'.repeat(40),
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+          region: 'us-west-2',
+        },
+      ],
+    })
+    const linux = {
+      type: 'linux',
+      account: 'do',
+      region: 'nyc3',
+      size: 's-4vcpu-8gb',
+      image: 'ubuntu-24-04-x64',
+      labels: ['builder', 'tester'],
+      maxNodes: 3,
+    }
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 200,
+      pools: [
+        { ...linux, name: 'linux-cloud' },
+        {
+          ...linux,
+          name: 'web-browsers',
+          size: 's-16vcpu-32gb',
+          type: 'browsers',
+          labels: undefined,
+          maxNodes: 1,
+          browsers: { generic: 2 },
+        },
+        {
+          name: 'macos-cloud',
+          type: 'mac',
+          account: 'mac',
+          labels: ['builder'],
+          maxNodes: 2,
+        },
+        {
+          name: 'proxmox-tests',
+          type: 'pve',
+          account: rig.hostAccount,
+          image: '9000',
+          cpus: 4,
+          memoryGb: 18,
+          diskGb: 40,
+          labels: ['tester'],
+          maxNodes: 2,
+        },
+      ],
+    })
+    // The month so far: machines long gone, a Space, and phone sessions.
+    const { db } = master.database
+    const now = master.database.now()
+    const from = monthStart(now)
+    const span = now - from
+    const machine = db.prepare(
+      "INSERT INTO cloud_machines(pool,size,state,account,browsers,created_at,destroyed_at) VALUES(?,?,'destroyed',?,?,?,?)",
+    )
+    for (const [pool, size, account, browsers, share] of [
+      ['linux-cloud', 's-4vcpu-8gb', 'do', 0, 0.9],
+      ['linux-large', 's-16vcpu-32gb', 'do', 0, 0.12],
+      ['web-browsers', 's-16vcpu-32gb', 'do', 1, 0.05],
+      ['macos-cloud', 'standard', 'mac', 0, 0.06],
+    ] as const)
+      machine.run(
+        pool,
+        size,
+        account,
+        browsers,
+        from,
+        from + Math.round(span * share),
+      )
+    const vm = db.prepare(
+      `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+       VALUES(?,?,'n18','{}','{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,0.07143,'{}','inbound','','','destroyed',?,?,?)`,
+    )
+    // Ten keys, so two are in the last line.
+    for (let n = 0; n < 10; n++) {
+      const key = await rig.c.api('POST', '/api/v2/keys', {
+        name: `ci-${n + 1}`,
+        role: 'developer',
+      })
+      assert.equal(key.status, 201, key.text)
+      const until = from + Math.round((span * (10 - n)) / 60)
+      vm.run(`tm-n18-${n}`, `key:${String(key.json.id)}`, from, until, until)
+    }
+    db.prepare(
+      "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Ada','deleted',?,?,?,250000000000)",
+    ).run(from, now, now)
+    db.prepare(
+      "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('n18','df','arn:n18','Pixel 9','android',?,?,42,45,0.17)",
+    ).run(from, Math.min(now, from + 45 * 60_000))
+  }
+
+  it('N18 the Cloud page: the budget bar, a card per account and VM host with its pools and spend by type, and a type’s details growing in', async () => {
     const rig = await testerRig(path.join(root, 'n18'))
     const { c: n18 } = rig
-    const master = n18.master.master!
     const pages: Browser[] = []
     try {
-      const p = clientParameters(
-        Buffer.from('n18-paul-padding').toString('hex').slice(0, 32),
-        DEFAULT_PASSWORD_COSTS,
-      )
-      await master.people.create(localOperator, {
-        name: 'Ada Admin',
-        username: 'ada',
-        role: 'admin',
-        emails: ['ada@example.test'],
-        password: {
-          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
-          clientParameters: p,
-        },
-      })
-      const droplet = 'dop_v1_' + 'a'.repeat(64)
-      await master.settings.set(localOperator, 'cloudAccounts', {
-        accounts: [
-          {
-            id: 'do',
-            name: 'DigitalOcean',
-            provider: 'digitalocean',
-            key: droplet,
-          },
-          {
-            id: 'mac',
-            name: 'NoMac',
-            provider: 'nomac',
-            key: 'nmk_' + 'e'.repeat(40),
-          },
-          {
-            id: 'df',
-            name: 'Amazon',
-            provider: 'aws',
-            key: 'a'.repeat(40),
-            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-            region: 'us-west-2',
-          },
-        ],
-      })
-      const linux = {
-        type: 'linux',
-        account: 'do',
-        region: 'nyc3',
-        size: 's-4vcpu-8gb',
-        image: 'ubuntu-24-04-x64',
-        labels: ['builder', 'tester'],
-        maxNodes: 3,
-      }
-      await master.settings.set(localOperator, 'cloud', {
-        monthlyBudget: 200,
-        pools: [
-          { ...linux, name: 'linux-cloud' },
-          {
-            ...linux,
-            name: 'web-browsers',
-            size: 's-16vcpu-32gb',
-            type: 'browsers',
-            labels: undefined,
-            maxNodes: 1,
-            browsers: { generic: 2 },
-          },
-          {
-            name: 'macos-cloud',
-            type: 'mac',
-            account: 'mac',
-            labels: ['builder'],
-            maxNodes: 2,
-          },
-          {
-            name: 'proxmox-tests',
-            type: 'pve',
-            account: rig.hostAccount,
-            image: '9000',
-            cpus: 4,
-            memoryGb: 18,
-            diskGb: 40,
-            labels: ['tester'],
-            maxNodes: 2,
-          },
-        ],
-      })
-      // The month so far: machines long gone, a Space, and phone sessions.
-      const { db } = master.database
-      const now = master.database.now()
-      const from = monthStart(now)
-      const span = now - from
-      const machine = db.prepare(
-        "INSERT INTO cloud_machines(pool,size,state,account,browsers,created_at,destroyed_at) VALUES(?,?,'destroyed',?,?,?,?)",
-      )
-      for (const [pool, size, account, browsers, share] of [
-        ['linux-cloud', 's-4vcpu-8gb', 'do', 0, 0.9],
-        ['linux-large', 's-16vcpu-32gb', 'do', 0, 0.12],
-        ['web-browsers', 's-16vcpu-32gb', 'do', 1, 0.05],
-        ['macos-cloud', 'standard', 'mac', 0, 0.06],
-      ] as const)
-        machine.run(
-          pool,
-          size,
-          account,
-          browsers,
-          from,
-          from + Math.round(span * share),
-        )
-      const vm = db.prepare(
-        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
-         VALUES(?,?,'n18','{}','{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,0.07143,'{}','inbound','','','destroyed',?,?,?)`,
-      )
-      // Ten keys, so two are in the last line.
-      for (let n = 0; n < 10; n++) {
-        const key = await n18.api('POST', '/api/v2/keys', {
-          name: `ci-${n + 1}`,
-          role: 'developer',
-        })
-        assert.equal(key.status, 201, key.text)
-        const until = from + Math.round((span * (10 - n)) / 60)
-        vm.run(`tm-n18-${n}`, `key:${String(key.json.id)}`, from, until, until)
-      }
-      db.prepare(
-        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Ada','deleted',?,?,?,250000000000)",
-      ).run(from, now, now)
-      db.prepare(
-        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('n18','df','arn:n18','Pixel 9','android',?,?,42,45,0.17)",
-      ).run(from, Math.min(now, from + 45 * 60_000))
-
+      await cloudMonth(rig)
       trust(n18.master)
       const signedIn = async (
         name: string,
@@ -5525,29 +5606,29 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         pages.push(page)
         await masterSignIn(page, 'ada', PASSWORDS.paul!)
         await holds(page, "location.pathname !== '/sign-in'", 'signed in')
-        await page.open('/nodes')
+        await page.open('/cloud')
         return page
       }
-      const card = `[...document.querySelectorAll('.m-card')].find((e) => [...e.querySelectorAll('h2')].some((h) => h.textContent === 'Cloud pools'))`
+      const budget = `document.querySelector('section[aria-label="Monthly budget"]')`
       const section = (name: string): string =>
         `document.querySelector('section[aria-label=${JSON.stringify(name)}]')`
       const share = (label: string): string =>
         `[...${section('DigitalOcean')}.querySelectorAll('.m-sharetoggle')].find((e) => e.textContent.includes(${JSON.stringify(label)}))`
       const fits = 'document.documentElement.scrollWidth <= innerWidth'
       const wide = await signedIn('mason-n18', '1440x900', 2)
-      await holds(wide, `${card} != null`, 'the Cloud pools card')
+      await holds(wide, `${budget} != null`, 'the budget card')
       await holds(
         wide,
         `${section('DigitalOcean')}?.querySelectorAll('.m-sharetoggle').length === 4 && ${section('DigitalOcean')}.textContent.includes('$0.0714 an hour')`,
         'DigitalOcean’s four types and its prices',
       )
-      // 1. Each section ends with its amounts, and they add up to the total.
+      // 1. Each card ends with its amounts, and they add up to the total.
       const read = JSON.parse(
         await value(
           wide,
           `JSON.stringify({
-            total: ${card}.querySelector('strong.m-nodes__sum').textContent,
-            sections: [...${card}.querySelectorAll('section')].map((e) => ({
+            total: ${budget}.querySelector('strong.m-nodes__sum').textContent,
+            sections: [...document.querySelectorAll('[data-provider]')].map((e) => ({
               name: e.getAttribute('aria-label'),
               pools: [...e.querySelectorAll('[data-pool]')].map((row) => row.dataset.pool),
               total: e.querySelector('.m-nodes__sums .m-nodes__sum')?.textContent ?? null,
@@ -5573,8 +5654,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         [
           ['DigitalOcean', ['linux-cloud', 'web-browsers']],
           ['NoMac', ['macos-cloud']],
-          ['pve', ['proxmox-tests']],
           ['Amazon', []],
+          ['pve', ['proxmox-tests']],
         ],
       )
       const near = (actual: number, expected: number, what: string): void =>
@@ -5604,20 +5685,20 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         [
           ['Build pools', 'Browser pools', 'Test VMs', 'Test storage'],
           ['Build pools'],
-          [],
           ['Device Farm'],
+          [],
         ],
       )
       assert.equal(
-        read.sections[2]!.says,
+        read.sections[3]!.says,
         'No cloud spend. Machines here run on your own hardware.',
       )
       const top = async (page: Browser): Promise<void> => {
-        await page.script(`${card}.scrollIntoView({ block: 'start' })`)
+        await page.script('scrollTo(0, 0)')
       }
       assert.equal(await value(wide, fits), 'true', 'no sideways scroll')
       await top(wide)
-      await wide.shot('cloud-pools-after.png')
+      await wide.shot('n18-cloud.png')
       // 2. A type's details grow in, another's cross-fade, and they collapse.
       const reads = {
         spend: `${section('DigitalOcean')}.querySelector('.m-nodes__spend').getBoundingClientRect().height`,
@@ -5681,7 +5762,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       writeFileSync(path.join(root, 'n18-spend-frames.log'), log.join('\n'))
       await wide.command('stopRecording')
       keepRecording('n18-spend', 'provider-spend-motion.mp4')
-      // 3. Add a pool in a section opens that provider's sheet.
+      // 3. Add a pool in a card opens that provider's sheet.
       await addPool(wide, 'NoMac')
       await press(wide, 'Cancel', '.m-largesheet')
       await sheetGone(wide)
@@ -5734,12 +5815,748 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await narrow.script(`${share('Test VMs')}.click()`)
       await new Promise((resolve) => setTimeout(resolve, 600))
       await top(narrow)
-      await narrow.shot('cloud-pools-narrow.png')
+      await narrow.shot('n18-cloud-narrow.png')
     } finally {
       for (const page of pages) await page.close()
       await rig.close()
     }
   })
+
+  /** The card a title heads. */
+  const titled = (title: string): string =>
+    `[...document.querySelectorAll('.m-card')].find((e) => e.querySelector('h2')?.textContent === ${JSON.stringify(title)})`
+
+  for (const [size, width] of [
+    ['1440x900', 'wide'],
+    ['390x844', 'narrow'],
+  ] as const)
+    it(`N22 Cloud and Nodes at ${size}: an account added, given a pool and removed on Cloud; a host paired, its Space moved to, forgotten, and the host gone on Nodes, every change easing`, async () => {
+      const spaces = new FakeSpaces()
+      await spaces.start()
+      const rig = await testerRig(path.join(root, `n22-${width}`), {
+        spaces: {
+          endpoint: () => spaces.endpoint,
+          fetch: spaces.fetch as typeof fetch,
+          wait: async () => undefined,
+          regions: ['sfo3'],
+        },
+      })
+      const { c: n22 } = rig
+      const pages: Browser[] = []
+      // Recording slows the page's frames, so a run either measures or films.
+      const film = process.env.MASON_N22_FILM != null
+      let builds: RunningNode | undefined
+      try {
+        await cloudMonth(rig)
+        builds = await startNode(
+          {
+            role: 'host',
+            data: path.join(root, `n22-${width}`, 'builds'),
+            port: 0,
+            linkPort: 0,
+            listen: '127.0.0.1',
+            heartbeatMs: 0,
+            hostOptions: { storageFetch: spaces.fetch as typeof fetch },
+          },
+          () => undefined,
+        )
+        trust(n22.master)
+        const fits = 'document.documentElement.scrollWidth <= innerWidth'
+        const settle = async (ms = 700): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const card = (name: string): string =>
+          `document.querySelector('section[aria-label=${JSON.stringify(name)}]')`
+        const top = (selector: string): string =>
+          `(${selector}).getBoundingClientRect().top + scrollY`
+        /** Samples `reads` while `act` runs, checks each of `moves` is a move and not a jump, and logs the frames. */
+        const log: string[] = []
+        const eases = async (
+          page: Browser,
+          what: string,
+          reads: Record<string, string>,
+          moves: string[],
+          act: () => Promise<void>,
+        ): Promise<N14Frame[]> => {
+          // What an earlier step moved has come to rest: the first frame is where this one starts.
+          await atRest(page, reads, what)
+          await page.script(n14SampleScript(reads, 3500))
+          await holds(page, 'window.masonN14.list.length >= 3', 'sampling')
+          await act()
+          await holds(page, 'window.masonN14.done === true', `${what}: frames`)
+          const frames = JSON.parse(
+            await value(page, 'JSON.stringify(window.masonN14.list)'),
+          ) as N14Frame[]
+          log.push(...frameLog(what, frames, []))
+          writeFileSync(
+            path.join(root, `n22-frames-${width}.log`),
+            log.join('\n'),
+          )
+          if (!film) for (const key of moves) n14MovesSmoothly(frames, key)
+          return frames
+        }
+        /** Neither theme, nor text at twice its size, scrolls the page sideways. */
+        const holdsItsWidth = async (
+          page: Browser,
+          name: string,
+        ): Promise<void> => {
+          if (film) return
+          for (const look of ['light', 'dark']) {
+            await page.script(
+              `document.documentElement.dataset.theme = '${look}'`,
+            )
+            assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+            await settle(300)
+            await page.shot(`n22-${name}-${look}.png`)
+          }
+          await page.script("document.documentElement.style.fontSize = '200%'")
+          await settle(500)
+          assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+          await page.shot(`n22-${name}-200.png`)
+          await page.script(
+            "document.documentElement.style.fontSize = ''; document.documentElement.dataset.theme = 'light'",
+          )
+          await settle(300)
+        }
+        const page = await browser(`mason-n22-${width}`, n22.master, size, {
+          scale: 2,
+        })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/cloud')
+        await holds(
+          page,
+          `${card('DigitalOcean')}?.querySelectorAll('.m-sharetoggle').length === 4 && ${card('pve')} != null && ${card('DigitalOcean')}.textContent.includes('an hour')`,
+          'the Cloud page',
+        )
+        if (width === 'wide')
+          assert.equal(
+            await value(
+              page,
+              `[...document.querySelectorAll('a[href]')].map((e) => e.getAttribute('href')).filter((href) => ['/cloud', '/nodes', '/test-devices', '/logs'].includes(href)).slice(0, 4).join()`,
+            ),
+            '/cloud,/nodes,/test-devices,/logs',
+            'the Cluster section’s order',
+          )
+        await settle(400)
+        await page.script(
+          "document.documentElement.dataset.theme = 'light'; scrollTo(0, 0)",
+        )
+        await page.shot(
+          width === 'wide' ? 'cloud-after.png' : 'cloud-narrow.png',
+        )
+        await holdsItsWidth(page, `cloud-${width}`)
+        // 1. An account is added: its card grows in with an empty Pools part.
+        await press(page, 'Add account')
+        await holds(
+          page,
+          "document.querySelector('.m-formsheet input') != null",
+          'the account sheet',
+        )
+        await page.script(
+          `[...document.querySelectorAll('.m-formsheet label')].forEach((label) => { const input = document.getElementById(label.htmlFor); if (/^Name/.test(label.textContent)) input.id = 'n22-name'; if (/^API key/.test(label.textContent)) input.id = 'n22-key' })`,
+        )
+        await fill(page, '#n22-name', 'Second')
+        await fill(page, '#n22-key', 'dop_v1_' + 'b'.repeat(64))
+        await page.script(
+          `${card('Amazon')}.scrollIntoView({ block: '${film ? 'start' : 'center'}' })`,
+        )
+        await settle()
+        if (film && width === 'wide')
+          await page.command('startRecording', 'n22-cloud-motion')
+        const below = {
+          below: top(card('pve')),
+          sideways: `${card('pve')}.getBoundingClientRect().left`,
+        }
+        await eases(
+          page,
+          `${width}: an account added`,
+          below,
+          ['below'],
+          async () => {
+            await press(page, 'Add account', '.m-formsheet')
+            await holds(
+              page,
+              `${card('Second')}?.textContent.includes('No pools yet.')`,
+              'its card with an empty Pools part',
+            )
+          },
+        )
+        await holds(
+          page,
+          "document.querySelector('.m-formsheet') == null",
+          'the sheet closed',
+        )
+        // 2. A pool is added on it, and the API has it.
+        await addPool(page, 'Second')
+        await holds(
+          page,
+          "document.querySelector('.m-largesheet select') != null",
+          'the catalog read',
+        )
+        await page.script(
+          `[...document.querySelectorAll('.m-largesheet label')].forEach((label) => { if (/^Name/.test(label.textContent)) document.getElementById(label.htmlFor).id = 'n22-pool' })`,
+        )
+        await fill(page, '#n22-pool', 'second-linux')
+        await eases(
+          page,
+          `${width}: a pool added`,
+          below,
+          ['below'],
+          async () => {
+            await press(page, 'Add pool', '.m-largesheet')
+            await holds(
+              page,
+              `${card('Second')}.querySelector('[data-pool="second-linux"]') != null`,
+              'the pool’s row',
+            )
+          },
+        )
+        await sheetGone(page)
+        const listed = await n22.api('GET', '/api/v2/cloud/pools')
+        assert(
+          (listed.json as Array<{ name: string }>).some(
+            (pool) => pool.name === 'second-linux',
+          ),
+        )
+        // 3. A type of spend opens.
+        await page.script(
+          `[...${card('DigitalOcean')}.querySelectorAll('.m-sharetoggle')].find((e) => e.textContent.includes('Test VMs')).click()`,
+        )
+        await holds(
+          page,
+          `${card('DigitalOcean')}.querySelectorAll('.m-nodes__details li').length > 0`,
+          'the details',
+        )
+        // 4. The pool goes, then the account: what is below follows without a jump.
+        await page.script(
+          `${card('Second')}.scrollIntoView({ block: '${film ? 'start' : 'center'}' })`,
+        )
+        const confirm = async (): Promise<void> => {
+          await holds(
+            page,
+            "document.querySelector('[role=alertdialog] .m-btn--danger, [role=alertdialog] button:last-of-type') != null",
+            'the question',
+          )
+          await settle(400)
+          await page.script(
+            "const buttons = [...document.querySelectorAll('[role=alertdialog] button')].filter((e) => /^Remove/.test(e.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim())); buttons.at(-1).click()",
+          )
+        }
+        await pressAt(page, 'Remove second-linux')
+        await eases(
+          page,
+          `${width}: the pool removed`,
+          below,
+          ['below'],
+          confirm,
+        )
+        await holds(
+          page,
+          'document.querySelector(\'[data-pool="second-linux"]\') == null',
+          'the row gone',
+        )
+        await pressAt(page, 'Remove Second')
+        const gone = await eases(
+          page,
+          `${width}: the account removed`,
+          below,
+          ['below'],
+          confirm,
+        )
+        assert.equal(
+          new Set(gone.map((frame) => frame.sideways)).size,
+          1,
+          'nothing moves sideways',
+        )
+        await holds(page, `${card('Second')} == null`, 'the card gone')
+        if (film && width === 'wide') {
+          await page.command('stopRecording')
+          keepRecording('n22-cloud-motion', 'cloud-motion.mp4')
+        }
+        // 5. A tester pool leads to the VMs tab.
+        await page.script(
+          "[...document.querySelectorAll('[data-pool=\"linux-cloud\"] a')].find((e) => e.textContent.includes('View its test VMs')).click()",
+        )
+        await holds(
+          page,
+          "location.pathname + location.search === '/test-devices?tab=vms'",
+          'the VMs tab',
+        )
+        // 6. Nodes has no pool, and ends with Host and Host storage.
+        await page.open('/nodes')
+        const titles =
+          "[...document.querySelectorAll('.m-card h2')].map((e) => e.textContent)"
+        const host = titled('Host')
+        const storage = titled('Host storage')
+        await holds(
+          page,
+          `${host}?.textContent.includes('Install a host yourself') && ${storage}?.textContent.includes('Set up the host first.')`,
+          'no host yet',
+        )
+        assert.equal(
+          await value(page, `${titles}.slice(-2).join()`),
+          'Host,Host storage',
+        )
+        assert.equal(
+          await value(page, "document.querySelectorAll('[data-pool]').length"),
+          '0',
+        )
+        await settle(400)
+        await page.script("document.documentElement.dataset.theme = 'light'")
+        await settle(300)
+        if (width === 'wide') await page.shot('nodes-after.png')
+        await holdsItsWidth(page, `nodes-${width}`)
+        // 7. A host is paired by hand: both cards ease to what they now say.
+        await press(page, 'Install a host yourself')
+        await holds(
+          page,
+          'document.querySelector(\'.m-formsheet input[placeholder="mason1:…"]\') != null',
+          'the pairing sheet',
+        )
+        await fill(
+          page,
+          '.m-formsheet input[placeholder="builds.example.com:9310"]',
+          `127.0.0.1:${builds.link!.port}`,
+        )
+        await fill(
+          page,
+          '.m-formsheet input[placeholder="mason1:…"]',
+          builds.pairing!.key()!,
+        )
+        // Both cards in view; the film shows no pairing key.
+        await page.script('scrollTo(0, document.documentElement.scrollHeight)')
+        if (film)
+          await page.script(
+            `document.querySelector('.m-formsheet input[placeholder="mason1:…"]').type = 'password'`,
+          )
+        await settle()
+        if (film) await page.command('startRecording', `n22-host-${width}`)
+        await settle(500)
+        const heights = {
+          host: `${host}.getBoundingClientRect().height`,
+          storage: `${storage}.getBoundingClientRect().height`,
+        }
+        await eases(
+          page,
+          `${width}: a host paired`,
+          heights,
+          ['host', 'storage'],
+          async () => {
+            await press(page, 'Pair host', '.m-formsheet')
+            await holds(
+              page,
+              `${host}.textContent.includes('Installed and paired by hand.') && ${storage}.querySelectorAll('tbody tr').length === 1`,
+              'the host and its storage',
+            )
+          },
+        )
+        const record = n22.master
+          .master!.registry.list()
+          .find((node) => node.role === 'host')!
+        // 8. A Space is added; new builds move to it and back; it is forgotten.
+        const bucket = `mason-n22-${width}`
+        spaces.buckets.set(bucket, new Map())
+        const secret = 'n22-secret-' + 'c'.repeat(24)
+        const keyId = spaces.addKey({ name: bucket, secret, grants: [bucket] })
+        const row = `[...${storage}.querySelectorAll('tbody tr')].find((e) => e.textContent.includes('${bucket}'))`
+        const columns = Object.fromEntries(
+          [0, 1, 2, 3, 4].map((n) => [
+            `column${n}`,
+            `${storage}.querySelector('tbody tr').children[${n}].getBoundingClientRect().left`,
+          ]),
+        )
+        const still = (frames: N14Frame[], what: string): void => {
+          for (const key of Object.keys(columns))
+            assert.equal(
+              [...new Set(frames.map((frame) => frame[key]))].join(),
+              String(frames[0]![key]),
+              `${what}: ${key} stays`,
+            )
+        }
+        await page.script('scrollTo(0, document.documentElement.scrollHeight)')
+        await press(page, 'Add an existing Space')
+        await holds(
+          page,
+          "document.querySelectorAll('.m-formsheet input').length >= 3",
+          'the Space sheet',
+        )
+        await page.script(
+          `[...document.querySelectorAll('.m-formsheet label')].forEach((label) => { const input = label.htmlFor === '' ? null : document.getElementById(label.htmlFor); if (input == null) return; if (/^Space URL/.test(label.textContent)) input.id = 'n22-url'; if (/^Access key/.test(label.textContent)) input.id = 'n22-access'; if (/^Secret/.test(label.textContent)) input.id = 'n22-secret' })`,
+        )
+        await fill(
+          page,
+          '#n22-url',
+          `https://${bucket}.sfo3.digitaloceanspaces.com`,
+        )
+        await fill(page, '#n22-access', keyId)
+        await fill(page, '#n22-secret', secret)
+        await page.script(
+          "const use = document.querySelector('.m-formsheet [role=switch], .m-formsheet input[type=checkbox]'); if ((use.getAttribute('aria-checked') ?? String(use.checked)) === 'true') use.click()",
+        )
+        still(
+          await eases(
+            page,
+            `${width}: a Space added`,
+            { ...heights, ...columns },
+            ['storage'],
+            async () => {
+              await press(page, 'Check and add', '.m-formsheet')
+              await holds(page, `${row} != null`, 'its row')
+            },
+          ),
+          'added',
+        )
+        await page.script('scrollTo(0, document.documentElement.scrollHeight)')
+        const use = async (name: string, location: string): Promise<void> => {
+          still(
+            await eases(
+              page,
+              `${width}: new builds go to ${name}`,
+              columns,
+              [],
+              async () => {
+                await page.script(
+                  `${location}.querySelector('button[aria-label^="Use "]').click()`,
+                )
+                await holds(
+                  page,
+                  `${location}.textContent.includes('New builds go here')`,
+                  `new builds go to ${name}`,
+                )
+              },
+            ),
+            name,
+          )
+        }
+        await use('the Space', row)
+        await settle(400)
+        await page.shot(`n22-storage-${width}.png`)
+        await holdsItsWidth(page, `host-${width}`)
+        // A picture of the whole page leaves it at its top.
+        await page.script('scrollTo(0, document.documentElement.scrollHeight)')
+        await use('the disk', `${storage}.querySelector('tbody tr')`)
+        await page.script(
+          `${row}.querySelector('button[aria-label^="Forget "]').click()`,
+        )
+        await holds(
+          page,
+          "document.querySelector('[role=alertdialog] input') != null",
+          'the question',
+        )
+        await settle(400)
+        await fill(page, '[role=alertdialog] input', bucket)
+        still(
+          await eases(
+            page,
+            `${width}: the Space forgotten`,
+            { ...heights, ...columns },
+            ['storage'],
+            async () => {
+              await press(page, 'Forget the Space', '[role=alertdialog]')
+              await holds(page, `${row} == null`, 'its row gone')
+            },
+          ),
+          'forgotten',
+        )
+        // 9. The host goes, and both cards ease back.
+        await page.script('scrollTo(0, document.documentElement.scrollHeight)')
+
+        await page.script(
+          `document.querySelector('button[aria-label="Edit ${record.name}"]').click()`,
+        )
+        await holds(
+          page,
+          "document.querySelector('.m-formsheet') != null",
+          'the node’s sheet',
+        )
+        await press(page, 'Remove', '.m-formsheet')
+        await holds(
+          page,
+          "document.querySelector('[role=alertdialog]') != null",
+          'the question',
+        )
+        await settle(400)
+        await eases(
+          page,
+          `${width}: the host removed`,
+          heights,
+          ['host', 'storage'],
+          async () => {
+            await press(page, 'Remove node', '[role=alertdialog]')
+            await holds(
+              page,
+              `${host}.textContent.includes('Install a host yourself') && ${storage}.textContent.includes('Set up the host first.')`,
+              'no host again',
+            )
+          },
+        )
+        await settle(500)
+        if (film) {
+          await page.command('stopRecording')
+          keepRecording(`n22-host-${width}`, `nodes-host-motion-${width}.mp4`)
+        }
+        assert.equal(await value(page, fits), 'true', 'no sideways scroll')
+      } finally {
+        for (const page of pages) await page.close()
+        await builds?.close()
+        await rig.close()
+        await spaces.close()
+      }
+    })
+
+  for (const [size, width] of [
+    ['1440x900', 'wide'],
+    ['390x844', 'narrow'],
+  ] as const)
+    it(`N23 labels by button and by name at ${size}: a pool’s set by keyboard and by typing, refused with none, and a node’s own`, async () => {
+      const rig = await testerRig(path.join(root, `n23-${width}`))
+      const { c: n23 } = rig
+      // Recording slows the page's frames, so a run either measures or films.
+      const film = process.env.MASON_N23_FILM != null
+      let page: Browser | undefined
+      try {
+        await cloudMonth(rig)
+        const asked = await n23.api('PUT', '/api/v2/cloud/pools/linux-cloud', {
+          account: 'do',
+          name: 'linux-cloud',
+          type: 'linux',
+          region: 'nyc3',
+          size: 's-4vcpu-8gb',
+          image: 'ubuntu-24-04-x64',
+          labels: ['builder'],
+          maxNodes: 3,
+        })
+        assert.equal(asked.status, 200, asked.text)
+        trust(n23.master)
+        page = await browser(`mason-n23-${width}`, n23.master, size, {
+          scale: 2,
+        })
+        const b = page
+        const settle = async (ms = 600): Promise<void> =>
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        const fits = 'document.documentElement.scrollWidth <= innerWidth'
+        const sheet = '.m-largesheet'
+        const other = `${sheet} input[id$="-labels-other"]`
+        const row = `document.querySelector('[data-pool="linux-cloud"]')`
+        const stored = async (): Promise<string> => {
+          const pools = (await n23.api('GET', '/api/v2/cloud/pools'))
+            .json as Array<{ name: string; labels: string[] }>
+          return pools
+            .find((pool) => pool.name === 'linux-cloud')!
+            .labels.join(', ')
+        }
+        const edit = async (): Promise<void> => {
+          await b.script(
+            `${row}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
+          )
+          await holds(
+            b,
+            `document.querySelector('${sheet} .m-toggles') != null && document.querySelector('${sheet} select') != null && document.querySelector('${sheet} .m-resize[data-resizing]') == null`,
+            'the pool’s sheet',
+          )
+          await b.script(
+            `document.querySelector('${sheet} .m-toggles').scrollIntoView({ block: 'center' })`,
+          )
+          await settle()
+        }
+        const frames = async (
+          what: string,
+          reads: Record<string, string>,
+          act: () => Promise<void>,
+        ): Promise<N14Frame[]> => {
+          await b.script(n14SampleScript(reads, 2000))
+          await holds(b, 'window.masonN14.list.length >= 3', 'sampling')
+          await act()
+          await holds(b, 'window.masonN14.done === true', `${what}: frames`)
+          const list = JSON.parse(
+            await value(b, 'JSON.stringify(window.masonN14.list)'),
+          ) as N14Frame[]
+          appendFileSync(
+            path.join(root, `n23-frames-${width}.log`),
+            frameLog(what, list, []).join('\n'),
+          )
+          return list
+        }
+        await masterSignIn(b, 'ada', PASSWORDS.paul!)
+        await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+        await b.open('/cloud')
+        await holds(b, `${row} != null`, 'the pool')
+        await b.script("document.documentElement.dataset.theme = 'light'")
+        // 1. Builder is on; Tester is turned on by keyboard, Setup by its name.
+        await edit()
+        await holds(b, `${labelsOn(sheet)} === 'Builder'`, 'Builder on')
+        if (film) await b.command('startRecording', `n23-${width}`)
+        await settle()
+        await b.script(
+          `document.querySelector('${sheet} .m-toggles button').focus()`,
+        )
+        await b.command('pressKey', { key: 'Tab' })
+        await b.command('pressKey', { key: 'Space' })
+        await holds(b, `${labelsOn(sheet)} === 'Builder, Tester'`, 'Tester on')
+        await settle()
+        await fill(b, other, 'gpu, setup')
+        await holds(
+          b,
+          `${labelsOn(sheet)} === 'Builder, Tester, Setup'`,
+          'Setup turned on by its name',
+        )
+        await settle()
+        if (width === 'wide') await b.shot('labels-after.png')
+        for (const look of ['light', 'dark']) {
+          if (film) break
+          await b.script(`document.documentElement.dataset.theme = '${look}'`)
+          await settle(300)
+          await b.shot(`n23-${width}-${look}.png`)
+          // A pressed button's edge stands out from the sheet.
+          const contrast = Number(
+            await value(
+              b,
+              `(() => {
+                const light = (colour) => {
+                  const [r, g, b] = colour.match(/[\\d.]+/g).map(Number).map((c) => { const v = c / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 })
+                  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+                }
+                const sheet = light(getComputedStyle(document.querySelector('${sheet}')).backgroundColor)
+                return Math.min(...[...document.querySelectorAll('${sheet} .m-toggles button')].map((e) => {
+                  const edge = light(getComputedStyle(e).borderTopColor)
+                  return (Math.max(edge, sheet) + 0.05) / (Math.min(edge, sheet) + 0.05)
+                }))
+              })()`,
+            ),
+          )
+          assert(contrast >= 3, `${look}: the edge’s contrast is ${contrast}`)
+        }
+        await b.script("document.documentElement.dataset.theme = 'light'")
+        if (!film) {
+          await b.script("document.documentElement.style.fontSize = '200%'")
+          await settle()
+          assert.equal(
+            await value(
+              b,
+              `${fits} && document.querySelector('${sheet} .m-toggles').scrollWidth <= document.querySelector('${sheet} .m-toggles').clientWidth`,
+            ),
+            'true',
+            'no sideways scroll at 200%',
+          )
+          await b.script("document.documentElement.style.fontSize = ''")
+        }
+        // 2. Saved: the API has them in their order, and the row's line swaps.
+        const line = `${row}.querySelector('.m-swap > .m-t-mono-sm')`
+        const saved = await frames(
+          'the labels saved',
+          {
+            opacity: `100 * getComputedStyle(${line}.parentElement).opacity`,
+            tester: `${line}.textContent.includes('tester') ? 1 : 0`,
+          },
+          async () => {
+            await press(b, 'Save', sheet)
+            await holds(
+              b,
+              `${line}.textContent.includes('builder, tester, setup, gpu')`,
+              'the row’s labels',
+            )
+          },
+        )
+        assert(
+          film ||
+            saved.some(
+              (frame) =>
+                frame.tester === 1 &&
+                frame.opacity! > 0 &&
+                frame.opacity! < 100,
+            ),
+          'the row’s line fades in',
+        )
+        await sheetGone(b)
+        assert.equal(await stored(), 'builder, tester, setup, gpu')
+        // 3. With none at all the error grows in, and nothing is saved.
+        await edit()
+        await fill(b, other, '')
+        for (const name of ['Builder', 'Tester', 'Setup'])
+          if (
+            (await value(b, `${labelsOn(sheet)}.includes('${name}')`)) ===
+            'true'
+          )
+            await press(b, name, sheet)
+        await settle()
+        const field = `document.querySelector('${sheet} .m-toggles').closest('.m-field').getBoundingClientRect().height`
+        const says = `document.querySelector('${sheet}').textContent.includes('Choose or enter at least one.')`
+        const refused = await frames(
+          'saved with no label',
+          { field },
+          async () => {
+            await press(b, 'Save', sheet)
+            await holds(b, says, 'the error')
+          },
+        )
+        if (!film) n14MovesSmoothly(refused, 'field')
+        assert.equal(
+          await value(b, 'document.activeElement.textContent'),
+          'Builder',
+          'the focus on the first button',
+        )
+        assert.equal(await stored(), 'builder, tester, setup, gpu')
+        // 4. Builder on puts it right, and the error collapses.
+        const righted = await frames('Builder on', { field }, async () => {
+          await press(b, 'Builder', sheet)
+          await holds(b, `!${says}`, 'the error gone')
+        })
+        if (!film) n14MovesSmoothly(righted, 'field')
+        await settle()
+        if (film) {
+          await b.command('stopRecording')
+          keepRecording(
+            `n23-${width}`,
+            width === 'wide' ? 'labels-motion.mp4' : 'n23-labels-narrow.mp4',
+          )
+        }
+        await press(b, 'Save', sheet)
+        await sheetGone(b)
+        assert.equal(await stored(), 'builder')
+        // 5. A node takes a label of its own.
+        await b.open('/nodes')
+        await holds(
+          b,
+          'document.querySelector(\'button[aria-label="Edit pve"]\') != null',
+          'the node',
+        )
+        await b.script(
+          'document.querySelector(\'button[aria-label="Edit pve"]\').click()',
+        )
+        const own = '.m-formsheet input[id$="-labels-other"]'
+        await holds(
+          b,
+          `document.querySelector('${own}') != null`,
+          'the node’s sheet',
+        )
+        assert.equal(
+          await value(
+            b,
+            "[...document.querySelectorAll('.m-formsheet .m-toggles button')].map((e) => e.textContent).join()",
+          ),
+          'Builder,Setup',
+        )
+        await fill(b, own, 'signing')
+        await press(b, 'Save', '.m-formsheet')
+        await holds(
+          b,
+          "document.querySelector('.m-formsheet') == null",
+          'the sheet closed',
+        )
+        const node = (
+          (await n23.api('GET', '/api/v2/nodes')).json as Array<{
+            name: string
+            labels: string[]
+          }>
+        ).find((entry) => entry.name === 'pve')!
+        assert(node.labels.includes('signing'), node.labels.join())
+        assert.equal(await value(b, fits), 'true', 'no sideways scroll')
+      } finally {
+        await page?.close()
+        await rig.close()
+      }
+    })
 
   it('N19 the VMs tab: every VM and its cost for an admin, a manager’s own, a row growing in, turning to Removing and collapsing, and no tab for a tester', async () => {
     const rig = await testerRig(path.join(root, 'n19'))
@@ -5868,7 +6685,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const row = (id: string): string =>
         `document.querySelector('[data-vm="${id}"]')`
       const purposes =
-        "[...document.querySelectorAll('[data-vm] .m-testdevices__text > :first-child')].map((e) => e.textContent).filter((t) => !['DigitalOcean', 'VM host'].includes(t)).join()"
+        "[...document.querySelectorAll('[data-vm] .m-testdevices__text > strong')].map((e) => e.textContent).join()"
       const settle = async (): Promise<void> =>
         await new Promise((resolve) => setTimeout(resolve, 700))
       // 1. An admin sees all six, newest first, with their count and sum.
@@ -5941,6 +6758,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         30_000,
       )
       await holds(wide, `${row(added)}.textContent.includes('Ready')`, 'Ready')
+      const height = await value(wide, `${row(added)}.offsetHeight`)
       const gone = await n19.api('DELETE', `/api/v2/test-machines/${added}`)
       assert.equal(gone.status, 202, gone.text)
       await holds(
@@ -5948,7 +6766,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         `${row(added)}.textContent.includes('Removing')`,
         'Removing',
       )
+      await holds(
+        wide,
+        `${row(added)}.lastElementChild.textContent === '—'`,
+        'no time left while it is removed',
+      )
       await settle()
+      assert.equal(await value(wide, `${row(added)}.offsetHeight`), height)
       await sampled(
         'Destroyed, its row collapses',
         () => added,
@@ -5976,7 +6800,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       assert.equal(await value(manager, sum), '2 running · $0.14 an hour')
       await manager.visible(
-        'The VMs you started. Each is removed when its time ends.',
+        'Your active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
       )
       await settle()
       await manager.shot('vms-manager.png')
@@ -5995,7 +6819,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'true',
       )
       // 5. The smallest window with the table shows every column and id whole.
-      const small = await signedIn('mason-n19-small', 'ada', '834x1112')
+      const small = await signedIn('mason-n19-small', 'ada', '1280x900')
       await holds(small, `${rows} === 6`, 'six rows')
       assert.equal(
         await value(
@@ -6045,6 +6869,559 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       }
     } finally {
       release()
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N20 the VMs tab says how busy each VM is: a figure fades to its next, and an idle line collapses once its VM is used', async () => {
+    // The master's clock starts behind, so the VMs have readings and an idle
+    // time once it has caught up with the browser's.
+    const MINUTE = 60_000
+    let behind = 24 * MINUTE
+    const now = (): number => Date.now() - behind
+    const rig = await testerRig(path.join(root, 'n20'), {
+      now,
+      testMachines: { monitorMs: 3_600_000, reaperMs: 3_600_000 },
+    })
+    const { c: n20 } = rig
+    const master = n20.master.master!
+    const pages: Browser[] = []
+    let used: InstanceType<typeof ssh2.Client> | undefined
+    try {
+      const p = clientParameters(
+        Buffer.from('n20-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [
+          {
+            name: 'linux-cloud',
+            type: 'linux',
+            account: 'do',
+            region: 'nyc3',
+            size: 's-4vcpu-8gb',
+            image: 'ubuntu-24-04-x64',
+            labels: ['tester'],
+            maxNodes: 10,
+          },
+        ],
+      })
+      const make = async (purpose: string): Promise<string> => {
+        const reply = await n20.api('POST', '/api/v2/test-machines', {
+          platform: { os: 'ubuntu', version: '24.04' },
+          ttlMinutes: 180,
+          purpose,
+        })
+        assert.equal(reply.status, 201, reply.text)
+        const id = String(reply.json.id)
+        await n20.until(
+          () => master.testMachines.get(localOperator, id).state === 'ready',
+          30_000,
+        )
+        return id
+      }
+      const started = now()
+      const monitorOf = (id: string): FakeMonitor => {
+        const { monitor } = rig.cloud.guests.get(id)!
+        monitor.uptime = (): number => 60 + (now() - started) / 1000
+        return monitor
+      }
+      const mac = await make('Checkout on macOS')
+      master.database.db
+        .prepare("UPDATE test_machines SET os='macos' WHERE id=?")
+        .run(mac)
+      behind -= MINUTE
+      const busy = await make('Test run 408')
+      behind -= MINUTE
+      const idle = await make('Preview stack 1')
+      const [busyMonitor, idleMonitor] = [monitorOf(busy), monitorOf(idle)]
+      const GB = 2 ** 30
+      for (const [monitor, used, disk] of [
+        [busyMonitor, 5.4, 98e9],
+        [idleMonitor, 1.1, 21e9],
+      ] as const)
+        Object.assign(monitor.reading, {
+          cores: 4,
+          memoryTotalBytes: 7.8 * GB,
+          memoryUsedBytes: used * GB,
+          diskTotalBytes: 160e9,
+          diskUsedBytes: disk,
+        })
+      let last = started
+      /** Two minutes on: what each VM did since the last collection, and the next. */
+      const pass = async (busyShare: number): Promise<void> => {
+        behind -= 2 * MINUTE
+        const seconds = (now() - last) / 1000
+        last += seconds * 1000
+        const { reading } = busyMonitor
+        reading.busySeconds += busyShare * 4 * seconds
+        reading.receivedBytes += (26 * 1000 * seconds) / 8
+        reading.sentBytes += (1700 * 1000 * seconds) / 8
+        reading.cpuPeakPercent = Math.min(100, busyShare * 130)
+        reading.load = [busyShare * 4, 1.2, 0.9]
+        idleMonitor.reading.busySeconds += 0.002 * 4 * seconds
+        idleMonitor.reading.sentBytes += (0.4 * 1000 * seconds) / 8
+        idleMonitor.reading.receivedBytes += (0.6 * 1000 * seconds) / 8
+        await master.monitors.tick()
+      }
+      while (behind > 2 * MINUTE) await pass(0.38)
+      const fresh = await make('Test run 409')
+
+      trust(n20.master)
+      const signedIn = async (name: string, size: string): Promise<Browser> => {
+        const page = await browser(name, n20.master, size, { scale: 2 })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/test-devices?tab=vms')
+        await page.script("document.documentElement.dataset.theme = 'light'")
+        await holds(
+          page,
+          "document.querySelectorAll('[data-vm]').length === 4",
+          'four VMs',
+        )
+        return page
+      }
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const row = (id: string): string =>
+        `document.querySelector('[data-vm="${id}"]')`
+      /** A row's CPU, Memory, Network and Ends in, as they read. */
+      const figures = async (page: Browser, id: string): Promise<string[]> =>
+        JSON.parse(
+          await value(
+            page,
+            `JSON.stringify([...${row(id)}.children].slice(5).map((e) => [...e.querySelector('.m-testdevices__text').children].map((line) => line.textContent).filter(Boolean).join(' / ')))`,
+          ),
+        ) as string[]
+      const settle = async (): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, 700))
+
+      // 1. Each VM's figures, and how long the idle one has been.
+      const wide = await signedIn('mason-n20', '1440x900')
+      await wide.visible(
+        'Currently active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
+      )
+      assert.deepEqual((await figures(wide, busy)).slice(0, 3), [
+        '38% / Load 1.52',
+        '69% / Disk 61%',
+        '↓ 26 kbps / ↑ 1.7 Mbps',
+      ])
+      const quiet = await figures(wide, idle)
+      assert.deepEqual(quiet.slice(0, 3), [
+        '0.2% / Load 0.00',
+        '14% / Disk 13%',
+        '↓ 0.6 kbps / ↑ 0.4 kbps',
+      ])
+      assert.match(quiet[3]!, /^\d h( \d+ m)? \/ Idle \d+ m of 30$/)
+      for (const id of [fresh, mac])
+        assert.deepEqual((await figures(wide, id)).slice(0, 3), ['—', '—', '—'])
+      await settle()
+      await wide.shot('vms-tab-after.png')
+
+      // 2. A new reading fades in, with no reload.
+      const log: string[] = []
+      const sampled = async (
+        what: string,
+        reads: Record<string, string>,
+        act: () => Promise<void>,
+        done: string,
+      ): Promise<N14Frame[]> => {
+        await wide.script(n14SampleScript(reads, 8_000))
+        await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+        await act()
+        const from = Date.now()
+        await holds(wide, done, what)
+        assert(Date.now() - from < 6_500, `${what} within 6 s`)
+        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        return JSON.parse(
+          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+      }
+      const cpu = `${row(busy)}.children[5].querySelector('.m-arrive:not([data-ghost])')`
+      await wide.script('window.masonN20 = true')
+      await wide.command('startRecording', 'n20-vms')
+      await settle()
+      const faded = await sampled(
+        'The CPU figure',
+        {
+          opacity: `100 * getComputedStyle(${cpu}).opacity`,
+          next: `${cpu}.textContent === '91%' ? 1 : 0`,
+        },
+        async () => await pass(0.91),
+        `${cpu}.textContent === '91%'`,
+      )
+      assert(
+        faded.some((f) => f.next === 1 && f.opacity! > 0 && f.opacity! < 100),
+        'the new figure fades in',
+      )
+      log.push(...frameLog('The CPU figure fades to its next', faded, []))
+
+      // 3. An SSH session on the idle VM: its line collapses. The table's row
+      // keeps its two lines; on a phone the cards below move up.
+      const narrow = await signedIn('mason-n20-narrow', '390x844')
+      const still = `!${row(idle)}.textContent.includes('Idle')`
+      const pair = sshKeyPair()
+      const trade = await n20.api(
+        'POST',
+        `/api/v2/test-machines/${idle}/ssh-certificate`,
+        { publicKey: pair.public },
+      )
+      const moved = await sampled(
+        'The idle line gone',
+        {
+          line: `${row(idle)}.children[8].querySelector('.m-testdevices__text > .m-grow').getBoundingClientRect().height`,
+          below: `${row(busy)}.getBoundingClientRect().top`,
+        },
+        async () => {
+          await narrow.script(
+            n14SampleScript(
+              {
+                card: `${row(idle)}.getBoundingClientRect().height`,
+                below: `${row(busy)}.getBoundingClientRect().top`,
+              },
+              8_000,
+            ),
+          )
+          const client = new ssh2.Client()
+          used = client
+          await new Promise<void>((resolve, reject) => {
+            client.once('ready', resolve)
+            client.once('error', reject)
+            client.connect({
+              sock: master.relay.connect(idle),
+              username: idle,
+              authHandler: certAuth(
+                idle,
+                certKey(pair.private, trade.json.certificate as string),
+              ),
+              hostVerifier: () => true,
+            })
+          })
+        },
+        still,
+      )
+      await holds(narrow, still, 'the card’s idle line gone')
+      await holds(narrow, 'window.masonN14.done === true', 'the card’s frames')
+      const cards = JSON.parse(
+        await value(narrow, 'JSON.stringify(window.masonN14.list)'),
+      ) as N14Frame[]
+      assert.equal(
+        new Set(moved.map((frame) => frame.below)).size,
+        1,
+        'no row of the table moves',
+      )
+      const moves = (
+        [
+          [moved, 'line'],
+          [cards, 'card'],
+          [cards, 'below'],
+        ] as const
+      ).map(([frames, key]) => {
+        const m = n14MovesSmoothly(frames, key)
+        return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+      })
+      log.push(
+        ...frameLog('The idle line collapses in the table', moved, moves),
+        ...frameLog('It collapses on the cards', cards, []),
+      )
+      writeFileSync(path.join(root, 'n20-vms-frames.log'), log.join('\n'))
+      await settle()
+      await wide.command('stopRecording')
+      keepRecording('n20-vms', 'vms-figures-motion.mp4')
+      assert.equal(await value(wide, 'window.masonN20'), 'true', 'no reload')
+
+      // 4. The table fits its card from its smallest window up, each cell whole.
+      const whole =
+        "(() => { const wrap = document.querySelector('.m-table-wrap'); return wrap.scrollWidth <= wrap.clientWidth && [...wrap.querySelectorAll('.m-grow__clip')].every((e) => e.scrollWidth <= e.clientWidth) })()"
+      assert.equal(await value(wide, whole), 'true', 'the table fits at 1440')
+      for (const width of [1366, 1280]) {
+        const page = await signedIn(`mason-n20-${width}`, `${width}x900`)
+        assert.equal(await value(page, whole), 'true', `it fits at ${width}`)
+        assert.equal(await value(page, fits), 'true', `the page at ${width}`)
+        await settle()
+        await page.shot(`vms-tab-${width}.png`)
+      }
+
+      // 5. The same as cards on a phone; both themes, and text at twice its size.
+      assert.equal(
+        await value(
+          narrow,
+          `[...${row(busy)}.querySelectorAll('dt')].map((e) => e.textContent).join()`,
+        ),
+        'Provider,Size,State,Running,CPU,Memory,Disk,Network,Ends in',
+      )
+      await narrow.script(
+        `${row(busy)}.scrollIntoView({ block: 'start', behavior: 'instant' })`,
+      )
+      await settle()
+      await narrow.shot('vms-tab-narrow.png')
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [narrow, 'narrow'],
+      ] as const) {
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          await settle()
+          await page.shot(`n20-${name}-${look}.png`)
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await settle()
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        await page.shot(`n20-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      used?.end()
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N21 a pool’s sheet sets when builders and testers retire apart: Tester grows its four fields in, and the row’s line says what was saved', async () => {
+    const rig = await testerRig(path.join(root, 'n21'))
+    const { c: n21 } = rig
+    const pages: Browser[] = []
+    try {
+      await cloudMonth(rig)
+      const POOLS = '/api/v2/cloud/pools'
+      /** The pool as the API answers it, its tester settings alone. */
+      const saved = async (): Promise<Json> => {
+        const pool = (
+          (await n21.api('GET', POOLS)).json as unknown as Json[]
+        ).find((entry) => entry.name === 'linux-cloud')!
+        return Object.fromEntries(
+          Object.entries(pool).filter(([key]) => key.startsWith('tester')),
+        )
+      }
+      const settings = {
+        testerIdleMinutes: 20,
+        testerMaxHours: 8,
+        testerCpuPercent: 0.5,
+        testerSentKbps: 2,
+      }
+      const put = await n21.api('PUT', `${POOLS}/linux-cloud`, {
+        type: 'linux',
+        account: 'do',
+        region: 'nyc3',
+        size: 's-4vcpu-8gb',
+        image: 'ubuntu-24-04-x64',
+        labels: ['builder'],
+        maxNodes: 3,
+      })
+      assert.equal(put.status, 200, put.text)
+      assert.deepEqual(await saved(), {})
+      trust(n21.master)
+      const signedIn = async (name: string, size: string): Promise<Browser> => {
+        const page = await browser(name, n21.master, size, { scale: 2 })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/cloud')
+        await holds(page, `${row('linux-cloud')} != null`, 'the pool')
+        return page
+      }
+      const settle = async (): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      const row = (name: string): string =>
+        `document.querySelector('[data-pool="${name}"]')`
+      const line = `[...${row('linux-cloud')}.querySelectorAll('.m-resize > .m-list__sub.m-swap')].find((e) => e.textContent.startsWith('retire '))`
+      const SHEET = '.m-largesheet'
+      const HOURS = 'Retire tester VM after hours up'
+      const IDLE = 'Retire tester VM after idle minutes'
+      const CPU = 'CPU below (%)'
+      const SENT = 'Outbound bandwidth below (kbps)'
+      const BUILDERS = [
+        'Retire builder VM after idle minutes',
+        'Retire builder VM after hours up',
+      ]
+      /** The label of a field in the sheet, by its words without the required mark. */
+      const label = (words: string): string =>
+        `[...document.querySelectorAll('${SHEET} label')].find((e) => e.textContent.trim().startsWith(${JSON.stringify(words)}))`
+      const input = (words: string): string =>
+        `document.getElementById(${label(words)}?.htmlFor)`
+      const type = async (
+        page: Browser,
+        words: string,
+        text: string,
+      ): Promise<void> => {
+        const id = await value(page, `${label(words)}.htmlFor`)
+        await fill(page, `[id="${id}"]`, text)
+      }
+      const openSheet = async (page: Browser): Promise<void> => {
+        await page.script(
+          `${row('linux-cloud')}.scrollIntoView({ block: 'center' }); ${row('linux-cloud')}.querySelector('button[aria-label="Edit linux-cloud"]').click()`,
+        )
+        await holds(page, `${label(BUILDERS[0]!)} != null`, 'the sheet')
+        await settle()
+      }
+      /** The testers' Reveal: the outer of the two their fields are in. */
+      const testers = `${input(HOURS)}?.closest('.m-grow')`
+      const inView = async (page: Browser, words: string): Promise<void> => {
+        await page.script(`${label(words)}.scrollIntoView({ block: 'start' })`)
+        await settle()
+      }
+      const sampled = async (page: Browser): Promise<N14Frame[]> => {
+        await holds(page, 'window.masonN14.done === true', 'the frames')
+        return JSON.parse(
+          await value(page, 'JSON.stringify(window.masonN14.list)'),
+        ) as N14Frame[]
+      }
+      const log: string[] = []
+      const BUILD = 'retire builders after 60 idle minutes or 24 hours'
+
+      // 1. A build pool's two fields speak of builder VMs.
+      const wide = await signedIn('mason-n21', '1440x900')
+      await holds(wide, `${line}?.textContent === '${BUILD}'`, 'its line')
+      await openSheet(wide)
+      for (const words of BUILDERS)
+        assert.equal(await value(wide, `${input(words)} != null`), 'true')
+      for (const words of [HOURS, IDLE, CPU, SENT])
+        assert.equal(await value(wide, `${label(words)} == null`), 'true')
+
+      // 2. Tester on: its fields grow in, the hours as wide as those below.
+      await inView(wide, BUILDERS[0]!)
+      await wide.command('startRecording', 'n21-pool-idle')
+      await settle()
+      // Closed, the fields are not drawn: their height reads 0.
+      const reads = {
+        testers: `${testers}?.getBoundingClientRect().height ?? 0`,
+        form: `document.querySelector('${SHEET} form').getBoundingClientRect().height`,
+      }
+      await wide.script(n14SampleScript(reads, 1500))
+      await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+      await press(wide, 'Tester', SHEET)
+      const grows = await sampled(wide)
+      for (const key of Object.keys(reads)) {
+        const move = n14MovesSmoothly(grows, key)
+        assert(move.to > move.from, `${key} grows`)
+        log.push(
+          `${key}: ${move.from} → ${move.to} px, ${move.between} between`,
+        )
+      }
+      log.push(...frameLog('Tester on: its fields grow in', grows, []))
+      assert.deepEqual(
+        JSON.parse(
+          await value(
+            wide,
+            `JSON.stringify([${[HOURS, IDLE, CPU, SENT].map((words) => `${input(words)}.value`).join(', ')}])`,
+          ),
+        ),
+        ['8', '30', '0.5', '2'],
+      )
+      const width = async (words: string): Promise<string> =>
+        await value(wide, `${input(words)}.getBoundingClientRect().width`)
+      assert.equal(await width(HOURS), await width(IDLE))
+      assert.equal(await width(IDLE), await width(BUILDERS[0]!))
+      await inView(wide, HOURS)
+      await wide.shot('pool-sheet-idle-after.png')
+
+      // 3. Out of its range, a field says what it takes.
+      await type(wide, IDLE, '9')
+      await press(wide, 'Save', SHEET)
+      await holds(
+        wide,
+        `[...document.querySelectorAll('${SHEET} [role=alert]')].some((e) => e.textContent.includes('A whole number from 10 to 1440.')) && ${input(IDLE)}.getAttribute('aria-invalid') === 'true'`,
+        'the idle minutes’ error',
+      )
+      assert.equal(
+        await value(
+          wide,
+          `document.querySelector('${SHEET}').textContent.includes('10–1440')`,
+        ),
+        'true',
+      )
+      assert.deepEqual(await saved(), {}, 'nothing saved')
+
+      // 4. Saved: the row's line fades to say both, pushing the row below.
+      await type(wide, IDLE, '20')
+      const TESTS = 'retire testers after 20 idle minutes or 8 hours'
+      await wide.script(
+        n14SampleScript(
+          {
+            opacity: `100 * getComputedStyle(${line}).opacity`,
+            both: `${line}.textContent.includes('retire testers') ? 1 : 0`,
+            below: `${row('web-browsers')}.getBoundingClientRect().top - ${row('linux-cloud')}.getBoundingClientRect().top`,
+          },
+          4000,
+        ),
+      )
+      await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+      await press(wide, 'Save', SHEET)
+      await sheetGone(wide)
+      await holds(
+        wide,
+        `${line}?.textContent === '${BUILD} · ${TESTS}'`,
+        'the line saying both',
+      )
+      const fades = await sampled(wide)
+      log.push(...frameLog('Saved: the line fades to say both', fades, []))
+      const at = fades.findIndex((frame) => frame.both === 1)
+      assert(at > 0, 'the line changed while it was sampled')
+      assert(
+        fades.slice(at).some((f) => f.opacity! > 0 && f.opacity! < 100) &&
+          fades.at(-1)!.opacity === 100,
+        'the new line fades in',
+      )
+      n14MovesSmoothly(fades, 'below')
+      assert.deepEqual(await saved(), settings)
+      await settle()
+      await wide.script(
+        `${row('linux-cloud')}.scrollIntoView({ block: 'center' })`,
+      )
+      await settle()
+      await wide.shot('pool-row-idle-after.png')
+
+      // 5. On a phone, and with large text, nothing scrolls sideways.
+      const narrow = await signedIn('mason-n21-narrow', '390x844')
+      /** What scrolls sideways: the page, or a scrolling part of the sheet. */
+      const sideways = `[document.documentElement, ...document.querySelectorAll('${SHEET} *')].filter((e) => (e === document.documentElement || ['auto', 'scroll'].includes(getComputedStyle(e).overflowX)) && e.scrollWidth > e.clientWidth).map((e) => e.className || e.tagName).join(', ')`
+      assert.equal(await value(narrow, sideways), '', 'the narrow row')
+      await openSheet(narrow)
+      await inView(narrow, HOURS)
+      assert.equal(await value(narrow, sideways), '', 'the narrow sheet')
+      await narrow.shot('n21-narrow.png')
+      await narrow.script("document.documentElement.style.fontSize = '200%'")
+      await inView(narrow, HOURS)
+      assert.equal(await value(narrow, sideways), '', 'the large text')
+      await narrow.shot('n21-narrow-200.png')
+
+      // 6. Tester off: the fields collapse, and saving forgets the values.
+      await openSheet(wide)
+      assert.equal(await value(wide, `${input(IDLE)}.value`), '20')
+      await inView(wide, BUILDERS[0]!)
+      await wide.script(n14SampleScript(reads, 1500))
+      await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+      await press(wide, 'Tester', SHEET)
+      const falls = await sampled(wide)
+      for (const key of Object.keys(reads)) {
+        const move = n14MovesSmoothly(falls, key)
+        assert(move.to < move.from, `${key} collapses`)
+      }
+      log.push(...frameLog('Tester off: its fields collapse', falls, []))
+      await press(wide, 'Save', SHEET)
+      await sheetGone(wide)
+      await holds(wide, `${line}?.textContent === '${BUILD}'`, 'its line again')
+      await settle()
+      await wide.command('stopRecording')
+      keepRecording('n21-pool-idle', 'pool-idle-motion.mp4')
+      assert.deepEqual(await saved(), {})
+      writeFileSync(path.join(root, 'n21-frames.log'), log.join('\n'))
+    } finally {
       for (const page of pages) await page.close()
       await rig.close()
     }

@@ -431,8 +431,12 @@ describe('Settings → Cloud budget', () => {
       'Monthly budget (dollars)',
     )
     assert.equal((field as HTMLInputElement).value, '200')
-    within(budget).getByRole('link', { name: 'Nodes' })
-    within(budget).getByRole('link', { name: 'Cloud' })
+    const cloud = within(budget).getByRole('link', { name: 'Cloud' })
+    assert.equal(cloud.getAttribute('href'), '/cloud')
+    assert.equal(
+      text(cloud.parentElement),
+      'Pools and cloud accounts are edited on the Cloud page; Device Farm’s phones count too.',
+    )
     type(budget, 'Monthly budget (dollars)', '-1')
     fireEvent.click(within(budget).getByRole('button', { name: 'Save' }))
     within(budget).getByText('Enter dollars, 0 or more.')

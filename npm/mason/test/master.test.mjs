@@ -371,6 +371,13 @@ describe('requests', () => {
       answer: { id: 'tm-1', state: 'destroying' },
     },
     {
+      name: 'testMachines.keep',
+      call: (m) => m.testMachines.keep('tm/1'),
+      method: 'POST',
+      url: '/api/v2/test-machines/tm%2F1/keep',
+      answer: { id: 'tm/1', state: 'ready' },
+    },
+    {
       name: 'testMachines.logs',
       call: (m) => m.testMachines.logs('tm-1'),
       url: '/api/v2/test-machines/tm-1/logs',
@@ -433,6 +440,7 @@ describe('requests', () => {
       () => m.secrets.list(''),
       () => m.secrets.get('phones', ''),
       () => m.testMachines.delete(''),
+      () => m.testMachines.keep(''),
       () => m.testMachines.logs(''),
       () => m.testMachines.snapshot(''),
       () => m.snapshots.get(''),
@@ -804,6 +812,7 @@ describe('what is sent again', () => {
     for (const write of [
       (m) => m.testMachines.create({ ttlMinutes: 5, purpose: 'x' }),
       (m) => m.testMachines.delete('tm-1'),
+      (m) => m.testMachines.keep('tm-1'),
       (m) => m.testMachines.snapshot('tm-1'),
     ])
       for (const fault of ['reset', 502]) {

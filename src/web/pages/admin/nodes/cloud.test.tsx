@@ -8,15 +8,18 @@ import {
   browserPool,
   catalog,
   cloudNode,
+  collapses,
   counts,
   doAccount,
   held,
   isBusy,
   localPool,
   macHost,
+  labelsShown,
   macPool,
-  NOW,
   nomacAccount,
+  openCloud,
+  openCloudWithout,
   openNodes,
   openNodesWithout,
   PATHS,
@@ -25,6 +28,8 @@ import {
   proxmoxFacts,
   proxmoxHost,
   proxmoxPool,
+  revealOf,
+  setLabels,
   tartFacts,
 } from '../../../test/nodes.js'
 import type {
@@ -44,6 +49,7 @@ import {
   poolPrice,
   poolsPoll,
   poolSummary,
+  retirement,
 } from './pools.js'
 
 afterEach(() => {
@@ -57,8 +63,9 @@ const reads = (app: ReturnType<typeof openNodes>, path: string): number =>
 const cloudCard = async (): Promise<HTMLElement> =>
   await screen.findByRole('region', { name: 'Cloud nodes' })
 
+/** The Cloud page's column of cards. */
 const poolsCard = async (): Promise<HTMLElement> =>
-  await screen.findByRole('region', { name: /Cloud pools/ })
+  (await screen.findByRole('region', { name: 'Monthly budget' })).parentElement!
 
 /** A pool's or a cloud node's row by its name. */
 const row = (scope: HTMLElement, name: string): HTMLElement =>
@@ -232,13 +239,11 @@ describe('Cloud nodes', () => {
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
       'cloud',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder',
-    )
-    within(sheet).getByText(
-      'Labels it carries, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup.',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder'], ''])
+    }
+    within(sheet).getByText('Builder takes builds. Setup runs setup stages.')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Create node' }))
     assert.equal(
       (
@@ -254,9 +259,7 @@ describe('Cloud nodes', () => {
     fireEvent.change(within(sheet).getByLabelText('Node type'), {
       target: { value: 'linux-x64' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'android' },
-    })
+    setLabels(sheet, [], 'android')
     fireEvent.change(within(sheet).getByRole('combobox', { name: 'Size' }), {
       target: { value: 's-2vcpu-4gb' },
     })
@@ -369,21 +372,80 @@ describe('Cloud nodes', () => {
     )
   })
 
+  it('U14 a cloud node’s row grows in and collapses, with its update notice and error; the card closes whole with its last way to make one', async () => {
+    const app = openNodes({
+      [PATHS.cloudNodes]: [cloudNode(), cloudNode({ name: 'second' })],
+      [`POST ${PATHS.cloudNodes}/android-builder/reconcile`]: {
+        status: 200,
+        body: cloudNode(),
+      },
+    })
+    const card = await cloudCard()
+    await within(card).findByText('second')
+    const reconcile = (nodes: unknown[]) => (): void => {
+      app.node.set(PATHS.cloudNodes, nodes)
+      fireEvent.click(
+        within(card).getByRole('button', {
+          name: 'Reconcile android-builder',
+        }),
+      )
+    }
+    await collapses(
+      row(card, 'second').querySelector<HTMLElement>('.m-grow')!,
+      reconcile([
+        cloudNode({
+          state: 'updating',
+          version: '0.6.1',
+          error: 'The droplet did not answer.',
+        }),
+      ]),
+      () => within(card).queryByText('second') == null,
+    )
+    const error = await within(card).findByText('The droplet did not answer.')
+    const notice = within(card).getByText(/Updating to Mason 0\.6\.1/)
+    for (const line of [error, notice])
+      assert(revealOf(line).hasAttribute('data-open'))
+    await collapses(
+      revealOf(error),
+      reconcile([cloudNode()]),
+      () => within(card).queryByText('The droplet did not answer.') == null,
+    )
+    assert.equal(within(card).queryByText(/Updating to Mason/), null)
+    // With no account to make one in, the last row takes the card with it.
+    cleanup()
+    const only = openNodes({
+      [PATHS.accounts]: [nomacAccount()],
+      [`POST ${PATHS.cloudNodes}/android-builder/reconcile`]: {
+        status: 200,
+        body: cloudNode(),
+      },
+    })
+    const last = await cloudCard()
+    const button = await within(last).findByRole('button', {
+      name: 'Reconcile android-builder',
+    })
+    await collapses(
+      last.closest<HTMLElement>('.m-grow--unclipped')!,
+      () => {
+        only.node.set(PATHS.cloudNodes, [])
+        fireEvent.click(button)
+      },
+      () => screen.queryByRole('region', { name: 'Cloud nodes' }) == null,
+    )
+  })
+
   it('is read-only without settings.change', async () => {
     openNodesWithout(['settings.change'])
     const card = await cloudCard()
     await within(card).findByText('android-builder')
     assert.equal(within(card).queryAllByRole('button').length, 0)
-    const pools = await poolsCard()
-    await within(pools).findByText('linux-cloud')
-    assert.equal(within(pools).queryAllByRole('button').length, 0)
     assert.equal(
       screen.queryByRole('button', {
         name: 'Store builds in a new DigitalOcean Space',
       }),
       null,
     )
-    assert.equal(screen.queryByRole('region', { name: 'Storage' }), null)
+    assert.equal(screen.queryByRole('region', { name: 'Host storage' }), null)
     cleanup()
     openNodesWithout(['settings.change', 'nodes.change'], {
       [PATHS.cloudNodes]: [],
@@ -400,27 +462,22 @@ describe('Cloud nodes', () => {
 
 describe('Cloud pools', () => {
   it('lists each pool, its capacity and machines, and the budget', async () => {
-    openNodes()
+    openCloud()
     const card = await poolsCard()
     await within(card).findByText('linux-cloud')
-    within(card).getByText('Budget $200 / month')
-    within(card).getByText(/Monthly budget: \$200\./)
+    within(card).getByText('Monthly budget: $200.')
     const linux = row(card, 'linux-cloud')
     within(linux).getByText('linux-x86 · sfo3 · s-2vcpu-4gb · setup')
-    sub(
-      linux,
-      '1 of at most 3 machines · 1 stage at a time · retire after 60 idle minutes or 24 hours',
-    )
+    sub(linux, '1 of at most 3 machines · 1 stage at a time')
+    sub(linux, 'retire builders after 60 idle minutes or 24 hours')
     const machines = within(linux).getByRole('list', {
       name: 'linux-cloud’s machines',
     })
     assert.equal(text(machines.querySelector('li')), '48213Ready164.92.1.18')
     const mac = row(card, 'macos-cloud')
     within(mac).getByText('macos-arm64 · setup')
-    sub(
-      mac,
-      '1 of at most 1 machine · 1 stage at a time · retire after 60 idle minutes or 8 hours',
-    )
+    sub(mac, '1 of at most 1 machine · 1 stage at a time')
+    sub(mac, 'retire builders after 60 idle minutes or 8 hours')
     within(mac).getByText('Pairing', { selector: '.m-status' })
     within(card).getByRole('button', { name: 'Add a pool on DigitalOcean' })
     within(card).getByRole('button', { name: 'Add a pool on NoMac' })
@@ -433,7 +490,7 @@ describe('Cloud pools', () => {
   it('U14 the capacity line counts test machines of a pool that serves them, and ends with the price', async () => {
     const named = (name: string, fields: Partial<Pool>): Pool =>
       pool({ name, machines: [], ...fields })
-    openNodes({
+    openCloud({
       [PATHS.pools]: [
         named('builds', { labels: ['builder'], priceHourly: 0.5 }),
         named('both', {
@@ -457,7 +514,7 @@ describe('Cloud pools', () => {
     })
     const card = await poolsCard()
     await within(card).findByText('builds')
-    const work = '1 stage at a time · retire after 60 idle minutes or 24 hours'
+    const work = '1 stage at a time'
     for (const [name, line] of [
       ['builds', `0 of at most 3 machines · ${work} · $0.50 an hour each`],
       [
@@ -494,7 +551,7 @@ describe('Cloud pools', () => {
     try {
       const both = (fields: Partial<Pool>): Pool =>
         pool({ labels: ['builder', 'tester'], machines: [], ...fields })
-      const app = openNodes({ [PATHS.pools]: [both({ testMachines: 0 })] })
+      const app = openCloud({ [PATHS.pools]: [both({ testMachines: 0 })] })
       const card = await poolsCard()
       await within(card).findByText('linux-cloud')
       const line = (): HTMLElement =>
@@ -542,7 +599,7 @@ describe('Cloud pools', () => {
     const saved = poolsPoll.ms
     poolsPoll.ms = 30
     try {
-      const app = openNodes({ [PATHS.pools]: [pool({ labels: ['tester'] })] })
+      const app = openCloud({ [PATHS.pools]: [pool({ labels: ['tester'] })] })
       await within(await poolsCard()).findByText('linux-cloud')
       await until(() => reads(app, PATHS.pools) >= 3, 'read again')
       Object.defineProperty(document, 'hidden', {
@@ -568,34 +625,8 @@ describe('Cloud pools', () => {
     }
   })
 
-  it('U14 the pool sheet’s Labels help explains tester, except on NoMac, which refuses it', async () => {
-    openNodes()
-    const card = await poolsCard()
-    for (const [account, says] of [
-      ['DigitalOcean', true],
-      ['NoMac', false],
-    ] as const) {
-      fireEvent.click(
-        await within(card).findByRole('button', {
-          name: `Add a pool on ${account}`,
-        }),
-      )
-      const sheet = await screen.findByRole('dialog', {
-        name: `Add a pool on ${account}`,
-      })
-      assert.equal(
-        within(sheet).queryByText(/one labelled tester serves test machines/) !=
-          null,
-        says,
-        account,
-      )
-      fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
-      await until(() => screen.queryByRole('dialog') == null, 'closed')
-    }
-  })
-
   it('shows the budget notice, and a pool whose account is gone', async () => {
-    openNodes({
+    openCloud({
       [PATHS.budget]: {
         monthly: 200,
         notice: 'Cloud spend this month is $172.40 of the $200 budget.',
@@ -606,6 +637,7 @@ describe('Cloud pools', () => {
     await within(card).findByText(
       'Cloud spend this month is $172.40 of the $200 budget.',
     )
+    await within(card).findByText('linux-cloud')
     const gone = row(card, 'linux-cloud')
     within(gone).getByText('linux-x86 · sfo3 · s-2vcpu-4gb · setup')
     const edit = within(gone).getByRole('button', {
@@ -625,7 +657,7 @@ describe('Cloud pools', () => {
   })
 
   it('reads this month’s spend and the test machines’ share when the master answers them', async () => {
-    openNodes({
+    openCloud({
       [PATHS.budget]: {
         monthly: 200,
         spent: 12.5,
@@ -641,7 +673,6 @@ describe('Cloud pools', () => {
         element.textContent === '$12.50 of $200 this month$187.50 left',
     )
     assert.equal(within(card).queryByText(/Monthly budget: /), null)
-    within(card).getByText('Budget $200 / month')
     fireEvent.click(
       within(card).getByRole('button', { name: 'Add a pool on DigitalOcean' }),
     )
@@ -696,10 +727,17 @@ describe('Cloud pools', () => {
   })
   const provider = async (name: string): Promise<HTMLElement> =>
     await within(await poolsCard()).findByRole('region', { name })
+  /** The cards after the budget, in order: each one's name, and what it is. */
   const sections = (card: HTMLElement): string[] =>
-    within(card)
-      .getAllByRole('region')
-      .map((section) => text(section.querySelector('h3')))
+    [...card.querySelectorAll('[data-provider]')].map((section) =>
+      [
+        section.querySelector('h2'),
+        section.querySelector('header .m-secondary'),
+      ]
+        .map((part) => text(part))
+        .join(' ')
+        .trim(),
+    )
   const sums = (scope: Element): string =>
     text(scope.querySelector('.m-nodes__sums'))
   const toggles = (scope: HTMLElement): HTMLElement[] =>
@@ -753,7 +791,7 @@ describe('Cloud pools', () => {
         false,
       ],
     ] as const) {
-      openNodes({ [PATHS.budget]: { monthly: 200, ...fields } })
+      openCloud({ [PATHS.budget]: { monthly: 200, ...fields } })
       const card = await poolsCard()
       const bar = await within(card).findByRole('img', { name: label })
       assert.equal(sums(card), says)
@@ -761,14 +799,14 @@ describe('Cloud pools', () => {
       assert(within(card).queryByText(/Monthly budget: /) == null)
       cleanup()
     }
-    openNodes({ [PATHS.budget]: { monthly: 200 } })
+    openCloud({ [PATHS.budget]: { monthly: 200 } })
     const card = await poolsCard()
     await within(card).findByText(/Monthly budget: \$200\./)
     assert(within(card).queryByRole('img', { name: /budget spent/ }) == null)
   })
 
-  it('U17 a section per provider: accounts, hosts, the AWS account in use, then those gone, each with its pools', async () => {
-    openNodes({
+  it('U17 a card per provider: accounts, hosts, then those gone, each with its pools', async () => {
+    openCloud({
       [PATHS.accounts]: [aws, doAccount(), nomacAccount()],
       [PATHS.vmHosts]: [macHost(), proxmoxHost()],
       [PATHS.pools]: [
@@ -785,13 +823,13 @@ describe('Cloud pools', () => {
       }),
     })
     const card = await poolsCard()
-    await provider('Amazon')
+    await provider('left')
     assert.deepEqual(sections(card), [
-      'DigitalOcean do-main',
-      'NoMac nomac',
+      'Amazon Amazon Web Services · df',
+      'DigitalOcean DigitalOcean · do-main',
+      'NoMac NoMac · nomac',
       'macmini Tart VM host',
       'lanpve2 Proxmox host',
-      'Amazon df',
       'old (removed)',
       'left',
     ])
@@ -803,6 +841,9 @@ describe('Cloud pools', () => {
     assert.deepEqual(await names('macmini'), ['linux-local'])
     assert.deepEqual(await names('old (removed)'), ['stray'])
     assert.deepEqual(await names('left'), ['lost'])
+    // A long name wraps beside its glyph, both from the header's top.
+    for (const name of ['lanpve2', 'old (removed)', 'left'])
+      assert((await provider(name)).querySelector('.m-nodes__nodehead') != null)
     within(await provider('NoMac')).getByText('No pools yet.')
     for (const name of ['DigitalOcean', 'Amazon', 'left'])
       assert(within(await provider(name)).queryByText('No pools yet.') == null)
@@ -829,10 +870,10 @@ describe('Cloud pools', () => {
     await screen.findByRole('dialog', { name: 'Add a pool on NoMac' })
   })
 
-  it('U17 an idle AWS account has no section until Device Farm uses it, and a viewer who changes no settings is offered no pool', async () => {
+  it('U17 an idle AWS account shows no spend until Device Farm uses it, and a viewer who changes no settings is offered no pool', async () => {
     const month = { dollars: 0, minutes: 0, sessions: 0, running: 0 }
     const budget = { monthly: 200, spent: 0, byAccount: {} }
-    openNodes({
+    openCloud({
       [PATHS.accounts]: [doAccount(), aws],
       [PATHS.pools]: [pool()],
       [PATHS.budget]: { ...budget, deviceFarm: { ...month, byAccount: {} } },
@@ -841,10 +882,12 @@ describe('Cloud pools', () => {
     await within(await provider('DigitalOcean')).findByText(
       'Cloud spend this month',
     )
-    assert.deepEqual(sections(idle), ['DigitalOcean do-main'])
-    assert(within(idle).queryByRole('region', { name: 'Amazon' }) == null)
+    assert.equal(sections(idle).length, 2)
+    const amazon = within(await provider('Amazon'))
+    assert(amazon.queryByText('Cloud spend this month') == null)
+    assert(amazon.queryByRole('heading', { name: 'Pools' }) == null)
     cleanup()
-    openNodesWithout(['settings.change'], {
+    openCloudWithout(['settings.change'], {
       [PATHS.accounts]: [doAccount(), aws],
       [PATHS.pools]: [pool()],
       [PATHS.budget]: {
@@ -853,6 +896,7 @@ describe('Cloud pools', () => {
       },
     })
     const used = await provider('Amazon')
+    await within(used).findByText('Cloud spend this month')
     assert.equal(sums(used), 'Cloud spend this month$0.00')
     assert(
       within(await poolsCard()).queryByRole('button', {
@@ -862,7 +906,7 @@ describe('Cloud pools', () => {
   })
 
   it('U17 an older master’s answer without the split draws the pools and no spend; with the accounts unread nothing is called removed', async () => {
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [macHost()],
       [PATHS.budget]: { monthly: 200, spent: 20 },
     })
@@ -870,9 +914,8 @@ describe('Cloud pools', () => {
     await within(card).findByText('linux-cloud')
     await within(card).findByRole('img', { name: /budget spent/ })
     assert(within(card).queryByText('Cloud spend this month') == null)
-    assert(within(card).queryByText(/^No cloud spend/) == null)
     cleanup()
-    openNodes({
+    openCloud({
       [PATHS.accounts]: { status: 500, body: { error: 'No accounts' } },
       [PATHS.budget]: everyType(),
     })
@@ -887,7 +930,7 @@ describe('Cloud pools', () => {
     poolsPoll.ms = 30
     try {
       const tester = pool({ labels: ['tester'] })
-      const app = openNodes({ [PATHS.pools]: [tester] })
+      const app = openCloud({ [PATHS.pools]: [tester] })
       const digital = await provider('DigitalOcean')
       const nomac = await provider('NoMac')
       within(nomac).getByText('No pools yet.')
@@ -918,7 +961,7 @@ describe('Cloud pools', () => {
   })
 
   it('U18 each type’s amount in the table’s order and its colour, and a host’s sentence', async () => {
-    openNodes({
+    openCloud({
       [PATHS.accounts]: [doAccount(), nomacAccount(), aws],
       [PATHS.vmHosts]: [macHost()],
       [PATHS.budget]: everyType(),
@@ -961,7 +1004,7 @@ describe('Cloud pools', () => {
     const saved = poolsPoll.ms
     poolsPoll.ms = 30
     try {
-      const app = openNodes({
+      const app = openCloud({
         [PATHS.pools]: [pool({ labels: ['tester'] })],
         [PATHS.budget]: everyType({ pending: 0.5 }),
       })
@@ -970,10 +1013,6 @@ describe('Cloud pools', () => {
       const types = digital.querySelector('.m-nodes__shares')!.parentElement!
       assert(types.matches('.m-resize > .m-swap'), 'keyed inside a Resize')
       const card = await poolsCard()
-      assert(
-        card.querySelector('.m-nodes__sums')!.closest('.m-grow') != null,
-        'the budget in a Reveal',
-      )
       const budget = card.querySelector('.m-nodes__sums')!
       assert(
         budget.parentElement!.matches('.m-resize > .m-swap'),
@@ -997,7 +1036,7 @@ describe('Cloud pools', () => {
   })
 
   it('U18 a type opens what makes it up, one at a time on the card, and closes again', async () => {
-    openNodes({ [PATHS.budget]: everyType() })
+    openCloud({ [PATHS.budget]: everyType() })
     const digital = await provider('DigitalOcean')
     const nomac = await provider('NoMac')
     await until(() => toggles(digital).length === 4, 'the types')
@@ -1039,7 +1078,7 @@ describe('Cloud pools', () => {
   })
 
   it('U18 a paid provider with no spend shows $0.00 over an empty bar, and amounts under a cent show', async () => {
-    openNodes({
+    openCloud({
       [PATHS.budget]: {
         monthly: 200,
         spent: 0.00402,
@@ -1067,7 +1106,7 @@ describe('Cloud pools', () => {
 
   it('adds a DigitalOcean pool from the large sheet', async () => {
     const add = held()
-    const app = openNodes({ [`POST ${PATHS.pools}`]: add.reply })
+    const app = openCloud({ [`POST ${PATHS.pools}`]: add.reply })
     const card = await poolsCard()
     fireEvent.click(
       await within(card).findByRole('button', {
@@ -1099,22 +1138,25 @@ describe('Cloud pools', () => {
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
       'cloud',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder'], ''])
+    }
     within(sheet).getByText(
-      'Labels its machines carry, comma-separated, for stages that ask for them. A node or pool labelled builder takes builds; one labelled setup runs setup; one labelled tester serves test machines.',
+      'Builder takes builds. Tester serves test VMs. Setup runs setup stages.',
     )
     fireEvent.change(
-      within(sheet).getByLabelText('Retire after idle minutes'),
+      within(sheet).getByLabelText('Retire builder VM after idle minutes'),
       {
         target: { value: '0' },
       },
     )
-    fireEvent.change(within(sheet).getByLabelText('Retire after hours up'), {
-      target: { value: '721' },
-    })
+    fireEvent.change(
+      within(sheet).getByLabelText('Retire builder VM after hours up'),
+      {
+        target: { value: '721' },
+      },
+    )
     fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
     assert.equal(
       (
@@ -1132,9 +1174,7 @@ describe('Cloud pools', () => {
     fireEvent.change(within(sheet).getByLabelText('Node type'), {
       target: { value: 'linux-x86' },
     })
-    fireEvent.change(within(sheet).getByLabelText(/^Labels/), {
-      target: { value: 'setup, big' },
-    })
+    setLabels(sheet, ['Setup'], 'big')
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'More machines' }),
     )
@@ -1143,16 +1183,20 @@ describe('Cloud pools', () => {
     )
     fireEvent.click(within(sheet).getByRole('button', { name: 'More stages' }))
     fireEvent.change(
-      within(sheet).getByLabelText('Retire after idle minutes'),
+      within(sheet).getByLabelText('Retire builder VM after idle minutes'),
       {
         target: { value: '30' },
       },
     )
-    fireEvent.change(within(sheet).getByLabelText('Retire after hours up'), {
-      target: { value: '48' },
-    })
+    fireEvent.change(
+      within(sheet).getByLabelText('Retire builder VM after hours up'),
+      {
+        target: { value: '48' },
+      },
+    )
     assert.ok(
-      window.sessionStorage.getItem('mason-draft:pool:do-main:') != null,
+      window.sessionStorage.getItem('mason-draft:poolLabelled:do-main:') !=
+        null,
       'a draft is kept',
     )
     const button = within(sheet).getByRole('button', { name: 'Add pool' })
@@ -1177,7 +1221,7 @@ describe('Cloud pools', () => {
     await until(() => reads(app, PATHS.pools) > before, 'read again')
     await until(() => screen.queryByRole('dialog') == null, 'closed')
     assert.equal(
-      window.sessionStorage.getItem('mason-draft:pool:do-main:'),
+      window.sessionStorage.getItem('mason-draft:poolLabelled:do-main:'),
       null,
       'the draft is forgotten',
     )
@@ -1185,7 +1229,7 @@ describe('Cloud pools', () => {
 
   it('adds a NoMac pool: up to two Macs for up to eight hours, no region, size or image', async () => {
     const add = held()
-    openNodes({ [`POST ${PATHS.pools}`]: add.reply })
+    openCloud({ [`POST ${PATHS.pools}`]: add.reply })
     fireEvent.click(
       await within(await poolsCard()).findByRole('button', {
         name: 'Add a pool on NoMac',
@@ -1208,10 +1252,10 @@ describe('Cloud pools', () => {
       (within(sheet).getByLabelText('Node type') as HTMLInputElement).value,
       'cloud',
     )
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder'], ''])
+    }
     const max = within(sheet).getByLabelText('Max machines') as HTMLInputElement
     assert.equal(max.value, '1')
     const more = within(sheet).getByRole('button', { name: 'More machines' })
@@ -1220,7 +1264,7 @@ describe('Cloud pools', () => {
     // Two at most: NoMac runs the second beside the first, and no third.
     assert.equal((more as HTMLButtonElement).disabled, true)
     const hours = within(sheet).getByLabelText(
-      'Retire after hours up',
+      'Retire builder VM after hours up',
     ) as HTMLInputElement
     assert.equal(hours.value, '8')
     fireEvent.change(hours, { target: { value: '9' } })
@@ -1245,8 +1289,8 @@ describe('Cloud pools', () => {
     await discard()
   })
 
-  it('M9 grows the catalog’s failure in above the Machine section, outside its grid, and the text fields become selects inside a Resize when it lands', async () => {
-    const app = openNodes({
+  it('M9 grows the catalog’s failure in above the Machine section, outside its grid, and the text fields become selects inside a Resize when it lands, one in use once it is left', async () => {
+    const app = openCloud({
       [PATHS.catalog]: { status: 502, body: { error: 'DigitalOcean is down' } },
     })
     fireEvent.click(
@@ -1273,19 +1317,44 @@ describe('Cloud pools', () => {
     const resize = swap.parentElement!
     assert(resize.matches('.m-resize'))
     assert.equal(reveal.nextElementSibling, resize)
-    assert.equal(within(sheet).getByLabelText('Region').tagName, 'INPUT')
+    // Each field that becomes a select swaps in its own place in the grid.
+    const typed = within(sheet).getByLabelText('Region')
+    assert.equal(typed.tagName, 'INPUT')
+    for (const label of ['Region', 'Size', 'Base image'])
+      assert.equal(
+        within(sheet).getByLabelText(label).closest('.m-swap')!.parentElement!
+          .parentElement!.className,
+        'm-formsection__grid',
+      )
     app.node.set(PATHS.catalog, catalog)
     fireEvent.click(within(sheet).getByRole('button', { name: 'Retry' }))
-    const region = await within(sheet).findByRole('combobox', {
+    act(() => typed.focus())
+    fireEvent.change(typed, { target: { value: 'ny3' } })
+    ;(typed as HTMLInputElement).setSelectionRange(2, 2)
+    await within(sheet).findByRole('combobox', { name: 'Size' })
+    within(sheet).getByRole('combobox', { name: 'Base image' })
+    // The field being typed in is left alone, until it is left.
+    assert.equal(document.activeElement, typed)
+    assert.equal((typed as HTMLInputElement).selectionStart, 2)
+    // So is one whose window is left: it is still the field in use.
+    fireEvent.blur(typed)
+    assert(typed.isConnected)
+    fireEvent.change(typed, { target: { value: 'nyc3' } })
+    act(() => within(sheet).getByLabelText('Size').focus())
+    const region = within(sheet).getByRole('combobox', {
       name: 'Region',
-    })
+    }) as HTMLSelectElement
+    assert.equal(region.value, 'nyc3')
+    // A select stays one when it is used.
+    act(() => region.focus())
+    assert(region.isConnected)
     assert(resize.isConnected && resize.contains(region))
     await until(() => !reveal.hasAttribute('data-open'), 'the warning closed')
     assert.equal(within(sheet).queryByText(/Could not list/), null)
   })
 
   it('M9 grows a failed pool save’s error in', async () => {
-    openNodes({
+    openCloud({
       [`POST ${PATHS.pools}`]: {
         status: 409,
         body: { error: 'A pool named linux-big already exists' },
@@ -1312,7 +1381,7 @@ describe('Cloud pools', () => {
 
   it('edits a pool, which keeps its name', async () => {
     const save = held()
-    const app = openNodes({ [`PUT ${PATHS.pools}/linux-cloud`]: save.reply })
+    const app = openCloud({ [`PUT ${PATHS.pools}/linux-cloud`]: save.reply })
     const card = await poolsCard()
     fireEvent.click(
       await within(card).findByRole('button', { name: 'Edit linux-cloud' }),
@@ -1350,9 +1419,54 @@ describe('Cloud pools', () => {
     await until(() => reads(app, PATHS.pools) > before, 'read again')
   })
 
+  it('takes up its own draft after a reload, and none an older version left with other fields', async () => {
+    const older = 'mason-draft:pool:do-main:linux-cloud'
+    const host = 'mason-draft:host:do-main'
+    window.sessionStorage.setItem(
+      older,
+      JSON.stringify({ labels: 'setup gpu', maxNodes: 5 }),
+    )
+    window.sessionStorage.setItem(host, JSON.stringify({ name: 'mason' }))
+    const edit = async (): Promise<HTMLElement> => {
+      openCloud({})
+      fireEvent.click(
+        await within(await poolsCard()).findByRole('button', {
+          name: 'Edit linux-cloud',
+        }),
+      )
+      return await screen.findByRole('dialog', { name: 'Edit linux-cloud' })
+    }
+    const shown = (sheet: HTMLElement): unknown => {
+      const { on, other } = labelsShown(sheet)
+      const max = within(sheet).getByLabelText('Max machines')
+      return [on, other, (max as HTMLInputElement).value]
+    }
+    const first = await edit()
+    assert.deepEqual(shown(first), [['Setup'], '', '3'])
+    setLabels(first, ['Setup'], 'gpu')
+    fireEvent.click(
+      within(first).getByRole('button', { name: 'More machines' }),
+    )
+    cleanup()
+    const again = await edit()
+    assert.deepEqual(shown(again), [['Setup'], 'gpu', '4'])
+    // Put back, nothing is left to discard: Cancel closes at once.
+    setLabels(again, ['Setup'], '')
+    fireEvent.click(
+      within(again).getByRole('button', { name: 'Fewer machines' }),
+    )
+    fireEvent.click(within(again).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    assert.equal(
+      window.sessionStorage.getItem(host),
+      JSON.stringify({ name: 'mason' }),
+      'another sheet’s draft stays',
+    )
+  })
+
   it('removes a pool after a tier-2 confirm, and keeps a refusal inline', async () => {
     const remove = held()
-    const app = openNodes({
+    const app = openCloud({
       [`DELETE ${PATHS.pools}/linux-cloud`]: remove.reply,
     })
     const card = await poolsCard()
@@ -1378,7 +1492,7 @@ describe('Cloud pools', () => {
     await screen.findByText('linux-cloud removed')
     await until(() => reads(app, PATHS.pools) > before, 'read again')
     cleanup()
-    openNodes({
+    openCloud({
       [`DELETE ${PATHS.pools}/linux-cloud`]: {
         status: 404,
         body: { error: 'No pool named linux-cloud' },
@@ -1405,15 +1519,18 @@ describe('Cloud pools', () => {
     await until(() => screen.queryByRole('alertdialog') == null, 'cancelled')
   })
 
-  it('shows the accounts’ sections while the VM hosts are still read, and the hosts’ once they land', async () => {
+  it('shows the accounts’ cards while the VM hosts are still read, and the hosts’ once they land', async () => {
     const hosts = held()
-    const own = pool({ name: 'own', account: 'host:fp-macmini' })
-    openNodes({
-      [PATHS.pools]: [pool(), own],
+    openCloud({
+      [PATHS.pools]: [
+        pool(),
+        pool({ name: 'own', account: 'host:fp-macmini' }),
+      ],
       [PATHS.vmHosts]: hosts.reply,
     })
     const card = await poolsCard()
     await within(card).findByText('linux-cloud')
+    within(card).getByLabelText('Loading the VM hosts')
     assert.equal(within(card).queryByText('own'), null)
     assert.equal(within(card).queryByText(/host:fp-macmini/), null)
     await act(async () => {
@@ -1421,64 +1538,44 @@ describe('Cloud pools', () => {
       await Promise.resolve()
     })
     await within(card).findByText('own')
-    cleanup()
-    // With no more than a host's pool there is nothing to show, not "none".
-    const slow = held()
-    openNodes({
-      [PATHS.pools]: [own],
-      [PATHS.accounts]: [],
-      [PATHS.vmHosts]: slow.reply,
-    })
-    const waiting = await poolsCard()
-    await within(waiting).findByText(/to make pools/)
-    within(waiting).getByLabelText('Loading the pools')
-    assert.equal(within(waiting).queryByText('None yet.'), null)
-    await act(async () => {
-      slow.answer(200, [macHost()])
-      await Promise.resolve()
-    })
-    await within(waiting).findByText('own')
+    assert.equal(within(card).queryByText(/host:fp-macmini/), null)
   })
 
-  it('says none yet, says to add an account, loads and fails with Retry', async () => {
-    openNodes({ [PATHS.pools]: [], [PATHS.accounts]: [] })
+  it('says there is no account, loads and fails with Retry, each read in its own place', async () => {
+    openCloud({ [PATHS.pools]: [], [PATHS.accounts]: [] })
     const card = await poolsCard()
-    await within(card).findByText('None yet.')
-    await within(card).findByText(/to make pools\./)
-    assert.equal(
-      within(card).getByRole('link', { name: 'Cloud' }).getAttribute('href'),
-      '/cloud',
-    )
+    await within(card).findByText('No cloud accounts yet.')
+    assert.deepEqual(sections(card), [])
     cleanup()
-    openNodes({ [PATHS.pools]: pending })
-    await within(await poolsCard()).findByLabelText('Loading the pools')
+    openCloud({ [PATHS.pools]: pending })
+    const waiting = await provider('DigitalOcean')
+    within(waiting).getByText('Its key was entered', { exact: false })
+    within(waiting).getByLabelText('Loading the pools')
     cleanup()
-    const app = openNodes({
+    const app = openCloud({
       [PATHS.pools]: { status: 500, body: { error: 'Down' } },
       [PATHS.budget]: { status: 500, body: { error: 'No budget' } },
-      [PATHS.accounts]: { status: 500, body: { error: 'No accounts' } },
+      [PATHS.accounts]: [doAccount()],
     })
     const failed = await poolsCard()
+    // The account's own facts show all the same.
+    within(await provider('DigitalOcean')).getByText('Not checked yet.')
     await within(failed).findByText(/The pools could not be read: Down/)
     await within(failed).findByText(/The budget could not be read: No budget/)
-    await within(failed).findByText(
-      /The cloud accounts could not be read: No accounts/,
-    )
     app.node.set(PATHS.pools, [pool()])
     app.node.set(PATHS.budget, { monthly: 300 })
-    app.node.set(PATHS.accounts, [doAccount()])
     for (const retry of within(failed).getAllByRole('button', {
       name: 'Retry',
     }))
       fireEvent.click(retry)
     await within(failed).findByText('linux-cloud')
-    await within(failed).findByText('Budget $300 / month')
+    await within(failed).findByText('Monthly budget: $300.')
     await within(failed).findByRole('button', {
       name: 'Add a pool on DigitalOcean',
     })
   })
 
-  it('offers no pool on an AWS account, and with only an AWS account says to add one', async () => {
+  it('offers no pool on an AWS account', async () => {
     const aws = doAccount({
       id: 'df',
       name: 'Device Farm',
@@ -1487,7 +1584,7 @@ describe('Cloud pools', () => {
       region: 'us-west-2',
       deviceFarmProject: 'mason',
     })
-    const app = openNodes({
+    const app = openCloud({
       [PATHS.accounts]: [doAccount(), nomacAccount(), aws],
     })
     const card = await poolsCard()
@@ -1499,15 +1596,14 @@ describe('Cloud pools', () => {
       within(card).queryByRole('button', { name: 'Add a pool on Device Farm' }),
       null,
     )
-    assert.equal(within(card).queryByText(/to make pools\./), null)
     assert(
       app.node.requests.every((request) => !request.includes('/accounts/df/')),
       app.node.requests.join('\n'),
     )
     cleanup()
-    const only = openNodes({ [PATHS.accounts]: [aws] })
+    const only = openCloud({ [PATHS.accounts]: [aws] })
     const alone = await poolsCard()
-    await within(alone).findByText(/to make pools\./)
+    await within(alone).findByText('Device Farm')
     assert.equal(
       within(alone).queryByRole('button', { name: /Add a pool on/ }),
       null,
@@ -1516,7 +1612,7 @@ describe('Cloud pools', () => {
   })
 
   it('keeps a stored pool value the catalog no longer lists', async () => {
-    openNodes({ [PATHS.pools]: [pool({ size: 's-old' }), macPool()] })
+    openCloud({ [PATHS.pools]: [pool({ size: 's-old' }), macPool()] })
     fireEvent.click(
       await within(await poolsCard()).findByRole('button', {
         name: 'Edit linux-cloud',
@@ -1599,7 +1695,7 @@ describe('Pools on VM hosts', () => {
       .trim()
 
   it('U7.1 offers Add a pool on each Mac and Proxmox node after the accounts, and summarizes their pools', async () => {
-    openNodes({
+    openCloud({
       ...hosts,
       [PATHS.pools]: [pool(), localPool(), proxmoxPool()],
     })
@@ -1641,12 +1737,14 @@ describe('Pools on VM hosts', () => {
   })
 
   it('U7.2 marks a pool whose host is offline, and one whose host is gone cannot be edited', async () => {
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [macHost({ online: false })],
       [PATHS.pools]: [localPool(), proxmoxPool()],
     })
     const card = await poolsCard()
-    await within(card).findByText('macmini offline')
+    const offline = await within(card).findByText('macmini offline')
+    assert(offline.closest('.m-row')!.matches('.m-resize > .m-arrive'))
+    await within(card).findByText('pve-local')
     const gone = row(card, 'pve-local')
     within(gone).getByText('linux-x64 · 2 vCPU · 4 GB · 30 GB · 109 · setup')
     const edit = within(gone).getByRole('button', {
@@ -1667,7 +1765,7 @@ describe('Pools on VM hosts', () => {
 
   it('U7.3 adds a Linux pool on a Mac: no region, steppers to its cores and memory, storage in tens', async () => {
     const add = held()
-    const app = openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    const app = openCloud({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
     const sheet = await openSheet('macmini')
     within(sheet).getByText(
       'Machines in this pool are VMs on this Mac: they cost nothing and count toward no budget.',
@@ -1677,10 +1775,10 @@ describe('Pools on VM hosts', () => {
     assert.equal(within(sheet).queryByLabelText('Size'), null)
     // A VM host's pool is the cluster's own hardware: it builds and runs setup.
     assert.equal(field(sheet, 'Node type').value, 'on-prem')
-    assert.equal(
-      (within(sheet).getByLabelText(/^Labels/) as HTMLInputElement).value,
-      'builder, setup',
-    )
+    {
+      const { on, other } = labelsShown(sheet)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
       'Browsers per machine',
@@ -1784,7 +1882,7 @@ describe('Pools on VM hosts', () => {
 
   it('U1 both sheets save a maximum of 200, and neither says a most', async () => {
     const add = held()
-    openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    openCloud({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
     const sheet = await openSheet('macmini')
     const max = field(sheet, 'Max machines')
     fireEvent.change(max, { target: { value: '200' } })
@@ -1807,7 +1905,7 @@ describe('Pools on VM hosts', () => {
     cleanup()
 
     const paid = held()
-    openNodes({ [`POST ${PATHS.pools}`]: paid.reply })
+    openCloud({ [`POST ${PATHS.pools}`]: paid.reply })
     const droplets = await openSheet('DigitalOcean')
     const most = field(droplets, 'Max machines')
     assert.equal(helpOf(most), 'Spin up no more than this many at once.')
@@ -1822,19 +1920,32 @@ describe('Pools on VM hosts', () => {
 
   it('U7.4 a macOS image raises storage to its own, vCPUs and memory to the 2 and 4 GB Tart runs it with, and caps Max machines at two', async () => {
     const add = held()
-    openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    openCloud({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
     const sheet = await openSheet('macmini')
     for (let n = 0; n < 4; n++)
       fireEvent.click(
         within(sheet).getByRole('button', { name: 'More machines' }),
       )
     assert.equal(field(sheet, 'Max machines').value, '5')
+    // Each help is keyed by its text in a Resize, so another image's fades in over it.
+    const helps = (): Element[] =>
+      ['vCPUs', 'Memory (GB)', 'Storage (GB)', 'Max machines'].map((name) => {
+        const swap = document
+          .getElementById(
+            field(sheet, name).getAttribute('aria-describedby') ?? '',
+          )!
+          .querySelector(':scope > .m-resize > .m-swap')
+        assert(swap != null, name)
+        return swap
+      })
+    const linux = helps()
     fireEvent.change(
       within(sheet).getByRole('combobox', { name: 'Base image' }),
       {
         target: { value: 'macos-tahoe-base' },
       },
     )
+    helps().forEach((swap, n) => assert.notEqual(swap, linux[n]))
     const disk = field(sheet, 'Storage (GB)')
     assert.equal(disk.value, '50')
     assert.equal(helpOf(disk), '50–210, in tens: 212 GB is free.')
@@ -1894,7 +2005,7 @@ describe('Pools on VM hosts', () => {
   })
 
   it('U7.4b an 8 GB Mac offers no macOS image, and says why', async () => {
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [macHost({ facts: tartFacts({ subscribableGb: 2 }) })],
     })
     const sheet = await openSheet('macmini')
@@ -1922,7 +2033,7 @@ describe('Pools on VM hosts', () => {
     const bare = macHost({
       facts: tartFacts({ tartVersion: null, brew: false, images: [] }),
     })
-    const app = openNodes({
+    const app = openCloud({
       [PATHS.vmHosts]: [bare],
       [`POST ${PATHS.vmHosts}/fp-macmini/tart`]: install.reply,
     })
@@ -1950,6 +2061,14 @@ describe('Pools on VM hosts', () => {
     fireEvent.click(button)
     await until(() => isBusy(button), 'the busy button')
     const before = reads(app, PATHS.vmHosts)
+    const banner = within(sheet)
+      .getByText('Install Tart on macmini')
+      .closest('.m-grow')!
+    assert(banner.hasAttribute('data-open'))
+    // Typing goes on in the Name field while the section swaps.
+    const name = field(sheet, 'Name')
+    name.focus()
+    const stages = field(sheet, 'Stages per machine')
     install.answer(200, {
       ok: true,
       log: '==> Installing tart',
@@ -1958,6 +2077,10 @@ describe('Pools on VM hosts', () => {
     await screen.findByText('Tart installed on macmini')
     await until(() => reads(app, PATHS.vmHosts) > before, 'read again')
     assert.equal(within(sheet).queryByText('Install Tart on macmini'), null)
+    assert(banner.isConnected && !banner.hasAttribute('data-open'))
+    assert.equal(document.activeElement, name)
+    assert.equal(field(sheet, 'Name'), name)
+    assert.equal(field(sheet, 'Stages per machine'), stages)
     keptResizes(sheet, resizes, 'Install Tart above')
     assert.equal(
       (
@@ -1980,7 +2103,7 @@ describe('Pools on VM hosts', () => {
 
   it('U7.6 keeps a failed Tart install’s error and log, and offers no install offline or without nodes.change', async () => {
     const bare = macHost({ facts: tartFacts({ tartVersion: null }) })
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [bare],
       [`POST ${PATHS.vmHosts}/fp-macmini/tart`]: {
         ok: false,
@@ -1999,7 +2122,7 @@ describe('Pools on VM hosts', () => {
       /Error: no network/,
     )
     cleanup()
-    openNodes({ [PATHS.vmHosts]: [{ ...bare, online: false }] })
+    openCloud({ [PATHS.vmHosts]: [{ ...bare, online: false }] })
     sheet = await openSheet('macmini')
     const install = within(sheet).getByRole('button', {
       name: 'Install Tart',
@@ -2007,7 +2130,7 @@ describe('Pools on VM hosts', () => {
     assert.equal(install.disabled, true)
     assert.equal(install.title, 'macmini is offline')
     cleanup()
-    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [bare] })
+    openCloudWithout(['nodes.change'], { [PATHS.vmHosts]: [bare] })
     sheet = await openSheet('macmini')
     within(sheet).getByText(/A manager who can change nodes installs it\./)
     assert.equal(
@@ -2026,7 +2149,7 @@ describe('Pools on VM hosts', () => {
         images: [],
       }),
     })
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [fresh],
       [`POST ${PATHS.vmHosts}/fp-lanpve2/proxmox`]: setUp.reply,
     })
@@ -2080,11 +2203,18 @@ describe('Pools on VM hosts', () => {
       target: { value: 'linux-x64' },
     })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
-    await within(sheet).findByText('Choose a base image.')
+    const missing = await within(sheet).findByText('Choose a base image.')
+    // It grows in under what says there is none, as a field's error does.
+    const grown = missing.closest('.m-grow')
+    assert(grown?.hasAttribute('data-open') === true)
+    assert.match(
+      text(grown.previousElementSibling!),
+      /^lanpve2 has no Mason template yet/,
+    )
   })
 
   it('U7.8 keeps a failed setup’s steps and error', async () => {
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [
         proxmoxHost({ facts: proxmoxFacts({ setUp: false, images: [] }) }),
       ],
@@ -2106,7 +2236,7 @@ describe('Pools on VM hosts', () => {
   it('U7.9 a Proxmox node’s sheet: templates, Add template with its progress, steppers to its free capacity', async () => {
     const make = held()
     const add = held()
-    openNodes({
+    openCloud({
       ...hosts,
       [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: make.reply,
       [`POST ${PATHS.pools}`]: add.reply,
@@ -2149,9 +2279,13 @@ describe('Pools on VM hosts', () => {
     fireEvent.click(button)
     await until(() => isBusy(button), 'the busy button')
     assert.deepEqual(make.body(), { distro: 'debian-13' })
-    within(sheet).getByText(
-      'Making the Debian 13 template on lanpve2: downloading its cloud image can take a few minutes.',
-    )
+    const making = within(sheet)
+      .getByText(
+        'Making the Debian 13 template on lanpve2: downloading its cloud image can take a few minutes.',
+      )
+      .closest('.m-formsection__grid > .m-grow')!
+    assert(making.hasAttribute('data-open'))
+    assert(making.parentElement!.matches('.m-formsection__grid--rows'))
     const made = proxmoxFacts()
     make.answer(200, {
       ok: true,
@@ -2172,7 +2306,10 @@ describe('Pools on VM hosts', () => {
       }),
     })
     await screen.findByText('Debian 13 template made on lanpve2')
-    assert.deepEqual([...image.options].map(text), [
+    // The section no longer offers Add template; its other fields stayed.
+    assert.equal(within(sheet).getByLabelText('Base image'), image)
+    const images = image
+    assert.deepEqual([...images.options].map(text), [
       'Ubuntu 24.04',
       'Debian 13',
     ])
@@ -2181,7 +2318,7 @@ describe('Pools on VM hosts', () => {
       within(sheet).queryByRole('combobox', { name: 'Add template' }),
       null,
     )
-    fireEvent.change(image, { target: { value: '110' } })
+    fireEvent.change(images, { target: { value: '110' } })
     fireEvent.change(field(sheet, 'Name'), { target: { value: 'pve-local' } })
     fireEvent.change(field(sheet, 'Node type'), {
       target: { value: 'linux-x64' },
@@ -2205,7 +2342,7 @@ describe('Pools on VM hosts', () => {
   })
 
   it('U7.10 a failed Add template keeps its error; without nodes.change there is none', async () => {
-    openNodes({
+    openCloud({
       ...hosts,
       [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: {
         ok: false,
@@ -2217,7 +2354,7 @@ describe('Pools on VM hosts', () => {
     fireEvent.click(within(sheet).getByRole('button', { name: 'Add template' }))
     await within(sheet).findByText('The download failed')
     cleanup()
-    openNodesWithout(['nodes.change'], hosts)
+    openCloudWithout(['nodes.change'], hosts)
     sheet = await openSheet('lanpve2')
     assert.equal(
       within(sheet).queryByRole('button', { name: 'Add template' }),
@@ -2225,9 +2362,79 @@ describe('Pools on VM hosts', () => {
     )
   })
 
+  it('U7.10 a template made, first, last or neither, leaves what is typed in each field, and focus, where it was', async () => {
+    const all = proxmoxFacts()
+    const distros = (made: boolean): typeof all.distros =>
+      all.distros.map((distro) => ({ ...distro, made }))
+    const none = proxmoxFacts({ images: [], distros: distros(false) })
+    const every = proxmoxFacts({ distros: distros(true) })
+    for (const [start, end] of [
+      [none, all],
+      [all, every],
+    ] as const)
+      for (const label of [
+        'Name',
+        'Node type',
+        'vCPUs',
+        'Memory (GB)',
+        'Storage (GB)',
+        'Stages per machine',
+      ]) {
+        const make = held()
+        openCloud({
+          [PATHS.vmHosts]: [proxmoxHost({ facts: start })],
+          [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: make.reply,
+        })
+        const sheet = await openSheet('lanpve2')
+        const button = within(sheet).getByRole('button', {
+          name: 'Add template',
+        })
+        fireEvent.click(button)
+        await until(() => isBusy(button), 'the busy button')
+        const typed = field(sheet, label)
+        act(() => typed.focus())
+        fireEvent.change(typed, { target: { value: '5' } })
+        typed.setSelectionRange(0, 0)
+        make.answer(200, { ok: true, steps: ['Made it'], facts: end })
+        await within(sheet).findByText('Made it')
+        assert.equal(document.activeElement, typed, label)
+        assert.equal(field(sheet, label), typed, label)
+        assert.deepEqual([typed.value, typed.selectionStart], ['5', 0], label)
+        cleanup()
+        window.sessionStorage.clear()
+      }
+  })
+
+  it('U7.10 what Add template did, or why it failed, is not kept for the next opening when it comes after the sheet closed', async () => {
+    for (const answer of [
+      { ok: false, error: 'The download failed', steps: ['Asked'] },
+      { ok: true, steps: ['Asked'], facts: proxmoxFacts() },
+    ]) {
+      const make = held()
+      openCloud({
+        ...hosts,
+        [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: make.reply,
+      })
+      const sheet = await openSheet('lanpve2')
+      const button = within(sheet).getByRole('button', { name: 'Add template' })
+      fireEvent.click(button)
+      await until(() => isBusy(button), 'the busy button')
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+      await until(() => screen.queryByRole('dialog') == null, 'closed')
+      await act(async () => {
+        make.answer(200, answer)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      const again = await openSheet('lanpve2')
+      assert.equal(within(again).queryByText('Asked'), null)
+      assert.equal(within(again).queryByText('The download failed'), null)
+      cleanup()
+    }
+  })
+
   it('U7.11 edits a host pool with its size, which keeps its name', async () => {
     const save = held()
-    openNodes({
+    openCloud({
       ...hosts,
       [PATHS.pools]: [localPool()],
       [`PUT ${PATHS.pools}/linux-local`]: save.reply,
@@ -2267,7 +2474,7 @@ describe('Pools on VM hosts', () => {
   it('U7.15 saves a host pool bigger than its host now has free with the size it has', async () => {
     const save = held()
     const big = localPool({ cpus: 12, memoryGb: 4, diskGb: 300 })
-    openNodes({
+    openCloud({
       ...hosts,
       [PATHS.pools]: [big],
       [`PUT ${PATHS.pools}/linux-local`]: save.reply,
@@ -2283,7 +2490,7 @@ describe('Pools on VM hosts', () => {
     // macmini has 10 cores and 212 GB free; the pool keeps its 12 and 300.
     assert.equal(field(sheet, 'vCPUs').value, '12')
     assert.equal(field(sheet, 'Storage (GB)').value, '300')
-    fireEvent.change(field(sheet, 'Retire after idle minutes'), {
+    fireEvent.change(field(sheet, 'Retire builder VM after idle minutes'), {
       target: { value: '30' },
     })
     const button = within(sheet).getByRole('button', { name: 'Save' })
@@ -2299,7 +2506,7 @@ describe('Pools on VM hosts', () => {
   })
 
   it('U7.12 Screen sharing shows the command that opens a pool machine’s screen; only for managers who change nodes', async () => {
-    openNodes({ ...hosts, [PATHS.pools]: [localPool()] })
+    openCloud({ ...hosts, [PATHS.pools]: [localPool()] })
     const card = await poolsCard()
     const share = await within(card).findByRole('button', {
       name: 'Screen sharing 4',
@@ -2323,7 +2530,7 @@ describe('Pools on VM hosts', () => {
     fireEvent.click(within(sheet).getByRole('button', { name: 'Done' }))
     await until(() => screen.queryByRole('dialog') == null, 'closed')
     cleanup()
-    openNodesWithout(['nodes.change'], {
+    openCloudWithout(['nodes.change'], {
       ...hosts,
       [PATHS.pools]: [localPool()],
     })
@@ -2336,7 +2543,7 @@ describe('Pools on VM hosts', () => {
   })
 
   it('U7.13 says when the VM hosts cannot be read, with Retry, and offers no host then', async () => {
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: { status: 500, body: { error: 'The master failed' } },
     })
     const card = await poolsCard()
@@ -2463,12 +2670,12 @@ describe('Public addresses on a Proxmox node', () => {
   }
   const rowOf = (scope: HTMLElement, ip: string): HTMLElement =>
     scope.querySelector<HTMLElement>(`li[data-address="${ip}"]`)!
-  const sent = (app: ReturnType<typeof openNodes>, method: string): string[] =>
+  const sent = (app: ReturnType<typeof openCloud>, method: string): string[] =>
     app.node.requests.filter((r) => r.startsWith(`${method} `))
 
   it('U5.6 adds an address with its MAC, from the button or Enter, checking both fields first', async () => {
     const put = held()
-    const app = openNodes({
+    const app = openCloud({
       [PATHS.vmHosts]: [proxmoxHost()],
       [`PUT ${putPath(FREE.ip)}`]: put.reply,
     })
@@ -2555,8 +2762,9 @@ describe('Public addresses on a Proxmox node', () => {
       '1 public address on vmbr0, gateway 198.51.100.129',
     )
     const listed = rowOf(part, FREE.ip)
-    within(listed).getByText('Free')
+    await within(listed).findByText('Free')
     within(listed).getByText(FREE.mac)
+    assert(listed.firstElementChild!.matches('.m-grow[data-open]'))
     // The pool sheet's checkbox now offers it.
     within(sheet).getByRole('checkbox', { name: 'Public address' })
     // The add button sends the same request.
@@ -2569,7 +2777,7 @@ describe('Public addresses on a Proxmox node', () => {
 
   it('U5.6 an answer that comes after the sheet closed reloads the hosts, and the next opening shows theirs', async () => {
     const put = held()
-    const app = openNodes({
+    const app = openCloud({
       [PATHS.vmHosts]: [proxmoxHost()],
       [`PUT ${putPath(FREE.ip)}`]: put.reply,
     })
@@ -2612,7 +2820,7 @@ describe('Public addresses on a Proxmox node', () => {
 
   it('U5.6 lists each address with its MAC and holder, and removes a free one or a pool pair’s after a confirm', async () => {
     const remove = held()
-    const app = openNodes({
+    const app = openCloud({
       [PATHS.vmHosts]: [heldHost()],
       [`DELETE ${putPath(FREE.ip)}`]: remove.reply,
       [`DELETE ${putPath(PAIR.ip)}`]: {
@@ -2630,7 +2838,11 @@ describe('Public addresses on a Proxmox node', () => {
     const list = within(part).getByRole('list', {
       name: 'lanpve2’s public addresses',
     })
-    assert(list.matches('ul.m-nodes__machines.m-nodes__wide.m-nodes__flush'))
+    assert(
+      list.matches(
+        'ul.m-nodes__machines.m-nodes__machines--reveal.m-nodes__flush',
+      ),
+    )
     const expected = [
       [FREE, 'Free', 'm-status--success'],
       [TEST, 'Test machine tm-abc', 'm-status--running'],
@@ -2640,8 +2852,9 @@ describe('Public addresses on a Proxmox node', () => {
     ] as const
     for (const [entry, label, tone] of expected) {
       const item = rowOf(list, entry.ip)
-      assert(item.matches('li.m-row'))
-      const [chip, pill, mac, button] = [...item.children] as HTMLElement[]
+      const line = item.querySelector(':scope > .m-grow .m-row')!
+      const [chip, state, mac, button] = [...line.children] as HTMLElement[]
+      const pill = state!.querySelector('.m-status')
       assert(chip!.matches('span.m-chip.m-chip--mono'))
       assert.equal(text(chip!), entry.ip)
       assert(pill!.matches(`.m-status.m-status--quiet.${tone}`))
@@ -2701,7 +2914,7 @@ describe('Public addresses on a Proxmox node', () => {
     ])
     // Cancel backs out with no request.
     cleanup()
-    const again = openNodes({ [PATHS.vmHosts]: [heldHost()] })
+    const again = openCloud({ [PATHS.vmHosts]: [heldHost()] })
     const other = section(await openSheet())
     fireEvent.click(
       within(other).getByRole('button', { name: `Remove ${FREE.ip}` }),
@@ -2722,7 +2935,7 @@ describe('Public addresses on a Proxmox node', () => {
 
   it('U5.6 shows a node’s refusal with its facts, and a master’s 409', async () => {
     const put = held()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [heldHost()],
       [`PUT ${putPath('203.0.113.5')}`]: put.reply,
       [`DELETE ${putPath(FREE.ip)}`]: {
@@ -2758,7 +2971,7 @@ describe('Public addresses on a Proxmox node', () => {
     assert.equal(within(part).queryByLabelText('What Add address did'), null)
     // A master's 409 shows the same way.
     cleanup()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [heldHost()],
       [`DELETE ${putPath(FREE.ip)}`]: {
         status: 409,
@@ -2783,7 +2996,7 @@ describe('Public addresses on a Proxmox node', () => {
     )
     // A refusal with no sentence still says which change failed.
     cleanup()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [heldHost()],
       [`DELETE ${putPath(FREE.ip)}`]: { ok: false, steps: [] },
       [`PUT ${putPath('203.0.113.5')}`]: { ok: false, steps: [] },
@@ -2811,7 +3024,7 @@ describe('Public addresses on a Proxmox node', () => {
   })
 
   it('U5.6 without nodes.change shows the list and no changes; offline disables them; a lost default route is a warning', async () => {
-    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [heldHost()] })
+    openCloudWithout(['nodes.change'], { [PATHS.vmHosts]: [heldHost()] })
     let part = section(await openSheet())
     within(part).getByRole('list', { name: 'lanpve2’s public addresses' })
     assert.equal(
@@ -2821,14 +3034,14 @@ describe('Public addresses on a Proxmox node', () => {
     assert.equal(within(part).queryByRole('button', { name: /^Remove/ }), null)
     assert.equal(within(part).queryByRole('textbox'), null)
     cleanup()
-    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [proxmoxHost()] })
+    openCloudWithout(['nodes.change'], { [PATHS.vmHosts]: [proxmoxHost()] })
     part = section(await openSheet())
     assert.equal(
       statusLine(part),
       'lanpve2 has no public addresses. A manager who can change nodes adds them.',
     )
     cleanup()
-    openNodes({ [PATHS.vmHosts]: [heldHost({ online: false })] })
+    openCloud({ [PATHS.vmHosts]: [heldHost({ online: false })] })
     part = section(await openSheet())
     const add = within(part).getByRole('button', {
       name: 'Add address',
@@ -2848,7 +3061,7 @@ describe('Public addresses on a Proxmox node', () => {
     fireEvent.keyDown(field(part, 'Address'), { key: 'Enter' })
     assert.equal(errorOf(field(part, 'Address')), undefined)
     cleanup()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [
         proxmoxHost({
           facts: proxmoxFacts({ wan: wan([FREE, TEST], null) }),
@@ -2870,7 +3083,7 @@ describe('Public addresses on a Proxmox node', () => {
     cleanup()
     const off =
       'The datacenter firewall is off, so lanpve2 cannot keep VMs to their own addresses.'
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [
         proxmoxHost({
           facts: proxmoxFacts({
@@ -2889,7 +3102,7 @@ describe('Public addresses on a Proxmox node', () => {
     assert.equal(statusLine(part), undefined)
     // Only a set-up Proxmox node has the section.
     cleanup()
-    openNodes({ [PATHS.vmHosts]: [macHost()] })
+    openCloud({ [PATHS.vmHosts]: [macHost()] })
     assert.equal(
       within(await openSheet('macmini')).queryByRole('group', {
         name: 'Public addresses',
@@ -2903,7 +3116,7 @@ describe('Public addresses on a Proxmox node', () => {
     const withAddresses = proxmoxHost({
       facts: proxmoxFacts({ wan: wan([FREE, TEST, OUTSIDE]) }),
     })
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [macHost(), withAddresses],
       [PATHS.pools]: [
         proxmoxPool({
@@ -2950,7 +3163,7 @@ describe('Public addresses on a Proxmox node', () => {
       null,
     )
     cleanup()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [withAddresses],
       [`POST ${PATHS.pools}`]: add.reply,
     })
@@ -2970,7 +3183,7 @@ describe('Public addresses on a Proxmox node', () => {
     assert(last.contains(box))
     assert(
       last.previousElementSibling!.contains(
-        within(machine).getByRole('textbox', { name: /Labels/ }),
+        within(machine).getByRole('textbox', { name: /^Other labels/ }),
       ),
     )
     fireEvent.click(box)
@@ -2986,7 +3199,7 @@ describe('Public addresses on a Proxmox node', () => {
     assert.equal((add.body() as Record<string, unknown>).publicIp, true)
     // A node without addresses offers none.
     cleanup()
-    openNodes({ [PATHS.vmHosts]: [proxmoxHost()] })
+    openCloud({ [PATHS.vmHosts]: [proxmoxHost()] })
     sheet = await openSheet()
     assert.equal(
       within(sheet).queryByRole('checkbox', { name: 'Public address' }),
@@ -2996,7 +3209,7 @@ describe('Public addresses on a Proxmox node', () => {
 
   it('U5.7 and U5.9 a stored public pool whose node lost its addresses opens checked, through the cleaners, and turns off', async () => {
     const save = held()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [proxmoxHost()],
       [PATHS.pools]: [proxmoxPool({ name: 'pve-public', publicIp: true })],
       [`PUT ${PATHS.pools}/pve-public`]: save.reply,
@@ -3025,7 +3238,7 @@ describe('Public addresses on a Proxmox node', () => {
     // Kept on, it is sent on.
     cleanup()
     const keep = held()
-    openNodes({
+    openCloud({
       [PATHS.vmHosts]: [proxmoxHost()],
       [PATHS.pools]: [proxmoxPool({ name: 'pve-public', publicIp: true })],
       [`PUT ${PATHS.pools}/pve-public`]: keep.reply,
@@ -3115,7 +3328,7 @@ describe('Browser pools', () => {
   ]
 
   it('U10.1 the sheet’s Browsers per machine section: the four set rows, the total and the probe line, between Machine and Capacity', async () => {
-    openNodes({ ...hosts, [PATHS.pools]: [browserPool()] })
+    openCloud({ ...hosts, [PATHS.pools]: [browserPool()] })
     const sheet = await editSheet('pve-browsers')
     // After the Proxmox node's own Public addresses.
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
@@ -3165,9 +3378,9 @@ describe('Browser pools', () => {
     assert.notEqual(next, total, 'a new total, keyed by its number')
   })
 
-  it('U10.2 a count above 0 leaves out Node type and Labels for the note, in the Machine section’s keyed swap, and Stages per machine, in Capacity’s, whose idle and hours-up help speak of browser leases; the request sends every count and no type or labels, with a bad Type left over', async () => {
+  it('U10.2 a count above 0 leaves out Node type and Labels for the note, as the Machine section fades in again, and Stages per machine, in Capacity’s, whose idle and hours-up help speak of browser leases; the request sends every count and no type or labels, with a bad Type left over', async () => {
     const save = held()
-    openNodes({
+    openCloud({
       ...hosts,
       [PATHS.pools]: [proxmoxPool()],
       [`PUT ${PATHS.pools}/pve-local`]: save.reply,
@@ -3180,8 +3393,9 @@ describe('Browser pools', () => {
     const resize = build.parentElement!
     assert(resize.matches('.m-resize'))
     within(build).getByRole('textbox', { name: 'Node type' })
-    within(build).getByRole('textbox', { name: /^Labels/ })
+    within(build).getByRole('group', { name: 'Labels' })
     assert.equal(within(sheet).queryByText(note), null)
+    const cpus = within(sheet).getByRole('textbox', { name: 'vCPUs' })
     const buildCapacity = capacitySwap(sheet)
     assert(buildCapacity.matches('.m-swap'))
     const capacityResize = buildCapacity.parentElement!
@@ -3201,8 +3415,10 @@ describe('Browser pools', () => {
       }),
     )
     const browsers = machineSwap(sheet)
-    assert.notEqual(browsers, build, 'a new keyed swap')
-    assert.equal(build.isConnected, false)
+    // It fades in again, its fields that stay the same ones.
+    assert(browsers === build, 'the same group')
+    assert(browsers.hasAttribute('data-redrawn'))
+    assert(cpus.isConnected)
     assert(browsers.parentElement === resize, 'the same Resize')
     const said = within(browsers).getByText(note)
     assert(
@@ -3212,10 +3428,7 @@ describe('Browser pools', () => {
       within(sheet).queryByRole('textbox', { name: 'Node type' }),
       null,
     )
-    assert.equal(
-      within(sheet).queryByRole('textbox', { name: /^Labels/ }),
-      null,
-    )
+    assert.equal(within(sheet).queryByRole('group', { name: 'Labels' }), null)
     // Its machines run no stage: Capacity swaps whole too, with no Stages
     // per machine and the idle and hours-up help speaking of browser leases.
     const browserCapacity = capacitySwap(sheet)
@@ -3229,6 +3442,9 @@ describe('Browser pools', () => {
     within(browserCapacity).getByText(BROWSER_HOURS)
     assert.equal(within(sheet).queryByText(BUILD_HOURS), null)
     within(browserCapacity).getByLabelText('Max machines')
+    // They are no builder VMs, so these say only when a machine retires.
+    within(browserCapacity).getByLabelText('Retire after idle minutes')
+    within(browserCapacity).getByLabelText('Retire after hours up')
     // The machine fields stay, with their values.
     assert.equal(
       (
@@ -3271,7 +3487,7 @@ describe('Browser pools', () => {
 
   it('U10.3 every count back to 0 swaps Node type, Labels and Stages per machine back, filled as a new pool’s, and a browser pool made a build pool sends its zeros', async () => {
     const save = held()
-    openNodes({
+    openCloud({
       ...hosts,
       [PATHS.pools]: [browserPool()],
       [`PUT ${PATHS.pools}/pve-browsers`]: save.reply,
@@ -3297,7 +3513,7 @@ describe('Browser pools', () => {
     fireEvent.click(fewer)
     fireEvent.click(fewer)
     const build = machineSwap(sheet)
-    assert.notEqual(build, browsers)
+    assert(build === browsers)
     const buildCapacity = capacitySwap(sheet)
     assert.notEqual(buildCapacity, browserCapacity)
     within(buildCapacity).getByLabelText('Stages per machine')
@@ -3312,14 +3528,10 @@ describe('Browser pools', () => {
       ).value,
       'on-prem',
     )
-    assert.equal(
-      (
-        within(build).getByRole('textbox', {
-          name: /^Labels/,
-        }) as HTMLInputElement
-      ).value,
-      'builder, setup',
-    )
+    {
+      const { on, other } = labelsShown(build)
+      assert.deepEqual([on, other], [['Builder', 'Setup'], ''])
+    }
     fireEvent.change(
       within(build).getByRole('textbox', { name: 'Node type' }),
       {
@@ -3335,7 +3547,7 @@ describe('Browser pools', () => {
   })
 
   it('U10.4 a bad Type is refused while every count is 0', async () => {
-    const app = openNodes({ ...hosts, [PATHS.pools]: [proxmoxPool()] })
+    const app = openCloud({ ...hosts, [PATHS.pools]: [proxmoxPool()] })
     const sheet = await editSheet('pve-local')
     fireEvent.change(
       within(sheet).getByRole('textbox', { name: 'Node type' }),
@@ -3351,7 +3563,7 @@ describe('Browser pools', () => {
   })
 
   it('U10.5 a save’s warnings show in a warning toast', async () => {
-    openNodes({
+    openCloud({
       ...hosts,
       [PATHS.pools]: [browserPool()],
       [`PUT ${PATHS.pools}/pve-browsers`]: {
@@ -3378,7 +3590,7 @@ describe('Browser pools', () => {
 
   it('U10.6 a re-read brings the first probe record: the probe line swaps from none to probed, a set asked for that it lacks grows its notice in, and the draft is kept', async () => {
     await polling(async () => {
-      const app = openNodes({ ...hosts, [PATHS.pools]: [browserPool()] })
+      const app = openCloud({ ...hosts, [PATHS.pools]: [browserPool()] })
       const sheet = await editSheet('pve-browsers')
       const browsers = section(sheet)
       const stack = browsers.querySelector<HTMLElement>(':scope > .m-stack')!
@@ -3406,7 +3618,7 @@ describe('Browser pools', () => {
           browserProbe: {
             supported: ['generic'],
             browser: 'Chrome/131.0.6778.86',
-            at: NOW - 5 * 60_000,
+            at: Date.now() - 5 * 60_000,
           },
         }),
       ])
@@ -3435,7 +3647,7 @@ describe('Browser pools', () => {
       // A later record of the same pool changes the line in place.
       app.node.set(PATHS.pools, [
         browserPool({
-          browserProbe: { supported: ['generic', 'gpu'], at: NOW },
+          browserProbe: { supported: ['generic', 'gpu'], at: Date.now() },
         }),
       ])
       await until(
@@ -3446,7 +3658,7 @@ describe('Browser pools', () => {
       assert.equal(gpuNotice.hasAttribute('data-open'), false)
       // Its count back to 0 and up again, against a record without it.
       app.node.set(PATHS.pools, [
-        browserPool({ browserProbe: { supported: [], at: NOW } }),
+        browserPool({ browserProbe: { supported: [], at: Date.now() } }),
       ])
       await until(() => gpuNotice.hasAttribute('data-open'), 'ruled out again')
       assert.equal(
@@ -3474,7 +3686,7 @@ describe('Browser pools', () => {
         browsers: counts({ generic: 2, gpu: 1 }),
         machines: [browserMachine({ generic: 2, gpu: 1 }, { generic: 1 })],
       })
-      const app = openNodes({
+      const app = openCloud({
         ...hosts,
         [PATHS.pools]: [
           pve,
@@ -3575,7 +3787,7 @@ describe('Browser pools', () => {
 
   it('U10.8 the first line: the state pill keyed and fading in, the count, the address and Screen sharing fading in', async () => {
     await polling(async () => {
-      const app = openNodes({
+      const app = openCloud({
         ...hosts,
         [PATHS.pools]: [
           browserPool({ machines: [{ id: 7, state: 'creating' }] }),
@@ -3600,10 +3812,8 @@ describe('Browser pools', () => {
         within(pve).queryByRole('button', { name: /Screen sharing/ }),
         null,
       )
-      const count = sub(
-        pve,
-        '1 of at most 2 machines · retire after 60 idle minutes or 24 hours',
-      )
+      const count = sub(pve, '1 of at most 2 machines')
+      sub(pve, 'retire after 60 idle minutes or 24 hours')
       const number = count.querySelector(
         ':scope > .m-resize--width > span.m-arrive',
       )!
@@ -3645,10 +3855,7 @@ describe('Browser pools', () => {
       )!
       assert.equal(text(counted), '2')
       assert.notEqual(counted, number, 'the count keyed by its number')
-      assert.equal(
-        text(count),
-        '2 of at most 2 machines · retire after 60 idle minutes or 24 hours',
-      )
+      assert.equal(text(count), '2 of at most 2 machines')
     })
   })
 
@@ -3656,7 +3863,7 @@ describe('Browser pools', () => {
     await polling(async () => {
       const a = browserMachine({ generic: 2 }, {}, { id: 1 })
       const b = { id: 2, state: 'creating' }
-      const app = openNodes({
+      const app = openCloud({
         ...hosts,
         [PATHS.pools]: [browserPool({ machines: [] })],
       })
@@ -3665,10 +3872,11 @@ describe('Browser pools', () => {
       const pve = row(card, 'pve-browsers').querySelector<HTMLElement>(
         '[data-pool]',
       )!
-      // The list's Reveal sits in the row's stack, after the capacity line, closed with no machine.
+      // The list's Reveal sits in the row's stack, after the capacity line and
+      // before the test VMs' link and a failed Remove, closed with no machine.
       const listReveal = [
         ...pve.querySelectorAll(':scope > .m-list__main > .m-grow'),
-      ].at(-1)!
+      ].at(-3)!
       assert.equal(listReveal.hasAttribute('data-open'), false)
       assert.equal(pve.querySelector('ul'), null)
       app.node.set(PATHS.pools, [browserPool({ machines: [a] })])
@@ -3754,7 +3962,7 @@ describe('Browser pools', () => {
 
   it('U10.10 the pools are read again while a browser pool exists, and not otherwise; a 4xx stops it, and nothing is read while the page is hidden, not even on a status change', async () => {
     await polling(async () => {
-      const app = openNodes({ ...hosts, [PATHS.pools]: [proxmoxPool()] })
+      const app = openCloud({ ...hosts, [PATHS.pools]: [proxmoxPool()] })
       await within(await poolsCard()).findByText('pve-local')
       await new Promise((resolve) => setTimeout(resolve, 150))
       assert.equal(reads(app, PATHS.pools), 1, 'no browser pool: read once')
@@ -3783,7 +3991,7 @@ describe('Browser pools', () => {
       await new Promise((resolve) => setTimeout(resolve, 60))
       assert.equal(reads(app, PATHS.pools), 3, 'read once')
       cleanup()
-      const polled = openNodes({ ...hosts, [PATHS.pools]: [browserPool()] })
+      const polled = openCloud({ ...hosts, [PATHS.pools]: [browserPool()] })
       await within(await poolsCard()).findByText('pve-browsers')
       await until(() => reads(polled, PATHS.pools) >= 3, 'read again')
       // Hidden: no read.
@@ -3836,5 +4044,578 @@ describe('Browser pools', () => {
     )
     const typed: Pool = browserPool()
     assert.equal(typed.type, 'browsers')
+  })
+})
+
+describe('A pool’s labels', () => {
+  /** The one request a sheet's button makes, or none while it is refused. */
+  const press = async (sheet: HTMLElement, name: string): Promise<void> => {
+    fireEvent.click(within(sheet).getByRole('button', { name }))
+    await act(async () => await Promise.resolve())
+  }
+  const say = (sheet: HTMLElement, words: string): HTMLElement =>
+    revealOf(within(sheet).getByText(words))
+  const addSheet = async (name: string): Promise<HTMLElement> => {
+    fireEvent.click(
+      await screen.findByRole('button', { name: `Add a pool on ${name}` }),
+    )
+    return await screen.findByRole('dialog', { name: `Add a pool on ${name}` })
+  }
+
+  it('U15 offers Builder, Tester and Setup with what each does; NoMac has no Tester, and refuses one typed', async () => {
+    const add = held()
+    openCloud({ [`POST ${PATHS.pools}`]: add.reply })
+    const ocean = await addSheet('DigitalOcean')
+    assert.deepEqual(labelsShown(ocean), {
+      offered: ['Builder', 'Tester', 'Setup'],
+      on: ['Builder'],
+      other: '',
+    })
+    within(ocean).getByText(
+      'Builder takes builds. Tester serves test VMs. Setup runs setup stages.',
+    )
+    fireEvent.click(within(ocean).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    const mac = await addSheet('NoMac')
+    assert.deepEqual(labelsShown(mac), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder'],
+      other: '',
+    })
+    const refuses = 'NoMac Macs cannot serve test VMs.'
+    within(mac).getByText(
+      `Builder takes builds. Setup runs setup stages. ${refuses}`,
+    )
+    setLabels(mac, ['Builder'], 'big, tester')
+    await press(mac, 'Add pool')
+    const field = within(mac).getByLabelText(/^Other labels/)
+    const error = within(mac).getByRole('alert')
+    assert.match(text(error), new RegExp(refuses))
+    assert(revealOf(error).hasAttribute('data-open'))
+    assert.equal(field.getAttribute('aria-invalid'), 'true')
+    assert.equal(document.activeElement, field)
+    assert.equal(add.body(), undefined)
+    // Put right, the error collapses, and the pool is saved.
+    await collapses(
+      revealOf(error),
+      () => fireEvent.change(field, { target: { value: 'big' } }),
+      () => !error.isConnected,
+    )
+    await press(mac, 'Add pool')
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual((add.body() as { labels: string[] }).labels, [
+      'builder',
+      'big',
+    ])
+  })
+
+  it('U15 shows a stored pool’s labels by button and in the field, follows a name typed there, and sends them in their order', async () => {
+    const save = held()
+    openCloud({
+      [PATHS.pools]: [pool({ labels: ['big', 'builder'], machines: [] })],
+      [`PUT ${PATHS.pools}/linux-cloud`]: save.reply,
+    })
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Edit linux-cloud' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-cloud',
+    })
+    const shows = (on: string[], other: string): void => {
+      const { on: pressed, other: typed } = labelsShown(sheet)
+      assert.deepEqual([pressed, typed], [on, other])
+    }
+    shows(['Builder'], 'big')
+    const field = within(sheet).getByLabelText(/^Other labels/)
+    within(sheet).getByText('Separate them with commas, such as signing, gpu.')
+    const type = (value: string): void =>
+      void fireEvent.change(field, { target: { value } })
+    type('big, setup')
+    shows(['Builder', 'Setup'], 'big, setup')
+    // Off, its name leaves the field; what else is there stays.
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Setup' }))
+    shows(['Builder'], 'big')
+    // A blank, a repeat, another order: the same labels, so nothing to lose.
+    type(' big,, builder , big ')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit linux-cloud' }))
+    const again = await screen.findByRole('dialog', {
+      name: 'Edit linux-cloud',
+    })
+    setLabels(again, ['Tester', 'Builder'], 'gpu, setup,, big, gpu')
+    fireEvent.click(within(again).getByRole('button', { name: 'Cancel' }))
+    const asked = await screen.findByRole('alertdialog')
+    fireEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }))
+    // Setup is typed, so it is on.
+    if (!labelsShown(again).on.includes('Setup'))
+      fireEvent.click(within(again).getByRole('button', { name: 'Setup' }))
+    await press(again, 'Save')
+    await until(() => save.body() != null, 'the request')
+    assert.deepEqual((save.body() as { labels: string[] }).labels, [
+      'builder',
+      'tester',
+      'setup',
+      'gpu',
+      'big',
+    ])
+  })
+
+  it('U15 refuses a label that is not one, named under the field, and none at all, under the buttons', async () => {
+    const add = held()
+    openCloud({ [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await addSheet('DigitalOcean')
+    setLabels(sheet, [], '')
+    // The name is wrong too: the labels' error shows without taking the focus.
+    await press(sheet, 'Add pool')
+    const none = 'Choose or enter at least one.'
+    const reveal = say(sheet, none)
+    assert(reveal.hasAttribute('data-open'))
+    const builder = within(sheet).getByRole('button', { name: 'Builder' })
+    assert.notEqual(document.activeElement, builder)
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'linux-2' },
+    })
+    await press(sheet, 'Add pool')
+    assert.equal(document.activeElement, builder)
+    const group = within(sheet).getByRole('group', { name: 'Labels' })
+    assert.match(
+      group
+        .getAttribute('aria-describedby')!
+        .split(' ')
+        .map((id) => document.getElementById(id)?.textContent)
+        .join(' '),
+      /Setup runs setup stages\. .*Choose or enter at least one\./,
+    )
+    await collapses(
+      reveal,
+      () => fireEvent.click(builder),
+      () => within(sheet).queryByText(none) == null,
+    )
+    const field = within(sheet).getByLabelText(/^Other labels/)
+    fireEvent.change(field, { target: { value: 'big, Big Box' } })
+    await press(sheet, 'Add pool')
+    const bad =
+      'Big Box is not a label: lowercase letters, digits and dashes, up to 40.'
+    assert(say(sheet, bad).hasAttribute('data-open'))
+    assert.equal(document.activeElement, field)
+    assert.equal(add.body(), undefined)
+  })
+})
+
+describe('A stored pool’s labels', () => {
+  const NONE = 'Choose or enter at least one.'
+  const NOMAC = 'NoMac Macs cannot serve test VMs.'
+  const save = async (sheet: HTMLElement): Promise<void> => {
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await act(async () => await Promise.resolve())
+  }
+  /** Opens a stored pool's sheet; `sent` answers the labels of the save, once there is one. */
+  const edit = async (
+    stored: Pool,
+  ): Promise<{ sheet: HTMLElement; sent: () => string[] | undefined }> => {
+    const put = held()
+    openCloud({
+      [PATHS.pools]: [stored],
+      [`PUT ${PATHS.pools}/${stored.name}`]: put.reply,
+    })
+    const name = `Edit ${stored.name}`
+    fireEvent.click(await screen.findByRole('button', { name }))
+    return {
+      sheet: await screen.findByRole('dialog', { name }),
+      sent: () => (put.body() as { labels: string[] } | undefined)?.labels,
+    }
+  }
+
+  it('U15 saves a pool stored with none, and one of NoMac’s stored with tester, as they are', async () => {
+    const none = await edit(pool({ labels: [], machines: [] }))
+    await save(none.sheet)
+    await until(() => none.sent() != null, 'the pool with none')
+    assert.deepEqual(none.sent(), [])
+    cleanup()
+    const mac = await edit(
+      pool({
+        name: 'macos-cloud',
+        account: 'nomac',
+        provider: 'nomac',
+        labels: ['tester', 'builder'],
+        maxHoursPerNode: 8,
+        machines: [],
+      }),
+    )
+    await save(mac.sheet)
+    await until(() => mac.sent() != null, 'the NoMac pool')
+    assert.deepEqual(mac.sent(), ['builder', 'tester'])
+  })
+
+  it('U15 refuses the same once they are chosen in the sheet, until the stored ones are back', async () => {
+    const mac = await edit(
+      pool({
+        name: 'macos-cloud',
+        account: 'nomac',
+        provider: 'nomac',
+        labels: ['tester'],
+        maxHoursPerNode: 8,
+        machines: [],
+      }),
+    )
+    setLabels(mac.sheet, ['Builder'], 'tester')
+    await save(mac.sheet)
+    assert(
+      revealOf(within(mac.sheet).getByRole('alert')).matches('[data-open]'),
+    )
+    assert.match(text(within(mac.sheet).getByRole('alert')), new RegExp(NOMAC))
+    setLabels(mac.sheet, [], '')
+    await save(mac.sheet)
+    within(mac.sheet).getByText(NONE)
+    assert.equal(mac.sent(), undefined)
+    setLabels(mac.sheet, [], 'tester')
+    await until(
+      () => within(mac.sheet).queryByRole('alert') == null,
+      'the error gone',
+    )
+    await save(mac.sheet)
+    await until(() => mac.sent() != null, 'the request')
+    assert.deepEqual(mac.sent(), ['tester'])
+    cleanup()
+    // A browser pool has none of a build pool's to keep.
+    const browsers = await edit(
+      pool({
+        type: 'browsers',
+        labels: [],
+        browsers: counts({ generic: 1 }),
+        machines: [],
+      }),
+    )
+    fireEvent.click(
+      within(browsers.sheet).getAllByRole('button', {
+        name: 'Fewer browsers',
+      })[0]!,
+    )
+    setLabels(browsers.sheet, [], '')
+    await save(browsers.sheet)
+    within(browsers.sheet).getByText(NONE)
+    assert.equal(browsers.sent(), undefined)
+  })
+})
+
+describe('A pool’s retirement', () => {
+  const HOURS = 'Retire tester VM after hours up'
+  const IDLE = 'Retire tester VM after idle minutes'
+  const CPU = 'CPU below (%)'
+  const SENT = 'Outbound bandwidth below (kbps)'
+  const BUILDER_IDLE = 'Retire builder VM after idle minutes'
+  const BUILDER_HOURS = 'Retire builder VM after hours up'
+
+  const field = (sheet: HTMLElement, label: string): HTMLInputElement =>
+    within(sheet).getByLabelText<HTMLInputElement>(label)
+  const type = (sheet: HTMLElement, label: string, value: string): void =>
+    void fireEvent.change(field(sheet, label), { target: { value } })
+  /** What each tester field on screen holds, in its order. */
+  const shown = (sheet: HTMLElement): Record<string, string> =>
+    Object.fromEntries(
+      [HOURS, IDLE, CPU, SENT].flatMap((label) =>
+        within(sheet)
+          .queryAllByLabelText<HTMLInputElement>(label)
+          .map((input) => [label, input.value]),
+      ),
+    )
+  const DEFAULTS = { [HOURS]: '8', [IDLE]: '30', [CPU]: '0.5', [SENT]: '2' }
+  const toggle = (sheet: HTMLElement, label: string): void =>
+    void fireEvent.click(within(sheet).getByRole('button', { name: label }))
+  const edit = async (name: string): Promise<HTMLElement> => {
+    fireEvent.click(await screen.findByRole('button', { name: `Edit ${name}` }))
+    return await screen.findByRole('dialog', { name: `Edit ${name}` })
+  }
+  const save = async (sheet: HTMLElement): Promise<void> => {
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await act(async () => await Promise.resolve())
+  }
+
+  it('U13 Tester grows its four fields in and collapses them; a pool that is only a tester has no builder ones', async () => {
+    openCloud({ [PATHS.pools]: [pool({ labels: ['builder'], machines: [] })] })
+    const sheet = await edit('linux-cloud')
+    assert.equal(field(sheet, BUILDER_IDLE).value, '60')
+    assert.equal(field(sheet, BUILDER_HOURS).value, '24')
+    assert.deepEqual(shown(sheet), {})
+    toggle(sheet, 'Tester')
+    assert.deepEqual(shown(sheet), DEFAULTS)
+    const testers = revealOf(field(sheet, HOURS))
+    assert(testers.hasAttribute('data-open'))
+    // The idle fields are in a Reveal of their own, inside the testers' one.
+    assert.equal(revealOf(revealOf(field(sheet, IDLE)).parentElement!), testers)
+    assert.equal(field(sheet, CPU).inputMode, 'decimal')
+    for (const label of [HOURS, IDLE, SENT])
+      assert.equal(field(sheet, label).inputMode, 'numeric')
+    // Only a tester: the builders' fields collapse, and grow back for Setup.
+    await collapses(
+      revealOf(field(sheet, BUILDER_IDLE)),
+      () => toggle(sheet, 'Builder'),
+      () => within(sheet).queryByLabelText(BUILDER_IDLE) == null,
+    )
+    toggle(sheet, 'Setup')
+    assert(revealOf(field(sheet, BUILDER_HOURS)).hasAttribute('data-open'))
+    await collapses(
+      testers,
+      () => toggle(sheet, 'Tester'),
+      () => within(sheet).queryByLabelText(HOURS) == null,
+    )
+    assert.deepEqual(shown(sheet), {})
+  })
+
+  it('U13 checks each tester field, and saves the four for a tester pool; one that is only a tester sends its stored builder values', async () => {
+    const put = held()
+    openCloud({
+      [PATHS.pools]: [
+        pool({
+          labels: ['builder', 'tester'],
+          machines: [],
+          testerMaxHours: 12,
+          testerIdleMinutes: 45,
+          testerCpuPercent: 1.5,
+          testerSentKbps: 9,
+        }),
+      ],
+      [`PUT ${PATHS.pools}/linux-cloud`]: put.reply,
+    })
+    const sheet = await edit('linux-cloud')
+    assert.deepEqual(shown(sheet), {
+      [HOURS]: '12',
+      [IDLE]: '45',
+      [CPU]: '1.5',
+      [SENT]: '9',
+    })
+    const says = (label: string): string | undefined => {
+      const input = field(sheet, label)
+      return input.getAttribute('aria-invalid') === 'true'
+        ? (input.getAttribute('aria-describedby') ?? '')
+            .split(' ')
+            .map((id) => document.getElementById(id)?.textContent ?? '')
+            .join(' ')
+        : undefined
+    }
+    const whole = (range: string): string => `A whole number from ${range}.`
+    const cpu = 'A number from 0.1 to 100, with at most one decimal.'
+    for (const [label, value, error] of [
+      [HOURS, '0', whole('1 to 720')],
+      [HOURS, '0.5', whole('1 to 720')],
+      [HOURS, '721', whole('1 to 720')],
+      [IDLE, '9', whole('10 to 1440')],
+      [IDLE, '0.5', whole('10 to 1440')],
+      [IDLE, '1441', whole('10 to 1440')],
+      [CPU, '0', cpu],
+      [CPU, '0.55', cpu],
+      [CPU, '100.1', cpu],
+      [CPU, '', cpu],
+      [SENT, '1', whole('2 to 100000')],
+      [SENT, '0.5', whole('2 to 100000')],
+      [SENT, '100001', whole('2 to 100000')],
+    ] as const) {
+      const was = field(sheet, label).value
+      type(sheet, label, value)
+      await save(sheet)
+      assert(says(label)?.includes(error), `${label} ${value}: ${says(label)}`)
+      for (const other of [HOURS, IDLE, CPU, SENT])
+        if (other !== label) assert.equal(says(other), undefined, other)
+      type(sheet, label, was)
+    }
+    assert.equal(put.body(), undefined)
+    // What is left in a field that went is not checked or sent.
+    type(sheet, BUILDER_IDLE, 'soon')
+    toggle(sheet, 'Builder')
+    type(sheet, IDLE, '20')
+    type(sheet, CPU, '0.5')
+    await save(sheet)
+    await until(() => put.body() != null, 'the request')
+    const body = put.body() as Record<string, unknown>
+    assert.deepEqual(
+      [body.labels, body.ttlMinutes, body.maxHoursPerNode],
+      [['tester'], 60, 24],
+    )
+    assert.deepEqual(
+      [
+        body.testerMaxHours,
+        body.testerIdleMinutes,
+        body.testerCpuPercent,
+        body.testerSentKbps,
+      ],
+      [12, 20, 0.5, 9],
+    )
+  })
+
+  it('U13 sends no tester value once Tester is off, whatever was typed', async () => {
+    const put = held()
+    openCloud({
+      [PATHS.pools]: [
+        pool({
+          labels: ['builder', 'tester'],
+          machines: [],
+          testerMaxHours: 8,
+          testerIdleMinutes: 30,
+          testerCpuPercent: 0.5,
+          testerSentKbps: 2,
+        }),
+      ],
+      [`PUT ${PATHS.pools}/linux-cloud`]: put.reply,
+    })
+    const sheet = await edit('linux-cloud')
+    type(sheet, IDLE, 'never')
+    toggle(sheet, 'Tester')
+    await save(sheet)
+    await until(() => put.body() != null, 'the request')
+    assert.deepEqual(
+      Object.keys(put.body() as object).filter((key) =>
+        key.startsWith('tester'),
+      ),
+      [],
+    )
+  })
+
+  it('U13 a macOS image collapses all but the hours, which are all it sends', async () => {
+    const add = held()
+    openCloud({
+      [PATHS.vmHosts]: [macHost()],
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Add a pool on macmini' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on macmini',
+    })
+    type(sheet, 'Name', 'mac-tests')
+    toggle(sheet, 'Tester')
+    assert.deepEqual(shown(sheet), DEFAULTS)
+    type(sheet, IDLE, 'never')
+    await collapses(
+      revealOf(field(sheet, IDLE)),
+      () =>
+        void fireEvent.change(
+          within(sheet).getByRole('combobox', { name: 'Base image' }),
+          { target: { value: 'macos-tahoe-base' } },
+        ),
+      () => within(sheet).queryByLabelText(IDLE) == null,
+    )
+    assert.deepEqual(shown(sheet), { [HOURS]: '8' })
+    type(sheet, HOURS, '6')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual(
+      Object.entries(add.body() as object).filter(([key]) =>
+        key.startsWith('tester'),
+      ),
+      [['testerMaxHours', 6]],
+    )
+  })
+
+  it('U13 the row says when builders and testers retire, each for a pool that has them', () => {
+    const tester = {
+      testerMaxHours: 8,
+      testerIdleMinutes: 30,
+      testerCpuPercent: 0.5,
+      testerSentKbps: 2,
+    }
+    const builders = 'retire builders after 60 idle minutes or 24 hours'
+    const testers = 'retire testers after 30 idle minutes or 8 hours'
+    for (const [fields, line] of [
+      [{ labels: ['builder'] }, builders],
+      [{ labels: ['big'] }, builders],
+      [{ labels: ['tester', 'big'], ...tester }, testers],
+      [
+        { labels: ['builder', 'tester'], ...tester },
+        `${builders} · ${testers}`,
+      ],
+      [{ labels: ['tester', 'setup'], ...tester }, `${builders} · ${testers}`],
+      [
+        { labels: ['tester'], testerMaxHours: 8 },
+        'retire testers after 8 hours',
+      ],
+      [
+        { labels: ['tester'], testerMaxHours: 1, testerIdleMinutes: 10 },
+        'retire testers after 10 idle minutes or 1 hour',
+      ],
+      // The label does nothing on NoMac.
+      [{ labels: ['tester'], provider: 'nomac' }, builders],
+      [
+        { labels: [], browsers: counts({ generic: 1 }) },
+        'retire after 60 idle minutes or 24 hours',
+      ],
+    ] as Array<[Partial<Pool>, string]>)
+      assert.equal(retirement(pool(fields)), line)
+  })
+
+  it('U13 the retirement line swaps when what it says changes, and not with a machine count', async () => {
+    const saved = poolsPoll.ms
+    poolsPoll.ms = 30
+    try {
+      const tester = (fields: Partial<Pool>): Pool =>
+        pool({
+          labels: ['tester'],
+          machines: [],
+          testMachines: 0,
+          testerMaxHours: 8,
+          testerIdleMinutes: 30,
+          ...fields,
+        })
+      const app = openCloud({ [PATHS.pools]: [tester({})] })
+      const card = await poolsCard()
+      await within(card).findByText('linux-cloud')
+      const line = (minutes: number): HTMLElement =>
+        sub(
+          row(card, 'linux-cloud'),
+          `retire testers after ${minutes} idle minutes or 8 hours`,
+        )
+      const first = line(30)
+      assert(first.matches('.m-resize > .m-swap'))
+      app.node.set(PATHS.pools, [tester({ testMachines: 1 })])
+      await until(
+        () => text(row(card, 'linux-cloud')).includes('and 1 test'),
+        'the count',
+      )
+      assert.equal(line(30), first, 'the same line')
+      app.node.set(PATHS.pools, [tester({ testerIdleMinutes: 20 })])
+      await until(() => !first.isConnected, 'the new line')
+      assert(line(20).matches('.m-resize > .m-swap'))
+    } finally {
+      poolsPoll.ms = saved
+    }
+  })
+})
+
+describe('A permanent cloud node’s labels', () => {
+  it('U15 offers Builder and Setup, takes a label of another form or none, and asks before losing a real change only', async () => {
+    const create = held()
+    openNodes({ [`POST ${PATHS.cloudNodes}`]: create.reply })
+    const open = async (): Promise<HTMLElement> => {
+      fireEvent.click(
+        await within(await cloudCard()).findByRole('button', {
+          name: 'Create a node on DigitalOcean',
+        }),
+      )
+      return await screen.findByRole('dialog', {
+        name: 'Create a node on DigitalOcean',
+      })
+    }
+    let sheet = await open()
+    assert.deepEqual(labelsShown(sheet), {
+      offered: ['Builder', 'Setup'],
+      on: ['Builder'],
+      other: '',
+    })
+    // The same label another way is no change.
+    setLabels(sheet, ['Builder'], 'builder')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed, unasked')
+    sheet = await open()
+    setLabels(sheet, [], '')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
+    const asked = await screen.findByRole('alertdialog')
+    fireEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }))
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'linux-2' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Create node' }))
+    await until(() => create.body() != null, 'the request')
+    assert.deepEqual((create.body() as { labels: string[] }).labels, [])
   })
 })

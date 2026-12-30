@@ -4,7 +4,7 @@
 // change above its fields (a host has only its name); and Pair a node, the
 // how-to and its fields in a sheet.
 import { asUnknown } from 'cleaners'
-import { useState, type FormEvent, type JSX } from 'react'
+import { memo, useId, useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
   asPairAnswer,
@@ -30,21 +30,27 @@ import { Alert } from '../../../ui/Alert.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { StepperInput, TextInput } from '../../../ui/Field.js'
-import { Reveal, Resize } from '../../../ui/Grow.js'
+import { Resize, Reveal, showsEmpty, useLeaving } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import type { IconName } from '../../../ui/icons.js'
 import { Sheet } from '../../../ui/Sheet.js'
-import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import {
   CardError,
   CardLoading,
   ConditionerInstallStepBody,
   InstallStepBody,
-  listOf,
+  labelledAs,
+  labelsOf,
+  LabelsInput,
+  sameForm,
+  sameLabels,
+  type Labelled,
   NODE_TYPE,
+  readState,
   RevealedSubmitError,
-  SubmitError,
+  StatePill,
+  SwapText,
   useSubmit,
   type Release,
 } from './parts.js'
@@ -206,18 +212,23 @@ function Running({ stage }: { stage: string }): JSX.Element {
   )
 }
 
-/** One paired node. */
-export function NodeCard({
+/** One paired node, drawn again only when its read answers. */
+const NodeCard = memo(function NodeCard({
   node,
   onEdit,
 }: {
   node: Node
   /** A manager's Edit; none hides it. */
-  onEdit?: (() => void) | undefined
+  onEdit: ((node: Node) => void) | undefined
 }): JSX.Element {
   const facts = nodeFacts(node)
   const xcodes = (node.inventory?.xcodes ?? []).map((xcode) => xcode.version)
   const tools = nodeTools(node.inventory?.tools ?? {})
+  const now =
+    node.stage == null
+      ? node.status.charAt(0).toUpperCase() + node.status.slice(1)
+      : `Running ${node.stage}`
+  const checklist = useLeaving(node.checklist, (item) => item.id ?? item.title)
   const titleId = `node-${node.id}`
   return (
     <article
@@ -225,17 +236,26 @@ export function NodeCard({
       aria-labelledby={titleId}
       data-node={node.name}
     >
-      <header className="m-card__header m-nodes__nodehead">
+      <header className="m-card__header m-nodes__nodehead m-nodes__statushead">
         <span className="m-glyphbox">
           <Icon name={nodeIcon(node)} />
         </span>
         <div className="m-list__main">
-          <h2 className="m-t-title3 m-t-mono m-wrap-any" id={titleId}>
-            {node.name}
-          </h2>
-          <span className="m-t-mono-sm m-secondary">{nodeSummary(node)}</span>
+          <Resize>
+            <h2
+              key={node.name}
+              className="m-t-title3 m-t-mono m-wrap-any m-arrive"
+              id={titleId}
+            >
+              {node.name}
+            </h2>
+          </Resize>
+          <SwapText
+            text={nodeSummary(node)}
+            className="m-t-mono-sm m-secondary"
+          />
         </div>
-        <StatusPill status={node.status} />
+        <StatePill status={node.status} />
         {onEdit != null && (
           <Button
             variant="secondary"
@@ -243,57 +263,78 @@ export function NodeCard({
             icon="edit"
             aria-haspopup="dialog"
             aria-label={`Edit ${node.name}`}
-            onClick={onEdit}
+            onClick={() => onEdit(node)}
           >
             Edit
           </Button>
         )}
       </header>
       <div className="m-card__body m-stack">
-        <dl className="m-kv">
-          <dt>Now</dt>
-          <dd>
-            {node.stage == null ? (
-              node.status.charAt(0).toUpperCase() + node.status.slice(1)
-            ) : (
-              <Running stage={node.stage} />
-            )}
-            {facts.map((fact) => ` · ${fact}`).join('')}
-          </dd>
-          {xcodes.length > 0 && (
-            <>
-              <dt>Xcode</dt>
-              <dd className="m-t-mono-sm">{xcodes.join(', ')}</dd>
-            </>
-          )}
-          {tools !== '' && (
-            <>
-              <dt>Tools</dt>
-              <dd className="m-t-mono-sm">{tools}</dd>
-            </>
-          )}
-        </dl>
-        {node.checklist.length > 0 && (
-          <div>
-            <h3 className="m-t-eyebrow m-nodes__eyebrow">Checklist</h3>
-            <ul className="m-checklist">
-              {node.checklist.map((item, n) => (
-                <li key={item.id ?? n}>
-                  <Icon
-                    name={item.done ? 'check_circle' : 'warning'}
-                    className={item.done ? 'done' : 'todo'}
-                    label={item.done ? 'Done' : 'To do'}
-                  />
-                  <span>{item.title}</span>
-                </li>
-              ))}
-            </ul>
+        {/* Keyed by its rows: one more cross-fades in while the height eases. */}
+        <Resize>
+          <div
+            className="m-swap"
+            key={`${xcodes.length > 0 ? 'xcode' : ''} ${tools !== '' ? 'tools' : ''}`}
+          >
+            <dl className="m-kv">
+              <dt>Now</dt>
+              <dd>
+                <SwapText text={[now, ...facts].join(' · ')}>
+                  {node.stage == null ? now : <Running stage={node.stage} />}
+                  {facts.map((fact) => ` · ${fact}`).join('')}
+                </SwapText>
+              </dd>
+              {xcodes.length > 0 && (
+                <>
+                  <dt>Xcode</dt>
+                  <dd className="m-t-mono-sm">
+                    <SwapText text={xcodes.join(', ')} />
+                  </dd>
+                </>
+              )}
+              {tools !== '' && (
+                <>
+                  <dt>Tools</dt>
+                  <dd className="m-t-mono-sm">
+                    <SwapText text={tools} />
+                  </dd>
+                </>
+              )}
+            </dl>
           </div>
-        )}
+        </Resize>
+        <Reveal
+          open={node.checklist.length > 0}
+          // The list settled closed: the items that left with it are gone.
+          onClosed={() => {
+            for (const row of checklist) if (!row.present) row.onClosed()
+          }}
+        >
+          <h3 className="m-t-eyebrow m-nodes__checktitle">Checklist</h3>
+          <ul className="m-checklist m-nodes__checklist">
+            {checklist.map(({ key, item, present, onClosed }) => (
+              <li key={key}>
+                <Reveal open={present} onClosed={onClosed}>
+                  <div className="m-nodes__check">
+                    <Resize axis="width">
+                      <Icon
+                        key={item.done ? 'done' : 'todo'}
+                        name={item.done ? 'check_circle' : 'warning'}
+                        className={`m-arrive ${item.done ? 'done' : 'todo'}`}
+                        label={item.done ? 'Done' : 'To do'}
+                      />
+                    </Resize>
+                    <span>{item.title}</span>
+                  </div>
+                </Reveal>
+              </li>
+            ))}
+          </ul>
+        </Reveal>
       </div>
     </article>
   )
-}
+})
 
 /** Edit a node: its name; a worker's type, labels and slots too; or remove it. Its kind, platform and address show above, read-only. */
 export function EditNodeSheet({
@@ -307,6 +348,7 @@ export function EditNodeSheet({
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
+  const labelsId = `${useId()}-labels`
   const submit = useSubmit()
   const remove = useSubmit()
   const [removing, setRemoving] = useState(false)
@@ -314,9 +356,15 @@ export function EditNodeSheet({
     for: string | undefined
     name: string
     type: string
-    labels: string
+    labelled: Labelled
     slots: number
-  }>({ for: undefined, name: '', type: '', labels: '', slots: 1 })
+  }>({
+    for: undefined,
+    name: '',
+    type: '',
+    labelled: { on: [], other: '' },
+    slots: 1,
+  })
   const [errors, setErrors] = useState<{ name?: string; type?: string }>({})
   // A node opened anew starts from what it has.
   if (node != null && form.for !== node.fingerprint) {
@@ -324,7 +372,7 @@ export function EditNodeSheet({
       for: node.fingerprint,
       name: node.name,
       type: node.type,
-      labels: node.labels.join(', '),
+      labelled: labelledAs(node.labels, 'node'),
       slots: node.slots,
     })
     setErrors({})
@@ -337,7 +385,7 @@ export function EditNodeSheet({
     form.for === node.fingerprint &&
     (form.name !== node.name ||
       form.type !== node.type ||
-      form.labels !== node.labels.join(', ') ||
+      !sameLabels(labelsOf(form.labelled), node.labels) ||
       form.slots !== node.slots)
   const close = (): void => {
     setForm((was) => ({ ...was, for: undefined }))
@@ -361,7 +409,7 @@ export function EditNodeSheet({
       ? {
           name,
           type: form.type,
-          labels: listOf(form.labels),
+          labels: labelsOf(form.labelled),
           slots: form.slots,
         }
       : { name }
@@ -410,7 +458,6 @@ export function EditNodeSheet({
         </>
       )}
     >
-      <SubmitError submit={remove} />
       <Alert
         open={removing}
         title={`Remove the node ${node?.name ?? ''}?`}
@@ -441,6 +488,7 @@ export function EditNodeSheet({
         className="m-stack"
         onSubmit={(e) => void save(e)}
       >
+        <RevealedSubmitError submit={remove} />
         {node != null && <NodeAbout node={node} />}
         <TextInput
           label="Name"
@@ -465,15 +513,11 @@ export function EditNodeSheet({
               help="The type a Masonfile selects it by."
               error={errors.type}
             />
-            <TextInput
-              label="Labels"
-              optional
-              value={form.labels}
-              onChange={(labels) => setForm({ ...form, labels })}
-              mono
-              verbatim
-              autoComplete="off"
-              help={`Comma-separated, for stages that ask for them. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
+            <LabelsInput
+              id={labelsId}
+              kind="node"
+              value={form.labelled}
+              onChange={(labelled) => setForm({ ...form, labelled })}
             />
             <StepperInput
               label="Slots"
@@ -486,7 +530,7 @@ export function EditNodeSheet({
             />
           </>
         )}
-        <SubmitError submit={submit} />
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )
@@ -524,13 +568,14 @@ export function PairNodeSheet({
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
+  const labelsId = `${useId()}-labels`
   const submit = useSubmit()
   // A worker paired as shown is on-prem and builds and runs setup.
   const blank = {
     address: '',
     key: '',
     type: ON_PREM_TYPE,
-    labels: PAIRED_LABELS.join(', '),
+    labelled: labelledAs(PAIRED_LABELS, 'node'),
     bridges: '',
   }
   const [form, setForm] = useState(blank)
@@ -539,7 +584,9 @@ export function PairNodeSheet({
     key?: string
     type?: string
   }>({})
-  const dirty = JSON.stringify(form) !== JSON.stringify(blank)
+  const labels = labelsOf(form.labelled)
+  const relabelled = !sameLabels(labels, PAIRED_LABELS)
+  const dirty = !sameForm(form, blank)
   const conditioner = isConditionerKey(form.key)
   const close = (): void => {
     setForm(blank)
@@ -569,14 +616,13 @@ export function PairNodeSheet({
     // A conditioner pairs with its address and key only. A node sends a
     // type or labels only when they differ from the defaults the master
     // gives a worker, so a host still pairs with the fields left as shown.
-    const labels = listOf(form.labels)
     const body: NodePairing = conditioner
       ? { address: conditionerAddress(form.address), key: form.key.trim() }
       : {
           address: form.address.trim(),
           key: form.key.trim(),
           ...(form.type === ON_PREM_TYPE ? {} : { type: form.type }),
-          ...(labels.join(',') === PAIRED_LABELS.join(',') ? {} : { labels }),
+          ...(relabelled ? { labels } : {}),
         }
     let name: string | undefined
     if (
@@ -693,15 +739,11 @@ export function PairNodeSheet({
                     help="The type a Masonfile selects it by."
                     error={errors.type}
                   />
-                  <TextInput
-                    label="Labels"
-                    optional
-                    value={form.labels}
-                    onChange={(labels) => setForm({ ...form, labels })}
-                    mono
-                    verbatim
-                    autoComplete="off"
-                    help={`Comma-separated. A node labelled ${BUILDER_LABEL} takes builds; one labelled ${SETUP_LABEL} runs setup.`}
+                  <LabelsInput
+                    id={labelsId}
+                    kind="node"
+                    value={form.labelled}
+                    onChange={(labelled) => setForm({ ...form, labelled })}
                   />
                 </div>
               </Reveal>
@@ -726,53 +768,78 @@ export function NodeList({
   onPair: () => void
   onEdit: (node: Node) => void
 }): JSX.Element {
-  if (read.data == null)
-    return (
-      <section className="m-card" aria-label="Nodes">
-        {read.error != null ? (
-          <CardError
-            what="The nodes"
-            message={read.error.message}
-            retry={read.reload}
+  const state = readState(read)
+  return (
+    <Resize>
+      <div key={state} className="m-swap m-stack m-stack--lg">
+        {state === 'read' ? (
+          <NodeCards
+            nodes={read.data ?? []}
+            canChange={canChange}
+            onPair={onPair}
+            onEdit={onEdit}
           />
         ) : (
-          <CardLoading label="Loading the nodes" />
+          <section className="m-card" aria-label="Nodes">
+            {state === 'failed' ? (
+              <CardError
+                what="The nodes"
+                message={read.error?.message ?? ''}
+                retry={read.reload}
+              />
+            ) : (
+              <CardLoading label="Loading the nodes" />
+            )}
+          </section>
         )}
-      </section>
-    )
-  if (read.data.length === 0)
-    return (
-      <section className="m-card" aria-label="Nodes">
-        <EmptyState
-          icon="dns"
-          title="No nodes are paired."
-          actions={
-            canChange && (
-              <Button
-                variant="primary"
-                size="sm"
-                icon="lan"
-                aria-haspopup="dialog"
-                onClick={onPair}
-              >
-                Pair a node
-              </Button>
-            )
-          }
-        >
-          Install Mason as a worker on a Mac or Linux machine, then pair it
-          here.
-        </EmptyState>
-      </section>
-    )
+      </div>
+    </Resize>
+  )
+}
+
+/** The paired nodes' cards, each growing in as it is paired, or how to pair the first. */
+function NodeCards({
+  nodes,
+  canChange,
+  onPair,
+  onEdit,
+}: {
+  nodes: Node[]
+  canChange: boolean
+  onPair: () => void
+  onEdit: (node: Node) => void
+}): JSX.Element {
+  const cards = useLeaving(nodes, (node) => node.fingerprint)
   return (
     <>
-      {read.data.map((node) => (
-        <NodeCard
-          key={node.fingerprint}
-          node={node}
-          onEdit={canChange ? (): void => onEdit(node) : undefined}
-        />
+      <Reveal open={showsEmpty(cards, nodes.length)} unclipped>
+        <section className="m-card" aria-label="Nodes">
+          <EmptyState
+            icon="dns"
+            title="No nodes are paired."
+            actions={
+              canChange && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="lan"
+                  aria-haspopup="dialog"
+                  onClick={onPair}
+                >
+                  Pair a node
+                </Button>
+              )
+            }
+          >
+            Install Mason as a worker on a Mac or Linux machine, then pair it
+            here.
+          </EmptyState>
+        </section>
+      </Reveal>
+      {cards.map(({ key, item, present, onClosed }) => (
+        <Reveal key={key} open={present} onClosed={onClosed} unclipped>
+          <NodeCard node={item} onEdit={canChange ? onEdit : undefined} />
+        </Reveal>
       ))}
     </>
   )

@@ -80,9 +80,89 @@ import {
   type ChargedRow,
   type SpendSource,
 } from '../machines/spend.js'
+import { TESTER_SETTINGS } from './testerLimits.js'
+
+/**
+ * When a tester pool's test machines are retired. A pool that serves none
+ * has none of them, and one of macOS machines, which have no monitor, only
+ * the hours.
+ */
+export interface TesterSettings {
+  /** Idle for this long: no SSH traffic, and both limits below held. */
+  testerIdleMinutes?: number
+  /** Up for this long, used or not. */
+  testerMaxHours?: number
+  /** Idle is an average CPU below this, in percent of the whole machine. */
+  testerCpuPercent?: number
+  /** Idle is sending less than this, in kilobits a second. */
+  testerSentKbps?: number
+}
+
+const TESTER_FIELDS = Object.keys(TESTER_SETTINGS) as Array<
+  keyof TesterSettings
+>
+
+/** The defaults, which also judge a machine that no pool sets limits for. */
+export const TESTER_DEFAULTS = Object.fromEntries(
+  TESTER_FIELDS.map((field) => [field, TESTER_SETTINGS[field].fallback]),
+) as Required<TesterSettings>
+
+/**
+ * A pool's tester settings, each left out at its default, so one stored
+ * before they existed has them; undefined for a pool that serves no test
+ * machines.
+ */
+export function testerSettings(pool: PoolSetting): TesterSettings | undefined {
+  if (!servesTests(pool)) return undefined
+  const fields: Array<keyof TesterSettings> = poolMakesMacs(pool)
+    ? ['testerMaxHours']
+    : TESTER_FIELDS
+  return Object.fromEntries(
+    fields.map((field) => [field, pool[field] ?? TESTER_DEFAULTS[field]]),
+  )
+}
+
+/** A checked pool with its tester settings: the body's, else the stored ones, else the defaults. */
+function withTesterSettings(
+  pool: PoolSetting,
+  input: Record<string, unknown>,
+  stored: PoolSetting | undefined,
+): PoolSetting {
+  const out = { ...pool }
+  for (const field of TESTER_FIELDS) delete out[field]
+  const settings = testerSettings(out)
+  for (const field of TESTER_FIELDS) {
+    const given = input[field]
+    if (given == null) continue
+    if (settings == null)
+      throw new Error(`pool.${field} is for a pool labelled tester`)
+    if (settings[field] == null)
+      throw new Error(
+        `a macOS pool's test machines have no monitor; ${field} does not apply`,
+      )
+    const { min, max } = TESTER_SETTINGS[field]
+    const tenths = 'tenths' in TESTER_SETTINGS[field]
+    if (
+      typeof given !== 'number' ||
+      !(given >= min && given <= max) ||
+      (tenths
+        ? Number(given.toFixed(1)) !== given
+        : !Number.isSafeInteger(given))
+    )
+      throw new Error(
+        `pool.${field} is a ${tenths ? 'number' : 'whole number'} from ${min} to ${max}${tenths ? ', with at most one decimal' : ''}`,
+      )
+    settings[field] = given
+  }
+  if (settings == null) return out
+  for (const field of TESTER_FIELDS)
+    if (settings[field] != null && input[field] == null)
+      settings[field] = stored?.[field] ?? settings[field]
+  return { ...out, ...settings }
+}
 
 /** One pool: machines of one node type, made on demand and reused like in-house computers. */
-export interface PoolSetting {
+export interface PoolSetting extends TesterSettings {
   name: string
   /** The node type its machines serve. */
   type: string
@@ -272,7 +352,7 @@ function proxmoxPool(
 ): PoolSetting {
   if (!facts.setUp)
     throw new Error(
-      `${hostName} is not set up for Mason yet: run Set up Proxmox in Add a pool on ${hostName}, on the Nodes page, first`,
+      `${hostName} is not set up for Mason yet: run Set up Proxmox in Add a pool on ${hostName}, on the Cloud page, first`,
     )
   const image = text('image', /^\d{1,9}$/)
   const offer = facts.images.find((entry) => entry.id === image)
@@ -395,6 +475,20 @@ function keptHostPool(
 }
 
 function asPool(
+  value: unknown,
+  accounts: CloudAccount[],
+  hosts?: VmHostLookup,
+  stored?: PoolSetting,
+): PoolSetting {
+  return withTesterSettings(
+    poolShape(value, accounts, hosts, stored),
+    (value ?? {}) as Record<string, unknown>,
+    stored,
+  )
+}
+
+/** A pool body, checked, but for its tester settings. */
+function poolShape(
   value: unknown,
   accounts: CloudAccount[],
   hosts?: VmHostLookup,
@@ -589,7 +683,7 @@ function hostPool(
     return proxmoxPool(host.name, facts, fingerprint, labels, text, count)
   if (facts.tartVersion == null)
     throw new Error(
-      `${host.name} has no Tart yet: install it from Add a pool on ${host.name}, on the Nodes page, first`,
+      `${host.name} has no Tart yet: install it from Add a pool on ${host.name}, on the Cloud page, first`,
     )
   const image = text('image', /^[a-z0-9][a-z0-9-]{0,59}$/)
   const offer = facts.images.find((entry) => entry.id === image)
@@ -1408,6 +1502,16 @@ export class Pools {
   }
   pool(name: string): PoolSetting | undefined {
     return this.pools().find((pool) => pool.name === name)
+  }
+
+  /** The tester pools' retirement settings, by pool name, in one read of the setting. */
+  testerRetirement(): Map<string, TesterSettings> {
+    return new Map(
+      this.pools().flatMap((pool) => {
+        const settings = testerSettings(pool)
+        return settings == null ? [] : [[pool.name, settings]]
+      }),
+    )
   }
 
   /** The pools labelled `tester`, as test machines are made in them. */
@@ -4164,6 +4268,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       const priceHourly = this.priceOf(pool)
       return {
         ...pool,
+        ...testerSettings(pool),
         ...(priceHourly == null ? {} : { priceHourly }),
         ...(browserProbe == null ? {} : { browserProbe }),
         testMachines: count(pool.name).tests,

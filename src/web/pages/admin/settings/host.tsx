@@ -275,9 +275,9 @@ export function BudgetCard(): JSX.Element {
         {(cloud) => (
           <div className="m-card__body m-stack">
             <p className="m-t-callout m-secondary">
-              Pools are edited on the <Link to="/nodes">Nodes</Link> page and
-              cloud accounts on the <Link to="/cloud">Cloud</Link> page; Device
-              Farm’s phones count too.
+              Pools and cloud accounts are edited on the{' '}
+              <Link to="/cloud">Cloud</Link> page; Device Farm’s phones count
+              too.
             </p>
             <BudgetForm
               budget={cloud.monthlyBudget}

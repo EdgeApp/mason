@@ -36,9 +36,9 @@ describe('Navigation per node and role', () => {
         'Build:Artifacts',
         'Distribute:Install apps',
         'Distribute:Devices',
-        'Cluster:Test devices',
-        'Cluster:Nodes',
         'Cluster:Cloud',
+        'Cluster:Nodes',
+        'Cluster:Test devices',
         'Cluster:Logs',
         'Admin:People',
         'Admin:Groups',
@@ -86,7 +86,7 @@ describe('Navigation per node and role', () => {
       items: readonly { section: string; label: string }[],
     ): string[] =>
       items.filter((e) => e.section === 'Cluster').map((e) => e.label)
-    assert.deepEqual(cluster(NAV), ['Test devices', 'Nodes', 'Cloud', 'Logs'])
+    assert.deepEqual(cluster(NAV), ['Cloud', 'Nodes', 'Test devices', 'Logs'])
     const logs = navItem('logs')!
     assert.deepEqual(
       [logs.href, logs.permission, logs.least, logs.masterOnly, logs.icon],
@@ -128,9 +128,9 @@ describe('Navigation per node and role', () => {
       [
         'Artifacts',
         'Devices',
-        'Test devices',
-        'Nodes',
         'Cloud',
+        'Nodes',
+        'Test devices',
         'Logs',
         'People',
         'Groups',
@@ -160,7 +160,7 @@ describe('Navigation per node and role', () => {
     assert.deepEqual(three.more, [])
     // Without Projects or Install apps, the first two, and More the rest.
     const admin2 = tabBar(NAV.slice(5))
-    assert.deepEqual(shorts(admin2.tabs), ['Nodes', 'Cloud'])
+    assert.deepEqual(shorts(admin2.tabs), ['Nodes', 'Test'])
     assert.deepEqual(shorts(admin2.more), [
       'Logs',
       'People',

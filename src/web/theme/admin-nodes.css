@@ -16,8 +16,12 @@
   align-items: flex-start;
   flex-wrap: wrap;
 }
-.m-nodes__eyebrow {
-  margin: 0 0 var(--m-space-3);
+/* On a narrow page the name fills the first line, so the status under it
+   keeps its place as its words, and so its width, change. */
+@container main (max-width: 37.49rem) {
+  .m-card__header.m-nodes__statushead > .m-list__main {
+    flex-basis: calc(100% - 2.5rem - var(--m-space-4));
+  }
 }
 .m-nodes__row {
   align-items: flex-start;
@@ -43,9 +47,6 @@
 .m-nodes__choice {
   gap: var(--m-space-3);
   text-align: left;
-}
-.m-nodes__storage {
-  border-top: 1px solid var(--m-border-subtle);
 }
 .m-nodes__steps {
   list-style: none;
@@ -78,23 +79,48 @@
 .m-nodes__machines--reveal > li > .m-grow > .m-grow__clip > .m-grow__pad {
   padding-top: var(--m-space-2);
 }
+/* A host's public addresses: the line above already spaces the first. */
+.m-nodes__machines--reveal.m-nodes__flush {
+  margin-top: calc(-1 * var(--m-space-2));
+}
+/* A node's checklist and a conditioner's test networks, whose items grow in
+   and out: each one's space, and the title's, sits inside its Reveal. */
+.m-nodes__checktitle {
+  margin: 0;
+}
+.m-nodes__checklist {
+  gap: 0;
+}
+.m-nodes__checklist li {
+  display: block;
+}
+.m-nodes__check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--m-space-3);
+  padding-top: var(--m-space-2);
+}
+/* A card's rows in Reveals, ruled between: the rule goes with its row. */
+.m-nodes__rows > li + li .m-list__row {
+  border-top: 1px solid var(--m-border-subtle);
+}
 /* A browser pool sheet's total, in its own swap above the probe line's: no
    bottom margin, so the two are a gap and one margin apart, as the node
    editor's callout lines are. */
 .m-nodes__total {
   margin-bottom: 0;
 }
-/* The Cloud pools card's sections, one per provider: its heading, its pools
-   without rules between them, and its spend. */
-.m-nodes__provider {
+/* A Cloud page card's Pools part: its heading, and its pools without rules
+   between them. */
+.m-nodes__part {
   border-top: 1px solid var(--m-border-subtle);
   padding-bottom: var(--m-space-3);
 }
-.m-nodes__providername {
-  flex: 1 1 12rem;
+.m-nodes__parttitle {
+  flex: 1;
 }
-.m-nodes__pools {
-  padding-top: var(--m-space-2);
+.m-nodes__part > .m-card__header {
+  padding-bottom: var(--m-space-2);
 }
 .m-nodes__pools .m-list__row {
   border-top: 0;
@@ -103,6 +129,10 @@
 .m-nodes__spendpad {
   margin: 0;
   padding: var(--m-space-3) var(--m-space-6);
+}
+.m-nodes__spendpad {
+  padding-top: 0;
+  padding-bottom: var(--m-space-5);
 }
 .m-nodes__free,
 .m-nodes__spend {

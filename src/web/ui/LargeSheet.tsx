@@ -13,6 +13,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
+import { cx } from './cx.js'
 import { Sheet } from './Sheet.js'
 
 export interface LargeSheetProps {
@@ -59,8 +60,8 @@ export function FormSection({
 }: {
   legend: ReactNode
   children: ReactNode
-  /** Lay the fields out in the section's responsive grid (default). */
-  grid?: boolean
+  /** Lay the fields out in the section's responsive grid (default); `rows` when a `Reveal` stands among them. */
+  grid?: boolean | 'rows'
   /** The legend as a headline: for a sheet whose groups are its only headings. */
   headline?: boolean
 }): JSX.Element {
@@ -69,7 +70,18 @@ export function FormSection({
       <legend className={headline ? 'm-t-headline' : 'm-t-eyebrow'}>
         {legend}
       </legend>
-      {grid ? <div className="m-formsection__grid">{children}</div> : children}
+      {grid === false ? (
+        children
+      ) : (
+        <div
+          className={cx(
+            'm-formsection__grid',
+            grid === 'rows' && 'm-formsection__grid--rows',
+          )}
+        >
+          {children}
+        </div>
+      )}
     </fieldset>
   )
 }

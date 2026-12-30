@@ -1437,6 +1437,36 @@ describe('The test-machine routes', function () {
       assert.equal(shown.json.priceHourly, 0.0625)
     })
 
+    it('U5 shows each machine’s reading on show and list: absent before the first and after the destroy', async () => {
+      const master = c.master.master!
+      const made = await api('POST', '/api/v2/test-machines', create)
+      const id = made.json.id as string
+      await until(id, 'ready')
+      const read = async (): Promise<Json[]> => [
+        (await api('GET', `/api/v2/test-machines/${id}`)).json,
+        (await api('GET', LIVE)).json.find((entry: Json) => entry.id === id),
+      ]
+      for (const answer of await read())
+        assert.equal('monitor' in answer || 'monitorError' in answer, false)
+      await master.monitors.tick()
+      await master.monitors.tick()
+      for (const answer of await read()) {
+        assert.equal(answer.monitor.memoryTotalBytes, 2_000_000_000)
+        assert.equal('cpuPercent' in answer.monitor, false)
+        assert.equal('monitorError' in answer, false)
+      }
+      machine.monitor.answer = 'x'.repeat(5000)
+      await master.monitors.tick()
+      machine.monitor.answer = undefined
+      for (const answer of await read()) {
+        assert.equal(answer.monitorError, 'the monitor’s answer is over 4 KB')
+        assert.equal(answer.monitor.memoryTotalBytes, 2_000_000_000)
+      }
+      await api('DELETE', `/api/v2/test-machines/${id}`)
+      const gone = await until(id, 'destroyed')
+      assert.equal('monitor' in gone || 'monitorError' in gone, false)
+    })
+
     it('takes as many queries for 40 machines as for one, and reads none of 15,000 destroyed', () => {
       const master = c.master.master!
       const { db } = master.database

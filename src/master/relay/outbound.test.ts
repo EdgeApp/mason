@@ -321,6 +321,13 @@ describe('The outbound reach', function () {
       ssh!.end()
       await closed
     }
+    // The master's own visits have no other link to take.
+    const visit = await rig1.r.machines.run(id, 'echo up', {
+      as: 'background',
+      timeoutMs: 10_000,
+      giveUpMs: 10_000,
+    })
+    assert.equal(visit !== 'gave-up' && visit.stdout, 'up\n')
     assert.equal(linkClosed, false)
     assert.equal(rig1.r.reaches.connected(id), true)
     // One onward SSH connection served them all.

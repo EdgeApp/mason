@@ -222,10 +222,14 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
   ),
   destination(
     'nodes',
-    'The workers and the host, their checks and pools.',
+    'The computers connected to this master, and the host.',
     NodesPage,
   ),
-  destination('cloud', 'Cloud accounts and their checks.', CloudPage),
+  destination(
+    'cloud',
+    'The accounts Mason runs machines in, the pools it makes in each, and what they cost.',
+    CloudPage,
+  ),
   destination(
     'settings',
     'Apple, signing, keys, GitHub, the host, storage, sign-in and node types.',

@@ -10,6 +10,7 @@ import type {
   SizeOffer,
 } from '../master/machines/providers.js'
 import { localOperator } from '../master/roles.js'
+import type { MasterOptions } from '../master/runtime.js'
 import type { RemoteVmHost } from '../master/vmhosts.js'
 import type { ProxmoxFacts, VmHostFacts } from '../shared/api/vmHosts.js'
 import { version } from '../version.js'
@@ -133,8 +134,11 @@ export interface TesterRig {
   close(): Promise<void>
 }
 
-/** Starts the rig under `dir`; the project's one stage runs on a `linux` node, which its pools make. */
-export async function testerRig(dir: string): Promise<TesterRig> {
+/** Starts the rig under `dir`, its master with `options`; the project's one stage runs on a `linux` node, which its pools make. */
+export async function testerRig(
+  dir: string,
+  options: Pick<MasterOptions, 'now' | 'spaces' | 'testMachines'> = {},
+): Promise<TesterRig> {
   const cloud = new TestCloud(dir)
   const host = new FakeVmHost(dir)
   host.kind = 'proxmox'
@@ -148,6 +152,7 @@ export async function testerRig(dir: string): Promise<TesterRig> {
   const c = await cluster(path.join(dir, 'cluster'), {
     workers: [{ name: 'pve' }],
     masterOptions: {
+      ...options,
       cloud: {
         provider: () => cloud,
         // A NoMac account is asked nothing but its price, and never NoMac itself.

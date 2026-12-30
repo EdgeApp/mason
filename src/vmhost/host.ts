@@ -652,7 +652,7 @@ export class VmHost {
   private needSoftnet(): void {
     if (!this.options.tart.softnet())
       throw new Error(
-        "Tart's softnet is not installed: install Tart again from Add a pool, on the Nodes page",
+        "Tart's softnet is not installed: install Tart again from Add a pool, on the Cloud page",
       )
   }
 

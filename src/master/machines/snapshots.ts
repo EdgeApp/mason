@@ -586,6 +586,7 @@ export class TestSnapshots implements SnapshotUse {
       this.options.database.audit(actor, 'testSnapshot.create', snapshot)
       return this.row(snapshot)!
     })
+    this.options.machines.touch(id)
     this.track(this.run(row.id))
     return this.view(row)
   }
@@ -593,6 +594,7 @@ export class TestSnapshots implements SnapshotUse {
   /** A snapshot that is still `creating` fails with a reason. */
   private fail(id: string, reason: string): void {
     this.live()
+    this.options.machines.touch(this.row(id)!.machine)
     this.db
       .prepare(
         "UPDATE test_snapshots SET state='failed', reason=? WHERE id=? AND state='creating'",
@@ -799,6 +801,7 @@ export class TestSnapshots implements SnapshotUse {
     },
   ): void {
     const row = this.row(id)!
+    this.options.machines.touch(row.machine)
     this.db
       .prepare(
         "UPDATE test_snapshots SET state='available', provider_id=?, size_gb=?, min_disk_gb=?, regions=?, completed_at=? WHERE id=? AND state='creating'",

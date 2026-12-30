@@ -5,7 +5,7 @@
 // a count per set the probe supports, 0 to 16, where 0 is off. A set whose
 // capability is no longer detected is withdrawn, its count kept, and the
 // block says so. A browser pool machine's node takes its counts from its
-// pool: they are read-only here, and a notice links to the Nodes page.
+// pool: they are read-only here, and a notice links to the Cloud page.
 // Rows and notices grow in and out (`Reveal`), the block follows its
 // content's height from its skeleton (`Resize`), and a new total cross-fades
 // in over the old (`Resize` with a keyed `.m-swap` child).
@@ -335,15 +335,19 @@ export function NodeBrowsers({
               {view.pool != null && (
                 <Notice>
                   Set by the {view.pool} pool. Change it on the{' '}
-                  <Link to="/nodes">Nodes page</Link>.
+                  <Link to="/cloud">Cloud</Link> page.
                 </Notice>
               )}
             </Reveal>
             {view.probe == null ? (
-              <p className="m-t-callout">
-                No browser reported yet: {browsers(view.total)} set, offered
-                once this node’s engine reports one
-              </p>
+              <Resize>
+                <div className="m-swap" key={view.total}>
+                  <p className="m-t-callout">
+                    No browser reported yet: {browsers(view.total)} set, offered
+                    once this node’s engine reports one
+                  </p>
+                </div>
+              </Resize>
             ) : (
               <>
                 <BrowserSetRows
