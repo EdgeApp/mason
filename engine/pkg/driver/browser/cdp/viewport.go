@@ -166,6 +166,7 @@ type tabView struct {
 	scale   float64      // the page's as last read (viewReading), 0 before that
 	watch   *letGoWatch  // while a capture lays the page out, nil for none
 	picture pageSize     // the size the last watched capture gave the browser's view
+	nudged  pageSize     // the size whose gave the view of a page it found let go, until the window's is seen
 	woken   bool         // captured behind another tab, and not seen in front since
 	hidden  bool         // behind another tab when last read
 	layout  pageSize     // the page's size during a capture
@@ -562,6 +563,9 @@ func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r view
 	var nudged, wasAt, waited, drew bool
 	var to, window pageSize // the view's size last given, and the window's then
 	defer func() {
+		if len(nudges) > 0 && by == released {
+			tab.nudged = to
+		}
 		if len(nudges) > 0 && by != released && (wasAt || err == nil) {
 			// ctx may be over: the view is put back all the same.
 			undo, cancel := context.WithTimeout(page.GetContext(), leaveReadWait)
@@ -970,7 +974,11 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	case tab.asSent(r) && !tab.adopted:
 	case !tab.sized && tab.refused == nil && tab.sent == nil && !tab.emulated(r):
 		// A window the page opened keeps its size, and needs no metrics: a
-		// capture has the page's size without them.
+		// capture has the page's size without them. The size whose gave it is
+		// not its own.
+		if r.size() == tab.nudged {
+			by = released
+		}
 	default:
 		r, by, err = d.whose(ctx, page, tab, r)
 	}
@@ -1107,9 +1115,21 @@ func (d *Driver) leaveWindow(ctx context.Context, page *rod.Page, tab *tabView) 
 	if err == nil && r.size() == tab.picture && toWindow(ctx, page) {
 		r, err = settled()
 	}
+	// It has the size whose gave it when the metrics were off already: a clear
+	// that is not answered in time may still have reached the browser, and the
+	// next one then moves nothing. A slow page may need more than viewportSettle
+	// to answer, or to leave that size. The next follow finishes what ctx cuts
+	// short.
+	if nudged := tab.nudged; nudged != (pageSize{}) && (r.W == 0 || r.size() == nudged) && ctx.Err() == nil && toWindow(ctx, page) {
+		r, err = waitView(ctx, page, func(r viewReading) bool { return r.size() != nudged })
+		if err != nil {
+			return err
+		}
+	}
 	if err != nil && r.W == 0 {
 		return err
 	}
+	tab.nudged = pageSize{}
 	d.setView(page, r.size(), r.points)
 	return nil
 }

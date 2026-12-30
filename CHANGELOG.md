@@ -22,6 +22,7 @@
 - fixed: Installs that run at the same time in one directory, such as a host's updater beside a worker's push, no longer disturb each other. A release that a master pushed keeps its tarball and `install.sh`, so `mason update` works on it, and no installed file can be written by a group or by others, and every account can read them, whatever modes the release was built with and whatever the umask. The links in a release stay inside it; those of its npm packages named the directory it was built in. `install.sh` fails when it cannot replace what is installed, where it said `Installed`, and puts back what it had moved aside when it fails or is interrupted (EdgeApp/mason#135).
 - fixed: On macOS, `sudo masond <role> --install` waits until the service it replaces has ended. It could fail with `Bootstrap failed: 5` and leave the service stopped (EdgeApp/mason#135).
 - changed: Mason run from a source checkout gets no updater and refuses an update with `update it with git` (EdgeApp/mason#135).
+- fixed: On a browser, a window that a page opened keeps its own size once another DevTools client lets go of it. On a busy machine it could stay 3 pixels wider and 2 lower.
 
 ## 2.17.0 (2026-12-30)
 
