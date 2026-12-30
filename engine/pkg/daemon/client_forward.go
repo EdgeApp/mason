@@ -11,10 +11,10 @@ import (
 
 func forwardsPath(device string) string { return devPath(device, "/forwards") }
 
-// CreateForward opens a port forward on device under lease.
-func (c *Client) CreateForward(ctx context.Context, device, lease, label string) (*Forward, error) {
+// CreateForward opens the port forward req asks for on device under lease.
+func (c *Client) CreateForward(ctx context.Context, device, lease string, req ForwardRequest) (*Forward, error) {
 	var out ForwardResult
-	if e := c.callWithLease(ctx, http.MethodPost, forwardsPath(device), ForwardRequest{Label: label}, &out, lease); e != nil {
+	if e := c.callWithLease(ctx, http.MethodPost, forwardsPath(device), req, &out, lease); e != nil {
 		return nil, e
 	}
 	return &out.Forward, nil

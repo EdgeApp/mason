@@ -59,7 +59,12 @@ type Node struct {
 	// refusal, when set, is how every forward's stream is refused; mute
 	// holds the streams, unserved.
 	refusal *wire.Refusal
-	mute    bool
+	// forbidden, when set, ends every forward's stream for good.
+	forbidden *wire.Refusal
+	mute      bool
+	// alter, when set, changes every creation's forward before it is kept
+	// and answered.
+	alter func(*daemon.Forward)
 	// gate, when set, holds the creations done until it is closed.
 	gate chan struct{}
 	// Deleted lists the forwards deleted through the route.
@@ -122,6 +127,14 @@ func (n *Node) FailDeletes(k int) {
 	n.mu.Unlock()
 }
 
+// ForbidStreams makes the fake delete each forward whose stream comes, and
+// end the stream with r, as a node does one its caller may not use.
+func (n *Node) ForbidStreams(r *wire.Refusal) {
+	n.mu.Lock()
+	n.forbidden = r
+	n.mu.Unlock()
+}
+
 // RefuseStreams makes every forward's stream end with r's frame, nil to
 // take them again.
 func (n *Node) RefuseStreams(r *wire.Refusal) {
@@ -136,6 +149,20 @@ func (n *Node) MuteStreams() {
 	n.mu.Lock()
 	n.mute = true
 	n.mu.Unlock()
+}
+
+// AlterCreates makes the node change the forward of every creation with
+// alter, as one that reads the request another way; nil stops it.
+func (n *Node) AlterCreates(alter func(*daemon.Forward)) {
+	n.mu.Lock()
+	n.alter = alter
+	n.mu.Unlock()
+}
+
+// PredatesToDevice is an AlterCreates for a node that does not know
+// forwards toward the device: it makes one toward the agent.
+func PredatesToDevice(f *daemon.Forward) {
+	f.Direction, f.Target, f.DeviceHost, f.DevicePort = "", "", "127.0.0.1", 42000
 }
 
 // HoldCreates makes each creation's answer wait, the forward made, until
@@ -201,6 +228,11 @@ func (n *Node) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var req daemon.ForwardRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	toDevice, _, de := req.Check()
+	if de != nil {
+		daemon.WriteError(w, de)
+		return
+	}
 	id := r.PathValue("id")
 	n.mu.Lock()
 	held := 0
@@ -215,9 +247,17 @@ func (n *Node) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n.next++
-	n.port++
-	f := &Forward{Lease: lease, Forward: daemon.Forward{ID: fmt.Sprintf("fwd-%d", n.next), Device: id, DeviceHost: "127.0.0.1",
-		DevicePort: n.port, Label: req.Label, CreatedAt: time.Now().UTC().Format(time.RFC3339)}}
+	f := &Forward{Lease: lease, Forward: daemon.Forward{ID: fmt.Sprintf("fwd-%d", n.next), Device: id, Direction: daemon.ForwardToAgent,
+		Label: req.Label, CreatedAt: time.Now().UTC().Format(time.RFC3339)}}
+	if toDevice {
+		f.Direction, f.Target = daemon.ForwardToDevice, req.Target
+	} else {
+		n.port++
+		f.DeviceHost, f.DevicePort = "127.0.0.1", n.port
+	}
+	if n.alter != nil {
+		n.alter(&f.Forward)
+	}
 	n.forwards[f.ID] = f
 	gate := n.gate
 	n.mu.Unlock()
@@ -334,7 +374,10 @@ func (n *Node) stream(st *yamux.Stream) {
 	}
 	n.mu.Lock()
 	n.Headers = append(n.Headers, h)
-	f, refusal, mute := n.forwards[h.Forward], n.refusal, n.mute
+	f, refusal, forbidden, mute := n.forwards[h.Forward], n.refusal, n.forbidden, n.mute
+	if forbidden != nil {
+		delete(n.forwards, h.Forward)
+	}
 	if f != nil && mute {
 		f.mute = true
 	}
@@ -351,6 +394,11 @@ func (n *Node) stream(st *yamux.Stream) {
 		_ = st.Close()
 		return
 	}
+	if forbidden != nil {
+		_ = wire.SendEndedBy(inner, wire.EndedRemoved, *forbidden, time.Now().Add(wire.EndedWriteDeadline))
+		_ = inner.Close()
+		return
+	}
 	if refusal != nil {
 		_ = wire.SendRefused(inner, *refusal, time.Now().Add(wire.EndedWriteDeadline))
 		_ = inner.Close()
@@ -361,7 +409,41 @@ func (n *Node) stream(st *yamux.Stream) {
 		_ = f.inner.Close()
 	}
 	f.inner = inner
+	toDevice := f.Direction == daemon.ForwardToDevice
 	n.mu.Unlock()
+	if toDevice {
+		n.acceptStreams(inner)
+	}
+}
+
+// RefusedMessage makes the fake refuse a connection toward the device that
+// sends it first.
+const RefusedMessage = "refuse me"
+
+// acceptStreams answers each connection toward the device with "device:" and
+// what it sent, once its sender closed its side, and refuses one that sent
+// RefusedMessage, as a node does one whose target it cannot reach.
+func (n *Node) acceptStreams(inner *yamux.Session) {
+	for {
+		st, _, err := wire.AcceptStream(inner)
+		if err != nil {
+			if inner.IsClosed() {
+				return
+			}
+			continue
+		}
+		go func() {
+			defer st.Close()
+			got, _ := io.ReadAll(st)
+			if string(got) == RefusedMessage {
+				wire.Refuse(st, wire.Refusal{Code: string(daemon.CodeDeviceError), Message: "connection refused"})
+				return
+			}
+			if wire.Accept(st) == nil {
+				_, _ = st.Write(append([]byte("device:"), got...))
+			}
+		}()
+	}
 }
 
 // Has reports whether the node holds forward fid.

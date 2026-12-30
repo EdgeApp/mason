@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- added: A lease can forward toward the device, so a tool on the lessee's machine reaches a leased device. `mason forward add --to-device <target> [--local 127.0.0.1:<port>]` listens on the lessee's machine (a free port by default) and carries each connection made there, through the master, to the target: `tcp:<port>` on an Android device, iPhone, iPad or iOS simulator, `localabstract:<name>` on Android, or `devtools` on a browser. `POST …/forwards` takes `direction` (`toAgent`, the default, or `toDevice`) and `target`, and answers and lists carry both. A simulator's port is reached only while one of the simulator's own processes listens on it and takes the connection.
+- added: Chrome DevTools on a leased browser. A forward to `devtools` serves `/json/version`, `/json/list` and a WebSocket per page (up to 16), while Mason keeps driving the browser and its network conditions, device emulation and clipboard grants stay in force. It needs `testDevices.shell`, checked again whenever the forward's stream attaches. Requests from web pages are refused.
+- added: Each device lists `forwardTargets`, the kinds of target a forward toward it may name, or `forwardTargetsReason` (`cloud device`, `TV`, `computer device`).
+- changed: A lease that names a phone with no known address and asks for `require: ["portForward"]` is granted, for forwards toward the device; a forward toward the agent there is still `CAPABILITY_UNAVAILABLE`, and a selector still passes over the phone.
+- changed: A lease's 6 forwards count both directions together, and a forward carries at most 64 connections at once: a further one is closed on arrival.
+- added: The mesh `hello` carries `forwardToDevice`. A forward toward a device on a node without it is refused `CAPABILITY_UNAVAILABLE`, "<device>'s node runs a Mason without forwarding toward the device".
+- fixed: On a browser, a step that opens another page right after another DevTools client let go of the page's size could load the new page at the window's size, when giving the page its own size back took more than 100 ms.
+
 ## 2.15.0 (2026-12-28)
 
 - fixed: On a browser, taps, swipes, screenshots, recordings and streams use the size the page has now when another DevTools client, such as a test harness, resized it, and the page gets the session's own size back when that client lets go. A tap past the size the session was attached with was refused, and screenshots kept that size (EdgeApp/mason#68).

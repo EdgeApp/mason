@@ -182,8 +182,8 @@ func (d *Driver) applyNetworkConditions(page *rod.Page, conditions proto.Network
 
 // reapplyNetworkConditions sends every tab the conditions it has in force
 // again, all within recordCallWait. The recorder calls it after a session of
-// its own ended, which clears them in that renderer process
-// (netlog_record.go). networkMu is not held while Chrome answers, so mocked
+// its own or a DevTools frontend's ended, or a frontend cleared them, which
+// clears them in that renderer process (netlog_record.go, devtools.go). networkMu is not held while Chrome answers, so mocked
 // requests and navigations go on; a tab with a dialog open answers once the
 // dialog is. stop ends when the driver closes. maestro-d
 func (d *Driver) reapplyNetworkConditions(stop context.Context) {

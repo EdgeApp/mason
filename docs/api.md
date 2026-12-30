@@ -4078,11 +4078,20 @@ mason release --target lab/bravo --device df-2fd5de78@main
 
 ### Port forwarding
 
-A lease can forward TCP ports, so an app on a leased device reaches a
-service on the lessee's machine (a JavaScript bundler, say): the device's
-node listens on a port, and each connection the device makes to it is
-carried, through the master, to `127.0.0.1:<port>` on the lessee's
-machine. A forward is plain TCP: HTTP, WebSocket or any other protocol
+A lease can forward TCP connections through the master, in either
+direction:
+
+- **Toward the agent** (the default), so an app on a leased device reaches
+  a service on the lessee's machine (a JavaScript bundler, say): the
+  device's node listens on a port, and each connection the device makes to
+  it is carried to `127.0.0.1:<port>` on the lessee's machine.
+- **Toward the device**, so a tool on the lessee's machine reaches the
+  leased device (Chrome DevTools on a page, a debugger or a server inside
+  an app): `mason forward` listens on `127.0.0.1:<port>` of the lessee's
+  machine, and each connection made there is carried to the device's node,
+  which connects it to a target on the device.
+
+A forward is plain TCP: HTTP, WebSocket or any other protocol
 works, and no node parses or logs the bytes it carries.
 
 **Which devices.** Each device in `GET devices` carries `portForward:
@@ -4091,7 +4100,12 @@ Wi-Fi address, a simulator or emulator on the node, or a browser on the
 node. Otherwise `portForward` is left out and `portForwardReason` is
 `cloud device`, `TV`, `computer device` or `no known address`. A physical
 iPhone has an address only when its node can run WebDriverAgent (an Apple
-team in Settings → Apple). No page shows these fields.
+team in Settings → Apple). That is for forwards toward the agent. What a
+forward toward the device may connect to is `forwardTargets`, by the kind
+of device: `["tcp", "localabstract"]` on Android, `["tcp"]` on an iPhone,
+iPad or iOS simulator, `["devtools"]` on a browser; a device with none
+has `forwardTargetsReason` (`cloud device`, `TV`, `computer device`). No
+page shows these fields.
 
 **Leasing for it.** A lease asks for the capability with `"require":
 ["portForward"]` (`mason lease --forward`); a reservation takes no
@@ -4102,7 +4116,9 @@ forwarding; a lease naming such a device is 501 `CAPABILITY_UNAVAILABLE`
 Mason without port forwarding"). A node the master cannot dial carries no
 forward either: a selector passes over its devices too, and a lease naming
 one is 503 `PEER_UNAVAILABLE` with `reason` `peer-not-dialable`. With
-`location: "cloud"` the lease is refused before anything is launched. The
+`location: "cloud"` the lease is refused before anything is launched. A
+phone with no known address can still take forwards toward it, so a lease
+that names it by id is granted, while a selector passes over it. The
 node keeps the requirement with the lease across an engine restart; the
 lease answer does not list it. `mason lease --device … --forward` while you
 already hold a lease on the device that was taken without it is
@@ -4120,15 +4136,34 @@ curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
 
 | Request | Answer |
 | --- | --- |
-| `POST devices/<id>/forwards` with `{label?}` (at most 64 characters) | `{ok, id, device, deviceHost, devicePort, label?, createdAt, attached}` |
-| `GET devices/<id>/forwards` | `{ok, forwards: [{id, device, deviceHost, devicePort, label?, createdAt, attached}]}`, the lease's forwards on the device |
+| `POST devices/<id>/forwards` with `{label?, direction?, target?}` (`label` at most 64 characters) | `{ok, id, device, direction, target?, deviceHost?, devicePort?, label?, createdAt, attached}` |
+| `GET devices/<id>/forwards` | `{ok, forwards: [{id, device, direction, target?, deviceHost?, devicePort?, label?, createdAt, attached}]}`, the lease's forwards on the device |
 | `DELETE devices/<id>/forwards/<fid>` | `{ok, id}`; the listener and its connections close |
 
-The app connects to `deviceHost:devicePort` (`10.0.2.2` on an Android
+`direction` is `toAgent` (the default) or `toDevice`. `toAgent` answers
+`deviceHost` and `devicePort`; `toDevice` takes a `target` and answers it:
+
+| `target` | Reaches | Needs |
+| --- | --- | --- |
+| `tcp:<port>` | a port on the device's own loopback: Android, iPhone, iPad, iOS simulator | the lease |
+| `localabstract:<name>` | an abstract Unix socket on Android, such as `chrome_devtools_remote` | the lease |
+| `devtools` | the DevTools of a leased browser's pages | the lease and `testDevices.shell` |
+
+The lease alone reaches any port of the device, adbd, WebDriverAgent and
+UIAutomator included. `devtools` needs `testDevices.shell` (else 403
+`FORBIDDEN`) because DevTools is unfiltered and can read the node's files;
+a key that loses the permission loses the forward when its stream next
+attaches. A target the device does not list, and a simulator's port that no process of the
+simulator listens on, is 501 `CAPABILITY_UNAVAILABLE`, and so is a
+`toDevice` forward on a node whose Mason predates them ("<device>'s node
+runs a Mason without forwarding toward the device").
+
+Toward the agent, the app connects to `deviceHost:devicePort` (`10.0.2.2` on an Android
 emulator, `127.0.0.1` on a simulator or a browser, the node's LAN address
 for a physical phone). `attached` is true while the lessee's broker has
 the forward's stream open; until then a connection is accepted and closed
-at once. A lease holds up to 6 forwards at once; a seventh is 409
+at once. A lease holds up to 6 forwards at once, of both directions
+together, and each carries up to 64 connections; a seventh forward is 409
 `FORWARD_LIMIT` ("<device> already has 6 forwards on this lease"), and a
 node with no free port left is 503 `NO_FORWARD_PORT`. Every end of the
 lease (release, expiry, removal, a failed attach, the device stopped or
@@ -4151,7 +4186,8 @@ API key (`Authorization: Bearer`), and needs `testDevices.lease`; the
 broker pins the master's certificate by its SPKI, as the CLI does. The
 master checks the key and the permission, again whenever a key or an
 account changes and every 25 s, and ends the session once the key is
-revoked, expires or loses a permission the session was opened with. An
+revoked, expires or loses a permission the session was opened with, or
+gains a `testDevices` permission; the broker then reconnects with it. An
 engine that does not answer the upgrade within 15 s is 502. The master
 passes the WebSocket's bytes unchanged to its own
 engine (`/v1/forwards/session`), which carries the multiplexing: one
@@ -4160,18 +4196,22 @@ stream per forward, each starting with a header line
 to the device's node with the caller as the principal; the node checks
 that the caller holds the lease. When the lease ends, or the forward is
 deleted, the node opens one last inner stream whose only line is
-`{"ended":"lease-ended"}` or `{"ended":"removed"}`. A forward whose
+`{"ended":"lease-ended"}` or `{"ended":"removed"}`; a stream refused for
+good gets that line with the `refused` member below beside `ended`. A forward whose
 stream cannot be carried now (its node cannot be dialed, say) gets
 `{"refused":{"code":"…","message":"…"}}` there instead, and may be opened
 again later. Every other inner stream is one connection: it starts with
 the line `{}`, and the broker answers it with `{}` once its local port has
 taken the connection, or with a `refused` line, on which the node closes
-the device's connection. The `/api/v2/test-devices` proxy carries no
+the device's connection. On a forward toward the device the broker opens
+those streams, and the node answers each once it has connected to the
+target, or refuses it with the reason. The `/api/v2/test-devices` proxy carries no
 upgrades, so this is the only way in.
 
 **The forward broker.** `mason forward add` hands the forward to a broker
 on the lessee's machine, which keeps the WebSocket open and connects each
-incoming connection to the local port. One broker runs per OS user,
+incoming connection to the local port, or, for a forward toward the
+device, listens on the local port. One broker runs per OS user,
 master URL (with its pin) and API key, so agents sharing a key share it:
 
 - **Files.** `~/.mason/forward/<h>.sock` (mode 0600, in a 0700
@@ -4197,6 +4237,16 @@ master URL (with its pin) and API key, so agents sharing a key share it:
   starts over once a WebSocket, or a stream, has lasted 30 s. A forward
   whose lease has ended, or that its node no longer lists (after a node
   restart, say), is dropped.
+- **The local port of a forward toward the device** is bound before the
+  forward is made on the node, so a port in use, also by a program that
+  listens on every address, fails the `add` with nothing to undo. It closes with the forward: on `rm`, when the owner
+  exits and when the lease ends. While the broker reconnects it stays
+  bound, and a connection made meanwhile is closed at once.
+- **Older versions.** A broker still running from an older `mason` cannot
+  forward toward a device, and `add` says so: "the running forward broker
+  is older than this mason and cannot forward toward a device; it exits
+  after its last forward ends". A master or node that predates it gives
+  "<device>'s node runs a Mason without forwarding toward the device".
 - **Idle exit.** With no forwards for 60 s (`--idle`), it closes the
   WebSocket, removes its socket, releases the lock and exits 0. Its
   forwards end with their leases, so it exits once every lease it served
@@ -4207,7 +4257,8 @@ master URL (with its pin) and API key, so agents sharing a key share it:
 | Command | |
 | --- | --- |
 | `mason forward add --target <t> --device <id@node> --lease <lease id> --local 127.0.0.1:<port> [--owner-pid <pid>] [--label <text>] --json` | Starts the broker if needed, creates the forward through it, waits up to 15 s for the forward's stream (one that never attaches is deleted, and the error names why) and prints `{"forward":"<fid>","deviceHost":"…","devicePort":…,"label":"…"}`. `--owner-pid` defaults to the process that ran the command (the shell or script, also with the npm package's `mason`). Pass `--owner-pid $$` under `npx`, in a pipeline and in `$(…)`: the process that ran it is then npm's or a subshell, which ends with the command, and the forward with it. Each call adds one forward, up to 6 per lease; a seventh exits non-zero with the node's `FORWARD_LIMIT` sentence |
-| `mason forward ls --target <t> [--lease <lease id>] --json` | The broker's forwards, optionally one lease's: label, `deviceHost:devicePort`, the local port and whether the owner is alive |
+| `mason forward add --target <t> --device <id@node> --lease <lease id> --to-device <target> [--local 127.0.0.1:<port>] [--owner-pid <pid>] [--label <text>] [--json]` | Forwards toward the device: listens on `--local` (default `127.0.0.1:0`, a port the system picks; any other address is a usage error) and prints that address and the target, or with `--json` `{"forward":"<fid>","direction":"toDevice","target":"…","localAddress":"127.0.0.1:<port>","label":"…"}` |
+| `mason forward ls --target <t> [--lease <lease id>] --json` | The broker's forwards, optionally one lease's: label, direction, `deviceHost:devicePort` or the target, the local address and whether the owner is alive |
 | `mason forward rm --target <t> <fid>` | Deletes a forward |
 | `mason forward status --target <t> --json` | The broker's pid, uptime, forward count and connection state, or `{"running":false}` |
 | `mason forward broker --target <t> [--idle <duration>]` | The broker itself, which `add` starts; `--idle` defaults to `60s` |
@@ -4221,6 +4272,21 @@ mason forward add --target lab --device "$DEVICE" --lease "$LEASE" \
 mason forward ls --target lab --json
 mason release --target lab --lease "$LEASE"   # closes its forwards; the broker exits 60 s later
 ```
+
+DevTools on a page of a leased browser, with a key that has
+`testDevices.shell`:
+
+```sh
+OUT=$(mason forward add --target lab --device "$BROWSER" --lease "$LEASE" --to-device devtools --owner-pid $$ --json)
+curl -s "http://$(jq -r .localAddress <<<"$OUT")/json/list"   # open a page's devtoolsFrontendUrl in Chrome
+```
+
+Only pages are served, not the browser as a whole, and Mason keeps driving
+them meanwhile. The engine's reference
+(`engine/docs/daemon/hub.md`, DevTools of a leased browser) has the paths
+and limits. For Chrome or a WebView on a leased Android device, forward to
+`localabstract:chrome_devtools_remote` or
+`localabstract:webview_devtools_remote_<pid>` instead.
 
 ### Audit and system logs
 

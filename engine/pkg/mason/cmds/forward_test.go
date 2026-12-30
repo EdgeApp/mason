@@ -1,9 +1,12 @@
 package cmds
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -227,6 +230,117 @@ func TestForwardCommands(t *testing.T) {
 	}
 }
 
+// U17, U19: forward add --to-device prints the local address and the
+// target; ls shows the direction, the target and the local address, without
+// a device address for it; status counts both directions.
+func TestForwardToDevice(t *testing.T) {
+	fe := newForwardEnv(t)
+	fe.node.Lease("L1", "sim-1@node-a")
+	at := []string{"--device", "sim-1@node-a", "--lease", "L1"}
+	add := func(args ...string) (string, error) {
+		return fe.run(append(append([]string{"add"}, at...), args...)...)
+	}
+
+	out, err := add("--to-device", "tcp:8080", "--label", "web", "--owner-pid", "1", "--json")
+	var added struct{ Forward, Direction, Target, LocalAddress, Label string }
+	if err != nil || json.Unmarshal([]byte(out), &added) != nil {
+		t.Fatalf("add: %q %v", out, err)
+	}
+	want := `{"forward":"` + added.Forward + `","direction":"toDevice","target":"tcp:8080","localAddress":"` + added.LocalAddress + `","label":"web"}`
+	if strings.TrimSpace(out) != want || added.Forward == "" || !strings.HasPrefix(added.LocalAddress, "127.0.0.1:") {
+		t.Fatalf("add printed %q, want %q", out, want)
+	}
+	c, err := net.Dial("tcp", added.LocalAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = c.Write([]byte("hi"))
+	_ = c.(*net.TCPConn).CloseWrite()
+	if got, err := io.ReadAll(c); string(got) != "device:hi" {
+		t.Fatalf("through the forward: %q %v", got, err)
+	}
+
+	out, err = add("--to-device", "devtools", "--local", "127.0.0.1:0")
+	if err != nil || !strings.HasPrefix(out, "Forward fwd-2: 127.0.0.1:") || !strings.HasSuffix(out, " reaches devtools on sim-1@node-a\n") {
+		t.Fatalf("add text: %q %v", out, err)
+	}
+	if out, err := add("--local", "127.0.0.1:9", "--label", "metro"); err != nil || out != "Forward fwd-3: 127.0.0.1:41001 on sim-1@node-a reaches 127.0.0.1:9 (metro)\n" {
+		t.Fatalf("add toward the agent: %q %v", out, err)
+	}
+
+	out, err = fe.run("ls", "--json")
+	var listed struct{ Forwards []map[string]any }
+	if err != nil || json.Unmarshal([]byte(out), &listed) != nil || len(listed.Forwards) != 3 {
+		t.Fatalf("ls: %q %v", out, err)
+	}
+	web, metro := listed.Forwards[0], listed.Forwards[2]
+	if web["direction"] != "toDevice" || web["target"] != "tcp:8080" || web["local"] != added.LocalAddress {
+		t.Errorf("ls of the forward toward the device: %v", web)
+	}
+	for _, k := range []string{"deviceHost", "devicePort"} {
+		if _, has := web[k]; has {
+			t.Errorf("ls gives a forward toward the device a %s: %v", k, web)
+		}
+	}
+	if _, has := metro["target"]; has || metro["direction"] != "toAgent" || metro["deviceHost"] != "127.0.0.1" || metro["devicePort"] != 41001.0 {
+		t.Errorf("ls of the forward toward the agent: %v", metro)
+	}
+	out, err = fe.run("ls")
+	lines := strings.Split(out, "\n")
+	if err != nil || len(lines) < 4 || strings.Join(strings.Fields(lines[0]), " ") != "FORWARD LABEL DEVICE DIRECTION ADDRESS TARGET LOCAL LEASE OWNER" ||
+		strings.Join(strings.Fields(lines[1]), " ") != "fwd-1 web sim-1@node-a toDevice - tcp:8080 "+added.LocalAddress+" L1 1" ||
+		!strings.HasPrefix(strings.Join(strings.Fields(lines[3]), " "), "fwd-3 metro sim-1@node-a toAgent 127.0.0.1:41001 - 127.0.0.1:9 L1 ") {
+		t.Fatalf("ls text: %q %v", out, err)
+	}
+	if out, err := fe.run("status", "--json"); err != nil || !strings.Contains(out, `"forwards":3`) {
+		t.Fatalf("status: %q %v", out, err)
+	}
+
+	fe.node.AlterCreates(forwardtest.PredatesToDevice)
+	if _, err := add("--to-device", "tcp:8080"); exitCode(err) != 2 || !strings.Contains(err.Error(), "without forwarding toward the device (CAPABILITY_UNAVAILABLE)") {
+		t.Fatalf("on an older node: %v", err)
+	}
+}
+
+// A broker of an older mason: ls calls its forwards toAgent, and add
+// --to-device says why it cannot.
+func TestForward_OlderBroker(t *testing.T) {
+	fe := newForwardEnv(t)
+	if err := os.MkdirAll(fe.paths.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", fe.paths.Sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			answer := `{"ok":true,"status":{"running":true,"forwards":1}}`
+			switch {
+			case strings.Contains(line, `"op":"ls"`):
+				answer = `{"ok":true,"forwards":[{"forward":"fwd-1","device":"d","lease":"l","deviceHost":"127.0.0.1","devicePort":41000,"local":"127.0.0.1:9"}]}`
+			case strings.Contains(line, `"op":"addToDevice"`):
+				answer = `{"ok":false,"error":{"code":"USAGE","message":"forward broker: unknown op \"addToDevice\""}}`
+			}
+			_, _ = c.Write([]byte(answer + "\n"))
+			_ = c.Close()
+		}
+	}()
+	if out, err := fe.run("ls", "--json"); err != nil || !strings.Contains(out, `"direction":"toAgent"`) {
+		t.Errorf("ls: %q %v", out, err)
+	}
+	if _, err := fe.run("add", "--device", "d", "--lease", "l", "--to-device", "tcp:1"); exitCode(err) != 2 || !strings.Contains(err.Error(), "Error: the running forward broker is older than this mason") {
+		t.Errorf("add: %v", err)
+	}
+}
+
 // Run by the npm package's launcher, which ends with the command, add's
 // default owner is the launcher's caller; a launcher that is not this
 // process's parent (one further up) says nothing.
@@ -328,6 +442,11 @@ func TestForwardUsage(t *testing.T) {
 		{[]string{"add", "--device", "d", "--lease", "l", "--local", "127.0.0.1:1", "--owner-pid", "x"}, "is not a process id"},
 		{[]string{"add", "--device", "d", "--device", "e", "--lease", "l", "--local", "127.0.0.1:1"}, "may be given once"},
 		{[]string{"add", "--bogus"}, "Unknown option --bogus"},
+		{[]string{"add", "--to-device", "tcp:1"}, "--to-device needs --device and --lease"},
+		{[]string{"add", "--device", "d", "--lease", "l", "--to-device", ""}, "target"},
+		{[]string{"add", "--device", "d", "--lease", "l", "--to-device", "udp:1"}, "udp:1"},
+		{[]string{"add", "--device", "d", "--lease", "l", "--to-device", "tcp:1", "--to-device", "tcp:2"}, "may be given once"},
+		{[]string{"add", "--device", "d", "--lease", "l", "--to-device", "tcp:1", "--local", "0.0.0.0:0"}, "listens on 127.0.0.1:<port> only"},
 		{[]string{"ls", "x"}, "usage: mason forward ls"},
 		{[]string{"ls", "--lease", "a", "--lease", "b"}, "may be given once"},
 		{[]string{"ls", "--bogus"}, "Unknown option"},

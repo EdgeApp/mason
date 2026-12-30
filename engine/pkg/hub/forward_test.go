@@ -427,3 +427,86 @@ func TestCluster_ForwardSessionRefusals(t *testing.T) {
 		t.Fatalf("an unknown node: %q %v", ended, err)
 	}
 }
+
+func withoutToDevice() hubOpt {
+	return func(c *Config, _ *daemon.Config) { c.noForwardToDevice = true }
+}
+
+// U9: an engine says in its hello that it carries forwards toward the
+// device, whichever end dialed. Toward an owner that did not, the entry
+// refuses such a create, and any body too large to read, without asking
+// the owner; forwards toward the agent are routed as ever, and the entry's
+// own devices are its own.
+func TestRouter_ForwardToDeviceVersionSkew(t *testing.T) {
+	setupHome(t)
+	old := startHub(t, "hub-old", simDevice("SIM-O"), withoutToDevice())
+	entry := startHub(t, "hub-new", simDevice("SIM-N"), withPeers(old.addr))
+	newer := startHub(t, "hub-newer", simDevice("SIM-R"), withPeers(entry.addr))
+	if l := waitDialable(t, entry, "hub-old"); !l.forward || l.forwardToDevice {
+		t.Fatalf("the older engine: %v %v", l.forward, l.forwardToDevice)
+	}
+	if l := waitLinked(t, old, "hub-new"); !l.forwardToDevice {
+		t.Fatal("the end that was dialed was not told")
+	}
+	if l := waitDialable(t, entry, "hub-newer"); !l.forwardToDevice {
+		t.Fatal("the end that dialed was not told")
+	}
+	if l := waitLinked(t, newer, "hub-new"); !l.forwardToDevice {
+		t.Fatal("a newer engine did not say so")
+	}
+	create := func(device string, body any) (int, []byte) {
+		t.Helper()
+		res, err := entry.client().AcquireLease(context.Background(), daemon.LeaseRequest{Device: device, Require: []string{daemon.RequirePortForward}, TTLSec: 60})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := entry.client().ReleaseLease(context.Background(), res.Lease.ID); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		return entry.do(t, http.MethodPost, "/v1/devices/"+device+"/forwards", body, daemon.HeaderLease, res.Lease.ID)
+	}
+	const older = "SIM-O@hub-old"
+	toDevice := daemon.ForwardRequest{Direction: daemon.ForwardToDevice, Target: "tcp:80"}
+	big := toDevice
+	big.Label = strings.Repeat("l", maxInlineBody)
+	bad := daemon.ForwardRequest{Direction: "sideways"}
+	for what, c := range map[string]struct {
+		body any
+		code daemon.Code
+		says string
+	}{
+		"inline":                        {toDevice, daemon.CodeCapabilityUnavailable, older + "'s node runs a Mason without forwarding toward the device"},
+		"oversized":                     {big, daemon.CodeUsage, "the body is larger than"},
+		"an unknown direction":          {bad, daemon.CodeUsage, "sideways"},
+		"a direction of the wrong type": {map[string]any{"direction": 5}, daemon.CodeUsage, "direction"},
+		"a target of the wrong type":    {map[string]any{"direction": daemon.ForwardToDevice, "target": 5}, daemon.CodeUsage, "target"},
+	} {
+		if _, body := create(older, c.body); codeIn(body) != c.code || !strings.Contains(string(body), c.says) {
+			t.Errorf("%s: %s", what, body)
+		}
+	}
+	const asked = "POST /v1/devices/SIM-O/forwards"
+	if n := old.count(asked); n != 0 {
+		t.Fatalf("the older owner was asked %d times", n)
+	}
+	if code, body := create(older, daemon.ForwardRequest{Label: "metro"}); code != http.StatusOK {
+		t.Fatalf("toward the agent: %d %s", code, body)
+	}
+	if code, body := create(older, "no object"); code != http.StatusBadRequest {
+		t.Fatalf("the owner's own refusal: %d %s", code, body)
+	}
+	if n := old.count(asked); n != 2 {
+		t.Fatalf("the older owner was asked %d times, want 2", n)
+	}
+	// Owners that have them answer for themselves, whatever the size:
+	// nothing listens in either simulator.
+	for _, device := range []string{"SIM-N", "SIM-R@hub-newer"} {
+		for _, req := range []daemon.ForwardRequest{toDevice, big} {
+			if _, body := create(device, req); codeIn(body) != daemon.CodeCapabilityUnavailable || strings.Contains(string(body), "runs a Mason") {
+				t.Errorf("%s: %s", device, body)
+			}
+		}
+	}
+}

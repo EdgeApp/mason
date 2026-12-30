@@ -122,6 +122,9 @@ type Config struct {
 	// noForward makes this hub's hello say nothing of port forwards, as
 	// an engine that predates them: tests only.
 	noForward bool
+	// noForwardToDevice makes it say nothing of forwards toward the
+	// device, as an engine that has only those toward the agent: tests only.
+	noForwardToDevice bool
 }
 
 func (c *Config) defaults() {
@@ -761,11 +764,13 @@ func (m *Mesh) hello() Frame {
 	if m.cfg.Cluster {
 		// A cluster node's address and peers come from the pushed list.
 		return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-			MasonVersion: m.cfg.MasonVersion, Instance: m.instance, Cloud: m.cloudList(), Forward: !m.cfg.noForward}
+			MasonVersion: m.cfg.MasonVersion, Instance: m.instance, Cloud: m.cloudList(), Forward: !m.cfg.noForward,
+			ForwardToDevice: !m.cfg.noForward && !m.cfg.noForwardToDevice}
 	}
 	advertise, port, useTLS := m.identity()
 	return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-		Instance: m.instance, Addr: advertise, Port: port, TLS: useTLS, Peers: m.peerRefs(), Cloud: m.cloudList(), Forward: !m.cfg.noForward}
+		Instance: m.instance, Addr: advertise, Port: port, TLS: useTLS, Peers: m.peerRefs(), Cloud: m.cloudList(), Forward: !m.cfg.noForward,
+		ForwardToDevice: !m.cfg.noForward && !m.cfg.noForwardToDevice}
 }
 
 // cloudList is the cloud providers this hub announces.
@@ -913,7 +918,7 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 		return nil, daemon.Errorf(daemon.CodeHubVersion, "hub %s speaks API %s, this hub %s", f.Name, f.APIVersion, m.apiVersion)
 	}
 	l.peer, l.instance, l.cloud, l.machine = f.Name, f.Instance, f.Cloud, f.Machine
-	l.forward = f.Forward
+	l.forward, l.forwardToDevice = f.Forward, f.ForwardToDevice
 	l.dialable.Store(true)
 	go l.readLoop()
 	go l.pingLoop(m.cfg.PingEvery, m.cfg.PingTimeout, m.cfg.MissedPongs)
@@ -1230,7 +1235,7 @@ func (m *Mesh) acceptLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	l.instance, l.cloud, l.machine = f.Instance, f.Cloud, f.Machine
-	l.forward = f.Forward
+	l.forward, l.forwardToDevice = f.Forward, f.ForwardToDevice
 	if f.Addr != "" {
 		if a, err := advertisedAddr(f.Addr, f.Port, f.TLS); err == nil {
 			l.addr = a

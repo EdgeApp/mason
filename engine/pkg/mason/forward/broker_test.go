@@ -688,9 +688,9 @@ type slowCreate struct {
 	takes time.Duration
 }
 
-func (s slowCreate) Create(ctx context.Context, device, lease, label string) (daemon.Forward, error) {
+func (s slowCreate) Create(ctx context.Context, device, lease string, req daemon.ForwardRequest) (daemon.Forward, error) {
 	time.Sleep(s.takes)
-	return s.Remote.Create(ctx, device, lease, label)
+	return s.Remote.Create(ctx, device, lease, req)
 }
 
 // An add under way keeps the broker from its idle exit.
@@ -1430,7 +1430,7 @@ func TestBroker_PinnedMaster(t *testing.T) {
 	}
 	for _, pin := range []string{client.PinOf([]byte("another key")), ""} {
 		wrong := pinned(pin)
-		_, err := wrong.Create(t.Context(), "sim-1@node-a", "L1", "")
+		_, err := wrong.Create(t.Context(), "sim-1@node-a", "L1", daemon.ForwardRequest{})
 		_, lerr := wrong.List(t.Context(), "sim-1@node-a", "L1")
 		_, serr := wrong.Session(t.Context())
 		if codeOf(err) != daemon.CodeDaemonUnavailable || lerr == nil || serr == nil || n.Count() != 0 {
@@ -1510,7 +1510,7 @@ func TestHTTPRemote_Errors(t *testing.T) {
 		{409, `{"ok":false,"error":{"code":"FORWARD_LIMIT","message":"six"}}`, daemon.CodeForwardLimit},
 	} {
 		status, body = c.status, c.body
-		if _, err := r.Create(t.Context(), "d", "l", ""); codeOf(err) != c.want {
+		if _, err := r.Create(t.Context(), "d", "l", daemon.ForwardRequest{}); codeOf(err) != c.want {
 			t.Errorf("%d %s: %v, want %s", c.status, c.body, err, c.want)
 		}
 	}

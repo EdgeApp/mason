@@ -84,8 +84,10 @@ type Link struct {
 	peerCert *x509.Certificate
 	cloud    []string
 	// forward is the peer hello's Forward: its engine carries port
-	// forwards. Set before the link is registered, never after.
-	forward bool
+	// forwards. forwardToDevice is its ForwardToDevice: forwards toward the
+	// device too. Both are set before the link is registered, never after.
+	forward         bool
+	forwardToDevice bool
 	// sentCloud is the cloud list this hub last sent the peer (in its
 	// hello or a cloud frame). cloudMu orders those sends (Mesh.syncCloud).
 	cloudMu   sync.Mutex

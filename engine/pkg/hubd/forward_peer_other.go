@@ -22,6 +22,10 @@ func (otherReads) owns(context.Context, []int, netip.AddrPort, netip.AddrPort) (
 	return false, errNoPeerCheck
 }
 
+func (otherReads) listeners(context.Context, []int, int) ([]listenSocket, error) {
+	return nil, errNoListenerCheck
+}
+
 // errNoPeerCheck is the answer on a platform with no peer check: every
 // loopback connection is closed.
 var errNoPeerCheck = errors.New("this platform cannot tell a loopback connection's process")

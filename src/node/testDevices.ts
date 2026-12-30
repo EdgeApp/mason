@@ -266,7 +266,7 @@ function refusal(
 }
 
 /** The actor's `testDevices.*` permissions, in the shared list's order, for the engine. */
-const testDevicePerms = (actor: Actor): Permission[] =>
+export const testDevicePerms = (actor: Actor): Permission[] =>
   actorPermissions(actor).filter((name) => name.startsWith('testDevices.'))
 
 /** Kept off the public surface: the engine refuses most of them to a remote caller too. */

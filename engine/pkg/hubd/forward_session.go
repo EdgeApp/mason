@@ -17,8 +17,10 @@ package hubd
 // On the device's node handleConnectForward checks that the caller holds
 // the lease (forwardRoute) and makes the exchange, request body in and
 // answer out, full duplex, the forward's link: its inner yamux session,
-// this node the client (forward.attach), one stream per connection the
-// device makes. Nothing here parses or logs the bytes a forward carries.
+// this node the client (forward.attach), one stream per connection: this
+// node opens it for one the device makes, the broker for one made to a
+// forward toward the device. Nothing here parses or logs the bytes a
+// forward carries.
 
 import (
 	"bytes"
@@ -128,10 +130,11 @@ func (s *Server) handleForwardSession(w http.ResponseWriter, r *http.Request) {
 // bridgeForward carries one forward's stream: it reads the header and
 // serves the forward's connect route with the rest of the stream as the
 // request body and the stream as the answer, until either side ends. A
-// refused connect closes this stream only, after a last frame: ended when
-// the refusal is final (no such forward, or a lease the caller does not
-// hold), so the broker drops the forward; else the refusal itself, which
-// the broker tells its caller and tries again after.
+// refused connect closes this stream only, after a last frame with the
+// refusal, which the broker tells its caller: beside ended when it is final
+// (no such forward, one its caller may not use, or a lease the caller does
+// not hold), so the broker drops the forward; else alone, and the broker
+// tries again.
 func (s *Server) bridgeForward(ctx context.Context, st *yamux.Stream, p *daemon.Principal, remote string) {
 	defer func() {
 		// The stream ends both ways: a read still pending stops.
@@ -170,10 +173,11 @@ func (s *Server) bridgeForward(ctx context.Context, st *yamux.Stream, p *daemon.
 		return
 	}
 	deadline := time.Now().Add(wire.EndedWriteDeadline)
+	why := wire.Refusal{Code: string(e.Code), Message: e.Message}
 	if reason := endedFor(e); reason != "" {
-		_ = wire.SendEnded(inner, reason, deadline)
+		_ = wire.SendEndedBy(inner, reason, why, deadline)
 	} else {
-		_ = wire.SendRefused(inner, wire.Refusal{Code: string(e.Code), Message: e.Message}, deadline)
+		_ = wire.SendRefused(inner, why, deadline)
 	}
 	// Closing the session waits for its reader, which only a deadline ends
 	// when the broker keeps its side open.
@@ -183,8 +187,9 @@ func (s *Server) bridgeForward(ctx context.Context, st *yamux.Stream, p *daemon.
 
 // endedFor is the ended reason a refused connect sends the broker, ""
 // when the refusal may pass (a node not linked, or not known to the mesh
-// yet; a hub stopping): the forward is gone (removed), or its lease is not
-// the caller's or not live (lease-ended).
+// yet; a hub stopping): the forward is gone, or went because its caller
+// lacks a permission (removed), or its lease is not the caller's or not live
+// (lease-ended).
 func endedFor(e *daemon.Error) string {
 	switch e.Code {
 	case daemon.CodeDeviceNotFound:
@@ -192,7 +197,12 @@ func endedFor(e *daemon.Error) string {
 			return ""
 		}
 		return wire.EndedRemoved
-	case daemon.CodeLeaseRequired, daemon.CodeLeaseExpired, daemon.CodeForbidden, daemon.CodeCapabilityUnavailable:
+	case daemon.CodeForbidden:
+		if e.Details["permission"] != nil { // devToolsForbidden
+			return wire.EndedRemoved
+		}
+		return wire.EndedLease
+	case daemon.CodeLeaseRequired, daemon.CodeLeaseExpired, daemon.CodeCapabilityUnavailable:
 		return wire.EndedLease
 	}
 	return ""
@@ -258,6 +268,19 @@ func (s *Server) handleConnectForward(w http.ResponseWriter, r *http.Request, e 
 	f, ok := s.leaseForward(w, r, e)
 	if !ok {
 		return
+	}
+	if f.to != nil {
+		// Asked at each attach: the key that opened the forward may have
+		// lost the permission since, and its broker reconnects with the
+		// lease permission alone. The forward goes, and its slot with it.
+		if fe := devToolsForbidden(r, f.to.kind); fe != nil {
+			if taken := s.takeForward(e, f.id); taken != nil {
+				taken.close(wire.EndedRemoved)
+			}
+			s.LogForbidden(r, fe)
+			s.refuse(w, r, r.PathValue("id"), fe)
+			return
+		}
 	}
 	rc := http.NewResponseController(w)
 	// Over a mesh link the body already streams beside the answer.

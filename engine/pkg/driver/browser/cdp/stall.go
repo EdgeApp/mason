@@ -172,6 +172,9 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		if d.emulation.emulating() {
 			ms += int(otherTabWait / time.Millisecond) // the other tabs' clears (emulation.go)
 		}
+		ms += int(d.sendLockWait() / time.Millisecond)
+	case *flow.SetDarkModeStep, *flow.GrantPermissionsStep:
+		ms += int(d.sendLockWait() / time.Millisecond)
 	}
 	finds, fields := waitFields(reflect.ValueOf(step))
 	for _, optional := range finds {
@@ -181,6 +184,17 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		ms += timeout
 	}
 	return msDuration(ms + fields)
+}
+
+// sendLockWait is how long a step that changes a tab's emulation may wait for
+// the tabs' send locks: resendTab has them for up to recordCallWait once a
+// DevTools frontend has gone, on every tab at the same time. A driver without
+// the endpoint resends nothing.
+func (d *Driver) sendLockWait() time.Duration {
+	if d.devtools == nil {
+		return 0
+	}
+	return recordCallWait
 }
 
 // waitFieldTags are the YAML names of the millisecond fields a step waits

@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,6 +161,26 @@ type fakeReads struct {
 	// at once.
 	slow          time.Duration
 	reading, most int
+	// listens are the listening sockets, by port; asked, the pids each
+	// lookup of one read.
+	listens map[int][]listenSocket
+	asked   [][]int
+}
+
+func (f *fakeReads) listeners(ctx context.Context, pids []int, port int) ([]listenSocket, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = append(f.asked, pids)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var out []listenSocket
+	for _, l := range f.listens[port] {
+		if slices.Contains(pids, l.pid) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeReads) procs(root func(name string) bool) ([]proc, error) {

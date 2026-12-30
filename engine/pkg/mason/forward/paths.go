@@ -1,7 +1,9 @@
 // Package forward is the mason CLI's port-forward broker: one process per
 // OS user, master URL and API key, which holds a single WebSocket to the
-// master for every forward its callers add, and carries each connection a
-// leased device makes to the forward's loopback port on this machine.
+// master for every forward its callers add. It carries each connection a
+// leased device makes to the forward's loopback port on this machine or, for
+// a forward toward the device, listens on such a port itself and carries
+// each connection made there to the forward's target on the device.
 //
 // `mason forward add|ls|rm|status` reach the broker over a unix socket in
 // ~/.mason/forward/, starting it when none answers; `mason forward broker`

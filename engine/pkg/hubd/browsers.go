@@ -11,6 +11,7 @@ package hubd
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -50,19 +51,27 @@ type browserState struct {
 	// browser. A detach that ends while one waits for it leaves the
 	// profile to that attach, whose own detach removes it.
 	attaching map[string]int
+	// drivers are the drivers of the browsers open now, by device id, each
+	// from its attach until its cleanup.
+	drivers map[string]*openBrowser
 }
+
+// openBrowser is one browser's driver while it is attached.
+type openBrowser struct{ driver core.Driver }
 
 // UseBrowsers keeps pool on the hub, for its start, its first probe, the
 // attach settings, the lease teardown and its stop, and returns deps with
 // the pool: /v1/host/browsers answers from it, the listing appends its
 // browsers for platform "" and web, and opening a driver on a browser id
 // the pool does not list is DEVICE_NOT_FOUND. After a browser opens, its
-// fingerprint goes to the pool, which re-probes when it differs. Call it
-// before daemon.New.
+// fingerprint goes to the pool, which re-probes when it differs, and its
+// driver serves the device's devtools forwards until it closes
+// (browserDevTools). Call it before daemon.New.
 func (s *Server) UseBrowsers(pool *browsers.Pool, deps daemon.Deps) daemon.Deps {
 	s.browsers = pool
 	pool.Bind(s.browserHeld, s.publishBrowsers)
 	deps.Browsers = pool
+	s.devtools = s.browserDevTools
 	if list := deps.ListDevices; list != nil {
 		deps.ListDevices = func(platform string) []daemon.DeviceInfo {
 			out := list(platform)
@@ -84,11 +93,51 @@ func (s *Server) UseBrowsers(pool *browsers.Pool, deps daemon.Deps) daemon.Deps 
 			if err == nil && browser {
 				info.Kind = daemon.BrowserKind
 				go observeFingerprint(pool, driver)
+				cleanup = s.browserOpened(id, driver, cleanup)
 			}
 			return driver, info, cleanup, err
 		}
 	}
 	return deps
+}
+
+// browserOpened keeps driver as the one open on browser id until the
+// returned cleanup, which then runs cleanup.
+func (s *Server) browserOpened(id string, driver core.Driver, cleanup func()) func() {
+	b := &openBrowser{driver: driver}
+	s.browserLocal.mu.Lock()
+	if s.browserLocal.drivers == nil {
+		s.browserLocal.drivers = map[string]*openBrowser{}
+	}
+	s.browserLocal.drivers[id] = b
+	s.browserLocal.mu.Unlock()
+	return func() {
+		s.browserLocal.mu.Lock()
+		if s.browserLocal.drivers[id] == b {
+			delete(s.browserLocal.drivers, id)
+		}
+		s.browserLocal.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+	}
+}
+
+// browserDevTools is the DevTools endpoint of the browser open on device
+// id, which its driver serves.
+func (s *Server) browserDevTools(id string) (http.Handler, error) {
+	s.browserLocal.mu.Lock()
+	b := s.browserLocal.drivers[id]
+	s.browserLocal.mu.Unlock()
+	if b == nil {
+		return nil, fmt.Errorf("no browser is open on %s", id)
+	}
+	if d, ok := core.Unwrap(b.driver).(interface{ DevToolsHandler() http.Handler }); ok {
+		if h := d.DevToolsHandler(); h != nil {
+			return h, nil
+		}
+	}
+	return nil, errNoDevTools
 }
 
 // observeFingerprint hands a browser's fingerprint to the pool: a GPU-off

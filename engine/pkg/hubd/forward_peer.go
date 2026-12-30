@@ -17,6 +17,11 @@ package hubd
 // set's pids. macOS's is by the two ports alone (fdOwner). The platform files (forward_peer_darwin.go,
 // forward_peer_linux.go) supply the reads; the logic here is the same
 // everywhere, and its tests run it on fake reads.
+//
+// A forward toward a simulator asks the same set the other way round:
+// whether one of its processes listens on the target port (peerSet.listener),
+// and whether one of them has accepted the node's connection
+// (forward_dial.go). Only macOS answers it, where the simulators are.
 
 import (
 	"bytes"
@@ -59,7 +64,22 @@ type peerReads interface {
 	// may be a root's: reading them is most of the cost.
 	procs(root func(name string) bool) ([]proc, error)
 	owner() socketOwner
+	// listeners lists the sockets of pids that listen on TCP port port and
+	// that a connection to a loopback address reaches. It reads the sockets
+	// of pids only.
+	listeners(ctx context.Context, pids []int, port int) ([]listenSocket, error)
 }
+
+// listenSocket is one process's hold on a listening TCP socket, and the
+// loopback addresses that reach it.
+type listenSocket struct {
+	pid    int
+	v4, v6 bool
+}
+
+// errNoListenerCheck is the answer of a platform that cannot tell which
+// process listens on a port.
+var errNoListenerCheck = errors.New("not supported: this platform has no simulators")
 
 // socketOwner reports whether one of pids holds the TCP socket whose
 // local end is peer and remote end is local (the device's side of a
@@ -278,6 +298,47 @@ func (ps *peerSet) admits(ctx context.Context, peer, local netip.AddrPort) (bool
 		return false, fmt.Errorf("no process of the device was found")
 	}
 	return owner.owns(ctx, pids, peer, local)
+}
+
+// listener finds what listens on port among the set's processes: looked for
+// in the set, and on a miss in the set as it stands now, for a process that
+// started since. It returns the loopback address to connect to, IPv4 when
+// both reach a listener, and the pids that hold a listener there; no pids
+// when none listens.
+func (ps *peerSet) listener(ctx context.Context, port int) (netip.AddrPort, []int, error) {
+	asked := time.Now()
+	for fresh := false; ; fresh = true {
+		var found []listenSocket
+		if pids := ps.current(); len(pids) > 0 {
+			var err error
+			if found, err = ps.reads.listeners(ctx, pids, port); err != nil {
+				return netip.AddrPort{}, nil, err
+			}
+		}
+		for _, lo := range []struct {
+			addr    netip.Addr
+			reaches func(listenSocket) bool
+		}{
+			{netip.AddrFrom4([4]byte{127, 0, 0, 1}), func(l listenSocket) bool { return l.v4 }},
+			{netip.IPv6Loopback(), func(l listenSocket) bool { return l.v6 }},
+		} {
+			var holders []int
+			for _, l := range found {
+				if lo.reaches(l) && !slices.Contains(holders, l.pid) {
+					holders = append(holders, l.pid)
+				}
+			}
+			if len(holders) > 0 {
+				return netip.AddrPortFrom(lo.addr, uint16(port)), holders, nil
+			}
+		}
+		if fresh {
+			return netip.AddrPort{}, nil, nil
+		}
+		if err := ps.refresh(ctx, asked); err != nil {
+			return netip.AddrPort{}, nil, err
+		}
+	}
 }
 
 // fdOwner is the macOS check, on the reads proc_pidinfo and

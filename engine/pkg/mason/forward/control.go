@@ -21,33 +21,50 @@ import (
 
 // Ops a Request names.
 const (
-	OpAdd    = "add"
-	OpList   = "ls"
-	OpRemove = "rm"
-	OpStatus = "status"
+	OpAdd = "add"
+	// OpAddToDevice adds a forward toward the device. It is an op of its
+	// own because an older broker ignores the fields it does not know: it
+	// would take an add with a target for a forward toward the agent.
+	OpAddToDevice = "addToDevice"
+	OpList        = "ls"
+	OpRemove      = "rm"
+	OpStatus      = "status"
 )
 
 // Request is one call to the broker.
 type Request struct {
 	Op string `json:"op"`
-	// add: the forward's device, lease, local address, owner and label.
+	// add, addToDevice: the forward's device, lease, local address, owner
+	// and label. The local address is what an add's connections reach, and
+	// what an addToDevice listens on (DefaultListen when empty).
 	Device   string `json:"device,omitempty"`
 	Lease    string `json:"lease,omitempty"`
 	Local    string `json:"local,omitempty"`
 	OwnerPid int    `json:"ownerPid,omitempty"`
 	Label    string `json:"label,omitempty"`
+	// addToDevice: what the forward connects to on the device
+	// (daemon.ParseForwardTarget).
+	Target string `json:"target,omitempty"`
 	// rm: the forward.
 	Forward string `json:"forward,omitempty"`
 }
 
 // Info is one forward the broker carries.
 type Info struct {
-	Forward    string `json:"forward"`
-	Device     string `json:"device"`
-	Lease      string `json:"lease"`
-	Label      string `json:"label,omitempty"`
-	DeviceHost string `json:"deviceHost"`
-	DevicePort int    `json:"devicePort"`
+	Forward string `json:"forward"`
+	Device  string `json:"device"`
+	Lease   string `json:"lease"`
+	Label   string `json:"label,omitempty"`
+	// Direction is daemon.ForwardToAgent or daemon.ForwardToDevice. Empty
+	// is an older broker's, which has only the first.
+	Direction string `json:"direction"`
+	// DeviceHost and DevicePort are where the device reaches a forward
+	// toward the agent; Target is what one toward the device connects to.
+	DeviceHost string `json:"deviceHost,omitempty"`
+	DevicePort int    `json:"devicePort,omitempty"`
+	Target     string `json:"target,omitempty"`
+	// Local is the address on this machine: what a forward toward the
+	// agent reaches, or where the broker listens for one toward the device.
 	Local      string `json:"local"`
 	OwnerPid   int    `json:"ownerPid"`
 	OwnerAlive bool   `json:"ownerAlive"`
@@ -126,19 +143,38 @@ func Call(p Paths, req Request, timeout time.Duration) (*Response, error) {
 	return &res, nil
 }
 
-// Add has the broker on p's socket add req's forward, starting one with
-// spawn when none runs, and starting the next when the one it reached was
-// just exiting.
+// errOldBroker is an addToDevice that reached a broker an older mason
+// started, which does not know the op.
+var errOldBroker = daemon.Errorf(daemon.CodeCapabilityUnavailable,
+	"the running forward broker is older than this mason and cannot forward toward a device; it exits after its last forward ends")
+
+// unknownOp is the refusal of an op this broker does not know. A newer
+// mason reads it (Add), so its code and wording stay.
+func unknownOp(op string) *daemon.Error {
+	return daemon.Errorf(daemon.CodeUsage, "forward broker: unknown op %q", op)
+}
+
+// Add has the broker on p's socket add req's forward, toward the device
+// when it names a target, starting a broker with spawn when none runs, and
+// starting the next when the one it reached was just exiting.
 func Add(p Paths, spawn Spawner, req Request, timeout time.Duration) (*Response, error) {
 	req.Op = OpAdd
+	if req.Target != "" {
+		req.Op = OpAddToDevice
+	}
 	for try := 1; ; try++ {
 		if err := Ensure(p, spawn, StartWait); err != nil {
 			return nil, err
 		}
 		res, err := Call(p, req, timeout)
-		if exited := errors.Is(err, ErrNotRunning) || err == nil && res.Exiting; !exited || try == 3 {
-			return res, err
+		if exited := errors.Is(err, ErrNotRunning) || err == nil && res.Exiting; exited && try < 3 {
+			continue
 		}
+		if unknown := unknownOp(OpAddToDevice); err == nil && req.Op == OpAddToDevice && res.Error != nil &&
+			res.Error.Code == unknown.Code && res.Error.Message == unknown.Message {
+			return nil, errOldBroker
+		}
+		return res, err
 	}
 }
 

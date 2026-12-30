@@ -34,6 +34,16 @@ package cdp
 // Following never fails a step. A page that does not answer in time leaves
 // the last known view in place.
 //
+// A DevTools frontend on this driver's own endpoint (devtools.go) is such a
+// client too, but nothing is found out about it: the endpoint knows the
+// metrics it has in force, and when they end. They are adopted as the frontend
+// sent them, with what a page does not report.
+//
+// Every write of a tab's metrics holds the tab's send lock (tabNotes), taken
+// after followMu: tabView's send, clear and layOut, and resendTab once a
+// frontend has gone, which also takes followMu second, but only when it is free. send tells the endpoint when the session's own replaced a
+// frontend's.
+//
 // followMu guards own and tabs, and is held for a follow, for a resize
 // (setOwn) and while a capture lays the page out at its content size, so
 // none of them reads another's temporary layout. It is taken before viewMu
@@ -41,6 +51,7 @@ package cdp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -90,7 +101,19 @@ var (
 	// errUnsettled is a follow whose limit was too short to tell whose the
 	// page's new size is. The view has that size; the next follow settles it.
 	errUnsettled = errors.New("the page's size has just changed")
+	// errUnfinished is a follow whose limit ended while it gave the page a size.
+	// The page may be left at its window's; the next follow finishes it.
+	errUnfinished = errors.New("the page was not given its size in time")
 )
+
+// unfinished is err, from giving a page a size, as errUnfinished when ctx's
+// limit ended it.
+func unfinished(ctx context.Context, err error) error {
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", errUnfinished, err)
+	}
+	return err
+}
 
 // viewport is a page's size in CSS pixels, with its pixel ratio (0 is the
 // browser's own) and whether it has a mobile layout.
@@ -126,10 +149,13 @@ type sentMetrics struct {
 	viewport
 	screenW, screenH int
 	orientation      proto.EmulationScreenOrientation
+	frontend         string // a DevTools frontend's own call they were adopted from, empty for none
 }
 
 // tabView is what the driver knows of one tab's size.
 type tabView struct {
+	d       *Driver
+	notes   *tabNotes    // the tab's send lock
 	sent    *sentMetrics // what the tab holds from this session, nil for none
 	adopted bool         // sent is another client's size
 	unsure  bool         // this session's metrics may not be sent: an answer is missing, or they were refused
@@ -639,7 +665,7 @@ func (d *Driver) tabOf(page *rod.Page) *tabView {
 	}
 	tab := d.tabs[page.TargetID]
 	if tab == nil {
-		tab = &tabView{}
+		tab = &tabView{d: d, notes: d.notesOn(page)}
 		d.tabs[page.TargetID] = tab
 	}
 	return tab
@@ -686,6 +712,11 @@ func (d *Driver) forgetView(page *rod.Page) {
 
 // override is m as CDP takes it.
 func (m sentMetrics) override() proto.EmulationSetDeviceMetricsOverride {
+	if m.frontend != "" {
+		o := layoutOf(m.frontend)
+		o.Width, o.Height = m.W, m.H
+		return o
+	}
 	o := proto.EmulationSetDeviceMetricsOverride{Width: m.W, Height: m.H, DeviceScaleFactor: m.Ratio, Mobile: m.Mobile}
 	if m.screenW > 0 && m.screenH > 0 {
 		o.ScreenWidth, o.ScreenHeight = &m.screenW, &m.screenH
@@ -705,25 +736,79 @@ func (r viewReading) asRead(mobile bool) sentMetrics {
 	}
 }
 
+// call sends a page m. A frontend's go out as it sent them.
+func (m sentMetrics) call(page *rod.Page) error {
+	if m.frontend == "" {
+		return m.override().Call(page)
+	}
+	_, err := page.Call(page.GetContext(), string(page.SessionID), methodMetrics, json.RawMessage(m.frontend))
+	return err
+}
+
+// lock takes the tab's send lock for one write, also when ctx is over but the
+// lock is free: rod sends such a call all the same.
+func (tab *tabView) lock(ctx context.Context) error {
+	select {
+	case tab.notes.held <- struct{}{}:
+		return nil
+	default:
+		return tab.notes.lock(ctx)
+	}
+}
+
 // send gives a tab metrics. One with no answer is not recorded, so the next
 // follow sends it again.
 func (tab *tabView) send(ctx context.Context, page *rod.Page, m sentMetrics, adopted bool) error {
+	err := tab.sendOnly(ctx, page, m, adopted)
+	if err != nil {
+		return err
+	}
+	if !adopted {
+		tab.d.devtools.replacesMetrics(page.TargetID)()
+		return nil
+	}
+	tab.window, err = windowSize(page.Context(ctx))
+	return err
+}
+
+// sendOnly is send without what follows from it: a frontend's viewport stays on
+// record, and the window's size is not read.
+func (tab *tabView) sendOnly(ctx context.Context, page *rod.Page, m sentMetrics, adopted bool) error {
+	if err := tab.lock(ctx); err != nil {
+		tab.unsure, tab.tried = true, heldMetrics{&m, adopted}
+		return err
+	}
+	defer tab.notes.unlock()
+	return tab.sendLocked(ctx, page, m, adopted)
+}
+
+// sendLocked is sendOnly with the tab's send lock held.
+func (tab *tabView) sendLocked(ctx context.Context, page *rod.Page, m sentMetrics, adopted bool) error {
 	tab.unsure, tab.tried = true, heldMetrics{&m, adopted}
-	if err := m.override().Call(page.Context(ctx)); err != nil {
+	if err := m.call(page.Context(ctx)); err != nil {
 		return err
 	}
 	tab.unsure, tab.restore, tab.refused, tab.sent, tab.adopted = false, false, nil, &m, adopted
-	if !adopted {
-		return nil
+	return nil
+}
+
+// layOut lays a tab out for a capture. What it holds stays what it was, for
+// putBack.
+func (tab *tabView) layOut(page *rod.Page, whole proto.EmulationSetDeviceMetricsOverride) error {
+	if err := tab.lock(page.GetContext()); err != nil {
+		return err
 	}
-	var err error
-	tab.window, err = windowSize(page.Context(ctx))
-	return err
+	defer tab.notes.unlock()
+	return whole.Call(page)
 }
 
 // clear takes this session's metrics off a tab.
 func (tab *tabView) clear(ctx context.Context, page *rod.Page) error {
 	tab.unsure = true
+	if err := tab.lock(ctx); err != nil {
+		return err
+	}
+	defer tab.notes.unlock()
 	if err := (proto.EmulationClearDeviceMetricsOverride{}).Call(page.Context(ctx)); err != nil {
 		return err
 	}
@@ -752,11 +837,17 @@ func (tab *tabView) refuse(before heldMetrics) {
 
 // takeBack gives a tab whose last resize failed what it held before, when r
 // shows the page at the size of that resize or still at the one before, and
-// answers what the page then reports. At any other size another client has
+// answers what the page then reports. A viewport a DevTools frontend has in
+// force goes before what the tab held: a page too busy to be followed before
+// the resize had not been given it yet. At any other size another client has
 // resized the page or let go of it, which followLocked handles. followMu is
 // held.
 func (d *Driver) takeBack(ctx context.Context, page *rod.Page, tab *tabView, r viewReading) (viewReading, error) {
 	before, tried := tab.refused.before, tab.refused.size
+	if raw := d.devtools.metrics(page.TargetID); raw != "" && (before.sent == nil || before.sent.frontend != raw) {
+		m := frontendMetrics(raw)
+		before = heldMetrics{&m, true}
+	}
 	if !r.at(tried) && (before.sent == nil || !r.at(before.sent.viewport)) {
 		return r, nil
 	}
@@ -765,7 +856,9 @@ func (d *Driver) takeBack(ctx context.Context, page *rod.Page, tab *tabView, r v
 		if err := tab.send(ctx, page, m, before.adopted); err != nil {
 			return r, err
 		}
-		return waitView(ctx, page, func(r viewReading) bool { return r.size() == pageSize{m.W, m.H} })
+		return waitView(ctx, page, func(r viewReading) bool {
+			return (m.W == 0 || r.W == m.W) && (m.H == 0 || r.H == m.H) // 0 is the page's own
+		})
 	}
 	// A window the page opened falls to its own size, which may be the one
 	// that was tried.
@@ -841,6 +934,9 @@ func (d *Driver) followViewport(ctx context.Context, page *rod.Page) error {
 // followLocked is followViewport with followMu held.
 func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	tab := d.tabOf(page)
+	if err := d.payViewport(ctx, page, tab); err != nil {
+		return err
+	}
 	if tab.restore {
 		if err := tab.putBack(ctx, page); err != nil {
 			return err
@@ -856,12 +952,18 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 			return err
 		}
 	}
-	// The page may have taken a send that was not answered: the size is then this
-	// session's, and no other client's.
-	if t := tab.tried; tab.unsure && tab.refused == nil && !t.adopted && (&tabView{sent: t.sent, woken: tab.woken}).asSent(r) {
-		if err := tab.send(ctx, page, *t.sent, false); err != nil {
+	if raw := d.devtools.metrics(page.TargetID); raw != "" {
+		now, ok, err := d.adoptFrontend(ctx, page, tab, r, raw)
+		if ok || err != nil {
 			return err
 		}
+		r = now // yet another client's size is over the frontend's
+	} else if tab.ofFrontend() {
+		d.setView(page, r.size(), r.points)
+		return unfinished(ctx, d.release(ctx, page, tab))
+	}
+	if _, err := tab.tookTried(ctx, page, r); err != nil {
+		return err
 	}
 	by := heldByUs
 	switch {
@@ -877,6 +979,14 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 		return err
 	}
 	if by == heldByOther {
+		// Such a send may also have reached the page only now.
+		if own, err := tab.tookTried(ctx, page, r); err != nil {
+			return err
+		} else if own {
+			by = heldByUs
+		}
+	}
+	if by == heldByOther {
 		return tab.send(ctx, page, r.asRead(tab.isMobile(r)), true)
 	}
 	if by == heldByUs && (!tab.sized || tab.adopted || tab.sent.viewport == d.own) {
@@ -885,9 +995,73 @@ func (d *Driver) followLocked(ctx context.Context, page *rod.Page) error {
 	// The page was let go, or the own viewport changed while another tab was
 	// current.
 	if by == released {
-		return d.release(ctx, page, tab)
+		return unfinished(ctx, d.release(ctx, page, tab))
 	}
-	return d.giveOwn(ctx, page, tab)
+	return unfinished(ctx, d.giveOwn(ctx, page, tab))
+}
+
+// tookTried reports whether the page, read as r, took a send of this session's
+// that was not answered: the size is then this session's, and no other
+// client's. It is sent again, for the answer. followMu is held.
+func (tab *tabView) tookTried(ctx context.Context, page *rod.Page, r viewReading) (bool, error) {
+	t := tab.tried
+	if !tab.unsure || tab.refused != nil || t.adopted || !(&tabView{sent: t.sent, woken: tab.woken}).asSent(r) {
+		return false, nil
+	}
+	return true, tab.send(ctx, page, *t.sent, false)
+}
+
+// ofFrontend reports whether a tab holds a DevTools frontend's metrics.
+func (tab *tabView) ofFrontend() bool {
+	return tab.adopted && tab.sent != nil && tab.sent.frontend != ""
+}
+
+// adoptFrontend adopts raw, the metrics a DevTools frontend has in force on a
+// page last read as r. It does not when the page has another size, and answers
+// what the page then reports. followMu is held.
+func (d *Driver) adoptFrontend(ctx context.Context, page *rod.Page, tab *tabView, r viewReading, raw string) (now viewReading, ok bool, err error) {
+	want := layoutOf(raw)
+	// A side of 0 is the page's own.
+	at := func(r viewReading) bool {
+		return (want.Width == 0 || r.W == want.Width) && (want.Height == 0 || r.H == want.Height)
+	}
+	if !at(r) {
+		settle, cancel := context.WithTimeout(ctx, viewportSettle)
+		defer cancel()
+		if now, err := waitView(settle, page, at); now.W > 0 {
+			r = now
+		} else if err != nil {
+			return r, false, err
+		}
+		if !at(r) {
+			return r, false, nil
+		}
+	}
+	d.setView(page, r.size(), r.points)
+	if tab.ofFrontend() && !tab.unsure && tab.sent.frontend == raw && r.at(tab.sent.viewport) {
+		return r, true, nil
+	}
+	m := r.asRead(want.Mobile)
+	m.frontend = raw
+	return r, true, tab.send(ctx, page, m, true)
+}
+
+// frontendMetrics are raw, a DevTools frontend's metrics, for a page that was
+// not read since they were set.
+func frontendMetrics(raw string) sentMetrics {
+	o := layoutOf(raw)
+	return sentMetrics{viewport: viewport{W: o.Width, H: o.Height, Ratio: o.DeviceScaleFactor, Mobile: o.Mobile}, frontend: raw}
+}
+
+// layoutOf is what of a DevTools frontend's metrics decides how the page lays
+// out, without how the frontend places it in its own window.
+func layoutOf(raw string) proto.EmulationSetDeviceMetricsOverride {
+	var m proto.EmulationSetDeviceMetricsOverride
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return proto.EmulationSetDeviceMetricsOverride{}
+	}
+	return proto.EmulationSetDeviceMetricsOverride{Width: m.Width, Height: m.Height, DeviceScaleFactor: m.DeviceScaleFactor, Mobile: m.Mobile,
+		ScreenWidth: m.ScreenWidth, ScreenHeight: m.ScreenHeight, ScreenOrientation: m.ScreenOrientation}
 }
 
 // release gives a page whose client let go the size it has without one: the
@@ -1028,7 +1202,8 @@ const (
 	// followLeaving is a step that leaves the page: a read within
 	// leaveReadWait, so the new document loads at the right size, and one
 	// more after the step when that one was missed. A page that answers, and
-	// whose size has just changed, is followed within viewportReadWait.
+	// whose size has just changed or was not given back in time, is followed
+	// within viewportReadWait.
 	followLeaving
 	// followTab is a step that changes the current tab, and follows the
 	// one it made current itself, within leaveReadWait.
@@ -1108,7 +1283,7 @@ func (d *Driver) followForStep(step flow.Step) (after func(*core.CommandResult))
 		d.follow(d.pageOf(step), viewportReadWait)
 	case followLeaving:
 		err := d.tryFollow(d.page, leaveReadWait)
-		if errors.Is(err, errUnsettled) {
+		if errors.Is(err, errUnsettled) || errors.Is(err, errUnfinished) {
 			err = d.tryFollow(d.page, viewportReadWait)
 		}
 		if err != nil {
@@ -1214,9 +1389,11 @@ func (tab *tabView) resize(ctx context.Context, page *rod.Page, v viewport) (las
 			return last, err
 		}
 	}
-	if err := tab.send(ctx, page, sentMetrics{viewport: v}, false); err != nil {
+	if err := tab.sendOnly(ctx, page, sentMetrics{viewport: v}, false); err != nil {
 		return last, err
 	}
+	// A frontend's viewport goes back to the page when it does not take v.
+	replaced := tab.d.devtools.replacesMetrics(page.TargetID)
 	var answered time.Time
 	last, err = waitView(ctx, page, func(r viewReading) bool {
 		if answered.IsZero() {
@@ -1230,6 +1407,7 @@ func (tab *tabView) resize(ctx context.Context, page *rod.Page, v viewport) (las
 	if err != nil {
 		return last, fmt.Errorf("the page did not take the size %dx%d, it is at %dx%d: %w", v.W, v.H, last.W, last.H, err)
 	}
+	replaced()
 	return last, nil
 }
 
@@ -1238,6 +1416,9 @@ func (tab *tabView) resize(ctx context.Context, page *rod.Page, v viewport) (las
 // the window's content. The page, which may be busy, is not asked. followMu is
 // held.
 func (tab *tabView) leftByClient(ctx context.Context, page *rod.Page) bool {
+	if tab.ofFrontend() {
+		return tab.d.devtools.metrics(page.TargetID) == ""
+	}
 	if !tab.adopted || tab.sent == nil || tab.scale == 0 {
 		return false
 	}
@@ -1382,6 +1563,18 @@ func (d *Driver) withLayout(page *rod.Page, picture bool, fn func() error) error
 		if tab.watch = nil; watch != nil {
 			tab.picture = watch.picture
 		}
+		// A frontend's metrics are the ones it has in force now: it may have set
+		// others meanwhile, or gone.
+		raw := d.devtools.metrics(page.TargetID)
+		if raw != "" {
+			released = false
+			if !tab.ofFrontend() || tab.sent.frontend != raw {
+				m := frontendMetrics(raw)
+				tab.sent, tab.adopted, lays = &m, true, true
+			}
+		} else if tab.ofFrontend() {
+			released = true
+		}
 		var err error
 		switch {
 		case released:
@@ -1408,7 +1601,7 @@ func (d *Driver) withLayout(page *rod.Page, picture bool, fn func() error) error
 		// A capture gives the view its size (asCaptured). A hidden tab whose view
 		// had the layout's keeps that once the metrics are cleared.
 		whole.DontSetVisibleSize = tab.watch != nil || tab.sent == nil
-		if err := whole.Call(page); err != nil {
+		if err := tab.layOut(page, whole); err != nil {
 			return err
 		}
 		if mobile {

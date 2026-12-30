@@ -13,6 +13,7 @@ import {
   callerOf,
   principalFor,
   subject,
+  testDevicePerms,
   TEST_DEVICES_PREFIX,
   FORWARD_SESSION_TARGET,
   type TestDevicesEngine,
@@ -109,7 +110,9 @@ interface OpenSession {
  * over it are the engine's, never parsed here. The engine keeps the caller
  * it was given for the session's whole life, so the session ends once the
  * key is revoked, expires or loses a permission it was opened with (its
- * own, or its owner's role), as an SSH relay session does. The broker pins this
+ * own, or its owner's role), as an SSH relay session does. It ends too once
+ * the key gains a test-device permission, which the engine would not see: the
+ * broker reconnects with it. The broker pins this
  * listener's certificate by its SPKI, as the CLI does. Other paths are
  * left to the server's other upgrade handlers.
  */
@@ -122,11 +125,18 @@ export function serveForwardSession(
 ): { close(): void } {
   const now = options.now ?? Date.now
   const open = new Set<OpenSession>()
-  /** Ends a session whose key no longer allows what it was opened with. */
+  /**
+   * Ends a session whose key no longer allows what it was opened with, or
+   * allows more test-device work: the broker opens the next at once.
+   */
   const check = (session: OpenSession): void => {
     const actor = options.keys.current(session.actor)
     const perms = actor == null ? [] : actorPermissions(actor)
-    if (!session.perms.every((name) => perms.includes(name))) session.end()
+    const gained =
+      actor != null &&
+      testDevicePerms(actor).some((name) => !session.perms.includes(name))
+    if (gained || !session.perms.every((name) => perms.includes(name)))
+      session.end()
   }
   const checkAll = (): void => {
     for (const session of [...open]) check(session)

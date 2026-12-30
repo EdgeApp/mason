@@ -10,6 +10,7 @@ package hubd
 // the node, are never read.
 
 import (
+	"context"
 	"net/netip"
 	"os"
 	"strconv"
@@ -25,6 +26,10 @@ func platformPeerReads() peerReads { return linuxReads{} }
 
 func (linuxReads) owner() socketOwner {
 	return diagOwner{inode: sockDiagInode, fdLinks: procFDLinks}
+}
+
+func (linuxReads) listeners(context.Context, []int, int) ([]listenSocket, error) {
+	return nil, errNoListenerCheck
 }
 
 var diagSeq atomic.Uint32

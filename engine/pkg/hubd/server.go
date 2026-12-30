@@ -42,6 +42,10 @@ type Server struct {
 
 	// fwd is the hub's port forwarding (forward.go).
 	fwd forwardState
+	// devtools gives the DevTools endpoint of the browser open on a device,
+	// for its devtools forwards (forward_devtools.go); nil on a node
+	// without browsers.
+	devtools func(device string) (http.Handler, error)
 }
 
 func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) {

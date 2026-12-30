@@ -5,8 +5,10 @@
 // One WebSocket per broker carries an outer yamux session. Each forward
 // is one outer stream, which opens with a Header line. Inside it the
 // owning engine (the yamux client) and the broker run an inner yamux
-// session: one inner stream per TCP connection the device makes, and a
-// last one that says the forward ended. The bytes of a connection are never
+// session: one inner stream per TCP connection, opened by the end that
+// listens for it (the engine for a forward toward the agent, the broker for
+// one toward the device), and a last one, the engine's, that says the
+// forward ended. The bytes of a connection are never
 // parsed or logged.
 package wire
 
@@ -124,7 +126,8 @@ func ReadHeader(r io.Reader) (Header, error) {
 
 // Refusal is why one end would not carry a stream: the engine's of a
 // forward whose connect was refused for now (its node is not linked, say),
-// and the broker's of a connection whose local port did not answer. It is
+// or either end's of a connection it could not make: the broker's to its
+// local port, the engine's to the forward's target on the device. It is
 // an error, {"refused":{"code":…,"message":…}} on the wire.
 type Refusal struct {
 	Code    string `json:"code"`
@@ -133,16 +136,18 @@ type Refusal struct {
 
 func (r *Refusal) Error() string { return r.Message + " (" + r.Code + ")" }
 
-// Inner streams. The owning engine opens every inner stream of a
-// forward's session, and each starts with one JSON line, its open line. {}
-// is a connection the device made: the broker dials its local port and
-// answers with a line of its own, {} once connected or a Refusal, before
-// the connection's bytes; the device's bytes do not wait for it. A line
-// with ended or refused is the session's last stream, after which the
-// engine closes it: the forward is over, or was refused for now. The
-// broker reads the line with AcceptStream.
+// Inner streams. Each starts with one JSON line, its open line. {} is a
+// connection made to the forward's listener, and comes from the end that
+// has it: the owning engine on a forward toward the agent, the broker on
+// one toward the device. The other end connects it (the broker to its local
+// port, the engine to the target on the device) and answers with a line of
+// its own, {} once connected or a Refusal, before the connection's bytes;
+// the opener's bytes do not wait for it. A line with ended or refused comes
+// from the engine only, on the session's last stream, after which the
+// engine closes it: the forward is over, or was refused for now. Either end
+// reads the line with AcceptStream.
 
-// open is the first line of an inner stream, and of the broker's answer.
+// open is the first line of an inner stream, and of the answer to one.
 type open struct {
 	Ended   string   `json:"ended,omitempty"`
 	Refused *Refusal `json:"refused,omitempty"`
@@ -152,9 +157,9 @@ type open struct {
 // has arrived.
 var openLineWait = 10 * time.Second
 
-// Conn is the owning engine's end of one connection's stream. Its first
-// Read takes the broker's answer, and fails with its *Refusal when the
-// broker could not connect.
+// Conn is the opener's end of one connection's stream. Its first Read takes
+// the other end's answer, and fails with its *Refusal when that end could
+// not connect.
 type Conn struct {
 	*yamux.Stream
 	answered bool
@@ -191,12 +196,11 @@ func OpenConn(sess *yamux.Session) (*Conn, error) {
 	return &Conn{Stream: st}, nil
 }
 
-// Accept answers a connection's stream: the broker reached its local port.
+// Accept answers a connection's stream: this end has connected it.
 func Accept(st *yamux.Stream) error { return WriteLine(st, open{}) }
 
-// Refuse answers a connection's stream with why the broker did not reach
-// its local port, and closes it: the engine then ends the device's
-// connection both ways.
+// Refuse answers a connection's stream with why this end could not connect
+// it, and closes it: the opener then ends its connection both ways.
 func Refuse(st *yamux.Stream, r Refusal) {
 	_ = WriteLine(st, open{Refused: &r})
 	_ = st.Close()
@@ -209,6 +213,13 @@ func Refuse(st *yamux.Stream, r Refusal) {
 // close before a stream that had already arrived.
 func SendEnded(sess *yamux.Session, reason string, deadline time.Time) error {
 	return sendLast(sess, open{Ended: reason}, deadline)
+}
+
+// SendEndedBy is SendEnded for a forward whose connect was refused for good:
+// the frame carries the refusal too, which AcceptStream answers beside the
+// reason.
+func SendEndedBy(sess *yamux.Session, reason string, r Refusal, deadline time.Time) error {
+	return sendLast(sess, open{Ended: reason, Refused: &r}, deadline)
 }
 
 // SendRefused is SendEnded for a forward that was refused for now: the
@@ -234,8 +245,9 @@ func sendLast(sess *yamux.Session, o open, deadline time.Time) error {
 }
 
 // AcceptStream accepts the next inner stream: a connection's (ended ""),
-// or the forward's end (the stream is closed, ended its reason), or, as a
-// *Refusal, why the forward was refused for now. Any other error is of the
+// or the forward's end (the stream is closed, ended its reason, err the
+// *Refusal behind it, if any), or, as a *Refusal alone, why the forward was
+// refused for now. Any other error is of the
 // one stream (it closed before its open line, or the line is none) unless
 // sess.IsClosed.
 func AcceptStream(sess *yamux.Session) (st *yamux.Stream, ended string, err error) {

@@ -302,18 +302,29 @@ export interface DeviceInfo {
    */
   trafficShapingReason?: string
   /**
-   * True when the device can take lease-scoped port forwards
-   * (`POST /v1/devices/{id}/forwards`): a physical phone or tablet with a
+   * True when the device can take lease-scoped port forwards toward the
+   * agent (`POST /v1/devices/{id}/forwards`): a physical phone or tablet with a
    * known address, or a simulator, an emulator or a browser on the node,
    * when the node's Mason forwards ports.
    */
   portForward?: boolean
   /**
-   * Why the device cannot take port forwards (`cloud device`, `TV`,
+   * Why `portForward` is not true (`cloud device`, `TV`,
    * `computer device`, `no known address`); set only when `portForward` is
    * false.
    */
   portForwardReason?: string
+  /**
+   * The kinds of target a forward toward the device may name: `tcp` and
+   * `localabstract` on Android, `tcp` on an iPhone, iPad or iOS simulator,
+   * `devtools` on a browser. Absent when there are none.
+   */
+  forwardTargets?: string[]
+  /**
+   * Why there are no `forwardTargets` (`cloud device`, `TV`,
+   * `computer device`); set only when they are absent.
+   */
+  forwardTargetsReason?: string
   /** Where the device is, relative to this computer: local, mesh or cloud. */
   location?: DeviceLocation
   /** The cloud provider that holds the device (`devicefarm`); absent otherwise. */
