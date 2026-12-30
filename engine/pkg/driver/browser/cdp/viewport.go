@@ -590,6 +590,9 @@ func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r view
 		now := state{r.size(), r.ratio, tab.emulated(r) && !r.hidden}
 		switch {
 		case tab.asSent(r) && (!tab.adopted || viewAt(ctx, page, r)):
+			if tab.adopted && ctx.Err() != nil {
+				return r, heldByOther, errUnsettled // the browser did not tell, which viewAt takes for yes
+			}
 			return r, heldByUs, nil
 		case nudges[now.pageSize] && !now.emulated:
 			return r, released, nil
