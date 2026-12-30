@@ -30,6 +30,7 @@ import {
 import { nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
+import { swaps } from '../../test/nodes.js'
 import { held } from '../../test/settings.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
@@ -600,12 +601,27 @@ describe('Test devices', () => {
     })
 
     it('says why the VMs did not load', async () => {
-      openVms('admin', ALL, {
-        status: 503,
-        body: { error: 'The master is starting' },
+      let error = 'The master is starting'
+      let reads = 0
+      openVms('admin', ALL, async () => {
+        reads++
+        return await Promise.resolve(
+          new Response(JSON.stringify({ error }), { status: 503 }),
+        )
       })
-      await screen.findByRole('heading', { name: 'The VMs did not load' })
-      screen.getByText('The master is starting')
+      const title = await screen.findByRole('heading', {
+        name: 'The VMs did not load',
+      })
+      const reason = screen.getByText(error)
+      const failed = reads
+      await until(() => reads > failed + 1, 'failed the same way, twice')
+      assert(reason.isConnected, 'the same reason is not drawn again')
+      error = 'The database is locked'
+      const next = await screen.findByText(error)
+      assert(!reason.isConnected, 'another reason is drawn anew')
+      assert(swaps(next), 'to cross-fade while the height eases')
+      assert.equal(next.parentElement!.closest('p'), null, 'one paragraph')
+      assert(title.isConnected, 'the title stays')
     })
 
     it('keeps the list when a later read fails, says why, and Retry reads again', async () => {
@@ -711,29 +727,45 @@ describe('Test devices', () => {
       await vms()
       const figures = (id: string): string[] => cells(id).slice(5)
       assert.deepEqual(figures('tm-busy'), [
-        '12%Load 0.42',
+        '12%0.4 0.3 0.2',
         '39%Disk 61%',
         '↓ 26 kbps↑ 1.7 Mbps',
         '30 m',
       ])
       assert.deepEqual(names('tm-busy'), [
         'CPU 12%, peak 48% in the last 2 minutes',
+        'Load average: 0.4 over 1 minute, 0.3 over 5 minutes, 0.2 over 15 minutes',
         'Memory 3.1 of 8 GB',
         'Receives 26 kbps',
         'Sends 1.7 Mbps',
       ])
       assert.deepEqual(figures('tm-idle'), [
-        '0.4%Load 12.4',
+        '0.4%12.4 9.0 8.0',
         '39%Disk 61%',
         '↓ 0 kbps↑ 0.3 kbps',
         '30 mIdle 12 m of 30',
       ])
       assert.equal(figures('tm-own')[3], '30 mIdle 2 h 5 m', 'no pool ends it')
-      assert.equal(figures('tm-loaded')[0], '12%Load 123', 'fits its column')
+      assert.equal(figures('tm-loaded')[0], '12%123.4 9.0 8.0')
+      const load = document.querySelector('tr[data-vm="tm-idle"] [title^=Load]')
+      assert.equal(
+        load?.getAttribute('title'),
+        'Load average: 12.4 over 1 minute, 9.0 over 5 minutes, 8.0 over 15 minutes',
+      )
+      assert.equal(
+        load?.getAttribute('aria-label'),
+        load?.getAttribute('title'),
+      )
+      assert(
+        ![...document.querySelectorAll('[data-vm]')].some((line) =>
+          line.textContent?.includes('Load'),
+        ),
+        'no cell has the word',
+      )
       assert.equal(figures('tm-quiet')[3], '30 m', 'under 2 minutes')
       assert.deepEqual(
         figures('tm-first').slice(0, 3),
-        ['—Load 0.42', '39%Disk 61%', '—'],
+        ['—0.4 0.3 0.2', '39%Disk 61%', '—'],
         'the first reading has no averages',
       )
       for (const id of ['tm-new', 'tm-mac', 'tm-failed'])
@@ -768,18 +800,41 @@ describe('Test devices', () => {
       await until(() => part('97%') != null, 'the new CPU')
       assert.notEqual(part('97%'), cpu, 'a new figure is keyed by its text')
       assert.equal(part('39%'), memory, 'an unchanged one stays')
+      const averages = (): Element[] => ['0.4', '0.2'].map((v) => part(v)!)
+      const [five, others] = [part('0.3'), averages()]
+      assert(five != null && others.every((value) => value != null))
+      app.node.set(ALL, [
+        vm('tm-a', {
+          monitor: monitor({
+            cpuPercent: 97,
+            cpuPeakPercent: 100,
+            load: [0.42, 1.3, 0.2],
+          }),
+        }),
+      ])
+      await until(() => part('1.3') != null, 'the new 5-minute load')
+      assert.equal(part('0.3'), undefined, 'the old one gone')
+      assert(
+        averages().every((value, at) => value === others[at]),
+        'the other two stay',
+      )
+      app.node.set(ALL, [
+        vm('tm-a', { monitor: monitor({ load: [12.4, 1.3, 0.2] }) }),
+      ])
+      await until(() => part('12.4') != null, 'a load one digit longer')
+      assert.notEqual(part('0.2'), others[1], 'the line is swapped whole')
       await until(() => cells('tm-a')[8] === '30 m', 'the idle line gone')
       app.node.set(ALL, [vm('tm-a', { monitorError: 'Timed out' })])
       await until(() => cells('tm-a')[5] === '—', 'no figures')
       assert.deepEqual(cells('tm-a').slice(6), ['—', '—', '30 m'])
       app.node.set(ALL, [vm('tm-a', { monitor: monitor() })])
-      await until(() => cells('tm-a')[5] === '12%Load 0.42', 'figures again')
+      await until(() => cells('tm-a')[5] === '12%0.4 0.3 0.2', 'figures again')
     })
 
     it('U12 has no figures while a snapshot or a restore holds the VM', async () => {
       const app = openVms('admin', ALL, [vm('tm-a', { monitor: monitor() })])
       await vms()
-      assert.equal(cells('tm-a')[5], '12%Load 0.42')
+      assert.equal(cells('tm-a')[5], '12%0.4 0.3 0.2')
       const state = async (
         to: TestMachine['state'],
         cpu: string,
@@ -790,7 +845,7 @@ describe('Test devices', () => {
       for (const held of ['snapshotting', 'restoring', 'destroying'] as const) {
         await state(held, '—')
         assert.deepEqual(cells('tm-a').slice(6, 8), ['—', '—'], held)
-        await state('init-failed', '12%Load 0.42')
+        await state('init-failed', '12%0.4 0.3 0.2')
       }
     })
 
@@ -880,7 +935,7 @@ describe('Test devices', () => {
               `${term.textContent}: ${term.nextElementSibling?.textContent}`,
           )
         assert.deepEqual(facts('tm-a').slice(4), [
-          'CPU: 12%Load 0.42',
+          'CPU: 12%0.4 0.3 0.2',
           'Memory: 39%',
           'Disk: 61%',
           'Network: ↓ 26 kbps↑ 1.7 Mbps',

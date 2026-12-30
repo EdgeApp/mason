@@ -468,6 +468,9 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-empty__glyph { width: 3.5rem; height: 3.5rem; border-radius: 50%; display: grid; place-items: center; background: var(--m-fill); border: 1px solid var(--m-edge); color: var(--m-text-secondary); margin-bottom: var(--m-space-2); }
 .m-empty__glyph .m-icon { font-size: 1.625rem; }
 .m-empty p { margin: 0; max-width: 26rem; color: var(--m-text-secondary); font-size: 0.875rem; }
+/* A sentence that swaps (`detail`): its box is as wide as the state, so the old one fades on the lines it had. */
+.m-empty > .m-resize { align-self: stretch; }
+.m-empty > .m-resize p { margin-inline: auto; }
 
 /* Content from a stale answer while the new one loads (ui/Stale.tsx): no box of its own.
    Its children's own boxes dim and come back, which the compositor draws. A

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
+
 ## 2.18.0 (2026-12-31)
 
 - added: Init scripts run in a browser before every document's own scripts, in every tab, from the start URL on: a fake `getUserMedia`, say. The attach's `extra.initScripts` takes them as text or files, and `addInitScript` and `removeInitScript` change them from the next document on, in flows, the CLI, REST and the JavaScript client, on a leased browser too. With `allFrames` a script runs in every frame. Other devices answer `UNSUPPORTED` (EdgeApp/mason#80).
