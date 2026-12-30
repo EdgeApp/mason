@@ -7,8 +7,8 @@ package cli
 // The walk follows the references the validator follows — runFlow (file
 // and else), retry's file, and the flows' onFlowStart/onFlowComplete hooks —
 // plus the files the steps read: runScript (.js), addMedia,
-// assertScreenshot, runBrowserScript, runWebViewScript, uploadFile and
-// loadAuthState, and the root flow's workspace config.yaml. ${VAR} in a
+// assertScreenshot, runBrowserScript, runWebViewScript, addInitScript,
+// uploadFile and loadAuthState, and the root flow's workspace config.yaml. ${VAR} in a
 // path is expanded with the -e values (and the flows' own env); a path that
 // still cannot be resolved stops the pack, naming the step and field.
 //
@@ -365,6 +365,8 @@ func (w *bundleWalk) steps(steps []flow.Step, file, dir string, env map[string]s
 		case *flow.RunBrowserScriptStep:
 			err = w.input(file, dir, s, "file", s.File, env)
 		case *flow.RunWebViewScriptStep:
+			err = w.input(file, dir, s, "file", s.File, env)
+		case *flow.AddInitScriptStep:
 			err = w.input(file, dir, s, "file", s.File, env)
 		case *flow.UploadFileStep:
 			err = w.input(file, dir, s, "path", s.Path, env)

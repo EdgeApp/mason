@@ -219,7 +219,7 @@ func (d *Driver) findCSSCandidate(css string, sel flow.Selector, timeout time.Du
 // Falls back to a same-origin-iframe walk when the top-frame query misses.
 func (d *Driver) findByCSS(sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
 	if sel.EffectiveNth() > 0 {
-		p := d.findPage().Timeout(2 * time.Second)
+		p := d.withTime(d.findPage(), 2*time.Second)
 		elems, err := p.Elements(sel.CSS)
 		if err != nil {
 			return nil, nil, fmt.Errorf("CSS selector '%s' not found: %w", sel.CSS, err)
@@ -403,7 +403,7 @@ func (d *Driver) findByRole(sel flow.Selector) (*rod.Element, *core.ElementInfo,
 // findByRoleName finds the first visible node of sel.Role whose accessible
 // name equals text ignoring case, else contains it ignoring case.
 func (d *Driver) findByRoleName(text string, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
-	body, err := d.findPage().Timeout(2 * time.Second).Element("body")
+	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get body: %w", err)
 	}
@@ -449,7 +449,7 @@ func (d *Driver) findByTextContains(sel flow.Selector) (*rod.Element, *core.Elem
 	text := sel.TextContains
 
 	// Query AX tree for all nodes (no name filter), then match by contains
-	body, err := d.findPage().Timeout(2 * time.Second).Element("body")
+	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get body: %w", err)
 	}
@@ -495,7 +495,7 @@ func (d *Driver) findByRegex(sel flow.Selector, jsFallback, literal bool) (*rod.
 	}
 
 	// Query AX tree for all nodes, filter by regex
-	body, err := d.findPage().Timeout(2 * time.Second).Element("body")
+	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get body: %w", err)
 	}
@@ -660,7 +660,7 @@ func (d *Driver) findByJSRegex(pattern string, literal bool, sel flow.Selector) 
 // findByAXTree queries the accessibility tree via CDP for elements matching text and role.
 func (d *Driver) findByAXTree(text, role string, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
 	// Get the document body's remote object
-	body, err := d.findPage().Timeout(2 * time.Second).Element("body")
+	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get body: %w", err)
 	}
@@ -754,7 +754,7 @@ func isNonRenderableTag(elem *rod.Element) bool {
 // document and shadow DOM and returns the actual visible match. (Issues
 // #71/#72 acting layer.)
 func (d *Driver) findBySearch(text string, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
-	p := d.findPage().Timeout(2 * time.Second)
+	p := d.withTime(d.findPage(), 2*time.Second)
 	res, err := p.Search(text)
 	if err != nil {
 		return nil, nil, fmt.Errorf("search failed: %w", err)

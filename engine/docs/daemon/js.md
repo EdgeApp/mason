@@ -61,8 +61,8 @@ const { data } = await device.assertWithAI({
 
 On a hub, files travel with the calls, as they do for the CLI: a command's
 input files (`addMedia`, a `runScript` ending in `.js`, an
-`assertScreenshot` reference, an `assertWithAI` reference, …) and `attach({appFile})`
-are packed by the bundled binary (`maestro-d pack`, so both clients pack
+`assertScreenshot` reference, an `assertWithAI` reference, …), `attach({appFile})`
+and the files of `extra.initScripts` are packed by the bundled binary (`maestro-d pack`, so both clients pack
 identically; `$MAESTRO_D_BIN` names it when no platform package is
 installed), uploaded when the hub lacks them, and sent as `blob:` refs. A
 hub attaches no Appium driver for a script: `driver: 'appium'`,
@@ -331,6 +331,51 @@ viewport](rest.md#the-browsers-viewport)):
 await dev.setViewport({ width: 1440, height: 900 })
 await dev.setViewport({ width: 390, height: 844, deviceScaleFactor: 3, mobile: true })
 ```
+
+`extra.initScripts` (a list of `InitScriptOptions`) gives a browser scripts to
+run in every document before the page's own, from the start URL on
+([init scripts](rest.md#init-scripts)). A fake microphone, in `fakeMic.js`:
+
+```js
+const audio = new AudioContext()
+const tone = audio.createOscillator()
+const out = audio.createMediaStreamDestination()
+tone.connect(out)
+tone.start()
+// On a plain http page that is not on localhost Chrome has no
+// navigator.mediaDevices: define it there with Object.defineProperty.
+navigator.mediaDevices.getUserMedia = async () => out.stream
+```
+
+The page's first call then gets the tone:
+
+```js
+const dev = await md.attach({
+  device: 'web-1',
+  platform: 'web',
+  appId: 'http://localhost:8080/',
+  extra: { initScripts: [{ name: 'mic', file: 'fakeMic.js' }] },
+})
+await dev.addInitScript({ name: 'marker', script: 'window.__marker = 1' }) // from the next document
+await dev.removeInitScript('mic')
+```
+
+A relative `file` in the attach starts from its `flowDir`, else from this
+process's working directory. On a browser leased from a hub over TCP it always
+starts from the working directory: a hub refuses `flowDir` from a remote
+caller, and `lease()`, `attach()` and `claim()` reject it with `FORBIDDEN`
+before they lease, upload or attach anything.
+The client uploads the files itself, and sends an attach that has a `source` or
+a local file after the lease, not in the lease request. An
+`addInitScript({ file })` is uploaded to a hub too, from `cwd`; on a local
+daemon give it an absolute path, since `cwd` is not its base there
+([a step's relative `file`](rest.md#init-scripts)).
+
+After a hub restart every handle of the lease attaches again with the scripts of
+the last attach this client made that opened the driver. Scripts given as
+`source` are kept in this client's memory only, and an attach another process
+made under the lease does not change that copy. Scripts `addInitScript` added
+are not brought back.
 
 On the browser a press can span several calls. `pointerDown`,
 `pointerMove` and `pointerUp` keep the pointer down between them, so the

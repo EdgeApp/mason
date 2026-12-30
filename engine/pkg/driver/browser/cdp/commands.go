@@ -567,7 +567,7 @@ func (d *Driver) assertVisible(step *flow.AssertVisibleStep) *core.CommandResult
 	selectorType, selectorValue := jsSelectorTypeValue(step.Selector)
 	if selectorType != "" && !needsGoFinder(step.Selector) {
 		// Use RAF-based JS polling: consistent with waitUntil visibility checks
-		result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
+		result, err := d.withTime(d.page, msDuration(timeoutMs+1000)).Evaluate(
 			rod.Eval(`(type, value, timeout) => window.__maestro.waitForVisible(type, value, timeout)`,
 				selectorType, selectorValue, timeoutMs).ByPromise(),
 		)
@@ -627,7 +627,7 @@ func (d *Driver) assertVisibleCount(sel flow.Selector, expected, timeoutMs int) 
 		return errorResult(err, err.Error())
 	}
 
-	result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
+	result, err := d.withTime(d.page, msDuration(timeoutMs+1000)).Evaluate(
 		rod.Eval(`(type, value, expected, timeout) => window.__maestro.waitForVisibleCount(type, value, expected, timeout)`,
 			selectorType, selectorValue, expected, timeoutMs).ByPromise(),
 	)
@@ -695,7 +695,7 @@ func (d *Driver) assertNotVisible(step *flow.AssertNotVisibleStep) *core.Command
 	// Use the JS RAF-based polling: runs inside the browser, no CDP round-trips.
 	// Resolves within ~16ms of element disappearing.
 	// ByPromise() tells Rod to await the JS Promise before returning.
-	result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
+	result, err := d.withTime(d.page, msDuration(timeoutMs+1000)).Evaluate(
 		rod.Eval(`(type, value, timeout) => window.__maestro.waitForNotVisible(type, value, timeout)`,
 			selectorType, selectorValue, timeoutMs).ByPromise(),
 	)
@@ -1513,7 +1513,7 @@ func (d *Driver) waitUntilVisible(sel flow.Selector, timeoutMs int) *core.Comman
 	desc := sel.DescribeQuoted()
 
 	if selectorType != "" {
-		result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
+		result, err := d.withTime(d.page, msDuration(timeoutMs+1000)).Evaluate(
 			rod.Eval(`(type, value, timeout) => window.__maestro.waitForVisible(type, value, timeout)`,
 				selectorType, selectorValue, timeoutMs).ByPromise(),
 		)
@@ -1553,7 +1553,7 @@ func (d *Driver) waitUntilNotVisible(sel flow.Selector, timeoutMs int) *core.Com
 	desc := sel.DescribeQuoted()
 
 	if selectorType != "" {
-		result, err := d.page.Timeout(time.Duration(timeoutMs+1000) * time.Millisecond).Evaluate(
+		result, err := d.withTime(d.page, msDuration(timeoutMs+1000)).Evaluate(
 			rod.Eval(`(type, value, timeout) => window.__maestro.waitForNotVisible(type, value, timeout)`,
 				selectorType, selectorValue, timeoutMs).ByPromise(),
 		)
@@ -2376,6 +2376,9 @@ func (d *Driver) setUpTab(page *rod.Page, url string) error {
 		return fmt.Errorf("failed to init page: %w", err)
 	}
 	if err := d.emulateTab(page); err != nil {
+		return err
+	}
+	if err := d.recorder.ready(string(page.TargetID)); err != nil { // initscript.go
 		return err
 	}
 	if url == "" {

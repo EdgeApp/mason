@@ -32,6 +32,13 @@
 // past its first width lands, and the screenshot has the new size. An attach
 // of it that names launch flags is FORBIDDEN.
 //
+// B12 leases a browser on B through A with two init scripts, a marker as text
+// and a fake microphone from a file the client uploads, and the page as the
+// start URL. The page's first script has both there, after openLink and in a
+// tab the page opens, and addInitScript with a file follows from the next
+// document. An attach that names a path or a flowDir on the hub's machine is
+// FORBIDDEN, and the next lease of the browser runs none of the scripts.
+//
 // The test page is served from this machine, whose own addresses a remote
 // caller's browser device never reaches, so the hubs start with the test
 // switch MAESTRO_D_BROWSER_ALLOW_HOST_PORTS naming the page's address and
@@ -297,6 +304,16 @@ function join() {
 }
 </script></body>`
 
+// Its first script records what it sees: the marker of an init script, and
+// the track getUserMedia gives it.
+const initScriptPage = `<!doctype html><title>Init scripts</title>
+<script>
+const marker = String(window.__marker)
+window.seen = Promise.resolve(navigator.mediaDevices?.getUserMedia({ audio: true })).then((stream) => ({
+  marker, microphone: stream?.getAudioTracks()[0].label ?? 'none' }))
+</script>
+<body style="font:24px sans-serif"><a href="/init?tab" target="_blank">Open a tab</a></body>`
+
 async function servePage(): Promise<void> {
   let tries = 0
   page = createServer((req, res) => {
@@ -321,9 +338,9 @@ async function servePage(): Promise<void> {
       } else if (path === '/slow') setTimeout(() => json(200, {}), 1000)
       return // /slow/never gets no answer
     }
-    if (path === '/network') {
+    if (path === '/network' || path.startsWith('/init')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(networkPage)
+      res.end(path === '/network' ? networkPage : initScriptPage)
       return
     }
     res.writeHead(200, { 'Content-Type': 'text/html' })
@@ -865,14 +882,19 @@ return JSON.stringify({ zone: o.timeZone, locale: o.locale, languages: navigator
   delete held.emulation
 })
 
-/** Leases browser id on hub B, once the hubs list it, and opens the network page. */
-/* eslint-disable @typescript-eslint/no-explicit-any */
-async function leaseNetwork(id: string): Promise<any> {
+/** Waits until the hubs list browser id: a scenario run alone comes before their probes end. */
+async function listed(id: string): Promise<void> {
   for (let i = 0; i < 120; i++) {
     const list: Array<{ id: string }> = await md.devices({ platform: 'web' })
     if (list.some((d) => d.id === id)) break
     await sleep(1000)
   }
+}
+
+/** Leases browser id on hub B, once the hubs list it, and opens the network page. */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+async function leaseNetwork(id: string): Promise<any> {
+  await listed(id)
   show(`lease({ device: '${id}' })`)
   const m = await md.lease({ device: id })
   held[id] = m
@@ -1076,6 +1098,139 @@ scenario('B10', async () => {
     },
     'FORBIDDEN',
   )
+})
+
+// The page is on plain http at this machine's address, where Chrome leaves
+// navigator.mediaDevices out: the script defines it.
+const fakeMic = `const audio = new AudioContext()
+const tone = audio.createOscillator()
+const out = audio.createMediaStreamDestination()
+tone.connect(out)
+tone.start()
+const [track] = out.stream.getAudioTracks()
+Object.defineProperty(track, 'label', { value: 'fake microphone' })
+Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: async () => out.stream } })
+`
+
+scenario('B12', async () => {
+  const id = 'browser-generic-1@b'
+  const url = `${pageURL}init`
+  await listed(id)
+  for (const [name, text] of [
+    ['fakeMic.js', fakeMic],
+    ['second.js', "window.__marker = 'from a file'\n"],
+  ]) {
+    await writeFile(path.join(scratch, name), text)
+    show(`cat ${name}`)
+    console.log(text.trimEnd())
+  }
+  const lease = async (attach: Record<string, unknown>): Promise<any> => {
+    show(`lease(${JSON.stringify({ device: id, attach })})`)
+    held.init = await md.lease({ device: id, attach })
+    return held.init
+  }
+  /** What the current page is, and what its first script saw. */
+  const saw = async (
+    m: any,
+    query: string,
+    marker: string,
+    microphone: string,
+  ): Promise<void> => {
+    const data = await call(
+      `${id}.evalBrowserScript(<the page's address, and what its first script saw>)`,
+      async () =>
+        JSON.parse(
+          (
+            await m.evalBrowserScript(
+              'return JSON.stringify({ url: location.href, ...(await window.seen) })',
+            )
+          ).data,
+        ),
+    )
+    assert.deepEqual(data, { url: `${url}${query}`, marker, microphone })
+  }
+
+  const m = await lease({
+    appId: url,
+    extra: {
+      initScripts: [
+        { name: 'marker', source: "window.__marker = 'from the attach'" },
+        { name: 'mic', file: 'fakeMic.js' }, // in the working directory
+      ],
+    },
+  })
+  await saw(m, '', 'from the attach', 'fake microphone')
+  await call(`${id}.openLink(${url}?next)`, async () => {
+    await m.openLink(`${url}?next`)
+  })
+  await saw(m, '?next', 'from the attach', 'fake microphone')
+  await call(`${id}.tapOn('Open a tab')`, async () => {
+    await m.tapOn('Open a tab')
+  })
+  await call(`${id}.switchTab({ url: '?tab' })`, async () => {
+    await m.switchTab({ url: '?tab' })
+  })
+  await saw(m, '?tab', 'from the attach', 'fake microphone')
+
+  const second = { name: 'marker', file: 'second.js' }
+  await call(
+    `${id}.addInitScript(${JSON.stringify(second)})`,
+    async () => (await m.addInitScript(second)).message,
+  )
+  await saw(m, '?tab', 'from the attach', 'fake microphone')
+  await call(`${id}.openLink(${url}?added)`, async () => {
+    await m.openLink(`${url}?added`)
+  })
+  await saw(m, '?added', 'from a file', 'fake microphone')
+
+  // Sent as they are, without the client: the hub itself refuses them.
+  const file = path.join(scratch, 'fakeMic.js')
+  for (const [attach, field] of [
+    [{ extra: { initScripts: [{ file }] } }, 'extra.initScripts[0].file'],
+    [{ flowDir: scratch }, 'flowDir'],
+  ] as const) {
+    const body = JSON.stringify({ platform: 'web', appId: url, ...attach })
+    show(
+      `curl -X POST -H 'Authorization: Bearer <token>' -H 'X-Maestro-Lease: <lease>' http://127.0.0.1:${portA}/v1/devices/${id}/attach -d '${body}'`,
+    )
+    const res = await fetch(
+      `http://127.0.0.1:${portA}/v1/devices/${id}/attach`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'X-Maestro-Lease': m.lease.id,
+        },
+        body,
+      },
+    )
+    const { error } = (await res.json()) as {
+      error?: { code: string; message: string; details?: { field?: string } }
+    }
+    console.log(redact(`  HTTP ${res.status} ${JSON.stringify(error)}`))
+    assert.deepEqual([error?.code, error?.details?.field], ['FORBIDDEN', field])
+  }
+  await call(`${id}.release()`, async () => await m.release())
+  delete held.init
+
+  const flowDir = { appId: url, flowDir: scratch }
+  await callFails(
+    `lease(${JSON.stringify({ device: id, attach: flowDir })})`,
+    async () => await md.lease({ device: id, attach: flowDir }),
+    'FORBIDDEN',
+  )
+  const { lease: left } = await call(`devices({platform: 'web'})`, async () => {
+    const list = await md.devices({ platform: 'web' })
+    const { state, available, lease } = list.find((d: any) => d.id === id)
+    return { id, state, available, lease }
+  })
+  assert.equal(left, undefined, 'the browser has no lease')
+
+  const next = await lease({ appId: url })
+  await saw(next, '', 'undefined', 'none')
+  await call(`${id}.release()`, async () => await next.release())
+  delete held.init
 })
 
 // --- main --------------------------------------------------------------------

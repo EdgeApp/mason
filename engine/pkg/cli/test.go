@@ -577,6 +577,9 @@ type RunConfig struct {
 	// maestro-d: NetworkLog is extra.networkLog, what the browser's network
 	// log keeps (web only).
 	NetworkLog cdpdriver.NetworkLogConfig
+	// maestro-d: InitScripts are extra.initScripts, what the browser runs
+	// before every document's own scripts (web only).
+	InitScripts []core.InitScript
 	// maestro-d: NoSystemEnv keeps the process's own environment out of
 	// the start URL's ${NAME} but for PassEnv's names: an attach on a
 	// daemon whose sessions import none of it (a hub,

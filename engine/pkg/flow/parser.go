@@ -289,7 +289,8 @@ func isStepType(key string) bool {
 		StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp, // maestro-d
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
 		StepJavascriptDialog, StepAnswerJavascriptDialog, // maestro-d
-		StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle: // maestro-d
+		StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle, // maestro-d
+		StepAddInitScript, StepRemoveInitScript: // maestro-d
 		return true
 	}
 	return false
@@ -930,6 +931,33 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 			}
 		}
 		s.StepType = StepClearNetworkLog
+		return &s, nil
+
+	case StepAddInitScript: // maestro-d (initscript_steps.go)
+		var s AddInitScriptStep
+		if valueNode.Kind == yaml.ScalarNode {
+			return nil, wrapParseError(sourcePath, valueNode.Line, errAddInitScriptForm)
+		}
+		if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateAddInitScript(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepRemoveInitScript: // maestro-d (initscript_steps.go)
+		var s RemoveInitScriptStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.Name = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateRemoveInitScript(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
 		return &s, nil
 
 	case StepAnswerJavascriptDialog: // maestro-d (jsdialog_steps.go)

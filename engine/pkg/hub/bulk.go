@@ -153,7 +153,7 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		release = func() { <-sem }
+		release = sync.OnceFunc(func() { <-sem })
 	}
 	bl, err := m.dial(l.address(), l.peer, true)
 	if err != nil {
@@ -176,6 +176,11 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 	// A control link that closed meanwhile closes bl unread: its round
 	// trip then fails like any on a closed link.
 	startBulk(bl, l.closed)
+	if req.Method != http.MethodGet {
+		// Its body is the transfer. The owner's work for it (a browser's
+		// start, say) moves nothing, so that holds no slot.
+		req.sent = release
+	}
 	res, err := bl.RoundTrip(ctx, req)
 	if err != nil {
 		bl.close(websocket.StatusNormalClosure, "done")

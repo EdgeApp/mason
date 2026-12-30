@@ -297,7 +297,9 @@ func buildStepValue(spec daemon.CommandSpec, p *common.ParsedArgs) (any, error) 
 			return nil, usage("%s has no field %q (see `%s --help`)", spec.Name, top, daemon.Cmd(spec.Name))
 		}
 		var v any = true
-		if !f.Bare {
+		if spec.Name == string(flow.StepAddInitScript) && f.Key == "script" && !f.Bare {
+			v = f.Value // maestro-d: the script as given, also one that starts with { or [
+		} else if !f.Bare {
 			var err error
 			if v, err = typedScalar(f.Value); err != nil {
 				return nil, err

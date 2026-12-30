@@ -157,12 +157,17 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		return msDuration(orDefault(timeout, defaultAnimationTimeoutMs))
 	case *flow.JavascriptDialogStep:
 		return msDuration(s.EffectiveTimeoutMs())
+	case *flow.AddInitScriptStep, *flow.RemoveInitScriptStep:
+		return initScriptLimit(timeout) + maxLoadWait // initscript.go
 	case *flow.HoldOnStep:
 		ms += s.EffectiveDurationMs() - s.DurationMs // the default hold; the field is summed below
 	case *flow.DragPathStep:
 		ms += s.EffectiveDurationMs() - s.DurationMs
 	case *flow.OpenTabStep:
 		ms += pageReadyWaitMs
+		if d.recorder.hasInitScripts() {
+			ms += int((2*recordCallWait + maxLoadWait) / time.Millisecond) // networkRecorder.ready
+		}
 	}
 	if isHoldingNavigation(step) {
 		ms += pageReadyWaitMs

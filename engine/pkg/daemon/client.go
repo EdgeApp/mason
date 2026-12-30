@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -1287,7 +1286,7 @@ func (c *Client) UploadBlob(ctx context.Context, device, hex, path string, size 
 
 func (c *Client) putBlob(ctx context.Context, device, hex, path string, off, size int64) error {
 	device = c.qualify(device)
-	f, err := os.Open(path)
+	f, _, err := core.OpenRegular(path)
 	if err != nil {
 		return WrapErr(CodeUsage, err)
 	}

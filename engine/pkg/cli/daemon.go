@@ -215,6 +215,11 @@ func leaseAndAttach(ctx context.Context, c *daemon.Client, o *daemonOpts, id str
 				if grant != rec.ID {
 					return "", daemon.Errorf(daemon.CodeLeaseExpired, "the original lease has ended")
 				}
+				if rec.Attach != nil {
+					if err := checkScriptText(rec.Attach); err != nil {
+						return "", err
+					}
+				}
 				live, err := resolveGrant(ctx, c, o, *rec)
 				if err != nil {
 					return "", err

@@ -151,6 +151,26 @@ function pathDevice(path: string): string | undefined {
   }
 }
 
+/**
+ * Open a file to send. It was packed as a regular file: a named pipe that has
+ * taken its place since is refused, where a plain open would wait for a
+ * writer.
+ */
+async function openRegular(file: string): Promise<fs.promises.FileHandle> {
+  let handle: fs.promises.FileHandle | undefined
+  try {
+    handle = await fs.promises.open(
+      file,
+      fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0),
+    )
+    if (!(await handle.stat()).isFile()) throw new Error(`${file} is not a file`)
+    return handle
+  } catch (err) {
+    await handle?.close()
+    throw MaestroError.of('USAGE', `upload: ${(err as Error).message}`)
+  }
+}
+
 export class Transport {
   private readonly agent: http.Agent
   /** The trust roots of an https:// transport given a ca. */
@@ -362,6 +382,7 @@ export class Transport {
     const credential = lease ?? this.cachedLease(path)
     if (credential) headers[LEASE_HEADER] = credential
     const reqOpts = { ...this.baseOptions('PUT', headers, signal), path }
+    const handle = size > offset ? await openRegular(file) : undefined
     return new Promise<RawResponse>((resolve, reject) => {
       const req = this.request(reqOpts, (res) => {
         const chunks: Buffer[] = []
@@ -370,12 +391,14 @@ export class Transport {
         res.on('error', reject)
       })
       req.on('error', (err) => reject(this.transportError(err, signal)))
-      if (size - offset === 0) {
+      if (!handle) {
         req.end()
         return
       }
-      const stream = fs.createReadStream(file, { start: offset, end: size - 1 })
+      const stream = handle.createReadStream({ start: offset, end: size - 1 })
       stream.on('error', (err) => req.destroy(err))
+      // An answer or a failure can come before the file is read to its end.
+      req.on('close', () => stream.destroy())
       stream.pipe(req)
     })
   }

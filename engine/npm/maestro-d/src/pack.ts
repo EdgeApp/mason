@@ -224,6 +224,45 @@ export async function uploadPath(transport: Transport, deviceBase: DeviceBase, f
   return unit
 }
 
+/** How many files of one attach are uploaded at a time. */
+const PARALLEL_UPLOADS = 4
+
+/**
+ * Pack distinct absolute paths in one process and upload each distinct
+ * content once; returns each path's ref. The first failure starts no other
+ * upload, and rejects once the ones in progress have ended.
+ */
+export async function uploadPaths(
+  transport: Transport,
+  deviceBase: DeviceBase,
+  files: string[],
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
+  if (files.length === 0) return new Map()
+  const units = await pack(files, { signal })
+  if (units.length !== files.length)
+    throw MaestroError.of(
+      'INTERNAL',
+      `maestro-d pack printed ${units.length} units for ${files.length} files`,
+    )
+  const waiting = [...new Map(units.map((u) => [u.sha256, u])).values()]
+  const uploadNext = async (): Promise<void> => {
+    for (let unit = waiting.shift(); unit; unit = waiting.shift()) {
+      try {
+        await upload(transport, deviceBase, unit, signal)
+      } catch (err) {
+        waiting.length = 0
+        throw err
+      }
+    }
+  }
+  const ended = await Promise.allSettled(
+    Array.from({ length: PARALLEL_UPLOADS }, uploadNext),
+  )
+  for (const e of ended) if (e.status === 'rejected') throw e.reason
+  return new Map(files.map((file, i) => [file, (units[i] as PackUnit).ref]))
+}
+
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }

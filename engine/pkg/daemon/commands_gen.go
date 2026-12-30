@@ -52,6 +52,16 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
+	"addInitScript": {Name: "addInitScript", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Adds a script the browser runs in each new document of every tab before the document's own scripts, from the next document on. A script of the session with the same name is replaced; the new one runs last. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "name", Type: "string", Doc: "What removeInitScript, or a later addInitScript, names the script by"},
+		{Key: "script", Type: "string", Doc: "The script, given to the browser as written: ${...} is not expanded"},
+		{Key: "file", Type: "string", Doc: "A file that holds the script, in place of script.", Path: true},
+		{Key: "allFrames", Type: "bool", Doc: "Run it in every frame, not only in each tab's top document"},
+	}},
 	"addMedia": {Name: "addMedia", Scalar: "", BareField: "files", ValueLess: false, Compound: false, FreeForm: false, Doc: "Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
@@ -849,6 +859,13 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "key", Type: "string", Doc: "The key; escape (or esc) works on Android too (KEYCODE_ESCAPE), as in the browser and on the computer device, and on iOS with up, down, left and right (typeKey, iOS 17 or later)"},
+	}},
+	"removeInitScript": {Name: "removeInitScript", Scalar: "name", BareField: "name", ValueLess: false, Compound: false, FreeForm: false, Doc: "Removes an init script by its name, from the next document on. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "name", Type: "string", Doc: "The script's name"},
 	}},
 	"removeMedia": {Name: "removeMedia", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Clears media added by addMedia (Android: MediaStore index).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

@@ -266,6 +266,11 @@ func daemonNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) (c
 		}
 		rc.Capabilities = caps
 	}
+	scripts, bad := attachInitScripts(rc, cfg) // maestro-d: initscripts.go
+	if bad != nil {
+		return nil, daemon.DriverInfo{}, nil, bad
+	}
+	rc.InitScripts = scripts
 	args, err := attachBrowserArgs(cfg.Extra) // maestro-d
 	if err != nil {
 		return nil, daemon.DriverInfo{}, nil, err

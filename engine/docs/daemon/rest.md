@@ -90,7 +90,7 @@ A remote caller drives devices but not the host. These are refused with
   commands, a `/steps` list or an inline flow. The call stops at that step.
 - A path on the host in a step: `addMedia` files, `runScript` file (a value
   ending in `.js`; other values are inline JavaScript and run), `uploadFile`
-  path(s), `runWebViewScript`/`runBrowserScript` file, `loadAuthState`,
+  path(s), `runWebViewScript`/`runBrowserScript` file, `addInitScript` file, `loadAuthState`,
   `assertWithAI` reference, and the `runFlow`/`retry` file — whether absolute, relative, or built
   from a `${VAR}`, and whether in a one-shot or inside a bundled flow (a
   `..` that leaves the bundle counts). Nothing on the host is read. Upload the file instead
@@ -123,8 +123,8 @@ A remote caller drives devices but not the host. These are refused with
 - A [flow bundle](#flow-bundles) manifest with a name or hash that could
   leave its directory.
 - An attach with `platform: web` (or a browser driver), `outputDir`,
-  `flowDir`, `extra.userDataDir`, `extra.browser` or `extra.browserArgs`, or an `appFile` that
-  is a host path rather than an uploaded `blob:` ref.
+  `flowDir`, `extra.userDataDir`, `extra.browser` or `extra.browserArgs`, or an `appFile` or
+  a `file` of `extra.initScripts` that is a host path rather than an uploaded `blob:` ref.
 - An Appium attach: `driver: appium` (any case), `appiumUrl`, or any
   `extra.capsFile`, even a `blob:` ref. Appium capabilities can name host
   files and programs (`appium:app`, `appium:chromedriverExecutable`), and
@@ -647,14 +647,15 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `extra.browserArgs` | `--browser-arg` (repeatable) | web, from a local caller only: a list of extra flags for the browser, each `--name` or `--name=value`, applied after the driver's own; `enable-features`, `disable-features` and `blink-settings` are added to its lists. Anything else, and a flag the driver sets itself (`--user-data-dir`, `--headless`, `--remote-debugging-*`), is `USAGE` |
 | `extra.stallTimeoutMs` | | web: how long a browser command may run past its own waits before it is answered as a stall, with the screen and the window's state captured ([stalls](#browser-stalls)); default 60000 |
 | `extra.networkLog` | | web: what the browser's [network log](#network-log) keeps: `{"bodies": false, "maxEntries": 10000, "maxBytes": 33554432, "maxPayloadBytes": 65536, "maxBodyBytes": 1048576}`, each optional. `maxPayloadBytes`, and with `bodies` `maxBodyBytes`, may be at most half of `maxBytes`, defaults included, so that one body does not empty the log: `bodies` with a `maxBytes` under 2 MB needs a smaller `maxBodyBytes`. A remote caller may set it. An unknown key, a wrong type or a value out of range is `USAGE` with `details.field` |
-| `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device |
+| `extra.initScripts` | | web: [scripts the browser runs before every document's own](#init-scripts): a list of `{"name", "source" or "file", "allFrames"}`, or of files, at most 32. A remote caller may set it, each `file` a `blob:` ref. An unknown key, a wrong type, a name used twice or a script over the limits is `USAGE` with `details.field`, such as `extra.initScripts[1].source` |
+| `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device: it takes them out of the attach, lease or reservation first, and answers `USAGE` itself when that body is over 32 MiB or is no JSON object |
 
 Answers `{"ok": true, "device": {…}}`. Errors: `DEVICE_NOT_FOUND`,
 `DEVICE_IN_USE`, `DEVICE_ERROR` (driver would not start — the message has
 the driver's own error), and for a [remote caller](#remote-callers)
 `FORBIDDEN` on `web`, `outputDir`, `flowDir`, `extra.userDataDir`,
-`extra.browser`, `extra.browserArgs`, a host-path `appFile`, or Appium (`driver: appium`,
-`appiumUrl`, `extra.capsFile`). A `blob:` ref in `appFile` (or, from a
+`extra.browser`, `extra.browserArgs`, a host path in `appFile` or `extra.initScripts`, or Appium (`driver: appium`,
+`appiumUrl`, `extra.capsFile`). A `blob:` ref in `appFile` or `extra.initScripts` (or, from a
 local caller, `extra.capsFile`) that is malformed is `FORBIDDEN`, and one
 the daemon was never sent is `USAGE`.
 
@@ -849,7 +850,7 @@ curl -s -H "$H" -X POST $D/v1/leases -d '{"select":{"platform":"ios","kind":"sim
 | `ttlSec` | the window: default 28800 (8 hours), or the device's maximum when that is shorter; over the maximum is `USAGE` naming it. A selector skips a candidate whose maximum is shorter, and answers that `USAGE` when none is left |
 | `holder` | who holds it, as listings show; default the caller's address |
 | `description` | optional purpose shown with the lease or reservation. The hub strips control characters, trims surrounding whitespace, and keeps up to 200 Unicode characters |
-| `attach` | an attach body ([`POST …/attach`](#post-v1devicesidattach)); the device is attached in the same call, and a failed attach ends the lease. Without it the device is only reserved |
+| `attach` | an attach body ([`POST …/attach`](#post-v1devicesidattach)); the device is attached in the same call, and a failed attach ends the lease. Without it the device is only reserved. Its `extra.initScripts` may hold at most 64 KiB of `source` text ([Init scripts](#init-scripts)) |
 | `require` | Mason's engine: a list of capabilities the device must have; the one value is `"portForward"` (any other is `USAGE`). A selector passes over devices without it, and over devices whose node's engine predates forwarding; a lease naming such a device is `CAPABILITY_UNAVAILABLE` with the node's sentence ("<device> cannot forward ports: cloud device", "<device>'s node runs a Mason without port forwarding"). A phone with no known address is the exception: a selector passes over it, and a lease naming it is granted, for forwards toward the device only. A selector passes over the devices of a node the entry cannot dial too, and a lease naming one is `PEER_UNAVAILABLE` with `details.reason: "peer-not-dialable"`. With `"location": "cloud"` it is refused before any cloud launch. The node keeps it with the lease across a restart; the lease answer does not list it. Only a lease granted with it may use the [forward routes](#forwards-masons-engine) |
 | `select.location`, `select.provider`, `select.osVersionMin`, `select.osVersionMax`, `cloud` | `osVersionMin`/`osVersionMax` bound the OS of any device, as `GET /v1/devices` filters do. `provider` and `cloud` apply only with `"location": "cloud"` (otherwise `USAGE`), which launches a cloud device for the lease instead: `platform` (required), `name` (the model: exact name, catalog id or regexp), `osVersion` (the version or a prefix, as above) or the range, and `provider` (default `devicefarm`) pick it; `cloud` takes `idleReleaseSec`, `appiumVersion`, `caps`, `appId` and `bootTimeoutSec`, but no app (install it under the lease). In a mesh it goes to the hub `select.hub` names, else the hub you ask when it has the provider, else the first linked hub by name that has it, and that hub's answer is final. The hub holds at most `--cloud-max-devices` (`BUSY` beyond), the window is at most 9000 s, and the device belongs to the lease: it is listed `available: false`, the lease's end releases it (`device.released`, `lease-end`), and its idle release or the session cap ends the lease (`lease.expired`, then `LEASE_EXPIRED`) |
 
@@ -1191,7 +1192,7 @@ validated the same way as the outer command.
 | query | |
 | --- | --- |
 | `wait=false` | `BUSY` instead of queueing behind a running step |
-| `cwd=DIR` | directory relative paths in the value (`runFlow: file`, `runScript`, `addMedia`) resolve against; local callers only (`FORBIDDEN` from a [remote caller](#remote-callers)) |
+| `cwd=DIR` | directory relative paths in the value (`runFlow: file`, `runScript`, `addMedia`) resolve against, but not an [`addInitScript`](#init-scripts)'s `file`; local callers only (`FORBIDDEN` from a [remote caller](#remote-callers)) |
 
 The response is a **step result**:
 
@@ -1530,6 +1531,93 @@ the page stays: name it in `ignore`, or read the body. While
 `offline` event when a frame or popup of its closes.
 
 Android, iOS and every other driver answer `UNSUPPORTED`.
+
+### Init scripts
+
+An init script runs in each new document of a browser session (`cdp`), before
+the document's own scripts: on the start URL, after every navigation and
+reload, and in tabs that `openTab` or the page opens. Use one to replace an
+API the page calls on load (`getUserMedia`, say) or to set a flag it reads.
+
+```sh
+curl -s -H "$H" $D/v1/devices/web-1/attach -d '{
+  "platform": "web", "appId": "http://localhost:8080/",
+  "extra": { "initScripts": [
+    { "name": "marker", "source": "window.__marker = 1" },
+    { "name": "mic", "file": "blob:sha256:<hex>/fakeMic.js", "allFrames": true },
+    "blob:sha256:<hex>/audioTap.js"
+  ] }
+}'
+curl -s -H "$H" $C/addInitScript -d '{"name": "marker", "script": "window.__marker = `v${2}`"}'
+curl -s -H "$H" $C/removeInitScript -d '"marker"'
+```
+
+In a flow:
+
+```yaml
+- addInitScript: {name: marker, script: "window.__marker = `v${2}`"}
+- addInitScript: {name: mic, file: fakeMic.js, allFrames: true}
+- removeInitScript: marker
+```
+
+An entry of the attach's `extra.initScripts`:
+
+| key | |
+| --- | --- |
+| `source` or `file` | exactly one: the script's text, or its file. A `file` is a `blob:` ref to an [uploaded file](#blobs-uploaded-files); a local caller may give the path of a regular file instead. A relative path starts from the attach's `flowDir`, and without one is `USAGE`. An entry that is a string is a `file` |
+| `name` | what `addInitScript` and `removeInitScript` know the script by, at most 128 characters; optional. Two entries with one name are refused |
+| `allFrames` | `true` runs the script in every frame; left out, only in each tab's top document |
+
+`addInitScript` takes a `name`, one of `script` (the text) and `file`, and
+`allFrames`. Both steps take effect from the next document of every tab;
+documents already open keep what they have. The answer's `message` counts the
+tabs and frames that did not answer in time (a busy page, a crashed tab), which
+follow from their next document. If the current tab does not answer within the
+step's `timeout` (5 s by default, more when large scripts are on their way),
+`addInitScript` fails and the script is withdrawn, while `removeInitScript`
+succeeds and counts it. On a crashed current tab `addInitScript` fails at once:
+open a page there first.
+
+- **Order.** Scripts run in the order they were added. `addInitScript` with a
+  name in use replaces that script, and the new one runs last. A replacement
+  that fails keeps the old script, which then runs last.
+- **Limits.** 4 MiB a script, and 32 scripts and 16 MiB together in a session,
+  in bytes of UTF-8. Past one, the attach or the step is `USAGE`. A JSON body
+  holds at most 32 MiB, so send large scripts as blobs. The `source` texts in a
+  [lease request](#post-v1leases)'s `attach` hold at most 64 KiB together:
+  lease without the scripts, then attach with them.
+- **The text is the browser's.** `${...}` in a script, inline or in a file, is
+  never expanded; in a step's `name` and `file` it is.
+- **A step's relative `file`** starts from the directory of its flow. In
+  `POST .../commands/addInitScript` and `POST .../steps` it starts from the
+  attach's `flowDir`, not from `cwd`, and without a `flowDir` from the daemon's
+  own working directory: give an absolute path there. A
+  [remote caller](#remote-callers) uploads the file.
+- **Without `allFrames` a script runs inside a block.** Put what the page is to
+  see on `window`. A top-level `const`, `let`, `class`, `async function` or
+  generator function stays in the block and does not become a global (a plain
+  `function` and a `var` do), and a leading `"use strict"` has no effect.
+- **Errors.** A script that throws or does not parse fails neither the attach
+  nor the step. In the first tab the error shows in `getConsoleLogs` and fails
+  `assertNoJSErrors`.
+- **Not covered.** A document restored from the back/forward cache keeps what it
+  had, and workers run no init scripts.
+- **Attaching again.** An attach that finds the device attached keeps the
+  session's scripts and ignores its own. The scripts end with the session. When
+  a client attaches again by itself, after a hub restart, it brings back the
+  attach's scripts, not those `addInitScript` added. `leases.json` keeps no
+  script's text, so another process can attach again only when every script was
+  given as a `file`; otherwise its command is `USAGE`, naming the scripts.
+- **Cost.** Each tab gets its own copy of every script, and with `allFrames` so
+  does each separate-process frame: 16 MiB on a page with 20 cross-site iframes
+  takes about 3 s and 4.5 GB of memory more. In same-process frames the browser
+  parses the script again each time. Keep large scripts few.
+- **The audit log** keeps the first 4,096 characters of an `addInitScript`'s
+  `script`, as for `evalBrowserScript`.
+
+Only the browser runs init scripts. An attach of any other device with
+`extra.initScripts` is `USAGE`, and the two steps answer `UNSUPPORTED` there.
+An engine older than this feature ignores `extra.initScripts`.
 
 ### AI checks
 

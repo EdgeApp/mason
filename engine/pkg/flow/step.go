@@ -114,6 +114,10 @@ const (
 	StepWaitForResponse    StepType = "waitForResponse"
 	StepWaitForNetworkIdle StepType = "waitForNetworkIdle"
 
+	// Scripts the browser runs before every document (web-only, maestro-d: initscript_steps.go)
+	StepAddInitScript    StepType = "addInitScript"
+	StepRemoveInitScript StepType = "removeInitScript"
+
 	// Browser Network Interception (web-only)
 	StepMockNetwork          StepType = "mockNetwork"
 	StepBlockNetwork         StepType = "blockNetwork"

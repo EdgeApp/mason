@@ -24,6 +24,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
@@ -76,7 +77,7 @@ func packPath(path string) (*PackUnit, error) {
 }
 
 func hashFile(path string) (string, int64, error) {
-	f, err := os.Open(path)
+	f, _, err := core.OpenRegular(path) // maestro-d: a named pipe would block
 	if err != nil {
 		return "", 0, err
 	}

@@ -605,9 +605,13 @@ capability set as its `config.json`'s `browsers` block asks for
   removed at its detach). A remote caller's `extra.browser`,
   `extra.browserArgs`, `extra.userDataDir`, `extra.headed`, `extra.gpu` and
   `extra.gpuBackend`
-  are `FORBIDDEN`; any other web attach stays refused. The hub's start
-  removes the profiles an earlier run left. The hub uses that directory
-  only when it is a real directory, of the engine's own user, with mode
+  are `FORBIDDEN`, and so is `flowDir`; any other web attach stays refused.
+  It may set `extra.networkLog` and [`extra.initScripts`](rest.md#init-scripts),
+  scripts that run before every document's own: each as `source` text, or as a
+  `file` it uploaded (a `blob:` ref), never a path on the hub's machine. The
+  scripts end with the session, so the next lease has none of them. The
+  hub's start removes the profiles an earlier run left. The hub uses that
+  directory only when it is a real directory, of the engine's own user, with mode
   0700: one another account made first (a symlink, or a directory of its
   own) is refused and logged, an attach to a browser fails, and nothing
   in it is removed.
@@ -632,8 +636,8 @@ capability set as its `config.json`'s `browsers` block asks for
   `chrome:`, `devtools:`, `view-source:`, `javascript:`, `data:` or the
   like fails the step. So a flow never reads the host's files or the
   browser's own pages. Its paths are the caller policy's: `uploadFile`,
-  `loadAuthState` and `runBrowserScript` read only files the caller
-  uploaded, and `takeScreenshot`, `saveAuthState` and
+  `loadAuthState`, `runBrowserScript` and `addInitScript` read only files the
+  caller uploaded, and `takeScreenshot`, `saveAuthState` and
   `waitForDownload.saveTo` write under the call's outputs
   (`waitForDownload` with no `saveTo` saves into `outputs/downloads`).
   The CLI and the JS client fetch a one-shot `waitForDownload`'s files
@@ -1013,7 +1017,9 @@ At the forward's local address:
 - Uploads over 1 MiB, artifacts, screenshots, screen streams and event
   streams travel on a short-lived link of their own, so a large APK never
   delays another device's `tapOn` or the pings. At most 4 transfers run at
-  once per peer; event streams, screen streams and forward connects
+  once per peer: an upload, or any request with a body, counts until its body
+  is sent, not while the owner works on it, so attaches with large scripts
+  hold up no screenshot. Event streams, screen streams and forward connects
   (`/forwards/{fid}/connect`), which last as long as their client, do not
   count against that, so open streams never hold up a download. A hub
   that dialed in gets

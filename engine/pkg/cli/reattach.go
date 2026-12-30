@@ -125,7 +125,7 @@ func rememberAttach(hub, lease string, cfg daemon.AttachConfig) {
 	updateLeases(func(recs []leaseRecord) []leaseRecord {
 		for i := range recs {
 			if recs[i].ID == lease && recs[i].Hub == hub {
-				recs[i].Attach = &cfg
+				recs[i].Attach = withoutScriptText(&cfg)
 				break
 			}
 		}

@@ -12,6 +12,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | Command | Scalar | Description |
 | --- | --- | --- |
 | [`acceptAlert`](#acceptalert) | _none_ | Accepts a system alert dialog (taps Allow/OK). |
+| [`addInitScript`](#addinitscript) | — | Adds a script the browser runs in each new document of every tab before the document's own scripts, from the next document on. A script of the session with the same name is replaced; the new one runs last. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`addMedia`](#addmedia) | — | Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library. |
 | [`answerJavascriptDialog`](#answerjavascriptdialog) | `accept` | Accepts (accept: true) or dismisses (accept: false) the JavaScript dialog open on the current browser tab, typing promptText into a prompt first; the bare form is accept or dismiss. Accepting a beforeunload warning lets the navigation that raised it finish, and the step waits for that page to load; dismissing it keeps the page. It fails when no dialog is open, and when promptText is given for a dialog that is not a prompt. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`assertCondition`](#assertcondition) | — | Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks). |
@@ -78,6 +79,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`pointerMove`](#pointermove) | `point` | Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED. |
 | [`pointerUp`](#pointerup) | `point` | Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED. |
 | [`pressKey`](#presskey) | `key` | Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field. |
+| [`removeInitScript`](#removeinitscript) | `name` | Removes an init script by its name, from the next document on. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`removeMedia`](#removemedia) | _none_ | Clears media added by addMedia (Android: MediaStore index). |
 | [`repeat`](#repeat) | — | Repeats steps. |
 | [`resetDeviceEmulation`](#resetdeviceemulation) | — | Puts settings setDeviceEmulation, setDarkMode or toggleDarkMode changed back to what the device had before the session: the keys named, or every key. A key that is not set, or that the device cannot emulate, is no error. It answers the emulation still in force. |
@@ -146,6 +148,28 @@ await m.acceptAlert()
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `addInitScript`
+
+Adds a script the browser runs in each new document of every tab before the document's own scripts, from the next document on. A script of the session with the same name is replaced; the new one runs last. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d addInitScript --key value […]
+```
+```js
+await m.addInitScript({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `name` | `string` | What removeInitScript, or a later addInitScript, names the script by |
+| `script` | `string` | The script, given to the browser as written: ${...} is not expanded |
+| `file` | `string` | A file that holds the script, in place of script. A file on the caller's machine: uploaded to a hub. |
+| `allFrames` | `boolean` | Run it in every frame, not only in each tab's top document |
 
 ## `addMedia`
 
@@ -1806,6 +1830,27 @@ await m.pressKey({ key: '<key>', … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `key` | `string` | The key; escape (or esc) works on Android too (KEYCODE_ESCAPE), as in the browser and on the computer device, and on iOS with up, down, left and right (typeKey, iOS 17 or later) |
+
+## `removeInitScript`
+
+Removes an init script by its name, from the next document on. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d removeInitScript <name>
+maestro-d removeInitScript --name <name> [--key value …]
+```
+```js
+await m.removeInitScript('<name>')
+await m.removeInitScript({ name: '<name>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `name` | `string` | The script's name |
 
 ## `removeMedia`
 

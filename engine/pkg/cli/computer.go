@@ -233,6 +233,9 @@ func computerNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) 
 	if id != computer.DeviceID {
 		return nil, daemon.DriverInfo{}, nil, daemon.Errorf(daemon.CodeUsage, "the computer device's id is %q, not %q", computer.DeviceID, id)
 	}
+	if e := daemon.RefuseInitScripts(cfg.Extra, "the computer"); e != nil {
+		return nil, daemon.DriverInfo{}, nil, e
+	}
 	if computerGOOS != "darwin" {
 		return nil, daemon.DriverInfo{}, nil, daemon.Errorf(daemon.CodeUsage, "the computer device needs macOS")
 	}

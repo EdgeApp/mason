@@ -12,9 +12,11 @@ package cli
 // back relative to that bundle's common directory.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -343,8 +345,9 @@ func fetchArtifact(ctx context.Context, c *daemon.Client, device, entry, target 
 	return nil
 }
 
-// uploadAttachFiles replaces a targeted attach's local appFile with a blob
-// ref, uploading it first (checkTargeted refuses --caps there).
+// uploadAttachFiles replaces a targeted attach's local appFile and init
+// script files with blob refs, uploading them first (checkTargeted refuses
+// --caps there). cfg's own extra is not written to.
 func uploadAttachFiles(ctx context.Context, c *daemon.Client, o *daemonOpts, device string, cfg *daemon.AttachConfig) error {
 	if !o.remote() {
 		return nil
@@ -356,5 +359,25 @@ func uploadAttachFiles(ctx context.Context, c *daemon.Client, o *daemonOpts, dev
 		}
 		cfg.AppFile = u.Ref
 	}
+	refs := map[string]string{} // by path: a file named twice goes once
+	extra, bad := daemon.MapInitScriptFiles(cfg.Extra, func(field, file string) (string, *daemon.Error) {
+		if isBlobRef(file) || refs[file] != "" {
+			return cmp.Or(refs[file], file), nil
+		}
+		u, err := uploadPath(ctx, c, device, file, o.JSON)
+		if err != nil {
+			var de *daemon.Error
+			if !errors.As(err, &de) {
+				de = daemon.WrapErr(daemon.CodeUsage, err)
+			}
+			return "", de.WithDetails("field", field)
+		}
+		refs[file] = u.Ref
+		return u.Ref, nil
+	})
+	if bad != nil {
+		return bad
+	}
+	cfg.Extra = extra
 	return nil
 }

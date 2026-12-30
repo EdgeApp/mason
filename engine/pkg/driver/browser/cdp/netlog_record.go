@@ -4,7 +4,10 @@ package cdp
 // How the network log (netlog.go) hears of the browser's traffic: CDP
 // sessions of its own, one per tab, frame and worker, which Chrome opens
 // itself (Target.setAutoAttach) and holds until each is set up, so a
-// target's first request is recorded.
+// target's first request is recorded. A target gets its whole set-up at once,
+// ending with the call that lets it run (setUp): a tab opened by
+// target=_blank or noopener answers nothing before that. The init scripts
+// (initscript.go) are installed on the same sessions.
 //
 // recordingClient sits between go-rod and the real CDP client. Its one
 // goroutine reads the events in arrival order and hands those of the
@@ -20,12 +23,13 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/go-rod/rod"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	rodcdp "github.com/go-rod/rod/lib/cdp"
 )
 
@@ -52,14 +56,14 @@ const (
 
 // recordingClient is the CDP client go-rod gets.
 type recordingClient struct {
-	rod.CDPClient
+	postingClient
 	events chan *rodcdp.Event
 	rec    atomic.Pointer[networkRecorder]
 	tap    *devtoolsTap // under the client (devtools_tap.go)
 }
 
-func newRecordingClient(real rod.CDPClient) *recordingClient {
-	c := &recordingClient{CDPClient: real, events: make(chan *rodcdp.Event)}
+func newRecordingClient(real postingClient) *recordingClient {
+	c := &recordingClient{postingClient: real, events: make(chan *rodcdp.Event)}
 	go func() {
 		defer close(c.events)
 		for e := range real.Event() {
@@ -104,8 +108,9 @@ func (s *netSession) under(target string) bool {
 // networkRecorder feeds a networkLog. sessions, targets and shared belong
 // to the goroutine that calls take.
 type networkRecorder struct {
-	client rod.CDPClient
-	log    *networkLog
+	client  postingClient
+	log     *networkLog
+	scripts *initScripts
 	// reapply applies the network conditions in force again; conditions asks
 	// for it, once however many ask.
 	reapply    func(context.Context)
@@ -128,13 +133,15 @@ type networkRecorder struct {
 	bodies bodyReader
 }
 
-// startRecorder records the browser behind client into l. When auto-attach
-// fails nothing is recorded, and the browser works as before: Chrome may
-// still do what it did not answer in time, so the recorder goes on letting
-// the targets run that wait for it.
-func startRecorder(client *recordingClient, l *networkLog, reapply func(context.Context)) *networkRecorder {
+// startRecorder records the browser behind client into l, and installs scripts
+// in every tab from the first on. When auto-attach fails nothing is recorded
+// or installed, and the browser works as before: Chrome may still do what it
+// did not answer in time, so the recorder goes on letting the targets run that
+// wait for it.
+func startRecorder(client *recordingClient, l *networkLog, scripts []core.InitScript, reapply func(context.Context)) *networkRecorder {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &networkRecorder{client: client.CDPClient, log: l, reapply: reapply, conditions: make(chan struct{}, 1),
+	r := &networkRecorder{client: client.postingClient, log: l, scripts: newInitScripts(client.postingClient, scripts),
+		reapply: reapply, conditions: make(chan struct{}, 1),
 		ctx: ctx, cancel: cancel, sessions: map[string]*netSession{}, targets: map[string]*netSession{}}
 	r.bodies.r = r
 	r.run(func() {
@@ -148,7 +155,7 @@ func startRecorder(client *recordingClient, l *networkLog, reapply func(context.
 		}
 	})
 	client.rec.Store(r)
-	if err := r.autoAttach(ctx, "", []targetFilter{{Type: "page"}, {Type: "shared_worker"}, {Type: "service_worker"}}); err != nil {
+	if _, err := r.call(ctx, "", "Target.setAutoAttach", autoAttach([]targetFilter{{Type: "page"}, {Type: "shared_worker"}, {Type: "service_worker"}})); err != nil {
 		r.off.Store(true)
 		l.turnedOff(err)
 		log.Printf("[browser] the network log records nothing: %v", err)
@@ -192,15 +199,30 @@ func (r *networkRecorder) stop() {
 	}
 }
 
-// call makes one CDP call within recordCallWait.
+// call makes one CDP call within recordCallWait and the allowance of the
+// scripts that share the connection. One whose time is up is given up, and is
+// not sent any more if it was still to be.
 func (r *networkRecorder) call(ctx context.Context, session, method string, params any) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, recordCallWait)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	res, err := r.client.Call(ctx, session, method, params)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", method, err)
+	c := r.client.post(ctx, session, method, params, nil)
+	r.client.load().wait(ctx, recordCallWait, []*pendingCall{c})
+	if !c.ended() && ctx.Err() != nil {
+		return nil, fmt.Errorf("%s: %w", method, ctx.Err())
 	}
-	return res, nil
+	if err := c.failure(); err != nil {
+		return nil, err
+	}
+	return c.result, nil
+}
+
+// allowance is what a wait for a call made now may take beyond its own time:
+// the calls posted before it are written first.
+func (r *networkRecorder) allowance() time.Duration {
+	if r == nil {
+		return 0
+	}
+	return r.client.load().now()
 }
 
 type targetFilter struct {
@@ -208,11 +230,9 @@ type targetFilter struct {
 	Exclude bool   `json:"exclude,omitempty"`
 }
 
-func (r *networkRecorder) autoAttach(ctx context.Context, session string, filter []targetFilter) error {
-	_, err := r.call(ctx, session, "Target.setAutoAttach", map[string]any{
-		"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": filter,
-	})
-	return err
+// autoAttach is Target.setAutoAttach's parameters.
+func autoAttach(filter []targetFilter) map[string]any {
+	return map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": filter}
 }
 
 // The events the recorder reads, with the fields it uses.
@@ -383,47 +403,67 @@ func (r *networkRecorder) attached(parent *netSession, ev *cdpTargetEvent) {
 	r.sessions[s.id] = s
 	r.targets[s.target] = s
 	r.log.sessionStarted(s)
-	r.run(func() { r.setUp(s) })
+	r.setUp(s)
 }
 
 // goCall makes a call nobody waits for.
 func (r *networkRecorder) goCall(session, method string) {
-	r.run(func() { _, _ = r.call(r.ctx, session, method, nil) })
+	r.client.post(r.ctx, session, method, nil, nil)
 }
 
-// setUp turns on the events of s and lets its target run, whatever failed
-// before: a failure costs the target's log, never the page. The log knows of
-// it (networkLog.broken). After a timeout it asks again until Chrome answers:
-// Chrome does what it was asked in order, so once it answers the events were
-// on before the target ran.
+// setUp turns on the events of s, installs the init scripts and lets its
+// target run. It posts all the calls and waits for none: Chrome does them in
+// order, so the events are on and the scripts there before the target runs,
+// and it runs whatever failed before. A failure costs the target's log, never
+// the page.
 func (r *networkRecorder) setUp(s *netSession) {
-	err := r.enable(s)
-	_, runErr := r.call(s.ctx, s.id, "Runtime.runIfWaitingForDebugger", nil)
-	err = errors.Join(err, runErr)
+	post := func(method string, params any) *pendingCall { return r.client.post(s.ctx, s.id, method, params, nil) }
+	calls := []*pendingCall{post("Network.enable", map[string]any{
+		"maxTotalBufferSize": s.share, "maxResourceBufferSize": min(s.share, maxBodyResource), "maxPostDataSize": maxPostData,
+	})}
+	var scripts *scriptSession
+	if s.kind == sourcePage || s.kind == sourceIframe {
+		calls = append(calls, post("Page.enable", nil))
+		scripts = r.scripts.open(s)
+	}
+	calls = append(calls, post("Target.setAutoAttach", autoAttach([]targetFilter{
+		{Type: "browser", Exclude: true}, {Type: "tab", Exclude: true},
+		{Type: sourceServiceWorker, Exclude: true}, {Type: sourceSharedWorker, Exclude: true}, {},
+	})), post("Runtime.runIfWaitingForDebugger", nil))
+	r.run(func() { r.awaitSetUp(s, calls, scripts) })
+}
+
+// awaitSetUp waits for the answers to s's set-up. The log knows of a failure
+// (networkLog.broken), and of calls that are not answered in time until they
+// are.
+func (r *networkRecorder) awaitSetUp(s *netSession, calls []*pendingCall, scripts *scriptSession) {
+	all := calls
+	if scripts != nil {
+		all = slices.Concat(scripts.setUp, calls)
+	}
+	inTime := r.client.load().wait(s.ctx, recordCallWait, all)
+	if scripts != nil {
+		close(scripts.settled)
+	}
+	failure := func() error {
+		var errs []error
+		for _, c := range calls {
+			errs = append(errs, c.failure())
+		}
+		return errors.Join(errs...)
+	}
+	err := failure()
 	if err == nil || s.ctx.Err() != nil {
 		return
 	}
 	log.Printf("[browser] network log: a %s is not fully recorded: %v", s.kind, err)
 	r.log.setUpEnded(s, err)
-	for errors.Is(err, context.DeadlineExceeded) && s.ctx.Err() == nil {
-		err = r.enable(s)
-		r.log.setUpEnded(s, err)
+	if !inTime {
+		for _, c := range calls {
+			<-c.done // s.ctx ends it too
+		}
+		r.log.setUpEnded(s, failure())
 	}
-}
-
-// enable turns on the events of s.
-func (r *networkRecorder) enable(s *netSession) error {
-	_, err := r.call(s.ctx, s.id, "Network.enable", map[string]any{
-		"maxTotalBufferSize": s.share, "maxResourceBufferSize": min(s.share, maxBodyResource), "maxPostDataSize": maxPostData,
-	})
-	if s.kind == sourcePage || s.kind == sourceIframe {
-		_, pageErr := r.call(s.ctx, s.id, "Page.enable", nil)
-		err = errors.Join(err, pageErr)
-	}
-	return errors.Join(err, r.autoAttach(s.ctx, s.id, []targetFilter{
-		{Type: "browser", Exclude: true}, {Type: "tab", Exclude: true},
-		{Type: sourceServiceWorker, Exclude: true}, {Type: sourceSharedWorker, Exclude: true}, {},
-	}))
 }
 
 // detached forgets s and the sessions under it. A tab's watches end first:
@@ -438,6 +478,7 @@ func (r *networkRecorder) detached(s *netSession) {
 	delete(r.sessions, s.id)
 	delete(r.targets, s.target)
 	r.shared -= s.share
+	r.scripts.close(s)
 	s.cancel()
 	r.bodies.end(s, "its page or worker ended first")
 	r.log.sessionEnded(s)
@@ -871,6 +912,7 @@ func (b *bodyReader) read(job bodyRead) {
 		Body   string `json:"body"`
 		Base64 bool   `json:"base64Encoded"`
 	}
+	start := time.Now()
 	data, err := b.r.call(job.s.ctx, job.s.id, "Network.getResponseBody", map[string]any{"requestId": job.e.RequestID})
 	var refusal *rodcdp.Error // Chrome's own answer
 	unanswered := err != nil && !errors.As(err, &refusal)
@@ -886,7 +928,7 @@ func (b *bodyReader) read(job bodyRead) {
 		b.r.log.tabEnded(job.s)
 		b.r.log.setBody(job.e, "", false, "the body was not read: its page or worker ended first")
 	case errors.Is(err, context.DeadlineExceeded):
-		why := fmt.Sprintf("the browser did not answer within %s", recordCallWait)
+		why := fmt.Sprintf("the browser did not answer within %s", time.Since(start).Round(100*time.Millisecond))
 		b.r.log.setBody(job.e, "", false, "the body was not read: "+why)
 		b.end(job.s, why)
 	case unanswered:

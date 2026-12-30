@@ -624,6 +624,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeJavascriptDialogStep(step)
 	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep, *flow.WaitForResponseStep, *flow.WaitForNetworkIdleStep: // maestro-d: the browser's network log (networklog.go)
 		result = fr.executeNetworkLogStep(step)
+	case *flow.AddInitScriptStep, *flow.RemoveInitScriptStep: // maestro-d: the browser's init scripts, expanded there (initscript.go)
+		result = fr.executeInitScriptStep(step)
 
 	// PasteText - use in-memory copiedText first, clipboard as fallback
 	case *flow.PasteTextStep:
@@ -1814,6 +1816,8 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	case *flow.GetNetworkLogStep, *flow.ClearNetworkLogStep, *flow.WaitForResponseStep, *flow.WaitForNetworkIdleStep: // maestro-d: the browser's network log (networklog.go)
 		step = fr.script.expandedNetworkStep(step)
 		result = fr.executeNetworkLogStep(step)
+	case *flow.AddInitScriptStep, *flow.RemoveInitScriptStep: // maestro-d: the browser's init scripts, expanded there (initscript.go)
+		result = fr.executeInitScriptStep(step)
 	case *flow.EvalBrowserScriptStep:
 		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)

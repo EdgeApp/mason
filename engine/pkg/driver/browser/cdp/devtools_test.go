@@ -270,7 +270,7 @@ func newDevtoolsRig(t *testing.T, pages ...string) *devtoolsRig {
 	d := &Driver{netlog: newNetworkLog(NetworkLogConfig{}), stopCh: make(chan struct{}), tabLabels: map[string]*rod.Page{},
 		viewportW: 1024, viewportH: 768, own: viewport{W: 1024, H: 768}}
 	d.devtools = newDevtoolsEndpoint(d, client.tap)
-	d.recorder = startRecorder(client, d.netlog, d.reapplyNetworkConditions)
+	d.recorder = startRecorder(client, d.netlog, nil, d.reapplyNetworkConditions)
 	d.browser = rod.New().Context(ctx).NoDefaultDevice().Client(client)
 	if err := d.browser.Connect(); err != nil {
 		t.Fatal(err)

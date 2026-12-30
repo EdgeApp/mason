@@ -44,6 +44,9 @@ type Request struct {
 	// Body is sent inline; Stream, when set, is streamed instead.
 	Body   []byte
 	Stream io.Reader
+	// sent, when set, is called when the last of the body has gone out, or
+	// its sending has stopped. A round trip that fails first may not call it.
+	sent func()
 }
 
 // Response is an exchange's answer. Body must be closed.
@@ -392,8 +395,16 @@ func (l *Link) RoundTrip(ctx context.Context, req Request) (*Response, error) {
 		l.dropSend(id)
 		return nil, fmt.Errorf("%w: %v", errLinkDown, err)
 	}
-	if o != nil {
-		go l.streamBody(ctx, o, id, req.Stream)
+	switch {
+	case o != nil:
+		go func() {
+			if req.sent != nil {
+				defer req.sent()
+			}
+			l.streamBody(ctx, o, id, req.Stream)
+		}()
+	case req.sent != nil:
+		req.sent()
 	}
 	select {
 	case r := <-ex.res:

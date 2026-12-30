@@ -343,8 +343,26 @@ describe('hub mode', () => {
   const homes = { a: path.join(tmp, 'hub-a'), b: path.join(tmp, 'hub-b') }
   /** @type {{a?: string, b?: string}} */
   const addrs = {}
+  // A hub lists this Mac's simulators with its devices, and on a busy Mac
+  // simctl takes longer than the 3 s a hub waits for another's list, which
+  // then lacks hub-b's cloud device. These hubs get an empty list at once.
+  const tools = path.join(tmp, 'hub-tools')
+  fs.mkdirSync(tools)
+  fs.writeFileSync(
+    path.join(tools, 'xcrun'),
+    `#!/bin/sh
+if [ "$1 $2" = 'simctl list' ]; then
+  echo '{"devices":{},"runtimes":[],"devicetypes":[],"pairs":{}}'
+  exit 0
+fi
+exec /usr/bin/xcrun "$@"
+`,
+    { mode: 0o755 },
+  )
+  const hubPath = `${tools}${path.delimiter}${process.env.PATH}`
   const hubEnv = (name) => ({
     ...process.env,
+    PATH: hubPath,
     MASON_DAEMON_HOME: homes[name],
     MAESTRO_D_HOME: homes[name],
     MAESTRO_D_TEST_MACHINE: `machine-${name}`,

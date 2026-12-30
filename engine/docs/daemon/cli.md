@@ -29,6 +29,9 @@ maestro-d setDeviceEmulation --locale de-DE --appId com.example.app   # Android 
 maestro-d getDeviceEmulation --json | jq .data
 maestro-d resetDeviceEmulation --keys '[timezone]'   # or bare: everything
 maestro-d setViewport --width 390 --height 844 --deviceScaleFactor 3 --mobile   # the browser only
+maestro-d addInitScript --name mic --file "$PWD/fakeMic.js" --allFrames   # the browser only: runs before every document's own scripts, from the next one on
+maestro-d addInitScript --name marker --script 'window.__marker = 1'
+maestro-d removeInitScript mic
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
@@ -43,6 +46,20 @@ maestro-d assertNoDefectsWithAI --json
 ([the AI checks](rest.md#ai-checks)). With `--reference` the Claude stages
 compare the screen with that image and Jev is skipped (`reason:
 unsupported`); with `--target-hub` the file is uploaded.
+
+`addInitScript --script` takes the text as it is, also one that starts with
+`{` or `[`, and expands no `${...}` in it. On a local daemon give `--file` an
+absolute path: a relative one does not start from the shell's directory, and
+neither does one in a step list that `run` takes
+([init scripts](rest.md#init-scripts)). With `--target-hub` a relative `--file`
+starts from the shell's directory, and the file is uploaded. In a flow file it
+starts from the flow's directory.
+
+`attach` and `lease` have no flag for init scripts: give the browser those that
+its first page needs through REST or the JavaScript client. When a command
+attaches the device again after a hub restart, it uploads the script files of
+the attach on file. If that attach had scripts given as text, which
+`leases.json` does not keep, the command is `USAGE` and names them.
 
 **Holding a pointer or a key between commands** (the browser only). Every
 gesture above is one command from press to release; `pointerDown` presses
@@ -230,7 +247,7 @@ maestro-d assertScreenshot --path home.png --thresholdPercentage 99.9 \
 
 **Files travel with the command.** A one-shot's input files — `addMedia`
 files, a `runScript` ending in `.js`, an `assertScreenshot` reference, an
-`assertWithAI` `--reference`, `runWebViewScript`/`runBrowserScript`, `uploadFile`, `loadAuthState`, and
+`assertWithAI` `--reference`, `runWebViewScript`/`runBrowserScript`, `addInitScript` `--file`, `uploadFile`, `loadAuthState`, and
 `attach`'s `--app-file` — are packed (`maestro-d pack`),
 uploaded only when the daemon lacks them (stderr says which), and sent as
 `blob:` refs. A bare value counts: `addMedia photo.png` is uploaded like

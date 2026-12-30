@@ -830,6 +830,8 @@ func (se *ScriptEngine) expandStringMap(m map[string]string) map[string]string {
 
 func (se *ScriptEngine) ExpandStep(step flow.Step) {
 	switch s := step.(type) {
+	case *flow.AddInitScriptStep: // maestro-d: expanded, and its file checked, on a copy (initscript.go)
+		return
 	case *flow.SetStatusBarStep: // maestro-d
 		s.Mode = se.ExpandVariables(s.Mode)
 		s.Time = se.ExpandVariables(s.Time)

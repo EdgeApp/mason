@@ -110,7 +110,8 @@ func (d *Driver) releaseIdleNetworkScopes() error {
 	if len(d.networkEmulation) != 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// maestro-d: init scripts may be ahead of it on the connection.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second+d.recorder.allowance())
 	defer cancel()
 	var result error
 	for id, scope := range d.networkScopes {

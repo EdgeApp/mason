@@ -33,9 +33,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -557,11 +559,50 @@ func (rt *router) acquire(w http.ResponseWriter, r *http.Request, fwd string) {
 		writeError(w, 0, e)
 		return
 	}
+	if e := checkLeaseScripts(body); e != nil { // maestro-d
+		writeError(w, 0, e)
+		return
+	}
 	if fwd == "" && r.Header.Get(daemon.HeaderRequestID) != "" && rt.m.cfg.SelectorJournal != nil {
 		rt.keyedAcquisition(w, r, body)
 		return
 	}
 	rt.routeAcquisition(w, r, fwd, body, false)
+}
+
+// maxLeaseScripts is the most init script text a lease request holds. The
+// lease file keeps the request's body twice, and is rewritten at every
+// lease, renewal and release.
+const maxLeaseScripts = 64 << 10
+
+// checkLeaseScripts refuses a lease request whose attach holds more init
+// script text than maxLeaseScripts. It judges nothing else of the body.
+func checkLeaseScripts(body []byte) *daemon.Error {
+	if len(body) <= maxLeaseScripts {
+		return nil
+	}
+	var req struct {
+		Attach struct {
+			Extra map[string]json.RawMessage `json:"extra"`
+		} `json:"attach"`
+	}
+	var scripts []json.RawMessage
+	if json.Unmarshal(body, &req) != nil || json.Unmarshal(req.Attach.Extra[daemon.ExtraInitScripts], &scripts) != nil {
+		return nil
+	}
+	total := 0
+	for _, raw := range scripts {
+		var script map[string]json.RawMessage
+		if json.Unmarshal(raw, &script) == nil {
+			total += len(rawString(script["source"]))
+		}
+	}
+	if total <= maxLeaseScripts {
+		return nil
+	}
+	field := "attach.extra." + daemon.ExtraInitScripts
+	return daemon.Errorf(daemon.CodeUsage, "%s has %d bytes of source; a lease request holds at most %d: lease without the scripts, then attach with them (POST /v1/devices/{id}/attach), as source or as uploaded files", field, total, maxLeaseScripts).
+		WithDetails("field", field)
 }
 
 func (rt *router) routeAcquisition(w http.ResponseWriter, r *http.Request, fwd string, body []byte, keyed bool) {
@@ -1706,7 +1747,12 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 		req.Stream = up
 		bulk = true
 	} else if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		head, err := io.ReadAll(io.LimitReader(r.Body, maxInlineBody+1))
+		limit := int64(maxInlineBody + 1)
+		attach := carriesAttach(r)
+		if attach {
+			limit = maxBody + 1
+		}
+		head, err := io.ReadAll(io.LimitReader(r.Body, limit))
 		switch {
 		case err != nil:
 			writeError(w, 0, daemon.WrapErr(daemon.CodeUsage, err))
@@ -1719,8 +1765,28 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 				return
 			}
 			req.Body = head
+		case attach:
+			// The keys are taken out of a body of any size, so it is read
+			// whole, never streamed on unread.
+			if len(head) > maxBody {
+				writeError(w, 0, daemon.Errorf(daemon.CodeUsage, "request body too large (over %d bytes): upload large init scripts, and name them as files", maxBody))
+				return
+			}
+			body, e := dropAIKeys(head, path.Clean(r.URL.Path) == "/v1/reservations")
+			if e != nil {
+				writeError(w, 0, e)
+				return
+			}
+			// The body as it goes on decides the link, not the client's.
+			if bulk = len(body) > maxInlineBody; !bulk {
+				req.Body = body
+				break
+			}
+			// A MultiReader lets the body go once it is sent, not when the
+			// attach has answered.
+			req.Stream = io.MultiReader(bytes.NewReader(body))
 		case len(head) <= maxInlineBody:
-			req.Body = dropAIKeys(r.Method, r.URL.Path, head)
+			req.Body = head
 		default:
 			// The owner may answer while the body still streams (a lease
 			// that ended under a stalled upload): in full duplex that
@@ -1857,36 +1923,73 @@ func (u *upload) stop(rc *http.ResponseController) {
 	}
 }
 
+// carriesAttach reports whether r's body is an attach, or a lease or
+// reservation, which can hold one: a body whose AI keys never leave this hub.
+// A path the owner has no route for (a slash at its end) counts too, because
+// the owner would have the body all the same.
+func carriesAttach(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	p := path.Clean(r.URL.Path)
+	return path.Base(p) == "attach" || p == "/v1/leases" || p == "/v1/reservations"
+}
+
 // dropAIKeys removes a client's AI keys from an attach (the body's ai) or a
 // lease that attaches (attach.ai) before the hub forwards it: the hub that
 // owns the device answers AI checks with its own keys, and a client's keys
-// never travel past the hub they were sent to.
-func dropAIKeys(method, path string, body []byte) []byte {
-	if method != http.MethodPost || !(strings.HasSuffix(path, "/attach") || path == "/v1/leases") {
-		return body
+// never travel past the hub they were sent to. Every other value stays as the
+// client wrote it, byte for byte. A body that is no JSON object, or whose
+// attach is none, cannot be checked: it is USAGE, as at the owner. With
+// reserve a top-level ai becomes null instead, for the owner to refuse:
+// reservations take no field they do not know.
+func dropAIKeys(body []byte, reserve bool) ([]byte, *daemon.Error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return body, nil
 	}
 	var top map[string]json.RawMessage
-	if json.Unmarshal(body, &top) != nil {
-		return body
+	if err := json.Unmarshal(body, &top); err != nil {
+		return nil, daemon.Errorf(daemon.CodeUsage, "invalid JSON body: %v", err)
 	}
-	changed := false
-	if _, ok := top["ai"]; ok {
-		delete(top, "ai")
-		changed = true
-	}
-	if raw, ok := top["attach"]; ok {
-		var attach map[string]json.RawMessage
-		if json.Unmarshal(raw, &attach) == nil {
-			if _, ok := attach["ai"]; ok {
-				delete(attach, "ai")
-				top["attach"], _ = json.Marshal(attach)
-				changed = true
+	for k, raw := range top {
+		switch {
+		case strings.EqualFold(k, "ai"):
+			if reserve {
+				top[k] = json.RawMessage("null")
+			} else {
+				delete(top, k)
+			}
+		case strings.EqualFold(k, "attach"):
+			var attach map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &attach); err != nil {
+				return nil, daemon.Errorf(daemon.CodeUsage, "invalid JSON body: attach: %v", err)
+			}
+			maps.DeleteFunc(attach, func(k string, _ json.RawMessage) bool { return strings.EqualFold(k, "ai") })
+			if attach != nil {
+				top[k] = joinObject(attach)
 			}
 		}
 	}
-	if !changed {
-		return body
+	if top == nil {
+		return body, nil // null
 	}
-	out, _ := json.Marshal(top)
-	return out
+	return joinObject(top), nil
+}
+
+// joinObject is obj as JSON, its keys sorted and its values as they are:
+// json.Marshal would escape each <, > and & of an init script, and could take
+// a body that fits the owner's limit past it.
+func joinObject(obj map[string]json.RawMessage) []byte {
+	size := 2
+	for k, v := range obj {
+		size += len(k) + len(v) + 4
+	}
+	out := append(make([]byte, 0, size), '{')
+	for i, k := range slices.Sorted(maps.Keys(obj)) {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = append(append(append(out, mustJSON(k)...), ':'), obj[k]...)
+	}
+	return append(out, '}')
 }

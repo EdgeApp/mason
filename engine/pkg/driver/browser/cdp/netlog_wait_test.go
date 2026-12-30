@@ -628,7 +628,7 @@ func TestNetworkStepsWithoutARecorder(t *testing.T) {
 	}}
 	d, _ := fakeNetworkDriver(t)
 	d.netlog = newNetworkLog(NetworkLogConfig{})
-	d.recorder = startRecorder(newRecordingClient(f), d.netlog, func(context.Context) {})
+	d.recorder = startRecorder(newRecordingClient(f), d.netlog, nil, func(context.Context) {})
 	defer func() { d.recorder.stop(); close(f.events) }()
 	no := false
 	for name, r := range map[string]*core.CommandResult{
@@ -658,12 +658,7 @@ func TestNetworkStepsWithAFrameNotRecorded(t *testing.T) {
 		case "refuses":
 			return nil, errors.New("refused")
 		case "late":
-			select {
-			case <-late:
-			default:
-				time.Sleep(time.Millisecond)
-				return nil, context.DeadlineExceeded
-			}
+			<-late
 		}
 		return nil, nil
 	})
@@ -1093,9 +1088,9 @@ func TestNetworkWaitEndedWhileABodyIsRead(t *testing.T) {
 	check("the events go on", g, g.during(d.respondsTo(step), func() { ask(g) }))
 
 	s := &deadSocket{answers: make(chan []byte, 64), sent: make(chan struct{}), down: make(chan struct{})}
-	real := rodcdp.New().Start(s)
+	real := newSocketClient(s)
 	l := newNetworkLog(NetworkLogConfig{Bodies: true})
-	g = &logRig{t: t, l: l, r: startRecorder(newRecordingClient(real), l, func(context.Context) {})}
+	g = &logRig{t: t, l: l, r: startRecorder(newRecordingClient(real), l, nil, func(context.Context) {})}
 	defer func() { l.close(); g.r.stop() }()
 	g.attach("", "s1", "T1", "page")
 	d.netlog = l
