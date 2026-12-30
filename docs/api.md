@@ -1399,6 +1399,18 @@ device ids carry, and `meshPort` its engine's mesh port; both are `null`
 until the node's first link up. `mason nodes list` shows the mesh name in
 its `MESH` column.
 
+`monitor` is how busy the node's computer is: the fields of a test machine's
+`monitor` (section 20, The monitor), with the same meanings. Each worker and
+host, the master's own worker included, reads them itself, 30 seconds after
+it starts and then every 2 minutes, and sends them over its link; nothing is
+installed, and only the master's memory keeps them. The first reading has
+`cpuPercent` and the bandwidth too, over those 30 seconds. On macOS
+`memoryUsedBytes` is what Activity Monitor calls Memory Used, the disk is the
+whole APFS container, and the network cards are the `en` interfaces. `monitor`
+is absent while the node is offline, until its first reading, once the
+latest is over 5 minutes old, and on a node whose Mason does not send it. A
+node that cannot read its figures says why in its log.
+
 `checklist` lists manual steps that block the node; `reconcile` (the
 progress of its software) and `update` appear when there is something to
 report.

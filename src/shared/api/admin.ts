@@ -11,6 +11,10 @@ import {
   asValue,
 } from 'cleaners'
 import { asRecord } from './runs.js'
+import {
+  asTestMachineMonitor,
+  type TestMachineMonitor,
+} from './testMachines.js'
 
 /** `GET /api/v2/nodes`, master only: every node, with what it is doing. */
 export const NODES_PATH = '/api/v2/nodes'
@@ -65,6 +69,8 @@ export interface NodeView {
    * (`cloud`).
    */
   managedBy?: NodeManager
+  /** How busy it is, as it last said; absent while it is offline, has yet to say, or runs a Mason that does not. */
+  monitor?: TestMachineMonitor
 }
 
 /** Who removes a node a person may not remove from the Nodes page. */
@@ -235,6 +241,7 @@ export const asNodeView = asObject<NodeView>({
   meshPort: asOptional(asNumber),
   sharedDevices: asOptional(asNumber),
   managedBy: asOptional(asValue('master', 'pool', 'cloud')),
+  monitor: asOptional(asTestMachineMonitor),
 })
 export const asNodeViews = asArray(asNodeView)
 

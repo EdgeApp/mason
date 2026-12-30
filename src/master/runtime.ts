@@ -187,6 +187,7 @@ import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
 import { NodeDevices, type PoolBrowsers } from './nodeDevices.js'
+import { NodeMonitors } from './nodeMonitors.js'
 import { BrowserPools } from './browserPools.js'
 import {
   allowConditionerList,
@@ -484,6 +485,8 @@ export class Master {
   readonly logShipping: LogShipping
   /** Every node's device configuration, its push and the first-boot seed. */
   readonly nodeDevices: NodeDevices
+  /** How busy each worker and host says it is. */
+  readonly nodeMonitors: NodeMonitors
   readonly wda: WdaSigning
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
@@ -544,7 +547,10 @@ export class Master {
               )
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
           mergeMethods(
-            mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
+            mergeMethods(
+              mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
+              this.nodeMonitors.methods(),
+            ),
             mergeMethods(
               mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
               meshRelayMethods(this),
@@ -563,6 +569,10 @@ export class Master {
       removing: (fingerprint, name): void => {
         this.hostAddresses.removing(fingerprint, name)
       },
+    })
+    this.nodeMonitors = new NodeMonitors({
+      registry: this.registry,
+      now: (): number => this.database.now(),
     })
     // Only the VM host's part of the inventory, not its package lists,
     // kept until the scheduler stores the node's inventory again.
@@ -2305,8 +2315,10 @@ export class Master {
       ...masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
     ]
     const managedBy = this.nodeManager(fingerprint)
+    const monitor = this.nodeMonitors.view(fingerprint)
     return {
       checklist,
+      ...(monitor == null ? {} : { monitor }),
       ...(managedBy == null ? {} : { managedBy }),
       ...this.nodeStates.details(fingerprint),
       ...(inventory == null
