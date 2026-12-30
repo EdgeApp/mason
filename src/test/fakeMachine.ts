@@ -27,6 +27,12 @@ const SFTP_SERVER = [
   '/usr/lib/sftp-server',
 ].find((file) => existsSync(file))
 
+/**
+ * A `sync` that does nothing: the host's own would wait for everything any
+ * process on the host has yet to write.
+ */
+const NO_SYNC = 'sync() { :; }\n'
+
 /** The lines of a heredoc `cat > <target> <<'MARKER'` in a bootstrap script. */
 export function bootstrapFile(script: string, target: string): string {
   const match = new RegExp(
@@ -280,7 +286,7 @@ export class FakeMachine {
             'bash',
             [
               '-c',
-              `${this.profile && `${this.profile}\n`}${info.command.replaceAll('/root/', `${this.dir}/`)}`,
+              `${this.profile && `${this.profile}\n`}${NO_SYNC}${info.command.replaceAll('/root/', `${this.dir}/`)}`,
             ],
             env,
           )

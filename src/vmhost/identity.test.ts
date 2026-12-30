@@ -51,12 +51,19 @@ function cloudInit(dir: string, machineId: string | undefined): void {
 
 /**
  * A PATH of the guest's `bin` and only the host programs the reset uses, so
- * a host that has its own cloud-init (CI's Ubuntu runner) never runs it.
+ * a host that has its own cloud-init (CI's Ubuntu runner) never runs it. Its
+ * `sync` writes the machine ID it finds to `synced`: the host's own would
+ * wait for everything any process on the host has yet to write.
  */
 function guestPath(dir: string): string {
   const tools = path.join(dir, 'tools')
   mkdirSync(tools, { recursive: true })
-  for (const tool of ['cat', 'rm', 'sync']) {
+  writeFileSync(
+    path.join(tools, 'sync'),
+    '#!/bin/sh\ncat "$MASON_IDENTITY_ROOT/etc/machine-id" > "$MASON_IDENTITY_ROOT/synced"\n',
+    { mode: 0o755 },
+  )
+  for (const tool of ['cat', 'rm']) {
     const found = ['/bin', '/usr/bin']
       .map((bin) => path.join(bin, tool))
       .find((file) => existsSync(file))
@@ -90,7 +97,8 @@ describe('Clone identity', () => {
     assert.equal(read(dir, 'etc/machine-id'), '')
     assert(!existsSync(path.join(dir, 'var/lib/dbus/machine-id')))
     assert(existsSync(path.join(dir, 'etc/ssh/ssh_host_ed25519_key')))
-    // Written to disk before the VM is powered off.
+    // Written to disk, already cleared, before the VM is powered off.
+    assert.equal(read(dir, 'synced'), '')
     assert.match(LINUX_IDENTITY_RESET, /\nsync\n$/)
   })
 
@@ -103,6 +111,7 @@ describe('Clone identity', () => {
       'clean --logs --machine-id',
     )
     assert.equal(read(dir, 'etc/machine-id').trim(), 'uninitialized')
+    assert.equal(read(dir, 'synced').trim(), 'uninitialized')
     assert(!existsSync(path.join(dir, 'var/lib/dbus/machine-id')))
     assert(!existsSync(path.join(dir, 'etc/ssh/ssh_host_ed25519_key')))
   })
@@ -113,6 +122,7 @@ describe('Clone identity', () => {
     const result = reset(dir)
     assert.equal(result.code, 1)
     assert.match(result.stderr, /The machine ID is still set/)
+    assert(!existsSync(path.join(dir, 'synced')))
   })
 
   it('U4.14 node.scrub with clone reports the machine ID removed, or remaining when the reset failed; without clone it is not touched', () => {
