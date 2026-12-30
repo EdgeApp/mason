@@ -131,8 +131,8 @@ export class ConditionerRegistry {
   private running: Promise<void> = Promise.resolve()
   private stopped = false
   private syncPending = false
-  /** The key list last sent to each conditioner, joined. */
-  private readonly sent = new Map<number, string>()
+  /** The send of each conditioner's last key list, and that list, joined. */
+  private readonly sent = new Map<number, { list: string }>()
   /**
    * Each conditioner's shaped devices and slots from its last signed health:
    * shown on its card, not stored, since they change with every lease.
@@ -427,13 +427,14 @@ export class ConditionerRegistry {
     const row = this.row(id)
     if (row == null) throw new ConditionerRefusal(404, `No conditioner ${id}`)
     const keyIds = this.keyIds(id)
-    const joined = keyIds.join('\n')
+    const send = { list: keyIds.join('\n') }
     // Marked sent while in flight, so an edit meanwhile does not send it twice.
-    this.sent.set(id, joined)
+    this.sent.set(id, send)
     try {
       await this.call(row, 'PUT', '/v1/keys', { keyIds })
     } catch (error) {
-      if (this.sent.get(id) === joined) this.sent.delete(id)
+      // Its own mark only: a re-pair may have sent the same list since.
+      if (this.sent.get(id) === send) this.sent.delete(id)
       throw error
     }
     return keyIds
@@ -461,7 +462,7 @@ export class ConditionerRegistry {
       this.syncPending = false
       if (this.stopped) return
       for (const row of this.rows())
-        if (this.sent.get(row.id) !== this.keyIds(row.id).join('\n'))
+        if (this.sent.get(row.id)?.list !== this.keyIds(row.id).join('\n'))
           void this.syncQuietly(row.id)
     })
   }

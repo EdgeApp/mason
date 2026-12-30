@@ -11,6 +11,7 @@
 - changed: A lease's 6 forwards count both directions together, and a forward carries at most 64 connections at once: a further one is closed on arrival.
 - added: The mesh `hello` carries `forwardToDevice`. A forward toward a device on a node without it is refused `CAPABILITY_UNAVAILABLE`, "<device>'s node runs a Mason without forwarding toward the device".
 - fixed: On a browser, a step that opens another page right after another DevTools client let go of the page's size could load the new page at the window's size, when giving the page its own size back took more than 100 ms.
+- fixed: When a UDM conditioner is paired again at the same address, a key list still on its way to the old gateway no longer makes the master send the new one its list twice.
 
 ## 2.15.0 (2026-12-28)
 
