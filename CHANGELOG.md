@@ -2,7 +2,12 @@
 
 ## Unreleased
 
+- added: Init scripts run in a browser before every document's own scripts, in every tab, from the start URL on: a fake `getUserMedia`, say. The attach's `extra.initScripts` takes them as text or files, and `addInitScript` and `removeInitScript` change them from the next document on, in flows, the CLI, REST and the JavaScript client, on a leased browser too. With `allFrames` a script runs in every frame. Other devices answer `UNSUPPORTED` (EdgeApp/mason#80).
 - fixed: On a browser, a tab that a `target=_blank` link or `window.open` with `noopener` opens loads at once. It used to stay blank for about 10 seconds (EdgeApp/mason#80).
+- fixed: A hub takes the caller's AI keys (`ai`) out of an attach or lease of any size, and out of a reservation, before it forwards the request to the hub that owns the device. It used to forward a body over 1 MiB with the keys in it. It answers `USAGE` itself to such a body that is over 32 MiB or is no JSON object (EdgeApp/mason#80).
+- fixed: A request with a large body counts against a peer hub's 4 transfers only until its body is sent, not until the owner has answered, so it no longer holds up screenshots and downloads meanwhile (EdgeApp/mason#80).
+- fixed: The CLI and the JavaScript client refuse to pack or upload a named pipe. They used to wait for a writer, for ever if none came (EdgeApp/mason#80).
+- fixed: The JavaScript client's inline steps carry characters that YAML refuses or reads as line breaks, such as U+2028 and U+FFFE, as given (EdgeApp/mason#80).
 
 ## 2.17.0 (2026-12-30)
 
