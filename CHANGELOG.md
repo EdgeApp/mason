@@ -9,6 +9,7 @@
 - fixed: The CLI and the JavaScript client refuse to pack or upload a named pipe. They used to wait for a writer, for ever if none came (EdgeApp/mason#80).
 - fixed: The JavaScript client's inline steps carry characters that YAML refuses or reads as line breaks, such as U+2028 and U+FFFE, as given (EdgeApp/mason#80).
 - changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
+- added: Every worker and host, the master's own worker included, reads its computer's CPU, load, memory, disk and bandwidth every 2 minutes and sends them to the master, which keeps the latest in memory. `GET /api/v2/nodes` answers them as each node's `monitor`, on Linux and macOS. Nodes of an earlier Mason have none.
 
 ## 2.17.0 (2026-12-30)
 

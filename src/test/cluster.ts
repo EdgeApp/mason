@@ -132,6 +132,8 @@ export interface WorkerSpec {
   workspaceRoots?: string[]
   /** The public origin it reports for device tickets (`--web-origin`). */
   webOrigin?: string
+  /** How it reads how busy its computer is. */
+  monitor?: NodeOptions['monitor']
 }
 
 /** A reply's headers, read by name. */
@@ -154,6 +156,7 @@ export interface Cluster {
     options?: {
       hostOptions?: NodeOptions['hostOptions']
       testEndpoints?: boolean
+      monitor?: NodeOptions['monitor']
       /** The web listener's certificate and key files, instead of the node's own. */
       web?: { cert: string; key: string }
     },
@@ -298,6 +301,7 @@ export async function cluster(
         ...(spec.slots == null ? {} : { slots: spec.slots }),
         ...(spec.vmHostOnly === true ? { vmHostOnly: true } : {}),
         ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
+        ...(spec.monitor == null ? {} : { monitor: spec.monitor }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {
           flushMs: 50,
@@ -369,6 +373,7 @@ export async function cluster(
         heartbeatMs: 0,
         ...engineFor(name),
         ...(hostSpec.testEndpoints ? { testEndpoints: true } : {}),
+        ...(hostSpec.monitor == null ? {} : { monitor: hostSpec.monitor }),
         ...(hostSpec.web == null
           ? {}
           : { webCert: hostSpec.web.cert, webKey: hostSpec.web.key }),

@@ -18,8 +18,8 @@ export interface MonitorSample {
 
 /** Percent of the whole machine used between two readings. */
 export const cpuBetween = (
-  from: MonitorSample,
-  to: MonitorSample,
+  from: Pick<MonitorSample, 'uptime' | 'busySeconds'>,
+  to: Pick<MonitorSample, 'uptime' | 'busySeconds'>,
   cores: number,
 ): number =>
   Math.min(
@@ -30,8 +30,8 @@ export const cpuBetween = (
 
 /** Kilobits a second between two readings. */
 export const kbpsBetween = (
-  from: MonitorSample,
-  to: MonitorSample,
+  from: Pick<MonitorSample, 'uptime' | 'receivedBytes' | 'sentBytes'>,
+  to: Pick<MonitorSample, 'uptime' | 'receivedBytes' | 'sentBytes'>,
   name: 'receivedBytes' | 'sentBytes',
 ): number => ((to[name] - from[name]) * 8) / 1000 / (to.uptime - from.uptime)
 
