@@ -313,7 +313,8 @@ export class FakeMachine {
           const stream = acceptTcp()
           socket.pipe(stream).pipe(socket)
           socket.on('error', () => stream.close())
-          stream.on('close', () => socket.destroy())
+          // What the channel carried is still delivered, as sshd does.
+          stream.on('close', () => socket.destroySoon())
         })
       })
     })
