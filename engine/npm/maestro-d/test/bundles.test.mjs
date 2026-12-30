@@ -151,6 +151,10 @@ describe('bundles on a hub', () => {
       (err) => isMaestroError(err) && err.result.passed === 1,
     )
     assert.ok(exists('flow/after-failure.png'))
+    // Text with characters a YAML reader refuses or folds arrives as given.
+    const text = 'a \u2028 b \u2029\u0085 c\u007f\u009f\ufeff\ufffe\uffff'
+    const codes = [...text].map((c) => c.charCodeAt(0)).join()
+    await dev.run([{ defineVariables: { TEXT: text } }, { assertTrue: `\${TEXT.split('').map((c) => c.charCodeAt(0)).join() === '${codes}'}` }], { cwd })
     // A step that cannot be packed fails before any request.
     seen = []
     await assert.rejects(() => dev.run([{ addMedia: ['nope.png'] }], { cwd }), (err) => isMaestroError(err, 'USAGE'))

@@ -100,6 +100,18 @@ export interface FlowOptions extends CallOptions {
   include?: string[]
 }
 
+/**
+ * Inline steps as YAML, which JSON is, but for the characters JSON keeps and
+ * a YAML reader refuses or folds as line breaks: those go as escapes, so
+ * every text arrives as given.
+ */
+function stepsYaml(steps: Step[]): string {
+  return JSON.stringify(steps).replace(
+    /[\u007f-\u009f\u2028\u2029\ufeff\ufffe\uffff]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  )
+}
+
 /** Write `yaml` to a temporary root file, run `fn` on it, and remove the directory. */
 async function withTempRoot<T>(
   yaml: string,
@@ -486,7 +498,7 @@ export class MasonDevice {
         // a temporary root that stands in cwd, pack it with everything it
         // uses, and post the bundle (a hub refuses host directories).
         const cwd = opts.cwd ?? process.cwd()
-        const yaml = req.yaml ?? JSON.stringify(req.steps)
+        const yaml = req.yaml ?? stepsYaml(req.steps ?? [])
         return withTempRoot(yaml, async (root) => {
           const bundle = await packFlow([root], {
             base: cwd,

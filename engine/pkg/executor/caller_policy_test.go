@@ -54,6 +54,7 @@ func TestPolicyFields_CoversEveryPathField(t *testing.T) {
 		"runFlow":          {"else", "file"},
 		"runScript":        {"file", "script"},
 		"runWebViewScript": {"file"},
+		"addInitScript":    {"file"},
 		"saveAuthState":    {"path"},
 		"takeScreenshot":   {"path"},
 		"uploadFile":       {"path", "paths"},

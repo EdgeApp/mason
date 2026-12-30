@@ -63,7 +63,8 @@ func ParseSteps(data []byte, sourcePath string) ([]Step, error) {
 // decoded into Go data: string, map, slice, nil). This is what the one-shot CLI
 // and the REST `/commands/{name}` route use: the value is re-encoded as YAML
 // and handed to the upstream parser so every command keeps its exact YAML
-// semantics (scalar shorthand, nested selectors, …).
+// semantics (scalar shorthand, nested selectors, …). An addInitScript's script
+// keeps every byte.
 func BuildStep(name string, value any, sourcePath string) (Step, error) {
 	if !isStepType(name) {
 		return nil, &ParseError{Path: sourcePath, Message: fmt.Sprintf("unknown step type: %s", name)}
@@ -72,13 +73,40 @@ func BuildStep(name string, value any, sourcePath string) (Step, error) {
 	if value == nil {
 		doc = name
 	} else {
-		doc = map[string]any{name: value}
+		doc = map[string]any{name: exactScripts(name, value)}
 	}
 	data, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, &ParseError{Path: sourcePath, Message: fmt.Sprintf("encode step: %v", err)}
 	}
 	return ParseStep(data, sourcePath)
+}
+
+// exactScripts is value, which key names, with the script of every
+// addInitScript in it as a double-quoted YAML scalar. The encoder writes text
+// of several lines as a block scalar, and reading one back drops a leading
+// line break. value is not written to.
+func exactScripts(key string, value any) any {
+	switch v := value.(type) {
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = exactScripts("", e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			script, ok := e.(string)
+			if ok && k == "script" && key == string(StepAddInitScript) {
+				out[k] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: script}
+				continue
+			}
+			out[k] = exactScripts(k, e)
+		}
+		return out
+	}
+	return value
 }
 
 // stepTypeOrder is the display order for StepTypes(): the same grouping the
@@ -117,4 +145,5 @@ var stepTypeOrder = []StepType{
 	StepMoveMouse, StepClickOn, StepScrollAt,
 	StepJavascriptDialog, StepAnswerJavascriptDialog,
 	StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle,
+	StepAddInitScript, StepRemoveInitScript,
 }

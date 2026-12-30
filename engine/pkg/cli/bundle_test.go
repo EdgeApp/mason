@@ -55,6 +55,7 @@ func TestPackFlow_FollowsEveryReference(t *testing.T) {
 			"- assertScreenshot: refs/missing\n" +
 			"- runWebViewScript: scripts/web.js\n" +
 			"- runBrowserScript: scripts/browser.js\n" +
+			"- addInitScript: {name: mic, file: \"scripts/${MIC}.js\"}\n" +
 			"- uploadFile:\n    path: data/a.txt\n    paths: [data/b.txt]\n" +
 			"- loadAuthState: data/auth.json\n" +
 			"- defineVariables:\n    env:\n      OUT: shots\n" +
@@ -72,6 +73,7 @@ func TestPackFlow_FollowsEveryReference(t *testing.T) {
 		"flows/refs/login.png":       "png",
 		"flows/scripts/web.js":       "1",
 		"flows/scripts/browser.js":   "2",
+		"flows/scripts/mic.js":       "4",
 		"flows/data/a.txt":           "a",
 		"flows/data/b.txt":           "a",
 		"flows/data/auth.json":       "{}",
@@ -81,13 +83,13 @@ func TestPackFlow_FollowsEveryReference(t *testing.T) {
 		"flows/data/dynamic/two.csv": "2",
 	})
 	b, err := packFlow([]string{filepath.Join(dir, "flows", "main.yaml")}, packFlowOpts{
-		Env: map[string]string{"PHOTO": "photo.png"}, Include: []string{"data/dynamic/*.csv"},
+		Env: map[string]string{"PHOTO": "photo.png", "MIC": "mic"}, Include: []string{"data/dynamic/*.csv"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := "flows/config.yaml,flows/data/a.txt,flows/data/auth.json,flows/data/b.txt,flows/data/dynamic/one.csv,flows/data/dynamic/two.csv," +
-		"flows/main.yaml,flows/photo.png,flows/refs/login.png,flows/scripts/browser.js,flows/scripts/file.js,flows/scripts/nested.js," +
+		"flows/main.yaml,flows/photo.png,flows/refs/login.png,flows/scripts/browser.js,flows/scripts/file.js,flows/scripts/mic.js,flows/scripts/nested.js," +
 		"flows/scripts/setup.js,flows/scripts/web.js,flows/sub/a.yaml,flows/sub/else.yaml,flows/teardown.yaml,shared/retry.yaml"
 	if got := keys(b.Manifest.Files); got != want {
 		t.Fatalf("files:\n%s\nwant\n%s", got, want)
@@ -116,7 +118,7 @@ func TestPackFlow_FollowsEveryReference(t *testing.T) {
 	}
 	// The same tree packs to the same manifest.
 	again, err := packFlow([]string{filepath.Join(dir, "flows", "main.yaml")}, packFlowOpts{
-		Env: map[string]string{"PHOTO": "photo.png"}, Include: []string{"data/dynamic/*.csv"},
+		Env: map[string]string{"PHOTO": "photo.png", "MIC": "mic"}, Include: []string{"data/dynamic/*.csv"},
 	})
 	if err != nil || again.SHA256 != b.SHA256 {
 		t.Fatal("not deterministic")
@@ -127,6 +129,7 @@ func TestPackFlow_Errors(t *testing.T) {
 	dir := tree(t, t.TempDir(), map[string]string{
 		"missing-var.yaml":  "- runFlow: ${MISSING}.yaml\n",
 		"missing-file.yaml": "- addMedia: [nope.png]\n",
+		"missing-init.yaml": "- addInitScript: {name: mic, file: nope.js}\n",
 		"missing-flow.yaml": "- runFlow: nope.yaml\n",
 		"abs-input.yaml":    "- runScript: /etc/x.js\n",
 		"abs-output.yaml":   "- takeScreenshot: /tmp/x\n",
@@ -143,6 +146,8 @@ func TestPackFlow_Errors(t *testing.T) {
 	wantUsage(t, err, `step "runFlow: ${MISSING}.yaml"`, "file", "-e NAME=VALUE")
 	_, err = packFlow([]string{p("missing-file.yaml")}, packFlowOpts{})
 	wantUsage(t, err, "nope.png: no such file", "files")
+	_, err = packFlow([]string{p("missing-init.yaml")}, packFlowOpts{})
+	wantUsage(t, err, `step "addInitScript: mic"`, "nope.js: no such file", "file")
 	_, err = packFlow([]string{p("missing-flow.yaml")}, packFlowOpts{})
 	wantUsage(t, err, "no such flow file")
 	_, err = packFlow([]string{p("abs-input.yaml")}, packFlowOpts{})

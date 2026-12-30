@@ -414,3 +414,15 @@ func TestReattach_RefusesLeftOutScripts(t *testing.T) {
 		t.Fatalf("attached %+v", h.attaches)
 	}
 }
+
+// The command line gives a script as it is, also one that reads as YAML.
+func TestOneShot_AddInitScriptKeepsTheText(t *testing.T) {
+	for _, script := range []string{"[1, 2].forEach((n) => { window.n = n })", "{ window.a = 1 }", "1.50", "true"} {
+		_, p := oneShotParse(t, "addInitScript", "--name", "a", "--script", script, "--allFrames", "--device", "d")
+		v, err := buildStepValue(daemon.CommandSpecs["addInitScript"], p)
+		m, _ := v.(map[string]any)
+		if err != nil || m["script"] != script || m["name"] != "a" || m["allFrames"] != true {
+			t.Errorf("%s: %#v %v", script, v, err)
+		}
+	}
+}

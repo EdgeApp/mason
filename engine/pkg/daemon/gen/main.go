@@ -167,6 +167,7 @@ type fileMark struct {
 // executor's caller policy walks the same set (executor.PolicyFields); a
 // test in pkg/daemon keeps the two in step.
 var fileFields = map[string]map[string]fileMark{
+	"addInitScript":    {"file": {Path: true}},
 	"addMedia":         {"files": {Path: true}},
 	"runScript":        {"script": {Path: true, Suffix: ".js"}, "file": {Path: true, Suffix: ".js"}},
 	"assertScreenshot": {"path": {Path: true}, "captureOut": {Output: true}},

@@ -1,6 +1,7 @@
-// Browser init scripts end to end: extra.initScripts at attach on a headless
-// browser, through this repository's JavaScript client (npm/mason) and REST,
-// on a daemon of the script's own.
+// Browser init scripts end to end: extra.initScripts at attach, and
+// addInitScript and removeInitScript while the session runs, on a headless
+// browser, through this repository's JavaScript client (npm/mason), REST, the
+// CLI and a flow, on a daemon of the script's own.
 //
 // The script stands alone, as the other scripts here do: Node strips its
 // types (Node 22.18 or later runs a .ts file as is). Build the binaries and
@@ -14,7 +15,8 @@
 //
 // The page the script serves has a first inline script that records what it
 // sees: window.__marker and, on ?mic, the track getUserMedia gives it. It has
-// a link and a button that each open a tab, and an iframe on another site.
+// a link and a button that each open a tab, and an iframe on another site,
+// which reports what its own first script saw.
 //
 // I1 attaches with a script that sets the marker and the page as the start
 // URL. The page's first script saw it there, after openLink, after a reload,
@@ -24,17 +26,24 @@
 // stream. The page's own call, on first load, gets that stream.
 // I3 uploads a script as a blob and attaches with its ref over REST, then
 // checks the refusals, each with its details.field.
+// I4 adds, replaces and removes scripts of a running session: the open
+// document stays, the next one follows. A script's ${1 + 1} is the browser's.
+// I5 adds a script from a file with the CLI, REST and a flow, and once more
+// for all frames, which the iframe sees.
+// I6 checks the steps' refusals, and that the mock device has neither step.
 //
 // Every action is printed as a `$ ` line followed by what it returned, so
 // the output is the scenario's log; the page's address is printed as
 // <host>. The script exits 1 at the end when any scenario failed.
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 
 import './cloneRoot.mjs'
 
@@ -50,8 +59,8 @@ function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`)
   return i > 0 ? process.argv[i + 1] : undefined
 }
-if ((process.env.MASON_CLI_BIN ?? '') === '')
-  throw new Error('MASON_CLI_BIN is required')
+const masonBin = process.env.MASON_CLI_BIN ?? ''
+if (masonBin === '') throw new Error('MASON_CLI_BIN is required')
 const scratch =
   process.env.MASON_E2E_SCRATCH ?? path.join(tmpdir(), 'mason-init-scripts-e2e')
 const restAddress = `127.0.0.1:${process.env.MASON_E2E_HTTP_PORT ?? '7524'}`
@@ -94,6 +103,7 @@ const pageHTML = (): string => `<!doctype html>
 <html><head><meta charset="utf-8"><title>Init scripts</title>
 <script>
 window.__seen = String(window.__marker)
+addEventListener('message', (event) => { window.__frame = event.data })
 if (location.search === '?mic') navigator.mediaDevices.getUserMedia({ audio: true }).then(
   (stream) => { window.__track = stream.getAudioTracks()[0].label },
   (error) => { window.__track = 'refused: ' + error.name })
@@ -110,7 +120,7 @@ async function servePage(): Promise<void> {
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end(
       req.url === '/frame'
-        ? '<!doctype html><script>window.__seen = String(window.__marker)</script>'
+        ? "<!doctype html><script>parent.postMessage(String(window.__marker), '*')</script>"
         : pageHTML(),
     )
   })
@@ -150,6 +160,44 @@ async function seen(label: string, url: string, marker: string): Promise<void> {
     script: 'return location.href + " saw " + window.__seen',
   })
   assert.equal(data, `${url} saw ${marker}`, label)
+}
+
+/** What the iframe's first script saw in the current tab's page. */
+async function frameSaw(marker: string): Promise<void> {
+  const data = await step('evalBrowserScript', {
+    script: `for (let i = 0; i < 100 && window.__frame === undefined; i++)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+return "the iframe saw " + window.__frame`,
+  })
+  assert.equal(data, `the iframe saw ${marker}`)
+}
+
+/** Runs one step that fails with code, its message matching message. */
+async function fails(
+  name: string,
+  params: unknown,
+  code: string,
+  message: RegExp,
+): Promise<void> {
+  show(`dev.${name}(${JSON.stringify(params)})`)
+  const error = await dev[name](params).then(
+    () => undefined,
+    (e: { code?: string; message: string }) => e,
+  )
+  print({ code: error?.code, message: error?.message })
+  assert.equal(error?.code, code)
+  assert.match(error?.message ?? '', message)
+}
+
+/** Runs one command of the mason CLI on the browser. */
+async function cli(...args: string[]): Promise<void> {
+  const argv = ['device', device, ...args]
+  show(`mason ${argv.join(' ')}`)
+  const { stdout, stderr } = await promisify(execFile)(masonBin, argv, {
+    cwd: scratch,
+    env: { ...process.env, MASON_DAEMON: DAEMON },
+  })
+  console.log(redact(`${stdout}${stderr}`.trimEnd()))
 }
 
 type Answer = {
@@ -289,6 +337,94 @@ return window.__track`,
     const large = { source: ';'.repeat((4 << 20) + 1) }
     await refused(device, 'web', [large], `${at}[0].source`)
     await refused('mock-1', 'mock', [marker], at)
+  },
+
+  I4: async () => {
+    const given = { name: 'given', source: "window.__marker = 'given'" }
+    await attach({ appId: pageURL, extra: { initScripts: [given] } })
+    await seen('the start URL', pageURL, 'given')
+    const open = async (query: string, label: string, marker: string) => {
+      await step('openLink', `${pageURL}?${query}`)
+      await seen(label, `${pageURL}?${query}`, marker)
+    }
+
+    const script = "window.__marker = 'added'"
+    await step('addInitScript', { name: 'marker', script })
+    const now = await step('evalBrowserScript', {
+      script: 'return window.__marker',
+    })
+    assert.equal(now, 'given', 'the open document changed')
+    await open('added', 'the next document', 'added')
+
+    await step('defineVariables', { '1 + 1': 'a session variable' })
+    const template = 'window.__marker = `v${1 + 1}`'
+    await step('addInitScript', { name: 'marker', script: template })
+    await open('replaced', 'the script replaced', 'v2')
+
+    await step('removeInitScript', 'marker')
+    await open('removed', 'the script removed', 'given')
+    await step('removeInitScript', 'given')
+    await open('none', "the attach's script removed", 'undefined')
+  },
+
+  I5: async () => {
+    await writeFile(
+      path.join(scratch, 'fromFile.js'),
+      "window.__marker = 'from the file'\n",
+    )
+    const flow = path.join(scratch, 'addInitScript.yaml')
+    await writeFile(
+      flow,
+      `appId: ${pageURL}
+---
+- addInitScript: {name: marker, file: fromFile.js}
+`,
+    )
+    const file = path.join(scratch, 'fromFile.js')
+    const ways: Record<string, () => Promise<void>> = {
+      cli: () => cli('addInitScript', '--name', 'marker', '--file', file),
+      rest: async () => {
+        const route = `${device}/commands/addInitScript`
+        const { ok } = await rest('POST', route, { name: 'marker', file })
+        assert.equal(ok, true)
+      },
+      flow: async () => {
+        show(`dev.flow({ file: '${flow}' })`)
+        assert.equal((await dev.flow({ file: flow })).ok, true)
+      },
+    }
+    await attach({ appId: pageURL })
+    await seen('the start URL', pageURL, 'undefined')
+    for (const [way, add] of Object.entries(ways)) {
+      await add()
+      await step('openLink', `${pageURL}?${way}`)
+      await seen(`added by ${way}`, `${pageURL}?${way}`, 'from the file')
+      await frameSaw('undefined')
+      await step('removeInitScript', { name: 'marker' })
+      await step('openLink', `${pageURL}?no-${way}`)
+      await seen('removed', `${pageURL}?no-${way}`, 'undefined')
+    }
+    await step('addInitScript', { name: 'marker', file, allFrames: true })
+    await step('openLink', `${pageURL}?frames`)
+    await seen('with allFrames', `${pageURL}?frames`, 'from the file')
+    await frameSaw('from the file')
+  },
+
+  I6: async () => {
+    await attach({ appId: pageURL, extra: { initScripts: [marker] } })
+    const name = 'other'
+    await fails('addInitScript', { name }, 'USAGE', /needs a script or a file/)
+    const both = { name, script: 'window.x = 1', file: 'x.js' }
+    await fails('addInitScript', both, 'USAGE', /not both/)
+    const unknown = /"?other"?.*marker/
+    await fails('removeInitScript', name, 'COMMAND_FAILED', unknown)
+    await dev.detach()
+
+    await attach({ device: 'mock-1', platform: 'mock' })
+    const script = 'window.x = 1'
+    const only = /only the browser/
+    await fails('addInitScript', { name, script }, 'UNSUPPORTED', only)
+    await fails('removeInitScript', name, 'UNSUPPORTED', only)
   },
 }
 

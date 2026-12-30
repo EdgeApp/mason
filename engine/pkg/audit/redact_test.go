@@ -493,6 +493,8 @@ var stepExamples = map[flow.StepType]string{
 	flow.StepClearNetworkLog:        "clearNetworkLog",
 	flow.StepWaitForResponse:        `waitForResponse: {since: 4, url: "*/api", method: POST, outcome: any, body: true, output: RES}`,
 	flow.StepWaitForNetworkIdle:     `waitForNetworkIdle: {idleMs: 100, maxInflight: 1, ignore: ["*/poll"], output: IDLE}`,
+	flow.StepAddInitScript:          "addInitScript: {name: mic, file: fakeMic.js, allFrames: true}",
+	flow.StepRemoveInitScript:       "removeInitScript: mic",
 	flow.StepHoverOn:                "hoverOn: {id: menu}",
 	flow.StepHoldOn:                 "holdOn: {id: btn, duration: 500}",
 	flow.StepDragPath:               `dragPath: {points: ["10%,10%", "50%,50%"]}`,

@@ -133,6 +133,7 @@ const (
 // policyStep handles, by YAML command and field name. PolicyFields exposes
 // it so pkg/daemon can check it against the generated command registry.
 var policyFieldTable = map[string]map[string]fieldKind{
+	"addInitScript":    {"file": fieldInput},
 	"addMedia":         {"files": fieldInput},
 	"runScript":        {"script": fieldInput, "file": fieldInput},
 	"assertScreenshot": {"path": fieldInput, "captureOut": fieldOutput},
@@ -813,6 +814,8 @@ func (se *ScriptEngine) policyStep(step flow.Step) {
 		}
 	}
 	switch s := step.(type) {
+	case *flow.AddInitScriptStep:
+		in("addInitScript", "file", &s.File)
 	case *flow.AddMediaStep:
 		for i := range s.Files {
 			in("addMedia", "files", &s.Files[i])
