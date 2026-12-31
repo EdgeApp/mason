@@ -53,6 +53,9 @@ export function closeCodeName(code: number | undefined): string {
   }
 }
 
+/** Why a stream ends when its link closes. */
+export const LINK_CLOSED = 'Link closed'
+
 export class LinkError extends Error {
   constructor(
     message: string,
@@ -704,8 +707,7 @@ export class Link extends EventEmitter {
       pending.reject(new LinkError('Link closed', 'closed'))
     }
     this.pending.clear()
-    for (const stream of this.streams.values())
-      stream.receiveAbort('Link closed')
+    for (const stream of this.streams.values()) stream.receiveAbort(LINK_CLOSED)
     this.streams.clear()
     this.emit('close')
   }

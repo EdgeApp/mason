@@ -265,6 +265,50 @@ describe('VM hosts on the master', () => {
     assert.equal(asked, 2)
   })
 
+  it('U11 counts a node’s VM work while it runs, reads aside, and starts none while the node is held', async () => {
+    let held = false
+    const ends: Array<(error?: Error) => void> = []
+    const hosts = new VmHosts({
+      nodes: {
+        list: (): never[] => [],
+        get: (): never =>
+          ({ fingerprint: 'fp', name: 'n', role: 'worker' }) as never,
+        link: (): never =>
+          ({
+            request: async (): Promise<unknown> =>
+              await new Promise((resolve, reject) => {
+                ends.push((error) => {
+                  if (error == null) resolve({})
+                  else reject(error)
+                })
+              }),
+          }) as never,
+      },
+      vmHost: (): VmHostFacts => facts({}),
+      held: (): boolean => held,
+    })
+    const remote = hosts.get('fp')!
+    const reading = remote.list('mason-')
+    assert(!hosts.busy('fp'))
+    ends.pop()!()
+    await reading
+    const making = remote.destroy('a')
+    const failing = remote.stop('b')
+    assert(hosts.busy('fp'))
+    assert(!hosts.busy('other'))
+    ends.shift()!()
+    await making
+    assert(hosts.busy('fp'), 'the other goes on')
+    held = true
+    await assert.rejects(remote.destroy('c'), /about to restart for an update/)
+    ends.shift()!(new Error('Tart failed'))
+    await assert.rejects(failing, /Tart failed/)
+    assert(!hosts.busy('fp'))
+    const read = remote.get('a')
+    ends.pop()!()
+    await read
+  })
+
   it('U3.2 makes, provisions, snapshots and destroys a VM through the worker, and reads a refusal as capacity', async () => {
     const { tart, master, changes, installs } = node()
     const remote = new RemoteVmHost('fp', () => master)

@@ -323,8 +323,8 @@ async function packUdmConditioner(
  * Node.js runtime verified against its SHASUMS256.txt, Mason's `lib/`,
  * production modules with that platform's argon2, Mason's LICENSE and NOTICE,
  * its dependencies' licences, `bin/masond`, the Go `bin/mason` and
- * `bin/mason-engine` with their `drivers/`, and a root `mason` link to
- * `bin/mason` for 1.x links and services), `install.sh`, and `SHA256SUMS`
+ * `bin/mason-engine` with their `drivers/`, `release/install.sh`, and a root
+ * `mason` link to `bin/mason` for 1.x links and services), `install.sh`, and `SHA256SUMS`
  * over them; and one CLI archive per platform (`bin/mason`, `drivers/`,
  * LICENSE and NOTICE) with `SHA256SUMS.cli` over those; and the UDM
  * conditioner's tarball with `SHA256SUMS.udm` over it. The CLI archives and
@@ -504,7 +504,12 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
           2,
         ) + '\n',
       )
-      cpSync(masonModules, path.join(root, 'node_modules'), { recursive: true })
+      // npm's links stay as it made them, inside node_modules: cpSync would
+      // point them at the directory of this build.
+      cpSync(masonModules, path.join(root, 'node_modules'), {
+        recursive: true,
+        verbatimSymlinks: true,
+      })
       // Only this platform's argon2 binary. `npm ci` compiled one for the
       // building computer into build/, which node-gyp-build would load before
       // the prebuild, so it goes.
@@ -546,6 +551,13 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
       )
       // Whatever the builder's umask, everyone may run it, as a root install needs.
       chmodSync(path.join(root, 'bin', 'masond'), 0o755)
+      // `mason update` and a host's updater run the installed release's copy,
+      // however the release came to be installed.
+      mkdirSync(path.join(root, 'release'))
+      copyFileSync(
+        path.join(options.repo, 'install.sh'),
+        path.join(root, 'release', 'install.sh'),
+      )
       // 1.x links and service units run <release>/mason.
       symlinkSync(path.join('bin', 'mason'), path.join(root, 'mason'))
       const tarball = path.join(

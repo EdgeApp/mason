@@ -125,6 +125,8 @@ type HTTPOptions struct {
 	// @<node> in device paths and in lease and reservation bodies. An id
 	// that already has an @ is left as is.
 	Node string
+	// Wrap, when set, wraps the transport every request goes through.
+	Wrap func(http.RoundTripper) http.RoundTripper
 }
 
 // NewHTTPClientWith is NewHTTPClient with a path prefix, a pin and extra
@@ -147,6 +149,9 @@ func NewHTTPClientWith(baseURL string, o HTTPOptions) (*Client, error) {
 		return nil, Errorf(CodeUsage, "%v", err)
 	}
 	c.http.CheckRedirect = httporigin.SameOnly(origin)
+	if o.Wrap != nil {
+		c.http.Transport = o.Wrap(c.http.Transport)
+	}
 	c.prefix = strings.TrimRight(o.Prefix, "/")
 	c.node = o.Node
 	if len(o.Headers) > 0 {

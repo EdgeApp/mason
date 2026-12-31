@@ -306,6 +306,34 @@ A request without the header (a browser, curl, an older client) is not a
 CLI's, and is unchanged. The host forwards the header with the request, so
 the master's own rule also judges what the host passed.
 
+**A call the node does not have.** The CLI may call a route that this node's
+Mason does not have. The 404 then names both versions, which side to update,
+and the node's version as `version`:
+
+```json
+{
+  "error": "This master runs Mason 2.18.0 and has no GET /api/v2/example, which mason 2.11.1 asked for. Run `mason update`.",
+  "version": "2.18.0"
+}
+```
+
+For a CLI newer than the node, the last sentence is `Update this master.`
+(`host`); with the same version there is none. A worker lacks most calls at
+every version, so its last sentence is always `A worker serves only calls
+about itself; ask a master or a host.` A refused WebSocket
+upgrade has the sentence as its text. A request with no CLI version is
+answered `{"error": "Not found"}`. The control socket answers an unknown
+command with `Unknown control command "example": this master runs Mason
+2.18.0; the client is mason 2.11.1`, and the device engine names both in its
+own error ([test-devices](#test-devices)).
+
+A node on Mason 2.17 or earlier names no version. The `mason` CLI and
+`@edge.app/mason` add both to the message they report, reading the node's from
+`GET /api/v2/node`: `Not found (https://mason.example:9300 runs Mason 2.13.2;
+this mason CLI is 2.18.0)`. Through a host the master is the node that lacks the
+call, so the host names its master's version: `Not found (this master runs Mason
+2.13.2; mason is 2.18.0)`.
+
 ### Roles and permissions
 
 Every account and key has one of four roles. Each role includes the ones
@@ -1399,9 +1427,22 @@ device ids carry, and `meshPort` its engine's mesh port; both are `null`
 until the node's first link up. `mason nodes list` shows the mesh name in
 its `MESH` column.
 
-`checklist` lists manual steps that block the node; `reconcile` (the
-progress of its software) and `update` appear when there is something to
-report.
+`checklist` lists manual steps that block the node; `reconcile` (the progress
+of its software) and `update` appear when there is something to report.
+`update` is the last release the master sent a worker, or asked a host
+installed by hand to install: `{ "version": "2.18.0", "status": "sending",
+"at": 1793453600000 }`. `status` is `sending`, `installed`, or `failed` with a
+`reason`. A host stays `sending` until it links again on the release, for 20
+minutes at most, and is asked again an hour after a failure (a day, after three
+in a row, for one on 2.17 or earlier). It installs the release from GitHub, so
+one that only the master has (`mason releases add`) must be published there
+first; a worker takes it from the master. A host that refused is asked again
+once it links again, a minute after the refusal at the earliest. A worker
+installed in `/opt/mason` without the privileged helper is `failed`, with the
+command to run as its `reason`, and is sent nothing until it has one. A failure
+for a release that is no longer the current one is not listed. A worker whose
+link closes as it installs the release also stays `sending`, for 20 minutes at
+most. A cloud host has no `update`: its state is in its cloud host's own entry.
 
 **`POST /api/v2/nodes`** takes `{ "address": "192.168.1.20:9310", "key":
 "mason1:mldsa65:…" }`: the node's address and the pairing key it printed on
@@ -3538,7 +3579,7 @@ envelope. Bodies stream both ways with no limit of the node's own, so
 `GET /api/v2/test-devices/devices/<id>/stream` (a `video/mp4` stream)
 reach the client as the engine writes them, and a client that disconnects
 ends the engine's request. The caller's `Authorization`, cookies and
-Mason's own headers stop at the node; the engine is told who the caller is
+Mason's own headers stop at the node, except `X-Mason-Cli-Version`; the engine is told who the caller is
 (`account:<id>` or `key:<id>`, its role and its `testDevices.*`
 permissions) in a header the node signs, and treats every caller as
 remote: it reads no path on the node's computer, never stops, and runs a
@@ -3898,12 +3939,15 @@ certificate.
 and every other member drops its links to it at once. A node removed while
 the master is down keeps its links until its certificate expires.
 
-**Version skew.** A member running Mason of another major version, or more
-than one minor version away, is refused: `GET /api/v2/mesh` shows it with
-`refused` (`another major version`, or `more than one minor version
-apart`), and no member links with it. Minor versions one release apart
-work together in both directions, so a cluster is upgraded one node at a
-time.
+**Version skew.** Members link with each other whatever Mason versions they
+run, so a cluster is upgraded one node at a time. `GET /api/v2/mesh` gives
+each member's `version`. A node on Mason 2.17 or earlier keeps its own rule
+until it is upgraded: it refuses mesh links with a member of another major
+version, or more than one minor version away, so its devices are missing from
+the other members' lists, and theirs from its own. Its link to the master,
+and its upgrade, do not use the mesh; once it is upgraded it links, with no
+restart of the master. The master upgrades every worker and host of its major
+version to its current release by itself.
 
 **The caller across the mesh.** The node a request enters forwards the
 caller (its `sub`, role and `testDevices.*` permissions) with the request,
@@ -4684,7 +4728,7 @@ engine's `config.json` (a cache, at mode 0600), and the engine shares
 exactly those devices, under their names, within a second, with no restart.
 `applied` is what the node answered for its last configuration, with
 `error` when it could not apply it; `pending` is true while a change waits
-for the node. A node one minor release behind cannot take a configuration:
+for the node. An older node may not take a configuration:
 `notice` says `This node runs Mason <version>; its configuration applies
 after it is upgraded`. A changed adb path restarts the node's engine once,
 with the path's directory first on its `PATH`.

@@ -130,7 +130,7 @@ export function catalogApi(options: CatalogApiOptions): Router {
     try {
       return asId(Number(value))
     } catch {
-      throw new Refused(404, 'Not found')
+      throw new Refused(404, 'Nothing has that ID')
     }
   }
   const devices = async (

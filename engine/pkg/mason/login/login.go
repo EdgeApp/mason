@@ -16,7 +16,6 @@ import (
 	"os/user"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -98,15 +97,6 @@ var ErrDenied = errors.New("The sign-in was denied") //nolint:staticcheck // pri
 
 // ErrExpired is a sign-in that ended unapproved.
 var ErrExpired = errors.New("The sign-in expired or ended (a master restart ends it); run mason login again") //nolint:staticcheck // printed as is
-
-// major is a semver version's major number, or -1.
-func major(v string) int {
-	n, err := strconv.Atoi(strings.SplitN(v, ".", 2)[0])
-	if err != nil {
-		return -1
-	}
-	return n
-}
 
 // Label is the sign-in's client label: <user>@<hostname>, at most 109
 // characters.
@@ -199,9 +189,6 @@ func Run(ctx context.Context, o Options) error {
 	var n node
 	if err := c.JSON(ctx, "GET", nodePath, nil, &n); err != nil {
 		return err
-	}
-	if major(n.Version) != major(o.Version) {
-		return fmt.Errorf("%s runs Mason %s, and this mason CLI is %s, of another major version: use a mason %d.x CLI", origin, n.Version, o.Version, major(n.Version))
 	}
 	// A node from before CLI sign-in names no cli; its start route is
 	// behind the API key gate and would answer only a bare 401.

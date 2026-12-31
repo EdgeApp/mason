@@ -18,7 +18,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import {
-  compareSemver,
+  anotherMajor,
   installTarball,
   major,
   verifyRelease,
@@ -608,7 +608,11 @@ export const operations: Record<string, Operation> = {
     return { stored: true }
   },
 
-  /** Installs a Mason release the master signed, then restarts the worker and the helper into it. */
+  /**
+   * Installs a Mason release the master signed, then restarts the worker and
+   * the helper into it. When a later one of the same major version is
+   * installed, nothing is, and they restart into that.
+   */
   'release.install': async (args, context) => {
     const key = storedKey(context)
     if (key == null) throw new Refused('No master key is set')
@@ -621,20 +625,13 @@ export const operations: Record<string, Operation> = {
         'The release signature does not verify with the master key',
       )
     const current = installedVersion(context)
-    if (current != null) {
-      if (major(manifest.version) !== major(current))
-        throw new Refused(
-          `Release ${manifest.version} is another major version than ${current}`,
-        )
-      if (compareSemver(manifest.version, current) < 0)
-        throw new Refused(
-          `Release ${manifest.version} is older than ${current}`,
-        )
-    }
+    if (current != null && major(manifest.version) !== major(current))
+      throw new Refused(anotherMajor(manifest.version, current))
     const dest = await installTarball(
       userFile(args.tarball, context),
       { prefix: context.paths.prefix, bindir: context.paths.bindir },
       manifest,
+      { offered: true },
     )
     // Answer first: the worker waits for this answer, so restarting it now
     // would hold its shutdown until the service manager kills it. The

@@ -42,11 +42,13 @@ import {
 } from './serve.js'
 import {
   hostSystem,
+  installProblem,
   installService,
   serviceDataDir,
   uninstallService,
   type ServiceSystem,
 } from './service.js'
+import { hasUpdater } from './update.js'
 import { isLoopback, webCertificate } from './web.js'
 import { ENGINE_ENV } from './engine.js'
 import { cluster } from '../test/cluster.js'
@@ -143,6 +145,7 @@ function fakeSystem(
     makeDirectory: (dir, owner, mode) =>
       dirs.push(`${dir} ${owner.uid} ${mode.toString(8)}`),
     run: (command, args) => commands.push([command, ...args].join(' ')),
+    changeable: () => undefined,
     files,
     commands,
     created,
@@ -1219,6 +1222,553 @@ describe('Configuration-free nodes', function () {
     )
   })
 
+  it('U13 installs a macOS host’s updater job: root’s for a program outside the home, the user’s for one inside it', () => {
+    const system = fakeSystem({
+      env: { SUDO_USER: 'ada' },
+      users: { ada: { uid: 501, gid: 20, home: '/Users/ada' } },
+    })
+    const daemon = '/Library/LaunchDaemons/app.mason.host-update-501.plist'
+    const agent =
+      '/Users/ada/Library/LaunchAgents/app.mason.host-update-501.plist'
+    const request = {
+      role: 'host' as const,
+      data: '/Users/ada/a & b',
+      program: ['/opt/mason/current/bin/masond'],
+      args: ['--port', '9200'],
+    }
+    installService(request, system)
+    const root = system.files.get(daemon)!
+    assert.equal(root.uid, 0)
+    assert.equal(root.mode, 0o644)
+    assert(!system.files.has(agent))
+    assert.match(
+      root.content,
+      /<array>\s*<string>\/opt\/mason\/current\/bin\/masond<\/string>\s*<string>update<\/string>\s*<string>--request<\/string>\s*<string>\/Users\/ada\/a &amp; b\/update-request\.json<\/string>\s*<\/array>/,
+    )
+    assert.match(
+      root.content,
+      /<key>PathState<\/key>\s*<dict>\s*<key>\/Users\/ada\/a &amp; b\/update-request\.json<\/key><true\/>/,
+    )
+    assert.match(root.content, /<key>SUDO_UID<\/key><string>501<\/string>/)
+    assert.match(root.content, /\/Library\/Logs\/mason-host-update-501\.log/)
+    assert.doesNotMatch(root.content, /RunAtLoad/)
+    assert.deepEqual(system.commands, [
+      'launchctl bootout gui/501/app.mason.host',
+      'launchctl enable gui/501/app.mason.host',
+      'launchctl bootstrap gui/501 /Users/ada/Library/LaunchAgents/app.mason.host.plist',
+      'launchctl bootout system/app.mason.host-update-501',
+      'launchctl bootout gui/501/app.mason.host-update-501',
+      'launchctl enable system/app.mason.host-update-501',
+      `launchctl bootstrap system ${daemon}`,
+    ])
+    // A program the user can write is never root's: root's job goes.
+    system.commands.length = 0
+    installService(
+      { ...request, program: ['/Users/ada/.mason/app/current/bin/masond'] },
+      system,
+    )
+    assert(!system.files.has(daemon))
+    const own = system.files.get(agent)!
+    assert.equal(own.uid, 501)
+    assert.equal(own.mode, 0o644)
+    assert.doesNotMatch(own.content, /SUDO_UID|\/Library\/Logs/)
+    assert.match(own.content, /\/Users\/ada\/a &amp; b\/host-update\.log/)
+    assert(system.commands.includes(`launchctl bootstrap gui/501 ${agent}`))
+    assert(
+      system.commands.includes(
+        'launchctl bootout system/app.mason.host-update-501',
+      ),
+    )
+    // Removing the host removes both.
+    system.files.set(daemon, root)
+    system.commands.length = 0
+    uninstallService({ role: 'host' }, system)
+    assert.equal(system.files.size, 0)
+    assert.deepEqual(system.commands, [
+      'launchctl bootout system/app.mason.host-update-501',
+      'launchctl bootout gui/501/app.mason.host-update-501',
+      'launchctl bootout gui/501/app.mason.host',
+    ])
+    // The other roles have none.
+    installService({ ...request, role: 'worker' }, system)
+    installService({ ...request, role: 'master' }, system)
+    assert.deepEqual(
+      [...system.files.keys()].filter((file) => file.includes('update')),
+      [],
+    )
+  })
+
+  it('U13 gives each account of a Mac its own updater', () => {
+    const system = fakeSystem({
+      users: {
+        ada: { uid: 501, gid: 20, home: '/Users/ada' },
+        bob: { uid: 502, gid: 20, home: '/Users/bob' },
+      },
+    })
+    const program = ['/opt/mason/current/bin/masond']
+    const updaters = (): string[] =>
+      [...system.files.keys()].filter((file) => file.includes('host-update'))
+    const daemon = (uid: number): string =>
+      `/Library/LaunchDaemons/app.mason.host-update-${uid}.plist`
+    for (const user of ['ada', 'bob'])
+      installService({ role: 'host', user, program, args: [] }, system)
+    assert.deepEqual(updaters(), [daemon(501), daemon(502)])
+    const readFile = (file: string): string | undefined =>
+      system.files.get(file)?.content
+    for (const [uid, home] of [
+      [501, '/Users/ada'],
+      [502, '/Users/bob'],
+    ] as const)
+      assert(
+        hasUpdater(
+          path.join(home, '.mason'),
+          'host',
+          { platform: 'darwin', readFile },
+          { uid, home },
+        ),
+      )
+    system.commands.length = 0
+    uninstallService({ role: 'host', user: 'bob' }, system)
+    assert.deepEqual(updaters(), [daemon(501)])
+    assert(!system.commands.some((command) => command.includes('501')))
+  })
+
+  it('U13 writes no updater that root would run from files another account can change, and says what to do', () => {
+    const users = { ada: { uid: 501, gid: 20, home: '/Users/ada' } }
+    const install = (
+      platform: 'darwin' | 'linux',
+      program: string,
+      found: ReturnType<ServiceSystem['changeable']>,
+    ): ReturnType<typeof fakeSystem> & { notice?: string } => {
+      const system = fakeSystem({ platform, users, changeable: () => found })
+      // One an earlier install left goes.
+      const left =
+        platform === 'darwin'
+          ? '/Library/LaunchDaemons/app.mason.host-update-501.plist'
+          : '/etc/systemd/system/mason-host-update.path'
+      system.files.set(left, { content: '', uid: 0, mode: 0o644 })
+      const { notice } = installService(
+        { role: 'host', user: 'ada', program: [program], args: [] },
+        system,
+      )
+      return { ...system, ...(notice == null ? {} : { notice }) }
+    }
+    for (const platform of ['darwin', 'linux'] as const)
+      for (const [program, file, uid, renewable, says] of [
+        [
+          '/opt/mason/current/bin/masond',
+          '/opt/mason/2.18.0/bin',
+          501,
+          true,
+          /user 501 can change \/opt\/mason\/2\.18\.0\/bin\. Run sudo mason update, .* then this command again\.$/,
+        ],
+        [
+          '/Users/bob/.mason/app/current/bin/masond',
+          '/Users/bob',
+          502,
+          false,
+          /user 502 can change \/Users\/bob\. Install Mason with install\.sh as root, without --user/,
+        ],
+        [
+          '/srv/mason/current/bin/masond',
+          '/srv/mason',
+          0,
+          false,
+          /other accounts can change \/srv\/mason\. Make it root’s: sudo chown root \/srv\/mason && sudo chmod go-w \/srv\/mason, then run this command again\.$/,
+        ],
+      ] as const) {
+        const system = install(platform, program, { file, uid, renewable })
+        assert.match(system.notice!, /^The host runs, but has no updater: /)
+        assert.match(system.notice!, says)
+        assert.deepEqual(
+          [...system.files.keys()].filter((name) => name.includes('update')),
+          [],
+        )
+        assert(
+          system.commands.includes(
+            platform === 'darwin'
+              ? 'launchctl bootstrap gui/501 /Users/ada/Library/LaunchAgents/app.mason.host.plist'
+              : 'systemctl restart mason-host',
+          ),
+        )
+      }
+    // The user's own job on macOS is not root's, so its files are the user's.
+    const own = install('darwin', '/Users/ada/.mason/app/current/bin/masond', {
+      file: '/Users/ada',
+      uid: 501,
+      renewable: false,
+    })
+    assert.equal(own.notice, undefined)
+  })
+
+  it('U13 a host that runs from a source checkout gets no updater, in the home or not', () => {
+    const users = { ada: { uid: 501, gid: 20, home: '/Users/ada' } }
+    for (const [platform, repo] of [
+      ['darwin', '/Users/ada/mason'],
+      ['darwin', '/opt/src'],
+      ['linux', '/opt/src'],
+    ] as const) {
+      const system = fakeSystem({ platform, users })
+      const { notice } = installService(
+        {
+          role: 'host',
+          user: 'ada',
+          program: ['/usr/bin/node', `${repo}/lib/cli.js`],
+          args: [],
+        },
+        system,
+      )
+      assert.equal(
+        notice,
+        'The host runs, but has no updater. This Mason runs from a source checkout; update it with git.',
+      )
+      assert(![...system.files.keys()].some((file) => file.includes('update')))
+    }
+  })
+
+  it('U16 worker --install adds no helper that root would run from files another account can change, and renews them first', async () => {
+    const helpers = {
+      darwin: '/Library/LaunchDaemons/app.mason.helper.plist',
+      linux: '/etc/systemd/system/mason-helper.service',
+    }
+    const made = createCertificate(['helper'])
+    const install = async (
+      platform: 'darwin' | 'linux',
+      found: NonNullable<ReturnType<ServiceSystem['changeable']>>,
+      renews: boolean,
+    ): Promise<{ text: string; helper: boolean; commands: string[] }> => {
+      let renewed = false
+      const system = fakeSystem({
+        platform,
+        users: { ada: { uid: 501, gid: 20, home: '/Users/ada' } },
+        changeable: () => (renewed ? undefined : found),
+      })
+      // An earlier install's helper.
+      system.files.set(helpers[platform], { content: 'old', uid: 0, mode: 0 })
+      const pairing = path.join(root, 'helper-pairing.json')
+      writeFileSync(
+        pairing,
+        JSON.stringify({
+          cert: made.cert,
+          key: made.key,
+          secret: 'p'.repeat(43),
+        }),
+      )
+      const io = testIO({
+        program: () => ['/opt/mason/current/bin/masond'],
+        install: () => ({
+          kind: 'system',
+          appRoot: '/opt/mason/2.17.0',
+          prefix: '/opt/mason',
+        }),
+        renew: async () => {
+          if (!renews)
+            throw new Error('/opt/mason/2.17.0/release has no tarball')
+          renewed = true
+        },
+        system: () => system,
+      })
+      const data = path.join(root, 'helper data')
+      const args = ['--user', 'ada', '--data', data, '--pairing-file', pairing]
+      assert.equal(await nodeMain(['worker', '--install', ...args], io), 0)
+      const text = [...io.lines, ...io.errors].join('\n')
+      assert.match(text, /Installed (app\.mason\.|mason-)worker for ada/)
+      const helper = system.files.get(helpers[platform])
+      return {
+        text,
+        helper: helper != null && helper.content !== 'old',
+        commands: system.commands,
+      }
+    }
+    const builders = {
+      file: '/opt/mason/2.17.0/bin',
+      uid: 501,
+      renewable: true,
+    }
+    for (const platform of ['darwin', 'linux'] as const) {
+      const done = await install(platform, builders, true)
+      assert(done.helper)
+      assert.match(done.text, /again as root’s\.[^]*Installed .*helper/)
+      const failed = await install(platform, builders, false)
+      assert(!failed.helper)
+      assert.match(
+        failed.text,
+        /The worker runs, but without its privileged helper: root runs Mason only from files that root alone can change, and user 501 can change \/opt\/mason\/2\.17\.0\/bin\. Without the helper, it installs no Xcode, .* Run sudo mason update, .* then this command again\./,
+      )
+      assert(
+        failed.commands.includes(
+          platform === 'darwin'
+            ? 'launchctl bootout system/app.mason.helper'
+            : 'systemctl disable --now mason-helper',
+        ),
+        'the earlier helper stops',
+      )
+      const prefix = { file: '/opt/mason', uid: 501, renewable: false }
+      const above = await install(platform, prefix, true)
+      assert(!above.helper)
+      assert.match(
+        above.text,
+        /without its privileged helper: .*Make it root’s: sudo chown root \/opt\/mason && sudo chmod go-w \/opt\/mason, then run this command again\./,
+      )
+    }
+  })
+
+  it('U16 a worker reports files that are not root’s only when the installed helper runs from them', () => {
+    const program = ['/opt/mason/current/bin/masond']
+    const found = { file: '/opt/mason/2.17.0/bin', uid: 501, renewable: true }
+    const ask = (
+      unit: string | undefined,
+      changeable: ServiceSystem['changeable'],
+    ): ReturnType<typeof installProblem> =>
+      installProblem(program, {
+        platform: 'linux',
+        readFile: (file) =>
+          file === '/etc/systemd/system/mason-helper.service'
+            ? unit
+            : undefined,
+        changeable,
+      })
+    const unit = `ExecStart=${program[0]!} helper --user ada\n`
+    assert.deepEqual(
+      ask(unit, () => found),
+      {
+        renewable: true,
+        problem:
+          'root runs Mason only from files that root alone can change, and user 501 can change /opt/mason/2.17.0/bin. Run sudo mason update on it, which installs the files again as root',
+      },
+    )
+    assert.match(
+      ask(unit, () => ({ file: '/opt', uid: 0, renewable: false }))!.problem,
+      /other accounts can change \/opt\. Make it root’s: .*, then run sudo mason update$/,
+    )
+    for (const none of [
+      ask(undefined, () => found),
+      ask('ExecStart=/srv/other/bin/masond helper', () => found),
+      ask(unit, () => undefined),
+      ask(unit, () => {
+        throw new Error('EACCES')
+      }),
+    ])
+      assert.equal(none, undefined)
+  })
+
+  it('U16 a helper started from files that are not root’s installs them again and starts anew, or serves and says what to do', async () => {
+    const run = async (
+      renews: boolean,
+    ): Promise<{ lines: string[]; served: boolean }> => {
+      let renewed = false
+      const socket = path.join(root, `h${renews ? 1 : 0}`, 'h.sock')
+      const io = testIO({
+        program: () => ['/opt/mason/current/bin/masond'],
+        install: () => ({
+          kind: 'system',
+          appRoot: '/opt/mason/2.17.0',
+          prefix: '/opt/mason',
+        }),
+        renew: async () => {
+          if (!renews) throw new Error('no tarball')
+          renewed = true
+        },
+        system: () =>
+          fakeSystem({
+            users: { ada: { uid: 501, gid: 20, home: root } },
+            readFile: () => '<string>/opt/mason/current/bin/masond</string>',
+            changeable: () =>
+              renewed
+                ? undefined
+                : { file: '/opt/mason/2.17.0', uid: 501, renewable: true },
+          }),
+      })
+      const helping = nodeMain(
+        ['helper', '--user', 'ada', '--socket', socket],
+        io,
+      )
+      if (!renews) io.stop()
+      assert.equal(await helping, 0, io.errors.join('\n'))
+      return {
+        lines: io.lines,
+        served: io.lines.includes('Mason helper serving ada'),
+      }
+    }
+    const renewed = await run(true)
+    assert(!renewed.served)
+    assert.match(renewed.lines.at(-1)!, /^Starting again/)
+    const kept = await run(false)
+    assert(kept.served)
+    assert.match(kept.lines.join('\n'), /Notice: .*Run sudo mason update on it/)
+  })
+
+  it('U13 a host whose updater launchd refuses still runs, and says so', () => {
+    const commands: string[] = []
+    const system = fakeSystem({
+      env: { SUDO_USER: 'ada' },
+      users: { ada: { uid: 501, gid: 20, home: '/Users/ada' } },
+      run: (command, args) => {
+        const line = [command, ...args].join(' ')
+        commands.push(line)
+        if (/bootstrap system /.test(line))
+          throw new Error('Bootstrap failed: 5')
+      },
+    })
+    const { notice, file } = installService(
+      { role: 'host', program: ['/opt/mason/current/bin/masond'], args: [] },
+      system,
+    )
+    assert.match(
+      notice!,
+      /^The host runs, but has no updater: Bootstrap failed: 5\. Run this command again/,
+    )
+    assert(commands.includes(`launchctl bootstrap gui/501 ${file}`))
+    assert.deepEqual([...system.files.keys()], [file])
+  })
+
+  it('U13 host --install unpacks a system install again as root’s before it writes the updater', async () => {
+    const data = path.join(root, 'renew')
+    const made = createCertificate(['renewed'])
+    const run = async (
+      renew: (prefix: string) => Promise<void>,
+      kind: 'system' | 'user' = 'system',
+    ): Promise<string> => {
+      let renewed = false
+      const io = testIO({
+        program: () => ['/x/current/bin/masond'],
+        install: () => ({ kind, appRoot: '/x/1', prefix: '/x', bindir: '/b' }),
+        renew: async (prefix) => {
+          await renew(prefix)
+          renewed = true
+        },
+        system: () =>
+          fakeSystem({
+            platform: 'linux',
+            users: { ada: { uid: 501, gid: 20, home: '/Users/ada' } },
+            changeable: () =>
+              renewed
+                ? undefined
+                : { file: '/x/1/bin', uid: 501, renewable: true },
+          }),
+      })
+      const pairing = path.join(root, 'pairing.json')
+      writeFileSync(
+        pairing,
+        JSON.stringify({
+          cert: made.cert,
+          key: made.key,
+          secret: 'p'.repeat(43),
+        }),
+      )
+      await nodeMain(
+        [
+          'host',
+          '--install',
+          '--user',
+          'ada',
+          '--data',
+          data,
+          '--pairing-file',
+          pairing,
+        ],
+        io,
+      )
+      return [...io.lines, ...io.errors].join('\n')
+    }
+    const done = await run(async (prefix) => assert.equal(prefix, '/x'))
+    assert.match(done, /Installed the files in \/x again as root’s\./)
+    assert.doesNotMatch(done, /no updater/)
+    const failed = await run(async () => {
+      throw new Error('No tarball')
+    })
+    assert.match(failed, /Could not install .* as root’s: No tarball\./)
+    assert.match(failed, /has no updater: .*Run sudo mason update/)
+    assert.match(
+      await run(
+        async () => assert.fail('a user install is not root’s'),
+        'user',
+      ),
+      /has no updater/,
+    )
+  })
+
+  it('U13 the remedy a node gives its master installs the same service, with its updater', async () => {
+    const data = path.join(root, 'remedy data')
+    const args = [
+      '--port',
+      '0',
+      '--link-port',
+      '0',
+      '--listen',
+      '127.0.0.1',
+      '--web-plain',
+    ]
+    const service = testIO({ program: () => ['/srv/my mason/bin/masond'] })
+    const running = nodeMain(['host', '--data', data, ...args], service)
+    const node = await service.node
+    const master = await startNode(
+      {
+        role: 'master',
+        data: path.join(root, 'remedy-master'),
+        port: 0,
+        listen: '127.0.0.1',
+      },
+      () => undefined,
+    )
+    let refusal = ''
+    try {
+      const { registry } = master.master!
+      const { fingerprint } = await registry.add(
+        `127.0.0.1:${node.link!.port}`,
+        node.pairing!.key()!,
+      )
+      await assert.rejects(
+        registry.link(fingerprint)!.request('node.update', {
+          version: '99.0.0',
+        }),
+        (error: Error) => {
+          refusal = error.message
+          return true
+        },
+      )
+    } finally {
+      await master.close()
+      service.stop()
+      await running
+    }
+    const remedy =
+      /its service has no updater\. Run this on it once: (sudo '\/srv\/my mason\/bin\/masond' host --install .*)$/.exec(
+        refusal,
+      )?.[1]
+    assert(remedy != null, refusal)
+    const words = [...remedy.matchAll(/'([^']*)'|(\S+)/g)].map(
+      (match) => match[1] ?? match[2]!,
+    )
+    const command = parseRoleCommand('host', words.slice(3))
+    const user = command.user ?? 'mason'
+    for (const platform of ['linux', 'darwin'] as const) {
+      const install = (
+        given: string[],
+        extra: object,
+      ): Map<string, unknown> => {
+        const system = fakeSystem({
+          platform,
+          users: { [user]: { uid: 501, gid: 20, home: '/srv/ada' } },
+        })
+        installService(
+          {
+            role: 'host',
+            user,
+            program: ['/opt/mason/current/bin/masond'],
+            args: given,
+            ...extra,
+          },
+          system,
+        )
+        return system.files
+      }
+      const again = install(command.serviceArgs, { data: command.dataFlag! })
+      assert.deepEqual(again, install(args, { data: node.dir }))
+      assert([...again.keys()].some((file) => file.includes('host-update')))
+    }
+  })
+
   it('U47 writes --forward-ports into the installed service’s arguments for master --worker and worker', () => {
     const system = fakeSystem({
       env: { SUDO_USER: 'builder' },
@@ -1483,6 +2033,21 @@ describe('Configuration-free nodes', function () {
       () => refusing.run('launchctl', ['bootstrap', 'gui/501', 'x.plist']),
       /^Error: launchctl bootstrap gui\/501 x\.plist failed: Bootstrap failed: 5: Input\/output error$/,
     )
+    // bootout waits until launchd has let the job go, also when it fails.
+    for (const fails of [false, true]) {
+      const asked: string[] = []
+      const ending = hostSystem('darwin', (command, args) => {
+        asked.push([command, ...args].join(' '))
+        if (args[0] === 'bootout' ? fails : asked.length > 3)
+          throw new Error('exit 113')
+        return ''
+      })
+      ending.run('launchctl', ['bootout', 'gui/501/x'], true)
+      assert.deepEqual(asked, [
+        'launchctl bootout gui/501/x',
+        ...Array(3).fill('launchctl print gui/501/x'),
+      ])
+    }
     const failing = hostSystem('linux', (command) => {
       if (command === 'id') throw new Error('no such user')
       return ''

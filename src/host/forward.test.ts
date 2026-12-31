@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
-import type { Request } from 'express'
+import type { AddressInfo } from 'node:net'
+import express, { type Request } from 'express'
 import { describe, it } from 'mocha'
+import { Link } from '../link/link.js'
+import { memoryPair } from '../link/wire.js'
 import {
   isHostSessionRequest,
   isLogRead,
   isRunRead,
 } from '../master/forward.js'
-import { sessionRequestProven } from './forward.js'
+import { forwardRoutes, sessionRequestProven } from './forward.js'
+import type { HostRuntime } from './runtime.js'
 
 /** A request with these headers, as `req.get` reads them. */
 const request = (headers: Record<string, string>): Request =>
@@ -99,5 +103,79 @@ describe('the branch list a host session may forward', () => {
       '/api/v2/keys?/api/v2/projects/fixture/branches',
     ])
       assert(!isRunRead('GET', other), other)
+  })
+})
+
+describe('a call the master does not have, asked through a host', () => {
+  it('U7 names the master’s version for a bare Not found, and leaves every other answer', async () => {
+    const [a, b] = memoryPair()
+    let answer = { status: 404, body: '{"error":"Not found"}' }
+    const master = new Link(a, {
+      localRole: 'master',
+      peerRole: 'host',
+      dialer: false,
+      methods: {
+        streams: {
+          'api.forward': async (stream): Promise<void> => {
+            const { status, body } = answer
+            await stream.write(
+              Buffer.from(
+                JSON.stringify({ status, type: 'application/json' }) + '\n',
+              ),
+            )
+            // The body comes in parts.
+            await stream.write(Buffer.from(body.slice(0, 7)))
+            await stream.write(Buffer.from(body.slice(7)))
+            stream.end()
+          },
+        },
+      },
+    })
+    const link = new Link(b, {
+      localRole: 'host',
+      peerRole: 'master',
+      dialer: true,
+      methods: {},
+    })
+    Object.assign(link, { peer: { fingerprint: 'm', version: '2.17.0' } })
+    const app = express()
+    app.use(
+      forwardRoutes({
+        options: { link: () => link },
+        online: () => true,
+      } as unknown as HostRuntime),
+    )
+    const server = app.listen(0, '127.0.0.1')
+    await new Promise((resolve) => server.once('listening', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v2/example`
+    const ask = async (cli?: string): Promise<[number, string]> => {
+      const reply = await fetch(url, {
+        headers: {
+          authorization: 'Bearer k',
+          ...(cli == null ? {} : { 'x-mason-cli-version': cli }),
+        },
+      })
+      return [reply.status, await reply.text()]
+    }
+    try {
+      assert.deepEqual(await ask('2.18.0'), [
+        404,
+        '{"error":"Not found (this master runs Mason 2.17.0; mason is 2.18.0)"}',
+      ])
+      for (const cli of [undefined, 'not semver'])
+        assert.deepEqual(await ask(cli), [404, '{"error":"Not found"}'])
+      for (const other of [
+        { status: 404, body: '{"error":"No run r1"}' },
+        { status: 200, body: '{"error":"Not found"}' },
+        { status: 200, body: '[1,2,3,4,5,6,7,8]' },
+      ]) {
+        answer = other
+        assert.deepEqual(await ask('2.18.0'), [other.status, other.body])
+      }
+    } finally {
+      server.close()
+      link.close()
+      master.close()
+    }
   })
 })

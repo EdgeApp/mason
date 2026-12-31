@@ -449,7 +449,7 @@ describe('Mason hosts on DigitalOcean', function () {
       assert.equal(refused.version, running)
       assert.match(
         refused.error,
-        /^It cannot update itself to 99\.0\.0: .*updates only by hand.*sudo mason update/,
+        /^It cannot update itself to 99\.0\.0: .*updates only by hand.*Run this on it once: sudo masond host --install .*--data \S+/,
       )
       const report = await clusterCheck(c.master.master!)
       assert(report.nodes[0]!.problems.includes(refused.error))

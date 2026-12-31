@@ -3,7 +3,9 @@
 # checkout, and that install-home is the one copy into a maestro-d home. Every
 # make here is a dry run (make -n), so nothing is built or written. The
 # commands run twice: with HOME, MAESTRO_D_HOME and INSTALL_DIR unset, and
-# with each set to a fresh temporary directory.
+# with each set to a fresh temporary directory. cover-changed runs too, in a
+# temporary directory with a stand-in for go: each browser/cdp test must be in
+# one half, and both halves' coverage must reach the gate.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -157,6 +159,54 @@ if grep -nE 'install-home' "$root/engine/Makefile" "$root/Makefile" |
   fail "install-home is reached from: $(cat "$work/refs")"
 else
   echo "ok: no target reaches install-home"
+fi
+
+# cover-changed: a stand-in go with five browser/cdp tests, which logs its calls
+# and gives no result for the test DROP names.
+cover="$work/cover"
+mkdir "$cover"
+cp "$root/engine/Makefile" "$cover/Makefile"
+cat >"$cover/go" <<'STUB'
+#!/bin/sh
+echo "$*" >>calls
+case "$1" in
+  list) printf 'm/pkg/core\nm/pkg/driver/browser/cdp\n'; exit ;;
+  test) ;;
+  *) exit ;;
+esac
+for word in "$@"; do
+  case "$last" in
+    -run) run=$word ;;
+    -list) printf 'TestA\nTestAB\nTestC\nExampleD\nFuzzE\nok  \tm/cdp\t0.1s\n'; exit ;;
+  esac
+  case "$word" in -coverprofile=*) profile=${word#*=} ;; esac
+  last=$word
+done
+printf 'mode: atomic\n%s\n' "$profile" >"$profile"
+[ -n "${run:-}" ] || exit 0
+for test in TestA TestAB TestC ExampleD FuzzE; do
+  if [ "$test" != "${DROP:-}" ] && echo "$test" | grep -qE "$run"; then
+    echo "--- PASS: $test (0.00s)"
+  fi
+done
+echo 'ok  	m/cdp	0.1s'
+STUB
+chmod +x "$cover/go"
+if (cd "$cover" && make cover-changed GOCMD=./go) >"$work/cover.out" 2>&1 &&
+  [ "$(cat "$cover/coverage.out")" = "$(printf 'mode: atomic\ncoverage.out\n.cover/cdp0.out\n.cover/cdp1.out\n.cover/shared.out')" ] &&
+  [ "$(sed -n 's/^--- PASS: \([^ ]*\) .*/\1/p' "$cover/.cover/cdp0.log" "$cover/.cover/cdp1.log" | sort | tr '\n' ' ')" = 'ExampleD FuzzE TestA TestAB TestC ' ] &&
+  grep -q '^test .* m/pkg/core$' "$cover/calls" &&
+  grep -q '^run ./tools/covchanged .* coverage.out e2e.out$' "$cover/calls"; then
+  echo "ok: make cover-changed runs each browser/cdp test in one half and gates both"
+else
+  fail "make cover-changed: $(cat "$work/cover.out" "$cover/calls")"
+fi
+if (cd "$cover" && DROP=TestC make cover-changed GOCMD=./go) >"$work/cover.out" 2>&1; then
+  fail "make cover-changed passes when a browser/cdp test has no result"
+elif grep -q 'TestC' "$work/cover.out" && grep -q 'ran in no half, or in both' "$work/cover.out"; then
+  echo "ok: make cover-changed fails when a browser/cdp test has no result"
+else
+  fail "make cover-changed with a dropped test: $(cat "$work/cover.out")"
 fi
 
 if [ "$failures" -ne 0 ]; then

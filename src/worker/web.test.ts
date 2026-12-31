@@ -299,6 +299,23 @@ describe('a worker’s own listener', function () {
     assert.equal(fakeEngineRequests(home()).length, before + 1)
   })
 
+  it('tells a mason CLI both versions for a route it does not have, and anyone else Not found', async () => {
+    const [major] = version.split('.').map(Number) as [number]
+    const newer = `${major + 1}.0.0`
+    const missing = await get('/api/v2/runs', {
+      ...bearer('developer'),
+      [CLI_VERSION_HEADER]: newer,
+    })
+    assert.equal(missing.status, 404)
+    assert.deepEqual(await missing.json(), {
+      error: `This worker runs Mason ${version} and has no GET /api/v2/runs, which mason ${newer} asked for. A worker serves only calls about itself; ask a master or a host.`,
+      version,
+    })
+    const plain = await get('/api/v2/runs', bearer('developer'))
+    assert.equal(plain.status, 404)
+    assert.deepEqual(await plain.json(), { error: 'Not found' })
+  })
+
   it('no key or a bad one is 401; a key in its copy of the master’s reaches the engine as key:<id>', async () => {
     for (const headers of [
       {} as Record<string, string>,

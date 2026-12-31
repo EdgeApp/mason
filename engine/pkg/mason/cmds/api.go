@@ -93,7 +93,7 @@ func api(env Env, argv []string) error {
 		if ep.Key == "" {
 			return client.ErrNoKey
 		}
-		ctl, err := client.NewControl(ep.Data)
+		ctl, err := client.NewControl(ep.Data, env.Version)
 		if err != nil {
 			return err
 		}

@@ -949,8 +949,10 @@ func machineKeep(env Env, a *args) error {
 	err = machineCall(env, r, "POST", machinePath(a.positional[0], "/keep"), nil, &answer)
 	// A machine it does not have is "No test machine <id>".
 	var refused *client.StatusError
-	if errors.As(err, &refused) && refused.Status == 404 && refused.Message == "Not found" {
-		return errors.New("this master does not have keep: it is older than this mason, and destroys no machine for being idle")
+	if errors.As(err, &refused) {
+		if note, bare := refused.BareNotFound(); bare {
+			return errors.New("this master does not have keep: it is older than this mason, and destroys no machine for being idle" + note)
+		}
 	}
 	if err != nil {
 		return err

@@ -27,9 +27,12 @@ function worker(
   options: {
     helper?: boolean
     hosts?: boolean
+    inMaster?: boolean
     installFails?: string
     proxmox?: (dir: string) => ProxmoxHost
     helperFails?: string
+    log?: (line: string) => void
+    installProblem?: () => { problem: string; renewable: boolean } | undefined
   } = {},
 ): {
   runtime: WorkerRuntime
@@ -71,6 +74,11 @@ function worker(
     link: () => held.link,
     assignment: () => undefined,
     helperSocket: socket,
+    ...(options.inMaster == null ? {} : { inMaster: options.inMaster }),
+    ...(options.log == null ? {} : { log: options.log }),
+    ...(options.installProblem == null
+      ? {}
+      : { installProblem: options.installProblem }),
     helperWatchMs: 60_000,
     systemRun: async () => ({ code: 1, stdout: '', stderr: 'not here' }),
     helper: async (op, args): Promise<unknown> => {
@@ -451,6 +459,61 @@ describe('a worker as a VM host', () => {
       [['mason-w-1', 2]],
     )
     await runtime.stop()
+  })
+
+  it('U16 tells the master that root should not run its helper from the installed files, until they are root’s', async () => {
+    const lines: string[] = []
+    let wrong: { problem: string; renewable: boolean } | undefined = {
+      problem: 'user 501 can change them. Run sudo mason update on it',
+      renewable: true,
+    }
+    const { runtime, inventories } = worker({
+      hosts: false,
+      log: (line) => lines.push(line),
+      installProblem: () => wrong,
+    })
+    await runtime.start()
+    assert.deepEqual(runtime.inventory().files, wrong)
+    // The master sends no release to a system install without its helper.
+    assert.equal(runtime.inventory().install, 'checkout')
+    assert.match(lines.join('\n'), /Notice: user 501 can change them\./)
+    runtime.watchHelper()
+    assert.equal(lines.length, 1, 'said once')
+    wrong = undefined
+    runtime.watchHelper()
+    assert.equal(runtime.inventory().files, undefined)
+    assert.match(lines.at(-1)!, /are root’s now/)
+    await until(
+      () =>
+        inventories.length > 0 && !('files' in (inventories.at(-1) as object)),
+    )
+    await runtime.stop()
+    // Without a helper it runs, and says what it does not do. A master's own
+    // worker is installed again with the master.
+    for (const [inMaster, says] of [
+      [
+        false,
+        /no privileged helper: it installs no Xcode, .* Run sudo masond worker --install to add it, with the options the worker was/,
+      ],
+      [
+        true,
+        / Run sudo masond master --install --worker to add it, with the options the master was/,
+      ],
+    ] as const) {
+      const bare: string[] = []
+      const without = worker({
+        hosts: false,
+        helper: false,
+        inMaster,
+        log: (line) => bare.push(line),
+      })
+      await without.runtime.start()
+      without.runtime.watchHelper()
+      without.runtime.watchHelper()
+      assert.equal(bare.length, 1)
+      assert.match(bare[0]!, says)
+      await without.runtime.stop()
+    }
   })
 
   it('U3.7 reads a Proxmox host’s facts again on the helper watch until one read succeeds', async () => {

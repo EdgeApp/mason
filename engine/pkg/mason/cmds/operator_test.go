@@ -212,7 +212,7 @@ func newScriptedControl(t *testing.T, replies map[string][]string) *scriptedCont
 			var req struct{ Command string }
 			_ = json.Unmarshal([]byte(line), &req)
 			s.mu.Lock()
-			s.lines = append(s.lines, strings.TrimSpace(line))
+			s.lines = append(s.lines, withoutVersion(line))
 			reply := `{"ok":false,"error":"unexpected ` + req.Command + `"}`
 			if r := s.replies[req.Command]; len(r) > 0 {
 				reply, s.replies[req.Command] = r[0], r[1:]

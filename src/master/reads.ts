@@ -88,12 +88,13 @@ export function runningStage(
 
 /** `GET /api/v2/nodes`: each node's record and details, with what it is doing. */
 export function nodeViews(master: Master): NodeView[] {
+  const releases = { current: master.updates.current() }
   return master.registry.list().map((node) => {
     const stage = runningStage(master, node.fingerprint)
     return {
       ...node,
       checklist: [],
-      ...master.nodeDetails(node.fingerprint),
+      ...master.nodeDetails(node.fingerprint, releases),
       status: workerStatus(master, node),
       ...(stage == null ? {} : { stage }),
       sharedDevices: master.nodeDevices.sharedCount(node.fingerprint),

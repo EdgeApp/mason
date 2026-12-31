@@ -35,7 +35,11 @@ import {
   type WorkerNodeInfo,
   type WorkerRuns,
 } from '../shared/api/index.js'
-import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
+import {
+  cliVersionGate,
+  missingRoute,
+  oldestCliVersion,
+} from '../shared/cliVersion.js'
 import { isPermission, type Permission } from '../shared/permissions.js'
 import { requestCookie, safeReturn } from '../shared/routes.js'
 import { version } from '../version.js'
@@ -546,8 +550,6 @@ export function workerApp(context: WorkerWebContext): express.Express {
       ...(context.webDir == null ? {} : { dir: context.webDir }),
     })
   })
-  app.use((_req, res) => {
-    res.status(404).json({ error: 'Not found' })
-  })
+  app.use(missingRoute({ role: 'worker', version: context.version ?? version }))
   return app
 }

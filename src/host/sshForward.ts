@@ -81,7 +81,7 @@ export function serveHostSsh(
     try {
       machine = decodeURIComponent(match[1]!)
     } catch {
-      refuseUpgrade(socket, 404, 'Not found')
+      refuseUpgrade(socket, 404, 'No test machine has that name')
       return
     }
     const authorization = req.headers.authorization

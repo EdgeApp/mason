@@ -13,6 +13,13 @@ export interface FullInventory extends Inventory {
   tools: InstalledTools
   /** Whether the privileged helper answers on this node. */
   helper?: 'ready' | 'missing'
+  /** How this Mason was installed; Mason 2.17 and earlier do not say. */
+  install?: 'system' | 'user' | 'checkout'
+  /**
+   * Why root should not run the helper from a system install's files, and
+   * whether installing the release again corrects it.
+   */
+  files?: { problem: string; renewable: boolean }
   /** System software and settings beyond the tools directory. */
   system?: SystemInventory
   /** Manual steps only a person can do. */

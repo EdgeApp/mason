@@ -322,6 +322,27 @@ master pushes do the same: the helper answers the push, restarts the worker,
 and restarts itself once no other request is in progress, taking no new one
 meanwhile.
 
+Root runs the helper only from files that root alone can change: the release,
+its Node runtime, and every directory and link on the way to them. `sudo masond
+worker --install` makes the files of an install in `/opt/mason` root's when it
+can. Otherwise it installs the worker without the helper, removes a helper
+installed before, and says which file is in the way and what to do. Without the
+helper the worker runs builds with what the computer already has. It installs
+no Xcode, simulator runtime, Homebrew, Tart, Docker or system package, changes
+no system setting, sets up no Proxmox, and an install outside its user's home
+takes no release from the master, whose `mason cluster check` says what to run.
+
+A macOS VM of a pool has Mason in `/opt/mason`, installed as root by its first
+boot, and the helper; its worker runs as the image's account, with its data in
+`~/.mason`. A VM made from an older snapshot, which has Mason in that account's
+home, is moved there as it starts.
+
+A worker upgraded from Mason 2.17 or earlier has files that belong to another
+account until they are installed once more by this release. Its new helper does
+that as it starts, or the master sends the release a second time. Where neither
+can, `mason cluster check` and the worker's log name the command to run, such as
+`sudo mason update`, and the helper goes on serving meanwhile.
+
 ## Pairing nodes
 
 A new worker or host prints a pairing key when it first starts. Pair it from
@@ -399,17 +420,67 @@ Each node's page lists what still needs a person, such as a macOS permission.
 `mason cluster check` reports every node: linked or not, its Mason version
 against the master's, a worker's last inventory and quarantine, and the
 host's cache revision lag, outbox depth and refused messages. It exits
-non-zero until everything is green. A host the master made on a cloud
-provider shows as updating to the master's release while it does.
+non-zero until everything is green. A worker or host the master is upgrading
+shows as updating to that release for up to 20 minutes, which nobody needs to
+act on; after that, or when the upgrade failed, the check says why.
 
-A host the master made on a cloud provider follows the master's release.
-After `masond update` on the master, the master asks the host over its link to
-update; the host writes the request in its data directory and a root unit
-that `--install` set up (`mason-host-update.path`) installs that release and
-restarts it. No SSH is involved. The Nodes page shows the host as
-**updating** until it links again on the release, or the reason it could not.
-A host installed before this has no such unit: run `sudo masond update` on it
-once, or recreate it.
+The master upgrades every worker and host of the cluster to its current
+release (`mason releases current`), within one major version. A node of
+another version keeps working until then: it stays linked, and its devices
+stay in use. Workers are sent the release when they are idle. A host is asked
+over its link to update: it writes the request in its data directory, and the
+updater that `--install` set up installs that release and restarts the host.
+No SSH is involved. The updater downloads the release from GitHub, so a host
+needs it published there, where a worker does not: one that only the master has
+(`mason releases add`) reaches no host. This covers a host installed by hand and
+one the master made on a cloud provider alike; the Nodes page shows a cloud host
+as **updating** until it links again on the release, or the reason it could not.
+A host installed by hand that is not back within 20 minutes, or that refuses, is
+asked again an hour later.
+
+- On Linux the updater is a root unit, `mason-host-update.path`. On macOS it
+  is a launchd job of each account's host, `app.mason.host-update-<user ID>`:
+  the user's own (`~/Library/LaunchAgents`) when Mason is installed in the
+  user's home (`install.sh --user`), else root's (`/Library/LaunchDaemons`).
+- Root runs an updater only from files that root alone can change. When it
+  installs a service, `masond … --install` makes the files of an install in
+  `/opt/mason` root's, where Mason 2.17 or earlier left them to another
+  account. For an install root cannot trust (in another user's home, on Linux
+  in any home, or in a directory others can write), it installs the service
+  without an updater and says so: install Mason with `install.sh` as root in
+  `/opt/mason`, then the service from there. Where only the install directory
+  or one above it is not root's, it gives the command that makes it root's.
+- A Mason that runs from a source checkout gets no updater, and refuses an
+  update from the master: update it with git.
+- A host's updater, a worker's push and `sudo mason update` can run at the same
+  time on one computer: each unpacks into a directory of its own and puts the
+  whole release in place at once. A worker that is sent an older release than
+  the one another node has installed there meanwhile restarts into that one.
+- An install with no copy of `install.sh`, which `mason update` needs, says so
+  with the command that installs the release again. A release that a master
+  pushed to a worker of Mason 2.17 or earlier had none; this one brings its own.
+- A host on Mason 2.17 or earlier that shares its computer with a worker is
+  asked only while that worker is idle, making, changing or removing a VM
+  included, and the worker takes no new stage or VM work until the host is
+  back; the check says `waits to update until <worker> is
+  idle`. After three updates in a row that did not come back, it is asked once
+  a day.
+- **Before you upgrade the master**, look for Linux hosts on Mason 2.17 or
+  earlier whose computer also runs a master, or a worker of another master.
+  Their updater restarts every Mason service on the computer, and this master
+  cannot see whether the other one is busy, so a running stage would be cut
+  off. Upgrade such a host by hand first, when nothing runs there: `sudo mason
+  update`. From this release on, an updater restarts its own host alone.
+- A macOS host installed by Mason 2.17 or earlier has no updater, and two
+  commands on it give it one: `sudo mason update`, which its message in
+  `mason cluster check` names (`Run sudo mason update on it once, or recreate
+  it`), and then the host's `--install` command with the options it was
+  installed with, such as `sudo masond host --install --user ada --data
+  /Users/ada/.mason --port 9200`. If the second is not run, the host stays on
+  that release, and when the next one is out the check shows the whole command,
+  with the host's own options. It keeps the host's data and pairing, and adds
+  the updater. A host run in a terminal has no updater either, and its message
+  gives the command.
 
 ## Signing in
 

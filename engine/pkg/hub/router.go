@@ -1271,8 +1271,8 @@ func (m *Mesh) fanoutLinks(ctx context.Context, links []*Link, path, query, leas
 // peerHeaders are the headers of a request this hub sends a peer: the
 // client's, less hop-by-hop ones, with the mesh's client token. A cluster
 // node sends no credential and no API version: the link is mutually
-// authenticated, the frame names the caller, and peers one minor release
-// apart may speak different API versions.
+// authenticated, the frame names the caller, and a peer of another release
+// may speak a different API version.
 func (m *Mesh) peerHeaders(h http.Header) http.Header {
 	out := http.Header{}
 	for k, v := range h {
@@ -1823,6 +1823,10 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 		}
 		w.Header()[k] = v
 	}
+	answer := io.Reader(res.Body)
+	if m.cfg.Cluster && r.Method != http.MethodHead && (res.Status == http.StatusBadRequest || res.Status == http.StatusNotFound) {
+		answer = m.nameOwner(r, l, answer)
+	}
 	w.WriteHeader(res.Status)
 	flusher, _ := w.(http.Flusher)
 	if isForwardConnect(req) && flusher != nil {
@@ -1844,7 +1848,7 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 	}
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := res.Body.Read(buf)
+		n, err := answer.Read(buf)
 		if n > 0 {
 			if stream {
 				if derr := rc.SetWriteDeadline(time.Now().Add(relayWriteTimeout)); derr != nil && !errors.Is(derr, http.ErrNotSupported) {
@@ -1865,6 +1869,34 @@ func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l 
 			return
 		}
 	}
+}
+
+// nameOwner is a peer's 400 or 404 body as this hub relays it. A node on
+// Mason 2.17 or earlier refuses a call it does not have without its version,
+// so this hub adds it, with the node's name; every other body is unchanged.
+// The version is the one the peer's hello gave, else the peer list's.
+func (m *Mesh) nameOwner(r *http.Request, l *Link, body io.Reader) io.Reader {
+	data, rest, whole := daemon.PeekRefusal(body)
+	if !whole {
+		return rest
+	}
+	return bytes.NewReader(daemon.RewriteRefusal(data, func(msg string) string {
+		if named, _ := daemon.MissingCallNames(msg); named || !daemon.IsMissingCall(msg) {
+			return msg
+		}
+		version := l.masonVersion
+		if version == "" {
+			m.mu.Lock()
+			if p := m.peers[l.peer]; p != nil {
+				version = p.version
+			}
+			m.mu.Unlock()
+		}
+		if version == "" {
+			return msg
+		}
+		return msg + daemon.MissingCallNote("node "+l.peer, version, r.Header)
+	}))
 }
 
 // upload is a client's request body that a relaying hub streams to the

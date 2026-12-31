@@ -48,6 +48,7 @@ func TestViewport_InOneBrowser(t *testing.T) {
 		{"AClientResizingByAPixel", viewport{W: 390, H: 844}, testAClientResizingByAPixel},
 		{"AClientTakingScreenshots", viewport{W: 390, H: 844}, testAClientTakingScreenshots},
 		{"LetGoOfAWindowThePageOpened", viewport{W: 390, H: 844}, testLetGoOfAWindowThePageOpened},
+		{"LetGoOfAWindowClearedUnanswered", viewport{W: 390, H: 844}, testLetGoOfAWindowClearedUnanswered},
 		{"TheWindowsContentSize", viewport{W: 390, H: 844}, testTheWindowsContentSize},
 		{"APointerHeldOnAnotherTab", viewport{W: 1280, H: 800}, testAPointerHeldOnAnotherTab},
 		{"ResizedToWhatItHas", viewport{W: 390, H: 844}, testResizedToWhatItHas},
@@ -472,6 +473,37 @@ func testAClientResizingByAPixel(t *testing.T, d *Driver, url string) {
 	}
 	close(stop)
 	<-done
+}
+
+// A follow that ran out of time as it took this session's metrics off a window
+// the page opened may have done so all the same. The next one's do nothing then,
+// and the window's own size has to come back in another way.
+func testLetGoOfAWindowClearedUnanswered(t *testing.T, d *Driver, url string) {
+	for _, held := range []viewport{{390, 844, 2, true}, {1440, 900, 2, false}} {
+		t.Run(fmt.Sprintf("%+v", held), func(t *testing.T) {
+			freshTab(t, d, url+"/")
+			openPageWindow(t, d, url+"/", nil)
+			opened := pageScript(t, d, sizeAndRatio)
+			other := otherSession(t, d, d.page)
+			resizeAs(t, other, held.W, held.H, held.Ratio, held.Mobile)
+			anyStep(t, d)
+			wantView(t, d, held.W, held.H)
+			release(t, d, other, false)
+			if err := (proto.EmulationClearDeviceMetricsOverride{}).Call(d.page); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				anyStep(t, d)
+				wantScript(t, d, sizeAndRatio, opened)
+			}
+			_ = pageScript(t, d, "window.resizeTo(700, 600)")
+			time.Sleep(300 * time.Millisecond)
+			anyStep(t, d)
+			if w, _ := d.view(); w != 700 {
+				t.Errorf("the view is %d wide", w)
+			}
+		})
+	}
 }
 
 // A window the page opened is left to itself once its client lets go.

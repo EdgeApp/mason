@@ -265,6 +265,7 @@ export class MasonMaster {
         ca,
         retryDelays,
         bounded: true,
+        node: true,
       }),
       { ca, signal, retryDelays },
     )
@@ -443,10 +444,11 @@ export class MasonMaster {
       })
       const body = res.body.toString('utf8')
       if (res.status < 200 || res.status >= 300)
-        throw MasonError.fromMaster(
+        throw await this.transport.refusal(
+          MasonError.fromMaster(res.status, body, codeFromHeaders(res.headers)),
           res.status,
           body,
-          codeFromHeaders(res.headers),
+          call.signal,
         )
       try {
         return JSON.parse(body) as T
@@ -491,10 +493,13 @@ export class MasonMaster {
         res = await openStorage(storage, target, call.signal)
         watchdog.feed()
       } else if (res.statusCode !== 200) {
-        throw MasonError.fromMaster(
-          res.statusCode ?? 0,
-          await refusalBody(res, call.signal, watchdog),
-          codeFromHeaders(res.headers),
+        const status = res.statusCode ?? 0
+        const body = await refusalBody(res, call.signal, watchdog)
+        throw await this.transport.refusal(
+          MasonError.fromMaster(status, body, codeFromHeaders(res.headers)),
+          status,
+          body,
+          call.signal,
         )
       }
       const source = storage ?? this.transport

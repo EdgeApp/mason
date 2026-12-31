@@ -233,14 +233,23 @@ const UPLOAD_RETRIES = 3
 const gatewayErrors = new WeakSet<MasonError>()
 
 /** Decode a failed blob request, marking the ones isRetryableResponse would retry. */
-function blobError(res: RawResponse): MasonError {
+async function blobError(
+  transport: Transport,
+  res: RawResponse,
+  signal?: AbortSignal,
+): Promise<MasonError> {
   const status = res.status
   const text = res.body.toString('utf8')
-  const err = MasonError.fromResponse(
+  const err = await transport.refusal(
+    MasonError.fromResponse(
+      status,
+      text,
+      undefined,
+      codeFromHeaders(res.headers),
+    ),
     status,
     text,
-    undefined,
-    codeFromHeaders(res.headers),
+    signal,
   )
   if (isRetryableResponse(status, text)) gatewayErrors.add(err)
   return err
@@ -285,7 +294,7 @@ export async function upload(
       if (head.status === 200) return sent
       // A blob the daemon lacks is a bare 404; an error's 404 names its code.
       if (head.status !== 404 || codeFromHeaders(head.headers) !== undefined)
-        throw blobError(head)
+        throw await blobError(transport, head, signal)
       let offset = Number(head.headers['upload-offset'] ?? 0)
       if (!(offset >= 0 && offset <= unit.size)) offset = 0
       sent = true
@@ -297,7 +306,7 @@ export async function upload(
         signal,
       )
       const text = res.body.toString('utf8')
-      if (res.status >= 300) throw blobError(res)
+      if (res.status >= 300) throw await blobError(transport, res, signal)
       const body = JSON.parse(text) as { complete?: boolean; offset?: number }
       if (body.complete) return true
       throw MasonError.of(

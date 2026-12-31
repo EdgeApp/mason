@@ -1,4 +1,11 @@
-import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import {
   helperPaths,
@@ -9,6 +16,7 @@ import {
 import {
   currentRelease,
   pruneReleases,
+  renewRelease,
   runningInstall,
   serviceProgram,
   type RunningInstall,
@@ -37,12 +45,17 @@ import { PAIRING_FILE, readPairingFile } from './identity.js'
 import { masterRecordsWorker } from './masterWorker.js'
 import {
   HELPER_LABEL,
+  helperUnit,
   hostSystem,
   installService,
+  requestingRole,
   serviceDataDir,
   uninstallService,
   type ServiceSystem,
+  CHECKOUT_UPDATES,
+  installCommand,
   installHelperService,
+  installProblem,
   uninstallHelperService,
 } from './service.js'
 
@@ -69,6 +82,8 @@ export interface MainIO {
   started?(node: RunningNode): void
   /** How this Mason was installed; the running process's install by default. */
   install?: () => RunningInstall
+  /** Unpacks a system install again as root's; `renewRelease` when absent. */
+  renew?: (prefix: string) => Promise<void>
   /** The running Mason's version; this package's by default. */
   version?: string
   /** The command lines of this computer's processes, which pruning keeps the releases of; `ps` by default. */
@@ -287,6 +302,11 @@ async function roleCommand(
     // Decided before the service starts and makes the database; without
     // root, installService refuses first.
     const installHelper = system().euid === 0 && helped(true)
+    if (
+      system().euid === 0 &&
+      (role === 'host' || installHelper || system().platform === 'linux')
+    )
+      await renewProgram(system(), io)
     const installed = installService(
       {
         role,
@@ -314,6 +334,7 @@ async function roleCommand(
     io.out(
       `Installed ${installed.label} for ${installed.user} (${installed.file}); data in ${installed.data}.`,
     )
+    if (installed.notice != null) io.out(installed.notice)
     if (installHelper) {
       const helper = installHelperService(
         {
@@ -322,7 +343,7 @@ async function roleCommand(
         },
         system(),
       )
-      io.out(`Installed ${helper.label} (${helper.file}).`)
+      io.out(helper.notice ?? `Installed ${helper.label} (${helper.file}).`)
     }
     if (command.pairingFile != null) return 0
     if (role === 'master') {
@@ -347,7 +368,13 @@ async function roleCommand(
     )
     rmSync(command.pairingFile, { force: true })
   }
-  const { engine, ...options } = command.options
+  const { engine, ...rest } = command.options
+  const words = io.program()
+  const options = {
+    ...rest,
+    serviceArgs: command.serviceArgs,
+    serviceProgram: { words, onPath: masondOnPath(words) },
+  }
   const node = await serveUntilStopped(io, 'node', async () => {
     const node = await startNode(
       io.engine === false
@@ -360,6 +387,48 @@ async function roleCommand(
   })
   await node.close()
   return 0
+}
+
+/**
+ * Before root is given an updater or a helper to run: a system install whose
+ * files another account can change, as Mason 2.17 and earlier installed them,
+ * is unpacked again as root's. `installService` and `installHelperService`
+ * say what is left to do when it could not be. True when it was unpacked.
+ */
+async function renewProgram(
+  system: ServiceSystem,
+  io: MainIO,
+): Promise<boolean> {
+  const install = io.install?.() ?? runningInstall()
+  if (install.kind !== 'system' || install.prefix == null) return false
+  if (system.changeable(io.program())?.renewable !== true) return false
+  try {
+    await (io.renew ?? renewRelease)(install.prefix)
+    io.out(`Installed the files in ${install.prefix} again as root’s.`)
+    return true
+  } catch (error) {
+    io.out(
+      `Could not install the files in ${install.prefix} again as root’s: ${(error as Error).message}.`,
+    )
+    return false
+  }
+}
+
+/** Whether `sudo masond` finds this program: a link to it in a system directory. */
+export function masondOnPath(
+  program: string[],
+  dirs = ['/usr/local/bin', '/usr/bin'],
+): boolean {
+  if (program.length !== 1) return false
+  try {
+    const own = realpathSync(program[0]!)
+    const first = dirs
+      .map((dir) => path.join(dir, 'masond'))
+      .find((file) => existsSync(file))
+    return first != null && realpathSync(first) === own
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -426,6 +495,18 @@ async function helperCommand(argv: string[], io: MainIO): Promise<number> {
     throw new Error('The helper runs as root, from its service')
   const user = name == null ? undefined : system.user(name)
   if (user == null) throw new Error('Usage: mason helper --user <name>')
+  // The helper of Mason 2.17 or earlier installed this release with files of
+  // another account. Corrected, it starts again from root's: its service
+  // manager sees to that. Otherwise it serves, since it is also what installs
+  // the release again when the master sends it.
+  if (await renewProgram(system, io)) {
+    if (system.changeable(io.program()) == null) {
+      io.out('Starting again from the files installed as root’s.')
+      return 0
+    }
+  }
+  const wrong = installProblem(io.program(), system)
+  if (wrong != null) io.out(`Notice: ${wrong.problem}.`)
   // A helper beside another Mason's keeps its own socket, key and work.
   const keyFile = single(args, '--key-file')
   const work = single(args, '--work')
@@ -452,31 +533,64 @@ async function helperCommand(argv: string[], io: MainIO): Promise<number> {
  * `mason update [--version <x.y.z> | --request <file>]`: installs a newer
  * release the way install.sh does and restarts this user's Mason services.
  * The data directories stay as they are. `--request` takes the version from
- * the request a node writes when its master asks it to update.
+ * the request a node writes when its master asks it to update, and restarts
+ * that node alone: the computer's other nodes may be another master's, or
+ * running a stage, and are updated by their own master. The node is restarted
+ * into a release already installed too, since it runs an older one.
  */
 async function updateCommand(argv: string[], io: MainIO): Promise<number> {
   const args = parseArgs(argv, ['--version', '--request'], [])
   let version = single(args, '--version')
   const request = single(args, '--request')
+  // Read when a service is restarted: a checkout is refused before that.
+  const system = (): ServiceSystem => io.system()
+  const uid = Number(process.env.SUDO_UID ?? process.getuid?.() ?? 0)
+  const restart = (role: string, user: number, allowFailure: boolean): void => {
+    if (system().platform === 'darwin')
+      system().run(
+        'launchctl',
+        ['kickstart', '-k', `gui/${user}/app.mason.${role}`],
+        allowFailure,
+      )
+    else
+      system().run('systemctl', ['try-restart', `mason-${role}`], allowFailure)
+  }
+  /** Restarts the node whose updater this is, if one is; whether it was. */
+  let restartOwn: (() => boolean) | undefined
   if (request != null) {
     if (version != null)
       throw new Error('mason update takes --version or --request, not both')
+    const file = path.resolve(request)
+    restartOwn = (): boolean => {
+      const { uid } = statSync(path.dirname(file))
+      const role = requestingRole(file, system(), { uid, home: homedir() })
+      if (role == null) return false
+      try {
+        restart(role, uid, false)
+      } catch (error) {
+        throw new Error(
+          `The release is installed, but the ${role} could not be restarted into it: ${(error as Error).message}`,
+        )
+      }
+      io.out(
+        `Restarted the ${role} into the new release; its data directory is unchanged.`,
+      )
+      return true
+    }
     const running = io.version ?? masonVersion
     version = takeUpdateRequest(request, running)
     if (version == null) {
       io.out(`Already on ${running}.`)
+      restartOwn()
       return 0
     }
   }
   const install = io.install?.() ?? runningInstall()
-  if (install.kind === 'checkout')
-    throw new Error(
-      'This Mason runs from a source checkout; update it with git',
-    )
+  if (install.kind === 'checkout') throw new Error(CHECKOUT_UPDATES)
   const script = path.join(install.appRoot, 'release', 'install.sh')
   if (!existsSync(script))
     throw new Error(
-      'This install has no copy of install.sh; run install.sh again',
+      `This install has no copy of install.sh. Install the release again: ${installCommand(install.kind === 'user')}`,
     )
   const status = await new Promise<number>((resolve) => {
     const child = spawn(
@@ -496,22 +610,16 @@ async function updateCommand(argv: string[], io: MainIO): Promise<number> {
     })
   })
   if (status !== 0) return status
-  const system = io.system()
-  const uid = Number(process.env.SUDO_UID ?? process.getuid?.() ?? 0)
-  for (const role of ['master', 'worker', 'host'])
-    if (system.platform === 'darwin')
-      system.run(
-        'launchctl',
-        ['kickstart', '-k', `gui/${uid}/app.mason.${role}`],
-        true,
-      )
-    else system.run('systemctl', ['try-restart', `mason-${role}`], true)
-  io.out(
-    'Restarted the Mason services of this account into the new release; their data directories are unchanged.',
-  )
-  await restartHelper(system, io)
-  // Only the new release and the one that ran before it stay installed;
-  // the services restarted, so none of them holds an older one.
+  if (restartOwn?.() !== true) {
+    for (const role of ['master', 'worker', 'host']) restart(role, uid, true)
+    io.out(
+      'Restarted the Mason services of this account into the new release; their data directories are unchanged.',
+    )
+    // The helper serves a worker, whose own update restarts it.
+    await restartHelper(system(), io)
+  }
+  // Only the new release and the one that ran before it stay installed,
+  // and any an older service still runs.
   const current = currentRelease(install.prefix!)
   const { removed, failed } = pruneReleases(
     install.prefix!,
@@ -526,12 +634,6 @@ async function updateCommand(argv: string[], io: MainIO): Promise<number> {
     )
   return 0
 }
-
-/** The privileged helper's LaunchDaemon or systemd unit. */
-const helperUnit = (platform: ServiceSystem['platform']): string =>
-  platform === 'darwin'
-    ? `/Library/LaunchDaemons/${HELPER_LABEL}.plist`
-    : '/etc/systemd/system/mason-helper.service'
 
 /**
  * After an update, the root helper too, once the services it serves run

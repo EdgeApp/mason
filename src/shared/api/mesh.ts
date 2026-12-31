@@ -36,8 +36,6 @@ export interface MeshMemberView {
   connected: boolean
   /** Whether it has answered for its mesh key. */
   meshReady: boolean
-  /** Why the master's engine does not link with it: a version too far apart. */
-  refused?: string
 }
 
 /** A revoked certificate that has not expired. */
