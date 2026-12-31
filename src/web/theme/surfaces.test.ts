@@ -1141,11 +1141,7 @@ describe('The Devices tab’s table and cards', () => {
       [group, 'flex', '0 0 100%'],
       [`${group} > :not(:empty)`, 'padding-top', 'var(--m-space-4)'],
       // The pill it had fades where it was.
-      [
-        `.m-card__header > ${pill} > [data-ghost]`,
-        'top',
-        'var(--m-space-4)',
-      ],
+      [`.m-card__header > ${pill} > [data-ghost]`, 'top', 'var(--m-space-4)'],
     ] as const)
       assert.deepEqual(
         rulesFor(selector, PHONE)

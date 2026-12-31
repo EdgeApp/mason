@@ -1332,8 +1332,11 @@ describe('Pages in the shell', () => {
         replies: shellReplies('admin', 'master', settingsReplies()),
       })
       const title = await page('Settings')
+      // An effect after the page's first draw, which may run in a later task.
+      await until(() => calls.length > 0, 'the page at the element')
+      const opened = calls.length
       grow()
-      assert(calls.length > 0)
+      assert(calls.length > opened, 'shown again as the page grows')
       assert(calls.every((call) => call === 'nodeTypes'))
       assert.notEqual(document.activeElement, title)
       const held = calls.length
