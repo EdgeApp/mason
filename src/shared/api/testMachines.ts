@@ -1,10 +1,13 @@
 import {
   asArray,
   asBoolean,
+  asEither,
+  asNull,
   asNumber,
   asObject,
   asOptional,
   asString,
+  asTuple,
   asValue,
 } from 'cleaners'
 
@@ -279,6 +282,19 @@ export interface TestMachineMonitor {
   sentKbps?: number
 }
 
+/**
+ * One reading of a machine's last hour: how many seconds ago it was taken,
+ * then CPU and memory in percent and the kilobits a second in and out, to
+ * one decimal; null for a figure the reading did not have.
+ */
+export type LoadPoint = [
+  ageSeconds: number,
+  cpuPercent: number | null,
+  memoryPercent: number | null,
+  receivedKbps: number | null,
+  sentKbps: number | null,
+]
+
 /** A test machine as every route answers it: never a key, token or script. */
 export interface TestMachine {
   id: string
@@ -415,6 +431,15 @@ export const asTestMachineMonitor = asObject<TestMachineMonitor>({
   receivedKbps: asOptional(asNumber),
   sentKbps: asOptional(asNumber),
 })
+
+const asFigure = asEither(asNumber, asNull)
+export const asLoadPoint = asTuple(
+  asNumber,
+  asFigure,
+  asFigure,
+  asFigure,
+  asFigure,
+)
 
 export const asTestMachine = asObject<TestMachine>({
   id: asString,

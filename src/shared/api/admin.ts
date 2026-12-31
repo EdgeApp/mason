@@ -12,7 +12,9 @@ import {
 } from 'cleaners'
 import { asRecord } from './runs.js'
 import {
+  asLoadPoint,
   asTestMachineMonitor,
+  type LoadPoint,
   type TestMachineMonitor,
 } from './testMachines.js'
 
@@ -71,6 +73,8 @@ export interface NodeView {
   managedBy?: NodeManager
   /** How busy it is, as it last said; absent while it is offline, has yet to say, or runs a Mason that does not. */
   monitor?: TestMachineMonitor
+  /** Its readings of the last hour, oldest first, when the read asked for them. */
+  history?: LoadPoint[]
 }
 
 /** Who removes a node a person may not remove from the Nodes page. */
@@ -242,6 +246,7 @@ export const asNodeView = asObject<NodeView>({
   sharedDevices: asOptional(asNumber),
   managedBy: asOptional(asValue('master', 'pool', 'cloud')),
   monitor: asOptional(asTestMachineMonitor),
+  history: asOptional(asArray(asLoadPoint)),
 })
 export const asNodeViews = asArray(asNodeView)
 

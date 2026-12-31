@@ -1,6 +1,10 @@
 import type { Link, MethodTable } from '../link/link.js'
-import { NODE_MONITOR } from '../node/nodeMonitor.js'
-import type { TestMachineMonitor } from '../shared/api/testMachines.js'
+import { NODE_MONITOR, type NodeReading } from '../node/nodeMonitor.js'
+import type {
+  LoadPoint,
+  TestMachineMonitor,
+} from '../shared/api/testMachines.js'
+import { LoadHistory } from './loadHistory.js'
 import { GAP_MS } from './machines/idle.js'
 import type { NodeRegistry } from './nodes.js'
 
@@ -49,15 +53,20 @@ function parseEvent(
   }
 }
 
+/** The master's own readings' key: no fingerprint is empty. */
+const OWN = ''
+
 /**
  * How busy each worker and host is, as it last said over its link
- * (`src/node/nodeMonitor.ts`). Kept in memory alone, and dropped when the
- * node's link closes or it is removed: it sends its latest again on the next
- * link.
+ * (`src/node/nodeMonitor.ts`), and the master itself. Kept in memory alone.
+ * The latest is dropped when the node's link closes or it is removed: it
+ * sends it again on the next link. The last hour stays until the node is
+ * removed, so a brief outage leaves only a gap in it.
  */
 export class NodeMonitors {
-  /** The latest reading of each node, by fingerprint. */
+  /** The latest reading of each node, by fingerprint, and the master's own. */
   private readonly latest = new Map<string, TestMachineMonitor>()
+  private readonly hours: LoadHistory
 
   constructor(
     private readonly options: {
@@ -69,7 +78,11 @@ export class NodeMonitors {
       this.latest.delete(fingerprint)
     }
     options.registry.on('disconnected', drop)
-    options.registry.on('removed', drop)
+    this.hours = new LoadHistory(options.now)
+    options.registry.on('removed', (fingerprint) => {
+      drop(fingerprint)
+      this.hours.delete(fingerprint)
+    })
   }
 
   methods(): MethodTable {
@@ -82,11 +95,38 @@ export class NodeMonitors {
             this.options.registry.link(fingerprint) !== link
           )
             return
-          const reading = parseEvent(params, this.options.now())
-          if (reading != null) this.latest.set(fingerprint, reading)
+          this.accept(fingerprint, params)
         },
       },
     }
+  }
+
+  /** Keeps a reading; one with any wrong field is dropped whole. */
+  private accept(key: string, params: unknown): void {
+    const reading = parseEvent(params, this.options.now())
+    if (reading == null) return
+    this.latest.set(key, reading)
+    this.hours.add(key, reading)
+  }
+
+  /** The master's reading of its own computer, checked as a node's is. */
+  setOwn(reading: NodeReading): void {
+    this.accept(OWN, reading)
+  }
+
+  /** The master's own latest reading; none once it is over 5 minutes old. */
+  own(): TestMachineMonitor | undefined {
+    return this.view(OWN)
+  }
+
+  /** The master's own last hour, as `history` answers a node's. */
+  ownHistory(): LoadPoint[] {
+    return this.history(OWN)
+  }
+
+  /** A node's readings of the last hour, oldest first, offline or not. */
+  history(fingerprint: string): LoadPoint[] {
+    return this.hours.points(fingerprint)
   }
 
   /** A node's latest reading; none while it is offline, or once it is over 5 minutes old. */

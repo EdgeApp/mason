@@ -88,11 +88,12 @@ export function runningStage(
 
 /**
  * `GET /api/v2/nodes`: each node's record and details, with what it is doing;
- * `brief` leaves out its software's log and package list, which can be long.
+ * `brief` leaves out its software's log and package list, which can be long,
+ * and `history` adds its last hour of load.
  */
 export function nodeViews(
   master: Master,
-  options: { brief?: boolean } = {},
+  options: { brief?: boolean; history?: boolean } = {},
 ): NodeView[] {
   return master.registry.list().map((node) => {
     const stage = runningStage(master, node.fingerprint)
