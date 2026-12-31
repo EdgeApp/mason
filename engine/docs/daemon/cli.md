@@ -317,12 +317,15 @@ maestro-d claim --lease "$LEASE" --target-hub=192.168.64.1          # from its s
 **A mesh of hubs.** Hubs link with each other ([hub.md](hub.md)), and any hub
 serves every hub's devices. On a hub every device id is `<localId>@<hub>` and
 every lease id `<uuid>@<hub>`; `device list` through any hub lists every hub's
-devices (a hub that did not answer is named on stderr as `unreachable`), and a
-command for `<udid>@hub-a` sent to hub-b runs on hub-a. An unqualified
-`--device` resolves to the one hub that has it. `device catalog`, `device
-create` and `device start` take `--hub NAME` to act on another hub's machine.
-A hub whose link is down fails its devices' requests `PEER_UNAVAILABLE`
-(exit 3).
+devices (a hub that did not answer is named on stderr as `unreachable`, or as
+`stale: hub <hub> (listed <age> ago; <error>)` when it is linked and its
+devices are listed from its last good answer, up to 10 minutes old), and a
+command for `<udid>@hub-a` sent to hub-b runs on hub-a. The last good answer is
+one to the same caller: without one, a hub that does not answer is
+`unreachable` and none of its devices are listed. An unqualified `--device`
+resolves to the one hub that has it. `device catalog`, `device create` and
+`device start` take `--hub NAME` to act on another hub's machine. A hub whose
+link is down fails its devices' requests `PEER_UNAVAILABLE` (exit 3).
 
 How leases work:
 
