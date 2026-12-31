@@ -134,10 +134,39 @@ jobs:
         env:
           # ffprobe-backed tests fail rather than skip.
           MAESTRO_D_REQUIRE_FFPROBE: '1'
-        run: ffprobe -version | head -1 && make engine-test
+        run: ffprobe -version | head -1 && make engine-test-but-cdp
       - name: JavaScript library tests
         working-directory: engine/npm/maestro-d
         run: npm ci --no-audit --no-fund && npm test
+
+  # engine/pkg/driver/browser/cdp, the browser driver, whose tests take longer
+  # than all the others together: two halves side by side. Each fails unless
+  # it ran every test of its half once.
+  engine-cdp:
+    name: Browser driver Go tests, half ${{ matrix.half }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [0, 1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.6'
+          cache-dependency-path: engine/go.sum
+      # As in the engine job, for the capture tests.
+      - name: Install FFmpeg 9.1
+        run: |
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/ffmpeg-n9.1-latest-linux64-gpl-9.1/bin" >> "$GITHUB_PATH"
+      - name: Go tests
+        env:
+          # ffprobe-backed tests fail rather than skip.
+          MAESTRO_D_REQUIRE_FFPROBE: '1'
+        run: ffprobe -version | head -1 && make engine-test-cdp-half HALF=${{ matrix.half }}
 
   # @edge.app/mason's JavaScript client against the Go mason it spawns, on
   # both the platforms it bundles mason for. It builds @edge.app/mason-types first,

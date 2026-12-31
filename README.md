@@ -766,7 +766,7 @@ The root `Makefile` drives the engine:
 | `make engine-gen-check`   | checks the generated command tables are current                                                                                                                                       |
 | `make engine-vet`         | `go vet`                                                                                                                                                                              |
 | `make engine-lint`        | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                                                                                                       |
-| `make engine-test`        | the Go suite, with the race detector                                                                                                                                                  |
+| `make engine-test`        | the Go suite, with the race detector; the browser driver's tests run in two halves, `make engine-test-cdp-half HALF=0` and `HALF=1`, after `make engine-test-but-cdp`                 |
 | `make engine-cover`       | coverage of the lines changed since the import recorded in `engine/.maestro-d-import`; fails below 90%                                                                                |
 | `make engine-import-test` | tests the import lookup behind `engine-cover` on fixture histories                                                                                                                    |
 | `make engine-make-test`   | checks (dry runs) that `make` and `make build` in `engine/` write nothing outside the checkout                                                                                        |
@@ -777,6 +777,7 @@ The binaries report the engine's version, `Version` in
 `engine/pkg/version`.
 
 Mason's CI runs the engine's checks on every push: the `engine` job runs
-gen-check, the build, vet, lint, the Go suite and the JavaScript library's
-tests on Linux, `engine-windows` the Windows file-lock tests, and
+gen-check, the build, vet, lint, the Go suite but for the browser driver and
+the JavaScript library's tests on Linux, `engine-cdp` the browser driver's
+tests in two halves side by side, `engine-windows` the Windows file-lock tests, and
 `engine-release-build` the snapshot build.
