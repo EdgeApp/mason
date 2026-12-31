@@ -1403,12 +1403,20 @@ export async function work(ctx: Stage) {
     const master = c.master.master!
     const db = master.database.db
     const owner = { role: 'admin' as const, accountId: 1, label: 'account:1' }
-    const month = (now: number): { start: number; share: number } => {
+    const month = (
+      now: number,
+    ): { start: number; end: number; share: number } => {
       const date = new Date(now)
       const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
       const end = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
-      return { start, share: (now - start) / (end - start) }
+      return { start, end, share: (now - start) / (end - start) }
     }
+    // An hour into a month at least, for the stored bytes to have cost their
+    // share, and not so near its end that the next one begins meanwhile.
+    const left = month(Date.now() + offset).end - (Date.now() + offset)
+    if (left < MINUTE) offset += left
+    const gone = Date.now() + offset - month(Date.now() + offset).start
+    if (gone < 60 * MINUTE) offset += 60 * MINUTE - gone
     const budget = Math.ceil(await master.cloudSpend.total()) + 10
     const cloudSetting = master.settings.value('cloud') as Json | undefined
     await master.settings.set(admin, 'cloud', {
