@@ -2161,7 +2161,7 @@ export class Master {
 
   /** What needs a person on the master, for `mason status` and the dashboard. */
   notices(): string[] {
-    const apple = this.apple.status()
+    const apple = this.appleWarning()
     const cloud = this.pools.notice()
     const backup = this.configured() ? this.backups.notice() : undefined
     const ca = this.sshCa.notice()
@@ -2170,7 +2170,7 @@ export class Master {
       ...(backup == null ? [] : [backup]),
       ...(mesh == null ? [] : [mesh]),
       ...this.appleSigning.notices(),
-      ...(apple.notice == null ? [] : [apple.notice]),
+      ...(apple == null ? [] : [apple]),
       ...(cloud == null ? [] : [cloud]),
       ...this.testStorage.notices(),
       ...(ca == null ? [] : [ca]),
@@ -2307,7 +2307,7 @@ export class Master {
     return masterChecklist(this.apple.status(), this.nodeStates.wantsXcode())
   }
 
-  /** Why an administrator must sign the Apple ID in, for Projects & apps; undefined while none need to. */
+  /** Why someone must sign the Apple ID in, for Projects & apps and the notices; undefined while no one needs to. */
   appleWarning(): string | undefined {
     return this.appleSteps()[0]?.title
   }
