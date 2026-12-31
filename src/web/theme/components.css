@@ -985,7 +985,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
    empty one takes no room. */
 .m-resize--group[data-resizing] { overflow: visible; overflow-y: clip; }
 /* Block-level: in a line, an empty group would still be a line high. */
-.m-resize--group > .m-btngroup { display: flex; }
+.m-resize--group > .m-btngroup, .m-resize--group > .m-resize--width { display: flex; }
 .m-card__header > .m-resize--group > [data-ghost] { inset: 0 0 auto auto; width: max-content; }
 /* A group changed in place (SteadyGroup) fades in again: turning the attribute
    on or off changes the animation's name, never what it draws. Its fields may
@@ -1027,6 +1027,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
   .m-card__header > .m-resize--group { flex: 0 0 100%; }
   .m-card__header > .m-resize--group > :not(:empty) { padding-top: var(--m-space-4); }
   .m-card__header > .m-resize--group > [data-ghost] { inset: 0 0 auto; width: auto; }
+  /* Its old pill fades where it was: under the line's gap. */
+  .m-card__header > .m-resize--group > .m-resize--width > [data-ghost] { top: var(--m-space-4); }
 }
 @media (prefers-reduced-motion: reduce) {
   .m-grow, .m-resize { transition: none; }

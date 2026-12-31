@@ -1132,6 +1132,32 @@ describe('The Devices tab’s table and cards', () => {
     assert.equal(value('.m-project__hook', 'align-items'), 'flex-start')
   })
 
+  it('gives a header’s pill the line under the title on a phone, whatever its words, with the line’s gap inside its box', () => {
+    const PHONE = '@container main (max-width: 37.49rem)'
+    const group = '.m-card__header > .m-resize--group'
+    const pill = '.m-resize--group > .m-resize--width'
+    for (const [selector, property, wanted] of [
+      ['.m-card__header:has(> .m-resize--group)', 'row-gap', '0'],
+      [group, 'flex', '0 0 100%'],
+      [`${group} > :not(:empty)`, 'padding-top', 'var(--m-space-4)'],
+      // The pill it had fades where it was.
+      [
+        `.m-card__header > ${pill} > [data-ghost]`,
+        'top',
+        'var(--m-space-4)',
+      ],
+    ] as const)
+      assert.deepEqual(
+        rulesFor(selector, PHONE)
+          .map((rule) => rule.declarations.get(property))
+          .filter((found) => found != null),
+        [wanted],
+        selector,
+      )
+    // Block-level, so that with no pill the line takes no room.
+    assert.equal(value(pill, 'display'), 'flex')
+  })
+
   it('takes a gap of its own into a line that comes and goes below a row’s, so an empty one takes no room', () => {
     assert.equal(value('.m-list__main', 'gap'), '2px')
     assert.equal(value('.m-list__extra', 'margin-top'), '-2px')

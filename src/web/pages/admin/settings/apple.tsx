@@ -47,8 +47,8 @@ import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import {
   bringIntoView,
+  HeaderPill,
   readState,
-  StatePill,
   SwapText,
 } from '../nodes/parts.js'
 import {
@@ -781,7 +781,7 @@ export function AppleCard({ change }: { change: boolean }): JSX.Element {
       icon="key"
       title="Apple ID for Xcode downloads"
       actions={
-        <StatePill
+        <HeaderPill
           status={
             data == null
               ? undefined

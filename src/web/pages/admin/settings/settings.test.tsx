@@ -709,7 +709,9 @@ describe('Settings → Apple ID', () => {
       assert(banner.classList.contains('m-banner--warning'))
       const grow = banner.closest('.m-grow')!
       const pill = (): string =>
-        apple.querySelector('.m-card__header .m-status')!.textContent!
+        apple.querySelector(
+          '.m-card__header > .m-resize--group > .m-resize--width .m-status',
+        )!.textContent!
       const follows = async (
         signing: ReturnType<typeof signedOut>,
         shown: string | RegExp,

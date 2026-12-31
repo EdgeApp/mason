@@ -43,6 +43,7 @@ import {
   CardLoading,
   CatalogFailure,
   dnsName,
+  HeaderPill,
   InstallStep,
   machineLine,
   MachineError,
@@ -51,7 +52,6 @@ import {
   RevealedSubmitError,
   Shifting,
   SLUG,
-  StatePill,
   SwapText,
   UpdatingNotice,
   useCatalog,
@@ -963,7 +963,7 @@ export function HostCard({
             Host
           </h2>
         </div>
-        <StatePill
+        <HeaderPill
           status={
             cloud[0]?.state ??
             hostNode?.status ??
