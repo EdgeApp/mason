@@ -100,6 +100,23 @@
   gap: var(--m-space-3);
   padding-top: var(--m-space-2);
 }
+/* A card's facts beside its last hour of load, or over it on a narrow page. */
+.m-nodes__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--m-space-5) var(--m-space-7);
+}
+@container main (min-width: 46.5rem) {
+  .m-nodes__body {
+    grid-template-columns: minmax(0, 1fr) minmax(20rem, 42%);
+  }
+}
+/* The graphs' switches, at the graphs' side. */
+.m-nodes__keys > .m-field,
+.m-nodes__keys .m-toggles {
+  justify-content: flex-end;
+}
 /* How busy a node is, under a line across its card. Its columns have fixed
    widths, and a wider card shares its room out in proportion, so no figure
    moves another. The least width fits a 320 px window; larger text scrolls
@@ -122,6 +139,32 @@
 }
 .m-nodes__network {
   width: 6.5rem;
+}
+/* Each figure's line on the graph above, beside its heading or itself. */
+.m-nodes__monitor .m-load__stroke {
+  margin-right: var(--m-space-3);
+  vertical-align: middle;
+}
+/* On a phone the columns stand closer and the strokes are shorter, so the
+   widest rate still has one line beside its stroke. */
+@container main (max-width: 29.99rem) {
+  .m-nodes__cpu {
+    width: 5.35rem;
+  }
+  .m-nodes__memory {
+    width: 5rem;
+  }
+  .m-nodes__network {
+    width: 7.125rem;
+  }
+  .m-nodes__monitor > .m-table :is(th, td) {
+    padding-left: var(--m-space-3);
+    padding-right: var(--m-space-3);
+  }
+  .m-nodes__monitor .m-load__stroke {
+    width: 0.5rem;
+    margin-right: var(--m-space-2);
+  }
 }
 /* Its sides are the card header's, at each width. */
 @container main (max-width: 37.49rem) {

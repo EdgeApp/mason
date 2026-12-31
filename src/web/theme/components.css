@@ -427,6 +427,11 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-toggles__opt { min-height: var(--m-target-min); padding: 0 var(--m-space-5); border: 1px solid var(--m-border-control); border-radius: var(--m-radius-md); background: var(--m-surface-sunken); color: var(--m-text); font-size: 0.9375rem; font-weight: 500; transition: background-color var(--m-dur-fast) var(--m-ease-stiff), border-color var(--m-dur-fast) var(--m-ease-stiff), color var(--m-dur-fast) var(--m-ease-stiff); }
 .m-toggles__opt:hover { border-color: var(--m-text-tertiary); }
 .m-toggles__opt[aria-pressed='true'] { border-color: var(--m-accent); background: var(--m-accent-soft); color: var(--m-accent-soft-text); }
+/* A row of switches over what they change: smaller, its label beside it. Help and an error keep lines of their own. */
+.m-field:has(> .m-toggles--compact) { flex-flow: row wrap; align-items: center; gap: var(--m-gap) var(--m-space-4); }
+.m-field:has(> .m-toggles--compact) > :is(.m-field__help, .m-grow) { flex: 0 0 100%; }
+.m-toggles--compact > .m-toggles__opt { display: inline-flex; align-items: center; gap: var(--m-space-3); min-height: var(--m-control-sm); padding: 0 var(--m-space-4); font-size: 0.8125rem; }
+@media (pointer: coarse) { .m-toggles--compact > .m-toggles__opt { min-height: var(--m-target-min); } }
 .m-toggle { display: inline-flex; align-items: center; gap: var(--m-space-4); cursor: pointer; }
 .m-toggle input { appearance: none; width: 2.75rem; height: 1.625rem; border-radius: var(--m-radius-pill); background: var(--m-surface-hover); box-shadow: inset 0 0 0 1px var(--m-border-control); position: relative; margin: 0; transition: background var(--m-dur-base) var(--m-ease-snappy); flex: none; }
 .m-toggle input::after { content: ''; position: absolute; top: 3px; left: 3px; width: 1.25rem; height: 1.25rem; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.35); transition: transform var(--m-dur-base) var(--m-ease-snappy); }
@@ -1065,12 +1070,68 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 @keyframes m-sweep { to { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .m-skel::after { animation: none; display: none; } }
 
+/* The load graph (web/ui/LoadGraph.tsx): two scales, the plot between them,
+   and the box that reads a moment, over it and no wider than the graph. What
+   shows fades in, and what is turned off fades out faster. */
+[data-line='cpu'] { --line: var(--m-cat-1); }
+[data-line='memory'] { --line: var(--m-cat-5); }
+[data-line='sent'] { --line: var(--m-load-sent); }
+[data-line='received'] { --line: var(--m-cat-6); }
+.m-load__stroke { display: inline-block; flex: none; width: 0.875rem; height: 3px; border-radius: 2px; background: var(--line); transition: opacity var(--m-dur-fast) var(--m-ease-stiff); }
+.m-toggles__opt[aria-pressed='false'] .m-load__stroke { opacity: 0.3; }
+/* The network's key: upload over download, each with its arrow. */
+.m-load__pair { display: inline-flex; flex-direction: column; gap: 1px; }
+.m-load__pair > span { display: flex; align-items: center; gap: 3px; height: 0.5625rem; font-size: 0.625rem; line-height: 0.5625rem; }
+.m-load { --m-load-plot: 6.5rem; position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) 3.625rem; column-gap: var(--m-space-3); }
+.m-load__axis, .m-load__foot { font-size: 0.75rem; line-height: 1rem; color: var(--m-text-tertiary); font-variant-numeric: tabular-nums; }
+/* Each label is centred on its grid line. */
+.m-load__axis, .m-load__scale { display: flex; flex-direction: column; justify-content: space-between; text-align: right; white-space: nowrap; }
+.m-load__axis { margin: -0.5rem 0; }
+.m-load__axis--right { display: block; text-align: left; }
+.m-load__axis--right > .m-resize, .m-load__lines > .m-resize { height: 100%; }
+.m-load__scale { width: 100%; height: 100%; text-align: left; }
+.m-load__foot { grid-column: 2; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--m-space-4); margin-top: var(--m-space-3); }
+.m-load__plot { position: relative; height: var(--m-load-plot); border-radius: var(--m-radius-xs); touch-action: pan-y; cursor: crosshair; }
+/* Clipped 4 px past the plot, so the newest dot is whole and what slides out at the left is not. */
+.m-load__lines { position: absolute; inset: -4px -4px -4px 0; overflow: hidden; }
+.m-load__scaled { position: relative; width: 100%; height: 100%; }
+.m-load__lines svg { position: absolute; top: 4px; left: 0; width: calc(100% - 4px); height: calc(100% - 8px); overflow: visible; }
+.m-load__lines path { fill: none; stroke: var(--line); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.m-load__lines .m-load__dot { stroke-width: 7; }
+.m-load__lines .m-load__grid { stroke: var(--m-border); stroke-width: 1; }
+/* A small move, so its time is its own: it plays under Reduce Motion too. */
+.m-load__run--slides { animation: m-load-slide 400ms var(--m-ease-stiff); }
+@keyframes m-load-slide { from { transform: translateX(var(--m-load-slide)); } to { transform: none; } }
+/* Put back to fade out, the old lines stay where they were. */
+[data-ghost] .m-load__run--slides { animation: none; }
+.m-load__line, .m-load__axis, .m-load__words, .m-load__hair, .m-load__box { transition: opacity var(--m-dur-fast) var(--m-ease-stiff), visibility var(--m-dur-fast); }
+:is(.m-load__line, .m-load__axis, .m-load__words, .m-load__hair, .m-load__box)[data-off] { opacity: 0; visibility: hidden; transition: opacity var(--m-dur-instant) var(--m-ease-exit), visibility var(--m-dur-instant); }
+.m-load__words { position: absolute; inset: 0; margin: 0; display: grid; place-items: center; padding: 0 var(--m-space-4); text-align: center; font-size: 0.8125rem; color: var(--m-text-secondary); pointer-events: none; }
+.m-load__words > span { padding: var(--m-space-1) var(--m-space-3); border-radius: var(--m-radius-md); background: var(--m-surface); }
+.m-load__hair { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--m-text-tertiary); pointer-events: none; }
+.m-load__box { position: absolute; bottom: calc(100% + var(--m-space-3)); z-index: 1; display: flex; flex-direction: column; gap: 2px; padding: var(--m-space-3) var(--m-space-4); border: 1px solid var(--m-edge); border-radius: var(--m-radius-lg); background: var(--m-surface-overlay); box-shadow: var(--m-shadow-3); width: max-content; max-width: 100%; font-size: 0.75rem; line-height: 1.125rem; color: var(--m-text-secondary); pointer-events: none; }
+.m-load__box strong { font-size: 0.8125rem; color: var(--m-text); font-variant-numeric: tabular-nums; }
+.m-load__figure { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--m-space-3); }
+/* A phone at large text: the scales lie over the plot's ends, which then has the whole width. */
+@container main (max-width: 17.99rem) {
+  .m-load { grid-template-columns: minmax(0, 1fr); }
+  .m-load > * { grid-column: 1; }
+  .m-load__axis, .m-load__plot { grid-row: 1; }
+  .m-load__axis { z-index: 1; justify-self: start; text-align: left; text-shadow: 0 0 2px var(--m-surface), 0 0 2px var(--m-surface), 0 0 4px var(--m-surface); pointer-events: none; }
+  .m-load__axis--right { justify-self: end; }
+  .m-load__axis--right .m-load__scale { text-align: right; }
+}
+/* What stands for the graph: as tall as its plot, with the room of the line under it. */
+.m-load__still { height: 6.5rem; margin: 0 0 1.5rem; }
+.m-load__still--framed { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--m-space-3); padding: var(--m-space-3) var(--m-space-4); border: 1px dashed var(--m-border); border-radius: var(--m-radius-lg); text-align: center; font-size: 0.8125rem; color: var(--m-text-secondary); }
+
 /* Windows High Contrast / forced colours: keep state visible without shadows. */
 @media (forced-colors: active) {
   .m-card, .m-chip, .m-status, .m-btn, .m-input, .m-select, .m-textarea, .m-filter, .m-seg, .m-menu, .m-formsheet, .m-alert, .m-popover, .m-toggles__opt { border: 1px solid CanvasText; }
   .m-navitem[aria-current='page'], .m-stage[aria-current='true'], .m-card--selected, .m-table tbody tr[aria-selected='true'] td,
   .m-filter__opt[aria-pressed='true'], .m-toggles__opt[aria-pressed='true'], .m-seg__opt[aria-pressed='true'], .m-seg__opt[aria-selected='true'], .m-seg__opt[aria-current='true'], .m-tab[aria-current='page'] { outline: 2px solid Highlight; outline-offset: -2px; forced-color-adjust: none; }
   .m-btn--primary, .m-btn--danger-filled { background: ButtonText; color: ButtonFace; }
+  .m-load__stroke, .m-load__hair { forced-color-adjust: none; }
   .m-dot, .m-progress > span, .m-gauge, .m-meter > span, .m-sharetoggle__swatch { forced-color-adjust: none; }
   :focus-visible { outline: 2px solid Highlight; }
 }

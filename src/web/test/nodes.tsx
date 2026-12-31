@@ -12,7 +12,10 @@ import type {
   PoolMachine,
 } from '../../shared/api/nodes.js'
 import type { BrowserCounts } from '../../shared/api/testDevices.js'
-import type { TestMachineMonitor } from '../../shared/api/testMachines.js'
+import type {
+  LoadPoint,
+  TestMachineMonitor,
+} from '../../shared/api/testMachines.js'
 import type { Role } from '../../shared/permissions.js'
 import type {
   ProxmoxFacts,
@@ -46,6 +49,16 @@ export const nodeReading = (
   sentKbps: 1700,
   ...fields,
 })
+
+/** An hour of readings, one every 2 minutes, the last one `nodeReading`'s: `count` of them, `received` kbps in each. */
+export const nodeHour = (count = 30, received = 26.2): LoadPoint[] =>
+  Array.from({ length: count }, (_, n) => [
+    (count - 1 - n) * 120 + 20,
+    n === count - 1 ? 12.4 : 40 + n,
+    8.4,
+    received,
+    1700,
+  ])
 
 /** A worker, a busy Linux one, as `GET /api/v2/nodes` lists it. */
 export const workerNode = (fields: Partial<NodeCard> = {}): NodeCard => ({

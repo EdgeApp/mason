@@ -1209,3 +1209,103 @@ describe('The Devices tab’s table and cards', () => {
     )
   })
 })
+
+describe('The load graph', () => {
+  const nodes = parseRules(
+    readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'admin-nodes.css'),
+      'utf8',
+    ),
+  )
+
+  it('U4 gives each line its own colour', () => {
+    assert.deepEqual(
+      ['cpu', 'memory', 'sent', 'received'].map((line) =>
+        value(`[data-line='${line}']`, '--line'),
+      ),
+      [
+        'var(--m-cat-1)',
+        'var(--m-cat-5)',
+        'var(--m-load-sent)',
+        'var(--m-cat-6)',
+      ],
+    )
+  })
+
+  it('U4 fades in tokens Reduce Motion keeps, out faster than in, and slides in a time of its own', () => {
+    const own = rules.filter((rule) =>
+      rule.selectors.some((selector) => selector.includes('.m-load__')),
+    )
+    assert(own.length > 20)
+    for (const rule of own)
+      for (const property of ['transition', 'animation'])
+        assert.doesNotMatch(
+          rule.declarations.get(property) ?? '',
+          /--m-dur-(base|slow)|--m-ease-snappy/,
+          rule.selectors.join(),
+        )
+    assert.match(
+      value('.m-load__line', 'transition')!,
+      /^opacity var\(--m-dur-fast\) var\(--m-ease-stiff\)/,
+    )
+    const off = own.find(
+      (rule) =>
+        rule.selectors.at(-1)!.endsWith('[data-off]') &&
+        rule.declarations.get('opacity') === '0',
+    )!
+    assert.match(
+      off.declarations.get('transition')!,
+      /^opacity var\(--m-dur-instant\) var\(--m-ease-exit\)/,
+    )
+    assert.equal(off.declarations.get('visibility'), 'hidden')
+    assert.equal(
+      value('.m-load__run--slides', 'animation'),
+      'm-load-slide 400ms var(--m-ease-stiff)',
+    )
+    assert.equal(
+      value('[data-ghost] .m-load__run--slides', 'animation'),
+      'none',
+    )
+  })
+
+  it('U4 stands as tall in every form', () => {
+    assert.equal(
+      value('.m-load__still', 'height'),
+      value('.m-load', '--m-load-plot'),
+    )
+    // The line under the plot: 0.5rem over a line of 1rem.
+    assert.equal(value('.m-load__still', 'margin'), '0 0 1.5rem')
+    assert.equal(value('.m-load__foot', 'margin-top'), 'var(--m-space-3)')
+    assert.equal(value('.m-load__foot', 'line-height'), '1rem')
+  })
+
+  it('U4 makes the compact switches 32 px high, 44 px for a finger, their label beside them', () => {
+    const option = '.m-toggles--compact > .m-toggles__opt'
+    assert.equal(value(option, 'min-height'), 'var(--m-control-sm)')
+    assert.equal(
+      rulesFor(option, '@media (pointer: coarse)')[0]!.declarations.get(
+        'min-height',
+      ),
+      'var(--m-target-min)',
+    )
+    assert.equal(
+      value('.m-field:has(> .m-toggles--compact)', 'flex-flow'),
+      'row wrap',
+    )
+  })
+
+  it('U5 stands beside a card’s facts from 46.5rem of page, and under them below that', () => {
+    const columns = (media: string): string | undefined =>
+      nodes
+        .find(
+          (rule) =>
+            rule.media === media && rule.selectors.includes('.m-nodes__body'),
+        )
+        ?.declarations.get('grid-template-columns')
+    assert.equal(columns(''), 'minmax(0, 1fr)')
+    assert.equal(
+      columns('@container main (min-width: 46.5rem)'),
+      'minmax(0, 1fr) minmax(20rem, 42%)',
+    )
+  })
+})

@@ -87,6 +87,8 @@ const themes = {
     'cat-4': '#4ade80',
     'cat-5': '#fbbf24',
     'cat-6': '#f472b6',
+    // Upload on the load graph: cat-2 is too near CPU's cat-1 here.
+    'load-sent': '#5eead4',
     // Glass (navigation layer only).
     'glass-rgb': '11, 15, 24',
     'glass-alpha': '0.78',
@@ -166,6 +168,7 @@ const themes = {
     'cat-4': '#059669',
     'cat-5': '#c26a05',
     'cat-6': '#db2777',
+    'load-sent': '#0891b2',
     'glass-rgb': '255, 255, 255',
     'glass-alpha': '0.78',
     'glass-bg': 'rgba(255,255,255,0.74)',
@@ -396,7 +399,7 @@ const fillPlanes = [
   'surface-overlay',
 ]
 
-function pairsFor(t) {
+function pairsFor() {
   const out = []
   const add = (fg, bg, min, why, base = 'surface') =>
     out.push({ fg, bg, min, why, base })
@@ -470,6 +473,7 @@ function pairsFor(t) {
   add('accent', 'surface', 3, 'filled button boundary', 'surface')
   for (let i = 1; i <= 6; i++)
     add(`cat-${i}`, 'surface', 3, 'chart series / platform mark')
+  add('load-sent', 'surface', 3, 'upload on the load graph')
   return out
 }
 
@@ -488,7 +492,7 @@ for (const [name, t] of variants) {
     '| Foreground | Background | Ratio | Needs | Use |',
     '| --- | --- | ---: | ---: | --- |',
   )
-  for (const { fg, bg, min, why, base: plane } of pairsFor(t)) {
+  for (const { fg, bg, min, why, base: plane } of pairsFor()) {
     // A translucent background is resolved over the plane it sits on.
     const base = solid(t[bg] ?? terminal[bg], t[plane])
     const r = ratio(solid(t[fg], base), base)
