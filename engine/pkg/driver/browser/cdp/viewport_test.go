@@ -49,6 +49,9 @@ type fakeView struct {
 	before   pageSize     // the view's size before the first of them, zero for the window's content
 	hidden   bool         // the tab is behind another, on Linux: its outer size is its window's content size
 	still    pageSize     // the size of a page that draws nothing, zero for one that draws
+	drew     int          // times that such a page still says that it drew
+	shown    bool         // and is in front from then on
+	hides    pageSize     // a page that answers whether it drew then is behind another, still at this size
 	nudged   int          // the setVisibleSize calls
 	felt     int          // those the page had no metrics against, so that it was resized
 	zoom     float64      // the browser's zoom, 0 for none
@@ -151,7 +154,15 @@ func (f *fakeView) Call(ctx context.Context, _, method string, params interface{
 			return json.Marshal(map[string]any{"result": map[string]any{"type": "object", "value": v}})
 		}
 		if strings.Contains(string(raw), "requestAnimationFrame") {
-			return answer(f.still == pageSize{})
+			if f.shown {
+				f.hidden = false
+			}
+			f.drew--
+			drew := f.still == pageSize{} || f.drew >= 0
+			if f.hides != (pageSize{}) {
+				f.hidden, f.still = true, f.hides
+			}
+			return answer(drew)
 		}
 		f.calls = append(f.calls, "read")
 		if f.coming != nil {
@@ -1236,6 +1247,66 @@ func TestFollowViewport_AHiddenPageAtItsWindowsSize(t *testing.T) {
 	d.follow(d.page, time.Second)
 	wantCalls(t, f, "")
 	wantView(t, d, 700, 420)
+}
+
+// A tab behind another that says once that it drew is not taken for held, at its
+// window's size or the one it had, also when it comes to the front meanwhile.
+func TestFollowViewport_AHiddenPageThatDrewOnce(t *testing.T) {
+	for _, size := range []pageSize{{756, 469}, {1440, 900}} {
+		for _, adopted := range []bool{false, true} {
+			for _, shown := range []bool{false, true} {
+				f := chromeWindow()
+				d := viewDriver(t, f, phone)
+				f.other(&fakeMetrics{W: 1440, H: 900})
+				if adopted {
+					d.follow(d.page, time.Second)
+				}
+				f.with(func() { f.hidden, f.still, f.drew, f.shown = true, size, 1, shown })
+				f.other(nil)
+				for range 2 {
+					d.follow(d.page, time.Second)
+					wantView(t, d, 390, 844)
+				}
+			}
+		}
+	}
+}
+
+// One that goes on drawing is held at any size, and its metrics are not taken
+// off to find out.
+func TestFollowViewport_AHeldHiddenPageThatDraws(t *testing.T) {
+	for _, size := range []pageSize{{1440, 900}, {700, 420}, {756, 700}, {756, 469}, {756, 300}} {
+		for _, moved := range []bool{false, true} {
+			f := chromeWindow()
+			d := viewDriver(t, f, phone)
+			f.with(func() { f.hidden, f.still, f.drew = true, size, 100 })
+			f.other(&fakeMetrics{W: size.w, H: size.h})
+			if moved {
+				f.with(func() { f.seen = pageSize{500, 300} })
+			}
+			d.follow(d.page, time.Second)
+			wantView(t, d, size.w, size.h)
+			wantCalls(t, f, fmt.Sprintf("set %dx%d r1 mfalse", size.w, size.h))
+		}
+	}
+}
+
+// One that drew in front and then went behind another is held as well.
+func TestFollowViewport_AHeldPageThatDrewAndHid(t *testing.T) {
+	for _, size := range []pageSize{{1440, 900}, {700, 420}, {756, 469}} {
+		for _, moved := range []bool{false, true} {
+			f := chromeWindow()
+			d := viewDriver(t, f, phone)
+			f.other(&fakeMetrics{W: size.w, H: size.h})
+			f.with(func() { f.hides = size })
+			if moved {
+				f.with(func() { f.seen = pageSize{500, 300} })
+			}
+			d.follow(d.page, time.Second)
+			wantView(t, d, size.w, size.h)
+			wantCalls(t, f, fmt.Sprintf("set %dx%d r1 mfalse", size.w, size.h))
+		}
+	}
 }
 
 // A follow that ends too early leaves what tells that the page was let go: a

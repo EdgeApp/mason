@@ -485,6 +485,7 @@ func TestMesh_RefusalsAndExitCodes(t *testing.T) {
 	// A name linked from another address by another process.
 	b := startHub(t, "hub-b", nil, withPeers(a.addr))
 	waitLinked(t, a, "hub-b")
+	waitLinked(t, b, "hub-a")
 	if e := a.mesh.checkName("hub-b", "other-instance", "10.9.9.9:7433"); e == nil || e.Code != daemon.CodeHubNameTaken {
 		t.Fatalf("linked elsewhere: %v", e)
 	}

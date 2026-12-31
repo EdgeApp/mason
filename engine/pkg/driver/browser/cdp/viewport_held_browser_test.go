@@ -252,6 +252,9 @@ func TestViewport_LetGoOfAHiddenTab(t *testing.T) {
 					wantView(t, d, 390, 844)
 				}
 				wantPNG(t, d, "390x844")
+				if t.Failed() { // whether the tab knew that it is behind another
+					t.Logf("the tab is %s, its outer size %s", pageScript(t, d, "document.visibilityState"), pageScript(t, d, "outerWidth + 'x' + outerHeight"))
+				}
 				switchTo(t, second)
 				mustOK(t, "closeTab", d.Execute(&flow.CloseTabStep{BaseStep: flow.BaseStep{StepType: flow.StepCloseTab}}))
 			})
