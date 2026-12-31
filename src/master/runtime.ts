@@ -2398,7 +2398,10 @@ export class Master {
     releases: { current: string | undefined } = {
       current: this.updates.current(),
     },
-    { brief = false }: { brief?: boolean } = {},
+    {
+      brief = false,
+      history = false,
+    }: { brief?: boolean; history?: boolean } = {},
   ): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint, releases)
@@ -2411,6 +2414,7 @@ export class Master {
     return {
       checklist,
       ...(monitor == null ? {} : { monitor }),
+      ...(history ? { history: this.nodeMonitors.history(fingerprint) } : {}),
       ...(managedBy == null ? {} : { managedBy }),
       ...(brief ? {} : this.nodeStates.details(fingerprint)),
       ...(inventory == null

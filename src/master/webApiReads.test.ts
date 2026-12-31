@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { WebSocket } from 'ws'
+import { NODE_MONITOR } from '../node/nodeMonitor.js'
 import type { RunningNode } from '../node/serve.js'
 import {
   asAccountInfo,
@@ -23,6 +24,7 @@ import {
   asSearchResults,
   asStatusInfo,
 } from '../shared/api/index.js'
+import { asNodeView } from '../shared/api/admin.js'
 import { NODE_CARDS_PATH } from '../shared/api/nodes.js'
 import type { LiveFrame } from '../shared/live.js'
 import type { Permission, Role } from '../shared/permissions.js'
@@ -38,6 +40,7 @@ import {
   type Who,
 } from '../test/readFixture.js'
 import { LiveSession, masterLiveSource } from './live.js'
+import type { LoadHistory } from './loadHistory.js'
 import { backupNotice } from './reads.js'
 import { masonfileTooLarge } from './scheduler.js'
 import { localOperator } from './roles.js'
@@ -163,8 +166,8 @@ describe('Master web API: the pages’ reads', function () {
     }
   })
 
-  it('U6 GET /api/v2/nodes?brief=1, which the Nodes page polls, leaves out the software log and the package list', async () => {
-    const { registry, nodeStates, scheduler } = master.master!
+  it('U3 U6 GET /api/v2/nodes?brief=1&history=1, which the Nodes page polls, leaves out the software log and the package list and has the last hour of load', async () => {
+    const { nodeMonitors, registry, nodeStates, scheduler } = master.master!
     const { fingerprint } = registry
       .list()
       .find((node) => node.role === 'worker')!
@@ -193,7 +196,39 @@ describe('Master web API: the pages’ reads', function () {
       const whole = await nodeAt('/api/v2/nodes')
       assert.equal(whole.reconcile.log.length, 64 * 1024)
       assert.deepEqual(whole.inventory.system.apt, apt)
+      assert.equal('history' in whole, false)
+      // A full hour, whatever its own monitor said before.
+      const { hours } = nodeMonitors as unknown as { hours: LoadHistory }
+      hours.delete(fingerprint)
+      for (let n = 29; n >= 0; n--)
+        void nodeMonitors.methods().events![NODE_MONITOR]!(
+          {
+            ageMs: n * 120_000,
+            cpuPercent: 38.123,
+            cpuPeakPercent: 61,
+            load: [1.9, 2.8, 2.4],
+            memoryUsedBytes: 1,
+            memoryTotalBytes: 3,
+            diskUsedBytes: 1,
+            diskTotalBytes: 2,
+            receivedKbps: 123_456.78,
+            sentKbps: 987_654.32,
+          },
+          link,
+        )
       const brief = await nodeAt(NODE_CARDS_PATH)
+      const size = JSON.stringify(brief).length
+      assert(size < 8 * 1024, `${size} bytes`)
+      const { history } = asNodeView(brief)
+      assert.equal(history!.length, 30)
+      assert.deepEqual(history![0]!.slice(1), [38.1, 33.3, 123456.8, 987654.3])
+      assert(Math.abs(history![0]![0] - 3480) < 60, String(history![0]))
+      delete brief.history
+      // Each part is asked for apart.
+      assert.equal('history' in (await nodeAt('/api/v2/nodes?brief=1')), false)
+      const asked = await nodeAt('/api/v2/nodes?history=1')
+      assert.equal(asked.history.length, 30)
+      assert.equal(asked.reconcile.log.length, 64 * 1024)
       const { reconcile, ...rest } = whole
       assert(reconcile != null)
       delete rest.inventory.system
@@ -201,12 +236,15 @@ describe('Master web API: the pages’ reads', function () {
       delete rest.monitor
       delete brief.monitor
       assert.deepEqual(brief, rest, 'and nothing else')
-      const size = JSON.stringify(brief).length
-      assert(size < 8 * 1024, `${size} bytes`)
       await matrix(NODE_CARDS_PATH, ['manager', 'admin'])
       const wrong = await get('/api/v2/nodes?brief=yes', as('admin'))
       assert.equal(wrong.status, 400)
       assert.equal(wrong.json.error, 'brief is 1 or absent')
+      for (const query of ['history=yes', 'history=', 'history=1&history=1']) {
+        const refused = await get(`/api/v2/nodes?brief=1&${query}`, as('admin'))
+        assert.equal(refused.status, 400, query)
+        assert.equal(refused.json.error, 'history is 1 or absent')
+      }
     } finally {
       reconciled({ inventory: stored, log: '' }, link)
     }

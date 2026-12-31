@@ -1442,8 +1442,18 @@ latest is over 5 minutes old, and on a node whose Mason does not send it. A
 node that cannot read its figures says why in its log.
 
 `GET /api/v2/nodes?brief=1` answers the same nodes without `reconcile` and
-`inventory.system`, whose log and package list can be long; the Nodes page
-reads it every 30 seconds. Any other `brief` is a 400.
+`inventory.system`, whose log and package list can be long. Any other `brief`
+is a 400.
+
+`GET /api/v2/nodes?history=1` adds each node's `history`: its readings of the
+last hour, 30 at most, oldest first, as
+`[ageSeconds, cpuPercent, memoryPercent, receivedKbps, sentKbps]`. The age is
+in whole seconds by the master's clock, the figures have one decimal, and a
+figure the reading did not have is `null`. A node that is offline keeps its
+hour, with a gap for the time away, until it is removed. The master keeps the
+hour in memory alone, so it begins again when the master restarts, and is
+`[]` before a node's first reading. Any other `history` is a 400. The Nodes
+page reads `?brief=1&history=1` every 30 seconds.
 
 `checklist` lists manual steps on the node that hold stages back. The Apple
 ID's sign-in is not among them: administrators have it as the shell status's
