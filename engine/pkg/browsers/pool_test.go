@@ -56,21 +56,19 @@ func newPool(t *testing.T, home string, counts netshape.Browsers, probe func(con
 	return p, l
 }
 
-// waitIdle waits until no probe runs.
+// waitIdle waits until every probe has ended, with what it does after the
+// pool stops counting as running: its log lines and the Changed hook.
 func waitIdle(t *testing.T, p *Pool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		p.mu.Lock()
-		running := p.running
-		p.mu.Unlock()
-		if !running {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the probe did not end")
-		}
-		time.Sleep(5 * time.Millisecond)
+	ended := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the probe did not end")
 	}
 }
 
