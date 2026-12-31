@@ -2315,7 +2315,10 @@ export class Master {
   /** A node's last inventory summary and update state, for the nodes API. */
   nodeDetails(
     fingerprint: string,
-    { brief = false }: { brief?: boolean } = {},
+    {
+      brief = false,
+      history = false,
+    }: { brief?: boolean; history?: boolean } = {},
   ): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint)
@@ -2328,6 +2331,7 @@ export class Master {
     return {
       checklist,
       ...(monitor == null ? {} : { monitor }),
+      ...(history ? { history: this.nodeMonitors.history(fingerprint) } : {}),
       ...(managedBy == null ? {} : { managedBy }),
       ...(brief ? {} : this.nodeStates.details(fingerprint)),
       ...(inventory == null

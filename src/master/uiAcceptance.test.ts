@@ -8,7 +8,7 @@
 // screenshots and logs that prove it into MASON_ARTIFACTS.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash, X509Certificate } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   appendFileSync,
   copyFileSync,
@@ -58,6 +58,31 @@ import {
 import type { FakeMonitor } from '../test/fakeMachine.js'
 import { certAuth } from '../test/ssh2ProxyClient.js'
 import { testerRig } from '../test/testerRig.js'
+import {
+  atRest,
+  browser as openBrowser,
+  collectFrames,
+  fill,
+  frameLog,
+  frameTable,
+  holds,
+  keepRecording,
+  masterSignIn,
+  movesSmoothly,
+  n14MovesSmoothly,
+  n14SampleScript,
+  origin,
+  paintedFrames,
+  pause,
+  press,
+  sampleFrames,
+  settled,
+  startFrames,
+  trust as trustNodes,
+  value,
+  type Browser,
+  type N14Frame,
+} from '../test/uiBrowser.test.js'
 import type { NodeRecord } from './nodes.js'
 import { monthStart } from './machines/spend.js'
 import { sshKeyPair } from './relay/onward.js'
@@ -69,18 +94,6 @@ import { localOperator } from './roles.js'
 type Json = any
 const sha = (data: Buffer): string =>
   createHash('sha256').update(data).digest('hex')
-const quote = (value: string): string =>
-  "'" + value.replaceAll("'", "'\\''") + "'"
-/** A certificate's public key pin, as Chrome's SPKI list takes it. */
-const spki = (cert: Buffer): string =>
-  createHash('sha256')
-    .update(
-      new X509Certificate(cert).publicKey.export({
-        type: 'spki',
-        format: 'der',
-      }),
-    )
-    .digest('base64')
 
 export const ALPHA = 'com.example.alpha'
 export const BETA = 'com.example.beta-with-a-longer-id'
@@ -199,8 +212,17 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   let identity: Awaited<ReturnType<typeof fixture>>
   const runs: Record<string, Json> = {}
   const people: Record<string, number> = {}
-  const origin = (node: RunningNode): string =>
-    node.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
+  /** Has Chrome trust the suite's master, host and identity fixture, and each given node. */
+  const trust = (...nodes: RunningNode[]): void =>
+    trustNodes(wrapper, [c.master, host, ...nodes], identity)
+  /** A page of the suite's daemon, in the Chrome that `trust` wrote. */
+  const browser = async (
+    name: string,
+    node: RunningNode,
+    windowSize: string,
+    options: { scale?: 1 | 2 } = {},
+  ): Promise<Browser> =>
+    await openBrowser({ daemon, wrapper }, name, node, windowSize, options)
   let developBuild: Promise<Json> | undefined
   /**
    * The fixture's `build` run on develop, requested with no app ID on first
@@ -425,133 +447,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     await identity?.close()
   })
 
-  /**
-   * Writes the browser wrapper: Chrome trusting the suite's master's and
-   * host's certificates, the identity fixture's, and each given node's (a
-   * case's own cluster serves its own identity certificates). Each attach
-   * starts a fresh Chrome from it, so it applies from the next one.
-   */
-  const trust = (...nodes: RunningNode[]): void => {
-    const pins = [
-      ...[c.master, host, ...nodes].map((node) =>
-        node.web!.certificate!.pin.replace(/^sha256\/\//, ''),
-      ),
-      spki(identity.certificate),
-    ].join(',')
-    const chrome = `${quote(browserBin!)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} --ignore-certificate-errors-spki-list=${quote(pins)}`
-    writeFileSync(wrapper, `#!/bin/sh\nexec ${chrome} "$@"\n`, {
-      mode: 0o700,
-    })
-    writeFileSync(
-      `${wrapper}@2x`,
-      `#!/bin/sh\nexec ${chrome} --force-device-scale-factor=2 "$@"\n`,
-      { mode: 0o700 },
-    )
-  }
-
-  /**
-   * A fresh Chrome (its own profile) at a window size, on a node's origin;
-   * at a pixel ratio of 2 with `scale: 2`, for screenshots framed like
-   * before shots taken at that ratio.
-   */
-  const browser = async (
-    name: string,
-    node: RunningNode,
-    windowSize: string,
-    { scale = 1 }: { scale?: 1 | 2 } = {},
-  ): Promise<{
-    open: (suffix: string) => Promise<void>
-    visible: (text: string) => Promise<void>
-    gone: (text: string) => Promise<void>
-    tap: (css: string) => Promise<void>
-    type: (css: string, text: string) => Promise<void>
-    script: (script: string) => Promise<unknown>
-    command: (name: string, value?: unknown) => Promise<unknown>
-    shot: (file: string) => Promise<void>
-    close: () => Promise<void>
-  }> => {
-    const base = origin(node)
-    const device = await daemon.attach({
-      device: name,
-      platform: 'web',
-      url: base,
-      extra: { browser: scale === 2 ? `${wrapper}@2x` : wrapper, windowSize },
-      artifacts: 'none',
-      commandTimeout: 30000,
-      // Mason writes reports here; the artifacts directory holds only proof.
-      outputDir: path.join(realpathSync(parent!), 'mason-output'),
-    })
-    const retry = async (step: () => Promise<unknown>): Promise<void> => {
-      try {
-        await step()
-      } catch (error) {
-        // A navigation can land mid-command; the page is asked once more.
-        if (!/navigated|execution context|find context/i.test(String(error)))
-          throw error
-        await step()
-      }
-    }
-    return {
-      open: async (suffix): Promise<void> => {
-        await device.command('openBrowser', { url: base + suffix })
-      },
-      visible: async (text): Promise<void> =>
-        await retry(
-          async () =>
-            await device.command('assertVisible', { text, timeout: 30000 }),
-        ),
-      gone: async (text): Promise<void> =>
-        await retry(
-          async () =>
-            await device.command('assertNotVisible', { text, timeout: 30000 }),
-        ),
-      tap: async (css): Promise<void> =>
-        await retry(async () => await device.command('tapOn', { css })),
-      type: async (css, text): Promise<void> => {
-        await device.command('tapOn', { css })
-        await device.command('inputText', { text })
-      },
-      script: async (script): Promise<unknown> =>
-        await device.command('evalBrowserScript', { script }),
-      command: async (command, value): Promise<unknown> =>
-        await device.command(command, value),
-      shot: async (file): Promise<void> => {
-        // Let fonts and layout settle before the capture.
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        writeFileSync(path.join(artifacts!, file), await device.screenshot())
-      },
-      close: async (): Promise<void> => {
-        // Detach only: the daemon is shared by every scenario here.
-        await daemon.detach(name).catch(() => undefined)
-      },
-    }
-  }
-  type Browser = Awaited<ReturnType<typeof browser>>
-  /** Runs a check in the page until it stops throwing, for up to 20 seconds. */
-  const settled = async (b: Browser, check: string): Promise<void> => {
-    const deadline = Date.now() + 20_000
-    for (;;) {
-      try {
-        await b.script(check)
-        return
-      } catch (error) {
-        if (Date.now() > deadline) throw error
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
-    }
-  }
-  /** The master's sign-in form, by username or email. */
-  const masterSignIn = async (
-    b: Browser,
-    identifier: string,
-    password: string,
-  ): Promise<void> => {
-    await b.open('/sign-in')
-    await b.visible('^Sign in$')
-    await b.type('#sign-in-username', identifier)
-    await b.type('#sign-in-password', password)
-    await b.tap('form[name="sign-in"] button[type="submit"]')
-  }
   /** The host's sign-in form, checked by the master over the link. */
   const hostSignIn = async (
     b: Browser,
@@ -2178,44 +2073,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  /** A value the page computes, read back through the driver as text. */
-  const value = async (b: Browser, expression: string): Promise<string> =>
-    String(
-      ((await b.script(`return String(${expression})`)) as { data?: unknown })
-        ?.data ?? '',
-    )
-
-  /** Sets a React-controlled field's value as typing would (a select's too). */
-  const fill = async (b: Browser, css: string, text: string): Promise<void> => {
-    await b.script(
-      `const e = document.querySelector(${JSON.stringify(css)}); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), 'value').set.call(e, ${JSON.stringify(text)}); e.dispatchEvent(new Event(e.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))`,
-    )
-  }
-  /** Presses the button whose words are `text` (its icon's glyph aside), inside `scope` (the page by default). */
-  const press = async (
-    b: Browser,
-    text: string,
-    scope = 'document',
-  ): Promise<void> => {
-    await b.script(
-      `const button = [...${scope === 'document' ? 'document' : `document.querySelector(${JSON.stringify(scope)})`}.querySelectorAll('button, [role=menuitem]')].find((e) => e.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim() === ${JSON.stringify(text)} && !e.disabled); if (button == null) throw new Error('No button ' + ${JSON.stringify(text)}); button.click()`,
-    )
-  }
-  /** Waits until the page's expression is true, or fails saying what did not happen. */
-  const holds = async (
-    b: Browser,
-    expression: string,
-    what: string,
-  ): Promise<void> => {
-    const deadline = Date.now() + 30_000
-    for (;;) {
-      const done = await value(b, `Boolean(${expression})`).catch(() => '')
-      if (done === 'true') return
-      if (Date.now() > deadline) throw new Error(`Timed out: ${what}`)
-      await new Promise((resolve) => setTimeout(resolve, 250))
-    }
-  }
-
   it('N2 Appearance moves Dark → Light → Match system from the account menu, applies before the first paint, and persists across reloads', async () => {
     const log = 'appearance.log'
     const b = await browser('mason-n2', c.master, '1440x900')
@@ -2657,85 +2514,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     "[...document.querySelectorAll('.m-combo__list .m-palette__group')].map((g) => g.getAttribute('aria-label') + ': ' + [...g.querySelectorAll('[role=option] .m-t-mono')].map((e) => e.textContent).join(' ')).join(' | ')"
   /** The header's Request run. */
   const HEADER_REQUEST = '.m-page__actions button[aria-haspopup="dialog"]'
-
-  /**
-   * Starts sampling `read` (a function body returning an object) on every
-   * frame for `ms`, its first frame taken before `act` (a page script) runs;
-   * each frame carries `t`, its milliseconds from the start.
-   */
-  const startFrames = async (
-    b: Browser,
-    read: string,
-    ms: number,
-    act = '',
-  ): Promise<void> => {
-    await b.script(`
-      const t0 = performance.now()
-      const state = { list: [], done: false }
-      window.masonSample = state
-      const read = () => {
-        let frame
-        try { frame = (() => { ${read} })() } catch (error) { frame = { error: String(error) } }
-        frame.t = Math.round(performance.now() - t0)
-        state.list.push(frame)
-        if (performance.now() - t0 < ${ms}) requestAnimationFrame(read)
-        else state.done = true
-      }
-      read();
-      ${act}
-    `)
-  }
-  /** The frames `startFrames` sampled, once it is done. */
-  const collectFrames = async (b: Browser): Promise<Json[]> => {
-    await holds(b, 'window.masonSample?.done === true', 'the sampled frames')
-    return JSON.parse(
-      await value(b, 'JSON.stringify(window.masonSample.list)'),
-    ) as Json[]
-  }
-  const sampleFrames = async (
-    b: Browser,
-    read: string,
-    ms: number,
-    act = '',
-  ): Promise<Json[]> => {
-    await startFrames(b, read, ms, act)
-    return await collectFrames(b)
-  }
-  /** The frames as a tab-separated table, under a heading. */
-  const frameTable = (title: string, frames: Json[]): string => {
-    const keys = [
-      ...new Set(frames.flatMap((frame) => Object.keys(frame))),
-    ].filter((key) => key !== 't')
-    return [
-      `# ${title}, ${frames.length} frames`,
-      ['t_ms', ...keys].join('\t'),
-      ...frames.map((frame) =>
-        [frame.t, ...keys.map((key) => JSON.stringify(frame[key]))].join('\t'),
-      ),
-      '',
-    ].join('\n')
-  }
-  /** A value that moves from its first to its last over several frames, never in one step. */
-  const movesSmoothly = (values: number[], what: string): void => {
-    const from = values[0]!
-    const to = values.at(-1)!
-    const low = Math.min(from, to)
-    const high = Math.max(from, to)
-    assert(high - low > 0, `${what} moves: ${from} → ${to}`)
-    const near = (high - low) * 0.02
-    const between = values.filter((v) => v > low + near && v < high - near)
-    assert(
-      between.length >= 1,
-      `${what}: ${between.length} frames between (${values.join(' ')})`,
-    )
-    const steps = values.slice(1).map((v, n) => Math.abs(v - values[n]!))
-    assert(
-      // A loaded machine draws ~10 frames a second, so a 250 ms move may
-      // show only one or two frames in between.
-      Math.max(...steps) < (high - low) * 0.95,
-      `${what} moves in one step: ${values.join(' ')}`,
-    )
-  }
 
   /**
    * Records the browser's screen while `during` runs (the driver's CDP
@@ -4765,34 +4543,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   }
 
   /**
-   * Samples every painted frame for `ms`: each named expression, a number
-   * (a height or a top in px), into `window.masonN14`.
-   */
-  const n14SampleScript = (
-    reads: Record<string, string>,
-    ms: number,
-    next = 'requestAnimationFrame(() => setTimeout(read, 0))',
-  ): string => `
-    const t0 = performance.now()
-    const state = { list: [], done: false }
-    window.masonN14 = state
-    const read = () => {
-      const frame = { t: Math.round(performance.now() - t0) }
-      ${Object.entries(reads)
-        .map(
-          ([name, expression]) =>
-            `try { frame[${JSON.stringify(name)}] = Math.round((${expression}) * 10) / 10 } catch { frame[${JSON.stringify(name)}] = -1 }`,
-        )
-        .join('\n      ')}
-      state.list.push(frame)
-      if (performance.now() - t0 < ${ms}) next()
-      else state.done = true
-    }
-    // Read after each frame is painted, once Resize's observer has run.
-    const next = () => ${next}
-    next()
-  `
-  /**
    * Presses the button named `label` with the mouse, at its centre, once it is
    * at rest: a pointer reaches it down its whole height, so nothing lies over it.
    */
@@ -4839,88 +4589,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       "document.querySelector('.m-largesheet') == null",
       'the sheet closed',
     )
-  }
-  /** Waits until each named expression has kept its value for half a second. */
-  const atRest = async (
-    b: Browser,
-    reads: Record<string, string>,
-    what: string,
-  ): Promise<void> => {
-    const read = `[${Object.values(reads)
-      .map(
-        (expression) =>
-          `(() => { try { return ${expression} } catch { return -1 } })()`,
-      )
-      .join()}].join()`
-    const deadline = Date.now() + 30_000
-    for (let was = '', since = Date.now(); Date.now() - since < 500; ) {
-      if (Date.now() > deadline) throw new Error(`Never at rest: ${what}`)
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      const now = await value(b, read)
-      if (now !== was) since = Date.now()
-      was = now
-    }
-  }
-  type N14Frame = Record<string, number>
-  /** The frames strictly between a series' first and last value: it moved over several frames, never in one. */
-  const n14MovesSmoothly = (
-    frames: N14Frame[],
-    key: string,
-  ): { from: number; to: number; between: number; largest: number } => {
-    const series = frames.map((frame) => frame[key]!)
-    const from = series[0]!
-    const to = series.at(-1)!
-    const low = Math.min(from, to)
-    const high = Math.max(from, to)
-    const between = series.filter(
-      (value) => value > low + 0.5 && value < high - 0.5,
-    ).length
-    const largest = Math.max(
-      0,
-      ...series.slice(1).map((value, n) => Math.abs(value - series[n]!)),
-    )
-    assert(high - low > 4, `${key} moves: ${from} → ${to}`)
-    // A jump leaves no frame in between at any rate; at 60 Hz a move shows two.
-    const gaps = frames
-      .slice(1)
-      .map((frame, n) => frame.t! - frames[n]!.t!)
-      .sort((a, b) => a - b)
-    const atFrameRate = gaps[Math.floor(gaps.length / 2)]! <= 34
-    assert(
-      between >= (atFrameRate ? 2 : 1),
-      `${key}: only ${between} frames in between: ${frames.map((frame) => `${frame[key]}@${frame.t}`).join(' ')}`,
-    )
-    // One step is judged only between frames sampled within two 60 Hz frames:
-    // under load one sample can span several painted frames of the move.
-    const oneFrame = Math.max(
-      0,
-      ...series
-        .slice(1)
-        .map((value, n) =>
-          frames[n + 1]!.t! - frames[n]!.t! <= 34
-            ? Math.abs(value - series[n]!)
-            : 0,
-        ),
-    )
-    assert(
-      oneFrame < (high - low) * 0.8,
-      `${key} moves in one step: ${frames.map((frame) => `${frame[key]}@${frame.t}`).join(' ')}`,
-    )
-    return { from, to, between, largest }
-  }
-  const frameLog = (
-    title: string,
-    frames: N14Frame[],
-    summary: string[],
-  ): string[] => {
-    const keys = Object.keys(frames[0]!)
-    return [
-      `# ${title}, ${frames.length} frames`,
-      keys.join('\t'),
-      ...frames.map((frame) => keys.map((key) => frame[key]).join('\t')),
-      ...summary,
-      '',
-    ]
   }
 
   /** The Labels buttons that are on in a sheet, joined: "Builder, Setup". */
@@ -5224,20 +4892,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await master.cloudAccounts.remove(localOperator, id)
     }
   })
-
-  /** The newest recording `name` (.mp4) under the daemon's output, copied to the artifacts as `file`. */
-  const keepRecording = (name: string, file: string): void => {
-    const output = path.join(realpathSync(parent!), 'mason-output')
-    const newest = readdirSync(output, { recursive: true, encoding: 'utf8' })
-      // A name recorded before gets a number: n17-pool-count-2.mp4.
-      .filter((entry) =>
-        new RegExp(`^${name}(-\\d+)?\\.mp4$`).test(path.basename(entry)),
-      )
-      .map((entry) => path.join(output, entry))
-      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
-    if (newest == null) throw new Error(`no recording ${name}.mp4`)
-    copyFileSync(newest, path.join(artifacts!, file))
-  }
 
   it('N17 a pool labelled tester on Cloud: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
     const rig = await testerRig(path.join(root, 'n17'))
@@ -7287,40 +6941,6 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await rig.close()
     }
   })
-
-  /** Waits, for a motion to end or a page to settle. */
-  const pause = async (ms = 700): Promise<void> =>
-    await new Promise((resolve) => setTimeout(resolve, ms))
-  /** Samples `reads` on every frame for `ms` while `act` runs and until `done` holds. */
-  const paintedFrames = async (
-    page: Browser,
-    what: string,
-    reads: Record<string, string>,
-    ms: number,
-    act: () => Promise<void>,
-    done: string,
-  ): Promise<N14Frame[]> => {
-    await atRest(page, reads, what)
-    // Read last among the page's size observers, just before each paint: a
-    // read after it can land between an answer drawn and its first paint.
-    await page.script(
-      n14SampleScript(
-        reads,
-        ms,
-        'requestAnimationFrame(() => { const last = new ResizeObserver(() => { last.disconnect(); read() }); last.observe(document.documentElement) })',
-      ),
-    )
-    await holds(page, 'window.masonN14.list.length >= 3', 'sampling')
-    const from = Date.now()
-    await act()
-    await holds(page, done, what)
-    assert(Date.now() - from < ms - 1_000, `${what} within the frames`)
-    for (const until = from + ms; Date.now() < until; ) await pause(250)
-    await holds(page, 'window.masonN14.done === true', `${what}: frames`)
-    return JSON.parse(
-      await value(page, 'JSON.stringify(window.masonN14.list)'),
-    ) as N14Frame[]
-  }
 
   it('N26 each node’s card ends with a line and how busy it is: a figure fades to its next, the second lines grow in with a first reading, the load takes a second line where it needs one, and every figure is whole on a phone', async () => {
     const none = { platform: 'win32' as const }

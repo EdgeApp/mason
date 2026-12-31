@@ -19,6 +19,8 @@ import {
   type Usage,
 } from '../node/nodeMonitor.js'
 import { asNodeViews, type NodeView } from '../shared/api/admin.js'
+import { NODE_CARDS_PATH } from '../shared/api/nodes.js'
+import type { LoadPoint } from '../shared/api/testMachines.js'
 import { cluster, type WorkerSpec } from '../test/cluster.js'
 import { FakeClock } from '../test/fakeClock.js'
 import { proofLog } from '../test/proofLog.js'
@@ -141,6 +143,50 @@ describe('The master’s readings of its nodes', () => {
       bench.events.emit(event, NODE)
       assert.equal(bench.monitors.view(NODE), undefined, event)
     }
+  })
+
+  it('U2 keeps an hour of a node’s accepted readings through a dropped link, until it is removed', () => {
+    const bench = new Bench()
+    assert.deepEqual(bench.monitors.history(NODE), [])
+    bench.send({ ...FIGURES, ageMs: 0 })
+    bench.now += 120_000
+    // Refused: a wrong field, and another link.
+    bench.send({ ...FIGURES, ageMs: 0, cpuPercent: 101 })
+    bench.send({ ...FIGURES, ageMs: 0 }, linkOf(NODE))
+    assert.deepEqual(bench.monitors.history(NODE), [[120, 12.5, 62.5, 1.5, 0]])
+    bench.send({ ...FIGURES, ageMs: 0, cpuPercent: 50 })
+    const hour = [
+      [120, 12.5, 62.5, 1.5, 0],
+      [0, 50, 62.5, 1.5, 0],
+    ]
+    assert.deepEqual(bench.monitors.history(NODE), hour)
+    bench.events.emit('disconnected', NODE)
+    assert.equal(bench.monitors.view(NODE), undefined)
+    assert.deepEqual(bench.monitors.history(NODE), hour)
+    // Sent again on the next link: the same reading, not another.
+    bench.now += 10_000
+    bench.send({ ...FIGURES, ageMs: 10_000, cpuPercent: 50 })
+    assert.deepEqual(
+      bench.monitors.history(NODE).map(([age]) => age),
+      [130, 10],
+    )
+    bench.events.emit('removed', 'mldsa65:other')
+    assert.equal(bench.monitors.history(NODE).length, 2)
+    bench.events.emit('removed', NODE)
+    assert.deepEqual(bench.monitors.history(NODE), [])
+  })
+
+  it('U3 keeps the master’s own reading and hour, checked as a node’s, apart from its nodes’', () => {
+    const { monitors, ...bench } = new Bench()
+    assert.equal(monitors.own(), undefined)
+    assert.deepEqual(monitors.ownHistory(), [])
+    monitors.setOwn({ ...FIGURES, ageMs: 0 })
+    monitors.setOwn({ ...FIGURES, ageMs: 0, cpuPercent: 101 })
+    monitors.setOwn({ ...FIGURES, ageMs: 0, load: [1] })
+    assert.deepEqual(monitors.own(), { ...FIGURES, at: bench.now })
+    assert.deepEqual(monitors.ownHistory(), [[0, 12.5, 62.5, 1.5, 0]])
+    assert.equal(monitors.view(NODE), undefined)
+    assert.deepEqual(monitors.history(NODE), [])
   })
 
   /** A registry, and a node's monitor that links to it in process. */
@@ -323,6 +369,13 @@ describe('Nodes that say how busy they are', function () {
         assert.equal(nodes.get('worker-old')!.monitor, undefined)
       }
       older(first)
+      // A master with a worker has its own figures beside its worker's card.
+      assert.deepEqual(
+        { ...c.master.master!.nodeMonitors.own(), at: 0 },
+        { ...first.get('master-worker')!.monitor, at: 0 },
+      )
+      assert.equal(c.master.master!.nodeMonitors.ownHistory().length, 1)
+      assert.equal(c.master.master!.nodeMonitors.history(own).length, 1)
 
       const fingerprint = c.fingerprint('worker-1')
       await c.stopWorker('worker-1')
@@ -365,6 +418,157 @@ describe('Nodes that say how busy they are', function () {
         assert(again.get('master-worker')!.monitor!.at > restarted)
         older(again)
       }
+    } finally {
+      await c.close()
+    }
+  })
+
+  it('E1 an hour of every machine’s load grows by a point a reading, stays through a dropped link and begins again with the master', async () => {
+    let now = Date.now()
+    /** The figures only these readings have: a size no other number of the master's is. */
+    const TOTAL = 987_654_321_013
+    /** What this computer's CPU has done; each node reads it the same. */
+    const settings = (): NodeMonitorSettings => ({
+      lookMs: 100,
+      readMs: 100,
+      reader: {
+        cpu: async (): Promise<CpuCounters> => ({ cores: 4, busySeconds: 9 }),
+        usage: async (): Promise<Usage> => ({
+          load: [1, 2, 3],
+          memoryUsedBytes: TOTAL / 4,
+          memoryTotalBytes: TOTAL,
+          diskUsedBytes: 1,
+          diskTotalBytes: 2,
+          cards: new Map([['eth0', { receivedBytes: 7, sentBytes: 7 }]]),
+        }),
+      },
+    })
+    const spec: WorkerSpec = { name: 'granite', monitor: settings() }
+    const c = await cluster(scratch(), {
+      master: { monitor: settings() },
+      masterOptions: { now: (): number => now },
+      workers: [spec],
+    })
+    try {
+      await c.startHost('builds', { monitor: settings() })
+      const names = ['granite', 'builds']
+      const monitors = (): NodeMonitors => c.master.master!.nodeMonitors
+      /** Every machine's hour: the nodes' by the API, the master's own by its call. */
+      const read = async (note: string): Promise<Map<string, LoadPoint[]>> => {
+        const reply = await c.api('GET', NODE_CARDS_PATH)
+        assert.equal(reply.status, 200, reply.text)
+        const nodes = asNodeViews(reply.json)
+        proofLog(
+          `curl -sS -H "Authorization: Bearer $KEY" "$MASON${NODE_CARDS_PATH}" | jq -c '.[] | {name, connected, history}'  # ${note}`,
+          nodes
+            .map(({ name, connected, history }) =>
+              JSON.stringify({ name, connected, history }),
+            )
+            .join('\n'),
+        )
+        const own = monitors().ownHistory()
+        proofLog(
+          `master.nodeMonitors.ownHistory()  # in the test's process: the master has no worker; ${note}`,
+          JSON.stringify(own),
+        )
+        return new Map([
+          ...nodes.map(({ name, history }): [string, LoadPoint[]] => [
+            name,
+            history!,
+          ]),
+          ['master', own],
+        ])
+      }
+      /** Moves the master's clock on, until each of these has read again. */
+      const step = async (linked: string[]): Promise<void> => {
+        now += 120_000
+        const fresh = (points: LoadPoint[]): boolean => points.at(-1)?.[0] === 0
+        for (const name of linked)
+          await c.until(
+            () => fresh(monitors().history(c.fingerprint(name))),
+            10_000,
+            `${name}'s next reading`,
+          )
+        await c.until(
+          () => fresh(monitors().ownHistory()),
+          10_000,
+          'the master’s next reading',
+        )
+      }
+      const ages = (points: LoadPoint[] | undefined): number[] =>
+        points!.map(([age]) => age)
+
+      await step(names)
+      await step(names)
+      const before = await read('all linked')
+      await step(names)
+      const grown = await read('2 minutes later')
+      for (const name of [...names, 'master']) {
+        assert.equal(grown.get(name)!.length, before.get(name)!.length + 1)
+        assert.deepEqual(ages(grown.get(name)).slice(-3), [240, 120, 0], name)
+        assert.deepEqual(grown.get(name)!.at(-1)!.slice(1), [0, 25, 0, 0], name)
+      }
+
+      const fingerprint = c.fingerprint('granite')
+      await c.stopWorker('granite')
+      await c.until(
+        () => c.master.master!.registry.link(fingerprint) == null,
+        10_000,
+        'the worker to go',
+      )
+      await step(['builds'])
+      await step(['builds'])
+      const stopped = await read('granite stopped, 4 minutes later')
+      assert.equal(monitors().view(fingerprint), undefined)
+      assert.deepEqual(
+        ages(stopped.get('granite')),
+        ages(grown.get('granite')).map((age) => age + 240),
+      )
+      await c.startWorker(spec)
+      await step(names)
+      const back = await read('granite started again, 2 minutes later')
+      assert.deepEqual(
+        ages(back.get('granite')).slice(0, grown.get('granite')!.length),
+        ages(grown.get('granite')).map((age) => age + 360),
+      )
+      assert.equal(back.get('granite')!.at(-1)![0], 0)
+      assert(back.get('builds')!.length > back.get('granite')!.length)
+
+      // Nothing of a reading is in any table.
+      const { db } = c.master.master!.database
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all()
+        .map(({ name }) => String(name))
+      assert(tables.includes('nodes'))
+      for (const table of tables)
+        assert.equal(
+          JSON.stringify(
+            db.prepare(`SELECT * FROM "${table}"`).all(),
+            (_key, value: unknown) =>
+              typeof value === 'bigint' || value instanceof Uint8Array
+                ? String(value)
+                : value,
+          ).includes(String(TOTAL)),
+          false,
+          table,
+        )
+
+      await c.restartMaster()
+      for (const name of names)
+        await c.until(
+          () => monitors().history(c.fingerprint(name)).length > 0,
+          20_000,
+          `${name} after the restart`,
+        )
+      await c.until(
+        () => monitors().ownHistory().length > 0,
+        10_000,
+        'the master after the restart',
+      )
+      const again = await read('the master restarted')
+      for (const name of [...names, 'master'])
+        assert.deepEqual(ages(again.get(name)), [0], name)
     } finally {
       await c.close()
     }

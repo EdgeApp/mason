@@ -753,6 +753,36 @@ describe('Test machine monitors', function () {
       none()
     })
 
+    it('U2 has its last hour: a point a reading, none twice, and none from before a hold or once destroyed', async () => {
+      const r = rig()
+      const { id, monitor } = await r.vm()
+      monitor.version = MONITOR_VERSION
+      assert.deepEqual(r.monitors.history(id), [])
+      await r.pass()
+      monitor.reading.sentBytes += 30_000
+      await r.pass(2 * MINUTE)
+      const hour = [
+        [120, null, 15, null, null],
+        [0, 0, 15, 0, 2],
+      ]
+      assert.deepEqual(r.monitors.history(id), hour)
+      // The monitor has written no other since.
+      monitor.stoppedAt = monitor.uptime()
+      await r.pass(20_000)
+      assert.deepEqual(
+        r.monitors.history(id).map(([age]) => age),
+        [140, 20],
+      )
+      monitor.stoppedAt = undefined
+      r.machines.hold(id, 'restoring')
+      assert.deepEqual(r.monitors.history(id), [])
+      await r.machines.resume(id, 'ready', { waitSsh: true })
+      await r.pass(2 * MINUTE)
+      assert.deepEqual(r.monitors.history(id), [[0, null, 15, null, null]])
+      await r.machines.destroy(r.owner.actor, id)
+      assert.deepEqual(r.monitors.history(id), [])
+    })
+
     it('says when the VM wrote the reading, not when it was fetched', async () => {
       const r = rig()
       const { id, monitor } = await r.vm()

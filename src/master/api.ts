@@ -81,10 +81,10 @@ export interface ApiContext {
   credentials?: Credentials
   settings: Settings
   registry: NodeRegistry
-  /** What the master knows about a node beyond its record: inventory and update state; `brief` without its software's log and package list. */
+  /** What the master knows about a node beyond its record: inventory and update state; `brief` without its software's log and package list, `history` with its last hour of load. */
   nodeDetails?: (
     fingerprint: string,
-    options: { brief: boolean },
+    options: { brief: boolean; history: boolean },
   ) => Record<string, unknown>
   /** Who removes a node, when not a person. */
   nodeManager?: (fingerprint: string) => NodeManager | undefined
@@ -96,7 +96,7 @@ export interface ApiContext {
    */
   relayReaches?: (actor: Actor, machine: string) => boolean
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
-  nodes?: (options: { brief: boolean }) => unknown[]
+  nodes?: (options: { brief: boolean; history: boolean }) => unknown[]
   /** The UDM conditioners: `masonudm1:` keys pair here, and `/api/v2/conditioners`. */
   conditioners?: ConditionerRegistry
   /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
@@ -509,10 +509,13 @@ export function masterApi(context: ApiContext): Router {
     '/api/v2/nodes',
     json((req, res) => {
       allow(actorOf(res), 'nodes.read')
-      const { brief: asked } = req.query
-      if (asked != null && asked !== '1')
-        throw new Error('brief is 1 or absent')
-      const options = { brief: asked === '1' }
+      const asked = (name: 'brief' | 'history'): boolean => {
+        const value = req.query[name]
+        if (value != null && value !== '1')
+          throw new Error(`${name} is 1 or absent`)
+        return value === '1'
+      }
+      const options = { brief: asked('brief'), history: asked('history') }
       return (
         context.nodes?.(options) ??
         context.registry.list().map((node) => ({
