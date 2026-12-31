@@ -579,9 +579,12 @@ describe('VM hosts’ public addresses (HostAddresses)', () => {
     const insert = real(
       "INSERT INTO host_address_leases(host,ip,holder_kind,holder,held_at,released_at,release_via) VALUES(?,?,'test',?,1,?,'destroy')",
     )
+    // In one transaction: a thousand of their own take seconds on a slow disk.
+    db.exec('BEGIN')
     for (let i = 0; i < 1000; i++)
       insert.run(VMH4, ADDRESSES[i % 3]!.ip, `tm-${i}`, 1000 + i)
-      // Three open test leases, on another host.
+    db.exec('COMMIT')
+    // Three open test leases, on another host.
     ;['tm-a', 'tm-b', 'tm-c'].forEach((id, i) =>
       real(
         "INSERT INTO host_address_leases(host,ip,holder_kind,holder,held_at) VALUES('fp-other',?,'test',?,1)",

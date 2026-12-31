@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 62
+export const MASTER_SCHEMA = 63
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1156,6 +1156,29 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       db.exec(
         'ALTER TABLE test_machines ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1',
       )
+  },
+  // 63: the browsers that get the master's notices as pop-ups, by the
+  // SHA-256 of their endpoint, and what each was sent. A delivery outlives
+  // its subscription, so a browser that comes back is sent nothing twice; a `gone` one says
+  // that the push service has dropped that endpoint.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      session TEXT NOT NULL,
+      endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+      created_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS push_subscriptions_account ON push_subscriptions(account_id);
+    CREATE TABLE IF NOT EXISTS push_deliveries (
+      subscription TEXT NOT NULL, notice TEXT NOT NULL, occasion TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('due','sending','sent','unknown','failed','gone','passed')),
+      message TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+      due_at INTEGER, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+      PRIMARY KEY(subscription, notice, occasion)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS push_deliveries_due ON push_deliveries(due_at) WHERE state='due';`)
   },
 ]
 

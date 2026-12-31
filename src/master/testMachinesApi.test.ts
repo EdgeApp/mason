@@ -1091,7 +1091,7 @@ describe('The test-machine routes', function () {
       assert.equal(refused.status, 409)
       assert.equal(
         refused.json.error,
-        'The monthly cloud budget of $0 is spent',
+        'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
       )
     } finally {
       await master.settings.set(localOperator, 'cloud', {
@@ -1121,7 +1121,7 @@ describe('The test-machine routes', function () {
     }
   })
 
-  it('answers one instance-wide snapshots line in every spend answer, beside unchanged rows and total', async () => {
+  it('answers one instance-wide snapshots line in every spend answer, its dollars also in the rows of whoever may see them', async () => {
     const master = c.master.master!
     const db = master.database.db
     const now = master.database.now()
@@ -1169,13 +1169,17 @@ describe('The test-machine routes', function () {
       const line = answers[0]!.snapshots
       assert.equal(line.count, 2)
       assert(line.dollars > 0)
-      for (const answer of answers) {
+      for (const [index, answer] of answers.entries()) {
+        // An administrator's rows, the last two, hold the snapshots too.
+        const admin = index >= 4
+        assert.equal(answer.snapshots.included, admin ? true : undefined)
+        assert.equal(answer.total >= line.dollars, admin)
         // The same line for each caller; storage accrues by the
         // millisecond between the answers, so the dollars may differ in
         // their last place.
         assert.equal(answer.snapshots.count, line.count)
         assert(Math.abs(answer.snapshots.dollars - line.dollars) < 1e-5)
-        // The rows are the machines', and the total is theirs alone.
+        // Whoever took them is named, never the instance.
         assert(answer.rows.every((row) => row.key !== 'instance'))
         assert(
           Math.abs(
@@ -1188,11 +1192,184 @@ describe('The test-machine routes', function () {
       const other = asTestMachineSpend(
         (await api('GET', '/api/v2/test-machines/spend?month=2020-01')).json,
       )
-      assert.deepEqual(other.snapshots, { count: 0, dollars: 0 })
+      assert.deepEqual(other.snapshots, {
+        count: 0,
+        dollars: 0,
+        included: undefined,
+      })
     } finally {
       db.prepare(
         "DELETE FROM test_snapshots WHERE id IN ('ts-spendaaaaa','ts-spendbbbbb')",
       ).run()
+    }
+  })
+
+  /** A finished machine of November 2020, which nothing else here was made in. */
+  const past = Date.UTC(2020, 10, 1)
+  const pastMachine = (id: string, owner: string, labels: string[]): void => {
+    c.master
+      .master!.database.db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+         VALUES(?,?,'p',?,'{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s',1,1,1,1,'{}','inbound','k','k','destroyed',?,?,?)`,
+      )
+      .run(
+        id,
+        owner,
+        JSON.stringify(labels),
+        past,
+        past,
+        // Each an hour longer than the one before.
+        past + Number(id.replace(/^\D+/, '')) * 3_600_000,
+      )
+  }
+  const pastSpend = async (
+    query: string,
+  ): Promise<{ status: number; json: Json }> =>
+    await api(
+      'GET',
+      `/api/v2/test-machines/spend?month=2020-11${query}`,
+      undefined,
+      keys.admin,
+    )
+  const clearPast = (): void => {
+    const { db } = c.master.master!.database
+    db.prepare("DELETE FROM test_machines WHERE id LIKE 'tm-past%'").run()
+    db.prepare("DELETE FROM test_snapshots WHERE id LIKE 'ts-past%'").run()
+  }
+
+  it('U8 answers by key, label and project, the largest rows of a limit with the rest summed, and 400 for anything else', async () => {
+    try {
+      for (let i = 1; i <= 12; i++)
+        pastMachine(`tm-past${i}`, 'key:k1', [`l${i}`])
+      const short = await pastSpend('&by=label&limit=8')
+      const answer = asTestMachineSpend(short.json)
+      assert.deepEqual(
+        answer.rows.map((row) => [row.label, row.dollars]),
+        [12, 11, 10, 9, 8, 7, 6, 5].map((n) => [`l${n}`, n]),
+      )
+      assert.deepEqual(answer.more, { count: 4, dollars: 10 })
+      assert.equal(answer.total, 78)
+      const every = asTestMachineSpend((await pastSpend('&by=label')).json)
+      assert.equal(every.rows.length, 12)
+      assert.equal(every.more, undefined)
+      const { rows } = asTestMachineSpend((await pastSpend('&by=project')).json)
+      assert.deepEqual(
+        rows.map((row) => [row.project, row.machines, row.dollars]),
+        [['none', 12, 78]],
+      )
+      // By key is the default, and names who the key is.
+      const [byKey] = asTestMachineSpend((await pastSpend('')).json).rows
+      assert.deepEqual([byKey!.key, byKey!.name], ['key:k1', 'key k1'])
+      for (const [query, error] of [
+        ['&by=team', 'by is key, label or project'],
+        ['&limit=0', 'limit is a positive whole number'],
+        ['&limit=x', 'limit is a positive whole number'],
+      ]) {
+        const refused = await pastSpend(query!)
+        assert.equal(refused.status, 400, query)
+        assert.equal(refused.json.error, error)
+      }
+    } finally {
+      clearPast()
+    }
+  })
+
+  it('U8 runs each source’s statements once however many machines there are; the budget’s own reads ask for no caller', async () => {
+    const master = c.master.master!
+    const { db } = master.database
+    const prepare = db.prepare.bind(db)
+    /** The statements about spend that `run` prepares, on one line each. */
+    const during = async (run: () => Promise<unknown>): Promise<string[]> => {
+      const seen: string[] = []
+      db.prepare = ((sql: string) => {
+        seen.push(sql.replace(/\s+/g, ' '))
+        return prepare(sql)
+      }) as typeof db.prepare
+      try {
+        await run()
+      } finally {
+        db.prepare = prepare
+      }
+      return seen.filter((sql) =>
+        /^SELECT (?!1 ).*FROM (test_machines WHERE created_at<|\(?SELECT .*test_snapshot|test_snapshot|test_storage WHERE bytes>0 AND created_at<|cloud_(machines|snapshots) .*created_at<|device_farm_sessions)/.test(
+          sql,
+        ),
+      )
+    }
+    try {
+      pastMachine('tm-past1', 'key:k1', ['l'])
+      const one: string[][] = []
+      for (const by of ['key', 'label', 'project'])
+        one.push(await during(async () => await pastSpend(`&by=${by}`)))
+      for (let i = 2; i <= 40; i++) pastMachine(`tm-past${i}`, 'key:k1', ['l'])
+      for (const [index, by] of ['key', 'label', 'project'].entries()) {
+        const many = await during(async () => await pastSpend(`&by=${by}`))
+        assert.deepEqual(many, one[index], by)
+        assert.equal(
+          many.filter((sql) => /LEFT JOIN test_machines m/.test(sql)).length,
+          2,
+        )
+        assert.equal(
+          many.filter((sql) => /JOIN job_stages/.test(sql)).length,
+          by === 'project' ? 1 : 0,
+        )
+      }
+      // The pools' stages are read for nobody else.
+      const own = await during(
+        async () => await api('GET', '/api/v2/test-machines/spend?by=project'),
+      )
+      assert(own.length > 0)
+      assert(own.every((sql) => !/job_stages/.test(sql)))
+      const budget = [
+        'SELECT pool,account,size,browsers,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+        'SELECT s.pool,s.account,s.size_gb,s.created_at,s.deleted_at,m.browsers FROM cloud_snapshots s LEFT JOIN cloud_machines m ON m.id=s.source_machine WHERE s.created_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?)',
+        'SELECT id,owner,project,provider,account,price_hourly,created_at,destroyed_at FROM test_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+        "SELECT id,provider,account,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?) AND (account IS NULL OR account NOT LIKE 'host:%')",
+        "SELECT s.id, s.provider, s.account, t.region, s.size_gb, t.ended_at, s.deleted_at FROM test_snapshot_transfers t JOIN test_snapshots s ON s.id=t.snapshot WHERE t.state='done' AND t.ended_at IS NOT NULL AND s.size_gb IS NOT NULL AND t.ended_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?) ORDER BY t.id",
+        'SELECT * FROM device_farm_sessions WHERE started_at>=? AND started_at<? ORDER BY started_at, ref',
+        'SELECT name,account,owner,bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?) ORDER BY name',
+      ]
+      assert.deepEqual(
+        await during(async () => await master.cloudSpend.spent()),
+        budget,
+      )
+      assert.deepEqual(
+        await during(async () =>
+          (
+            await master.cloudSpend.checkBudget(1e9, 'testMachines', 0)
+          ).release(),
+        ),
+        budget,
+      )
+    } finally {
+      clearPast()
+    }
+  })
+
+  it('U8 leaves the budget route’s split by account as it was: a snapshot is still under VM snapshots', async () => {
+    const { db } = c.master.master!.database
+    const now = c.master.master!.database.now()
+    const from = Math.max(now - 3_600_000, monthStart(now))
+    db.prepare(
+      `INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at)
+       VALUES('ts-past1','past','tm-gone','key:k1','digitalocean','do','p','ubuntu','24.04','x64','s','nyc3',5000,'live','available',?,?,?)`,
+    ).run(from, from, now + 3_600_000)
+    try {
+      const reply = await api(
+        'GET',
+        '/api/v2/cloud/budget',
+        undefined,
+        keys.admin,
+      )
+      assert.equal(reply.status, 200, reply.text)
+      const { categories } = reply.json.byAccount.do
+      assert.deepEqual(Object.keys(categories), ['testMachines'])
+      assert.deepEqual(
+        categories.testMachines.items.map((item: Json) => item.name),
+        ['VM snapshots'],
+      )
+    } finally {
+      clearPast()
     }
   })
 
@@ -1204,7 +1381,14 @@ describe('The test-machine routes', function () {
       logs: (
         await api('GET', `/api/v2/test-machines/${made.json.id}/logs?after=0`)
       ).json,
-      spend: (await api('GET', '/api/v2/test-machines/spend?by=key')).json,
+      spend: (
+        await api(
+          'GET',
+          '/api/v2/test-machines/spend?by=key',
+          undefined,
+          keys.admin,
+        )
+      ).json,
     }
     const fixture = recorded as unknown as Record<string, Exchange> & {
       logsSequence: Record<string, Exchange[]>
@@ -1288,11 +1472,15 @@ describe('The test-machine routes', function () {
     )
     for (const sequence of Object.values(fixture.logsSequence))
       for (const exchange of sequence) asTestMachineLogs(exchange.answer)
-    for (const name of ['spend', 'spendProject']) {
+    for (const name of ['spend', 'spendLabel', 'spendProject']) {
       asTestMachineSpend(fixture[name]!.answer)
       assert.deepEqual(
         Object.keys(fixture[name]!.answer).sort(),
-        Object.keys(live.spend).sort(),
+        // The label answer could not read two of the kinds.
+        [
+          ...Object.keys(live.spend),
+          ...(name === 'spendLabel' ? ['unread'] : []),
+        ].sort(),
       )
     }
     assert.equal(fixture.create!.status, 201)

@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { absoluteTime } from '../../../../shared/format.js'
 import { recording, sent, text } from '../../../test/projects.js'
 import {
   DAY,
-  never,
   NOW,
-  openPeople,
   PEOPLE,
+  accountFixture,
+  never,
+  openAccount,
+  openPeople,
   peopleFixture,
   person,
 } from '../../../test/people.js'
 import { until } from '../../../test/render.js'
+import { triggerResize } from '../../../test/setup.js'
+import { PICTURE_ROWS } from '../../../ui/Grow.js'
 import { COPY_NOW, inviteText } from './InviteSheet.js'
 import { matches } from './People.js'
 
@@ -50,6 +54,28 @@ const addEmail = async (email: string): Promise<HTMLElement> => {
   fireEvent.click(within(sheet).getByRole('button', { name: 'Add' }))
   return sheet
 }
+
+/** Each cell's Reveal in a row. */
+const revealsOf = (tr: Element): HTMLElement[] => [
+  ...tr.querySelectorAll<HTMLElement>(':scope > td > .m-grow'),
+]
+
+/** Gives a row the time its close takes in a browser: jsdom loads no styles. */
+const eases = (tr: Element): void => {
+  for (const reveal of revealsOf(tr)) reveal.style.transitionDuration = '220ms'
+}
+
+/** Ends a row's close. */
+const settles = (tr: Element): void => {
+  for (const reveal of revealsOf(tr))
+    fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
+}
+
+/** The people in the table, those leaving it included. */
+const listed = (): string[] =>
+  [...document.querySelectorAll<HTMLElement>('tr[data-person]')].map(
+    (tr) => `${tr.dataset.person}${tr.dataset.open == null ? ' closed' : ''}`,
+  )
 
 const linesOf = (alert: HTMLElement): string[] =>
   [...alert.querySelectorAll('.m-people__change')].map(text)
@@ -172,6 +198,153 @@ describe('People', () => {
     )
   })
 
+  /** Gives a swapped-out picture the time its fade takes in a browser. */
+  const fades = (): HTMLStyleElement => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    return style
+  }
+  const pictures = (): HTMLElement[] => [
+    ...document.querySelectorAll<HTMLElement>(
+      '.m-people__card > .m-resize > [data-ghost]',
+    ),
+  ]
+  const group = (): HTMLElement =>
+    document.querySelector<HTMLElement>(
+      '.m-people__card > .m-resize > .m-swap:not([data-ghost])',
+    )!
+  /** The people in the list itself, not in a picture of it. */
+  const drawn = (): string[] =>
+    [...group().querySelectorAll<HTMLElement>('tr[data-person]')].map(
+      (tr) => `${tr.dataset.person}${tr.dataset.open == null ? ' closed' : ''}`,
+    )
+
+  it('U17 changes the list as one for a role or a search: a picture of the old fades, no row moves, and the focus stays in the search', async () => {
+    const style = fades()
+    try {
+      openPeople()
+      await table()
+      // The first draw is whole: nothing grows in.
+      assert.deepEqual(listed(), ['1', '2', '3', '4'])
+      act(() => triggerResize(group(), 400))
+      assert.equal(pictures().length, 0)
+      const body = (): HTMLElement => group().querySelector('tbody')!
+      const pills = screen.getByRole('group', { name: 'Role' })
+      const pick = (role: RegExp): void => {
+        fireEvent.click(within(pills).getByRole('button', { name: role }))
+      }
+      const search = screen.getByRole('searchbox', { name: 'Find a person' })
+      const ada = row(2)
+      for (const id of [1, 2, 3, 4]) eases(row(id))
+      pick(/^Developers/)
+      assert.deepEqual(drawn(), ['2'])
+      assert.equal(row(2), ada, 'the row that stays is the same')
+      assert(body().hasAttribute('data-whole'))
+      const [picture] = pictures()
+      assert.equal(picture!.querySelectorAll('tr[data-person]').length, 4)
+      assert(picture!.inert)
+      fireEvent.animationEnd(picture!)
+      assert.equal(pictures().length, 0)
+      pick(/^Everyone/)
+      // Back at once, open.
+      assert.deepEqual(drawn(), ['1', '2', '3', '4'])
+      for (const ghost of pictures()) fireEvent.animationEnd(ghost)
+
+      search.focus()
+      type(search, 'a')
+      // Everybody has an a, but for Olive Old.
+      assert.deepEqual(drawn(), ['1', '2', '3'])
+      assert.equal(pictures().length, 1)
+      fireEvent.animationEnd(pictures()[0]!)
+      // A key that takes nobody away changes nothing.
+      const redrawn = group().dataset.redrawn
+      type(search, 'a ')
+      assert.equal(pictures().length, 0)
+      assert.equal(group().dataset.redrawn, redrawn)
+      type(search, 'nobody')
+      await screen.findByRole('heading', { name: 'Nothing matches.' })
+      assert.equal(pictures().length, 1)
+      type(search, '')
+      assert.deepEqual(drawn(), ['1', '2', '3', '4'])
+      assert.equal(document.activeElement, search)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('U17 pictures a long list by its first rows, and draws no row again that a key leaves as it is', async () => {
+    const style = fades()
+    try {
+      openPeople('admin', {
+        [PEOPLE]: [
+          ...peopleFixture(),
+          ...Array.from({ length: 56 }, (_, n) =>
+            person(n + 5, `Tester ${n + 5}`),
+          ),
+        ],
+      })
+      await table()
+      act(() => triggerResize(group(), 4000))
+      /** What React last drew an element with: another object each time it draws it. */
+      const drawnWith = (id: number): unknown => {
+        const tr = row(id)
+        const key = Object.keys(tr).find((name) =>
+          name.startsWith('__reactProps$'),
+        )!
+        return (tr as unknown as Record<string, unknown>)[key]
+      }
+      const search = screen.getByRole('searchbox', { name: 'Find a person' })
+      const before = [1, 5, 60].map(drawnWith)
+      assert(before.every((props) => props != null))
+      type(search, 't')
+      type(search, 'te')
+      const [one, five, last] = [1, 5, 60].map(drawnWith)
+      assert.equal(one, before[0])
+      assert.equal(five, before[1])
+      assert.equal(last, before[2])
+      type(search, 'tester 1')
+      assert.equal(row(12), group().querySelector('tr[data-person="12"]'))
+      assert(pictures().length > 0)
+      for (const picture of pictures())
+        assert.equal(
+          picture.querySelectorAll('tbody > tr').length,
+          PICTURE_ROWS,
+        )
+      type(search, '')
+
+      // The edit block: the others are drawn once as it opens, for their
+      // buttons, and not for the block's frame or a key typed in it.
+      const form = await edit('Sam Rivera')
+      const waiting = [1, 5, 60].map(drawnWith)
+      type(within(form).getByLabelText('Full name'), 'Sam Renamed')
+      type(within(form).getByLabelText('Full name'), 'Sam Renamed again')
+      assert([1, 5, 60].every((id, n) => drawnWith(id) === waiting[n]))
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('U17 collapses the row of a person removed and grows in the row of one added', async () => {
+    const app = openPeople('admin', {
+      [`DELETE ${PEOPLE}/3`]: { status: 200, body: null },
+    })
+    await table()
+    eases(row(3))
+    const [paul, ada, , olive] = peopleFixture()
+    app.node.set(PEOPLE, [paul!, ada!, olive!, person(5, 'Nia Newcomer')])
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Sam Rivera' }))
+    fireEvent.click(
+      within(
+        await screen.findByRole('alertdialog', { name: 'Remove Sam Rivera?' }),
+      ).getByRole('button', { name: 'Remove' }),
+    )
+    await until(() => listed().join() === '1,2,3 closed,4,5', 'both under way')
+    settles(row(3))
+    await until(() => listed().join() === '1,2,4,5', 'the row gone')
+  })
+
   it('matches a person by name, username or address, ignoring case', () => {
     const sam = peopleFixture()[2]!
     assert.equal(matches(sam, ''), true)
@@ -184,6 +357,108 @@ describe('People', () => {
 })
 
 describe('People’s edit block', () => {
+  /** Each editor of a person's addresses, opened: Paul's own, one confirmed and one not. */
+  const EDITORS = {
+    People: async (): Promise<HTMLElement> => {
+      const [paul, ...rest] = peopleFixture()
+      openPeople('admin', {
+        [PEOPLE]: [{ ...paul!, emails: accountFixture().emails }, ...rest],
+      })
+      return await edit('Paul Puey')
+    },
+    'Your account': async (): Promise<HTMLElement> => {
+      openAccount()
+      return (await screen.findByLabelText('Full name')).closest('form')!
+    },
+  }
+  for (const [name, open] of Object.entries(EDITORS))
+    it(`U17 grows an added address in and collapses one taken away, on ${name}`, async () => {
+      const form = await open()
+      const line = (email: string): HTMLElement | null =>
+        form.querySelector(`li[data-email="${email}"]`)
+      const reveal = (email: string): HTMLElement =>
+        line(email)!.querySelector('.m-grow')!
+      const press = (label: string): void => {
+        const pressed = within(form).getByRole('button', { name: label })
+        pressed.focus()
+        fireEvent.click(pressed)
+      }
+      const NEW = 'new@example.test'
+      await addEmail(NEW)
+      // Mounted closed, open from the next frame.
+      assert.equal(reveal(NEW).dataset.open, undefined)
+      await until(() => reveal(NEW).dataset.open != null, 'it opens')
+      // The row is laid out inside its Reveal, whose li holds nothing else.
+      assert.equal(line(NEW)!.childElementCount, 1)
+      assert(reveal(NEW).querySelector('.m-people__line > .m-resize') != null)
+      reveal(NEW).style.transitionDuration = '220ms'
+      press(`Remove ${NEW}`)
+      assert.equal(reveal(NEW).dataset.leaving, '')
+      within(line(NEW)!).getByText(NEW)
+      fireEvent.transitionEnd(reveal(NEW), {
+        propertyName: 'grid-template-rows',
+      })
+      await until(() => line(NEW) == null, 'it is gone')
+
+      // × and Undo are one group's control: the focus stays on it.
+      const SAVED = 'paul@other.example.test'
+      const group = (): Element =>
+        line(SAVED)!.querySelector('.m-people__line > .m-resize > .m-row')!
+      const before = group()
+      press(`Remove ${SAVED}`)
+      assert.notEqual(group(), before)
+      within(line(SAVED)!).getByText('removed on Save')
+      assert.equal(
+        document.activeElement,
+        within(form).getByRole('button', { name: `Keep ${SAVED}` }),
+      )
+      press(`Keep ${SAVED}`)
+      assert.equal(
+        document.activeElement,
+        within(form).getByRole('button', { name: `Remove ${SAVED}` }),
+      )
+      if (name === 'People') {
+        press(`Confirm ${SAVED}`)
+        within(line(SAVED)!).getByText('Confirmed on Save')
+        assert.equal(
+          document.activeElement,
+          within(form).getByRole('button', { name: `Confirm ${SAVED}` }),
+        )
+      }
+    })
+
+  it('U17 swaps the last line and “No email addresses.” in one box', async () => {
+    openAccount({ emails: [] })
+    const form = (await screen.findByLabelText('Full name')).closest('form')!
+    const none = within(form).getByText('No email addresses.')
+    const box = none.closest<HTMLElement>('.m-field > .m-resize')!
+    const shown = (): Element[] => [
+      ...box.querySelectorAll(':scope > .m-swap:not([data-ghost])'),
+    ]
+    const empty = shown()[0]
+    await addEmail('first@example.test')
+    const first = await within(form).findByText('first@example.test')
+    // One box follows both, and the first line is whole in it at once: a line
+    // growing in there too would move what is below twice.
+    assert.equal(shown().length, 1)
+    assert.notEqual(shown()[0], empty)
+    assert(shown()[0]!.contains(first))
+    assert.equal(first.closest<HTMLElement>('.m-grow')!.dataset.open, '')
+    assert.equal(
+      form.querySelector('.m-field > .m-grow .m-people__emails'),
+      null,
+    )
+    fireEvent.click(
+      await within(form).findByRole('button', {
+        name: 'Remove first@example.test',
+      }),
+    )
+    const again = await within(form).findByText('No email addresses.')
+    assert.equal(shown().length, 1)
+    assert(shown()[0]!.contains(again))
+    await until(() => form.querySelector('li[data-email]') == null, 'gone')
+  })
+
   it('lets an administrator change everything, listing each change before saving', async () => {
     const app = openPeople('admin', {
       [`PUT ${PEOPLE}/2`]: recording(`PUT ${PEOPLE}/2`, 200, {}),
@@ -198,10 +473,13 @@ describe('People’s edit block', () => {
       ).disabled,
       true,
     )
-    within(block).getByText('Nothing changed yet')
+    const unchanged = within(block).getByText('Nothing changed yet')
+    assert(!unchanged.classList.contains('m-people__nochange--out'))
     const save = within(block).getByRole('button', { name: 'Save changes' })
     assert.equal((save as HTMLButtonElement).disabled, true)
     type(within(block).getByLabelText('Full name'), 'Ada L.')
+    // It fades in its place: the buttons beside it do not move.
+    assert(unchanged.classList.contains('m-people__nochange--out'))
     type(within(block).getByLabelText(/^Username/), 'ada')
     fireEvent.change(within(block).getByLabelText('Role'), {
       target: { value: 'manager' },
@@ -227,7 +505,7 @@ describe('People’s edit block', () => {
     await addEmail('Ada@New.example.test')
     const added = block.querySelector('li[data-email="ada@new.example.test"]')!
     assert.ok(added.classList.contains('m-people__email--added'))
-    within(added as HTMLElement).getByText('added on Save')
+    await within(added as HTMLElement).findByText('added on Save')
     // An administrator's address is confirmed: no tag.
     assert.equal(within(added as HTMLElement).queryByText('Unconfirmed'), null)
 
@@ -281,11 +559,13 @@ describe('People’s edit block', () => {
     type(within(block).getByLabelText(/^Username/), '')
     await addEmail('extra@example.test')
     fireEvent.click(
-      within(block).getByRole('button', { name: 'Remove extra@example.test' }),
+      await within(block).findByRole('button', {
+        name: 'Remove extra@example.test',
+      }),
     )
-    assert.equal(
-      block.querySelector('li[data-email="extra@example.test"]'),
-      null,
+    await until(
+      () => block.querySelector('li[data-email="extra@example.test"]') == null,
+      'the new address gone',
     )
     fireEvent.click(
       within(block).getByRole('button', { name: 'Remove sam@example.test' }),
@@ -354,10 +634,12 @@ describe('People’s edit block', () => {
       ).getByRole('button', { name: 'Save' }),
     )
     const error = await within(block).findByText('That username is taken')
+    assert(error.closest('form > .m-grow[data-open]') != null, 'in a Reveal')
     await until(
       () => document.activeElement === error.closest('p'),
       'focus on the error',
     )
+    assert(error.closest('.m-grow--reach[data-open]') != null)
     assert.equal(
       (within(block).getByLabelText(/^Username/) as HTMLInputElement).value,
       'ada',
@@ -372,12 +654,113 @@ describe('People’s edit block', () => {
     fireEvent.keyDown(within(block).getByLabelText('Full name'), {
       key: 'Escape',
     })
-    await until(() => row(3) != null, 'the row back')
+    await until(() => row(3).dataset.open != null, 'the row back')
+    assert.equal(screen.queryByRole('form'), null)
     assert.equal(cells(3)[0], 'SSam Rivera')
     block = await edit('Sam Rivera')
     fireEvent.keyDown(block, { key: 'Enter' })
     fireEvent.click(within(block).getByRole('button', { name: 'Cancel' }))
-    await until(() => row(3) != null, 'the row back again')
+    await until(() => row(3).dataset.open != null, 'the row back again')
+    assert.equal(screen.queryByRole('form'), null)
+  })
+
+  it('U17 grows the edit block in as the row closes, with the focus in its first field, and back', async () => {
+    openPeople()
+    await table()
+    const grow = (tr: Element): HTMLElement =>
+      tr.querySelector<HTMLElement>(':scope > td > .m-grow')!
+    const block = (): Element | null => row(3).nextElementSibling
+    for (const reveal of row(3).querySelectorAll<HTMLElement>('td > .m-grow'))
+      reveal.style.transitionDuration = '220ms'
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Sam Rivera' }))
+    // Mounted closed under the open row; they change places a frame later.
+    assert(block()!.matches('.m-people__editrow:not([data-open])'))
+    assert.equal(row(3).dataset.open, '')
+    const form = await screen.findByRole('form', {
+      name: 'Editing Sam Rivera',
+    })
+    assert.equal(block()!.getAttribute('aria-selected'), 'true')
+    assert(block()!.hasAttribute('data-open'))
+    assert.equal(row(3).dataset.open, undefined)
+    assert.equal(
+      document.activeElement,
+      within(form).getByLabelText('Full name'),
+    )
+    // The closed row holds its columns' widths, out of reach.
+    assert.equal(cells(3)[0], 'SSam Rivera')
+    assert.equal(
+      screen.queryByRole('button', { name: 'Edit Sam Rivera' }),
+      null,
+    )
+
+    grow(block()!).style.transitionDuration = '220ms'
+    fireEvent.click(within(form).getByRole('button', { name: 'Cancel' }))
+    assert.equal(row(3).dataset.open, '')
+    assert(!block()!.hasAttribute('data-open'))
+    assert(block()!.contains(form), 'it stays while it closes')
+    fireEvent.transitionEnd(grow(block()!), {
+      propertyName: 'grid-template-rows',
+    })
+    await until(() => !form.isConnected, 'the block gone')
+    assert.equal(block(), row(4))
+  })
+
+  it('U17 takes no input in a cancelled block while it closes', async () => {
+    openPeople()
+    const form = await edit('Sam Rivera')
+    const block = form.closest('tr')!
+    const field = within(form).getByLabelText('Full name')
+    /** Enter in the field, which a browser gives to nothing inert. */
+    const enter = (): void => {
+      if (field.closest('[inert]') == null) fireEvent.submit(form)
+    }
+    type(field, 'Dropped')
+    eases(block)
+    fireEvent.keyDown(field, { key: 'Escape' })
+    assert(field.isConnected, 'it stays while it closes')
+    enter()
+    assert.equal(screen.queryByRole('alertdialog'), null)
+    assert.equal(block.dataset.open, undefined)
+    settles(block)
+    await until(() => !form.isConnected, 'the block gone')
+    // The same press in a block that is open asks.
+    const again = await edit('Sam Rivera')
+    type(within(again).getByLabelText('Full name'), 'Sam Renamed')
+    fireEvent.submit(again)
+    await screen.findByRole('alertdialog', {
+      name: 'Save changes to Sam Rivera?',
+    })
+  })
+
+  it('U17 takes the edit block away with its person as a search changes the list, keeps the edit, and leaves the focus in the search as it comes back', async () => {
+    openPeople()
+    const form = await edit('Sam Rivera')
+    type(within(form).getByLabelText('Full name'), 'Sam Renamed')
+    const search = screen.getByRole('searchbox', { name: 'Find a person' })
+    search.focus()
+    type(search, 'sam')
+    // Still in the list, the block is the same one.
+    assert.equal(screen.getByRole('form'), form)
+    type(search, 'ada')
+    assert.equal(form.isConnected, false)
+    assert.equal(row(3), null)
+    type(search, '')
+    const back = screen.getByRole('form', { name: 'Editing Sam Rivera' })
+    assert.equal(
+      (within(back).getByLabelText('Full name') as HTMLInputElement).value,
+      'Sam Renamed',
+    )
+    assert(back.closest('tr')!.hasAttribute('data-open'))
+    assert.equal(row(3).dataset.open, undefined)
+    assert.equal(document.activeElement, search)
+    // The next edit starts in its first field again.
+    fireEvent.click(within(back).getByRole('button', { name: 'Cancel' }))
+    await until(() => !back.isConnected, 'the block gone')
+    const next = await edit('Ada Lovelace')
+    assert.equal(
+      document.activeElement,
+      within(next).getByLabelText('Full name'),
+    )
   })
 
   it('lets a person change only their own name and addresses, which wait for an administrator', async () => {
@@ -398,7 +781,7 @@ describe('People’s edit block', () => {
     )
     await addEmail('me@example.test')
     const added = block.querySelector('li[data-email="me@example.test"]')!
-    within(added as HTMLElement).getByText('Unconfirmed')
+    await within(added as HTMLElement).findByText('Unconfirmed')
     assert.equal(
       within(added as HTMLElement).queryByRole('button', { name: /Confirm/ }),
       null,
@@ -614,9 +997,15 @@ describe('People’s overlays', () => {
       'Correct horse 1',
     )
     fireEvent.click(within(sheet).getByRole('button', { name: 'Set password' }))
-    await within(sheet).findByText(
+    const refused = await within(sheet).findByText(
       'This browser could not prepare the password',
     )
+    assert(refused.closest('form > .m-grow--reach[data-open]') != null)
+    await until(
+      () => document.activeElement === refused.closest('p'),
+      'focus on the reason',
+    )
+    assert.equal(within(sheet).queryByText(/Preparing the password/), null)
     delete app.hasher.fail
     fireEvent.click(within(sheet).getByRole('button', { name: 'Set password' }))
     await within(sheet).findByText('Weak parameters')

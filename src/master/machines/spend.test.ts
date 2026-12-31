@@ -3,12 +3,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { describe, it } from 'mocha'
 import {
   BudgetRefusal,
+  budgetSpent,
   CloudSpend,
   hoursWithin,
   monthEnd,
   monthOf,
   monthStart,
   spendByAccount,
+  type ChargedRow,
   type SpendRow,
 } from './spend.js'
 
@@ -98,6 +100,60 @@ describe('Cloud spend', () => {
         ]),
     })
     assert.equal(await whole.total(), 2)
+  })
+
+  it('U8 reports the charges with their callers and the kinds it could not read, from one read of each; the budget asks for no caller', async () => {
+    const lines: string[] = []
+    const spend = new CloudSpend({
+      now: (): number => now,
+      log: (line): void => {
+        lines.push(line)
+      },
+    })
+    const asked: unknown[] = []
+    let down = true
+    spend.register({
+      kind: 'testMachines',
+      spends: () => true,
+      rows: async (_start, _end, options) => {
+        asked.push(options)
+        return await Promise.resolve([
+          {
+            kind: 'testMachines',
+            account: 'do',
+            category: 'testMachines' as const,
+            owner: 'key:k1',
+            dollars: 1,
+          },
+        ])
+      },
+    })
+    spend.register({
+      kind: 'pools',
+      spends: () => true,
+      rows: async () =>
+        down
+          ? await Promise.reject(new Error('no prices'))
+          : await Promise.resolve([]),
+    })
+    const { rows, unread } = await spend.report(0, now)
+    assert.deepEqual(
+      rows.map((row) => row.owner),
+      ['key:k1'],
+    )
+    assert.deepEqual(unread, ['pools'])
+    assert.deepEqual(lines, [
+      'Cloud spend of pools could not be read: no prices',
+    ])
+    assert.deepEqual(asked, [{ callers: true }])
+    down = false
+    assert.deepEqual((await spend.report(0, now)).unread, [])
+    asked.length = 0
+    await spend.spent()
+    await spend.until(now)
+    await spend.month()
+    ;(await spend.checkBudget(100, 'testMachines', 0)).release()
+    assert.deepEqual(asked, [undefined, undefined, undefined, undefined])
   })
 
   it('says whether any source spends this month, a source that cannot say counting as one that does', () => {
@@ -289,6 +345,69 @@ describe('Cloud spend', () => {
     assert.equal(await spend.total(), 18)
   })
 
+  it('U2 reads the charged sum and the total with reservations at once, and a month up to a day without them', async () => {
+    const clock = { now }
+    const spend = new CloudSpend({ now: (): number => clock.now })
+    const spans: Array<[number, number]> = []
+    const broken: { error?: Error } = {}
+    const row = (dollars: number): ChargedRow => ({
+      kind: 'pools',
+      owner: 'pool a',
+      account: 'do',
+      category: 'buildPools',
+      dollars,
+    })
+    spend.register({
+      kind: 'pools',
+      spends: () => true,
+      rows: async (start, end) => {
+        spans.push([start, end])
+        return await Promise.resolve([row(10), row(2)])
+      },
+    })
+    spend.register({
+      kind: 'testMachines',
+      spends: () => true,
+      rows: async () => {
+        if (broken.error != null) throw broken.error
+        return await Promise.resolve([row(3)])
+      },
+    })
+    spend.reserve('testMachines', 4)
+    assert.deepEqual(await spend.spent(), { total: 19, charged: 15 })
+    assert.equal(await spend.until(Date.UTC(2026, 11, 11)), 15)
+    assert.deepEqual(spans, [
+      [Date.UTC(2026, 11, 1), now],
+      [Date.UTC(2026, 11, 1), Date.UTC(2026, 11, 11)],
+    ])
+    broken.error = new Error('no prices')
+    for (const read of [spend.spent(), spend.until(Date.UTC(2026, 11, 11))])
+      await assert.rejects(
+        read,
+        /^Error: The cloud spend of testMachines \(no prices\) could not be read$/,
+      )
+  })
+
+  it('U4 a spent budget’s sentence names the next month’s first day and who can raise it; at $0 no reset helps', () => {
+    const raise =
+      'an administrator can raise it in Settings, under Cloud budget'
+    const last = Date.UTC(2026, 11, 31, 23, 59, 59, 999)
+    for (const [at, reset] of [
+      [now, '2027-01-01'],
+      [last, '2027-01-01'],
+      [last + 1, '2027-02-01'],
+      [Date.UTC(2027, 1, 28, 12), '2027-03-01'],
+    ] as const)
+      assert.equal(
+        budgetSpent(1000, at),
+        `The monthly cloud budget of $1000 is spent. It resets on ${reset} at 00:00 UTC; ${raise}`,
+      )
+    assert.equal(
+      budgetSpent(0, now),
+      'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+    )
+  })
+
   it('U3.2 refuses past the budget with 409 and the sentence, allows $0 under it, and answers 503 naming a source it cannot read', async () => {
     const clock = { now }
     const spend = fixed(clock, [{ kind: 'pools', dollars: 19 }])
@@ -297,7 +416,10 @@ describe('Cloud spend', () => {
       (error) => {
         assert(error instanceof BudgetRefusal)
         assert.equal(error.status, 409)
-        assert.equal(error.message, 'The monthly cloud budget of $20 is spent')
+        assert.equal(
+          error.message,
+          'The monthly cloud budget of $20 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
+        )
         return true
       },
     )

@@ -44,7 +44,7 @@ export function SignInPage({ node }: { node: NodeInfo }): JSX.Element {
   const profile = useProfile()
   const query = new URLSearchParams(useLocation().search)
   // The host returns to the page that sent the browser here; the master
-  // opens at its home, except for the CLI sign-in page.
+  // opens at its home, except for the pages `masterReturn` keeps.
   const destination =
     profile.role === 'host'
       ? safeReturn(query.get('return'))

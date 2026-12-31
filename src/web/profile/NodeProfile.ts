@@ -36,7 +36,7 @@ export const masterProfile = (version: string): NodeProfile => ({
   name: 'Mason Master',
   short: 'Master',
   version,
-  // The CLI sign-in page comes back after sign-in; the master opens at home otherwise.
+  // The CLI sign-in page, a device ticket and the budget's page come back after sign-in; the master opens at home otherwise.
   signIn: masterSignIn,
   signedOut: '/sign-in?signed_out=1',
   clusterChips: true,

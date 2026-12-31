@@ -38,6 +38,7 @@ type recordedMachines struct {
 	Destroy      exchange `json:"destroy"`
 	Destroyed    exchange `json:"destroyed"`
 	Spend        exchange `json:"spend"`
+	SpendLabel   exchange `json:"spendLabel"`
 	SpendProject exchange `json:"spendProject"`
 	Claim        exchange `json:"claim"`
 	ClaimAgain   exchange `json:"claimAgain"`
@@ -432,7 +433,7 @@ func TestMachineCpuClass(t *testing.T) {
 
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
-	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|label|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
 		if err != nil || !strings.Contains(out, "mason machine "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
@@ -1071,13 +1072,13 @@ func TestMachineDestroy(t *testing.T) {
 
 func TestMachineSpend(t *testing.T) {
 	rec := loadMachines(t)
-	m := newMachinesAPI(t, rec.Spend, rec.SpendProject)
+	m := newMachinesAPI(t, rec.Spend, rec.SpendLabel, rec.SpendProject)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "spend"}, m.args()...)...)
 	want := "KEY     MACHINES  HOURS  DOLLARS\n" +
 		"key:k1  3         4.50   $0.1600\n" +
 		"key:k2  1         0.50   $0.0045\n" +
 		"Total $0.1645 for 2026-11\n" +
-		"snapshots  2 $0.0123\n"
+		"snapshots  2 $0.0123 (included above, for whoever took them)\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("spend = %q, %q, %v", out, errOut, err)
 	}
@@ -1089,13 +1090,31 @@ func TestMachineSpend(t *testing.T) {
 		"web      2         12.25  $0.4375\n" +
 		"none     1         1.00   $0.0089\n" +
 		"Total $0.4464 for 2026-10\n" +
-		"snapshots  1 $0.1440\n"
+		"snapshots  1 $0.1440 (included above, for whoever took them)\n"
 	if err != nil || out != want {
 		t.Errorf("spend --by project = %q, %v", out, err)
 	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend", "--json"}, m.args()...)...)
 	if err != nil || out != compact(t, rec.Spend.Answer) {
 		t.Errorf("spend --json = %q, %v", out, err)
+	}
+	// A charge with several labels, and two kinds the master could not read.
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "spend", "--by", "label"}, m.args()...)...)
+	want = "LABEL  MACHINES  HOURS  DOLLARS\n" +
+		"sweep  3         4.50   $0.1600\n" +
+		"gate   1         2.00   $0.0800\n" +
+		"none   1         0.50   $0.0045\n" +
+		"Total $0.1645 for 2026-11 (a charge with several labels is in each label's row)\n" +
+		"snapshots  2 $0.0123 (included above, for whoever took them)\n"
+	if err != nil || out != want || errOut != "Not read: pools, testStorage\n" {
+		t.Errorf("spend --by label = %q, %q, %v", out, errOut, err)
+	}
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "spend", "--by", "label", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.SpendLabel.Answer) || errOut != "" {
+		t.Errorf("spend --by label --json = %q, %q, %v", out, errOut, err)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend", "--by", "team"}, m.args()...)...); exitCode(err) != 2 || !strings.Contains(err.Error(), "--by is key, label or project") {
+		t.Errorf("--by team: %v", err)
 	}
 	for _, argv := range [][]string{
 		{"machine", "spend", "--month", "2026-13"},
@@ -1109,7 +1128,7 @@ func TestMachineSpend(t *testing.T) {
 			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
 		}
 	}
-	if got := len(m.seen()); got != 4 {
+	if got := len(m.seen()); got != 6 {
 		t.Errorf("requests = %v", m.seen())
 	}
 	// A month the master holds nothing for is still asked for as given.
@@ -1130,6 +1149,16 @@ func TestMachineSpend(t *testing.T) {
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend"}, prior.args()...)...)
 	if err != nil || strings.Contains(out, "snapshots") || !strings.HasSuffix(out, "Total $0.1645 for 2026-11\n") {
 		t.Errorf("spend without snapshots = %q, %v", out, err)
+	}
+	// One whose rows leave the snapshots out does not say they are in them.
+	older["snapshots"] = map[string]any{"count": 2, "dollars": 0.0123}
+	if olderAnswer, err = json.Marshal(older); err != nil {
+		t.Fatal(err)
+	}
+	apart := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Spend.Path, Status: 200, Answer: olderAnswer})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend"}, apart.args()...)...)
+	if err != nil || !strings.HasSuffix(out, "Total $0.1645 for 2026-11\nsnapshots  2 $0.0123\n") {
+		t.Errorf("spend with snapshots apart = %q, %v", out, err)
 	}
 	bad := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Spend.Path, Status: 200, Answer: json.RawMessage(`[]`)})
 	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend"}, bad.args()...)...); err == nil {

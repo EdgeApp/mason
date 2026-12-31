@@ -1,4 +1,4 @@
-.PHONY: gen gen-check cover-changed build usb-reenumerate install-home size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
+.PHONY: gen gen-check cover-changed test-cdp-half test-but-cdp build usb-reenumerate install-home size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
 
 # Build variables
 # maestro-d is maestro-runner plus the daemon commands. mason-engine is
@@ -129,14 +129,20 @@ COVER_BASE?=origin/master
 COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/browsers/... ./pkg/cli/... ./pkg/hub/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/... ./pkg/masonengine/... ./pkg/audit/...
 COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/netguard/... ./pkg/forward/... ./pkg/adbsock/... ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/usbreenum/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/... ./internal/testhome/... ./internal/launchjob/... ./tools/testisolation/... ./pkg/logger/...
 # pkg/driver/browser/cdp takes longer than any other package, so it runs by
-# itself in two halves, one after the other: its tests in turn go to one half
-# or the other. COVER_CDP_TESTS lists them and COVER_CDP_RUN, called with 0 or
+# itself in two halves, here one after the other and in CI side by side
+# (test-cdp-half): its tests in turn go to one half or the other. COVER_CDP_TESTS lists them and COVER_CDP_RUN, called with 0 or
 # 1, is that half's -run pattern. The target fails when a listed test has no
 # result, or has two.
 COVER_CDP=./pkg/driver/browser/cdp
 COVER_TIMEOUT=45m
 COVER_CDP_TESTS=.cover/cdp.tests
 COVER_CDP_RUN=^($$(awk 'NR % 2 == $(1)' $(COVER_CDP_TESTS) | paste -sd '|' -))$$
+define list-cdp-tests
+	$(GOTEST) -race $(1) -list '.*' $(COVER_CDP) > .cover/cdp.list
+	@grep -E '^(Test|Example|Fuzz)' .cover/cdp.list | LC_ALL=C sort > $(COVER_CDP_TESTS)
+	@test -s $(COVER_CDP_TESTS) || { echo "$(COVER_CDP) lists no tests"; exit 1; }
+endef
+CDP_RESULTS=sed -nE 's/^--- (PASS|FAIL|SKIP): ([^ ]+) .*/\2/p' | LC_ALL=C sort
 define cover-cdp-half
 	@echo "$(COVER_CDP), half $(1)"
 	@$(GOTEST) -race -timeout $(COVER_TIMEOUT) -count=1 -v -coverprofile=.cover/cdp$(1).out -covermode=atomic -run "$(call COVER_CDP_RUN,$(1))" $(COVER_CDP) > .cover/cdp$(1).log 2>&1 || { cat .cover/cdp$(1).log; exit 1; }
@@ -148,16 +154,36 @@ cover-changed:
 	$(GOCMD) list $(filter-out $(COVER_SHARED_PKGS),$(COVER_PKGS)) > .cover/packages
 	@grep -q '/pkg/driver/browser/cdp$$' .cover/packages || { echo "$(COVER_CDP) is not in COVER_PKGS"; exit 1; }
 	$(GOTEST) -race -timeout $(COVER_TIMEOUT) -coverprofile=coverage.out -covermode=atomic $$(grep -v '/pkg/driver/browser/cdp$$' .cover/packages)
-	$(GOTEST) -race -covermode=atomic -list '.*' $(COVER_CDP) > .cover/cdp.list
-	@grep -E '^(Test|Example|Fuzz)' .cover/cdp.list | sort > $(COVER_CDP_TESTS)
-	@test -s $(COVER_CDP_TESTS) || { echo "$(COVER_CDP) lists no tests"; exit 1; }
+	$(call list-cdp-tests,-covermode=atomic)
 	$(call cover-cdp-half,0)
 	$(call cover-cdp-half,1)
-	@cat .cover/cdp0.log .cover/cdp1.log | sed -nE 's/^--- (PASS|FAIL|SKIP): ([^ ]+) .*/\2/p' | sort | diff $(COVER_CDP_TESTS) - || { echo "$(COVER_CDP): these tests ran in no half, or in both"; exit 1; }
+	@cat .cover/cdp0.log .cover/cdp1.log | $(CDP_RESULTS) | diff $(COVER_CDP_TESTS) - || { echo "$(COVER_CDP): these tests ran in no half, or in both"; exit 1; }
 	MAESTRO_D_E2E_COVERDIR=$(CURDIR)/.cover/bin $(GOTEST) -race -timeout $(COVER_TIMEOUT) -count=1 -coverprofile=.cover/shared.out -covermode=atomic -coverpkg=$(shell echo $(COVER_SHARED_PKGS) | tr ' ' ',') $(COVER_SHARED_PKGS)
 	@tail -n +2 .cover/shared.out >> coverage.out
 	@if [ -n "$$(ls .cover/bin)" ]; then $(GOCMD) tool covdata textfmt -i=.cover/bin -o=e2e.out; else rm -f e2e.out; fi
 	$(GOCMD) run ./tools/covchanged -base $(COVER_BASE) coverage.out e2e.out
+
+# One half of pkg/driver/browser/cdp, HALF=0 or 1, without coverage. It prints
+# each test's result, and fails unless every test of that half has exactly
+# one and no other test ran: the two halves are the odd and the even lines of
+# one list, so together they run each test once.
+test-cdp-half:
+	@case "$(HALF)" in 0|1) ;; *) echo "HALF is 0 or 1"; exit 1;; esac
+	@mkdir -p .cover
+	$(call list-cdp-tests)
+	@echo "$(COVER_CDP), half $(HALF)"
+	@$(GOTEST) -race -timeout $(COVER_TIMEOUT) -count=1 -v -run "$(call COVER_CDP_RUN,$(HALF))" $(COVER_CDP) > .cover/cdp$(HALF).log 2>&1 || { cat .cover/cdp$(HALF).log; exit 1; }
+	@grep -E '^--- |^ *--- SKIP|^ok' .cover/cdp$(HALF).log
+	@awk 'NR % 2 == $(HALF)' $(COVER_CDP_TESTS) > .cover/cdp$(HALF).tests
+	@cat .cover/cdp$(HALF).log | $(CDP_RESULTS) | diff .cover/cdp$(HALF).tests - || { echo "$(COVER_CDP), half $(HALF): these tests have no result, two, or belong to the other half"; exit 1; }
+	@echo "$$(wc -l < .cover/cdp$(HALF).tests) of $$(wc -l < $(COVER_CDP_TESTS)) tests of $(COVER_CDP) ran in half $(HALF)"
+
+# Every other package.
+test-but-cdp:
+	@mkdir -p .cover
+	$(GOCMD) list ./... > .cover/all
+	@grep -q '/pkg/driver/browser/cdp$$' .cover/all || { echo "$(COVER_CDP) is not among the packages"; exit 1; }
+	$(GOTEST) -race -timeout $(COVER_TIMEOUT) $$(grep -v '/pkg/driver/browser/cdp$$' .cover/all)
 
 test-fuzz:
 	$(GOTEST) -v -fuzz=. -fuzztime=30s ./...

@@ -33,7 +33,7 @@ import {
   DeviceFarmConflict,
   type DeviceFarmSetting,
 } from './deviceFarm.js'
-import { monthEnd, monthStart } from '../machines/spend.js'
+import { budgetSpent, monthEnd, monthStart } from '../machines/spend.js'
 import type { CloudAccount } from './accounts.js'
 
 // Rows and answers are read field by field.
@@ -713,7 +713,7 @@ describe('Device Farm: the push to the master’s engine', function () {
         path: '/v1/cloud/devicefarm/budget',
         body: {
           open: false,
-          reason: 'The monthly cloud budget of $1 is spent',
+          reason: budgetSpent(1, f!.now()),
         },
         pid: f.engine.status().pid,
       },
@@ -1357,6 +1357,60 @@ describe('Device Farm: the ledger', function () {
     ])
   })
 
+  it('U8 asks for an account’s session length once a read, and only for rows that have none of their own', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    await change(f, { account: 'df' })
+    const { ledger } = f.master.deviceFarm
+    const add = (from: number, to: number): void => {
+      for (let n = from; n < to; n++)
+        ledger.apply(event('device.created', `arn:s${1000 + n}`, {}, {}))
+    }
+    const db = f.master.database.db
+    const asked: string[] = []
+    const spend = deviceFarmSpend(db, f.now, (account) => {
+      asked.push(account)
+      return 30
+    })
+    const range = [monthStart(f.now()), monthEnd(f.now())] as const
+    const count = (): number[] =>
+      [
+        (): number => spend.rows(...range).length,
+        (): number => spend.month(...range).sessions,
+        (): number => spend.byAccount(...range).df!.sessions,
+      ].flatMap((read) => {
+        asked.length = 0
+        return [read(), asked.length]
+      })
+    add(0, 3)
+    assert.deepEqual(count(), [3, 0, 3, 0, 3, 0])
+    // Rows from before migration 46 have no length of their own.
+    db.exec('UPDATE device_farm_sessions SET session_minutes=NULL')
+    assert.deepEqual(count(), [3, 1, 3, 1, 3, 1])
+    add(3, 60)
+    db.exec('UPDATE device_farm_sessions SET session_minutes=NULL')
+    assert.deepEqual(count(), [60, 1, 60, 1, 60, 1])
+  })
+
+  it('U1 read for an earlier moment, a session released since counts its minutes until then', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const db = f.master.database.db
+    const started = Date.UTC(2026, 10, 10, 23)
+    const minutes = (now: number, metered = 120): number => {
+      db.exec('DELETE FROM device_farm_sessions')
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('arn:cut','df','df-b','Pixel','ANDROID',?,?,?,?,0.17)",
+      ).run(started, started + 120 * MINUTE, metered, metered)
+      return deviceFarmSpend(db, () => now).month(monthStart(started), now)
+        .minutes
+    }
+    // Day 10 ends an hour into it.
+    assert.equal(minutes(Date.UTC(2026, 10, 11)), 60)
+    assert.equal(minutes(started + 120 * MINUTE), 120)
+    assert.equal(minutes(Date.UTC(2026, 10, 20)), 120)
+    // Metered for less than it was open: never more than that.
+    assert.equal(minutes(Date.UTC(2026, 10, 11), 45), 45)
+  })
+
   it('an open row counts at most its account’s session length, and with Device Farm off the hourly reconcile closes a stale one at it', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     // Far enough into the month for a row 200 minutes old, and far enough
@@ -1747,14 +1801,14 @@ describe('Device Farm: the budget and each account’s cap', function () {
     await change(f, { account: 'df' })
     await master.pools.tick()
     await until(
-      () => lastBudget()?.reason === 'The monthly cloud budget of $2 is spent',
+      () => lastBudget()?.reason === budgetSpent(2, f!.now()),
       5000,
       'the instance sentence',
     )
     assert.equal(lastBudget().open, false)
     assert.equal(
       master.deviceFarm.budgetFor('df').reason,
-      'The monthly cloud budget of $2 is spent',
+      budgetSpent(2, f!.now()),
     )
     // The budget card's share, by account.
     const month = master.deviceFarm.month()

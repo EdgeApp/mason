@@ -5,7 +5,8 @@
 # commands run twice: with HOME, MAESTRO_D_HOME and INSTALL_DIR unset, and
 # with each set to a fresh temporary directory. cover-changed runs too, in a
 # temporary directory with a stand-in for go: each browser/cdp test must be in
-# one half, and both halves' coverage must reach the gate.
+# one half, and both halves' coverage must reach the gate. So do test-cdp-half
+# and test-but-cdp, CI's jobs.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -207,6 +208,36 @@ elif grep -q 'TestC' "$work/cover.out" && grep -q 'ran in no half, or in both' "
   echo "ok: make cover-changed fails when a browser/cdp test has no result"
 else
   fail "make cover-changed with a dropped test: $(cat "$work/cover.out")"
+fi
+
+# test-cdp-half: the halves run each test once between them, and one with a
+# test missing fails. test-but-cdp runs the other packages.
+halves="$work/halves"
+mkdir "$halves"
+cp "$root/engine/Makefile" "$halves/Makefile"
+cp "$cover/go" "$halves/go"
+if (cd "$halves" && make test-cdp-half HALF=0 GOCMD=./go && make test-cdp-half HALF=1 GOCMD=./go && make test-but-cdp GOCMD=./go) >"$work/halves.out" 2>&1 &&
+  [ "$(sed -n 's/^--- PASS: \([^ ]*\) .*/\1/p' "$work/halves.out" | sort | tr '\n' ' ')" = 'ExampleD FuzzE TestA TestAB TestC ' ] &&
+  grep -q '^test -race -timeout 45m m/pkg/core$' "$halves/calls"; then
+  echo "ok: make test-cdp-half's halves run each browser/cdp test once, test-but-cdp the rest"
+else
+  fail "make test-cdp-half: $(cat "$work/halves.out" "$halves/calls")"
+fi
+failed=0
+for half in 0 1; do
+  if ! (cd "$halves" && DROP=TestC make test-cdp-half HALF=$half GOCMD=./go) >"$work/half.out" 2>&1; then
+    grep -q 'TestC' "$work/half.out" && grep -q 'have no result, two' "$work/half.out" && failed=$((failed + 1))
+  fi
+done
+if [ "$failed" -eq 1 ]; then
+  echo "ok: make test-cdp-half fails when a browser/cdp test has no result"
+else
+  fail "make test-cdp-half with a dropped test failed for it in $failed halves, want 1"
+fi
+if (cd "$halves" && make test-cdp-half GOCMD=./go) >"$work/half.out" 2>&1; then
+  fail "make test-cdp-half passes without HALF"
+else
+  echo "ok: make test-cdp-half needs HALF"
 fi
 
 if [ "$failures" -ne 0 ]; then

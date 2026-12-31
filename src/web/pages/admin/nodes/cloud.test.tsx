@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
-import { until } from '../../../test/render.js'
+import { masterStatus, until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
 import {
   browserMachine,
@@ -30,6 +30,7 @@ import {
   proxmoxPool,
   revealOf,
   setLabels,
+  spendAnswer,
   tartFacts,
 } from '../../../test/nodes.js'
 import type {
@@ -44,6 +45,8 @@ import type {
   CategorySpend,
   CloudBudget,
 } from '../../../../shared/api/admin.js'
+import type { StatusInfo } from '../../../../shared/api/shell.js'
+import type { TestMachineSpend } from '../../../../shared/api/testMachines.js'
 import {
   browsersPerMachine,
   poolPrice,
@@ -656,6 +659,113 @@ describe('Cloud pools', () => {
     )
   })
 
+  it('U3 reads the budget again when the status’s threshold changes, not when its workers do', async () => {
+    const app = openCloud({ [PATHS.budget]: { monthly: 200, spent: 90 } })
+    await poolsCard()
+    const budgetReads = (): number => reads(app, PATHS.budget)
+    await until(() => app.live.sockets.length > 0, 'the live socket')
+    await act(async () => app.live.socket.accept())
+    const status = async (fields: Partial<StatusInfo>): Promise<void> => {
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'shell-status',
+          event: 'status',
+          data: { ...masterStatus, ...fields },
+        }),
+      )
+    }
+    const before = budgetReads()
+    const busy = { cluster: { idle: 1, total: 3, healthy: true } }
+    await status(busy)
+    assert.equal(budgetReads(), before)
+    app.node.set(PATHS.budget, {
+      monthly: 200,
+      spent: 165,
+      notice: 'Past 80%',
+    })
+    await status({ cloudBudget: 80 })
+    await screen.findByText('Past 80%')
+    assert.equal(budgetReads(), before + 1)
+    await status({ ...busy, cloudBudget: 80 })
+    assert.equal(budgetReads(), before + 1)
+    await status({ cloudBudget: 95 })
+    await until(() => budgetReads() === before + 2, 'the read at 95%')
+    // The month turned, or the budget was raised.
+    await status({})
+    await until(() => budgetReads() === before + 3, 'the read at none')
+  })
+
+  it('U3 a new notice’s text swaps inside its Resize, on the card and in the pool sheet; a failed read opens over the kept figures and closes on the next good one', async () => {
+    const at = (spent: number, notice?: string): unknown => ({
+      monthly: 200,
+      spent,
+      ...(notice == null ? {} : { notice }),
+    })
+    const app = openCloud({ [PATHS.budget]: at(90) })
+    const card = await screen.findByRole('region', { name: 'Monthly budget' })
+    await until(() => app.live.sockets.length > 0, 'the live socket')
+    await act(async () => app.live.socket.accept())
+    const level = async (
+      cloudBudget: StatusInfo['cloudBudget'],
+      answer: unknown,
+    ): Promise<void> => {
+      app.node.set(PATHS.budget, answer)
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'shell-status',
+          event: 'status',
+          data: { ...masterStatus, cloudBudget },
+        }),
+      )
+    }
+    await level(undefined, at(90))
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Add a pool on DigitalOcean',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    /** The keyed content holding `words`, and the Resize it is in. */
+    const swapOf = (scope: HTMLElement, words: RegExp): Element[] => {
+      const swap = within(scope).getByText(words).closest('.m-swap')!
+      assert(swap.parentElement!.matches('.m-resize'))
+      return [swap, swap.parentElement!]
+    }
+    const [line, box] = swapOf(sheet, /^Monthly budget across pools/)
+    await level(80, at(165, 'Past 80%'))
+    await within(card).findByText('Past 80%')
+    const shown = swapOf(sheet, /^Past 80%$/)
+    assert.equal(shown[1], box)
+    assert.notEqual(shown[0], line)
+    const [old, cardBox] = swapOf(card, /^Past 80%$/)
+    const notice = cardBox!.closest('.m-grow')!
+    assert(notice.hasAttribute('data-open'))
+
+    await level(95, at(191, 'Past 95%'))
+    await within(card).findByText('Past 95%')
+    const [now, sameBox] = swapOf(card, /^Past 95%$/)
+    assert.equal(sameBox, cardBox)
+    assert.notEqual(now, old)
+    assert.equal(swapOf(sheet, /^Past 95%$/)[1], box)
+
+    await level(100, { status: 500, body: { error: 'The master is busy' } })
+    const failed = await within(card).findByText(
+      'The budget could not be read: The master is busy',
+    )
+    const reveal = failed.closest<HTMLElement>('.m-grow')!
+    assert(reveal.hasAttribute('data-open'))
+    within(card).getByText('Past 95%')
+    app.node.set(PATHS.budget, at(200, 'All spent'))
+    reveal.style.transitionDuration = '220ms'
+    fireEvent.click(within(reveal).getByRole('button', { name: 'Retry' }))
+    await within(card).findByText('All spent')
+    assert(reveal.hasAttribute('data-leaving'))
+    fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
+    await until(() => !failed.isConnected, 'the error gone')
+  })
+
   it('reads this month’s spend and the test machines’ share when the master answers them', async () => {
     openCloud({
       [PATHS.budget]: {
@@ -1102,6 +1212,432 @@ describe('Cloud pools', () => {
     within(nomac).getByRole('img', {
       name: 'Build pools $0.0040, Test VMs under $0.0001',
     })
+  })
+
+  const spendPath = (by: string): string => `${PATHS.spend}?by=${by}&limit=8`
+  const budgetCard = async (): Promise<HTMLElement> =>
+    await screen.findByRole('region', { name: 'Monthly budget' })
+  const callers = async (): Promise<HTMLElement> =>
+    await within(await budgetCard()).findByRole('group', {
+      name: 'Who spent it this month',
+    })
+  const choose = (block: HTMLElement, choice: string): void => {
+    fireEvent.click(within(block).getByRole('button', { name: choice }))
+  }
+  /** The listed names and amounts, the rest's line included. */
+  const listed = (block: HTMLElement): string[][] =>
+    [
+      ...block.querySelectorAll(
+        '.m-swap:not([data-ghost]) > .m-nodes__details > li',
+      ),
+    ].map((line) => [...line.children].map(text))
+  /** The open line under the list that says `words`. */
+  const line = (block: HTMLElement, words: string): HTMLElement | null =>
+    within(block).queryByText(words)
+  const SEVERAL = 'Something with several labels counts under each.'
+  const labelRow = (
+    label: string,
+    amount: number,
+  ): TestMachineSpend['rows'][number] => ({
+    label,
+    machines: 1,
+    hours: 1,
+    dollars: amount,
+  })
+  const money = { monthly: 200, spent: 90 }
+
+  it('U10 who spent it: the largest keys by name, then a request for each choice, the old list kept stale until its answer', async () => {
+    const label = held()
+    const app = openCloud({
+      [PATHS.budget]: money,
+      [spendPath('key')]: spendAnswer({
+        rows: Array.from({ length: 8 }, (_, n) => ({
+          key: `key:k${n}`,
+          ...(n === 7 ? {} : { name: `Ada · key "ci-${n}"` }),
+          machines: 1,
+          hours: 2,
+          dollars: 20 - n,
+        })),
+        more: { count: 3, dollars: 1.5 },
+        total: 90,
+      }),
+      [spendPath('label')]: label.reply,
+      [spendPath('project')]: spendAnswer({
+        by: 'project',
+        rows: [{ project: 'web', machines: 2, hours: 4, dollars: 90 }],
+        total: 90,
+      }),
+    })
+    const block = await callers()
+    await until(() => listed(block).length === 9, 'the keys')
+    assert.deepEqual(listed(block)[0], ['Ada · key "ci-0"', '$20.00'])
+    // A key without a name goes by its id.
+    assert.deepEqual(listed(block)[7], ['key:k7', '$13.00'])
+    assert.deepEqual(listed(block)[8], ['3 more', '$1.50'])
+    // Under the notice's place, in the content that fades in with the budget.
+    assert(
+      block.matches(
+        '.m-card > .m-resize > .m-swap > .m-card__body > .m-grow + .m-nodes__callers',
+      ),
+    )
+    const slider = within(block).getByRole('group', { name: 'Spend by' })
+    const pressed = (): string[] =>
+      within(slider)
+        .getAllByRole('button')
+        .filter((button) => button.getAttribute('aria-pressed') === 'true')
+        .map(text)
+    assert.deepEqual(within(slider).getAllByRole('button').map(text), [
+      'Key',
+      'Label',
+      'Project',
+    ])
+    assert.deepEqual(pressed(), ['Key'])
+    assert.equal(line(block, SEVERAL), null)
+
+    const stale = block.querySelector<HTMLElement>('.m-stale')!
+    const swap = block.querySelector('.m-swap')!
+    assert(swap.parentElement!.matches('.m-stale > .m-stack > .m-resize'))
+    assert(!stale.contains(slider))
+    choose(block, 'Label')
+    assert.deepEqual(pressed(), ['Label'])
+    assert.equal(stale.dataset.stale, '')
+    assert.equal(stale.getAttribute('aria-busy'), 'true')
+    assert.equal(listed(block).length, 9)
+    await until(() => reads(app, spendPath('label')) === 1, 'the label read')
+    await act(async () =>
+      label.answer(
+        200,
+        spendAnswer({
+          by: 'label',
+          rows: [labelRow('sweep', 60), labelRow('none', 40)],
+          total: 90,
+        }),
+      ),
+    )
+    await until(() => listed(block).length === 2, 'the labels')
+    assert.deepEqual(listed(block), [
+      ['sweep', '$60.00'],
+      ['none', '$40.00'],
+    ])
+    assert.equal(stale.dataset.stale, undefined)
+    assert.notEqual(
+      block.querySelector('.m-resize > .m-swap:not([data-ghost])'),
+      swap,
+    )
+    const several = line(block, SEVERAL)!.closest<HTMLElement>('.m-grow')!
+    assert(several.hasAttribute('data-open'))
+    several.style.transitionDuration = '220ms'
+
+    choose(block, 'Project')
+    await until(() => listed(block)[0]?.[0] === 'web', 'the project')
+    assert(several.hasAttribute('data-leaving'))
+    fireEvent.transitionEnd(several, { propertyName: 'grid-template-rows' })
+    await until(() => line(block, SEVERAL) == null, 'the line gone')
+    assert.deepEqual(
+      app.node.requests.filter((request) => request.includes(PATHS.spend)),
+      ['key', 'label', 'project'].map((by) => `GET ${spendPath(by)}`),
+    )
+  })
+
+  it('U10 who spent it: loading, nobody, a failed read with Retry, and the kinds not read', async () => {
+    const first = held()
+    const app = openCloud({
+      [PATHS.budget]: money,
+      [spendPath('key')]: first.reply,
+      [spendPath('label')]: { status: 500, body: { error: 'Busy' } },
+      [spendPath('project')]: spendAnswer({ by: 'project' }),
+    })
+    const block = await callers()
+    within(block).getByRole('status', { name: 'Loading who spent it' })
+    // A month of $0 charges alone is answered without a row.
+    await act(async () =>
+      first.answer(
+        200,
+        spendAnswer({ unread: ['pools', 'testSnapshots', 'later'] }),
+      ),
+    )
+    const none = await within(block).findByText('Nothing spent this month.')
+    assert(none.matches('.m-swap > .m-t-subhead.m-secondary.m-nodes__flush'))
+    const unread = within(block).getByText(
+      'Not counted, because it could not be read: pool machines, VM snapshots, later.',
+    )
+    assert(unread.closest('.m-grow')!.hasAttribute('data-open'))
+
+    choose(block, 'Label')
+    const failed = await within(block).findByText(
+      'Who spent it could not be read: Busy',
+    )
+    // The block has the card's inset already.
+    assert.equal(failed.closest('.m-card__body')!.contains(block), true)
+    assert.deepEqual(listed(block), [])
+    assert.equal(line(block, SEVERAL), null)
+    app.node.set(
+      spendPath('label'),
+      spendAnswer({ by: 'label', rows: [labelRow('gate', 90)] }),
+    )
+    fireEvent.click(within(block).getByRole('button', { name: 'Retry' }))
+    await until(() => listed(block)[0]?.[0] === 'gate', 'the label')
+    assert(line(block, SEVERAL) != null)
+    assert.equal(reads(app, spendPath('label')), 2)
+
+    choose(block, 'Project')
+    await within(block).findByText('Nothing spent this month.')
+  })
+
+  it('U10 who spent it starts its first read with the budget’s and reads once, but again when the budget was asked for anew before it answered', async () => {
+    for (const anew of [false, true]) {
+      const first = held()
+      const app = openCloud({
+        [PATHS.budget]: first.reply,
+        [spendPath('key')]: spendAnswer({
+          rows: [{ key: 'key:k1', machines: 1, hours: 1, dollars: 90 }],
+          total: 90,
+        }),
+      })
+      await until(() => reads(app, spendPath('key')) === 1, 'the list’s read')
+      assert.equal(reads(app, PATHS.budget), 1)
+      assert.equal(
+        screen.queryByRole('group', { name: 'Who spent it this month' }),
+        null,
+      )
+      await until(() => app.live.sockets.length > 0, 'the live socket')
+      await act(async () => app.live.socket.accept())
+      app.node.set(PATHS.budget, { monthly: 200, spent: 165 })
+      if (anew)
+        for (const cloudBudget of [undefined, 80] as const)
+          await act(async () =>
+            app.live.socket.frame({
+              key: 'shell-status',
+              event: 'status',
+              data: { ...masterStatus, cloudBudget },
+            }),
+          )
+      else await act(async () => first.answer(200, money))
+      const block = await callers()
+      await until(() => listed(block)[0]?.[1] === '$90.00', 'the list')
+      await until(
+        () => reads(app, spendPath('key')) === (anew ? 2 : 1),
+        'its reads',
+      )
+      assert.equal(reads(app, PATHS.budget), anew ? 2 : 1)
+      cleanup()
+    }
+  })
+
+  it('U3 a dropped socket reads neither the budget nor who spent it again at an unchanged threshold, and once at a new one', async () => {
+    const app = openCloud({
+      [PATHS.budget]: { monthly: 200, spent: 165 },
+      [spendPath('key')]: spendAnswer({}),
+    })
+    await callers()
+    await until(() => app.live.sockets.length > 0, 'the live socket')
+    const status = async (
+      cloudBudget: StatusInfo['cloudBudget'],
+    ): Promise<void> => {
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'shell-status',
+          event: 'status',
+          data: { ...masterStatus, cloudBudget },
+        }),
+      )
+    }
+    const count = (): number[] => [
+      reads(app, PATHS.budget),
+      reads(app, spendPath('key')),
+    ]
+    const settle = async (): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+    }
+    // The page was loaded before any threshold; the socket told of 80%.
+    await act(async () => app.live.socket.accept())
+    await status(undefined)
+    assert.deepEqual(count(), [1, 1])
+    await status(80)
+    await until(() => count().join() === '2,2', 'the reads at 80%')
+    // A drop whose status read fails, as when the master restarts.
+    const shell = '/api/v2/status'
+    const asked = (): number => reads(app, shell)
+    let before = asked()
+    app.node.set(shell, { status: 503, body: { error: 'Starting' } })
+    await act(async () => app.live.socket.drop(1006))
+    await until(() => asked() > before, 'the status read')
+    await settle()
+    assert.deepEqual(count(), [2, 2])
+    await act(async () => void app.live.tick())
+    await act(async () => app.live.socket.accept())
+    await settle()
+    assert.deepEqual(count(), [2, 2])
+    await status(80)
+    // One whose status read answers with a new threshold.
+    before = asked()
+    app.node.set(shell, { ...masterStatus, cloudBudget: 95 })
+    await act(async () => app.live.socket.drop(1006))
+    await until(() => asked() > before, 'the status read')
+    await until(() => count().join() === '3,3', 'the reads at 95%')
+    // Back on the socket, the old frame does not lead again.
+    await act(async () => void app.live.tick())
+    await act(async () => app.live.socket.accept())
+    await settle()
+    await status(95)
+    await settle()
+    assert.deepEqual(count(), [3, 3])
+  })
+
+  it('U3 a master that restarts reads neither again while it has yet to read the spend, and once when the threshold really changed', async () => {
+    const shell = '/api/v2/status'
+    for (const first of ['level', 'pending'] as const) {
+      const app = openCloud({
+        ...(first === 'pending'
+          ? { [shell]: { ...masterStatus, cloudBudgetPending: true } }
+          : {}),
+        [PATHS.budget]: { monthly: 200, spent: 165 },
+        [spendPath('key')]: spendAnswer({}),
+      })
+      await callers()
+      await until(() => app.live.sockets.length > 0, 'the live socket')
+      const status = async (fields: Partial<StatusInfo>): Promise<void> => {
+        await act(async () =>
+          app.live.socket.frame({
+            key: 'shell-status',
+            event: 'status',
+            data: { ...masterStatus, ...fields },
+          }),
+        )
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        })
+      }
+      const count = (): number[] => [
+        reads(app, PATHS.budget),
+        reads(app, spendPath('key')),
+      ]
+      let was = 1
+      if (first === 'level') {
+        await act(async () => app.live.socket.accept())
+        await status({ cloudBudget: 80 })
+        was = 2
+        await until(() => count().join() === '2,2', 'the reads at 80%')
+        // The restart: the socket drops, and the status cannot be read.
+        app.node.set(shell, { status: 503, body: { error: 'Starting' } })
+        const asked = reads(app, shell)
+        await act(async () => app.live.socket.drop(1006))
+        await until(() => reads(app, shell) > asked, 'the status read')
+        await act(async () => void app.live.tick())
+        await act(async () => app.live.socket.accept())
+        await status({ cloudBudgetPending: true })
+        await status({ cloudBudget: 80 })
+        assert.deepEqual(count(), [was, was])
+        await status({ cloudBudgetPending: true })
+        assert.deepEqual(count(), [was, was])
+      } else {
+        // Opened on a master that has just started: its budget has no notice yet.
+        await act(async () => app.live.socket.accept())
+        await status({ cloudBudgetPending: true })
+        assert.deepEqual(count(), [1, 1])
+      }
+      await status({ cloudBudget: 95 })
+      await until(
+        () => count().join() === `${was + 1},${was + 1}`,
+        'the reads at 95%',
+      )
+      await status({ cloudBudget: 95 })
+      assert.deepEqual(count(), [was + 1, was + 1])
+      cleanup()
+    }
+  })
+
+  it('U10 who spent it is read again with the budget, dimmed meanwhile, and keeps its list when that fails', async () => {
+    const app = openCloud({
+      [PATHS.budget]: money,
+      [spendPath('key')]: spendAnswer({
+        rows: [{ key: 'key:k1', machines: 1, hours: 1, dollars: 90 }],
+        total: 90,
+      }),
+    })
+    const block = await callers()
+    await until(() => listed(block)[0]?.[1] === '$90.00', 'the first list')
+    await until(() => app.live.sockets.length > 0, 'the live socket')
+    await act(async () => app.live.socket.accept())
+    const status = async (
+      cloudBudget: StatusInfo['cloudBudget'],
+    ): Promise<void> => {
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'shell-status',
+          event: 'status',
+          data: { ...masterStatus, cloudBudget },
+        }),
+      )
+    }
+    await status(undefined)
+    assert.equal(reads(app, spendPath('key')), 1)
+
+    const again = held()
+    app.node.set(PATHS.budget, { monthly: 200, spent: 165 })
+    app.node.set(spendPath('key'), again.reply)
+    await status(80)
+    await until(() => reads(app, spendPath('key')) === 2, 'the read at 80%')
+    const stale = block.querySelector<HTMLElement>('.m-stale')!
+    assert.equal(stale.dataset.stale, '')
+    assert.deepEqual(listed(block), [['key:k1', '$90.00']])
+    const old = block.querySelector('.m-resize > .m-swap:not([data-ghost])')
+    await act(async () =>
+      again.answer(
+        200,
+        spendAnswer({
+          rows: [{ key: 'key:k1', machines: 1, hours: 2, dollars: 165 }],
+          total: 165,
+        }),
+      ),
+    )
+    await until(() => listed(block)[0]?.[1] === '$165.00', 'the new list')
+    assert.equal(stale.dataset.stale, undefined)
+    assert.notEqual(
+      block.querySelector('.m-resize > .m-swap:not([data-ghost])'),
+      old,
+    )
+
+    app.node.set(PATHS.budget, { monthly: 200, spent: 191 })
+    app.node.set(spendPath('key'), { status: 500, body: { error: 'Busy' } })
+    await status(95)
+    const failed = await within(block).findByText(
+      'Who spent it could not be read: Busy',
+    )
+    assert(failed.closest('.m-nodes__callers > .m-grow[data-open]') != null)
+    // In the block, which has the card's inset already.
+    assert.equal(failed.closest('.m-card__body')!.contains(block), true)
+    assert.deepEqual(listed(block), [['key:k1', '$165.00']])
+    app.node.set(
+      spendPath('key'),
+      spendAnswer({
+        rows: [{ key: 'key:k1', machines: 1, hours: 3, dollars: 191 }],
+        total: 191,
+      }),
+    )
+    fireEvent.click(within(block).getByRole('button', { name: 'Retry' }))
+    await until(() => listed(block)[0]?.[1] === '$191.00', 'the last list')
+    await until(() => !failed.isConnected, 'the error gone')
+  })
+
+  it('U10 who spent it is neither shown nor read for a viewer who does not see every caller, and not shown while the master does not say what is spent', async () => {
+    const asked = (app: ReturnType<typeof openNodes>): string[] =>
+      app.node.requests.filter((request) => request.includes(PATHS.spend))
+    const block = (): HTMLElement | null =>
+      screen.queryByRole('group', { name: 'Who spent it this month' })
+    const manager = openCloud({ [PATHS.budget]: money }, 'manager')
+    await within(await budgetCard()).findByRole('img', {
+      name: /budget spent/,
+    })
+    assert.equal(block(), null)
+    assert.deepEqual(asked(manager), [])
+    cleanup()
+    const older = openCloud({ [PATHS.budget]: { monthly: 200 } })
+    await within(await budgetCard()).findByText(/Monthly budget: \$200\./)
+    await until(() => asked(older).length === 1, 'the read beside the budget’s')
+    assert.equal(block(), null)
   })
 
   it('adds a DigitalOcean pool from the large sheet', async () => {
@@ -1853,7 +2389,9 @@ describe('Pools on VM hosts', () => {
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'More machines' }),
     )
-    fireEvent.change(field(sheet, 'Name'), { target: { value: 'linux-local' } })
+    fireEvent.change(field(sheet, 'Name'), {
+      target: { value: 'linux-local' },
+    })
     fireEvent.change(field(sheet, 'Node type'), {
       target: { value: 'linux-arm64' },
     })
@@ -2416,7 +2954,9 @@ describe('Pools on VM hosts', () => {
         [`POST ${PATHS.vmHosts}/fp-lanpve2/templates`]: make.reply,
       })
       const sheet = await openSheet('lanpve2')
-      const button = within(sheet).getByRole('button', { name: 'Add template' })
+      const button = within(sheet).getByRole('button', {
+        name: 'Add template',
+      })
       fireEvent.click(button)
       await until(() => isBusy(button), 'the busy button')
       fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
@@ -3219,7 +3759,9 @@ describe('Public addresses on a Proxmox node', () => {
         name: 'Edit pve-public',
       }),
     )
-    const sheet = await screen.findByRole('dialog', { name: 'Edit pve-public' })
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit pve-public',
+    })
     const box = within(sheet).getByRole('checkbox', {
       name: 'Public address',
     }) as HTMLInputElement
@@ -3248,7 +3790,9 @@ describe('Public addresses on a Proxmox node', () => {
         name: 'Edit pve-public',
       }),
     )
-    const again = await screen.findByRole('dialog', { name: 'Edit pve-public' })
+    const again = await screen.findByRole('dialog', {
+      name: 'Edit pve-public',
+    })
     fireEvent.click(within(again).getByRole('button', { name: 'Save' }))
     await until(() => keep.body() != null, 'the request')
     assert.equal((keep.body() as Record<string, unknown>).publicIp, true)

@@ -341,7 +341,11 @@ describe('The test storage API', function () {
           region: 'sfo3',
           name: 'api-spent',
         }),
-        { status: 409, error: 'The monthly cloud budget of $0 is spent' },
+        {
+          status: 409,
+          error:
+            'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+        },
       )
     } finally {
       await master().settings.set(

@@ -55,7 +55,7 @@ import {
   type SizeOffer,
   type TesterPool,
 } from './providers.js'
-import { BudgetRefusal, CloudSpend } from './spend.js'
+import { BudgetRefusal, CloudSpend, type ChargedRow } from './spend.js'
 import type { TestMachinesSetting } from './settings.js'
 import { PoolRoom } from '../cloud/poolRoom.js'
 import { cloudPool } from '../../test/testerPools.js'
@@ -1148,7 +1148,7 @@ describe('Test machines', function () {
       assert.equal(refused.reason.status, 409)
       assert.equal(
         refused.reason.message,
-        'The monthly cloud budget of $1.01 is spent',
+        'The monthly cloud budget of $1.01 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
       )
       assert.equal(rows(r), 1)
       // The made machine's first hour is held for two minutes.
@@ -1195,7 +1195,10 @@ describe('Test machines', function () {
       await assert.rejects(r.machines.create(lease, body()), (error) => {
         assert(error instanceof BudgetRefusal)
         assert.equal(error.status, 409)
-        assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+        assert.equal(
+          error.message,
+          'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
+        )
         return true
       })
       assert.equal(asked, 0)
@@ -3832,7 +3835,8 @@ describe('Test machines', function () {
         assert.equal((await r.machines.create(lease, body())).pool, 'vms')
         const paid = await pooled({ dollars: 0 })
         await assert.rejects(paid.r.machines.create(lease, body()), {
-          message: 'The monthly cloud budget of $0 is spent',
+          message:
+            'The monthly cloud budget of $0 is spent. An administrator can raise it in Settings, under Cloud budget',
         })
       })
 
@@ -4122,7 +4126,7 @@ describe('Test machines', function () {
       }
     })
 
-    it('reports hours inside the month only, by key and by project', async () => {
+    it('prices hours inside the month only, each for its owner, project and labels', async () => {
       const r = await rig()
       const source = r.machines.spendSource()
       assert.equal(source.spends(0), false)
@@ -4165,34 +4169,40 @@ describe('Test machines', function () {
       )
       insert('tm-cccccccccc', 'key:k2', 'web', dec1 - 9e9, dec1 - 3_600_000)
       insert('tm-dddddddddd', 'key:k2', null, r.clock.now - 3_600_000, null)
-      const byKey = await r.machines.spend(manage, 'key', undefined)
-      assert.deepEqual(byKey, {
-        month: '2026-12',
-        by: 'key',
-        rows: [
-          { key: 'key:k1', machines: 2, hours: 7, dollars: 3.5 },
-          { key: 'key:k2', machines: 1, hours: 1, dollars: 0.5 },
-        ],
-        total: 4,
-      })
+      const hours = async (
+        start: number,
+        end: number,
+      ): Promise<Array<[string | undefined, number | undefined, number]>> =>
+        (await source.rows(start, end))
+          .map((row): [string | undefined, number | undefined, number] => [
+            row.item,
+            row.hours,
+            row.dollars,
+          ])
+          .sort(([a], [b]) => a!.localeCompare(b!))
+      assert.deepEqual(await hours(dec1, r.clock.now), [
+        ['tm-aaaaaaaaaa', 3, 1.5],
+        ['tm-bbbbbbbbbb', 4, 2],
+        ['tm-dddddddddd', 1, 0.5],
+      ])
+      assert.deepEqual(await hours(Date.UTC(2026, 10, 1), dec1), [
+        ['tm-aaaaaaaaaa', 2, 1],
+        ['tm-cccccccccc', 719, 359.5],
+      ])
+      // U8: who asked, and the labels only when they are asked for.
+      r.database.db
+        .prepare(
+          `UPDATE test_machines SET labels='["sweep","gate"]' WHERE id='tm-bbbbbbbbbb'`,
+        )
+        .run()
+      const b = (rows: ChargedRow[]): ChargedRow =>
+        rows.find((row) => row.item === 'tm-bbbbbbbbbb')!
+      const callers = b(await source.rows(dec1, r.clock.now, { callers: true }))
       assert.deepEqual(
-        (await r.machines.spend(lease, 'project', '2026-12')).rows,
-        [
-          { project: 'none', machines: 1, hours: 3, dollars: 1.5 },
-          { project: 'web', machines: 1, hours: 4, dollars: 2 },
-        ],
+        [callers.owner, callers.project, callers.labels],
+        ['key:k1', 'web', ['sweep', 'gate']],
       )
-      assert.deepEqual(
-        (await r.machines.spend(manage, 'key', '2026-11')).rows,
-        [
-          { key: 'key:k1', machines: 1, hours: 2, dollars: 1 },
-          { key: 'key:k2', machines: 1, hours: 719, dollars: 359.5 },
-        ],
-      )
-      await assert.rejects(
-        r.machines.spend(manage, 'key', '2026-13'),
-        /month is YYYY-MM/,
-      )
+      assert.equal('labels' in b(await source.rows(dec1, r.clock.now)), false)
       assert.equal(await r.spend.total(), 4)
       // U15: a machine's account keeps its spend once it is removed; one of
       // no account is its provider's.

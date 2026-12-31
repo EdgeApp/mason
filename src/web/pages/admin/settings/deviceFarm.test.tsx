@@ -294,12 +294,13 @@ describe('Device Farm’s words', () => {
           held: 2,
           budget: {
             open: false,
-            reason: 'The monthly cloud budget of $200 is spent',
+            reason:
+              'The monthly cloud budget of $200 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
           },
         },
         true,
       ),
-      'Running on the master’s engine, 0 of 1 device free. New phones wait: The monthly cloud budget of $200 is spent.',
+      'Running on the master’s engine, 0 of 1 device free. New phones wait: The monthly cloud budget of $200 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget.',
     )
     assert.equal(
       engineSentence(

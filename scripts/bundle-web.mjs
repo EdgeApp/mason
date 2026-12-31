@@ -2,6 +2,8 @@
 //   app-[hash].js            src/web/main.tsx and everything it imports
 //   app-[hash].css           src/web/theme/app.css (library, tokens, components)
 //   password-worker-[hash].js  the Argon2id worker (src/web/workers/password.ts)
+//   push-worker.js           unhashed; the pop-ups' service worker (src/web/workers/push.ts),
+//                            which the master alone serves, at /push/worker.js
 //   theme-boot.js            unhashed; index.html loads it first, synchronously
 //   index.html               the shell, naming the hashed files
 //   THIRD_PARTY_LICENCES.md  the licences of the packages bundled in
@@ -76,6 +78,13 @@ const boot = await build({
   format: 'iife',
 })
 
+// One classic script: Firefox runs no module service worker.
+const push = await build({
+  ...common,
+  entryPoints: { 'push-worker': 'src/web/workers/push.ts' },
+  format: 'iife',
+})
+
 const app = output(scripts, 'src/web/main.tsx')
 const worker = output(scripts, 'src/web/workers/password.ts')
 const css = output(styles, 'src/web/theme/app.css')
@@ -108,7 +117,7 @@ writeFileSync(
 // app's are development dependencies, which a release does not install, so
 // its notice takes them from here (src/release/build.ts).
 const bundled = new Set()
-for (const result of [scripts, styles, boot])
+for (const result of [scripts, styles, boot, push])
   for (const input of Object.keys(result.metafile.inputs)) {
     const found = /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input)
     if (found != null) bundled.add(found[1])

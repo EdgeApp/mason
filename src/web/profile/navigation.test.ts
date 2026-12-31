@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'mocha'
+import { BUDGET_PATH } from '../../shared/routes.js'
 import { nodeInfo, permissionsOf } from '../test/render.js'
 import {
   audience,
@@ -197,8 +198,13 @@ describe('Node profiles', () => {
   it('holds what differs between the master and the host', () => {
     const master = profileFor(nodeInfo('master'))
     assert.deepEqual(
-      { ...master, signIn: master.signIn('/_web/nodes') },
+      { ...master, signIn: master.signIn('/_web/projects') },
       { ...masterProfile('0.6.0'), signIn: '/sign-in' },
+    )
+    // The page a pop-up opens comes back after sign-in.
+    assert.equal(
+      master.signIn(BUDGET_PATH),
+      `/sign-in?return=${encodeURIComponent(BUDGET_PATH)}`,
     )
     assert.equal(master.name, 'Mason Master')
     assert.equal(master.clusterChips, true)

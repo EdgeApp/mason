@@ -8,6 +8,7 @@ import {
 } from '../hooks/useAppearance.js'
 import { NARROW, useMedia } from '../hooks/useMedia.js'
 import { useProfile } from '../profile/NodeProfile.js'
+import { leave } from '../push/pushClient.js'
 import { Avatar } from '../ui/Avatar.js'
 import { buttonClass } from '../ui/Button.js'
 import { Menu, type MenuEntry } from '../ui/Menu.js'
@@ -27,7 +28,8 @@ const APPEARANCES: Appearance[] = ['dark', 'light', 'system']
 /**
  * The avatar's account menu: who and where (name, role, node; on narrow the
  * cluster's health too), Your account, Appearance and Sign out. Signing out
- * ends the session, then leaves for sign-in with a full load.
+ * ends this browser's pop-ups and the session, then leaves for sign-in with a
+ * full load.
  */
 export function AccountMenu(): JSX.Element {
   const { session, status } = useShell()
@@ -85,10 +87,7 @@ export function AccountMenu(): JSX.Element {
       label: 'Sign out',
       icon: 'logout',
       run: (): void => {
-        void client
-          .signOut()
-          .catch(() => undefined)
-          .then(() => client.leave(profile.signedOut))
+        void leave(client, profile.signedOut)
       },
     },
   ]

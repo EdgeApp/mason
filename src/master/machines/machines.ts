@@ -11,7 +11,6 @@ import type {
   TestMachineLogs,
   TestMachineProviderFailure,
   TestMachineRestore,
-  TestMachineSpend,
   TestMachineState,
 } from '../../shared/api/testMachines.js'
 import {
@@ -78,8 +77,6 @@ import type { ReapSource } from './reaper.js'
 import {
   BudgetRefusal,
   hoursWithin,
-  monthEnd,
-  monthOf,
   type CloudSpend,
   type ChargedRow,
   type SpendSource,
@@ -2466,12 +2463,12 @@ export class TestMachines extends EventEmitter {
             'SELECT 1 FROM test_machines WHERE destroyed_at IS NULL OR destroyed_at>? LIMIT 1',
           )
           .get(start) != null,
-      rows: (start, end): Promise<ChargedRow[]> =>
+      rows: (start, end, { callers = false } = {}): Promise<ChargedRow[]> =>
         Promise.resolve(
           (
             this.db
               .prepare(
-                'SELECT id,owner,project,provider,account,price_hourly,created_at,destroyed_at FROM test_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+                `SELECT id,owner,project,provider,account,price_hourly,created_at,destroyed_at${callers ? ',labels' : ''} FROM test_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)`,
               )
               .all(end, start) as Array<{
               id: string
@@ -2482,6 +2479,7 @@ export class TestMachines extends EventEmitter {
               price_hourly: number
               created_at: number
               destroyed_at: number | null
+              labels?: string
             }>
           ).map((row) => {
             const hours = hoursWithin(
@@ -2494,6 +2492,9 @@ export class TestMachines extends EventEmitter {
               kind: 'testMachines',
               owner: row.owner,
               ...(row.project == null ? {} : { project: row.project }),
+              ...(row.labels == null
+                ? {}
+                : { labels: JSON.parse(row.labels) as string[] }),
               hours,
               dollars: hours * row.price_hourly,
               item: row.id,
@@ -2503,52 +2504,6 @@ export class TestMachines extends EventEmitter {
             }
           }),
         ),
-    }
-  }
-
-  /** `GET /api/v2/test-machines/spend`: a month's machines by key or project. */
-  async spend(
-    actor: Actor,
-    by: 'key' | 'project',
-    month: string | undefined,
-  ): Promise<Omit<TestMachineSpend, 'snapshots'>> {
-    const now = this.now()
-    const name = month ?? monthOf(now)
-    const match = /^(\d{4})-(\d{2})$/.exec(name)
-    const monthIndex = match == null ? NaN : Number(match[2]) - 1
-    if (match == null || monthIndex < 0 || monthIndex > 11)
-      throw new Error('month is YYYY-MM')
-    const start = Date.UTC(Number(match[1]), monthIndex)
-    const end = Math.min(monthEnd(start), Math.max(now, start))
-    const all = can(actor, 'testMachines.manage')
-    const rows = (await this.spendSource().rows(start, end)).filter(
-      (row) => all || row.owner === actor.label,
-    )
-    const groups = new Map<
-      string,
-      { machines: number; hours: number; dollars: number }
-    >()
-    for (const row of rows) {
-      const key = by === 'key' ? row.owner : (row.project ?? 'none')
-      const group = groups.get(key) ?? { machines: 0, hours: 0, dollars: 0 }
-      group.machines++
-      group.hours += row.hours ?? 0
-      group.dollars += row.dollars
-      groups.set(key, group)
-    }
-    const round = (value: number): number => Math.round(value * 1e6) / 1e6
-    return {
-      month: name,
-      by,
-      rows: [...groups.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, group]) => ({
-          [by]: key,
-          machines: group.machines,
-          hours: round(group.hours),
-          dollars: round(group.dollars),
-        })),
-      total: round(rows.reduce((sum, row) => sum + row.dollars, 0)),
     }
   }
 

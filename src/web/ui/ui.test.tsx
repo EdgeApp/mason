@@ -28,6 +28,7 @@ import {
   Reveal,
   RevealRow,
   showsEmpty,
+  PICTURE_ROWS,
   SteadyGroup,
   useLeaving,
 } from './Grow.js'
@@ -1087,15 +1088,47 @@ describe('RevealRow', () => {
       assert.equal(reveal.className, 'm-grow m-grow--reach')
       reveal.style.transitionDuration = '220ms'
     }
+    assert.equal(tr().hasAttribute('inert'), false)
     rerender(draw(false))
     assert.equal(tr().hasAttribute('data-open'), false)
     assert.equal(tr().textContent, 'name3')
+    // What is leaving takes no input, from the first frame it closes.
+    assert.equal(tr().hasAttribute('inert'), true)
     for (const reveal of reveals().reverse())
       fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
     assert.equal(closed, 1)
     // Settled closed: a row with nothing in it.
     assert.equal(tr().textContent, '')
     assert.equal(tr().querySelector('strong') == null, true)
+  })
+
+  it('with `keep`, holds its cells’ content once closed, out of reach, and passes its cells’ attributes on', () => {
+    const kept = (open: boolean): JSX.Element => (
+      <table>
+        <tbody>
+          <RevealRow
+            className="mine"
+            open={open}
+            keep
+            cells={[{ 'data-label': 'Name', colSpan: 2, content: 'name' }]}
+          />
+        </tbody>
+      </table>
+    )
+    const { rerender } = render(kept(true))
+    assert.equal(tr().className, 'm-growrow mine')
+    const cell = tr().querySelector('td')!
+    assert.equal(cell.dataset.label, 'Name')
+    assert.equal(cell.colSpan, 2)
+    const pad = tr().querySelector('.m-grow__pad')!
+    assert.equal(pad.hasAttribute('inert'), false)
+    assert.equal(pad.hasAttribute('aria-hidden'), false)
+    rerender(kept(false))
+    assert.equal(tr().textContent, 'name')
+    assert.equal(pad.hasAttribute('inert'), true)
+    assert.equal(pad.getAttribute('aria-hidden'), 'true')
+    rerender(kept(true))
+    assert.equal(pad.hasAttribute('inert'), false)
   })
 
   it('mounts closed without reporting it', () => {
@@ -1249,6 +1282,64 @@ describe('SteadyGroup', () => {
     }
   })
 
+  it('pictures the first rows of a long table alone, its columns as wide as they were, and the choices in them', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    const table = (id: string, rows: number): JSX.Element => (
+      <SteadyGroup id={id}>
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+            </tr>
+          </thead>
+          <tbody>
+            {Array.from({ length: rows }, (_, n) => (
+              <tr key={n}>
+                <td>
+                  <select defaultValue={n === 1 ? 'b' : 'a'}>
+                    <option>a</option>
+                    <option>b</option>
+                  </select>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <select defaultValue="b">
+          <option>a</option>
+          <option>b</option>
+        </select>
+      </SteadyGroup>
+    )
+    try {
+      const { rerender } = render(table('one', PICTURE_ROWS + 20))
+      act(() => triggerResize(box().firstElementChild!, 80))
+      rerender(table('two', PICTURE_ROWS))
+      const long = box().querySelector('[data-ghost]')!
+      assert.equal(long.querySelectorAll('tbody > tr').length, PICTURE_ROWS)
+      assert.equal(long.querySelector('th')!.style.width, '0px')
+      const chosen = [...long.querySelectorAll('select')].map(
+        (select) => select.value,
+      )
+      assert.equal(chosen.length, PICTURE_ROWS + 1)
+      assert.deepEqual(
+        [chosen[0], chosen[1], chosen[2], chosen.at(-1)],
+        ['a', 'b', 'a', 'b'],
+      )
+      fireEvent.animationEnd(long)
+      // One that fits is copied whole, as it is.
+      rerender(table('three', 1))
+      const short = box().querySelector('[data-ghost]')!
+      assert.equal(short.querySelectorAll('tbody > tr').length, PICTURE_ROWS)
+      assert.equal(short.querySelector('th')!.style.width, '')
+    } finally {
+      style.remove()
+    }
+  })
+
   it('lets go when the new content is as tall as the old', () => {
     const { rerender } = render(draw('one', ['name']))
     const group = box().firstElementChild!
@@ -1267,8 +1358,14 @@ describe('useLeaving', () => {
     text: string
   }
   /** A list whose rows grow in and out, each in its own Reveal. */
-  function List({ items }: { items: Item[] }): JSX.Element {
-    const rows = useLeaving(items, (item) => item.id)
+  function List({
+    items,
+    view,
+  }: {
+    items: Item[]
+    view?: number
+  }): JSX.Element {
+    const rows = useLeaving(items, (item) => item.id, view)
     return (
       <ul>
         {rows.map(({ key, item, present, onClosed }) => (
@@ -1309,6 +1406,21 @@ describe('useLeaving', () => {
     await frame()
     assert.deepEqual(rows(), ['a:A', 'b:B', 'c:C'])
     assert.ok(growOf('b').hasAttribute('data-open'))
+  })
+
+  it('draws another view whole: nothing kept of what left, what arrives open at once, and rows of one view as ever', async () => {
+    const { rerender } = render(<List items={[a, b]} view={0} />)
+    for (const key of ['a', 'b']) growOf(key).style.transitionDuration = '220ms'
+    // Leaving as the view changes, it goes with it.
+    rerender(<List items={[b]} view={0} />)
+    assert.deepEqual(rows(), ['a leaving:A', 'b:B'])
+    rerender(<List items={[c]} view={1} />)
+    assert.deepEqual(rows(), ['c:C'])
+    assert.ok(growOf('c').hasAttribute('data-open'))
+    rerender(<List items={[a, c]} view={1} />)
+    assert.deepEqual(rows(), ['a leaving:', 'c:C'])
+    await frame()
+    assert.deepEqual(rows(), ['a:A', 'c:C'])
   })
 
   it('showsEmpty holds an empty state until the first arrival opens, so both move in one frame', async () => {

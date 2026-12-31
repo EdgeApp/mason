@@ -786,7 +786,8 @@ describe('Homebrew through the helper', () => {
   it('U1.16 refuses a softnet directory that is a link or another account can change', async () => {
     const linked = new BrewMac()
     const elsewhere = path.join(linked.root, 'elsewhere')
-    mkdirSync(path.dirname(linked.softnetDir))
+    // Its parent is in order whatever the umask, so the link is what is refused.
+    mkdirSync(path.dirname(linked.softnetDir), { mode: 0o755 })
     mkdirSync(elsewhere)
     symlinkSync(elsewhere, linked.softnetDir)
     await assert.rejects(

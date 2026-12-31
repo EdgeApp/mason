@@ -12,6 +12,7 @@ import type {
   PoolMachine,
 } from '../../shared/api/nodes.js'
 import type { BrowserCounts } from '../../shared/api/testDevices.js'
+import type { TestMachineSpend } from '../../shared/api/testMachines.js'
 import type { Role } from '../../shared/permissions.js'
 import type {
   ProxmoxFacts,
@@ -483,10 +484,23 @@ export const PATHS = {
   catalog: '/api/v2/cloud/accounts/do-main/catalog',
   domains: '/api/v2/cloud/accounts/do-main/domains',
   vmHosts: '/api/v2/cloud/vm-hosts',
+  spend: '/api/v2/test-machines/spend',
 } as const
 
 /** The master's release, for the install commands. */
 export const RELEASE = { repository: 'EdgeApp/mason', version: '0.6.0' }
+
+/** Who spent the month's budget: nobody, or these. */
+export const spendAnswer = (
+  fields: Partial<TestMachineSpend> = {},
+): TestMachineSpend => ({
+  month: '2027-01',
+  by: 'key',
+  rows: [],
+  total: 0,
+  snapshots: { count: 0, dollars: 0, included: true },
+  ...fields,
+})
 
 /** A cluster with two workers, a ready cloud host, a cloud node and two pools. */
 export const nodesReplies = (
@@ -497,6 +511,7 @@ export const nodesReplies = (
   [PATHS.cloudNodes]: [cloudNode()],
   [PATHS.pools]: [pool(), macPool()],
   [PATHS.budget]: { monthly: 200 },
+  [PATHS.spend]: spendAnswer(),
   [PATHS.accounts]: [doAccount(), nomacAccount()],
   [PATHS.vmHosts]: [],
   [PATHS.types]: nodeTypes,

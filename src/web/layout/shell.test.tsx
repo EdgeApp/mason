@@ -16,13 +16,15 @@ import {
   where,
   type Harness,
 } from '../test/render.js'
+import { FakePushBrowser, FakePushMaster, KEY } from '../test/push.js'
 import { overviewFixture, runsFixture } from '../test/projects.js'
+import { PUSH_STORE } from '../push/pushClient.js'
 import { APPEARANCE_KEY } from '../theme/theme-boot.js'
 import { glyph } from '../ui/icons.js'
 import { opensPalette } from './AppShell.js'
 import { workersLabel, workersStatus } from './ClusterChips.js'
 import { liveStatus } from './LiveFooter.js'
-import { notificationsName } from './Notifications.js'
+import { keyedItems, notificationsName } from './Notifications.js'
 
 afterEach(() => {
   cleanup()
@@ -709,6 +711,159 @@ describe('Notifications', () => {
     )
     await screen.findByText('The master is busy')
   })
+
+  const NOTICES = '/api/v2/notifications'
+  const budgetLine = (dollars: string, percent: number): unknown => ({
+    kind: 'notice',
+    text: `Cloud spend this month is $${dollars} of the $100 budget, past ${percent}%; at this rate it is spent on 2026-12-19 (UTC)`,
+  })
+  const SPENT = {
+    kind: 'notice',
+    text: 'The monthly cloud budget of $100 is spent. It resets on 2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under Cloud budget',
+  }
+  const APPROVAL = { kind: 'approval', text: 'Run 9 waits', href: '/runs/9' }
+  /** The bell on a page with a live socket, and a way to change what it reads. */
+  const withBell = async (
+    first: unknown,
+  ): Promise<{
+    bell: HTMLElement
+    change: (answer: unknown) => Promise<void>
+  }> => {
+    const app = renderApp({
+      path: '/projects',
+      replies: shellReplies('admin', 'master', { [NOTICES]: first }),
+    })
+    const bell = await screen.findByRole('button', { name: /^Notifications/ })
+    await until(() => app.live.sockets.length > 0, 'the live socket')
+    await act(async () => app.live.socket.accept())
+    let level = 0
+    return {
+      bell,
+      change: async (answer): Promise<void> => {
+        app.node.set(NOTICES, answer)
+        const reads = (): number =>
+          app.node.requests.filter((r) => r === `GET ${NOTICES}`).length
+        const before = reads()
+        await act(async () =>
+          app.live.socket.frame({
+            key: 'shell-status',
+            event: 'status',
+            data: { ...masterStatus, cloudBudget: [80, 95][level++ % 2] },
+          }),
+        )
+        await until(() => reads() > before, 'the bell read again')
+      },
+    }
+  }
+
+  it('U3 keeps the badge drawn from none to one to none, with its last number while it leaves, and the title’s count too', async () => {
+    const { bell, change } = await withBell([])
+    const badge = bell.querySelector('.m-badge')!
+    const shown = (): boolean => bell.hasAttribute('data-on')
+    assert(bell.matches('.m-iconbadge.m-iconbadge--live'))
+    assert.equal(shown(), false)
+    await act(async () => bell.click())
+    const popover = screen.getByRole('dialog', { name: 'Notifications' })
+    const count = popover.querySelector('.m-popover__head .m-badge')!
+    const holder = count.closest('.m-iconbadge--live')!
+    assert.equal(count.getAttribute('aria-hidden'), 'true')
+    assert.equal(within(popover).queryByRole('img'), null)
+    await change([budgetLine('85.00', 80), APPROVAL])
+    await until(shown, 'the badge in')
+    assert.equal(badge.textContent, '2')
+    assert(holder.hasAttribute('data-on'))
+    assert.equal(
+      within(popover).getByRole('img', { name: '2 need you' }),
+      count,
+    )
+    await change([])
+    await until(() => !shown(), 'the badge out')
+    assert.equal(bell.querySelector('.m-badge'), badge)
+    assert.equal(badge.textContent, '2')
+    assert.equal(popover.querySelector('.m-popover__head .m-badge'), count)
+    assert.equal(holder.hasAttribute('data-on'), false)
+    assert.equal(count.getAttribute('aria-hidden'), 'true')
+    assert.equal(bell.getAttribute('aria-label'), notificationsName(0))
+  })
+
+  it('U3 an open panel’s line keeps its row as its threshold changes; one that arrives opens, and one that goes leaves through its Reveal', async () => {
+    const { bell, change } = await withBell([APPROVAL, budgetLine('85.00', 80)])
+    await act(async () => bell.click())
+    const list = screen.getByRole('dialog').querySelector('.m-list')!
+    const row = (words: RegExp): HTMLElement | undefined =>
+      [...list.querySelectorAll('li')].find((li) => words.test(li.textContent))
+    const reveal = (li: HTMLElement): HTMLElement =>
+      li.firstElementChild as HTMLElement
+    const line = row(/past 80%/)!
+    for (const li of list.querySelectorAll('li'))
+      assert(reveal(li).matches('.m-grow.m-grow--reach[data-open]'))
+    const swap = line.querySelector('.m-list__main > .m-resize > .m-swap')!
+    await change([APPROVAL, budgetLine('96.00', 95)])
+    await until(() => row(/past 95%/) != null, 'the 95% line')
+    assert.equal(row(/past 95%/), line, 'the same row')
+    assert.notEqual(
+      line.querySelector('.m-list__main > .m-resize > .m-swap'),
+      swap,
+      'its text swapped',
+    )
+    // The "spent" line is another: it grows in as the 95% line collapses.
+    reveal(line).style.transitionDuration = '220ms'
+    await change([APPROVAL, SPENT])
+    await until(() => row(/is spent\. /) != null, 'the spent line')
+    assert(reveal(line).hasAttribute('data-leaving'))
+    assert.match(line.textContent, /past 95%/)
+    const spent = row(/is spent\. /)!
+    await until(() => reveal(spent).hasAttribute('data-open'), 'it opened')
+    fireEvent.transitionEnd(reveal(line), {
+      propertyName: 'grid-template-rows',
+    })
+    await until(() => !line.isConnected, 'the 95% line gone')
+    assert.equal(list.querySelectorAll('li').length, 2)
+  })
+
+  it('U3 the panel’s body swaps as one between its loading shape, an error, nothing and the list', async () => {
+    let answer: (response: Response) => void = () => undefined
+    const { bell, change } = await withBell(
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    )
+    await act(async () => bell.click())
+    const popover = screen.getByRole('dialog', { name: 'Notifications' })
+    const body = (): Element =>
+      popover.querySelector(':scope > .m-resize > .m-swap:not([data-ghost])')!
+    const seen = [body()]
+    const next = async (words: string): Promise<void> => {
+      await within(popover).findByText(words)
+      assert(!seen.includes(body()), `${words}: a new body`)
+      seen.push(body())
+    }
+    await act(async () =>
+      answer(new Response('{"error":"The master is busy"}', { status: 503 })),
+    )
+    await next('The master is busy')
+    await change([])
+    await next('Nothing needs you.')
+    await change([APPROVAL])
+    await next('Run 9 waits')
+    await change([APPROVAL, SPENT])
+    await within(popover).findByText(SPENT.text)
+    assert.equal(body(), seen.at(-1), 'the list stays as its rows change')
+  })
+
+  it('U3 keys a row by its run, else by its text up to the first ; without its figures, and by its place among equals', () => {
+    const keys = (...items: unknown[]): string[] =>
+      keyedItems(items as Parameters<typeof keyedItems>[0]).map(
+        ({ key }) => key,
+      )
+    const [at80] = keys(budgetLine('85.00', 80))
+    assert.deepEqual(keys(budgetLine('1096.5', 95)), [at80])
+    assert.notEqual(keys(SPENT)[0], at80)
+    assert.deepEqual(keys(APPROVAL, { ...APPROVAL, text: 'Another stage' }), [
+      '/runs/9\n0',
+      '/runs/9\n1',
+    ])
+    const two = keys(budgetLine('1', 50), budgetLine('2', 50))
+    assert.equal(new Set(two).size, 2)
+  })
 })
 
 describe('The account menu', () => {
@@ -782,6 +937,38 @@ describe('The account menu', () => {
     await until(() => app.left.length > 0, 'the sign-out')
     assert(app.node.requests.includes('DELETE /api/v2/session'))
     assert.deepEqual(app.left, ['/auth/login?signed_out=1'])
+  })
+
+  it('U17 signs out from the menu after ending this browser’s pop-ups', async () => {
+    const browser = new FakePushBrowser().install()
+    try {
+      const master = new FakePushMaster()
+      const app = renderApp({
+        path: '/projects',
+        replies: shellReplies('admin', 'master', {
+          ...master.replies,
+          'DELETE /api/v2/session': () => {
+            browser.calls.push('sign out')
+            return Response.json(null)
+          },
+        }),
+      })
+      await page('Projects & apps')
+      browser.subscription = browser.subscribed(KEY)
+      localStorage.setItem(PUSH_STORE, '{"accountId":1,"publicKey":"k"}')
+      await act(async () =>
+        screen.getByRole('button', { name: 'Your account' }).click(),
+      )
+      await act(async () =>
+        screen.getByRole('menuitem', { name: 'Sign out' }).click(),
+      )
+      await until(() => app.left.length > 0, 'the sign-out')
+      assert.deepEqual(browser.calls, ['unsubscribe', 'sign out'])
+      assert.equal(localStorage.getItem(PUSH_STORE), null)
+      assert.deepEqual(app.left, ['/sign-in?signed_out=1'])
+    } finally {
+      browser.restore()
+    }
   })
 
   it('still leaves when the node cannot end the session', async () => {

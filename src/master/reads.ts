@@ -138,7 +138,18 @@ export function masterStatus(
       ? []
       : [{ kind: 'backup' as const, text: notice, href: '/backups' }]),
   ]
-  return { node: 'master', cluster: cluster(master).status, banners }
+  // For those who read the budget; the dollars stay out, as they change on every pass.
+  const budget = can(actor, 'settings.read')
+  const cloudBudget = budget ? master.pools.budgetLevel() : undefined
+  return {
+    node: 'master',
+    cluster: cluster(master).status,
+    banners,
+    ...(cloudBudget == null ? {} : { cloudBudget }),
+    ...(budget && cloudBudget == null && master.pools.budgetPending()
+      ? { cloudBudgetPending: true as const }
+      : {}),
+  }
 }
 
 /** Whether a caller may see an app ID: developers and up every one, testers (and tester keys) their groups'. */

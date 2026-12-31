@@ -26,21 +26,27 @@ describe('scripts/bundle-web.mjs', () => {
         'app-[hash].js',
         'index.html',
         'password-worker-[hash].js',
+        'push-worker.js',
         'theme-boot.js',
       ],
     )
   })
 
-  it('names each file in index.html, theme-boot.js first and synchronously', () => {
+  it('names each file the page loads in index.html, theme-boot.js first and synchronously', () => {
     const boot = html.indexOf(
       `<script src="${WEB_ASSETS}/theme-boot.js"></script>`,
     )
     assert(boot > 0)
-    // The licences go into the release notice, not the page.
+    // The licences go into the release notice, not the page, and the browser
+    // fetches the pop-ups' worker from the master's own route for it.
     for (const name of names.filter(
-      (name) => name !== 'index.html' && !name.endsWith('.md'),
+      (name) =>
+        name !== 'index.html' &&
+        name !== 'push-worker.js' &&
+        !name.endsWith('.md'),
     ))
       assert(html.includes(`${WEB_ASSETS}/${name}"`), name)
+    assert(!html.includes('push-worker'))
     const css = names.find((name) => name.endsWith('.css'))!
     const app = names.find((name) => /^app-.*\.js$/.test(name))!
     assert(boot < html.indexOf(css) && html.indexOf(css) < html.indexOf(app))

@@ -116,6 +116,52 @@ describe('Master web API: the pages’ reads', function () {
       assert.equal((await get('/api/v2/status', { key })).status, 403)
   })
 
+  it('U3 GET /api/v2/status: the budget threshold passed, for managers and administrators alone', async () => {
+    const { pools } = master.master!
+    const level = async (role: Role): Promise<unknown> =>
+      shape(asStatusInfo, (await get('/api/v2/status', as(role))).json)
+        .cloudBudget
+    assert.equal(await level('admin'), undefined)
+    const before = pools.budgetLevel
+    pools.budgetLevel = (): 95 => 95
+    try {
+      assert.deepEqual(await Promise.all(roles.map(level)), [
+        undefined,
+        undefined,
+        95,
+        95,
+      ])
+    } finally {
+      pools.budgetLevel = before
+    }
+  })
+
+  it('U3 GET /api/v2/status: that the spend is not read yet, for the same viewers, and only while no level is known', async () => {
+    const { pools } = master.master!
+    const pending = async (role: Role): Promise<unknown> =>
+      shape(asStatusInfo, (await get('/api/v2/status', as(role))).json)
+        .cloudBudgetPending
+    const { budgetLevel, budgetPending } = pools
+    try {
+      pools.budgetLevel = (): undefined => undefined
+      pools.budgetPending = (): boolean => true
+      assert.deepEqual(await Promise.all(roles.map(pending)), [
+        undefined,
+        undefined,
+        true,
+        true,
+      ])
+      pools.budgetPending = (): boolean => false
+      assert.equal(await pending('admin'), undefined)
+      // A $0 budget is spent before any pass.
+      pools.budgetPending = (): boolean => true
+      pools.budgetLevel = (): 100 => 100
+      assert.equal(await pending('admin'), undefined)
+    } finally {
+      Object.assign(pools, { budgetLevel, budgetPending })
+    }
+  })
+
   it('GET /api/v2/notifications: the approvals a person may decide, and the master’s notices for managers', async () => {
     await matrix('/api/v2/notifications', roles)
     const manager = shape(

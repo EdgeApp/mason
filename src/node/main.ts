@@ -224,6 +224,7 @@ function printStatus(status: NodeStatus, io: MainIO): void {
     ['Setup', status.setup],
     ['Test endpoints', status.testEndpoints ? 'enabled' : undefined],
     ['Backup', status.backup],
+    ['Cloud budget', status.cloudBudget],
     ['Engine', status.engine == null ? undefined : engineLine(status.engine)],
     [
       'Mesh',

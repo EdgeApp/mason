@@ -16,6 +16,7 @@ import {
   passwordMatches,
   readPasswordRecord,
 } from './passwords.js'
+import { endSubscriptions } from './push/subscriptions.js'
 import { asRole, type Actor, type Role } from './roles.js'
 
 /** The master's session cookie; host sessions use their own. */
@@ -282,12 +283,15 @@ export class MasterAuth {
     }
   }
 
+  /** Ends the session a person leaves, and the pop-ups of its browser. */
   signOut(secret: string | undefined): void {
     if (secret == null) return
-    const ended = this.db
-      .prepare('DELETE FROM master_sessions WHERE hash=?')
-      .run(digest(secret))
-    if (Number(ended.changes) > 0) this.onEnd?.(digest(secret))
+    const id = digest(secret)
+    const ended = this.master.transaction(() => {
+      endSubscriptions(this.master, { session: id })
+      return this.db.prepare('DELETE FROM master_sessions WHERE hash=?').run(id)
+    })
+    if (Number(ended.changes) > 0) this.onEnd?.(id)
   }
 
   /** Sessions and invitation links past their expiry. */

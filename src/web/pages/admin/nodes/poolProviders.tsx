@@ -64,7 +64,8 @@ export function dollars(amount: number): string {
 /**
  * The month against the budget: `$132.04 of $200 this month`, what is left
  * or over and what creates hold, over a bar that turns to the warning
- * colour from 80%, where the master's notice starts.
+ * colour from 80%. The master's notice starts there too, and at 50% when
+ * that is reached in the month's first ten days.
  */
 export function BudgetBar({
   money,
@@ -224,8 +225,12 @@ export interface OpenSpend {
   category: SpendCategory
 }
 
-/** What makes up a type: names and dollars, the largest first, then the rest as one. */
-function SpendDetails({ spend }: { spend: CategorySpend }): JSX.Element {
+/** What makes up a type, or who spent it: names and dollars, the largest first, then the rest as one. */
+export function SpendDetails({
+  spend,
+}: {
+  spend: Pick<CategorySpend, 'items' | 'more'>
+}): JSX.Element {
   return (
     <ul className="m-nodes__details">
       {spend.items.map((item, index) => (

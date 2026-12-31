@@ -1517,6 +1517,13 @@ describe('Master sign-in, setup, people and permissions', function () {
       // A device ticket opens a worker for a person (deviceTickets.test.ts).
       'POST /api/v2/device-tickets',
     ]
+    // A browser's own session alone: every key is 403 (push/api.test.ts
+    // checks roles).
+    const browser = [
+      'GET /api/v2/push',
+      'PUT /api/v2/push/subscription',
+      'DELETE /api/v2/push/subscription',
+    ]
     const table: Record<string, Action> = {
       'GET /api/v2/settings/backup': 'settings.read',
       'PUT /api/v2/settings/backup': 'settings.change',
@@ -1737,7 +1744,7 @@ describe('Master sign-in, setup, people and permissions', function () {
     const registered = routes().map((route) => `${route.method} ${route.path}`)
     assert.deepEqual(
       [...new Set(registered)].sort(),
-      [...open, ...personal, ...Object.keys(table)].sort(),
+      [...open, ...personal, ...browser, ...Object.keys(table)].sort(),
     )
     const keys = Object.fromEntries(
       roles.map((role) => [
@@ -1792,6 +1799,19 @@ describe('Master sign-in, setup, people and permissions', function () {
           keys[role],
         )
         if (reply.status !== 401)
+          failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
+      }
+    }
+    for (const route of browser) {
+      const [method, pathname] = route.split(' ') as [string, string]
+      for (const role of roles) {
+        const reply = await c.api(
+          method,
+          pathname,
+          method === 'GET' ? undefined : {},
+          keys[role],
+        )
+        if (reply.status !== 403)
           failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
       }
     }

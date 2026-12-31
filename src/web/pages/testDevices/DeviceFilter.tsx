@@ -112,7 +112,7 @@ export function Funnel({
       className={buttonClass({
         variant: on ? 'tinted' : 'secondary',
         iconOnly: true,
-        className: 'm-iconbadge m-iconbadge--out',
+        className: 'm-iconbadge m-iconbadge--live m-iconbadge--out',
       })}
       data-on={on ? '' : undefined}
       title="Filter devices"

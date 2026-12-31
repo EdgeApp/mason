@@ -521,6 +521,7 @@ describe('Releases, install.sh and updates', function () {
       // The web app: its shell, theme boot script and fonts.
       'mason-2.99.1/lib/web/bundles/index.html',
       'mason-2.99.1/lib/web/bundles/theme-boot.js',
+      'mason-2.99.1/lib/web/bundles/push-worker.js',
       'mason-2.99.1/assets/fonts/geist-variable.woff2',
       'mason-2.99.1/package.json',
       'mason-2.99.1/THIRD_PARTY_LICENCES.md',

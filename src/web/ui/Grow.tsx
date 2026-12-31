@@ -26,6 +26,7 @@ import {
   type JSX,
   type ReactNode,
   type RefObject,
+  type TdHTMLAttributes,
   type TransitionEvent,
 } from 'react'
 import { cx } from './cx.js'
@@ -56,13 +57,16 @@ type Wait = 'transition' | 'animation'
  * ring at the content's edge shows whole while it is open: the clipping box
  * reaches past the content by the ring's width, and moves nothing. With
  * `unclipped` it clips only while it moves or is closed, so the shadow of a
- * card in it shows.
+ * card in it shows. With `keep` it holds its children while closed too, inert
+ * and hidden from assistive tech, for a table whose columns are as wide as
+ * what their cells hold.
  */
 export function Reveal({
   open,
   onClosed,
   reach = false,
   unclipped = false,
+  keep = false,
   children,
 }: {
   open: boolean
@@ -71,6 +75,8 @@ export function Reveal({
   reach?: boolean
   /** For a card, whose shadow falls outside it: clipped only while it moves or is closed. */
   unclipped?: boolean
+  /** Holds its children once closed, out of reach. */
+  keep?: boolean
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
@@ -80,6 +86,7 @@ export function Reveal({
   const [held, setHeld] = useState(open)
   const wait = useRef<Wait | null>(null)
   const leaving = !open && held
+  const kept = keep && !open
   const closedRef = useRef(onClosed)
   closedRef.current = onClosed
   /** Settled closed: drop the children, and say so. */
@@ -136,45 +143,64 @@ export function Reveal({
       onAnimationEnd={onAnimationEnd}
     >
       <div className="m-grow__clip">
-        <div ref={pad} className="m-grow__pad">
-          {open ? children : leaving ? last.current : null}
+        <div
+          ref={pad}
+          className="m-grow__pad"
+          inert={kept}
+          aria-hidden={kept || undefined}
+        >
+          {open ? children : leaving || kept ? last.current : null}
         </div>
       </div>
     </div>
   )
 }
 
-/** One cell of a `RevealRow`. */
-export interface RevealCell {
-  className?: string
+/** One cell of a `RevealRow`: its content, and the attributes of its `td`. */
+export interface RevealCell
+  extends Omit<TdHTMLAttributes<HTMLTableCellElement>, 'content' | 'children'> {
   content: ReactNode
+  [data: `data-${string}`]: string | boolean | undefined
 }
 
 /**
  * A table row that grows in when `open` and collapses when not, as `Reveal`
  * does for a block: a row cannot be clipped, so each cell's content is in a
  * `Reveal` of its own and the cell's padding and divider close with it.
- * `onClosed` is called once each time the row settles closed.
+ * `onClosed` is called once each time the row settles closed. With `keep` a
+ * closed row goes on holding its cells' content, as `Reveal` says. From the
+ * moment it starts to close it is inert: a key or a press meant for what
+ * comes next does nothing in the content that is leaving.
  */
 export function RevealRow({
   open,
   onClosed,
+  keep,
   cells,
+  className,
   ...rest
 }: {
   open: boolean
   onClosed?: () => void
+  /** Holds the columns as wide as they are while the row is closed. */
+  keep?: boolean
   /** The row's cells, in the table's fixed column order. */
   cells: readonly RevealCell[]
 } & Omit<HTMLAttributes<HTMLTableRowElement>, 'children'>): JSX.Element {
   return (
-    <tr {...rest} className="m-growrow" data-open={open ? '' : undefined}>
-      {cells.map(({ className, content }, column) => (
-        <td key={column} className={className}>
+    <tr
+      {...rest}
+      className={cx('m-growrow', className)}
+      data-open={open ? '' : undefined}
+      inert={!open}
+    >
+      {cells.map(({ content, ...cell }, column) => (
+        <td key={column} {...cell}>
           <Reveal
             open={open}
             onClosed={column === 0 ? onClosed : undefined}
             reach
+            keep={keep}
           >
             {content}
           </Reveal>
@@ -203,11 +229,14 @@ export interface LeavingItem<T> {
  * leaves is present again. An item that arrives after the first render is
  * `present: false` on its first render and `true` from the next frame, so
  * its `Reveal` mounts closed and then grows in; the first render's items are
- * present at once, so a page load draws them without motion.
+ * present at once, so a page load draws them without motion. So is the first
+ * render of another `view` (a filter), for a list that then changes as one,
+ * in a `SteadyGroup` of that id: nothing is kept of the rows that left.
  */
 export function useLeaving<T>(
   items: readonly T[],
   keyOf: (item: T) => string | number,
+  view?: string | number,
 ): Array<LeavingItem<T>> {
   type Key = string | number
   /** The rows last committed, leaving ones included. */
@@ -219,6 +248,12 @@ export function useLeaving<T>(
   const [, redraw] = useState(0)
   const now = items.map((item) => ({ key: keyOf(item), item }))
   const current = new Set(now.map((entry) => entry.key))
+  const drawn = useRef(view)
+  if (drawn.current !== view) {
+    drawn.current = view
+    shown.current = []
+    opened.current = null
+  }
   if (opened.current == null) opened.current = new Set(current)
   const open = opened.current
   // Rows that left, each back after the staying row it last followed: only
@@ -679,14 +714,55 @@ export function KeyedGroup({
   )
 }
 
+/** The rows of a table a picture holds: more than a window shows of one. */
+export const PICTURE_ROWS = 40
+
+/**
+ * A copy of an element without the rows of a table past `PICTURE_ROWS`,
+ * which are never copied. The columns are as wide as the whole table made
+ * them.
+ */
+function copyOf(element: Element, long: readonly Element[]): Element {
+  if (!long.some((body) => element.contains(body)))
+    return element.cloneNode(true) as Element
+  const copy = element.cloneNode(false) as Element
+  const children = [...element.childNodes]
+  for (const child of long.includes(element)
+    ? [...element.children].slice(0, PICTURE_ROWS)
+    : children)
+    copy.append(
+      child instanceof Element ? copyOf(child, long) : child.cloneNode(true),
+    )
+  if (element instanceof HTMLTableElement) {
+    const heads = copy.querySelectorAll<HTMLElement>('th')
+    element.querySelectorAll('th').forEach((head, n) => {
+      heads[n]!.style.boxSizing = 'border-box'
+      heads[n]!.style.width = `${head.getBoundingClientRect().width}px`
+    })
+  }
+  return copy
+}
+
 /**
  * A picture of an element as it is drawn, to fade out over what it becomes:
  * a copy with each select's choice (which a copy does not take), without the
- * ids and names that would make it answer for the original's fields.
+ * ids and names that would make it answer for the original's fields. Of a
+ * long table it holds the first rows alone, so its cost has a bound.
  */
 function pictureOf(element: Element): Element {
-  const picture = element.cloneNode(true) as Element
-  const selects = element.querySelectorAll('select')
+  const long = [...element.querySelectorAll('tbody')].filter(
+    (body) => body.children.length > PICTURE_ROWS,
+  )
+  const picture = copyOf(element, long)
+  const selects = [...element.querySelectorAll('select')].filter((select) =>
+    long.every(
+      (body) =>
+        !body.contains(select) ||
+        [...body.children]
+          .slice(0, PICTURE_ROWS)
+          .some((row) => row.contains(select)),
+    ),
+  )
   picture.querySelectorAll('select').forEach((select, n) => {
     select.selectedIndex = selects[n]!.selectedIndex
   })

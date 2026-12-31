@@ -78,8 +78,16 @@ import {
   monthStart,
   type CloudSpend,
   type ChargedRow,
+  type SpendOptions,
   type SpendSource,
 } from '../machines/spend.js'
+import {
+  budgetLevel,
+  budgetSummary,
+  budgetWarning,
+  earlyEnd,
+  type BudgetLevel,
+} from '../machines/budgetWarning.js'
 import { TESTER_SETTINGS } from './testerLimits.js'
 
 /**
@@ -1043,7 +1051,7 @@ export interface PoolsOptions {
   spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
-  /** After each pass, with the month's spend known: Device Farm's budget gate. */
+  /** After each pass, with the month's spend known: Device Farm's budget gate, and the budget's pop-ups. */
   afterPass?: () => void
   /**
    * A browser pool machine's row turned `ready`, naming its node: the
@@ -1053,6 +1061,22 @@ export interface PoolsOptions {
   paired?: (fingerprint: string) => void
   log?: (line: string) => void
 }
+
+/**
+ * The time each project's stages ran on each pool machine alive between ?1
+ * and ?2, inside both the span and the machine's life; a stage with no end
+ * is still running. `CROSS JOIN` keeps the order: the machines first, then
+ * their own stages by `job_stages_worker`, so it scans neither `job_stages`
+ * nor `jobs`. A stage a restarted run reused ran once, for the first run.
+ */
+export const PROJECT_TIME_SQL = `SELECT m.id machine, m.created_at, m.destroyed_at, p.slug project,
+    SUM(MIN(COALESCE(s.finished,?2),COALESCE(m.destroyed_at,?2),?2)-MAX(s.started,m.created_at,?1)) ms
+  FROM cloud_machines m CROSS JOIN job_stages s CROSS JOIN jobs j CROSS JOIN projects p
+  WHERE m.created_at<?2 AND (m.destroyed_at IS NULL OR m.destroyed_at>?1)
+    AND s.worker=m.fingerprint AND s.reused=0
+    AND MIN(COALESCE(s.finished,?2),COALESCE(m.destroyed_at,?2),?2)>MAX(s.started,m.created_at,?1)
+    AND j.id=s.job_id AND p.id=j.project_id
+  GROUP BY m.id, p.id`
 
 /** The GitHub release a machine installs Mason from. */
 type Installer = { repository: string; version: string }
@@ -2067,10 +2091,14 @@ export class Pools {
    * which adds every other source.
    */
   async spend(now = this.now()): Promise<number> {
-    const rows = await this.spendRows(
+    return await this.spendBetween(
       monthStart(now),
       Math.min(now, monthEnd(now)),
     )
+  }
+
+  private async spendBetween(start: number, end: number): Promise<number> {
+    const rows = await this.spendRows(start, end)
     return rows.reduce((sum, row) => sum + row.dollars, 0)
   }
 
@@ -2084,18 +2112,95 @@ export class Pools {
             'SELECT 1 FROM cloud_machines WHERE destroyed_at IS NULL OR destroyed_at>? UNION ALL SELECT 1 FROM cloud_snapshots WHERE deleted_at IS NULL OR deleted_at>? LIMIT 1',
           )
           .get(start, start) != null,
-      rows: async (start, end): Promise<ChargedRow[]> =>
-        await this.spendRows(start, end),
+      rows: async (start, end, options): Promise<ChargedRow[]> =>
+        await this.spendRows(start, end, options),
     }
   }
 
-  private async spendRows(start: number, end: number): Promise<ChargedRow[]> {
+  /**
+   * The part of each pool machine alive in the span that each project's
+   * stages used: their time on it, over the longer of its time alive and
+   * all of its stages' time, so stages side by side never use more than the
+   * machine. The rest of it is nobody's: idle time, a deleted run's stages,
+   * and a stage's attempts before its last.
+   */
+  projectShares(start: number, end: number): Map<number, Map<string, number>> {
+    const machines = new Map<
+      number,
+      { alive: number; busy: number; stages: Map<string, number> }
+    >()
+    for (const row of this.db
+      .prepare(PROJECT_TIME_SQL)
+      .all(start, end) as Array<{
+      machine: number
+      created_at: number
+      destroyed_at: number | null
+      project: string
+      ms: number
+    }>) {
+      let machine = machines.get(row.machine)
+      if (machine == null)
+        machines.set(
+          row.machine,
+          (machine = {
+            alive: hoursWithin(
+              row.created_at,
+              row.destroyed_at ?? end,
+              start,
+              end,
+            ),
+            busy: 0,
+            stages: new Map(),
+          }),
+        )
+      const hours = row.ms / 3_600_000
+      machine.busy += hours
+      machine.stages.set(row.project, hours)
+    }
+    return new Map(
+      [...machines].map(([id, { alive, busy, stages }]) => [
+        id,
+        new Map(
+          [...stages].map(([project, hours]) => [
+            project,
+            hours / Math.max(alive, busy),
+          ]),
+        ),
+      ]),
+    )
+  }
+
+  private async spendRows(
+    start: number,
+    end: number,
+    { callers = false }: SpendOptions = {},
+  ): Promise<ChargedRow[]> {
     const out: ChargedRow[] = []
+    // The settings are read for each account and pool once, whatever the
+    // number of machines: a busy month has hundreds.
+    const providers = new Map<string, CloudProvider | undefined>()
+    const providerOf = (account: string): CloudProvider | undefined => {
+      if (!providers.has(account))
+        providers.set(account, this.providerOf(account))
+      return providers.get(account)
+    }
+    const accounts = new Map<string, string | undefined>()
+    /** A row's account: its own, or its pool's for rows made before accounts. */
+    const accountOf = (row: {
+      pool: string
+      account: string | null
+    }): string | undefined => {
+      if (row.account != null) return row.account
+      if (!accounts.has(row.pool))
+        accounts.set(row.pool, this.pool(row.pool)?.account)
+      return accounts.get(row.pool)
+    }
     for (const row of this.db
       .prepare(
-        'SELECT pool,account,size,browsers,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+        `SELECT pool,account,size,browsers,created_at,destroyed_at${callers ? ',id' : ''} FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)`,
       )
       .all(end, start) as Array<{
+      id?: number
       pool: string
       account: string | null
       size: string
@@ -2103,11 +2208,11 @@ export class Pools {
       created_at: number
       destroyed_at: number | null
     }>) {
-      const account = row.account ?? this.pool(row.pool)?.account
+      const account = accountOf(row)
       // A VM host's machine costs nothing, so it adds no spend row.
       if (hostOf(account) != null) continue
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
-      const provider = this.providerOf(account)
+      const provider = account == null ? undefined : providerOf(account)
       if (account == null || provider == null) continue
       const hours = hoursWithin(
         row.created_at,
@@ -2121,6 +2226,7 @@ export class Pools {
         hours,
         dollars: hours * (await provider.priceHourly(row.size)),
         item: row.pool,
+        ...(row.id == null ? {} : { poolMachine: row.id }),
         account,
         category: row.browsers === 1 ? 'browserPools' : 'buildPools',
       })
@@ -2138,7 +2244,7 @@ export class Pools {
       deleted_at: number | null
       browsers: number | null
     }>) {
-      const account = row.account ?? this.pool(row.pool)?.account
+      const account = accountOf(row)
       // A VM host's snapshot is on the host's own disk.
       if (hostOf(account) != null) continue
       const share =
@@ -2157,12 +2263,26 @@ export class Pools {
     return out
   }
 
-  private spent: { at: number; dollars: number } | undefined
+  /** The month's spend as the last pass read it: `total` with the creates' reservations, `charged` without. */
+  private spent: { at: number; total: number; charged: number } | undefined
+  /** The spend of a month's first ten days, read once after them. */
+  private early: { month: number; dollars: number } | undefined
+  /** Why the last read of `early` failed. */
+  private earlyFailure: string | undefined
   /** Why the last pass could not read the spend; the budget stays closed until one can. */
   private spendFailure: string | undefined
-  /** The month's spend as the last pass found it. */
+  /** Whether a pass since the start has read the spend, or failed to. */
+  private measured = false
+  /** Whether the spend is not known only because no pass has read it yet. */
+  budgetPending(): boolean {
+    return !this.measured
+  }
+  /** The month's spend as the last pass found it, reservations included. */
   spentDollars(): number | undefined {
-    return this.spent?.dollars
+    return this.spent?.total
+  }
+  private monthlyBudget(): number {
+    return this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
   }
   /**
    * Why the one budget is closed, as of the last pass: spent, or not read.
@@ -2170,23 +2290,68 @@ export class Pools {
    */
   budgetReason(): string | undefined {
     if (this.spendFailure != null) return this.spendFailure
-    const budget =
-      this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
+    const budget = this.monthlyBudget()
     // A $0 budget is spent before any pass has read the spend.
-    if (budget === 0 || (this.spent != null && this.spent.dollars >= budget))
-      return budgetSpent(budget)
+    if (budget === 0 || (this.spent != null && this.spent.total >= budget))
+      return budgetSpent(budget, this.spent?.at ?? this.now())
     return undefined
   }
-  /** The budget warning, for the master's notices. */
+  /**
+   * The highest share of the budget passed that warns, as of the last pass;
+   * none while the spend cannot be read. It counts what is charged, not the
+   * creates' reservations, which come and go within two minutes.
+   */
+  budgetLevel(budget = this.monthlyBudget()): BudgetLevel | undefined {
+    if (this.spendFailure != null) return undefined
+    // A $0 budget is spent before any pass has read the spend.
+    if (budget === 0) return 100
+    if (this.spent == null) return undefined
+    const { at, charged } = this.spent
+    return budgetLevel({
+      spent: charged,
+      budget,
+      now: at,
+      early:
+        this.early?.month === monthStart(at) ? this.early.dollars : undefined,
+    })
+  }
+  /**
+   * The month the last pass measured, and the warning that stands in it with
+   * its level, when one does; nothing while the spend cannot be read.
+   */
+  budgetStanding():
+    | { at: number; warning?: { level: BudgetLevel; text: string } }
+    | undefined {
+    if (this.spendFailure != null) return undefined
+    const budget = this.monthlyBudget()
+    const level = this.budgetLevel(budget)
+    const at = this.spent?.at ?? this.now()
+    if (level === 100)
+      return { at, warning: { level, text: budgetSpent(budget, at) } }
+    if (level == null || this.spent == null) return { at }
+    const spent = this.spent.charged
+    return {
+      at,
+      warning: {
+        level,
+        text: budgetWarning({ spent, budget, now: at, level }),
+      },
+    }
+  }
+  /** The budget warning, for the master's notices: one line, for the highest threshold passed. */
   notice(): string | undefined {
-    if (this.spendFailure != null) return this.spendFailure
-    const budget =
-      this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
-    if (this.spent == null || budget === 0) return this.budgetReason()
-    if (this.spent.dollars >= budget) return this.budgetReason()
-    if (this.spent.dollars >= 0.8 * budget)
-      return `Cloud spend this month is $${this.spent.dollars.toFixed(2)} of the $${budget} budget`
-    return undefined
+    return this.spendFailure ?? this.budgetStanding()?.warning?.text
+  }
+  /**
+   * What the month has been charged and what is left, in one line, as the
+   * last pass read it; none while nothing is charged or it cannot be read.
+   */
+  budgetSummary(): string | undefined {
+    if (this.spendFailure != null || this.spent == null) return undefined
+    const { charged } = this.spent
+    return charged > 0
+      ? budgetSummary(charged, this.monthlyBudget())
+      : undefined
   }
 
   /**
@@ -3641,17 +3806,49 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
    * no machine is made on a figure that may be short, until a pass reads it.
    */
   private async measure(): Promise<void> {
+    const at = this.now()
     try {
-      const dollars =
-        this.options.spend == null
-          ? await this.spend()
-          : await this.options.spend.total(this.now())
-      this.spent = { at: this.now(), dollars }
+      const { spend } = this.options
+      let spent: { total: number; charged: number }
+      if (spend != null) spent = await spend.spent(at)
+      else {
+        const dollars = await this.spend(at)
+        spent = { total: dollars, charged: dollars }
+      }
+      // Before the figures are taken up, so a standing 50% warning does not
+      // go for as long as the first read after day 10 takes.
+      await this.measureEarly(at)
+      this.spent = { at, ...spent }
       this.spendFailure = undefined
     } catch (error) {
       const reason = budgetUnreadable((error as Error).message)
       if (reason !== this.spendFailure) this.log(reason)
       this.spendFailure = reason
+    }
+    this.measured = true
+  }
+
+  /**
+   * Reads the spend of the month's first ten days, once they are over and
+   * once a month: whether half the budget was reached in them. A read that
+   * fails only leaves the 50% warning out, and the next pass tries again.
+   */
+  private async measureEarly(now: number): Promise<void> {
+    const month = monthStart(now)
+    const end = earlyEnd(now)
+    if (now < end || this.early?.month === month) return
+    try {
+      const { spend } = this.options
+      const dollars =
+        spend == null
+          ? await this.spendBetween(month, end)
+          : await spend.until(end)
+      this.early = { month, dollars }
+      this.earlyFailure = undefined
+    } catch (error) {
+      const reason = `Whether half the cloud budget was spent by day 10 cannot be told: ${(error as Error).message}`
+      if (reason !== this.earlyFailure) this.log(reason)
+      this.earlyFailure = reason
     }
   }
 
@@ -3677,6 +3874,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       else {
         this.spent = undefined
         this.spendFailure = undefined
+        this.measured = true
       }
       return
     }

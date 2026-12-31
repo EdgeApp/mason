@@ -18,6 +18,7 @@ import { useApi } from '../../../api/context.js'
 import { Button } from '../../../ui/Button.js'
 import { cx } from '../../../ui/cx.js'
 import { FormError, PasswordInput, TextInput } from '../../../ui/Field.js'
+import { KeyedGroup, Resize, Reveal, useLeaving } from '../../../ui/Grow.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useHasher } from '../../../workers/hasher.js'
@@ -28,6 +29,7 @@ import {
   withEmail,
   withoutEmail,
   type Draft,
+  type DraftEmail,
   type EditMode,
 } from './personDraft.js'
 
@@ -51,86 +53,145 @@ export function ChangeLines({ lines }: { lines: string[] }): JSX.Element {
   )
 }
 
-/**
- * A person's addresses while they are edited: each with its Unconfirmed tag,
- * Confirm for an administrator, and × (a removed one is struck through until
- * Save, with Undo; an added one says so). `none` draws them read-only.
- */
-export function EmailLines({
-  draft,
+/** What an address's line shows beside it, which names its group of tags and buttons. */
+const lineState = (
+  entry: DraftEmail,
+): 'removed' | 'added' | 'confirmed' | 'confirming' | 'unconfirmed' =>
+  entry.removed === true
+    ? 'removed'
+    : entry.added === true
+      ? 'added'
+      : entry.confirmed
+        ? 'confirmed'
+        : entry.confirm === true
+          ? 'confirming'
+          : 'unconfirmed'
+
+/** One address: its tags, and its buttons, which cross-fade as one when they change. */
+function EmailLine({
+  entry,
   mode,
-  onChange,
+  onConfirm,
+  onRemove,
 }: {
-  draft: Draft
+  entry: DraftEmail
   mode: EditMode
-  onChange: (draft: Draft) => void
+  onConfirm: () => void
+  /** × and Undo. */
+  onRemove: () => void
 }): JSX.Element {
-  if (draft.emails.length === 0)
-    return <p className="m-t-callout m-tertiary">No email addresses.</p>
+  const state = lineState(entry)
+  const removed = state === 'removed'
   return (
-    <ul className="m-list m-people__emails">
-      {draft.emails.map((entry) => {
-        const removed = entry.removed === true
-        const added = entry.added === true
-        return (
-          <li
-            key={entry.email}
-            className={cx(
-              'm-people__email',
-              removed && 'm-people__email--removed',
-              added && 'm-people__email--added',
-            )}
-            data-email={entry.email}
-          >
-            <span className="m-t-callout m-people__address">{entry.email}</span>
-            {removed && (
-              <span className="m-t-subhead m-tertiary">removed on Save</span>
-            )}
-            {added && (
-              <span className="m-t-subhead m-tertiary">added on Save</span>
-            )}
-            {!removed &&
-              !entry.confirmed &&
-              (entry.confirm === true ? (
-                <StatusPill status="ok" label="Confirmed on Save" />
-              ) : (
-                <StatusPill status="unconfirmed" />
-              ))}
-            {mode === 'all' && !removed && !added && !entry.confirmed && (
+    <div className="m-people__line">
+      <span className="m-t-callout m-people__address">{entry.email}</span>
+      {(mode !== 'none' || state !== 'confirmed') && (
+        <KeyedGroup id={state} className="m-row">
+          {(removed || state === 'added') && (
+            <span className="m-t-subhead m-tertiary">{state} on Save</span>
+          )}
+          {!removed &&
+            !entry.confirmed &&
+            (state === 'confirming' ? (
+              <StatusPill status="ok" label="Confirmed on Save" />
+            ) : (
+              <StatusPill status="unconfirmed" />
+            ))}
+          {mode === 'all' &&
+            (state === 'unconfirmed' || state === 'confirming') && (
               <Button
                 variant="plain"
                 size="sm"
-                aria-pressed={entry.confirm === true}
+                data-action="confirm"
+                aria-pressed={state === 'confirming'}
                 aria-label={`Confirm ${entry.email}`}
-                onClick={() => onChange(confirmingEmail(draft, entry.email))}
+                onClick={onConfirm}
               >
                 Confirm
               </Button>
             )}
-            {mode !== 'none' &&
-              (removed ? (
-                <Button
-                  variant="plain"
-                  size="sm"
-                  aria-label={`Keep ${entry.email}`}
-                  onClick={() => onChange(withoutEmail(draft, entry.email))}
-                >
-                  Undo
-                </Button>
-              ) : (
-                <Button
-                  variant="plain"
-                  size="sm"
-                  iconOnly
-                  icon="close"
-                  label={`Remove ${entry.email}`}
-                  onClick={() => onChange(withoutEmail(draft, entry.email))}
-                />
-              ))}
-          </li>
-        )
-      })}
+          {mode !== 'none' &&
+            (removed ? (
+              <Button
+                variant="plain"
+                size="sm"
+                data-action="remove"
+                aria-label={`Keep ${entry.email}`}
+                onClick={onRemove}
+              >
+                Undo
+              </Button>
+            ) : (
+              <Button
+                variant="plain"
+                size="sm"
+                iconOnly
+                icon="close"
+                data-action="remove"
+                label={`Remove ${entry.email}`}
+                onClick={onRemove}
+              />
+            ))}
+        </KeyedGroup>
+      )}
+    </div>
+  )
+}
+
+interface EmailLinesProps {
+  draft: Draft
+  mode: EditMode
+  onChange: (draft: Draft) => void
+}
+
+/** The lines themselves: the ones it starts with are there at once, a later one grows in. */
+function EmailList({ draft, mode, onChange }: EmailLinesProps): JSX.Element {
+  const rows = useLeaving(draft.emails, (entry) => entry.email)
+  return (
+    <ul className="m-list m-people__emails m-people__emails--reveal">
+      {rows.map(({ key, item: entry, present, onClosed }) => (
+        <li
+          key={key}
+          className={cx(
+            'm-people__email',
+            entry.removed === true && 'm-people__email--removed',
+            entry.added === true && 'm-people__email--added',
+          )}
+          data-email={entry.email}
+        >
+          <Reveal open={present} onClosed={onClosed} reach>
+            <EmailLine
+              entry={entry}
+              mode={mode}
+              onConfirm={() => onChange(confirmingEmail(draft, entry.email))}
+              onRemove={() => onChange(withoutEmail(draft, entry.email))}
+            />
+          </Reveal>
+        </li>
+      ))}
     </ul>
+  )
+}
+
+/**
+ * A person's addresses while they are edited: each with its Unconfirmed tag,
+ * Confirm for an administrator, and × (a removed one is struck through until
+ * Save, with Undo; an added one says so). `none` draws them read-only. An
+ * added line grows in and one taken away collapses; the list and its empty
+ * line cross-fade in one box, whose height eases once from one to the other.
+ */
+export function EmailLines(props: EmailLinesProps): JSX.Element {
+  const none = props.draft.emails.length === 0
+  return (
+    <Resize>
+      <div className="m-swap" key={none ? 'none' : 'list'}>
+        {none ? (
+          <p className="m-t-callout m-tertiary">No email addresses.</p>
+        ) : (
+          <EmailList {...props} />
+        )}
+      </div>
+    </Resize>
   )
 }
 
@@ -341,12 +402,20 @@ export function PasswordSheet({
           autoComplete="new-password"
           required
         />
-        {progress !== '' && (
-          <p className="m-t-subhead m-secondary" role="status">
-            {progress}
-          </p>
-        )}
-        {failure != null && <FormError ref={failed}>{failure}</FormError>}
+        {/* One place for both, so a refusal replaces the progress in it. */}
+        <Reveal open={progress !== '' || failure != null} reach>
+          <Resize>
+            <div className="m-swap" key={failure == null ? progress : 'failed'}>
+              {failure == null ? (
+                <p className="m-t-subhead m-secondary" role="status">
+                  {progress}
+                </p>
+              ) : (
+                <FormError ref={failed}>{failure}</FormError>
+              )}
+            </div>
+          </Resize>
+        </Reveal>
       </form>
     </Sheet>
   )

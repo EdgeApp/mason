@@ -74,6 +74,7 @@ const FILES = [
   'shell.css',
   'catalog.css',
   'admin.css',
+  'admin-nodes.css',
   'admin-settings.css',
   'run.css',
   'test-devices.css',
@@ -527,6 +528,7 @@ const GAP_PARENTS = [
   '.m-page',
   '.m-page__heading',
   '.m-approval',
+  '.m-editblock',
   '.m-howto > li > div',
   '.m-testdevices__card',
   '.m-testdevices__text',
@@ -946,9 +948,9 @@ describe('The Devices tab’s filter', () => {
     assert.equal(declared(`${form} .m-filter`, 'gap', NARROW_MEDIA), '0')
   })
 
-  it('U9 scales the funnel’s badge in from the button’s corner and out faster, the notifications’ badge as it was', () => {
-    const badge = '.m-iconbadge--out > .m-badge'
-    const on = '.m-iconbadge--out[data-on] > .m-badge'
+  it('U9 scales a live badge in from its corner and out faster, the funnel’s from the button’s, the notifications’ at its own place', () => {
+    const badge = '.m-iconbadge--live > .m-badge'
+    const on = '.m-iconbadge--live[data-on] > .m-badge'
     assert.equal(value(badge, 'opacity'), '0')
     assert.equal(value(badge, 'transform'), 'scale(0)')
     assert.equal(value(on, 'opacity'), '1')
@@ -964,7 +966,11 @@ describe('The Devices tab’s filter', () => {
       `color ${fast}`,
     )
     assert.equal(value('.m-iconbadge > .m-badge', 'top'), '2px')
-    assert.equal(value('.m-iconbadge > .m-badge', 'transition'), undefined)
+    assert.equal(value(badge, 'transform-origin'), '100% 0')
+    const funnel = '.m-iconbadge--out > .m-badge'
+    assert.equal(value(funnel, 'transform-origin'), 'calc(100% - 9px) 7px')
+    for (const property of ['opacity', 'transform', 'transition'])
+      assert.equal(value(funnel, property), undefined, property)
   })
 })
 
@@ -1115,6 +1121,200 @@ describe('The Devices tab’s table and cards', () => {
     assert.equal(
       value('.m-testdevices__chips', 'border-bottom'),
       '1px solid var(--m-border-subtle)',
+    )
+  })
+})
+
+describe('Stale content', () => {
+  it('U10 dims and comes back over the same time, on its children’s own boxes', () => {
+    // `display: contents` has no box a compositor could fade.
+    assert.equal(value('.m-stale', 'display'), 'contents')
+    assert.equal(value('.m-stale', 'transition'), undefined)
+    assert.equal(
+      value('.m-stale > *', 'transition'),
+      'opacity var(--m-dur-fast)',
+    )
+    assert.equal(value('.m-stale[data-stale] > *', 'opacity'), '0.55')
+    assert.equal(value('.m-stale[data-stale] > *', 'transition'), undefined)
+  })
+})
+
+describe('Sign-in, on Your account', () => {
+  it('U17 lets the old text fade out past a box that has nothing to say, under Reduce Motion', () => {
+    const box = '.m-account__signin > .m-resize:first-child'
+    const css = readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'admin-people.css'),
+      'utf8',
+    )
+    const rule = parseRules(css).find(
+      ({ media, selectors }) =>
+        media === REDUCED && selectors.includes(`${box}:has(> .m-swap:empty)`),
+    )
+    assert.equal(rule?.declarations.get('overflow'), 'visible')
+  })
+})
+
+describe('A row and its edit block, on People', () => {
+  const rules = parseRules(
+    readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'admin-people.css'),
+      'utf8',
+    ),
+  )
+  const say = (
+    selector: string,
+    property: string,
+    media = '',
+  ): string | undefined =>
+    rules
+      .filter((rule) => rule.media === media)
+      .filter((rule) => rule.selectors.includes(selector))
+      .map((rule) => rule.declarations.get(property))
+      .findLast((found) => found != null)
+  const STACKED = '@container table (max-width: 51.99rem)'
+  const PHONE = '@container table (max-width: 29.99rem)'
+  const eased = 'var(--m-dur-base) var(--m-ease-gentle)'
+
+  it('U17 clips the rows without a scroll container, so no column is narrower than its words and a field’s focus moves nothing', () => {
+    const clip = '> td > .m-grow > .m-grow__clip'
+    assert.equal(say(`.m-people .m-growrow ${clip}`, 'overflow'), 'clip')
+    assert.equal(say(`.m-people__editrow ${clip}`, 'margin'), '0')
+  })
+
+  it('U17 changes places under Reduce Motion as with motion on', () => {
+    // The setting takes the shared duration to 0; this table keeps its own.
+    assert.equal(say('.m-people .m-growrow', '--m-dur-base', REDUCED), '220ms')
+    const grow = '.m-people .m-growrow > td > .m-grow'
+    assert.equal(
+      say(grow, 'transition', REDUCED),
+      `grid-template-rows ${eased}`,
+    )
+    assert.equal(
+      say(`${grow}[data-leaving]`, 'grid-template-rows', REDUCED),
+      '0fr',
+    )
+  })
+
+  it('U17 keeps a stacked row’s cells as wide as the card, so a long address ends in an ellipsis', () => {
+    assert.equal(
+      say(
+        '.m-people .m-growrow > td > .m-grow',
+        'grid-template-columns',
+        STACKED,
+      ),
+      'minmax(0, 1fr)',
+    )
+    // As a table its columns are as wide as their words.
+    assert.equal(
+      say('.m-people .m-growrow > td > .m-grow', 'grid-template-columns'),
+      undefined,
+    )
+    assert.equal(value('.m-truncate', 'text-overflow'), 'ellipsis')
+  })
+
+  it('U17 eases no divider as a role or a search changes the list as one, and keeps the old list in the card under Reduce Motion', () => {
+    for (const part of ['.m-growrow', '.m-growrow > td'])
+      assert.equal(
+        say(`.m-people > tbody[data-whole] > ${part}`, 'transition'),
+        'none',
+      )
+    assert.equal(
+      say(
+        '.m-people__card > .m-resize:has(> [data-ghost])',
+        'overflow',
+        REDUCED,
+      ),
+      'clip',
+    )
+  })
+
+  it('U17 closes a stacked row’s space and its labels with it', () => {
+    const closed = '.m-people .m-growrow:not([data-open])'
+    for (const property of [
+      'row-gap',
+      'padding-top',
+      'padding-bottom',
+      'border-top-width',
+    ])
+      assert.equal(say(closed, property, STACKED), '0', property)
+    const label = `${closed} > td[data-label]::before`
+    assert.equal(say(label, 'height', STACKED), '0')
+    assert.equal(say(label, 'margin-bottom', STACKED), '0')
+  })
+
+  it('U17 gives “Nothing changed yet” a line of its own on a phone, which closes with its gap', () => {
+    const text = '.m-people__nochange'
+    assert.equal(say(text, 'flex', PHONE), '0 0 100%')
+    assert.equal(say(`${text}--out`, 'height', PHONE), '0')
+    assert.equal(
+      say(
+        '.m-people .m-editblock__foot:has(> .m-people__nochange--out)',
+        'margin-top',
+        PHONE,
+      ),
+      'calc(-1 * var(--m-space-3))',
+    )
+    assert.equal(value('.m-editblock__foot', 'gap'), 'var(--m-space-3)')
+  })
+})
+
+describe('Who spent it, on the budget card', () => {
+  const block = '.m-nodes__callers'
+  const NARROW = '@container main (max-width: 37.49rem)'
+
+  it('U10 eases its slider’s thumb to its end, and leaves the shared thumb’s curve', () => {
+    const thumb = `${block} .m-seg[data-thumb]::before`
+    assert.equal(value(thumb, 'transition-duration'), 'var(--m-dur-fast)')
+    assert.equal(
+      value(thumb, 'transition-timing-function'),
+      'var(--m-ease-stiff)',
+    )
+    const shared = 'var(--m-dur-slow) var(--m-ease-snappy)'
+    assert.equal(
+      value('.m-seg[data-thumb]::before', 'transition'),
+      `transform ${shared}, width ${shared}, height ${shared}`,
+    )
+  })
+
+  it('U10 fills a narrow panel with the slider, which scrolls inside itself when its text is too large', () => {
+    const track = `${block} .m-seg`
+    assert.equal(declared(track, 'width', NARROW), '100%')
+    assert.equal(declared(track, 'overflow-x', NARROW), 'auto')
+    const option = `${block} .m-seg__opt`
+    assert.equal(declared(option, 'flex', NARROW), '1 0 auto')
+    assert.equal(declared(option, 'padding', NARROW), '0 var(--m-space-2)')
+    assert.equal(
+      declared(`${option}:focus-visible`, 'outline-offset', NARROW),
+      '-2px',
+    )
+    assert.equal(value(track, 'width'), undefined)
+  })
+
+  it('U10 takes the gap above each part of the answer inside its collapsing area', () => {
+    const inside = `${block} > .m-stale > .m-stack >`
+    assert.equal(
+      declared(`${inside} :is(.m-grow, .m-resize)`, 'margin-top'),
+      'calc(-1 * var(--m-gap))',
+    )
+    assert.equal(
+      declared(
+        `${inside} .m-grow > .m-grow__clip > .m-grow__pad`,
+        'padding-top',
+      ),
+      'var(--m-gap)',
+    )
+    assert.equal(
+      declared('.m-nodes__spend .m-swap:not(:empty)', 'padding-top'),
+      'var(--m-gap)',
+    )
+  })
+
+  it('U10 takes a leaving line’s height away with the list’s, under Reduce Motion, while it fades', () => {
+    const line = `${block} > .m-stale > .m-stack > .m-grow[data-leaving]`
+    assert.equal(declared(line, 'grid-template-rows', REDUCED), '0fr')
+    assert.equal(
+      declared(`${line} > .m-grow__clip`, 'overflow', REDUCED),
+      'visible',
     )
   })
 })

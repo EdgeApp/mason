@@ -798,6 +798,95 @@ describe('Configuration-free nodes', function () {
     }
   })
 
+  it('U5 prints a master’s cloud spend and what is left of the budget once something is spent, and neither while it cannot be read', async () => {
+    const data = path.join(root, 'budget')
+    const io = testIO()
+    const done = nodeMain(
+      [
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
+      io,
+    )
+    const master = (await io.node).master!
+    let dollars = 0
+    let broken = false
+    master.cloudSpend.register({
+      kind: 'testMachines',
+      spends: () => true,
+      rows: async () => {
+        await Promise.resolve()
+        if (broken) throw new Error('the meter is down')
+        return [
+          {
+            kind: 'testMachines',
+            account: 'do',
+            category: 'testMachines',
+            owner: 'key:k1',
+            dollars,
+          },
+        ]
+      },
+    })
+    /** The status's lines about the budget, and `--json`'s field, after a pass. */
+    const budget = async (): Promise<{ lines: string[]; json: unknown }> => {
+      // One under way may have read the spend before the change.
+      await master.pools.tick()
+      await master.pools.tick()
+      const out = testIO()
+      assert.equal(await nodeMain(['status', '--data', data], out), 0)
+      const json = testIO()
+      assert.equal(
+        await nodeMain(['status', '--data', data, '--json'], json),
+        0,
+      )
+      return {
+        lines: out.lines.filter((line) => /cloud budget/i.test(line)),
+        json: JSON.parse(json.lines[0]!).cloudBudget,
+      }
+    }
+    try {
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 1000,
+        pools: [],
+      })
+      assert.deepEqual(await budget(), { lines: [], json: undefined })
+      dollars = 412.4
+      const under = '$412.40 of $1000 spent this month, $587.60 left'
+      assert.deepEqual(await budget(), {
+        lines: [`Cloud budget: ${under}`],
+        json: under,
+      })
+      dollars = 1012
+      const over = '$1012.00 of $1000 spent this month, $12.00 over'
+      const past = await budget()
+      assert.equal(past.json, over)
+      assert.equal(past.lines[0], `Cloud budget: ${over}`)
+      assert.match(
+        past.lines[1]!,
+        /^Notice: The monthly cloud budget of \$1000 is spent\. It resets on /,
+      )
+      broken = true
+      assert.deepEqual(await budget(), {
+        lines: [
+          'Notice: The monthly cloud budget cannot be checked: The cloud spend of testMachines (the meter is down) could not be read',
+        ],
+        json: undefined,
+      })
+    } finally {
+      io.stop()
+      assert.equal(await done, 0)
+    }
+    // A stopped master has no pass to print.
+    assert.equal(statusFromFiles(data).cloudBudget, undefined)
+  })
+
   it('reports status from a running node, from a stopped one, and without secrets', async () => {
     const data = path.join(root, 'w')
     const io = testIO()
@@ -823,6 +912,7 @@ describe('Configuration-free nodes', function () {
     assert(running.lines.includes(`State: running (PID ${process.pid})`))
     assert(running.lines.includes(`Fingerprint: ${node.identity.fingerprint}`))
     assert(running.lines.includes('Pairing: waiting'))
+    assert(!running.lines.some((line) => line.startsWith('Cloud budget')))
     assert(
       !running.lines.join('\n').includes(parsePairingKey(key.slice(13)).secret),
     )

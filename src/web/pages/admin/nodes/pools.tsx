@@ -1,6 +1,6 @@
-// The Cloud page's cards: the monthly budget and its notice, then one per
-// provider (poolProviders.tsx) with its pools, machines made on demand for a
-// node type. Each pool lists its machines, and one that serves tests links
+// The Cloud page's cards: the monthly budget, its notice and who spent it
+// (spendByCaller.tsx), then one per provider (poolProviders.tsx) with its
+// pools, machines made on demand for a node type. Each pool lists its machines, and one that serves tests links
 // to its test VMs. Add a pool on an account or a VM host and Edit are a large
 // sheet (Machine; Capacity and retirement), NoMac's variant without
 // region, size and image, a host's with its vCPUs, memory and storage
@@ -16,9 +16,11 @@
 // Machine rows grow in and out (`Reveal`, kept while they leave by
 // `useLeaving`), and a value that changes in a row cross-fades in place
 // while the line eases to its width (`Resize` with `axis="width"`); a line
-// that wraps onto more or fewer lines eases its height (`Resize`).
+// that wraps onto more or fewer lines eases its height (`Resize`). The
+// budget's notice changes its text the same way, on the card and in the sheet.
 import {
   memo,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -69,6 +71,7 @@ import {
 import { useApi } from '../../../api/context.js'
 import { usePolled } from '../../../hooks/usePolled.js'
 import { useResource, type Resource } from '../../../hooks/useResource.js'
+import { useShell } from '../../../layout/ShellContext.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
@@ -130,6 +133,7 @@ import {
   type PoolTarget,
   type Provider,
 } from './poolProviders.js'
+import { SpendByCaller, useSpendByCaller } from './spendByCaller.js'
 import {
   BrowserSetRows,
   browsers,
@@ -383,6 +387,11 @@ function testerWrong(field: TesterField, text: string): string | undefined {
   return /^\d+(\.\d)?$/.test(text) && Number(text) >= min && Number(text) <= max
     ? undefined
     : `A number from ${min} to ${max}, with at most one decimal.`
+}
+
+/** The master's budget notice, on the card and in an account's pool sheet. */
+function BudgetNotice({ text }: { text: string }): JSX.Element {
+  return <Banner tone="warning" icon="monitoring" compact title={text} />
 }
 
 /** Add a pool on an account or a VM host, or edit one (it keeps its name). */
@@ -665,19 +674,24 @@ export function PoolSheet({
               />
             </div>
           </Resize>
-        ) : budget?.notice != null ? (
-          <Banner
-            tone="warning"
-            icon="monitoring"
-            compact
-            title={budget.notice}
-          />
-        ) : budget != null ? (
-          <p className="m-t-subhead m-secondary m-nodes__flush">
-            Monthly budget across pools, test machines, test storage and Device
-            Farm: ${budget.monthly}.
-          </p>
-        ) : null}
+        ) : (
+          <Reveal open={budget != null}>
+            {budget != null && (
+              <Resize>
+                <div className="m-swap" key={budget.notice ?? 'budget'}>
+                  {budget.notice != null ? (
+                    <BudgetNotice text={budget.notice} />
+                  ) : (
+                    <p className="m-t-subhead m-secondary m-nodes__flush">
+                      Monthly budget across pools, test machines, test storage
+                      and Device Farm: ${budget.monthly}.
+                    </p>
+                  )}
+                </div>
+              </Resize>
+            )}
+          </Reveal>
+        )}
         {host == null && !mac && account != null && (
           <CatalogFailure account={account} catalog={catalog} />
         )}
@@ -1286,8 +1300,29 @@ function PoolRow({
   )
 }
 
-/** The month's budget: spent against it, or the amount alone from a master that does not say what was spent. */
+/**
+ * The month's budget: spent against it, or the amount alone from a master
+ * that does not say what was spent. It is read again when the shell's status
+ * says that spend passed a threshold, not on each status: its route reads the
+ * whole month's spend. A master that has just started has yet to read the
+ * spend, and says so: the last level stands until it has.
+ */
 function BudgetSection({ read }: { read: Resource<CloudBudget> }): JSX.Element {
+  const { status } = useShell()
+  const { reload } = read
+  const known = status != null
+  const level = status?.cloudBudget
+  const pending = status?.cloudBudgetPending === true
+  /** The level of the last status; none until the first one. */
+  const lastLevel = useRef<{ level: typeof level } | null>(null)
+  useEffect(() => {
+    if (!known) return
+    const last = lastLevel.current
+    if (pending && last != null) return
+    lastLevel.current = { level }
+    if (last != null && last.level !== level) reload()
+  }, [known, pending, level, reload])
+  const callers = useSpendByCaller(read)
   const money = read.data
   const state = readState(read)
   return (
@@ -1308,13 +1343,15 @@ function BudgetSection({ read }: { read: Resource<CloudBudget> }): JSX.Element {
                 <BudgetBar money={money} spent={money.spent} />
               )}
               <Reveal open={money.notice != null}>
-                <Banner
-                  tone="warning"
-                  icon="monitoring"
-                  compact
-                  title={money.notice}
-                />
+                {money.notice != null && (
+                  <Resize>
+                    <div className="m-swap" key={money.notice}>
+                      <BudgetNotice text={money.notice} />
+                    </div>
+                  </Resize>
+                )}
               </Reveal>
+              <SpendByCaller budget={money} read={callers} />
             </div>
           )}
         </div>

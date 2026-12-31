@@ -3,7 +3,11 @@ import { cleanup, fireEvent, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { clientParameters } from '../../../auth/passwordProtocol.js'
 import { absoluteTime } from '../../../shared/format.js'
-import { masterReturn, masterSignIn } from '../../../shared/routes.js'
+import {
+  BUDGET_PATH,
+  masterReturn,
+  masterSignIn,
+} from '../../../shared/routes.js'
 import {
   nodeInfo,
   renderApp,
@@ -202,7 +206,7 @@ describe('Approve sign-in', () => {
     }
   })
 
-  it('M3 the master’s sign-in returns to the CLI sign-in page or a device ticket, and opens at home otherwise', async () => {
+  it('M3 the master’s sign-in returns to the CLI sign-in page, a device ticket or the budget’s page, and opens at home otherwise', async () => {
     const parameters = clientParameters('ab'.repeat(16))
     const signedIn = {
       'POST /api/v2/session/parameters': parameters,
@@ -211,7 +215,8 @@ describe('Approve sign-in', () => {
     for (const [from, to] of [
       [`/cli/login?code=${CODE}`, `/cli/login?code=${CODE}`],
       ['/device-ticket?node=w&next=%2Fx', '/device-ticket?node=w&next=%2Fx'],
-      ['/nodes', '/'],
+      [BUDGET_PATH, BUDGET_PATH],
+      ['/projects', '/'],
     ] as const) {
       const app = renderApp({
         path: `/sign-in?return=${encodeURIComponent(from)}`,
@@ -231,7 +236,7 @@ describe('Approve sign-in', () => {
     }
   })
 
-  it('M3 reads a typed code, and the master’s return is only the CLI sign-in page or a device ticket', () => {
+  it('M3 reads a typed code, and the master’s return is only the CLI sign-in page, a device ticket or the budget’s page', () => {
     assert.equal(normalCode('abcd-efgh'), CODE)
     assert.equal(normalCode(' abcdefgh '), CODE)
     assert.equal(normalCode('abc'), 'ABC')
@@ -250,7 +255,15 @@ describe('Approve sign-in', () => {
       masterSignIn('/device-ticket?node=w&next=%2Fx'),
       '/sign-in?return=%2Fdevice-ticket%3Fnode%3Dw%26next%3D%252Fx',
     )
-    assert.equal(masterSignIn('/nodes'), '/sign-in')
+    assert.equal(masterReturn(BUDGET_PATH), BUDGET_PATH)
+    assert.equal(masterReturn(`/_web${BUDGET_PATH}`), `/_web${BUDGET_PATH}`)
+    assert.equal(masterReturn(`${BUDGET_PATH}/x`), '/')
+    assert.equal(masterReturn(`${BUDGET_PATH}x`), '/')
+    assert.equal(
+      masterSignIn(BUDGET_PATH),
+      `/sign-in?return=${encodeURIComponent(BUDGET_PATH)}`,
+    )
+    assert.equal(masterSignIn('/projects'), '/sign-in')
     assert.equal(
       masterSignIn('/cli/login?code=X'),
       '/sign-in?return=%2Fcli%2Flogin%3Fcode%3DX',

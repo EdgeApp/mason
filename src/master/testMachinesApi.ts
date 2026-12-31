@@ -10,8 +10,10 @@ import {
   type PlatformRequest,
 } from './machines/catalog.js'
 import type { TestMachinesSetting } from './machines/settings.js'
+import { spendReport, spendSpan } from './machines/spendReport.js'
 import { parseRange } from './machines/versions.js'
-import { allow } from './permissions.js'
+import { allow, can } from './permissions.js'
+import { requesterName } from './requesters.js'
 import { NO_TESTER_POOL } from './machines/providers.js'
 import { MachineRefusal } from './machines/machines.js'
 import { BackupFailed } from './backup.js'
@@ -22,6 +24,7 @@ import type { Master } from './runtime.js'
 import {
   POOLS_FULL,
   POOLS_FULL_RETRY_SECONDS,
+  TEST_MACHINE_SPEND_BY,
 } from '../shared/api/testMachines.js'
 import type {
   TestMachine,
@@ -186,19 +189,27 @@ export function testMachinesApi(master: Master): Router {
     json(async (req, res): Promise<TestMachineSpend> => {
       const actor = actorOf(res)
       allow(actor, 'testMachines.lease')
-      const by = field(req, 'by') ?? 'key'
-      if (by !== 'key' && by !== 'project')
-        throw new Error('by is key or project')
-      const spend = await master.testMachines.spend(
-        actor,
-        by,
+      const text = field(req, 'by') ?? 'key'
+      const by = TEST_MACHINE_SPEND_BY.find((choice) => choice === text)
+      if (by == null) throw new Error('by is key, label or project')
+      const limit = positive(req, 'limit')
+      const { month, start, end } = spendSpan(
         field(req, 'month'),
+        master.database.now(),
       )
-      // Snapshot storage is the instance's: one line, the same for everyone.
-      return {
-        ...spend,
-        snapshots: await master.testSnapshots.spendLine(spend.month),
-      }
+      const all = can(actor, 'testMachines.manage')
+      const { rows, unread } = await master.cloudSpend.report(start, end)
+      return spendReport(rows, by, {
+        month,
+        limit,
+        unread,
+        // Nobody else sees the pools' charges, or anyone's but their own.
+        ...(all ? {} : { owner: actor.label }),
+        ...(all && by === 'project'
+          ? { shares: master.pools.projectShares(start, end) }
+          : {}),
+        nameOf: (owner) => requesterName(master.database.db, owner),
+      })
     }),
   )
   router.post(

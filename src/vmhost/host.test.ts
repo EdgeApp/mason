@@ -911,11 +911,11 @@ describe('a Mac as a VM host', () => {
     let bad = real('ed25519')
     while (!(ssh2.utils.parseKey(bad.private) instanceof Error))
       bad = real('ed25519')
+    // The next is made before the stub: another of its own may be bad too.
+    const next = sshKeyPair()
     let calls = 0
-    ssh2.utils.generateKeyPairSync = ((
-      ...args: Parameters<typeof real>
-    ): ReturnType<typeof real> =>
-      calls++ === 0 ? bad : real(...args)) as typeof real
+    ssh2.utils.generateKeyPairSync = ((): ReturnType<typeof real> =>
+      calls++ === 0 ? bad : next) as typeof real
     try {
       assert.deepEqual(await vmhost.provision('mason-k', 'true\n'), {
         code: 0,

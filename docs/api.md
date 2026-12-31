@@ -47,6 +47,7 @@ the builds routes and the pages' reads itself (see [Builds](#14-builds) and
   | the wizard's routes: `POST /api/v2/projects/check` (that path alone, so a project slugged `check` takes the next limit), `…/:slug/discover`, `…/:slug/wizard/…`, `…/:slug/webhook` | 64 KB |
   | other `/api/v2/projects…`                                                                                                                                                          | 1 MB  |
   | `/api/v2/build-numbers/…`                                                                                                                                                          | 1 MB  |
+  | `/api/v2/push…`                                                                                                                                                                    | 8 KB  |
   | `/api/v2/runs…`, `/api/v2/queue…`                                                                                                                                                  | 16 KB |
   | `/api/v2/session…`, `/api/v2/people…`, `/api/v2/groups…`, `/api/v2/settings/backup…`, `/api/v2/backups`, `/api/v2/storage…`, `/api/v2/test-storage…`, `/api/v2/cloud…`             | 64 KB |
   | every other `/api/v2/…` route                                                                                                                                                      | 1 MB  |
@@ -128,7 +129,8 @@ session's CSRF token.
 
 A session ends when it expires, when the person signs out, and when their
 permission version changes: a change of role, name, password, addresses,
-disabled state or group membership.
+disabled state or group membership. Some of these also end the browser's
+[pop-ups](#pop-ups).
 
 Every request from a session that is not `GET`, `HEAD` or `OPTIONS` must
 pass the CSRF check (`checkCsrf`):
@@ -2329,7 +2331,8 @@ backup's files, which are of one moment. A file whose rows did not change
 keeps its git blob, and the days share it. Left out is what a restored
 master makes again: sign-in sessions and lockouts, the change log that hosts
 follow, the copies of runs' Masonfiles (a restored master reads one from the
-project's repository), and what a worker reports of itself on connecting.
+project's repository), the browsers that get [pop-ups](#pop-ups) (each puts
+itself back when its person signs in), and what a worker reports of itself on connecting.
 The reports of quarantined workers stay, and so do those of every node that
 can host VMs, with or without one: every Proxmox node, and every Mac with
 Apple silicon that is not itself a VM, Tart installed or not. Only a small
@@ -2494,6 +2497,7 @@ a cloud host was made in needs `hosts.change`. The areas:
 | `buildNumbers`  | `{ "countBase": 0 }`, 0–9999.                                                                                                                                                                                                                                                                                   |
 | `testDevices`   | The [engine settings](#engine-settings) every node gets: `leaseMaxMinutes`, `reservationLeadHours`, `appleTeam`, `aiChecks` …; changing it needs `testDevices.manage`.                                                                                                                                          |
 | `testSecrets`   | The write-only [test secrets](#test-secrets) nodes use; changing it needs `testDevices.manage`.                                                                                                                                                                                                                 |
+| `webPush`       | `{ "publicKey", "privateKey" }`: the key pair the master signs [pop-ups](#pop-ups) with. The master makes it; `privateKey` is never shown, and a write is refused (400).                                                                                                                                        |
 
 ### Sign-in methods
 
@@ -2591,8 +2595,8 @@ The month's spend counts pool machine time, snapshot storage, test
 machines' time (section 20) and their snapshots (section 22), test
 storage's stored bytes (section 19) at $0.02 per GiB-month, and Device
 Farm's sessions (Device Farm, below). A test machine, snapshot or test
-Space create reads it when it is asked, and is 409 `The monthly cloud
-budget of $<n> is spent` once it is at or over the budget, or 503 `The
+Space create reads it when it is asked, and is 409 with the budget's
+sentence (below) once it is at or over the budget, or 503 `The
 monthly cloud budget cannot be checked: <why>` when a part of it cannot be
 read. Creates are checked one at a time. A test machine's create checks
 before any provider is asked, then reserves its first hour at the
@@ -2608,6 +2612,44 @@ it every 15 seconds while there is a pool or anything has spent this month:
 at or over the budget they start no machine and retire idle ones, and
 while it cannot be read they start no machine; Device Farm launches no new
 phone while either holds.
+
+**The refusal.** One sentence says that the budget is spent, wherever it
+holds something back: a create's 409, a Device Farm lease's, the reason a
+stage or a browser lease waits, and the notice.
+
+- `The monthly cloud budget of $<n> is spent. It resets on <YYYY-MM-DD> at
+  00:00 UTC; an administrator can raise it in Settings, under Cloud budget`:
+  the date is the first day of the next month.
+- `The monthly cloud budget of $0 is spent. An administrator can raise it in
+  Settings, under Cloud budget`: no reset opens a $0 budget.
+
+**In `mason status`.** The master prints what the month has been charged and
+what is left, as its last read found them: `Cloud budget: $812.40 of $1000
+spent this month, $187.60 left`, or `$12.00 over`. With `--json` the same
+words, without the label, are `cloudBudget`. There is no line while nothing
+has been spent or the spend cannot be read, nor on a worker or a host.
+
+**The warnings.** The same read warns managers and administrators, in the
+master's notices (`GET /api/v2/notifications`, `mason status`) and as
+`notice` in `GET /api/v2/cloud/budget`, when the month's spend is at or past
+80% and 95% of the budget. 50% warns only when it was reached on days 1 to
+10 of the month; reached on day 11 or later, it warns nobody. Test storage
+in those ten days' spend is priced at its size when the master reads them,
+which is after day 10 and again after each restart, so storage that has grown
+since can bring that warning late. Days are counted in UTC, as the month is.
+There is one line, for the highest threshold passed, with the day the budget
+runs out if the rest of the month costs what it has so far, or that it lasts
+until the reset:
+
+- `Cloud spend this month is $812.40 of the $1000 budget, past 80%; at this
+  rate it is spent on 2026-12-19 (UTC)`
+- `Cloud spend this month is $960.00 of the $1000 budget, past 95%; at this
+  rate it lasts until the reset on 2027-01-01 (UTC)`
+
+At the budget the line is the refusal's sentence (above), and while the
+spend cannot be read it says so. The line goes when the month turns, or when
+the budget is raised above the threshold. The warnings count what has been charged:
+unlike the refusal, they leave out reservations.
 
 While a $1-an-hour machine's first hour is held, `GET /api/v2/cloud/budget`
 answers each kind's share and the hold:
@@ -2959,8 +3001,27 @@ did, and whether it is past its grace window. `banners` holds what the shell
 shows above every page: `testEndpoints` on a node with test endpoints, the
 master's `backup` reminder for those with `settings.read` (and, for an
 administrator who has not confirmed the backup key, that reminder), and a
-host's `offline` banner while its master is unreachable. The `/live`
-`status` subscription sends the same object when it changes.
+host's `offline` banner while its master is unreachable. `cloudBudget`, on
+the master and for those with `settings.read` (managers and administrators),
+is the highest share of the monthly cloud budget passed that warns: `50`,
+`80`, `95`, or `100` once it is spent (section 12, Cloud budget). It is
+absent under all of them and while the spend cannot be read. While it is
+absent only because a master that has just started has not read the spend
+yet, `cloudBudgetPending` is `true` for the same callers, and a client keeps
+the level it last had. The `/live`
+`status` subscription sends the same object when it changes, so a page
+hears of each threshold as it is passed.
+
+```ts
+import type { StatusInfo } from "@mason/api";
+
+export const master: StatusInfo = {
+  node: "master",
+  cluster: { idle: 2, total: 3, healthy: true },
+  banners: [],
+  cloudBudget: 80,
+};
+```
 
 ```ts
 import type { StatusInfo } from "@mason/api";
@@ -3207,6 +3268,162 @@ export const account: AccountInfo = {
   passwordHere: true,
 };
 ```
+
+### Pop-ups
+
+A manager's or an administrator's browser can subscribe to the master's
+notices, to show them as pop-ups of the operating system, even with Mason's
+window closed. Each person turns them on for each browser, with **Turn on
+pop-ups** under **Pop-up notifications** in Your account on the master. The
+host has none. These routes keep
+the subscription: the browser's address at its maker's push service, and the
+keys that messages to it are encrypted with.
+
+| Method and path                    | What it does                                                    |
+| ---------------------------------- | --------------------------------------------------------------- |
+| `GET /api/v2/push`                 | `{ "publicKey" }`: the key the browser subscribes with.         |
+| `PUT /api/v2/push/subscription`    | Subscribes this browser, or renews it. `null`.                  |
+| `DELETE /api/v2/push/subscription` | Ends one of the caller's own browsers, by `endpoint`. `null`.   |
+
+They need `settings.read` and the browser's own session on the master, with
+its CSRF proof for a change. An API key, even beside a session, and a
+request through the host are 403. No route answers an endpoint or a
+subscription's keys: whoever holds an endpoint may send to it.
+
+`PUT` takes what the browser's `PushSubscription` gives as JSON. `endpoint`
+is at most 2048 characters, `p256dh` a point on P-256 (65 bytes, base64url)
+and `auth` 16 bytes, base64url; anything else is 400.
+
+```ts
+import type { PushKey, PushSubscriptionRequest } from "@mason/api";
+
+export const key: PushKey = {
+  publicKey:
+    "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+};
+export const subscription: PushSubscriptionRequest = {
+  endpoint: "https://fcm.googleapis.com/fcm/send/example",
+  keys: {
+    p256dh:
+      "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+    auth: "BTBZMqHH6r4Tts7J_aSIgg",
+  },
+};
+```
+
+It is safe to repeat: the master writes only when the session, the account or
+the keys changed, or after a day. A browser that another account subscribed
+goes over to the caller. An account has at most 10; one more removes the one
+renewed longest ago.
+
+`PUT` answers 410 for an endpoint whose push service answered 404 or 410 to a
+message, and writes nothing: that address is dead for good. The browser then
+calls `unsubscribe()` and `subscribe()` for a new one and sends that, which
+Mason's own page does once by itself. The master remembers a dead address, by
+its hash, for 62 days.
+
+**Which addresses.** The endpoint is an `https://` address with no user, port
+or fragment, at one of the browsers' own push services:
+
+- `fcm.googleapis.com` (Chrome, and Chromium browsers that use Google's)
+- `updates.push.services.mozilla.com` (Firefox)
+- a name under `push.apple.com` (Safari)
+- a name under `notify.windows.com` (Edge)
+
+Another host is 400: `Mason does not know this browser's push service
+(<host>)`. No setting adds one.
+
+The master itself connects to these hosts, on port 443, to send. A firewall
+between the master and the internet must let it reach those of the browsers in
+use, or it sends no pop-up; the notice in the web app does not depend on them.
+The master checks the address again at each send, connects only when every
+address the name has is a public one, follows no redirect, and gives a push
+service 5 seconds to connect and 10 in all.
+
+**The certificate.** A browser subscribes only on a page whose certificate it
+trusts; clicking past its warning is not enough. Give the master one its
+browsers trust with `--web-cert` and `--web-key`, for the name they open it by.
+Without one the card says so and has no button.
+
+**The worker.** `GET /push/worker.js` is the service worker that shows a
+pop-up and opens its page when it is clicked. It is public and never cached
+unchecked, controls no page of Mason and keeps nothing offline. A click on a
+cloud budget pop-up opens `/cloud`, after a sign-in when there is none.
+
+**When a pop-up shows.** The master hands each message to the browser maker's
+push service, so the rest is up to the browser:
+
+| Browser                                    | Mason's window closed, the browser running                                       | The browser quit                                                                                | From                                                                                                        |
+| ------------------------------------------ | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Chrome, on macOS                           | Shown while Chrome has any window open. With none, held until one is next opened | Held until Chrome next runs                                                                    | Measured (below); quit: [Google](https://web.dev/articles/push-notifications-faq)                           |
+| Chrome, on Windows                         | Shown                                                                            | Held until Chrome next runs                                                                     | [Google](https://web.dev/articles/push-notifications-faq)                                                   |
+| Edge, on Windows                           | Shown                                                                            | Shown by Edge 85 and later on Windows 10 20H1 and later; people report that this fails at times | [Microsoft](https://blogs.windows.com/msedgedev/2020/11/16/improving-notifications-badging-microsoft-edge/) |
+| Edge, on macOS                             | Expect what Chrome does                                                          | Expect what Chrome does                                                                         | Not measured; no page of Microsoft's found                                                                  |
+| Firefox, on macOS, Linux and Windows       | Shown                                                                            | Not shown, except for some people on Windows in a trial that began in October 2026              | [Mozilla](https://support.mozilla.org/en-US/kb/push-notifications-firefox)                                  |
+| Safari 16 and later, on macOS 13 and later | Shown                                                                            | Shown: macOS receives the message itself                                                        | [WebKit](https://webkit.org/blog/12945/meet-web-push/)                                                      |
+| Safari, on iPhone and iPad, 16.4 and later | Only for a site added to the Home Screen and opened from there                   | Shown for such a site                                                                           | [WebKit](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)                            |
+
+Only Chrome on macOS was measured: Chrome 159.0.8154.113 on 2026-12-30, with
+real messages through Google's push service. With Mason's window closed and
+another Chrome window open the pop-up came at once. With Chrome running and no
+window open, Google accepted the message, nothing showed, and the pop-up came
+when a window was opened. The other rows are what the browsers' makers say.
+
+A held message lives until the end of the month (UTC), 28 days at the most,
+and is lost after that. A newer threshold takes the place of one still held at
+the push service. The notice in the web app stands either way. The computer's
+own notification settings, or a Focus, can also hold a pop-up back.
+
+**What is sent, and when.** Each threshold of the
+[monthly cloud budget](#cloud-budget), 50% (when it is reached on days 1 to
+10), 80%, 95% and the whole budget, goes once a month to every subscribed
+browser whose person still has `settings.read`:
+
+- The text is the notice's own, under the title `Mason cloud budget`. The
+  screen shows the dollars spent to whoever is at it. The push service sees
+  only sizes and times: the text is encrypted for the one browser (RFC 8291).
+- A month that passes several thresholds at once sends the highest one. A
+  browser turned on while a warning stands gets that one within a pass, about
+  15 seconds.
+- Raising the budget drops what is still to send for a threshold no longer
+  reached. A threshold already sent, or passed by a higher one, is not sent
+  again in the month.
+- When a push service cannot be reached, its name has an address that is not
+  a public one, or it answers 429 or 5xx, the master tries again after 1, 5,
+  15 and 60 minutes and then hourly, or when `Retry-After` says (1 minute to 6
+  hours), for 24 hours or until the month ends. Nothing else waits for it.
+- A message is recorded before it is sent and never sent twice, through a
+  restart, an upgrade or a restore. One that got no answer, or that the master
+  stopped in the middle of, may be lost; the notice in the web app still
+  stands.
+- Any other answer (a redirect, 400, 401, 403, 413) ends the message and is
+  logged once per push service and status. 401 and 403 can mean that the
+  master's clock is wrong.
+
+**What ends a subscription.**
+
+| What happens                                                                                                              | The subscription                                             |
+| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `DELETE`                                                                                                                  | Ends                                                         |
+| The person signs out                                                                                                      | That browser's ends                                          |
+| The session reaches its 14 days                                                                                           | Stays, until 90 days after the browser last renewed it       |
+| A new password, a changed role, an account disabled or enabled, a confirmed address taken away by someone else            | All of the account's end                                     |
+| The person is removed                                                                                                     | All of the account's end                                     |
+| The person's groups change                                                                                                | Stays: the sessions restart, but the right is the same       |
+| The push service answers that the browser is gone (404 or 410)                                                            | Ends, and the same endpoint is refused with 410              |
+| The master is restored from a backup                                                                                      | None come back                                               |
+
+Turning one on and ending it are audited as `push.on` and `push.off`, with the
+person's id and the first 8 characters of the subscription's id, a hash of the
+endpoint.
+
+**Backup and restore.** The master makes its key pair at the first
+`GET /api/v2/push` and keeps it in the [`webPush` setting](#12-settings),
+which is in every backup, so a restored master has the same key. The
+subscriptions are in no backup: a test master restored from a production
+backup can send to nobody. The record of what was sent to each, by the same
+hash, is backed up for 62 days. A backup older than the key brings none, and
+the master makes a new one.
 
 ### Install apps and Devices
 
@@ -4089,10 +4306,11 @@ mesh has Device Farm credentials`.
   priced at its account's `pricePerMinute` against the one monthly cloud
   budget (section 12, Cloud budget), running sessions as they run. Once the
   budget is spent, a new cloud lease is 409 `BUSY` with the budget's
-  sentence, `The monthly cloud budget of $200 is spent`; phones already
-  held run to their lease's end. An account's own `monthlyBudget` closes
-  the gate the same way for that account. `GET /api/v2/cloud/budget`
-  shows Device Farm's share:
+  sentence, `The monthly cloud budget of $200 is spent. It resets on
+  2027-01-01 at 00:00 UTC; an administrator can raise it in Settings, under
+  Cloud budget`; phones already held run to their lease's end. An account's
+  own `monthlyBudget` closes the gate the same way for that account. `GET
+  /api/v2/cloud/budget` shows Device Farm's share:
 
 ```ts
 import type { CloudBudget } from "@mason/api";
@@ -5176,7 +5394,7 @@ paid machine.
 
 | Status | Code               | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, `The monthly cloud budget of $<n> is spent`, or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                              |
+| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, the spent budget's sentence (section 12, Cloud budget), or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                   |
 | 503    | `BUSY`             | `Too many browser leases are waiting (<n>); try again later`: 20 of the caller's leases, or 200 in all, already wait. `details` has `set`.                                                                                                                                                                                                                                                                                                                          |
 | 503    | `BUSY`             | `The master is shutting down`, to every waiting lease. The same request id sent again starts a new wait on the restarted master.                                                                                                                                                                                                                                                                                                                                    |
 | 404    | `DEVICE_NOT_FOUND` | Every pool whose counts offer the set is ruled out by its probe record, with the first one's reason: `The do-browsers pool's machines offer Generic only (no GPU)`, `The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack`, or `The <pool> pool's machines found no browser`. `details` has `pool` and `set`. It is answered at once, and to a waiting lease when a first probe rules out the last pool it waited on. |
@@ -5624,8 +5842,9 @@ keys.
   takes over a Space it did not make for test storage, such as the host's
   builds Space.
 - 409 `The Space name <name> is taken by another account; choose another`.
-- 409 `The monthly cloud budget of $<n> is spent`: the month's cloud spend
-  (section 12, "Cloud budget") is at or over the budget.
+- 409 `The monthly cloud budget of $<n> is spent. …`, the budget's sentence
+  (section 12, "Cloud budget"): the month's cloud spend is at or over the
+  budget.
 - 503 `The monthly cloud budget cannot be checked: <why>`: a part of the
   month's cloud spend cannot be read, so the budget is closed.
 - 409 `Test storage is at its limit of <n> Spaces; delete one first`: at
@@ -6095,8 +6314,9 @@ export const request: TestMachineRequest = {
   Farm share the one `cloud.monthlyBudget` (section 12). When this
   month's spend is at or over it, or the resolved size's first hour
   would pass it, the answer is 409 `The monthly cloud budget of $<n> is
-  spent`; while a part of it cannot be read, 503 `The monthly cloud
-  budget cannot be checked: <why>`. The first check comes before any
+  spent. …`, with its reset and who can raise it; while a part of it
+  cannot be read, 503 `The monthly cloud budget cannot be checked:
+  <why>`. The first check comes before any
   provider is asked; the first hour is reserved for two minutes once the
   request is resolved (section 12, "Cloud budget"). With the budget spent,
   or its spend unreadable, only VM hosts are asked, and a machine on one is
@@ -6436,15 +6656,46 @@ that name a live machine which has a different droplet (a second one made by
 a create whose answer was lost), in the accounts machines were made in, once
 two listings a tick apart both show them.
 
-**`GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`**
-(`testMachines.lease`; default `by=key` and this month, UTC) answers each
-machine's hours alive in the month times its hourly price, summed by the
-key (owner) or project (`none` until a run names one). A
-`testMachines.manage` holder sees every machine; anyone else only their
-own. Nothing is refused on these totals. Beside the rows and their
-`total`, `snapshots` is one instance-wide line: the snapshots of test
-machines stored in the month and their storage (see [section
-22](#22-snapshots-of-test-machines)), the same in every answer.
+**`GET /api/v2/test-machines/spend?by=key|label|project&month=YYYY-MM&limit=<n>`**
+(`testMachines.lease`; default `by=key` and this month, UTC) answers what
+the month's cloud spend went to, over every kind the budget pays for:
+
+| Charge | By key | By label | By project |
+| --- | --- | --- | --- |
+| Test machine | Its owner | Its own labels | Its own, `none` until a run names one |
+| Snapshot of a test machine, and each copy | Who took it | Its source machine's | Its source machine's |
+| Test Space | Its owner | Its own labels | `none` |
+| Device Farm session | Its lease's holder, `deviceFarm` when not known | `none` | `none` |
+| Pool machine or pool snapshot | `pools` | `pools` | The projects whose stages ran on the machine, `pools` for the rest |
+
+The rows are sorted by dollars, the largest first, then by name:
+
+- A row has `key`, `label` or `project`, its `dollars` over every kind of
+  charge, and `machines` and `hours`, which count test and pool machines
+  alone. By key, the eight largest rows also have `name`: the person and the
+  key's name.
+- A charge with several labels counts whole in each label's row, and once in
+  `total`. One with none is under `none`.
+- A project's part of a pool machine is its stages' time over the longer of
+  the machine's time alive and all its stages' time. What is left is `pools`:
+  idle time, browser pools, the runs deleted since, and the attempts of a
+  stage before its last. A stage a restarted run reused counts once. A
+  machine counts as one in every row that has a part of it.
+- `limit` (1 or more) answers that many of the largest rows and sums the rest
+  as `more: {count, dollars}`; it leaves out rows of $0. Without it every row
+  is answered, a caller who used only a VM host's machines at $0 too.
+- `total` is every charge once, whatever the `limit`.
+- `unread` lists the kinds whose spend could not be read (`pools`,
+  `testMachines`, `testSnapshots`, `testStorage`, `deviceFarm`), which are in
+  no figure; absent when all were.
+
+A `testMachines.manage` holder sees every charge; anyone else only their
+own, and no `pools`. Nothing is refused on these totals. `snapshots` is one
+instance-wide line, the same in every answer: the snapshots of test machines
+stored in the month and their storage (see [section
+22](#22-snapshots-of-test-machines)). `included` is true when those dollars
+are also in the rows and `total`, as they are for a `testMachines.manage`
+holder; a master of 2.17 or older counts them in neither and leaves it out.
 
 ```ts
 import type { TestMachineSpend } from "@mason/api";
@@ -6452,9 +6703,18 @@ import type { TestMachineSpend } from "@mason/api";
 export const spend: TestMachineSpend = {
   month: "2026-12",
   by: "key",
-  rows: [{ key: "key:3f2a9c1d", machines: 3, hours: 5.5, dollars: 0.196 }],
-  total: 0.196,
-  snapshots: { count: 2, dollars: 0.0123 },
+  rows: [
+    {
+      key: "key:3f2a9c1d",
+      name: 'Ada Admin · key "nightly" (3f2a9c)',
+      machines: 3,
+      hours: 5.5,
+      dollars: 0.196,
+    },
+    { key: "pools", name: "pools", machines: 1, hours: 2, dollars: 0.0179 },
+  ],
+  total: 0.2139,
+  snapshots: { count: 2, dollars: 0.0123, included: true },
 };
 ```
 
@@ -6466,9 +6726,9 @@ included), `testStorage` and `deviceFarm`, `pending` (dollars creates
 have reserved and not yet written as their own rows, present only while
 one is held), and `addressPairs` (the address pool's dollars, outside
 `spent` and the budget; §21). `deviceFarm.account` is the `aws` account
-Device Farm launches phones in, present while it is on. The budget
-warnings (80% and spent) show in the master's notices whether or not it
-has a pool.
+Device Farm launches phones in, present while it is on. `notice` is the
+budget's warning, when there is one (section 12, Cloud budget); it shows in
+the master's notices whether or not it has a pool.
 
 `byAccount` splits the same spend, less `pending`, by the ID of the cloud
 account charged. Only an account with spend this month has an entry, a
@@ -6491,12 +6751,15 @@ browsers. A master before `byAccount` leaves the field out.
 
 The Cloud page starts with `$<spent> of $<monthly> this month` over a bar,
 with what is left or over the budget and, while a reservation is held,
-`$<pending> held for new machines`. Under it each cloud account and VM host
-is a card: its pools, Add a pool, and `Cloud spend this month` with a button
-for each category, which opens its items. A VM host's card says it has no
-cloud spend. An `aws` account has no pools, and its spend shows when it has
-some this month or Device Farm uses it. A removed account keeps a card while
-it has a pool or spend, as `<id> (removed)`.
+`$<pending> held for new machines`. An administrator sees `Who spent it this
+month` there: the eight largest keys, labels or projects of [the spend
+answer](#the-reaper-and-spend), and the rest as one line. Under it each
+cloud account and VM host is a card: its pools, Add a pool, and `Cloud spend
+this month` with a button for each category, which opens its items. A VM
+host's card says it has no cloud spend. An `aws` account has no pools, and
+its spend shows when it has some this month or Device Farm uses it. A
+removed account keeps a card while it has a pool or spend, as `<id>
+(removed)`.
 
 ```ts
 import type { CloudBudget } from "@mason/api";
@@ -6631,7 +6894,7 @@ ready
 
 `mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
-for `destroyed`) and `mason machine spend [--by key|project] [--month
+for `destroyed`) and `mason machine spend [--by key|label|project] [--month
 YYYY-MM] [--json]` read and end machines as the routes above do; `show`
 prints `size slug: <slug> (<class>)` after its `size:` line, and `public
 ip: <address>` after `region:` once the machine has one. Once the machine's
@@ -6641,8 +6904,12 @@ when the last visit failed. `list` has `CPU` and `IDLE` columns before
 `PURPOSE` when any machine listed has either. `mason machine keep <id>
 [--json]` says a machine is in use and prints it as `show` does; a master older
 than the command is named as such, exit 1. `spend`
-prints its rows and `Total $<dollars> for <month>`, then the instance-wide
-`snapshots  <count> $<dollars>` line.
+prints its rows, the largest first, and `Total $<dollars> for <month>`, by
+label with ` (a charge with several labels is in each label's row)` after it;
+then the instance-wide `snapshots  <count> $<dollars>` line, ending
+` (included above, for whoever took them)` when the answer's `included` is
+true. `Not read: <kinds>` on stderr names the kinds whose spend could not be
+read, and the exit is still 0. `--json` prints the answer as it came.
 
 ### SSH certificates
 
@@ -7492,8 +7759,8 @@ export const request: TestSnapshotRequest = {
   like `live`.
 - **Refusals**, in this order: the provider (409, above); the budget, when
   this month's cloud spend is at or over `cloud.monthlyBudget` (409 `The
-  monthly cloud budget of $<n> is spent`) or cannot be read (503 `The
-  monthly cloud budget cannot be checked: <why>`); a machine busy with another
+  monthly cloud budget of $<n> is spent. …`, section 12) or cannot be read
+  (503 `The monthly cloud budget cannot be checked: <why>`); a machine busy with another
   snapshot or a restore (409 `Test machine <id> is busy: snapshot ts-… is
   being taken`); a machine that is not `ready` or `init-failed` (409 `Test
   machine <id> is <state>`); a taken name (409). Any other body field is 400.
@@ -7744,8 +8011,8 @@ export const request: TestSnapshotTransferRequest = { region: "sfo3" };
 - **`region`** is a region slug, as `sfo3` (else 400 `region is a region
   slug, as sfo3`); any other body field is 400.
 - **Refusals,** in this order: the budget, spent (409 `The monthly cloud
-  budget of $<n> is spent`) or unreadable (503); an unknown or deleted
-  snapshot (404 `No snapshot <s>`); one that is not `available` (409
+  budget of $<n> is spent. …`, section 12) or unreadable (503); an unknown
+  or deleted snapshot (404 `No snapshot <s>`); one that is not `available` (409
   `Snapshot <id> is <state>`); one already in the region, its own
   `region` included (409 `Snapshot <id> is already in <region>`); one being copied (409 `Snapshot <id> is being
   copied to <region>`, one copy at a time); its cloud account without a key
@@ -7805,10 +8072,11 @@ the pools and test machines. Each copy to another region is billed as
 storage of its own, at the same size and price, from when the copy was
 `done` until the snapshot is `deleted`. A snapshot or a copy is refused once
 that budget is spent; a restore costs nothing and is not. `GET
-/api/v2/test-machines/spend` answers the month's snapshots as one
-`snapshots: {count, dollars}` line beside the per-key or per-project rows
-(`count` is the snapshots stored, each once whatever its copies; `dollars`
-includes the copies),
+/api/v2/test-machines/spend` counts each snapshot and copy in the row of
+whoever took it, or of its source machine's labels or project, and answers
+the month's snapshots as one `snapshots: {count, dollars, included}` line
+beside the rows (`count` is the snapshots stored, each once whatever its
+copies; `dollars` includes the copies),
 and `GET /api/v2/cloud/budget` counts them in its `testMachines` share.
 
 ### mason machine snapshot and mason snapshot

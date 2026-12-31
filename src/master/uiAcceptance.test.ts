@@ -60,6 +60,7 @@ import type { NodeRecord } from './nodes.js'
 import { monthStart } from './machines/spend.js'
 import { sshKeyPair } from './relay/onward.js'
 import { certKey } from './relay/sshCert.js'
+import { BUDGET_PATH } from '../shared/routes.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -436,27 +437,36 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       ),
       spki(identity.certificate),
     ].join(',')
-    const chrome = `${quote(browserBin!)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} --ignore-certificate-errors-spki-list=${quote(pins)}`
-    writeFileSync(wrapper, `#!/bin/sh\nexec ${chrome} "$@"\n`, {
-      mode: 0o700,
-    })
-    writeFileSync(
-      `${wrapper}@2x`,
-      `#!/bin/sh\nexec ${chrome} --force-device-scale-factor=2 "$@"\n`,
-      { mode: 0o700 },
-    )
+    const pinned = `--ignore-certificate-errors-spki-list=${quote(pins)}`
+    // The driver starts Chrome with its background networking off, which
+    // leaves `subscribe()` waiting for good: it goes through that connection.
+    const online =
+      'for a do shift; [ "$a" = --disable-background-networking ] || set -- "$@" "$a"; done\n'
+    const write = (suffix: string, flags: string, first = ''): void =>
+      writeFileSync(
+        wrapper + suffix,
+        `#!/bin/sh\n${first}exec ${quote(browserBin!)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} ${flags} "$@"\n`,
+        { mode: 0o700 },
+      )
+    const twice = '--force-device-scale-factor=2'
+    write('', pinned)
+    write('@2x', `${pinned} ${twice}`)
+    write('+push', pinned, online)
+    write('+push@2x', `${pinned} ${twice}`, online)
+    write('+untrusted', '')
   }
 
   /**
    * A fresh Chrome (its own profile) at a window size, on a node's origin;
    * at a pixel ratio of 2 with `scale: 2`, for screenshots framed like
-   * before shots taken at that ratio.
+   * before shots taken at that ratio. `push` can subscribe to pushes;
+   * `untrusted` trusts none of the nodes' certificates.
    */
   const browser = async (
     name: string,
     node: RunningNode,
     windowSize: string,
-    { scale = 1 }: { scale?: 1 | 2 } = {},
+    { scale = 1, kind }: { scale?: 1 | 2; kind?: 'push' | 'untrusted' } = {},
   ): Promise<{
     open: (suffix: string) => Promise<void>
     visible: (text: string) => Promise<void>
@@ -473,7 +483,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       device: name,
       platform: 'web',
       url: base,
-      extra: { browser: scale === 2 ? `${wrapper}@2x` : wrapper, windowSize },
+      extra: {
+        browser: `${wrapper}${kind == null ? '' : `+${kind}`}${scale === 2 ? '@2x' : ''}`,
+        windowSize,
+      },
       artifacts: 'none',
       commandTimeout: 30000,
       // Mason writes reports here; the artifacts directory holds only proof.
@@ -681,8 +694,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.tap(`${row('nora')} button[aria-label="Edit Nora Tester"]`)
       await holds(
         b,
-        `document.querySelector('${edit}') != null`,
-        'the edit block',
+        `document.activeElement === document.querySelector('${edit} input[name="name"]') && document.querySelector('${edit}').closest('.m-grow').getAnimations().length === 0`,
+        'the edit block, grown in, with the focus in its first field',
       )
       await fill(b, `${edit} input[name="name"]`, 'Nora Renamed')
       await b.tap(`${edit} button[aria-label="Add an email address"]`)
@@ -718,6 +731,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         b,
         `document.querySelector('${edit}') == null && document.querySelector('${row('nora')}')?.textContent.includes('Nora Renamed')`,
         'the saved row',
+      )
+      // Its confirm is still drawn while it fades out, with a Cancel of its own.
+      await holds(
+        b,
+        "document.querySelector('[role=alertdialog]') == null",
+        'the save’s confirm closed',
       )
       const saved = c.master.master!.people.get(localOperator, people.nora!)
       assert.equal(saved.name, 'Nora Renamed')
@@ -979,8 +998,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const edit = 'form[name="person-edit"]'
       await holds(
         b,
-        `document.querySelector('${edit}') != null`,
-        'the edit block',
+        `document.activeElement === document.querySelector('${edit} input[name="name"]') && document.querySelector('${edit}').closest('.m-grow').getAnimations().length === 0`,
+        'the edit block, grown in, with the focus in its first field',
       )
       await fill(b, `${edit} select[name="role"]`, 'developer')
       await b.shot('people-edit-block.png')
@@ -4758,7 +4777,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
 
   /**
    * Samples every painted frame for `ms`: each named expression, a number
-   * (a height or a top in px), into `window.masonN14`.
+   * (a height or a top in px), into `window.masonN14`, whose `stop` ends it
+   * sooner.
    */
   const n14SampleScript = (
     reads: Record<string, string>,
@@ -4776,7 +4796,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         )
         .join('\n      ')}
       state.list.push(frame)
-      if (performance.now() - t0 < ${ms}) next()
+      if (performance.now() - t0 < ${ms} && !state.stop) next()
       else state.done = true
     }
     // Read after each frame is painted, once Resize's observer has run.
@@ -5216,8 +5236,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  /** The newest recording `name` (.mp4) under the daemon's output, copied to the artifacts as `file`. */
-  const keepRecording = (name: string, file: string): void => {
+  /** The newest recording `name` (.mp4) under the daemon's output. */
+  const recordingOf = (name: string): string => {
     const output = path.join(realpathSync(parent!), 'mason-output')
     const newest = readdirSync(output, { recursive: true, encoding: 'utf8' })
       // A name recorded before gets a number: n17-pool-count-2.mp4.
@@ -5227,7 +5247,24 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       .map((entry) => path.join(output, entry))
       .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
     if (newest == null) throw new Error(`no recording ${name}.mp4`)
-    copyFileSync(newest, path.join(artifacts!, file))
+    return newest
+  }
+  /** That recording, copied to the artifacts as `file`. */
+  const keepRecording = (name: string, file: string): void =>
+    copyFileSync(recordingOf(name), path.join(artifacts!, file))
+  /** The recordings `names` of one page, one after another, as `file` in the artifacts. */
+  const joinRecordings = (names: string[], file: string): void => {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      ...names.flatMap((name) => ['-i', recordingOf(name)]),
+      '-filter_complex',
+      `concat=n=${names.length}:v=1:a=0`,
+      '-pix_fmt',
+      'yuv420p',
+      path.join(artifacts!, file),
+    ])
   }
 
   it('N17 a pool labelled tester on Cloud: its line swaps to count build and test machines, and follows a machine made through the API', async () => {
@@ -6557,6 +6594,938 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await rig.close()
       }
     })
+
+  /** Every film's frames, kept beside the suite's data for whoever looks into a failure. */
+  const filmLog: string[] = []
+  const sleep = async (ms: number): Promise<void> =>
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  /** Every painted frame around `act`, until `shows` holds and the page has come to rest. */
+  const film = async (
+    b: Browser,
+    what: string,
+    reads: Record<string, string>,
+    act: () => Promise<unknown>,
+    shows: string,
+  ): Promise<N14Frame[]> => {
+    await b.script(n14SampleScript(reads, 60_000))
+    await holds(b, 'window.masonN14.list.length >= 3', `${what}: sampling`)
+    await act()
+    await holds(b, shows, what)
+    await sleep(900)
+    await b.script('window.masonN14.stop = true')
+    await holds(b, 'window.masonN14.done === true', `${what}: frames`)
+    const frames = JSON.parse(
+      await value(b, 'JSON.stringify(window.masonN14.list)'),
+    ) as N14Frame[]
+    filmLog.push(...frameLog(what, frames, []))
+    writeFileSync(path.join(root, 'frames.log'), filmLog.join('\n'))
+    return frames
+  }
+  /** Content that cross-fades in is seen part way, and ends whole. */
+  const fades = (frames: N14Frame[], key: string, what: string): void => {
+    assert(
+      frames.some((frame) => frame[key]! > 0 && frame[key]! < 100),
+      `${what}: seen mid cross-fade`,
+    )
+    assert.equal(frames.at(-1)![key], 100, `${what}: whole at the end`)
+  }
+  /** What moves goes from one value to the other and never past it. */
+  const staysWithin = (frames: N14Frame[], key: string, what: string): void => {
+    const { from: first, to } = n14MovesSmoothly(frames, key)
+    const [low, high] = [Math.min(first, to), Math.max(first, to)]
+    for (const frame of frames)
+      assert(
+        frame[key]! >= low - 0.5 && frame[key]! <= high + 0.5,
+        `${what} passes its end: ${frame[key]} outside ${low} to ${high}`,
+      )
+  }
+
+  it('N24 who spent it on the budget card, by key, label and project, and the budget’s warnings on an open page: the bell, its panel, the card and an open pool sheet', async () => {
+    const rig = await testerRig(path.join(root, 'n24'))
+    const { c: n24 } = rig
+    const master = n24.master.master!
+    const pages: Browser[] = []
+    // The rest of what the master would tell of (its backups) is left out,
+    // so the bell counts the budget's notice alone.
+    const notices = master.notices.bind(master)
+    let noticesFail = false
+    master.notices = (): string[] => {
+      if (noticesFail) throw new Error('The notices could not be read')
+      return notices().filter((text) => /cloud (spend|budget)/i.test(text))
+    }
+    // The budget route's own read, held or failed while a step asks for it.
+    const month = master.cloudSpend.month.bind(master.cloudSpend)
+    let budgetGate: Promise<void> = Promise.resolve()
+    let budgetFails = false
+    master.cloudSpend.month = async (now): ReturnType<typeof month> => {
+      await budgetGate
+      if (budgetFails) throw new Error('The spend could not be read')
+      return await month(now)
+    }
+    try {
+      const p = clientParameters(
+        Buffer.from('n24-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const repo = n24.repo('fixtures/web')
+      repo.commit({ 'README.md': 'web\n' })
+      master.saveProject(localOperator, 'web', {
+        repository: repo.url,
+        rules: [{ pattern: '*', mode: 'request' }],
+      })
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'a'.repeat(64),
+          },
+        ],
+      })
+      /** The master's next pass, with the spend and budget as they are now. */
+      const pass = async (): Promise<void> => {
+        await master.pools.tick()
+        await master.pools.tick()
+      }
+      const setBudget = async (monthlyBudget: number): Promise<void> => {
+        await master.settings.set(localOperator, 'cloud', {
+          monthlyBudget,
+          pools: [
+            {
+              name: 'linux-cloud',
+              type: 'linux',
+              account: 'do',
+              region: 'nyc3',
+              size: 's-16vcpu-32gb',
+              image: 'ubuntu-24-04-x64',
+              labels: ['builder', 'tester'],
+              maxNodes: 3,
+            },
+            {
+              name: 'proxmox-tests',
+              type: 'pve',
+              account: rig.hostAccount,
+              image: '9000',
+              cpus: 4,
+              memoryGb: 18,
+              diskGb: 40,
+              labels: ['tester'],
+              maxNodes: 2,
+            },
+          ],
+        })
+        await pass()
+      }
+      // The month so far, the before shot's rows: ten keys' machines, a pool
+      // machine that ran a stage of project web for half its life, a Space, a
+      // phone session and a snapshot. All are gone, so the total stands still.
+      const { db } = master.database
+      const now = master.database.now()
+      const from = monthStart(now)
+      const at = (share: number): number =>
+        from + Math.floor((now - from) * share)
+      const callers = [
+        ['nightly-sweep', ['sweep'], 'web', 6, 0.34],
+        ['release-gate', ['sweep', 'gate'], null, 3, 0.21],
+        ['ios-regressions', ['gate'], null, 2, 0.13],
+        ['web-e2e', ['e2e'], 'web', 4, 0.1],
+        ['android-soak', ['soak'], null, 2, 0.07],
+        ['docs-previews', [], null, 1, 0.05],
+        ['perf-bench', ['bench'], null, 1, 0.04],
+        ['installer-checks', ['gate'], null, 2, 0.03],
+        ['api-smoke', [], null, 1, 0.02],
+        ['scratch', [], null, 1, 0.01],
+      ] as const
+      const keys = new Map<string, string>()
+      for (const [name] of callers) {
+        const made = await n24.api('POST', '/api/v2/keys', {
+          name,
+          role: 'developer',
+        })
+        assert.equal(made.status, 201, made.text)
+        keys.set(name, `key:${String(made.json.id)}`)
+      }
+      db.prepare(
+        "INSERT INTO cloud_machines(pool,size,state,account,browsers,fingerprint,created_at,destroyed_at) VALUES('linux-cloud','s-16vcpu-32gb','destroyed','do',0,'n24-worker',?,?)",
+      ).run(from, at(0.4))
+      db.prepare(
+        "INSERT INTO jobs(id,project_id,workflow,number,branch,trigger,status,created,started,finished,request) VALUES('n24-job',(SELECT id FROM projects WHERE slug='web'),'build',1,'master','request','succeeded',?,?,?,'{}')",
+      ).run(from, from, at(0.2))
+      db.prepare(
+        "INSERT INTO job_stages(job_id,name,position,kind,status,attempt,worker,assigned,started,finished) VALUES('n24-job','linux',0,'stage','succeeded',1,'n24-worker',?,?,?)",
+      ).run(from, from, at(0.2))
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES('ci-artifacts','do','sfo3','https://sfo3.digitaloceanspaces.com',?,'web-e2e','deleted',?,?,?,900000000000)",
+      ).run(keys.get('web-e2e')!, from, now, at(0.9))
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('n24','do','arn:n24','Pixel 9','android',?,?,120,125,0.17)",
+      ).run(from, Math.min(now, from + 125 * 60_000))
+      db.prepare(
+        "INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at,deleted_at,deleted_via) VALUES('ts-n24','web-base','tm-n24-0-0',?,'digitalocean','do','n24','ubuntu','24.04','x64','s-4vcpu-8gb','nyc3',60,'stop','deleted',?,?,?,?,'request')",
+      ).run(keys.get('nightly-sweep')!, from, from, now, at(0.9))
+      const machine = db.prepare(
+        `INSERT INTO test_machines(id,owner,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,destroyed_at)
+         VALUES(?,?,?,'n24',?,'{}','ubuntu','24.04','x64','digitalocean','do','nyc3','s-4vcpu-8gb',4,8,160,?,'{}','inbound','','','destroyed',?,?,?)`,
+      )
+      // Together the machines cost $1, which `spend` then multiplies.
+      callers.forEach(([name, labels, project, count, share], n) => {
+        for (let k = 0; k < count; k++) {
+          const until = at(0.9 * share + 0.05 * (k + 1))
+          machine.run(
+            `tm-n24-${n}-${k}`,
+            keys.get(name)!,
+            project,
+            JSON.stringify(labels),
+            share / count / ((until - from) / 3_600_000),
+            from,
+            until,
+            until,
+          )
+        }
+      })
+      /** Makes the month's spend `total` dollars, each key's part of the machines' the same. */
+      const spend = async (total: number): Promise<void> => {
+        const cost = Number(
+          db
+            .prepare(
+              'SELECT SUM(price_hourly*(destroyed_at-created_at)/3600000.0) AS dollars FROM test_machines',
+            )
+            .get()!.dollars,
+        )
+        const rest = (await master.cloudSpend.total()) - cost
+        db.prepare('UPDATE test_machines SET price_hourly=price_hourly*?').run(
+          (total - rest) / cost,
+        )
+        await pass()
+      }
+
+      trust(n24.master)
+      const card = `document.querySelector('section[aria-label="Monthly budget"]')`
+      /** What the card shows: its skeleton, then the budget. */
+      const shown = `${card}.querySelector(':scope > .m-resize > .m-swap:not([data-ghost])')`
+      const notice = `${shown}.querySelector(':scope > .m-card__body > .m-grow')`
+      const block = `${shown}.querySelector('.m-nodes__callers')`
+      const failed = `${card}.querySelector(':scope > .m-grow')`
+      const height = (element: string): string =>
+        `(${element}?.getBoundingClientRect().height ?? 0)`
+      const opacity = (element: string): string =>
+        `100 * getComputedStyle(${element}).opacity`
+      /** The first provider's card, below the budget's. */
+      const provider = `document.querySelector('section[data-provider]').getBoundingClientRect().top - ${card}.getBoundingClientRect().top`
+      const list = `${block}.querySelector('.m-stale > .m-stack > .m-resize > .m-swap:not([data-ghost])')`
+      const names = `[...${list}.querySelectorAll('.m-nodes__details li')].map((e) => e.firstElementChild.textContent).join('|')`
+      const bell = "document.querySelector('button.m-iconbadge--live')"
+      const badge = `${bell}.querySelector('.m-badge')`
+      const bellSays = (count: number): string =>
+        `${bell}.getAttribute('aria-label') === '${count === 0 ? 'Notifications, nothing needs you' : `Notifications, ${count} needs you`}'`
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const closePanel = async (b: Browser): Promise<void> => {
+        await b.script(
+          `const close = document.querySelector('.m-formsheet__head button'); (close ?? ${bell}).click()`,
+        )
+        await holds(
+          b,
+          "document.querySelector('[role=dialog]') == null",
+          'the panel closed',
+        )
+      }
+      const cardInView = async (b: Browser): Promise<void> => {
+        await b.script(
+          `${card}.scrollIntoView({ block: 'start' }); scrollBy(0, -80)`,
+        )
+        await sleep(300)
+      }
+
+      for (const [view, size, scale] of [
+        ['wide', '1440x900', 2],
+        ['narrow', '390x844', 1],
+      ] as const) {
+        const recorded = view === 'wide'
+        await setBudget(1000)
+        await spend(400)
+        const b = await browser(`mason-n24-${view}`, n24.master, size, {
+          scale,
+        })
+        pages.push(b)
+        const record = async (
+          name: string,
+          steps: () => Promise<void>,
+        ): Promise<void> => {
+          if (recorded) await b.command('startRecording', name)
+          await sleep(600)
+          await steps()
+          await sleep(600)
+          if (recorded) await b.command('stopRecording')
+        }
+        await masterSignIn(b, 'ada', PASSWORDS.paul!)
+        await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+
+        // 1. The budget's answer is held and the notifications' first read fails.
+        let openGate: () => void = () => undefined
+        budgetGate = new Promise((resolve) => {
+          openGate = resolve
+        })
+        noticesFail = true
+        await b.open('/cloud')
+        await b.script(
+          `document.documentElement.dataset.theme = '${view === 'wide' ? 'light' : 'dark'}'; window.masonSamePage = true`,
+        )
+        await holds(
+          b,
+          `document.querySelectorAll('section[data-provider]').length === 2`,
+          'the providers',
+        )
+        assert.equal(await value(b, height(block)), '0', 'no block yet')
+        await cardInView(b)
+        await record('n24-block', async () => {
+          const frames = await film(
+            b,
+            `${view}: the budget lands, with who spent it`,
+            {
+              card: height(card),
+              budget: `${block} == null ? 0 : ${opacity(shown)}`,
+              provider,
+            },
+            async () => openGate(),
+            `${names}.includes('nightly-sweep')`,
+          )
+          assert.equal(frames[0]!.budget, 0)
+          fades(frames, 'budget', 'the budget')
+          for (const key of ['card', 'provider']) n14MovesSmoothly(frames, key)
+        })
+        assert.equal(await value(b, height(notice)), '0', 'no notice at 40%')
+        const byKey = (await value(b, names)).split('|')
+        assert.equal(byKey.length, 9)
+        assert.match(byKey[0]!, /nightly-sweep/)
+        assert(byKey.some((name) => name.includes('release-gate')))
+        assert.match(byKey[8]!, /^\d+ more$/)
+
+        await record('n24-warnings-1', async () => {
+          // 2. The panel opens on its error, which becomes the empty list.
+          // Its re-read's body is held in the page a moment, so both are seen.
+          await b.script(
+            `const read = Response.prototype.text; Response.prototype.text = async function () { if (this.url.includes('/api/v2/notifications')) { Response.prototype.text = read; await new Promise((resolve) => setTimeout(resolve, 900)) } return await read.call(this) }`,
+          )
+          noticesFail = false
+          const body =
+            "document.querySelector(':is(.m-popover, .m-formsheet__body) > .m-resize > .m-swap:not([data-ghost])')"
+          const frames = await film(
+            b,
+            `${view}: the panel’s error becomes nothing`,
+            {
+              empty: `${body}.textContent.includes('Nothing needs you.') ? ${opacity(body)} : -1`,
+              error: `${body}.textContent.includes('Nothing needs you.') ? 0 : 1`,
+            },
+            async () => await b.script(`${bell}.click()`),
+            `${body}?.textContent.includes('Nothing needs you.')`,
+          )
+          assert(
+            frames.some((frame) => frame.error === 1),
+            'the error was there',
+          )
+          fades(frames, 'empty', 'the empty list')
+          await closePanel(b)
+
+          // 3. 85%: the bell's badge comes in and the card's notice grows in.
+          const passed = await film(
+            b,
+            `${view}: 80% is passed`,
+            {
+              badge: `${badge}.getBoundingClientRect().width`,
+              badgeOpacity: opacity(badge),
+              notice: height(notice),
+              provider,
+            },
+            async () => await spend(850),
+            `${bellSays(1)} && ${notice}.textContent.includes('$850.00 of the $1000 budget, past 80%')`,
+          )
+          staysWithin(passed, 'badge', 'the badge')
+          fades(passed, 'badgeOpacity', 'the badge')
+          n14MovesSmoothly(passed, 'notice')
+          n14MovesSmoothly(passed, 'provider')
+        })
+
+        // 4. A tenfold budget takes both back; put back, an open sheet's
+        // budget line becomes the notice.
+        const raised = await film(
+          b,
+          `${view}: the budget is raised`,
+          {
+            badge: `${badge}.getBoundingClientRect().width`,
+            notice: height(notice),
+          },
+          async () => await setBudget(10_000),
+          `${bellSays(0)} && ${height(notice)} === 0`,
+        )
+        staysWithin(raised, 'badge', 'the badge')
+        n14MovesSmoothly(raised, 'notice')
+        await addPool(b, 'DigitalOcean')
+        const form = "document.querySelector('.m-largesheet form')"
+        await holds(
+          b,
+          `document.querySelector('.m-largesheet select') != null && ${form}.textContent.includes('Monthly budget across pools')`,
+          'the sheet’s budget line',
+        )
+        await sleep(800)
+        const line = `[...${form}.querySelectorAll('.m-resize > .m-swap:not([data-ghost])')].find((e) => /Monthly budget|past 80%/.test(e.textContent))`
+        await record('n24-sheet', async () => {
+          const frames = await film(
+            b,
+            `${view}: 80% is passed under the open sheet`,
+            {
+              line: opacity(line),
+              form: `${form}.querySelector('fieldset').getBoundingClientRect().top`,
+            },
+            async () => await setBudget(1000),
+            `${line}.textContent.includes('past 80%')`,
+          )
+          fades(frames, 'line', 'the sheet’s notice')
+          n14MovesSmoothly(frames, 'form')
+        })
+        await press(b, 'Cancel', '.m-largesheet')
+        await sheetGone(b)
+
+        await cardInView(b)
+        const rows = "document.querySelector('.m-notices')"
+        const text = (scope: string): string =>
+          `${scope}.querySelector('.m-resize > .m-swap:not([data-ghost])')`
+        await record('n24-warnings-2', async () => {
+          // 5. The open panel's one line and the card's notice become 95%'s.
+          await b.script(`${bell}.click()`)
+          await holds(
+            b,
+            `${rows}?.children.length === 1 && ${rows}.textContent.includes('past 80%')`,
+            'the 80% line',
+          )
+          await sleep(600)
+          const at95 = await film(
+            b,
+            `${view}: 95% is passed under the open panel`,
+            {
+              line: opacity(text(rows)),
+              notice: opacity(text(notice)),
+              rows: `${rows}.children.length`,
+            },
+            async () => await spend(960),
+            `${rows}.textContent.includes('past 95%') && ${notice}.textContent.includes('past 95%')`,
+          )
+          fades(at95, 'line', 'the panel’s line')
+          fades(at95, 'notice', 'the card’s notice')
+          assert(at95.every((frame) => frame.rows === 1))
+          assert.equal(await value(b, bellSays(1)), 'true', 'still one')
+        })
+        // Between recordings: the shot is of the whole page, and leaves it
+        // at its top.
+        if (recorded) await b.shot('notifications-95.png')
+        await cardInView(b)
+        await record('n24-warnings-3', async () => {
+          // 6. 100%, while the budget's next read fails.
+          budgetFails = true
+          await b.script(`window.masonOld = ${rows}.children[0]`)
+          const spent = await film(
+            b,
+            `${view}: 100% is passed, the budget unread`,
+            {
+              old: 'window.masonOld.isConnected ? window.masonOld.getBoundingClientRect().height : 0',
+              fresh: height(
+                `[...${rows}.children].find((e) => e !== window.masonOld)`,
+              ),
+              failed: height(failed),
+            },
+            async () => await spend(1005),
+            `${rows}.children.length === 1 && ${rows}.textContent.includes('is spent') && ${failed}.textContent.includes('The budget could not be read')`,
+          )
+          for (const key of ['old', 'fresh', 'failed'])
+            n14MovesSmoothly(spent, key)
+          assert.equal(await value(b, bellSays(1)), 'true', 'one at the end')
+          assert.equal(
+            await value(b, `${notice}.textContent.includes('past 95%')`),
+            'true',
+            'the kept notice stays',
+          )
+          await closePanel(b)
+          budgetFails = false
+          const retried = await film(
+            b,
+            `${view}: Retry`,
+            { failed: height(failed), notice: opacity(text(notice)) },
+            async () =>
+              await b.script(`${failed}.querySelector('button').click()`),
+            `${height(failed)} === 0 && ${notice}.textContent.includes('is spent')`,
+          )
+          n14MovesSmoothly(retried, 'failed')
+          fades(retried, 'notice', 'the spent notice')
+        })
+
+        // 7. Label, then Project: the thumb slides, the list cross-fades.
+        await b.script(`${block}.scrollIntoView({ block: 'center' })`)
+        await sleep(300)
+        await record('n24-choices', async () => {
+          for (const [choice, first] of [
+            ['Label', 'sweep'],
+            ['Project', 'web'],
+          ] as const) {
+            const frames = await film(
+              b,
+              `${view}: by ${choice}`,
+              {
+                thumb: `new DOMMatrix(getComputedStyle(${block}.querySelector('.m-seg'), '::before').transform).m41`,
+                list: opacity(list),
+                block: height(block),
+                provider,
+              },
+              async () =>
+                await b.script(
+                  `[...${block}.querySelectorAll('.m-seg__opt')].find((e) => e.textContent === '${choice}').click()`,
+                ),
+              `${names}.split('|').includes('${first}')`,
+            )
+            staysWithin(frames, 'thumb', 'the thumb')
+            fades(frames, 'list', `the list by ${choice}`)
+            for (const key of ['block', 'provider'])
+              n14MovesSmoothly(frames, key)
+            assert.equal(
+              await value(
+                b,
+                `${block}.textContent.includes('Something with several labels counts under each.')`,
+              ),
+              String(choice === 'Label'),
+            )
+          }
+        })
+        assert.equal(
+          await value(b, 'window.masonSamePage'),
+          'true',
+          'never reloaded',
+        )
+
+        // 8. The before shot's month, both looks, and text at twice its size.
+        await spend(850)
+        await b.open('/cloud')
+        await holds(
+          b,
+          `${card} != null && ${notice}?.textContent.includes('$850.00 of the $1000 budget, past 80%') && ${names}.includes('nightly-sweep')`,
+          'the card at 85%',
+        )
+        for (const look of ['dark', 'light']) {
+          await b.script(`document.documentElement.dataset.theme = '${look}'`)
+          assert.equal(await value(b, fits), 'true', `${view}, ${look}`)
+          const shows = path.join(root, `n24-${view}-${look}.png`)
+          await cardInView(b)
+          await b.shot(path.relative(artifacts!, shows))
+        }
+        await b.shot(
+          view === 'wide' ? 'budget-card-after.png' : 'budget-card-narrow.png',
+        )
+        // Every option is whole in its track at the page's own text size.
+        assert.equal(
+          await value(
+            b,
+            `(() => { const e = ${block}.querySelector('.m-seg'); return e.scrollWidth <= e.clientWidth })()`,
+          ),
+          'true',
+          `${view}: the slider fits`,
+        )
+        await b.script("document.documentElement.style.fontSize = '200%'")
+        await sleep(600)
+        assert.equal(await value(b, fits), 'true', `${view} at 200%`)
+        await b.shot(
+          path.relative(artifacts!, path.join(root, `n24-${view}-200.png`)),
+        )
+        await b.close()
+      }
+      joinRecordings(
+        ['n24-warnings-1', 'n24-warnings-2', 'n24-warnings-3'],
+        'warnings-motion.mp4',
+      )
+      keepRecording('n24-sheet', 'pool-sheet-motion.mp4')
+      joinRecordings(['n24-block', 'n24-choices'], 'spend-by-motion.mp4')
+    } finally {
+      for (const page of pages) await page.close()
+      await rig.close()
+    }
+  })
+
+  it('N25 pop-ups on Your account: the page’s own motion, the card on and off, a failed save, the sign-out, the way back to the budget and an untrusted certificate', async () => {
+    const n25 = await cluster(path.join(root, 'n25'))
+    const master = n25.master.master!
+    const pages: Browser[] = []
+    const { db } = master.database
+    const rows = (): number =>
+      Number(
+        db.prepare('SELECT COUNT(*) AS n FROM push_subscriptions').get()!.n,
+      )
+    try {
+      const p = clientParameters(
+        Buffer.from('n25-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      const { id } = await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      trust(n25.master)
+      const card = (title: string): string =>
+        `[...document.querySelectorAll('.m-account .m-card:not([data-ghost] *)')].find((e) => e.querySelector('h2')?.textContent === '${title}')`
+      const top = (element: string): string =>
+        `${element}.getBoundingClientRect().top - document.querySelector('.m-account').getBoundingClientRect().top`
+      const opacity = (element: string): string =>
+        `100 * getComputedStyle(${element}).opacity`
+      const popUps = card('Pop-up notifications')
+      const signIn = card('Sign-in')
+      const profile = card('Profile')
+      const group = `${popUps}.querySelector('.m-resize > .m-arrive:not([data-ghost])')`
+      const popUpButton = `${group}.querySelector('button')`
+      const said = `${signIn}.querySelector('.m-resize > .m-swap:not([data-ghost])')`
+      const signOut = `[...${signIn}.querySelectorAll('.m-row:not([data-ghost]) button')].at(-1)`
+      const form = `${profile}.querySelector('.m-swap:not([data-ghost]) form')`
+      const actions = `${form}.querySelector('.m-form__actions')`
+      const line = (email: string): string =>
+        `${form}.querySelector('li[data-email="${email}"]')`
+      const tags = (email: string): string =>
+        `${line(email)}.querySelector('.m-resize > .m-row:not([data-ghost])')`
+      const failure = `[...${popUps}.querySelectorAll('.m-card__body > .m-grow')][1]`
+      const shows = (text: string): string =>
+        `${group}?.textContent.includes(${JSON.stringify(text)})`
+      const OFF = 'Your computer can show'
+      const ON = 'On in this browser.'
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const pressPopUps = async (b: Browser): Promise<void> => {
+        await b.script(`${popUpButton}.click()`)
+      }
+
+      for (const [view, size, scale] of [
+        ['wide', '1440x900', 2],
+        ['narrow', '390x844', 1],
+      ] as const) {
+        const recorded = view === 'wide'
+        const theme = view === 'wide' ? 'light' : 'dark'
+        const look = async (b: Browser): Promise<void> => {
+          await b.script(`document.documentElement.dataset.theme = '${theme}'`)
+        }
+        const b = await browser(`mason-n25-${view}`, n25.master, size, {
+          scale,
+          kind: 'push',
+        })
+        pages.push(b)
+        await masterSignIn(b, 'ada', PASSWORDS.paul!)
+        await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+        await b.command('grantPermissions', { permissions: ['notifications'] })
+        await b.open('/account')
+        await holds(b, shows(OFF), 'Off')
+        // A new profile's first subscription takes the push service up to half
+        // a minute, which the card's own wait is not for: one goes first.
+        await b.script(
+          `window.masonWarm = ''; (async () => { const { publicKey } = await (await fetch('/api/v2/push')).json(); const { pushManager } = await navigator.serviceWorker.getRegistration('/push/'); await (await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicKey })).unsubscribe() })().then(() => { window.masonWarm = 'done' }, (error) => { window.masonWarm = String(error) })`,
+        )
+        const deadline = Date.now() + 150_000
+        while ((await value(b, 'window.masonWarm')) === '') {
+          assert(Date.now() < deadline, 'Chrome’s push service answers')
+          await sleep(1000)
+        }
+        assert.equal(await value(b, 'window.masonWarm'), 'done')
+
+        // 1. The page opens from another one, its account read held.
+        await b.open('/projects')
+        await holds(b, "document.querySelector('h1') != null", 'Projects')
+        await look(b)
+        await b.script(
+          `const read = Response.prototype.text; const held = new Promise((resolve) => { window.masonRelease = resolve }); Response.prototype.text = async function () { if (this.url.endsWith('/api/v2/account')) await held; return await read.call(this) }; history.pushState({}, '', '/account'); dispatchEvent(new PopStateEvent('popstate', { state: {} }))`,
+        )
+        await holds(
+          b,
+          `${said}?.querySelector('.m-skel') != null && ${shows(OFF)}`,
+          'the skeletons',
+        )
+        await sleep(600)
+        if (recorded) await b.command('startRecording', 'n25-popups')
+        await sleep(500)
+        const opened = await film(
+          b,
+          `${view}: the account lands`,
+          {
+            said: `${said}.querySelector('.m-skel') == null ? ${opacity(said)} : 0`,
+            form: `${form} == null ? 0 : ${opacity(`${form}.closest('.m-swap')`)}`,
+            signOut: `${signOut}.getBoundingClientRect().left`,
+          },
+          async () => await b.script('window.masonRelease()'),
+          `${form} != null && ${signIn}.textContent.includes('Change password')`,
+        )
+        fades(opened, 'said', 'Sign-in’s text')
+        fades(opened, 'form', 'the profile’s form')
+        assert(
+          new Set(opened.map((frame) => frame.signOut)).size <= 2,
+          'Sign out is at its old place, then at its new one, never between',
+        )
+
+        // 2. An address added, a saved one marked and unmarked, the new one
+        // taken away, then added again and saved.
+        const NEW = `${view}@example.test`
+        const SAVED = 'ada@example.test'
+        const add = async (): Promise<void> => {
+          await b.script(
+            `${form}.querySelector('button[aria-label="Add an email address"]').click()`,
+          )
+          await holds(
+            b,
+            "document.querySelector('.m-formsheet input[name=email]') != null",
+            'the sheet',
+          )
+          await sleep(500)
+          await fill(b, '.m-formsheet input[name=email]', NEW)
+          await press(b, 'Add', '.m-formsheet')
+        }
+        const moving = {
+          row: `${line(NEW)}?.getBoundingClientRect().height ?? 0`,
+          save: top(actions),
+        }
+        const grown = await film(
+          b,
+          `${view}: an address is added`,
+          moving,
+          add,
+          `${line(NEW)} != null`,
+        )
+        for (const key of ['row', 'save']) n14MovesSmoothly(grown, key)
+        for (const [button, state] of [
+          [`Remove ${SAVED}`, 'removed on Save'],
+          [`Keep ${SAVED}`, ''],
+        ] as const) {
+          await b.script(`window.masonGroup = ${tags(SAVED)}`)
+          const swapped = await film(
+            b,
+            `${view}: ${button}`,
+            {
+              tags: `${tags(SAVED)} === window.masonGroup ? 0 : ${opacity(tags(SAVED))}`,
+            },
+            async () =>
+              await b.script(
+                `${form}.querySelector('button[aria-label="${button}"]').click()`,
+              ),
+            `${tags(SAVED)} !== window.masonGroup && ${tags(SAVED)}.textContent.includes('${state}')`,
+          )
+          fades(swapped, 'tags', button)
+        }
+        const gone = await film(
+          b,
+          `${view}: the address is taken away`,
+          moving,
+          async () =>
+            await b.script(
+              `${form}.querySelector('button[aria-label="Remove ${NEW}"]').click()`,
+            ),
+          `${line(NEW)} == null`,
+        )
+        for (const key of ['row', 'save']) n14MovesSmoothly(gone, key)
+        await add()
+        await holds(b, `${line(NEW)} != null`, 'the address again')
+        await sleep(600)
+        await b.script(`${actions}.querySelector('button').click()`)
+        await holds(
+          b,
+          "document.querySelector('.m-alert') != null",
+          'the confirm',
+        )
+        await sleep(400)
+        await b.script(
+          `window.masonForm = ${form}; window.masonAlert = document.querySelector('.m-alert')`,
+        )
+        const saved = await film(
+          b,
+          `${view}: the account is saved`,
+          {
+            form: `${form} === window.masonForm ? 0 : ${opacity(`${form}.closest('.m-swap')`)}`,
+            alert: `window.masonAlert.isConnected ? ${opacity("window.masonAlert.closest('.m-scrim')")} : 0`,
+          },
+          async () => await press(b, 'Save', '.m-alert'),
+          `${form} !== window.masonForm && document.querySelector('.m-alert') == null`,
+        )
+        fades(saved, 'form', 'the saved form')
+        assert(
+          saved.some((frame) => frame.alert! > 0 && frame.alert! < 100),
+          'the confirm fades out, though the form under it is replaced',
+        )
+
+        // 3. The first save fails, the next works.
+        await b.script(`${popUps}.scrollIntoView({ block: 'center' })`)
+        await sleep(400)
+        const { push } = master
+        const put = push.put.bind(push)
+        push.put = (): void => {
+          push.put = put
+          throw new Error('The master is busy')
+        }
+        const card3 = {
+          group: opacity(group),
+          signIn: top(signIn),
+          failure: `${failure}.getBoundingClientRect().height`,
+        }
+        const refused = await film(
+          b,
+          `${view}: the save fails`,
+          card3,
+          async () => await pressPopUps(b),
+          `${failure}.textContent.includes('The master is busy')`,
+        )
+        n14MovesSmoothly(refused, 'failure')
+        n14MovesSmoothly(refused, 'signIn')
+        assert.equal(await value(b, shows(OFF)), 'true', 'still Off')
+        assert.equal(rows(), 0)
+        const on = await film(
+          b,
+          `${view}: On`,
+          card3,
+          async () => await pressPopUps(b),
+          `${shows(ON)} && ${failure}.getBoundingClientRect().height === 0`,
+        )
+        n14MovesSmoothly(on, 'failure')
+        n14MovesSmoothly(on, 'signIn')
+        fades(on, 'group', 'On')
+        assert.equal(rows(), 1)
+        const off = await film(
+          b,
+          `${view}: Off again`,
+          card3,
+          async () => await pressPopUps(b),
+          shows(OFF),
+        )
+        fades(off, 'group', 'Off')
+        assert.equal(rows(), 0)
+        await sleep(500)
+        if (recorded) await b.command('stopRecording')
+
+        // 4. On by keyboard, the focus going to Turn off.
+        await b.script(`${popUpButton}.focus()`)
+        await b.command('pressKey', { key: 'Enter' })
+        await holds(b, shows(ON), 'On by keyboard')
+        await holds(
+          b,
+          `document.activeElement === ${popUpButton} && document.activeElement.textContent === 'Turn off'`,
+          'the focus on Turn off',
+        )
+
+        // 5. Still on after a reload, both looks, and text at twice its size.
+        const renewed = db.prepare('SELECT id FROM push_subscriptions').get()!
+          .id
+        await b.open('/account')
+        await holds(b, `${shows(ON)} && ${form} != null`, 'On after a reload')
+        assert.equal(rows(), 1)
+        assert.equal(
+          db.prepare('SELECT id FROM push_subscriptions').get()!.id,
+          renewed,
+        )
+        for (const shade of ['dark', 'light']) {
+          await b.script(`document.documentElement.dataset.theme = '${shade}'`)
+          assert.equal(await value(b, fits), 'true', `${view}, ${shade}`)
+          await b.shot(
+            path.relative(
+              artifacts!,
+              path.join(root, `n25-${view}-${shade}.png`),
+            ),
+          )
+        }
+        if (view === 'narrow')
+          await b.script(
+            `${popUps}.scrollIntoView({ block: 'start' }); scrollBy(0, -80)`,
+          )
+        else await b.script('document.activeElement?.blur(); scrollTo(0, 0)')
+        await b.shot(
+          view === 'wide' ? 'account-after.png' : 'account-popups-narrow.png',
+        )
+        await b.script("document.documentElement.style.fontSize = '200%'")
+        await sleep(600)
+        assert.equal(await value(b, fits), 'true', `${view} at 200%`)
+        await b.script("document.documentElement.style.fontSize = ''")
+
+        // 6. Signing out from the menu ends it, and signing in turns nothing on.
+        await b.script(
+          `document.querySelector('.m-topbar button[aria-label="Your account"]').click()`,
+        )
+        await sleep(400)
+        await press(b, 'Sign out')
+        await holds(b, "location.pathname === '/sign-in'", 'signed out')
+        assert.equal(rows(), 0)
+        assert.equal(
+          await value(
+            b,
+            "(await (await navigator.serviceWorker.getRegistration('/push/')).pushManager.getSubscription()) === null",
+          ),
+          'true',
+          'no subscription is left in the browser',
+        )
+
+        // 7. A pop-up's page, signed out: sign-in, and then that page.
+        await b.open(BUDGET_PATH)
+        await holds(b, "location.pathname === '/sign-in'", 'sign-in')
+        await b.type('#sign-in-username', 'ada')
+        await b.type('#sign-in-password', PASSWORDS.paul!)
+        await b.tap('form[name="sign-in"] button[type="submit"]')
+        await holds(
+          b,
+          `location.pathname === '${BUDGET_PATH}' && document.querySelector('section[aria-label="Monthly budget"]') != null`,
+          'the budget’s page',
+        )
+        assert.equal(rows(), 0)
+        await b.close()
+        await master.people.update(localOperator, id, { emails: [SAVED] })
+      }
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS n FROM push_deliveries').get()!.n,
+        0,
+        'no budget, so nothing was sent',
+      )
+      keepRecording('n25-popups', 'popups-motion.mp4')
+
+      // 8. Without the certificate's pin, past the browser's warning.
+      const u = await browser('mason-n25-untrusted', n25.master, '1440x900', {
+        kind: 'untrusted',
+      })
+      pages.push(u)
+      const past = async (): Promise<void> => {
+        await u.script("document.getElementById('proceed-link')?.click()")
+        await sleep(500)
+      }
+      await u.open('/sign-in').catch(() => undefined)
+      await past()
+      await holds(
+        u,
+        "document.querySelector('#sign-in-username') != null",
+        'past the warning',
+      )
+      await u.type('#sign-in-username', 'ada')
+      await u.type('#sign-in-password', PASSWORDS.paul!)
+      await u.tap('form[name="sign-in"] button[type="submit"]')
+      await holds(u, "location.pathname !== '/sign-in'", 'signed in')
+      await u.open('/account')
+      await holds(
+        u,
+        shows('Pop-ups need a certificate this browser trusts'),
+        'the certificate’s text',
+      )
+      assert.equal(await value(u, `${popUpButton} == null`), 'true')
+      await u.shot(path.relative(artifacts!, path.join(root, 'n25-cert.png')))
+    } finally {
+      for (const page of pages) await page.close()
+      await n25.close()
+    }
+  })
 
   it('N19 the VMs tab: every VM and its cost for an admin, a manager’s own, a row growing in, turning to Removing and collapsing, and no tab for a tester', async () => {
     const rig = await testerRig(path.join(root, 'n19'))

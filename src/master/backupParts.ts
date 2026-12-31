@@ -24,8 +24,11 @@ const FORMAT = 1
  *
  * `tables` have no rows in any backup: the backup's own record, what a
  * restore clears (sessions and lockouts belong to the master that made
- * them), and what a master makes again: the log of changes its hosts follow,
- * and the runs' Masonfiles, which the repositories hold.
+ * them), what a master makes again: the log of changes its hosts follow,
+ * and the runs' Masonfiles, which the repositories hold; and the browsers
+ * that get pop-ups. A browser's push address is itself the right to send to
+ * it, so a test master restored from a production backup must hold none;
+ * each browser puts itself back when its person next signs in.
  *
  * `rows`, an SQL condition per table, are in no backup either: the backup's
  * bookkeeping in `meta`, the removed log's sequence, and what a worker
@@ -52,6 +55,7 @@ export const BACKUP_LEAVES_OUT: {
     'sign_in_failures',
     'change_log',
     'masonfiles',
+    'push_subscriptions',
   ],
   rows: {
     meta: "key IN ('backup_reminded_at','backup_due_at','backup_untried_key')",
