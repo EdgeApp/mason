@@ -29,7 +29,12 @@ import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Backups, type BackupSetting, type BackupTimers } from './backup.js'
-import { IN_PROCESS, NodeRegistry, type NodeRecord } from './nodes.js'
+import {
+  IN_PROCESS,
+  managerOf,
+  NodeRegistry,
+  type NodeRecord,
+} from './nodes.js'
 import type { NodeManager } from '../shared/api/admin.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
@@ -46,7 +51,7 @@ import { integer } from '../validation.js'
 import path from 'node:path'
 import { githubLfs, Mirrors, type RemoteResolver } from './mirrors.js'
 import { Retention } from './retention.js'
-import { Scheduler } from './scheduler.js'
+import { Scheduler, type NodeInventoryFacts } from './scheduler.js'
 import { RunFeed } from './runFeed.js'
 import { masterLiveStream } from './live.js'
 import { requesterName, shownLabel } from './requesters.js'
@@ -1140,7 +1145,7 @@ export class Master {
       own: (): { name: string; meshName?: string } => {
         const meshName = this.meshCa.row()?.masterName
         return {
-          name: meshName ?? hostname(),
+          name: this.ownName(),
           ...(meshName == null ? {} : { meshName }),
         }
       },
@@ -1358,7 +1363,7 @@ export class Master {
       },
       node: (fingerprint): { name: string; version?: string } => {
         if (fingerprint === identity.fingerprint)
-          return { name: this.meshCa.row()?.masterName ?? hostname() }
+          return { name: this.ownName() }
         const node = this.registry.get(fingerprint)
         return {
           name: node?.name ?? fingerprint,
@@ -2384,14 +2389,19 @@ export class Master {
     return providerLabel(node.name, provider)
   }
 
+  /** The master's own name: its mesh name, or until it has one its computer's. */
+  ownName(): string {
+    return this.meshCa.row()?.masterName ?? hostname()
+  }
+
   /** Who removes a node, when not a person: see `NodeView.managedBy`. */
   nodeManager(fingerprint: string): NodeManager | undefined {
     const node = this.registry.get(fingerprint)
     if (node == null) return undefined
-    if (node.host === IN_PROCESS) return 'master'
-    if (this.pools.owns(fingerprint)) return 'pool'
-    if (this.cloudHosts.providerKindOf(fingerprint) != null) return 'cloud'
-    return undefined
+    return managerOf(node, {
+      pooled: { has: (node) => this.pools.owns(node) },
+      cloud: { has: (node) => this.cloudHosts.providerKindOf(node) != null },
+    })
   }
 
   /** The Apple ID's sign-in, while a person must see to it. */
@@ -2405,26 +2415,33 @@ export class Master {
   }
 
   /**
-   * A node's last inventory summary and update state, for the nodes API. A
-   * caller that asks about many nodes reads the current release once.
+   * A node's last inventory summary and update state, for the nodes API;
+   * `known` is what the caller has read of it already, for many at once.
    */
   nodeDetails(
     fingerprint: string,
-    releases: { current: string | undefined } = {
-      current: this.updates.current(),
-    },
     {
       brief = false,
       history = false,
     }: { brief?: boolean; history?: boolean } = {},
+    known: {
+      node: NodeRecord | undefined
+      inventory: NodeInventoryFacts | undefined
+      managedBy: NodeManager | undefined
+      releases: { current: string | undefined }
+    } = {
+      node: this.registry.get(fingerprint),
+      inventory: this.scheduler.inventoryOf(fingerprint),
+      managedBy: this.nodeManager(fingerprint),
+      releases: { current: this.updates.current() },
+    },
   ): Record<string, unknown> {
-    const inventory = this.scheduler.inventoryOf(fingerprint)
+    const { node, inventory, managedBy, releases } = known
     const update = this.updates.state(fingerprint, releases)
-    const nomac = this.registry.get(fingerprint)?.host.startsWith('nomac:')
+    const nomac = node?.host.startsWith('nomac:')
     const checklist = (inventory?.checklist ?? []).map((item) =>
       nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
     )
-    const managedBy = this.nodeManager(fingerprint)
     const monitor = this.nodeMonitors.view(fingerprint)
     return {
       checklist,

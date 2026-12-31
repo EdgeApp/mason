@@ -1706,6 +1706,8 @@ describe('Master sign-in, setup, people and permissions', function () {
       'DELETE /api/v2/keys/:id': 'keys.revoke',
       'GET /api/v2/nodes': 'nodes.read',
       'GET /api/v2/mesh': 'nodes.read',
+      'GET /api/v2/topology': 'nodes.read',
+      'GET /api/v2/topology/load': 'nodes.read',
       'POST /api/v2/nodes': 'nodes.change',
       'PUT /api/v2/nodes/:fingerprint': 'nodes.change',
       'DELETE /api/v2/nodes/:fingerprint': 'nodes.change',

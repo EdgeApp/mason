@@ -1251,15 +1251,17 @@ export class NodeDevices {
     }
   }
 
-  /** The number of devices a node shares, for `NodeView.sharedDevices`. */
-  sharedCount(fingerprint: string): number {
-    return (
-      this.db
-        .prepare(
-          'SELECT count(*) AS n FROM node_devices WHERE node=? AND unshare_after_lease=0',
-        )
-        .get(fingerprint) as { n: number }
-    ).n
+  /** The number of devices each node shares, in one read; a node with none is absent. */
+  sharedCounts(): Map<string, number> {
+    return new Map(
+      (
+        this.db
+          .prepare(
+            'SELECT node,count(*) AS n FROM node_devices WHERE unshare_after_lease=0 GROUP BY node',
+          )
+          .all() as Array<{ node: string; n: number }>
+      ).map((row) => [row.node, row.n]),
+    )
   }
 
   /** The node a route names: the master's own, or a paired node; 404 otherwise. */

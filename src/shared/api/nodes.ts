@@ -163,6 +163,8 @@ export interface PoolMachine {
   address?: string
   /** The provider's name for it: a VM host pool's VM, for Screen Sharing. */
   name?: string
+  /** Its node, once it has paired. */
+  fingerprint?: string
   /** The Proxmox node's public address it holds for its life, in a `publicIp` pool. */
   publicAddress?: string
   /** A browser pool machine's browsers per set: those its engine offers, and those leased now. */
@@ -396,6 +398,7 @@ export const asPoolMachine = asObject<PoolMachine>({
   madeFor: asOptional(asValue('builds', 'browsers')),
   address: asOptional(asString),
   name: asOptional(asString),
+  fingerprint: asOptional(asString),
   publicAddress: asOptional(asString),
   browsers: asOptional(
     asObject({ offered: asBrowserCounts, leased: asBrowserCounts }),

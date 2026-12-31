@@ -81,6 +81,26 @@ import { SETUP_LABEL } from '../pipeline/graph.js'
 
 type Row = Record<string, unknown>
 
+/** The parts of an inventory a node's view shows without its installed packages. */
+const BRIEF_FACTS = [
+  'version',
+  'os',
+  'osVersion',
+  'arch',
+  'freeDisk',
+  'xcodes',
+  'tools',
+  'helper',
+  'quarantine',
+  'checklist',
+] as const satisfies ReadonlyArray<keyof FullInventory>
+
+/** What a node's view shows of its inventory; `system` only when it was asked for. */
+export type NodeInventoryFacts = Pick<
+  FullInventory,
+  (typeof BRIEF_FACTS)[number] | 'system'
+>
+
 /** The largest Masonfile the master keeps a copy of for its hosts. */
 export const MASONFILE_COPY_BYTES = 256 * 1024
 /** How many commits' Masonfiles the master keeps per project. */
@@ -1791,6 +1811,57 @@ export class Scheduler {
   /** The inventory a worker last reported. */
   inventoryOf(fingerprint: string): FullInventory | undefined {
     return this.inventory(fingerprint)
+  }
+
+  /**
+   * What each paired node's view shows of its inventory, in one read: a seek
+   * for each, since the table keeps every node ever paired. `brief` leaves
+   * the installed packages out in SQL, so a long list is never parsed.
+   */
+  nodeInventories(brief: boolean): Map<string, NodeInventoryFacts> {
+    const facts = brief
+      ? `json_extract(inventory,${BRIEF_FACTS.map((name) => `'$.${name}'`).join(',')})`
+      : 'inventory'
+    const rows = this.db
+      .prepare(
+        `SELECT fingerprint,${facts} AS facts FROM worker_inventory WHERE fingerprint IN (SELECT fingerprint FROM nodes WHERE removed=0)`,
+      )
+      .all() as Array<{ fingerprint: string; facts: string }>
+    return new Map(
+      rows.map(({ fingerprint, facts }) => {
+        const parsed = JSON.parse(facts) as unknown
+        return [
+          fingerprint,
+          (brief
+            ? Object.fromEntries(
+                (parsed as unknown[]).flatMap((value, n) =>
+                  value == null ? [] : [[BRIEF_FACTS[n]!, value]],
+                ),
+              )
+            : parsed) as NodeInventoryFacts,
+        ]
+      }),
+    )
+  }
+
+  /**
+   * The paired nodes with a stage or setup run in progress, as `busy()`
+   * counts it, and each one's running stage as `<run id> <stage>`: one read
+   * that seeks each node's stages and never those of ended runs.
+   */
+  nodeStages(): { busy: Set<string>; running: Map<string, string> } {
+    const busy = new Set<string>()
+    const running = new Map<string, string>()
+    for (const row of this.db
+      .prepare(
+        "SELECT worker,status,job_id||' '||name AS stage FROM job_stages WHERE worker IN (SELECT fingerprint FROM nodes WHERE removed=0) AND status IN ('running','preparing')",
+      )
+      .all() as Array<{ worker: string; status: string; stage: string }>) {
+      busy.add(row.worker)
+      if (row.status === 'running' && !running.has(row.worker))
+        running.set(row.worker, row.stage)
+    }
+    return { busy, running }
   }
 
   /**

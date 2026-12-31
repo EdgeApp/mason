@@ -9,7 +9,8 @@ import { projectDetails, pushBranches } from './projectDetails.js'
 import { ProjectNotFound } from './projects.js'
 import { masonfiles } from './pushes.js'
 import { requesterName } from './requesters.js'
-import { masonfileTooLarge } from './scheduler.js'
+import { managerOf } from './nodes.js'
+import { masonfileTooLarge, type NodeInventoryFacts } from './scheduler.js'
 import type { NodeReader, ProjectRecord } from '../node/readApi.js'
 import type {
   AccountInfo,
@@ -95,18 +96,57 @@ export function nodeViews(
   master: Master,
   options: { brief?: boolean; history?: boolean } = {},
 ): NodeView[] {
-  const releases = { current: master.updates.current() }
+  const facts = nodeFacts(master, options)
   return master.registry.list().map((node) => {
-    const stage = runningStage(master, node.fingerprint)
+    const { fingerprint } = node
+    const stage = facts.stages.running.get(fingerprint)
     return {
       ...node,
       checklist: [],
-      ...master.nodeDetails(node.fingerprint, releases, options),
-      status: workerStatus(master, node),
+      ...master.nodeDetails(fingerprint, options, {
+        node,
+        inventory: facts.inventories.get(fingerprint),
+        managedBy: managerOf(node, facts),
+        releases: facts.releases,
+      }),
+      status: !node.connected
+        ? 'offline'
+        : node.role === 'worker' && facts.stages.busy.has(fingerprint)
+          ? 'busy'
+          : 'idle',
       ...(stage == null ? {} : { stage }),
-      sharedDevices: master.nodeDevices.sharedCount(node.fingerprint),
+      sharedDevices: facts.shared.get(fingerprint) ?? 0,
     } as NodeView
   })
+}
+
+/** What every paired node's view asks of the database, read for all of them at once. */
+export interface NodeFacts {
+  /** The nodes with a stage running or preparing, and each one's running stage. */
+  stages: ReturnType<Master['scheduler']['nodeStages']>
+  inventories: Map<string, NodeInventoryFacts>
+  /** The nodes that are a pool's machines, and those Cloud made. */
+  pooled: ReadonlySet<string>
+  cloud: ReadonlySet<string>
+  /** How many devices each node shares; a node with none is absent. */
+  shared: ReadonlyMap<string, number>
+  /** The release nodes update to. */
+  releases: { current: string | undefined }
+}
+
+/** The facts of all paired nodes, in as many reads whatever their number. */
+export function nodeFacts(
+  master: Master,
+  { brief = false }: { brief?: boolean } = {},
+): NodeFacts {
+  return {
+    stages: master.scheduler.nodeStages(),
+    inventories: master.scheduler.nodeInventories(brief),
+    pooled: master.pools.nodes(),
+    cloud: master.cloudHosts.nodes(),
+    shared: master.nodeDevices.sharedCounts(),
+    releases: { current: master.updates.current() },
+  }
 }
 
 /**
