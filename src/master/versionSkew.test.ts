@@ -117,7 +117,8 @@ const checked = async (c: Cluster, name: string): Promise<NodeCheck> =>
 
 /**
  * The host's updater installed NEXT and restarted it: it links again on
- * that version. This process runs one version, so the link is told so.
+ * that version, and syncs. Until it has, the check shows it as updating.
+ * This process runs one version, so the link is told so.
  */
 async function comeBack(c: Cluster, name: string): Promise<void> {
   const { registry, database } = c.master.master!
@@ -133,6 +134,12 @@ async function comeBack(c: Cluster, name: string): Promise<void> {
   database.db
     .prepare('UPDATE nodes SET version=? WHERE fingerprint=?')
     .run(NEXT, fingerprint)
+  const host = c.hosts.get(name)!
+  await c.until(
+    () => host.status().sync?.online,
+    20_000,
+    'the host to sync again',
+  )
 }
 
 describe('Nodes many versions apart', function () {
