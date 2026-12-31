@@ -1,8 +1,9 @@
 // The paired nodes (screen-09-nodes): a card per node with its kind,
 // platform, type, slots and labels under its name, its status, what it runs
-// and reported, its checklist, and how busy it is; Edit as a form sheet, what
-// it cannot change above its fields (a host has only its name); and Pair a
-// node, the how-to and its fields in a sheet.
+// and reported, its checklist, its last hour of load as a graph, and how busy
+// it is now; one row of switches over the cards for every graph; Edit as a
+// form sheet, what it cannot change above its fields (a host has only its
+// name); and Pair a node, the how-to and its fields in a sheet.
 import { asUnknown } from 'cleaners'
 import { memo, useId, useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
@@ -32,6 +33,7 @@ import { EmptyState } from '../../../ui/EmptyState.js'
 import { StepperInput, TextInput } from '../../../ui/Field.js'
 import { Resize, Reveal, showsEmpty, useLeaving } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
+import { LoadGraph, LoadKeys, LoadStroke } from '../../../ui/LoadGraph.js'
 import type { IconName } from '../../../ui/icons.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { useToast } from '../../../ui/Toast.js'
@@ -226,8 +228,14 @@ function NodeMonitor({ node }: { node: Node }): JSX.Element {
         </colgroup>
         <thead>
           <tr>
-            <th scope="col">CPU</th>
-            <th scope="col">Memory</th>
+            <th scope="col">
+              <LoadStroke line="cpu" />
+              CPU
+            </th>
+            <th scope="col">
+              <LoadStroke line="memory" />
+              Memory
+            </th>
             <th scope="col">Network</th>
           </tr>
         </thead>
@@ -240,7 +248,7 @@ function NodeMonitor({ node }: { node: Node }): JSX.Element {
               <Memory figures={figures} />
             </td>
             <td>
-              <Network figures={figures} />
+              <Network figures={figures} strokes />
             </td>
           </tr>
         </tbody>
@@ -306,68 +314,76 @@ const NodeCard = memo(function NodeCard({
           </Button>
         )}
       </header>
-      <div className="m-card__body m-stack">
-        {/* Keyed by its rows: one more cross-fades in while the height eases. */}
-        <Resize>
-          <div
-            className="m-swap"
-            key={`${xcodes.length > 0 ? 'xcode' : ''} ${tools !== '' ? 'tools' : ''}`}
+      <div className="m-card__body m-nodes__body">
+        <div className="m-stack m-nodes__facts">
+          {/* Keyed by its rows: one more cross-fades in while the height eases. */}
+          <Resize>
+            <div
+              className="m-swap"
+              key={`${xcodes.length > 0 ? 'xcode' : ''} ${tools !== '' ? 'tools' : ''}`}
+            >
+              <dl className="m-kv">
+                <dt>Now</dt>
+                <dd>
+                  <SwapText text={[now, ...facts].join(' · ')}>
+                    {node.stage == null ? now : <Running stage={node.stage} />}
+                    {facts.map((fact) => ` · ${fact}`).join('')}
+                  </SwapText>
+                </dd>
+                {xcodes.length > 0 && (
+                  <>
+                    <dt>Xcode</dt>
+                    <dd className="m-t-mono-sm">
+                      <SwapText text={xcodes.join(', ')} />
+                    </dd>
+                  </>
+                )}
+                {tools !== '' && (
+                  <>
+                    <dt>Tools</dt>
+                    <dd className="m-t-mono-sm">
+                      <SwapText text={tools} />
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </div>
+          </Resize>
+          <Reveal
+            open={node.checklist.length > 0}
+            // The list settled closed: the items that left with it are gone.
+            onClosed={() => {
+              for (const row of checklist) if (!row.present) row.onClosed()
+            }}
           >
-            <dl className="m-kv">
-              <dt>Now</dt>
-              <dd>
-                <SwapText text={[now, ...facts].join(' · ')}>
-                  {node.stage == null ? now : <Running stage={node.stage} />}
-                  {facts.map((fact) => ` · ${fact}`).join('')}
-                </SwapText>
-              </dd>
-              {xcodes.length > 0 && (
-                <>
-                  <dt>Xcode</dt>
-                  <dd className="m-t-mono-sm">
-                    <SwapText text={xcodes.join(', ')} />
-                  </dd>
-                </>
-              )}
-              {tools !== '' && (
-                <>
-                  <dt>Tools</dt>
-                  <dd className="m-t-mono-sm">
-                    <SwapText text={tools} />
-                  </dd>
-                </>
-              )}
-            </dl>
-          </div>
-        </Resize>
-        <Reveal
-          open={node.checklist.length > 0}
-          // The list settled closed: the items that left with it are gone.
-          onClosed={() => {
-            for (const row of checklist) if (!row.present) row.onClosed()
-          }}
-        >
-          <h3 className="m-t-eyebrow m-nodes__checktitle">Checklist</h3>
-          <ul className="m-checklist m-nodes__checklist">
-            {checklist.map(({ key, item, present, onClosed }) => (
-              <li key={key}>
-                <Reveal open={present} onClosed={onClosed}>
-                  <div className="m-nodes__check">
-                    <Resize axis="width">
-                      <Icon
-                        key={item.done ? 'done' : 'todo'}
-                        name={item.done ? 'check_circle' : 'warning'}
-                        className={`m-arrive ${item.done ? 'done' : 'todo'}`}
-                        label={item.done ? 'Done' : 'To do'}
-                      />
-                    </Resize>
-                    <span>{item.title}</span>
-                  </div>
-                </Reveal>
-              </li>
-            ))}
-          </ul>
-        </Reveal>
+            <h3 className="m-t-eyebrow m-nodes__checktitle">Checklist</h3>
+            <ul className="m-checklist m-nodes__checklist">
+              {checklist.map(({ key, item, present, onClosed }) => (
+                <li key={key}>
+                  <Reveal open={present} onClosed={onClosed}>
+                    <div className="m-nodes__check">
+                      <Resize axis="width">
+                        <Icon
+                          key={item.done ? 'done' : 'todo'}
+                          name={item.done ? 'check_circle' : 'warning'}
+                          className={`m-arrive ${item.done ? 'done' : 'todo'}`}
+                          label={item.done ? 'Done' : 'To do'}
+                        />
+                      </Resize>
+                      <span>{item.title}</span>
+                    </div>
+                  </Reveal>
+                </li>
+              ))}
+            </ul>
+          </Reveal>
+        </div>
+        <LoadGraph
+          name={node.name}
+          history={node.history ?? []}
+          at={node.monitor?.at}
+          offline={node.status === 'offline'}
+        />
       </div>
       <NodeMonitor node={node} />
     </article>
@@ -796,7 +812,8 @@ export function PairNodeSheet({
 
 /**
  * Every paired node, or why none shows. When a later read fails the cards
- * stay, under the reason: their figures may no longer be current.
+ * stay, under the reason: their figures may no longer be current. The load
+ * graphs' switches come with the first card and go with the last.
  */
 export function NodeList({
   read,
@@ -823,6 +840,11 @@ export function NodeList({
     <>
       <Reveal open={state === 'read' && read.error != null} unclipped>
         {failure}
+      </Reveal>
+      <Reveal open={state === 'read' && (read.data ?? []).length > 0} reach>
+        <div className="m-nodes__keys">
+          <LoadKeys label="Last hour" />
+        </div>
       </Reveal>
       <Resize>
         <div key={state} className="m-swap m-stack m-stack--lg">

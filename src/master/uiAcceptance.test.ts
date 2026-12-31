@@ -8629,6 +8629,546 @@ export async function hold(ctx: Stage) {
     }
   })
 
+  it('N29 each node’s card draws its last hour: a reading slides the lines a step, a busier network cross-fades to a new scale, the switches fade a line on every card, a moment is read by pointer, finger and keys, and the switches’ row comes with the first card and goes with the last', async () => {
+    const none = { platform: 'win32' as const }
+    /** How far the master's clock is ahead: each reading is 2 minutes after the last. */
+    let ahead = 0
+    const slate = { name: 'slate', monitor: none, setup: false }
+    const n29 = await cluster(path.join(root, 'n29'), {
+      masterOptions: { now: () => Date.now() + ahead },
+      workers: [
+        { name: 'granite', monitor: none },
+        { name: 'quarry', monitor: none, setup: false },
+        { name: 'marble', monitor: none, setup: false },
+        slate,
+      ],
+    })
+    const master = n29.master.master!
+    const pages: Browser[] = []
+    const log: string[] = []
+    try {
+      await n29.startHost('builds', { monitor: none })
+      const p = clientParameters(
+        Buffer.from('n29-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      const GB = 2 ** 30
+      /** A node says how busy it was `ago` readings back. */
+      const says = (
+        name: string,
+        fields: Record<string, unknown> = {},
+        ago = 0,
+      ): void =>
+        void master.nodeMonitors.methods().events!['node.monitor']!(
+          {
+            ageMs: ago * 120_000,
+            cpuPercent: 38,
+            cpuPeakPercent: 61,
+            load: [1.9, 2.8, 2.4],
+            memoryUsedBytes: 21.6 * GB,
+            memoryTotalBytes: 64 * GB,
+            diskUsedBytes: 610e9,
+            diskTotalBytes: 994e9,
+            receivedKbps: 42_000,
+            sentKbps: 17_000,
+            ...fields,
+          },
+          master.registry.link(n29.fingerprint(name))!,
+        )
+      const hour = (name: string, gap: number[] = []): void => {
+        for (let ago = 29; ago >= 0; ago--)
+          if (!gap.includes(ago))
+            says(
+              name,
+              {
+                cpuPercent: 38 + 20 * Math.sin(ago / 3),
+                receivedKbps: 42_000 + 30_000 * Math.sin(ago / 4),
+              },
+              ago,
+            )
+      }
+      hour('granite')
+      hour('quarry', [11, 12, 13, 14, 15])
+      hour('builds')
+      says('marble')
+      hour('slate')
+      await n29.stopWorker('slate')
+      await n29.until(
+        () => master.registry.link(n29.fingerprint('slate')) == null,
+        20_000,
+        'slate offline',
+      )
+
+      trust(n29.master)
+      const card = (name: string): string =>
+        `document.querySelector('[data-node="${name}"]')`
+      const box = (of: string): string => `(${of}).getBoundingClientRect()`
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2,
+      ): Promise<Browser> => {
+        const page = await browser(name, n29.master, size, { scale })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/nodes')
+        await page.script(
+          "document.documentElement.dataset.theme = 'light'; document.documentElement.style.scrollbarWidth = 'none'",
+        )
+        await holds(
+          page,
+          "document.querySelectorAll('.m-load').length === 4",
+          'four graphs',
+        )
+        await pause()
+        return page
+      }
+      // Three pages at once: `wide` is filmed as it plays, `held` has each
+      // motion stopped and stepped through, and `phone` is the narrow page.
+      const wide = await signedIn('mason-n29', '1440x900', 1)
+      const held = await signedIn('mason-n29-held', '1440x900', 1)
+      const phone = await signedIn('mason-n29-390', '390x844', 2)
+      const both = [wide, held]
+      /** Looks away from each page and back, which reads the nodes at once. */
+      const readAgain = async (of: Browser[]): Promise<void> => {
+        await Promise.all(
+          of.map(
+            async (page) =>
+              await page.script(
+                "const away = (hidden) => { Object.defineProperty(document, 'hidden', { configurable: true, value: hidden }); document.dispatchEvent(new Event('visibilitychange')) }; away(true); setTimeout(() => away(false), 100)",
+              ),
+          ),
+        )
+      }
+      const label = (name: string): string =>
+        `${card(name)}.querySelector('.m-load__plot').ariaLabel`
+      const shows = async (
+        of: Browser[],
+        expression: string,
+        what: string,
+      ): Promise<void> => {
+        await Promise.all(
+          of.map(async (page) => await holds(page, expression, what)),
+        )
+      }
+
+      // 1. Under Edit and the state, at the right of the facts, every form as
+      // tall as the others; on a phone below the facts, as wide as they are.
+      const placed = (narrow: boolean): string =>
+        `JSON.stringify([...document.querySelectorAll('[data-node]')].map((card) => {
+          const at = (e) => e.getBoundingClientRect()
+          const head = at(card.querySelector('header'))
+          const facts = at(card.querySelector('.m-nodes__facts'))
+          const load = at(card.querySelector('.m-nodes__body > .m-resize'))
+          const edit = at(card.querySelector('header button'))
+          const near = (a, b) => Math.abs(a - b) <= 1
+          const right = load.top >= head.bottom && load.bottom <= at(card.querySelector('.m-nodes__monitor')).top
+          return right && (${narrow} ? load.top >= facts.bottom && near(load.left, facts.left) && near(load.width, facts.width) : near(load.right, edit.right) && load.left > facts.right && near(load.top, facts.top)) ? Math.round(load.height) : 'misplaced: ' + card.dataset.node
+        }).filter((height, n, all) => n === 0 || height !== all[0]))`
+      assert.match(await value(wide, placed(false)), /^\[\d+\]$/)
+      assert.match(await value(phone, placed(true)), /^\[\d+\]$/)
+      const paths = (name: string, line: string): string =>
+        `[...${card(name)}.querySelectorAll('[data-line="${line}"] path')].map((e) => e.getAttribute('d').split('M').length - 1).join()`
+      assert.equal(await value(wide, paths('granite', 'cpu')), '1,0')
+      assert.equal(await value(wide, paths('quarry', 'cpu')), '2,0', 'a gap')
+      assert.equal(await value(wide, paths('marble', 'cpu')), '0,1', 'a dot')
+      const said = (name: string): string =>
+        `[...${card(name)}.querySelectorAll('.m-load__words, .m-load__still')].filter((e) => getComputedStyle(e).visibility === 'visible').map((e) => e.textContent).join()`
+      const GROW = 'The lines grow with each reading, every 2 minutes.'
+      const OFFLINE = 'No readings while the node is offline.'
+      assert.equal(await value(wide, said('granite')), '')
+      assert.equal(await value(wide, said('marble')), GROW)
+      assert.equal(await value(wide, said('slate')), OFFLINE)
+      await wide.shot('n29-wide.png')
+
+      // From here each motion of a graph or a switch on `held` stops as it begins.
+      await held.script(`
+        window.masonHeld = []
+        const ours = (e) => e.closest('.m-load, .m-toggles') != null || e.matches('.m-nodes__body > .m-resize > *') || e.querySelector(':scope > .m-grow__clip > .m-grow__pad > .m-nodes__keys') != null
+        const stop = (event) => {
+          if (!ours(event.target)) return
+          for (const animation of event.target.getAnimations())
+            if (animation.playState === 'running' && !window.masonHeld.includes(animation)) {
+              animation.pause()
+              window.masonHeld.push(animation)
+            }
+        }
+        for (const type of ['animationstart', 'transitionrun']) document.addEventListener(type, stop, true)
+      `)
+      /**
+       * Steps the held motions `named` (an animation's name or a transition's
+       * property) of the elements `of` through their time, and answers what
+       * `read` (of the element `e`) says of each at every step.
+       */
+      const stepped = async (
+        named: string,
+        of: string,
+        read: string,
+      ): Promise<number[][]> => {
+        const ofThem = `window.masonHeld.filter((a) => (a.animationName ?? a.transitionProperty) === '${named}' && a.effect.target.matches(${JSON.stringify(of)}))`
+        await holds(held, `${ofThem}.length > 0`, `${named} of ${of}`)
+        await pause(300)
+        const steps = JSON.parse(
+          await value(
+            held,
+            `JSON.stringify(${ofThem}.map((a) => { const e = a.effect.target; const { duration } = a.effect.getComputedTiming(); return [0, 0.25, 0.5, 0.75, 0.999].map((part) => { a.currentTime = duration * part; return Number(${read}) }) }))`,
+          ),
+        ) as number[][]
+        log.push(
+          `# ${named} of ${of}, at 0, 25, 50, 75 and 99.9% of its time`,
+          ...steps.map((values) => values.map((v) => v.toFixed(3)).join('\t')),
+          '',
+        )
+        return steps
+      }
+      /** Each is further along at every step, from `from` to `to`, and never past either. */
+      const eases = (
+        steps: number[][],
+        from: number,
+        to: number,
+        what: string,
+      ): void => {
+        const way = Math.sign(to - from)
+        const slack = Math.abs(to - from) * 0.02
+        for (const values of steps) {
+          assert(
+            Math.abs(values[0]! - from) <= slack,
+            `${what} begins: ${values}`,
+          )
+          assert(
+            Math.abs(values.at(-1)! - to) <= slack,
+            `${what} ends: ${values}`,
+          )
+          for (const [n, at] of values.entries()) {
+            assert(
+              (at - from) * way >= -slack && (to - at) * way >= -slack,
+              `${what} stays between: ${values}`,
+            )
+            if (n > 0)
+              assert(
+                (at - values[n - 1]!) * way > 0,
+                `${what} goes on: ${values}`,
+              )
+          }
+        }
+      }
+      const release = async (): Promise<void> => {
+        await held.script(
+          'for (const animation of window.masonHeld.splice(0)) animation.finish()',
+        )
+        await pause(300)
+      }
+      const OPACITY = 'getComputedStyle(e).opacity'
+
+      // 2. A new reading slides the lines one step, and the table says the same.
+      await wide.command('startRecording', 'n29-graph')
+      await pause()
+      ahead += 120_000
+      says('granite', { cpuPercent: 64 })
+      await readAgain(both)
+      await shows(
+        both,
+        `${label('granite')}.includes('CPU 64%')`,
+        'the reading',
+      )
+      const slid = await stepped(
+        'm-load-slide',
+        '[data-node="granite"] .m-load__run',
+        'new DOMMatrix(getComputedStyle(e).transform).m41',
+      )
+      assert.equal(slid.length, 2, 'its own two groups of lines')
+      // One step of 2 minutes, and the seconds this took since the last reading.
+      const step = slid[0]![0]!
+      assert(step >= 300 / 29 - 0.01 && step < 1.5 * (300 / 29), `${step}`)
+      eases(slid, step, 0, 'a reading')
+      assert.equal(
+        await value(
+          held,
+          `${card('granite')}.querySelector('td .m-arrive:not([data-ghost])').textContent`,
+        ),
+        '64%',
+        'the table agrees',
+      )
+      await release()
+      await pause(1_000)
+
+      // 3. 340 Mbps takes the scale to 500 Mbps: the old one and its lines
+      // fade out as the new fade in.
+      const scale = `[...${card('granite')}.querySelectorAll('.m-load__scale:not([data-ghost]) span')].map((e) => e.textContent).join()`
+      assert.equal(await value(held, scale), '100 Mbps,50 Mbps,0')
+      ahead += 120_000
+      says('granite', { cpuPercent: 52, receivedKbps: 340_000 })
+      await readAgain(both)
+      await shows(both, `${scale} === '500 Mbps,250 Mbps,0'`, 'the new scale')
+      for (const part of ['.m-load__scale', '.m-load__scaled']) {
+        eases(
+          await stepped('m-fade-in', `${part}:not([data-ghost])`, OPACITY),
+          0,
+          1,
+          `the new ${part}`,
+        )
+        eases(
+          await stepped('m-fade-out', `${part}[data-ghost]`, OPACITY),
+          1,
+          0,
+          `the old ${part}`,
+        )
+      }
+      await release()
+      const whole =
+        "[...document.querySelectorAll('.m-load__axis span')].every((e) => { const range = document.createRange(); range.selectNodeContents(e); const [a, b] = [range.getBoundingClientRect(), e.closest('.m-load__axis').getBoundingClientRect()]; return a.left >= b.left - 0.5 && a.right <= b.right + 0.5 })"
+      assert.equal(await value(wide, whole), 'true', 'the scales are whole')
+      await pause(1_000)
+
+      // 4. One switch fades its line on every card; all off says so.
+      const turn = async (of: Browser[], name: string): Promise<void> => {
+        for (const page of of)
+          await page.script(
+            `[...document.querySelectorAll('.m-nodes__keys button')].find((e) => e.textContent.endsWith('${name}')).click()`,
+          )
+      }
+      const memory = '.m-load__line[data-line="memory"]'
+      await turn(both, 'Memory')
+      const faded = await stepped('opacity', memory, OPACITY)
+      assert.equal(faded.length, 4, 'on every card')
+      eases(faded, 1, 0, 'a line turned off')
+      eases(
+        await stepped(
+          'opacity',
+          '.m-toggles__opt .m-load__stroke[data-line="memory"]',
+          OPACITY,
+        ),
+        1,
+        0.3,
+        'its key’s stroke',
+      )
+      await holds(
+        held,
+        "window.masonHeld.some((a) => a.transitionProperty === 'background-color' && a.effect.target.matches('.m-toggles__opt'))",
+        'its key’s fill',
+      )
+      await release()
+      await pause()
+      for (const name of ['CPU', 'Network']) await turn(both, name)
+      await pause()
+      await release()
+      const NONE = 'Turn on CPU, memory or network to see its line.'
+      for (const page of both)
+        for (const name of ['granite', 'quarry', 'marble', 'builds'])
+          await holds(page, `${said(name)} === '${NONE}'`, `${name}: all off`)
+      await pause(1_000)
+      for (const name of ['CPU', 'Memory', 'Network']) await turn(both, name)
+      eases(await stepped('opacity', memory, OPACITY), 0, 1, 'a line on again')
+      await release()
+      await pause()
+
+      // 5. A moment, by pointer and arrow keys on the wide page, by finger on
+      // the phone, the box inside its card.
+      const reads = (name: string): string =>
+        `(() => { const e = ${card(name)}.querySelector('.m-load__box'); return getComputedStyle(e).visibility === 'visible' ? [...e.children].map((line) => line.textContent).join() : '' })()`
+      const inside = (name: string): string =>
+        `(() => { const [a, b] = [${box(`${card(name)}.querySelector('.m-load__box')`)}, ${box(card(name))}]; return a.left >= b.left && a.right <= b.right })()`
+      await wide.command('hoverOn', {
+        css: '[data-node="granite"] .m-load__plot',
+      })
+      await holds(wide, `${reads('granite')} !== ''`, 'the pointer reads')
+      const pointed = await value(wide, reads('granite'))
+      assert.match(
+        pointed,
+        /^(28|30) min ago,\d+(\.\d)?%CPU,34%Memory,17 MbpsUpload,\d+ MbpsDownload$/,
+      )
+      await pause(500)
+      await wide.shot('n29-read.png')
+      await wide.command('hoverOn', { css: 'h1' })
+      await holds(wide, `${reads('granite')} === ''`, 'the pointer left')
+      await wide.script(
+        `${card('granite')}.querySelector('.m-load__plot').focus()`,
+      )
+      for (const key of ['left', 'left', 'left'])
+        await wide.command('pressKey', { key })
+      await holds(
+        wide,
+        `${reads('granite')}.startsWith('4 min ago,')`,
+        'three presses back',
+      )
+      await wide.command('pressKey', { key: 'right' })
+      await holds(
+        wide,
+        `${reads('granite')}.startsWith('2 min ago,64%CPU')`,
+        'one forward',
+      )
+      await wide.command('pressKey', { key: 'Escape' })
+      await holds(wide, `${reads('granite')} === ''`, 'Escape ends it')
+      await phone.script(
+        `const e = ${card('granite')}.querySelector('.m-load__plot'); e.scrollIntoView({ block: 'center', behavior: 'instant' }); const b = e.getBoundingClientRect(); const fire = (type, part) => e.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: b.left + b.width * part, clientY: b.top + 20, pointerId: 7, pointerType: 'touch', isPrimary: true })); fire('pointerdown', 0.5); fire('pointermove', 0); fire('pointerup', 0); fire('pointerout', 0)`,
+      )
+      await holds(phone, `${reads('granite')} !== ''`, 'a finger reads')
+      assert.equal(await value(phone, inside('granite')), 'true')
+      await phone.shot('n29-touch.png')
+      await phone.script(
+        "document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }))",
+      )
+      await holds(phone, `${reads('granite')} === ''`, 'a touch elsewhere')
+
+      // 6. The waiting words fade out with the second reading. A node that
+      // comes back takes the words' place with its graph, at one height.
+      const show = async (name: string): Promise<void> => {
+        await wide.script(
+          `${card(name)}.scrollIntoView({ block: 'center', behavior: 'smooth' })`,
+        )
+        await pause(1_000)
+      }
+      await show('marble')
+      ahead += 120_000
+      says('marble', { cpuPercent: 45 })
+      await readAgain(both)
+      await shows(both, `${label('marble')}.includes('CPU 45%')`, 'the second')
+      eases(
+        await stepped(
+          'opacity',
+          '[data-node="marble"] .m-load__words',
+          OPACITY,
+        ),
+        1,
+        0,
+        'the waiting words',
+      )
+      await release()
+      await pause()
+      await show('slate')
+      const slot = `${card('slate')}.querySelector('.m-nodes__body > .m-resize')`
+      const tall = await value(held, `${box(slot)}.height`)
+      await n29.startWorker(slate)
+      await n29.until(
+        () => master.registry.link(n29.fingerprint('slate')) != null,
+        20_000,
+        'slate back',
+      )
+      says('slate', { cpuPercent: 22 })
+      await readAgain(both)
+      await shows(
+        both,
+        `${card('slate')}.querySelector('.m-load') != null`,
+        'slate’s graph',
+      )
+      const swap = '[data-node="slate"] .m-nodes__body > .m-resize > *'
+      eases(
+        await stepped('m-fade-in', `${swap}:not([data-ghost])`, OPACITY),
+        0,
+        1,
+        'the graph',
+      )
+      eases(
+        await stepped('m-fade-out', `${swap}[data-ghost]`, OPACITY),
+        1,
+        0,
+        'the offline words',
+      )
+      assert.equal(await value(held, `${box(slot)}.height`), tall, 'one height')
+      await release()
+      await pause(1_000)
+      await n29.stopWorker('slate')
+      await readAgain(both)
+      await shows(both, `${said('slate')}.includes('${OFFLINE}')`, 'offline')
+      await pause()
+      await release()
+
+      // 7. The phone and the wide page, both themes, and text at twice its size.
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      await Promise.all(
+        [
+          [held, 'wide'],
+          [phone, '390'],
+        ].map(async ([of, name]) => {
+          const page = of as Browser
+          await readAgain([page])
+          await page.script(
+            `${card('granite')}.scrollIntoView({ block: 'start', behavior: 'instant' }); scrollBy(0, -140)`,
+          )
+          for (const look of ['light', 'dark']) {
+            await page.script(
+              `document.documentElement.dataset.theme = '${look}'`,
+            )
+            await pause()
+            if (page === held) await release()
+            assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+            await page.shot(`n29-${name}-${look}.png`)
+          }
+          await page.script("document.documentElement.style.fontSize = '200%'")
+          await pause()
+          assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+          assert.equal(
+            await value(page, whole),
+            'true',
+            `scales, ${name} at 200%`,
+          )
+          await page.shot(`n29-${name}-200.png`)
+          await page.script(
+            "document.documentElement.style.fontSize = ''; document.documentElement.dataset.theme = 'light'",
+          )
+        }),
+      )
+
+      // 8. The last card takes the switches with it, and the first brings
+      // them back, what is below sliding.
+      await wide.script("scrollTo({ top: 0, behavior: 'smooth' })")
+      await pause()
+      await release()
+      const keys =
+        '.m-grow:has(> .m-grow__clip > .m-grow__pad > .m-nodes__keys)'
+      const HEIGHT = 'e.getBoundingClientRect().height'
+      const open = Number(
+        await value(held, `${box(`document.querySelector('${keys}')`)}.height`),
+      )
+      assert(open > 32, `the row is open: ${open}`)
+      for (const fingerprint of n29.fingerprints.values())
+        master.registry.remove(fingerprint)
+      await readAgain(both)
+      eases(
+        await stepped('grid-template-rows', keys, HEIGHT),
+        open,
+        0,
+        'the switches’ row closing',
+      )
+      await release()
+      await shows(
+        both,
+        "document.querySelector('.m-nodes__keys') == null && document.body.textContent.includes('No nodes are paired.')",
+        'no card and no switches',
+      )
+      await pause()
+      await n29.startWorker({ name: 'basalt', monitor: none, setup: false })
+      says('basalt')
+      await readAgain(both)
+      eases(
+        await stepped('grid-template-rows', keys, HEIGHT),
+        0,
+        open,
+        'the switches’ row opening',
+      )
+      await release()
+      await shows(both, `${card('basalt')} != null`, 'the first card')
+      await pause(1_000)
+      await wide.command('stopRecording')
+      keepRecording('n29-graph', 'node-graph-motion.mp4')
+    } finally {
+      writeFileSync(path.join(root, 'n29-motion.log'), log.join('\n'))
+      for (const page of pages) await page.close()
+      await n29.close()
+    }
+  })
+
   /** Says "whole" when the element `of` has focus and no ancestor cuts its focus ring, else what is wrong. */
   const ringOf = (of: string): string => `(() => {
     const e = document.activeElement
