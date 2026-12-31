@@ -46,6 +46,7 @@ import { MasterDatabase } from '../database.js'
 import { OnwardConnections } from '../relay/onward.js'
 import type { Actor } from '../roles.js'
 import { VmHostUnavailable, type RemoteVmHost } from '../vmhosts.js'
+import { readinessCommand } from './bootstrap.js'
 import { PoolsFull, resolve } from './catalog.js'
 import { TestMachines } from './machines.js'
 import {
@@ -622,6 +623,30 @@ describe('Test machines on VM hosts', () => {
     } finally {
       await fake.close()
     }
+  })
+
+  it('U6 answers the route check for the VM’s OS, with no metadata step', () => {
+    const provider = vmHostMachineProvider(
+      {
+        host: { backend: () => 'tart', fingerprint: 'fp' },
+      } as unknown as VmHostProvider,
+      'macmini',
+      'm0',
+    )
+    assert.equal(
+      provider.readinessCheck?.(
+        { os: 'macos', version: '15', arch: 'arm64' },
+        'vm:mason-m0-tm-x',
+      ),
+      readinessCommand({ os: 'macos' }),
+    )
+    assert.equal(
+      provider.readinessCheck?.(
+        { os: 'ubuntu', version: '24.04', arch: 'arm64' },
+        'vm:mason-m0-tm-x',
+      ),
+      readinessCommand({ os: 'ubuntu' }),
+    )
   })
 
   it('U6 lists the accounts and VM hosts with a tester pool, once each in the pools’ order, and every one for machines already made', () => {

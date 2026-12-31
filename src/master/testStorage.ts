@@ -12,8 +12,15 @@ import { Conflict, NotFound } from './api.js'
 import type { CloudAccount } from './cloud/accounts.js'
 import { SPACES_GB_MONTH, type CloudProvider } from './cloud/digitalocean.js'
 import { spacesRegions } from './cloud/regions.js'
-import { settled, withSetupKey } from './cloud/spaceKeys.js'
 import {
+  mayHaveApplied,
+  settled,
+  transient,
+  withSetupKey,
+  type TransientOptions,
+} from './cloud/spaceKeys.js'
+import {
+  checkKey,
   isSpaceName,
   SpaceClient,
   SpaceError,
@@ -107,7 +114,7 @@ export interface TestStorageOptions {
   spaces?: {
     endpoint?: (region: string) => string
     fetch?: typeof fetch
-    wait?: (ms: number) => Promise<void>
+    wait?: (ms: number, signal?: AbortSignal) => Promise<void>
     /**
      * The regions a new Space's name is looked for in, besides its own:
      * every Spaces region by default; tests name the ones their fakes serve.
@@ -131,6 +138,14 @@ const DAY = 24 * HOUR
 const LIVE = "('creating','ready','deleting')"
 /** A `creating` row this old whose create is not running was left by a stopped master. */
 const ABANDONED_MS = 15 * MINUTE
+/**
+ * How long after its request a create may still start a retry of a
+ * transient failure. It bounds the retries, not the create: each step's
+ * first try and the rollback still run after it. A create whose requests
+ * all hang from the start answers its 502 by 182 s; one whose requests
+ * start to hang part way can pass the 270 s the Go CLI waits.
+ */
+const CREATE_RETRY_MS = 120_000
 /** From this many failed teardowns, the master's notices name the Space. */
 const NOTICE_ATTEMPTS = 10
 /** Who the reaper's teardowns and audit rows are by. */
@@ -373,6 +388,8 @@ export class TestStorage {
    * Space, and creates are refused for the rest of the master's shutdown.
    */
   private stopping = false
+  /** Aborted by `stop`: a running create retries nothing more. */
+  private readonly stopped = new AbortController()
 
   constructor(private readonly options: TestStorageOptions) {}
 
@@ -398,6 +415,39 @@ export class TestStorage {
   }
   private async settled<T>(request: () => Promise<T>): Promise<T> {
     return await settled(request, this.options.spaces?.wait)
+  }
+  /**
+   * How `transient` retries a step of the create of Space `name`: on the
+   * master's clock, by `deadline`, until the master stops, each retry logged.
+   */
+  private retry(
+    name: string,
+    step: string,
+    deadline: number,
+  ): TransientOptions {
+    return {
+      now: (): number => this.now(),
+      deadline,
+      signal: this.stopped.signal,
+      retrying: (error, waitMs): void => {
+        this.log(
+          `Test Space ${name}: ${step} failed (${messageOf(error)}); trying again in ${waitMs / 1000} s`,
+        )
+      },
+    }
+  }
+  /** Runs a step of a create inside `transient`, by the create's deadline. */
+  private async transient<T>(
+    name: string,
+    step: string,
+    deadline: number,
+    request: () => Promise<T>,
+  ): Promise<T> {
+    return await transient(
+      request,
+      this.options.spaces?.wait,
+      this.retry(name, step, deadline),
+    )
   }
   /**
    * Whether this account holds a bucket named `name` at the client's region.
@@ -547,6 +597,8 @@ export class TestStorage {
    * whatever was made.
    */
   async create(actor: Actor, input: unknown): Promise<TestSpaceCreated> {
+    // Transient DigitalOcean and Spaces failures are retried until then.
+    const deadline = this.now() + CREATE_RETRY_MS
     const principal = this.principal(actor)
     const setting = this.setting()
     const request = asTestStorageRequest(input, setting.maxTtlHours)
@@ -617,7 +669,15 @@ export class TestStorage {
             )
           }
           // Mason never adopts a bucket it did not make for test storage.
-          if (await this.held(admin, name)) refuse()
+          if (
+            await this.transient(
+              name,
+              'the name probe',
+              deadline,
+              async () => await this.held(admin, name),
+            )
+          )
+            refuse()
           // A key's grant names a bucket, not a region, and a name may be
           // held in more than one region of the account: the other regions
           // are asked together, and one holding the name refuses it. A
@@ -639,20 +699,39 @@ export class TestStorage {
             }),
           )
           if (holds.includes(true)) refuse()
-          // The name is free, so a bucket of that name from here on is this
-          // create's, even if the PUT's answer is lost: recorded before the
-          // PUT, so a teardown after a stop removes it, and never before.
+          // The name is free, so the PUT may make the bucket even if its
+          // answer is lost: recorded before the PUT, so a teardown after a
+          // stop removes it, and never before; undone if no try made one.
           this.markMade(actor, name, true)
           made = true
+          // Whether a try so far may have made the bucket: it got no
+          // answer, or a server error, rather than a refusal.
+          let maybeMade = false
           try {
-            await this.settled(async () => await admin.create(name, false))
+            await this.transient(name, 'the bucket PUT', deadline, async () => {
+              try {
+                await this.settled(async () => await admin.create(name, false))
+              } catch (error) {
+                // The name was free at the probe, so the bucket is the one
+                // that try made. After refusals only, it is someone else's.
+                if (
+                  maybeMade &&
+                  error instanceof SpaceError &&
+                  error.code === 'BucketAlreadyOwnedByYou'
+                )
+                  return
+                maybeMade ||= mayHaveApplied(error)
+                throw error
+              }
+            })
           } catch (error) {
             if (
-              error instanceof SpaceError &&
-              (error.code === 'BucketAlreadyExists' ||
-                error.code === 'BucketAlreadyOwnedByYou')
+              !maybeMade ||
+              (error instanceof SpaceError &&
+                error.code === 'BucketAlreadyExists')
             ) {
-              // Someone else's bucket after all: never this create's to remove.
+              // No try made a bucket, so one of that name is someone
+              // else's: never this create's to remove.
               this.markMade(actor, name, false)
               made = false
             }
@@ -662,7 +741,13 @@ export class TestStorage {
           // the scoped key exists; a failure rolls the create back.
           const cors = request.cors
           if (cors != null)
-            await this.settled(async () => await admin.putCors(name, cors))
+            await this.transient(
+              name,
+              'the CORS PUT',
+              deadline,
+              async () =>
+                await this.settled(async () => await admin.putCors(name, cors)),
+            )
         },
         // A setup key left behind is not this create's failure: the
         // Space's teardown deletes it by name.
@@ -672,10 +757,19 @@ export class TestStorage {
           )
         },
         this.options.spaces?.wait,
+        this.retry(name, 'the setup key', deadline),
       )
-      key = await provider.createSpacesKey!(
-        scopedKeyName(this.options.masterId, name),
-        [{ bucket: name, permission: 'readwrite' }],
+      // A key made by a try whose answer was lost is never recorded: the
+      // Space's teardown deletes it by name.
+      key = await this.transient(
+        name,
+        'the scoped key',
+        deadline,
+        async () =>
+          await provider.createSpacesKey!(
+            scopedKeyName(this.options.masterId, name),
+            [{ bucket: name, permission: 'readwrite' }],
+          ),
       )
       const keyId = key.id
       // Recorded at once, so the key can be revoked (and is backed up) before the check.
@@ -694,7 +788,15 @@ export class TestStorage {
         accessKeyId: key.id,
         secretAccessKey: key.secret,
       })
-      await this.settled(async () => await scoped.check(name))
+      // One object for every try: the last deletes what an earlier one left.
+      const object = checkKey()
+      await this.transient(
+        name,
+        'the key check',
+        deadline,
+        async () =>
+          await this.settled(async () => await scoped.check(name, object)),
+      )
       this.options.master.transaction(() => {
         this.stillCreating(
           this.db
@@ -988,7 +1090,10 @@ export class TestStorage {
    * create never got as far as finding the name free (`made` false), a
    * bucket of that name is not Mason's and is left alone. A key or bucket
    * already gone is fine. Emptying stops between pages once `stopped`
-   * answers true (`SpaceInterrupted`).
+   * answers true (`SpaceInterrupted`). Its setup key's create is tried once:
+   * the listing before it is what finds a key whose answer was lost, so a
+   * failure is retried by the next teardown, which lists again, and never
+   * here, where the reaper's other Spaces would wait for it.
    */
   private async remove(
     provider: CloudProvider,
@@ -1121,8 +1226,8 @@ export class TestStorage {
    * Stops the timer and refuses new creates from now on, then waits for
    * `idle`: a running pass ends after its current Space, a teardown stops
    * between pages of objects (its row stays `deleting` for the next pass),
-   * and a running create answers, rolled back if it fails, before the
-   * database closes. The instance stays stopped, like `Pools` and
+   * and a running create retries nothing more and answers, rolled back if
+   * it fails, before the database closes. The instance stays stopped, like `Pools` and
    * `CloudHosts`: the rest of the master's shutdown, and the web listener
    * that closes after it, see the refusal.
    */
@@ -1130,6 +1235,7 @@ export class TestStorage {
     clearInterval(this.timer)
     this.timer = undefined
     this.stopping = true
+    this.stopped.abort()
     await this.idle()
   }
 

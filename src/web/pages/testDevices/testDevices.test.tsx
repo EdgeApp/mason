@@ -2279,6 +2279,58 @@ describe('Test devices → Nodes', () => {
       }
     })
 
+  it('shows a node’s next answer when it takes longer than the wait between reads', async () => {
+    const was = { ...settling }
+    settling.ms = 20
+    try {
+      let reads = 0
+      openNodes({
+        '/api/v2/nodes/fp-w1/devices': async (): Promise<Response> => {
+          reads += 1
+          const state = reads === 1 ? 'building' : 'ready'
+          if (reads > 1)
+            await new Promise((resolve) => setTimeout(resolve, 100))
+          return new Response(
+            JSON.stringify(workerView({ wda: { state, builds: [] } })),
+          )
+        },
+      })
+      await screen.findByText('WebDriverAgent building')
+      await until(
+        () => screen.queryByText('WebDriverAgent building') == null,
+        'the next answer',
+      )
+    } finally {
+      Object.assign(settling, was)
+    }
+  })
+
+  it('reads a node again when reads never answer', async () => {
+    const was = { ...settling }
+    Object.assign(settling, { ms: 20, stalledMs: 100 })
+    try {
+      let reads = 0
+      openNodes({
+        '/api/v2/nodes/fp-w1/devices': async (): Promise<Response> => {
+          reads += 1
+          // The second and third reads hang, as on a connection gone dead.
+          if (reads === 2 || reads === 3) return await new Promise(() => {})
+          const state = reads === 1 ? 'building' : 'ready'
+          return new Response(
+            JSON.stringify(workerView({ wda: { state, builds: [] } })),
+          )
+        },
+      })
+      await screen.findByText('WebDriverAgent building')
+      await until(
+        () => screen.queryByText('WebDriverAgent building') == null,
+        'the answer after two reads that hang',
+      )
+    } finally {
+      Object.assign(settling, was)
+    }
+  })
+
   it('builds WebDriverAgent again from a failed node’s editor', async () => {
     let posted = 0
     openNodes({

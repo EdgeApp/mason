@@ -301,7 +301,12 @@ export interface MasterOptions {
     fixture?: MachineProvider
     timings?: Pick<
       TestMachinesOptions,
-      'retryMs' | 'stuckMs' | 'initTimeoutMs' | 'sleep'
+      | 'retryMs'
+      | 'readyPasses'
+      | 'readyGapMs'
+      | 'stuckMs'
+      | 'initTimeoutMs'
+      | 'sleep'
     >
     reaperMs?: number
     /** How often the machines' monitors are read. */

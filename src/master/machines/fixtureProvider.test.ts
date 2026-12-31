@@ -29,12 +29,13 @@ import { CloudSpend } from './spend.js'
 const dir = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'fixture-'))
 
-/** A command that copies its stdin to a file, and one that touches a file. */
+/** A command that copies its stdin to a file, which appears only once it is whole. */
 const copyTo = (file: string): string[] => [
   process.execPath,
   '-e',
-  `require('fs').writeFileSync(${JSON.stringify(file)}, require('fs').readFileSync(0))`,
+  `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(`${file}.part`)}, fs.readFileSync(0)); fs.renameSync(${JSON.stringify(`${file}.part`)}, ${JSON.stringify(file)})`,
 ]
+/** A command that writes a short file. */
 const touch = (file: string): string[] => [
   process.execPath,
   '-e',

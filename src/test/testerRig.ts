@@ -5,6 +5,7 @@ import type {
   MachineSpec,
   ProviderMachine,
 } from '../master/cloud/digitalocean.js'
+import { readinessCommand } from '../master/machines/bootstrap.js'
 import type {
   PlatformCatalog,
   SizeOffer,
@@ -70,6 +71,11 @@ export class TestCloud extends FakeCloud {
     const guest = new FakeMachine()
     await guest.start()
     guest.bootstrap(spec.userData)
+    // This computer has neither the droplet's `ip` nor its metadata service.
+    guest.overrides.set(
+      readinessCommand({ os: 'ubuntu', metadataAddress: '127.0.0.1' }),
+      'pass',
+    )
     this.guests.set(spec.name, guest)
     this.addDroplet(spec.name)
     return {
@@ -146,6 +152,7 @@ export async function testerRig(
   host.reported = PVE
   const hostGuest = new FakeMachine()
   await hostGuest.start()
+  hostGuest.overrides.set(readinessCommand({ os: 'ubuntu' }), 'pass')
   host.afterCreate = (spec): void => hostGuest.bootstrap(spec.userData!)
   host.tunnel = (): Duplex =>
     connect({ host: '127.0.0.1', port: hostGuest.port })

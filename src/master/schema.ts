@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 61
+export const MASTER_SCHEMA = 62
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1146,6 +1146,16 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     db.exec(
       "UPDATE settings SET value=json_remove(value,'$.accounts') WHERE area='testMachines' AND json_valid(value)",
     )
+  },
+  // 62: which droplet of a test machine this is: 1, and one more each time
+  // an unready one is replaced under the same id.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_machines)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'attempt'))
+      db.exec(
+        'ALTER TABLE test_machines ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1',
+      )
   },
 ]
 

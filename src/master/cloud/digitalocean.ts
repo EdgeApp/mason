@@ -92,6 +92,15 @@ export const isTransient = (error: unknown): boolean =>
 export const isPendingEvent = (error: unknown): boolean =>
   error instanceof ProviderError && error.code === 'pending_event'
 
+/**
+ * Whether an unassign of a reserved IP outlasted its 90 s: the IP stayed
+ * locked by another action, or the unassign itself is still running. It may
+ * be asked again, which waits for either and is done once the IP is off its
+ * droplet.
+ */
+export const isUnassignLate = (error: unknown): boolean =>
+  error instanceof ProviderError && error.code === 'unassign_timeout'
+
 /** Why a provider call failed: quota, rate limit, a region down, the token, or something else. */
 export class ProviderError extends Error {
   constructor(
@@ -398,6 +407,11 @@ export class DigitalOcean implements CloudProvider {
     signal?: AbortSignal,
   ): Promise<T> {
     signal?.throwIfAborted()
+    const unreachable = (error: unknown): ProviderError =>
+      new ProviderError(
+        `DigitalOcean is unreachable: ${(error as Error).message}`,
+        'unavailable',
+      )
     let response: Response
     try {
       response = await fetch(`${this.api}${route}`, {
@@ -414,13 +428,17 @@ export class DigitalOcean implements CloudProvider {
       })
     } catch (error) {
       signal?.throwIfAborted()
-      throw new ProviderError(
-        `DigitalOcean is unreachable: ${(error as Error).message}`,
-        'unavailable',
-      )
+      throw unreachable(error)
     }
     if (response.status === 204) return undefined as T
-    const text = await response.text()
+    let text = ''
+    try {
+      text = await response.text()
+    } catch (error) {
+      signal?.throwIfAborted()
+      // An answer cut off is no answer; a refusal's status still decides its kind.
+      if (response.ok) throw unreachable(error)
+    }
     if (response.ok) return (text === '' ? {} : JSON.parse(text)) as T
     // A refusal's body may be an edge's HTML page: its status still decides the kind.
     let parsed: { message?: string } = {}
@@ -1044,6 +1062,7 @@ export class DigitalOcean implements CloudProvider {
       new ProviderError(
         `DigitalOcean ${body.type} of reserved IP ${ip} did not finish in 90 s`,
         'other',
+        body.type === 'unassign' ? 'unassign_timeout' : undefined,
       )
     let action: { id: number; status: string }
     for (;;) {

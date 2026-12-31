@@ -27,6 +27,12 @@ const SFTP_SERVER = [
   '/usr/lib/sftp-server',
 ].find((file) => existsSync(file))
 
+/**
+ * A `sync` that does nothing: the host's own would wait for everything any
+ * process on the host has yet to write.
+ */
+const NO_SYNC = 'sync() { :; }\n'
+
 /** The lines of a heredoc `cat > <target> <<'MARKER'` in a bootstrap script. */
 export function bootstrapFile(script: string, target: string): string {
   const match = new RegExp(
@@ -119,12 +125,12 @@ export class FakeMachine {
   /** How many SSH connections were made. */
   connections = 0
   /**
-   * Commands that do not run as given: `fail` exits 1; `hang` never ends
+   * Commands that do not run as given: `pass` exits 0; `fail` exits 1; `hang` never ends
    * until its channel is closed; `deaf` never ends and never answers its
    * channel's signal or close, as a dead peer or a `sync` in
    * uninterruptible sleep under OpenSSH does.
    */
-  readonly overrides = new Map<string, 'fail' | 'hang' | 'deaf'>()
+  readonly overrides = new Map<string, 'pass' | 'fail' | 'hang' | 'deaf'>()
   /** What root's shell runs as it starts, before a command: its `.bashrc`. */
   profile = ''
   /** Mason's monitor on it. Its commands are in neither `commands` nor `overrides`. */
@@ -265,8 +271,8 @@ export class FakeMachine {
           const override = this.overrides.get(info.command)
           if (override != null) {
             const stream = acceptExec()
-            if (override === 'fail') {
-              stream.exit(1)
+            if (override === 'pass' || override === 'fail') {
+              stream.exit(override === 'pass' ? 0 : 1)
               stream.end()
             } else if (override === 'deaf') {
               // Answers nothing more on this channel: no exit, no close.
@@ -280,7 +286,7 @@ export class FakeMachine {
             'bash',
             [
               '-c',
-              `${this.profile && `${this.profile}\n`}${info.command.replaceAll('/root/', `${this.dir}/`)}`,
+              `${this.profile && `${this.profile}\n`}${NO_SYNC}${info.command.replaceAll('/root/', `${this.dir}/`)}`,
             ],
             env,
           )
@@ -313,7 +319,8 @@ export class FakeMachine {
           const stream = acceptTcp()
           socket.pipe(stream).pipe(socket)
           socket.on('error', () => stream.close())
-          stream.on('close', () => socket.destroy())
+          // What the channel carried is still delivered, as sshd does.
+          stream.on('close', () => socket.destroySoon())
         })
       })
     })

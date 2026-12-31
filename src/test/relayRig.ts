@@ -215,6 +215,7 @@ export class RelayRig {
       onward: this.onward,
       masterId: 'm0',
       retryMs: 20,
+      readyGapMs: 20,
       outbound: (): { origin: string; pin: string } => ({
         origin: 'https://127.0.0.1:1',
         pin: 'sha256//rig',

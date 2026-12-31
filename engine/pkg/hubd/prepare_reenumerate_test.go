@@ -24,7 +24,7 @@ type usbFake struct {
 	mu     sync.Mutex
 	phones map[string]*usbPhone
 	// lists counts usbreenum.ListUSB calls; lockFree is, for each, whether
-	// s.leaseMu was free (TryLock) inside it; polls are each listing's view
+	// s.leaseMu came free inside it; polls are each listing's view
 	// of each phone after a re-enumeration.
 	lists    int
 	lockFree []bool
@@ -68,7 +68,12 @@ func (f *usbFake) list() (goios.DeviceList, error) {
 	if hook != nil {
 		hook()
 	}
+	// Another goroutine may hold the lock for a moment. Once it is free
+	// while the recovery waits in here, the recovery does not hold it.
 	free := f.s.leaseMu.TryLock()
+	for end := time.Now().Add(2 * time.Second); !free && time.Now().Before(end); free = f.s.leaseMu.TryLock() {
+		time.Sleep(time.Millisecond)
+	}
 	if free {
 		f.s.leaseMu.Unlock()
 	}

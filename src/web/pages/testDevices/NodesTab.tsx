@@ -23,20 +23,23 @@ import { StatusPill } from '../../ui/StatusPill.js'
 import { NodeEditor } from './NodeEditor.js'
 
 /**
- * How often a node's view is read again: every `ms` while it settles, and
- * every `decidedMs` while a connected node reports a decided capture
- * permission (a revocation or a later grant shows); a test shortens them.
+ * How long after each answer a node's view is read again: `ms` while it
+ * settles, and `decidedMs` while a connected node reports a decided capture
+ * permission (a revocation or a later grant shows). A read with no answer
+ * after `stalledMs` is given up for a new one. A test shortens them.
  */
-export const settling = { ms: 2_000, decidedMs: 15_000 }
+export const settling = { ms: 2_000, decidedMs: 15_000, stalledMs: 30_000 }
 
 /**
- * A node's configuration view, read again every `settling.ms` while a
- * connected node has not applied its last change, WebDriverAgent builds, or
- * its capture permission is not decided yet (`unknown` before the engine's
- * first answer, `not-determined`, `waiting`), so the first answer shows
- * quickly; every `settling.decidedMs` while it reports a decided one, so a
- * revocation or a later grant shows, and while it is `unknown` because the
- * engine's checks keep failing (`checkError`), which the sheet says.
+ * A node's configuration view, read again `settling.ms` after each answer
+ * while a connected node has not applied its last change, WebDriverAgent
+ * builds, or its capture permission is not decided yet (`unknown` before the
+ * engine's first answer, `not-determined`, `waiting`), so the first answer
+ * shows quickly; `settling.decidedMs` after it while it reports a decided
+ * one, so a revocation or a later grant shows, and while it is `unknown`
+ * because the engine's checks keep failing (`checkError`), which the sheet
+ * says. While it is read again, a read that gets no answer, as on a
+ * connection gone dead, is started again every `settling.stalledMs`.
  */
 export function useNodeView(fingerprint: string): Resource<NodeDevicesView> {
   const read = useResource(nodeDevicesPath(fingerprint), asNodeDevicesView)
@@ -56,12 +59,17 @@ export function useNodeView(fingerprint: string): Resource<NodeDevicesView> {
     capture != null &&
     capture !== 'unsupported'
   const every = busy ? settling.ms : decided ? settling.decidedMs : undefined
-  const { reload } = read
+  const { reload, loading, data, error } = read
+  // The next read starts once the last has landed, since a reload ends the
+  // one under way: on a link slower than `every` none would ever land. One
+  // that hangs is replaced, again and again (`loading` stays true). An
+  // answer that lands before its loading state is drawn is a new `data` or
+  // `error`, which arms the next too.
   useEffect(() => {
     if (every == null) return undefined
-    const timer = setInterval(reload, every)
+    const timer = setInterval(reload, loading ? settling.stalledMs : every)
     return (): void => clearInterval(timer)
-  }, [every, reload])
+  }, [every, loading, data, error, reload])
   return read
 }
 

@@ -3344,6 +3344,7 @@ describe('Snapshot expiry, the reaper and spend', function () {
           )
       },
       attach: async (): Promise<void> => await Promise.resolve(),
+      detach: async (): Promise<void> => await Promise.resolve(),
       initEnv: (): undefined => undefined,
       pairOf: (): undefined => undefined,
       openPairs: () => new Map(),

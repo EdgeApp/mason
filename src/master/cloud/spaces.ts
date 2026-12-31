@@ -73,8 +73,32 @@ export class SpaceError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** Its body was cut off, so `code` is only the status: the same request may be asked again. */
+    readonly cutOff = false,
   ) {
     super(message)
+  }
+}
+
+/**
+ * The S3 code of a refusal, from its body. A body cut off part way leaves
+ * the status as the code: the status had arrived, and still says whether
+ * the request was refused.
+ */
+async function refusalOf(
+  response: Response,
+): Promise<{ code: string; shown: string; cutOff: boolean }> {
+  const status = String(response.status)
+  try {
+    const text = await response.text()
+    const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? status
+    return { code, shown: code, cutOff: false }
+  } catch {
+    return {
+      code: status,
+      shown: `${status} (its answer was cut off)`,
+      cutOff: true,
+    }
   }
 }
 
@@ -155,13 +179,12 @@ export class SpaceClient {
   }
 
   private async fail(response: Response, what: string): Promise<never> {
-    const text = await response.text()
-    const code =
-      /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? String(response.status)
+    const { code, shown, cutOff } = await refusalOf(response)
     throw new SpaceError(
       response.status,
       code,
-      `${what}: ${code}${response.status === 403 ? ' (the key cannot use this Space)' : ''}`,
+      `${what}: ${shown}${response.status === 403 ? ' (the key cannot use this Space)' : ''}`,
+      cutOff,
     )
   }
 
@@ -185,9 +208,7 @@ export class SpaceClient {
   async create(bucket: string, adopt = true): Promise<void> {
     const response = await this.send('PUT', bucket)
     if (response.ok) return
-    const text = await response.text()
-    const code =
-      /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? String(response.status)
+    const { code, shown, cutOff } = await refusalOf(response)
     if (code === 'BucketAlreadyOwnedByYou' && adopt) return
     throw new SpaceError(
       response.status,
@@ -196,7 +217,8 @@ export class SpaceClient {
         ? `The Space name ${bucket} is taken by another account; choose another`
         : code === 'BucketAlreadyOwnedByYou'
           ? `A Space named ${bucket} already exists in this account`
-          : `Could not make Space ${bucket}: ${code}`,
+          : `Could not make Space ${bucket}: ${shown}`,
+      cutOff,
     )
   }
 
@@ -422,11 +444,14 @@ export class SpaceClient {
       await this.fail(response, `Clearing the CORS of Space ${bucket}`)
   }
 
-  /** Puts, reads and deletes a check object: the key can use the Space as storage. */
-  async check(bucket: string): Promise<void> {
+  /**
+   * Puts, reads and deletes a check object: the key can use the Space as
+   * storage. A caller that tries again passes every try the same `key`
+   * (`checkKey`), so the one that passes deletes what a failed one left.
+   */
+  async check(bucket: string, key = checkKey()): Promise<void> {
     if (!(await this.exists(bucket)))
       throw new SpaceError(404, 'NoSuchBucket', `Space ${bucket}: NoSuchBucket`)
-    const key = `mason-check/${randomBytes(8).toString('hex')}`
     const body = Buffer.from(`Mason storage check ${key}`)
     await this.put(bucket, key, body)
     try {
@@ -440,6 +465,11 @@ export class SpaceClient {
       await this.delete(bucket, key)
     }
   }
+}
+
+/** A new check object's key, for `SpaceClient.check`. */
+export function checkKey(): string {
+  return `mason-check/${randomBytes(8).toString('hex')}`
 }
 
 /**
