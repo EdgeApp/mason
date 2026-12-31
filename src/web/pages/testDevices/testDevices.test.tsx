@@ -11,6 +11,7 @@ import {
   nodeInfo,
   renderApp,
   sessionFor,
+  setClock,
   shellReplies,
   until,
   where,
@@ -2528,10 +2529,10 @@ describe('Test devices → Nodes', () => {
       screenSharing: 'credentials-missing',
       checkedAt: '2026-12-07T08:00:00Z',
     }
-    // Today, so the sheet, which reads the clock, says it without a day.
-    const day = new Date()
+    // One fixed day, on which U22 sets the clock: the sheet, which reads it,
+    // says these times without a date.
     const todayAt = (hour: number, minute: number): Date =>
-      new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute)
+      new Date(2026, 11, 7, hour, minute)
     const acceptedAt = todayAt(9, 41).toISOString()
     const STATES: Array<{
       capture: Record<string, unknown>
@@ -2679,46 +2680,53 @@ describe('Test devices → Nodes', () => {
     ]
 
     it('U22 says each state in the Nodes row and the node’s sheet, with its pill', async () => {
-      for (const state of STATES) {
-        const now = todayAt(12, 0).getTime()
-        const said = captureState(
-          workerView({ capture: state.capture }) as Parameters<
-            typeof captureState
-          >[0],
-          now,
+      const restoreClock = setClock(todayAt(12, 0))
+      try {
+        for (const state of STATES) {
+          const now = todayAt(12, 0).getTime()
+          const said = captureState(
+            workerView({ capture: state.capture }) as Parameters<
+              typeof captureState
+            >[0],
+            now,
+          )
+          assert.equal(said?.status, state.status)
+          assert.equal(said?.label, state.label)
+          assert(said?.sentence.startsWith(state.sentence), said?.sentence)
+          openNodes({
+            '/api/v2/nodes/fp-w1/devices': workerView({
+              capture: state.capture,
+            }),
+          })
+          const edit = await screen.findByRole('button', { name: 'Edit w1' })
+          const line = edit.closest('li')!
+          within(line).getByText(state.label)
+          fireEvent.click(edit)
+          const sheet = await screen.findByRole('dialog', {
+            name: 'w1’s test devices',
+          })
+          const section = within(sheet).getByRole('region', {
+            name: 'iPhone screen capture',
+          })
+          within(section).getByText('iPhone screen capture on w1')
+          within(section).getByText(state.label)
+          assert(
+            (section.textContent ?? '').includes(state.sentence),
+            section.textContent ?? '',
+          )
+          cleanup()
+        }
+        assert.equal(
+          captureState(
+            workerView({
+              capture: { ...CAPTURE, state: 'unsupported' },
+            }) as Parameters<typeof captureState>[0],
+          ),
+          null,
         )
-        assert.equal(said?.status, state.status)
-        assert.equal(said?.label, state.label)
-        assert(said?.sentence.startsWith(state.sentence), said?.sentence)
-        openNodes({
-          '/api/v2/nodes/fp-w1/devices': workerView({ capture: state.capture }),
-        })
-        const edit = await screen.findByRole('button', { name: 'Edit w1' })
-        const line = edit.closest('li')!
-        within(line).getByText(state.label)
-        fireEvent.click(edit)
-        const sheet = await screen.findByRole('dialog', {
-          name: 'w1’s test devices',
-        })
-        const section = within(sheet).getByRole('region', {
-          name: 'iPhone screen capture',
-        })
-        within(section).getByText('iPhone screen capture on w1')
-        within(section).getByText(state.label)
-        assert(
-          (section.textContent ?? '').includes(state.sentence),
-          section.textContent ?? '',
-        )
-        cleanup()
+      } finally {
+        restoreClock()
       }
-      assert.equal(
-        captureState(
-          workerView({
-            capture: { ...CAPTURE, state: 'unsupported' },
-          }) as Parameters<typeof captureState>[0],
-        ),
-        null,
-      )
     })
 
     it('U22 shows no section and adds no poll for a node that reports no capture', async () => {
