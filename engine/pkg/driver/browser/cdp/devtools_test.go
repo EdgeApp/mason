@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -290,6 +292,67 @@ func newDevtoolsRig(t *testing.T, pages ...string) *devtoolsRig {
 	})
 	d.page = g.tab(pages[0])
 	return g
+}
+
+// serve has h answer the rig's frontends from now on, over connections that
+// tests can hold.
+func (g *devtoolsRig) serve(h http.Handler, conns *heldConns) {
+	srv := httptest.NewUnstartedServer(h)
+	conns.Listener = srv.Listener
+	srv.Listener = conns
+	srv.Start()
+	g.srv.Close()
+	g.srv = srv
+}
+
+// heldConns accepts connections whose writes, from when hold is set on, reach
+// the frontend and return only when it is closed. closing is called before one
+// is closed.
+type heldConns struct {
+	net.Listener
+	hold    atomic.Pointer[chan struct{}]
+	closing func()
+}
+
+func (l *heldConns) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return heldConn{c, l}, err
+}
+
+type heldConn struct {
+	net.Conn
+	l *heldConns
+}
+
+func (c heldConn) Write(b []byte) (int, error) {
+	hold := c.l.hold.Load() // before the frontend has b and goes on
+	n, err := c.Conn.Write(b)
+	if hold != nil {
+		<-*hold
+	}
+	return n, err
+}
+
+func (c heldConn) Close() error {
+	if c.l.closing != nil {
+		c.l.closing()
+	}
+	return c.Conn.Close()
+}
+
+// onlySocket is the one page socket there is.
+func (g *devtoolsRig) onlySocket() *pageSocket {
+	g.t.Helper()
+	tap := g.d.devtools.tap
+	tap.mu.Lock()
+	defer tap.mu.Unlock()
+	if len(tap.sockets) != 1 {
+		g.t.Fatalf("%d page sockets", len(tap.sockets))
+	}
+	var s *pageSocket
+	for s = range tap.sockets {
+	}
+	return s
 }
 
 // shorten sets a limit for one test. For one that the rig's own goroutines read
@@ -776,6 +839,66 @@ func TestDevtoolsPageSockets(t *testing.T) {
 		t.Errorf("the browser closed: %q", why)
 	}
 	g.idle()
+}
+
+// A frontend is told why its socket ends also while its last message is being
+// written.
+func TestDevtoolsEndsDuringAWrite(t *testing.T) {
+	g := newDevtoolsRig(t, "T1")
+	conns := &heldConns{}
+	g.serve(g.srv.Config.Handler, conns)
+	f := g.open("T1")
+	s := g.onlySocket()
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	conns.hold.Store(&hold)
+	f.send(`{"id":1,"method":"DOM.enable"}`)
+	f.want(`{"id":1,"result":{}}`)
+	g.chrome.hangUp()
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Error("the socket goes on")
+	}
+	time.Sleep(50 * time.Millisecond) // by when a write that is cut off would be
+	release()
+	if why := f.ended(); why != errTapClosed.Error() {
+		t.Errorf("the socket ended with %q", why)
+	}
+}
+
+// One that does not read its last message is cut off, and its page's session
+// does not wait for that.
+func TestDevtoolsEndsDuringAnUnreadWrite(t *testing.T) {
+	g := newDevtoolsRig(t, "T1")
+	h, served := g.srv.Config.Handler, make(chan struct{})
+	var detached atomic.Int64
+	detached.Store(-1)
+	g.serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(served)
+		h.ServeHTTP(w, r)
+	}), &heldConns{closing: func() {
+		detached.CompareAndSwap(-1, int64(len(g.chrome.sent("Target.detachFromTarget"))))
+	}})
+	f := g.open("T1")
+	s := g.onlySocket()
+	tap := g.d.devtools.tap
+	g.chrome.emit(f.id, "H.chunk", `{"chunk":"`+strings.Repeat("x", 64<<20)+`"}`)
+	waitFor(t, func() bool {
+		tap.mu.Lock()
+		defer tap.mu.Unlock()
+		return s.bytes > 64<<20 && len(s.queue) == 0
+	})
+	tap.end(s, "over")
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the write goes on")
+	}
+	if n := detached.Load(); n != 1 {
+		t.Errorf("%d detaches sent by when the write was cut off, want 1", n)
+	}
 }
 
 // A page that closes while its browser stays open ends its own sockets only.

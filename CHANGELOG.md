@@ -28,6 +28,7 @@
 - changed: A test machine is `ready` only after it has passed a readiness check three times in a row, 5 s apart, each on a fresh SSH connection from the master (the relay's path), not after its first SSH authentication. The check needs a default route and, on a DigitalOcean droplet, the metadata service answering the public IPv4 the master dialled; a VM host machine checks its route only. A machine with an init script runs it on the third pass's connection, after the probe. A failed pass starts the count again and is the machine's last failure (`the readiness check exited 1: …`), which an `unready:` or `stuck:` reason names. Read a machine's public IPv4 from the answer's `address` (or `addressPair.ip`), not from the metadata service on the machine. See `docs/api.md` section 20 (EdgeApp/mason#97).
 - fixed: On the Test devices page, a node's configuration shows its latest state on a slow link. While WebDriverAgent built or a change was being applied it was read again every 2 seconds, and each read ended the one before, so an answer that took longer never showed.
 - fixed: On a browser, a tab behind another that a DevTools client resized and then let go gets the session's size back. It could keep its window's size, as if the client still held it.
+- fixed: When a leased browser closes while its lease goes on, a DevTools client connected through Mason is told so also while a message to it is being sent. Its connection dropped without a reason.
 
 ## 2.17.0 (2026-12-30)
 

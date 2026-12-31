@@ -42,6 +42,10 @@ const (
 	// resendViewWait bounds how long a resend has followMu, which a step on any
 	// tab waits for no longer than viewportReadWait.
 	resendViewWait = 500 * time.Millisecond
+	// lastWriteWait is how long a write under way when a socket ends may go on.
+	// Cut off, for a frontend that does not read or reads slowly, it takes the
+	// connection down before the reason is sent.
+	lastWriteWait = time.Second
 
 	pagePath = "/devtools/page/"
 
@@ -235,9 +239,14 @@ func (e *devtoolsEndpoint) servePage(ctx context.Context, w http.ResponseWriter,
 func (e *devtoolsEndpoint) writeFrontend(ctx context.Context, conn *websocket.Conn, s *pageSocket) {
 	writing, stop := context.WithCancel(ctx)
 	defer stop()
+	detached := make(chan struct{})
 	go func() {
+		defer close(detached)
 		<-s.done
-		stop() // also a write the frontend does not read
+		time.AfterFunc(lastWriteWait, stop)
+		// The page's session waits neither for the last write nor for the
+		// frontend's goodbye.
+		e.tap.detach(s)
 	}()
 	for {
 		m, ok := e.tap.next(s)
@@ -247,12 +256,6 @@ func (e *devtoolsEndpoint) writeFrontend(ctx context.Context, conn *websocket.Co
 				continue
 			case <-s.done:
 			}
-			// The page's session need not wait for the frontend's goodbye.
-			detached := make(chan struct{})
-			go func() {
-				defer close(detached)
-				e.tap.detach(s)
-			}()
 			_ = conn.Close(websocket.StatusGoingAway, s.reason)
 			<-detached
 			return
