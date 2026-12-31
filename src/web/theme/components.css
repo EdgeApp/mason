@@ -471,8 +471,11 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-banner--info    { --solid: var(--m-info-solid);    --soft: var(--m-info-soft);    --line: var(--m-info-line); }
 .m-banner--success { --solid: var(--m-success-solid); --soft: var(--m-success-soft); --line: var(--m-success-line); }
 
-.m-callout { display: flex; gap: var(--m-space-3); align-items: flex-start; font-size: 0.875rem; color: var(--m-text-secondary); padding: var(--m-space-3) var(--m-space-4); border-radius: var(--m-radius-md); background: var(--m-surface-sunken); border: 1px solid var(--m-edge); }
+/* A word wider than its line breaks, as in a banner's title. */
+.m-callout { overflow-wrap: anywhere; display: flex; gap: var(--m-space-3); align-items: flex-start; font-size: 0.875rem; color: var(--m-text-secondary); padding: var(--m-space-3) var(--m-space-4); border-radius: var(--m-radius-md); background: var(--m-surface-sunken); border: 1px solid var(--m-edge); }
 .m-callout .m-icon { font-size: 1.125rem; color: var(--m-info-text); }
+/* The narrowest phone at double text: the icon goes above words that do not fit beside it. */
+@container main (max-width: 11.99rem) { .m-callout { flex-wrap: wrap; } }
 
 .m-toast { position: fixed; z-index: var(--m-z-toast); right: var(--m-space-7); bottom: var(--m-space-7); display: flex; align-items: center; gap: var(--m-space-4); min-width: 18rem; max-width: 28rem; padding: var(--m-space-4) var(--m-space-4) var(--m-space-4) var(--m-space-5); border-radius: var(--m-radius-lg); background: var(--m-surface-overlay); border: 1px solid var(--m-edge); box-shadow: var(--m-shadow-3); }
 .m-toast--inline { position: static; }

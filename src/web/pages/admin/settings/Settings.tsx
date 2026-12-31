@@ -63,16 +63,23 @@ const RELATED: ReadonlyArray<{ to: string; label: string; icon: IconName }> = [
   { to: '/nodes', label: 'Nodes', icon: 'dns' },
 ]
 
-/** The index: a link per card; the one chosen last is current, at first the address's. */
+/**
+ * The index: a link per card; the one chosen last is current, at first the
+ * address's. Back to an address that names one keeps the browser's place,
+ * which may show another card, so then none is until one is chosen.
+ */
 function SectionIndex({
   sections,
 }: {
   sections: typeof SECTIONS
 }): JSX.Element {
   const { hash } = useLocation()
-  const [current, setCurrent] = useState(
-    (sections.find((section) => `#${section.id}` === hash) ?? sections[0])?.id,
-  )
+  const { startsAtHash } = useShell()
+  const [current, setCurrent] = useState(() => {
+    const named = sections.find((section) => `#${section.id}` === hash)
+    if (named == null) return sections[0]?.id
+    return startsAtHash() ? named.id : undefined
+  })
   return (
     <nav className="m-sections__index" aria-label="Settings sections">
       {sections.map((section) => (

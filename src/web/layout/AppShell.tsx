@@ -146,6 +146,8 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
   const [meta, setMetaState] = useState<PageMeta>({ title: '' })
   const setMeta = useCallback((next: PageMeta) => setMetaState(next), [])
   const openPalette = useCallback(() => setPalette(true), [])
+  const atHash = useRef(false)
+  const startsAtHash = useCallback(() => atHash.current, [])
   const shell = useMemo<Shell>(
     () => ({
       session,
@@ -154,8 +156,9 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
       nav,
       openPalette,
       setMeta,
+      startsAtHash,
     }),
-    [session, status, read.reload, nav, openPalette, setMeta],
+    [session, status, read.reload, nav, openPalette, setMeta, startsAtHash],
   )
 
   // ⌘K works from the commit that draws the shell: a passive effect may run
@@ -183,6 +186,8 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
   const shown = useRef<string | undefined>(undefined)
   const letGo = useRef<(() => void) | undefined>(undefined)
   const { hash } = location
+  // Known as the page first draws, before the effect below.
+  atHash.current = navigation === 'PUSH' || shown.current == null
   useEffect(() => {
     if (shown.current === view) return
     const opening = shown.current == null
@@ -190,7 +195,7 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
     letGo.current?.()
     letGo.current = undefined
     if (navigation === 'PUSH' && !opening) window.scrollTo?.(0, 0)
-    if ((navigation === 'PUSH' || opening) && hash.length > 1)
+    if (atHash.current && hash.length > 1)
       letGo.current = holdInView(hash.slice(1))
     if (opening) return
     document.getElementById(PAGE_TITLE_ID)?.focus({ preventScroll: true })

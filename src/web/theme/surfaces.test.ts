@@ -1097,11 +1097,21 @@ describe('The Devices tab’s table and cards', () => {
     assert.equal(value(chip, 'overflow-wrap'), 'anywhere')
     assert.equal(value('.m-commit', 'flex-wrap'), 'wrap')
     assert.equal(value('.m-commit__msg', 'flex'), '1 1 5rem')
-    assert.equal(
-      value('.m-settings__team > .m-list__main', 'flex-basis'),
-      '8rem',
-    )
-    assert.equal(value('.m-settings__team .m-btn', 'flex-wrap'), 'wrap')
+    assert.equal(value('.m-callout', 'overflow-wrap'), 'anywhere')
+    // At large text alone: at normal text the rows line up with each other.
+    for (const [selector, width, property, wanted] of [
+      ['.m-settings__team > .m-list__main', '17.49rem', 'flex-basis', '8rem'],
+      ['.m-settings__team .m-btn', '17.49rem', 'flex-wrap', 'wrap'],
+      ['.m-callout', '11.99rem', 'flex-wrap', 'wrap'],
+      ['.m-approw', '11.99rem', 'grid-template-columns', 'minmax(0, 1fr)'],
+    ] as const) {
+      const narrow = rulesFor(
+        selector,
+        `@container main (max-width: ${width})`,
+      ).map((rule) => rule.declarations.get(property))
+      assert.deepEqual(narrow, [wanted], selector)
+      assert.notEqual(value(selector, property), wanted, selector)
+    }
     assert.equal(
       value('.m-settings__checkform .m-field', 'min-width'),
       'min(14rem, 100%)',
