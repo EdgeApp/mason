@@ -157,35 +157,61 @@ export interface Submit {
   clear: () => void
 }
 
-/** Shows the whole of a failure that has focus, once the `Reveal` it is in has grown. */
+/**
+ * Shows the whole of a failure that has focus, once the `Reveal` it is in has
+ * grown: at once when it does not grow, as when the same words come back
+ * before it had begun to close. A growth cut short is looked at again: another
+ * may have taken its place, and one that closes instead shows nothing.
+ */
 function bringIntoView(shown: HTMLElement): void {
-  const show = (behavior: ScrollBehavior): void => {
-    if (document.activeElement === shown)
-      shown.scrollIntoView?.({ block: 'nearest', behavior })
+  const grow = shown.closest<HTMLElement>('.m-grow')
+  const moves =
+    grow != null && durationMs(getComputedStyle(grow).transitionDuration) > 0
+  const show = (): void => {
+    if (document.activeElement !== shown) return
+    if (grow != null && grow.dataset.open == null) return
+    const growth = grow
+      ?.getAnimations?.()
+      .find(
+        (animation) =>
+          (animation as Partial<CSSTransition>).transitionProperty ===
+          'grid-template-rows',
+      )
+    if (growth != null) {
+      growth.finished.then(show, show)
+      return
+    }
+    shown.scrollIntoView?.({
+      block: 'nearest',
+      behavior: moves ? 'smooth' : 'instant',
+    })
   }
-  const grow = shown.closest('.m-grow')
-  if (
-    grow == null ||
-    durationMs(getComputedStyle(grow).transitionDuration) === 0
-  ) {
-    show('instant')
-    return
-  }
-  const grown = (event: Event): void => {
-    if (event.target !== grow) return
-    grow.removeEventListener('transitionend', grown)
-    show('smooth')
-  }
-  grow.addEventListener('transitionend', grown)
+  show()
+}
+
+/**
+ * Whether focus is only where a click beside the fields leaves it: on the page,
+ * the sheet or a title, of the page or sheet the failure is in. A popover or
+ * its title is not that: it has focus because the person opened the popover.
+ */
+function besideFields(active: Element | null, shown: Element): boolean {
+  const surface = 'dialog, [role="dialog"]'
+  return (
+    active?.matches('main, dialog, h1, h2') === true &&
+    active.closest(surface) === shown.closest(surface)
+  )
 }
 
 /**
  * A request from a sheet or a button: busy while it runs, its failure kept,
  * focused and brought into view, unless focus has gone on to another field.
  * One confirmed in an alert leaves focus on what opened the alert, which is
- * no move of the user's.
+ * no move of the user's. With `pastText`, neither is a click beside
+ * the fields, which puts focus on the page, the sheet or a title.
  */
-export function useSubmit(): Submit {
+export function useSubmit({
+  pastText = false,
+}: { pastText?: boolean } = {}): Submit {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | undefined>()
   const error = useRef<HTMLParagraphElement>(null)
@@ -196,7 +222,11 @@ export function useSubmit(): Submit {
     const shown = error.current
     const active = document.activeElement
     if (failed == null || shown == null) return
-    if (active !== document.body && !asked.current.includes(active)) return
+    const stayed =
+      active === document.body ||
+      asked.current.includes(active) ||
+      (pastText && besideFields(active, shown))
+    if (!stayed) return
     shown.focus({ preventScroll: true })
     bringIntoView(shown)
   }, [failed])

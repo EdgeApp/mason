@@ -1340,6 +1340,87 @@ describe('SteadyGroup', () => {
     }
   })
 
+  it('pictures the first items of a long list alone, also of one in a table or in a list', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+    const items = (length: number, last: JSX.Element): JSX.Element[] =>
+      Array.from({ length }, (_, n) => (
+        <li key={n}>{n === length - 1 ? last : n}</li>
+      ))
+    const choice = (
+      <select defaultValue="b">
+        <option>a</option>
+        <option>b</option>
+      </select>
+    )
+    const long = PICTURE_ROWS + 20
+    const lists = (id: string): JSX.Element => (
+      <SteadyGroup id={id}>
+        <ol>{items(long, choice)}</ol>
+        <ul>{items(PICTURE_ROWS, choice)}</ul>
+        <table>
+          <tbody>
+            <tr>
+              <td>
+                <ul>
+                  {items(
+                    long,
+                    <table>
+                      <tbody>
+                        <tr>
+                          <th>Not pictured</th>
+                        </tr>
+                      </tbody>
+                    </table>,
+                  )}
+                </ul>
+              </td>
+              <th>Pictured</th>
+            </tr>
+          </tbody>
+        </table>
+        <ul className="outer">
+          <li>
+            <ol>{items(long, choice)}</ol>
+          </li>
+        </ul>
+      </SteadyGroup>
+    )
+    try {
+      const { rerender } = render(lists('one'))
+      act(() => triggerResize(box().firstElementChild!, 80))
+      rerender(lists('two'))
+      const picture = box().querySelector('[data-ghost]')!
+      assert.deepEqual(
+        [...picture.querySelectorAll('ol, ul')].map(
+          (list) => list.children.length,
+        ),
+        [PICTURE_ROWS, PICTURE_ROWS, PICTURE_ROWS, 1, PICTURE_ROWS],
+      )
+      const first = picture.querySelector('ol')!.children
+      assert.deepEqual(
+        [first[0]!.textContent, first[PICTURE_ROWS - 1]!.textContent],
+        ['0', `${PICTURE_ROWS - 1}`],
+      )
+      // What is left out takes no other's place: the one choice, and the one head.
+      assert.deepEqual(
+        [...picture.querySelectorAll('select')].map((select) => select.value),
+        ['b'],
+      )
+      assert.deepEqual(
+        [...picture.querySelectorAll('th')].map((head) => [
+          head.textContent,
+          head.style.width,
+        ]),
+        [['Pictured', '0px']],
+      )
+    } finally {
+      style.remove()
+    }
+  })
+
   it('lets go when the new content is as tall as the old', () => {
     const { rerender } = render(draw('one', ['name']))
     const group = box().firstElementChild!

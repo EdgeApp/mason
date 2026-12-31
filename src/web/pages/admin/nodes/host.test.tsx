@@ -8,6 +8,7 @@ import {
   cloudHost,
   collapses,
   doAccount,
+  growths,
   held,
   hostNode,
   isBusy,
@@ -17,6 +18,7 @@ import {
   PATHS,
   pending,
   revealOf,
+  scrolls,
   swaps,
   workerNode,
 } from '../../../test/nodes.js'
@@ -859,12 +861,9 @@ describe('No host yet', () => {
     const button = within(sheet).getByRole('button', { name: 'Create host' })
     const style = document.createElement('style')
     style.textContent = '.m-grow { transition-duration: 0.22s; }'
-    const seen: Element[] = []
-    const prototype = window.HTMLElement.prototype
-    const real = Object.getOwnPropertyDescriptor(prototype, 'scrollIntoView')
-    prototype.scrollIntoView = function (this: HTMLElement): void {
-      seen.push(this)
-    }
+    const growth = growths()
+    growth.runs(false)
+    const { shown: seen, undo: unwatch } = scrolls()
     const refuse = async (words: string): Promise<HTMLElement> => {
       act(() => button.focus())
       fireEvent.click(button)
@@ -882,12 +881,11 @@ describe('No host yet', () => {
       assert.equal(seen.length, 1)
       assert.ok(seen[0] === first, 'the first is shown')
       document.head.append(style)
+      growth.runs(true)
       const second = await refuse('Grown')
       assert.ok(document.activeElement === second, 'the second has focus')
       assert.equal(seen.length, 1)
-      fireEvent.transitionEnd(second)
-      assert.equal(seen.length, 1)
-      fireEvent.transitionEnd(revealOf(second))
+      await growth.end()
       assert.equal(seen.length, 2)
       assert.ok(seen[1] === second, 'the second is shown')
       // Another field in use keeps its focus.
@@ -896,8 +894,8 @@ describe('No host yet', () => {
       assert.equal(seen.length, 2)
     } finally {
       style.remove()
-      if (real == null) Reflect.deleteProperty(prototype, 'scrollIntoView')
-      else Object.defineProperty(prototype, 'scrollIntoView', real)
+      unwatch()
+      growth.undo()
     }
   })
 

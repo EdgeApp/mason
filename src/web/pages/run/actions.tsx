@@ -6,11 +6,13 @@
 import {
   memo,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type FormEvent,
   type JSX,
+  type RefObject,
 } from 'react'
 import { useNavigate } from 'react-router'
 import {
@@ -26,15 +28,17 @@ import {
 } from '../../../shared/api/index.js'
 import { absoluteTime } from '../../../shared/format.js'
 import { useApi } from '../../api/context.js'
+import { REDUCED_MOTION } from '../../hooks/useMedia.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button } from '../../ui/Button.js'
 import { ComboInput, type ComboOption } from '../../ui/ComboInput.js'
-import { FormError, SelectInput, TextInput } from '../../ui/Field.js'
+import { SelectInput, TextInput } from '../../ui/Field.js'
 import { Reveal, Resize } from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { useToast } from '../../ui/Toast.js'
+import { RevealedSubmitError, useSubmit } from '../admin/nodes/parts.js'
 import { runName } from '../artifacts/Artifacts.js'
 import { roleList, workflowParams } from './model.js'
 import {
@@ -52,22 +56,74 @@ export interface Unavailable {
   reason: string
 }
 
-/**
- * A stage waiting for approval: its message and parameters with Approve and
- * Reject for whoever may decide, else who it waits for.
- */
-export function ApprovalBox({
-  run,
-  stage,
-  canDecide,
-  unavailable,
-  onDecided,
-}: {
+interface ApprovalProps {
   run: RunPage
   stage: string
   canDecide: boolean
   unavailable?: Unavailable | undefined
   onDecided: () => void
+}
+
+/**
+ * A stage's approval, growing in when `open` and collapsing when not. The
+ * collapsing box keeps what it last drew, out of reach, and takes no decision.
+ *
+ * It begins to collapse in the next frame, the one an arrival opens in
+ * (`useLeaving`), so that as a stage's box moves between the page and the
+ * stage panel the two heights change together and what is below both keeps
+ * its place. Under Reduce Motion, where a leaving box keeps its height while
+ * it fades, one that `moved` goes at once.
+ */
+export function ApprovalReveal({
+  open,
+  moved,
+  onClosed,
+  ...approval
+}: ApprovalProps & {
+  open: boolean
+  /** It is not `open` because its box is now in the other place. */
+  moved: boolean
+  onClosed: () => void
+}): JSX.Element {
+  const waits = useRef(open)
+  waits.current = open
+  const [held, setHeld] = useState(open)
+  const last = useRef<JSX.Element | null>(null)
+  if (open) last.current = <ApprovalBox {...approval} waits={waits} />
+  useEffect(() => {
+    if (open) {
+      setHeld(true)
+      return undefined
+    }
+    if (!held) return undefined
+    const frame = requestAnimationFrame(() => {
+      if (moved && window.matchMedia(REDUCED_MOTION).matches) onClosed()
+      else setHeld(false)
+    })
+    return (): void => cancelAnimationFrame(frame)
+    // Only a change of `open` starts or ends a close.
+  }, [open])
+  return (
+    <Reveal open={open || held} onClosed={onClosed}>
+      <div inert={!open}>{last.current}</div>
+    </Reveal>
+  )
+}
+
+/**
+ * A stage waiting for approval: its message and parameters with Approve and
+ * Reject for whoever may decide, else who it waits for.
+ */
+function ApprovalBox({
+  run,
+  stage,
+  canDecide,
+  unavailable,
+  onDecided,
+  waits,
+}: ApprovalProps & {
+  /** Whether the stage waits now: a ref, since a collapsing box is not drawn again. */
+  waits: RefObject<boolean>
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
@@ -75,9 +131,11 @@ export function ApprovalBox({
   const specs = approval?.params ?? {}
   const [values, setValues] = useState<ParamTexts>(() => paramDefaults(specs))
   const [errors, setErrors] = useState<ParamTexts>({})
-  const [busy, setBusy] = useState<'approve' | 'reject' | undefined>()
-  const [failed, setFailed] = useState<string | undefined>()
-  const error = useRef<HTMLParagraphElement>(null)
+  // The page's box and the stage panel's are both drawn while one collapses.
+  const title = useId()
+  const submit = useSubmit({ pastText: true })
+  const [pressed, setPressed] = useState<'approve' | 'reject'>('approve')
+  const busy = submit.busy ? pressed : undefined
   const roles = approval?.roles ?? ['admin', 'manager']
   if (!canDecide)
     return (
@@ -98,6 +156,7 @@ export function ApprovalBox({
       </section>
     )
   const decide = async (approve: boolean): Promise<void> => {
+    if (!waits.current) return
     let params: Record<string, string | number | boolean> = {}
     if (approve) {
       const typed = typedParams(specs, values)
@@ -105,9 +164,8 @@ export function ApprovalBox({
       if (Object.keys(typed.errors).length > 0) return
       params = typed.params
     }
-    setBusy(approve ? 'approve' : 'reject')
-    setFailed(undefined)
-    try {
+    setPressed(approve ? 'approve' : 'reject')
+    await submit.run(async () => {
       await client.post(runActionPath(run.id, 'approve'), asRunCreated, {
         body: {
           stage,
@@ -120,22 +178,17 @@ export function ApprovalBox({
         icon: approve ? 'check_circle' : 'block',
       })
       onDecided()
-    } catch (reason) {
-      setFailed((reason as Error).message)
-      setTimeout(() => error.current?.focus(), 0)
-    } finally {
-      setBusy(undefined)
-    }
+    })
   }
   return (
     <section
       className="m-approval"
-      aria-labelledby={`approval-${stage}`}
+      aria-labelledby={title}
       data-approval={stage}
     >
       <div className="m-approval__head">
         <Icon name="pan_tool" />
-        <span id={`approval-${stage}`}>{stage} waits for your approval</span>
+        <span id={title}>{stage} waits for your approval</span>
       </div>
       {approval?.message != null && (
         <p className="m-t-callout m-approval__message">{approval.message}</p>
@@ -152,9 +205,7 @@ export function ApprovalBox({
           />
         </div>
       )}
-      <Reveal open={failed != null}>
-        <FormError ref={error}>{failed}</FormError>
-      </Reveal>
+      <RevealedSubmitError submit={submit} />
       <div className="m-btngroup">
         <Button
           variant="primary"
@@ -177,9 +228,9 @@ export function ApprovalBox({
           Reject
         </Button>
       </div>
-      {unavailable != null && (
-        <p className="m-t-subhead m-secondary">{unavailable.reason}</p>
-      )}
+      <Reveal open={unavailable != null}>
+        <p className="m-t-subhead m-secondary">{unavailable?.reason}</p>
+      </Reveal>
     </section>
   )
 }
@@ -310,9 +361,7 @@ export const RequestSheet = memo(function RequestSheet({
   )
   const [errors, setErrors] = useState<ParamTexts>({})
   const [branchError, setBranchError] = useState<string | undefined>()
-  const [failed, setFailed] = useState<string | undefined>()
-  const [busy, setBusy] = useState(false)
-  const error = useRef<HTMLParagraphElement>(null)
+  const submit = useSubmit({ pastText: true })
   const [initial, setInitial] = useState(() => startOf(target))
   const dirty = JSON.stringify([app, branch, workflow, values]) !== initial
   /** Starts the fields on the target as it is now: its app ID, branch and workflow. */
@@ -324,7 +373,7 @@ export const RequestSheet = memo(function RequestSheet({
     setValues(paramDefaults(paramsOf(target, target.workflow)))
     setErrors({})
     setBranchError(undefined)
-    setFailed(undefined)
+    submit.clear()
     setInitial(startOf(target))
   }
   // Each open starts on the target the page has then: the page may have moved
@@ -349,16 +398,14 @@ export const RequestSheet = memo(function RequestSheet({
           ? ''
           : ` as of ${absoluteTime(millis(branches.data.mapAt), Date.now())}`)
       : undefined
-  const submit = async (event: FormEvent): Promise<void> => {
+  const request = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
     const typed = typedParams(specs, values)
     setErrors(typed.errors)
     const noBranch = branch.trim() === '' ? 'Enter a branch.' : undefined
     setBranchError(noBranch)
     if (noBranch != null || Object.keys(typed.errors).length > 0) return
-    setBusy(true)
-    setFailed(undefined)
-    try {
+    await submit.run(async () => {
       const created = await client.post('/api/v2/runs', asRunCreated, {
         body: {
           project: target.project.slug,
@@ -376,12 +423,7 @@ export const RequestSheet = memo(function RequestSheet({
       })
       onClose()
       navigate(runHref(created.id))
-    } catch (reason) {
-      setFailed((reason as Error).message)
-      setTimeout(() => error.current?.focus(), 0)
-    } finally {
-      setBusy(false)
-    }
+    })
   }
   const formId = `request-run-${target.id}`
   return (
@@ -400,7 +442,7 @@ export const RequestSheet = memo(function RequestSheet({
             icon="play_arrow"
             type="submit"
             form={formId}
-            busy={busy}
+            busy={submit.busy}
           >
             Request
           </Button>
@@ -412,7 +454,7 @@ export const RequestSheet = memo(function RequestSheet({
         name="request-run"
         className="m-stack"
         noValidate
-        onSubmit={(event) => void submit(event)}
+        onSubmit={(event) => void request(event)}
       >
         <p className="m-t-callout m-secondary">
           A new run of <strong>{target.project.name}</strong>.
@@ -510,9 +552,7 @@ export const RequestSheet = memo(function RequestSheet({
             </fieldset>
           </Resize>
         </Reveal>
-        <Reveal open={failed != null}>
-          <FormError ref={error}>{failed}</FormError>
-        </Reveal>
+        <RevealedSubmitError submit={submit} />
       </form>
     </Sheet>
   )

@@ -54,6 +54,8 @@
 - fixed: Starting a browser no longer hangs for good when Mason's Chromium fails its check and then stalls in the second one. Both checks now have the launch's time limit, and the log says why a check failed.
 - fixed: An engine or hub no longer misses a change to `config.json` saved within milliseconds of the one before it, at the same length. It kept the earlier one until the file changed again.
 - fixed: On Windows, an edit of a hub's device list is saved when another program, such as a virus scanner, holds `config.json` open for a moment: the hub waits up to 2 seconds for the file. The edit used to fail with `Access is denied`.
+- fixed: On a run's page, a refused approval and a refused Request run always move focus to the error and scroll the whole of it into view. On a busy computer focus could stay on the button, and in a small window the error could end out of sight. Focus stays in another field that you have gone on to, and a click beside the fields no longer counts as one.
+- changed: On a run's page, an approval grows in when its stage starts to wait and collapses once it is decided, and so does its line for a master that cannot be reached. When you choose a stage or go back to the whole run, the stage's panel fades from one to the other while its height eases, and so does its heading when the reason beside Restart changes, as when the master is lost and comes back. What is below them used to jump.
 
 ## 2.17.0 (2026-12-30)
 

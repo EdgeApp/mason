@@ -37,6 +37,7 @@ import { useLiveState } from '../../live/LiveProvider.js'
 import { useProfile } from '../../profile/NodeProfile.js'
 import { Button, ButtonLink } from '../../ui/Button.js'
 import { EmptyState } from '../../ui/EmptyState.js'
+import { useLeaving } from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import { LogStore, type LogOpen } from '../../ui/logStore.js'
 import { PAGE_TITLE_ID } from '../../ui/PageHeader.js'
@@ -49,7 +50,7 @@ import { Timeline } from '../../ui/Timeline.js'
 import { Tooltip } from '../../ui/Tooltip.js'
 import { runName } from '../artifacts/Artifacts.js'
 import {
-  ApprovalBox,
+  ApprovalReveal,
   CancelAction,
   RequestSheet,
   runTarget,
@@ -358,8 +359,12 @@ function RunScreen({
     },
     { label: `Run ${data.number}` },
   ]
-  const waiting = run.stages.filter(
-    (entry) => entry.status === 'awaiting_approval' && entry.name !== chosen,
+  // A chosen stage's approval is the stage panel's.
+  const approvals = useLeaving(
+    run.stages.filter(
+      (entry) => entry.status === 'awaiting_approval' && entry.name !== chosen,
+    ),
+    (entry) => entry.name,
   )
   const wholeClock =
     run.started == null ? '—' : clock((run.finished ?? now) - run.started)
@@ -435,9 +440,12 @@ function RunScreen({
       <p className="m-sr" role="status" aria-live="polite">
         {announce}
       </p>
-      {waiting.map((entry) => (
-        <ApprovalBox
-          key={entry.name}
+      {approvals.map(({ key, item: entry, present, onClosed }) => (
+        <ApprovalReveal
+          key={key}
+          open={present}
+          moved={entry.name === chosen}
+          onClosed={onClosed}
           run={data}
           stage={entry.name}
           canDecide={canApprove(session, data, entry.name)}

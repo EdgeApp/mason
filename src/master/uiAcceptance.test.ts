@@ -62,6 +62,7 @@ import { sshKeyPair } from './relay/onward.js'
 import { certKey } from './relay/sshCert.js'
 import { BUDGET_PATH } from '../shared/routes.js'
 import { localOperator } from './roles.js'
+import { RunRefused } from './scheduler.js'
 
 // Replies are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2435,13 +2436,151 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  it('N4 an administrator requests a run from the run page’s sheet, follows it live to its approval, approves it, and cancels another after the confirm', async () => {
+  it('N4 an administrator requests a run from the run page’s sheet, follows it live to its approval, approves it, and cancels another after the confirm; a refusal shows its whole error with focus, and the approval’s box grows in and collapses', async () => {
     const master = c.master.master!
     const log = 'run-actions.log'
     writeFileSync(path.join(artifacts!, log), '')
     const note = (line: string): void =>
       appendFileSync(path.join(artifacts!, log), `${line}\n`)
     const b = await browser('mason-n4', c.master, '1440x900')
+    /** What went wrong with a refusal or a motion, told together at the end, or with the error that ends the case: each is looked at whatever the one before did. */
+    const wrong: string[] = []
+    const check = (looks: () => void): void => {
+      try {
+        looks()
+      } catch (error) {
+        wrong.push((error as Error).message)
+      }
+    }
+    const others: Browser[] = []
+    /** Another browser, closed at the end. */
+    const another = async (
+      name: string,
+      node: RunningNode,
+      size: string,
+    ): Promise<Browser> => {
+      const opened = await browser(name, node, size)
+      others.push(opened)
+      return opened
+    }
+    const scheduler = master.scheduler as unknown as Record<string, unknown>
+    /** The master refuses the next request or approval, in the scheduler's own words. */
+    const refuseNext = (
+      method: 'request' | 'approve',
+      sentence: string,
+    ): void => {
+      scheduler[method] = (): never => {
+        delete scheduler[method]
+        throw new RunRefused(sentence)
+      }
+    }
+    /** Focuses a control as the keyboard would leave it, without scrolling, and presses Enter. */
+    const enter = async (on: Browser, css: string): Promise<void> => {
+      await on.script(
+        `document.querySelector(${JSON.stringify(css)}).focus({ preventScroll: true })`,
+      )
+      await on.command('pressKey', { key: 'Enter' })
+    }
+    /** Waits until a refusal shows and has stopped growing and scrolling. */
+    const refusalSettled = async (
+      on: Browser,
+      scope: string,
+      sentence: string,
+    ): Promise<void> => {
+      // It has begun to grow and to scroll by then.
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      await holds(
+        on,
+        `(() => { const e = document.querySelector(${JSON.stringify(`${scope} .m-field__error[role="alert"]`)}); if (e == null || !e.textContent.includes(${JSON.stringify(sentence)})) return false; const r = e.getBoundingClientRect(); const at = [r.top, r.height, e.closest('.m-grow').getBoundingClientRect().height].join(); const was = window.masonAt; window.masonAt = at; return at === was })()`,
+        `"${sentence}" settled`,
+      )
+    }
+    /**
+     * Checks a refusal: its error has focus, and its box, with 4 px round it
+     * for the ring, lies inside what clips it and between `top` and
+     * `bottom`, page expressions of the edges of what can be seen.
+     */
+    const refusalSeen = async (
+      on: Browser,
+      what: string,
+      sentence: string,
+      top: string,
+      bottom: string,
+      ring: boolean,
+    ): Promise<void> => {
+      const seen = JSON.parse(
+        await value(
+          on,
+          `(() => { const e = document.activeElement; const r = e.getBoundingClientRect(); const c = (e.closest('.m-grow__clip') ?? e).getBoundingClientRect(); const px = (n) => Math.round(n * 10) / 10; return JSON.stringify({ focused: e.matches('.m-field__error') ? e.querySelector('span:last-child').textContent : e.tagName + ' ' + e.className, ring: e.matches(':focus-visible'), top: px(r.top), bottom: px(r.bottom), clipTop: px(c.top), clipBottom: px(c.bottom), seenTop: px(${top}), seenBottom: px(${bottom}) }) })()`,
+        ),
+      ) as Json
+      note(`  ${what}: ${JSON.stringify(seen)}`)
+      check(() => assert.equal(seen.focused, sentence, `${what}: the focus`))
+      if (ring)
+        check(() => assert(seen.ring, `${what}: the error shows no focus ring`))
+      for (const [edge, limits] of [
+        ['top', [seen.clipTop, seen.seenTop]],
+        ['bottom', [-seen.clipBottom, -seen.seenBottom]],
+      ] as const)
+        check(() => {
+          const at = edge === 'top' ? seen.top - 4 : -(seen.bottom + 4)
+          assert(
+            at >= Math.max(...limits) - 0.5,
+            `${what}: the error's ${edge} is cut off: ${JSON.stringify(seen)}`,
+          )
+        })
+    }
+    /** Reads a distance, a page expression, in every frame until `watched`. */
+    const watch = async (on: Browser, distance: string): Promise<void> => {
+      await on.script(
+        `const t0 = performance.now(); const state = { list: [], done: false }; window.masonWatch = state; const read = () => { state.list.push({ t: Math.round(performance.now() - t0), distance: Math.round((${distance}) * 10) / 10 }); if (!state.done) requestAnimationFrame(read) }; read()`,
+      )
+    }
+    /** The frames of a motion, from a few before its first change to a few after its last, kept in the frame table. */
+    const watched = async (on: Browser, title: string): Promise<number[]> => {
+      // The motion is over well within this.
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      const all = JSON.parse(
+        await value(
+          on,
+          '(window.masonWatch.done = true, JSON.stringify(window.masonWatch.list))',
+        ),
+      ) as Array<{ t: number; distance: number }>
+      const changes = all.flatMap((frame, n) =>
+        n > 0 && frame.distance !== all[n - 1]!.distance ? [n] : [],
+      )
+      const frames = all.slice(
+        Math.max(0, (changes[0] ?? 0) - 3),
+        (changes.at(-1) ?? 0) + 4,
+      )
+      appendFileSync(path.join(artifacts!, table), frameTable(title, frames))
+      return frames.map((frame) => frame.distance)
+    }
+    /** Checks that a distance grew smoothly, then shrank as smoothly to what it was. */
+    const cameAndWent = (
+      what: string,
+      came: number[],
+      went: number[],
+    ): void => {
+      check(() => movesSmoothly(came, `${what} coming`))
+      check(() => assert(came.at(-1)! > came[0]!, `${what} takes no room`))
+      check(() => movesSmoothly(went, `${what} going`))
+      check(() =>
+        assert(
+          Math.abs(went.at(-1)! - came[0]!) < 1,
+          `${what} leaves a gap: ${came[0]} → ${went.at(-1)}`,
+        ),
+      )
+    }
+    const table = 'approval-box-frames.log'
+    writeFileSync(path.join(artifacts!, table), '')
+    const BOX = '[data-approval="approve"]'
+    const PIPELINE =
+      'document.querySelector(\'section[aria-label="Pipeline"]\').getBoundingClientRect().top'
+    const PAGE_DISTANCE = `${PIPELINE} + scrollY`
+    const PANEL_DISTANCE =
+      "document.querySelector('.m-stagepanel__steps').getBoundingClientRect().top - document.querySelector('.m-stagepanel .m-kv').getBoundingClientRect().bottom"
+    const BUTTONS_DISTANCE = `${PIPELINE} - document.querySelector('${BOX} .m-btngroup').getBoundingClientRect().bottom`
     const status = (): Promise<string> =>
       value(b, "document.querySelector('[data-run-status]')?.dataset.runStatus")
     try {
@@ -2511,6 +2650,66 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'the release’s parameters',
       )
       await b.shot('request-run-sheet.png')
+      // A refused request, in a short narrow window whose sheet scrolls: the
+      // error takes focus and shows whole, with its ring after a key press.
+      const NO_RULE = 'No branch rule of fixture allows master'
+      const REQUEST = '.m-formsheet__foot .m-btn--primary'
+      const small = await another('mason-n4-small', c.master, '390x500')
+      await masterSignIn(small, 'paul', PASSWORDS.paul!)
+      await holds(small, "location.pathname !== '/sign-in'", 'signed in')
+      await small.open(`/runs/${from.id}`)
+      await openRequestSheet(small)
+      await fill(small, WORKFLOW_FIELD, 'release')
+      await holds(
+        small,
+        "document.body.textContent.includes('Parameters of release')",
+        'the release’s parameters',
+      )
+      await holds(
+        small,
+        "(() => { const body = document.querySelector('.m-formsheet__body'); return body.scrollHeight > body.clientHeight })()",
+        'a sheet that scrolls',
+      )
+      refuseNext('request', NO_RULE)
+      await recorded(
+        small,
+        'request-refused-motion.webm',
+        async () => {
+          await enter(small, REQUEST)
+          await refusalSettled(small, SHEET, NO_RULE)
+        },
+        'request-refused.png',
+      )
+      note('$ Request run at 390x500, refused')
+      const sheetSeen = [
+        "document.querySelector('.m-formsheet__head').getBoundingClientRect().bottom",
+        "document.querySelector('.m-formsheet__foot').getBoundingClientRect().top",
+      ] as const
+      await refusalSeen(small, 'Request, Enter', NO_RULE, ...sheetSeen, true)
+      // The same words again, pressed with the pointer.
+      refuseNext('request', NO_RULE)
+      await small.tap(REQUEST)
+      await c.until(
+        () => !Object.hasOwn(scheduler, 'request'),
+        10_000,
+        'the second refusal',
+      )
+      await refusalSettled(small, SHEET, NO_RULE)
+      await refusalSeen(small, 'Request, tapped', NO_RULE, ...sheetSeen, false)
+      // The approval waits until every page that shows it come is open.
+      const passStage = scheduler.passStage as (
+        job: Json,
+        stage: Json,
+        ...rest: unknown[]
+      ) => unknown
+      scheduler.passStage = (
+        job: Json,
+        stage: Json,
+        ...rest: unknown[]
+      ): unknown =>
+        job.workflow === 'release' && stage.name === 'approve'
+          ? undefined
+          : passStage.call(master.scheduler, job, stage, ...rest)
       // Marks the page: a reload would lose it, so what follows is live.
       await b.script('window.__n4 = true')
       await b.tap('.m-formsheet__foot .m-btn--primary')
@@ -2528,6 +2727,39 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       note(
         `$ Request run: master, release, channel testers\n  → /runs/${id} (Run ${job.number})`,
       )
+      const SHOWN =
+        'document.querySelector(\'.m-gbubble[data-stage="approve"]\') != null'
+      await holds(b, `${SHOWN} && window.__n4 === true`, 'the stages, live')
+      // The same run with the approval chosen: the stage panel draws its box.
+      const panel = await another('mason-n4-panel', c.master, '1440x900')
+      await masterSignIn(panel, 'paul', PASSWORDS.paul!)
+      await holds(panel, "location.pathname !== '/sign-in'", 'signed in')
+      await panel.open(`/runs/${id}?stage=approve`)
+      await holds(
+        panel,
+        `${SHOWN} && document.querySelector('.m-stagepanel__steps') != null && document.querySelector('${BOX}') == null`,
+        'the approval’s panel',
+      )
+      const boxShown = async (on: Browser): Promise<void> =>
+        await holds(
+          on,
+          `document.querySelector('${BOX}') != null`,
+          'the approval’s box',
+        )
+      let pageCame: number[] = []
+      let panelCame: number[] = []
+      await watch(panel, PANEL_DISTANCE)
+      await recorded(b, 'approval-box-in.webm', async () => {
+        await watch(b, PAGE_DISTANCE)
+        delete scheduler.passStage
+        master.scheduler.poke()
+        await Promise.all([b, panel].map(boxShown))
+        pageCame = await watched(b, 'The run page: the approval’s box comes')
+        panelCame = await watched(
+          panel,
+          'The stage panel: the approval’s box comes',
+        )
+      })
       // Followed live to its approval: the status, the bubble, the box.
       await holds(
         b,
@@ -2537,9 +2769,86 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       note(
         `  live: status ${await status()}, approve awaiting_approval, no reload`,
       )
+      // A refused approval, in the short narrow window: the page scrolls to
+      // show the error above the buttons.
+      const NOT_WAITING = 'No approval is waiting there'
+      await small.open(`/runs/${id}`)
+      await boxShown(small)
+      await small.type(`${BOX} input`, 'First release')
+      const APPROVE = `${BOX} .m-btn--primary`
+      await small.script(
+        `const button = document.querySelector('${APPROVE}'); button.focus({ preventScroll: true }); window.scrollBy({ top: button.getBoundingClientRect().bottom + 8 - document.querySelector('.m-tabbar').getBoundingClientRect().top, behavior: 'instant' })`,
+      )
+      const scrolled = Number(await value(small, 'scrollY'))
+      refuseNext('approve', NOT_WAITING)
+      await recorded(
+        small,
+        'approval-refused-motion.webm',
+        async () => {
+          await enter(small, APPROVE)
+          await refusalSettled(small, BOX, NOT_WAITING)
+        },
+        'approval-refused.png',
+      )
+      note('$ Approve at 390x500, refused')
+      const scrolledTo = Number(await value(small, 'scrollY'))
+      note(`  scrollY ${scrolled} → ${scrolledTo}`)
+      check(() =>
+        assert.notEqual(
+          scrolledTo,
+          scrolled,
+          'Approve: the page did not scroll',
+        ),
+      )
+      await refusalSeen(
+        small,
+        'Approve, Enter',
+        NOT_WAITING,
+        "document.querySelector('.m-topbar').getBoundingClientRect().bottom",
+        "document.querySelector('.m-tabbar').getBoundingClientRect().top",
+        true,
+      )
+      // The host, its link to the master down and back: the box says so
+      // under its buttons, with no reload.
+      const OFFLINE = `document.querySelector('${BOX}')?.textContent.includes('The master is unreachable') === true`
+      const h = await another('mason-n4-host', host, '1440x900')
+      await hostSignIn(h, 'paul', PASSWORDS.paul!, `/runs/${id}`)
+      await boxShown(h)
+      await h.script('window.__n4 = true')
+      let lineCame: number[] = []
+      await watch(h, BUTTONS_DISTANCE)
+      await c.drop('host', 0, async () => {
+        await holds(h, OFFLINE, 'the line for a master out of reach')
+        lineCame = await watched(h, 'The offline line comes')
+        await watch(h, BUTTONS_DISTANCE)
+      })
+      await holds(h, `!(${OFFLINE})`, 'the line gone')
+      const lineWent = await watched(h, 'The offline line goes')
+      assert.equal(await value(h, 'window.__n4'), 'true', 'no reload')
+      cameAndWent('The offline line', lineCame, lineWent)
       await b.type('[data-approval="approve"] input', 'First release')
       await b.shot('run-approve.png')
-      await b.tap('[data-approval="approve"] .m-btn--primary')
+      let pageWent: number[] = []
+      let panelWent: number[] = []
+      const boxGone = async (on: Browser): Promise<void> =>
+        await holds(
+          on,
+          `document.querySelector('${BOX}') == null`,
+          'the approval’s box gone',
+        )
+      await watch(panel, PANEL_DISTANCE)
+      await recorded(b, 'approval-box-out.webm', async () => {
+        await watch(b, PAGE_DISTANCE)
+        await b.tap('[data-approval="approve"] .m-btn--primary')
+        await Promise.all([b, panel].map(boxGone))
+        pageWent = await watched(b, 'The run page: the approval’s box goes')
+        panelWent = await watched(
+          panel,
+          'The stage panel: the approval’s box goes',
+        )
+      })
+      cameAndWent('The run page’s box', pageCame, pageWent)
+      cameAndWent('The stage panel’s box', panelCame, panelWent)
       await holds(
         b,
         "document.querySelector('[data-run-status]')?.dataset.runStatus === 'succeeded' && document.querySelector('[data-approval]') == null && window.__n4 === true",
@@ -2587,9 +2896,17 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       note(
         `$ Cancel run → confirm "Cancel run"\n  live: status ${await status()}`,
       )
+    } catch (error) {
+      if (error instanceof Error && wrong.length > 0)
+        error.message += `\nWrong before that:\n${wrong.join('\n')}`
+      throw error
     } finally {
+      for (const method of ['request', 'approve', 'passStage'])
+        delete scheduler[method]
+      for (const other of others) await other.close()
       await b.close()
     }
+    assert.deepEqual(wrong, [])
   })
 
   it('E19 the fixture’s build workflow builds BETA on develop', async () => {
@@ -2750,12 +3067,15 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
 
   /**
    * Records the browser's screen while `during` runs (the driver's CDP
-   * screencast, an MP4) and keeps it in the artifacts as a WebM.
+   * screencast, an MP4) and keeps it in the artifacts as a WebM, and its
+   * last frame as the PNG `last`: the window as it was scrolled then, where
+   * a screenshot is of the whole page.
    */
   const recorded = async (
     b: Browser,
     file: string,
     during: () => Promise<void>,
+    last?: string,
   ): Promise<void> => {
     const stem = file.replace(/\.webm$/, '')
     await b.command('startRecording', { path: `${stem}.mp4` })
@@ -2790,6 +3110,19 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       '-an',
       path.join(artifacts!, file),
     ])
+    if (last != null)
+      execFileSync('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        '-sseof',
+        '-1',
+        '-i',
+        found[0]!,
+        '-update',
+        '1',
+        path.join(artifacts!, last),
+      ])
   }
 
   /** Opens the header's Request run and waits for the modal sheet. */

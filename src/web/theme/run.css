@@ -180,6 +180,29 @@
 .m-stagepanel {
   min-width: 0;
 }
+/* The card the whole run's title has none of: its look and its inset come and
+   go with the heights in it. */
+:where(.m-stagepanel__card) {
+  border: 0 solid transparent;
+  border-radius: var(--m-radius-xl);
+}
+.m-stagepanel__card {
+  transition:
+    border-width var(--m-dur-base) var(--m-ease-gentle),
+    border-color var(--m-dur-fast) var(--m-ease-stiff),
+    background-color var(--m-dur-fast) var(--m-ease-stiff),
+    box-shadow var(--m-dur-fast) var(--m-ease-stiff);
+}
+.m-stagepanel__body {
+  transition: padding var(--m-dur-base) var(--m-ease-gentle);
+}
+/* The facts hold the gap above them, so with none there is no gap. */
+.m-resize:has(> .m-stagepanel__facts) {
+  margin-top: calc(-1 * var(--m-gap));
+}
+.m-stagepanel__facts:not(:empty) {
+  padding-top: var(--m-gap);
+}
 .m-stagepanel__head {
   align-items: flex-start;
   gap: var(--m-space-3);
@@ -188,6 +211,13 @@
 .m-stagepanel__head h2 {
   gap: var(--m-space-3);
   overflow-wrap: anywhere;
+}
+/* A stage's old steps may be far taller than what follows them: where the
+   height snaps, they fade out inside the box, not over the log below. */
+@media (prefers-reduced-motion: reduce) {
+  .m-stagepanel .m-resize--group:has(> [data-ghost]) {
+    overflow-y: clip;
+  }
 }
 .m-stagepanel__grow {
   flex: 1;
