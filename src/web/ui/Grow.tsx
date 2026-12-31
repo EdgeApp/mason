@@ -341,23 +341,98 @@ const TAIL_MS = 100
 const LAYOUT_MOTION = new Set(['height', 'grid-template-rows'])
 
 /**
+ * Every element with something inside it that is moving its height, looked
+ * for once for all the boxes the observer reports together; undefined until
+ * one of them asks.
+ */
+let aroundMotion: Set<Element> | undefined
+
+/** Notes that `target` is moving its height, for everything around it. */
+function noteMotion(around: Set<Element>, target: Element): void {
+  let element = target.parentElement
+  while (element != null && !around.has(element)) {
+    around.add(element)
+    element = element.parentElement
+  }
+}
+
+/**
  * Whether something inside `box` (not `box` itself) is moving its height now:
  * a `Reveal` growing or a nested `Resize` following its own content. Such
  * content reports a new height every frame, so `box` follows it as drawn.
  */
 function contentMoving(box: HTMLElement): boolean {
-  if (typeof box.getAnimations !== 'function') return false
-  return box.getAnimations({ subtree: true }).some((animation) => {
-    const property = (animation as Partial<CSSTransition>).transitionProperty
-    const target = (animation.effect as KeyframeEffect | null)?.target
-    return (
-      property != null &&
-      LAYOUT_MOTION.has(property) &&
-      target != null &&
-      target !== box &&
-      animation.playState === 'running'
+  if (aroundMotion == null) {
+    aroundMotion = new Set()
+    if (typeof document.getAnimations === 'function')
+      for (const animation of document.getAnimations()) {
+        const property = (animation as Partial<CSSTransition>)
+          .transitionProperty
+        if (property == null || !LAYOUT_MOTION.has(property)) continue
+        const target = (animation.effect as KeyframeEffect | null)?.target
+        if (target != null && animation.playState === 'running')
+          noteMotion(aroundMotion, target)
+      }
+  }
+  return aroundMotion.has(box)
+}
+
+/**
+ * What a `Resize` does with its content's new sizes: it takes them in, and
+ * answers how its box moves, when it does.
+ */
+type Follow = (
+  entries: readonly ResizeObserverEntry[],
+) => (() => void) | undefined
+
+/** Each `Resize` on the page, by its box. */
+const follows = new WeakMap<Element, Follow>()
+
+/** The one observer of every `Resize`'s content, while there is any. */
+let observer: ResizeObserver | undefined
+let observed = 0
+
+function onSizes(entries: readonly ResizeObserverEntry[]): void {
+  const reports = new Map<Element, ResizeObserverEntry[]>()
+  for (const entry of entries) {
+    const box = entry.target.parentElement
+    if (box == null) continue
+    const report = reports.get(box)
+    if (report == null) reports.set(box, [entry])
+    else report.push(entry)
+  }
+  const moves: Array<{ box: Element; move: () => void }> = []
+  for (const [box, report] of reports) {
+    const move = follows.get(box)?.(report)
+    if (move != null) moves.push({ box, move })
+  }
+  // The inner boxes first: one around them then finds the motion they begin.
+  if (moves.length > 1)
+    moves.sort((a, b) =>
+      (a.box.compareDocumentPosition(b.box) &
+        Node.DOCUMENT_POSITION_FOLLOWING) !==
+      0
+        ? 1
+        : -1,
     )
-  })
+  aroundMotion = undefined
+  for (const { move } of moves) move()
+  aroundMotion = undefined
+}
+
+function observe(element: Element): void {
+  observer ??= new ResizeObserver(onSizes)
+  observer.observe(element)
+  observed++
+}
+
+function unobserve(element: Element): void {
+  if (--observed > 0) {
+    observer?.unobserve(element)
+    return
+  }
+  observer?.disconnect()
+  observer = undefined
 }
 
 /** Whether a box's own size on `axis` is in transition, or to begin one; true where the browser cannot say. */
@@ -493,7 +568,6 @@ export function Resize({
   before?: RefObject<Element | null>
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
-  const observer = useRef<ResizeObserver | null>(null)
   const sizes = useRef(new Map<Element, number>())
   /** Each element's last width, for a height that follows it. */
   const widths = useRef(new WeakMap<Element, number>())
@@ -512,14 +586,65 @@ export function Resize({
     delete box.dataset.locked
   }
 
+  /** Moves the box, whose content went from one size to another. */
+  const move = (
+    box: HTMLElement,
+    {
+      before,
+      next,
+      locked,
+      rewrapped,
+    }: { before: number; next: number; locked: boolean; rewrapped: boolean },
+  ): void => {
+    delete box.dataset.locked
+    // Moving content is followed as drawn, and so is the step its motion
+    // ends on: the frame it finishes reports no motion but a last change.
+    // Only height moves a layout (`LAYOUT_MOTION`), so a width box looks
+    // for none.
+    const now = performance.now()
+    const nested = axis === 'height' && contentMoving(box)
+    const tail = followed.current != null && now - followed.current < TAIL_MS
+    followed.current = nested ? now : null
+    // A box already on its way keeps moving, to where its content now is:
+    // let go to follow it, the rest of the way would be one jump.
+    const own = box.style[axis] !== '' && !locked
+    const relaid = (rewrapped || axis === 'width') && box.style[axis] === ''
+    // A locked box (a keyed swap) was locked only with a transition.
+    if (
+      ((nested || tail) && !own) ||
+      relaid ||
+      (!locked && durationMs(getComputedStyle(box).transitionDuration) === 0)
+    ) {
+      settle()
+      return
+    }
+    // Nothing here reads a layout, so the instances the browser calls
+    // one after another force none. A keyed swap's box already holds the
+    // old size, drawn, and mid-move a running transition retargets from
+    // where it is: either way the new size is written alone. From auto,
+    // the old size is written and its style flushed (no layout), so the
+    // transition starts from it.
+    if (box.style[axis] === '') {
+      box.style[axis] = `${before}px`
+      box.dataset.resizing = ''
+      void getComputedStyle(box).transitionProperty
+    }
+    box.style[axis] = `${next}px`
+    if (axis === 'height' && aroundMotion != null) noteMotion(aroundMotion, box)
+    // Sent back to the size it is still drawn at (a name that changed and
+    // changed back at once), the box has nowhere to move: the browser drops
+    // its transition, which then never ends.
+    if (own && !isMoving(box, axis)) settle()
+  }
+
   useLayoutEffect(() => {
-    if (typeof ResizeObserver !== 'function') return undefined
-    const watching = new ResizeObserver((entries) => {
-      const box = wrapper.current
-      if (box == null) return
+    const box = wrapper.current
+    if (box == null) return undefined
+    follows.set(box, (entries) => {
       let rewrapped = false
       for (const entry of entries) {
-        if (entry.target.parentElement !== box) continue
+        // Swapped out since it was measured.
+        if (!sizes.current.has(entry.target)) continue
         sizes.current.set(entry.target, sizeOf(entry, axis))
         if (axis === 'width') continue
         const width = sizeOf(entry, 'width')
@@ -532,73 +657,33 @@ export function Resize({
         if (element.parentElement === box) next += height
       const before = total.current
       total.current = next
-      if (before == null) return
+      if (before == null) return undefined
       const locked = box.dataset.locked != null
-      if (before === next) {
-        // A swap whose new content is as tall as the old: nothing to move.
-        if (locked) settle()
-        return
-      }
-      delete box.dataset.locked
-      // Moving content is followed as drawn, and so is the step its motion
-      // ends on: the frame it finishes reports no motion but a last change.
-      // Only height moves a layout (`LAYOUT_MOTION`), so a width box looks
-      // for none.
-      const now = performance.now()
-      const nested = axis === 'height' && contentMoving(box)
-      const tail = followed.current != null && now - followed.current < TAIL_MS
-      followed.current = nested ? now : null
-      // A box already on its way keeps moving, to where its content now is:
-      // let go to follow it, the rest of the way would be one jump.
-      const own = box.style[axis] !== '' && !locked
-      const relaid = (rewrapped || axis === 'width') && box.style[axis] === ''
-      // A locked box (a keyed swap) was locked only with a transition.
-      if (
-        ((nested || tail) && !own) ||
-        relaid ||
-        (!locked && durationMs(getComputedStyle(box).transitionDuration) === 0)
-      ) {
-        settle()
-        return
-      }
-      // Nothing here reads a layout, so the instances the browser calls
-      // one after another force none. A keyed swap's box already holds the
-      // old size, drawn, and mid-move a running transition retargets from
-      // where it is: either way the new size is written alone. From auto,
-      // the old size is written and its style flushed (no layout), so the
-      // transition starts from it.
-      if (box.style[axis] === '') {
-        box.style[axis] = `${before}px`
-        box.dataset.resizing = ''
-        void getComputedStyle(box).transitionProperty
-      }
-      box.style[axis] = `${next}px`
-      // Sent back to the size it is still drawn at (a name that changed and
-      // changed back at once), the box has nowhere to move: the browser drops
-      // its transition, which then never ends.
-      if (own && !isMoving(box, axis)) settle()
+      // A swap whose new content is as tall as the old: nothing to move.
+      if (before === next) return locked ? settle : undefined
+      return (): void => move(box, { before, next, locked, rewrapped })
     })
-    observer.current = watching
+    const held = sizes.current
     return (): void => {
-      watching.disconnect()
-      observer.current = null
+      follows.delete(box)
+      for (const element of held.keys()) unobserve(element)
+      held.clear()
     }
   }, [])
 
   // The content changes from render to render: observe what is there now.
   useLayoutEffect(() => {
     const box = wrapper.current
-    const watching = observer.current
-    if (box == null || watching == null) return
+    if (box == null || typeof ResizeObserver !== 'function') return
     const picture = before?.current
     const removed: Element[] = picture == null ? [] : [picture]
     // Changed in place, it is observed anew: it reports its size, changed or not.
     for (const element of [...sizes.current.keys()])
       if (picture != null && element.parentElement === box) {
-        watching.unobserve(element)
+        unobserve(element)
         sizes.current.delete(element)
       } else if (element.parentElement !== box) {
-        watching.unobserve(element)
+        unobserve(element)
         sizes.current.delete(element)
         removed.push(element)
       }
@@ -606,7 +691,7 @@ export function Resize({
     for (const element of box.children)
       if (!sizes.current.has(element) && !isGhost(element)) {
         sizes.current.set(element, 0)
-        watching.observe(element)
+        observe(element)
         swapped = true
       }
     if (!swapped || total.current == null) return

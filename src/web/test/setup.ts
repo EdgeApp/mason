@@ -116,15 +116,26 @@ export class FakeResizeObserver {
   }
   /** Reports `target` at `height` (and `width`) px to this observer, if it watches it. */
   trigger(target: Element, height = 0, width = 0): void {
-    if (!this.targets.has(target)) return
-    const entry = {
-      target,
-      contentRect: { height, width, x: 0, y: 0, top: 0, left: 0 },
-      borderBoxSize: [{ blockSize: height, inlineSize: width }],
-      contentBoxSize: [{ blockSize: height, inlineSize: width }],
-      devicePixelContentBoxSize: [],
-    } as unknown as ResizeObserverEntry
-    this.callback([entry], this as unknown as ResizeObserver)
+    this.report([{ target, height, width }])
+  }
+  /** Reports those of these it watches in one call, as a browser does a frame's. */
+  report(
+    sizes: ReadonlyArray<{ target: Element; height: number; width?: number }>,
+  ): void {
+    const entries = sizes
+      .filter(({ target }) => this.targets.has(target))
+      .map(
+        ({ target, height, width = 0 }) =>
+          ({
+            target,
+            contentRect: { height, width, x: 0, y: 0, top: 0, left: 0 },
+            borderBoxSize: [{ blockSize: height, inlineSize: width }],
+            contentBoxSize: [{ blockSize: height, inlineSize: width }],
+            devicePixelContentBoxSize: [],
+          }) as unknown as ResizeObserverEntry,
+      )
+    if (entries.length > 0)
+      this.callback(entries, this as unknown as ResizeObserver)
   }
 }
 
