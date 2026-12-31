@@ -1632,6 +1632,19 @@ describe('Resize', () => {
     rerender(<Resize />)
   })
 
+  it('marks a box from its first swap on, not as it is first drawn', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key} />
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    act(() => triggerResize(document.querySelector('.a')!, 80))
+    assert.equal(box().hasAttribute('data-swapped'), false)
+    rerender(draw('b'))
+    assert.equal(box().hasAttribute('data-swapped'), true)
+  })
+
   it('lets go of a swap whose new content is as tall as the old', () => {
     const draw = (key: string): JSX.Element => (
       <Resize>

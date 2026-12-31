@@ -1072,10 +1072,19 @@ describe('The Devices tab’s table and cards', () => {
       )
   })
 
-  it('eases the width of a VM’s or a node’s value only where something follows it, and of its state', () => {
+  it('fades a value of an app ID’s row or a run’s chip in only as it replaces another', () => {
+    const drawn =
+      ':is(.m-approw, .m-runchips) .m-resize:not([data-swapped]) > :is(.m-arrive, .m-swap)'
+    assert.equal(declared(drawn, 'animation'), 'none')
+    assert.match(value('.m-arrive', 'animation') ?? '', /^m-fade-in /)
+  })
+
+  it('eases the width of a VM’s or a node’s value, a stage’s time or a build’s age only where something follows it, and of a state', () => {
     for (const last of [
       '[data-vm] .m-resize--width:last-child:not(.m-testdevices__state)',
       '.m-nodes__monitor .m-resize--width:last-child',
+      '.m-queue__entry > .m-t-subhead > .m-resize--width:last-child',
+      '.m-builds__age > .m-resize--width:last-child',
     ])
       assert.equal(value(last, 'transition'), 'none', last)
     assert.match(value('.m-resize--width', 'transition') ?? '', /^width /)

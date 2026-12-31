@@ -841,7 +841,7 @@ const BuildsPanel = memo(function BuildsPanel({
               <span className="m-row m-t-subhead m-secondary">
                 <PlatformChip platform={build.platform} />
                 <span className="m-t-mono-sm">{build.branch}</span>
-                <span>
+                <span className="m-builds__age">
                   · {bytes(build.size)} ·{' '}
                   <Shifting value={relativeTime(build.at, now)} />
                 </span>
