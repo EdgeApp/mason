@@ -9,6 +9,7 @@ import type { TestMachineMonitor } from '../../../../shared/api/testMachines.js'
 import { bitRate, percent } from '../../../../shared/format.js'
 import { cx } from '../../../ui/cx.js'
 import { Resize, Reveal } from '../../../ui/Grow.js'
+import { LoadStroke } from '../../../ui/LoadGraph.js'
 import { Shifting } from './parts.js'
 
 /** A reading's figures, all text, so what shows them renders again only when they change; each is absent while there is none. */
@@ -190,18 +191,28 @@ export const Memory = ({ figures }: { figures: Figures }): JSX.Element => (
   />
 )
 
-/** What comes in, over what goes out. */
-export const Network = ({ figures }: { figures: Figures }): JSX.Element => (
+/** What comes in, over what goes out; `strokes` puts each one's line on the load graph beside it. */
+export const Network = ({
+  figures,
+  strokes = false,
+}: {
+  figures: Figures
+  strokes?: boolean
+}): JSX.Element => (
   <Lines
     first={
-      <Figure
-        value={figures.received && `↓ ${figures.received}`}
-        name={`Receives ${figures.received}`}
-        error={figures.error}
-      />
+      <>
+        {strokes && <LoadStroke line="received" />}
+        <Figure
+          value={figures.received && `↓ ${figures.received}`}
+          name={`Receives ${figures.received}`}
+          error={figures.error}
+        />
+      </>
     }
     second={
       <Second shown={figures.sent != null}>
+        {strokes && <LoadStroke line="sent" />}
         <Figure value={`↑ ${figures.sent}`} name={`Sends ${figures.sent}`} />
       </Second>
     }
