@@ -109,6 +109,7 @@ import type {
 import { ProxmoxHost } from '../vmhost/proxmox.js'
 import { LINUX_IDENTITY_RESET } from '../vmhost/identity.js'
 import { vmHostMethods, type AnyVmHost } from './vmhost.js'
+import { endLeftGits } from '../stoppableGit.js'
 import { checkout } from './checkout.js'
 import { localImports } from '../pipeline/localImports.js'
 import { duration } from '../shared/format.js'
@@ -386,12 +387,16 @@ export class WorkerRuntime {
   readonly bridge: GitBridge
   private readonly controllers = new Map<string, AbortController>()
   /**
-   * The tools each stage's requests run in the worker itself (the Apple
-   * steps' `xcodebuild`), by run key: the stage's end aborts them and waits.
+   * What each stage's requests run in the worker itself (the Apple steps'
+   * `xcodebuild`, the git of `ctx.checkout`), by run key: the stage's end aborts them and waits.
    */
   private readonly tools = new Map<
     string,
-    { controller: AbortController; running: Set<Promise<unknown>> }
+    {
+      controller: AbortController
+      running: Set<Promise<unknown>>
+      since: number
+    }
   >()
   /** Stashes being fetched, by their file: one transfer however many stages ask. */
   private readonly downloads = new Map<string, Promise<void>>()
@@ -463,6 +468,8 @@ export class WorkerRuntime {
         reason: 'The worker restarted while this ran',
       } satisfies RunReport)
     this.journal.prune()
+    // No git of a dead worker writes to a checkout beside this one's.
+    await endLeftGits(this.path('git'))
     // Nothing runs yet: every stage directory is a dead stage's.
     await this.sweepStageDirs()
     this.trustMaster()
@@ -1377,6 +1384,7 @@ export class WorkerRuntime {
           mode:
             assignment.kind === 'setup' ? 'clean' : assignment.workspace.mode,
           bridge: this.bridge,
+          records: this.path('git'),
           ticket,
           log: say,
           signal: preparing,
@@ -1747,6 +1755,7 @@ export class WorkerRuntime {
       lfs: false,
       mode: 'clean',
       bridge: this.bridge,
+      records: this.path('git'),
       ticket,
       log: say,
       signal,
@@ -1766,6 +1775,8 @@ export class WorkerRuntime {
         ? 'Masonfile.ts'
         : 'Masonfile.js')
     const privateDir = this.stageDir(assignment.key)
+    // Now, for `since`: what the stage starts comes after.
+    this.stageTools(assignment.key)
     const result = await runStage({
       snapshot: {
         masonfile: inside(source, relativePath(entry)),
@@ -2049,6 +2060,8 @@ export class WorkerRuntime {
           string,
           { repository: string; ref?: string; path: string },
         ]
+        // Asked for before anything is awaited: the stage may have ended by then.
+        const tools = this.stageTools(assignment.key)
         const { commit } = await this.request<{ commit: string }>(
           'git.prepare',
           {
@@ -2057,7 +2070,8 @@ export class WorkerRuntime {
             ...(options.ref == null ? {} : { ref: options.ref }),
           },
         )
-        await checkout({
+        tools.controller.signal.throwIfAborted()
+        const running = checkout({
           dir: inside(dir, relativePath(options.path)),
           repository: options.repository,
           commit,
@@ -2066,9 +2080,19 @@ export class WorkerRuntime {
           lfs: false,
           mode: 'clean',
           bridge: this.bridge,
+          records: this.path('git'),
           ticket,
           log: say,
+          signal: tools.controller.signal,
+          // The stage's own processes may use the directory too.
+          since: tools.since,
         })
+        tools.running.add(running)
+        try {
+          await running
+        } finally {
+          tools.running.delete(running)
+        }
         return null
       }
       case 'git.tag': {
@@ -2235,11 +2259,7 @@ export class WorkerRuntime {
   private appleExec(assignment: StageAssignment): Exec {
     const exec = this.options.appleExec ?? spawnExec
     return async (file, args, options) => {
-      let tools = this.tools.get(assignment.key)
-      if (tools == null) {
-        tools = { controller: new AbortController(), running: new Set() }
-        this.tools.set(assignment.key, tools)
-      }
+      const tools = this.stageTools(assignment.key)
       const running = exec(file, args, {
         ...options,
         env: { ...this.stageEnvironment(assignment), ...options.env },
@@ -2252,6 +2272,24 @@ export class WorkerRuntime {
         tools.running.delete(running)
       }
     }
+  }
+
+  /** What a stage's requests run in the worker itself, which its end stops. */
+  private stageTools(key: string): {
+    controller: AbortController
+    running: Set<Promise<unknown>>
+    since: number
+  } {
+    let tools = this.tools.get(key)
+    if (tools == null) {
+      tools = {
+        controller: new AbortController(),
+        running: new Set(),
+        since: Date.now(),
+      }
+      this.tools.set(key, tools)
+    }
+    return tools
   }
 
   /**

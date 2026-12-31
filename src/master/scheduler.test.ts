@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import {
+  type ChildProcess,
+  execFileSync,
+  spawn,
+  spawnSync,
+} from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -1928,6 +1933,163 @@ export async function shallow(ctx: Stage) {
       assert.equal(checkoutEnvironment().SSH_AUTH_SOCK, undefined)
     } finally {
       server.close()
+    }
+  })
+
+  it('U7.15 fetches a damaged checkout afresh in the same run', async () => {
+    const repo = c.repo('fixtures/damaged')
+    const masonfile = `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('build', { on: 'linux', workspace: 'reuse', run: build })
+}
+export async function build(ctx: Stage) {
+  const before = (await ctx.fs.glob('installed.txt')).length
+  await ctx.fs.write('installed.txt', 'by an earlier run')
+  return { before, text: await ctx.fs.read('a.txt') }
+}
+`
+    await project('damaged', { 'Masonfile.ts': masonfile, 'a.txt': 'one' })
+    const first = await finished(c, await request('damaged'))
+    assert.equal(first.status, 'succeeded')
+    // As a power cut leaves them: every loose object and the ref empty.
+    const checkouts = path.join(c.workers.get('alpha')!.dir, 'checkouts')
+    const damaged = readdirSync(checkouts)
+      .map((slot) => path.join(checkouts, slot, 'damaged', '.git'))
+      .filter((dir) => existsSync(dir))
+    assert.equal(damaged.length, 2, 'the setup checkout and the stage checkout')
+    for (const dir of damaged) {
+      const objects = path.join(dir, 'objects')
+      const files = readdirSync(objects)
+        .filter((name) => name.length === 2)
+        .flatMap((name) =>
+          readdirSync(path.join(objects, name)).map((rest) =>
+            path.join(objects, name, rest),
+          ),
+        )
+      assert(files.length > 2)
+      for (const file of [...files, path.join(dir, 'refs/mason/checkout')]) {
+        chmodSync(file, 0o600)
+        writeFileSync(file, '')
+      }
+    }
+    repo.commit({ 'a.txt': 'two' })
+    const second = await finished(c, await request('damaged'))
+    const scheduler = c.master.master!.scheduler
+    assert.equal(second.status, 'succeeded', scheduler.logs(second.id)!)
+    assert.deepEqual(stage(second, 'build').output, { before: 1, text: 'two' })
+    assert.equal(
+      scheduler
+        .logs(second.id)!
+        .split(/The checkout is damaged \(\d+ files are empty, /).length - 1,
+      2,
+      'setup and the stage each say so once',
+    )
+    const third = await finished(c, await request('damaged'))
+    assert.equal(third.status, 'succeeded')
+    assert.doesNotMatch(scheduler.logs(third.id)!, /damage/)
+  })
+
+  it('U7.15 a checkout ends with its stage, cancelled or out of time, and looks for no damage then', async () => {
+    const other = c.repo('fixtures/slow')
+    other.commit({ 'a.txt': 'one' })
+    await project(
+      'slowly',
+      {
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('build', { params: { how: { type: 'string', default: '' } } }, () => {})
+  if (m.params.how === 'own') m.stage('fetch', { on: 'linux', timeout: '3s', run: nothing })
+  else m.stage('fetch', { on: 'linux', checkout: false, timeout: m.params.how === 'late' ? '4s' : '1h', run: fetch })
+}
+export async function nothing(ctx: Stage) {}
+export async function fetch(ctx: Stage) {
+  console.log('fetching the other repository')
+  await ctx.checkout({ repository: '${other.url}', path: 'other' })
+}
+`,
+      },
+      { repositories: [other.url] },
+    )
+    const mirrors = c.master.master!.mirrors
+    const original = mirrors.uploadPack.bind(mirrors)
+    const stalled: ChildProcess[] = []
+    try {
+      for (const how of ['cancel', 'late', 'own']) {
+        // The stage's fetch gets no answer. Setup's own is served, and is
+        // none at all once its checkout has the commit.
+        mirrors.uploadPack = (
+          ...args: Parameters<typeof original>
+        ): ChildProcess => {
+          if (how !== 'own' && args[1] !== other.url) return original(...args)
+          const child = spawn('sh', ['-c', 'cat > /dev/null'], {
+            stdio: 'pipe',
+          })
+          stalled.push(child)
+          return child
+        }
+        const count = stalled.length
+        const id = await request('slowly', { params: { how } })
+        await c.until(() => stalled.length > count, 30000, `${how}: the fetch`)
+        if (how === 'cancel') c.master.master!.scheduler.cancel(id)
+        const run = await finished(c, id)
+        assert.equal(
+          stage(run, 'fetch').status,
+          how === 'cancel' ? 'cancelled' : 'timed_out',
+        )
+        const child = stalled.at(-1)!
+        await c.until(
+          () => child.exitCode != null || child.signalCode != null,
+          10000,
+          `${how}: the fetch ends with its stage`,
+        )
+        assert.equal(stalled.length, count + 1, `${how}: nothing fetched again`)
+        assert.doesNotMatch(
+          c.master.master!.scheduler.logs(id)!,
+          /Looking for damage/,
+        )
+      }
+      // The master's answer comes only after the stage has ended.
+      let fetches = 0
+      mirrors.uploadPack = (
+        ...args: Parameters<typeof original>
+      ): ChildProcess => {
+        if (args[1] === other.url) fetches++
+        return original(...args)
+      }
+      const ensure = mirrors.ensure.bind(mirrors)
+      let id = ''
+      let answer = (): void => undefined
+      const asked = new Promise<void>((resolve) => {
+        mirrors.ensure = async (
+          ...args: Parameters<typeof ensure>
+        ): ReturnType<typeof ensure> => {
+          // The master fetches every listed repository before setup, too.
+          if (args[1] === other.url && stageRow(id, 'fetch') != null) {
+            resolve()
+            await new Promise<void>((go) => (answer = go))
+          }
+          return await ensure(...args)
+        }
+      })
+      try {
+        id = await request('slowly', { params: { how: 'asking' } })
+        await asked
+        c.master.master!.scheduler.cancel(id)
+        const run = await finished(c, id)
+        assert.equal(run.status, 'cancelled')
+        answer()
+        await sleep(1000)
+        assert.equal(fetches, 0, 'nothing is fetched')
+      } finally {
+        mirrors.ensure = ensure
+      }
+    } finally {
+      mirrors.uploadPack = original
+      for (const child of stalled) child.kill('SIGKILL')
     }
   })
 

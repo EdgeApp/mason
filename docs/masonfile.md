@@ -645,6 +645,11 @@ from the master:
   to its own stream, for submodule repositories the project lists. LFS objects
   come through a git-lfs custom transfer agent that asks the master for each
   object.
+- When git refuses a checkout and its own state in the workspace is damaged, as a
+  power cut can leave it, the log says so and that `.git` is fetched afresh from
+  the master, once, in the same run; a submodule's likewise. Untracked files
+  stay in mode `reuse`. An unknown commit, a full disk, a cancelled stage or a
+  master that does not answer never cost a checkout its `.git`.
 - `ctx.checkout({ repository, ref, path })` fetches an additional repository
   the project lists, the same way.
 - Because the checkout finishes before the stage starts, a stage never needs

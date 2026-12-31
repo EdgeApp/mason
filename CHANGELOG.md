@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- fixed: A checkout whose git state is damaged on a node, as an unclean power-off can leave it, no longer fails every build there until a person deletes it. The run's log says what is damaged, that `.git` is fetched afresh from the master, once, in the same run, and the run goes on; a submodule's git directory likewise. Untracked files stay in mode `reuse`. Nothing else costs a checkout its `.git`: not an unknown commit, a full disk, a cancelled stage or a master that does not answer.
+- fixed: A checkout goes on after the lock files that a killed git left, and in a workspace without an `origin`. Both failed every later build there.
+- fixed: A stage that ends stops the git of its checkout and all that git started, such as a repack, before its slot is free; a `ctx.checkout` still under way ends with its stage.
+- changed: git repacks a checkout at the end of a checkout, about once in 50, not in the background after it. A pack over 256 MB is left as it is.
+
 ## 2.19.0 (2026-12-31)
 
 - changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
