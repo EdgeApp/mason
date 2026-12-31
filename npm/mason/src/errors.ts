@@ -32,6 +32,8 @@ export const EXIT_CODES: Record<ErrorCode, number> = {
   LEASE_EXPIRED: 5,
   LEASE_NOT_STARTED: 5,
   FORWARD_LIMIT: 5,
+  // The master ended the request's holder session.
+  HOLDER_ENDED: 5,
   INTERRUPTED: 130,
 }
 
@@ -57,6 +59,8 @@ export const HTTP_STATUS: Record<ErrorCode, number> = {
   LEASE_EXPIRED: 409,
   LEASE_NOT_STARTED: 409,
   FORWARD_LIMIT: 409,
+  // The master ended the request's holder session.
+  HOLDER_ENDED: 410,
   DEVICE_NOT_FOUND: 404,
   DEVICE_NOT_ATTACHED: 404,
   INTERRUPTED: 499,
@@ -77,8 +81,12 @@ export function codeFromHeaders(
   headers: Record<string, string | string[] | undefined>,
 ): ErrorCode | undefined {
   const v = headers[ERROR_CODE_HEADER.toLowerCase()]
-  const code = Array.isArray(v) ? v[0] : v
-  return code !== undefined &&
+  return knownCode(Array.isArray(v) ? v[0] : v)
+}
+
+/** `code` when it is one this library knows. */
+function knownCode(code: unknown): ErrorCode | undefined {
+  return typeof code === 'string' &&
     Object.prototype.hasOwnProperty.call(EXIT_CODES, code)
     ? (code as ErrorCode)
     : undefined
@@ -193,11 +201,12 @@ export class MasonError extends Error {
 
   /**
    * Decode a failure the master answered: its own `{error: "<message>"}`,
-   * whose code follows the status and whose other fields are the details, or a coded envelope
-   * (`{error: {code, message}}`), which keeps its code, message and details.
-   * `httpStatus` is the status answered, so a 401 stays 401. Below 400 the
-   * body is no refusal and is never quoted: it can be a build's bytes, or
-   * name the URL a redirect leads to.
+   * whose code is its `code` field when this library knows that, else
+   * follows the status, and whose other fields are the details; or a coded
+   * envelope (`{error: {code, message}}`), which keeps its code, message and
+   * details. `httpStatus` is the status answered, so a 401 stays 401. Below
+   * 400 the body is no refusal and is never quoted: it can be a build's
+   * bytes, or name the URL a redirect leads to.
    */
   static fromMaster(
     status: number,
@@ -226,6 +235,7 @@ export class MasonError extends Error {
     const decoded: ErrorBody = {
       code:
         headerCode ??
+        knownCode(others.code) ??
         (unavailable ? 'DAEMON_UNAVAILABLE' : codeFromStatus(status)),
       message: named ? (error as string) : statusMessage(status, body),
     }

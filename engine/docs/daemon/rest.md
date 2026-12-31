@@ -208,6 +208,7 @@ attaches are retried the same way.
 | `CAPABILITY_UNAVAILABLE` | 501 | 2 | Mason's engine: the device, or its node, cannot do what the lease or request requires: "<device> cannot forward ports: cloud device", "<device>'s node runs a Mason without port forwarding", "<device> cannot forward ports: no known address", "<device> cannot forward to localabstract: iOS simulator", "nothing in <simulator> listens on port 8080", "<device>'s node runs a Mason without forwarding toward the device", or a [forward route](#forwards-masons-engine) under a lease not granted with `require: ["portForward"]` |
 | `FORWARD_LIMIT` | 409 | 5 | Mason's engine: the lease already holds 6 forwards on the device ("<device> already has 6 forwards on this lease") |
 | `NO_FORWARD_PORT` | 503 | 3 | Mason's engine: the node's `--forward-ports` range has no free port |
+| `HOLDER_ENDED` | 410 | 5 | Mason's engine: a lease asked for under a [holder session](cli.md#an-agents-holder-session-mason-session) that has ended (`details.holderId`); start a new one |
 
 ### A call the daemon does not have
 
@@ -400,7 +401,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | `portForwardReason` | Mason's engine, when `portForward` is false: `cloud device`, `TV`, `computer device` or `no known address`; omitted otherwise |
 | `forwardTargets` | Mason's engine: the kinds of target a [forward toward the device](#forwards-masons-engine) may name: `["tcp", "localabstract"]` on Android, `["tcp"]` on an iPhone, iPad or iOS simulator, `["devtools"]` on a browser. It depends on the kind of device alone, so a phone with no known address lists them beside `portForward` false. Omitted when there are none |
 | `forwardTargetsReason` | Mason's engine, when `forwardTargets` is omitted: `cloud device`, `TV` or `computer device` |
-| `available` | hub only: `true` for a ready device that is neither leased nor attached (here or by another daemon), nor still being released after its lease ended |
+| `available` | hub only: `true` for a ready device that is neither leased nor attached (for a lease here, or by another daemon; a session no lease owns is detached by the next grant), nor still being released after its lease ended |
 | `maxSec` | hub only: the longest lease window the device takes (`--lease-max`; default 28800, 8 hours) |
 | `available` | on a plain daemon: `true` for a ready device that is attached by no daemon (an AVD that is not running is never available) |
 | `machine` | the machine the device is attached to: its host name (`os.Hostname()`). For a cloud device, the machine whose daemon or hub holds its session |
@@ -758,7 +759,7 @@ same.
   `GET /v1/catalog` by `hub` in the body or query (or a qualified `name`).
 - **Mesh-wide lists.** `GET /v1/devices`, `GET /v1/leases` and
   `GET /v1/events` without `device` include every linked hub (each asked
-  within 3 s, answers cached 2 s); `unreachable: [{hub, error}]` names a hub
+  within 3 s, answers cached 2 s, but never those of `GET /v1/leases?mine=1`); `unreachable: [{hub, error}]` names a hub
   that did not answer or whose link is down. `?scope=local` limits a list
   to this hub. The merged event stream adds a hub as it links and
   resubscribes one that restarts; it carries no `id:` lines, and `after` or
@@ -967,6 +968,24 @@ and `state`), or one (`{lease}`); a lease that has ended is
 shared devices' leases: another device's lease
 is `LEASE_EXPIRED` to it here, on renew and on `DELETE`, and is left as it
 is.
+
+Each lease shows its `holder` and, when it was taken under a holder session
+(`X-Mason-Holder`, on Mason's engine), its `holderId`. Such a lease belongs
+to that session: a request of the same key under another session, or under
+none, that uses, renews or releases it is `FORBIDDEN` (403) with
+`details.holderId`. A lease taken under no session is every caller's of its
+key. A reservation, and the lease it starts, never has a `holderId`, so any
+holder of the key can claim it. `testDevices.manage` still releases any
+lease.
+
+| Query | |
+|---|---|
+| `mine=1` | only the caller's own leases, and `"mine": true` in the answer; a hub that predates the filter answers without it and with every lease. For a principal: the leases it holds under exactly its own holder session, or under none when it sends none. For any other caller: those whose holder is `holder`, or how the hub names the caller when it gave none. A principal's own lease is listed also when its device is shared no more |
+| `device` | with `mine=1`, only that device's lease; the id with or without `@<hub>`. An id of another hub asks that hub alone |
+| `holder` | with `mine=1`, the holder text a caller that is no principal took its leases with |
+
+Through the mesh each hub filters its own leases, and a `mine=1` answer is
+never cached.
 
 A restored active grant exposes `awaitingAttach: true` to its holder until a
 successful attach. On an emulator grant the holder lookup returns the AVD’s

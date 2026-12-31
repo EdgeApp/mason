@@ -74,6 +74,11 @@ type Deps struct {
 	// it. A hub that prepares devices (Config.PrepareDevices) never
 	// prepares a mock: it lists these. nil means no mocks.
 	MockProps func(id string) (MockProps, bool)
+	// Serving, when set, runs once the daemon's listeners serve and before
+	// the daemon reports itself ready. A test build of the state a hub
+	// starts in uses it (MAESTRO_D_TEST_STALE_ATTACH, pkg/cli); nil does
+	// nothing.
+	Serving func(ctx context.Context, s *Server)
 	// KeptCapture reports whether a screen capture is kept running between
 	// attaches for the iPhone udid: re-enumerating its USB would end it,
 	// and losing it can drop the Mac's other iPhones off usbmux, so a hub

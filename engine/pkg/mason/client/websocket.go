@@ -30,21 +30,19 @@ func (e *UpgradeRefused) Error() string {
 }
 
 // DialWebSocket opens a WebSocket to path on origin, trusted as New trusts
-// it (the pin, else system trust), with the key's bearer, the CLI's version
-// and its User-Agent, and answers it as a net.Conn of binary frames. ctx
-// bounds the handshake only. A refused upgrade is an *UpgradeRefused; a
-// connection or pin failure names the origin.
+// it (the pin, else system trust), with the headers of every other request
+// (setHeaders), and answers it as a net.Conn of binary frames. ctx bounds
+// the handshake only. A refused upgrade is an *UpgradeRefused; a connection
+// or pin failure names the origin.
 func DialWebSocket(ctx context.Context, origin, pin, key, version, path string) (net.Conn, error) {
 	c, err := New(origin, pin, key, version)
 	if err != nil {
 		return nil, err
 	}
 	header := http.Header{}
-	if key != "" {
-		header.Set("Authorization", "Bearer "+key)
+	if err := c.setHeaders(header); err != nil {
+		return nil, err
 	}
-	header.Set(VersionHeader, version)
-	header.Set("User-Agent", c.UserAgent())
 	hc := &http.Client{Transport: c.http.Transport, CheckRedirect: httporigin.SameOnly(c.origin)}
 	ws, res, err := websocket.Dial(ctx, c.origin+path, &websocket.DialOptions{HTTPClient: hc, HTTPHeader: header})
 	if err != nil {

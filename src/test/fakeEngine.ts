@@ -36,8 +36,8 @@ import { fileURLToPath } from 'node:url'
  * the real engine does, and records every request it gets in
  * `<home>/fake-engine-requests.jsonl`. It answers `GET /v1/devices` with
  * `mock-1` and `mock-2`, `POST /v1/leases` with a lease held by the
- * principal and labelled with the body's `holder`, `GET /v1/events` with one
- * event and then holds it open (`sendFakeFrontEvent` sends more;
+ * principal (with its `hid` as `holderId`) and labelled with the body's
+ * `holder`, `GET /v1/events` with one event and then holds it open (`sendFakeFrontEvent` sends more;
  * `setFakeFrontLeases` makes it list, grant and end leases), and
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
  * holds it open (a request that closes early is recorded). It takes a
@@ -53,7 +53,8 @@ import { fileURLToPath } from 'node:url'
  * /v1/cloud/devicefarm/budget` (recorded, failing while
  * `failCloudRoutes` says so), `GET /v1/events` (the scripted events,
  * numbered and resumable with `scope=local`, as the engine's router serves
- * them), the cloud catalog and the sessions listing. It records every
+ * them), the cloud catalog and the sessions listing. It takes `POST
+ * /v1/holders/ended` (recorded: `fakeEndedHolders`). It records every
  * request but `/v1/status` in `<home>/fake-engine-admin.jsonl`.
  *
  * The admin socket answers `GET /v1/audit` as the engine does, typed
@@ -341,6 +342,13 @@ export function setFakeBrowsers(
   else writeFileSync(file, JSON.stringify(state))
 }
 
+/** The holder sessions a fake engine was told have ended (`POST /v1/holders/ended`), in order. */
+export function fakeEndedHolders(
+  home: string,
+): Array<{ holder: string; holderIds: string[] }> {
+  return jsonLines(path.join(home, 'fake-engine-ended-holders.jsonl'))
+}
+
 /** The leases ended on a fake engine's admin socket (`DELETE /v1/leases/<id>`), in order. */
 export function fakeEndedLeases(home: string): string[] {
   const file = path.join(home, 'fake-engine-ended.jsonl')
@@ -527,6 +535,9 @@ function frontHandler(
           id: 'lease-1',
           holder: String(checked.principal.sub),
           ...(typeof label === 'string' && label !== '' ? { label } : {}),
+          ...(checked.principal.hid == null
+            ? {}
+            : { holderId: checked.principal.hid }),
         })
       } else if (req.method === 'GET' && route === '/v1/events') {
         // What is sent from now on (`sendFakeFrontEvent`).
@@ -1414,6 +1425,18 @@ async function serve(argv: string[]): Promise<void> {
                 }),
           }),
         )
+        return
+      }
+      if (req.method === 'POST' && req.url === '/v1/holders/ended') {
+        void readJson(req).then((body) => {
+          appendFileSync(
+            path.join(home, 'fake-engine-ended-holders.jsonl'),
+            JSON.stringify(body) + '\n',
+          )
+          res
+            .writeHead(200, { 'Content-Type': 'application/json' })
+            .end(JSON.stringify({ ok: true }))
+        })
         return
       }
       if (req.method === 'DELETE' && req.url?.startsWith('/v1/leases/')) {

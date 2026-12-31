@@ -15,6 +15,7 @@ import { parseRange } from './machines/versions.js'
 import { allow, can } from './permissions.js'
 import { requesterName } from './requesters.js'
 import { NO_TESTER_POOL } from './machines/providers.js'
+import { HolderGone } from './holders.js'
 import { MachineRefusal } from './machines/machines.js'
 import { BackupFailed } from './backup.js'
 import { sshCertHoursOf } from './hostSettings.js'
@@ -26,6 +27,7 @@ import {
   POOLS_FULL_RETRY_SECONDS,
   TEST_MACHINE_SPEND_BY,
 } from '../shared/api/testMachines.js'
+import { HOLDER_HEADER } from '../shared/api/holders.js'
 import type {
   TestMachine,
   TestMachineCpuClass,
@@ -222,13 +224,19 @@ export function testMachinesApi(master: Master): Router {
     express.json({ limit: '8mb' }),
     json(async (req, res): Promise<TestMachine | undefined> => {
       try {
+        // `holderHeaderGate` has refused a malformed one.
         const machine = await master.testMachines.create(
           actorOf(res),
           req.body as unknown,
+          req.get(HOLDER_HEADER),
         )
         res.status(201)
         return machine
       } catch (error) {
+        if (error instanceof HolderGone) {
+          res.status(410).json({ error: error.message, code: error.code })
+          return undefined
+        }
         if (!(error instanceof MachineRefusal)) throw error
         // Mason keeps no queue: a full pool's client asks again.
         if (error.code === POOLS_FULL)

@@ -16,6 +16,7 @@ import (
 	engine "github.com/devicelab-dev/maestro-runner/pkg/cli"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/cmds"
 )
 
@@ -253,6 +254,19 @@ func exitCode(err error, stderr io.Writer) int {
 	if errors.As(err, &ce) {
 		fmt.Fprintf(stderr, "Error: %s\n", ce.Msg)
 		return 2
+	}
+	// A malformed MASON_HOLDER, which every request is refused for.
+	var de *daemon.Error
+	if errors.As(err, &de) && de.Code == daemon.CodeUsage {
+		fmt.Fprintf(stderr, "Error: %s\n", de.Message)
+		return 2
+	}
+	// The master's word that the session it was asked under has ended exits
+	// as the engine's does for a lease.
+	var se *client.StatusError
+	if errors.As(err, &se) && se.Code == string(daemon.CodeHolderEnded) {
+		fmt.Fprintf(stderr, "Error: %v (%s)\n", err, se.Code)
+		return daemon.CodeHolderEnded.ExitCode()
 	}
 	var ec cli.ExitCoder
 	if errors.As(err, &ec) {

@@ -68,7 +68,7 @@ func (s *Server) configRow(cfg *netshape.Config, id string, devices []daemon.Dev
 	}
 	row.Reservations = s.leases.reservations(d.ID)
 	if l, ok := s.leases.liveFor(s.leases.deviceKey(d)); ok {
-		row.Lease = &daemon.DeviceLease{Holder: l.Holder, Label: l.Label, Description: l.Description, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt}
+		row.Lease = &daemon.DeviceLease{Holder: l.Holder, HolderID: l.HolderID, Label: l.Label, Description: l.Description, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt}
 	}
 	return row
 }

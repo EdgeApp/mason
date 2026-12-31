@@ -121,6 +121,8 @@ export type ErrorCode =
   | 'UNSUPPORTED'
   /** Only the JavaScript client raises it: a download received nothing for its `stallMs`. */
   | 'DOWNLOAD_STALLED'
+  /** The master ended the holder session the request was made under. */
+  | 'HOLDER_ENDED'
 
 export interface ErrorBody {
   code: ErrorCode
@@ -678,6 +680,8 @@ export interface DeviceLease {
   holder?: string
   /** On Mason's engine, the client's own holder text; `holder` is then the principal (`key:<id>`, `account:<id>`). */
   label?: string
+  /** The holder session (`hs_…`) it was taken under, whose callers alone may use, renew or release it; absent for one taken under none. */
+  holderId?: string
   description?: string
   /** RFC 3339 start of the grant or reservation. Older hubs omit the active start. */
   startsAt?: string
@@ -695,6 +699,8 @@ export interface Lease {
   holder?: string
   /** On Mason's engine, the client's own holder text; `holder` is then the principal (`key:<id>`, `account:<id>`). */
   label?: string
+  /** The holder session (`hs_…`) it was taken under, whose callers alone may use, renew or release it; absent for one taken under none. */
+  holderId?: string
   description?: string
   /** RFC 3339: the start of the window (the grant, for a lease taken now). A renew leaves it. */
   startsAt?: string

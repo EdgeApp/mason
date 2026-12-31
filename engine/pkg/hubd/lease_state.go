@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -79,6 +80,16 @@ func (t *leaseTable) snapshot() leaseFile {
 }
 
 func writeLeases(path string, state leaseFile) error {
+	return writeWhole(path, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(state)
+	})
+}
+
+// writeWhole replaces path with what fill writes, on disk before it
+// answers, or leaves it as it was.
+func writeWhole(path string, fill func(io.Writer) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -88,9 +99,7 @@ func writeLeases(path string, state leaseFile) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err = enc.Encode(state); err == nil {
+	if err = fill(f); err == nil {
 		err = f.Sync()
 	}
 	if closeErr := f.Close(); err == nil {
@@ -102,6 +111,11 @@ func writeLeases(path string, state leaseFile) error {
 	if err = os.Rename(f.Name(), path); err != nil {
 		return err
 	}
+	return syncDir(dir)
+}
+
+// syncDir puts dir's own entries on disk.
+func syncDir(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	} // Windows cannot flush directory handles.
@@ -237,7 +251,7 @@ func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
-	e := &leaseEntry{id: r.ID, device: r.Device, avd: r.AVD, holder: r.Holder, label: daemon.LeaseLabel(r.Label), description: daemon.LeaseDescription(r.Description), durable: true, booted: r.Booted, ttl: time.Duration(r.TTLSec) * time.Second,
+	e := &leaseEntry{id: r.ID, device: r.Device, avd: r.AVD, holder: r.Holder, holderID: r.HolderID, label: daemon.LeaseLabel(r.Label), description: daemon.LeaseDescription(r.Description), durable: true, booted: r.Booted, ttl: time.Duration(r.TTLSec) * time.Second,
 		max: time.Duration(r.MaxSec) * time.Second, starts: starts, expires: expires, ended: make(chan struct{})}
 	e.restored = r.State == daemon.LeaseActive && !starts.After(now)
 	if !now.Before(expires) || t.byID[r.ID] != nil || t.overlapLocked(e.tableKey(), starts, expires, nil) != nil {
@@ -346,6 +360,9 @@ func (b *leaseBatch) wait() error {
 func (s *Server) saveLeases() error { return s.queueLeases(true).wait() }
 
 func (s *Server) loadLeases() error {
+	if err := s.loadEndedHolders(); err != nil {
+		return err
+	}
 	path := LeasesPath(s.cfg.Name)
 	f, err := readLeases(path)
 	// Only content that does not parse is moved aside. A file the hub cannot

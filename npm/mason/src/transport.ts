@@ -49,6 +49,9 @@ export function machineName(): string {
   return process.env.MAESTRO_D_TEST_MACHINE || os.hostname()
 }
 
+/** Header naming the caller's holder session, to a Mason master. */
+export const HOLDER_HEADER = 'X-Mason-Holder'
+
 /** Header carrying the lease of the device a request is for (a hub's leased devices). */
 export const LEASE_HEADER = 'X-Maestro-Lease'
 
@@ -150,6 +153,19 @@ export interface RequestOptions {
   bare?: boolean
   /** Leaves out the token: for a route that needs none. */
   anonymous?: boolean
+}
+
+/** What another thread needs to send one request itself, trusting what the transport does. */
+export interface WireTarget {
+  secure: boolean
+  host: string
+  port: number
+  path: string
+  headers: http.OutgoingHttpHeaders
+  /** The pin the server's key must match, in place of the chain. */
+  pin?: string
+  /** The trust roots; undefined for Node's own. */
+  ca?: string[]
 }
 
 export interface RawResponse {
@@ -380,6 +396,19 @@ function pathDevice(path: string): string | undefined {
 }
 
 /**
+ * Whether a request takes nothing new, and only frees a lease or a test
+ * machine the caller has, or starts its window again: these go out under a
+ * holder session that has ended, too.
+ */
+function keepsOrFrees(method: string, path: string): boolean {
+  const m =
+    /^(?:\/v1\/leases|\/api\/v2\/test-machines)\/[^/?]+(\/renew|\/keep)?$/.exec(
+      path,
+    )
+  return m !== null && method === (m[1] === undefined ? 'DELETE' : 'POST')
+}
+
+/**
  * Open a file to send. It was packed as a regular file: a named pipe that has
  * taken its place since is refused, where a plain open would wait for a
  * writer.
@@ -398,6 +427,13 @@ async function openRegular(file: string): Promise<fs.promises.FileHandle> {
     await handle?.close()
     throw MasonError.of('USAGE', `upload: ${(err as Error).message}`)
   }
+}
+
+/** The roots this process trusts, which an option or a call can have changed; undefined where Node cannot tell. */
+function defaultRoots(): string[] | undefined {
+  // Node 22.15 and later.
+  const { getCACertificates } = tls as Partial<typeof tls>
+  return getCACertificates?.('default')
 }
 
 export class Transport {
@@ -445,6 +481,15 @@ export class Transport {
    * LEASE_EXPIRED under `failed` is sent once more with it.
    */
   otherLease?: (device: string, failed: string) => string | undefined
+  /**
+   * The holder session's id, sent with every request but a bare one
+   * (undefined for none). It throws once the session has ended, and the
+   * request rejects with that, unless it only `keeps` or frees what the
+   * caller has (`keepsOrFrees`).
+   */
+  holder?: (keeps: boolean) => string | undefined
+  /** Told when an answer is HOLDER_ENDED, with the session id its request carried. */
+  onHolderEnded?: (id: string) => void
 
   constructor(opts: TransportOptions) {
     this.secure = false
@@ -552,6 +597,22 @@ export class Transport {
     return m ? this.prefix + path.slice(m[0].length) : path
   }
 
+  /** `path` as another thread can send it, with the credential. */
+  wireTarget(path: string): WireTarget {
+    return {
+      secure: this.secure,
+      host: this.host,
+      port: this.port,
+      path: this.wirePath(path),
+      headers: {
+        ...this.clientHeaders(),
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      pin: this.pin,
+      ca: this.pin === undefined ? (this.ca ?? defaultRoots()) : undefined,
+    }
+  }
+
   /**
    * Close idle keep-alive sockets, and the streams' agent with its sockets.
    * A bounded transport sends nothing afterwards.
@@ -610,11 +671,37 @@ export class Transport {
     await this.onLeaseExpired?.(id, lease)
   }
 
+  /**
+   * Report the holder session a request was refused under because it has
+   * ended. An answer that names another session is a repeated request id's:
+   * the engine answers it as it did under that one, and this one lives.
+   */
+  private noteHolderEnded(holder: unknown, res: RawResponse): void {
+    if (typeof holder !== 'string' || res.status !== 410) return
+    const { code, details } = MasonError.fromMaster(
+      res.status,
+      res.body.toString('utf8'),
+      codeFromHeaders(res.headers),
+    )
+    if (code === 'HOLDER_ENDED' && (details?.holderId ?? holder) === holder)
+      this.onHolderEnded?.(holder)
+  }
+
   private request(
     reqOpts: http.RequestOptions,
     cb: (res: http.IncomingMessage) => void,
   ): http.ClientRequest {
     return this.secure ? https.request(reqOpts, cb) : http.request(reqOpts, cb)
+  }
+
+  /** What every request names itself by: the API version, this computer and the holder session. */
+  private clientHeaders(keeps = false): http.OutgoingHttpHeaders {
+    const holder = this.holder?.(keeps)
+    return {
+      'X-Maestro-Api-Version': API_VERSION,
+      [CLIENT_MACHINE_HEADER]: machineName(),
+      ...(holder === undefined ? {} : { [HOLDER_HEADER]: holder }),
+    }
   }
 
   private baseOptions(
@@ -772,16 +859,18 @@ export class Transport {
   }
 
   private once(path: string, opts: RequestOptions): Promise<RawResponse> {
-    return this.send<RawResponse>(path, opts, (res, resolve, reject) => {
+    return this.send<RawResponse>(path, opts, (res, resolve, reject, sent) => {
       const chunks: Buffer[] = []
       res.on('data', (c: Buffer) => chunks.push(c))
-      res.on('end', () =>
-        resolve({
+      res.on('end', () => {
+        const raw = {
           status: res.statusCode ?? 0,
           headers: res.headers,
           body: Buffer.concat(chunks),
-        }),
-      )
+        }
+        this.noteHolderEnded(sent[HOLDER_HEADER], raw)
+        resolve(raw)
+      })
       res.on('error', reject)
       res.on('aborted', () =>
         reject(
@@ -791,7 +880,7 @@ export class Transport {
     })
   }
 
-  /** Make one attempt of a request, and settle as `answer` does with its response. */
+  /** Make one attempt of a request, and settle as `answer` does with its response and the headers sent. */
   private send<T>(
     path: string,
     opts: RequestOptions,
@@ -799,6 +888,7 @@ export class Transport {
       res: http.IncomingMessage,
       resolve: (value: T) => void,
       reject: (err: unknown) => void,
+      sent: http.OutgoingHttpHeaders,
     ) => void,
   ): Promise<T> {
     const { signal, timeout } = opts
@@ -810,10 +900,7 @@ export class Transport {
     const method = opts.method ?? 'GET'
     const headers: http.OutgoingHttpHeaders = opts.bare
       ? {}
-      : {
-          'X-Maestro-Api-Version': API_VERSION,
-          [CLIENT_MACHINE_HEADER]: machineName(),
-        }
+      : this.clientHeaders(keepsOrFrees(method, path))
     headers.Accept = opts.accept ?? 'application/json'
     let payload: Buffer | undefined
     if (opts.body !== undefined) {
@@ -860,7 +947,9 @@ export class Transport {
       }
       if (this.bounded)
         signal?.addEventListener('abort', onAbort, { once: true })
-      const req = this.request(reqOpts, (res) => answer(res, resolve, reject))
+      const req = this.request(reqOpts, (res) =>
+        answer(res, resolve, reject, headers),
+      )
       req.on('error', reject)
       if (timeout) {
         req.on('timeout', () =>
@@ -896,8 +985,7 @@ export class Transport {
   ): Promise<RawResponse> {
     const { path, lease } = await resolvePath(route, signal)
     const headers: http.OutgoingHttpHeaders = {
-      'X-Maestro-Api-Version': API_VERSION,
-      [CLIENT_MACHINE_HEADER]: machineName(),
+      ...this.clientHeaders(),
       Accept: 'application/json',
       'Content-Type': 'application/octet-stream',
       'Content-Length': size - offset,
@@ -1024,8 +1112,7 @@ export class Transport {
     lease?: string,
   ): AsyncGenerator<T, void, undefined> {
     const headers: http.OutgoingHttpHeaders = {
-      'X-Maestro-Api-Version': API_VERSION,
-      [CLIENT_MACHINE_HEADER]: machineName(),
+      ...this.clientHeaders(),
       Accept: 'text/event-stream',
     }
     if (this.token) headers.Authorization = `Bearer ${this.token}`
@@ -1108,8 +1195,7 @@ export class Transport {
   ): Promise<StreamResponse> {
     const { signal } = opts
     const headers: http.OutgoingHttpHeaders = {
-      'X-Maestro-Api-Version': API_VERSION,
-      [CLIENT_MACHINE_HEADER]: machineName(),
+      ...this.clientHeaders(),
       Accept: opts.accept ?? 'video/mp4',
     }
     if (this.token) headers.Authorization = `Bearer ${this.token}`

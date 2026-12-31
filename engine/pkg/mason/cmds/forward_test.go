@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/forward"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/forward/forwardtest"
@@ -46,7 +47,7 @@ func newForwardEnv(t *testing.T) *forwardEnv {
 	}
 	fe := &forwardEnv{node: n, home: home, env: []string{"HOME=" + home},
 		where: []string{"--url", n.URL, "--key-file", keyFile},
-		paths: forward.PathsFor(home, n.URL, forwardtest.Key, "")}
+		paths: forward.PathsFor(home, n.URL, forwardtest.Key, "", "")}
 	// add starts the broker in this process, with the lock it took.
 	ctx, cancel := context.WithCancel(context.Background())
 	prev := forwardSpawn
@@ -58,7 +59,7 @@ func newForwardEnv(t *testing.T) *forwardEnv {
 			if err != nil {
 				return err
 			}
-			r, err := forward.NewHTTPRemote(n.URL, "", forwardtest.Key, "test")
+			r, err := forward.NewHTTPRemote(n.URL, "", forwardtest.Key, "test", "")
 			if err != nil {
 				return err
 			}
@@ -396,6 +397,44 @@ func TestForwardBroker_IdleExit(t *testing.T) {
 
 // The broker add starts runs in a directory of its own, so it is given no
 // path relative to the caller's.
+// The broker is the holder session's own, started under it whether
+// MASON_HOLDER or a holder file named it, and another command's
+// MASON_HOLDER never reaches it.
+func TestForwardAdd_BrokerOfItsHolder(t *testing.T) {
+	fe := newForwardEnv(t)
+	prevSpawn, prevHolder := forwardSpawn, currentHolder
+	t.Cleanup(func() { forwardSpawn, currentHolder = prevSpawn, prevHolder })
+	socks := map[string]bool{}
+	var environ []string
+	forwardSpawn = func(p forward.Paths, _, e []string) forward.Spawner {
+		socks[p.Sock], environ = true, e
+		return func(*os.File) error { return errors.New("not started") }
+	}
+	fe.env = append(fe.env, holder.Env+"=stale")
+	for _, id := range []string{"", holder.NewID(), holder.NewID()} {
+		currentHolder = func(string, string) (string, error) { return id, nil }
+		if _, err := fe.run("add", "--device", "d", "--lease", "l", "--local", "127.0.0.1:1"); err == nil || !strings.Contains(err.Error(), "not started") {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, kv := range environ {
+			if v, ok := strings.CutPrefix(kv, holder.Env+"="); ok {
+				got = append(got, v)
+			}
+		}
+		if strings.Join(got, ",") != id || len(got) > 1 {
+			t.Errorf("under %q the broker starts under %q", id, got)
+		}
+	}
+	if len(socks) != 3 {
+		t.Errorf("no session and two sessions: brokers %v, want 3", socks)
+	}
+	currentHolder = func(string, string) (string, error) { return "", errors.New("malformed") }
+	if _, err := fe.run("ls"); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Errorf("ls with a malformed MASON_HOLDER: %v", err)
+	}
+}
+
 func TestForwardAdd_BrokerPathsAreAbsolute(t *testing.T) {
 	home := t.TempDir()
 	t.Chdir(home)

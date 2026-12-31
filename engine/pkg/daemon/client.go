@@ -1629,6 +1629,29 @@ func (c *Client) ReleaseLease(ctx context.Context, id string) (*LeaseResult, err
 	return &out, nil
 }
 
+// OwnLeases lists the live leases that are the caller's own (GET
+// /v1/leases?mine=1), on device when it is given: for a principal, the ones
+// taken under its own holder session; for any other caller, the ones
+// holder's text took. Mine is false in the answer of a hub that predates
+// the filter: its list is every client's. The request goes without the
+// client's own headers named in without: with no holder session's, a
+// principal's answer is what it took under none.
+func (c *Client) OwnLeases(ctx context.Context, device, holder string, without ...string) (*LeasesResult, error) {
+	q := url.Values{"mine": {"1"}, "holder": {holder}}
+	if device != "" {
+		q.Set("device", c.qualify(device))
+	}
+	set := http.Header{}
+	for _, name := range without {
+		set[name] = nil
+	}
+	var out LeasesResult
+	if e := c.callWithHeaders(ctx, http.MethodGet, "/v1/leases?"+q.Encode(), nil, &out, set); e != nil {
+		return nil, e
+	}
+	return &out, nil
+}
+
 // Leases lists a hub's live leases.
 func (c *Client) Leases(ctx context.Context) ([]Lease, error) {
 	var out LeasesResult

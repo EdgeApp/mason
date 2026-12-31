@@ -7,6 +7,7 @@ import { privateDirectory } from '../config.js'
 import type { Stream } from '../link/link.js'
 import { controlSocketPath } from '../node/control.js'
 import { CLI_VERSION_HEADER, CLI_VERSION_MAX } from '../shared/cliVersion.js'
+import { HOLDER_HEADER } from '../shared/api/holders.js'
 
 /** Header carrying the forwarder's per-process secret on the API socket. */
 const INTERNAL = 'x-mason-internal'
@@ -45,6 +46,8 @@ export interface ForwardRequest {
   address?: string
   /** The `mason` CLI version the client sent, which the master's gate judges too. */
   cliVersion?: string
+  /** The client's holder session (`X-Mason-Holder`), which the master's own gate judges too. */
+  holder?: string
 }
 
 export function asForwardRequest(value: unknown): ForwardRequest {
@@ -86,6 +89,7 @@ export function asForwardRequest(value: unknown): ForwardRequest {
   const contentType = text('contentType', 200)
   const address = text('address', 100)
   const cliVersion = text('cliVersion', CLI_VERSION_MAX)
+  const holder = text('holder', 100)
   return {
     method,
     path: target,
@@ -94,6 +98,7 @@ export function asForwardRequest(value: unknown): ForwardRequest {
     ...(body == null ? {} : { body }),
     ...(address == null ? {} : { address }),
     ...(cliVersion == null ? {} : { cliVersion }),
+    ...(holder == null ? {} : { holder }),
     ...(account == null
       ? {}
       : {
@@ -302,6 +307,8 @@ export class Forwarder {
       if (request.address != null) headers[FORWARDED_FOR] = request.address
       if (request.cliVersion != null)
         headers[CLI_VERSION_HEADER.toLowerCase()] = request.cliVersion
+      if (request.holder != null)
+        headers[HOLDER_HEADER.toLowerCase()] = request.holder
       if (request.account != null) {
         headers[INTERNAL] = this.secret
         headers[ACCOUNT] = String(request.account.id)

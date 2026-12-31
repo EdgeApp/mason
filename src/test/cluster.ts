@@ -132,6 +132,8 @@ export interface WorkerSpec {
   workspaceRoots?: string[]
   /** The public origin it reports for device tickets (`--web-origin`). */
   webOrigin?: string
+  /** Its engine's mesh port, for real engines that link: `defaultPorts.mesh`, which one engine on a computer can hold, unless given. */
+  meshPort?: number
 }
 
 /** A reply's headers, read by name. */
@@ -311,6 +313,7 @@ export async function cluster(
         ...(spec.slots == null ? {} : { slots: spec.slots }),
         ...(spec.vmHostOnly === true ? { vmHostOnly: true } : {}),
         ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
+        ...(spec.meshPort == null ? {} : { meshPort: spec.meshPort }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {
           flushMs: 50,

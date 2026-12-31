@@ -117,6 +117,41 @@ func TestServerPaths_EnsureAttachedRefusals(t *testing.T) {
 	}
 }
 
+// DetachStale closes the attachment AttachmentLease reported and leaves one
+// made since alone.
+func TestServerPaths_DetachStale(t *testing.T) {
+	env := newTestEnv(t, 0)
+	attach := func(window chan struct{}) {
+		t.Helper()
+		cfg := &AttachConfig{Platform: "mock", AppID: "com.example"}
+		if _, e := env.s.AttachDevice(WithLeaseWindow(context.Background(), window), "mock-1", cfg); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if lease, ok := env.s.AttachmentLease("mock-1"); ok || lease != nil {
+		t.Fatal("nothing is attached")
+	}
+	attach(make(chan struct{}))
+	stale, ok := env.s.AttachmentLease("mock-1")
+	if !ok {
+		t.Fatal("not attached")
+	}
+	if !env.s.DetachStale("mock-1", stale) || env.s.getAttached("mock-1") != nil {
+		t.Fatal("the stale attachment was not detached")
+	}
+	if env.s.DetachStale("mock-1", stale) {
+		t.Fatal("detached twice")
+	}
+	newer := make(chan struct{})
+	attach(newer)
+	if env.s.DetachStale("mock-1", stale) {
+		t.Fatal("a newer attachment was detached")
+	}
+	if lease, ok := env.s.AttachmentLease("mock-1"); !ok || lease != newer {
+		t.Fatal("the newer attachment is gone")
+	}
+}
+
 // An attach that completes after shutdown began is closed, not stored.
 func TestServerPaths_AttachFinishingDuringShutdown(t *testing.T) {
 	t.Setenv(EnvHome, t.TempDir())

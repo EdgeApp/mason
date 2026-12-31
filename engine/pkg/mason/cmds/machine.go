@@ -523,6 +523,7 @@ type testMachine struct {
 	Purpose      string              `json:"purpose"`
 	Labels       []string            `json:"labels"`
 	Owner        string              `json:"owner"`
+	Holder       string              `json:"holder"` // the holder session it was made under, "" for none
 	CreatedAt    int64               `json:"createdAt"`
 	ReadyAt      *int64              `json:"readyAt"`
 	ExpiresAt    int64               `json:"expiresAt"`
@@ -808,6 +809,9 @@ func machineCreate(env Env, a *args) error {
 	var created testMachine
 	if err := json.Unmarshal(answer, &created); err != nil {
 		return fmt.Errorf("the test machine answer is not the JSON expected: %w", err)
+	}
+	if id, _ := r.https.HolderID(); id != "" && created.Holder == "" {
+		fmt.Fprintf(env.Stderr, "warning: %s was made under no holder session: the Mason host that was asked is from before them. It runs for its whole --ttl, also when this agent dies\n", created.ID)
 	}
 	jsonOut := a.flags["--json"]
 	if a.flags["--no-wait"] {

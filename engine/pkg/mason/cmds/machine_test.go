@@ -17,6 +17,7 @@ import (
 
 	"github.com/urfave/cli/v2"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 )
 
@@ -506,6 +507,28 @@ func TestMachineCreateJSON(t *testing.T) {
 	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h", "--json", "--no-wait"}, m.args()...)...)
 	if err != nil || errOut != "" || out != compact(t, rec.Create.Answer) {
 		t.Errorf("create --json --no-wait = %q, %q, %v", out, errOut, err)
+	}
+}
+
+// A host from before holder sessions drops the session's header: the machine
+// it answers has no holder, and the command says so on stderr.
+func TestMachineCreateWarnsOfAHostWithoutSessions(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	const id = "hs_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	held := rec.Create
+	held.Answer = json.RawMessage(strings.Replace(string(rec.Create.Answer), "{", `{"holder":"`+id+`",`, 1))
+	for _, tc := range []struct {
+		env    string
+		answer exchange
+		warns  bool
+	}{{id, rec.Create, true}, {id, held, false}, {"", rec.Create, false}} {
+		t.Setenv(holder.Env, tc.env)
+		m := newMachinesAPI(t, tc.answer)
+		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h", "--no-wait"}, m.args()...)...)
+		if err != nil || out != "tm-abcdefghij\n" || strings.Contains(errOut, "tm-abcdefghij was made under no holder session") != tc.warns || !tc.warns && errOut != "" {
+			t.Errorf("under %q: %q, %q, %v", tc.env, out, errOut, err)
+		}
 	}
 }
 

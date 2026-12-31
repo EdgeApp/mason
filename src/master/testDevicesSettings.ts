@@ -9,6 +9,9 @@ export const TEST_DEVICES_DEFAULTS: TestDevicesSetting = {
   installAppHosts: [],
 }
 
+/** The longest `leaseMaxMinutes` may be: 7 days. */
+export const LEASE_MAX_MINUTES = 10_080
+
 /** A secret's name, as `{{secret:NAME}}` names it. */
 export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
 
@@ -85,7 +88,7 @@ export function testDevicesArea(options: {
           value.leaseMaxMinutes ?? TEST_DEVICES_DEFAULTS.leaseMaxMinutes,
           'leaseMaxMinutes',
           1,
-          10080,
+          LEASE_MAX_MINUTES,
         ),
         reservationLeadHours: integerIn(
           value.reservationLeadHours ??

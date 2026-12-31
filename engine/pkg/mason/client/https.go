@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
 	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
@@ -44,6 +45,8 @@ type Client struct {
 	key     string
 	version string
 	http    *http.Client
+	// noHolder is whether its requests name no holder session.
+	noHolder bool
 }
 
 // New is a client for origin. With a pin, the TLS handshake checks the
@@ -70,6 +73,23 @@ func New(origin, pin, key, version string) (*Client, error) {
 }
 
 var errPin = tlspin.ErrMismatch
+
+// HolderID is the holder session c's requests name, "" for none.
+func (c *Client) HolderID() (string, error) {
+	if c.noHolder {
+		return "", nil
+	}
+	return currentHolder(c.origin, c.key)
+}
+
+// WithoutHolder is c with requests that name no holder session and look none
+// up: for the routes whose path names one, which act on it whatever session
+// the command runs under.
+func (c *Client) WithoutHolder() *Client {
+	bare := *c
+	bare.noHolder = true
+	return &bare
+}
 
 // Origin is the origin the client sends to.
 func (c *Client) Origin() string { return c.origin }
@@ -102,9 +122,31 @@ func (c *Client) UserAgent() string {
 	return fmt.Sprintf("mason-cli/%s (%s/%s)", c.version, runtime.GOOS, runtime.GOARCH)
 }
 
-// Do sends one request and reads the whole answer. Every request carries
-// the key, the CLI's version and its User-Agent. A 426 is a
-// *VersionRefused; a connection or pin failure names the origin.
+// currentHolder is the holder session this process runs under at a master
+// with a key.
+var currentHolder = holder.For
+
+// setHeaders puts on h what every request to the origin carries: the key,
+// the CLI's version, its User-Agent and the holder session it runs under,
+// but for WithoutHolder's. A malformed MASON_HOLDER is the error.
+func (c *Client) setHeaders(h http.Header) error {
+	id, err := c.HolderID()
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		h.Set(holder.Header, id)
+	}
+	if c.key != "" {
+		h.Set("Authorization", "Bearer "+c.key)
+	}
+	h.Set(VersionHeader, c.version)
+	h.Set("User-Agent", c.UserAgent())
+	return nil
+}
+
+// Do sends one request and reads the whole answer, with setHeaders' headers.
+// A 426 is a *VersionRefused; a connection or pin failure names the origin.
 func (c *Client) Do(ctx context.Context, method, path string, body []byte, contentType string) (*Response, error) {
 	var rd io.Reader
 	if body != nil {
@@ -114,11 +156,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body []byte, conte
 	if err != nil {
 		return nil, err
 	}
-	if c.key != "" {
-		req.Header.Set("Authorization", "Bearer "+c.key)
+	if err := c.setHeaders(req.Header); err != nil {
+		return nil, err
 	}
-	req.Header.Set(VersionHeader, c.version)
-	req.Header.Set("User-Agent", c.UserAgent())
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -159,7 +199,9 @@ func (e *VersionRefused) UnmarshalJSON(data []byte) error {
 type StatusError struct {
 	Status  int
 	Message string
-	Body    []byte
+	// Code is the answer's failure class, when it names one.
+	Code string
+	Body []byte
 }
 
 func (e *StatusError) Error() string {
@@ -173,9 +215,10 @@ func (e *StatusError) Error() string {
 func AsStatusError(r *Response) *StatusError {
 	var e struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	_ = json.Unmarshal(r.Body, &e)
-	return &StatusError{Status: r.Status, Message: e.Error, Body: r.Body}
+	return &StatusError{Status: r.Status, Message: e.Error, Code: e.Code, Body: r.Body}
 }
 
 // JSON sends in (when not nil) as JSON and reads a 2xx answer into out
@@ -217,11 +260,9 @@ func (c *Client) Open(ctx context.Context, path string) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
-	if c.key != "" {
-		req.Header.Set("Authorization", "Bearer "+c.key)
+	if err := c.setHeaders(req.Header); err != nil {
+		return nil, err
 	}
-	req.Header.Set(VersionHeader, c.version)
-	req.Header.Set("User-Agent", c.UserAgent())
 	stream := &http.Client{
 		Transport: c.http.Transport,
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {

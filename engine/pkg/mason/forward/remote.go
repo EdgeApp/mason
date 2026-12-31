@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 )
 
@@ -39,10 +40,16 @@ type HTTPRemote struct {
 	devices *daemon.Client
 }
 
-// NewHTTPRemote is the remote of the master at origin.
-func NewHTTPRemote(origin, pin, key, version string) (*HTTPRemote, error) {
+// NewHTTPRemote is the remote of the master at origin, its lease routes
+// under holderID's holder session ("" for none). Session is under the
+// process's own (client.DialWebSocket), which a broker starts with.
+func NewHTTPRemote(origin, pin, key, version, holderID string) (*HTTPRemote, error) {
+	headers := map[string]string{client.VersionHeader: version}
+	if holderID != "" {
+		headers[holder.Header] = holderID
+	}
 	c, err := daemon.NewHTTPClientWith(origin, daemon.HTTPOptions{Token: key, Pin: pin, Prefix: client.TestDevicesPrefix,
-		Headers: map[string]string{client.VersionHeader: version}, Wrap: client.NameVersions(origin, version)})
+		Headers: headers, Wrap: client.NameVersions(origin, version)})
 	if err != nil {
 		return nil, err
 	}

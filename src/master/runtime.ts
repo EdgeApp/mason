@@ -100,6 +100,7 @@ import { TestSnapshots } from './machines/snapshots.js'
 import { vmHostMachineProvider } from './machines/vmHostProvider.js'
 import { HOST_ACCOUNT, VmHostProvider } from './cloud/vmhost.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
+import { holderInterval, HolderSessions } from './holders.js'
 import { AddressPairs } from './addresses/pairs.js'
 import { HostAddresses } from './addresses/hostAddresses.js'
 import { addressPairsArea } from './addresses/settings.js'
@@ -458,8 +459,16 @@ export class Master {
   readonly testMachines: TestMachines
   /** Snapshots of test machines: the Mason instance's, shared by every lease caller. */
   readonly testSnapshots: TestSnapshots
+  /** Agents' holder sessions; one that ends takes its leases and test machines with it. */
+  readonly holders: HolderSessions
   /** Ends machines past their TTL, stuck ones and orphans. */
   readonly reaper: Reaper
+  /**
+   * Ends dead holder sessions, on a pass of its own: `reaper`'s can wait
+   * many minutes for a provider's destroy, and a dead agent's devices are
+   * free within 3.
+   */
+  readonly holderReaper: Reaper
   /** How busy each test machine is, by the monitor on it. */
   readonly monitors: MachineMonitors
   /** The master's onward SSH connections to test machines. */
@@ -1473,6 +1482,9 @@ export class Master {
         await Promise.resolve(this.reaches.take(id)),
       addresses: (): AddressPairs => this.addressPairs,
       hostAddresses: (): HostAddresses => this.hostAddresses,
+      holderLive: (actor, id): void => {
+        this.holders.assertLive(actor, id)
+      },
       ...options.testMachines?.timings,
     })
     this.monitors = new MachineMonitors({
@@ -1484,6 +1496,13 @@ export class Master {
       ...(options.testMachines?.monitorMs == null
         ? {}
         : { tickMs: options.testMachines.monitorMs }),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    this.holders = new HolderSessions({
+      database: this.database,
+      nodes: this.nodeDevices,
+      machines: this.testMachines,
+      intervalMs: holderInterval(options.testEndpoints === true),
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.addressPairs.listen(this.testMachines)
@@ -1543,13 +1562,16 @@ export class Master {
       log: (line): void => (this.options.log ?? console.log)(line),
       now: this.database.now,
     })
-    this.reaper = new Reaper({
+    const reaperOptions: ConstructorParameters<typeof Reaper>[0] = {
       now: (): number => this.database.now(),
       tickMs:
         options.testMachines?.reaperMs ??
         reaperTick(options.testEndpoints === true),
       log: (line): void => (this.options.log ?? console.log)(line),
-    })
+    }
+    this.reaper = new Reaper(reaperOptions)
+    this.holderReaper = new Reaper(reaperOptions)
+    this.holderReaper.register(this.holders.reapSource())
     for (const source of this.testMachines.reapSources())
       this.reaper.register(source)
     for (const source of this.monitors.reapSources())
@@ -1761,6 +1783,7 @@ export class Master {
     // In the background: an action may run for up to an hour.
     void this.testSnapshots.recover()
     this.reaper.start()
+    this.holderReaper.start()
     this.monitors.start()
     this.conditioners.start()
     this.cloudHosts.start()
@@ -2124,7 +2147,8 @@ export class Master {
     this.hosts.stop()
     this.workerAuth.stop()
     clearInterval(this.expiry)
-    await this.reaper.stop()
+    this.holders.stop()
+    await Promise.all([this.reaper.stop(), this.holderReaper.stop()])
     await this.monitors.stop()
     await this.conditioners.stop()
     // Before the relay and the machines end the onward connections, and

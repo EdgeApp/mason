@@ -426,11 +426,76 @@ This section describes Mason's own client, `@edge.app/mason`
 ([moving to it](../../../docs/migrating-to-mason.md)). `maestro-d` has none
 of what is here.
 
-### Lease request ids and release by id
+### Holder sessions
+
+A holder session is one agent under a shared API key. A connection to a Mason
+master, `Mason.connect({url: 'https://<origin>/api/v2/test-devices', token})` or
+`MasonMaster.connect({url, token})`, takes leases and test machines under one.
+All of a process's connections to one master with one key share a session, and
+`mason.holderSession` is its id (`hs_…`), known from the start.
+
+The session begins at the first request that can take something: `lease()`, or
+`testMachines.create()`. From then on the process beats the master every 60 s (or
+as often as the master asks) and sends the id as `X-Mason-Holder` with every
+request. A client that only reads begins no session, so it beats nothing and its
+`close()` ends nothing. The beats come from a worker thread, so they go on while
+the script's own thread is blocked, by `execFileSync` of a test run or at a
+breakpoint. The thread never keeps a finished script running, and dies with the
+process. A process that may start no thread (Node's `--permission` without
+`--allow-worker`) is refused `UNSUPPORTED` at its first lease or test machine.
+
+- A lease taken under a session (`lease.holderId`) can be used, renewed and
+  released only under it. Another holder of the same key is refused
+  `FORBIDDEN`.
+- The last `close()` ends the session. The master then ends its leases and
+  destroys the test machines made under it (`machine.holder`). When the process
+  dies instead, `kill -9` included, its beats stop and the master does the same
+  within 3 minutes. A script that ends without `close()` counts as dead.
+- Once the master has ended a session (after a laptop's sleep, say), the process
+  hears of it at its next lease, test machine or beat. That call, and every later
+  one of the session's connections, rejects `HOLDER_ENDED`, but for those that only
+  free or keep what the process has: `release()`, `renew()`, and a test machine's
+  `delete()` and `keep()`. A claimed reservation is no session's, so it goes on:
+  it can still be renewed and released, and `close()` releases it. Connect again
+  for a new session, with or without closing the old connections first.
+
+`$MASON_HOLDER`, which `mason session start` prints, names the session instead:
+the process sends it and neither beats nor ends it, since the command line's
+beater does. Once that session has ended, a lease or a new test machine rejects
+`HOLDER_ENDED`: run `mason session start` again. A malformed one is `USAGE`. The `holderSession`
+option of both `connect`s goes before it:
+
+- `holderSession: '<id>'` joins that session and beats it from the start, and ends
+  it only when this process began it. The connection fails when the master refuses
+  the id. To give child processes a session before this one has taken anything,
+  name it this way.
+- `holderSession: false` connects under none. Leases taken then are open to every
+  caller of the key, and nothing ends them or the test machines early.
+
+With a key that may lease neither devices nor machines, or a master from before
+holder sessions, the process goes on without one. When the first beat fails any
+other way (the master is down, or a Mason host cannot reach it), the lease or the
+test machine that needed it rejects, and the next one tries again:
+`holderSession: false` still leases a host's own devices then.
+
+A Mason host or worker from before holder sessions takes leases and test machines
+under none, though the master knows the session: update every node first. Then
+`lease.holderId`, or `machine.holder`, is missing from what the process took, and
+if the process dies the lease lasts its whole window and the machine its
+`ttlMinutes`. `close()` still releases the leases, but such a machine goes on: delete
+it with `testMachines.delete()`.
+
+**What outlives the process.** A reservation, and the lease it starts, belongs to
+no session: `reserve()` in one process and `claim(lease.id)` in another work as
+they are. For anything else a later process takes over, connect with
+`holderSession: false`: a lease handed over by its id (`claim()` of one taken
+under a session is `FORBIDDEN`), or a test machine that a later step uses, which
+then lives to its `ttlMinutes`.
+
+### Lease request ids, renew and release by id
 
 `mason.lease({requestId})` names one attempt to get a lease, so a call whose
-answer was lost can be made again to learn its outcome, from this process or
-another, and `mason.release(leaseId)` ends a lease without a device handle:
+answer was lost can be made again to learn its outcome, and `mason.release(leaseId)` ends a lease without a device handle:
 
 ```js
 import { randomUUID } from 'node:crypto'
@@ -451,7 +516,8 @@ another device. A repeated grant is the first call's: another `ttlSec` does
 not change it, and another `attach` may not take effect. So repeat an id, with
 the same options, only to learn the outcome of a call whose answer was lost: a
 new lease, another device, other options, or another try after a refusal needs
-a new id. Without `requestId` each call over TCP sends
+a new id. (A repeated `HOLDER_ENDED` names in `details.holderId` the session it
+was refused under; a newer session that repeats the id goes on.) Without `requestId` each call over TCP sends
 a fresh UUID, which the client's own retries of that call keep. A `requestId`
 that is empty or only whitespace, or that a header cannot carry, is a
 `TypeError`.
@@ -460,6 +526,13 @@ A repeated grant is looked up first (`GET /v1/leases/{id}`). When its lease
 has ended the call rejects `LEASE_EXPIRED`, and a newer lease on the device
 stays as it was. The repeated call takes the lease over, as `claim()` does, so
 `release()` or `close()` on either client ends it for both.
+
+Request ids are the API key's, while a lease is its
+[holder session](#holder-sessions)'s. A repeated grant that another session took,
+as when a script crashed and its replacement repeats the id, rejects `FORBIDDEN`
+with `details.lease` and `details.holderId`: the crashed script's lease ends within
+3 minutes, and a new id leases afresh. To repeat an id from another process, give
+both the same `holderSession`, or `false`.
 
 A failed `lease()` releases the lease it took, except a repeated grant. When
 its lookup or the attach of its device fails, the lease stays held, since
@@ -475,6 +548,13 @@ It also resolves when the lease is already gone (`LEASE_EXPIRED` or
 on every device handle it has bound to it. Any other failure rejects with its
 `MasonError` and keeps the lease on file, so it can be released again.
 
+`mason.renew(leaseId, {ttlSec, signal})` renews a lease without a device handle
+(`POST /v1/leases/{id}/renew`) and resolves with it: the window starts again now
+and lasts `ttlSec` seconds, by default the lease's own window. Every handle bound
+to the lease, and its entry in `leases.json`, take the new window. An id the hub
+does not know, or a lease that has ended, rejects `LEASE_EXPIRED` and is
+forgotten as `release()` forgets one.
+
 ### MasonMaster
 
 `MasonMaster` calls the master's own API (`/api/v2/…`,
@@ -487,15 +567,17 @@ const master = MasonMaster.connect({ url: 'https://mason.example.com', token })
 const run = await master.runs.request({ project: 'phones', branch: 'develop' })
 const [build] = await master.builds.list({ project: 'phones', latest: true })
 await master.builds.download(build.id, '/tmp/app.apk')
-master.close()
+await master.close()
 ```
 
-`connect({url, token, pin?, ca?, signal?, retryDelays?})` returns the client
-at once and sends nothing: the first call is the first connection. `url` is
+`connect({url, token, pin?, ca?, signal?, retryDelays?, holderSession?})` returns
+the client at once and sends nothing: the first call is the first connection.
+`testMachines.create` begins the [holder session](#holder-sessions), and any call
+begins one that `holderSession` names. `url` is
 the master's origin, with no path. A master with a certificate of its own
 needs the `pin` that `mason status` prints, which is checked before any byte
-is sent, or its `ca` (PEM text, a Buffer or a file's path), but not both. No
-environment variable is read. Bad options throw a `USAGE` `MasonError`.
+is sent, or its `ca` (PEM text, a Buffer or a file's path), but not both. The
+only environment variable read is `$MASON_HOLDER`. Bad options throw a `USAGE` `MasonError`.
 
 | Method | Answers |
 | --- | --- |
@@ -553,7 +635,9 @@ one that ended with no answer from the master:
 `httpStatus` 401). The other fields of the master's answer are its `details`,
 as `failed` of a refused `testMachines.create`. A 502, 503 or 504, no answer, or 120 s with nothing sent or
 received is `DAEMON_UNAVAILABLE`; an abort is `INTERRUPTED`. After `close()`,
-calls in progress and later ones reject `DAEMON_UNAVAILABLE`. A bad argument
+calls in progress and later ones reject `DAEMON_UNAVAILABLE`; it returns a promise
+that resolves once the holder session, when this was its last connection, has
+ended. A bad argument
 is the exception: an id that is empty, `.` or `..`, a `requestId` that is
 empty or only whitespace or that a header cannot carry, and a `stallMs` not
 above 0 reject with a `TypeError`, and nothing is sent.

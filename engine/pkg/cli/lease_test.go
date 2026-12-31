@@ -29,6 +29,11 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
 
+// findLease is the lease on file to use for device on one hub.
+func findLease(hub, device string) *leaseRecord {
+	return currentLease(leasesFor(hub), device, time.Now())
+}
+
 func TestLeaseFile_RecordFindDropPrune(t *testing.T) {
 	t.Setenv(daemon.EnvHome, t.TempDir())
 	if loadLeases() != nil || findLease("h", "d") != nil {

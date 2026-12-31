@@ -22,6 +22,10 @@ func TestConfigCacheIdentity(t *testing.T) {
 	c := newConfigCache(path, nil, func(old, current *netshape.Config) { changes++ })
 	c.load = func(path string) (*netshape.Config, error) { loads++; return netshape.LoadConfig(path) }
 	now := time.Now()
+	written := now.Add(-time.Minute) // long enough ago to tell a later write by
+	if err := os.Chtimes(path, written, written); err != nil {
+		t.Fatal(err)
+	}
 	check := func(id string, n int) {
 		t.Helper()
 		cfg, err := c.snapshot(now, false)
@@ -49,7 +53,7 @@ func TestConfigCacheIdentity(t *testing.T) {
 	now = now.Add(time.Second)
 	if runtime.GOOS == "windows" {
 		check("One", 1)
-		if err := os.Chtimes(path, now, now); err != nil {
+		if err := os.Chtimes(path, written.Add(time.Second), written.Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		now = now.Add(time.Second)
@@ -68,6 +72,45 @@ func TestConfigCacheIdentity(t *testing.T) {
 	if err != nil || len(cfg.Shared) != 0 {
 		t.Fatalf("removed file: %v %v", cfg, err)
 	}
+}
+
+// Two writes of one length within one step of the file system's clock leave
+// the same size, time and inode. The second is still read, by a cache that
+// loaded the first just after it was written; and once the time is old
+// enough to tell, an unchanged file is read no more.
+func TestConfigCacheRewrittenWithinOneTimestamp(t *testing.T) {
+	path := daemontest.DeviceConfig(t, "One")
+	loads := 0
+	c := newConfigCache(path, nil, nil)
+	c.load = func(path string) (*netshape.Config, error) { loads++; return netshape.LoadConfig(path) }
+	written := time.Now()
+	write := func(id string) os.FileInfo {
+		t.Helper()
+		daemontest.WriteDevices(t, path, id)
+		if err := os.Chtimes(path, written, written); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	check := func(after time.Duration, id string, n int) {
+		t.Helper()
+		cfg, err := c.snapshot(written.Add(after), false)
+		if err != nil || loads != n || !slices.Equal(cfg.Shared, []string{id}) {
+			t.Fatalf("%v after the write: %v, %v, loads %d", after, cfg, err, loads)
+		}
+	}
+	first := write("One")
+	check(time.Millisecond, "One", 1)
+	if second := write("Two"); !sameFile(first, second) {
+		t.Fatal("the two writes can be told apart")
+	}
+	check(1100*time.Millisecond, "Two", 2)
+	check(2200*time.Millisecond, "Two", 3)
+	check(time.Minute, "Two", 3)
 }
 
 func TestConfigCacheLastGood(t *testing.T) {

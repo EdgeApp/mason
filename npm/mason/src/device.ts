@@ -1032,6 +1032,11 @@ export class MasonDevice {
     return minutes ? { deviceMinutes: minutes } : {}
   }
 
+  /** @internal Take the new window of the lease this handle holds. */
+  updateLease(lease: Lease): void {
+    if (this.lease?.id === lease.id) this.lease = lease
+  }
+
   /**
    * @internal Drop this handle's lease, and the credential sent with its
    * requests, without telling the `Mason` that bound it. Returns the lease.

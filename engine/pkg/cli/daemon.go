@@ -24,6 +24,8 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/holder"
+	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
 )
@@ -199,7 +201,7 @@ func session(ctx context.Context, o *daemonOpts) (*daemon.Client, string, error)
 // attach fails LEASE_REQUIRED), then attaches the device if needed.
 func leaseAndAttach(ctx context.Context, c *daemon.Client, o *daemonOpts, id string, explicitAttach bool) (string, *daemon.DeviceInfo, error) {
 	if o.remote() {
-		rec, err := targetLeaseRecord(leaseKey(c, o), id)
+		rec, err := targetLeaseRecord(o, leaseKey(c, o), id)
 		if err != nil {
 			return id, nil, err
 		}
@@ -590,8 +592,12 @@ func resolved(hook *RemoteTarget, fn func(context.Context, *daemonOpts, []string
 // into the request's principal.
 const HeaderClientLabel = "X-Mason-Client-Label"
 
+// currentHolder is the holder session this process runs under at a master
+// with a key.
+var currentHolder = holder.For
+
 // resolveRemote sets o.Remote from the hook's flags, with the client's
-// label in its headers.
+// label and its holder session in its headers.
 func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
 	if o.remoteName == "" {
 		switch {
@@ -615,12 +621,23 @@ func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
 	// <user>@<short host>, cleaned as a lease's label is (control
 	// characters dropped, trimmed, 64 characters), so no --holder makes a
 	// header the transport refuses; an empty label sends none.
-	headers := make(map[string]string, len(t.Headers)+1)
+	headers := make(map[string]string, len(t.Headers)+2)
 	for k, v := range t.Headers {
 		headers[k] = v
 	}
 	if label := daemon.LeaseLabel(o.holder()); label != "" {
 		headers[HeaderClientLabel] = label
+	}
+	origin, err := httporigin.Of(t.URL)
+	if err != nil {
+		return daemon.WrapErr(daemon.CodeUsage, err)
+	}
+	id, err := currentHolder(origin, t.Token)
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		headers[holder.Header] = id
 	}
 	t.Headers = headers
 	o.Remote = t

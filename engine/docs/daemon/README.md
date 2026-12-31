@@ -287,6 +287,7 @@ throws a `MaestroError` carrying all of it.
 | `CAPABILITY_UNAVAILABLE` | 2 | 501 | hub: the lease requires port forwarding and the device or its node cannot do it, a forward is asked for on a lease taken without it, or a forward toward the device names a target the device or its node cannot reach |
 | `FORWARD_LIMIT` | 5 | 409 | hub: the lease already holds 6 port forwards, of both directions together |
 | `NO_FORWARD_PORT` | 3 | 503 | hub: no port of the node's forward range is free |
+| `HOLDER_ENDED` | 5 | 410 | Mason's engine: a lease asked for under a holder session that has ended |
 
 Every failure is the same JSON, on stderr for the CLI and as the body for
 REST:

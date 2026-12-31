@@ -770,7 +770,7 @@ func TestE2E_Leases(t *testing.T) {
 	if r.code != 5 || envelopeCode(t, r.stderr) != daemon.CodeLeaseRequired {
 		t.Fatalf("second client command: exit %d\n%s", r.code, r.stderr)
 	}
-	if r = e.runEnv(home2, "renew", "--device", "mock-1"); r.code != 5 || envelopeCode(t, r.stderr) != daemon.CodeLeaseRequired {
+	if r = e.runEnv(home2, "renew", "--device", "mock-1", "--holder", "home2"); r.code != 5 || envelopeCode(t, r.stderr) != daemon.CodeLeaseRequired {
 		t.Fatalf("renew without a lease: exit %d\n%s", r.code, r.stderr)
 	}
 	e.ok("release", "--device", "mock-1", "--target-hub="+addr, "--token", "lease-token")

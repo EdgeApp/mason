@@ -5,9 +5,9 @@ import { migrateMaster } from './schema.js'
 /**
  * Audited actions that are not settings edits, so they do not back up
  * before the half-hourly tick: runs, sign-ins, a discovery run, the Apple
- * sign-in's code steps, address pairs' claims, releases, detaches and DNS
- * fixes (half-hourly state), and a browser's pop-ups turned on or off. An
- * entry ending in `.` names every action under it.
+ * sign-in's code steps, holder sessions' ends, address pairs' claims, releases,
+ * detaches and DNS fixes (half-hourly state), and a browser's pop-ups turned
+ * on or off. An entry ending in `.` names every action under it.
  */
 export const NOT_EDITS: readonly string[] = [
   'run.',
@@ -16,6 +16,7 @@ export const NOT_EDITS: readonly string[] = [
   'apple.resend',
   'apple.code',
   'testMachine.',
+  'holder.',
   'ssh.session',
   'addressPair.claim',
   'addressPair.release',

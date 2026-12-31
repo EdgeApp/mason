@@ -38,6 +38,8 @@ let noRoute = false
 let failAttach = false
 let detachedCommand = false
 let attachReused
+/** The holder session each lease was taken under: a reservation's has none. */
+const heldBy = new Map()
 
 const ok = (extra) => ({ ok: true, exitCode: 0, ...extra })
 const LEASE = {
@@ -54,7 +56,11 @@ function handler(req, res) {
   req.on('data', (c) => (data += c))
   req.on('end', () => {
     const body = data ? JSON.parse(data) : undefined
-    const url = new URL(req.url, 'http://x')
+    // As a hub under /v1, and as a master's target.
+    const url = new URL(
+      req.url.replace(/^\/api\/v2\/test-devices/, '/v1'),
+      'http://x',
+    )
     requests.push({
       method: req.method,
       url: req.url,
@@ -70,6 +76,20 @@ function handler(req, res) {
       })
       res.end(JSON.stringify(payload))
     }
+    if (url.pathname.startsWith('/api/v2/holders/'))
+      return send(200, { holder: { intervalSec: 60 } })
+    const named = /^\/v1\/leases\/([^/]+)/.exec(url.pathname)?.[1]
+    const owner = heldBy.get(named)
+    if (owner !== undefined && owner !== req.headers['x-mason-holder'])
+      return send(403, {
+        ok: false,
+        exitCode: 2,
+        error: {
+          code: 'FORBIDDEN',
+          message: 'held by another holder session',
+          details: { holderId: owner },
+        },
+      })
     if (url.pathname === '/v1/status') {
       return send(
         200,
@@ -241,6 +261,59 @@ beforeEach(() => {
 
 const leaseRequests = (method) =>
   requests.filter((r) => r.method === method && r.url.startsWith('/v1/leases/'))
+
+describe('across processes, each under a holder session', () => {
+  /** Run a script in a process of its own, and answer the JSON it prints. */
+  async function script(body) {
+    const lib = new URL('../dist/esm/index.js', import.meta.url).href
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { Mason } from ${JSON.stringify(lib)}
+         const md = await Mason.connect({
+           url: 'http://${addr}/api/v2/test-devices', token: 't' })
+         ${body}`,
+      ],
+      { env: { ...process.env, MASON_HOLDER: '' } },
+    )
+    return JSON.parse(stdout)
+  }
+  const claim = (id) =>
+    script(`const dev = await md.claim(${JSON.stringify(id)}).catch((e) => e)
+      console.log(JSON.stringify({
+        session: md.holderSession, code: dev.code, lease: dev.lease?.id }))
+      await md.close()`)
+
+  test('a reservation outlives the session it was made in, and another process claims its lease', async () => {
+    // The lease is refused, and begins the session first.
+    const made = await script(`
+      await md.lease({ device: 'none' }).catch(() => {})
+      const lease = await md.reserve({
+        device: 'mock-1', startAt: '2099-01-01T00:00:00Z' })
+      console.log(JSON.stringify({ session: md.holderSession, id: lease.id }))
+      await md.close()`)
+    const reserved = requests.find((r) => r.url.endsWith('/reservations'))
+    assert.equal(reserved.headers['x-mason-holder'], made.session)
+    assert.deepEqual(
+      requests.filter((r) => r.method === 'DELETE').map((r) => r.url),
+      [`/api/v2/holders/${made.session}`],
+      'close() ends the session, not the reservation',
+    )
+    leaseState = 'active'
+    const taken = await claim(made.id)
+    assert.notEqual(taken.session, made.session)
+    assert.equal(taken.lease, made.id)
+  })
+
+  test('a lease taken under a session is FORBIDDEN to another', async () => {
+    leaseState = 'active'
+    heldBy.set('scoped', 'hs_aaaaaaaaaaaaaaaaaaaaaaaaaa')
+    assert.equal((await claim('scoped')).code, 'FORBIDDEN')
+    heldBy.clear()
+  })
+})
 
 describe('reserve()', () => {
   test('sends startAt and this machine’s clock, records the lease, and attaches nothing', async () => {

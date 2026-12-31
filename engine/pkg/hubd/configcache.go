@@ -34,6 +34,7 @@ type configCache struct {
 	path        string
 	nextCheck   time.Time
 	info        os.FileInfo
+	fresh       bool // the file was read within mtimeSettles of its last write
 	config      *netshape.Config
 	configError error
 	warned      map[string]bool
@@ -53,6 +54,12 @@ type transition struct {
 func newConfigCache(path string, reset func(), changed func(*netshape.Config, *netshape.Config)) *configCache {
 	return &configCache{path: path, load: netshape.LoadConfig, warn: logger.Warn, reset: reset, changed: changed}
 }
+
+// mtimeSettles is how old a file's modification time must be, when the file
+// is read, for an unchanged one to mean unchanged content. File systems keep
+// the time in steps (a few milliseconds on Linux, up to 2 s on FAT), so a
+// second write of the same length in one step looks like the first.
+const mtimeSettles = 2 * time.Second
 
 func sameFile(a, b os.FileInfo) bool {
 	if a == nil || b == nil {
@@ -124,10 +131,11 @@ func (c *configCache) snapshotLocked(now time.Time, force bool) (*netshape.Confi
 	if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
-	if !force && c.config != nil && !c.statFailed && err == nil && sameFile(c.info, info) {
+	if !force && c.config != nil && !c.statFailed && !c.fresh && err == nil && sameFile(c.info, info) {
 		return c.config, nil, c.configError
 	}
 	c.info, c.statFailed = info, err != nil
+	c.fresh = info != nil && now.Sub(info.ModTime()) < mtimeSettles
 	var current *netshape.Config
 	if err == nil {
 		current, err = c.load(c.path)

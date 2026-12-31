@@ -167,5 +167,6 @@ func Commands(version string) []*cli.Command {
 		addressCommand(version),
 		snapshotCommand(version),
 		forwardCommand(version),
+		sessionCommand(version),
 	}
 }
