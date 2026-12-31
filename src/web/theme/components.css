@@ -1018,6 +1018,10 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-swap { display: flex; flex-direction: column; gap: var(--m-gap); animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
 /* Content drawn into the space a hidden placeholder kept: it fades in. */
 .m-arrive { animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
+/* An app ID's row and a run's chip hold many small values, and come with the
+   page or a Reveal: only a swap in one of them (beginSwaps) fades its new
+   value in. */
+:is(.m-approw, .m-runchips) .m-resize:not([data-swapped]) > :is(.m-arrive, .m-swap) { animation: none; }
 @container main (max-width: 37.49rem) {
   .m-card__header:has(> .m-resize--group) { row-gap: 0; }
   .m-card__header > .m-resize--group { flex: 0 0 100%; }

@@ -491,6 +491,8 @@ function roomOf(box: HTMLElement): string | undefined {
 function beginSwaps(): void {
   const begun = swaps.splice(0)
   const free = begun.filter(({ box, axis }) => box.style[axis] === '')
+  // From here on its content fades in: at first it came with what is around it.
+  for (const { box } of begun) box.dataset.swapped = ''
   for (const { box, axis, size } of free)
     if (axis === 'height') box.style.height = `${size}px`
   // One already on its way is not laid out at rest: its content is as wide as it asks.
