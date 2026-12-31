@@ -1249,6 +1249,72 @@ describe('Pages in the shell', () => {
     }
   })
 
+  it('U8 a scroll by any other means lets go of the element the address names; its own and the browser’s do not', async () => {
+    const calls: string[] = []
+    const { scrollTo } = window
+    window.scrollTo = (() => undefined) as typeof window.scrollTo
+    const element = window.HTMLElement.prototype
+    const own = Object.getOwnPropertyDescriptor(element, 'scrollIntoView')
+    const ownRect = element.getBoundingClientRect
+    /** How far the window is scrolled, how far down the element is, and the page's height. */
+    let [scroll, place, height] = [0, 500, 2000]
+    element.scrollIntoView = function (this: HTMLElement): void {
+      if (this.id !== 'apple-session') return
+      calls.push(this.id)
+      scroll = place
+    }
+    element.getBoundingClientRect = function (this: HTMLElement): DOMRect {
+      if (this.id === 'main') return { top: 0, height } as DOMRect
+      if (this.id === 'apple-session')
+        return { top: place - scroll, height: 100 } as DOMRect
+      return ownRect.call(this)
+    }
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => scroll,
+    })
+    const scrolled = (): void =>
+      void document.dispatchEvent(new window.Event('scroll'))
+    const grow = (): void =>
+      triggerResize(document.getElementById('main')!, height)
+    try {
+      renderApp({
+        path: '/settings#apple-session',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      await page('Settings')
+      grow()
+      let held = calls.length
+      assert(held > 0)
+      const holds = (what: string): void => {
+        scrolled()
+        grow()
+        assert.equal(calls.length, ++held, what)
+      }
+      holds('its own scroll')
+      place += 300
+      scroll += 300
+      holds('the browser’s, keeping the element where it was')
+      place += 200
+      height += 200
+      scroll += 50
+      holds('one as the page grows, which is about to show the element again')
+      place += 40
+      holds('the page laid out anew, with no scroll')
+      scroll -= 400
+      scrolled()
+      grow()
+      assert.equal(calls.length, held, 'the viewer’s')
+    } finally {
+      window.scrollTo = scrollTo
+      element.getBoundingClientRect = ownRect
+      delete (window as { scrollY?: unknown }).scrollY
+      if (own == null)
+        delete (element as { scrollIntoView?: unknown }).scrollIntoView
+      else Object.defineProperty(element, 'scrollIntoView', own)
+    }
+  })
+
   it('U8 opens the app at the element its address names, and holds it there, taking no focus', async () => {
     const calls: string[] = []
     const { scrollTo } = window

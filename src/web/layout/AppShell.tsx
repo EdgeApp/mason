@@ -53,24 +53,52 @@ const LOOKING = ['wheel', 'touchstart', 'pointerdown', 'keydown']
 /**
  * Brings the element with this id to the top of the window, and keeps it
  * there while the page grows above it, its cards still loading, until the
- * viewer scrolls, presses or types. Answers what ends it sooner.
+ * viewer scrolls, by whatever means, presses or types. Answers what ends it
+ * sooner.
  */
 function holdInView(id: string): () => void {
-  const show = (): void =>
+  const page = document.getElementById('main')
+  /** How far the window is scrolled, where that leaves the element, and the page's height. */
+  const measure = (): { scroll: number; top: number; height: number } => ({
+    scroll: window.scrollY,
+    top: document.getElementById(id)?.getBoundingClientRect().top ?? Infinity,
+    height: page?.getBoundingClientRect().height ?? 0,
+  })
+  let left = measure()
+  const show = (): void => {
     document
       .getElementById(id)
       ?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
+    left = measure()
+  }
   show()
-  const page = document.getElementById('main')
+  // A scroll is the viewer's when it took the element from where it was left.
+  // `show`'s own does not, nor does the browser's as it keeps the page in
+  // place while something above grows; and while the page has a new height,
+  // `growing` is about to show the element again.
+  const onScroll = (): void => {
+    const { scroll, top, height } = measure()
+    if (
+      Math.abs(scroll - left.scroll) > 1 &&
+      !(Math.abs(top - left.top) <= 1) &&
+      height === left.height
+    )
+      end()
+  }
   const growing =
     typeof ResizeObserver === 'function' ? new ResizeObserver(show) : undefined
   if (page != null) growing?.observe(page)
   const end = (): void => {
     growing?.disconnect()
     for (const event of LOOKING) document.removeEventListener(event, end, true)
+    document.removeEventListener('scroll', onScroll, true)
   }
   for (const event of LOOKING)
     document.addEventListener(event, end, { capture: true, passive: true })
+  document.addEventListener('scroll', onScroll, {
+    capture: true,
+    passive: true,
+  })
   return end
 }
 
