@@ -343,6 +343,7 @@ describe('Slider pills', () => {
           this.ofTrack = true
           thumbs.push(this.changed)
         }
+        unobserve(): void {}
         disconnect(): void {
           if (this.ofTrack) disconnected++
         }

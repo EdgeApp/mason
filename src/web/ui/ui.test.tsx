@@ -1504,6 +1504,13 @@ describe('useLeaving', () => {
 })
 
 describe('Resize', () => {
+  /** jsdom animates nothing: what the document says is running, until the test ends. */
+  const animate = (running: () => Animation[]): void => {
+    Object.assign(document, { getAnimations: running })
+  }
+  afterEach(() => {
+    delete (document as { getAnimations?: unknown }).getAnimations
+  })
   const box = (): HTMLElement =>
     document.querySelector<HTMLElement>('.m-resize')!
 
@@ -1938,11 +1945,14 @@ describe('Resize', () => {
       },
     })
     let scans = 0
-    element.getAnimations = (options): Animation[] => {
-      if (options?.subtree === true) scans++
-      // The box's own width, on its way.
-      return [{ transitionProperty: 'width' } as unknown as Animation]
-    }
+    animate(() => {
+      scans++
+      return []
+    })
+    // The box's own width, on its way.
+    element.getAnimations = (): Animation[] => [
+      { transitionProperty: 'width' } as unknown as Animation,
+    ]
     const writes: string[] = []
     const style = element.style
     const set = Object.getOwnPropertyDescriptor(
@@ -1969,6 +1979,59 @@ describe('Resize', () => {
     assert.equal(scans, 0)
   })
 
+  it('watches every Resize with one observer and looks for motion once however many boxes report, the inner ones moving first', () => {
+    const draw = (cards: number, inner: string): JSX.Element => (
+      <Resize className="page">
+        <div className="page-content">
+          {Array.from({ length: cards }, (_, n) => (
+            <Resize key={n} className="card">
+              <div className="card-content">
+                <Resize className="value">
+                  <div className="value-content" key={n === 0 ? inner : ''} />
+                </Resize>
+              </div>
+            </Resize>
+          ))}
+        </div>
+      </Resize>
+    )
+    const before = resizeObservers.size
+    const { rerender, unmount } = render(draw(3, 'a'))
+    assert.equal(resizeObservers.size, before + 1)
+    const observer = [...resizeObservers].at(-1)!
+    assert.equal(observer.targets.size, 7)
+    // One whose content is new is observed after the boxes around it.
+    rerender(draw(3, 'b'))
+    const all = (name: string): HTMLElement[] => [
+      ...document.querySelectorAll<HTMLElement>(name),
+    ]
+    const report = (height: number): void =>
+      act(() =>
+        observer.report(
+          ['.page-content', '.card-content', '.value-content'].flatMap((name) =>
+            all(name).map((target) => ({ target, height })),
+          ),
+        ),
+      )
+    report(40)
+    for (const element of all('.m-resize'))
+      element.style.transitionDuration = '220ms'
+    let scans = 0
+    animate(() => {
+      scans++
+      return []
+    })
+    report(60)
+    assert.equal(scans, 1)
+    // Each value moves; what is around it follows it as drawn.
+    assert.deepEqual(
+      all('.m-resize').map((element) => element.style.height),
+      ['', '', '60px', '', '60px', '', '60px'],
+    )
+    unmount()
+    assert.equal(resizeObservers.size, before)
+  })
+
   it('follows content that is itself moving its height, as drawn, instead of chasing it', () => {
     render(
       <Resize>
@@ -1993,23 +2056,17 @@ describe('Resize', () => {
       }) as unknown as Animation
     let animations: Animation[] = [moving('grid-template-rows', inner)]
     const element = box() as HTMLElement & {
-      getAnimations: (options?: GetAnimationsOptions) => Animation[]
+      getAnimations: () => Animation[]
     }
-    const asked: Array<GetAnimationsOptions | undefined> = []
-    element.getAnimations = (options): Animation[] => {
-      asked.push(options)
-      // Asked for itself alone, the box is on its way too.
-      return options?.subtree === true
-        ? animations
-        : [moving('height', element)]
-    }
+    // Asked for itself alone, the box is on its way too.
+    element.getAnimations = (): Animation[] => [moving('height', element)]
+    animate(() => animations)
     // A Reveal growing inside: each frame's height is followed at auto.
     for (const height of [70, 90, 140]) {
       act(() => triggerResize(content, height))
       assert.equal(box().style.height, '')
       assert.equal(box().hasAttribute('data-resizing'), false)
     }
-    assert.deepEqual(asked[0], { subtree: true })
     // A nested Resize's own height transition is followed the same way.
     animations = [moving('height', inner)]
     act(() => triggerResize(content, 180))
@@ -2066,6 +2123,7 @@ describe('Resize', () => {
     const inner = content.querySelector('.m-resize')!
     let animations = [moving(element), moving(inner)]
     element.getAnimations = (): Animation[] => animations
+    animate(() => animations)
     for (const height of [190, 188]) {
       act(() => triggerResize(content, height))
       assert.equal(box().style.height, `${height}px`)
