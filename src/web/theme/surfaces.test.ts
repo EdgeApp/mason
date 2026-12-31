@@ -1112,6 +1112,14 @@ describe('The Devices tab’s table and cards', () => {
       ['.m-settings__team > .m-list__main', '17.49rem', 'flex-basis', '8rem'],
       ['.m-settings__team .m-btn', '17.49rem', 'flex-wrap', 'wrap'],
       ['.m-callout', '11.99rem', 'flex-wrap', 'wrap'],
+      ['.m-testdevices__line', '11.99rem', 'gap', 'var(--m-space-2)'],
+      ['.m-testdevices__line .m-status', '11.99rem', 'padding-right', '0'],
+      [
+        '.m-testdevices__line .m-status',
+        '11.99rem',
+        'overflow-wrap',
+        'anywhere',
+      ],
       ['.m-approw', '11.99rem', 'grid-template-columns', 'minmax(0, 1fr)'],
     ] as const) {
       const narrow = rulesFor(
