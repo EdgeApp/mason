@@ -64,6 +64,15 @@ import { useRows } from './rows.js'
 /** How many chips an app ID's row, or a project's latest runs, stack before "+N more". */
 export const BUILD_CHIPS = 3
 
+/** The latest status /live sent for each run it has spoken of. */
+type Statuses = Readonly<Record<string, string>>
+
+/** A run a chip shows, with its status as of the answer. */
+interface WatchedRun {
+  id: string
+  status?: string | undefined
+}
+
 const runHref = (id: string): string => `/runs/${encodeURIComponent(id)}`
 const projectHref = (slug: string): string =>
   `/projects/${encodeURIComponent(slug)}`
@@ -139,6 +148,32 @@ export function filterApps(
   )
   return apps.length === 0 ? undefined : apps
 }
+
+/** The runs whose chips an app ID's row shows, as the answer has them. */
+const runsOfApp = (app: ProjectCard['apps'][number]): WatchedRun[] =>
+  app.builds
+    .slice(0, BUILD_CHIPS)
+    .flatMap((build) =>
+      build.run == null ? [] : [{ id: build.run, status: build.status }],
+    )
+
+/** The runs whose chips a project's card shows. */
+const runsOfCard = (
+  card: ProjectCard,
+  queue: readonly QueueEntry[],
+): WatchedRun[] =>
+  card.apps.length === 0
+    ? withQueued(card, queue).slice(0, BUILD_CHIPS)
+    : card.apps.flatMap(runsOfApp)
+
+/** Whether these runs' chips show the same with either of two sets of live statuses. */
+const sameStatuses = (
+  runs: readonly WatchedRun[],
+  was: Statuses,
+  now: Statuses,
+): boolean =>
+  was === now ||
+  runs.every(({ id, status }) => (was[id] ?? status) === (now[id] ?? status))
 
 /** The four tiles. */
 const Tiles = memo(function Tiles({
@@ -317,18 +352,23 @@ function PanelRows<T>({
   )
 }
 
-/** One app ID's row: its ID, name and platforms, and each branch's latest build. */
+interface AppRowProps {
+  project: string
+  app: ProjectCard['apps'][number]
+  now: number
+  statuses: Statuses
+}
+
+/**
+ * One app ID's row: its ID, name and platforms, and each branch's latest
+ * build. A run's new status draws again only the rows that show that run.
+ */
 const AppRow = memo(function AppRow({
   project,
   app,
   now,
   statuses,
-}: {
-  project: string
-  app: ProjectCard['apps'][number]
-  now: number
-  statuses: Record<string, string>
-}): JSX.Element {
+}: AppRowProps): JSX.Element {
   const href = appHref(project, app.slug)
   const more = Math.max(app.builds.length, app.branches) - BUILD_CHIPS
   const first = app.platforms[0]
@@ -388,22 +428,34 @@ const AppRow = memo(function AppRow({
       />
     </div>
   )
-})
+}, sameAppRow)
 
-/** A project's card. */
+function sameAppRow(was: AppRowProps, now: AppRowProps): boolean {
+  return (
+    was.project === now.project &&
+    was.app === now.app &&
+    was.now === now.now &&
+    sameStatuses(runsOfApp(now.app), was.statuses, now.statuses)
+  )
+}
+
+interface ProjectCardProps {
+  card: ProjectCard
+  /** Those of its app IDs that the filter leaves. */
+  apps: ProjectCard['apps']
+  queue: readonly QueueEntry[]
+  now: number
+  statuses: Statuses
+}
+
+/** A project's card, drawn again only for what it shows. */
 const ProjectCardView = memo(function ProjectCardView({
   card,
   apps,
   queue,
   now,
   statuses,
-}: {
-  card: ProjectCard
-  apps: ProjectCard['apps']
-  queue: readonly QueueEntry[]
-  now: number
-  statuses: Record<string, string>
-}): JSX.Element {
+}: ProjectCardProps): JSX.Element {
   const runs = withQueued(card, queue)
   const moreRuns = runs.length - BUILD_CHIPS
   const appRows = useRows(apps, (app) => app.id)
@@ -557,7 +609,22 @@ const ProjectCardView = memo(function ProjectCardView({
       </Resize>
     </article>
   )
-})
+}, sameProjectCard)
+
+function sameProjectCard(
+  was: ProjectCardProps,
+  now: ProjectCardProps,
+): boolean {
+  return (
+    was.card === now.card &&
+    was.now === now.now &&
+    // Only a card with no app IDs shows runs, which the queue adds to.
+    (was.queue === now.queue || now.card.apps.length > 0) &&
+    was.apps.length === now.apps.length &&
+    was.apps.every((app, at) => app === now.apps[at]) &&
+    sameStatuses(runsOfCard(now.card, now.queue), was.statuses, now.statuses)
+  )
+}
 
 /** The projects' cards, each growing in and collapsing as the filter or a read brings or takes it, or that none match. */
 function ProjectCards({
@@ -572,7 +639,7 @@ function ProjectCards({
   none: string | undefined
   queue: readonly QueueEntry[]
   now: number
-  statuses: Record<string, string>
+  statuses: Statuses
 }): JSX.Element {
   const { list, rows } = useRows(shown, ({ card }) => card.id)
   return (
@@ -864,20 +931,7 @@ export function DashboardPage({
   const queue = live ?? data?.queue ?? []
   const statuses = useRunStatuses(
     useMemo(
-      () =>
-        (data?.projects ?? []).flatMap((card) =>
-          card.apps.length === 0
-            ? withQueued(card, queue).slice(0, BUILD_CHIPS)
-            : card.apps.flatMap((app) =>
-                app.builds
-                  .slice(0, BUILD_CHIPS)
-                  .flatMap((build) =>
-                    build.run == null
-                      ? []
-                      : [{ id: build.run, status: build.status }],
-                  ),
-              ),
-        ),
+      () => (data?.projects ?? []).flatMap((card) => runsOfCard(card, queue)),
       [data, queue],
     ),
   )
@@ -891,9 +945,10 @@ export function DashboardPage({
 
   const canAdd =
     profile.role === 'master' && session.permissions.includes('projects.change')
-  // Ages are as of the latest answer or event, so typing in the filter draws
-  // again only the cards it changes.
-  const now = useMemo(() => Date.now(), [data, live, statuses])
+  // Ages are as of the latest answer, which every change of the queue asks for
+  // anew, so neither a live event nor typing in the filter draws again a row
+  // it does not change.
+  const now = useMemo(() => Date.now(), [data])
   const shown =
     data?.projects.flatMap((card) => {
       const apps = filterApps(card, text)
