@@ -13,6 +13,7 @@ import { storageApi } from './storageApi.js'
 import { testStorageApi } from './testStorageApi.js'
 import { testMachinesApi } from './testMachinesApi.js'
 import { holderHeaderGate, holdersApi } from './holdersApi.js'
+import { topologyApi } from './topologyApi.js'
 import { addressesApi } from './addressesApi.js'
 import { snapshotsApi } from './snapshotsApi.js'
 import { appleApi } from '../apple/api.js'
@@ -160,6 +161,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(master.nodeDevices.routes(master))
   app.use(master.wda.routes(master))
   app.use(masterPrincipalsApi(master, master.database.db))
+  app.use(topologyApi(master, context.version ?? version))
   app.use(
     masterApi({
       ...(context.version == null ? {} : { version: context.version }),
@@ -168,7 +170,7 @@ export function masterApp(context: MasterWebContext): express.Express {
       settings: master.settings,
       registry: master.registry,
       nodeDetails: (fingerprint, options) =>
-        master.nodeDetails(fingerprint, undefined, options),
+        master.nodeDetails(fingerprint, options),
       nodeManager: (fingerprint) => master.nodeManager(fingerprint),
       relayReaches: (actor, machine) => master.relay.reaches(actor, machine),
       nodes: (options) => nodeViews(master, options),

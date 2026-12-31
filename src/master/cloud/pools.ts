@@ -931,6 +931,8 @@ export interface PoolMachineAnswer {
   address: string | null
   /** The provider's name for it. */
   name?: string
+  /** Its node, once it has paired. */
+  fingerprint?: string
   created: number
   /** The public address it leased, in a `publicIp` pool. */
   publicAddress?: string
@@ -2010,6 +2012,15 @@ export class Pools {
           "SELECT 1 FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
         )
         .get(fingerprint) != null
+    )
+  }
+
+  /** The nodes of every live pool machine that has one yet, in one read of the state index. */
+  nodes(): Set<string> {
+    return new Set(
+      this.machines().flatMap((row) =>
+        row.fingerprint == null ? [] : [row.fingerprint],
+      ),
     )
   }
 
@@ -4496,6 +4507,9 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
               ...(machine.provider_id == null
                 ? {}
                 : { name: machine.provider_id }),
+              ...(machine.fingerprint == null
+                ? {}
+                : { fingerprint: machine.fingerprint }),
               created: machine.created_at,
               ...(publicAddress == null ? {} : { publicAddress }),
               ...(browsers == null ? {} : { browsers }),
