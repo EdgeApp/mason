@@ -111,8 +111,13 @@ func (e *wakeEnv) set(delay time.Duration, gate chan struct{}, started chan stri
 	e.mu.Unlock()
 }
 
+// settled waits until no preparation, read or wake runs. The end of a lease
+// starts its own from a teardown that outlasts the release's answer.
 func (e *wakeEnv) settled() {
 	e.t.Helper()
+	if !e.s.teardowns.wait(20 * time.Second) {
+		e.t.Fatal("a teardown still runs")
+	}
 	if !e.s.prep.runs.wait(20 * time.Second) {
 		e.t.Fatal("reads still run")
 	}
